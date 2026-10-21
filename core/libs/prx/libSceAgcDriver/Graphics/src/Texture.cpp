@@ -5266,6 +5266,11 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count)
     if (newUnits) {
         std::vector<bool> unsaved;
         bool anyUnsaved = false;
+        std::optional<bool> surfaceWatched;
+        const auto watchedSurface = [&] {
+            if (!surfaceWatched) surfaceWatched = GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+            return *surfaceWatched;
+        };
         const bool trims = CommitTrims();
         if (trims) {
             for (std::uint32_t layer = first; layer < first + count && !anyUnsaved; ++layer) anyUnsaved = !layerPending[layer] && !layerOriginal[layer] && (layerGeneration[layer] == 0 || savedTicket[layer] == 0 || keptForCpu(layer));
@@ -5281,7 +5286,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count)
                 }
                 auto miss = BaselineMiss::LeftWatchWhilePending;
                 if (layerGeneration[layer] != 0 && savedTicket[layer] != 0) miss = BaselineMiss::SaveInFlight;
-                else if (layerGeneration[layer] != 0 && !GuestMemory::Watched(layerBegin(layer), static_cast<std::size_t>(layerBytes(layer)))) {
+                else if (layerGeneration[layer] != 0 && !watchedSurface() && !GuestMemory::Watched(layerBegin(layer), static_cast<std::size_t>(layerBytes(layer)))) {
                     awaitRebase(layer);
                     miss = baselineMiss(layer);
                 }
@@ -5294,7 +5299,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count)
                 if (!layerPending[layer]) pendingMiss[layer] = layerOriginal[layer] ? BaselineMiss::SavedBytesDropped : BaselineMiss::SaveInFlight;
             }
         }
-        if (anyUnsaved && !GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) {
+        if (anyUnsaved && !watchedSurface()) {
             captureGuestBytes(&unsaved, true);
             for (std::uint32_t layer = first; layer < first + count; ++layer) {
                 if (unsaved[layer]) pendingMiss[layer] = BaselineMiss::SavedBytesDropped;
