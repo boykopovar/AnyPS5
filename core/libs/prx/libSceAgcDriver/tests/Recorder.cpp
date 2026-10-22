@@ -165,6 +165,10 @@ bool committedReadTests() {
         if (flush) AgcDriver::GuestMemory::ReadCommitted(address + unit / 2, inside);
         else AgcDriver::GuestMemory::ReadCommittedUnsynced(address + unit / 2, inside);
         Require(std::memcmp(inside.data(), memory + unit / 2, unit) == 0, "a read of committed memory differs from the guest bytes");
+        std::vector<std::byte> scratch;
+        const auto view = AgcDriver::GuestMemory::ViewCommitted(address + unit / 2, unit, flush, scratch);
+        Require(view.data() == reinterpret_cast<const std::byte*>(memory + unit / 2) && view.size() == unit && scratch.empty(), "a view of committed memory was copied");
+        Require(AgcDriver::GuestMemory::ViewCommitted(address, 0, flush, scratch).empty(), "an empty view has bytes");
     }
 #ifndef _WIN32
     auto* partial = static_cast<std::uint8_t*>(mmap(nullptr, 2 * unit, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -178,6 +182,9 @@ bool committedReadTests() {
         else AgcDriver::GuestMemory::ReadCommittedUnsynced(partialAddress + unit - 100, straddle);
         Require(std::all_of(straddle.begin(), straddle.begin() + 100, [](std::byte value) { return value == std::byte{0x5a}; }), "a read crossing a commit edge lost its committed bytes");
         Require(std::all_of(straddle.begin() + 100, straddle.end(), [](std::byte value) { return value == std::byte{0}; }), "a read crossing a commit edge did not zero the uncommitted bytes");
+        std::vector<std::byte> scratch;
+        const auto view = AgcDriver::GuestMemory::ViewCommitted(partialAddress + unit - 100, unit, flush, scratch);
+        Require(view.size() == straddle.size() && std::memcmp(view.data(), straddle.data(), straddle.size()) == 0, "a view crossing a commit edge differs from the committed read");
     }
     munmap(partial, unit);
 #endif

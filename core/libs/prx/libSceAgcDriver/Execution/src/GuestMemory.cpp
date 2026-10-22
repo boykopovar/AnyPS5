@@ -4317,6 +4317,18 @@ void ReadCommittedUnsynced(std::uint64_t address, std::span<std::byte> destinati
     copyCommitted(address, destination);
 }
 
+std::span<const std::byte> ViewCommitted(std::uint64_t address, std::size_t bytes, bool flushGpuWrites, std::vector<std::byte>& scratch) {
+    if (bytes == 0) return {};
+    GuardRead(address, bytes);
+    if (flushGpuWrites) FlushGpuWrites(address, bytes);
+    const TimedAccess timed(CounterRead, bytes);
+    CountReadCaller(__builtin_return_address(0));
+    if (Accessible(reinterpret_cast<const void*>(address), bytes)) return {reinterpret_cast<const std::byte*>(address), bytes};
+    scratch.resize(bytes);
+    copyCommitted(address, scratch);
+    return scratch;
+}
+
 bool EqualsCommitted(std::uint64_t address, std::span<const std::byte> bytes) {
     if (bytes.empty()) return true;
     FlushGpuWrites(address, bytes.size());

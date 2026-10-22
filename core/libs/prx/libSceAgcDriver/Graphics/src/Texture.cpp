@@ -3461,13 +3461,9 @@ std::array<std::uint64_t, 2> StorageTexture::unitContentHash(std::uint32_t unit)
     std::array<std::uint64_t, 2> hash{0x5eed7e0d00000001ull, 0x5eed7e0d00000002ull};
     const auto begin = layerBegin(unit);
     const auto bytes = static_cast<std::size_t>(layerBytes(unit));
-    std::vector<std::byte> chunk(std::min(chunkBytes, bytes));
+    std::vector<std::byte> scratch;
     contentHashBytes.fetch_add(bytes, std::memory_order_relaxed);
-    for (std::size_t at = 0; at < bytes; at += chunkBytes) {
-        const auto part = std::span<std::byte>(chunk).first(std::min(chunkBytes, bytes - at));
-        GuestMemory::ReadCommittedUnsynced(begin + at, part);
-        hash = ShaderRecompiler::HashBytes(part, hash);
-    }
+    for (std::size_t at = 0; at < bytes; at += chunkBytes) hash = ShaderRecompiler::HashBytes(GuestMemory::ViewCommitted(begin + at, std::min(chunkBytes, bytes - at), false, scratch), hash);
     if (hash[0] == 0 && hash[1] == 0) hash[0] = 1;
     return hash;
 }
