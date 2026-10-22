@@ -279,6 +279,23 @@ public:
     void Finish() {
         zone.End();
         if (frame == nullptr && trace == nullptr) return;
+        Complete();
+    }
+
+    void FinishPacket(std::uint64_t serial, std::size_t offset, std::uint32_t opcode, std::size_t words) {
+        if (frame != nullptr) NotePacket(serial, offset, opcode, words);
+        Finish();
+    }
+
+    void Mark(const char* stage, std::uint64_t bytes = 0) {
+        if (frame == nullptr && trace == nullptr) return;
+        Record(stage, bytes);
+    }
+
+private:
+    using Clock = FrameTiming::Clock;
+
+    [[gnu::noinline]] void Complete() {
         const auto end = Clock::now();
         if (trace != nullptr) trace->Add(scope, nullptr, start, end);
         trace = nullptr;
@@ -288,13 +305,11 @@ public:
         frame = nullptr;
     }
 
-    void FinishPacket(std::uint64_t serial, std::size_t offset, std::uint32_t opcode, std::size_t words) {
-        if (frame != nullptr) frame->NotePacket(serial, offset, opcode, words, Clock::now() - start);
-        Finish();
+    [[gnu::noinline]] void NotePacket(std::uint64_t serial, std::size_t offset, std::uint32_t opcode, std::size_t words) {
+        frame->NotePacket(serial, offset, opcode, words, Clock::now() - start);
     }
 
-    void Mark(const char* stage, std::uint64_t bytes = 0) {
-        if (frame == nullptr && trace == nullptr) return;
+    [[gnu::noinline]] void Record(const char* stage, std::uint64_t bytes) {
         const auto now = Clock::now();
         if (trace != nullptr) trace->Add(scope, stage, previous, now);
         if (frame != nullptr) {
@@ -303,9 +318,6 @@ public:
         }
         previous = now;
     }
-
-private:
-    using Clock = FrameTiming::Clock;
 
     FrameTiming* frame;
     TraceThread* trace;
