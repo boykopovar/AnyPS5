@@ -123,6 +123,10 @@ void Driver::observeDword(std::uint64_t address, bool unchanged) {
     if (!writeEvidenceEnabled()) return;
     (unchanged ? observedUnchanged : observedChanged).fetch_add(1, std::memory_order_relaxed);
     std::lock_guard lock(writtenBuffersMutex);
+    recordDwordEvidence(address, unchanged);
+}
+
+void Driver::recordDwordEvidence(std::uint64_t address, bool unchanged) {
     if (dwordEvidence.size() >= DwordEvidenceEntries && !dwordEvidence.contains(address)) dwordEvidence.clear();
     auto& evidence = dwordEvidence[address];
     if (writerKeyedEvidence()) {
@@ -140,10 +144,17 @@ void Driver::observeDword(std::uint64_t address, bool unchanged) {
 
 void Driver::observeRange(std::uint64_t address, std::span<const std::byte> before) {
     if (before.empty() || !GuestMemory::Accessible(reinterpret_cast<const void*>(address), before.size())) return;
+    if (!writeEvidenceEnabled()) return;
     const auto* now = reinterpret_cast<const std::byte*>(address);
+    std::uint64_t unchanged = 0, changed = 0;
+    std::lock_guard lock(writtenBuffersMutex);
     for (std::size_t offset = 0; offset + 4 <= before.size(); offset += 4) {
-        observeDword(address + offset, std::memcmp(before.data() + offset, now + offset, 4) == 0);
+        const bool same = std::memcmp(before.data() + offset, now + offset, 4) == 0;
+        ++(same ? unchanged : changed);
+        recordDwordEvidence(address + offset, same);
     }
+    observedUnchanged.fetch_add(unchanged, std::memory_order_relaxed);
+    observedChanged.fetch_add(changed, std::memory_order_relaxed);
 }
 
 void Driver::observePendingWrite(std::uint64_t address, bool unchanged) {

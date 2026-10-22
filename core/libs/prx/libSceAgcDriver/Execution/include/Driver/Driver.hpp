@@ -324,6 +324,7 @@ private:
     static std::uint64_t writeEvidenceMaxBytes();
     static bool traceCapSync();
     void observeDword(std::uint64_t address, bool unchanged);
+    void recordDwordEvidence(std::uint64_t address, bool unchanged);
     void observeRange(std::uint64_t address, std::span<const std::byte> before);
     static void observePendingWrite(std::uint64_t address, bool unchanged);
     static bool knownValueCurrent(const WrittenBuffer& writer);
