@@ -299,6 +299,10 @@ bool DrawFinisher::OnFinisherThread() {
     return finisherThread;
 }
 
+std::uint64_t DrawFinisher::WorkerDrains() {
+    return workerDrains.load(std::memory_order_relaxed);
+}
+
 void DrawFinisher::Enqueue(Job job) {
     Enqueue(std::move(job), Pending{});
 }
@@ -371,6 +375,7 @@ void DrawFinisher::Settle() {
 void DrawFinisher::Drain() {
     if (OnFinisherThread()) return;
     if (Busy() && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher drain under the GPU lock");
+    if (Busy()) workerDrains.fetch_add(1, std::memory_order_relaxed);
     SpinUntil(HandoffSpinWindow() * 2, [&] { return outstanding.load(std::memory_order_acquire) == 0; });
     std::unique_lock lock(mutex);
     if (!jobs.empty()) idle.wait(lock, [&] { return jobs.empty(); });

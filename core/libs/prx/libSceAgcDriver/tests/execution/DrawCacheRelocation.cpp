@@ -53,6 +53,7 @@ alignas(256) constexpr std::array<std::uint32_t, 16> ForwardedPixelCode{
     0xf4040080u, 0xfa000000u, 0xbf8cc07fu, 0xf4000101u, 0xfa000000u, 0xbf8cc07fu, 0x7e000204u, 0xd5480001u,
     0x02050800u, 0x7e020d01u, 0xf800180fu, 0x00010100u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
 };
+alignas(256) constexpr std::array<std::uint32_t, 12> StreamPixelCode{0xf4000100u, 0xfa000000u, 0xbf8cc07fu, 0x7e000204u, 0x7e020202u, 0x7e040280u, 0xf800180fu, 0x02020100u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
 alignas(16) std::array<float, 4> Other{0.5f, 0.0f, 0.0f, 0.0f};
 alignas(16) std::array<float, 4> ForwardedData{};
 alignas(32) std::array<std::array<std::uint64_t, 4>, 6> AlignedTables{};
@@ -74,6 +75,7 @@ alignas(8) Header SecondVertexHeader{};
 alignas(8) Header RecipeVertexHeader{};
 alignas(8) Header TriangleVertexHeader{};
 alignas(8) Header ForwardedPixelHeader{};
+alignas(8) Header StreamPixelHeader{};
 
 const Shader* Registered(Header& header, const std::uint32_t* code, std::size_t bytes, std::uint8_t type) {
     header.shader.file_header = 0x34333231u;
@@ -407,6 +409,42 @@ void MovedForwardedWordReachesStageDataHit(bool libraries) {
     Require(second.empty(), mode + ": a draw through a second moved table drew wrong pixels: " + second);
 }
 
+unsigned BrightestColorByte() {
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(ColorMemory.data()), ColorMemory.size());
+    unsigned brightest = 0;
+    for (const auto value : ColorMemory) brightest = std::max(brightest, static_cast<unsigned>(value));
+    return brightest;
+}
+
+void MovingDrawsKeepTheFinisherRunning(bool libraries) {
+    Registered(TriangleVertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
+    Registered(StreamPixelHeader, StreamPixelCode.data(), sizeof(StreamPixelCode), 1);
+    const auto mode = std::string(libraries ? "with" : "without") + " graphics pipeline libraries";
+    constexpr std::size_t Draws = 48;
+    alignas(16) static std::array<std::array<float, 4>, Draws> sources{};
+    std::vector<std::array<std::uint32_t, 3>> draws;
+    for (std::size_t i = 0; i < Draws; ++i) {
+        sources[i] = {0.25f, 0.0f, 0.0f, 0.0f};
+        const auto address = reinterpret_cast<std::uintptr_t>(sources[i].data());
+        draws.push_back({static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), std::bit_cast<std::uint32_t>(static_cast<float>(i + 1) / static_cast<float>(Draws))});
+    }
+    ColorMemory.fill(std::byte{0});
+    auto commands = DrawWords(draws, TriangleVertexCode.data(), StreamPixelCode.data(), 3);
+    const auto start = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
+    const auto drainsBefore = AgcDriver::DriverDetail::DrawFinisher::WorkerDrains();
+    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&packet) == 0, "the draw submission failed");
+    AgcDriverWaitIdle_nid_postfix();
+    const auto drains = AgcDriver::DriverDetail::DrawFinisher::WorkerDrains() - drainsBefore;
+    const auto counters = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
+    const auto summary = std::to_string(counters.lookups - start.lookups) + " lookups, " + std::to_string(counters.hits - start.hits) + " hits, " + std::to_string(counters.inserts - start.inserts) + " inserts, " + std::to_string(drains) + " worker drains of the draw finisher";
+    std::cout << mode << ": " << Draws << " draws with a moved pointer and a new forwarded word each: " << summary << '\n';
+    Require(counters.lookups - start.lookups == Draws, mode + ": the moving draws were not all looked up (" + summary + ")");
+    Require(counters.hits - start.hits >= Draws / 4, mode + ": the moving draws of one submission did not learn their relocation (" + summary + ")");
+    Require(BrightestColorByte() == 255, mode + ": the last moving draw, given forwarded value 1.0, wrote " + std::to_string(BrightestColorByte()) + ", expected 255");
+    Require(drains <= 4, mode + ": the queue worker drained the draw finisher " + std::to_string(drains) + " times for " + std::to_string(Draws) + " draws of one submission (" + summary + ")");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -441,6 +479,7 @@ int main(int argc, char** argv) {
             const auto counters = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
             Require(counters.verifyDecodeMismatches == 0, "the effective relocated draw decode differed from its full decode");
         }
+        MovingDrawsKeepTheFinisherRunning(libraries);
         AgcDriverShutdown_nid_postfix();
         std::cout << "A draw whose data moved reused the cached draw " << (libraries ? "with" : "without") << " graphics pipeline libraries\n";
         return 0;

@@ -180,6 +180,7 @@ public:
     enum class DrainSite : std::uint32_t { Lookup, Reads, Packet, Kept, Count };
     static void NoteDrain(DrainSite site, bool drained);
     static std::string DrainText();
+    static std::uint64_t WorkerDrains();
     static void NoteDrainedOpcode(std::uint32_t opcode, bool besideCommits);
     static DrawFinisher& Get();
     static bool Enabled();
@@ -195,6 +196,7 @@ private:
     DrawFinisher() = default;
     void run();
     inline static std::atomic<std::size_t> outstanding{0};
+    inline static std::atomic<std::uint64_t> workerDrains{0};
     std::mutex mutex;
     std::condition_variable wake;
     std::condition_variable idle;
