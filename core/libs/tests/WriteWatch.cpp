@@ -906,11 +906,26 @@ void CheckHostWriteRuns() {
     for (std::size_t index = 0; index < released.size(); ++index) Require(CoveringProtection(region.base + index * region.page) == released[index], "unregistering did not restore the guest protection");
 }
 
+void CheckSparse() {
+    Region region(37);
+    GuestWriteWatchRegister_nid_postfix(region.base, region.bytes);
+    Require(region.Collect() == All(37), "a new range is not reported in full");
+    Require(region.Collect().empty(), "a collected range is reported again");
+    for (const auto index : {0u, 7u, 8u, 15u, 16u, 31u, 36u}) region.base[index * region.page + 5] = 1;
+    Require(region.Collect(&GuestWriteWatchCollect_nid_postfix, 1, 35) == std::set<std::size_t>({7, 8, 15, 16, 31}), "a partial collect does not report the writes inside it");
+    Require(region.Collect(&GuestWriteWatchCollect_nid_postfix, 1, 35).empty(), "a partial collect reports its writes again");
+    Require(region.Collect() == std::set<std::size_t>({0, 36}), "a partial collect consumed the writes outside it");
+    for (std::size_t index = 0; index < 37; ++index) region.base[index * region.page] = 2;
+    Require(region.Collect(&GuestWriteWatchCollect_nid_postfix, 3, 9) == std::set<std::size_t>({3, 4, 5, 6, 7, 8, 9, 10, 11}), "a dense partial collect misses writes");
+    Require(region.Collect(&GuestWriteWatchCollectArmed_nid_postfix, 0, 37) == std::set<std::size_t>({0, 1, 2, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36}), "an armed collect misses writes");
+    Require(region.Collect().empty(), "collects left writes behind");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected collect, fresh, armed, register, mapped, host, hostruns, empty, protection, overlaps, threads, raised, fault-ahead, fault-ahead-off, read-trap, read-trap-threads, read-trap-fault, read-trap-late or read-trap-fault-bound");
+        Require(argc == 2, "expected collect, fresh, armed, register, mapped, host, hostruns, sparse, empty, protection, overlaps, threads, raised, fault-ahead, fault-ahead-off, read-trap, read-trap-threads, read-trap-fault, read-trap-late or read-trap-fault-bound");
         const std::string_view mode(argv[1]);
         if (mode == "collect") CheckCollect();
         else if (mode == "fresh") CheckFresh();
@@ -921,6 +936,7 @@ int main(int argc, char** argv) {
         else if (mode == "execute-fault") CheckNonWriteFaults(true);
         else if (mode == "read-fault") CheckNonWriteFaults(false);
         else if (mode == "hostruns") CheckHostWriteRuns();
+        else if (mode == "sparse") CheckSparse();
         else if (mode == "empty") CheckEmptyRanges();
         else if (mode == "protection") CheckProtection();
         else if (mode == "overlaps") CheckOverlaps();
