@@ -2075,6 +2075,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     intersect(result.scissor, cx, 0x90, false);
     if ((read(cx, 0x292) & 2u) != 0) intersect(result.scissor, cx, 0x94, false);
     if (collapsed) result.scissor.extent = {0, 0};
+    if (!result.hasColorTarget && !result.depth) result.renderExtent = {std::max(static_cast<std::uint32_t>(result.scissor.offset.x) + result.scissor.extent.width, 1u), std::max(static_cast<std::uint32_t>(result.scissor.offset.y) + result.scissor.extent.height, 1u)};
     APS5_LOG_OUT_DEBUG("Scissor offset=(%d,%d) extent=%ux%u", result.scissor.offset.x, result.scissor.offset.y, result.scissor.extent.width, result.scissor.extent.height);
     if (result.viewportExports != 0u) {
         const auto clearControl = find(cx, 0x000);

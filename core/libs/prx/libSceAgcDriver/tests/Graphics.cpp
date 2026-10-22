@@ -135,6 +135,32 @@ void expectFailure(TAction action, std::string_view reason) {
     throw std::runtime_error("expected graphics rejection: " + std::string(reason));
 }
 
+void attachmentlessRenderAreaTests() {
+    const auto attachmentless = [](std::uint32_t windowTopLeft, std::uint32_t windowBottomRight) {
+        auto queue = makeState();
+        queue.context[0x202] = 0xcc0000;
+        queue.context[0xd] = (16384u << 16u) | 16384u;
+        for (const auto offset : {0x81u, 0x90u, 0x94u}) {
+            queue.context[offset] = windowTopLeft | (offset == 0x81u ? 0x80000000u : 0u);
+            queue.context[offset + 1] = windowBottomRight;
+        }
+        return AgcDriver::Graphics::DecodeState(queue);
+    };
+    const auto full = attachmentless(0, (1080u << 16u) | 1920u);
+    Require(!full.hasColorTarget && !full.depth, "the attachment-less fixture decoded a target");
+    Require(full.scissor.offset.x == 0 && full.scissor.offset.y == 0 && full.scissor.extent.width == 1920 && full.scissor.extent.height == 1080, "the attachment-less draw lost its 1920x1080 scissor");
+    Require(full.renderExtent.width == 1920 && full.renderExtent.height == 1080, "an attachment-less draw renders over the 16384x16384 screen scissor instead of its 1920x1080 scissor: " + std::to_string(full.renderExtent.width) + "x" + std::to_string(full.renderExtent.height));
+    const auto offset = attachmentless((50u << 16u) | 100u, (300u << 16u) | 400u);
+    Require(offset.scissor.offset.x == 100 && offset.scissor.offset.y == 50 && offset.scissor.extent.width == 300 && offset.scissor.extent.height == 250, "the offset attachment-less scissor changed");
+    Require(offset.renderExtent.width == 400 && offset.renderExtent.height == 300, "an attachment-less render area does not end at its scissor's bottom-right corner: " + std::to_string(offset.renderExtent.width) + "x" + std::to_string(offset.renderExtent.height));
+    const auto empty = attachmentless((50u << 16u) | 100u, (50u << 16u) | 100u);
+    Require(empty.scissor.extent.width == 0 && empty.renderExtent.width >= 1 && empty.renderExtent.height >= 1 && empty.renderExtent.width <= 100 && empty.renderExtent.height <= 50, "an empty attachment-less scissor gave a render area of " + std::to_string(empty.renderExtent.width) + "x" + std::to_string(empty.renderExtent.height));
+    auto targeted = makeState();
+    targeted.context[0xd] = (16384u << 16u) | 16384u;
+    const auto withTarget = AgcDriver::Graphics::DecodeState(targeted);
+    Require(withTarget.hasColorTarget && withTarget.renderExtent.width == 64 && withTarget.renderExtent.height == 4, "a draw with a color target no longer renders over the target's extent");
+}
+
 void inactiveVertexPointSizeTests() {
     const auto pointSizeState = [] {
         auto queue = makeState();
@@ -16131,6 +16157,11 @@ int main(int argc, char** argv) {
             std::cout << "graphics command state suppression tests passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--attachmentless-render-area") {
+            attachmentlessRenderAreaTests();
+            std::cout << "attachment-less draws render over their scissor\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--command-batch-fence-failure") {
             commandBatchFenceFailureTests();
             return 0;
@@ -16588,6 +16619,7 @@ int main(int argc, char** argv) {
         UnsupportedTessellationFieldTests();
         NggVertexWorkgroupTests();
         inactiveVertexPointSizeTests();
+        attachmentlessRenderAreaTests();
         PolygonPrimitiveTests();
         VertexControlTests();
         vertexPointListTests();
