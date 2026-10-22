@@ -47,6 +47,7 @@ public:
     static std::size_t Depth();
     static std::size_t ResumeDepth();
     static std::size_t QueuedItems();
+    static bool OnCommitterThread();
     static bool& Active();
     static std::atomic<std::uint64_t>& EpochToken();
     static void FollowEpoch(std::uint64_t token);

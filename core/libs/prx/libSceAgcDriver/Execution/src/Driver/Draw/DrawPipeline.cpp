@@ -414,6 +414,10 @@ std::size_t DrawPipeline::QueuedItems() {
     return pipeline.items.size();
 }
 
+bool DrawPipeline::OnCommitterThread() {
+    return committerPipeline != nullptr;
+}
+
 bool& DrawPipeline::Active() {
     static thread_local bool active = false;
     return active;
