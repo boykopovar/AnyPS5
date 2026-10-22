@@ -749,19 +749,19 @@ struct PageSpan {
                 index = std::min(stop, (index / ChunkEntries + 1) * ChunkEntries);
                 continue;
             }
-            if (index % BlockPages == 0) {
-                const auto block = index / BlockPages;
-                const auto* summary = blockEntry(block, false);
-                if (block % 8 == 0 && index + 8 * BlockPages <= stop && loadWide(summary) == wide) {
-                    index += 8 * BlockPages;
-                    continue;
-                }
-                if (index + BlockPages <= stop && loadByte(summary) == value) {
-                    index += BlockPages;
-                    continue;
-                }
-            }
             if (index % 8 == 0 && index + 8 <= stop && loadWide(at) == wide) {
+                if (index % BlockPages == 0) {
+                    const auto block = index / BlockPages;
+                    const auto* summary = blockEntry(block, false);
+                    if (block % 8 == 0 && index + 8 * BlockPages <= stop && loadWide(summary) == wide) {
+                        index += 8 * BlockPages;
+                        continue;
+                    }
+                    if (index + BlockPages <= stop && loadByte(summary) == value) {
+                        index += BlockPages;
+                        continue;
+                    }
+                }
                 index += 8;
                 continue;
             }
