@@ -3259,6 +3259,20 @@ static GuestAllocations::Lease::Ranges pinStoreRanges(std::uint64_t address, std
 struct BreakWhenStored {
     ~BreakWhenStored() { BreakProofs(); }
 };
+#ifdef __APPLE__
+struct OpenedPages {
+    OpenedPages(std::uint64_t first, std::uint64_t stop) : pointer(reinterpret_cast<const void*>(first)), bytes(static_cast<std::size_t>(stop - first)) {
+        GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
+    }
+    ~OpenedPages() {
+        GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+    }
+    OpenedPages(const OpenedPages&) = delete;
+    OpenedPages& operator=(const OpenedPages&) = delete;
+    const void* pointer;
+    std::size_t bytes;
+};
+#endif
 
 static std::atomic<bool> ownStoreCompare{false};
 
@@ -3266,7 +3280,7 @@ void SetOwnStoreCompare(bool compare) {
     ownStoreCompare.store(compare, std::memory_order_release);
 }
 
-std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<std::pair<std::uint64_t, std::uint64_t>(std::span<std::byte>)>& store, bool complete = true) {
+std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<std::pair<std::uint64_t, std::uint64_t>(std::span<std::byte>)>& store, bool complete = true, bool storesWholeRange = false) {
     if (bytes == 0) return 0;
     const auto pinned = pinStoreRanges(address, bytes);
     BreakProofs();
@@ -3303,7 +3317,17 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
         window = WindowCopy{first, {}, image, StampKind::Driver};
     }
     if (!walkWrites(tracker, first, stop, StampKind::Cpu)) return stampStored(tracker, store({}));
-    const auto stored = store(image.empty() ? std::span<std::byte>{} : std::span<std::byte>(image).subspan(static_cast<std::size_t>(address - first), bytes));
+    const auto storedImage = image.empty() ? std::span<std::byte>{} : std::span<std::byte>(image).subspan(static_cast<std::size_t>(address - first), bytes);
+#ifdef __APPLE__
+    const auto stored = [&] {
+        if (!storesWholeRange) return store(storedImage);
+        const OpenedPages opened(first, stop);
+        return store(storedImage);
+    }();
+#else
+    static_cast<void>(storesWholeRange);
+    const auto stored = store(storedImage);
+#endif
     walkWrites(tracker, first, stop, StampKind::Driver, false, window ? &*window : nullptr);
     return stampStored(tracker, stored);
 }
@@ -3312,14 +3336,14 @@ std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std:
     return storeOwn(address, bytes, false, [&](std::span<std::byte>) {
         store();
         return std::pair<std::uint64_t, std::uint64_t>{address, address + bytes};
-    });
+    }, true, true);
 }
 
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void(std::span<std::byte>)>& store) {
     return storeOwn(address, bytes, true, [&](std::span<std::byte> image) {
         store(image);
         return std::pair<std::uint64_t, std::uint64_t>{address, address + bytes};
-    });
+    }, true, true);
 }
 
 static void copyOwnBytes(std::uint64_t address, std::span<const std::byte> source) {
