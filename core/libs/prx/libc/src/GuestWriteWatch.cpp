@@ -1216,8 +1216,9 @@ public:
         if (end <= begin) return;
         withoutTraps(begin, end, true, [&] {
             _hostWrites.emplace_back(begin, end);
+            ProtectRun run;
             forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) {
-                if ((state & Protected) != 0) ::mprotect(reinterpret_cast<void*>(page), _page, state & ProtectionMask);
+                if ((state & Protected) != 0) run.add(page, _page, state & ProtectionMask);
                 state = static_cast<std::uint8_t>((state & (ProtectionMask | Fresh)) | Written);
             });
         });
@@ -1342,6 +1343,29 @@ private:
     struct Range {
         std::uintptr_t end;
         std::vector<std::uint8_t> pages;
+    };
+
+    struct ProtectRun {
+        void add(std::uintptr_t page, std::uintptr_t size, int wanted) {
+            if (protection == wanted && end == page) {
+                end = page + size;
+                return;
+            }
+            flush();
+            begin = page;
+            end = page + size;
+            protection = wanted;
+        }
+        void flush() {
+            if (protection >= 0) ::mprotect(reinterpret_cast<void*>(begin), end - begin, protection);
+            protection = -1;
+        }
+        ~ProtectRun() {
+            flush();
+        }
+        std::uintptr_t begin = 0;
+        std::uintptr_t end = 0;
+        int protection = -1;
     };
 
     struct Mutex {
@@ -1749,10 +1773,12 @@ private:
             it = _ranges.erase(it);
             const auto cutBegin = std::max(begin, rangeBegin);
             const auto cutEnd = std::min(end, rangeEnd);
+            ProtectRun run;
             for (auto page = cutBegin; page < cutEnd; page += _page) {
                 const auto state = pages[(page - rangeBegin) / _page];
-                if ((state & (Protected | ReadTrapped)) != 0) ::mprotect(reinterpret_cast<void*>(page), _page, state & ProtectionMask);
+                if ((state & (Protected | ReadTrapped)) != 0) run.add(page, _page, state & ProtectionMask);
             }
+            run.flush();
             if (rangeBegin < cutBegin) _ranges.emplace(rangeBegin, Range{cutBegin, std::vector<std::uint8_t>(pages.begin(), pages.begin() + (cutBegin - rangeBegin) / _page)});
             if (cutEnd < rangeEnd) it = _ranges.emplace(cutEnd, Range{rangeEnd, std::vector<std::uint8_t>(pages.begin() + (cutEnd - rangeBegin) / _page, pages.end())}).first;
         }
