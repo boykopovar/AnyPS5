@@ -56,6 +56,7 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/RegistrationPreparationBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
@@ -66,12 +67,23 @@ namespace AgcDriver::DriverDetail {
 
 namespace {
 thread_local ShaderAbiWork shaderAbiWork;
+alignas(64) std::atomic<std::uint64_t> shaderAbiGeneration{1};
+alignas(64) std::atomic<std::uint32_t> shaderAbiWriters{0};
+}
+
+ShaderAbiMutation::ShaderAbiMutation() {
+    shaderAbiWriters.fetch_add(1);
+    shaderAbiGeneration.fetch_add(1);
+}
+
+ShaderAbiMutation::~ShaderAbiMutation() {
+    shaderAbiGeneration.fetch_add(1);
+    shaderAbiWriters.fetch_sub(1);
 }
 
 ShaderAbiWork ShaderAbiWorkCounts() {
     return shaderAbiWork;
 }
-
 
 std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const std::shared_ptr<const ShaderSnapshot>& retained) {
     const auto drain = [](std::uint64_t first, std::size_t bytes) {
@@ -238,6 +250,26 @@ bool CommittedLink(const ShaderSnapshot& front, const std::shared_ptr<const Shad
     const auto& fragments = front.prepared->fragments;
     if (front.prepared->rectangleRequested || std::ranges::any_of(fragments, [](const auto& entry) { return entry.expired(); })) return false;
     return fragment == nullptr || std::ranges::any_of(fragments, [&](const auto& entry) { return entry.lock() == fragment; });
+}
+
+bool RegistryOwnsSnapshot(const ShaderRegistry& registry, const ShaderSnapshot& snapshot) {
+    const auto found = registry.find(snapshot.codeAddress);
+    return found != registry.end() && std::ranges::any_of(found->second, [&](const auto& entry) { return entry.get() == &snapshot; });
+}
+
+bool PinnedCommittedLink(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint32_t primitiveType, const ShaderRegistry& registry) {
+    try {
+        if (!CommittedLink(front, fragment, primitiveType)) return false;
+        std::unique_lock lock(front.prepared->mutex);
+        AwaitRegisteredPreparation(*front.prepared, lock);
+        if (front.prepared->rectangleRequested) return false;
+        return std::ranges::all_of(front.prepared->fragments, [&](const auto& entry) {
+            const auto snapshot = entry.lock();
+            return snapshot != nullptr && RegistryOwnsSnapshot(registry, *snapshot);
+        });
+    } catch (...) {
+        return false;
+    }
 }
 
 }
@@ -593,6 +625,10 @@ bool ShaderPreparationTransaction::Tracks(const ShaderSnapshot& snapshot) const 
     return root->changes.contains(snapshot.prepared.get());
 }
 
+bool ShaderPreparationTransaction::CanReuseCommitted() {
+    return State::active == nullptr || (!State::active->failed && State::active->changes.empty());
+}
+
 void ShaderPreparationTransaction::Hold() {
     require(!committed, "shader preparation transaction is already committed");
     root->Hold();
@@ -600,6 +636,8 @@ void ShaderPreparationTransaction::Hold() {
 
 void ShaderPreparationTransaction::Commit() {
     require(!committed && !root->failed, "shader preparation transaction was aborted");
+    std::optional<ShaderAbiMutation> mutation;
+    if (state != nullptr && std::ranges::any_of(state->changes, [](const auto& entry) { return entry.second.edited; })) mutation.emplace();
     if (state != nullptr) {
         std::vector<std::unique_lock<std::mutex>> locks;
         locks.reserve(state->changes.size());
@@ -805,6 +843,7 @@ std::shared_ptr<const ShaderSnapshot> RegisteredProgram(const ShaderRegistry& re
 }
 
 void PublishRegisteredShader(std::shared_ptr<ShaderRegistry>& registry, const std::shared_ptr<const ShaderSnapshot>& snapshot) {
+    ShaderAbiMutation mutation;
     ShaderPreparationTransaction transaction;
     transaction.Hold();
     auto published = snapshot;
@@ -942,6 +981,7 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> SourceHandleFor(const Shad
     NoteOwnPreparation(preparedAtUse);
     ReportPreparedAtUse(snapshot, request);
     auto handle = PrepareShaderWithDiagnostics(request);
+    ShaderAbiMutation mutation;
     snapshot.prepared->entries.push_back({codeOffset, handle});
     return handle;
 }
@@ -1773,6 +1813,7 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
         invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(invocationRequest, handle, key);
     }
     if (!invocation.has_value()) throw std::runtime_error("AGC driver: an artifact prepared at use does not match its invocation");
+    ShaderAbiMutation mutation;
     snapshot.prepared->entries.push_back({codeOffset, std::move(handle)});
     return std::move(*invocation);
 }
@@ -1780,7 +1821,10 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
 std::shared_ptr<const ShaderRecompiler::ResourceCapture> CaptureInvocation(ShaderMemory& memory, const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& request, ShaderRecompiler::PreparedShaderInvocation& invocation, std::shared_ptr<const PreparedShaderState::UserDataLink>* linking) {
     const auto record = [&](std::vector<std::size_t>& offsets) {
         std::lock_guard lock(snapshot.prepared->mutex);
-        if (std::ranges::find(offsets, codeOffset) == offsets.end()) offsets.push_back(codeOffset);
+        if (std::ranges::find(offsets, codeOffset) == offsets.end()) {
+            ShaderAbiMutation mutation;
+            offsets.push_back(codeOffset);
+        }
     };
     ShaderRecompiler::NanSpeculationRetryScope retry(request.shader.codeAddress, static_cast<std::uint32_t>(request.shader.stage));
     const auto abandon = [&] { retry.Abandoned(); };
@@ -2203,7 +2247,10 @@ bool DeferFailedRegistration(const ShaderSnapshot& snapshot) {
     const auto failure = FailedRegistration(snapshot);
     if (!failure) return false;
     std::lock_guard lock(snapshot.prepared->mutex);
-    DeferPipelineStage(*snapshot.prepared, snapshot, failure->c_str());
+    if (!snapshot.prepared->deferred) {
+        ShaderAbiMutation mutation;
+        DeferPipelineStage(*snapshot.prepared, snapshot, failure->c_str());
+    }
     return true;
 }
 
@@ -2582,6 +2629,7 @@ void PrepareRegisteredInBackground(std::shared_ptr<const ShaderSnapshot> snapsho
         auto& prepared = *snapshot->prepared;
         {
             std::lock_guard lock(prepared.mutex);
+            ShaderAbiMutation mutation;
             prepared.entries.insert(prepared.entries.end(), std::make_move_iterator(entries.begin()), std::make_move_iterator(entries.end()));
             if (failure == nullptr && !deferred && !plan->abiKey.empty()) prepared.registeredAbis.push_back(std::move(plan->abiKey));
             prepared.deferred = prepared.deferred || deferred;
@@ -2818,6 +2866,88 @@ private:
     std::deque<std::vector<std::uint64_t>> order;
 };
 
+class CommittedAbiMemo {
+public:
+    bool Try(const Driver* driver, std::span<const Shader* const> stages, std::span<const ShaderRegister> context = {}, std::span<const ShaderRegister> primitive = {}, std::uint32_t primitiveType = 0) {
+        valid = false;
+        if (!ShaderPreparationTransaction::CanReuseCommitted() || shaderAbiWriters.load() != 0) return false;
+        observed = shaderAbiGeneration.load();
+        if (generation != observed) {
+            entries.clear();
+            order.clear();
+            generation = observed;
+        }
+        try {
+            input.clear();
+            input.insert(input.end(), {reinterpret_cast<std::uintptr_t>(driver), ShaderRecompiler::DebugProbeActive(), ShaderRecompiler::RayTracingStrict(), ShaderRecompiler::RayTracingMiss(), primitiveType, stages.size()});
+            headers.clear();
+            for (const auto* shader : stages) {
+                input.push_back(reinterpret_cast<std::uintptr_t>(shader));
+                const auto start = input.size();
+                input.resize(start + (HeaderBytes + sizeof(std::uint64_t) - 1) / sizeof(std::uint64_t), 0);
+                if (shader == nullptr) {
+                    headers.emplace_back();
+                    continue;
+                }
+                const auto fields = GuestShaderFields(shader);
+                headers.push_back(fields);
+                std::memcpy(input.data() + start, &fields, HeaderBytes);
+            }
+            append(context);
+            append(primitive);
+        } catch (...) {
+            return false;
+        }
+        valid = stable();
+        return valid && entries.contains(input);
+    }
+
+    bool Matches(std::size_t index, const Shader& fields) const {
+        return valid && index < headers.size() && std::memcmp(&headers[index], &fields, HeaderBytes) == 0;
+    }
+
+    void Remember(std::span<const std::uint64_t> abiKey = {}) {
+        if (!valid || !ShaderPreparationTransaction::CanReuseCommitted() || !stable()) return;
+        if (input[1] != ShaderRecompiler::DebugProbeActive() || input[2] != ShaderRecompiler::RayTracingStrict() || input[3] != ShaderRecompiler::RayTracingMiss()) return;
+        if (!abiKey.empty() && !std::equal(input.begin() + 1, input.begin() + 4, abiKey.begin() + 1)) return;
+        if (entries.contains(input)) return;
+        if (entries.size() == Capacity) {
+            entries.erase(order.front());
+            order.pop_front();
+        }
+        order.push_back(input);
+        entries.insert(input);
+    }
+
+private:
+    struct Hash {
+        std::size_t operator()(const std::vector<std::uint64_t>& words) const {
+            std::size_t hash = 0xcbf29ce484222325ull;
+            for (const auto word : words) hash = (hash ^ word) * 0x100000001b3ull;
+            return hash;
+        }
+    };
+
+    bool stable() const {
+        return shaderAbiWriters.load() == 0 && shaderAbiGeneration.load() == observed && shaderAbiWriters.load() == 0;
+    }
+
+    void append(std::span<const ShaderRegister> registers) {
+        input.push_back(registers.size());
+        for (const auto reg : registers) input.push_back((static_cast<std::uint64_t>(reg.offset) << 32u) | reg.value);
+    }
+
+    static constexpr std::size_t Capacity = 2048;
+    static constexpr std::size_t HeaderBytes = offsetof(Shader, num_sh_registers) + sizeof(Shader::num_sh_registers);
+    std::uint64_t observed = 0;
+    std::uint64_t generation = 0;
+    bool valid = false;
+    std::vector<Shader> headers;
+    std::vector<std::uint64_t> input;
+    std::unordered_set<std::vector<std::uint64_t>, Hash> entries;
+    std::deque<std::vector<std::uint64_t>> order;
+};
+
 void BindTitleThread() {
     if (PerformanceTrace::Configured()) PerformanceTrace::BindThread("title", TraceThread::DefaultCapacity / 8);
 }
@@ -2831,21 +2961,32 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
     ShaderPreparationTransaction transaction;
     CheckFailure();
     require(!stages.empty(), "graphics ABI has no shader headers");
+    struct CommittedMemoStorage {};
+    auto& committedMemo = HostThreadLocal<CommittedAbiMemo, CommittedMemoStorage>();
+    if (committedMemo.Try(this, stages, context, primitive)) {
+        transaction.Commit();
+        return;
+    }
+    bool memoEligible = true;
+    std::size_t headerIndex = 0;
     std::optional<QueueState> state;
     std::shared_ptr<const ShaderRegistry> registry;
     const ShaderSnapshot* owner = nullptr;
     std::vector<ShaderAbiStage> selectedStages;
     {
         std::lock_guard lock(mutex);
+        ++shaderAbiWork.registryLookups;
         registry = shaders;
     }
     for (const auto* shader : stages) {
         const auto fields = GuestShaderFields(shader);
+        memoEligible &= committedMemo.Matches(headerIndex++, fields);
         const auto address = reinterpret_cast<std::uintptr_t>(const_cast<const void*>(fields.code));
         require(registry != nullptr && registry->contains(address), "graphics ABI refers to an unregistered shader");
         const auto selected = RegisteredHeader(*registry, shader);
         require(selected != nullptr, "graphics ABI refers to a replaced shader header");
         require(selected->registeredState != nullptr, "registered shader state is missing");
+        memoEligible &= selected->headerAddress == reinterpret_cast<std::uintptr_t>(shader) && selected->type == fields.type;
         auto& stage = selectedStages.emplace_back(ShaderAbiStage{selected.get(), {}});
         if (fields.type != selected->type) {
             const std::size_t count = fields.num_sh_registers;
@@ -2870,7 +3011,9 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
     const auto localDevice = device.Load();
     require(localDevice != nullptr, "graphics ABI device is missing");
     for (const auto& selected : selectedStages) {
-        if (!DeferFailedRegistration(*selected.snapshot) && owner == nullptr) owner = selected.snapshot;
+        const bool failed = DeferFailedRegistration(*selected.snapshot);
+        memoEligible &= !failed;
+        if (!failed && owner == nullptr) owner = selected.snapshot;
     }
     if (owner == nullptr) {
         transaction.Commit();
@@ -2890,9 +3033,12 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
         for (const auto& stage : stages) {
             const auto snapshot = stage.lock();
             require(snapshot != nullptr, "prepared graphics ABI lost a registered stage");
+            memoEligible &= RegistryOwnsSnapshot(*registry, *snapshot);
             if (snapshot->type != 1) ResolvePreparedGraphics(*snapshot, {}, primitiveType, localDevice->Target(), true);
+            if (memoEligible && snapshot->type != 1) memoEligible = PinnedCommittedLink(*snapshot, {}, primitiveType, *registry);
         }
         transaction.Commit();
+        if (memoEligible) committedMemo.Remember(key);
     };
     if (!transaction.Tracks(*owner)) {
         if (const auto committed = CommittedGraphicsAbi(*owner, key, registry)) {
@@ -3005,6 +3151,13 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
     PerformanceTimer timing("Shader.ResolveAbi");
     ShaderPreparationTransaction transaction;
     CheckFailure();
+    struct CommittedMemoStorage {};
+    auto& committedMemo = HostThreadLocal<CommittedAbiMemo, CommittedMemoStorage>();
+    const std::array<const Shader*, 1> requested{shader};
+    if (committedMemo.Try(this, requested, context, primitive)) {
+        transaction.Commit();
+        return;
+    }
     const auto fields = GuestShaderFields(shader);
     if (fields.type != 0 && fields.type != 1) {
         const std::array<const Shader*, 1> stages{shader};
@@ -3015,6 +3168,7 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
     std::shared_ptr<const ShaderRegistry> registry;
     {
         std::lock_guard lock(mutex);
+        ++shaderAbiWork.registryLookups;
         registry = shaders;
     }
     const auto address = reinterpret_cast<std::uintptr_t>(const_cast<const void*>(fields.code));
@@ -3022,6 +3176,7 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
     const auto snapshot = RegisteredHeader(*registry, shader);
     require(snapshot != nullptr, "static ABI refers to a replaced shader header");
     require(snapshot->registeredState != nullptr, "registered shader state is missing");
+    const bool memoEligible = committedMemo.Matches(0, fields) && snapshot->headerAddress == reinterpret_cast<std::uintptr_t>(shader) && snapshot->type == fields.type;
     std::optional<QueueState> state;
     const auto buildState = [&]() -> QueueState& {
         if (state) return *state;
@@ -3049,6 +3204,7 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
     if (LazyShaderPreparation() || AsyncRegistrationPrepare()) {
         if (CommittedAbi(*snapshot, key) && !transaction.Tracks(*snapshot)) {
             transaction.Commit();
+            if (memoEligible) committedMemo.Remember(key);
             return;
         }
         const auto& resolved = transaction.Read(*snapshot).registeredAbis;
@@ -3097,6 +3253,7 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
     const bool committedAbi = CommittedAbi(*snapshot, key);
     if (committedAbi && !transaction.Tracks(*snapshot)) {
         transaction.Commit();
+        if (memoEligible) committedMemo.Remember(key);
         return;
     }
     auto entries = committedAbi ? std::vector<PreparedShaders::Entry>{} : prepare();
@@ -3193,16 +3350,29 @@ void Driver::ResolveGraphicsAbi(const Shader* vertex, const Shader* pixel, std::
     if ((primitiveType != 0 && primitiveType != 7 && primitiveType != 17) || pixel == nullptr) return;
     ShaderPreparationTransaction transaction;
     require(vertex != nullptr && pixel != nullptr, "rectangle ABI requires vertex and fragment shaders");
+    struct CommittedMemoStorage {};
+    auto& committedMemo = HostThreadLocal<CommittedAbiMemo, CommittedMemoStorage>();
+    const std::array<const Shader*, 2> requested{vertex, pixel};
+    if (primitiveType == 0 && committedMemo.Try(this, requested, {}, {}, primitiveType)) {
+        transaction.Commit();
+        return;
+    }
+    bool memoEligible = primitiveType == 0;
+    std::size_t headerIndex = 0;
     std::shared_ptr<const ShaderRegistry> registry;
     {
         std::lock_guard lock(mutex);
+        ++shaderAbiWork.registryLookups;
         registry = shaders;
     }
     const auto lookup = [&](const Shader* shader) {
-        const auto address = reinterpret_cast<std::uintptr_t>(const_cast<const void*>(GuestShaderFields(shader).code));
+        const auto fields = GuestShaderFields(shader);
+        memoEligible &= committedMemo.Matches(headerIndex++, fields);
+        const auto address = reinterpret_cast<std::uintptr_t>(const_cast<const void*>(fields.code));
         require(registry != nullptr && registry->contains(address), "rectangle ABI refers to an unregistered shader");
         const auto snapshot = RegisteredHeader(*registry, shader);
         require(snapshot != nullptr, "rectangle ABI refers to a replaced shader header");
+        memoEligible &= snapshot->headerAddress == reinterpret_cast<std::uintptr_t>(shader) && snapshot->type == fields.type;
         return snapshot;
     };
     const auto front = lookup(vertex);
@@ -3212,19 +3382,34 @@ void Driver::ResolveGraphicsAbi(const Shader* vertex, const Shader* pixel, std::
     require(localDevice != nullptr, "shader registration device is missing");
     ResolvePreparedGraphics(*front, fragment, primitiveType, localDevice->Target(), true);
     transaction.Commit();
+    if (memoEligible && ShaderPreparationTransaction::CanReuseCommitted() && !FailedRegistration(*front) && !FailedRegistration(*fragment) && PinnedCommittedLink(*front, fragment, primitiveType, *registry)) committedMemo.Remember();
 }
 
 void Driver::SettleShaderPreparations(std::span<const Shader* const> stages) {
+    struct CommittedMemoStorage {};
+    auto& committedMemo = HostThreadLocal<CommittedAbiMemo, CommittedMemoStorage>();
+    if (committedMemo.Try(this, stages)) return;
+    bool memoEligible = true;
+    std::size_t headerIndex = 0;
     std::vector<std::shared_ptr<const ShaderSnapshot>> snapshots;
     {
         std::lock_guard lock(mutex);
+        ++shaderAbiWork.registryLookups;
         if (shaders == nullptr) return;
         for (const auto* shader : stages) {
+            const auto index = headerIndex++;
             if (shader == nullptr) continue;
-            if (auto snapshot = RegisteredHeader(*shaders, shader)) snapshots.push_back(std::move(snapshot));
+            const auto fields = GuestShaderFields(shader);
+            if (auto snapshot = RegisteredHeader(*shaders, shader)) {
+                memoEligible &= committedMemo.Matches(index, fields) && snapshot->headerAddress == reinterpret_cast<std::uintptr_t>(shader) && snapshot->type == fields.type;
+                snapshots.push_back(std::move(snapshot));
+            } else {
+                memoEligible = false;
+            }
         }
     }
-    for (const auto& snapshot : snapshots) static_cast<void>(FailedRegistration(*snapshot));
+    for (const auto& snapshot : snapshots) memoEligible &= !FailedRegistration(*snapshot).has_value();
+    if (memoEligible) committedMemo.Remember();
 }
 
 void ResolvePreparedGraphics(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint32_t primitiveType, const ShaderRecompiler::SpirvTarget& target, bool deferUnprepared) {
@@ -3369,6 +3554,7 @@ std::shared_ptr<const ShaderRegistry> Driver::RegisteredShaders() {
 }
 
 void Driver::RegisterShader(const Shader* shader) {
+    ShaderAbiMutation mutation;
     BindTitleThread();
     PerformanceContext timingContext(FrameTiming::Preparation());
     PerformanceTimer timing("Shader.Register");

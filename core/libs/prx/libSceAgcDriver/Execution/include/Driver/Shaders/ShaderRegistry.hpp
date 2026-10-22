@@ -298,6 +298,7 @@ struct RegisteredShaderState {
 struct ShaderAbiWork {
     std::uint64_t stateDecodes = 0;
     std::uint64_t keyBuilds = 0;
+    std::uint64_t registryLookups = 0;
 };
 
 ShaderAbiWork ShaderAbiWorkCounts();
