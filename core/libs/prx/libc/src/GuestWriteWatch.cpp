@@ -1164,7 +1164,7 @@ public:
         {
             const Lock lock(_lock);
             if (take != Take::Fresh && !covers(begin, end)) return false;
-            forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) {
+            forEachWrittenPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) {
                 if ((state & Written) == 0) return;
                 const bool fresh = (state & Fresh) != 0;
                 if ((take == Take::Armed && fresh) || (take == Take::Fresh && !fresh)) return;
@@ -1722,6 +1722,32 @@ private:
             const auto first = std::max(begin, it->first);
             const auto last = std::min(end, it->second.end);
             for (auto page = first; page < last; page += _page) function(page, it->second.pages[(page - it->first) / _page]);
+        }
+    }
+
+    template <typename TFunction>
+    void forEachWrittenPage(std::uintptr_t begin, std::uintptr_t end, TFunction function) {
+        constexpr std::uint64_t writtenBits = 0x0101010101010101ull * Written;
+        auto it = _ranges.upper_bound(begin);
+        if (it != _ranges.begin()) --it;
+        for (; it != _ranges.end() && it->first < end; ++it) {
+            const auto first = std::max(begin, it->first);
+            const auto last = std::min(end, it->second.end);
+            auto* states = it->second.pages.data();
+            auto index = (first - it->first) / _page;
+            const auto stop = first < last ? (last - it->first) / _page : index;
+            while (index < stop) {
+                if (stop - index >= 8) {
+                    std::uint64_t word;
+                    std::memcpy(&word, states + index, sizeof(word));
+                    if ((word & writtenBits) == 0) {
+                        index += 8;
+                        continue;
+                    }
+                }
+                function(it->first + index * _page, states[index]);
+                ++index;
+            }
         }
     }
 
