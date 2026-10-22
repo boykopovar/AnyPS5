@@ -162,6 +162,7 @@ bool Driver::recordLabelsForPacket(VulkanDevice* localDevice, std::uint32_t queu
     if (localDevice == nullptr || !packetFlush || !Graphics::Recorder::PendingLabelSince().has_value()) return false;
 
     const auto submitStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const Graphics::Recorder::SubmitCauseScope cause(Graphics::Recorder::SubmitCause::LabelAtPacket);
     localDevice->SubmitRecorded(queue == 0);
     ++packetLockSubmits;
     if (profile) packetLockSubmitUs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - submitStart).count());

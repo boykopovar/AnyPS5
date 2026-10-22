@@ -432,7 +432,10 @@ CommandBatch::CommandBatch(const Context& context) : context(context) {
         Check(context.Function<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(commands, &begin), "vkBeginCommandBuffer");
         WriteCheckpointSentinel(context, commands);
         // Work recorded so far goes first in queue order, so this batch sees its results.
-        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) recorder->Submit();
+        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) {
+            const Recorder::SubmitCauseScope cause(Recorder::SubmitCause::CommandBatch);
+            recorder->Submit();
+        }
     } catch (...) {
         release();
         throw;
@@ -475,6 +478,7 @@ void CommandBatch::Submit() {
     Check(context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submission, fence), "vkQueueSubmit graphics");
     pending = true;
     submitted = true;
+    Recorder::CountCommandBatch(false, 0);
     timing.Mark("queue_submit");
     if (GuestWorkMark::Take(commands)) LibcRunReportMilestone_nid_no_patch(2);
 }
@@ -483,6 +487,7 @@ void CommandBatch::Wait() {
     Require(submitted, "command batch has not been submitted");
     if (!pending) return;
     PerformanceTimer timing("Graphics.Wait");
+    const auto waitStart = std::chrono::steady_clock::now();
     const auto waitFences = context.Function<PFN_vkWaitForFences>("vkWaitForFences");
     auto result = waitFences(context.device, 1, &fence, VK_TRUE, 5'000'000'000ULL);
     if (result == VK_TIMEOUT) stalledWaits.fetch_add(1, std::memory_order_relaxed);
@@ -491,6 +496,7 @@ void CommandBatch::Wait() {
         std::fprintf(stderr, "[gpu] command batch still running on the GPU after %d s\n", waited);
         result = waitFences(context.device, 1, &fence, VK_TRUE, 5'000'000'000ULL);
     }
+    Recorder::CountCommandBatch(true, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count());
     timing.Mark("fence_wait");
     if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) pending = false;
     Check(result, "vkWaitForFences graphics");

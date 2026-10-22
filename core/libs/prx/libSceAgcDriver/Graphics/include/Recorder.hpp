@@ -661,6 +661,21 @@ public:
     // announced, or as the drain counts it): for a wrapper (VulkanDevice::ReapRecorded) whose
     // FinishUpTo counts the drain itself, so a CountSync there would count it twice.
     static void AnnounceSyncSite(const void* site);
+    enum class SubmitCause : std::uint8_t { Other, LabelAtPacket, LabelDeadline, BatchCap, EndOfPipe, SubmissionEnd, Suspend, Flip, GuestWait, Drain, KeptBytes, Sync, Lease, CommandBatch, Present, Dispatch, IdleStores, Count };
+    class SubmitCauseScope {
+    public:
+        explicit SubmitCauseScope(SubmitCause cause);
+        ~SubmitCauseScope();
+        SubmitCauseScope(const SubmitCauseScope&) = delete;
+        SubmitCauseScope& operator=(const SubmitCauseScope&) = delete;
+
+    private:
+        SubmitCause previous;
+    };
+    static bool SubmitStatsEnabled();
+    static void NoteLabelParsed(std::chrono::steady_clock::time_point parsed);
+    static void CountStatsFrame();
+    static void CountCommandBatch(bool waited, double milliseconds);
     // APS5_PROFILE_DRAW: the calling thread's fence and timeline waits so far, in milliseconds (0
     // when not profiling): a caller reads it around a span of its own work to learn how much of
     // that span waited for the GPU (a resource build's nested flush-hook waits, a draw's).
@@ -868,6 +883,7 @@ private:
         // (the [syncwait] line reports what a wait's target and the batches ahead of it were).
         std::uint32_t queue = 0xffffffffu;
         std::chrono::steady_clock::time_point submittedAt{};
+        SubmitCause submitCause = SubmitCause::Other;
         VkQueryPool queries = VK_NULL_HANDLE;
         VkQueryPool samples = VK_NULL_HANDLE;
         std::shared_ptr<void> samplePool;

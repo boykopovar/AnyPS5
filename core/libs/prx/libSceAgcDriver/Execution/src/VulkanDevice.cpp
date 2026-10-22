@@ -3289,6 +3289,7 @@ bool VulkanDevice::StoreIdleResults(bool reapFirst, const std::function<bool()>&
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
     const bool finished = Graphics::StorageTexture::FlushAllPendingUntil("idle", GuestMemory::YieldToGpuMutexWaiters(stop), state->device);
+    const Graphics::Recorder::SubmitCauseScope cause(Graphics::Recorder::SubmitCause::IdleStores);
     SubmitRecorded(reapFirst);
     return finished;
 }
@@ -4602,7 +4603,10 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     // The frame's recorded work (and a refresh of the resident image) must reach the queue before the
     // presentation's own submission, which reads the image in queue order. No reap first: queue 0
     // reaps at its next packet, so the presenter's hold carries no completions.
-    SubmitRecorded(false);
+    {
+        const Graphics::Recorder::SubmitCauseScope cause(Graphics::Recorder::SubmitCause::Present);
+        SubmitRecorded(false);
+    }
     std::chrono::steady_clock::time_point lastSubmittedAt{};
     const std::uint64_t batchesAtBlit = state->recorder ? state->recorder->NewestSubmitted(&lastSubmittedAt) : 0;
     CaptureTrace::Log("blit dump=%d batch=%llu slot=%zu image=%u direct=%d", dumpFrame ? state->nextDumpIndex : -1, static_cast<unsigned long long>(batchesAtBlit), state->presentCursor, index, direct);
@@ -6018,7 +6022,10 @@ std::uint64_t VulkanDevice::presync(std::span<const Graphics::PresyncSurface> su
                 serial = std::max(serial, info->serial);
                 texelsPending = texelsPending || !surface.dccKeys;
             }
-            if (open) serial = state->recorder->SubmitAndEpoch();
+            if (open) {
+                const Graphics::Recorder::SubmitCauseScope cause(Graphics::Recorder::SubmitCause::Dispatch);
+                serial = state->recorder->SubmitAndEpoch();
+            }
         }
     }
     if (serial != 0) {

@@ -227,6 +227,7 @@ void Driver::execute(Submission& submission) {
             const auto localDevice = device.Load();
             recordDeferredLabels(localDevice.get(), submission.queue);
             if (localDevice != nullptr) {
+                const Graphics::Recorder::SubmitCauseScope cause(Graphics::Recorder::SubmitCause::Suspend);
                 if (suspendDrain) localDevice->WaitIdle();
                 else localDevice->SubmitRecorded(submission.queue == 0);
             }
@@ -470,8 +471,9 @@ void Driver::execute(Submission& submission) {
                 GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
                 std::lock_guard gpuLock(GuestMemory::GpuMutex());
                 const auto localDevice = device.Load();
+                Graphics::Recorder::CountStatsFrame();
+                const Graphics::Recorder::SubmitCauseScope cause(Graphics::Recorder::SubmitCause::Flip);
                 if (localDevice != nullptr) static_cast<void>(Graphics::StorageTexture::StoreDrawnLinear("flip"));
-
                 if (!recordLabelsForPacket(localDevice.get(), submission.queue) && localDevice != nullptr) localDevice->SubmitRecorded(submission.queue == 0);
                 if (localDevice != nullptr) localDevice->FlipBatches(batchesAtFlip, unsignaledAtFlip);
             }
@@ -691,6 +693,7 @@ void Driver::execute(Submission& submission) {
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
         const auto localDevice = device.Load();
 
+        const Graphics::Recorder::SubmitCauseScope cause(Graphics::Recorder::SubmitCause::SubmissionEnd);
         recordDeferredLabels(localDevice.get(), submission.queue);
         if (localDevice != nullptr) localDevice->SubmitRecorded(submission.queue == 0);
     }

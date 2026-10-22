@@ -87,6 +87,7 @@ void Driver::submitOpenWork(const std::shared_ptr<SubmissionProgress>& progress)
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::End);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     const auto localDevice = device.Load();
+    const Graphics::Recorder::SubmitCauseScope cause(Graphics::Recorder::SubmitCause::SubmissionEnd);
     if (work) {
         recordDeferredLabels(localDevice.get(), 0);
         if (localDevice != nullptr) localDevice->SubmitRecorded(true);

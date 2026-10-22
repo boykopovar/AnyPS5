@@ -98,7 +98,10 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 const auto queueId = submission.queue;
                 const auto context = *interrupt;
                 interruptDeferred = localDevice->AfterRecordedWork([this, queueId, context] { deliverGuestEopInterrupt(queueId, context); }, submission.queue == 0);
-                if (interruptDeferred && workOpen) localDevice->SubmitRecorded(submission.queue == 0);
+                if (interruptDeferred && workOpen) {
+                    const Graphics::Recorder::SubmitCauseScope cause(Graphics::Recorder::SubmitCause::EndOfPipe);
+                    localDevice->SubmitRecorded(submission.queue == 0);
+                }
                 wroteOnGpu = true;
             } else if (reason == 1 || reason == 7) {
                 wroteOnGpu = true;
@@ -284,6 +287,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
 
             recordDeferredLabels(draining.get(), submission.queue);
             if (draining != nullptr) {
+                const Graphics::Recorder::SubmitCauseScope cause(Graphics::Recorder::SubmitCause::Drain);
                 static_cast<void>(Graphics::StorageTexture::StoreDrawnLinear("drain"));
                 if (unlockedDrain && draining->CanWaitUnlocked()) epoch = draining->SubmitAndEpoch();
                 else draining->WaitIdle();
@@ -530,9 +534,11 @@ bool Driver::enqueueLabelPacket(std::span<const std::uint32_t> packet, std::uint
     }
     auto stored = bytes;
     auto labelBytes = bytes;
-    auto enqueue =[this, queue, opcode, address, bytes = std::move(bytes), interrupt, writes, stored = std::move(stored)]() mutable {
-        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::EndOfPipe, [this, queue, opcode, address, bytes = std::move(bytes), interrupt] {
+    const auto parsed = Graphics::Recorder::SubmitStatsEnabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    auto enqueue =[this, queue, opcode, address, bytes = std::move(bytes), interrupt, writes, stored = std::move(stored), parsed]() mutable {
+        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::EndOfPipe, [this, queue, opcode, address, bytes = std::move(bytes), interrupt, parsed] {
             GuestMemory::SetCurrentPacket(opcode, queue);
+            Graphics::Recorder::NoteLabelParsed(parsed);
             commitLabel(queue, address, bytes, interrupt);
         }, std::move(writes), address, std::move(stored));
     };
@@ -578,7 +584,10 @@ void Driver::commitLabel(std::uint32_t queue, std::uint64_t address, std::span<c
         if (bytes.empty() && localDevice != nullptr && queue == 0 && Graphics::StorageTexture::StoreDrawnLinear("interrupt") != 0) workOpen = true;
         if (localDevice != nullptr && (reason == 0 || reason == 5 || reason == 6)) {
             deferred = localDevice->AfterRecordedWork([this, queue, context] { deliverGuestEopInterrupt(queue, context); }, queue == 0);
-            if (deferred && workOpen) localDevice->SubmitRecorded(queue == 0);
+            if (deferred && workOpen) {
+                const Graphics::Recorder::SubmitCauseScope cause(Graphics::Recorder::SubmitCause::EndOfPipe);
+                localDevice->SubmitRecorded(queue == 0);
+            }
         }
         if (!deferred) deliverGuestEopInterrupt(queue, context);
     }
@@ -591,7 +600,9 @@ void Driver::submitDueAfterCommit(VulkanDevice* localDevice) {
     const auto age = pending.has_value() ? std::chrono::steady_clock::now() - *pending : std::chrono::steady_clock::duration::zero();
     const bool due = pending.has_value() && age >= labelFlushDeadline() && (age >= labelFlushBusyDeadline() || !localDevice->SubmittedWorkRunning());
     const bool capped = batchCap() != 0 && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchCap();
-    if (due || capped) localDevice->SubmitRecorded(true);
+    if (!due && !capped) return;
+    const Graphics::Recorder::SubmitCauseScope cause(due ? Graphics::Recorder::SubmitCause::LabelDeadline : Graphics::Recorder::SubmitCause::BatchCap);
+    localDevice->SubmitRecorded(true);
 }
 
 }

@@ -99,7 +99,7 @@ thread_local std::size_t activeSyncSite = NoSyncSite;
 
 bool SyncSitesProfiled() {
     // APS5_NO_SYNC_SITES=1 leaves only the per-source and per-thread counts.
-    static const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr && std::getenv("APS5_NO_SYNC_SITES") == nullptr;
+    static const bool profiled = (std::getenv("APS5_PROFILE_DRAW") != nullptr || std::getenv("APS5_SUBMIT_STATS") != nullptr) && std::getenv("APS5_NO_SYNC_SITES") == nullptr;
     return profiled;
 }
 
@@ -1345,6 +1345,146 @@ void TeardownCheckpointMarkers() noexcept {
     state = CheckpointMarkerDevice{};
 }
 
+namespace {
+
+bool SubmitStatsOn() {
+    static const bool on = std::getenv("APS5_SUBMIT_STATS") != nullptr;
+    return on;
+}
+
+thread_local Recorder::SubmitCause currentSubmitCause = Recorder::SubmitCause::Other;
+thread_local std::chrono::steady_clock::time_point labelParsedAt{};
+
+constexpr std::array<const char*, static_cast<std::size_t>(Recorder::SubmitCause::Count)> SubmitCauseNames{"other", "label-at-packet", "label-deadline", "batch-cap", "end-of-pipe", "submission-end", "suspend", "flip", "guest-wait", "drain", "kept-bytes", "sync", "lease", "command-batch", "present", "dispatch", "idle-stores"};
+
+struct SubmitCauseStats {
+    std::uint64_t submits = 0;
+    std::uint64_t work = 0;
+    std::uint64_t passEnds = 0;
+    std::uint64_t labelBatches = 0;
+    std::uint64_t completed = 0;
+    std::uint64_t waited = 0;
+    double submitUs = 0;
+    double labelToSubmitUs = 0;
+    double submitToCompleteUs = 0;
+    double waitGapUs = 0;
+    double waitMs = 0;
+};
+
+struct LabelTrace {
+    std::uint64_t address;
+    std::uint32_t bytes;
+    std::uint64_t value;
+    std::uint64_t serial;
+    std::chrono::steady_clock::time_point parsed;
+    std::chrono::steady_clock::time_point recorded;
+    std::chrono::steady_clock::time_point submitted;
+};
+
+struct LabelLatency {
+    std::uint32_t bytes = 0;
+    std::uint64_t count = 0;
+    std::uint64_t parsedCount = 0;
+    std::uint64_t lastValue = 0;
+    double parseToRecordUs = 0;
+    double recordToSubmitUs = 0;
+    double submitToCompleteUs = 0;
+    double maxParseToCompleteUs = 0;
+};
+
+struct BatchTrace {
+    std::uint64_t serial;
+    std::chrono::steady_clock::time_point submitted;
+    Recorder::SubmitCause cause;
+};
+
+struct SubmitStatsState {
+    std::mutex mutex;
+    std::array<SubmitCauseStats, static_cast<std::size_t>(Recorder::SubmitCause::Count)> causes{};
+    std::uint64_t emptyCalls = 0;
+    std::uint64_t frames = 0;
+    std::uint64_t commandBatches = 0;
+    std::uint64_t commandBatchWaits = 0;
+    double commandBatchWaitMs = 0;
+    std::uint64_t timelineWaits = 0;
+    double timelineWaitMs = 0;
+    std::uint64_t hookWaits = 0;
+    double hookWaitMs = 0;
+    std::deque<LabelTrace> labels;
+    std::deque<BatchTrace> batches;
+    std::map<std::uint64_t, LabelLatency> byAddress;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+};
+
+SubmitStatsState& SubmitStats() {
+    static auto* state = new SubmitStatsState();
+    return *state;
+}
+
+double MicrosecondsBetween(std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to) {
+    return std::chrono::duration<double, std::micro>(to - from).count();
+}
+
+void CompleteSubmitStats(std::uint64_t value) {
+    if (!SubmitStatsOn()) return;
+    const auto now = std::chrono::steady_clock::now();
+    auto& stats = SubmitStats();
+    std::lock_guard lock(stats.mutex);
+    while (!stats.batches.empty() && stats.batches.front().serial <= value) {
+        const auto& batch = stats.batches.front();
+        auto& cause = stats.causes[static_cast<std::size_t>(batch.cause)];
+        ++cause.completed;
+        cause.submitToCompleteUs += MicrosecondsBetween(batch.submitted, now);
+        stats.batches.pop_front();
+    }
+    while (!stats.labels.empty() && stats.labels.front().serial != 0 && stats.labels.front().serial <= value) {
+        const auto& label = stats.labels.front();
+        auto found = stats.byAddress.find(label.address);
+        if (found == stats.byAddress.end() && stats.byAddress.size() < 1024) found = stats.byAddress.emplace(label.address, LabelLatency{}).first;
+        if (found != stats.byAddress.end()) {
+            auto& entry = found->second;
+            entry.bytes = label.bytes;
+            ++entry.count;
+            entry.lastValue = label.value;
+            entry.recordToSubmitUs += MicrosecondsBetween(label.recorded, label.submitted);
+            entry.submitToCompleteUs += MicrosecondsBetween(label.submitted, now);
+            if (label.parsed != std::chrono::steady_clock::time_point{}) {
+                ++entry.parsedCount;
+                entry.parseToRecordUs += MicrosecondsBetween(label.parsed, label.recorded);
+                entry.maxParseToCompleteUs = std::max(entry.maxParseToCompleteUs, MicrosecondsBetween(label.parsed, now));
+            }
+        }
+        stats.labels.pop_front();
+    }
+}
+
+void ReportSubmitStats(SubmitStatsState& stats, std::chrono::steady_clock::time_point now) {
+    stats.lastReport = now;
+    std::string causes;
+    for (std::size_t i = 0; i < stats.causes.size(); ++i) {
+        const auto& cause = stats.causes[i];
+        if (cause.submits == 0 && cause.waited == 0) continue;
+        char item[256];
+        std::snprintf(item, sizeof(item), " %s %llu/%llu/%llu/%.1f/%llu/%.0f/%llu/%.1f/%llu/%.1f/%.1f", SubmitCauseNames[i], static_cast<unsigned long long>(cause.submits), static_cast<unsigned long long>(cause.work), static_cast<unsigned long long>(cause.passEnds), cause.submitUs / 1000, static_cast<unsigned long long>(cause.labelBatches), cause.labelToSubmitUs, static_cast<unsigned long long>(cause.completed), cause.submitToCompleteUs / 1000, static_cast<unsigned long long>(cause.waited), cause.waitGapUs / 1000, cause.waitMs);
+        causes += item;
+    }
+    std::vector<std::pair<std::uint64_t, const LabelLatency*>> order;
+    for (const auto& [address, entry] : stats.byAddress) order.emplace_back(address, &entry);
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.second->count > b.second->count; });
+    std::string labels;
+    for (std::size_t i = 0; i < order.size() && i < 32; ++i) {
+        const auto& entry = *order[i].second;
+        char item[224];
+        std::snprintf(item, sizeof(item), " 0x%llx:%u n%llu p%llu v0x%llx %.0f/%.0f/%.0f/%.0f", static_cast<unsigned long long>(order[i].first), entry.bytes, static_cast<unsigned long long>(entry.count), static_cast<unsigned long long>(entry.parsedCount), static_cast<unsigned long long>(entry.lastValue), entry.parseToRecordUs, entry.recordToSubmitUs, entry.submitToCompleteUs, entry.maxParseToCompleteUs);
+        labels += item;
+    }
+    std::fprintf(stderr, "[submits] t=%.1f frames %llu empty %llu command-batches %llu waited %llu %.1f ms timeline-waits %llu %.1f ms hook-waits %llu %.1f ms syncs %llu/%llu/%llu/%llu/%llu; causes (submits/work/pass-ends/submit-ms/label-batches/label-to-submit-us/completed/submit-to-complete-ms/waited/gap-ms/wait-ms):%s; sites:%s\n", std::chrono::duration<double>(now - stats.start).count(), static_cast<unsigned long long>(stats.frames), static_cast<unsigned long long>(stats.emptyCalls), static_cast<unsigned long long>(stats.commandBatches), static_cast<unsigned long long>(stats.commandBatchWaits), stats.commandBatchWaitMs, static_cast<unsigned long long>(stats.timelineWaits), stats.timelineWaitMs, static_cast<unsigned long long>(stats.hookWaits), stats.hookWaitMs, static_cast<unsigned long long>(syncCounts[0]), static_cast<unsigned long long>(syncCounts[1]), static_cast<unsigned long long>(syncCounts[2]), static_cast<unsigned long long>(syncCounts[3]), static_cast<unsigned long long>(syncCounts[4]), causes.c_str(), SyncSiteReport().c_str());
+    std::fprintf(stderr, "[submit-labels] t=%.1f frames %llu (address:bytes count parsed last-value parse-to-record/record-to-submit/submit-to-complete total us, max parse-to-complete us):%s\n", std::chrono::duration<double>(now - stats.start).count(), static_cast<unsigned long long>(stats.frames), labels.c_str());
+}
+
+}
+
 struct Recorder::ProgressWatcher {
     std::atomic<std::uint64_t> submitted{0};
     std::atomic<bool> stop{false};
@@ -1376,6 +1516,7 @@ struct Recorder::ProgressWatcher {
                 std::uint64_t value = target;
                 if (counterValue(device, timeline, &value) != VK_SUCCESS) value = target;
                 seen = std::max(target, value);
+                CompleteSubmitStats(seen);
                 KernelWakeSleepers_nid_no_patch();
             }
         });
@@ -2078,6 +2219,41 @@ void Recorder::CountSync(int source, const void* site) {
 
 void Recorder::AnnounceSyncSite(const void* site) {
     announcedSite = site;
+}
+
+Recorder::SubmitCauseScope::SubmitCauseScope(SubmitCause cause) : previous(currentSubmitCause) {
+    if (previous == SubmitCause::Other) currentSubmitCause = cause;
+}
+
+Recorder::SubmitCauseScope::~SubmitCauseScope() {
+    currentSubmitCause = previous;
+}
+
+bool Recorder::SubmitStatsEnabled() {
+    return SubmitStatsOn();
+}
+
+void Recorder::NoteLabelParsed(std::chrono::steady_clock::time_point parsed) {
+    labelParsedAt = parsed;
+}
+
+void Recorder::CountStatsFrame() {
+    if (!SubmitStatsOn()) return;
+    auto& stats = SubmitStats();
+    std::lock_guard lock(stats.mutex);
+    ++stats.frames;
+}
+
+void Recorder::CountCommandBatch(bool waited, double milliseconds) {
+    if (!SubmitStatsOn()) return;
+    auto& stats = SubmitStats();
+    std::lock_guard lock(stats.mutex);
+    if (waited) {
+        ++stats.commandBatchWaits;
+        stats.commandBatchWaitMs += milliseconds;
+    } else {
+        ++stats.commandBatches;
+    }
 }
 
 double Recorder::ThreadWaitedMs() {
@@ -4054,7 +4230,10 @@ void Recorder::KeepBytes(const void* owner, std::size_t bytes) {
 
 void Recorder::BoundKeptBytes() {
     if (!GuestMemory::GpuMutex().HeldByThisThread()) return;
-    if (open != nullptr && open->keptBytes >= KeptBytesBudget) Submit();
+    if (open != nullptr && open->keptBytes >= KeptBytesBudget) {
+        const SubmitCauseScope cause(SubmitCause::KeptBytes);
+        Submit();
+    }
     if (DeferredBytes() != 0 && inFlightKeptBytes + DeferredBytes() > 2 * KeptBytesBudget) DestroyDeferred(TakeDeferred(), false);
     while (!inFlight.empty() && inFlightKeptBytes > 2 * KeptBytesBudget) {
         auto batch = std::move(inFlight.front());
@@ -4970,6 +5149,13 @@ void Recorder::markBehindCompletion(const Batch& batch, std::uint64_t begin, std
 
 void Recorder::NoteLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue) {
     ensureOpen();
+    if (SubmitStatsOn()) {
+        std::uint64_t value = 0;
+        std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
+        auto& stats = SubmitStats();
+        std::lock_guard lock(stats.mutex);
+        if (stats.labels.size() < 65536) stats.labels.push_back({address, static_cast<std::uint32_t>(bytes.size()), value, 0, std::exchange(labelParsedAt, {}), std::chrono::steady_clock::now(), {}});
+    }
     // The table entry before the write note: the note bumps the write generation a poller
     // watches, and a poller that sees the bump then finds the label without the GPU mutex.
     const bool tabled = bytes.size() <= LabelTableBytes;
@@ -5221,12 +5407,23 @@ void Recorder::Submit() {
     // call returns (outside the mutex), so a submit by another thread in between leaves a stale
     // count behind, and the callers that act on it would otherwise take the mutex for nothing at
     // every packet or submission end until a real batch is next submitted.
+    const bool stats = SubmitStatsOn();
+    const auto workRecorded = stats && activeRecorder == this ? workSinceSubmit.load(std::memory_order_relaxed) : 0;
     if (activeRecorder == this) workSinceSubmit.store(0, std::memory_order_relaxed);
     dropStaleHoldKept();
-    if (open == nullptr) return;
+    if (open == nullptr) {
+        if (stats) {
+            auto& state = SubmitStats();
+            std::lock_guard lock(state.mutex);
+            ++state.emptyCalls;
+        }
+        return;
+    }
     GuestMemory::AssertGpuLockHeld("Recorder::Submit");
     flushDeferredDispatch();
     if (!open->keyStores.empty()) recordKeyStores(false);
+    const bool passWasOpen = open->renderPass.open;
+    const auto labelSince = activeRecorder == this ? pendingLabelSince.load(std::memory_order_acquire) : NoPendingLabel;
     if (open->renderPass.open) endOpenRenderPass(PassBreak::NewBatch);
     const bool segments = segmentMode();
     if (!segments) {
@@ -5318,6 +5515,26 @@ void Recorder::Submit() {
     if (hold != VK_NULL_HANDLE) heldSerial = batch->serial;
     batch->submittedAt = std::chrono::steady_clock::now();
     CaptureTrace::Log("submit-confirmed batch=%llu tokens=%s", static_cast<unsigned long long>(batch->serial), tokensStr.c_str());
+    batch->submitCause = currentSubmitCause;
+    if (stats) {
+        auto& state = SubmitStats();
+        std::lock_guard lock(state.mutex);
+        auto& cause = state.causes[static_cast<std::size_t>(batch->submitCause)];
+        ++cause.submits;
+        cause.work += workRecorded;
+        if (passWasOpen) ++cause.passEnds;
+        cause.submitUs += MicrosecondsBetween(submitStart, batch->submittedAt);
+        if (labelSince != NoPendingLabel) {
+            ++cause.labelBatches;
+            cause.labelToSubmitUs += MicrosecondsBetween(std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(labelSince)), batch->submittedAt);
+        }
+        for (auto it = state.labels.rbegin(); it != state.labels.rend() && it->serial == 0; ++it) {
+            it->serial = batch->serial;
+            it->submitted = batch->submittedAt;
+        }
+        if (timeline != VK_NULL_HANDLE && state.batches.size() < 65536) state.batches.push_back({batch->serial, batch->submittedAt, batch->submitCause});
+        if (batch->submittedAt - state.lastReport >= std::chrono::seconds(10)) ReportSubmitStats(state, batch->submittedAt);
+    }
     if (DrawProfiled()) {
         const auto us = std::chrono::duration<double, std::micro>(batch->submittedAt - submitStart).count();
         ++submitCount;
@@ -5394,9 +5611,15 @@ void Recorder::WaitSerial(std::uint64_t serial) {
     PerformanceTimer frameTiming("Recorder.WaitSerial");
     if (timeline == VK_NULL_HANDLE || serial == 0) return;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
-    const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto start = profile || SubmitStatsOn() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const UnlockedWaiter waiter{id};
     const auto result = WaitTimeline(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"), serial);
+    if (SubmitStatsOn()) {
+        auto& state = SubmitStats();
+        std::lock_guard lock(state.mutex);
+        ++state.timelineWaits;
+        state.timelineWaitMs += MicrosecondsBetween(start, std::chrono::steady_clock::now()) / 1000;
+    }
     if (profile) {
         unlockedWaits.fetch_add(1, std::memory_order_relaxed);
         unlockedWaitedUs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
@@ -5436,6 +5659,7 @@ void Recorder::FinishUpTo(std::uint64_t serial) {
 
 void Recorder::Sync() {
     PerformanceTimer frameTiming("Recorder.Sync");
+    const SubmitCauseScope cause(SubmitCause::Sync);
     const auto source = std::exchange(announcedSource, 4);
     const void* site = std::exchange(announcedSite, nullptr);
     Submit();
@@ -5589,6 +5813,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
     // SyncThrough disabled everything is the target as well.
     std::uint64_t targetSerial = 0;
     if (!SyncThroughEnabled() || (open != nullptr && overlaps(*open, address, end))) {
+        const SubmitCauseScope cause(SubmitCause::Sync);
         Submit();
         targetSerial = submissions;
     } else {
@@ -5647,8 +5872,15 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
     {
         // Registered before the release: a teardown can only start once the mutex is free.
         const UnlockedWaiter waiter{myId};
+        const auto statsStart = SubmitStatsOn() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         mutex.unlock();
         result = WaitTimeline(device, semaphore, waitSemaphores, targetSerial);
+        if (statsStart != std::chrono::steady_clock::time_point{}) {
+            auto& state = SubmitStats();
+            std::lock_guard lock(state.mutex);
+            ++state.hookWaits;
+            state.hookWaitMs += MicrosecondsBetween(statsStart, std::chrono::steady_clock::now()) / 1000;
+        }
         // Read before the relock: the GPU wait, not the wait for the mutex behind it.
         if (profile || trace) waited = std::chrono::steady_clock::now();
     }
@@ -5759,6 +5991,25 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
     } finishingScope{*this, batch.get()};
     finishing.push_back(batch.get());
     if (wait) {
+        struct WaitStats {
+            const Batch& batch;
+            bool enabled;
+            bool signaled;
+            std::chrono::steady_clock::time_point start;
+            ~WaitStats() {
+                if (!enabled || signaled) return;
+                const auto now = std::chrono::steady_clock::now();
+                if (!DrawProfiled()) CountSiteWait(MicrosecondsBetween(start, now) / 1000);
+                auto& state = SubmitStats();
+                std::lock_guard lock(state.mutex);
+                auto& cause = state.causes[static_cast<std::size_t>(batch.submitCause)];
+                ++cause.waited;
+                cause.waitGapUs += MicrosecondsBetween(batch.submittedAt, start);
+                cause.waitMs += MicrosecondsBetween(start, now) / 1000;
+            }
+        };
+        const bool statsOn = SubmitStatsOn();
+        const WaitStats waitStats{*batch, statsOn, !statsOn || function(getFenceStatus, "vkGetFenceStatus")(context.device, batch->fence) == VK_SUCCESS, std::chrono::steady_clock::now()};
         // APS5_PROFILE_DRAW: how long the CPU waits for recorded GPU work, reported every 10 s.
         static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
         static double waitedMs = 0;
