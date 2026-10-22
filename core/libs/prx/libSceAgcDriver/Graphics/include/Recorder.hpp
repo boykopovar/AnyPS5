@@ -676,6 +676,7 @@ public:
     static void NoteLabelParsed(std::chrono::steady_clock::time_point parsed);
     static void CountStatsFrame();
     static void CountCommandBatch(bool waited, double milliseconds);
+    static void CountLabelFallback(std::uint64_t address, std::size_t bytes, int reason);
     // APS5_PROFILE_DRAW: the calling thread's fence and timeline waits so far, in milliseconds (0
     // when not profiling): a caller reads it around a span of its own work to learn how much of
     // that span waited for the GPU (a resource build's nested flush-hook waits, a draw's).

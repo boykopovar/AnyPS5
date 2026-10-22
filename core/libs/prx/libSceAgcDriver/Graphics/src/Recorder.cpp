@@ -1413,6 +1413,7 @@ struct SubmitStatsState {
     std::deque<LabelTrace> labels;
     std::deque<BatchTrace> batches;
     std::map<std::uint64_t, LabelLatency> byAddress;
+    std::map<std::pair<std::uint64_t, int>, std::pair<std::uint64_t, std::size_t>> fallbacks;
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
 };
@@ -1480,7 +1481,15 @@ void ReportSubmitStats(SubmitStatsState& stats, std::chrono::steady_clock::time_
         labels += item;
     }
     std::fprintf(stderr, "[submits] t=%.1f frames %llu empty %llu command-batches %llu waited %llu %.1f ms timeline-waits %llu %.1f ms hook-waits %llu %.1f ms syncs %llu/%llu/%llu/%llu/%llu; causes (submits/work/pass-ends/submit-ms/label-batches/label-to-submit-us/completed/submit-to-complete-ms/waited/gap-ms/wait-ms):%s; sites:%s\n", std::chrono::duration<double>(now - stats.start).count(), static_cast<unsigned long long>(stats.frames), static_cast<unsigned long long>(stats.emptyCalls), static_cast<unsigned long long>(stats.commandBatches), static_cast<unsigned long long>(stats.commandBatchWaits), stats.commandBatchWaitMs, static_cast<unsigned long long>(stats.timelineWaits), stats.timelineWaitMs, static_cast<unsigned long long>(stats.hookWaits), stats.hookWaitMs, static_cast<unsigned long long>(syncCounts[0]), static_cast<unsigned long long>(syncCounts[1]), static_cast<unsigned long long>(syncCounts[2]), static_cast<unsigned long long>(syncCounts[3]), static_cast<unsigned long long>(syncCounts[4]), causes.c_str(), SyncSiteReport().c_str());
-    std::fprintf(stderr, "[submit-labels] t=%.1f frames %llu (address:bytes count parsed last-value parse-to-record/record-to-submit/submit-to-complete total us, max parse-to-complete us):%s\n", std::chrono::duration<double>(now - stats.start).count(), static_cast<unsigned long long>(stats.frames), labels.c_str());
+    std::vector<std::pair<std::pair<std::uint64_t, int>, std::pair<std::uint64_t, std::size_t>>> fallbackOrder(stats.fallbacks.begin(), stats.fallbacks.end());
+    std::sort(fallbackOrder.begin(), fallbackOrder.end(), [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
+    std::string fallbacks;
+    for (std::size_t i = 0; i < fallbackOrder.size() && i < 24; ++i) {
+        char item[96];
+        std::snprintf(item, sizeof(item), " 0x%llx:%zu r%d n%llu", static_cast<unsigned long long>(fallbackOrder[i].first.first), fallbackOrder[i].second.second, fallbackOrder[i].first.second, static_cast<unsigned long long>(fallbackOrder[i].second.first));
+        fallbacks += item;
+    }
+    std::fprintf(stderr, "[submit-labels] t=%.1f frames %llu (address:bytes count parsed last-value parse-to-record/record-to-submit/submit-to-complete total us, max parse-to-complete us):%s; cpu stores (address:bytes reason count):%s\n", std::chrono::duration<double>(now - stats.start).count(), static_cast<unsigned long long>(stats.frames), labels.c_str(), fallbacks.c_str());
 }
 
 }
@@ -2242,6 +2251,18 @@ void Recorder::CountStatsFrame() {
     auto& stats = SubmitStats();
     std::lock_guard lock(stats.mutex);
     ++stats.frames;
+}
+
+void Recorder::CountLabelFallback(std::uint64_t address, std::size_t bytes, int reason) {
+    if (!SubmitStatsOn()) return;
+    auto& stats = SubmitStats();
+    std::lock_guard lock(stats.mutex);
+    const auto key = std::make_pair(address, reason);
+    auto found = stats.fallbacks.find(key);
+    if (found == stats.fallbacks.end() && stats.fallbacks.size() >= 1024) return;
+    auto& entry = stats.fallbacks[key];
+    ++entry.first;
+    entry.second = bytes;
 }
 
 void Recorder::CountCommandBatch(bool waited, double milliseconds) {
