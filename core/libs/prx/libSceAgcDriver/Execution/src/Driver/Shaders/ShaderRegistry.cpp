@@ -567,6 +567,17 @@ struct ShaderPreparationTransaction::State {
     std::map<PreparedShaders*, Change> changes;
     bool failed = false;
 
+    static State& Storage() {
+        static thread_local State storage;
+        return storage;
+    }
+
+    void Reset() {
+        failed = false;
+        changes.clear();
+        if (lock.owns_lock()) lock.unlock();
+    }
+
     void Hold() {
         if (!lock.owns_lock()) lock.lock();
     }
@@ -577,15 +588,18 @@ thread_local ShaderPreparationTransaction::State* ShaderPreparationTransaction::
 
 ShaderPreparationTransaction::ShaderPreparationTransaction() {
     if (State::active == nullptr) {
-        state = std::make_unique<State>();
-        State::active = state.get();
+        State::active = &State::Storage();
+        ownsRoot = true;
     }
     root = State::active;
 }
 
 ShaderPreparationTransaction::~ShaderPreparationTransaction() {
     if (!committed) root->failed = true;
-    if (state != nullptr) State::active = nullptr;
+    if (ownsRoot) {
+        State::active = nullptr;
+        root->Reset();
+    }
 }
 
 PreparedShaderState& ShaderPreparationTransaction::Edit(const ShaderSnapshot& snapshot) {
@@ -637,12 +651,12 @@ void ShaderPreparationTransaction::Hold() {
 void ShaderPreparationTransaction::Commit() {
     require(!committed && !root->failed, "shader preparation transaction was aborted");
     std::optional<ShaderAbiMutation> mutation;
-    if (state != nullptr && std::ranges::any_of(state->changes, [](const auto& entry) { return entry.second.edited; })) mutation.emplace();
-    if (state != nullptr) {
+    if (ownsRoot && std::ranges::any_of(root->changes, [](const auto& entry) { return entry.second.edited; })) mutation.emplace();
+    if (ownsRoot) {
         std::vector<std::unique_lock<std::mutex>> locks;
-        locks.reserve(state->changes.size());
-        for (const auto& [key, change] : state->changes) locks.emplace_back(change.destination->mutex);
-        for (auto& [key, change] : state->changes) {
+        locks.reserve(root->changes.size());
+        for (const auto& [key, change] : root->changes) locks.emplace_back(change.destination->mutex);
+        for (auto& [key, change] : root->changes) {
             if (!change.edited) continue;
             auto& destination = *change.destination;
             for (auto index = std::min(change.baseEntries, destination.entries.size()); index < destination.entries.size(); ++index) {
