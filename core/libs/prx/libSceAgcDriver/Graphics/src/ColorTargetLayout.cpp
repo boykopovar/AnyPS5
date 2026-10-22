@@ -72,6 +72,7 @@ namespace {
 struct SwizzleTables {
     std::vector<std::uint32_t> x;
     std::vector<std::uint32_t> y;
+    const TextureSwizzleEquation* equation = nullptr;
 };
 
 const SwizzleTables& equationTables(ColorTileMode mode, std::uint32_t bytesPerElement, std::uint32_t blockWidth, std::uint32_t blockHeight) {
@@ -83,6 +84,7 @@ const SwizzleTables& equationTables(ColorTileMode mode, std::uint32_t bytesPerEl
         const auto* equation = FindTextureSwizzleEquation(static_cast<std::uint32_t>(mode), bytesPerElement);
         require(equation != nullptr, "AGC graphics: no XOR swizzle equation for the color tile mode and element size");
         auto& table = tables[modeIndex][index];
+        table.equation = equation;
         table.x.resize(blockWidth);
         table.y.resize(blockHeight);
         for (std::uint32_t x = 0; x < blockWidth; ++x) {
@@ -145,7 +147,7 @@ ColorTargetLayout::ColorTargetLayout(std::uint32_t width, std::uint32_t height, 
             const auto& tables = equationTables(mode, bytesPerElement, blockWidth, blockHeight);
             xOffsets = tables.x.data();
             yOffsets = tables.y.data();
-            if (mode == ColorTileMode::RenderTarget || mode == ColorTileMode::Z64KBX) equation = FindTextureSwizzleEquation(static_cast<std::uint32_t>(mode), bytesPerElement);
+            if (mode == ColorTileMode::RenderTarget || mode == ColorTileMode::Z64KBX) equation = tables.equation;
             break;
         }
         case ColorTileMode::Standard4KB:
