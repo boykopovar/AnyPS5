@@ -5196,6 +5196,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.tessellationPipelineCache = state->tessellationPipelineCache;
     context.orderedInterlockEpilogs = state->orderedInterlockEpilogs;
     context.hostPointerImport = state->hostPointerImport;
+    context.robustBufferAccess2 = state->robustBufferAccess2;
     context.dmaBufImport = state->dmaBufImport;
     context.readTrapsOverHostPointerImports = state->readTrapsOverHostPointerImports;
     context.sparseBinding = state->sparseBinding;

@@ -7565,6 +7565,52 @@ void descriptorPoolTests() {
     Require(mock.live == 0 && mock.descriptorPools.empty(), "descriptor pool cache leaked Vulkan objects");
 }
 
+void readonlyDescriptorBufferTests() {
+    using namespace AgcDriver::Graphics;
+    for (const bool robust : {false, true}) {
+        mock = MockVulkan{};
+        {
+            auto context = mockContext();
+            context.robustBufferAccess2 = robust;
+            GetBufferPool(context);
+            ShaderRecompiler::RecompileResult program;
+            ShaderRecompiler::DescriptorBinding data{};
+            data.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+            data.role = ShaderRecompiler::DescriptorRole::FlattenedSrt;
+            data.binding = 0;
+            data.count = 1;
+            program.bindings.push_back(data);
+            const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+            bool capacities = true;
+            for (std::size_t draw = 0; draw < 32; ++draw) {
+                program.bindings[0].guestDescriptor.assign(17 + draw % 15, static_cast<std::uint32_t>(draw + 1));
+                mock.writes.clear();
+                ShaderResources resources(context, shader);
+                const auto& info = findWrite(0).buffers.front();
+                const auto size = program.bindings[0].guestDescriptor.size() * sizeof(std::uint32_t);
+                Require(info.range == size && info.offset == 0, "read-only buffer pooling changed descriptor bounds");
+                const auto bytes = mockBufferMemory(info.buffer);
+                Require(std::memcmp(bytes.data(), program.bindings[0].guestDescriptor.data(), size) == 0, "read-only buffer pooling lost shader data");
+                if (robust) {
+                    capacities &= bytes.size() == BufferPool::Capacity(size);
+                    Require(std::all_of(bytes.begin() + static_cast<std::ptrdiff_t>(size), bytes.end(), [](std::byte byte) { return byte == std::byte{0}; }), "robust descriptor padding exposes previous pool contents");
+                } else Require(bytes.size() == size, "a device without robustness2 lost exact buffer bounds");
+            }
+            if (robust) Require(mock.bufferSizes.size() <= 1 && capacities, "read-only descriptor buffers recreate Vulkan objects for changing ranges");
+            Buffer writable(context, 100, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            Require(mockBufferMemory(writable.Handle()).size() == 100, "default storage buffers lost exact writable bounds");
+            constexpr auto host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            Buffer vertex(context, 100, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host, Buffer::Bounds::DescriptorRange);
+            Require(mockBufferMemory(vertex.Handle()).size() == 100, "vertex buffer observability was replaced by descriptor bounds");
+            context.bufferDeviceAddress = true;
+            Buffer addressable(context, 100, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, host, Buffer::Bounds::DescriptorRange);
+            Require(mockBufferMemory(addressable.Handle()).size() == 100 && addressable.DeviceAddress() != 0, "addressable buffers lost exact buffer bounds");
+
+        }
+        Require(mock.live == 0, "read-only descriptor buffer pooling leaked Vulkan objects");
+    }
+}
+
 void descriptorPoolResetFailureTest() {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
@@ -16061,6 +16107,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--fault-only-template-records") {
             faultOnlyTemplateRecordTests();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--readonly-buffer-ranges") {
+            readonlyDescriptorBufferTests();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--descriptor-cache") {

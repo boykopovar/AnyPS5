@@ -13,9 +13,7 @@
 #include <atomic>
 #include <cstdio>
 #include <exception>
-#ifdef __APPLE__
 #include <cstring>
-#endif
 
 namespace AgcDriver::Graphics {
 void WriteCheckpointSentinel(const Context& context, VkCommandBuffer commands);
@@ -37,7 +35,7 @@ VkDeviceSize ClassAllocationBytes(const VkMemoryRequirements& requirements, std:
     return std::max<VkDeviceSize>(requirements.size, (static_cast<VkDeviceSize>(capacity) + alignment - 1) / alignment * alignment);
 }
 
-VkBuffer BindExactBuffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize availableBytes) {
+VkBuffer BindExactBuffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize availableBytes, std::size_t* actualBytes = nullptr, std::size_t fallbackBytes = 0) {
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = size;
     info.usage = usage;
@@ -47,31 +45,47 @@ VkBuffer BindExactBuffer(const Context& context, std::size_t size, VkBufferUsage
     try {
         VkMemoryRequirements requirements{};
         context.Resolved(&DeviceFunctions::getBufferMemoryRequirements, "vkGetBufferMemoryRequirements")(context.device, buffer, &requirements);
+        if (fallbackBytes != 0 && (requirements.size > availableBytes || (requirements.alignment != 0 && offset % requirements.alignment != 0))) {
+            context.Resolved(&DeviceFunctions::destroyBuffer, "vkDestroyBuffer")(context.device, buffer, nullptr);
+            buffer = VK_NULL_HANDLE;
+            return BindExactBuffer(context, fallbackBytes, usage, memory, offset, availableBytes, actualBytes);
+        }
         Require(requirements.size <= availableBytes, "pooled buffer memory is smaller than the requested buffer");
         Require(requirements.alignment == 0 || offset % requirements.alignment == 0, "pooled buffer offset breaks the requested buffer's alignment");
         Check(context.Resolved(&DeviceFunctions::bindBufferMemory, "vkBindBufferMemory")(context.device, buffer, memory, offset), "vkBindBufferMemory pooled");
     } catch (...) {
-        context.Resolved(&DeviceFunctions::destroyBuffer, "vkDestroyBuffer")(context.device, buffer, nullptr);
+        if (buffer != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::destroyBuffer, "vkDestroyBuffer")(context.device, buffer, nullptr);
         throw;
     }
+    if (actualBytes != nullptr) *actualBytes = size;
     return buffer;
 }
 
 }
 
-Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties) : Buffer(context, size, usage, properties, false) {}
+Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, Bounds bounds) : Buffer(context, size, usage, properties, false, bounds) {}
 
 std::shared_ptr<Buffer> Buffer::WithinDeviceLocalHeadroom(const Context& context, std::size_t size, VkBufferUsageFlags usage) {
-    std::shared_ptr<Buffer> buffer(new Buffer(context, size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true));
+    std::shared_ptr<Buffer> buffer(new Buffer(context, size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true, Bounds::Exact));
     return buffer->ready ? buffer : nullptr;
 }
 
-Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, bool headroom) : context(context), size(size), capacity(BufferPool::Capacity(size)), usage(BufferPool::Usage(usage, properties)), properties(properties) {
+Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, bool headroom, Bounds bounds) : context(context), size(size), bufferBytes(size), capacity(BufferPool::Capacity(size)), usage(BufferPool::Usage(usage, properties)), properties(properties) {
     Require(size != 0, "zero-sized GPU buffer");
     const bool addressable = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0;
     Require(!addressable || context.bufferDeviceAddress, "buffer device address is not enabled");
+    constexpr VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    constexpr VkBufferUsageFlags allowed = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const bool ranged = bounds == Bounds::DescriptorRange && context.robustBufferAccess2 && (properties & host) == host && (usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0 && (usage & ~allowed) == 0;
+    if (ranged) bufferBytes = capacity;
+    const auto clearPadding = [&] {
+        if (!ranged) return;
+        constexpr std::size_t alignment = 256;
+        const auto bytes = std::min(capacity - size, (alignment - size % alignment) % alignment);
+        if (bytes != 0) std::memset(static_cast<std::byte*>(mapping) + size, 0, bytes);
+    };
     cache = GetBufferPool(context);
-    if (const auto allocation = cache->Take(size, this->usage, properties, "vkAllocateMemory buffer")) {
+    if (const auto allocation = cache->Take(ranged ? capacity : size, this->usage, properties, "vkAllocateMemory buffer")) {
         buffer = allocation->buffer;
         memory = allocation->memory;
         mapping = allocation->mapping;
@@ -83,12 +97,14 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
 #ifdef __APPLE__
         ClearPooledTail(mapping, size, std::min<VkDeviceSize>(capacity, allocationBytes), properties);
 #endif
-        if (allocation->bufferBytes != size) {
+        bufferBytes = allocation->bufferBytes;
+        if (bufferBytes != size && (!ranged || bufferBytes < size)) {
             context.Resolved(&DeviceFunctions::destroyBuffer, "vkDestroyBuffer")(context.device, buffer, nullptr);
             buffer = VK_NULL_HANDLE;
             deviceAddress = 0;
             try {
-                buffer = BindExactBuffer(context, size, this->usage, memory, offset, allocationBytes);
+                bufferBytes = ranged ? capacity : size;
+                buffer = BindExactBuffer(context, bufferBytes, this->usage, memory, offset, allocationBytes, &bufferBytes, ranged ? size : 0);
                 initializeAddress(usage);
             } catch (...) {
                 release();
@@ -96,11 +112,12 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
             }
         }
         ready = true;
+        clearPadding();
         return;
     }
     try {
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        info.size = size;
+        info.size = bufferBytes;
         info.usage = this->usage;
         info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         Check(context.Resolved(&DeviceFunctions::createBuffer, "vkCreateBuffer")(context.device, &info, nullptr, &buffer), "vkCreateBuffer");
@@ -133,6 +150,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
             ClearPooledTail(mapping, size, capacity, properties);
 #endif
             ready = true;
+            clearPadding();
             return;
         }
         memory = cache->AllocateMemory(allocation, "vkAllocateMemory buffer");
@@ -140,6 +158,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
         initializeAddress(usage);
         if ((properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) Check(context.Resolved(&DeviceFunctions::mapMemory, "vkMapMemory")(context.device, memory, 0, VK_WHOLE_SIZE, 0, &mapping), "vkMapMemory");
         ready = true;
+        clearPadding();
     } catch (...) {
         release();
         throw;
@@ -152,7 +171,7 @@ Buffer::~Buffer() {
 
 void Buffer::release() noexcept {
     if (ready && cache) {
-        cache->Put({buffer, memory, mapping, deviceAddress, allocationBytes, capacity, usage, properties, offset, slab, size});
+        cache->Put({buffer, memory, mapping, deviceAddress, allocationBytes, capacity, usage, properties, offset, slab, bufferBytes});
         return;
     }
     if (slab) {

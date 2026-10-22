@@ -676,6 +676,7 @@ public:
                 nullDescriptors = robustness.nullDescriptor == VK_TRUE;
             }
             const bool robustBuffers = robustness.robustBufferAccess2 == VK_TRUE && supported.robustBufferAccess == VK_TRUE;
+            context.robustBufferAccess2 = robustBuffers;
             std::printf("robustBufferAccess2=%d\n", robustBuffers);
             if (robustBuffers) enabled.robustBufferAccess = VK_TRUE;
             robustness = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};

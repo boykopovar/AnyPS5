@@ -225,6 +225,7 @@ public:
                 Require(robustness.robustBufferAccess2 == VK_TRUE, "robustBufferAccess2 unavailable");
                 robustness = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
                 robustness.robustBufferAccess2 = VK_TRUE;
+                context.robustBufferAccess2 = true;
                 device.pNext = &robustness;
                 extensionsEnabled.push_back(robustnessExtension);
             }

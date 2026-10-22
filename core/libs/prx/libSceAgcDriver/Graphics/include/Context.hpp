@@ -326,6 +326,7 @@ struct Context {
     bool shaderClipDistance = false;
     bool shaderCullDistance = false;
     bool nullDescriptors = false;
+    bool robustBufferAccess2 = false;
     bool bufferInt64Atomics = false;
     VkDeviceAddress atomicLockTable = 0;
     const PlaceholderImages* placeholderImages = nullptr;
