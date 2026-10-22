@@ -195,7 +195,7 @@ std::uint64_t Driver::drawRegisterKey(const QueueState& queue, const ShaderRegis
 }
 
 void Driver::traceDrawKeyLookup(const std::array<std::uint64_t, 5>& components, bool cacheMiss) {
-    if (!traceDrawCache()) return;
+    if (!traceDrawCacheDetails()) return;
     struct Previous { std::array<std::uint64_t, 4> parts{}; };
     struct PreviousStorage {};
     auto& previous = HostThreadLocal<std::unordered_map<std::uint64_t, Previous>, PreviousStorage>();
