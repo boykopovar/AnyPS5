@@ -844,6 +844,7 @@ public:
             }
             tables.shader = plan.shaderHash;
             tables.tables.resize(count);
+            tables.ranges.reserve(2u * static_cast<std::size_t>(count));
             const SrtForceSyncScope forceSync(runtime, checkEpoch && attempt == 2u);
             const auto invalidationsBefore = checkEpoch ? runtime.descriptorScope(runtime.userContext, 0u) : 0u;
             for (const auto& image : plan.info.images) {
@@ -1210,6 +1211,7 @@ private:
         const auto unread = [&] {
             if (!records.narrowed) records.states.assign(records.keys, RecordState::Read);
             records.words.assign(records.keys, 0u);
+            records.distinct.reserve(std::min<std::size_t>(records.keys, 8u));
         };
         const auto end = records.base + records.size;
         if (column.indirect) {
