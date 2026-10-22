@@ -20162,6 +20162,7 @@ void smallElementDetileTests(Device& device) {
     }
     std::cout << "small element detile tests passed\n";
 }
+void RunDrawLayoutPlanTests(const Context& context);
 void RunDrawCommitterTests(const Context& context, Recorder& recorder, bool benchmark, std::size_t period = 63);
 
 void dataRunAccessTests(const Device& device, Recorder& recorder) {
@@ -20896,13 +20897,17 @@ int main(int argc, char** argv) {
         if (argc == 2 && (std::string_view(argv[1]) == "--resource-label-only" || std::string_view(argv[1]) == "--resource-label-bench")) {
             return resourceLabelTests(device, recorder, std::string_view(argv[1]) == "--resource-label-bench") ? 0 : 77;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--draw-layout-plan-bench") {
+            RunDrawLayoutPlanTests(device.GetContext());
+            return 0;
+        }
         if (argc >= 2 && (std::string_view(argv[1]) == "--draw-committer-only" || std::string_view(argv[1]) == "--draw-committer-bench")) {
             Require(argc <= 3, "draw committer benchmark takes one size period");
             std::size_t period = 63;
             if (argc == 3) {
                 const std::string_view value(argv[2]);
                 const auto parsed = std::from_chars(value.data(), value.data() + value.size(), period);
-                Require(parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() && period > 0 && period <= 4096, "invalid draw committer size period");
+                Require(parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() && period > 0 && period <= 1024, "invalid draw committer size period");
             }
             RunDrawCommitterTests(device.GetContext(), recorder, std::string_view(argv[1]) == "--draw-committer-bench", period);
             return 0;

@@ -11,11 +11,14 @@
 #include "Cover_vert_spv.h"
 #include "DrawCommitter_frag_spv.h"
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <stdexcept>
 #ifndef _WIN32
 #include <dlfcn.h>
 #endif
@@ -96,6 +99,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL Proc(VkDevice device, const char* name)
 
 }
 
+void RunDrawLayoutPlanTests(const AgcDriver::Graphics::Context& context);
+
 void RunDrawCommitterTests(const AgcDriver::Graphics::Context& base, AgcDriver::Graphics::Recorder& outer, bool benchmark, std::size_t period) {
     using namespace AgcDriver::Graphics;
     auto context = base;
@@ -123,6 +128,7 @@ void RunDrawCommitterTests(const AgcDriver::Graphics::Context& base, AgcDriver::
     const auto targetBase = (reinterpret_cast<std::uintptr_t>(targetStorage.data()) + 65535u) & ~std::uintptr_t{65535u};
     const std::span<std::byte> target(reinterpret_cast<std::byte*>(targetBase), 65536);
     alignas(256) static std::array<std::uint32_t, 4096> guest{};
+    for (std::size_t index = 0; index < 8; ++index) guest[index * 128] = static_cast<std::uint32_t>(index + 1);
     const auto address = reinterpret_cast<std::uint64_t>(target.data());
     {
         GuestAllocations::Mutation mutation;
@@ -191,16 +197,19 @@ void RunDrawCommitterTests(const AgcDriver::Graphics::Context& base, AgcDriver::
             fragment.bindings[j].guestDescriptor.assign(65 + (i + j) % period, static_cast<std::uint32_t>(i + j));
             expectedRanges[j] = fragment.bindings[j].guestDescriptor.size() * sizeof(std::uint32_t);
         }
+        std::uint32_t guestSum = 0;
         for (std::size_t j = 0; j < 4; ++j) {
-            const auto buffer = reinterpret_cast<std::uint64_t>(guest.data() + ((i + j) % 8) * 128);
+            const auto selected = i != 0 && i % 17 == 0 && j == 1 ? i : i + j;
+            guestSum += static_cast<std::uint32_t>(selected % 8 + 1);
+            const auto buffer = reinterpret_cast<std::uint64_t>(guest.data() + (selected % 8) * 128);
             auto& words = fragment.bindings[12].guestDescriptor;
             words[j * 4] = static_cast<std::uint32_t>(buffer);
             words[j * 4 + 1] = static_cast<std::uint32_t>(buffer >> 32u);
-            words[j * 4 + 2] = static_cast<std::uint32_t>(260 + (i + j) % period * 4);
+            words[j * 4 + 2] = static_cast<std::uint32_t>(260 + selected % period * 4);
             words[j * 4 + 3] = 0;
         }
         const float value = static_cast<float>(i % 4 + 1) / 4.0f;
-        const auto expected = static_cast<std::uint32_t>(12 * i + 66);
+        const auto expected = static_cast<std::uint32_t>(12 * i + 66) + guestSum;
         std::memcpy(fragment.pushConstants.data(), &expected, sizeof(expected));
         std::memcpy(fragment.pushConstants.data() + sizeof(expected), &value, sizeof(value));
         Draw(context, state, triangle, shaders);
@@ -226,26 +235,95 @@ void RunDrawCommitterTests(const AgcDriver::Graphics::Context& base, AgcDriver::
 #endif
     if (heapBegin != nullptr && heapEnd != nullptr) heapBegin();
     const auto start = std::chrono::steady_clock::now();
+    auto segment = start;
+    double recordingNs = 0;
+    std::uint64_t heapAllocations = 0;
     for (std::size_t i = 0; i < draws; ++i) {
         draw(i);
         if ((i + 1) % 64 == 0) {
+            recordingNs += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - segment).count();
+            if (heapBegin != nullptr && heapEnd != nullptr) heapAllocations += heapEnd();
             recorder.Sync();
             recorder.FlushDeferredReleases();
+            if (heapBegin != nullptr && heapEnd != nullptr) heapBegin();
+            segment = std::chrono::steady_clock::now();
         }
     }
     const auto elapsed = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count();
-    const auto heapAllocations = heapBegin != nullptr && heapEnd != nullptr ? heapEnd() : 0;
+    if (heapBegin != nullptr && heapEnd != nullptr) heapAllocations += heapEnd();
     const auto measured = counts;
     const auto after = descriptors.Counters();
     std::printf("committer draws=%zu ns_per_draw=%.3f vkCreateBuffer=%llu vkBindBufferMemory=%llu vkAllocateMemory=%llu descriptor_calls=%llu descriptor_writes=%llu descriptors=%llu descriptor_allocations=%llu layout_hits=%llu layout_misses=%llu\n", draws, elapsed / draws, static_cast<unsigned long long>(measured.creates), static_cast<unsigned long long>(measured.binds), static_cast<unsigned long long>(measured.memory), static_cast<unsigned long long>(measured.updates), static_cast<unsigned long long>(measured.writes), static_cast<unsigned long long>(measured.descriptors), static_cast<unsigned long long>(measured.sets), static_cast<unsigned long long>(after.layoutHits - before.layoutHits), static_cast<unsigned long long>(after.layoutMisses - before.layoutMisses));
+    std::printf("committer recording_ns_per_draw=%.3f\n", recordingNs / draws);
     std::printf("committer vkDestroyBuffer=%llu submits=%llu pool_refs=%ld\n", static_cast<unsigned long long>(measured.destroys), static_cast<unsigned long long>(recorder.Submissions() - submissionsBefore), static_cast<long>(context.bufferPool.use_count()));
-    std::printf("committer heap_counted=%d heap_allocations=%llu\n", heapBegin != nullptr && heapEnd != nullptr, static_cast<unsigned long long>(heapAllocations));
+    std::printf("committer heap_counted=%d heap_allocations=%llu heap_scope=recording\n", heapBegin != nullptr && heapEnd != nullptr, static_cast<unsigned long long>(heapAllocations));
     std::vector<std::byte> texels(64 * 64 * 4);
     ReadColorTarget(state.color, texels);
     Require(std::all_of(texels.begin(), texels.end(), [](std::byte value) { return value == std::byte{255}; }), "committer draws lost the final push data or color output");
     if (!benchmark) {
+        fragment.bindings.back().binding = 0;
+        bool refused = false;
+        try {
+            ShaderResources invalid(context, shaders, state.color, 1, 0, 0);
+        } catch (const std::runtime_error& error) {
+            refused = std::strstr(error.what(), "duplicate shader binding") != nullptr;
+        }
+        fragment.bindings.back().binding = 12;
+        Require(refused, "a cached binding plan accepted a duplicate binding number");
         Require(measured.creates <= 64 && measured.binds <= 64, "varying descriptor ranges recreate and rebind pooled buffers per draw");
         Require(measured.memory <= 4, "warmed committer draws allocate device memory per draw");
         Require(after.layoutMisses == before.layoutMisses, "committer draws rebuild identical descriptor layouts");
+        Require(after.layoutHits == before.layoutHits, "committer draws rebuild identical descriptor layout plans");
+        RunDrawLayoutPlanTests(context);
+    }
+}
+
+void RunDrawLayoutPlanTests(const AgcDriver::Graphics::Context& context) {
+    using namespace AgcDriver::Graphics;
+    DescriptorCache cache(context);
+    std::array<DescriptorCache::LayoutBinding, 13> schema{};
+    for (std::uint32_t i = 0; i < schema.size(); ++i) schema[i] = {{i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, i == 12 ? 4u : 1u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, 0, 0};
+    std::shared_ptr<const DescriptorCache::LayoutPlan> retained;
+    std::thread creator([&] { retained = cache.PrepareLayouts(schema, false, false); });
+    creator.join();
+    const auto key = retained->keys[0];
+    const auto layout = retained->layouts[0];
+    Require(cache.PrepareLayouts(schema, false, false) == retained, "an unchanged descriptor schema lost its shared plan");
+    auto changed = schema;
+    changed[0].layout.binding = 32;
+    Require(cache.PrepareLayouts(changed, false, false) != retained, "changed descriptor binding reused a stale layout plan");
+    Require(retained->keys[0] == key && retained->layouts[0] == layout, "a retained layout plan changed after its creator thread exited");
+    changed = schema;
+    changed.back().layout.descriptorCount = 3;
+    Require(cache.PrepareLayouts(changed, false, false)->keys[0] != key, "changed descriptor count reused a stale layout plan");
+    changed = schema;
+    changed[0].layout.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    Require(cache.PrepareLayouts(changed, false, false)->keys[0] != key, "changed descriptor stages reused a stale layout plan");
+    std::array<DescriptorCache::LayoutBinding, 2> split{{{{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr}, 0, 0}, {{1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, 0, 1}}};
+    const auto divided = cache.PrepareLayouts(split, true, false);
+    Require(divided->split && divided->layouts[0] != VK_NULL_HANDLE && divided->layouts[1] != VK_NULL_HANDLE && divided->keys[0].size() == 4 && divided->keys[1].size() == 4, "split descriptor layout plans lost a stage");
+    const auto empty = cache.PrepareLayouts({}, false, false);
+    Require(cache.PrepareLayouts({}, false, false) == empty && empty->keys[0].empty(), "empty descriptor layout plans are not reusable");
+    for (const std::size_t callers : {1u, 8u}) {
+        const auto plan = cache.PrepareLayouts(schema, false, false);
+        const auto before = cache.Counters();
+        std::atomic<std::size_t> ready{0};
+        std::atomic<bool> start{false};
+        std::atomic<bool> failed{false};
+        std::vector<std::thread> threads;
+        constexpr std::size_t iterations = 10000;
+        for (std::size_t i = 0; i < callers; ++i) threads.emplace_back([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (std::size_t call = 0; call < iterations; ++call) if (cache.PrepareLayouts(schema, false, false) != plan) failed.store(true, std::memory_order_relaxed);
+        });
+        while (ready.load(std::memory_order_acquire) != callers) std::this_thread::yield();
+        const auto begin = std::chrono::steady_clock::now();
+        start.store(true, std::memory_order_release);
+        for (auto& thread : threads) thread.join();
+        const auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - begin).count();
+        const auto after = cache.Counters();
+        Require(!failed.load(std::memory_order_relaxed) && before.layoutHits == after.layoutHits && before.layoutMisses == after.layoutMisses, "concurrent descriptor plan reuse rebuilt layouts");
+        std::printf("layout_plan callers=%zu calls=%zu amortized_ns_per_call=%.3f\n", callers, callers * iterations, ns / (callers * iterations));
     }
 }
