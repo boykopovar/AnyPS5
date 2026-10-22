@@ -22,6 +22,8 @@ public:
 
 private:
     AtomicSharedPtr<VulkanDevice> pointer;
+    std::atomic<VulkanDevice*> raw{nullptr};
+    std::mutex assignment;
 };
 
 class DeviceUseGate {
