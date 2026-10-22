@@ -170,6 +170,7 @@ std::atomic<std::uint64_t> refreshesProvedPendingKeys{0};
 std::atomic<std::uint64_t> untrackedCompares{0};
 std::atomic<std::uint64_t> rewatchedConfirms{0};
 std::atomic<std::uint64_t> guestSnapshots{0};
+std::atomic<std::uint64_t> contentHashBytes{0};
 
 struct StorageTraffic {
     AgcDriver::Mutex mutex;
@@ -3355,6 +3356,10 @@ std::uint64_t StorageTexture::GuestSnapshots() {
     return guestSnapshots.load(std::memory_order_relaxed);
 }
 
+std::uint64_t StorageTexture::ContentHashBytes() {
+    return contentHashBytes.load(std::memory_order_relaxed);
+}
+
 bool StorageTexture::ServesKeysAt(std::uint64_t dccAddress) const {
     const bool locked = GuestMemory::GpuMutex().HeldByThisThread();
     const auto readFollowed = [&] {
@@ -3457,11 +3462,11 @@ std::array<std::uint64_t, 2> StorageTexture::unitContentHash(std::uint32_t unit)
     const auto begin = layerBegin(unit);
     const auto bytes = static_cast<std::size_t>(layerBytes(unit));
     std::vector<std::byte> chunk(std::min(chunkBytes, bytes));
+    contentHashBytes.fetch_add(bytes, std::memory_order_relaxed);
     for (std::size_t at = 0; at < bytes; at += chunkBytes) {
         const auto part = std::span<std::byte>(chunk).first(std::min(chunkBytes, bytes - at));
         GuestMemory::ReadCommittedUnsynced(begin + at, part);
-        hash[0] = ShaderRecompiler::HashBytes(part, hash[0]);
-        hash[1] = ShaderRecompiler::HashBytes(part, hash[1]);
+        hash = ShaderRecompiler::HashBytes(part, hash);
     }
     if (hash[0] == 0 && hash[1] == 0) hash[0] = 1;
     return hash;
@@ -3764,7 +3769,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     CompletePendingCpuWrites(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     if (descriptor.dccAddress != 0) CompletePendingCpuWrites(context, descriptor.dccAddress, DccKeyBytes(guestBytes));
-    CaptureTrace::Log("upload image=%llx bytes=%llu generation=%llu reason=%s partial=%d", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), static_cast<unsigned long long>(generation), uploadReason, layers != nullptr);
+    CaptureTrace::Log("upload image=%llx bytes=%llu generation=%llu reason=%s partial=%d width=%u height=%u layers=%u mips=%u format=%u tile=%u dcc=%llx", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), static_cast<unsigned long long>(generation), uploadReason, layers != nullptr, descriptor.width, descriptor.height, arrayLayers, descriptor.mipCount, descriptor.format, static_cast<unsigned>(descriptor.tileMode), static_cast<unsigned long long>(descriptor.dccAddress));
     const auto elementBytes = BytesPerElement(descriptor.format);
     const auto linearBytes = sliceLinearBytes * arrayLayers;
     if (layers != nullptr && ((!blockUnits && trackedLayers != arrayLayers) || std::all_of(layers->begin(), layers->end(), [](bool selected) { return selected; }))) layers = nullptr;

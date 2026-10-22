@@ -249,6 +249,41 @@ inline std::uint64_t HashBytes(std::span<const std::byte> bytes, std::uint64_t s
     return HashBytes(bytes, std::array{seed})[0];
 }
 
+inline std::array<std::uint64_t, 2> HashBytes(std::span<const std::byte> bytes, std::array<std::uint64_t, 2> seeds) {
+    constexpr std::uint64_t multiplier = 0x9e3779b97f4a7c15ull;
+    const auto length = static_cast<std::uint64_t>(bytes.size()) * multiplier;
+    std::uint64_t first = seeds[0] ^ length;
+    std::uint64_t second = seeds[1] ^ length;
+    const auto mix = [&](std::uint64_t chunk) {
+        chunk *= 0xff51afd7ed558ccdull;
+        chunk ^= chunk >> 32u;
+        first = (first ^ chunk) * multiplier;
+        first = (first << 27u) | (first >> 37u);
+        second = (second ^ chunk) * multiplier;
+        second = (second << 27u) | (second >> 37u);
+    };
+    std::size_t index = 0;
+    for (; index + 8 <= bytes.size(); index += 8) {
+        std::uint64_t chunk;
+        std::memcpy(&chunk, bytes.data() + index, sizeof(chunk));
+        mix(chunk);
+    }
+    if (index < bytes.size()) {
+        std::uint64_t chunk = 0;
+        std::memcpy(&chunk, bytes.data() + index, bytes.size() - index);
+        mix(chunk ^ 0x8000000000000000ull);
+    }
+    const auto finish = [](std::uint64_t hash) {
+        hash ^= hash >> 33u;
+        hash *= 0xff51afd7ed558ccdull;
+        hash ^= hash >> 33u;
+        hash *= 0xc4ceb9fe1a85ec53ull;
+        hash ^= hash >> 33u;
+        return hash;
+    };
+    return {finish(first), finish(second)};
+}
+
 }
 
 #endif
