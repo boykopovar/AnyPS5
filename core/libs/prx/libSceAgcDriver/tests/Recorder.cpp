@@ -145,6 +145,45 @@ bool collectMappingHistoryTests() {
     return true;
 }
 
+bool committedReadTests() {
+    constexpr std::size_t unit = 65536;
+    auto* memory = static_cast<std::uint8_t*>(AllocateWatched(2 * unit, unit));
+    if (memory == nullptr) return false;
+    struct Cleanup {
+        std::uint8_t* memory;
+        ~Cleanup() {
+            GuestAllocations::Mutation().Remove(memory);
+            ReleaseWatched(memory, 2 * unit);
+        }
+    } cleanup{memory};
+    std::mt19937_64 rng(7);
+    for (std::size_t index = 0; index < 2 * unit; ++index) memory[index] = static_cast<std::uint8_t>(rng() | 1u);
+    GuestAllocations::Mutation().Add(memory, 2 * unit, true, true, false);
+    const auto address = reinterpret_cast<std::uint64_t>(memory);
+    for (const bool flush : {true, false}) {
+        std::vector<std::byte> inside(unit);
+        if (flush) AgcDriver::GuestMemory::ReadCommitted(address + unit / 2, inside);
+        else AgcDriver::GuestMemory::ReadCommittedUnsynced(address + unit / 2, inside);
+        Require(std::memcmp(inside.data(), memory + unit / 2, unit) == 0, "a read of committed memory differs from the guest bytes");
+    }
+#ifndef _WIN32
+    auto* partial = static_cast<std::uint8_t*>(mmap(nullptr, 2 * unit, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (partial == MAP_FAILED) throw std::runtime_error("cannot map the partial block");
+    std::memset(partial, 0x5a, 2 * unit);
+    munmap(partial + unit, unit);
+    const auto partialAddress = reinterpret_cast<std::uint64_t>(partial);
+    for (const bool flush : {true, false}) {
+        std::vector<std::byte> straddle(unit);
+        if (flush) AgcDriver::GuestMemory::ReadCommitted(partialAddress + unit - 100, straddle);
+        else AgcDriver::GuestMemory::ReadCommittedUnsynced(partialAddress + unit - 100, straddle);
+        Require(std::all_of(straddle.begin(), straddle.begin() + 100, [](std::byte value) { return value == std::byte{0x5a}; }), "a read crossing a commit edge lost its committed bytes");
+        Require(std::all_of(straddle.begin() + 100, straddle.end(), [](std::byte value) { return value == std::byte{0}; }), "a read crossing a commit edge did not zero the uncommitted bytes");
+    }
+    munmap(partial, unit);
+#endif
+    return true;
+}
+
 bool partialWatchRestorationTests() {
 #ifdef _WIN32
     constexpr std::size_t bytes = 131072;
@@ -20187,6 +20226,11 @@ int main(int argc, char** argv) {
             if (kind != "complete" && kind != "possible") return 2;
             if (!interiorWatchedDriverWriteTests(kind == "complete")) return 77;
             std::cout << "interior watched driver write tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--committed-read-only") {
+            if (!committedReadTests()) return 77;
+            std::cout << "committed read tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--partial-watch-restoration-only") {
