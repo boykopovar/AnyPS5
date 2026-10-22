@@ -543,6 +543,24 @@ void ExactSizeReuse() {
     Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "exact-size reuse leaked Vulkan objects");
 }
 
+void ExactSizeBeyondRecentSlots() {
+    mock = MockDevice{};
+    {
+        auto context = mockContext();
+        auto first = std::make_unique<Buffer>(context, 100, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        const auto handle = first->Handle();
+        std::vector<std::unique_ptr<Buffer>> others;
+        for (std::size_t index = 0; index < 96; ++index) others.push_back(std::make_unique<Buffer>(context, 104, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+        first.reset();
+        for (auto& buffer : others) buffer.reset();
+        const auto binds = mock.binds;
+        Buffer reused(context, 100, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        Expect(reused.Handle() == handle && mock.binds == binds, "an exact pooled buffer behind recent slots was recreated and rebound");
+        Expect(mock.sizes.at(reused.Handle()) == 100 && reused.Bytes().size() == 100, "exact buffer reuse changed observable buffer bounds");
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "exact buffer indexing leaked Vulkan objects");
+}
+
 void KeptUntilFence() {
     mock = MockDevice{};
     auto context = mockContext();
@@ -1689,6 +1707,7 @@ int main(int argc, char** argv) {
         SizeClassesAndDirections();
         LargerClass();
         ExactSizeReuse();
+        ExactSizeBeyondRecentSlots();
         TableFill();
         TableLookups();
         KeptUntilFence();

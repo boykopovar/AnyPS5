@@ -675,9 +675,13 @@ public:
                 function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(context.physical, &features);
                 nullDescriptors = robustness.nullDescriptor == VK_TRUE;
             }
+            const bool robustBuffers = robustness.robustBufferAccess2 == VK_TRUE && supported.robustBufferAccess == VK_TRUE;
+            std::printf("robustBufferAccess2=%d\n", robustBuffers);
+            if (robustBuffers) enabled.robustBufferAccess = VK_TRUE;
             robustness = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
-            robustness.nullDescriptor = VK_TRUE;
-            if (nullDescriptors) {
+            robustness.nullDescriptor = nullDescriptors ? VK_TRUE : VK_FALSE;
+            robustness.robustBufferAccess2 = robustBuffers ? VK_TRUE : VK_FALSE;
+            if (nullDescriptors || robustBuffers) {
                 extensionsEnabled.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
                 robustness.pNext = address.pNext;
                 address.pNext = &robustness;
@@ -20157,6 +20161,7 @@ void smallElementDetileTests(Device& device) {
     }
     std::cout << "small element detile tests passed\n";
 }
+void RunDrawCommitterTests(const Context& context, Recorder& recorder, bool benchmark, std::size_t period = 63);
 
 void dataRunAccessTests(const Device& device, Recorder& recorder) {
     const auto& context = device.GetContext();
@@ -20889,6 +20894,17 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && (std::string_view(argv[1]) == "--resource-label-only" || std::string_view(argv[1]) == "--resource-label-bench")) {
             return resourceLabelTests(device, recorder, std::string_view(argv[1]) == "--resource-label-bench") ? 0 : 77;
+        }
+        if (argc >= 2 && (std::string_view(argv[1]) == "--draw-committer-only" || std::string_view(argv[1]) == "--draw-committer-bench")) {
+            Require(argc <= 3, "draw committer benchmark takes one size period");
+            std::size_t period = 63;
+            if (argc == 3) {
+                const std::string_view value(argv[2]);
+                const auto parsed = std::from_chars(value.data(), value.data() + value.size(), period);
+                Require(parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() && period > 0 && period <= 4096, "invalid draw committer size period");
+            }
+            RunDrawCommitterTests(device.GetContext(), recorder, std::string_view(argv[1]) == "--draw-committer-bench", period);
+            return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--draw-descriptors-only") {
             drawDescriptorWriteTests(device, recorder);
