@@ -441,18 +441,22 @@ std::optional<BufferAllocation> BufferPool::Take(std::size_t bytes, VkBufferUsag
     auto& tier = tierFor(capacity, properties);
     const auto largest = (&tier == &deviceTier || &tier == &smallDeviceTier) && !exactSizes() && bytes <= std::numeric_limits<std::size_t>::max() / 2 ? std::max(capacity, bytes * 2) : capacity;
     auto found = tier.free.end();
-    for (auto size = capacity; size <= largest && found == tier.free.end(); size = NextCapacity(size)) found = tier.free.find({size, usage, properties, 0, hostPlaced});
+    for (auto size = capacity; size <= largest && found == tier.free.end(); size = NextCapacity(size)) {
+        found = tier.free.find({size, usage, properties, 0, hostPlaced, bytes});
+        if (found == tier.free.end()) {
+            for (auto candidate = tier.free.begin(); candidate != tier.free.end(); ++candidate) {
+                const auto& key = candidate->first;
+                if (key.bytes == size && key.usage == usage && key.properties == properties && key.memoryType == 0 && key.hostPlaced == hostPlaced && !candidate->second.empty() && (found == tier.free.end() || candidate->second.back().lastUse > found->second.back().lastUse)) found = candidate;
+            }
+        }
+    }
     if (found == tier.free.end() || found->second.empty()) {
         if (!hostPlaced) ++tier.misses;
         return std::nullopt;
     }
     auto& slots = found->second;
-    const auto newest = std::prev(slots.end());
-    auto chosen = newest;
-    for (std::size_t scanned = 1; chosen->allocation.bufferBytes != bytes && scanned < exactSizeScan && chosen != slots.begin(); ++scanned) --chosen;
-    if (chosen->allocation.bufferBytes != bytes) chosen = newest;
-    auto result = chosen->allocation;
-    slots.erase(chosen);
+    auto result = slots.back().allocation;
+    slots.pop_back();
     if (slots.empty()) tier.free.erase(found);
     --tier.slots;
     tier.retainedBytes -= result.allocationBytes;
@@ -617,7 +621,7 @@ void BufferPool::Put(const BufferAllocation& allocation) noexcept {
             evicted.push_back(allocation);
         } else {
             while (tier.slots != 0 && (tier.retainedBytes + allocation.allocationBytes > tier.budget || tier.slots >= maxSlots)) evictOldest(tier, evicted);
-            tier.free[{allocation.bytes, allocation.usage, allocation.properties, 0, allocation.hostPlaced}].push_back({allocation, ++clock, {}});
+            tier.free[{allocation.bytes, allocation.usage, allocation.properties, 0, allocation.hostPlaced, allocation.bufferBytes}].push_back({allocation, ++clock, {}});
             ++tier.slots;
             tier.retainedBytes += allocation.allocationBytes;
             if (allocation.slab) MemoryAccounting::RetainPart(device, allocation.memory, allocation.allocationBytes, true);
