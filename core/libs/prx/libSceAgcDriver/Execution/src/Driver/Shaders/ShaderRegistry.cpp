@@ -64,6 +64,14 @@
 
 namespace AgcDriver::DriverDetail {
 
+namespace {
+thread_local ShaderAbiWork shaderAbiWork;
+}
+
+ShaderAbiWork ShaderAbiWorkCounts() {
+    return shaderAbiWork;
+}
+
 
 std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const std::shared_ptr<const ShaderSnapshot>& retained) {
     const auto drain = [](std::uint64_t first, std::size_t bytes) {
@@ -1853,6 +1861,7 @@ Shader ReadHeader(const ShaderSnapshot& snapshot) {
 }
 
 DecodedShaderState DecodeRegisteredState(const ShaderSnapshot& snapshot, DecodedShaderState state = {{}, InitialContextRegisters(), {{0x24a, 0}, {0x24b, 0}}}) {
+    ++shaderAbiWork.stateDecodes;
     const auto header = ReadHeader(snapshot);
     for (const auto reg : ReadHeaderArray(snapshot, header.sh_registers, header.num_sh_registers)) {
         state.shader.insert_or_assign(reg.offset, reg.value);
@@ -1877,6 +1886,7 @@ std::uint32_t RegisterValue(const Registers& registers, std::uint32_t offset) {
 }
 
 void BuildRegisteredAbiKey(const QueueState& state, const VulkanDevice& device, std::vector<std::uint64_t>& key) {
+    ++shaderAbiWork.keyBuilds;
     key.clear();
     key.reserve(7u + state.shader.size() + state.context.size() + state.userConfig.size());
     key.insert(key.end(), {device.Serial(), ShaderRecompiler::DebugProbeActive(), ShaderRecompiler::RayTracingStrict(), ShaderRecompiler::RayTracingMiss()});
@@ -2745,6 +2755,69 @@ std::vector<PreparedGraphicsStage> PrepareGraphicsStages(const DrawDecode& decod
 
 namespace {
 
+struct ShaderAbiStage {
+    const ShaderSnapshot* snapshot;
+    std::vector<ShaderRegister> overrides;
+};
+
+class ShaderAbiKeyMemo {
+public:
+    struct Key {
+        std::vector<std::uint64_t> words;
+        std::uint32_t primitiveType = 0;
+    };
+
+    template<typename TBuild>
+    const Key& Resolve(const std::shared_ptr<const ShaderRegistry>& current, const VulkanDevice& device, std::span<const ShaderAbiStage> stages, std::span<const ShaderRegister> context, std::span<const ShaderRegister> primitive, TBuild build) {
+        if (registry.owner_before(current) || current.owner_before(registry)) {
+            entries.clear();
+            order.clear();
+            registry = current;
+        }
+        input.clear();
+        input.insert(input.end(), {device.Serial(), ShaderRecompiler::DebugProbeActive(), ShaderRecompiler::RayTracingStrict(), ShaderRecompiler::RayTracingMiss(), stages.size()});
+        for (const auto& stage : stages) {
+            input.push_back(reinterpret_cast<std::uintptr_t>(stage.snapshot));
+            append(stage.overrides);
+        }
+        append(context);
+        append(primitive);
+        if (const auto found = entries.find(input); found != entries.end()) return found->second;
+        Key key;
+        key.primitiveType = build(key.words);
+        if (!std::equal(input.begin(), input.begin() + 4, key.words.begin())) {
+            std::copy_n(key.words.begin(), 4, input.begin());
+            if (const auto found = entries.find(input); found != entries.end()) return found->second;
+        }
+        if (entries.size() == Capacity) {
+            entries.erase(order.front());
+            order.pop_front();
+        }
+        order.push_back(input);
+        return entries.emplace(input, std::move(key)).first->second;
+    }
+
+private:
+    struct Hash {
+        std::size_t operator()(const std::vector<std::uint64_t>& words) const {
+            std::size_t hash = 0xcbf29ce484222325ull;
+            for (const auto word : words) hash = (hash ^ word) * 0x100000001b3ull;
+            return hash;
+        }
+    };
+
+    void append(std::span<const ShaderRegister> registers) {
+        input.push_back(registers.size());
+        for (const auto reg : registers) input.push_back((static_cast<std::uint64_t>(reg.offset) << 32u) | reg.value);
+    }
+
+    static constexpr std::size_t Capacity = 2048;
+    std::weak_ptr<const ShaderRegistry> registry;
+    std::vector<std::uint64_t> input;
+    std::unordered_map<std::vector<std::uint64_t>, Key, Hash> entries;
+    std::deque<std::vector<std::uint64_t>> order;
+};
+
 void BindTitleThread() {
     if (PerformanceTrace::Configured()) PerformanceTrace::BindThread("title", TraceThread::DefaultCapacity / 8);
 }
@@ -2758,10 +2831,10 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
     ShaderPreparationTransaction transaction;
     CheckFailure();
     require(!stages.empty(), "graphics ABI has no shader headers");
-    QueueState state{};
+    std::optional<QueueState> state;
     std::shared_ptr<const ShaderRegistry> registry;
-    std::shared_ptr<const ShaderSnapshot> owner;
-    std::vector<std::shared_ptr<const ShaderSnapshot>> selectedStages;
+    const ShaderSnapshot* owner = nullptr;
+    std::vector<ShaderAbiStage> selectedStages;
     {
         std::lock_guard lock(mutex);
         registry = shaders;
@@ -2772,39 +2845,52 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
         require(registry != nullptr && registry->contains(address), "graphics ABI refers to an unregistered shader");
         const auto selected = RegisteredHeader(*registry, shader);
         require(selected != nullptr, "graphics ABI refers to a replaced shader header");
-        selectedStages.push_back(selected);
-        const auto& snapshot = *selected;
-        require(snapshot.registeredState != nullptr, "registered shader state is missing");
-        const auto registered = DecodeRegisteredState(snapshot, {});
-        registered.shader.ForEach([&](std::uint32_t offset, std::uint32_t value) { state.shader.insert_or_assign(offset, value); });
-        registered.context.ForEach([&](std::uint32_t offset, std::uint32_t value) { state.context.insert_or_assign(offset, value); });
-        registered.userConfig.ForEach([&](std::uint32_t offset, std::uint32_t value) { state.userConfig.insert_or_assign(offset, value); });
-        if (fields.type != snapshot.type) {
+        require(selected->registeredState != nullptr, "registered shader state is missing");
+        auto& stage = selectedStages.emplace_back(ShaderAbiStage{selected.get(), {}});
+        if (fields.type != selected->type) {
             const std::size_t count = fields.num_sh_registers;
             GuestMemory::CheckRange(fields.sh_registers, count * sizeof(ShaderRegister), alignof(ShaderRegister));
-            for (std::size_t index = 0; index < count; ++index) state.shader.insert_or_assign(fields.sh_registers[index].offset, fields.sh_registers[index].value);
+            for (std::size_t index = 0; index < count; ++index) stage.overrides.push_back(fields.sh_registers[index]);
         }
     }
-    for (const auto reg : context) state.context.insert_or_assign(reg.offset, reg.value);
-    for (const auto reg : primitive) state.userConfig.insert_or_assign(reg.offset, reg.value);
+    const auto buildState = [&]() -> QueueState& {
+        if (state) return *state;
+        state.emplace();
+        for (const auto& stage : selectedStages) {
+            const auto registered = DecodeRegisteredState(*stage.snapshot, {});
+            registered.shader.ForEach([&](std::uint32_t offset, std::uint32_t value) { state->shader.insert_or_assign(offset, value); });
+            registered.context.ForEach([&](std::uint32_t offset, std::uint32_t value) { state->context.insert_or_assign(offset, value); });
+            registered.userConfig.ForEach([&](std::uint32_t offset, std::uint32_t value) { state->userConfig.insert_or_assign(offset, value); });
+            for (const auto reg : stage.overrides) state->shader.insert_or_assign(reg.offset, reg.value);
+        }
+        for (const auto reg : context) state->context.insert_or_assign(reg.offset, reg.value);
+        for (const auto reg : primitive) state->userConfig.insert_or_assign(reg.offset, reg.value);
+        return *state;
+    };
     const auto localDevice = device.Load();
     require(localDevice != nullptr, "graphics ABI device is missing");
     for (const auto& selected : selectedStages) {
-        if (!DeferFailedRegistration(*selected) && owner == nullptr) owner = selected;
+        if (!DeferFailedRegistration(*selected.snapshot) && owner == nullptr) owner = selected.snapshot;
     }
     if (owner == nullptr) {
         transaction.Commit();
         return;
     }
     struct GraphicsAbiKeyStorage {};
-    auto& key = HostThreadLocal<std::vector<std::uint64_t>, GraphicsAbiKeyStorage>();
-    BuildRegisteredAbiKey(state, *localDevice, key);
-    const auto primitiveType = state.userConfig.find(0x242u);
+    auto& memo = HostThreadLocal<ShaderAbiKeyMemo, GraphicsAbiKeyStorage>();
+    const auto& memoized = memo.Resolve(registry, *localDevice, selectedStages, context, primitive, [&](auto& key) {
+        const auto& resolved = buildState();
+        BuildRegisteredAbiKey(resolved, *localDevice, key);
+        const auto found = resolved.userConfig.find(0x242u);
+        return found == resolved.userConfig.end() ? 0u : found->second;
+    });
+    const auto& key = memoized.words;
+    const auto primitiveType = memoized.primitiveType;
     const auto resolveStages = [&](const std::vector<std::weak_ptr<const ShaderSnapshot>>& stages) {
         for (const auto& stage : stages) {
             const auto snapshot = stage.lock();
             require(snapshot != nullptr, "prepared graphics ABI lost a registered stage");
-            if (snapshot->type != 1) ResolvePreparedGraphics(*snapshot, {}, primitiveType == state.userConfig.end() ? 0u : primitiveType->second, localDevice->Target(), true);
+            if (snapshot->type != 1) ResolvePreparedGraphics(*snapshot, {}, primitiveType, localDevice->Target(), true);
         }
         transaction.Commit();
     };
@@ -2821,10 +2907,10 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
     }
     DrawDecode decoded{};
     try {
-        decoded.state.stages = Graphics::DecodeShaderStages(state, VertexWorkgroupRequired(state, *registry));
-        DecodeGraphicsPrograms(decoded, state, *registry, true, false);
+        decoded.state.stages = Graphics::DecodeShaderStages(buildState(), VertexWorkgroupRequired(buildState(), *registry));
+        DecodeGraphicsPrograms(decoded, buildState(), *registry, true, false);
     } catch (const std::exception& error) {
-        for (const auto& selected : selectedStages) DeferPipelineStage(transaction.Edit(*selected), *selected, error.what());
+        for (const auto& selected : selectedStages) DeferPipelineStage(transaction.Edit(*selected.snapshot), *selected.snapshot, error.what());
         transaction.Commit();
         return;
     }
@@ -2842,7 +2928,7 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
     }
     for (const auto& stage : prepared) {
         if (stage.snapshot->type == 1) continue;
-        ResolvePreparedGraphics(*stage.snapshot, {}, primitiveType == state.userConfig.end() ? 0u : primitiveType->second, localDevice->Target(), true);
+        ResolvePreparedGraphics(*stage.snapshot, {}, primitiveType, localDevice->Target(), true);
     }
     PreparedShaderState::GraphicsAbi abi{key, registry, {}};
     for (const auto& stage : prepared) abi.stages.push_back(stage.snapshot);
@@ -2936,12 +3022,17 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
     const auto snapshot = RegisteredHeader(*registry, shader);
     require(snapshot != nullptr, "static ABI refers to a replaced shader header");
     require(snapshot->registeredState != nullptr, "registered shader state is missing");
-    QueueState state{};
-    state.shader = snapshot->registeredState->shader.Expand();
-    state.context = snapshot->registeredState->context.Expand();
-    state.userConfig = snapshot->registeredState->userConfig.Expand();
-    for (const auto reg : context) state.context[reg.offset] = reg.value;
-    for (const auto reg : primitive) state.userConfig[reg.offset] = reg.value;
+    std::optional<QueueState> state;
+    const auto buildState = [&]() -> QueueState& {
+        if (state) return *state;
+        state.emplace();
+        state->shader = snapshot->registeredState->shader.Expand();
+        state->context = snapshot->registeredState->context.Expand();
+        state->userConfig = snapshot->registeredState->userConfig.Expand();
+        for (const auto reg : context) state->context[reg.offset] = reg.value;
+        for (const auto reg : primitive) state->userConfig[reg.offset] = reg.value;
+        return *state;
+    };
     const auto localDevice = device.Load();
     require(localDevice != nullptr, "shader registration device is missing");
     if (DeferFailedRegistration(*snapshot)) {
@@ -2949,8 +3040,12 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
         return;
     }
     struct RegisteredAbiKeyStorage {};
-    auto& key = HostThreadLocal<std::vector<std::uint64_t>, RegisteredAbiKeyStorage>();
-    BuildRegisteredAbiKey(state, *localDevice, key);
+    auto& memo = HostThreadLocal<ShaderAbiKeyMemo, RegisteredAbiKeyStorage>();
+    const std::array<ShaderAbiStage, 1> selected{{{snapshot.get(), {}}}};
+    const auto& key = memo.Resolve(registry, *localDevice, selected, context, primitive, [&](auto& words) {
+        BuildRegisteredAbiKey(buildState(), *localDevice, words);
+        return 0u;
+    }).words;
     if (LazyShaderPreparation() || AsyncRegistrationPrepare()) {
         if (CommittedAbi(*snapshot, key) && !transaction.Tracks(*snapshot)) {
             transaction.Commit();
@@ -2964,7 +3059,7 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
         std::optional<std::string> invalid;
         std::unique_ptr<RegisteredPreparation> plan;
         try {
-            plan = PlanRegistered(*snapshot, *localDevice, state, false);
+            plan = PlanRegistered(*snapshot, *localDevice, buildState(), false);
         } catch (const std::exception& error) {
             invalid = error.what();
         }
@@ -2990,7 +3085,7 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
     std::optional<std::string> deferral;
     const auto prepare = [&] {
         try {
-            const auto plan = PlanRegistered(*snapshot, *localDevice, state, false);
+            const auto plan = PlanRegistered(*snapshot, *localDevice, buildState(), false);
             if (plan == nullptr) return std::vector<PreparedShaders::Entry>{};
             plan->prebuildDevice = localDevice;
             return PrepareRegistered(*plan);
