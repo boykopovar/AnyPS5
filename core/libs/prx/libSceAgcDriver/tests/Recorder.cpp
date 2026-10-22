@@ -18072,6 +18072,46 @@ int pipelineStoreMemoryBench(const Device& device, std::uint32_t count) {
     }
     return 0;
 }
+bool resourceLabelTests(const Device& device, Recorder& recorder, bool benchmark) {
+    auto context = device.GetContext();
+    Buffer buffer(context, 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    struct Complete {
+        Recorder& recorder;
+        ~Complete() { recorder.Sync(); }
+    } complete{recorder};
+    const auto address = reinterpret_cast<std::uint64_t>(buffer.Bytes().data());
+    recorder.Sync();
+    const auto submissions = recorder.Submissions();
+    std::uint64_t falseWaits = 0;
+    const auto count = benchmark ? 64u : 2u;
+    const auto begin = std::chrono::steady_clock::now();
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint32_t value = i + 43;
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(recorder.Commands(), buffer.Handle(), 0, 4, value);
+        recorder.NoteLabel(address, std::as_bytes(std::span(&value, 1)), i + 1, 0);
+        auto completed = std::make_shared<bool>(false);
+        Require(recorder.AfterRecordedWork([completed] { *completed = true; }), "the unrelated host completion was not queued");
+        Require(recorder.PendingLabelIn(address, 4) && !recorder.CompletionLabelIn(address, 4), "an ordinary GPU label became a CPU completion store");
+        const bool waited = CompletePendingCpuWrites(context, address, 4);
+        falseWaits += waited;
+        if (!benchmark) Require(!waited && !*completed, "an unrelated host completion forced a wait for an ordinary GPU label");
+        const auto commands = recorder.Commands();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        const VkBufferCopy copy{0, 4, 4};
+        context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, buffer.Handle(), buffer.Handle(), 1, &copy);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        recorder.Sync();
+        buffer.Invalidate();
+        std::array<std::uint32_t, 2> words{};
+        std::memcpy(words.data(), buffer.Bytes().data(), sizeof(words));
+        Require(*completed && words[0] == value && words[1] == value, "the GPU-ordered consumer lost its value or host completion");
+    }
+    const auto elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count();
+    std::cout << "label-bench cases=" << count << " us/case=" << elapsed / count << " submits=" << recorder.Submissions() - submissions << " false_waits=" << falseWaits << '\n';
+    if (!benchmark) Require(recorder.Submissions() - submissions == count, "resource acquisition split an ordered GPU label and its consumer into separate batches");
+    return true;
+}
+
 
 void pipelineCacheTests(const Device& device, bool benchmark) {
     std::thread establishThreadedProcess([] {});
@@ -20795,6 +20835,9 @@ int main(int argc, char** argv) {
             msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::EliminateFastClear);
             metadataPassOverMultisampleMemoryTests(device, recorder);
             return 0;
+        }
+        if (argc == 2 && (std::string_view(argv[1]) == "--resource-label-only" || std::string_view(argv[1]) == "--resource-label-bench")) {
+            return resourceLabelTests(device, recorder, std::string_view(argv[1]) == "--resource-label-bench") ? 0 : 77;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--draw-descriptors-only") {
             drawDescriptorWriteTests(device, recorder);
