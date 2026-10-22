@@ -14,7 +14,7 @@
 #include <algorithm>
 #include <utility>
 #include <vector>
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -440,7 +440,7 @@ void RunVanishedPageReadTests() {
 }
 
 void RunPageBlockTests() {
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     namespace GuestMemory = AgcDriver::GuestMemory;
     using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
     if (!GuestArena::GuestArenaAvailable_nid_postfix()) return;
