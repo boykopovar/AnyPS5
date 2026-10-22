@@ -1120,4 +1120,20 @@ void RunTextureTilingTests() {
         cube.dimension = TextureDimension::kCube;
         reject([&] { static_cast<void>(ArrayLayerWindow(cube, 2048)); }, "not a 1D or 2D array");
     }
+    {
+        const auto blockBytes = 65536ull;
+        for (const auto [width, height] : std::vector<std::pair<std::uint32_t, std::uint32_t>>{{1, 1}, {127, 127}, {128, 128}, {129, 128}, {128, 129}, {640, 360}, {1280, 720}, {1920, 1080}, {3840, 2160}, {16384, 16384}}) {
+            GuestTextureResource depth{};
+            depth.width = width;
+            depth.height = height;
+            depth.mipCount = 1;
+            depth.allocatedMipCount = 1;
+            depth.tileMode = TextureTileMode::kZ64KBX;
+            depth.dimension = TextureDimension::k2D;
+            depth.format = 22;
+            const auto expected = ((width + 127ull) / 128ull) * ((height + 127ull) / 128ull) * blockBytes;
+            const auto geometry = DescribeSurface(depth);
+            Require(geometry.guestBytes == expected && geometry.layerBytes == expected && geometry.layers == 1u, "a single-mip Z64KBX 32-bit surface must span whole 64 KiB blocks of 128x128 elements");
+        }
+    }
 }
