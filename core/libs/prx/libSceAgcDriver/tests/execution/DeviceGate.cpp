@@ -204,6 +204,30 @@ void PointerSwitchesUnderReaders() {
     Require(!broken.load(), "a reader saw a device that was never stored");
 }
 
+void ConcurrentAssignmentsAgree() {
+    for (int round = 0; round < 200; ++round) {
+        DevicePointer pointer;
+        auto* first = reinterpret_cast<VulkanDevice*>(0x1000);
+        auto* second = reinterpret_cast<VulkanDevice*>(0x2000);
+        const auto a = std::shared_ptr<VulkanDevice>(std::shared_ptr<void>(new int(0)), first);
+        const auto b = std::shared_ptr<VulkanDevice>(std::shared_ptr<void>(new int(0)), second);
+        std::atomic<bool> go{false};
+        std::thread one([&] {
+            while (!go.load()) {}
+            for (int index = 0; index < 50; ++index) pointer = a;
+        });
+        std::thread two([&] {
+            while (!go.load()) {}
+            for (int index = 0; index < 50; ++index) pointer = b;
+        });
+        go.store(true);
+        one.join();
+        two.join();
+        Require(pointer.Load().get() == pointer.operator->(), "concurrent assignments left the arrow and Load on different devices");
+        Require(static_cast<bool>(pointer) && !(pointer == nullptr), "concurrent assignments left no device");
+    }
+}
+
 }
 
 int main() {
@@ -215,6 +239,7 @@ int main() {
         StressKeepsExclusion();
         PointerAgrees();
         PointerSwitchesUnderReaders();
+        ConcurrentAssignmentsAgree();
         std::cout << "The device gate and pointer kept their exclusion and visibility rules\n";
         return 0;
     } catch (const std::exception& error) {
