@@ -28,14 +28,18 @@ namespace {
 
 constexpr std::uint64_t KeyBytes = 256;
 
-// Whether every key in [keys, keys + count) equals `first`. Eight keys per compare: the scan runs
-// on every texture and storage validation, and an all-0xff (uncompressed) surface's keys are read
-// to the end each time (132 KiB for a 4K RGBA8 target). APS5_NO_DCC_WORD_SCAN=1 restores the byte loop.
 bool AllKeysEqual(const std::uint8_t* keys, std::size_t count, std::uint8_t first) {
     static const bool byteScan = std::getenv("APS5_NO_DCC_WORD_SCAN") != nullptr;
     if (byteScan) return std::all_of(keys, keys + count, [&](std::uint8_t key) { return key == first; });
     const std::uint64_t pattern = 0x0101010101010101ull * first;
     std::size_t i = 0;
+    for (; i + 64 <= count; i += 64) {
+        std::uint64_t words[8];
+        std::memcpy(words, keys + i, sizeof(words));
+        std::uint64_t differing = 0;
+        for (const auto word : words) differing |= word ^ pattern;
+        if (differing != 0) return false;
+    }
     for (; i + 8 <= count; i += 8) {
         std::uint64_t word;
         std::memcpy(&word, keys + i, sizeof(word));
