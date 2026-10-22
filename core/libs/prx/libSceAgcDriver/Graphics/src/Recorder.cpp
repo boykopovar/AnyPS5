@@ -1511,6 +1511,8 @@ Recorder::~Recorder() {
     spare.clear();
     for (const auto pool : sparePools) context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(context.device, pool, nullptr);
     sparePools.clear();
+    for (const auto pool : breakdownPools) context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(context.device, pool, nullptr);
+    breakdownPools.clear();
     // Sync() above waited for every batch, so no submission still signals the timeline.
     if (timeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroySemaphore>("vkDestroySemaphore")(context.device, timeline, nullptr);
     timeline = VK_NULL_HANDLE;
@@ -2315,6 +2317,21 @@ void Recorder::ensureOpen() {
         // The whole-batch range: its start stamp waits for the previous batches like any
         // bottom-of-pipe stamp, so it marks when this batch's execution began.
         if (BatchStampsEnabled()) open->batchTiming = beginTiming(BatchTimingKey);
+        if (GpuBreakdownLevel() != 0) {
+            if (breakdownPools.empty()) {
+                VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                info.queryCount = BreakdownMarkCapacity;
+                VkQueryPool pool = VK_NULL_HANDLE;
+                if (context.Function<PFN_vkCreateQueryPool>("vkCreateQueryPool")(context.device, &info, nullptr, &pool) == VK_SUCCESS) breakdownPools.push_back(pool);
+            }
+            if (!breakdownPools.empty()) {
+                open->breakdownQueries = breakdownPools.back();
+                breakdownPools.pop_back();
+                function(cmdResetQueryPool, "vkCmdResetQueryPool")(open->commands, open->breakdownQueries, 0, BreakdownMarkCapacity);
+                breakdownMark(BreakdownHead, 0, nullptr);
+            }
+        }
     }
 }
 
@@ -2745,6 +2762,7 @@ void Recorder::AddGpuTiming(CommandClass which, double nanoseconds, std::uint64_
 }
 
 std::uint32_t Recorder::BeginGpuTiming(std::uint64_t key) {
+    if (GpuBreakdownLevel() != 0) return breakdownBegin(key, __builtin_return_address(0));
     if (!GpuTimingEnabled()) return NoTiming;
     ensureOpen();
     if (open->queries == VK_NULL_HANDLE && open->renderPass.open) return NoTiming;
@@ -2789,6 +2807,7 @@ std::uint32_t Recorder::BeginInPassGpuTiming(std::uint64_t key) {
 }
 
 std::uint32_t Recorder::beginTiming(std::uint64_t key) {
+    if (key != BatchTimingKey && GpuBreakdownLevel() != 0) return breakdownBegin(key, __builtin_return_address(0));
     const bool full = GpuTimingEnabled();
     if (!full && !(key == BatchTimingKey && BatchStampsEnabled())) return NoTiming;
     const auto commands = open->commands;
@@ -2822,6 +2841,14 @@ std::uint32_t Recorder::beginTiming(std::uint64_t key) {
 }
 
 void Recorder::EndGpuTiming(std::uint32_t index, std::uint64_t bytes) {
+    if (index != NoTiming && index >= BreakdownIndexBase) {
+        const auto mark = index - BreakdownIndexBase;
+        if (open != nullptr && mark < open->breakdownMarks.size() && open->breakdownMarks[mark].kind == BreakdownPass) {
+            breakdownMark(BreakdownAfter, ClassKey(CommandClass::Draw), nullptr);
+            open->breakdownOpenPass = NoTiming;
+        }
+        return;
+    }
     if (index == NoTiming || open == nullptr || open->queries == VK_NULL_HANDLE) return;
     if (index < open->timedBytes.size()) open->timedBytes[index] += bytes;
     context.Function<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(open->commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, open->queries, index * 2 + 1);
@@ -3680,6 +3707,243 @@ void Recorder::readGpuTiming(Batch& batch) {
     timingBatches = 0;
     lock.unlock();
     reportBarriers();
+}
+
+namespace {
+
+struct BreakdownTotals {
+    double ms = 0;
+    std::uint64_t count = 0;
+    std::uint64_t draws = 0;
+    std::uint64_t restarts = 0;
+    bool pass = false;
+    std::map<std::string, std::uint64_t> next;
+};
+
+struct BreakdownSubmit {
+    double ms = 0;
+    std::uint64_t count = 0;
+};
+
+std::mutex breakdownMutex;
+std::unordered_map<std::string, BreakdownTotals> breakdownTotals;
+std::map<std::uint64_t, BreakdownSubmit> breakdownSubmits;
+double breakdownSpanMs = 0;
+double breakdownMarkedMs = 0;
+double breakdownPassMs = 0;
+std::uint64_t breakdownBatches = 0;
+std::uint64_t breakdownMarkCount = 0;
+std::uint64_t breakdownPassCount = 0;
+std::uint64_t breakdownDrawCount = 0;
+std::uint64_t breakdownRestartCount = 0;
+std::uint64_t breakdownWindowPresents = 0;
+bool breakdownWindowOpen = false;
+std::chrono::steady_clock::time_point breakdownWindowStart{};
+std::atomic<std::uint64_t> breakdownDropped{0};
+std::atomic<std::uint64_t> breakdownUnread{0};
+
+unsigned long long breakdownSiteOffset(const void* site) {
+    return static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(site));
+}
+
+std::string breakdownComposition(std::span<const std::uint64_t> contents) {
+    std::vector<std::string> names;
+    for (const auto key : contents) {
+        if (key == Recorder::ClassKey(Recorder::CommandClass::DispatchLeading) || key == Recorder::ClassKey(Recorder::CommandClass::DispatchTrailing) || key == Recorder::ClassKey(Recorder::CommandClass::IndirectArguments)) continue;
+        const bool named = key >= Recorder::ClassKey(Recorder::CommandClass::DispatchLeading) && key < Recorder::ClassKey(Recorder::CommandClass::Count);
+        auto name = named ? Recorder::BreakdownKeyName(key, nullptr) : std::string("program");
+        if (std::find(names.begin(), names.end(), name) == names.end()) names.push_back(std::move(name));
+    }
+    std::string text;
+    for (const auto& name : names) {
+        if (!text.empty()) text += "+";
+        text += name;
+    }
+    return text;
+}
+
+void reportBreakdown(std::chrono::steady_clock::time_point now) {
+    const auto presents = Recorder::Presents() - breakdownWindowPresents;
+    const double seconds = std::chrono::duration<double>(now - breakdownWindowStart).count();
+    AgcDriver::ProfilePrint_nid_no_patch("[gpubreakdown] sites are code addresses; Recorder::GpuBreakdownLevel is at 0x%llx\n", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(&Recorder::GpuBreakdownLevel)));
+    const double perPresent = presents != 0 ? 1.0 / static_cast<double>(presents) : 0.0;
+    AgcDriver::ProfilePrint_nid_no_patch("[gpubreakdown] %.1f s, %llu presents: %llu batches (%.1f per present), batch spans %.2f ms per present; %.1f marks per present (%llu dropped at the %u cap, %llu batches unread); marked %.2f ms per present: %.1f passes %.2f ms (%.1f draws, %.1f passes on the previous pass's attachments), outside passes %.2f ms\n", seconds, static_cast<unsigned long long>(presents), static_cast<unsigned long long>(breakdownBatches), static_cast<double>(breakdownBatches) * perPresent, breakdownSpanMs * perPresent, static_cast<double>(breakdownMarkCount) * perPresent, static_cast<unsigned long long>(breakdownDropped.exchange(0, std::memory_order_relaxed)), Recorder::BreakdownMarkCapacity, static_cast<unsigned long long>(breakdownUnread.exchange(0, std::memory_order_relaxed)), breakdownMarkedMs * perPresent, static_cast<double>(breakdownPassCount) * perPresent, breakdownPassMs * perPresent, static_cast<double>(breakdownDrawCount) * perPresent, static_cast<double>(breakdownRestartCount) * perPresent, (breakdownMarkedMs - breakdownPassMs) * perPresent);
+    std::vector<std::pair<const std::string*, const BreakdownTotals*>> hot;
+    hot.reserve(breakdownTotals.size());
+    for (const auto& [label, totals] : breakdownTotals) hot.emplace_back(&label, &totals);
+    std::sort(hot.begin(), hot.end(), [](const auto& a, const auto& b) { return a.second->ms > b.second->ms; });
+    for (std::size_t i = 0; i < hot.size() && i < 40; ++i) {
+        const auto& totals = *hot[i].second;
+        std::string next;
+        std::vector<std::pair<std::string, std::uint64_t>> reasons(totals.next.begin(), totals.next.end());
+        std::sort(reasons.begin(), reasons.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        for (std::size_t r = 0; r < reasons.size() && r < 4; ++r) next += " " + reasons[r].first + " " + std::to_string(reasons[r].second);
+        AgcDriver::ProfilePrint_nid_no_patch("[gpubreakdown] #%zu %s %.3f ms per present, %.2f per present, %.4f ms each, %.1f draws each, %.2f restarts per present, ended by:%s | %s\n", i + 1, totals.pass ? "pass" : "work", totals.ms * perPresent, static_cast<double>(totals.count) * perPresent, totals.count != 0 ? totals.ms / static_cast<double>(totals.count) : 0.0, totals.count != 0 ? static_cast<double>(totals.draws) / static_cast<double>(totals.count) : 0.0, static_cast<double>(totals.restarts) * perPresent, next.empty() ? " -" : next.c_str(), hot[i].first->c_str());
+    }
+    std::vector<std::pair<std::uint64_t, BreakdownSubmit>> submits(breakdownSubmits.begin(), breakdownSubmits.end());
+    std::sort(submits.begin(), submits.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+    std::string sites;
+    for (std::size_t i = 0; i < submits.size() && i < 8; ++i) {
+        char text[128];
+        std::snprintf(text, sizeof(text), " 0x%llx %.2f ms in %.1f", static_cast<unsigned long long>(submits[i].first), submits[i].second.ms * perPresent, static_cast<double>(submits[i].second.count) * perPresent);
+        sites += text;
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[gpubreakdown] batch spans by submit site, per present:%s\n", sites.c_str());
+    breakdownTotals.clear();
+    breakdownSubmits.clear();
+    breakdownSpanMs = breakdownMarkedMs = breakdownPassMs = 0;
+    breakdownBatches = breakdownMarkCount = breakdownPassCount = breakdownDrawCount = breakdownRestartCount = 0;
+    breakdownWindowPresents = Recorder::Presents();
+    breakdownWindowStart = now;
+}
+
+}
+
+int Recorder::GpuBreakdownLevel() {
+    static const int level = [] {
+        const char* text = std::getenv("APS5_GPU_BREAKDOWN");
+        if (text == nullptr) return 0;
+        const std::string value(text);
+        Require(value == "1" || value == "2", "APS5_GPU_BREAKDOWN takes 1 (render passes) or 2 (every timed command)");
+        Require(std::getenv("APS5_PROFILE_GPU") == nullptr, "APS5_GPU_BREAKDOWN and APS5_PROFILE_GPU both write timestamps into the batches; set one of them");
+        return value == "1" ? 1 : 2;
+    }();
+    return level;
+}
+
+std::string Recorder::BreakdownKeyName(std::uint64_t key, const void* site) {
+    char text[96];
+    if (key >= ClassKey(CommandClass::DispatchLeading) && key < ClassKey(CommandClass::Count)) std::snprintf(text, sizeof(text), "%s", CommandClassNames[key - ClassKey(CommandClass::DispatchLeading)]);
+    else if (key == BatchTimingKey) std::snprintf(text, sizeof(text), "batch");
+    else std::snprintf(text, sizeof(text), "program 0x%llx", static_cast<unsigned long long>(key));
+    std::string name(text);
+    if (site != nullptr) {
+        std::snprintf(text, sizeof(text), "@0x%llx", breakdownSiteOffset(site));
+        name += text;
+    }
+    return name;
+}
+
+std::vector<Recorder::BreakdownSegment> Recorder::BreakdownSegments(std::span<const BreakdownMark> marks, std::span<const std::uint64_t> stamps, double period) {
+    Require(marks.size() == stamps.size(), "every breakdown mark needs its timestamp");
+    std::vector<BreakdownSegment> segments;
+    std::uint64_t previousViews = 0;
+    for (std::size_t i = 0; i + 1 < marks.size(); ++i) {
+        const auto& mark = marks[i];
+        if (mark.kind == BreakdownTail) continue;
+        BreakdownSegment segment;
+        segment.ms = stamps[i + 1] > stamps[i] ? static_cast<double>(stamps[i + 1] - stamps[i]) * period / 1e6 : 0.0;
+        const auto composition = breakdownComposition(mark.contents);
+        if (mark.kind == BreakdownPass) {
+            segment.pass = true;
+            segment.draws = mark.draws;
+            segment.label = !mark.label.empty() ? mark.label : "pass " + BreakdownKeyName(mark.key, mark.site);
+            segment.restart = mark.views != 0 && mark.views == previousViews;
+            previousViews = mark.views;
+            if (marks[i + 1].kind != BreakdownAfter) segment.next = "unmarked";
+            else if (!marks[i + 1].contents.empty()) segment.next = BreakdownKeyName(marks[i + 1].contents.front(), nullptr);
+            else if (i + 2 >= marks.size()) segment.next = "unmarked";
+            else if (marks[i + 2].kind == BreakdownPass) segment.next = "pass";
+            else if (marks[i + 2].kind == BreakdownItem) segment.next = BreakdownKeyName(marks[i + 2].key, nullptr);
+            else if (marks[i + 2].kind == BreakdownTail) segment.next = "submit";
+            else segment.next = "unmarked";
+        } else if (mark.kind == BreakdownAfter) {
+            segment.label = composition.empty() ? "after pass: untimed" : "after pass: " + composition;
+        } else if (mark.kind == BreakdownItem) {
+            segment.label = BreakdownKeyName(mark.key, mark.site);
+            if (!composition.empty()) segment.label += " with " + composition;
+        } else {
+            segment.label = composition.empty() ? "batch head: untimed" : "batch head: " + composition;
+        }
+        segments.push_back(std::move(segment));
+    }
+    return segments;
+}
+
+void Recorder::NoteBreakdownPass(std::string signature, std::uint64_t views) {
+    if (open == nullptr || open->breakdownOpenPass >= open->breakdownMarks.size()) return;
+    auto& mark = open->breakdownMarks[open->breakdownOpenPass];
+    mark.label = std::move(signature);
+    mark.views = views;
+}
+
+void Recorder::CountBreakdownDraw() {
+    if (open == nullptr || open->breakdownOpenPass >= open->breakdownMarks.size()) return;
+    ++open->breakdownMarks[open->breakdownOpenPass].draws;
+}
+
+std::uint32_t Recorder::breakdownBegin(std::uint64_t key, const void* site) {
+    if (open == nullptr) return NoTiming;
+    const bool pass = key == ClassKey(CommandClass::Draw);
+    const bool barrierOnly = key == ClassKey(CommandClass::DispatchLeading) || key == ClassKey(CommandClass::DispatchTrailing) || key == ClassKey(CommandClass::IndirectArguments);
+    const bool marked = !open->renderPass.open && open->breakdownQueries != VK_NULL_HANDLE && open->breakdownMarks.size() < BreakdownMarkCapacity && (pass || (GpuBreakdownLevel() == 2 && !barrierOnly));
+    if (!marked) {
+        if (!open->breakdownMarks.empty()) open->breakdownMarks.back().contents.push_back(key);
+        if ((pass || GpuBreakdownLevel() == 2) && !barrierOnly && !open->renderPass.open && open->breakdownMarks.size() >= BreakdownMarkCapacity) breakdownDropped.fetch_add(1, std::memory_order_relaxed);
+        return NoTiming;
+    }
+    const auto index = static_cast<std::uint32_t>(open->breakdownMarks.size());
+    breakdownMark(pass ? BreakdownPass : BreakdownItem, key, site);
+    if (pass) open->breakdownOpenPass = index;
+    return BreakdownIndexBase + index;
+}
+
+void Recorder::breakdownMark(std::uint8_t kind, std::uint64_t key, const void* site) {
+    if (open == nullptr || open->breakdownQueries == VK_NULL_HANDLE) return;
+    if (open->breakdownMarks.size() >= BreakdownMarkCapacity) {
+        breakdownDropped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const auto index = static_cast<std::uint32_t>(open->breakdownMarks.size());
+    context.Function<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(open->commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, open->breakdownQueries, index);
+    BreakdownMark mark;
+    mark.kind = kind;
+    mark.key = key;
+    mark.site = site;
+    open->breakdownMarks.push_back(std::move(mark));
+}
+
+void Recorder::readBreakdown(Batch& batch) {
+    if (batch.breakdownQueries == VK_NULL_HANDLE || !batch.submitted || batch.breakdownMarks.size() < 2) return;
+    std::vector<std::uint64_t> stamps(batch.breakdownMarks.size());
+    const auto result = context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, batch.breakdownQueries, 0, static_cast<std::uint32_t>(stamps.size()), stamps.size() * sizeof(std::uint64_t), stamps.data(), sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT);
+    if (result != VK_SUCCESS) {
+        breakdownUnread.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const auto segments = BreakdownSegments(batch.breakdownMarks, stamps, context.limits.timestampPeriod);
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard lock(breakdownMutex);
+    if (!breakdownWindowOpen) {
+        breakdownWindowOpen = true;
+        breakdownWindowStart = now;
+        breakdownWindowPresents = Presents();
+    }
+    const double spanMs = batch.gpuEndNs > batch.gpuStartNs ? (batch.gpuEndNs - batch.gpuStartNs) / 1e6 : 0.0;
+    breakdownSpanMs += spanMs;
+    ++breakdownBatches;
+    breakdownMarkCount += batch.breakdownMarks.size();
+    auto& submit = breakdownSubmits[batch.submitSite != nullptr ? breakdownSiteOffset(batch.submitSite) : 0];
+    submit.ms += spanMs;
+    ++submit.count;
+    for (const auto& segment : segments) {
+        auto& totals = breakdownTotals[segment.label];
+        totals.ms += segment.ms;
+        ++totals.count;
+        totals.draws += segment.draws;
+        totals.pass = segment.pass;
+        breakdownMarkedMs += segment.ms;
+        if (!segment.pass) continue;
+        if (segment.restart) {
+            ++totals.restarts;
+            ++breakdownRestartCount;
+        }
+        ++totals.next[segment.next];
+        breakdownPassMs += segment.ms;
+        ++breakdownPassCount;
+        breakdownDrawCount += segment.draws;
+    }
+    if (now - breakdownWindowStart >= std::chrono::seconds(10)) reportBreakdown(now);
 }
 
 bool Recorder::FlipReadCheck() {
@@ -4981,6 +5245,10 @@ void Recorder::Submit() {
         recordBarrier(open->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         CountBarriers(CommandClass::Draw);
     }
+    if (GpuBreakdownLevel() != 0) {
+        breakdownMark(BreakdownTail, 0, nullptr);
+        open->submitSite = __builtin_return_address(0);
+    }
     EndGpuTiming(open->batchTiming);
     if (!GpuTimingEnabled()) reportBarriers();
     if (FlipReadCheck()) {
@@ -5550,6 +5818,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
         }
     }
     readGpuTiming(*batch);
+    readBreakdown(*batch);
     readSamples(*batch);
     if (batch->serial != 0) {
         std::lock_guard ringLock(completedMutex);
@@ -5672,6 +5941,16 @@ void Recorder::removeLabels(Batch& batch) {
 }
 
 void Recorder::release(Batch& batch) noexcept {
+    if (batch.breakdownQueries != VK_NULL_HANDLE) {
+        try {
+            breakdownPools.push_back(batch.breakdownQueries);
+        } catch (...) {
+            context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(context.device, batch.breakdownQueries, nullptr);
+        }
+        batch.breakdownQueries = VK_NULL_HANDLE;
+    }
+    batch.breakdownMarks.clear();
+    batch.breakdownOpenPass = NoTiming;
     if (batch.queries != VK_NULL_HANDLE) {
         if (sparePools.size() < 64) {
             try {

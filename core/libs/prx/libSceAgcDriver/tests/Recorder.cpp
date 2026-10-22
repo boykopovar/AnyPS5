@@ -2113,6 +2113,73 @@ int gpuTimingCompletionTests(const Device& device, bool incomplete) {
     return 0;
 }
 
+void gpuBreakdownSegmentTests() {
+    using Mark = Recorder::BreakdownMark;
+    const auto mark = [](std::uint8_t kind, std::uint64_t key, std::string label = {}, std::uint64_t views = 0, std::uint32_t draws = 0, std::vector<std::uint64_t> contents = {}) {
+        Mark value;
+        value.kind = kind;
+        value.key = key;
+        value.label = std::move(label);
+        value.views = views;
+        value.draws = draws;
+        value.contents = std::move(contents);
+        return value;
+    };
+    const auto draw = Recorder::ClassKey(Recorder::CommandClass::Draw);
+    const auto fill = Recorder::ClassKey(Recorder::CommandClass::Fill);
+    const auto copy = Recorder::ClassKey(Recorder::CommandClass::Copy);
+    const std::vector<Mark> marks{mark(Recorder::BreakdownHead, 0), mark(Recorder::BreakdownPass, draw, "target A", 7, 3), mark(Recorder::BreakdownAfter, draw), mark(Recorder::BreakdownItem, fill), mark(Recorder::BreakdownPass, draw, "target A", 7, 1), mark(Recorder::BreakdownAfter, draw, {}, 0, 0, {copy, copy}), mark(Recorder::BreakdownPass, draw, "target B", 9, 2), mark(Recorder::BreakdownAfter, draw), mark(Recorder::BreakdownTail, 0)};
+    const std::vector<std::uint64_t> stamps{1000, 1100, 2100, 2150, 2300, 2800, 2900, 4900, 4950};
+    const auto segments = Recorder::BreakdownSegments(marks, stamps, 2.0);
+    Require(segments.size() == 8, "breakdown: every mark but the tail opens a segment");
+    const auto approx = [](double value, double expected) { return value > expected - 1e-9 && value < expected + 1e-9; };
+    Require(!segments[0].pass && segments[0].label == "batch head: untimed" && approx(segments[0].ms, 0.0002), "breakdown: the batch head runs to the first pass");
+    Require(segments[1].pass && segments[1].label == "target A" && segments[1].draws == 3 && approx(segments[1].ms, 0.002) && !segments[1].restart && segments[1].next == "fill", "breakdown: a pass takes the time to its end mark, its draws and the command after it");
+    Require(!segments[2].pass && segments[2].label == "after pass: untimed" && approx(segments[2].ms, 0.0001), "breakdown: the untimed work after a pass is its own segment");
+    Require(!segments[3].pass && segments[3].label == "fill" && approx(segments[3].ms, 0.0003), "breakdown: a timed command runs to the next mark");
+    Require(segments[4].pass && segments[4].restart && segments[4].draws == 1 && segments[4].next == "copy", "breakdown: a pass on the previous pass's attachments is a restart, ended by the first command after it");
+    Require(segments[5].label == "after pass: copy", "breakdown: the commands between passes name the segment");
+    Require(segments[6].pass && !segments[6].restart && segments[6].next == "submit" && approx(segments[6].ms, 0.004), "breakdown: other attachments are no restart and a pass before the tail ends at the submit");
+    const std::vector<std::uint64_t> backwards{1000, 900, 2100, 2150, 2300, 2800, 2900, 4900, 4950};
+    Require(Recorder::BreakdownSegments(marks, backwards, 1.0)[0].ms == 0.0, "breakdown: a stamp before the previous one gives an empty segment");
+    bool refused = false;
+    try {
+        static_cast<void>(Recorder::BreakdownSegments(marks, std::span(stamps).first(3), 1.0));
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    Require(refused, "breakdown: marks without their timestamps are refused");
+    Require(Recorder::BreakdownKeyName(0x1234, nullptr) == "program 0x1234" && Recorder::BreakdownKeyName(copy, nullptr) == "copy", "breakdown: keys are named by class or program");
+}
+
+int gpuBreakdownRecordTests(const Device& device) {
+    gpuBreakdownSegmentTests();
+    if (!device.Timestamps()) {
+        std::cout << "skipped, queue timestamp queries unavailable\n";
+        return 77;
+    }
+    Require(Recorder::GpuBreakdownLevel() == 2, "the GPU breakdown recording test requires APS5_GPU_BREAKDOWN=2");
+    std::unique_lock gpu(GpuMutex());
+    int completed = 0;
+    Recorder recorder(device.GetContext());
+    recorder.Activate();
+    for (int round = 0; round < 3; ++round) {
+        static_cast<void>(recorder.Commands());
+        const auto first = recorder.BeginGpuTiming(0x12340);
+        Require(first != Recorder::NoTiming && first >= Recorder::BreakdownIndexBase, "a timed command was not marked");
+        recorder.EndGpuTiming(first);
+        const auto barrier = recorder.BeginGpuTiming(Recorder::CommandClass::DispatchLeading);
+        Require(barrier == Recorder::NoTiming, "a barrier-only class was marked");
+        recorder.EndGpuTiming(barrier);
+        recorder.OnComplete([&] { ++completed; });
+        recorder.Submit();
+        recorder.Sync();
+        Require(completed == round + 1 && recorder.Idle(), "the breakdown marks prevented batch completion");
+    }
+    std::cout << "GPU breakdown segments and marks checked\n";
+    return 0;
+}
+
 void batchStampTests(Recorder& recorder) {
     Require(recorder.Idle(), "batch stamps: the recorder is busy");
     double previousEnd = 0;
@@ -20288,6 +20355,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && (std::string_view(argv[1]) == "--gpu-timing-complete-only" || std::string_view(argv[1]) == "--gpu-timing-incomplete-only")) {
             return gpuTimingCompletionTests(device, std::string_view(argv[1]) == "--gpu-timing-incomplete-only");
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--gpu-breakdown-only") return gpuBreakdownRecordTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--import-watch-only") {
             importWatchTests(device);
             return 0;

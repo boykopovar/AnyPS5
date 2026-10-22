@@ -20,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <unordered_set>
@@ -702,6 +703,35 @@ public:
     std::uint32_t BeginInPassGpuTiming(std::uint64_t key);
     // `bytes`: what the range moved (a fill's, a copy's), summed per key on the [gputime] line.
     void EndGpuTiming(std::uint32_t index, std::uint64_t bytes = 0);
+    static int GpuBreakdownLevel();
+    void NoteBreakdownPass(std::string signature, std::uint64_t views);
+    void CountBreakdownDraw();
+    static constexpr std::uint8_t BreakdownHead = 0;
+    static constexpr std::uint8_t BreakdownPass = 1;
+    static constexpr std::uint8_t BreakdownAfter = 2;
+    static constexpr std::uint8_t BreakdownItem = 3;
+    static constexpr std::uint8_t BreakdownTail = 4;
+    static constexpr std::uint32_t BreakdownMarkCapacity = 2048;
+    static constexpr std::uint32_t BreakdownIndexBase = 0x80000000u;
+    struct BreakdownMark {
+        std::uint8_t kind = BreakdownHead;
+        std::uint64_t key = 0;
+        const void* site = nullptr;
+        std::uint64_t views = 0;
+        std::uint32_t draws = 0;
+        std::string label;
+        std::vector<std::uint64_t> contents;
+    };
+    struct BreakdownSegment {
+        std::string label;
+        double ms = 0;
+        std::uint32_t draws = 0;
+        bool pass = false;
+        bool restart = false;
+        std::string next;
+    };
+    static std::vector<BreakdownSegment> BreakdownSegments(std::span<const BreakdownMark> marks, std::span<const std::uint64_t> stamps, double period);
+    static std::string BreakdownKeyName(std::uint64_t key, const void* site);
     // The key of the whole-batch range (first to last command; reported as "batch" on the [gputime]
     // line, apart from the per-program totals).
     static constexpr std::uint64_t BatchTimingKey = 0x3;
@@ -946,6 +976,10 @@ private:
         std::vector<KeyStore> keyStores;
         std::vector<std::uint64_t> drawTraceTokens;
         std::unordered_set<std::uint64_t> drawTraceTokenSet;
+        VkQueryPool breakdownQueries = VK_NULL_HANDLE;
+        std::vector<BreakdownMark> breakdownMarks;
+        std::uint32_t breakdownOpenPass = NoTiming;
+        const void* submitSite = nullptr;
     };
     struct LabelEntry {
         std::uint32_t value;
@@ -1011,6 +1045,10 @@ private:
     // BeginGpuTiming on the open batch without Commands() (RecordStore times its own run, which
     // Commands() would close).
     std::uint32_t beginTiming(std::uint64_t key);
+    std::uint32_t breakdownBegin(std::uint64_t key, const void* site);
+    void breakdownMark(std::uint8_t kind, std::uint64_t key, const void* site);
+    void readBreakdown(Batch& batch);
+    std::vector<VkQueryPool> breakdownPools;
     // Vulkan entry points resolved once (constructor): the loader's vkGetDeviceProcAddr is a name
     // lookup per call, paid by every reap, store and submit otherwise. APS5_NO_PROC_TABLE=1 leaves
     // them null and resolves per call as before; vkWaitSemaphoresKHR stays a lazy lookup (timeline
