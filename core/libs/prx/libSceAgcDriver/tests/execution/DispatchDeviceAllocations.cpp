@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -55,6 +56,10 @@ namespace AgcDriver::DriverDetail {
 struct DriverTestAccess {
     static void Dispatch(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission) { Driver::Get().dispatch(queue, packet, submission); }
     static std::shared_ptr<const ShaderRegistry> Shaders() { return Driver::Get().RegisteredShaders(); }
+    static std::uint64_t LayoutLookups() {
+        const auto device = Driver::Get().device.Load();
+        return device->graphicsContext().descriptorCache->Counters().layoutHits;
+    }
     static void Drain() {
         if (const auto device = Driver::Get().device.Load()) {
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Dispatch);
@@ -174,6 +179,13 @@ int main() {
         const auto many = AllocationsAfter(queue, packet, submission, ManyPending - 1);
         std::printf("dispatch device allocations: %zu with %d dispatches pending, %zu with %d\n", few, FewPending, many, ManyPending);
         check(many <= few, "a dispatch allocates " + std::to_string(many - few) + " more times with " + std::to_string(ManyPending) + " dispatches pending than with " + std::to_string(FewPending));
+
+        const auto lookupsBefore = DriverTestAccess::LayoutLookups();
+        DriverTestAccess::Dispatch(queue, packet, submission);
+        const auto lookups = DriverTestAccess::LayoutLookups() - lookupsBefore;
+        DriverTestAccess::Drain();
+        std::printf("dispatch device allocations: %llu descriptor set layout lookups in a dispatch\n", static_cast<unsigned long long>(lookups));
+        check(lookups <= 1, "a dispatch of a resident pipeline looked its set layout up " + std::to_string(lookups) + " times");
 
         LibcRunShutdown_nid_postfix();
         std::puts("dispatch device allocations tests passed");
