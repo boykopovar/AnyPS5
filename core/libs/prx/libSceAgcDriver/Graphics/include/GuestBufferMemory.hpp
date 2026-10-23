@@ -213,7 +213,11 @@ struct MirrorPublishEntry {
 template<typename TRange>
 void OverlappedRanges(std::span<const TRange> sorted, std::size_t first, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::vector<std::size_t>& indices) {
     indices.clear();
+    if (first >= sorted.size()) return;
+    const auto low = sorted[first].begin;
+    const auto high = sorted.back().end;
     for (const auto& [begin, end] : writes) {
+        if (end <= low || begin >= high) continue;
         auto it = std::partition_point(sorted.begin() + static_cast<std::ptrdiff_t>(first), sorted.end(), [&](const TRange& range) { return range.end <= begin; });
         for (; it != sorted.end() && it->begin < end; ++it) indices.push_back(static_cast<std::size_t>(it - sorted.begin()));
     }
