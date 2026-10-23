@@ -1,0 +1,5 @@
+if(BUILD_TESTING)
+    agc_add_draw_pipeline_test(agc_driver_draw_hit_allocations)
+    add_test(NAME agc_driver_draw_hit_allocations_inline COMMAND agc_driver_draw_hit_allocations_tests)
+    set_tests_properties(agc_driver_draw_hit_allocations_inline PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_PIPELINED_DRAWS=0" SKIP_RETURN_CODE 77)
+endif()
