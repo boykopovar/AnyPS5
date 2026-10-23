@@ -5191,6 +5191,23 @@ void Recorder::PendingWriteRanges(std::vector<std::pair<std::uint64_t, std::uint
     for (const auto& batch : inFlight) ranges.insert(ranges.end(), batch->writes.begin(), batch->writes.end());
 }
 
+void Recorder::PendingWriteRangesIn(std::uint64_t low, std::uint64_t high, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const {
+    ranges.clear();
+    if (high <= low) return;
+    if (published != nullptr && publishedWriteRangesValid) {
+        auto it = std::partition_point(published->begin(), published->end(), [&](const auto& range) { return range.second <= low; });
+        for (; it != published->end() && it->first < high; ++it) ranges.push_back(*it);
+        return;
+    }
+    const auto gather = [&](const Batch& batch) {
+        for (const auto& range : batch.writes) {
+            if (range.second > low && range.first < high) ranges.push_back(range);
+        }
+    };
+    if (open != nullptr) gather(*open);
+    for (const auto& batch : inFlight) gather(*batch);
+}
+
 bool Recorder::ReadTracking() {
     return ReadTrackingEnabled();
 }

@@ -1755,6 +1755,19 @@ void overlappedRangeTests(Recorder& recorder) {
         }
     }
     Require(matched == 12, "the overlap comparison covered too few overlapped ranges");
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> within;
+    for (const std::size_t first : {0u, 3u, 6u, 10u}) {
+        OverlappedRanges(std::span<const TestRange>(ranges), first, writes, indices);
+        const auto expected = indices;
+        recorder.PendingWriteRangesIn(ranges[first < ranges.size() ? first : ranges.size() - 1].begin, ranges.back().end, within);
+        OverlappedRanges(std::span<const TestRange>(ranges), first, within, indices);
+        Require(indices == expected, "the pending writes within the ranges list other ranges than all pending writes");
+        Require(within.size() <= writes.size(), "the pending writes within a window outnumber all pending writes");
+    }
+    recorder.PendingWriteRangesIn(0x210800, 0x210800, within);
+    Require(within.empty(), "an empty window holds pending writes");
+    recorder.PendingWriteRangesIn(0x1000, 0x2000, within);
+    Require(within.empty(), "a window below every pending write holds some");
     recorder.Sync();
     recorder.PendingWriteRanges(writes);
     Require(writes.empty(), "pending write ranges outlived their batches");

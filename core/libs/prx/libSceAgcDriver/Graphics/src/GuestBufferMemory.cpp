@@ -7398,7 +7398,7 @@ void GuestBufferMemory::completeSpaceWrites() const {
     auto& candidates = scratch.candidates;
     std::size_t next = 0;
     while (next < base.size()) {
-        recorder->PendingWriteRanges(writes);
+        recorder->PendingWriteRangesIn(base[next].begin, base.back().end, writes);
         OverlappedRanges(std::span<const Region>(base), next, writes, candidates);
         next = base.size();
         for (const auto index : candidates) {
