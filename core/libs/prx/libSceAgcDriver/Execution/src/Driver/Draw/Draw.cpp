@@ -475,7 +475,8 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             if (DrawFinisher::Overlap() && drawDataHits()) {
                 std::lock_guard peekLock(drawCacheMutex);
                 const auto shape = drawShapes.find(shapeKey);
-                shapeMatters = !drawCache.contains(drawKey) && (shape == drawShapes.end() || !drawCache.contains(shape->second));
+                const bool relocates = drawAlias != 0 && drawAliases.contains(drawAlias);
+                shapeMatters = !relocates && !drawCache.contains(drawKey) && (shape == drawShapes.end() || !drawCache.contains(shape->second));
             }
             const bool drain = !DrawFinisher::Overlap() || DrawFinisher::Get().PendingKey(drawKey, shapeMatters ? shapeKey : 0);
             if (drain) DrawFinisher::Get().Drain();
