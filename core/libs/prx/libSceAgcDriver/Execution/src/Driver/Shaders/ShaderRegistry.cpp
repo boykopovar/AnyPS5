@@ -2892,23 +2892,29 @@ public:
             generation = observed;
         }
         try {
-            input.clear();
-            input.insert(input.end(), {reinterpret_cast<std::uintptr_t>(driver), ShaderRecompiler::DebugProbeActive(), ShaderRecompiler::RayTracingStrict(), ShaderRecompiler::RayTracingMiss(), primitiveType, stages.size()});
-            headers.clear();
+            const std::size_t total = LeadingWords + stages.size() * (1 + HeaderWords) + 1 + context.size() + 1 + primitive.size();
+            input.resize(total);
+            auto* out = input.data();
+            *out++ = reinterpret_cast<std::uintptr_t>(driver);
+            *out++ = ShaderRecompiler::DebugProbeActive();
+            *out++ = ShaderRecompiler::RayTracingStrict();
+            *out++ = ShaderRecompiler::RayTracingMiss();
+            *out++ = primitiveType;
+            *out++ = stages.size();
             for (const auto* shader : stages) {
-                input.push_back(reinterpret_cast<std::uintptr_t>(shader));
-                const auto start = input.size();
-                input.resize(start + (HeaderBytes + sizeof(std::uint64_t) - 1) / sizeof(std::uint64_t), 0);
+                *out++ = reinterpret_cast<std::uintptr_t>(shader);
+                out[HeaderWords - 1] = 0;
                 if (shader == nullptr) {
-                    headers.emplace_back();
-                    continue;
+                    std::memset(out, 0, HeaderBytes);
+                } else {
+                    GuestMemory::CheckRange(shader, sizeof(Shader), 1);
+                    std::memcpy(out, static_cast<const void*>(shader), HeaderBytes);
                 }
-                const auto fields = GuestShaderFields(shader);
-                headers.push_back(fields);
-                std::memcpy(input.data() + start, &fields, HeaderBytes);
+                out += HeaderWords;
             }
-            append(context);
-            append(primitive);
+            out = append(out, context);
+            append(out, primitive);
+            stageCount = stages.size();
         } catch (...) {
             return false;
         }
@@ -2917,7 +2923,7 @@ public:
     }
 
     bool Matches(std::size_t index, const Shader& fields) const {
-        return valid && index < headers.size() && std::memcmp(&headers[index], &fields, HeaderBytes) == 0;
+        return valid && index < stageCount && std::memcmp(input.data() + LeadingWords + index * (1 + HeaderWords) + 1, &fields, HeaderBytes) == 0;
     }
 
     void Remember(std::span<const std::uint64_t> abiKey = {}) {
@@ -2936,8 +2942,16 @@ public:
 private:
     struct Hash {
         std::size_t operator()(const std::vector<std::uint64_t>& words) const {
-            std::size_t hash = 0xcbf29ce484222325ull;
-            for (const auto word : words) hash = (hash ^ word) * 0x100000001b3ull;
+            constexpr std::uint64_t Multiplier = 0x100000001b3ull;
+            std::uint64_t lanes[4] = {0xcbf29ce484222325ull, 0x84222325cbf29ce4ull, 0x9e3779b97f4a7c15ull, 0xc2b2ae3d27d4eb4full};
+            const auto* data = words.data();
+            std::size_t index = 0;
+            for (; index + 4 <= words.size(); index += 4) {
+                for (std::size_t lane = 0; lane < 4; ++lane) lanes[lane] = (lanes[lane] ^ data[index + lane]) * Multiplier;
+            }
+            for (std::size_t lane = 0; index < words.size(); ++index, ++lane) lanes[lane] = (lanes[lane] ^ data[index]) * Multiplier;
+            std::uint64_t hash = lanes[0];
+            for (std::size_t lane = 1; lane < 4; ++lane) hash = (hash ^ (hash >> 29u) ^ lanes[lane]) * Multiplier;
             return hash;
         }
     };
@@ -2946,17 +2960,20 @@ private:
         return shaderAbiWriters.load() == 0 && shaderAbiGeneration.load() == observed && shaderAbiWriters.load() == 0;
     }
 
-    void append(std::span<const ShaderRegister> registers) {
-        input.push_back(registers.size());
-        for (const auto reg : registers) input.push_back((static_cast<std::uint64_t>(reg.offset) << 32u) | reg.value);
+    static std::uint64_t* append(std::uint64_t* out, std::span<const ShaderRegister> registers) {
+        *out++ = registers.size();
+        for (const auto reg : registers) *out++ = (static_cast<std::uint64_t>(reg.offset) << 32u) | reg.value;
+        return out;
     }
 
     static constexpr std::size_t Capacity = 2048;
     static constexpr std::size_t HeaderBytes = offsetof(Shader, num_sh_registers) + sizeof(Shader::num_sh_registers);
+    static constexpr std::size_t HeaderWords = (HeaderBytes + sizeof(std::uint64_t) - 1) / sizeof(std::uint64_t);
+    static constexpr std::size_t LeadingWords = 6;
     std::uint64_t observed = 0;
     std::uint64_t generation = 0;
     bool valid = false;
-    std::vector<Shader> headers;
+    std::size_t stageCount = 0;
     std::vector<std::uint64_t> input;
     std::unordered_set<std::vector<std::uint64_t>, Hash> entries;
     std::deque<std::vector<std::uint64_t>> order;
