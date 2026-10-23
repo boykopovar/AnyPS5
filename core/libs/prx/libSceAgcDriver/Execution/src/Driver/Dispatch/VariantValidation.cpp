@@ -49,12 +49,20 @@ void Driver::appendEntryRegions(const DispatchVariant& variant, std::vector<Shad
 }
 
 std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::patchDataWords(const DispatchVariant& variant, const std::vector<std::uint32_t>& words) {
-    auto patched = std::make_shared<ShaderRecompiler::RecompileResult>(*variant.compiled);
-    auto& descriptor = patched->bindings[variant.flatBinding].guestDescriptor;
+    if (const auto last = variant.patchedData.load(std::memory_order_acquire); last != nullptr && last->source == variant.compiled) {
+        const auto& patched = last->result.bindings[variant.flatBinding].guestDescriptor;
+        bool same = true;
+        for (std::size_t k = 0; same && k < variant.dataPositions.size(); ++k) same = variant.dataSlots[k] >= patched.size() || patched[variant.dataSlots[k]] == words[variant.dataPositions[k]];
+        if (same) return std::shared_ptr<const ShaderRecompiler::RecompileResult>(last, &last->result);
+    }
+    auto patched = std::make_shared<PatchedDataResult>(variant.compiled);
+    auto& descriptor = patched->result.bindings[variant.flatBinding].guestDescriptor;
     for (std::size_t k = 0; k < variant.dataPositions.size(); ++k) {
         if (variant.dataSlots[k] < descriptor.size()) descriptor[variant.dataSlots[k]] = words[variant.dataPositions[k]];
     }
-    return patched;
+    std::shared_ptr<const PatchedDataResult> shared = patched;
+    variant.patchedData.store(shared, std::memory_order_release);
+    return std::shared_ptr<const ShaderRecompiler::RecompileResult>(std::move(shared), &patched->result);
 }
 
 bool Driver::syncPendingRuns(std::uint64_t program, std::uint32_t queue, const ShaderRecompiler::RecompileResult& compiled, std::span<const ShaderRecompiler::MemoryRegion> regions, std::uint64_t& synced, PendingView& pending, std::optional<SampledReadScope>& sampling, std::span<const VouchedRegions> skipped, const PreparedShaderState::UserDataLink* linking) {
