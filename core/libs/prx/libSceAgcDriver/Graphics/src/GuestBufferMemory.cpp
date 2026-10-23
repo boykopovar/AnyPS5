@@ -30,6 +30,8 @@
 #else
 #include <fcntl.h>
 #ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 struct udmabuf_create {
     std::uint32_t memfd;
     std::uint32_t flags;
@@ -2359,6 +2361,57 @@ struct ImportConstruction {
 
 void ensurePinWaiter();
 
+#ifdef __APPLE__
+void traceImportRegions(std::uint64_t base, std::uint64_t bytes) {
+    static const bool trace = std::getenv("APS5_TRACE_HOST_IMPORT") != nullptr;
+    if (!trace) return;
+    const auto end = base + bytes;
+    for (mach_vm_address_t cursor = base; cursor < end;) {
+        mach_vm_address_t region = cursor;
+        mach_vm_size_t size = 0;
+        natural_t depth = 0;
+        vm_region_submap_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        const bool found = mach_vm_region_recurse(mach_task_self(), &region, &size, &depth, reinterpret_cast<vm_region_recurse_info_t>(&info), &count) == KERN_SUCCESS && region < end;
+        const auto mappedFrom = found ? std::max<std::uint64_t>(region, cursor) : end;
+        if (mappedFrom > cursor) std::fprintf(stderr, "[gpu]   0x%llx+0x%llx unmapped\n", static_cast<unsigned long long>(cursor), static_cast<unsigned long long>(mappedFrom - cursor));
+        if (!found) break;
+        const auto mappedTo = std::min<std::uint64_t>(region + size, end);
+        std::fprintf(stderr, "[gpu]   0x%llx+0x%llx protection %d/%d share mode %u tag %u object 0x%x offset 0x%llx inheritance %u behavior %d wired %u shadow depth %u external pager %u submap %u depth %u resident %u dirtied %u\n", static_cast<unsigned long long>(mappedFrom), static_cast<unsigned long long>(mappedTo - mappedFrom), info.protection, info.max_protection, static_cast<unsigned>(info.share_mode), info.user_tag, info.object_id, static_cast<unsigned long long>(info.offset + (mappedFrom - region)), info.inheritance, info.behavior, info.user_wired_count, info.shadow_depth, static_cast<unsigned>(info.external_pager), static_cast<unsigned>(info.is_submap), depth, info.pages_resident, info.pages_dirtied);
+        cursor = region + size;
+    }
+}
+
+bool rejoinSharedMapping(std::uint64_t base, std::uint64_t bytes, std::uint64_t alignment) {
+    const auto native = std::max<std::uint64_t>(alignment, vm_kernel_page_size);
+    const auto end = base + bytes;
+    bool split = false;
+    vm_region_submap_info_data_64_t first{};
+    std::uint64_t firstOffset = 0;
+    for (mach_vm_address_t cursor = base; cursor < end;) {
+        mach_vm_address_t region = cursor;
+        mach_vm_size_t size = 0;
+        natural_t depth = 0;
+        vm_region_submap_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(mach_task_self(), &region, &size, &depth, reinterpret_cast<vm_region_recurse_info_t>(&info), &count) != KERN_SUCCESS || region > cursor || info.is_submap || info.user_wired_count != 0) return false;
+        const auto offset = info.offset + (cursor - region);
+        if (cursor == base) {
+            first = info;
+            firstOffset = offset;
+        } else if (info.protection != first.protection || info.max_protection != first.max_protection || info.object_id != first.object_id || offset != firstOffset + (cursor - base)) {
+            return false;
+        }
+        cursor = region + size;
+        if (cursor < end && cursor % native != 0) split = true;
+    }
+    if (!split) return false;
+    BackingFile backing;
+    if (!GuestArena::GuestArenaSharedBacking_nid_postfix(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes), &backing.file, &backing.offset)) return false;
+    return mmap(reinterpret_cast<void*>(base), static_cast<std::size_t>(bytes), first.protection & (PROT_READ | PROT_WRITE | PROT_EXEC), MAP_SHARED | MAP_FIXED, backing.file, static_cast<off_t>(backing.offset)) == reinterpret_cast<void*>(base);
+}
+#endif
+
 const HostImport* importAllocation(const Context& context, HostImports& state, std::uint64_t address, const GuestAllocations::Lease& lease, ImportRequester requester, std::uint64_t end = 0, bool evict = true, std::uint64_t largest = std::numeric_limits<std::uint64_t>::max()) {
     ensurePinWaiter();
 #ifdef _WIN32
@@ -2691,6 +2744,14 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
 #endif
     if (!dmaBufOnly) GuestMemory::ImportWatched(base, bytes, [&] {
         step = watchedDmaBuf == watchedHostPointer ? createImport(context, entry, result, state.dmaBufImportsCoherent) : createHostPointerImport(context, entry, result);
+#ifdef __APPLE__
+        if (step != nullptr && std::string_view(step) == "vkAllocateMemory" && rejoinSharedMapping(base, bytes, alignment)) {
+            static const bool traceRejoin = std::getenv("APS5_TRACE_HOST_IMPORT") != nullptr;
+            if (traceRejoin) std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx: mapped again as one region, a region boundary inside a host page made Metal refuse it\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes));
+            step = watchedDmaBuf == watchedHostPointer ? createImport(context, entry, result, state.dmaBufImportsCoherent) : createHostPointerImport(context, entry, result);
+        }
+        if (step != nullptr) traceImportRegions(base, bytes);
+#endif
 #ifdef _WIN32
         if (step == nullptr && settled && (step = settleImport(context, state, entry, result)) != nullptr) {
             destroyImport(context, entry);
