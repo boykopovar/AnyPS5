@@ -6197,9 +6197,10 @@ void StorageTexture::commitStoredSave(const std::vector<std::uint32_t>& units) {
         applyStoredSave(ticket, units);
         return;
     }
+    const std::array<VkBuffer, 1> hostReads{savedBytes != nullptr ? savedBytes->Handle() : VK_NULL_HANDLE};
     recorder->OnComplete([texture = weak_from_this(), bytes = savedBytes, ticket, units] {
         if (auto alive = texture.lock()) alive->applyStoredSave(ticket, units);
-    });
+    }, hostReads);
 }
 
 void StorageTexture::applyStoredSave(std::uint64_t ticket, const std::vector<std::uint32_t>& units) {

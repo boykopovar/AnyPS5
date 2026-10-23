@@ -401,6 +401,7 @@ struct HostImports {
     PFN_vkFreeMemory freeMemory = nullptr;
     std::map<std::uint64_t, HostImport> imports;
     std::map<VkDevice, std::vector<std::shared_ptr<RetiredImport>>> parked;
+    std::vector<std::weak_ptr<RetiredImport>> retired;
     std::uint64_t liveBytes = 0;
     std::uint64_t labelBytes = 0;
     std::map<std::uint64_t, ImportFailure> failed;
@@ -686,6 +687,7 @@ void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, H
     state.liveBytes -= it->second.pinnedBytes;
     if (it->second.label) state.labelBytes -= std::min(state.labelBytes, it->second.pinnedBytes);
     auto holder = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, state.imports.extract(it));
+    state.retired.push_back(holder);
 #ifdef _WIN32
     if (reading != nullptr) {
         holder->Pin();
@@ -5608,6 +5610,33 @@ std::shared_ptr<HostImport> UnregisteredHostImport(const Context& context, std::
     return std::shared_ptr<HostImport>(holder, &holder->node.mapped());
 }
 
+bool HostImportBuffers(const Context& context, std::vector<VkBuffer>& buffers, std::vector<std::shared_ptr<void>>& keep, std::size_t limit) {
+    if (context.hostImportAlignment == 0) return true;
+    auto& state = Imports();
+    std::lock_guard lock(state.mutex);
+    std::erase_if(state.retired, [](const std::weak_ptr<RetiredImport>& entry) { return entry.expired(); });
+    const auto parked = state.parked.find(context.device);
+    const std::size_t live = state.device == context.device ? state.imports.size() : 0;
+    const std::size_t count = live + state.retired.size() + (parked != state.parked.end() ? parked->second.size() : 0);
+    if (count > limit) return false;
+    if (live != 0) {
+        for (const auto& [base, entry] : state.imports) buffers.push_back(entry.buffer);
+    }
+    for (const auto& entry : state.retired) {
+        auto holder = entry.lock();
+        if (holder == nullptr || holder->device != context.device) continue;
+        buffers.push_back(holder->node.mapped().buffer);
+        keep.push_back(std::move(holder));
+    }
+    if (parked != state.parked.end()) {
+        for (const auto& holder : parked->second) {
+            buffers.push_back(holder->node.mapped().buffer);
+            keep.push_back(holder);
+        }
+    }
+    return true;
+}
+
 bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice) {
     if (context.hostImportAlignment == 0) return true;
     ensurePinWaiter();
@@ -7850,7 +7879,7 @@ struct StagedCopyBack {
     std::uint64_t end;
 };
 
-void recordStagedCopyBack(const Context& context, Recorder& recorder, VkCommandBuffer commands, const StagedCopyBack& staged, std::uint64_t from, std::uint64_t to) {
+void recordStagedCopyBack(const Context& context, Recorder& recorder, VkCommandBuffer commands, const StagedCopyBack& staged, std::uint64_t from, std::uint64_t to, std::vector<VkBuffer>* hostReads = nullptr) {
     auto whole = from;
     auto wholeEnd = to;
     const bool addressed = addressedChangedCopyBacks(context);
@@ -7871,6 +7900,7 @@ void recordStagedCopyBack(const Context& context, Recorder& recorder, VkCommandB
         if (alignedFrom < alignedTo && recordChanged()) {
             if (counter != nullptr) {
                 recorder.Keep(counter);
+                if (hostReads != nullptr) hostReads->push_back(counter->Handle());
                 recorder.OnComplete([counter, alignedFrom, alignedTo, regionBegin = staged.begin, regionEnd = staged.end] {
                     std::uint32_t diverged = 0;
                     std::memcpy(&diverged, counter->Bytes().data(), sizeof(diverged));
@@ -8363,6 +8393,7 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
     VkCommandBuffer commands = VK_NULL_HANDLE;
     auto timing = Recorder::NoTiming;
     std::uint64_t copiedBytes = 0;
+    std::vector<VkBuffer> copiedInto;
     if (!writes.empty()) {
         auto sorted = writes;
         std::sort(sorted.begin(), sorted.end());
@@ -8389,6 +8420,7 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
             }
             heapReadbacks.emplace_back(from, region.mirror->resident->RecordReadback(commands, from, to - from));
             recorder.Keep(heapReadbacks.back().second);
+            copiedInto.push_back(heapReadbacks.back().second->Handle());
             copiedBytes += to - from;
             if (addressStores) AddressStoreTallies().readbackBytes.fetch_add(to - from, std::memory_order_relaxed);
         }
@@ -8413,7 +8445,8 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
             }
             // Exactly the sub-range the shader may write, in place in the import: what the shader
             // would have stored there itself had the range been bindable.
-            recordStagedCopyBack(context, recorder, commands, StagedCopyBack{region.buffer, region.shadowCopy, region.copySource, region.copySourceBase, region.copySourceAddress, region.begin, region.end}, from, to);
+            recordStagedCopyBack(context, recorder, commands, StagedCopyBack{region.buffer, region.shadowCopy, region.copySource, region.copySourceBase, region.copySourceAddress, region.begin, region.end}, from, to, &copiedInto);
+            if (std::find(copiedInto.begin(), copiedInto.end(), region.copySource) == copiedInto.end()) copiedInto.push_back(region.copySource);
             copiedBytes += to - from;
             if (profile) {
                 Copies().gpuCopyBacks.fetch_add(1, std::memory_order_relaxed);
@@ -8434,7 +8467,7 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
     // indirect dispatch's arguments) and to the host once the batch completed; the caller's
     // pending-write note makes CPU readers wait for that.
     constexpr VkAccessFlags copiedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_HOST_READ_BIT;
-    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, copiedAccess);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, copiedAccess, copiedInto);
     Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
     recorder.MarkCovered(copiedAccess);
     recorder.EndGpuTiming(timing, copiedBytes);
@@ -8726,6 +8759,13 @@ void GuestBufferMemory::MarkStagedWrites() const {
     for (const auto& [begin, end] : writes) {
         const auto* found = owner(begin, end);
         if (found != nullptr && found->gpuCopy && found->direct == nullptr) GuestMemory::MarkWritten(begin, static_cast<std::size_t>(end - begin));
+    }
+}
+
+void GuestBufferMemory::HostReadBuffers(std::vector<VkBuffer>& buffers) const {
+    for (const auto& region : regions) {
+        if (region.mirror != nullptr && region.mirror->writable && region.mirror->buffer != nullptr) buffers.push_back(region.mirror->buffer->Handle());
+        if (region.buffer != nullptr && !region.deviceLocal) buffers.push_back(region.buffer->Handle());
     }
 }
 

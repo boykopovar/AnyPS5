@@ -2850,17 +2850,26 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
         // (one that fails must not keep indirect dispatches on the CPU), listed after the
         // registration (a throw there leaves nothing behind).
         auto writers = DrawCopiedWriters();
+        std::vector<VkBuffer> hostReads;
+        resources->HostReadBuffers(hostReads);
         recorder.OnComplete([resources, writers] {
             writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end());
             resources->WriteBackBuffers();
-        });
+        }, hostReads);
         recorder.OnDiscard([resources, writers] { writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end()); });
         writers->push_back(resources);
         GuestMemory::BreakProofs();
     } else if (completion) {
-        if (use != nullptr) recorder.OnComplete([resources, use] { resources->CompleteDrawUse(*use); });
-        else if (resources->Reusable()) recorder.OnComplete([resources] { resources->CheckFaults(); });
-        else recorder.OnComplete([resources] { resources->WriteBackBuffers(); });
+        std::vector<VkBuffer> hostReads;
+        resources->HostReadBuffers(hostReads);
+        if (use != nullptr) {
+            if (use->record != nullptr && use->record->Fault().buffer != VK_NULL_HANDLE) hostReads.push_back(use->record->Fault().buffer);
+            recorder.OnComplete([resources, use] { resources->CompleteDrawUse(*use); }, hostReads);
+        } else if (resources->Reusable()) {
+            recorder.OnComplete([resources] { resources->CheckFaults(); }, hostReads);
+        } else {
+            recorder.OnComplete([resources] { resources->WriteBackBuffers(); }, hostReads);
+        }
     }
     InlineList<std::uint8_t, 8> storeFlags;
     for (std::size_t index = 0; index < residents.size(); ++index) storeFlags.EmplaceBack(0);

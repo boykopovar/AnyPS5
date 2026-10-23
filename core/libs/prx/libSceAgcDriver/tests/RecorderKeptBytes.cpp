@@ -108,9 +108,12 @@ VKAPI_ATTR VkResult VKAPI_CALL mockDeviceWaitIdle(VkDevice) {
 }
 
 VKAPI_ATTR void VKAPI_CALL mockCmdUpdateBuffer(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, const void*) { commandOrder.push_back('U'); }
-VKAPI_ATTR void VKAPI_CALL mockCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags dstStage, VkDependencyFlags, std::uint32_t memoryBarrierCount, const VkMemoryBarrier* memoryBarriers, std::uint32_t, const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*) {
+VKAPI_ATTR void VKAPI_CALL mockCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags dstStage, VkDependencyFlags, std::uint32_t memoryBarrierCount, const VkMemoryBarrier* memoryBarriers, std::uint32_t bufferBarrierCount, const VkBufferMemoryBarrier* bufferBarriers, std::uint32_t, const VkImageMemoryBarrier*) {
     commandOrder.push_back('B');
-    barrierMasks.push_back({dstStage, memoryBarrierCount == 0 ? 0u : memoryBarriers[0].dstAccessMask});
+    VkAccessFlags dstAccess = 0;
+    for (std::uint32_t i = 0; i < memoryBarrierCount; ++i) dstAccess |= memoryBarriers[i].dstAccessMask;
+    for (std::uint32_t i = 0; i < bufferBarrierCount; ++i) dstAccess |= bufferBarriers[i].dstAccessMask;
+    barrierMasks.push_back({dstStage, dstAccess});
 }
 VKAPI_ATTR void VKAPI_CALL mockCmdBeginQuery(VkCommandBuffer, VkQueryPool, std::uint32_t, VkQueryControlFlags) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdEndQuery(VkCommandBuffer, VkQueryPool, std::uint32_t) {}

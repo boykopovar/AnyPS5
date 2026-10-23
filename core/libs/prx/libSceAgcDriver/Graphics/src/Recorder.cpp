@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ReferenceStorage.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -1440,7 +1441,13 @@ struct HostBarrierStats {
     std::uint64_t batches = 0;
     std::uint64_t batchMax = 0;
     std::array<std::uint64_t, 6> histogram{};
+    std::atomic<std::uint64_t> scoped{0};
+    std::atomic<std::uint64_t> scopedBuffers{0};
+    std::atomic<std::uint64_t> unknownFallbacks{0};
+    std::atomic<std::uint64_t> largeFallbacks{0};
 };
+
+constexpr std::size_t HostReadBufferLimit = 256;
 
 HostBarrierStats& HostBarriers() {
     static auto* state = new HostBarrierStats();
@@ -1515,6 +1522,9 @@ std::string HostBarrierReport(std::uint64_t frames) {
     const double perFrame = frames != 0 ? 1.0 / static_cast<double>(frames) : 0.0;
     std::snprintf(head, sizeof(head), "frames %llu global-host-read %llu (%.1f/frame) scoped-host-read %llu (%.1f/frame) from-host %llu (%.1f/frame); recorder batches %llu, global host reads per batch max %llu, batches with 0/1/2/3-4/5-8/9+: %llu/%llu/%llu/%llu/%llu/%llu; sites (+offset global/scoped/from-host):", static_cast<unsigned long long>(frames), static_cast<unsigned long long>(stats.total.globalRead), static_cast<double>(stats.total.globalRead) * perFrame, static_cast<unsigned long long>(stats.total.scopedRead), static_cast<double>(stats.total.scopedRead) * perFrame, static_cast<unsigned long long>(stats.total.fromHost), static_cast<double>(stats.total.fromHost) * perFrame, static_cast<unsigned long long>(stats.batches), static_cast<unsigned long long>(stats.batchMax), static_cast<unsigned long long>(stats.histogram[0]), static_cast<unsigned long long>(stats.histogram[1]), static_cast<unsigned long long>(stats.histogram[2]), static_cast<unsigned long long>(stats.histogram[3]), static_cast<unsigned long long>(stats.histogram[4]), static_cast<unsigned long long>(stats.histogram[5]));
     std::string report = head;
+    char scoped[200];
+    std::snprintf(scoped, sizeof(scoped), " recorder host reads scoped %llu (%llu buffers), global for unnamed host reads %llu, global over %zu buffers %llu;", static_cast<unsigned long long>(stats.scoped.load(std::memory_order_relaxed)), static_cast<unsigned long long>(stats.scopedBuffers.load(std::memory_order_relaxed)), static_cast<unsigned long long>(stats.unknownFallbacks.load(std::memory_order_relaxed)), HostReadBufferLimit, static_cast<unsigned long long>(stats.largeFallbacks.load(std::memory_order_relaxed)));
+    report += scoped;
     for (std::size_t i = 0; i < order.size() && i < 24; ++i) {
         char item[96];
         std::snprintf(item, sizeof(item), " +0x%llx %llu/%llu/%llu", BarrierSiteOffset(order[i].first), static_cast<unsigned long long>(order[i].second.globalRead), static_cast<unsigned long long>(order[i].second.scopedRead), static_cast<unsigned long long>(order[i].second.fromHost));
@@ -2548,6 +2558,7 @@ void Recorder::recordKeyStores(bool forWriter) {
     const auto copy = context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
     std::uint64_t bytes = 0;
     for (const auto& store : stores) {
+        NoteHostReads(std::span(&store.buffer, 1));
         const VkDeviceSize fillBegin = std::min((store.first + 3) & ~VkDeviceSize{3}, store.last);
         const VkDeviceSize fillEnd = std::max(store.last & ~VkDeviceSize{3}, fillBegin);
         if (fillEnd > fillBegin) fill(commands, store.buffer, fillBegin, fillEnd - fillBegin, 0xffffffffu);
@@ -2745,11 +2756,53 @@ void Recorder::recordHostBarrier(VkCommandBuffer commands, VkPipelineStageFlags 
     cmdPipelineBarrier(commands, sourceStage, destinationStage, 0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
+void Recorder::recordHostReads(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess, bool everyWrite) {
+    const BarrierCallerScope caller(__builtin_return_address(0));
+    auto& stats = HostBarriers();
+    if (everyWrite && open->hostReadsUnknown) {
+        stats.unknownFallbacks.fetch_add(1, std::memory_order_relaxed);
+        recordHostBarrier(commands, sourceStage, destinationStage, sourceAccess, destinationAccess);
+        return;
+    }
+    std::vector<VkBuffer> buffers = open->hostReads;
+    if (sampleCounter != nullptr) buffers.push_back(sampleCounter->Handle());
+    std::vector<std::shared_ptr<void>> held;
+    const bool listed = HostImportBuffers(context, buffers, held, HostReadBufferLimit);
+    std::sort(buffers.begin(), buffers.end());
+    buffers.erase(std::unique(buffers.begin(), buffers.end()), buffers.end());
+    if (!listed || buffers.size() > HostReadBufferLimit) {
+        stats.largeFallbacks.fetch_add(1, std::memory_order_relaxed);
+        recordHostBarrier(commands, sourceStage, destinationStage, sourceAccess, destinationAccess);
+        return;
+    }
+    for (auto& holder : held) open->kept.push_back(std::move(holder));
+    std::vector<VkBufferMemoryBarrier> barriers;
+    barriers.reserve(buffers.size());
+    for (const auto buffer : buffers) barriers.push_back({VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, sourceAccess, destinationAccess, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, buffer, 0, VK_WHOLE_SIZE});
+    function(cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, sourceStage, destinationStage, 0, 0, nullptr, static_cast<std::uint32_t>(barriers.size()), barriers.data(), 0, nullptr);
+    stats.scoped.fetch_add(1, std::memory_order_relaxed);
+    stats.scopedBuffers.fetch_add(barriers.size(), std::memory_order_relaxed);
+    if (everyWrite && (sourceStage & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0 && (destinationStage & VK_PIPELINE_STAGE_HOST_BIT) != 0 && (destinationAccess & VK_ACCESS_HOST_READ_BIT) != 0) open->hostReadOwed = false;
+}
+
+void Recorder::NoteHostReads(std::span<const VkBuffer> buffers) {
+    if (open == nullptr) return;
+    for (const auto buffer : buffers) {
+        if (buffer != VK_NULL_HANDLE && std::find(open->hostReads.begin(), open->hostReads.end(), buffer) == open->hostReads.end()) open->hostReads.push_back(buffer);
+    }
+}
+
 bool Recorder::RecordsInto(VkCommandBuffer commands) const {
     return open != nullptr && open->commands == commands;
 }
 
 void Recorder::Barrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) const {
+    if (open != nullptr && commands == open->commands && (destinationStage & VK_PIPELINE_STAGE_HOST_BIT) != 0 && (destinationAccess & VK_ACCESS_HOST_READ_BIT) != 0) open->hostReadsUnknown = true;
+    recordBarrier(commands, sourceStage, destinationStage, sourceAccess, destinationAccess);
+}
+
+void Recorder::Barrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess, std::span<const VkBuffer> hostReads) {
+    if (open != nullptr && commands == open->commands) NoteHostReads(hostReads);
     recordBarrier(commands, sourceStage, destinationStage, sourceAccess, destinationAccess);
 }
 
@@ -2770,6 +2823,7 @@ bool Recorder::closeStoreRun(bool atSubmit) {
         run.queued.clear();
         open->queuedDumps = 0;
         if (stores.empty()) return false;
+        for (const auto& store : stores) NoteHostReads(std::span(&store.buffer, 1));
         // A label says the work before it is done: the queued key stores (results of that work)
         // land ahead of every store of the run, and the pass a draw left open ends.
         if (!open->keyStores.empty()) recordKeyStores(true);
@@ -2786,7 +2840,7 @@ bool Recorder::closeStoreRun(bool atSubmit) {
         // pollers read results after the label); in place, later work sees the stores as well.
         std::uint32_t barriers = 2;
         if (atSubmit) {
-            recordHostBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+            recordHostReads(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT, true);
         } else if (passEndLast && BarrierBatch() && Covers(PassEndBarrier, LabelLeadingBarrier)) {
             CountMerged(CommandClass::LabelRun);
             barriers = 1;
@@ -2814,6 +2868,10 @@ bool Recorder::closeStoreRun(bool atSubmit) {
         if (dumps) recordQueuedDumps(commands, stores);
         std::size_t first = 0;
         std::uint32_t dumpIndex = 0, consumed = 0;
+        const auto orderStoreForHost = [&](VkBuffer earlier) {
+            const VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, earlier, 0, VK_WHOLE_SIZE};
+            function(cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+        };
         for (const auto end : QueuedWriteGroups(writes)) {
             if (first != 0) {
                 recordBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -2825,11 +2883,11 @@ bool Recorder::closeStoreRun(bool atSubmit) {
                 if (store.dumpTarget != 0) continue;
                 const VkDeviceSize storeEnd = store.offset + store.bytes.size();
                 if (std::any_of(run.recorded.begin(), run.recorded.end(), [&](const auto& earlier) { return std::get<0>(earlier) == store.buffer && store.offset < std::get<2>(earlier) && std::get<1>(earlier) < storeEnd; })) {
-                    recordHostBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+                    orderStoreForHost(store.buffer);
                     ++barriers;
                     storeWawBarriers.fetch_add(1, std::memory_order_relaxed);
                 } else if (i != first) {
-                    recordHostBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+                    orderStoreForHost(run.recorded.empty() ? store.buffer : std::get<0>(run.recorded.back()));
                     ++barriers;
                 }
                 update(commands, store.buffer, store.offset, store.bytes.size(), store.bytes.data());
@@ -2848,7 +2906,7 @@ bool Recorder::closeStoreRun(bool atSubmit) {
         const VkPipelineStageFlags written = VK_PIPELINE_STAGE_TRANSFER_BIT | (dumps ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u);
         const VkAccessFlags writtenAccess = VK_ACCESS_TRANSFER_WRITE_BIT | (dumps ? VK_ACCESS_SHADER_WRITE_BIT : 0u);
         if (atSubmit) {
-            recordHostBarrier(commands, written, VK_PIPELINE_STAGE_HOST_BIT, writtenAccess, VK_ACCESS_HOST_READ_BIT);
+            recordHostReads(commands, written, VK_PIPELINE_STAGE_HOST_BIT, writtenAccess, VK_ACCESS_HOST_READ_BIT, false);
             open->coveredAccess = 0;
             storeRunsAtSubmit.fetch_add(1, std::memory_order_relaxed);
         } else {
@@ -2862,6 +2920,7 @@ bool Recorder::closeStoreRun(bool atSubmit) {
         run.recorded.clear();
         return atSubmit;
     }
+    NoteHostReads(std::span(&run.buffer, 1));
     flushPendingStore();
     // The run's stores are visible to the host and to everything recorded after them.
     recordBarrier(open->commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -4757,6 +4816,15 @@ void Recorder::KeepHighestIndex(std::uint64_t address, std::size_t bytes, Snapsh
 
 void Recorder::OnComplete(std::function<void()> action) {
     ensureOpen();
+    open->hostReadsUnknown = true;
+    open->completions.push_back(std::move(action));
+    ++open->writeBackCompletionCount;
+    writeBackCompletions.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void Recorder::OnComplete(std::function<void()> action, std::span<const VkBuffer> hostReads) {
+    ensureOpen();
+    NoteHostReads(hostReads);
     open->completions.push_back(std::move(action));
     ++open->writeBackCompletionCount;
     writeBackCompletions.fetch_add(1, std::memory_order_acq_rel);
@@ -5606,7 +5674,7 @@ void Recorder::Submit() {
         for (const auto& [begin, end] : notedReads(*open)) open->readGeneration = std::max(open->readGeneration, GuestMemory::CollectWrites(begin, end - begin));
     }
     if (open->hostReadOwed) {
-        recordHostBarrier(open->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        recordHostReads(open->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT, true);
         CountBarriers(CommandClass::Draw);
     }
     auto batch = std::move(open);

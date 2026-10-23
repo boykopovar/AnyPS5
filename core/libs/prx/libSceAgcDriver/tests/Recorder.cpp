@@ -7451,17 +7451,44 @@ void drawInputReuseTests(const Device& device, Recorder& recorder) {
 
 PFN_vkGetDeviceProcAddr hostBarrierProc = nullptr;
 PFN_vkCmdPipelineBarrier hostBarrierRecord = nullptr;
+PFN_vkCmdUpdateBuffer hostBarrierUpdate = nullptr;
 std::vector<VkCommandBuffer> hostReadBarriers;
+struct HostReadEvent {
+    VkCommandBuffer commands;
+    int kind;
+    VkPipelineStageFlags source;
+    std::vector<VkBuffer> buffers;
+};
+std::vector<HostReadEvent> hostReadEvents;
 
 VKAPI_ATTR void VKAPI_CALL CountHostReadBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkDependencyFlags dependencies, std::uint32_t memoryCount, const VkMemoryBarrier* memory, std::uint32_t bufferCount, const VkBufferMemoryBarrier* buffers, std::uint32_t imageCount, const VkImageMemoryBarrier* images) {
-    if ((destinationStage & VK_PIPELINE_STAGE_HOST_BIT) != 0 && std::any_of(memory, memory + memoryCount, [](const VkMemoryBarrier& barrier) { return (barrier.dstAccessMask & VK_ACCESS_HOST_READ_BIT) != 0; })) hostReadBarriers.push_back(commands);
+    if ((destinationStage & VK_PIPELINE_STAGE_HOST_BIT) != 0 && std::any_of(memory, memory + memoryCount, [](const VkMemoryBarrier& barrier) { return (barrier.dstAccessMask & VK_ACCESS_HOST_READ_BIT) != 0; })) {
+        hostReadBarriers.push_back(commands);
+        hostReadEvents.push_back({commands, 0, sourceStage, {}});
+    }
+    if ((destinationStage & VK_PIPELINE_STAGE_HOST_BIT) != 0 && std::any_of(buffers, buffers + bufferCount, [](const VkBufferMemoryBarrier& barrier) { return (barrier.dstAccessMask & VK_ACCESS_HOST_READ_BIT) != 0; })) {
+        HostReadEvent event{commands, 1, sourceStage, {}};
+        for (std::uint32_t i = 0; i < bufferCount; ++i) {
+            if ((buffers[i].dstAccessMask & VK_ACCESS_HOST_READ_BIT) != 0) event.buffers.push_back(buffers[i].buffer);
+        }
+        hostReadEvents.push_back(std::move(event));
+    }
     hostBarrierRecord(commands, sourceStage, destinationStage, dependencies, memoryCount, memory, bufferCount, buffers, imageCount, images);
+}
+
+VKAPI_ATTR void VKAPI_CALL NoteHostReadUpdate(VkCommandBuffer commands, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes, const void* data) {
+    hostReadEvents.push_back({commands, 2, 0, {buffer}});
+    hostBarrierUpdate(commands, buffer, offset, bytes, data);
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL HostBarrierResolver(VkDevice device, const char* name) {
     if (std::strcmp(name, "vkCmdPipelineBarrier") == 0) {
         hostBarrierRecord = reinterpret_cast<PFN_vkCmdPipelineBarrier>(hostBarrierProc(device, name));
         return reinterpret_cast<PFN_vkVoidFunction>(CountHostReadBarrier);
+    }
+    if (std::strcmp(name, "vkCmdUpdateBuffer") == 0) {
+        hostBarrierUpdate = reinterpret_cast<PFN_vkCmdUpdateBuffer>(hostBarrierProc(device, name));
+        return reinterpret_cast<PFN_vkVoidFunction>(NoteHostReadUpdate);
     }
     return hostBarrierProc(device, name);
 }
@@ -7529,6 +7556,114 @@ bool hostBarrierTests(const Device& device, Recorder& outer) {
     const auto counted = std::count(hostReadBarriers.begin(), hostReadBarriers.end(), commands);
     std::cout << "host barriers: " << counted << " global host-read barriers in a batch of " << runs << " in-place store runs and two host-read barriers recorded through RecordMemoryBarrier\n";
     Require(counted == 1, "a batch of " + std::to_string(runs) + " in-place store runs and two host-read barriers recorded " + std::to_string(counted) + " global host-read barriers instead of one before its fence");
+    return true;
+}
+
+bool scopedHostBarrierTests(const Device& device, Recorder& outer) {
+    auto context = device.GetContext();
+    constexpr std::size_t bytes = 65536;
+    void* block = context.hostImportAlignment != 0 ? AllocateWatched(bytes, 65536) : nullptr;
+    if (block == nullptr) return false;
+    struct Release {
+        void* block;
+        ~Release() { ReleaseWatched(block, bytes); }
+    } release{block};
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    hostBarrierProc = context.deviceProc;
+    context.deviceProc = HostBarrierResolver;
+    DeviceFunctions functions;
+    FillDeviceFunctions(context, functions);
+    context.functions = &functions;
+    Recorder recorder(context);
+    context.recorder = &recorder;
+    struct Restore {
+        const Context& context;
+        Recorder& recorder;
+        Recorder& outer;
+        void* block;
+        ~Restore() {
+            recorder.Sync();
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            HostImportFor(context, reinterpret_cast<std::uint64_t>(block), bytes);
+            outer.Activate();
+        }
+    } restore{context, recorder, outer, block};
+    recorder.Activate();
+    const auto* import = HostImportFor(context, address, bytes);
+    if (import == nullptr) return false;
+    const VkBuffer imported = import->buffer;
+    const auto offset = [&](std::uint64_t at) { return at - import->base; };
+    const auto word = [&](std::size_t at) {
+        std::uint32_t value = 0;
+        std::memcpy(&value, static_cast<const std::byte*>(block) + at, sizeof(value));
+        return value;
+    };
+    std::memset(block, 0, 256);
+    recorder.Sync();
+    hostReadBarriers.clear();
+    hostReadEvents.clear();
+    for (std::uint32_t run = 1; run <= 2; ++run) {
+        recorder.RecordStore(imported, offset(address + 16 * run), std::as_bytes(std::span(&run, 1)), address + 16 * run);
+        recorder.FlushStores();
+    }
+    VkCommandBuffer commands = VK_NULL_HANDLE;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        commands = recorder.Commands();
+        context.Resolved(&DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, imported, offset(address + 64), 16, 0x5a5a5a5au);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT, std::span(&imported, 1));
+    }
+    std::uint32_t completedFill = 0;
+    recorder.OnComplete([&] { completedFill = word(64); }, std::span<const VkBuffer>());
+    const std::uint32_t label = 0x1abe1u;
+    recorder.RecordStore(imported, offset(address), std::as_bytes(std::span(&label, 1)), address);
+    recorder.Sync();
+    Require(word(16) == 1 && word(32) == 2, "an in-place store run's value did not reach the host before the batch's fence");
+    Require(word(64) == 0x5a5a5a5au && completedFill == 0x5a5a5a5au, "a fill named for the host did not reach the host before the batch's fence and its completion");
+    Require(word(0) == label, "a label stored at submit did not reach the host before the batch's fence");
+    const auto globals = std::count(hostReadBarriers.begin(), hostReadBarriers.end(), commands);
+    std::size_t labelStore = hostReadEvents.size();
+    for (std::size_t i = 0; i < hostReadEvents.size(); ++i) {
+        if (hostReadEvents[i].commands == commands && hostReadEvents[i].kind == 2) labelStore = i;
+    }
+    Require(labelStore != hostReadEvents.size(), "the label stored at submit was not recorded in the batch");
+    const auto names = [&](const HostReadEvent& event) { return event.commands == commands && event.kind == 1 && std::find(event.buffers.begin(), event.buffers.end(), imported) != event.buffers.end(); };
+    const auto scopedBefore = std::count_if(hostReadEvents.begin(), hostReadEvents.begin() + static_cast<std::ptrdiff_t>(labelStore), [&](const HostReadEvent& event) { return names(event) && (event.source & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0; });
+    const auto scopedAfter = std::count_if(hostReadEvents.begin() + static_cast<std::ptrdiff_t>(labelStore), hostReadEvents.end(), names);
+    std::cout << "scoped host barriers: " << globals << " global host-read barriers, " << scopedBefore << " import-scoped results-before-label barriers, " << scopedAfter << " import-scoped barriers after the label\n";
+    Require(globals == 0, "a batch whose host reads all name their buffers recorded " + std::to_string(globals) + " global host-read barriers");
+    Require(scopedBefore == 1, "the batch's results reached the host through " + std::to_string(scopedBefore) + " import-scoped barriers before its label instead of one");
+    Require(scopedAfter == 1, "the label stored at submit reached the host through " + std::to_string(scopedAfter) + " import-scoped barriers instead of one");
+    hostReadBarriers.clear();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        commands = recorder.Commands();
+        context.Resolved(&DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, imported, offset(address + 96), 16, 0x3c3c3c3cu);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT);
+    }
+    recorder.Sync();
+    Require(word(96) == 0x3c3c3c3cu, "a fill read by the host without a named buffer did not reach the host before the batch's fence");
+    Require(std::count(hostReadBarriers.begin(), hostReadBarriers.end(), commands) == 1, "a batch with a host read that names no buffer did not keep one global host-read barrier");
+    hostReadBarriers.clear();
+    const std::uint32_t last = 3;
+    recorder.RecordStore(imported, offset(address + 48), std::as_bytes(std::span(&last, 1)), address + 48);
+    recorder.FlushStores();
+    std::uint32_t completedStore = 0;
+    recorder.OnComplete([&] { completedStore = word(48); });
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        commands = recorder.Commands();
+    }
+    recorder.Sync();
+    Require(word(48) == last && completedStore == last, "an in-place store run did not reach a completion that names no buffer");
+    Require(std::count(hostReadBarriers.begin(), hostReadBarriers.end(), commands) == 1, "a batch with a completion that names no buffer did not keep one global host-read barrier");
     return true;
 }
 
@@ -20934,6 +21069,13 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--host-barriers-only") {
             if (!hostBarrierTests(device, recorder)) {
+                std::cout << "skipped, host imports are unavailable\n";
+                return 77;
+            }
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--scoped-host-barriers-only") {
+            if (!scopedHostBarrierTests(device, recorder)) {
                 std::cout << "skipped, host imports are unavailable\n";
                 return 77;
             }

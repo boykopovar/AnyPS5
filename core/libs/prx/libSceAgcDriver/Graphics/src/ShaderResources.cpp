@@ -8192,6 +8192,11 @@ void ShaderResources::CheckFaults() const {
     if (bda) bda->CheckFault();
 }
 
+void ShaderResources::HostReadBuffers(std::vector<VkBuffer>& buffers) const {
+    if (bda) buffers.push_back(bda->Fault().buffer);
+    guestMemory.HostReadBuffers(buffers);
+}
+
 void ShaderResources::WriteBackBuffers() {
     std::exception_ptr unaligned;
     if (bda) {

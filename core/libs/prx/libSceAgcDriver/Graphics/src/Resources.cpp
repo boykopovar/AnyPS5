@@ -298,6 +298,25 @@ void RecordMemoryBarrier(const Context& context, VkCommandBuffer commands, VkPip
     context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, sourceStage, destinationStage, 0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
+void RecordMemoryBarrier(const Context& context, VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess, std::span<const VkBuffer> hostReads) {
+    const Recorder::BarrierCallerScope caller(__builtin_return_address(0));
+    if (context.recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread() && context.recorder->RecordsInto(commands)) {
+        context.recorder->Barrier(commands, sourceStage, destinationStage, sourceAccess, destinationAccess, hostReads);
+        return;
+    }
+    if ((destinationStage & VK_PIPELINE_STAGE_HOST_BIT) == 0 || (destinationAccess & VK_ACCESS_HOST_READ_BIT) == 0) {
+        RecordMemoryBarrier(context, commands, sourceStage, destinationStage, sourceAccess, destinationAccess);
+        return;
+    }
+    const VkMemoryBarrier device{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, sourceAccess, destinationAccess & ~static_cast<VkAccessFlags>(VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT)};
+    std::vector<VkBufferMemoryBarrier> buffers;
+    buffers.reserve(hostReads.size());
+    for (const auto buffer : hostReads) {
+        if (buffer != VK_NULL_HANDLE) buffers.push_back({VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, sourceAccess, destinationAccess, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, buffer, 0, VK_WHOLE_SIZE});
+    }
+    context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, sourceStage, destinationStage, 0, device.dstAccessMask != 0 ? 1u : 0u, &device, static_cast<std::uint32_t>(buffers.size()), buffers.data(), 0, nullptr);
+}
+
 void FillDeviceFunctions(const Context& context, DeviceFunctions& functions) {
     functions.cmdPipelineBarrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
     functions.cmdCopyBuffer = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
