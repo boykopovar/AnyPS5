@@ -7377,8 +7377,25 @@ void GuestBufferMemory::completeSpaceWrites() const {
     auto* recorder = Recorder::Active();
     if (recorder == nullptr || Recorder::InCompletion() || !AnyPendingCpuWrites(context)) return;
     const auto& base = space->base;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
-    std::vector<std::size_t> candidates;
+    struct Scratch {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+        std::vector<std::size_t> candidates;
+        bool busy = false;
+    };
+    static thread_local Scratch shared;
+    Scratch own;
+    const bool reuse = !shared.busy;
+    auto& scratch = reuse ? shared : own;
+    struct Release {
+        Scratch& held;
+        bool active;
+        ~Release() {
+            if (active) held.busy = false;
+        }
+    } release{shared, reuse};
+    if (reuse) shared.busy = true;
+    auto& writes = scratch.writes;
+    auto& candidates = scratch.candidates;
     std::size_t next = 0;
     while (next < base.size()) {
         recorder->PendingWriteRanges(writes);
