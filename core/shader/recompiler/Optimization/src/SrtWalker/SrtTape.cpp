@@ -409,6 +409,10 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
             frame.runtime.userDataUse->asBase |= std::uint64_t {1} << origin;
             continue;
         }
+        if (const auto& child = nodes[node.arguments[index]]; child.op == Op::Const) {
+            operand[index] = child.immediate;
+            continue;
+        }
         const bool nestedAddress = addressCone || (node.op == Op::Select && index == 0u);
         if (nestedAddress) ++frame.addressDepth;
         const bool ok = evaluate(frame, node.arguments[index], operand[index]);
