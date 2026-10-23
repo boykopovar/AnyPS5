@@ -26,6 +26,12 @@ constexpr std::uint32_t MainContext = 0;
 constexpr std::uint32_t CleanContext = 1;
 constexpr std::uint32_t MaxDepth = 512;
 
+template<typename T>
+void ReserveMore(std::vector<T>& values, std::size_t extra) {
+    const auto needed = values.size() + extra;
+    if (needed > values.capacity()) values.reserve(std::max(needed, values.capacity() * 2u));
+}
+
 }
 
 class SrtTapeCompiler {
@@ -301,6 +307,13 @@ std::shared_ptr<const SrtTape> SrtTape::Compile(const IrResourcePlan& plan) {
     auto tape = std::make_shared<SrtTape>();
     SrtTapeCompiler compiler(plan, *tape);
     if (!compiler.Build()) return nullptr;
+    const auto isRead = [&](std::uint32_t index) { return tape->nodes[index].op == Op::Read || tape->nodes[index].op == Op::ReadConstBuffer; };
+    for (const auto& node : tape->nodes) {
+        if (node.op == Op::Read || node.op == Op::ReadConstBuffer) ++tape->readNodes;
+        for (std::uint8_t index = 0; index < node.argumentCount; ++index) {
+            if (node.arguments[index] < tape->nodes.size() && isRead(node.arguments[index])) ++tape->operandReadReferences;
+        }
+    }
     return tape;
 }
 
@@ -557,6 +570,8 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
     const auto baseBefore = use != nullptr ? use->asBase : 0;
     const auto valueBefore = use != nullptr ? use->asValue : 0;
     const auto useReadsBefore = use != nullptr ? use->reads.size() : 0;
+    if (use != nullptr) ReserveMore(use->reads, readNodes);
+    if (trace != nullptr) ReserveMore(trace->otherReads, readNodes);
     const auto refuse = [&] {
         if (trace != nullptr) {
             trace->leaves.resize(leavesBefore);

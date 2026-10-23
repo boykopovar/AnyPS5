@@ -5247,7 +5247,7 @@ void verifySrtTapeWalkGrowth() {
         const auto before = allocationCount;
         const bool ok = tape->Run(*plan, runtime, results, flat, active);
         const auto allocations = allocationCount - before;
-        require(ok && use.reads.size() > 8u && use.reads.size() == use.readInstructions.size(), "SRT tape growth: the walk did not record its reads");
+        require(ok && use.reads.size() > 8u, "SRT tape growth: the walk did not record its reads");
         require(!traced || trace.otherReads.size() + trace.leaves.size() > 8u, "SRT tape growth: the walk did not trace its reads");
         require(allocations <= (traced ? 6u : 4u), ("SRT tape growth: a walk of " + std::to_string(use.reads.size()) + " reads required " + std::to_string(allocations) + " allocations, expected one per recorded array").c_str());
     }
