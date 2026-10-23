@@ -117,7 +117,7 @@ void Prepare(QueueState& queue, std::uint32_t userWords) {
     for (std::uint32_t word = 0; word < userWords; ++word) registers.insert_or_assign(0x240 + word, word < user.size() ? user[word] : 0u);
 }
 
-std::size_t HitAllocations(std::uint32_t userWords) {
+std::size_t HitAllocations(std::uint32_t userWords, std::uint32_t constant = 0u) {
     const auto shaders = DriverTestAccess::Shaders();
     Submission submission{};
     submission.queue = ComputeQueue;
@@ -125,6 +125,8 @@ std::size_t HitAllocations(std::uint32_t userWords) {
     QueueState queue;
     Prepare(queue, userWords);
     const std::array<std::uint32_t, 5> packet{0xc0031500u, 1u, 1u, 1u, 0x8041u};
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) Constants[lane] = constant;
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Constants), BufferBytes);
     for (int warm = 0; warm < 4; ++warm) DriverTestAccess::Resolve(queue, packet, submission);
     std::size_t fewest = ~std::size_t{0};
     for (int sample = 0; sample < 5; ++sample) {
@@ -162,6 +164,9 @@ int main() {
         const auto many = HitAllocations(ManyUserWords);
         std::printf("dispatch hit allocations: %zu with %u user words, %zu with %u\n", few, FewUserWords, many, ManyUserWords);
         check(many <= few, "a dispatch cache hit allocates " + std::to_string(many - few) + " more times with " + std::to_string(ManyUserWords) + " user words than with " + std::to_string(FewUserWords));
+        const auto data = HitAllocations(FewUserWords, 0x5a5a5a5au);
+        std::printf("dispatch data hit allocations: %zu with %u user words\n", data, FewUserWords);
+        check(data <= few + 3, "a dispatch data hit with the same live words as the previous one allocates " + std::to_string(data - few) + " more times than a plain hit, expected at most 3");
 
         LibcRunShutdown_nid_postfix();
         std::puts("dispatch hit allocations tests passed");
