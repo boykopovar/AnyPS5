@@ -3611,7 +3611,7 @@ bool WrittenSince(std::uint64_t address, std::size_t bytes, std::uint64_t genera
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
     tracker.initialize();
-    if (!tracker.watched || generation == 0 || bytes == 0 || !tracker.covers(address, bytes)) return false;
+    if (!tracker.watched || generation == 0 || bytes == 0 || generation >= tracker.generation.load(std::memory_order_relaxed) || !tracker.covers(address, bytes)) return false;
     const auto first = tracker.blockOf(address);
     const auto last = tracker.blockOf(address + bytes - 1);
     for (auto block = first; block <= last; ++block) {
