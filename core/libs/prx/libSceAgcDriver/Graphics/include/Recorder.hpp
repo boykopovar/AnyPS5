@@ -674,6 +674,8 @@ public:
     };
     static bool SubmitStatsEnabled();
     static PFN_vkGetDeviceProcAddr StatsDeviceProc(PFN_vkGetDeviceProcAddr resolver);
+    bool RecordsInto(VkCommandBuffer commands) const;
+    void Barrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) const;
     class BarrierCallerScope {
     public:
         explicit BarrierCallerScope(const void* caller);
@@ -1104,6 +1106,7 @@ private:
     bool gpuDone(const Batch& batch) const;
     std::uint64_t readTimeline() const;
     void recordBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) const;
+    void recordHostBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) const;
     // Opens a batch when none is open, without closing a store run (Commands() does both).
     void ensureOpen();
     void flushDeferredDispatch();

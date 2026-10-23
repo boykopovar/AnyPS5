@@ -7449,6 +7449,90 @@ void drawInputReuseTests(const Device& device, Recorder& recorder) {
     recorder.Sync();
 }
 
+PFN_vkGetDeviceProcAddr hostBarrierProc = nullptr;
+PFN_vkCmdPipelineBarrier hostBarrierRecord = nullptr;
+std::vector<VkCommandBuffer> hostReadBarriers;
+
+VKAPI_ATTR void VKAPI_CALL CountHostReadBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkDependencyFlags dependencies, std::uint32_t memoryCount, const VkMemoryBarrier* memory, std::uint32_t bufferCount, const VkBufferMemoryBarrier* buffers, std::uint32_t imageCount, const VkImageMemoryBarrier* images) {
+    if ((destinationStage & VK_PIPELINE_STAGE_HOST_BIT) != 0 && std::any_of(memory, memory + memoryCount, [](const VkMemoryBarrier& barrier) { return (barrier.dstAccessMask & VK_ACCESS_HOST_READ_BIT) != 0; })) hostReadBarriers.push_back(commands);
+    hostBarrierRecord(commands, sourceStage, destinationStage, dependencies, memoryCount, memory, bufferCount, buffers, imageCount, images);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL HostBarrierResolver(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkCmdPipelineBarrier") == 0) {
+        hostBarrierRecord = reinterpret_cast<PFN_vkCmdPipelineBarrier>(hostBarrierProc(device, name));
+        return reinterpret_cast<PFN_vkVoidFunction>(CountHostReadBarrier);
+    }
+    return hostBarrierProc(device, name);
+}
+
+bool hostBarrierTests(const Device& device, Recorder& outer) {
+    auto context = device.GetContext();
+    constexpr std::size_t bytes = 65536;
+    void* block = context.hostImportAlignment != 0 ? AllocateWatched(bytes, 65536) : nullptr;
+    if (block == nullptr) return false;
+    struct Release {
+        void* block;
+        ~Release() { ReleaseWatched(block, bytes); }
+    } release{block};
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    hostBarrierProc = context.deviceProc;
+    context.deviceProc = HostBarrierResolver;
+    DeviceFunctions functions;
+    FillDeviceFunctions(context, functions);
+    context.functions = &functions;
+    Recorder recorder(context);
+    context.recorder = &recorder;
+    struct Restore {
+        const Context& context;
+        Recorder& recorder;
+        Recorder& outer;
+        void* block;
+        ~Restore() {
+            recorder.Sync();
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            HostImportFor(context, reinterpret_cast<std::uint64_t>(block), bytes);
+            outer.Activate();
+        }
+    } restore{context, recorder, outer, block};
+    recorder.Activate();
+    const auto* import = HostImportFor(context, address, bytes);
+    if (import == nullptr) return false;
+    std::memset(block, 0, 64);
+    recorder.Sync();
+    hostReadBarriers.clear();
+    constexpr std::uint32_t runs = 4;
+    for (std::uint32_t run = 1; run <= runs; ++run) {
+        const std::array<std::uint32_t, 2> words{run, 0x100u + run};
+        recorder.RecordStore(import->buffer, address - import->base, std::as_bytes(std::span(words.data(), 1)), address);
+        recorder.RecordStore(import->buffer, address + 16 * run - import->base, std::as_bytes(std::span(words.data() + 1, 1)), address + 16 * run);
+        recorder.FlushStores();
+    }
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        for (int barrier = 0; barrier < 2; ++barrier) RecordMemoryBarrier(context, recorder.Commands(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT);
+    }
+    const auto commands = recorder.Commands();
+    recorder.Sync();
+    std::array<std::uint32_t, runs + 1> seen{};
+    std::memcpy(&seen[0], block, sizeof(std::uint32_t));
+    for (std::uint32_t run = 1; run <= runs; ++run) std::memcpy(&seen[run], static_cast<const std::byte*>(block) + 16 * run, sizeof(std::uint32_t));
+    Require(seen[0] == runs, "in-place store runs to one label lost their order: the host read " + std::to_string(seen[0]) + " after " + std::to_string(runs) + " runs");
+    for (std::uint32_t run = 1; run <= runs; ++run) Require(seen[run] == 0x100u + run, "an in-place store run's value did not reach the host before the batch's fence");
+    const auto counted = std::count(hostReadBarriers.begin(), hostReadBarriers.end(), commands);
+    std::cout << "host barriers: " << counted << " global host-read barriers in a batch of " << runs << " in-place store runs and two host-read barriers recorded through RecordMemoryBarrier\n";
+    Require(counted == 1, "a batch of " + std::to_string(runs) + " in-place store runs and two host-read barriers recorded " + std::to_string(counted) + " global host-read barriers instead of one before its fence");
+    return true;
+}
+
+
 void drawInputInPlaceTests(const Device& device, Recorder& recorder, bool copied = false) {
     auto context = device.GetContext();
     constexpr std::size_t bytes = 65536;
@@ -20846,6 +20930,13 @@ int main(int argc, char** argv) {
                 return 77;
             }
             std::cout << "Pending DCC key store tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--host-barriers-only") {
+            if (!hostBarrierTests(device, recorder)) {
+                std::cout << "skipped, host imports are unavailable\n";
+                return 77;
+            }
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--sample-dumps-only") {

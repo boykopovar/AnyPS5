@@ -290,6 +290,10 @@ void CopyBuffer(const Context& context, VkCommandBuffer commands, VkBuffer sourc
 
 void RecordMemoryBarrier(const Context& context, VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) {
     const Recorder::BarrierCallerScope caller(__builtin_return_address(0));
+    if (context.recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread() && context.recorder->RecordsInto(commands)) {
+        context.recorder->Barrier(commands, sourceStage, destinationStage, sourceAccess, destinationAccess);
+        return;
+    }
     const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, sourceAccess, destinationAccess};
     context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, sourceStage, destinationStage, 0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
