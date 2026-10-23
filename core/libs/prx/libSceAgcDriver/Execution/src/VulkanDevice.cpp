@@ -465,6 +465,7 @@ struct ComputePipelineObjects {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkDescriptorSetLayout resourcesLayout = VK_NULL_HANDLE;
     bool storePages = false;
+    std::vector<std::uint32_t> layoutKey;
     std::mutex splitMutex;
     std::map<std::array<std::uint32_t, 4>, VkPipeline> splitPipelines;
     ~ComputePipelineObjects() {
@@ -5490,7 +5491,7 @@ struct PreparedDispatch {
     // mutex, whose batches the dispatch reaps under it before stage B (0: nothing waited for).
     std::uint64_t presyncSerial = 0;
     std::shared_ptr<ComputePipelineObjects> objects;
-    std::vector<std::uint32_t> describedLayoutKey;
+    bool describedLayout = false;
 };
 
 struct RecipeHit {
@@ -6122,9 +6123,16 @@ std::shared_ptr<PreparedDispatch> VulkanDevice::PrepareDispatch(const ShaderReco
         const auto layouts = built.SetLayouts();
         prepared->objects = computePipeline(context, shader, layouts.main, layouts.mainKey, pushStages, programAddress);
     } else if (context.descriptorCache != nullptr) {
-        const auto described = Graphics::DescribeSetLayouts(context, shaders);
-        prepared->describedLayoutKey = described.mainKey;
-        prepared->objects = computePipeline(context, shader, described.layouts.main, described.mainKey, pushStages, programAddress);
+        const auto pipelineKey = ComputePipelineKey::Of(shader, pushStages != 0);
+        if (!pipelineKey.identity.Empty()) {
+            std::lock_guard pipelines(state->computePipelinesMutex);
+            if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) prepared->objects = found->second;
+        }
+        if (prepared->objects == nullptr) {
+            const auto described = Graphics::DescribeSetLayouts(context, shaders);
+            prepared->objects = computePipeline(context, shader, described.layouts.main, described.mainKey, pushStages, programAddress);
+        }
+        prepared->describedLayout = true;
     }
     return prepared;
 }
@@ -6701,6 +6709,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     objects->destroyPipeline = state->DeviceFunction<PFN_vkDestroyPipeline>("vkDestroyPipeline");
     objects->module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
     objects->resourcesLayout = setLayout;
+    objects->layoutKey.assign(layoutKey.begin(), layoutKey.end());
     const auto words = shader.spirv.Words();
     for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u && (words[cursor] & 0xffffu) != spv::OpFunction; cursor += words[cursor] >> 16u) {
         if ((words[cursor] & 0xffffu) == spv::OpDecorate && (words[cursor] >> 16u) == 4u && cursor + 3u < words.size() && words[cursor + 2u] == spv::DecorationSpecId && words[cursor + 3u] == ShaderRecompiler::PipelineSpecialization::StorePages) objects->storePages = true;
@@ -6927,7 +6936,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
         const auto before = profile ? resources->Timing() : Graphics::ShaderResources::BuildTiming{};
         const auto completeStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         resources->Complete();
-        require(prepared->describedLayoutKey.empty() || std::ranges::equal(resources->SetLayouts().mainKey, prepared->describedLayoutKey), "the set layout described for the dispatch's pipeline differs from its build");
+        require(!prepared->describedLayout || prepared->objects == nullptr || std::ranges::equal(resources->SetLayouts().mainKey, prepared->objects->layoutKey), "the set layout described for the dispatch's pipeline differs from its build");
         if (profile) {
             const auto completeWall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - completeStart).count();
             timer.add(PhaseResourcesComplete, completeWall);
