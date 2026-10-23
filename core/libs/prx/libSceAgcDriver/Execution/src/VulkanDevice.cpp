@@ -5170,7 +5170,7 @@ Graphics::Context VulkanDevice::buildContext() const {
         state->physical,
         state->queue,
         state->pool,
-        state->contextDeviceProc != nullptr ? state->contextDeviceProc : state->deviceProc,
+        Graphics::Recorder::StatsDeviceProc(state->contextDeviceProc != nullptr ? state->contextDeviceProc : state->deviceProc),
         state->InstanceFunction<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties"),
         state->InstanceFunction<PFN_vkGetPhysicalDeviceImageFormatProperties>("vkGetPhysicalDeviceImageFormatProperties"),
         state->memoryProperties,

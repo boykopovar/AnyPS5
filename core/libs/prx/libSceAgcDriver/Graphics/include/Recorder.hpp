@@ -673,6 +673,17 @@ public:
         SubmitCause previous;
     };
     static bool SubmitStatsEnabled();
+    static PFN_vkGetDeviceProcAddr StatsDeviceProc(PFN_vkGetDeviceProcAddr resolver);
+    class BarrierCallerScope {
+    public:
+        explicit BarrierCallerScope(const void* caller);
+        ~BarrierCallerScope();
+        BarrierCallerScope(const BarrierCallerScope&) = delete;
+        BarrierCallerScope& operator=(const BarrierCallerScope&) = delete;
+
+    private:
+        const void* previous;
+    };
     static void NoteLabelParsed(std::chrono::steady_clock::time_point parsed);
     static void CountStatsFrame();
     static void CountCommandBatch(bool waited, double milliseconds);

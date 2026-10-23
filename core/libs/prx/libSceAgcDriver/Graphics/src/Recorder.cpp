@@ -60,6 +60,9 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
 
 namespace AgcDriver::Graphics {
@@ -1423,6 +1426,103 @@ SubmitStatsState& SubmitStats() {
     return *state;
 }
 
+struct HostBarrierSite {
+    std::uint64_t globalRead = 0;
+    std::uint64_t scopedRead = 0;
+    std::uint64_t fromHost = 0;
+};
+
+struct HostBarrierStats {
+    std::mutex mutex;
+    std::map<const void*, HostBarrierSite> sites;
+    std::unordered_map<VkCommandBuffer, std::uint32_t> open;
+    HostBarrierSite total;
+    std::uint64_t batches = 0;
+    std::uint64_t batchMax = 0;
+    std::array<std::uint64_t, 6> histogram{};
+};
+
+HostBarrierStats& HostBarriers() {
+    static auto* state = new HostBarrierStats();
+    return *state;
+}
+
+PFN_vkGetDeviceProcAddr countedDeviceProc = nullptr;
+PFN_vkCmdPipelineBarrier countedPipelineBarrier = nullptr;
+thread_local const void* barrierCaller = nullptr;
+
+unsigned long long BarrierSiteOffset(const void* site) {
+#ifndef _WIN32
+    Dl_info info{};
+    if (dladdr(site, &info) != 0 && info.dli_fbase != nullptr) return reinterpret_cast<std::uintptr_t>(site) - reinterpret_cast<std::uintptr_t>(info.dli_fbase);
+#endif
+    return GuestMemory::CodeOffset(site);
+}
+
+VKAPI_ATTR void VKAPI_CALL CountedPipelineBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkDependencyFlags dependencies, std::uint32_t memoryCount, const VkMemoryBarrier* memory, std::uint32_t bufferCount, const VkBufferMemoryBarrier* buffers, std::uint32_t imageCount, const VkImageMemoryBarrier* images) {
+    const void* site = barrierCaller != nullptr ? barrierCaller : __builtin_return_address(0);
+    bool globalRead = false;
+    bool scopedRead = false;
+    if ((destinationStage & VK_PIPELINE_STAGE_HOST_BIT) != 0) {
+        for (std::uint32_t i = 0; i < memoryCount; ++i) globalRead = globalRead || (memory[i].dstAccessMask & VK_ACCESS_HOST_READ_BIT) != 0;
+        for (std::uint32_t i = 0; i < bufferCount; ++i) scopedRead = scopedRead || (buffers[i].dstAccessMask & VK_ACCESS_HOST_READ_BIT) != 0;
+        for (std::uint32_t i = 0; i < imageCount; ++i) scopedRead = scopedRead || (images[i].dstAccessMask & VK_ACCESS_HOST_READ_BIT) != 0;
+    }
+    const bool fromHost = (sourceStage & VK_PIPELINE_STAGE_HOST_BIT) != 0;
+    if (globalRead || scopedRead || fromHost) {
+        auto& stats = HostBarriers();
+        std::lock_guard lock(stats.mutex);
+        auto& entry = stats.sites[site];
+        entry.globalRead += globalRead;
+        entry.scopedRead += scopedRead;
+        entry.fromHost += fromHost;
+        stats.total.globalRead += globalRead;
+        stats.total.scopedRead += scopedRead;
+        stats.total.fromHost += fromHost;
+        if (globalRead) {
+            if (stats.open.size() >= 4096) stats.open.clear();
+            ++stats.open[commands];
+        }
+    }
+    countedPipelineBarrier(commands, sourceStage, destinationStage, dependencies, memoryCount, memory, bufferCount, buffers, imageCount, images);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL CountingDeviceProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkCmdPipelineBarrier") == 0) {
+        countedPipelineBarrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(countedDeviceProc(device, name));
+        return countedPipelineBarrier != nullptr ? reinterpret_cast<PFN_vkVoidFunction>(CountedPipelineBarrier) : nullptr;
+    }
+    return countedDeviceProc(device, name);
+}
+
+void CountBatchHostBarriers(VkCommandBuffer commands) {
+    auto& stats = HostBarriers();
+    std::lock_guard lock(stats.mutex);
+    const auto found = stats.open.find(commands);
+    const std::uint64_t count = found != stats.open.end() ? found->second : 0;
+    if (found != stats.open.end()) stats.open.erase(found);
+    ++stats.batches;
+    stats.batchMax = std::max(stats.batchMax, count);
+    ++stats.histogram[count == 0 ? 0 : count == 1 ? 1 : count == 2 ? 2 : count <= 4 ? 3 : count <= 8 ? 4 : 5];
+}
+
+std::string HostBarrierReport(std::uint64_t frames) {
+    auto& stats = HostBarriers();
+    std::lock_guard lock(stats.mutex);
+    std::vector<std::pair<const void*, HostBarrierSite>> order(stats.sites.begin(), stats.sites.end());
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.second.globalRead + a.second.scopedRead + a.second.fromHost > b.second.globalRead + b.second.scopedRead + b.second.fromHost; });
+    char head[320];
+    const double perFrame = frames != 0 ? 1.0 / static_cast<double>(frames) : 0.0;
+    std::snprintf(head, sizeof(head), "frames %llu global-host-read %llu (%.1f/frame) scoped-host-read %llu (%.1f/frame) from-host %llu (%.1f/frame); recorder batches %llu, global host reads per batch max %llu, batches with 0/1/2/3-4/5-8/9+: %llu/%llu/%llu/%llu/%llu/%llu; sites (+offset global/scoped/from-host):", static_cast<unsigned long long>(frames), static_cast<unsigned long long>(stats.total.globalRead), static_cast<double>(stats.total.globalRead) * perFrame, static_cast<unsigned long long>(stats.total.scopedRead), static_cast<double>(stats.total.scopedRead) * perFrame, static_cast<unsigned long long>(stats.total.fromHost), static_cast<double>(stats.total.fromHost) * perFrame, static_cast<unsigned long long>(stats.batches), static_cast<unsigned long long>(stats.batchMax), static_cast<unsigned long long>(stats.histogram[0]), static_cast<unsigned long long>(stats.histogram[1]), static_cast<unsigned long long>(stats.histogram[2]), static_cast<unsigned long long>(stats.histogram[3]), static_cast<unsigned long long>(stats.histogram[4]), static_cast<unsigned long long>(stats.histogram[5]));
+    std::string report = head;
+    for (std::size_t i = 0; i < order.size() && i < 24; ++i) {
+        char item[96];
+        std::snprintf(item, sizeof(item), " +0x%llx %llu/%llu/%llu", BarrierSiteOffset(order[i].first), static_cast<unsigned long long>(order[i].second.globalRead), static_cast<unsigned long long>(order[i].second.scopedRead), static_cast<unsigned long long>(order[i].second.fromHost));
+        report += item;
+    }
+    return report;
+}
+
 double MicrosecondsBetween(std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to) {
     return std::chrono::duration<double, std::micro>(to - from).count();
 }
@@ -1490,6 +1590,7 @@ void ReportSubmitStats(SubmitStatsState& stats, std::chrono::steady_clock::time_
         fallbacks += item;
     }
     std::fprintf(stderr, "[submit-labels] t=%.1f frames %llu (address:bytes count parsed last-value parse-to-record/record-to-submit/submit-to-complete total us, max parse-to-complete us):%s; cpu stores (address:bytes reason count):%s\n", std::chrono::duration<double>(now - stats.start).count(), static_cast<unsigned long long>(stats.frames), labels.c_str(), fallbacks.c_str());
+    std::fprintf(stderr, "[host-barriers] t=%.1f %s\n", std::chrono::duration<double>(now - stats.start).count(), HostBarrierReport(stats.frames).c_str());
 }
 
 }
@@ -2242,6 +2343,20 @@ bool Recorder::SubmitStatsEnabled() {
     return SubmitStatsOn();
 }
 
+PFN_vkGetDeviceProcAddr Recorder::StatsDeviceProc(PFN_vkGetDeviceProcAddr resolver) {
+    if (!SubmitStatsOn() || resolver == nullptr) return resolver;
+    countedDeviceProc = resolver;
+    return CountingDeviceProc;
+}
+
+Recorder::BarrierCallerScope::BarrierCallerScope(const void* caller) : previous(barrierCaller) {
+    if (previous == nullptr) barrierCaller = caller;
+}
+
+Recorder::BarrierCallerScope::~BarrierCallerScope() {
+    barrierCaller = previous;
+}
+
 void Recorder::NoteLabelParsed(std::chrono::steady_clock::time_point parsed) {
     labelParsedAt = parsed;
 }
@@ -2608,6 +2723,7 @@ void Recorder::RecordStore(VkBuffer buffer, VkDeviceSize offset, std::span<const
 }
 
 void Recorder::recordBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) const {
+    const BarrierCallerScope caller(__builtin_return_address(0));
     if (cmdPipelineBarrier == nullptr) {
         RecordMemoryBarrier(context, commands, sourceStage, destinationStage, sourceAccess, destinationAccess);
         return;
@@ -5538,6 +5654,7 @@ void Recorder::Submit() {
     CaptureTrace::Log("submit-confirmed batch=%llu tokens=%s", static_cast<unsigned long long>(batch->serial), tokensStr.c_str());
     batch->submitCause = currentSubmitCause;
     if (stats) {
+        CountBatchHostBarriers(batch->commands);
         auto& state = SubmitStats();
         std::lock_guard lock(state.mutex);
         auto& cause = state.causes[static_cast<std::size_t>(batch->submitCause)];
