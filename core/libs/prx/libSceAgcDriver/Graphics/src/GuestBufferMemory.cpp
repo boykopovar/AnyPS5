@@ -2408,9 +2408,12 @@ bool rejoinSharedMapping(std::uint64_t base, std::uint64_t bytes, std::uint64_t 
         if (cursor < end && cursor % native != 0) split = true;
     }
     if (!split) return false;
-    BackingFile backing;
-    if (!GuestArena::GuestArenaSharedBacking_nid_postfix(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes), &backing.file, &backing.offset)) return false;
-    return mmap(reinterpret_cast<void*>(base), static_cast<std::size_t>(bytes), first.protection & (PROT_READ | PROT_WRITE | PROT_EXEC), MAP_SHARED | MAP_FIXED, backing.file, static_cast<off_t>(backing.offset)) == reinterpret_cast<void*>(base);
+    int file = -1;
+    std::uint64_t offset = 0;
+    const bool backed = GuestArena::GuestArenaSharedBacking_nid_postfix(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes), &file, &offset);
+    const bool mapped = backed && mmap(reinterpret_cast<void*>(base), static_cast<std::size_t>(bytes), first.protection & (PROT_READ | PROT_WRITE | PROT_EXEC), MAP_SHARED | MAP_FIXED, file, static_cast<off_t>(offset)) == reinterpret_cast<void*>(base);
+    if (file >= 0) close(file);
+    return mapped;
 }
 #endif
 
