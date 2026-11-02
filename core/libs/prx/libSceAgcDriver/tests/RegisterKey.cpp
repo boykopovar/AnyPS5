@@ -189,7 +189,7 @@ std::uint64_t baselineDrawIdentityKey(const QueueState& queue, const ShaderRegis
 std::uint64_t baselineDrawShaderSetKey(const QueueState& queue, const ShaderRegistry& registry) {
     std::uint64_t key = 0xcbf29ce484222325ull;
     const auto mix = [&](std::uint64_t value) { key = (key ^ value) * 0x100000001b3ull; };
-    for (const auto base : {0x008u, 0x088u, 0x0c8u, 0x108u, 0x148u}) {
+    for (const auto base : {0x008u, 0x048u, 0x088u, 0x0c8u, 0x108u, 0x148u}) {
         const auto low = queue.shader.find(base);
         const auto high = queue.shader.find(base + 1);
         if (low == queue.shader.end() || high == queue.shader.end()) { mix(0); continue; }
@@ -217,7 +217,7 @@ std::uint64_t baselineDrawRegisterKey(const QueueState& queue, const ShaderRegis
     }
     const auto mix = [&](std::uint64_t value) { key = (key ^ value) * 0x100000001b3ull; shape = (shape ^ value) * 0x100000001b3ull; };
     mix(serial);
-    for (const auto base : {0x008u, 0x088u, 0x0c8u, 0x108u, 0x148u}) {
+    for (const auto base : {0x008u, 0x048u, 0x088u, 0x0c8u, 0x108u, 0x148u}) {
         const auto low = queue.shader.find(base);
         const auto high = queue.shader.find(base + 1);
         if (low == queue.shader.end() || high == queue.shader.end()) { mix(0); continue; }
@@ -233,7 +233,7 @@ std::uint64_t baselineDrawRegisterKey(const QueueState& queue, const ShaderRegis
 }
 
 void testDrawKeysMatchBaseImplementation() {
-    constexpr std::array<std::uint32_t, 5> bases{0x008u, 0x088u, 0x0c8u, 0x108u, 0x148u};
+    constexpr std::array<std::uint32_t, 6> bases{0x008u, 0x048u, 0x088u, 0x0c8u, 0x108u, 0x148u};
     std::mt19937 random(20261023);
     ShaderRegistry registry;
     for (std::uint64_t address = 0x1000; address < 0x200000; address += 0x1000) {
