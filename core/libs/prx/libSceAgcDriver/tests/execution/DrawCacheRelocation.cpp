@@ -17,6 +17,7 @@
 #else
 #include <sys/mman.h>
 #endif
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -94,7 +95,7 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
     commands.insert(commands.end(), payload);
 }
 
-std::vector<std::uint32_t> DrawFrom(std::initializer_list<const void*> sources, const std::uint32_t* vertexCode = VertexCode.data(), const std::uint32_t* pixelCode = PixelCode.data(), const void* target = ColorMemory.data(), std::uint32_t attrib3 = LinearAttrib3) {
+std::vector<std::uint32_t> DrawWords(const std::vector<std::array<std::uint32_t, 3>>& draws, const std::uint32_t* vertexCode, const std::uint32_t* pixelCode, std::uint32_t pixelUserSgprs, const void* target = ColorMemory.data(), std::uint32_t attrib3 = LinearAttrib3) {
     const auto color = reinterpret_cast<std::uintptr_t>(target);
     const auto vertex = reinterpret_cast<std::uintptr_t>(vertexCode);
     const auto pixel = reinterpret_cast<std::uintptr_t>(pixelCode);
@@ -118,22 +119,30 @@ std::vector<std::uint32_t> DrawFrom(std::initializer_list<const void*> sources, 
         {0x111, std::bit_cast<std::uint32_t>(-2.0f)}, {0x112, std::bit_cast<std::uint32_t>(2.0f)},
         {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0},
         {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)},
+        {0x2fe, 0}, {0x302, 0}, {0x306, 0}, {0x30a, 0},
     };
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> shader{
         {0xc8, static_cast<std::uint32_t>(vertex >> 8u)}, {0xc9, static_cast<std::uint32_t>(vertex >> 40u)}, {0x8b, 1u << 1u}, {0x8c, 0},
-        {0x008, static_cast<std::uint32_t>(pixel >> 8u)}, {0x009, static_cast<std::uint32_t>(pixel >> 40u)}, {0x00b, 2u << 1u},
+        {0x008, static_cast<std::uint32_t>(pixel >> 8u)}, {0x009, static_cast<std::uint32_t>(pixel >> 40u)}, {0x00b, pixelUserSgprs << 1u},
     };
     std::vector<std::uint32_t> commands;
     Append(commands, 0x79, {0x242, 4});
     for (const auto& [offset, value] : context) Append(commands, 0x69, {offset, value});
     for (const auto& [offset, value] : shader) Append(commands, 0x76, {offset, value});
-    for (const auto* source : sources) {
-        const auto address = reinterpret_cast<std::uintptr_t>(source);
-        Append(commands, 0x76, {0x00c, static_cast<std::uint32_t>(address)});
-        Append(commands, 0x76, {0x00d, static_cast<std::uint32_t>(address >> 32u)});
+    for (const auto& words : draws) {
+        for (std::uint32_t k = 0; k < pixelUserSgprs; ++k) Append(commands, 0x76, {0x00c + k, words[k]});
         Append(commands, 0x2d, {3, 2});
     }
     return commands;
+}
+
+std::vector<std::uint32_t> DrawFrom(std::initializer_list<const void*> sources, const std::uint32_t* vertexCode = VertexCode.data(), const std::uint32_t* pixelCode = PixelCode.data(), const void* target = ColorMemory.data(), std::uint32_t attrib3 = LinearAttrib3) {
+    std::vector<std::array<std::uint32_t, 3>> draws;
+    for (const auto* source : sources) {
+        const auto address = reinterpret_cast<std::uintptr_t>(source);
+        draws.push_back({static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 0u});
+    }
+    return DrawWords(draws, vertexCode, pixelCode, 2, target, attrib3);
 }
 
 void MovedDataHitsTheCache(bool libraries) {
