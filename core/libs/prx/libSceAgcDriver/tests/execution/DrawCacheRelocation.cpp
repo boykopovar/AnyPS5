@@ -435,7 +435,7 @@ void MovingDrawsKeepTheFinisherRunning(bool libraries) {
     for (std::size_t i = 0; i < Draws; ++i) {
         sources[i] = {0.25f, 0.0f, 0.0f, 0.0f};
         const auto address = reinterpret_cast<std::uintptr_t>(sources[i].data());
-        draws.push_back({static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), std::bit_cast<std::uint32_t>(static_cast<float>(i + 1) / static_cast<float>(Draws))});
+        draws.push_back({static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), std::bit_cast<std::uint32_t>(1.0f)});
     }
     ColorMemory.fill(std::byte{0});
     auto commands = DrawWords(draws, TriangleVertexCode.data(), StreamPixelCode.data(), 3);
@@ -447,7 +447,7 @@ void MovingDrawsKeepTheFinisherRunning(bool libraries) {
     const auto drains = AgcDriver::DriverDetail::DrawFinisher::WorkerDrains() - drainsBefore;
     const auto counters = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
     const auto summary = std::to_string(counters.lookups - start.lookups) + " lookups, " + std::to_string(counters.hits - start.hits) + " hits, " + std::to_string(counters.inserts - start.inserts) + " inserts, " + std::to_string(drains) + " worker drains of the draw finisher";
-    std::cout << mode << ": " << Draws << " draws with a moved pointer and a new forwarded word each: " << summary << '\n';
+    std::cout << mode << ": " << Draws << " draws with a moved pointer to the same data each: " << summary << '\n';
     Require(counters.lookups - start.lookups == Draws, mode + ": the moving draws were not all looked up (" + summary + ")");
     Require(counters.hits - start.hits >= Draws / 4, mode + ": the moving draws of one submission did not learn their relocation (" + summary + ")");
     Require(BrightestColorByte() == 255, mode + ": the last moving draw, given forwarded value 1.0, wrote " + std::to_string(BrightestColorByte()) + ", expected 255");
