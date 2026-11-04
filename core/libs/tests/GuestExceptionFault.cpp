@@ -38,26 +38,26 @@ struct RegisterState {
 static_assert(offsetof(RegisterState, vectorOut) == 32 && offsetof(RegisterState, avx) == 64 && offsetof(RegisterState, r12) == 72 && offsetof(RegisterState, r13) == 80);
 
 extern "C" {
-std::uint64_t APS5_VABI FaultTestRead(std::uintptr_t address);
-void FaultTestReadSite();
-void FaultTestReadResume();
-std::uint64_t APS5_VABI FaultTestWrite(std::uintptr_t address, std::uint64_t value);
-void FaultTestWriteSite();
-void FaultTestWriteResume();
-std::uint64_t APS5_VABI FaultTestIllegal();
-void FaultTestIllegalSite();
-void FaultTestIllegalResume();
-std::uint64_t APS5_VABI FaultTestDivide(std::int32_t dividend, std::int32_t divisor);
-void FaultTestDivideSite();
-void FaultTestDivideResume();
-void APS5_VABI FaultTestRegisters(std::uintptr_t address, RegisterState* state);
-void FaultTestRegistersSite();
-void FaultTestRegistersResume();
-std::uint64_t APS5_VABI FaultTestJump(std::uintptr_t address, void* buffer);
-void FaultTestJumpSite();
-std::uint64_t APS5_VABI FaultTestSimdDivide();
-void FaultTestSimdDivideSite();
-void FaultTestSimdDivideResume();
+std::uint64_t APS5_VABI FaultTestRead(std::uintptr_t address) __asm__("FaultTestRead");
+void FaultTestReadSite() __asm__("FaultTestReadSite");
+void FaultTestReadResume() __asm__("FaultTestReadResume");
+std::uint64_t APS5_VABI FaultTestWrite(std::uintptr_t address, std::uint64_t value) __asm__("FaultTestWrite");
+void FaultTestWriteSite() __asm__("FaultTestWriteSite");
+void FaultTestWriteResume() __asm__("FaultTestWriteResume");
+std::uint64_t APS5_VABI FaultTestIllegal() __asm__("FaultTestIllegal");
+void FaultTestIllegalSite() __asm__("FaultTestIllegalSite");
+void FaultTestIllegalResume() __asm__("FaultTestIllegalResume");
+std::uint64_t APS5_VABI FaultTestDivide(std::int32_t dividend, std::int32_t divisor) __asm__("FaultTestDivide");
+void FaultTestDivideSite() __asm__("FaultTestDivideSite");
+void FaultTestDivideResume() __asm__("FaultTestDivideResume");
+void APS5_VABI FaultTestRegisters(std::uintptr_t address, RegisterState* state) __asm__("FaultTestRegisters");
+void FaultTestRegistersSite() __asm__("FaultTestRegistersSite");
+void FaultTestRegistersResume() __asm__("FaultTestRegistersResume");
+std::uint64_t APS5_VABI FaultTestJump(std::uintptr_t address, void* buffer) __asm__("FaultTestJump");
+void FaultTestJumpSite() __asm__("FaultTestJumpSite");
+std::uint64_t APS5_VABI FaultTestSimdDivide() __asm__("FaultTestSimdDivide");
+void FaultTestSimdDivideSite() __asm__("FaultTestSimdDivideSite");
+void FaultTestSimdDivideResume() __asm__("FaultTestSimdDivideResume");
 }
 
 asm(".text\n"
