@@ -28,6 +28,7 @@
 #include <shared_mutex>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include "ControlFlow/include/ControlFlow/GraphBuilder.hpp"
 #include "ControlFlow/include/ControlFlow/Structurizer.hpp"
 #include "RdnaDecoder/include/RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -497,6 +498,9 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::vector<EmissionFailure> emissionFailures;
     std::unique_ptr<ResultMemoTable> memo;
     std::unique_ptr<ResultMemoTable> maskedMemo;
+    std::shared_ptr<const RecompileResult> lastPatched;
+    std::uint64_t lastPatchedVariant = 0;
+    std::uint64_t lastPatchedHash = 0;
 };
 
 namespace {
@@ -2383,6 +2387,12 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     {
         std::unique_lock lock(source.mutex, std::defer_lock);
         if (!acquire(lock)) return nullptr;
+        if (source.lastPatched != nullptr && source.lastPatchedVariant == variantId && source.lastPatchedHash == hash) {
+            counters.hits.fetch_add(1, std::memory_order_relaxed);
+            if (memoHit != nullptr) *memoHit = true;
+            reportResultMemo();
+            return source.lastPatched;
+        }
         if (auto* set = memoSet(source.memo, index)) {
             for (std::size_t way = 0; way < ResultMemoWays; ++way) {
                 auto& entry = set[way];
@@ -2433,6 +2443,13 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     result->cacheHit = cacheHit;
     std::shared_ptr<const RecompileResult> shared = std::move(result);
     if (donor != nullptr) {
+        std::shared_ptr<const RecompileResult> replaced;
+        {
+            std::lock_guard lock(source.mutex);
+            replaced = std::exchange(source.lastPatched, shared);
+            source.lastPatchedVariant = variantId;
+            source.lastPatchedHash = hash;
+        }
         reportResultMemo();
         return shared;
     }
