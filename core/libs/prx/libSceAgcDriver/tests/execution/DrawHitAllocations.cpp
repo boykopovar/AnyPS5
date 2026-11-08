@@ -149,6 +149,10 @@ int main() {
             std::puts("skipped, the Vulkan layers allocate on the counted threads");
             return VulkanTestSkipped;
         }
+        if (std::getenv("APS5_VERIFY_DRAW_PLAN") != nullptr) {
+            std::puts("skipped, a verified draw plan is built twice");
+            return VulkanTestSkipped;
+        }
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
