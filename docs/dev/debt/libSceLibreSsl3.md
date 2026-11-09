@@ -122,6 +122,7 @@
 ### Additional callable export inventory
 
 - [Additional exports](../../../core/libs/prx/libSceLibreSsl3/AdditionalExports.cpp) declare still-unimplemented callable exports, by name or known only by NID; a pull request that implements one removes it there. These entries throw. Parameterless `int` declarations are unknown-signature placeholders, not verified ABI contracts. Names/NIDs match the 13.60 export table. The fourteen libtls lifecycle/config exports are implemented in `LibTls.cpp`; title compatibility beyond preconnection behavior remains unverified.
+- [Additional exports](../../../core/libs/prx/libSceLibreSsl3/AdditionalExports.cpp) declare 113 still-unimplemented callable exports: 104 named and 9 known only by NID. These entries throw. Parameterless `int` declarations are unknown-signature placeholders, not verified ABI contracts. Names/NIDs match the 13.60 export table. The fourteen libtls lifecycle/config exports are implemented in `LibTls.cpp`; title compatibility beyond preconnection behavior remains unverified.
 
 | Name | NID |
 | --- | --- |
@@ -165,6 +166,13 @@
 | `X509_add1_ext_i2d` | `s8WMaKNjwvE` |
 | `SSL_do_handshake` | `tJsbVTdWjT4` |
 | `EC_POINT_dup` | `uITUdhDDAg8` |
+| `EVP_PKEY_sign_init` | `tZG2VIefbX0` |
+| `HKDF` | `uJ2ZXq4z3As` |
+| `EVP_PKEY_CTX_free` | `ulzAPWCIBkw` |
+| `d2i_ASN1_SEQUENCE_ANY` | `vR0po3nBkBs` |
+| `PKCS5_PBKDF2_HMAC` | `vnwZHU5FvBQ` |
+| `SSL_CTX_set_post_handshake_auth` | `wHdymWL7CbE` |
+| `X509_EXTENSION_free` | `wbJDMMsje6s` |
 | `OBJ_obj2txt` | `xZ1BME5qDv0` |
 | `SSL_set_quic_transport_params` | `xf6anoZpWRM` |
 | `SSL_is_quic` | `xpB+BNkO2Z0` |
