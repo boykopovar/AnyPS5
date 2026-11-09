@@ -452,6 +452,9 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
             drawEntryCounters.differingRunsChanged += differingRunsChanged;
         }
         phaseTiming.Phase(DrawRowKeyLookupValidate);
+    } else {
+        std::lock_guard cacheLock(drawCacheMutex);
+        learnPendingRelocation(drawKey);
     }
 }
 
