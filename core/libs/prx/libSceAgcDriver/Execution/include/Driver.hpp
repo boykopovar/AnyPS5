@@ -14,6 +14,8 @@
 
 namespace AgcDriver {
 
+struct NativeDepthSnapshot;
+
 void Submit(const Packet* packet, std::uint32_t queue);
 
 struct AwaitedWait {
@@ -81,6 +83,8 @@ struct UnsettledState {
     bool queuedLabelsPending = false;
     bool completionsPending = false;
 };
+RetiredOwners DiscardNativeDepthForReplay_nid_no_patch();
+void RestoreNativeDepthForReplay_nid_no_patch(std::span<const NativeDepthSnapshot> snapshots);
 
 }
 
