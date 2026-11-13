@@ -83,6 +83,8 @@ struct UnsettledState {
     bool queuedLabelsPending = false;
     bool completionsPending = false;
 };
+
+void PreflightNativeDepthForReplay_nid_no_patch(std::span<const NativeDepthSnapshot> snapshots);
 RetiredOwners DiscardNativeDepthForReplay_nid_no_patch();
 void RestoreNativeDepthForReplay_nid_no_patch(std::span<const NativeDepthSnapshot> snapshots);
 
