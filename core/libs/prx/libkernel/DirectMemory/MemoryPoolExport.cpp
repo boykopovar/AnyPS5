@@ -99,7 +99,7 @@ int PoolCommit(void* addr, uint64_t len, int type, int prot) {
     if (!addr || len == 0 || !PageAligned(lo) || !PageAligned(len) || len > UINTPTR_MAX - lo) return SCE_KERNEL_ERROR_EINVAL;
     RequireProtectTarget(addr, static_cast<size_t>(len), prot);
     return Guarded([&] {
-        const int ret = DoMtypeprotect(addr, static_cast<size_t>(len), type, prot);
+        const int ret = DoMtypeprotect(addr, static_cast<size_t>(len), type, prot, true, PoolCommitment::Commit);
         if (ret == 0) {
             const uintptr_t hi = lo + static_cast<uintptr_t>(len);
             PoolState& pool = Pool();
@@ -115,7 +115,7 @@ int PoolDecommit(void* addr, uint64_t len) {
     if (!addr || len == 0 || !PageAligned(lo) || !PageAligned(len) || len > UINTPTR_MAX - lo) return SCE_KERNEL_ERROR_EINVAL;
     RequireProtectTarget(addr, static_cast<size_t>(len), 0);
     return Guarded([&] {
-        const int ret = DoMprotect(addr, static_cast<size_t>(len), 0);
+        const int ret = DoMprotect(addr, static_cast<size_t>(len), 0, true, PoolCommitment::Decommit);
         if (ret == 0) {
             const uintptr_t hi = lo + static_cast<uintptr_t>(len);
             PoolState& pool = Pool();

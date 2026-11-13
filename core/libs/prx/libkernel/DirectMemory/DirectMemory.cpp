@@ -644,7 +644,10 @@ struct ProtectedRange {
 struct ReservationRange {
     std::uintptr_t end;
     std::uint64_t mappingSerial;
+    std::uint64_t id;
 };
+
+using ReservationRanges = std::map<std::uintptr_t, ReservationRange>;
 
 struct DirectMemoryState {
 #if defined(__linux__)
@@ -663,7 +666,9 @@ struct DirectMemoryState {
     std::mutex protectionLock;
     std::map<std::uintptr_t, ProtectedRange> protections;
     std::mutex reservationLock;
-    std::map<std::uintptr_t, ReservationRange> reservations;
+    ReservationRanges reservations;
+    ReservationRanges poolCommits;
+    std::uint64_t lastReservationId = 0;
 };
 
 DirectMemoryState& MemoryState() {
@@ -686,6 +691,7 @@ auto& g_protectionLock = MemoryState().protectionLock;
 auto& g_protections = MemoryState().protections;
 auto& g_reservationLock = MemoryState().reservationLock;
 auto& g_reservations = MemoryState().reservations;
+auto& g_poolCommits = MemoryState().poolCommits;
 
 void SplitPhysicalSpan(std::uint64_t at) {
     auto span = g_physicalSpans.upper_bound(at);
@@ -1418,18 +1424,51 @@ void EraseProtections(std::uintptr_t start, std::uintptr_t end, std::map<std::ui
     }
 }
 
+ReservationRanges TakeReservationRanges(ReservationRanges& ranges, std::uintptr_t start, std::uintptr_t end) {
+    ReservationRanges taken;
+    auto it = ranges.lower_bound(start);
+    if (it != ranges.begin() && std::prev(it)->second.end > start) --it;
+    while (it != ranges.end() && it->first < end) {
+        const auto rangeStart = it->first;
+        const auto range = it->second;
+        it = ranges.erase(it);
+        taken.emplace(std::max(rangeStart, start), ReservationRange{std::min(range.end, end), range.mappingSerial, range.id});
+        if (rangeStart < start) ranges.emplace(rangeStart, ReservationRange{start, range.mappingSerial, range.id});
+        if (range.end > end) it = ranges.emplace(end, range).first;
+    }
+    return taken;
+}
+
+void ReturnReservationRange(std::uintptr_t start, ReservationRange range) {
+    auto next = g_reservations.lower_bound(start);
+    if (next != g_reservations.end() && next->first == range.end && next->second.id == range.id) {
+        range.end = next->second.end;
+        next = g_reservations.erase(next);
+    }
+    if (next != g_reservations.begin() && std::prev(next)->second.end == start && std::prev(next)->second.id == range.id) {
+        std::prev(next)->second.end = range.end;
+        return;
+    }
+    g_reservations.emplace_hint(next, start, range);
+}
+
 void EraseReservations(const void* addr, size_t len) {
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    std::lock_guard lock(g_reservationLock);
+    TakeReservationRanges(g_reservations, start, start + len);
+    TakeReservationRanges(g_poolCommits, start, start + len);
+}
+
+void ProtectReservations(const void* addr, size_t len, int prot, PoolCommitment commitment) {
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
     const auto end = start + len;
     std::lock_guard lock(g_reservationLock);
-    auto it = g_reservations.lower_bound(start);
-    if (it != g_reservations.begin() && std::prev(it)->second.end > start) --it;
-    while (it != g_reservations.end() && it->first < end) {
-        const auto rangeStart = it->first;
-        const auto range = it->second;
-        it = g_reservations.erase(it);
-        if (rangeStart < start) g_reservations.emplace(rangeStart, ReservationRange{start, range.mappingSerial});
-        if (range.end > end) it = g_reservations.emplace(end, range).first;
+    if (commitment == PoolCommitment::Commit) {
+        g_poolCommits.merge(TakeReservationRanges(g_reservations, start, end));
+    } else if (commitment == PoolCommitment::Decommit) {
+        for (const auto& [rangeStart, range] : TakeReservationRanges(g_poolCommits, start, end)) ReturnReservationRange(rangeStart, range);
+    } else if (prot != 0) {
+        TakeReservationRanges(g_reservations, start, end);
     }
 }
 
@@ -1455,14 +1494,15 @@ void RecordReservation(const void* addr, size_t len, std::uint64_t mappingSerial
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
     const auto end = start + len;
     std::lock_guard lock(g_reservationLock);
+    TakeReservationRanges(g_poolCommits, start, end);
     auto first = g_reservations.lower_bound(start);
     if (first != g_reservations.begin() && std::prev(first)->second.end > start) --first;
     const auto last = g_reservations.lower_bound(end);
 
-    std::map<std::uintptr_t, ReservationRange> replacement;
+    ReservationRanges replacement;
     if (first != last && first->first < start)
-        replacement.emplace(first->first, ReservationRange{start, first->second.mappingSerial});
-    replacement.emplace(start, ReservationRange{end, mappingSerial});
+        replacement.emplace(first->first, ReservationRange{start, first->second.mappingSerial, first->second.id});
+    replacement.emplace(start, ReservationRange{end, mappingSerial, ++MemoryState().lastReservationId});
     if (first != last && std::prev(last)->second.end > end) replacement.emplace(end, std::prev(last)->second);
     g_reservations.erase(first, last);
     g_reservations.merge(replacement);
@@ -2018,7 +2058,7 @@ static int FindImagesOverlapping(dl_phdr_info* image, std::size_t, void* data) {
 }
 #endif
 
-int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) {
+int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, PoolCommitment commitment) {
     Trace("protect %p+0x%zx prot=0x%x", addr, len, prot);
     const auto address = reinterpret_cast<std::uintptr_t>(addr);
     constexpr auto pageMask = static_cast<std::uintptr_t>(PS5_PAGE_SIZE - 1);
@@ -2137,14 +2177,15 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
 #endif
         });
         RecordProtection(span, spanBytes, prot);
+        ProtectReservations(span, spanBytes, prot, commitment);
     }
     return 0;
 }
 
 std::atomic<void (*)()> g_retypePause{nullptr};
 
-int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart) {
-    const int result = DoMprotect(addr, len, prot, requireMappedStart);
+int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart, PoolCommitment commitment) {
+    const int result = DoMprotect(addr, len, prot, requireMappedStart, commitment);
     if (result != 0) return result;
     const auto address = reinterpret_cast<std::uintptr_t>(addr);
     constexpr auto pageMask = static_cast<std::uintptr_t>(PS5_PAGE_SIZE - 1);
@@ -2337,6 +2378,12 @@ bool GuestReservation(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t
     *start = containing->first;
     *end = containing->second.end;
     return true;
+}
+
+bool GuestPoolCommit(std::uintptr_t addr) {
+    std::lock_guard lock(g_reservationLock);
+    const auto next = g_poolCommits.upper_bound(addr);
+    return next != g_poolCommits.begin() && addr < std::prev(next)->second.end;
 }
 
 bool GuestProtection(uintptr_t addr, int* prot) {
