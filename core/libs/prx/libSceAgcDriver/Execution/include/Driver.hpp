@@ -14,6 +14,8 @@
 
 namespace AgcDriver {
 
+struct NativeDepthSnapshot;
+
 void Submit(const Packet* packet, std::uint32_t queue);
 
 struct AwaitedWait {
@@ -49,6 +51,9 @@ struct DrawProfileTotals {
     std::array<const char*, MaxPhases> phaseNames{};
     std::array<double, MaxPhases> phaseMicroseconds{};
 };
+
+RetiredOwners DiscardNativeDepthForReplay_nid_no_patch();
+void RestoreNativeDepthForReplay_nid_no_patch(std::span<const NativeDepthSnapshot> snapshots);
 
 }
 
