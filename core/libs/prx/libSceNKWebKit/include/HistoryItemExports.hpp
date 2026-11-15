@@ -42,5 +42,14 @@ void APS5_VABI _ZN7WebCore11HistoryItem16setDocumentStateERKN3WTF6VectorINS1_6St
 void APS5_VABI _ZN7WebCore11HistoryItem12addChildItemEON3WTF3RefIS0_NS1_13DumbPtrTraitsIS0_EEEE(NKWebKit::WebCoreAbi::HistoryItem* self, NKWebKit::WebCoreAbi::HistoryItem** child);
 void APS5_VABI _ZN7WebCore11HistoryItem14setStateObjectEON3WTF6RefPtrINS_21SerializedScriptValueENS1_13DumbPtrTraitsIS3_EEEE(NKWebKit::WebCoreAbi::HistoryItem* self, void** object);
 void APS5_VABI _ZN7WebCore11HistoryItem11setFormDataEON3WTF6RefPtrINS_8FormDataENS1_13DumbPtrTraitsIS3_EEEE(NKWebKit::WebCoreAbi::HistoryItem* self, void** formData);
+void APS5_VABI _ZN7WebCore11HistoryItemC1Ev(NKWebKit::WebCoreAbi::HistoryItem* self);
+void APS5_VABI _ZN7WebCore11HistoryItemC2Ev(NKWebKit::WebCoreAbi::HistoryItem* self);
+void APS5_VABI _ZN7WebCore11HistoryItemC1ERKN3WTF6StringES4_(NKWebKit::WebCoreAbi::HistoryItem* self, const NKWebKit::WtfAbi::String* urlString, const NKWebKit::WtfAbi::String* title);
+void APS5_VABI _ZN7WebCore11HistoryItemC2ERKN3WTF6StringES4_(NKWebKit::WebCoreAbi::HistoryItem* self, const NKWebKit::WtfAbi::String* urlString, const NKWebKit::WtfAbi::String* title);
+void APS5_VABI _ZN7WebCore11HistoryItemC1ERKN3WTF6StringES4_S4_(NKWebKit::WebCoreAbi::HistoryItem* self, const NKWebKit::WtfAbi::String* urlString, const NKWebKit::WtfAbi::String* title, const NKWebKit::WtfAbi::String* alternateTitle);
+void APS5_VABI _ZN7WebCore11HistoryItemC2ERKN3WTF6StringES4_S4_(NKWebKit::WebCoreAbi::HistoryItem* self, const NKWebKit::WtfAbi::String* urlString, const NKWebKit::WtfAbi::String* title, const NKWebKit::WtfAbi::String* alternateTitle);
+void APS5_VABI _ZN7WebCore11HistoryItemD1Ev(NKWebKit::WebCoreAbi::HistoryItem* self);
+void APS5_VABI _ZN7WebCore11HistoryItemD2Ev(NKWebKit::WebCoreAbi::HistoryItem* self);
+NKWebKit::WebCoreAbi::HistoryItemRef APS5_VABI _ZNK7WebCore11HistoryItem4copyEv(const NKWebKit::WebCoreAbi::HistoryItem* self);
 
 }

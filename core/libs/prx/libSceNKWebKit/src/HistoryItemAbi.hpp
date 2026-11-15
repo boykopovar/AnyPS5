@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 namespace NKWebKit::WebCoreAbi {
 
@@ -60,6 +62,31 @@ struct HistoryItem {
     std::uint32_t pruningReason{};
     BackForwardItemIdentifier identifier{};
     OptionalPolicyContainer policyContainer{};
+
+    void ref() { ++refCount; }
+    void deref();
+};
+
+class HistoryItemRef {
+public:
+    explicit HistoryItemRef(HistoryItem& item) : m_item(&item) {}
+    HistoryItemRef(const HistoryItemRef& other) : m_item(other.m_item) {
+        if (m_item) m_item->ref();
+    }
+    HistoryItemRef(HistoryItemRef&& other) noexcept : m_item(std::exchange(other.m_item, nullptr)) {}
+    HistoryItemRef& operator=(HistoryItemRef other) noexcept {
+        std::swap(m_item, other.m_item);
+        return *this;
+    }
+    ~HistoryItemRef() {
+        if (m_item) m_item->deref();
+    }
+    HistoryItem* get() const { return m_item; }
+    HistoryItem* operator->() const { return m_item; }
+    HistoryItem& operator*() const { return *m_item; }
+
+private:
+    HistoryItem* m_item;
 };
 
 static_assert(sizeof(HistoryItemVectorStorage) == 16);
@@ -98,6 +125,8 @@ static_assert(offsetof(HistoryItem, cachedPage) == 160);
 static_assert(offsetof(HistoryItem, pruningReason) == 168);
 static_assert(offsetof(HistoryItem, identifier) == 176);
 static_assert(offsetof(HistoryItem, policyContainer) == 192);
+static_assert(sizeof(HistoryItemRef) == 8);
+static_assert(!std::is_trivially_destructible_v<HistoryItemRef>);
 
 using HistoryItemChangedHook = void (*)(HistoryItem*);
 extern HistoryItemChangedHook historyItemChangedHook;
