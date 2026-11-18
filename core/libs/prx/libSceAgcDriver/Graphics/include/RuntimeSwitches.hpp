@@ -19,7 +19,7 @@ enum class RuntimeSwitch : std::size_t {
     ProvenOverwrite,
     NoSizeOnlySurfaceBytes,
     NoSpaceReuseRecords,
-    PipelineDispatchMisses,
+    NoPipelineDispatchMisses,
     NoMemoPendingCollect,
     NoSharedCollectWalks,
     NoExtendedFastProofs,
