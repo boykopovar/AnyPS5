@@ -82,7 +82,7 @@ constexpr std::uint32_t computeStartZ = 0x206;
 bool DispatchItemsEnabled() {
     static const bool enabled = [] {
         const char* text = std::getenv("APS5_PIPELINE_DISPATCH");
-        return text != nullptr && text[0] != '\0' && text[0] != '0';
+        return text == nullptr || (text[0] != '\0' && text[0] != '0');
     }();
     return enabled;
 }
@@ -104,7 +104,7 @@ std::atomic<std::uint64_t> itemRecipeLess{0};
 std::atomic<std::uint64_t> itemNotPlain{0};
 
 bool DispatchMissItemsEnabled() {
-    return Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::PipelineDispatchMisses);
+    return !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoPipelineDispatchMisses);
 }
 
 bool SplitWaveCandidate(const ShaderRecompiler::RecompileRequest& request, std::uint64_t indirectArguments) {
