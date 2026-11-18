@@ -385,6 +385,7 @@ struct SpirvTarget {
     bool spannedWaves = false;
     bool spannedAnySubgroup = false;
     bool windowSelects = false;
+    bool splitWaveGroups = false;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;
     bool depthRangeRemap = false;
@@ -953,6 +954,7 @@ struct CompiledShaderArtifact {
     std::uint32_t hostSubgroupSize = 0;
     bool fullSubgroups = false;
     bool windowSelects = false;
+    std::uint32_t groupMultiplier = 1;
     bool functionLdsBuffer = false;
     bool meshWindowBuffer = false;
     bool dispatchThreadLimit = false;

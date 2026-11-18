@@ -209,19 +209,17 @@ std::vector<std::uint8_t> Version66Bytes(std::vector<std::uint8_t> bytes) {
 }
 
 std::vector<std::uint8_t> Version65Bytes(std::vector<std::uint8_t> bytes) {
-    if (bytes.size() > 4u && bytes[4] == 67u) bytes = Version66Bytes(std::move(bytes));
-    Require(bytes.size() > 28u && bytes[4] == 66u);
+    Require(bytes.size() > 29u && bytes[4] == 67u);
     const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
     const std::size_t barycentrics = replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics ? 1u : 0u;
     const auto end = bytes.end() - static_cast<std::ptrdiff_t>(barycentrics);
-    bytes.erase(end - 11, end);
+    bytes.erase(end - 12, end);
     bytes[4] = 65u;
     return bytes;
 }
 
 std::vector<std::uint8_t> Version64Bytes(std::vector<std::uint8_t> bytes) {
-    if (bytes.size() > 4u && bytes[4] == 67u) bytes = Version66Bytes(std::move(bytes));
-    if (bytes.size() > 4u && bytes[4] == 66u) bytes = Version65Bytes(std::move(bytes));
+    if (bytes.size() > 4u && bytes[4] == 67u) bytes = Version65Bytes(std::move(bytes));
     Require(bytes.size() > 17u && bytes[4] == 65u);
     const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
     const std::size_t barycentrics = replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics ? 1u : 0u;
@@ -1020,29 +1018,27 @@ int VerifyVersion56Compatibility() {
         Require(replay35.request.target.spannedWaves == spanned && !replay35.request.target.float32FlushToZero);
         request.target.spannedAnySubgroup = spanned;
         request.target.windowSelects = !spanned;
+        request.target.splitWaveGroups = spanned;
         const auto version67 = DecodeBase64(serializer.Serialize(request));
-        Require(version67[4] == 67u);
+        Require(version67[4] == 67u && version67.back() == (spanned ? 1u : 0u));
         const auto replay67 = serializer.Deserialize(EncodeBase64(version67));
-        Require(replay67.request.target.spannedAnySubgroup == spanned && replay67.request.target.windowSelects == !spanned);
-        const auto version66 = Version66Bytes(version67);
-        Require(version66[4] == 66u);
-        const auto replay66 = serializer.Deserialize(EncodeBase64(version66));
-        Require(replay66.request.target.spannedAnySubgroup == spanned && replay66.request.target.windowSelects == !spanned);
-        const auto version65 = Version65Bytes(version66);
+        Require(replay67.request.target.splitWaveGroups == spanned);
+        const auto version65 = Version65Bytes(version67);
         Require(version65[4] == 65u && version65.back() == (spanned ? 0u : 1u) && version65[version65.size() - 10u] == (spanned ? 1u : 0u));
         const auto replay65 = serializer.Deserialize(EncodeBase64(version65));
-        Require(replay65.request.target.spannedAnySubgroup == spanned && replay65.request.target.windowSelects == !spanned);
-        const auto version64 = Version64Bytes(version65);
+        Require(replay65.request.target.spannedAnySubgroup == spanned && replay65.request.target.windowSelects == !spanned && !replay65.request.target.splitWaveGroups);
+        const auto version64 = Version64Bytes(version67);
         const auto replay64 = serializer.Deserialize(EncodeBase64(version64));
-        Require(replay64.request.target.spannedAnySubgroup == spanned && !replay64.request.target.windowSelects);
-        auto version62 = Version63Bytes(version65);
+        Require(replay64.request.target.spannedAnySubgroup == spanned && !replay64.request.target.windowSelects && !replay64.request.target.splitWaveGroups);
+        auto version62 = Version63Bytes(version67);
         Require(version62[4] == 63u && version62.back() == (spanned ? 1u : 0u));
         const auto replay63 = serializer.Deserialize(EncodeBase64(version62));
-        Require(replay63.request.target.spannedAnySubgroup == spanned && !replay63.request.target.windowSelects);
+        Require(replay63.request.target.spannedAnySubgroup == spanned && !replay63.request.target.windowSelects && !replay63.request.target.splitWaveGroups);
         version62[4] = 62u;
         const auto replay62 = serializer.Deserialize(EncodeBase64(version62));
         Require(replay62.request.target.spannedAnySubgroup == spanned && !replay62.request.target.windowSelects);
         request.target.windowSelects = false;
+        request.target.splitWaveGroups = false;
         auto version57 = version62;
         version57[4] = 57u;
         version57.pop_back();
@@ -1417,7 +1413,7 @@ void VerifySplitState() {
         }
         Require(rejected);
     }
-    bytes.resize(bytes.size() - 20u - 4u * state.size());
+    bytes.resize(bytes.size() - 21u - 4u * state.size());
     bytes[4] = 63u;
     Require(serializer.Deserialize(EncodeBase64(bytes)).request.context.splitState.empty());
 }
