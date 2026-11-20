@@ -201,7 +201,7 @@ void VerifyTessellationInstancePatches() {
 }
 
 std::vector<std::uint8_t> Version63Bytes(std::vector<std::uint8_t> bytes) {
-    Require(bytes.size() > 16u && bytes[4] == 64u);
+    Require(bytes.size() > 16u && bytes[4] == 65u);
     const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
     Require(replay.request.context.splitState.empty());
     const std::size_t barycentrics = replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics ? 1u : 0u;
