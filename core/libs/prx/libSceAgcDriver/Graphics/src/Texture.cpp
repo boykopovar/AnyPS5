@@ -781,6 +781,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
                     tiled = recorder->UploadScratchBuffer(Recorder::UploadScratch::Tiled, snapshotSize);
                     linear = recorder->UploadScratchBuffer(Recorder::UploadScratch::Linear, static_cast<std::size_t>((linearBytes + 3u) & ~std::uint64_t{3}));
                     if (staging != nullptr) recorder->Keep(staging, snapshotSize);
+                    if (!sources.empty()) recorder->NotePendingRead(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), Recorder::ReadKind::StorageUpload);
                 }
                 if (zeros != nullptr) recorder->Keep(zeros, zeroBytes);
                 recorder->Keep(owned);
