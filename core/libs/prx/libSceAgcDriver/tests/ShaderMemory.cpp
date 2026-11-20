@@ -9362,7 +9362,7 @@ std::vector<std::uint8_t> decodeBase64(std::string_view text) {
 }
 
 std::vector<std::uint8_t> version56Bytes(std::vector<std::uint8_t> bytes) {
-    require(bytes.size() > 22u && bytes[4] == 64u, "a legacy fixture did not start from serialization version 64");
+    require(bytes.size() > 22u && bytes[4] == 65u, "a legacy fixture did not start from serialization version 65");
     bytes.resize(bytes.size() - 14u);
     bytes[4] = 56u;
     return bytes;
