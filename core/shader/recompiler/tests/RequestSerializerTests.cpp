@@ -220,6 +220,20 @@ std::string SerializeVersion56(const ShaderRecompiler::RecompileRequest& request
     return EncodeBase64(bytes);
 }
 
+void VerifyLinkedTableLiterals() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest request{};
+    const std::array<std::uint32_t, 6> literals{13u, 4u, 0x10u, 16u, 4u, 0x14u};
+    request.context.linkedTableLiterals = literals;
+    const auto encoded = serializer.Serialize(request);
+    Require(DecodeBase64(encoded)[4] == 64u);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(std::ranges::equal(replay.request.context.linkedTableLiterals, literals) && replay.linkedTableLiterals.size() == literals.size());
+    Require(serializer.Serialize(replay.request) == encoded);
+    request.context.linkedTableLiterals = {};
+    Require(DecodeBase64(serializer.Serialize(request))[4] == 63u);
+}
+
 void VerifyTargetOptions() {
     const ShaderRecompiler::RequestSerializer serializer;
     for (const bool fixed : {true, false}) {
@@ -1293,5 +1307,6 @@ int main() {
     VerifySplitState();
     VerifySingleSampleVersion63();
     VerifyTargetOptions();
+    VerifyLinkedTableLiterals();
     return VerifyVersion56Compatibility();
 }
