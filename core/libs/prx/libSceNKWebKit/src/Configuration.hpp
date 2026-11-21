@@ -108,6 +108,10 @@ public:
     bool allowsRemoteInspection = false;
     Retained<URL> pendingAPIRequestURL;
     Retained<PageConfiguration> configuration;
+    std::optional<std::u16string> loadedAlternateHTML;
+    Retained<URL> loadedBaseURL;
+    Retained<URL> unreachableURL;
+    const void* loadUserData = nullptr;
 };
 class WebsiteDataStore : public ObjectOf<ObjectType::WebsiteDataStore> {
 public:
