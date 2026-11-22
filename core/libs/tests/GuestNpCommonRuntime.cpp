@@ -2776,6 +2776,7 @@ int main(int argc, char** argv) {
         PanicOnUninitializedSemaphore(argv[1], argv[2]);
         return 0;
     }
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK, "user service init failed");
     TestAtomics();
     TestSemaphoresAndFlags();
     TestEventFlagClearAndCancel();
