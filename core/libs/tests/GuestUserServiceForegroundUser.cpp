@@ -15,9 +15,9 @@ void Require(bool value, std::source_location location = std::source_location::c
 
 void TestUninitialized() {
     int userId = -1;
-    Require(sceUserServiceGetForegroundUser(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-    Require(sceUserServiceGetForegroundUser(&userId) == USER_SERVICE_OK);
-    Require(userId == USER_SERVICE_INITIAL_USER_ID);
+    Require(sceUserServiceGetForegroundUser(nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetForegroundUser(&userId) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(userId == -1);
 }
 
 void TestNullArgument() {
@@ -35,9 +35,9 @@ void TestForegroundUserQuery() {
 void TestPostTermination() {
     Require(sceUserServiceTerminate() == USER_SERVICE_OK);
     int userId = -1;
-    Require(sceUserServiceGetForegroundUser(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-    Require(sceUserServiceGetForegroundUser(&userId) == USER_SERVICE_OK);
-    Require(userId == USER_SERVICE_INITIAL_USER_ID);
+    Require(sceUserServiceGetForegroundUser(nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetForegroundUser(&userId) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(userId == -1);
 }
 
 } // namespace
