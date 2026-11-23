@@ -2462,10 +2462,6 @@ int APS5_VABI _ZNK6icu_6823StringCharacterIterator17getDynamicClassIDEv_nid_post
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ucnv_cbToUWriteUChars_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceIcuLegacyUnknown_LYLtEUxjh30_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -3835,10 +3831,6 @@ int APS5_VABI _ZN6icu_6813UnicodeString7caseMapEijPNS_13BreakIteratorEPFiijS2_PD
 }
 
 int APS5_VABI _ZN6icu_6817DictionaryMatcheraSERKS0__nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI ucnv_cbToUWriteSub_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
