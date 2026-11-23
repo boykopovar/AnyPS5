@@ -310,7 +310,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.requirements.bufferU64View = (state.requirements.bufferInt64Atomics && !state.requirements.bufferAtomicLocks) || (state.requirements.coherentBufferPairs && int64Atomics);
     state.requirements.imageAtomicLocks = state.requirements.imageInt64Atomics && std::ranges::find(state.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityInt64ImageEXT)) == state.supportedCapabilities.end();
     state.requirements.narrowImageAtomicLocks = std::ranges::any_of(program.Info().images, [](const ImageResource& image) { return image.narrowAtomicCompatible; });
-    state.requirements.gdsAtomicLocks = state.requirements.gdsInt64Atomics && !int64Atomics;
+    state.requirements.gdsAtomicLocks = state.requirements.gdsAtomics && !int64Atomics;
     if (state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks || state.requirements.gdsAtomicLocks) state.requirements.subgroupBallot = true;
     if (HostSubgroupSingleLane(state)) {
         state.requirements.subgroupBallot = false;
