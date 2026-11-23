@@ -201,7 +201,7 @@ void VerifyTessellationInstancePatches() {
 }
 
 std::vector<std::uint8_t> Version63Bytes(std::vector<std::uint8_t> bytes) {
-    Require(bytes.size() > 16u && bytes[4] == 64u);
+    Require(bytes.size() > 16u && bytes[4] == 67u);
     const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
     Require(replay.request.context.splitState.empty());
     const std::size_t barycentrics = replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics ? 1u : 0u;
@@ -215,6 +215,21 @@ std::vector<std::uint8_t> Version63Bytes(std::vector<std::uint8_t> bytes) {
 std::string SerializeVersion56(const ShaderRecompiler::RecompileRequest& request) {
     auto bytes = Version63Bytes(DecodeBase64(ShaderRecompiler::RequestSerializer{}.Serialize(request)));
     Require(bytes.size() > 14u && bytes[4] == 63u);
+    if (request.context.pixel && request.context.pixel->depthExportEnable) {
+        const auto minimum = std::bit_cast<std::uint32_t>(request.context.pixel->depthExportMin);
+        const auto maximum = std::bit_cast<std::uint32_t>(request.context.pixel->depthExportMax);
+        const std::array<std::uint8_t, 8> bounds{
+            static_cast<std::uint8_t>(minimum), static_cast<std::uint8_t>(minimum >> 8u), static_cast<std::uint8_t>(minimum >> 16u), static_cast<std::uint8_t>(minimum >> 24u),
+            static_cast<std::uint8_t>(maximum), static_cast<std::uint8_t>(maximum >> 8u), static_cast<std::uint8_t>(maximum >> 16u), static_cast<std::uint8_t>(maximum >> 24u),
+        };
+        const auto found = std::search(bytes.begin(), bytes.end(), bounds.begin(), bounds.end());
+        Require(found != bytes.end() && found + bounds.size() < bytes.end());
+        const auto hasViewportRanges = *(found + bounds.size());
+        Require(hasViewportRanges <= 1u);
+        const auto extra = 1u + (hasViewportRanges != 0u ? 2u * 16u * sizeof(float) : 0u);
+        Require(bytes.end() - (found + bounds.size()) >= static_cast<std::ptrdiff_t>(extra));
+        bytes.erase(found + bounds.size(), found + bounds.size() + extra);
+    }
     bytes.resize(bytes.size() - 6u);
     bytes[4] = 56u;
     return EncodeBase64(bytes);
@@ -237,7 +252,9 @@ void VerifyTargetOptions() {
                     Require(replay.request.target.maxImageArrayLayers == layers);
                     Require(replay.request.target.float16WidenNans == widen && replay.request.target.float16NarrowNans == narrow);
                     Require(serializer.Serialize(replay.request) == encoded);
-                    auto bytes = Version63Bytes(DecodeBase64(encoded));
+                    const auto currentBytes = DecodeBase64(encoded);
+                    Require(currentBytes[4] == 67u && currentBytes.back() == 0u);
+                    auto bytes = Version63Bytes(currentBytes);
                     Require(bytes[4] == 63u && bytes.back() == 0u);
                     for (std::size_t missing = 1u; missing <= 6u; ++missing) {
                         auto truncated = bytes;
@@ -796,7 +813,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 65u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 65u, 66u, 68u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1206,6 +1223,7 @@ void VerifySingleSampleVersion63() {
         request.context.pixel->ditheredAlphaSamples = 1u;
         request.context.pixel->singleSampleDither = mode;
         const auto current = DecodeBase64(serializer.Serialize(request));
+        Require(current[4] == 67u);
         const auto bytes = Version63Bytes(current);
         Require(bytes[4] == 63u);
         const auto replay = serializer.Deserialize(EncodeBase64(bytes));
@@ -1269,7 +1287,11 @@ void VerifySplitState() {
     request.context.splitState = state;
     const auto encoded = serializer.Serialize(request);
     auto bytes = DecodeBase64(encoded);
-    Require(bytes[4] == 64u);
+    Require(bytes[4] == 67u);
+    auto version64 = bytes;
+    version64[4] = 64u;
+    const auto replay64 = serializer.Deserialize(EncodeBase64(version64));
+    Require(std::ranges::equal(replay64.request.context.splitState, state));
     const auto replay = serializer.Deserialize(encoded);
     Require(std::ranges::equal(replay.request.context.splitState, state));
     Require(serializer.Serialize(replay.request) == encoded);
