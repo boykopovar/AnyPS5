@@ -55,6 +55,7 @@ struct SpirvTargetOptions {
     bool spannedShuffleThroughMemory = false;
     bool spannedUnreachableStays = false;
     bool spannedUnreachableVerify = false;
+    bool narrowReadFirstLaneExchange = true;
 };
 
 struct SpirvEmitInfo {
@@ -68,6 +69,10 @@ struct SpirvEmitInfo {
 };
 
 struct SpannedWaveUnsupported : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct NarrowReadFirstLaneUnsupported : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
