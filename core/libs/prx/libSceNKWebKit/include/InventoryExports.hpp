@@ -192,7 +192,6 @@ void APS5_VABI WKCookieManagerStartObservingCookieChanges();
 void APS5_VABI WKCookieManagerStopObservingCookieChanges();
 int APS5_VABI WKFrameCreateFrameInfo();
 int APS5_VABI WKFrameGetResourceData();
-int APS5_VABI WKFrameGetWebArchive();
 int APS5_VABI WKHTTPCookieStoreDeleteAllCookies();
 int APS5_VABI WKHTTPCookieStoreSetCookieForHostname();
 int APS5_VABI WKHTTPCookieStoreSetHTTPCookieAcceptPolicy();
