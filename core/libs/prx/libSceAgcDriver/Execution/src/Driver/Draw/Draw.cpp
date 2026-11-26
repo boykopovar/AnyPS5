@@ -1126,7 +1126,12 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         stages[1].registeredImageViews = stageCaptures[1].registeredViews.get();
         require(programResults[1]->barycentricEmulation.active && programResults[1]->pushConstants.size() == pushBytes, "emulating barycentrics for a last provoking vertex changed the pixel shader's push constants or left it without emulated barycentrics");
     }
-    if (!programs.empty() && programResults.back() != nullptr && programResults.back()->barycentricEmulation.active && graphics.stages.path == Graphics::ShaderPath::Geometry) {
+    const bool meshShader = localDevice->Target().mesh.has_value();
+    const bool meshCompute = graphics.stages.path == Graphics::ShaderPath::Geometry && Graphics::MeshDrawRunsAsCompute(meshShader, meshShader && localDevice->Target().meshAsCompute, graphics);
+    if (!programs.empty() && programResults.back() != nullptr && programResults.back()->barycentricEmulation.active && meshCompute) {
+        require(!graphics.rectList && programs.size() == 2 && programResults[0] != nullptr && programResults[0]->meshRecordLayout != 0 && stages.size() == 2, "a pixel shader that reads barycentrics on a mesh-path draw run as compute needs exactly one mesh program compiled for compute before it");
+        require(graphics.stages.mesh->outputPrimitiveSize == 3u, "emulated barycentrics on a mesh-path draw run as compute require triangle output");
+    } else if (!programs.empty() && programResults.back() != nullptr && programResults.back()->barycentricEmulation.active && graphics.stages.path == Graphics::ShaderPath::Geometry) {
         require(localDevice->Target().mesh.has_value(), "a pixel shader on the mesh path reads barycentrics, and this device has neither VK_KHR_fragment_shader_barycentric nor mesh shaders (VK_EXT_mesh_shader), so they cannot be provided or emulated");
         require(!graphics.rectList && graphics.stages.mesh && programs.size() == 2 && programResults[0] != nullptr && programResults[1] != nullptr && stages.size() == 2, "a pixel shader that reads barycentrics needs exactly one mesh program before it to emulate them");
         meshBarycentrics = ShaderRecompiler::MeshBarycentricLayoutOf(*programResults[1]);

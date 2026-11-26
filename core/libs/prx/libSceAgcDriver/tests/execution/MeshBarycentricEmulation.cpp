@@ -111,7 +111,7 @@ void CheckValidator(AgcDriver::VulkanDevice& device, const AgcDriver::Pm4::DrawP
     rejected(meshResult, plain, "mesh shading");
 }
 
-ShaderRecompiler::RecompileResult Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::uint32_t inputs) {
+ShaderRecompiler::RecompileResult Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::uint32_t inputs, bool iterated = false) {
     Pixels.fill(Unwritten);
     auto target = device.Target();
     target.fragmentShaderBarycentricEnabled = false;
@@ -141,6 +141,7 @@ ShaderRecompiler::RecompileResult Draw(AgcDriver::VulkanDevice& device, std::spa
     pixel.hasPerspectiveCenterVgpr = (inputs & PixelInputBit(PixelInput::PerspectiveCenter)) != 0u;
     pixel.noPerspective = (inputs & PixelInputBit(PixelInput::LinearCenter)) != 0u;
     pixel.executeOnNoop = true;
+    pixel.iteratesSamples = iterated;
     pixel.targetOutputMode[0] = 9;
     pixel.targetExportMapping.fill(0xe4u);
     const std::vector<std::uint32_t> pixelUserData;
@@ -155,9 +156,10 @@ ShaderRecompiler::RecompileResult Draw(AgcDriver::VulkanDevice& device, std::spa
     fragment.useCache = false;
     auto pixelResult = ShaderRecompiler::Recompile(fragment);
     Require(pixelResult.barycentricEmulation.active, "the pixel shader did not emulate barycentrics");
-    mesh.graphics->meshBarycentrics = ShaderRecompiler::MeshBarycentricLayoutOf(pixelResult);
-    const auto pairedMesh = ShaderRecompiler::Recompile(mesh);
-    if (pixelCode.data() == BarycentricPixelCode.data()) {
+    const bool native = !target.meshAsCompute;
+    if (native) mesh.graphics->meshBarycentrics = ShaderRecompiler::MeshBarycentricLayoutOf(pixelResult);
+    const auto pairedMesh = native ? ShaderRecompiler::Recompile(mesh) : meshResult;
+    if (native && pixelCode.data() == BarycentricPixelCode.data()) {
         auto last = mesh;
         last.graphics->mesh->provokingVertex = 1u;
         ExpectRejected([&] { static_cast<void>(ShaderRecompiler::Recompile(last)); }, "first provoking vertex");
@@ -188,7 +190,8 @@ ShaderRecompiler::RecompileResult Draw(AgcDriver::VulkanDevice& device, std::spa
     state.blend.colorWriteMask = 15;
     state.blends = {state.blend};
     state.blendConstants = {};
-    if (pixelCode.data() == BarycentricPixelCode.data()) CheckValidator(device, draw, state, pairedMesh, pixelResult, PixelPushOffset(meshPush, target));
+    state.perSampleShading = iterated;
+    if (native && pixelCode.data() == BarycentricPixelCode.data()) CheckValidator(device, draw, state, pairedMesh, pixelResult, PixelPushOffset(meshPush, target));
     device.Draw(state, draw, shaders);
     device.WaitIdle();
     return pixelResult;
@@ -275,16 +278,9 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        if (!device->Target().mesh.has_value()) {
-            std::puts("skipped, the device has no VK_EXT_mesh_shader");
-            return VulkanTestSkipped;
-        }
+        const bool native = !device->Target().meshAsCompute;
         if (device->DeviceName().starts_with("llvmpipe")) {
             std::puts("skipped, the device has no mesh shader compiler that handles these programs (llvmpipe)");
-            return VulkanTestSkipped;
-        }
-        if (device->Target().meshAsCompute) {
-            std::puts("skipped, the compute fallback has no barycentric path (MeshComputeStages requires native mesh)");
             return VulkanTestSkipped;
         }
         for (std::size_t i = 0; i < Corners.size(); ++i) {
@@ -302,7 +298,14 @@ int main() {
         result = Draw(*device, VertexValuePixelCode, perspective);
         Require(result.barycentricEmulation.active && result.fragmentParameters.size() == 1 && result.fragmentParameters[0].perVertex, "v_interp_mov of P10 and P20 did not emulate per-vertex parameters");
         const auto vertexValues = CheckVertexValues();
-        std::printf("mesh barycentric emulation tests passed: %u perspective and %u linear I/J pixels, %u raw vertex value pixels\n", smooth, noPerspective, vertexValues);
+        std::uint32_t offset = 0;
+        const auto& capabilities = device->Target().supportedCapabilities;
+        if (!native && std::find(capabilities.begin(), capabilities.end(), spv::CapabilityInterpolationFunction) != capabilities.end()) {
+            result = Draw(*device, BarycentricPixelCode, perspective, true);
+            Require(result.barycentricEmulation.smooth && result.barycentricEmulation.smoothOffset, "an iterated PERSP_CENTER read did not emulate perspective barycentrics at an offset");
+            offset = CheckBarycentrics("iterated mesh PERSP_CENTER I/J", true);
+        }
+        std::printf("mesh barycentric emulation tests passed (%s): %u perspective, %u linear and %u iterated perspective I/J pixels, %u raw vertex value pixels\n", native ? "mesh shaders" : "mesh programs run as compute", smooth, noPerspective, offset, vertexValues);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

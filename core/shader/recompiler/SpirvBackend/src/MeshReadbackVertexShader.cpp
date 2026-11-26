@@ -4,6 +4,8 @@
 #include "SpirvBackend/SpirvOptimizer.hpp"
 #endif
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <stdexcept>
 #include <string>
 
@@ -24,11 +26,13 @@ public:
         intType = builder.Type(spv::OpTypeInt, 32u, 1u);
         ulongType = builder.Type(spv::OpTypeInt, 64u, 0u);
         floatType = builder.Type(spv::OpTypeFloat, 32u);
+        boolType = builder.Type(spv::OpTypeBool);
+        vec3FloatType = builder.Type(spv::OpTypeVector, floatType, 3u);
         vec4FloatType = builder.Type(spv::OpTypeVector, floatType, 4u);
         functionType = builder.Type(spv::OpTypeFunction, voidType);
     }
 
-    std::vector<std::uint32_t> Emit(const std::vector<std::uint32_t>& parameters, std::uint32_t layout) {
+    std::vector<std::uint32_t> Emit(const std::vector<std::uint32_t>& parameters, std::uint32_t layout, const EmulatedInterface* emulated = nullptr) {
         const auto clipDistances = MeshRecordClipDistances(layout);
         const auto cullDistances = MeshRecordCullDistances(layout);
         const bool layer = MeshRecordLayer(layout);
@@ -53,10 +57,27 @@ public:
         builder.AddAnnotation(spv::OpDecorate, vertexIndex, spv::DecorationBuiltIn, spv::BuiltInVertexIndex);
         const auto position = addInterface(spv::StorageClassOutput, vec4FloatType);
         builder.AddAnnotation(spv::OpDecorate, position, spv::DecorationBuiltIn, spv::BuiltInPosition);
+        const auto outputAt = [&](std::uint32_t type, std::uint32_t location) {
+            const auto variable = addInterface(spv::StorageClassOutput, type);
+            builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationLocation, location);
+            return variable;
+        };
+        const auto& outputLocations = emulated != nullptr ? emulated->passed : parameters;
         std::vector<std::uint32_t> outputs;
-        for (const auto location : parameters) {
-            outputs.push_back(addInterface(spv::StorageClassOutput, vec4FloatType));
-            builder.AddAnnotation(spv::OpDecorate, outputs.back(), spv::DecorationLocation, location);
+        for (const auto location : outputLocations) outputs.push_back(outputAt(vec4FloatType, location));
+        std::uint32_t smooth = 0;
+        std::uint32_t linear = 0;
+        std::uint32_t reciprocalW = 0;
+        std::vector<std::uint32_t> perVertexOutputs;
+        if (emulated != nullptr) {
+            require(MeshRecordPrimitiveSize(layout) == 3u, "emulated barycentrics need triangle primitives");
+            const auto barycentricOutput = [&](std::uint32_t location) { return location == BarycentricEmulationLayout::NoLocation ? 0u : outputAt(vec3FloatType, location); };
+            smooth = barycentricOutput(emulated->layout.smoothLocation);
+            linear = barycentricOutput(emulated->layout.linearLocation);
+            reciprocalW = barycentricOutput(emulated->layout.reciprocalWLocation);
+            if (reciprocalW != 0u) builder.AddAnnotation(spv::OpDecorate, reciprocalW, spv::DecorationNoPerspective);
+            const auto vertexArrayType = builder.Type(spv::OpTypeArray, vec4FloatType, constant(uintType, 3u));
+            for (const auto& parameter : emulated->perVertex) perVertexOutputs.push_back(outputAt(vertexArrayType, parameter.location));
         }
         const auto distanceOutput = [&](std::uint32_t count, spv::BuiltIn builtin) {
             if (count == 0u) return 0u;
@@ -79,24 +100,55 @@ public:
         const auto corners = widen(loadAt(uintType, output));
         const auto records = result(spv::OpIAdd, ulongType, triangles, result(spv::OpShiftLeftLogical, ulongType, corners, constant(uintType, 2u)));
         const auto corner = widen(result(spv::OpBitcast, uintType, load(intType, vertexIndex)));
-        const auto vertex = widen(loadAt(uintType, result(spv::OpIAdd, ulongType, triangles, result(spv::OpShiftLeftLogical, ulongType, corner, constant(uintType, 2u)))));
         const auto parameterCount = static_cast<std::uint32_t>(parameters.size());
         const auto stride = constant64(MeshRecordBytes(parameterCount, layout));
-        const auto record = result(spv::OpIAdd, ulongType, records, result(spv::OpIMul, ulongType, vertex, stride));
-        store(position, loadAt(vec4FloatType, record));
-        for (std::size_t i = 0; i < outputs.size(); ++i) store(outputs[i], loadAt(vec4FloatType, offset(record, 16ull * (1u + i))));
+        const auto recordOf = [&](std::uint32_t cornerIndex) {
+            const auto vertex = widen(loadAt(uintType, result(spv::OpIAdd, ulongType, triangles, result(spv::OpShiftLeftLogical, ulongType, cornerIndex, constant(uintType, 2u)))));
+            return result(spv::OpIAdd, ulongType, records, result(spv::OpIMul, ulongType, vertex, stride));
+        };
+        const auto record = recordOf(corner);
+        const auto clipPosition = loadAt(vec4FloatType, record);
+        store(position, clipPosition);
+        std::uint32_t firstCorner = 0;
+        std::uint32_t provokingRecord = 0;
+        if (layer || emulated != nullptr) {
+            const auto size = MeshRecordPrimitiveSize(layout);
+            require(size != 0u, "the mesh record layout has no primitive size");
+            firstCorner = result(spv::OpIMul, ulongType, result(spv::OpUDiv, ulongType, corner, constant64(size)), constant64(size));
+            provokingRecord = recordOf(result(spv::OpIAdd, ulongType, firstCorner, constant64(std::min(MeshRecordProvokingVertex(layout), size - 1u))));
+        }
+        const auto parameterOffset = [&](std::uint32_t location) {
+            const auto found = std::find(parameters.begin(), parameters.end(), location);
+            require(found != parameters.end(), "fragment parameter " + std::to_string(location) + " is not exported by the mesh program");
+            return 16ull * (1u + static_cast<std::uint64_t>(found - parameters.begin()));
+        };
+        if (emulated == nullptr) {
+            for (std::size_t i = 0; i < outputs.size(); ++i) store(outputs[i], loadAt(vec4FloatType, offset(record, 16ull * (1u + i))));
+        } else {
+            const auto slot = result(spv::OpISub, ulongType, corner, firstCorner);
+            for (std::size_t i = 0; i < outputs.size(); ++i) store(outputs[i], loadAt(vec4FloatType, offset(emulated->passedFlat[i] ? provokingRecord : record, parameterOffset(emulated->passed[i]))));
+            const auto zero = constant(floatType, 0u);
+            const auto one = constant(floatType, std::bit_cast<std::uint32_t>(1.0f));
+            const auto weight = [&](std::uint32_t k) { return result(spv::OpSelect, floatType, result(spv::OpIEqual, boolType, slot, constant64(k)), one, zero); };
+            const auto weights = result(spv::OpCompositeConstruct, vec3FloatType, weight(0u), weight(1u), weight(2u));
+            if (smooth != 0u) store(smooth, weights);
+            if (linear != 0u) store(linear, weights);
+            if (reciprocalW != 0u) store(reciprocalW, result(spv::OpVectorTimesScalar, vec3FloatType, weights, result(spv::OpFDiv, floatType, one, result(spv::OpCompositeExtract, floatType, clipPosition, 3u))));
+            if (!perVertexOutputs.empty()) {
+                std::array<std::uint32_t, 3> cornerRecords{};
+                for (std::uint32_t k = 0; k < 3u; ++k) cornerRecords[k] = recordOf(result(spv::OpIAdd, ulongType, firstCorner, constant64(k)));
+                const auto outputVec4Pointer = builder.Type(spv::OpTypePointer, spv::StorageClassOutput, vec4FloatType);
+                for (std::size_t i = 0; i < perVertexOutputs.size(); ++i) {
+                    const auto parameter = parameterOffset(emulated->perVertex[i].sourceLocation);
+                    for (std::uint32_t k = 0; k < 3u; ++k) store(result(spv::OpAccessChain, outputVec4Pointer, perVertexOutputs[i], constant(intType, k)), loadAt(vec4FloatType, offset(cornerRecords[k], parameter)));
+                }
+            }
+        }
         const auto extras = MeshRecordExtraOffset(parameterCount);
         const auto outputPointer = builder.Type(spv::OpTypePointer, spv::StorageClassOutput, floatType);
         for (std::uint32_t i = 0; i < clipDistances; ++i) store(result(spv::OpAccessChain, outputPointer, clip, constant(intType, i)), loadAt(floatType, offset(record, extras + 4ull * i)));
         for (std::uint32_t i = 0; i < cullDistances; ++i) store(result(spv::OpAccessChain, outputPointer, cull, constant(intType, i)), loadAt(floatType, offset(record, extras + 4ull * (clipDistances + i))));
-        if (layer) {
-            const auto size = MeshRecordPrimitiveSize(layout);
-            const auto primitive = result(spv::OpUDiv, ulongType, corner, constant64(size));
-            const auto provokingCorner = result(spv::OpIAdd, ulongType, result(spv::OpIMul, ulongType, primitive, constant64(size)), constant64(std::min(MeshRecordProvokingVertex(layout), size - 1u)));
-            const auto provoking = widen(loadAt(uintType, result(spv::OpIAdd, ulongType, triangles, result(spv::OpShiftLeftLogical, ulongType, provokingCorner, constant(uintType, 2u)))));
-            const auto provokingRecord = result(spv::OpIAdd, ulongType, records, result(spv::OpIMul, ulongType, provoking, stride));
-            store(layerOutput, result(spv::OpBitcast, intType, loadAt(uintType, offset(provokingRecord, extras + 4ull * (clipDistances + cullDistances)))));
-        }
+        if (layer) store(layerOutput, result(spv::OpBitcast, intType, loadAt(uintType, offset(provokingRecord, extras + 4ull * (clipDistances + cullDistances)))));
         builder.AddFunction(spv::OpReturn);
         builder.AddFunction(spv::OpFunctionEnd);
         return builder.Finalize();
@@ -112,6 +164,8 @@ private:
     std::uint32_t intType = 0;
     std::uint32_t ulongType = 0;
     std::uint32_t floatType = 0;
+    std::uint32_t boolType = 0;
+    std::uint32_t vec3FloatType = 0;
     std::uint32_t vec4FloatType = 0;
     std::uint32_t functionType = 0;
 
@@ -148,22 +202,34 @@ private:
     }
 };
 
-}
-
-RecompileResult BuildMeshReadbackVertexShader(const RecompileResult& mesh, std::uint32_t vulkanVersion) {
+RecompileResult buildReadback(const RecompileResult& mesh, std::uint32_t vulkanVersion, const EmulatedInterface* emulated) {
     const auto& words = mesh.spirv.Words();
     require(words.size() >= 5u && words[1] >= 0x00010300u && words[1] <= 0x00010500u, "unsupported SPIR-V version of the mesh program");
     MeshReadbackEmitter emitter(words[1]);
     RecompileResult result;
     result.variantId = mesh.variantId;
     result.runtimeAbiVersion = mesh.runtimeAbiVersion;
-    result.spirv = emitter.Emit(mesh.parameterExports, mesh.meshRecordLayout);
+    result.spirv = emitter.Emit(mesh.parameterExports, mesh.meshRecordLayout, emulated);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     result.spirv = ValidateAndOptimizeSpirv(result.spirv, vulkanVersion, words[1]);
 #else
     static_cast<void>(vulkanVersion);
 #endif
     return result;
+}
+
+}
+
+RecompileResult BuildMeshReadbackVertexShader(const RecompileResult& mesh, std::uint32_t vulkanVersion) {
+    return buildReadback(mesh, vulkanVersion, nullptr);
+}
+
+RecompileResult BuildMeshBarycentricReadbackVertexShader(const RecompileResult& mesh, const RecompileResult& fragment, std::uint32_t vulkanVersion, std::uint32_t maxFragmentInputComponents) {
+    require(fragment.barycentricEmulation.active, "the fragment shader does not emulate barycentrics");
+    const auto emulated = DescribeEmulatedInterface(fragment.fragmentParameters, fragment.barycentricEmulation);
+    const auto fragmentComponents = 4u * (static_cast<std::uint32_t>(emulated.passed.size()) + emulated.barycentrics + 3u * static_cast<std::uint32_t>(emulated.perVertex.size()) + (emulated.layout.reciprocalWLocation != BarycentricEmulationLayout::NoLocation ? 1u : 0u));
+    require(fragmentComponents <= maxFragmentInputComponents, "the emulated barycentric interface exceeds the fragment input limit");
+    return buildReadback(mesh, vulkanVersion, &emulated);
 }
 
 }

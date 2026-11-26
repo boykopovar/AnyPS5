@@ -72,6 +72,10 @@ alignas(256) constexpr std::array<std::uint32_t, 7> UintPixelCode{
     0x7e0802ff, 0x00ff00ff, 0x7e0a02ff, 0x00ff00ff, 0xf8001c0f, 0x00000504, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 4> BarycentricPixelCode{
+    0x200e00f2, 0xf800180f, 0x07070707, 0xbf810000,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 6> LayerFieldPixelCode{
     0x2c020090, 0x7e020d01, 0x100202f0, 0xf800180f, 0x01010101, 0xbf810000,
 };
@@ -164,7 +168,7 @@ bool DeclaresLayer(std::span<const std::uint32_t> words) {
     return false;
 }
 
-void Run(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, bool mesh, std::span<const std::uint32_t> pixelCode, bool layerField, std::span<const Vertex> vertices = Vertices, bool executeMesh = true) {
+void Run(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, bool mesh, std::span<const std::uint32_t> pixelCode, bool layerField, std::span<const Vertex> vertices = Vertices, bool executeMesh = true, bool barycentrics = false) {
     const auto target = device.Target();
     const auto vertexBuffer = BufferDescriptor(vertices.data(), sizeof(Vertex), static_cast<std::uint32_t>(vertices.size()));
     const AgcDriver::Pm4::DrawParameters draw{0, 6u * color.layers, 0, 1, 0, false};
@@ -205,16 +209,25 @@ void Run(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget
         pixel.ancillary = true;
         pixel.layerExported = true;
     }
+    auto pixelTarget = target;
+    if (barycentrics) {
+        pixel.inputAddr = ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::PerspectiveCenter);
+        pixel.hasPerspectiveCenterVgpr = true;
+        pixelTarget.fragmentShaderBarycentricEnabled = false;
+        pixelTarget.fragmentBarycentricBuiltins = false;
+    }
     const std::vector<std::uint32_t> pixelUserData(8, 0u);
     const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{reinterpret_cast<std::uintptr_t>(pixelCode.data()), std::as_bytes(pixelCode)}}};
     ShaderRecompiler::RecompileRequest fragment{
         {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(pixelCode.data()), pixelCode, 0, {}},
         {64, 0, pixelUserData, std::nullopt, pixel, std::nullopt, pixelMemory},
-        target,
+        pixelTarget,
         PixelPushLayout(geometryPush, target)
     };
+    if (barycentrics) fragment.graphics = ShaderRecompiler::GraphicsCompileContext{0, {}, Subgroup, std::nullopt, {draw.indexAddress, draw.indexCount, draw.indexSize, draw.instanceCount}};
     fragment.useCache = false;
     const auto pixelResult = ShaderRecompiler::Recompile(fragment);
+    Require(pixelResult.barycentricEmulation.active == barycentrics, "the pixel shader's barycentric emulation is not what the case needs");
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {stage, &geometryResult, 0},
         {ShaderStage::Fragment, &pixelResult, PixelPushOffset(geometryPush, target)}
@@ -478,6 +491,10 @@ int main(int argc, char** argv) {
             const auto meshColor = VolumeTarget(meshVolume.Data());
             Run(*device, meshColor, true, PixelCode, false);
             Check(meshVolume.Data(), meshColor, "mesh draw run as compute", WhiteBands);
+            const GuestVolume barycentricVolume((VolumeTarget(nullptr).bytes + 65535u) & ~std::size_t{65535u});
+            const auto barycentricColor = VolumeTarget(barycentricVolume.Data());
+            Run(*device, barycentricColor, true, BarycentricPixelCode, false, Vertices, true, true);
+            Check(barycentricVolume.Data(), barycentricColor, "mesh draw run as compute whose pixel shader emulates barycentrics", WhiteBands);
         } else if (target.mesh.has_value()) Run(*device, color, true, PixelCode, false, Vertices, false);
         else std::puts("mesh compilation skipped, the device has no VK_EXT_mesh_shader");
         std::puts("layered volume draw tests passed");

@@ -52,6 +52,7 @@
 #include <mutex>
 #include <new>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 #include <type_traits>
 #include <utility>
@@ -1389,23 +1390,26 @@ std::vector<CompiledShader> MeshComputeStages(const Context& context, const Stat
     using Stage = ShaderRecompiler::ShaderStage;
     if (!MeshDrawRunsAsCompute(context, state) || shaders.empty() || shaders.front().stage != Stage::Mesh) return {};
     Require(state.tessellationCapture == nullptr, "a mesh-path draw run as compute does not support tessellation capture");
-    Require(shaders.size() == 2u && shaders.front().program != nullptr && shaders.front().program->variantId != 0, "a mesh program run as compute needs one fragment stage and a variant id");
+    Require(shaders.size() == 2u && shaders.front().program != nullptr && shaders.front().program->variantId != 0 && shaders.back().program != nullptr, "a mesh program run as compute needs one fragment stage and a variant id");
     static std::mutex mutex;
-    static std::map<std::uint64_t, std::unique_ptr<const ShaderRecompiler::RecompileResult>> readbacks;
+    static std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>, std::unique_ptr<const ShaderRecompiler::RecompileResult>> readbacks;
     const auto& mesh = *shaders.front().program;
     if (mesh.meshRecordLayout == 0u) {
         Require(context.meshShader, "a mesh-path draw run as compute needs its mesh program compiled with the compute record layout");
         return {};
     }
     Require(!mesh.meshBarycentrics.has_value(), "a mesh-path draw run as compute with barycentric fragment inputs needs the tessellation barycentrics path");
+    const auto& fragment = *shaders.back().program;
+    const bool barycentrics = fragment.barycentricEmulation.active;
     const auto host = mesh.hostSubgroupSize;
     const auto lanes = context.computeWave32 && (host == 32u || host > context.maxComputeSubgroupSize) ? std::min(host, context.maxComputeSubgroupSize) : context.subgroup.subgroupSize;
     Require(lanes >= state.stages.vertexWaveSize || (state.stages.vertexWaveSize == 64u && lanes == 32u && context.subgroup.subgroupSize == 32u), "a mesh-path draw run as compute needs compute subgroups at least as wide as its wave, or 32 lanes for a wave-64 program");
     const ShaderRecompiler::RecompileResult* readback = nullptr;
     {
         std::lock_guard lock(mutex);
-        auto& entry = readbacks[mesh.variantId];
-        if (entry == nullptr) entry = std::make_unique<const ShaderRecompiler::RecompileResult>(ShaderRecompiler::BuildMeshReadbackVertexShader(mesh, VK_API_VERSION_1_1));
+        const auto fragmentHash = barycentrics ? fragment.spirv.ContentHash() : ShaderRecompiler::SpirvContentHash{};
+        auto& entry = readbacks[{mesh.variantId, fragmentHash.low, fragmentHash.high}];
+        if (entry == nullptr) entry = std::make_unique<const ShaderRecompiler::RecompileResult>(barycentrics ? ShaderRecompiler::BuildMeshBarycentricReadbackVertexShader(mesh, fragment, VK_API_VERSION_1_1, context.limits.maxFragmentInputComponents) : ShaderRecompiler::BuildMeshReadbackVertexShader(mesh, VK_API_VERSION_1_1));
         readback = entry.get();
     }
     return {{Stage::Compute, &mesh, shaders.front().pushConstantOffset}, {Stage::Vertex, readback, shaders.front().pushConstantOffset}, shaders.back()};
