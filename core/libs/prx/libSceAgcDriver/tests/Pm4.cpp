@@ -1735,6 +1735,10 @@ void testGcnReachedBufferLowering() {
     };
     const auto surfaceSync = makePacket(0x43, {0x00c58000u, 0xffffffffu, 0, 10});
     const auto tagRead = makePacket(0x50, {0, 0, 0, 0xc08bu * 4u, 0, (1u << 27u) | (1u << 29u) | 4u});
+    const auto quietRelease = makePacket(0x49, {0x0000062fu, 0, 0, 0, 0, 0});
+    const auto eightWordRelease = makePacket(0x49, {0x0000062fu, 0, 0, 0, 0, 0, 0});
+    check(AgcDriver::Pm4::GcnReleaseRunsAsWritten(quietRelease), "a seven-dword RELEASE_MEM without an interrupt did not run as written");
+    check(!AgcDriver::Pm4::GcnReleaseRunsAsWritten(std::span(quietRelease).first(3)) && !AgcDriver::Pm4::GcnReleaseRunsAsWritten(eightWordRelease), "GcnReleaseRunsAsWritten answered for a packet that is not seven dwords");
     const auto called = joinPackets({eop(labels[0], 0x11, 0), eos(labels[1], 0x22), surfaceSync, tagRead, release(labels[2], 0x33), eop(labels[3], 0x44, 2)});
     auto refused = indirectBuffer(called);
     expectFailure([&] { submitWords(refused); }, "guest cache actions, GPU events and interrupt delivery are not implemented");

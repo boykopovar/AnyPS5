@@ -698,6 +698,7 @@ bool IsTagMarker(std::span<const std::uint32_t> packet) {
 }
 
 bool GcnReleaseRunsAsWritten(std::span<const std::uint32_t> packet) {
+    if (packet.size() != 7) return false;
     const auto interruptSelect = (packet[2] >> 24u) & 7u;
     return (packet[1] & ~GcnReleaseEventControl) == 0 && (interruptSelect == 0 || interruptSelect == 3);
 }
