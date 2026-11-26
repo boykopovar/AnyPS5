@@ -22,6 +22,7 @@ struct Generation : std::enable_shared_from_this<Generation> {
     void* userData = nullptr;
 };
 
+std::shared_ptr<Generation> NewGeneration();
 int DocumentInitialize(XmlHandle* document, const XmlHandle* initializer);
 void DocumentCreate(XmlHandle* document, XmlMemAllocator* allocator, void* userData, std::shared_ptr<Generation> generation);
 void DocumentCopy(XmlHandle* document, const XmlHandle* other);
