@@ -83,8 +83,8 @@ void CheckNotInit() {
 
 void CheckInitialized() {
     std::uint64_t time = FilledTime;
-    Require(Throws([&] { sceVrTrackerGetTime(&time); }), "time throws once initialized");
-    Require(time == FilledTime, "time untouched once initialized");
+    Require(sceVrTrackerGetTime(&time) == 0, "time once initialized");
+    Require(time != FilledTime, "time written once initialized");
 
     Buffer param{};
     param.fill(Fill);
