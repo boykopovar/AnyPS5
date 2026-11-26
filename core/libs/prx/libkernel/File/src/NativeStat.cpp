@@ -13,10 +13,23 @@
 #include "prx/libkernel/File/include/WindowsSymbolicLink.hpp"
 #include "prx/libc/include/WindowsDescriptor.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include <io.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 constexpr unsigned short SymbolicLinkMode = 0120777;
+constexpr LONG DeletePendingStatus = static_cast<LONG>(0xC0000056u);
+using LastNtStatusFunction = LONG(NTAPI*)();
+static const auto lastNtStatus = reinterpret_cast<LastNtStatusFunction>(
+    reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetLastNtStatus")));
+static int OpenFailure() {
+    const DWORD error = GetLastError();
+    if (error == ERROR_ACCESS_DENIED && lastNtStatus != nullptr && lastNtStatus() == DeletePendingStatus) {
+        errno = ENOENT;
+        return -1;
+    }
+    return File::WindowsFileTime::Failure(error);
+}
 struct NativeStat : __stat64 {
     FILE_BASIC_INFO times{};
     BY_HANDLE_FILE_INFORMATION identity{};
@@ -31,12 +44,11 @@ static bool NativeStatPath(const std::filesystem::path& path, std::filesystem::p
         return true;
     }
     std::error_code error;
-    prepared = std::filesystem::absolute(path, error);
+    prepared = WindowsAbsolutePath_nid_no_patch(path, error);
     if (error) {
         errno = FilesystemError(error);
         return false;
     }
-    prepared = prepared.lexically_normal().make_preferred();
     const auto& native = prepared.native();
     if (native.size() < MAX_PATH || native.starts_with(L"\\\\?\\") || native.starts_with(L"\\\\.\\")) return true;
     prepared = native.starts_with(L"\\\\") ? std::filesystem::path(L"\\\\?\\UNC\\" + native.substr(2))
@@ -51,6 +63,11 @@ static int ReadHandleInfo(HANDLE handle, NativeStat* st) {
     st->hasIdentity = GetFileInformationByHandle(handle, &st->identity) != 0;
     return 0;
 }
+static void ApplyWindowsModeAttributes(NativeStat* st, DWORD attributes) {
+    st->st_mode = static_cast<decltype(st->st_mode)>(
+        ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ? (_S_IFDIR | 0111) : _S_IFREG) |
+        ((attributes & FILE_ATTRIBUTE_READONLY) != 0 ? 0444 : 0666));
+}
 static int DoStat(const std::filesystem::path& p, NativeStat* st) {
     std::filesystem::path prepared;
     if (!NativeStatPath(p, prepared)) return -1;
@@ -60,7 +77,7 @@ static int DoStat(const std::filesystem::path& p, NativeStat* st) {
     }
     const auto handle = CreateFileW(prepared.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return File::WindowsFileTime::Failure(GetLastError());
+    if (handle == INVALID_HANDLE_VALUE) return OpenFailure();
     const int result = ReadHandleInfo(handle, st);
     CloseHandle(handle);
     return result;
@@ -71,7 +88,9 @@ static int DoFstat(int fd, NativeStat* st) {
         return -1;
     }
     if (_fstat64(fd, st) != 0) return -1;
-    return ReadHandleInfo(reinterpret_cast<HANDLE>(::_get_osfhandle(fd)), st);
+    if (ReadHandleInfo(reinterpret_cast<HANDLE>(::_get_osfhandle(fd)), st) != 0) return -1;
+    if (st->hasTimes) ApplyWindowsModeAttributes(st, st->times.FileAttributes);
+    return 0;
 }
 static int DoLstat(const std::filesystem::path& p, NativeStat* st) {
     std::filesystem::path prepared;
@@ -83,19 +102,61 @@ static int DoLstat(const std::filesystem::path& p, NativeStat* st) {
     const bool link = File::WindowsSymbolicLink::Read(prepared, target, "lstat") || File::WindowsSymbolicLink::ReadJunction(prepared, target, "lstat");
     const auto handle = CreateFileW(prepared.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return File::WindowsFileTime::Failure(GetLastError());
+    if (handle == INVALID_HANDLE_VALUE) return OpenFailure();
     const int result = ReadHandleInfo(handle, st);
     CloseHandle(handle);
     if (result != 0) return result;
     if (!link) {
-        st->st_mode = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ? (_S_IFDIR | 0111) : _S_IFREG;
-        st->st_mode |= (attributes & FILE_ATTRIBUTE_READONLY) != 0 ? 0444 : 0666;
+        ApplyWindowsModeAttributes(st, attributes);
         return 0;
     }
     st->st_mode = SymbolicLinkMode;
     st->st_size = static_cast<__int64>(target.size());
     st->isSymbolicLink = true;
     return 0;
+}
+#elif defined(__APPLE__)
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <unistd.h>
+using NativeStat = struct stat;
+static int StatAt(const std::filesystem::path& p, NativeStat* st, int flags) {
+    std::string rest = p.native();
+    int directory = AT_FDCWD;
+    while (rest.size() >= PATH_MAX) {
+        const std::size_t split = rest.rfind('/', PATH_MAX - 1);
+        if (split == std::string::npos) {
+            if (directory != AT_FDCWD) ::close(directory);
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        const std::string prefix = split == 0 ? std::string("/") : rest.substr(0, split);
+        const int next = ::openat(directory, prefix.c_str(), O_SEARCH | O_CLOEXEC);
+        const int error = errno;
+        if (directory != AT_FDCWD) ::close(directory);
+        if (next < 0) {
+            errno = error;
+            return -1;
+        }
+        directory = next;
+        rest.erase(0, split + 1);
+        rest.erase(0, rest.find_first_not_of('/'));
+    }
+    const int result = ::fstatat(directory, rest.empty() ? "." : rest.c_str(), st, flags);
+    const int error = errno;
+    if (directory != AT_FDCWD) ::close(directory);
+    errno = error;
+    return result;
+}
+static int DoStat(const std::filesystem::path& p, NativeStat* st) {
+    return StatAt(p, st, 0);
+}
+static int DoFstat(int fd, NativeStat* st) {
+    return ::fstat(fd, st);
+}
+static int DoLstat(const std::filesystem::path& p, NativeStat* st) {
+    return StatAt(p, st, AT_SYMLINK_NOFOLLOW);
 }
 #else
 #include <sys/stat.h>
@@ -120,8 +181,6 @@ static void CopyNativeStat(const NativeStat& st, FileStat* sb) {
     sb->st_dev = static_cast<std::uint32_t>(st.st_dev);
     sb->st_ino = static_cast<std::uint32_t>(st.st_ino);
     sb->st_nlink = static_cast<std::uint16_t>(st.st_nlink);
-    sb->st_uid = 0;
-    sb->st_gid = 0;
     sb->st_rdev = static_cast<std::uint32_t>(st.st_rdev);
     sb->st_blksize = 512;
     sb->st_blocks = (sb->st_size + 511LL) / 512LL;
@@ -148,17 +207,24 @@ static void CopyNativeStat(const NativeStat& st, FileStat* sb) {
     sb->st_dev = static_cast<std::uint32_t>(st.st_dev);
     sb->st_ino = static_cast<std::uint32_t>(st.st_ino);
     sb->st_nlink = static_cast<std::uint16_t>(st.st_nlink);
-    sb->st_uid = st.st_uid;
-    sb->st_gid = st.st_gid;
     sb->st_rdev = static_cast<std::uint32_t>(st.st_rdev);
     sb->st_blksize = static_cast<std::uint32_t>(st.st_blksize);
     sb->st_blocks = static_cast<std::int64_t>(st.st_blocks);
+#if defined(__APPLE__)
+    sb->st_atim.tv_sec = static_cast<std::int64_t>(st.st_atimespec.tv_sec);
+    sb->st_atim.tv_nsec = static_cast<std::int64_t>(st.st_atimespec.tv_nsec);
+    sb->st_mtim.tv_sec = static_cast<std::int64_t>(st.st_mtimespec.tv_sec);
+    sb->st_mtim.tv_nsec = static_cast<std::int64_t>(st.st_mtimespec.tv_nsec);
+    sb->st_ctim.tv_sec = static_cast<std::int64_t>(st.st_ctimespec.tv_sec);
+    sb->st_ctim.tv_nsec = static_cast<std::int64_t>(st.st_ctimespec.tv_nsec);
+#else
     sb->st_atim.tv_sec = static_cast<std::int64_t>(st.st_atim.tv_sec);
     sb->st_atim.tv_nsec = static_cast<std::int64_t>(st.st_atim.tv_nsec);
     sb->st_mtim.tv_sec = static_cast<std::int64_t>(st.st_mtim.tv_sec);
     sb->st_mtim.tv_nsec = static_cast<std::int64_t>(st.st_mtim.tv_nsec);
     sb->st_ctim.tv_sec = static_cast<std::int64_t>(st.st_ctim.tv_sec);
     sb->st_ctim.tv_nsec = static_cast<std::int64_t>(st.st_ctim.tv_nsec);
+#endif
 #if defined(__APPLE__)
     sb->st_birthtim.tv_sec = static_cast<std::int64_t>(st.st_birthtimespec.tv_sec);
     sb->st_birthtim.tv_nsec = static_cast<std::int64_t>(st.st_birthtimespec.tv_nsec);

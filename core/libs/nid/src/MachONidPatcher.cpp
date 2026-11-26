@@ -40,6 +40,7 @@ constexpr std::uint32_t kImportFormatAddend = 2;
 constexpr std::uint32_t kImportFormatAddend64 = 3;
 
 constexpr std::uint64_t kPageSize = 0x1000;
+constexpr std::size_t kDylibCommandSize = 24;
 
 struct MachHeader64 {
     std::uint32_t Magic;
@@ -156,13 +157,42 @@ Image ParseImage(const std::vector<std::uint8_t>& binary) {
     RequireRange(binary, sizeof(MachHeader64), image.Header.CommandBytes);
     std::size_t cursor = sizeof(MachHeader64);
     const auto end = cursor + image.Header.CommandBytes;
+    bool hasChainedFixups = false;
     for (std::uint32_t index = 0; index < image.Header.CommandCount; ++index) {
         if (cursor + sizeof(LoadCommand) > end) throw std::runtime_error("load command out of bounds");
         const auto command = Read<LoadCommand>(binary, cursor);
-        if (command.Size < sizeof(LoadCommand) || command.Size % 8 != 0 || command.Size > end - cursor) throw std::runtime_error("invalid load command size");
+        std::size_t minimumSize = sizeof(LoadCommand);
+        switch (command.Cmd) {
+        case kLcSegment64:
+            minimumSize = sizeof(SegmentCommand64);
+            break;
+        case kLcDyldExportsTrie:
+            minimumSize = sizeof(LinkeditDataCommand);
+            break;
+        case kLcDyldChainedFixups:
+            if (hasChainedFixups) throw std::runtime_error("Mach-O image has more than one chained fixups command");
+            hasChainedFixups = true;
+            minimumSize = sizeof(LinkeditDataCommand);
+            break;
+        case kLcDyldInfo:
+        case kLcDyldInfoOnly:
+            minimumSize = sizeof(DyldInfoCommand);
+            break;
+        case kLcLoadDylib:
+        case kLcLoadWeakDylib:
+        case kLcReexportDylib:
+        case kLcLazyLoadDylib:
+        case kLcLoadUpwardDylib:
+            minimumSize = kDylibCommandSize;
+            break;
+        default:
+            break;
+        }
+        if (command.Size < minimumSize || command.Size % 8 != 0 || command.Size > end - cursor) throw std::runtime_error("invalid load command size");
         image.Commands.push_back(cursor);
         cursor += command.Size;
     }
+    if (cursor != end) throw std::runtime_error("load command count does not match command bytes");
     return image;
 }
 
@@ -188,7 +218,10 @@ std::optional<TrieLocation> FindTrie(const std::vector<std::uint8_t>& binary, co
     return found;
 }
 
-void ParseTrieNode(const std::vector<std::uint8_t>& data, std::size_t start, std::size_t end, std::size_t node, std::string& prefix, std::set<std::size_t>& visited, std::vector<MachOExport>& out) {
+constexpr std::size_t kMaxExportTrieDepth = 1024;
+
+void ParseTrieNode(const std::vector<std::uint8_t>& data, std::size_t start, std::size_t end, std::size_t node, std::string& prefix, std::set<std::size_t>& visited, std::vector<MachOExport>& out, std::size_t depth) {
+    if (depth > kMaxExportTrieDepth) throw std::runtime_error("export trie nesting too deep");
     if (node >= end - start) throw std::runtime_error("export trie node out of bounds");
     if (!visited.insert(node).second) throw std::runtime_error("export trie has a cycle");
     std::size_t cursor = start + node;
@@ -216,7 +249,7 @@ void ParseTrieNode(const std::vector<std::uint8_t>& data, std::size_t start, std
         const auto child = ReadUleb(data, cursor, end);
         const auto length = prefix.size();
         prefix += label;
-        ParseTrieNode(data, start, end, static_cast<std::size_t>(child), prefix, visited, out);
+        ParseTrieNode(data, start, end, static_cast<std::size_t>(child), prefix, visited, out, depth + 1);
         prefix.resize(length);
     }
 }
@@ -227,7 +260,7 @@ std::vector<MachOExport> ParseTrie(const std::vector<std::uint8_t>& binary, std:
     if (size == 0) return exports;
     std::string prefix;
     std::set<std::size_t> visited;
-    ParseTrieNode(binary, offset, std::size_t{offset} + size, 0, prefix, visited, exports);
+    ParseTrieNode(binary, offset, std::size_t{offset} + size, 0, prefix, visited, exports, 0);
     return exports;
 }
 
@@ -304,7 +337,12 @@ private:
                 rest = {};
             }
         }
-        if (node->Entry) throw std::runtime_error("duplicate patched export name: " + entry.Name);
+        if (node->Entry) {
+            const bool existingReexport = (node->Entry->Flags & kExportReexport) != 0;
+            const bool incomingReexport = (entry.Flags & kExportReexport) != 0;
+            if (existingReexport == incomingReexport) throw std::runtime_error("duplicate patched export name: " + entry.Name);
+            if (incomingReexport) return;
+        }
         node->Entry = entry;
     }
 
@@ -374,7 +412,7 @@ void WriteLinkeditData(std::vector<std::uint8_t>& binary, const Image& image, co
     }
     if (!linkedit) throw std::runtime_error("Mach-O image has no __LINKEDIT segment");
     auto segment = Read<SegmentCommand64>(binary, *linkedit);
-    if (segment.FileOffset + segment.FileSize != binary.size()) throw std::runtime_error("__LINKEDIT does not end the file");
+    if (segment.FileOffset > binary.size() || segment.FileSize != binary.size() - segment.FileOffset) throw std::runtime_error("__LINKEDIT does not end the file");
     const auto newOffset = (binary.size() + 7) & ~std::size_t{7};
     if (newOffset + trie.size() > 0xffffffffu) throw std::runtime_error("linkedit data offset overflow");
     binary.resize(newOffset, 0);
@@ -404,6 +442,8 @@ void PatchChainedImports(std::vector<std::uint8_t>& binary, const Image& image, 
     }
     if (!fixups || fixups->DataSize == 0) return;
     RequireRange(binary, fixups->DataOffset, fixups->DataSize);
+    if (fixups->DataSize < sizeof(ChainedFixupsHeader))
+        throw std::runtime_error("chained fixups header out of bounds");
     const auto base = std::size_t{fixups->DataOffset};
     const auto header = Read<ChainedFixupsHeader>(binary, base);
     if (header.Version != 0) throw std::runtime_error("unsupported chained fixups version");
