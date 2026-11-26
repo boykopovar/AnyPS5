@@ -26,6 +26,22 @@ constexpr std::uint64_t kLinuxUserAddressEnd = 0x800000000000;
 constexpr std::uint64_t kLazyPltGotBytes = 24;
 constexpr std::uint64_t kPltGotEntryBytes = 8;
 
+std::uint32_t GnuHash(std::string_view name) {
+    std::uint32_t h = 5381;
+    for (unsigned char c : name)
+        h = (h * 33) + c;
+    return h;
+}
+
+std::uint32_t ElfHash(std::string_view name) {
+    std::uint32_t h = 0;
+    for (unsigned char c : name) {
+        h = (h << 4) + c;
+        h = (h ^ ((h & 0xf0000000u) >> 24u)) & 0x0fffffffu;
+    }
+    return h;
+}
+
 std::string Hex(const std::uint64_t value) {
     std::ostringstream text;
     text << "0x" << std::hex << value;
@@ -59,8 +75,6 @@ std::vector<std::uint8_t> RebasedSymbols(const std::vector<std::uint8_t>& table,
         const auto section = Io::ReadU16(rebased, entry + 6);
         if (section == SHN_UNDEF || section == SHN_ABS || (rebased[entry + 4] & 0xf) == STT_TLS)
             continue;
-        if (section >= SHN_LORESERVE)
-            throw Domain::RelinkerException("Symbol section index " + Hex(section) + " cannot be placed at a fixed Linux base");
         Io::WriteU64(rebased, entry + 8, Rebased(base, Io::ReadU64(rebased, entry + 8), "Symbol"));
     }
     return rebased;
@@ -117,7 +131,7 @@ void RequireLoaded(const std::vector<Domain::ProgramHeader>& headers, const std:
         if (header.Type == PT_LOAD && (header.Flags == 0 || (header.Flags & flags) == flags) && address >= header.MappedAddress && address - header.MappedAddress < header.MemorySize && size <= header.MemorySize - (address - header.MappedAddress))
             return;
     const auto range = size > 1 ? " (" + std::to_string(size) + " bytes) does not fit inside " : std::string(" is not inside ");
-    throw Domain::RelinkerException(what + " " + Hex(address) + range + ((flags & PF_X) != 0 ? "an executable" : "a") + " PT_LOAD segment");
+    throw Domain::RelinkerException(what + " " + Hex(address) + range + ((flags & PF_X) != 0 ? "an executable" : (flags & PF_W) != 0 ? "a writable" : "a") + " PT_LOAD segment");
 }
 
 std::uint64_t RelocationWidth(const std::vector<std::uint8_t>& relocations, const std::size_t entry) {
@@ -436,9 +450,9 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
     RequireLoaded(originalHeaders, Io::ReadU64(sourceElf, kEhdrEntryOffset), 1, PF_X, "e_entry");
     for (const auto& [relocationTable, name] : {std::pair{&dynSection.RelaData, "RELA r_offset"}, std::pair{&dynSection.RelaPltData, "JMPREL r_offset"}})
         for (std::size_t entry = 0; entry < relocationTable->size(); entry += kRelaEntrySize)
-            RequireLoaded(originalHeaders, Io::ReadU64(*relocationTable, entry), RelocationWidth(*relocationTable, entry), 0, name);
+            RequireLoaded(originalHeaders, Io::ReadU64(*relocationTable, entry), RelocationWidth(*relocationTable, entry), PF_W, name);
     if (!dynSection.RelaPltData.empty())
-        RequireLoaded(originalHeaders, originalPltGotVaddr, lazyBinding ? kLazyPltGotBytes : kPltGotEntryBytes, 0, "DT_PLTGOT");
+        RequireLoaded(originalHeaders, originalPltGotVaddr, lazyBinding ? kLazyPltGotBytes : kPltGotEntryBytes, lazyBinding ? PF_W : 0U, "DT_PLTGOT");
     const auto traced = _traceImports ? TracedImports(dynSection) : std::vector<TracedImport>{};
     const std::uint64_t base = _fixedBase.value_or(0);
     const auto address = [this, base](const std::uint64_t vaddr) {
@@ -468,9 +482,31 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
             b.push_back(0);
     };
 
+    const std::uint64_t extraBlockOff = static_cast<std::uint64_t>(buf.size());
+    const std::uint64_t extraBlockVaddr = _programHeaderLayoutBuilder->ComputeExtraBlockVaddr(originalHeaders, extraBlockOff);
+
+    const auto vaddrOfExtraBlockOffset = [extraBlockOff, extraBlockVaddr](std::uint64_t fileOffset) -> std::uint64_t {
+        if (fileOffset < extraBlockOff)
+            throw Domain::RelinkerException("Extra block member offset lies before the extra block");
+        return extraBlockVaddr + (fileOffset - extraBlockOff);
+    };
+
+    const auto& neededLibraries = dynSection.NeededLibraries;
+    const bool mainStackEntry = std::find(neededLibraries.begin(), neededLibraries.end(), kGuestMainStackEntryLibrary) != neededLibraries.end();
+    std::optional<std::uint64_t> mainStackSlotOff;
+    if (mainStackEntry) {
+        alignBuf(buf, sizeof(std::uint64_t));
+        mainStackSlotOff = static_cast<std::uint64_t>(buf.size());
+        buf.resize(buf.size() + sizeof(std::uint64_t), 0);
+    }
+
     const auto dynStrOff = static_cast<std::uint64_t>(buf.size());
     for (std::uint8_t b : dynSection.DynStrData)
         buf.push_back(b);
+    const std::uint64_t mainStackNameOff = static_cast<std::uint64_t>(buf.size()) - dynStrOff;
+    if (mainStackEntry)
+        for (char c : kGuestMainStackEntrySymbol)
+            buf.push_back(static_cast<std::uint8_t>(c));
     const std::uint64_t runPathStrOff = static_cast<std::uint64_t>(buf.size()) - dynStrOff;
     for (char c : runPath)
         buf.push_back(static_cast<std::uint8_t>(c));
@@ -486,6 +522,47 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
 
     const auto dynSymOff = static_cast<std::uint64_t>(buf.size());
     auto symbols = table(dynSection.DynSymData, false);
+    RequireWholeEntries(symbols, kSymEntrySize, "Dynamic symbol table");
+    if ((_traceImports || mainStackEntry) && symbols.empty())
+        symbols.resize(kSymEntrySize, 0);
+    const auto inputSymbolCount = static_cast<std::uint32_t>(symbols.size() / kSymEntrySize);
+    std::vector<std::uint32_t> definedSymbols;
+    for (std::uint32_t index = 1; index < inputSymbolCount; ++index) {
+        if (Io::ReadU16(symbols, static_cast<std::size_t>(index) * kSymEntrySize + 6) != SHN_UNDEF)
+            definedSymbols.push_back(index);
+    }
+    const auto numDefined = static_cast<std::uint32_t>(definedSymbols.size());
+    const std::uint32_t firstDefined = definedSymbols.empty() ? inputSymbolCount : definedSymbols.front();
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> symHashes;
+    std::vector<std::uint8_t> sortedSymbols;
+    if (!definedSymbols.empty() && firstDefined + numDefined != inputSymbolCount)
+        throw Domain::RelinkerException("Defined dynamic symbols are not contiguous");
+    for (const auto* relocationTable : {&dynSection.RelaData, &dynSection.RelaPltData}) {
+        for (std::size_t entry = 0; entry < relocationTable->size(); entry += kRelaEntrySize) {
+            const auto r_sym = Io::ReadU64(*relocationTable, entry + 8) >> 32;
+            if (r_sym != 0 && r_sym >= inputSymbolCount)
+                throw Domain::RelinkerException("Invalid import symbol index", Io::ReadU64(*relocationTable, entry));
+            if (r_sym >= firstDefined && r_sym < firstDefined + numDefined)
+                throw Domain::RelinkerException("Relocation references a defined dynamic symbol");
+        }
+    }
+    if (!definedSymbols.empty()) {
+        symHashes.reserve(numDefined);
+        for (const std::uint32_t symIdx : definedSymbols) {
+            const auto offset = Io::ReadU32(symbols, static_cast<std::size_t>(symIdx) * kSymEntrySize);
+            const char* name = offset < dynStrSize ? reinterpret_cast<const char*>(buf.data() + dynStrOff + offset) : "";
+            symHashes.emplace_back(symIdx, GnuHash(name));
+        }
+        std::stable_sort(symHashes.begin(), symHashes.end(), [numDefined](const auto& a, const auto& b) {
+            return (a.second % numDefined) < (b.second % numDefined);
+        });
+        sortedSymbols.reserve(static_cast<std::size_t>(numDefined) * kSymEntrySize);
+        for (const auto& [origIdx, hash] : symHashes) {
+            const auto* src = symbols.data() + static_cast<std::size_t>(origIdx) * kSymEntrySize;
+            sortedSymbols.insert(sortedSymbols.end(), src, src + kSymEntrySize);
+        }
+        symbols.resize(static_cast<std::size_t>(firstDefined) * kSymEntrySize);
+    }
     const auto traceSymbol = symbols.size() / kSymEntrySize;
     if (_traceImports) {
         Io::AppendU32(symbols, static_cast<std::uint32_t>(traceSymbolStrOff));
@@ -495,17 +572,91 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
         Io::AppendU64(symbols, 0);
         Io::AppendU64(symbols, 0);
     }
+    std::uint64_t mainStackSymbol = 0;
+    if (mainStackEntry) {
+        mainStackSymbol = symbols.size() / kSymEntrySize;
+        const auto mainStackSymbolOff = symbols.size();
+        symbols.resize(symbols.size() + kSymEntrySize, 0);
+        Io::WriteU32(symbols, mainStackSymbolOff, static_cast<std::uint32_t>(mainStackNameOff));
+        symbols[mainStackSymbolOff + 4] = static_cast<std::uint8_t>((STB_GLOBAL << 4) | STT_FUNC);
+    }
+    const auto symoffset = static_cast<std::uint32_t>(symbols.size() / kSymEntrySize);
+    symbols.insert(symbols.end(), sortedSymbols.begin(), sortedSymbols.end());
     for (std::uint8_t b : symbols)
         buf.push_back(b);
     alignBuf(buf, kDynSymAlignment);
 
     const auto hashOff = static_cast<std::uint64_t>(buf.size());
     const auto symbolCount = static_cast<std::uint32_t>(symbols.size() / kSymEntrySize);
-    Io::AppendU32(buf, 1);
-    Io::AppendU32(buf, symbolCount);
-    Io::AppendU32(buf, symbolCount > 1 ? 1 : 0);
-    for (std::uint32_t index = 0; index < symbolCount; ++index)
-        Io::AppendU32(buf, index != 0 && index + 1 < symbolCount ? index + 1 : 0);
+    if (definedSymbols.empty()) {
+        Io::AppendU32(buf, 1);
+        Io::AppendU32(buf, symbolCount);
+        Io::AppendU32(buf, 0);
+        for (std::uint32_t index = 0; index < symbolCount; ++index)
+            Io::AppendU32(buf, 0);
+    } else {
+        const auto bucketCount = numDefined;
+        std::vector<std::uint32_t> sysvBuckets(bucketCount, 0), sysvChains(symbolCount, 0);
+        for (std::uint32_t i = 0; i < numDefined; ++i) {
+            const auto symIdx = symoffset + i;
+            const auto offset = Io::ReadU32(symbols, symIdx * kSymEntrySize);
+            const char* name = offset < dynStrSize ? reinterpret_cast<const char*>(buf.data() + dynStrOff + offset) : "";
+            const auto hash = ElfHash(name);
+            sysvChains[symIdx] = sysvBuckets[hash % bucketCount];
+            sysvBuckets[hash % bucketCount] = symIdx;
+        }
+        Io::AppendU32(buf, bucketCount);
+        Io::AppendU32(buf, symbolCount);
+        for (auto b : sysvBuckets) Io::AppendU32(buf, b);
+        for (auto c : sysvChains) Io::AppendU32(buf, c);
+    }
+    alignBuf(buf, 8);
+
+    const auto gnuHashOff = static_cast<std::uint64_t>(buf.size());
+    if (definedSymbols.empty()) {
+        Io::AppendU32(buf, 1);
+        Io::AppendU32(buf, symbolCount);
+        Io::AppendU32(buf, 1);
+        Io::AppendU32(buf, 6);
+        Io::AppendU64(buf, 0);
+        Io::AppendU32(buf, 0);
+    } else {
+        const auto nbuckets = numDefined;
+        constexpr std::uint32_t bloomShift = 6;
+        std::uint32_t bloomSize = 1;
+        while (bloomSize * 64 < numDefined * 8)
+            bloomSize <<= 1;
+
+        std::vector<std::uint64_t> bloom(bloomSize, 0);
+        for (const auto& [origIdx, hash] : symHashes) {
+            const auto wordIdx = (hash / 64) % bloomSize;
+            const auto bit1 = hash % 64;
+            const auto bit2 = (hash >> bloomShift) % 64;
+            bloom[wordIdx] |= (static_cast<std::uint64_t>(1) << bit1) | (static_cast<std::uint64_t>(1) << bit2);
+        }
+
+        std::vector<std::uint32_t> buckets(nbuckets, 0);
+        std::vector<std::uint32_t> chains(numDefined, 0);
+        std::uint32_t prevBucket = nbuckets;
+        for (std::uint32_t i = 0; i < numDefined; ++i) {
+            const auto hash = symHashes[i].second;
+            const auto b = hash % nbuckets;
+            if (b != prevBucket) {
+                buckets[b] = symoffset + i;
+                prevBucket = b;
+            }
+            const bool isLast = (i + 1 == numDefined) || ((symHashes[i + 1].second % nbuckets) != b);
+            chains[i] = (hash & ~1u) | (isLast ? 1u : 0u);
+        }
+
+        Io::AppendU32(buf, nbuckets);
+        Io::AppendU32(buf, symoffset);
+        Io::AppendU32(buf, bloomSize);
+        Io::AppendU32(buf, bloomShift);
+        for (auto w : bloom) Io::AppendU64(buf, w);
+        for (auto b : buckets) Io::AppendU32(buf, b);
+        for (auto c : chains) Io::AppendU32(buf, c);
+    }
     alignBuf(buf, kDynSymAlignment);
 
     const auto relaOff = static_cast<std::uint64_t>(buf.size());
@@ -515,6 +666,12 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
         Io::AppendU64(relocations, 0);
         Io::AppendU64(relocations, (static_cast<std::uint64_t>(traceSymbol) << 32) | R_X86_64_GLOB_DAT);
         Io::AppendU64(relocations, 0);
+    }
+    if (mainStackSlotOff) {
+        const auto mainStackRelocationOff = relocations.size();
+        relocations.resize(relocations.size() + kRelaEntrySize, 0);
+        Io::WriteU64(relocations, mainStackRelocationOff, address(vaddrOfExtraBlockOffset(*mainStackSlotOff)));
+        Io::WriteU64(relocations, mainStackRelocationOff + 8, (mainStackSymbol << 32) | R_X86_64_GLOB_DAT);
     }
     for (std::uint8_t b : relocations)
         buf.push_back(b);
@@ -526,15 +683,6 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
         buf.push_back(b);
     alignBuf(buf, kRelaPltAlignment);
 
-    const std::uint64_t extraBlockOff = dynStrOff;
-    const std::uint64_t extraBlockVaddr = _programHeaderLayoutBuilder->ComputeExtraBlockVaddr(originalHeaders, extraBlockOff);
-
-    const auto vaddrOfExtraBlockOffset = [extraBlockOff, extraBlockVaddr](std::uint64_t fileOffset) -> std::uint64_t {
-        if (fileOffset < extraBlockOff)
-            throw Domain::RelinkerException("Extra block member offset lies before the extra block");
-        return extraBlockVaddr + (fileOffset - extraBlockOff);
-    };
-
     std::vector<std::uint8_t> dynSegBuf;
     for (std::uint8_t b : dynSection.DynamicSegmentData)
         dynSegBuf.push_back(b);
@@ -543,6 +691,7 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
     _appendDynEntry(dynSegBuf, DT_SYMTAB, address(vaddrOfExtraBlockOffset(dynSymOff)));
     _appendDynEntry(dynSegBuf, DT_SYMENT, kSymEntrySize);
     _appendDynEntry(dynSegBuf, DT_HASH, address(vaddrOfExtraBlockOffset(hashOff)));
+    _appendDynEntry(dynSegBuf, DT_GNU_HASH, address(vaddrOfExtraBlockOffset(gnuHashOff)));
     _appendDynEntry(dynSegBuf, DT_DEBUG, 0);
     if (!relocations.empty()) {
         _appendDynEntry(dynSegBuf, DT_RELA, address(vaddrOfExtraBlockOffset(relaOff)));
@@ -619,7 +768,10 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
             buf.push_back(b);
     }
     const auto entryStubVaddr = vaddrOfExtraBlockOffset(buf.size());
-    for (std::uint8_t b : _entryStubBuilder->BuildEntryStub(address(entryStubVaddr), address(realEntryVaddr)))
+    std::optional<std::uint64_t> mainStackSlotVaddr;
+    if (mainStackSlotOff)
+        mainStackSlotVaddr = address(vaddrOfExtraBlockOffset(*mainStackSlotOff));
+    for (std::uint8_t b : _entryStubBuilder->BuildEntryStub(address(entryStubVaddr), address(realEntryVaddr), mainStackSlotVaddr))
         buf.push_back(b);
     const auto stubSize = static_cast<std::uint64_t>(buf.size()) - stubOff;
     _byteWriter->WriteU64(buf, kEhdrEntryOffset, address(stubVaddr));
