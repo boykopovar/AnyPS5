@@ -519,6 +519,13 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
             RequireLoaded(originalHeaders, Io::ReadU64(*relocationTable, entry), RelocationWidth(*relocationTable, entry), PF_W, name);
     if (!dynSection.RelaPltData.empty())
         RequireLoaded(originalHeaders, originalPltGotVaddr, lazyBinding ? kLazyPltGotBytes : kPltGotEntryBytes, lazyBinding ? PF_W : 0U, "DT_PLTGOT");
+    const auto& preinit = dynSection.PreinitArray;
+    if (preinit) {
+        if (preinit->Size % sizeof(std::uint64_t) != 0)
+            throw Domain::RelinkerException("DT_PREINIT_ARRAYSZ is not a whole number of pointers");
+        if (preinit->Size != 0)
+            RequireLoaded(originalHeaders, preinit->Address, preinit->Size, PF_R, "DT_PREINIT_ARRAY");
+    }
     const auto traced = _traceImports ? TracedImports(dynSection) : std::vector<TracedImport>{};
     const std::uint64_t base = _fixedBase.value_or(0);
     const auto address = [this, base](const std::uint64_t vaddr) {
@@ -759,6 +766,10 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
     _appendDynEntry(dynSegBuf, DT_HASH, address(vaddrOfExtraBlockOffset(hashOff)));
     _appendDynEntry(dynSegBuf, DT_GNU_HASH, address(vaddrOfExtraBlockOffset(gnuHashOff)));
     _appendDynEntry(dynSegBuf, DT_DEBUG, 0);
+    if (preinit && preinit->Size != 0) {
+        _appendDynEntry(dynSegBuf, DT_PREINIT_ARRAY, address(preinit->Address));
+        _appendDynEntry(dynSegBuf, DT_PREINIT_ARRAYSZ, preinit->Size);
+    }
     if (!relocations.empty()) {
         _appendDynEntry(dynSegBuf, DT_RELA, address(vaddrOfExtraBlockOffset(relaOff)));
         _appendDynEntry(dynSegBuf, DT_RELASZ, relocations.size());
