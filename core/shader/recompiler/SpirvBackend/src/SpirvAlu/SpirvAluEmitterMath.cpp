@@ -353,7 +353,12 @@ public:
         return Prove(bit, Proof::ZeroBit, [this](const IrValue* value) {
             if (value->HasImmediate()) return value->Type() == IrType::Bool && !value->ImmediateBool();
             if (Is(value, IrOpcode::LogicalAnd)) return HelperOrFalseConjunct(value) || ZeroBit(value->Argument(0)) || ZeroBit(value->Argument(1));
-            if (Is(value, IrOpcode::SelectU1)) return (ZeroBit(value->Argument(1)) && ZeroBit(value->Argument(2))) || ZeroBitOnEveryEdge(value);
+            if (Is(value, IrOpcode::SelectU1)) {
+                const auto before = dependency;
+                if (ZeroBit(value->Argument(1)) && ZeroBit(value->Argument(2))) return true;
+                dependency = before;
+                return ZeroBitOnEveryEdge(value);
+            }
             if (Is(value, IrOpcode::Phi)) return Incoming(value, [this](const IrValue* incoming) { return ZeroBit(incoming); });
             if (Is(value, IrOpcode::IEqual32)) return HelperTest(value);
             const auto words = LaneBitWords(value);
@@ -390,7 +395,7 @@ private:
 
     static const IrValue* EdgeFlag(const IrValue* value) {
         const auto* flag = Resolved(value);
-        if (!Is(flag, IrOpcode::Phi) || flag->ArgumentCount() == 0u || flag->PhiBlockCount() != flag->ArgumentCount()) return nullptr;
+        if (!Is(flag, IrOpcode::Phi) || flag->Parent() == nullptr || flag->ArgumentCount() == 0u || flag->PhiBlockCount() != flag->ArgumentCount()) return nullptr;
         for (std::size_t index = 0; index < flag->ArgumentCount(); ++index) {
             const auto* arm = Resolved(flag->Argument(index));
             if (arm == nullptr || !arm->HasImmediate() || arm->Type() != IrType::Bool) return nullptr;
