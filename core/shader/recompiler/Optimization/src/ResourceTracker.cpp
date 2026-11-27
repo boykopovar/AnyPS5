@@ -13,9 +13,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -916,6 +918,10 @@ private:
             plan.memory.push_back(memoryIndex);
             plan.reads.push_back(read);
         }
+        const auto guarded = AvailableAt(offset, handle.Parent()) ? std::nullopt : UndefinedArms(*handle.Argument(0));
+        if (guarded.has_value() && (address || !GuardedOffsetAvailable(*guarded, *offset))) {
+            return false;
+        }
         if (address) {
             DescriptorSource direct;
             MakeSource(handle, width, false, false, direct);
@@ -949,7 +955,7 @@ private:
         if (MakeRuntimeSource(*heapHandle, address ? IrOpcode::GetAddressResource : IrOpcode::GetBufferResource, address ? 2u : 4u, heapIndex, heapSource)) {
             if (fixed) return false;
         } else {
-            if (address || buffer || heapHandle->Opcode() != IrOpcode::GetBufferResource || !std::ranges::all_of(heapHandle->Uses(), [&](const IrValue* use) { return std::ranges::find(plan.reads, use) != plan.reads.end(); })) return false;
+            if (address || buffer || guarded.has_value() || heapHandle->Opcode() != IrOpcode::GetBufferResource || !std::ranges::all_of(heapHandle->Uses(), [&](const IrValue* use) { return std::ranges::find(plan.reads, use) != plan.reads.end(); })) return false;
             const auto sameHandle = [&](const IrValue* user) {
                 if (user->Opcode() != handle.Opcode() || user->ArgumentCount() != handle.ArgumentCount()) return false;
                 for (std::uint32_t argument = 0; argument < handle.ArgumentCount(); argument++) {
@@ -1009,8 +1015,47 @@ private:
         } else if (!shared.unkeyed && std::find(shared.keyDomains.begin(), shared.keyDomains.end(), *domain) == shared.keyDomains.end()) {
             shared.keyDomains.push_back(*domain);
         }
-        plan.offset = offset;
+        plan.offset = guarded.has_value() ? GuardedOffset(*guarded, *offset) : offset;
         return true;
+    }
+
+    struct GuardedArms {
+        IrValue* phi = nullptr;
+        std::vector<bool> dead;
+    };
+
+    static std::optional<GuardedArms> UndefinedArms(IrValue& dword) {
+        IrValue* phi = dword.Resolve();
+        if (!phi->IsPhi() || phi->Parent() == nullptr) {
+            return std::nullopt;
+        }
+        GuardedArms arms{phi, std::vector<bool>(phi->ArgumentCount(), false)};
+        for (std::size_t index = 0; index < phi->ArgumentCount(); index++) {
+            const IrValue* arm = phi->Argument(index)->Resolve();
+            arms.dead[index] = !arm->HasImmediate() && arm->Opcode() == IrOpcode::UndefU32;
+        }
+        if (std::ranges::none_of(arms.dead, std::identity{}) || std::ranges::all_of(arms.dead, std::identity{})) {
+            return std::nullopt;
+        }
+        return arms;
+    }
+
+    bool GuardedOffsetAvailable(const GuardedArms& guarded, IrValue& offset) const {
+        for (std::size_t index = 0; index < guarded.dead.size(); index++) {
+            if (!guarded.dead[index] && !AvailableAt(&offset, guarded.phi->PhiBlock(index))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    IrValue* GuardedOffset(const GuardedArms& guarded, IrValue& offset) {
+        IrValue& phi = m_program.CreateValue(IrOpcode::Phi, IrType::U32);
+        for (std::size_t index = 0; index < guarded.dead.size(); index++) {
+            phi.AddPhiOperand(guarded.phi->PhiBlock(index), guarded.dead[index] ? guarded.phi->Argument(index)->Resolve() : &offset);
+        }
+        guarded.phi->Parent()->InsertInstructionBefore(nullptr, &phi);
+        return &phi;
     }
 
     static bool LaneMaskWord(const IrValue& value) {
@@ -2460,7 +2505,17 @@ private:
             }
             referenced.push_back(value);
             const std::array<IrValue*, 1> arguments{value};
-            EmitBefore(position, IrOpcode::ReferenceU32, IrType::Void, arguments);
+            if (value->Parent() == nullptr || AvailableBefore(*value, position)) {
+                EmitBefore(position, IrOpcode::ReferenceU32, IrType::Void, arguments);
+                continue;
+            }
+            auto& instructions = value->Parent()->Instructions();
+            auto after = std::next(std::ranges::find(instructions, value));
+            while (after != instructions.end() && (*after)->IsPhi()) ++after;
+            IrValue& reference = m_program.CreateValue(IrOpcode::ReferenceU32, IrType::Void);
+            reference.AddArgument(value);
+            if (after == instructions.end()) value->Parent()->AppendInstruction(&reference);
+            else value->Parent()->InsertInstructionBefore(*after, &reference);
         }
     }
 

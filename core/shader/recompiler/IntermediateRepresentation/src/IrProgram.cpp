@@ -19,6 +19,12 @@ namespace {
     throw std::runtime_error(message);
 }
 
+bool IsUndefined(const IrValue& value) {
+    if (value.HasImmediate()) return false;
+    const auto opcode = value.Opcode();
+    return opcode == IrOpcode::UndefU1 || opcode == IrOpcode::UndefU8 || opcode == IrOpcode::UndefU16 || opcode == IrOpcode::UndefU32 || opcode == IrOpcode::UndefU64;
+}
+
 template<typename TNode>
 class IdIndex {
 public:
@@ -918,6 +924,7 @@ IrValue* ResolveInvariantPhi(const IrResourcePlan& program, IrValue* value) {
         return value;
     }
     IrValue* invariant = nullptr;
+    IrValue* undefined = nullptr;
     std::vector<IrValue*> pending{value};
     std::unordered_set<const IrValue*> visited;
     while (!pending.empty()) {
@@ -936,13 +943,17 @@ IrValue* ResolveInvariantPhi(const IrResourcePlan& program, IrValue* value) {
             }
             continue;
         }
+        if (IsUndefined(*current)) {
+            undefined = undefined == nullptr ? current : undefined;
+            continue;
+        }
         if (invariant == nullptr) {
             invariant = current;
         } else if (!EquivalentValue(program, invariant, current)) {
             return nullptr;
         }
     }
-    return invariant;
+    return invariant != nullptr ? invariant : undefined;
 }
 
 bool IsAddressResourceKind(ResourceKind kind) {

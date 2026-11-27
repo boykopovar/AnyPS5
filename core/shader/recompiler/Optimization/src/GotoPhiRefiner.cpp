@@ -1,7 +1,11 @@
 #include "Optimization/GotoPhiRefiner.hpp"
 #include <cstddef>
+#include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <optional>
+#include <ranges>
 #include <set>
 #include <tuple>
 #include <unordered_map>
@@ -89,10 +93,197 @@ public:
                 }
             }
         }
-        return replaced;
+        return replaced + RestrictDescriptorPhis();
     }
 
 private:
+    enum class Lattice : std::uint8_t { Unknown, False, True, Over };
+
+    static bool DescriptorHandle(const IrValue& inst) {
+        const auto opcode = inst.Opcode();
+        return opcode == IrOpcode::GetImageResource || opcode == IrOpcode::GetSamplerResource || opcode == IrOpcode::GetBufferResource;
+    }
+
+    std::uint32_t RestrictDescriptorPhis() {
+        std::uint32_t replaced = 0;
+        for (std::size_t position = 0; position < m_order.size(); ++position) {
+            for (IrValue* inst : m_order[position]->Instructions()) {
+                if (inst->HasImmediate() || !DescriptorHandle(*inst)) continue;
+                for (std::size_t operand = 0; operand < inst->ArgumentCount(); ++operand) {
+                    if (inst->Argument(operand) == nullptr) continue;
+                    IrValue* value = inst->Argument(operand)->Resolve();
+                    if (IrValue* restricted = value->HasImmediate() ? nullptr : Restricted(*value, position)) {
+                        inst->ReplaceArgument(operand, restricted);
+                        ++replaced;
+                    }
+                }
+            }
+        }
+        return replaced;
+    }
+
+    IrValue* Restricted(IrValue& value, std::size_t use) {
+        const auto undefined = UndefinedOpcode(value.Type());
+        const auto junction = value.IsPhi() && value.Parent() != nullptr ? m_index.find(value.Parent()) : m_index.end();
+        if (!undefined || junction == m_index.end() || junction->second == use) return nullptr;
+        std::vector<bool> dead(value.ArgumentCount(), false);
+        bool changed = false;
+        for (std::size_t index = 0; index < value.ArgumentCount(); ++index) {
+            dead[index] = !Feasible(junction->second, value.PhiBlock(index))[use];
+            const IrValue* arm = value.Argument(index)->Resolve();
+            changed = changed || (dead[index] && (arm->HasImmediate() || arm->Opcode() != *undefined));
+        }
+        if (!changed || std::ranges::all_of(dead, std::identity{})) return nullptr;
+        const auto key = std::make_pair(static_cast<const IrValue*>(&value), dead);
+        if (const auto known = m_restrictedPhis.find(key); known != m_restrictedPhis.end()) return known->second;
+        IrValue& restricted = m_program.CreateValue(IrOpcode::Phi, value.Type());
+        for (std::size_t index = 0; index < value.ArgumentCount(); ++index) restricted.AddPhiOperand(value.PhiBlock(index), dead[index] ? Undefined(*undefined, value.Type()) : value.Argument(index));
+        value.Parent()->InsertInstructionBefore(nullptr, &restricted);
+        m_restrictedPhis.emplace(key, &restricted);
+        return &restricted;
+    }
+
+    const std::vector<bool>& Feasible(std::size_t junction, const IrBlock* entered) {
+        const auto key = std::make_pair(junction, entered);
+        if (const auto found = m_feasible.find(key); found != m_feasible.end()) return found->second;
+        if (m_info.empty()) {
+            const auto& programOrder = m_program.BlockOrder();
+            const auto& info = m_program.Metadata().blockInfo;
+            for (std::size_t index = 0; programOrder.size() == info.size() && index < info.size(); ++index) {
+                m_info.emplace(programOrder[index], &info[index]);
+                m_byId.emplace(info[index].id, programOrder[index]);
+            }
+        }
+        std::vector<bool> executable(m_order.size(), false);
+        std::set<std::pair<const IrBlock*, const IrBlock*>> edges;
+        std::unordered_map<const IrValue*, Lattice> state;
+        const IrBlock* start = m_order[junction];
+        const auto live = [&](const IrBlock* block) {
+            const auto found = m_index.find(block);
+            return found != m_index.end() && executable[found->second];
+        };
+        const auto lookup = [&](const IrValue* value) {
+            value = value->Resolve();
+            if (value->HasImmediate()) return value->Type() == IrType::Bool ? (value->ImmediateBool() ? Lattice::True : Lattice::False) : Lattice::Over;
+            const auto defined = value->Parent() != nullptr ? m_index.find(value->Parent()) : m_index.end();
+            if (defined == m_index.end() || (defined->second != junction && Dominates(defined->second, junction))) return Lattice::Over;
+            const auto found = state.find(value);
+            return found == state.end() ? Lattice::Unknown : found->second;
+        };
+        const auto meet = [](Lattice left, Lattice right) {
+            if (left == Lattice::Unknown) return right;
+            if (right == Lattice::Unknown || left == right) return left;
+            return Lattice::Over;
+        };
+        const auto evaluate = [&](const IrValue& inst) {
+            if (inst.Type() != IrType::Bool) return Lattice::Over;
+            if (inst.IsPhi()) {
+                if (inst.Parent() == start) {
+                    for (std::size_t index = 0; index < inst.ArgumentCount(); ++index) {
+                        const IrValue* arm = inst.Argument(index)->Resolve();
+                        if (inst.PhiBlock(index) == entered) return arm->HasImmediate() ? (arm->ImmediateBool() ? Lattice::True : Lattice::False) : Lattice::Over;
+                    }
+                    return Lattice::Over;
+                }
+                Lattice result = Lattice::Unknown;
+                for (std::size_t index = 0; index < inst.ArgumentCount(); ++index) {
+                    if (edges.contains({inst.PhiBlock(index), inst.Parent()})) result = meet(result, lookup(inst.Argument(index)));
+                }
+                return result;
+            }
+            const auto argument = [&](std::size_t index) { return lookup(inst.Argument(index)); };
+            const auto known = [](Lattice value) { return value == Lattice::True || value == Lattice::False; };
+            switch (inst.Opcode()) {
+                case IrOpcode::LogicalNot: {
+                    const auto value = argument(0);
+                    return known(value) ? (value == Lattice::True ? Lattice::False : Lattice::True) : value;
+                }
+                case IrOpcode::LogicalAnd:
+                case IrOpcode::LogicalOr: {
+                    const auto absorbing = inst.Opcode() == IrOpcode::LogicalAnd ? Lattice::False : Lattice::True;
+                    const auto left = argument(0);
+                    const auto right = argument(1);
+                    if (left == absorbing || right == absorbing) return absorbing;
+                    if (left == Lattice::Unknown || right == Lattice::Unknown) return Lattice::Unknown;
+                    return known(left) && known(right) ? left : Lattice::Over;
+                }
+                case IrOpcode::LogicalXor: {
+                    const auto left = argument(0);
+                    const auto right = argument(1);
+                    if (left == Lattice::Unknown || right == Lattice::Unknown) return Lattice::Unknown;
+                    return known(left) && known(right) ? (left == right ? Lattice::False : Lattice::True) : Lattice::Over;
+                }
+                case IrOpcode::SelectU1: {
+                    const auto condition = argument(0);
+                    if (condition == Lattice::True) return argument(1);
+                    if (condition == Lattice::False) return argument(2);
+                    return condition == Lattice::Unknown ? Lattice::Unknown : meet(argument(1), argument(2));
+                }
+                default: return Lattice::Over;
+            }
+        };
+        const auto follow = [&](const IrBlock* from, const IrBlock* to, bool& changed) {
+            if (to == start || !edges.insert({from, to}).second) return;
+            changed = true;
+            if (const auto found = m_index.find(to); found != m_index.end()) executable[found->second] = true;
+        };
+        executable[junction] = true;
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (std::size_t position = 0; position < m_order.size(); ++position) {
+                if (!executable[position]) continue;
+                const IrBlock* block = m_order[position];
+                for (const IrValue* inst : block->Instructions()) {
+                    if (inst->HasImmediate() || inst->Type() != IrType::Bool) continue;
+                    auto& current = state.try_emplace(inst, Lattice::Unknown).first->second;
+                    const auto next = meet(current, evaluate(*inst));
+                    if (next != current) {
+                        current = next;
+                        changed = true;
+                    }
+                }
+                const auto info = m_info.find(block);
+                const bool conditional = info != m_info.end() && info->second->terminator.kind == TerminatorKind::ConditionalBranch && info->second->condition != nullptr;
+                if (!conditional) {
+                    for (const IrBlock* successor : block->Successors()) follow(block, successor, changed);
+                    continue;
+                }
+                const auto condition = lookup(info->second->condition);
+                for (const auto& [target, taken] : {std::pair{info->second->terminator.trueBlock, Lattice::True}, std::pair{info->second->terminator.falseBlock, Lattice::False}}) {
+                    const auto successor = m_byId.find(target);
+                    if (successor == m_byId.end()) {
+                        for (const IrBlock* any : block->Successors()) follow(block, any, changed);
+                    } else if (condition == Lattice::Over || condition == taken) {
+                        follow(block, successor->second, changed);
+                    }
+                }
+            }
+        }
+        return m_feasible.emplace(key, std::move(executable)).first->second;
+    }
+
+    static std::optional<IrOpcode> UndefinedOpcode(IrType type) {
+        switch (type) {
+            case IrType::U8: return IrOpcode::UndefU8;
+            case IrType::U16: return IrOpcode::UndefU16;
+            case IrType::U32: return IrOpcode::UndefU32;
+            case IrType::U64: return IrOpcode::UndefU64;
+            default: return std::nullopt;
+        }
+    }
+
+    IrValue* Undefined(IrOpcode opcode, IrType type) {
+        if (const auto found = m_undefined.find(opcode); found != m_undefined.end()) return found->second;
+        IrBlock* entry = m_program.BlockOrder().front();
+        IrValue& undefined = m_program.CreateValue(opcode, type);
+        auto& instructions = entry->Instructions();
+        const auto position = std::ranges::find_if(instructions, [](const IrValue* instruction) { return !instruction->IsPhi(); });
+        if (position == instructions.end()) entry->AppendInstruction(&undefined);
+        else entry->InsertInstructionBefore(*position, &undefined);
+        m_undefined.emplace(opcode, &undefined);
+        return &undefined;
+    }
+
     void ComputeDominators() {
         m_dominator.assign(m_order.size(), None);
         m_dominator[0] = 0;
@@ -287,6 +478,11 @@ private:
     std::map<std::pair<std::size_t, std::size_t>, std::vector<bool>> m_reachable;
     std::map<std::pair<std::size_t, const IrValue*>, Memo> m_refined;
     std::map<std::tuple<std::size_t, const IrValue*, const IrValue*, bool>, Memo> m_restricted;
+    std::map<std::pair<std::size_t, const IrBlock*>, std::vector<bool>> m_feasible;
+    std::map<std::pair<const IrValue*, std::vector<bool>>, IrValue*> m_restrictedPhis;
+    std::unordered_map<const IrBlock*, const BlockInfo*> m_info;
+    std::unordered_map<std::uint32_t, IrBlock*> m_byId;
+    std::map<IrOpcode, IrValue*> m_undefined;
 };
 
 }

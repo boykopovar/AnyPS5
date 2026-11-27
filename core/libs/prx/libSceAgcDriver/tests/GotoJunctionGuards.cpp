@@ -242,6 +242,51 @@ void CheckDeepJunctionChain() {
     require(replaced != 0u && use.Argument(0)->Resolve() == &base, "a junction Phi below 48 chained junctions was not narrowed to the value that entered the first one");
 }
 
+void CheckDescriptorPhiBehindGuard(bool constantGuard) {
+    Graph graph;
+    MakeBlocks(graph, 8u);
+    IrBlock* first = graph.blocks[1];
+    IrBlock* second = graph.blocks[2];
+    IrBlock* skipped = graph.blocks[3];
+    IrBlock* junction = graph.blocks[4];
+    IrBlock* below = graph.blocks[5];
+    IrBuilder builder(graph.program);
+    builder.SetInsertionPoint(*graph.blocks[0]);
+    auto& lane = builder.Emit(IrOpcode::LaneId, IrType::U32, {});
+    auto& outer = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(8u)});
+    auto& inner = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(16u)});
+    auto& runtimeGuard = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(24u)});
+    auto& firstValue = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(1u)});
+    auto& secondValue = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(2u)});
+    auto& staleValue = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(3u)});
+    auto& yes = builder.ConstantBool(true);
+    auto& no = builder.ConstantBool(false);
+    BranchIf(graph, 0u, outer, 1u, 7u);
+    BranchIf(graph, 7u, inner, 2u, 3u);
+    Branch(graph, 1u, 4u);
+    Branch(graph, 2u, 4u);
+    Branch(graph, 3u, 4u);
+    auto& guard = Phi(builder, *junction, IrType::Bool, {{first, &yes}, {second, &yes}, {skipped, constantGuard ? &no : &runtimeGuard}});
+    auto& dword = Phi(builder, *junction, IrType::U32, {{first, &firstValue}, {second, &secondValue}, {skipped, &staleValue}});
+    BranchIf(graph, 4u, guard, 5u, 6u);
+    builder.SetInsertionPoint(*below);
+    auto& zero = builder.Constant(0u);
+    auto& image = builder.Emit(IrOpcode::GetImageResource, IrType::ImageResource, {&dword, &zero, &zero, &zero, &zero, &zero, &zero, &zero});
+    Refine(graph);
+    const IrValue* narrowed = image.Argument(0)->Resolve();
+    if (!constantGuard) {
+        require(narrowed == &dword, "a descriptor Phi arm whose goto guard is not a constant was dropped");
+        return;
+    }
+    require(narrowed != &dword && narrowed->IsPhi() && narrowed->Parent() == junction && narrowed->ArgumentCount() == 3u, "a descriptor Phi arm whose goto guard is constant false was kept below the true branch");
+    for (std::size_t index = 0; index < 3u; ++index) {
+        const IrValue* arm = narrowed->Argument(index)->Resolve();
+        const IrBlock* from = narrowed->PhiBlock(index);
+        if (from == skipped) require(!arm->HasImmediate() && arm->Opcode() == IrOpcode::UndefU32, "the skipped arm of a descriptor Phi below its goto guard is not undefined");
+        else require(arm == (from == first ? &firstValue : &secondValue), "a live arm of a descriptor Phi below its goto guard changed");
+    }
+}
+
 }
 
 int main() {
@@ -253,6 +298,8 @@ int main() {
         {"junction rerun before the use", CheckJunctionRerunBeforeUse},
         {"loop header inner junction", CheckLoopHeaderInnerJunction},
         {"deep junction chain", CheckDeepJunctionChain},
+        {"descriptor Phi behind a constant guard", [] { CheckDescriptorPhiBehindGuard(true); }},
+        {"descriptor Phi behind a runtime guard", [] { CheckDescriptorPhiBehindGuard(false); }},
     };
     int failures = 0;
     for (const auto& [name, check] : checks) {
