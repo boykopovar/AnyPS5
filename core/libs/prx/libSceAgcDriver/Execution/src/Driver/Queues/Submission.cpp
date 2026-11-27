@@ -236,9 +236,6 @@ void Driver::copyCommands(Submission& submission, const std::uint32_t* guest, st
     budget -= words;
     if (words != 0) {
         const auto bytes = words * sizeof(std::uint32_t);
-        // The root command buffer is read directly by copySegment. Unlike GuestMemory::Read,
-        // that copy does not pass through the host-read hook; land any earlier GPU writes
-        // (notably labels) before snapshotting the words the guest just submitted.
         GuestMemory::CheckRange(guest, bytes, alignof(std::uint32_t));
         GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(guest), bytes);
     }
