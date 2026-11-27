@@ -5113,7 +5113,6 @@ static void CheckPosixFixedAnonymousReleasesFlexibleAccounting() {
     Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == before);
 }
 
-#if defined(__linux__) || defined(_WIN32)
 static void CheckPosixFixedFileReleasesFlexibleAccounting() {
     constexpr std::size_t page = 0x4000;
 #ifdef _WIN32
@@ -5147,7 +5146,6 @@ static void CheckPosixFixedFileReleasesFlexibleAccounting() {
     Require(sceKernelClose(fd) == 0);
     std::filesystem::remove(path);
 }
-#endif
 
 static void CheckSceKernelMmap() {
     constexpr std::size_t page = 0x4000;
@@ -5674,9 +5672,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "fixed-anonymous") == 0) {
         CheckPosixFixedAnonymousMapping();
         CheckPosixFixedAnonymousReleasesFlexibleAccounting();
-#if defined(__linux__) || defined(_WIN32)
         CheckPosixFixedFileReleasesFlexibleAccounting();
-#endif
         return 0;
     }
 #if defined(__linux__) || defined(_WIN32)
