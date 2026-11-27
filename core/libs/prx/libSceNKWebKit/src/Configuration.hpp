@@ -134,6 +134,15 @@ public:
     std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectFromPairs;
     std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectToPairs;
     std::unordered_set<std::string> veryPrevalentResourceHosts;
+    bool clearInMemoryAndPersistentStoreCalled = false;
+    std::optional<unsigned> clearModifiedSinceHours;
+    bool clearThroughWebsiteDataRemovalCalled = false;
+    std::map<std::string, bool> deletedCookiesHosts;
+    std::unordered_set<std::string> isolatedSessionHosts;
+    std::unordered_set<std::string> localStorageHosts;
+    bool processStatisticsAndDataRecordsCalled = false;
+    bool resetToConsistentStateCalled = false;
+    bool updateCookieBlockingCalled = false;
 };
 inline Page* MutablePage(const void* pageRef, const char* function) {
     auto* page = Cast<Page>(pageRef, function);

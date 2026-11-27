@@ -372,15 +372,7 @@ int APS5_VABI WKWebsiteDataStoreSetStatisticsIsRunningTest();
 int APS5_VABI WKWebsiteDataStoreSetStatisticsLastSeen();
 int APS5_VABI WKWebsiteDataStoreSetStatisticsMaxStatisticsEntries();
 int APS5_VABI WKWebsiteDataStoreSetStatisticsMergeStatistic();
-int APS5_VABI WKWebsiteDataStoreStatisticsClearInMemoryAndPersistentStoreModifiedSinceHours();
-int APS5_VABI WKWebsiteDataStoreStatisticsClearInMemoryAndPersistentStore();
-int APS5_VABI WKWebsiteDataStoreStatisticsClearThroughWebsiteDataRemoval();
-int APS5_VABI WKWebsiteDataStoreStatisticsDeleteCookiesForTesting();
-int APS5_VABI WKWebsiteDataStoreStatisticsHasIsolatedSession();
-int APS5_VABI WKWebsiteDataStoreStatisticsHasLocalStorage();
-int APS5_VABI WKWebsiteDataStoreStatisticsProcessStatisticsAndDataRecords();
-int APS5_VABI WKWebsiteDataStoreStatisticsResetToConsistentState();
-int APS5_VABI WKWebsiteDataStoreStatisticsUpdateCookieBlocking();
+
 int APS5_VABI WKWebsiteDataStoreUpdateBundleIdentifierInNetworkProcess();
 int APS5_VABI _ZN3JSC10ConfigFile14setProcessNameEPKc();
 int APS5_VABI _ZN3JSC10ConfigFile20setParentProcessNameEPKc();

@@ -764,5 +764,14 @@ void APS5_VABI WKWebsiteDataStoreSetStatisticsTimeToLiveUserInteraction(const vo
 void APS5_VABI WKWebsiteDataStoreSetStatisticsTopFrameUniqueRedirectFrom(const void* dataStore, const void* hostRef, const void* hostRedirectedFromRef);
 void APS5_VABI WKWebsiteDataStoreSetStatisticsTopFrameUniqueRedirectTo(const void* dataStore, const void* hostRef, const void* hostRedirectedToRef);
 void APS5_VABI WKWebsiteDataStoreSetStatisticsVeryPrevalentResource(const void* dataStore, const void* hostRef, bool value, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreStatisticsClearInMemoryAndPersistentStore(const void* dataStore, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreStatisticsClearInMemoryAndPersistentStoreModifiedSinceHours(const void* dataStore, unsigned hours, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreStatisticsClearThroughWebsiteDataRemoval(const void* dataStore, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreStatisticsDeleteCookiesForTesting(const void* dataStore, const void* hostRef, bool includeHttpOnlyCookies, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreStatisticsHasIsolatedSession(const void* dataStore, const void* hostRef, void* context, void (APS5_VABI *callback)(bool, void*));
+void APS5_VABI WKWebsiteDataStoreStatisticsHasLocalStorage(const void* dataStore, const void* hostRef, void* context, void (APS5_VABI *callback)(bool, void*));
+void APS5_VABI WKWebsiteDataStoreStatisticsProcessStatisticsAndDataRecords(const void* dataStore, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreStatisticsResetToConsistentState(const void* dataStore, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreStatisticsUpdateCookieBlocking(const void* dataStore, void* context, void (APS5_VABI *callback)(void*));
 
 }
