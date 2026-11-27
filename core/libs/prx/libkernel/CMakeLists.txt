@@ -3096,7 +3096,7 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         set_tests_properties(guest_directory_rewind PROPERTIES TIMEOUT 15 ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(NOT WIN32)
         add_test_executable(guest_directory_link_type_tests ${LIBS_INCLUDE_DIR}/tests/GuestDirectoryLinkTypes.cpp)
         target_include_directories(guest_directory_link_type_tests PRIVATE ${LIBS_INCLUDE_DIR})
         target_link_libraries(guest_directory_link_type_tests PRIVATE libkernel libc)
