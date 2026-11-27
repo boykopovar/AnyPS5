@@ -355,8 +355,10 @@ public:
             if (Is(value, IrOpcode::LogicalAnd)) return HelperOrFalseConjunct(value) || ZeroBit(value->Argument(0)) || ZeroBit(value->Argument(1));
             if (Is(value, IrOpcode::SelectU1)) {
                 const auto before = dependency;
+                const auto mark = created;
                 if (ZeroBit(value->Argument(1)) && ZeroBit(value->Argument(2))) return true;
                 dependency = before;
+                std::erase_if(assumed, [mark](const auto& entry) { return entry.second.order >= mark; });
                 return ZeroBitOnEveryEdge(value);
             }
             if (Is(value, IrOpcode::Phi)) return Incoming(value, [this](const IrValue* incoming) { return ZeroBit(incoming); });
