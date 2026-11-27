@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/IndirectDispatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -94,6 +95,7 @@ void Driver::dispatchIndirect(QueueState& queue, std::span<const std::uint32_t> 
         const auto readStart = std::chrono::steady_clock::now();
         const auto direct = readDispatchArguments(submission.queue, arguments, initiator);
         countIndirect(path, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count());
+        const bool empty = direct[1] == 0 || direct[2] == 0 || direct[3] == 0;
         if (!resolvingAhead()) {
             auto& resolved = resolvedAhead();
             if (const auto found = resolved.find(currentPacketOffset()); found != resolved.end() && found->second.indirectArguments == 0 && found->second.packet[0] == 0xc0031500u) {
@@ -105,6 +107,16 @@ void Driver::dispatchIndirect(QueueState& queue, std::span<const std::uint32_t> 
                     scope.source.ahead = AheadArguments::Differed;
                 }
             }
+            if (empty) {
+                resolved.erase(currentPacketOffset());
+                if (resolved.empty()) gateOpened() = true;
+            }
+        }
+        if (empty) {
+            if ((initiator & 0x2u) != 0) {
+                Pm4::PartialGroupThreads({direct[1], direct[2], direct[3]}, {readRegister(queue.shader, 0x207), readRegister(queue.shader, 0x208), readRegister(queue.shader, 0x209)});
+            }
+            return;
         }
         dispatch(queue, direct, submission);
         return;

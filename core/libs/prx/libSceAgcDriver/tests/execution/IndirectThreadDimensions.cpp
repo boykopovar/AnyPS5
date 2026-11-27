@@ -188,6 +188,16 @@ int main() {
         GuestAllocations::Mutation().Add(block, GuestBytes, true, true, true);
         auto* slot = new (block) Slot{};
         const bool gpuThreadDimensions = std::getenv("APS5_NO_GPU_THREAD_DIMENSIONS") == nullptr;
+        if (!gpuThreadDimensions) {
+            const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts().created;
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                Shape empty{"empty indirect dispatch", {2u, 3u, 4u}, {1u, 1u, 1u}};
+                empty.threads[axis] = 0;
+                RunSubmitted(*slot, empty, false);
+            }
+            const auto created = AgcDriver::VulkanDevice::ComputePipelineCounts().created - before;
+            Require(created == 0, "CPU-resolved empty indirect dispatches created " + std::to_string(created) + " compute pipelines");
+        }
         for (const auto& shape : Shapes) {
             if (gpuThreadDimensions) RunSubmitted(*slot, shape, true);
             RunSubmitted(*slot, shape, false);
