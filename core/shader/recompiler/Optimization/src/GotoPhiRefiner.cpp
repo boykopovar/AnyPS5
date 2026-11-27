@@ -67,10 +67,7 @@ public:
     explicit Refinement(IrProgram& program) : m_program(program) {}
 
     std::uint32_t Run() {
-        if (m_program.BlockOrder().empty()) return 0;
-        m_order = ReversePostOrder(*m_program.BlockOrder().front());
-        for (std::size_t position = 0; position < m_order.size(); ++position) m_index[m_order[position]] = position;
-        ComputeDominators();
+        if (!Prepare()) return 0;
         const auto facts = CollectFacts();
         std::map<std::vector<std::pair<const IrValue*, bool>>, std::size_t> factSets;
         std::uint32_t replaced = 0;
@@ -93,10 +90,22 @@ public:
                 }
             }
         }
-        return replaced + RestrictDescriptorPhis();
+        return replaced;
+    }
+
+    std::uint32_t RestrictDescriptors() {
+        return Prepare() ? RestrictDescriptorPhis() : 0u;
     }
 
 private:
+    bool Prepare() {
+        if (m_program.BlockOrder().empty()) return false;
+        m_order = ReversePostOrder(*m_program.BlockOrder().front());
+        for (std::size_t position = 0; position < m_order.size(); ++position) m_index[m_order[position]] = position;
+        ComputeDominators();
+        return true;
+    }
+
     enum class Lattice : std::uint8_t { Unknown, False, True, Over };
 
     static bool DescriptorHandle(const IrValue& inst) {
@@ -154,14 +163,16 @@ private:
                 m_byId.emplace(info[index].id, programOrder[index]);
             }
         }
+        const IrBlock* start = m_order[junction];
+        const auto constantArm = [&](const IrValue* inst) {
+            if (inst->HasImmediate() || !inst->IsPhi() || inst->Type() != IrType::Bool) return false;
+            const IrValue* arm = PhiIncoming(*inst, entered);
+            return arm != nullptr && arm->Resolve()->HasImmediate();
+        };
+        if (std::ranges::none_of(start->Instructions(), constantArm)) return m_feasible.emplace(key, std::vector<bool>(m_order.size(), true)).first->second;
         std::vector<bool> executable(m_order.size(), false);
         std::set<std::pair<const IrBlock*, const IrBlock*>> edges;
         std::unordered_map<const IrValue*, Lattice> state;
-        const IrBlock* start = m_order[junction];
-        const auto live = [&](const IrBlock* block) {
-            const auto found = m_index.find(block);
-            return found != m_index.end() && executable[found->second];
-        };
         const auto lookup = [&](const IrValue* value) {
             value = value->Resolve();
             if (value->HasImmediate()) return value->Type() == IrType::Bool ? (value->ImmediateBool() ? Lattice::True : Lattice::False) : Lattice::Over;
@@ -494,6 +505,7 @@ GotoPhiRefinementStats GotoPhiRefiner::Refine(IrProgram& program) const {
         if (replaced == 0u) break;
         stats.replacedOperands += replaced;
     }
+    stats.replacedOperands += Refinement(program).RestrictDescriptors();
     return stats;
 }
 
