@@ -281,7 +281,7 @@ const char* APS5_VABI ures_getUTF8StringByIndex_nid_postfix(const UResourceBundl
     std::vector<char16_t> units;
     const std::uint32_t itemType = item >> TypeShift;
     if (itemType != StringType && itemType != StringV2Type && itemType != AliasType) {
-        return ToUtf8(units, dest, length, forceCopy, status, savedErrno, __func__);
+        return ToUtf8(units, dest, length, forceCopy, status, currentStatus, savedErrno, __func__);
     }
     if (!ReadString(root, item, units, savedErrno, __func__)) {
         return Fail(status, ResourceTypeMismatch, savedErrno, __func__);
