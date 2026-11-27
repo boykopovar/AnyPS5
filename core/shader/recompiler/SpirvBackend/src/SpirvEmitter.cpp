@@ -324,7 +324,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.texelOffsetLimits = target.texelOffsetLimits;
     state.shaderImageMinLod = target.shaderImageMinLod;
     state.narrowSubgroupClock = target.narrowSubgroupClock;
-    state.float64DenormPreserve = target.float64DenormPreserve;
+    state.float64DenormPreserve = target.float64DenormPreserve && (target.float16Modes || !target.coupledF16F64Denorms);
     state.depthRangeRemap = target.depthRangeRemap;
     state.registrationModules = target.registrationModules;
     state.runtimeImageHeaps = target.registrationModules || (program.Resources().stage == IrShaderStage::Compute && program.Metadata().bindings.runtimeImageCount != 0u);
@@ -337,8 +337,9 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.meshExportedLocations = target.meshExportedLocations;
     state.meshLayerLocation = target.meshLayerLocation;
     state.meshPerVertexLocations = target.meshPerVertexLocations;
-    state.float16DenormPreserve = target.float16DenormPreserve;
-    state.coupledF16F64Denorms = target.coupledF16F64Denorms;
+    state.float16DenormPreserve = target.float16DenormPreserve && target.float16Modes;
+    state.coupledF16F64Denorms = target.coupledF16F64Denorms && target.float16Modes;
+    state.float16Modes = target.float16Modes;
     state.robustBufferAccess2 = target.robustBufferAccess2;
     state.exactRobustLoads = target.robustBufferAccess2 && target.exactRobustLoads;
     state.float32FlushToZero = target.float32FlushToZero;

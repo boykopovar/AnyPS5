@@ -1015,6 +1015,7 @@ struct VulkanDevice::State {
     bool coupledF16F64Denorms = false;
     bool float32FlushToZeroCandidate = false;
     bool float32FlushToZero = false;
+    bool float32FlushExcludesFloat16Modes = false;
     bool float32FlushComputeOnly = false;
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
@@ -3705,29 +3706,38 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         return !(stream >> trailing);
     };
     if (state->float32FlushToZeroCandidate) {
-        const auto probeStart = std::chrono::steady_clock::now();
         const auto target = Target();
         auto extra = targetKeyWords(target);
         if (!probeCacheDirectory.empty()) extra.push_back(state->float32FlushComputeOnly ? 1u : 0u);
-        const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "f32-flush", extra);
-        bool cached = false;
-        const auto probe = CachedStartupProbe(
-            probeCacheDirectory, "f32-flush", key, cached,
-            [&] {
-                state->probingFloatControls = true;
-                const auto result = ProbeFloat32FlushToZero(*this, target);
-                state->probingFloatControls = false;
-                return result;
-            },
-            [&](const FloatFlushProbeResult& result) -> std::optional<std::string> { return formatPair(result.mismatches, result.compared); },
-            [&](std::string_view text) -> std::optional<FloatFlushProbeResult> {
-                std::array<std::uint32_t, 2> values{};
-                if (!parseU32s(text, values)) return std::nullopt;
-                return FloatFlushProbeResult{values[0], values[1]};
-            });
+        const auto runFlushProbe = [&](std::string_view name, auto run) {
+            const auto probeStart = std::chrono::steady_clock::now();
+            const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, name, extra);
+            bool cached = false;
+            const auto probe = CachedStartupProbe(
+                probeCacheDirectory, name, key, cached,
+                [&] {
+                    state->probingFloatControls = true;
+                    const auto result = run(*this, target);
+                    state->probingFloatControls = false;
+                    return result;
+                },
+                [&](const FloatFlushProbeResult& result) -> std::optional<std::string> { return formatPair(result.mismatches, result.compared); },
+                [&](std::string_view text) -> std::optional<FloatFlushProbeResult> {
+                    std::array<std::uint32_t, 2> values{};
+                    if (!parseU32s(text, values)) return std::nullopt;
+                    return FloatFlushProbeResult{values[0], values[1]};
+                });
+            const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+            return std::pair{probe, timing};
+        };
+        const auto [probe, timing] = runFlushProbe("f32-flush", ProbeFloat32FlushToZero);
         state->float32FlushToZero = probe.mismatches == 0u;
-        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
         std::fprintf(stderr, "[float-controls] f32 denormal flush: %s (%u of %u probe results differ from the emulated flush, %s)\n", state->float32FlushToZero ? "hardware" : "emulated", probe.mismatches, probe.compared, timing.c_str());
+        if (state->float32FlushToZero) {
+            const auto [mixed, mixedTiming] = runFlushProbe("f32-flush-f16", ProbeFloat32FlushBesideFloat16);
+            state->float32FlushExcludesFloat16Modes = mixed.mismatches != 0u;
+            std::fprintf(stderr, "[float-controls] f32 denormal flush beside 16-bit float modes: %s (%u of %u probe results differ from the emulated flush, %s)\n", state->float32FlushExcludesFloat16Modes ? "lost, so a shader that uses the hardware flush declares no 16-bit float mode" : "hardware", mixed.mismatches, mixed.compared, mixedTiming.c_str());
+        }
     }
     if (state->float32DenormPreserve) {
         const auto probeStart = std::chrono::steady_clock::now();
@@ -6538,6 +6548,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::Target() const {
     require(state->shaderProfile != nullptr, "shader device profile is unavailable");
     auto target = state->shaderProfile->Target();
     target.float32FlushToZero = state->float32FlushToZero && !state->float32FlushComputeOnly;
+    target.float32FlushExcludesFloat16Modes = state->float32FlushExcludesFloat16Modes;
     target.float16HostNans = state->float16HostNans;
     target.float16FusedFma = state->float16FusedFma;
     target.fusedExactArithmetic = state->fusedExactArithmetic;
