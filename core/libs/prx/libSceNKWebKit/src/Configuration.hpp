@@ -133,6 +133,11 @@ public:
     double timeToLiveUserInteraction = 0.0;
     std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectFromPairs;
     std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectToPairs;
+    bool isEphemeral = false;
+    std::unordered_set<std::uint32_t> statisticsDomainIDs;
+    std::unordered_set<std::string> grandfatheredHosts;
+    std::unordered_set<std::string> userInteractionHosts;
+    std::set<std::pair<std::string, std::string>> onlyInDatabaseOncePairs;
     std::unordered_set<std::string> veryPrevalentResourceHosts;
 };
 inline Page* MutablePage(const void* pageRef, const char* function) {
