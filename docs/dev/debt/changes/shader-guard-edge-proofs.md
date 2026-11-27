@@ -6,4 +6,4 @@
 
 ## add Functional
 
-- [Undefined descriptor arms](../../../core/shader/recompiler/IntermediateRepresentation/src/IrProgram.cpp) (shader recompiler) - `ResolveInvariantPhi` skips undefined leaves for every caller. The SRT tape, evaluator and runtime validator, rematerialization, descriptor webs and the materializer accept only per-draw values there, so every live arm gives the same value. An image table reads its T# at a per-iteration offset, so it looks the record up at the offset carried by Phis built beside the descriptor Phis. The other T# dwords are taken to come from the same read as dword 0.
+- [Undefined descriptor arms](../../../core/shader/recompiler/IntermediateRepresentation/src/IrProgram.cpp) (shader recompiler) - image table planning refuses a T# assembled across loop iterations. With a carried offset, the dwords need matching Phi blocks, undefined arms in the same places and reads four bytes apart per dword. Without a carried offset, the offset must dominate each Phi in the descriptor. `ResolveInvariantPhi` skips undefined leaves when the live arms read the same value.

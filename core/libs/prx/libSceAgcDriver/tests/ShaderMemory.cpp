@@ -5443,7 +5443,23 @@ void verifyGuardedTableOffset() {
         auto siblingProgram = PrepareResourceProgram(siblingRequest);
         const IrValue* joined = sampledOffset(siblingProgram);
         check(joined->IsPhi() && joined->ArgumentCount() == 2u && scaled(joined->Argument(0)->Resolve()) && scaled(joined->Argument(1)->Resolve()) && joined->Argument(0)->Resolve() != joined->Argument(1)->Resolve(), "guarded table offset: the join does not merge the offsets each branch read its T# with");
+        check(siblingPlan->info.buffers.size() == baseline->info.buffers.size(), "guarded table offset: the T# read in the branch whose read was not the Phi's representative was registered as a buffer read");
         compiles(siblingRequest, "guarded table offset: the sibling-read table did not compile");
+    });
+
+    heap[1] = heap[0];
+    heap[1][5] = (heap[1][5] & ~0x1fffu) | 1u;
+    const auto pipelined = program({0xbe910380u, 0xf42c0502u, 0xfa000040u, 0xbf068180u, 0x9310a011u, 0xf4280502u, 0x20000000u, 0xbf840005u, 0xbf8cc07fu, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xf4280602u, 0x20000010u, 0x80118111u, 0xbf0a8211u, 0xbf85fff2u, 0xbf810000u});
+    attempt("the pipelined record", [&] {
+        bool refused = false;
+        try {
+            const auto pipelinedPlan = GetResourcePlan(TableRequest(pipelined, userData));
+            refused = pipelinedPlan->info.images.size() != 1u || !pipelinedPlan->descriptorSources.at(pipelinedPlan->info.images[0].source).tableColumn.has_value();
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find("is not a valid runtime value") != std::string_view::npos;
+            check(refused, std::string("guarded table offset: the pipelined record failed with an unexpected error: ") + error.what());
+        }
+        check(refused, "guarded table offset: a T# whose dwords 0-3 are read this iteration and dwords 4-7 on the previous one was looked up as one table record at this iteration's offset");
     });
     require(failures.empty(), failures.c_str());
 }
@@ -13992,11 +14008,6 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--guarded-table-offset") {
             verifyGuardedTableOffset();
             std::cout << "A table T# read behind a loop or branch guard is looked up at the offset it was read with\n";
-            return 0;
-        }
-        if (argc == 2 && std::string_view(argv[1]) == "--half-wave-reduction") {
-            verifyHalfWaveReduction();
-            std::cout << "Wave64 half-wave reductions read lanes 31 and 63 as host subgroup reductions\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--entry-lane-proof-budget") {

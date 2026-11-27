@@ -916,14 +916,35 @@ private:
             } else if (!sameBase) {
                 return false;
             }
-            plan.memory.push_back(memoryIndex);
-            plan.reads.push_back(read);
+            std::vector<IrValue*> leaves;
+            std::vector<IrValue*> phis;
+            DwordLeaves(*handle.Argument(dword), leaves, phis);
+            for (IrValue* leaf : leaves) {
+                std::uint32_t leafIndex = 0;
+                const MemoryInfo* leafMemory = ScalarReadMemory(*leaf, leafIndex);
+                const bool leafAddress = leafMemory == nullptr && (leafMemory = ScalarAddressMemory(*leaf, leafIndex)) != nullptr;
+                if (leafMemory == nullptr || leafAddress != addressRead || leafMemory->offset != memory->offset || !MemoryIndexBelongsTo(leafIndex, *leaf)) {
+                    return false;
+                }
+                IrValue* leafHandle = leaf->Argument(0)->Resolve();
+                if (leafHandle != heapHandle && !EquivalentValue(m_program.Resources(), heapHandle, leafHandle)) {
+                    return false;
+                }
+                plan.memory.push_back(leafIndex);
+                plan.reads.push_back(leaf);
+            }
         }
         IrValue* descriptor = handle.Argument(0)->Resolve();
         std::vector<const IrValue*> web;
         const bool carried = !AvailableAt(offset, handle.Parent()) || !SharedOffset(*descriptor, *offset, web);
         if (carried && (address || !descriptor->IsPhi())) {
             return false;
+        }
+        for (std::uint32_t dword = 1; dword < words; dword++) {
+            std::vector<std::pair<const IrValue*, const IrValue*>> pairs;
+            if (carried ? !CongruentDword(*descriptor, *handle.Argument(dword), dword, pairs) : !ReadAtHandle(*handle.Argument(dword))) {
+                return false;
+            }
         }
         if (address) {
             DescriptorSource direct;
@@ -1045,6 +1066,63 @@ private:
             if (!SharedOffset(*value.Argument(index)->Resolve(), offset, visited)) {
                 return false;
             }
+        }
+        return true;
+    }
+
+    static void DwordLeaves(IrValue& value, std::vector<IrValue*>& leaves, std::vector<IrValue*>& phis) {
+        IrValue* current = value.Resolve();
+        if (!current->IsPhi()) {
+            if (!UndefinedDword(*current) && std::ranges::find(leaves, current) == leaves.end()) leaves.push_back(current);
+            return;
+        }
+        if (std::ranges::find(phis, current) != phis.end()) return;
+        phis.push_back(current);
+        for (std::size_t index = 0; index < current->ArgumentCount(); index++) {
+            DwordLeaves(*current->Argument(index), leaves, phis);
+        }
+    }
+
+    bool ReadAtHandle(IrValue& value) const {
+        std::vector<IrValue*> leaves;
+        std::vector<IrValue*> phis;
+        DwordLeaves(value, leaves, phis);
+        for (const IrValue* phi : phis) {
+            for (const IrValue* leaf : leaves) {
+                IrValue* at = leaf->Argument(1)->Resolve();
+                if (phi->Parent() == nullptr || (at->Parent() != nullptr && (at->Parent() == phi->Parent() || !AvailableAt(at, phi->Parent())))) return false;
+            }
+        }
+        return true;
+    }
+
+    const MemoryInfo* LeafMemory(const IrValue& leaf) const {
+        std::uint32_t index = 0;
+        const MemoryInfo* memory = ScalarReadMemory(leaf, index);
+        return memory != nullptr ? memory : ScalarAddressMemory(leaf, index);
+    }
+
+    bool CongruentDword(IrValue& first, IrValue& other, std::uint32_t dword, std::vector<std::pair<const IrValue*, const IrValue*>>& visited) const {
+        IrValue* left = first.Resolve();
+        IrValue* right = other.Resolve();
+        if (left->IsPhi() != right->IsPhi() || UndefinedDword(*left) != UndefinedDword(*right)) return false;
+        if (UndefinedDword(*left)) return true;
+        if (!left->IsPhi()) {
+            std::uint32_t leftAddend = 0;
+            std::uint32_t rightAddend = 0;
+            IrValue* leftBase = SplitImmediateAddend(left->Argument(1), leftAddend);
+            IrValue* rightBase = SplitImmediateAddend(right->Argument(1), rightAddend);
+            const MemoryInfo* leftMemory = LeafMemory(*left);
+            const MemoryInfo* rightMemory = LeafMemory(*right);
+            return leftMemory != nullptr && rightMemory != nullptr && (leftBase == rightBase || EquivalentValue(m_program.Resources(), leftBase, rightBase)) && static_cast<std::uint64_t>(rightMemory->offset) + rightAddend == static_cast<std::uint64_t>(leftMemory->offset) + leftAddend + dword * sizeof(std::uint32_t);
+        }
+        if (std::ranges::find(visited, std::pair<const IrValue*, const IrValue*>{left, right}) != visited.end()) return true;
+        visited.emplace_back(left, right);
+        if (left->Parent() == nullptr || left->Parent() != right->Parent() || left->ArgumentCount() != right->ArgumentCount() || left->PhiBlockCount() != left->ArgumentCount() || right->PhiBlockCount() != right->ArgumentCount()) return false;
+        for (std::size_t index = 0; index < left->ArgumentCount(); index++) {
+            std::size_t match = 0;
+            while (match < right->ArgumentCount() && right->PhiBlock(match) != left->PhiBlock(index)) match++;
+            if (match == right->ArgumentCount() || !CongruentDword(*left->Argument(index), *right->Argument(match), dword, visited)) return false;
         }
         return true;
     }
