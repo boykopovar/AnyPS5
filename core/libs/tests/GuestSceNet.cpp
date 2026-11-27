@@ -1601,12 +1601,18 @@ static void CheckRecvmsgNameFaults() {
 #ifdef _WIN32
     const int blocking = 0;
     Require(sceNetSetsockopt(receiver, 0xffff, 0x1200, &blocking, sizeof(blocking)) == 0);
+    std::atomic<bool> blockingReceiveStarted{false};
     std::atomic<bool> blockingReceiveFinished{false};
     std::int64_t blockingReceiveResult = -1;
     std::thread blockingReceive([&] {
+        blockingReceiveStarted.store(true);
         blockingReceiveResult = sceNetRecvmsg(receiver, &message, 0);
         blockingReceiveFinished.store(true);
     });
+    const auto startedDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!blockingReceiveStarted.load() && std::chrono::steady_clock::now() < startedDeadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(blockingReceiveStarted.load());
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     Require(!blockingReceiveFinished.load());
     send();
