@@ -425,6 +425,24 @@ bool Driver::WaitSettledFor(std::chrono::milliseconds timeout) {
     return done;
 }
 
+bool Driver::WaitSettledAtReleasedRewindFor(std::uint32_t queue, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (true) {
+        {
+            std::lock_guard lock(mutex);
+            rethrowFailure();
+            checkStopping();
+            captureHold.store(true, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (parkedOnTitle(queue)) return true;
+            captureHold.store(false, std::memory_order_relaxed);
+        }
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        if (queue == 0 && completionsPending()) reapCompletionLabels();
+        PollSleep();
+    }
+}
+
 bool Driver::SettledHeld() {
     std::lock_guard lock(mutex);
     return captureHold.load(std::memory_order_relaxed);
