@@ -2279,7 +2279,11 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     for (const auto& eviction : evicted) {
         const auto& image = eviction.image;
         if (!eviction.resourcesRemoved) SharedResourceCache().RemoveImage(image.get(), &evictedResources);
-        if (recording && image.use_count() > 1) recorder->KeepBytes(image.get(), static_cast<std::size_t>(heldBytes(*image)));
+        if (recorder != nullptr && image.use_count() > 1) {
+            const auto bytes = static_cast<std::size_t>(heldBytes(*image));
+            if (recording) recorder->KeepBytes(image.get(), bytes);
+            if (GuestMemory::GpuMutex().HeldByThisThread()) recorder->CountRetainedBytes(image.get(), bytes);
+        }
     }
     if (recording) {
         for (auto& resource : evictedResources) {
