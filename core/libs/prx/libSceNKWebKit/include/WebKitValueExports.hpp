@@ -747,5 +747,15 @@ void APS5_VABI WKWebsiteDataStoreSetStatisticsTimeToLiveUserInteraction(const vo
 void APS5_VABI WKWebsiteDataStoreSetStatisticsTopFrameUniqueRedirectFrom(const void* dataStore, const void* hostRef, const void* hostRedirectedFromRef);
 void APS5_VABI WKWebsiteDataStoreSetStatisticsTopFrameUniqueRedirectTo(const void* dataStore, const void* hostRef, const void* hostRedirectedToRef);
 void APS5_VABI WKWebsiteDataStoreSetStatisticsVeryPrevalentResource(const void* dataStore, const void* hostRef, bool value, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreSetStatisticsCacheMaxAgeCap(const void* dataStore, double seconds, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreSetStatisticsCrossSiteLoadWithLinkDecoration(const void* dataStore, const void* fromHostRef, const void* toHostRef, bool wasFiltered, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreSetStatisticsExpiredStatistic(const void* dataStore, const void* hostRef, unsigned numberOfOperatingDaysPassed, bool hadUserInteraction, bool isScheduledForAllButCookieDataRemoval, bool isPrevalent, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreSetStatisticsGrandfathered(const void* dataStore, const void* hostRef, bool value);
+void APS5_VABI WKWebsiteDataStoreSetStatisticsGrandfatheringTime(const void* dataStore, double seconds);
+void APS5_VABI WKWebsiteDataStoreSetStatisticsHasHadUserInteraction(const void* dataStore, const void* hostRef, bool value, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreSetStatisticsIsRunningTest(const void* dataStore, bool value, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreSetStatisticsLastSeen(const void* dataStore, const void* hostRef, double seconds, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreSetStatisticsMaxStatisticsEntries(const void* dataStore, unsigned entries);
+void APS5_VABI WKWebsiteDataStoreSetStatisticsMergeStatistic(const void* dataStore, const void* hostRef, const void* topFrameDomain1Ref, const void* topFrameDomain2Ref, double lastSeen, bool hadUserInteraction, double mostRecentUserInteraction, bool isGrandfathered, bool isPrevalent, bool isVeryPrevalent, int dataRecordsRemoved, void* context, void (APS5_VABI *callback)(void*));
 
 }
