@@ -261,11 +261,12 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         }
     }
     std::set<std::uint64_t> roots;
+    std::set<std::uint64_t> rangeOnlyRoots;
     std::set<std::uint64_t> functionEntries;
     std::map<std::uint64_t, std::uint64_t> functions;
     std::map<std::uint64_t, std::uint64_t> tables;
     const auto inTable = [&](std::uint64_t address) { const auto after = tables.upper_bound(address); return after != tables.begin() && address < std::prev(after)->second; };
-    const auto addRoot = [&](std::uint64_t address) { if (isCode(address) && !inTable(address)) roots.insert(address); };
+    const auto addRoot = [&](std::uint64_t address) { if (isCode(address) && !inTable(address) && !roots.insert(address).second) rangeOnlyRoots.erase(address); };
     const auto sceFunctionAfter = [&](std::uint64_t address) {
         return std::upper_bound(sceFunctions.begin(), sceFunctions.end(), address, [](std::uint64_t value, const Domain::CodeRange& function) { return value < function.Begin; });
     };
@@ -386,7 +387,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         if (!inserted && !symbolAlias && position->second != begin + size)
             throw Domain::RelinkerException("Code analysis: conflicting function ranges", begin);
         position->second = std::max(position->second, begin + size);
-        roots.insert(begin);
+        if (roots.insert(begin).second) rangeOnlyRoots.insert(begin);
     };
     range(0, 64);
     if (const auto entry = Io::ReadU64(bytes, 24); entry != 0) addRoot(entry);
@@ -576,11 +577,12 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     for (const auto& [begin, end] : functions) functionBytes += end - begin;
     std::uint64_t decodedBytes = 0;
     report(1000);
+    std::set<std::uint64_t> discardedFunctions;
     const auto insideEnclosingInstruction = [&](std::uint64_t begin, std::uint64_t end) {
         for (auto outer = functions.lower_bound(begin); outer != functions.begin();) {
             --outer;
             const auto [outerBegin, outerEnd] = *outer;
-            if (outerEnd <= begin || end > outerEnd) continue;
+            if (outerEnd <= begin || end > outerEnd || discardedFunctions.contains(outerBegin)) continue;
             const auto offset = fileOffset(outerBegin, outerEnd - outerBegin);
             for (auto address = outerBegin; address < begin;) {
                 try {
@@ -597,7 +599,8 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     };
     std::uint64_t decodedEnd = 0;
     for (const auto& [begin, end] : functions) {
-        if (begin < decodedEnd && insideEnclosingInstruction(begin, end)) {
+        if (begin < decodedEnd && rangeOnlyRoots.contains(begin) && insideEnclosingInstruction(begin, end)) {
+            discardedFunctions.insert(begin);
             roots.erase(begin);
             continue;
         }

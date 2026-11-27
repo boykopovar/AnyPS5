@@ -1,4 +1,5 @@
 #include "TestProgress.hpp"
+#include <relinker/analysis/CodeInstructionCollector.hpp>
 #include <relinker/pipeline/Conversion.hpp>
 #include <relinker/patching/GamePatch.hpp>
 #include <relinker/parsing/ElfReader.hpp>
@@ -6,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -524,6 +526,17 @@ std::vector<std::uint8_t> unwindRangeFixture(const std::vector<std::pair<std::ui
     return bytes;
 }
 
+std::vector<std::uint8_t> withInitializer(std::vector<std::uint8_t> bytes, std::uint64_t target) {
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 3> tags{{{25, 0x2a00}, {27, 8}, {0, 0}}};
+    for (std::size_t index = 0; index < tags.size(); ++index) {
+        Io::WriteU64(bytes, 0x2000 + (8 + index) * 16, tags[index].first);
+        Io::WriteU64(bytes, 0x2008 + (8 + index) * 16, tags[index].second);
+    }
+    for (const auto field : {32, 40}) Io::WriteU64(bytes, 64 + 2 * 56 + field, 11 * 16);
+    Io::WriteU64(bytes, 0x2a00, target);
+    return bytes;
+}
+
 void unwindRangeInsideInstruction() {
     TestProgress progress;
     const Conversion converter(progress);
@@ -534,7 +547,13 @@ void unwindRangeInsideInstruction() {
     for (const auto& ranges : {Ranges{{0x1200, 0x120f}, {0x1205, 0x1206}}, Ranges{{0x1200, 0x1209}, {0x1205, 0x1206}}, Ranges{{0x1200, 0x1209}, {0x1209, 0x120f}}})
         converter.Convert(conversionInput(unwindRangeFixture(ranges)), options);
     rejects([&] { converter.Convert(conversionInput(unwindRangeFixture({{0x1205, 0x1206}})), options); }, "Instruction truncated after prefixes");
-    rejects([&] { converter.Convert(conversionInput(unwindRangeFixture({{0x1200, 0x1209}, {0x1205, 0x120f}})), options); }, "overlapping instruction boundaries");
+    rejects([&] { converter.Convert(conversionInput(withInitializer(unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x1206}}), 0x1205)), options); }, "Instruction truncated after prefixes");
+    converter.Convert(conversionInput(withInitializer(unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x1206}}), 0x1200)), options);
+    const auto bytes = unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x120f}, {0x1209, 0x120f}});
+    std::set<Domain::VirtualAddress> roots;
+    CodeInstructionCollector().Collect(bytes, ElfReader(bytes).ReadProgramHeaders(), {}, &roots);
+    require(!roots.contains(0x1205), "an unwind entry inside an instruction was kept");
+    require(roots.contains(0x1209), "a valid unwind entry was lost to a dropped enclosing range");
 }
 
 void framedLeafPatches() {
