@@ -13053,6 +13053,29 @@ void verifyShortCubeMode() {
     expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is implemented only for sampling", "a stored cube with three slices was accepted");
 }
 
+void verifyShortCubeQueryMode() {
+    using namespace ShaderRecompiler;
+    // A cube descriptor of five slices whose only access is image_get_resinfo through a 2D address: the
+    // admission keeps shortCubeCompatible, but the merge clears cubeFaceCompatible, so the image needs the
+    // query-only twin of the cube face mode to have a runtime mode at all.
+    ImageResource image{};
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.sampledOnly = false;
+    image.dimensionQueryOnly = true;
+    image.cubeFaceCompatible = false;
+    DescriptorValue descriptor{{0x02143930u, 71u << 20u, 0u, 0xb1b00facu, 4u, 0u, 0u, 0u}, 8u};
+    const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+    const auto selected = modes[ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)];
+    require(selected.cube && selected.dimension == RdnaImageDimension::Dim2DArray, "a query-only 2D image of a cube with five slices did not select a cube runtime mode");
+    require(ResourceMaterializer::ShortCubeFaceLimit(descriptor) == 5u, "a cube with five slices reported a face limit other than 5");
+    descriptor.dwords[4] = 5u;
+    require(modes[ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)].cube, "a query-only 2D image of a cube with six faces did not select a cube runtime mode");
+    const DescriptorValue plane{{0x02143930u, 71u << 20u, 0u, 0x91b00facu, 4u, 0u, 0u, 0u}, 8u};
+    const auto plain = modes[ResourceMaterializer::RuntimeImageMode(image, plane, modes)];
+    require(!plain.cube && plain.dimension == RdnaImageDimension::Dim2D, "a query-only 2D image of a 2D descriptor did not select the 2D runtime mode");
+}
+
 void verifyVolumeArrayLoadMode() {
     using namespace ShaderRecompiler;
     const DescriptorValue descriptor{{0x02466600u, 0x01400000u, 0u, 0xa0500204u, 1u, 0x00700000u, 0u, 0u}, 8u};
@@ -13882,6 +13905,7 @@ int main(int argc, char** argv) {
         verifyFmaskImageMode();
         verifyCubeDepthCompareMode();
         verifyShortCubeMode();
+        verifyShortCubeQueryMode();
         verifyVolumeArrayLoadMode();
         verifyArrayVolumeStoreMode();
         verifyMultisamplePlaneReadMode();

@@ -21,6 +21,7 @@ using ShaderRecompiler::ShaderStage;
 constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t Size = 8;
 constexpr std::uint32_t Format32Float = 22;
+constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type3D = 10;
 constexpr std::uint32_t TypeCube = 11;
 constexpr std::uint32_t Type2DArray = 13;
@@ -33,6 +34,7 @@ constexpr std::array<std::uint32_t, 8> Code(std::uint32_t dim) {
 }
 
 alignas(256) constexpr auto Query1D = Code(0u);
+alignas(256) constexpr auto Query2D = Code(1u);
 alignas(256) constexpr auto Query3D = Code(2u);
 alignas(256) constexpr auto QueryCube = Code(3u);
 alignas(256) constexpr auto Query2DArray = Code(5u);
@@ -100,6 +102,7 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        Check(*device, Query2D, Descriptor(Type2D, 1u), "2D", {Size, Size, 0u, 1u}, {Size, Size, 0u, 1u});
         Check(*device, QueryCube, Descriptor(TypeCube, 6u), "cube", {Size, Size, 6u, 1u}, {Size, Size, 0u, 1u});
         Check(*device, Query3D, Descriptor(Type3D, 4u), "3D", {Size, Size, 4u, 1u}, {Size, Size, 4u, 1u});
         Check(*device, Query2DArray, Descriptor(Type2DArray, 3u), "2D array", {Size, Size, 3u, 1u}, {Size, Size, 0u, 1u});

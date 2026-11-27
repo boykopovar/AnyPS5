@@ -50,6 +50,11 @@ alignas(256) constexpr std::array<std::uint32_t, 8> ResinfoCode{
     0x34060084, 0x7e020280, 0xf0380f18, 0x00010a01, 0xbf8c3f70, 0xe0781000, 0x80000a03, 0xbf810000,
 };
 
+// The same image_get_resinfo through a 2D address (DIM 1) instead of a 2D-array one (DIM 3).
+alignas(256) constexpr std::array<std::uint32_t, 8> ResinfoCode2D{
+    0x34060084, 0x7e020280, 0xf0380f08, 0x00010a01, 0xbf8c3f70, 0xe0781000, 0x80000a03, 0xbf810000,
+};
+
 std::uint32_t Bits(float value) {
     return std::bit_cast<std::uint32_t>(value);
 }
@@ -152,6 +157,15 @@ void CheckResinfo(AgcDriver::VulkanDevice& device, std::uint32_t baseArray, std:
     Require(Query[3] == 1u, where + "level count " + std::to_string(Query[3]) + ", expected 1");
 }
 
+void CheckResinfo2D(AgcDriver::VulkanDevice& device, std::uint32_t baseArray, std::uint32_t depth) {
+    Query.fill(0xdeadbeefu);
+    Run(device, ResinfoCode2D, baseArray, depth, Query.data(), static_cast<std::uint32_t>(Query.size() * 4u), {0u, 0u, 0u, 0u}, QueryThreads);
+    const std::string where = "image_get_resinfo 2D cube" + Row(baseArray, depth) + ": ";
+    Require(Query[0] == Size && Query[1] == Size, where + "extent " + std::to_string(Query[0]) + "x" + std::to_string(Query[1]) + ", expected " + std::to_string(Size) + "x" + std::to_string(Size));
+    Require(Query[2] == 0u, where + "depth component " + std::to_string(Query[2]) + ", expected 0 from a 2D query");
+    Require(Query[3] == 1u, where + "level count " + std::to_string(Query[3]) + ", expected 1");
+}
+
 void CheckMipLoadRejected(AgcDriver::VulkanDevice& device) {
     Buffer.fill(0u);
     try {
@@ -176,6 +190,7 @@ int main() {
         for (const auto [baseArray, depth] : ShortRows) {
             for (const auto y : {0u, Size - 1u}) CheckLoads(*device, baseArray, depth, y);
             CheckResinfo(*device, baseArray, depth);
+            CheckResinfo2D(*device, baseArray, depth);
         }
         CheckMipLoadRejected(*device);
         std::puts("image sample short cube tests passed");
