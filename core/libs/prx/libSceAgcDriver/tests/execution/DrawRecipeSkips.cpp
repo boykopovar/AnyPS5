@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "DepthFastClearHarness.hpp"
@@ -45,7 +46,7 @@ using ShaderRecompiler::ShaderStage;
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::uint32_t Samples = 4;
 
-alignas(4096) std::array<std::byte, Width * Height * 4 * Samples> Multisampled{};
+alignas(BlockBytes) std::array<std::byte, 4 * BlockBytes> Multisampled{};
 
 void Expect(bool condition, const std::string& what) {
     if (!condition) throw std::runtime_error("draw recipe skips: " + what);
@@ -108,9 +109,14 @@ ColorTarget ResidentTarget(const GuestBlock& block) {
 }
 
 ColorTarget MultisampledTarget() {
-    ColorTarget color{reinterpret_cast<std::uintptr_t>(Multisampled.data()), {Width, Height}, VK_FORMAT_R8G8B8A8_UNORM, Multisampled.size(), 0xe4u};
+    ColorTarget color{reinterpret_cast<std::uintptr_t>(Multisampled.data()), {Width, Height}, VK_FORMAT_R8G8B8A8_UNORM, 0, 0xe4u};
     color.surfaceAddress = color.address;
+    color.surfaceExtent = color.extent;
+    color.tileMode = ColorTileMode::RenderTarget;
+    color.elementBytes = 4u;
     color.samples = Samples;
+    color.bytes = AgcDriver::Graphics::MultisampledColorBytes(color);
+    Expect(color.bytes != 0u && color.bytes <= Multisampled.size(), "the multisampled target does not fit its guest memory");
     return color;
 }
 
