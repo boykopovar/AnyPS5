@@ -1,5 +1,9 @@
 # shader
 
+## change [Goto junction Phis]
+
+- [Goto junction Phis](../../../core/shader/recompiler/Optimization/src/GotoPhiRefiner.cpp) are narrowed only where a non-phi instruction below a two-way branch on the junction's Bool goto Phi uses a non-Bool Phi of that junction. Every other arm must be excluded by a constant guard, or by a parallel guard Phi, on every path to the use. An arm whose guard is not a constant is kept. One round follows at most 64 levels of chained junctions and guards, and the pass repeats while a round replaces an operand, up to 32 rounds; a Phi whose arms agree only past 64 levels stays. After the rounds, one pass makes a T#, S# or V# Phi arm undefined when constant propagation over Bool Phis, logic ops and `SelectU1` finds no path from that arm's edge to the handle. A path that a vector or memory value decides counts as possible, and only the Phi the handle reads is narrowed this way, so a stale arm of an inner junction still stops resource planning.
+
 ## add Functional
 
-- [Descriptor phis behind structurizer guards](../../../core/shader/recompiler/Optimization/src/GotoPhiRefiner.cpp) (shader recompiler) - a T#, S# or V# phi arm is taken as never reaching the use when constant propagation over forward-branch guard flags finds no path from its predecessor; the arm becomes undefined and tables are planned from the other arms. Only boolean phis, logic ops and `SelectU1` are followed; a path a vector or memory value decides counts as possible and still throws.
+- [Undefined descriptor arms](../../../core/shader/recompiler/IntermediateRepresentation/src/IrProgram.cpp) (shader recompiler) - `ResolveInvariantPhi` skips undefined leaves for every caller. The SRT tape, evaluator and runtime validator, rematerialization, descriptor webs and the materializer accept only per-draw values there, so every live arm gives the same value. An image table reads its T# at a per-iteration offset, so it looks the record up at the offset carried by Phis built beside the descriptor Phis. The other T# dwords are taken to come from the same read as dword 0.

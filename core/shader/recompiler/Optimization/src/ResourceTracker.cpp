@@ -13,7 +13,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -230,9 +229,10 @@ public:
             }
         }
         std::vector<const IrValue*> referenced;
+        std::unordered_map<const IrValue*, IrValue*> mirrors;
         for (const auto& plan : m_tableColumns) {
             const auto& column = *m_sources[plan.source].tableColumn;
-            IrValue* offset = column.selected ? &m_builder.Constant(column.addend) : plan.offset;
+            IrValue* offset = column.selected ? &m_builder.Constant(column.addend) : plan.carried != nullptr ? CarriedOffset(*plan.carried, mirrors) : plan.offset;
             for (std::uint32_t argument = 0; argument < plan.handle->ArgumentCount(); argument++) {
                 const auto value = plan.parentPointer != nullptr && (argument == 1u || argument == 2u) ? plan.parentPointer->Argument(argument - 1u) : offset;
                 plan.handle->ReplaceArgument(argument, value);
@@ -274,6 +274,7 @@ private:
         IrValue* handle = nullptr;
         std::uint32_t source = 0;
         IrValue* offset = nullptr;
+        IrValue* carried = nullptr;
         IrValue* parentPointer = nullptr;
         std::vector<std::uint32_t> memory;
         std::vector<const IrValue*> reads;
@@ -918,8 +919,10 @@ private:
             plan.memory.push_back(memoryIndex);
             plan.reads.push_back(read);
         }
-        const auto guarded = AvailableAt(offset, handle.Parent()) ? std::nullopt : UndefinedArms(*handle.Argument(0));
-        if (guarded.has_value() && (address || !GuardedOffsetAvailable(*guarded, *offset))) {
+        IrValue* descriptor = handle.Argument(0)->Resolve();
+        std::vector<const IrValue*> web;
+        const bool carried = !AvailableAt(offset, handle.Parent()) || !SharedOffset(*descriptor, *offset, web);
+        if (carried && (address || !descriptor->IsPhi())) {
             return false;
         }
         if (address) {
@@ -955,7 +958,7 @@ private:
         if (MakeRuntimeSource(*heapHandle, address ? IrOpcode::GetAddressResource : IrOpcode::GetBufferResource, address ? 2u : 4u, heapIndex, heapSource)) {
             if (fixed) return false;
         } else {
-            if (address || buffer || guarded.has_value() || heapHandle->Opcode() != IrOpcode::GetBufferResource || !std::ranges::all_of(heapHandle->Uses(), [&](const IrValue* use) { return std::ranges::find(plan.reads, use) != plan.reads.end(); })) return false;
+            if (address || buffer || carried || heapHandle->Opcode() != IrOpcode::GetBufferResource || !std::ranges::all_of(heapHandle->Uses(), [&](const IrValue* use) { return std::ranges::find(plan.reads, use) != plan.reads.end(); })) return false;
             const auto sameHandle = [&](const IrValue* user) {
                 if (user->Opcode() != handle.Opcode() || user->ArgumentCount() != handle.ArgumentCount()) return false;
                 for (std::uint32_t argument = 0; argument < handle.ArgumentCount(); argument++) {
@@ -1015,47 +1018,49 @@ private:
         } else if (!shared.unkeyed && std::find(shared.keyDomains.begin(), shared.keyDomains.end(), *domain) == shared.keyDomains.end()) {
             shared.keyDomains.push_back(*domain);
         }
-        plan.offset = guarded.has_value() ? GuardedOffset(*guarded, *offset) : offset;
+        plan.offset = offset;
+        plan.carried = carried ? descriptor : nullptr;
         return true;
     }
 
-    struct GuardedArms {
-        IrValue* phi = nullptr;
-        std::vector<bool> dead;
-    };
-
-    static std::optional<GuardedArms> UndefinedArms(IrValue& dword) {
-        IrValue* phi = dword.Resolve();
-        if (!phi->IsPhi() || phi->Parent() == nullptr) {
-            return std::nullopt;
-        }
-        GuardedArms arms{phi, std::vector<bool>(phi->ArgumentCount(), false)};
-        for (std::size_t index = 0; index < phi->ArgumentCount(); index++) {
-            const IrValue* arm = phi->Argument(index)->Resolve();
-            arms.dead[index] = !arm->HasImmediate() && arm->Opcode() == IrOpcode::UndefU32;
-        }
-        if (std::ranges::none_of(arms.dead, std::identity{}) || std::ranges::all_of(arms.dead, std::identity{})) {
-            return std::nullopt;
-        }
-        return arms;
+    static bool UndefinedDword(const IrValue& value) {
+        return !value.HasImmediate() && value.Opcode() == IrOpcode::UndefU32;
     }
 
-    bool GuardedOffsetAvailable(const GuardedArms& guarded, IrValue& offset) const {
-        for (std::size_t index = 0; index < guarded.dead.size(); index++) {
-            if (!guarded.dead[index] && !AvailableAt(&offset, guarded.phi->PhiBlock(index))) {
+    bool SharedOffset(IrValue& value, IrValue& offset, std::vector<const IrValue*>& visited) const {
+        if (!value.IsPhi()) {
+            std::uint32_t own = 0;
+            std::uint32_t shared = 0;
+            IrValue* argument = UndefinedDword(value) ? nullptr : value.Argument(1)->Resolve();
+            return argument == nullptr || argument == offset.Resolve() || (immediateU32(argument, own) && immediateU32(&offset, shared) && own == shared);
+        }
+        if (std::ranges::find(visited, &value) != visited.end()) {
+            return true;
+        }
+        visited.push_back(&value);
+        if (value.Parent() == nullptr || (offset.Parent() != nullptr && (value.Parent() == offset.Parent() || !AvailableAt(&offset, value.Parent())))) {
+            return false;
+        }
+        for (std::size_t index = 0; index < value.ArgumentCount(); index++) {
+            if (!SharedOffset(*value.Argument(index)->Resolve(), offset, visited)) {
                 return false;
             }
         }
         return true;
     }
 
-    IrValue* GuardedOffset(const GuardedArms& guarded, IrValue& offset) {
-        IrValue& phi = m_program.CreateValue(IrOpcode::Phi, IrType::U32);
-        for (std::size_t index = 0; index < guarded.dead.size(); index++) {
-            phi.AddPhiOperand(guarded.phi->PhiBlock(index), guarded.dead[index] ? guarded.phi->Argument(index)->Resolve() : &offset);
+    IrValue* CarriedOffset(IrValue& phi, std::unordered_map<const IrValue*, IrValue*>& mirrors) {
+        if (const auto found = mirrors.find(&phi); found != mirrors.end()) {
+            return found->second;
         }
-        guarded.phi->Parent()->InsertInstructionBefore(nullptr, &phi);
-        return &phi;
+        IrValue& mirror = m_program.CreateValue(IrOpcode::Phi, IrType::U32);
+        mirrors.emplace(&phi, &mirror);
+        for (std::size_t index = 0; index < phi.ArgumentCount(); index++) {
+            IrValue* arm = phi.Argument(index)->Resolve();
+            mirror.AddPhiOperand(phi.PhiBlock(index), arm->IsPhi() ? CarriedOffset(*arm, mirrors) : UndefinedDword(*arm) ? arm : arm->Argument(1)->Resolve());
+        }
+        phi.Parent()->InsertInstructionBefore(nullptr, &mirror);
+        return &mirror;
     }
 
     static bool LaneMaskWord(const IrValue& value) {
@@ -2463,10 +2468,8 @@ private:
         for (const auto& plan : m_tableColumns) {
             for (std::size_t index = 0; index < plan.reads.size(); index++) {
                 const IrValue* read = plan.reads[index];
-                const bool planned = std::ranges::all_of(read->Uses(), [&](const IrValue* user) {
-                    return FindTableColumn(*user) != nullptr;
-                });
-                if (planned && std::ranges::find(m_tablePlanningReads, read) == m_tablePlanningReads.end()) {
+                std::vector<const IrValue*> visited;
+                if (FeedsOnlyTables(*read, visited) && std::ranges::find(m_tablePlanningReads, read) == m_tablePlanningReads.end()) {
                     m_tablePlanningReads.push_back(read);
                     m_tablePlanningMemory.push_back(plan.memory[index]);
                 }
@@ -2495,6 +2498,16 @@ private:
         }
         m_memoryUsersIndexed = false;
         m_memoryUsers.clear();
+    }
+
+    bool FeedsOnlyTables(const IrValue& value, std::vector<const IrValue*>& visited) const {
+        return std::ranges::all_of(value.Uses(), [&](const IrValue* user) {
+            if (FindTableColumn(*user) != nullptr) return true;
+            if (!user->IsPhi()) return false;
+            if (std::ranges::find(visited, user) != visited.end()) return true;
+            visited.push_back(user);
+            return FeedsOnlyTables(*user, visited);
+        });
     }
 
     void KeepSourceAlive(IrValue& position, const DescriptorSource& source, std::vector<const IrValue*>& referenced) {
