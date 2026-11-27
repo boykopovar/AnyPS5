@@ -13,6 +13,15 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 using Bytes = std::vector<unsigned char>;
@@ -285,6 +294,194 @@ void Arguments() {
     Require(allocations.empty());
 }
 
+std::size_t PageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    return static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+unsigned char* ReserveWritablePage() {
+#ifdef _WIN32
+    auto* base = static_cast<unsigned char*>(VirtualAlloc(nullptr, PageSize(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(base != nullptr);
+#else
+    auto* base = static_cast<unsigned char*>(mmap(nullptr, PageSize(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(base != MAP_FAILED);
+#endif
+    return base;
+}
+
+void ProtectPage(unsigned char* base, bool readable, bool writable) {
+#ifdef _WIN32
+    DWORD previous;
+    const DWORD protection = writable ? PAGE_READWRITE : (readable ? PAGE_READONLY : PAGE_NOACCESS);
+    Require(VirtualProtect(base, PageSize(), protection, &previous));
+#else
+    const int protection = writable ? (PROT_READ | PROT_WRITE) : (readable ? PROT_READ : PROT_NONE);
+    Require(mprotect(base, PageSize(), protection) == 0);
+#endif
+}
+
+void ReleasePage(unsigned char* base) {
+#ifdef _WIN32
+    VirtualFree(base, 0, MEM_RELEASE);
+#else
+    munmap(base, PageSize());
+#endif
+}
+
+unsigned char* ReserveGuardedPair() {
+    const std::size_t page = PageSize();
+#ifdef _WIN32
+    auto* base = static_cast<unsigned char*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(base != nullptr);
+    DWORD previous;
+    Require(VirtualProtect(base + page, page, PAGE_NOACCESS, &previous));
+#else
+    auto* base = static_cast<unsigned char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(base != MAP_FAILED);
+    Require(mprotect(base + page, page, PROT_NONE) == 0);
+#endif
+    return base;
+}
+
+void ReleaseGuardedPair(unsigned char* base) {
+#ifdef _WIN32
+    VirtualFree(base, 0, MEM_RELEASE);
+#else
+    munmap(base, 2 * PageSize());
+#endif
+}
+
+void RejectsUnmappedCursorSlot() {
+    const Bytes encoding = Sequence({0x02, 0x01, 0x05});
+    unsigned char* const base = ReserveWritablePage();
+    ProtectPage(base, false, false);
+    const unsigned char** const slot = reinterpret_cast<const unsigned char**>(base);
+    ERR_clear_error_nid_postfix();
+    bool threw = false;
+    try { d2i_ASN1_SEQUENCE_ANY_nid_postfix(nullptr, slot, static_cast<std::int64_t>(encoding.size())); }
+    catch (const std::invalid_argument&) { threw = true; }
+    Require(threw);
+    ExpectErrors({});
+    Require(allocations.empty());
+    ReleasePage(base);
+}
+
+void RejectsUnmappedOutputSlot() {
+    const Bytes encoding = Sequence({0x02, 0x01, 0x05});
+    unsigned char* const base = ReserveWritablePage();
+    ProtectPage(base, false, false);
+    LibreSslStack** const slot = reinterpret_cast<LibreSslStack**>(base);
+    const unsigned char* cursor = encoding.data();
+    ERR_clear_error_nid_postfix();
+    bool threw = false;
+    try { d2i_ASN1_SEQUENCE_ANY_nid_postfix(slot, &cursor, static_cast<std::int64_t>(encoding.size())); }
+    catch (const std::invalid_argument&) { threw = true; }
+    Require(threw && cursor == encoding.data());
+    ExpectErrors({});
+    Require(allocations.empty());
+    ReleasePage(base);
+}
+
+void RejectsUnwritableCursorSlot() {
+    const Bytes encoding = Sequence({0x02, 0x01, 0x05});
+    unsigned char* const base = ReserveWritablePage();
+    const unsigned char** const slot = reinterpret_cast<const unsigned char**>(base);
+    *slot = encoding.data();
+    ProtectPage(base, true, false);
+    ERR_clear_error_nid_postfix();
+    bool threw = false;
+    try { d2i_ASN1_SEQUENCE_ANY_nid_postfix(nullptr, slot, static_cast<std::int64_t>(encoding.size())); }
+    catch (const std::invalid_argument&) { threw = true; }
+    Require(threw && *slot == encoding.data());
+    ExpectErrors({});
+    Require(allocations.empty());
+    ReleasePage(base);
+}
+
+void RejectsUnwritableOutputSlot() {
+    const Bytes encoding = Sequence({0x02, 0x01, 0x05});
+    unsigned char* const base = ReserveWritablePage();
+    LibreSslStack** const slot = reinterpret_cast<LibreSslStack**>(base);
+    *slot = nullptr;
+    ProtectPage(base, true, false);
+    const unsigned char* cursor = encoding.data();
+    ERR_clear_error_nid_postfix();
+    bool threw = false;
+    try { d2i_ASN1_SEQUENCE_ANY_nid_postfix(slot, &cursor, static_cast<std::int64_t>(encoding.size())); }
+    catch (const std::invalid_argument&) { threw = true; }
+    Require(threw && cursor == encoding.data());
+    ExpectErrors({});
+    Require(allocations.empty());
+    ReleasePage(base);
+}
+
+void RejectsContentThatCrossesTheGuardPage() {
+    const std::size_t page = PageSize();
+    const std::array<Bytes, 7> heads{{
+        {0x30, 0x40},
+        {0x30, 0x84},
+        {0x30, 0x42, 0x04, 0x40},
+        {0x30, 0x42, 0x02, 0x40},
+        {0x30, 0x42, 0x03, 0x40},
+        {0x30, 0x43, 0x01, 0x01},
+        {0x30, 0x44, 0x24, 0x42, 0x04, 0x40},
+    }};
+    for (const Bytes& head : heads) {
+        unsigned char* const base = ReserveGuardedPair();
+        unsigned char* const edge = base + page - head.size();
+        std::memcpy(edge, head.data(), head.size());
+        const unsigned char* cursor = edge;
+        ERR_clear_error_nid_postfix();
+        bool threw = false;
+        try { d2i_ASN1_SEQUENCE_ANY_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(page)); }
+        catch (const std::invalid_argument&) { threw = true; }
+        Require(threw && cursor == edge);
+        ExpectErrors({});
+        Require(allocations.empty());
+        ReleaseGuardedPair(base);
+    }
+    unsigned char* const base = ReserveGuardedPair();
+    const Bytes oid{0x30, 0x0A, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07};
+    unsigned char* const edge = base + page - oid.size();
+    std::memcpy(edge, oid.data(), oid.size());
+    const unsigned char* cursor = edge;
+    ERR_clear_error_nid_postfix();
+    auto* stack = d2i_ASN1_SEQUENCE_ANY_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(oid.size()));
+    Require(stack != nullptr && cursor == base + page);
+    Require(stack->num == 1 && reinterpret_cast<const Asn1Type*>(stack->data[0])->type == 6);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Release(stack);
+    Require(allocations.empty());
+    ReleaseGuardedPair(base);
+    unsigned char* const bitsBase = ReserveGuardedPair();
+    const Bytes bits{0x30, 0x0A, 0x03, 0x08, 0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00};
+    unsigned char* const bitsEdge = bitsBase + page - bits.size();
+    std::memcpy(bitsEdge, bits.data(), bits.size());
+    const unsigned char* bitsCursor = bitsEdge;
+    ERR_clear_error_nid_postfix();
+    auto* bitsStack = d2i_ASN1_SEQUENCE_ANY_nid_postfix(nullptr, &bitsCursor, static_cast<std::int64_t>(bits.size()));
+    Require(bitsStack != nullptr && bitsCursor == bitsBase + page);
+    Require(bitsStack->num == 1 && reinterpret_cast<const Asn1Type*>(bitsStack->data[0])->type == 3);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Release(bitsStack);
+    Require(allocations.empty());
+    ReleaseGuardedPair(bitsBase);
+}
+
+void GuestPointerProbing() {
+    RejectsUnmappedCursorSlot();
+    RejectsUnmappedOutputSlot();
+    RejectsUnwritableCursorSlot();
+    RejectsUnwritableOutputSlot();
+    RejectsContentThatCrossesTheGuardPage();
+}
+
 void AllocationFailures() {
     const Bytes encoding = Sequence({0x02, 0x01, 0x05, 0x06, 0x01, 0x2a, 0x04, 0x01, 'a', 0x03, 0x02, 0x00, 0x01});
     const std::array<std::initializer_list<int>, 15> expected{{
@@ -313,16 +510,29 @@ void AllocationFailures() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::array<void*, 10> api{reinterpret_cast<void*>(Allocate_nid_no_patch), reinterpret_cast<void*>(Free_nid_no_patch),
         reinterpret_cast<void*>(Calloc_nid_no_patch), reinterpret_cast<void*>(Reallocate_nid_no_patch),
         reinterpret_cast<void*>(Align_nid_no_patch), reinterpret_cast<void*>(Realign_nid_no_patch), reinterpret_cast<void*>(PosixAlign_nid_no_patch)};
     ApplicationHeapRegister_nid_no_patch(api.data());
+    if (argc > 1) {
+        const std::string_view mode = argv[1];
+        if (mode == "unmapped-cursor") RejectsUnmappedCursorSlot();
+        else if (mode == "unmapped-output") RejectsUnmappedOutputSlot();
+        else if (mode == "unwritable-cursor") RejectsUnwritableCursorSlot();
+        else if (mode == "unwritable-output") RejectsUnwritableOutputSlot();
+        else if (mode == "der-overread") RejectsContentThatCrossesTheGuardPage();
+        else return 2;
+        Require(allocations.empty());
+        std::puts("LibreSSL3 ASN.1 sequence probe mode passed");
+        return 0;
+    }
     Values();
     Indefinite();
     Errors();
     Arguments();
     AllocationFailures();
+    GuestPointerProbing();
     Require(allocations.empty());
     std::puts("LibreSSL3 ASN.1 sequence tests passed");
 }
