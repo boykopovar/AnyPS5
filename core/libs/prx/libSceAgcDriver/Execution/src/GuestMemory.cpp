@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HandoffSpin.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WriteWatchCoverage.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
@@ -4250,6 +4251,44 @@ bool equalsCommittedBytes(std::uint64_t address, const std::byte* expected, std:
 #endif
 }
 
+static_assert(PageBytes % DigestPageBytes == 0, "a guest page holds whole digest pages");
+
+bool equalsCommittedDigestBytes(std::uint64_t address, std::size_t bytes, std::uint64_t base, std::span<const std::uint64_t> digests) {
+    const auto firstPage = base / DigestPageBytes;
+    const auto differs = [&](const std::byte* data, std::uint64_t from, std::size_t length) {
+        for (std::size_t at = 0; at < length;) {
+            const auto cursor = from + at;
+            const auto count = std::min<std::size_t>(length - at, DigestPageBytes - static_cast<std::size_t>(cursor % DigestPageBytes));
+            if (PageDigest(data + at, count) != digests[static_cast<std::size_t>(cursor / DigestPageBytes - firstPage)]) return true;
+            at += count;
+        }
+        return false;
+    };
+#ifdef _WIN32
+    constexpr std::size_t ChunkBytes = 64 * PageBytes;
+    struct DigestChunkStorage {};
+    auto& current = HostThreadLocal<std::vector<std::byte>, DigestChunkStorage>();
+    if (current.size() < ChunkBytes) current.resize(ChunkBytes);
+    for (std::size_t done = 0; done < bytes;) {
+        const auto cursor = address + done;
+        const auto count = std::min<std::size_t>(bytes - done, ChunkBytes - static_cast<std::size_t>(cursor % PageBytes));
+        bool equal = true;
+        if (GuestArena::GuestArenaCopyOwned_nid_no_patch(static_cast<std::uintptr_t>(cursor), current.data(), count)) {
+            equal = !differs(current.data(), cursor, count);
+        } else {
+            visitReadablePages(current.data(), cursor, count, [&](std::size_t offset, std::size_t length, bool read) {
+                if (read && equal && differs(current.data() + offset, cursor + offset, length)) equal = false;
+            });
+        }
+        if (!equal) return false;
+        done += count;
+    }
+    return true;
+#else
+    return !differs(reinterpret_cast<const std::byte*>(address), address, bytes);
+#endif
+}
+
 void copyCommitted(std::uint64_t address, std::span<std::byte> destination) {
     if (Accessible(reinterpret_cast<const void*>(address), destination.size())) {
         copyCommittedBytes(destination.data(), address, destination.size());
@@ -4290,6 +4329,35 @@ bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> b
     if (Accessible(reinterpret_cast<const void*>(address), bytes.size())) return equalsCommittedBytes(address, bytes.data(), bytes.size());
     for (const auto& [begin, end] : CommittedRanges(address, bytes.size())) {
         if (!equalsCommittedBytes(begin, bytes.data() + (begin - address), static_cast<std::size_t>(end - begin))) return false;
+    }
+    return true;
+}
+
+void PageDigests(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::uint64_t>& digests) {
+    digests.clear();
+    digests.reserve(DigestPages(address, bytes.size()));
+    for (std::size_t at = 0; at < bytes.size();) {
+        const auto count = std::min<std::size_t>(bytes.size() - at, DigestPageBytes - static_cast<std::size_t>((address + at) % DigestPageBytes));
+        digests.push_back(PageDigest(bytes.data() + at, count));
+        at += count;
+    }
+}
+
+bool EqualsCommittedDigests(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests) {
+    if (bytes == 0) return true;
+    FlushGpuWrites(address, bytes);
+    return EqualsCommittedDigestsUnsynced(address, bytes, digests);
+}
+
+bool EqualsCommittedDigestsUnsynced(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests) {
+    if (bytes == 0) return true;
+    require(digests.size() == DigestPages(address, bytes), "page digests do not cover the compared guest memory");
+    const TimedAccess timed(CounterCompare, bytes);
+    if (Accessible(reinterpret_cast<const void*>(address), bytes)) return equalsCommittedDigestBytes(address, bytes, address, digests);
+    const auto end = address + bytes;
+    for (const auto& [first, last] : CommittedRanges(address, bytes)) {
+        require((first == address || first % DigestPageBytes == 0) && (last == end || last % DigestPageBytes == 0), "a committed run of compared guest memory does not start and end on page boundaries");
+        if (!equalsCommittedDigestBytes(first, static_cast<std::size_t>(last - first), address, digests)) return false;
     }
     return true;
 }
