@@ -1126,3 +1126,10 @@ extern "C" int APS5_VABI shm_unlink_nid_postfix(const char* path) {
     throw std::runtime_error("shm_unlink: removing the host named object failed, errno=" + std::to_string(error));
 #endif
 }
+
+extern "C" int APS5_VABI physhm_open_nid_postfix(const char* path, int flags, int mode) {
+    return shm_open_nid_postfix(path, flags, mode);
+}
+extern "C" int APS5_VABI physhm_unlink_nid_postfix(const char* path) {
+    return shm_unlink_nid_postfix(path);
+}

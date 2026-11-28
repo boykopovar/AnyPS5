@@ -18,15 +18,6 @@ int StreamWriteNoEntry() {
 
 extern "C" {
 
-int APS5_VABI physhm_open_nid_postfix(void) {
-    NotImplemented_nid_no_patch("physhm_open");
-    return 0;
-}
-
-int APS5_VABI physhm_unlink_nid_postfix(void) {
-    NotImplemented_nid_no_patch("physhm_unlink");
-    return 0;
-}
 
 int APS5_VABI rfork_thread_nid_postfix(int flags, void* stack, int (APS5_VABI* function)(void*), void* argument) {
     NotImplemented_nid_no_patch("rfork_thread");
