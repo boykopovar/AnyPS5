@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -337,6 +338,9 @@ std::atomic<unsigned> failedWaits{0};
 std::atomic<unsigned> idleCalls{0};
 std::atomic<bool> idleProves{false};
 std::atomic<unsigned> missingLookups{0};
+PFN_vkGetQueryPoolResults originalGetQueryPoolResults = nullptr;
+std::atomic<bool> failQueryResults{false};
+std::atomic<unsigned> failedQueryResults{0};
 
 void SetBatchFences(bool fences) {
 #ifdef _WIN32
@@ -376,6 +380,14 @@ VKAPI_ATTR void VKAPI_CALL DestroyImageView(VkDevice device, VkImageView view, c
     originalDestroyImageView(device, view, allocator);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL GetQueryPoolResults(VkDevice device, VkQueryPool pool, std::uint32_t first, std::uint32_t count, std::size_t size, void* data, VkDeviceSize stride, VkQueryResultFlags flags) {
+    if (failQueryResults.load()) {
+        failedQueryResults.fetch_add(1);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    return originalGetQueryPoolResults(device, pool, first, count, size, data, stride, flags);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL DeviceWaitIdle(VkDevice device) {
     if (failWaits.load()) {
         idleCalls.fetch_add(1);
@@ -390,6 +402,7 @@ PFN_vkVoidFunction VKAPI_CALL Resolve(VkDevice device, const char* name) {
         return nullptr;
     }
     if (std::strcmp(name, "vkDeviceWaitIdle") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&DeviceWaitIdle);
+    if (std::strcmp(name, "vkGetQueryPoolResults") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&GetQueryPoolResults);
     if (std::strcmp(name, "vkDestroyImageView") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&DestroyImageView);
     if (std::strcmp(name, "vkWaitForFences") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&WaitForFences);
     if (std::strcmp(name, "vkWaitSemaphoresKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&WaitSemaphores);
@@ -402,6 +415,7 @@ Graphics::Context Probed(const Graphics::Context& context) {
     originalWaitForFences = context.Function<PFN_vkWaitForFences>("vkWaitForFences");
     originalDestroyImageView = context.Function<PFN_vkDestroyImageView>("vkDestroyImageView");
     originalDeviceWaitIdle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle");
+    originalGetQueryPoolResults = context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults");
     auto probed = context;
     probed.functions = nullptr;
     probed.deviceProc = &Resolve;
@@ -816,6 +830,108 @@ void ProfiledWaitSweep(const Graphics::Context& context) {
 #endif
 }
 
+constexpr std::uint64_t LabelWord = 0x7f0000030000ull;
+constexpr std::uint64_t ReadRange = 0x7f0000040000ull;
+
+void FlipReadSweep(const Graphics::Context& context) {
+    const std::string what = "a sync whose read record for the flip check runs out of memory";
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    Require(Graphics::Recorder::FlipReadCheck(), "the flipread part runs with APS5_FLIP_READ_CHECK set");
+    std::size_t cases = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        Require(failAfter < 4096, what + ": the allocation sweep did not end");
+        const auto at = what + ", failing allocation " + std::to_string(failAfter);
+        unsigned completions = 0;
+        bool failed = false;
+        std::size_t labels = 0;
+        {
+            Graphics::Recorder recorder(context, true);
+            recorder.Activate();
+            const std::uint32_t value = 1;
+            recorder.NoteLabel(LabelWord, std::as_bytes(std::span(&value, 1)), 1, 0);
+            recorder.NotePendingRead(ReadRange, 256, Graphics::Recorder::ReadKind::GpuCopy);
+            recorder.NotePendingWrite(HeldWrite, 256);
+            recorder.OnComplete([&] { ++completions; });
+            recorder.Submit();
+            ArmAllocationFailure(failAfter);
+            try {
+                recorder.Sync();
+            } catch (const std::exception&) {
+            }
+            failed = DisarmAllocationFailure();
+            Drain(recorder, at);
+            labels = recorder.PendingLabels();
+        }
+        if (completions != 1) Fail(at + ": the completion ran " + std::to_string(completions) + " times");
+        if (labels != 0) Fail(at + ": " + std::to_string(labels) + " label entries of the finished batch stayed in the table");
+        if (!failed) break;
+        ++cases;
+    }
+    if (cases == 0) Fail(what + ": the sync made no allocation to fail");
+    std::printf("%s: %zu allocations failed one at a time, each batch finished with its completion and left the label table\n", what.c_str(), cases);
+#else
+    static_cast<void>(context);
+    std::printf("%s: skipped, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
+#endif
+}
+
+void NonStandardCompletion(const Graphics::Context& context) {
+    const std::string what = "a sync whose first completion throws a non-standard exception";
+    unsigned later = 0;
+    {
+        Graphics::Recorder recorder(context, true);
+        recorder.Activate();
+        recorder.OnComplete([] { throw 7; });
+        recorder.OnComplete([&] { ++later; });
+        recorder.Submit();
+        try {
+            recorder.Sync();
+        } catch (...) {
+            Fail(what + ": the sync threw");
+        }
+        Drain(recorder, what);
+    }
+    if (later != 1) Fail(what + ": the later completion ran " + std::to_string(later) + " times");
+    std::printf("%s: the later completion still ran\n", what.c_str());
+}
+
+Graphics::Context WithoutDeviceAddresses(const Graphics::Context& context) {
+    auto legacy = context;
+    legacy.bufferDeviceAddress = false;
+    return legacy;
+}
+
+void SampleReadFailure(const Graphics::Context& probed) {
+    const std::string what = "a sync whose occlusion sample read fails";
+    const auto legacy = WithoutDeviceAddresses(probed);
+    unsigned completions = 0;
+    std::size_t labels = 0;
+    {
+        Graphics::Recorder recorder(legacy, true);
+        recorder.Activate();
+        recorder.CountSamples();
+        recorder.OpenBatch();
+        const std::uint32_t value = 1;
+        recorder.NoteLabel(LabelWord, std::as_bytes(std::span(&value, 1)), 1, 0);
+        recorder.OnComplete([&] { ++completions; });
+        recorder.Submit();
+        failedQueryResults = 0;
+        failQueryResults.store(true);
+        try {
+            recorder.Sync();
+        } catch (const std::exception& error) {
+            Fail(what + ": the sync failed: " + error.what());
+        }
+        failQueryResults.store(false);
+        if (failedQueryResults.load() == 0) Fail(what + ": the sample read was not reached");
+        labels = recorder.PendingLabels();
+        Drain(recorder, what);
+    }
+    if (completions != 1) Fail(what + ": the completion ran " + std::to_string(completions) + " times");
+    if (labels != 0) Fail(what + ": the finished batch's label entry stayed in the table");
+    std::printf("%s: the batch finished with its completion, the samples were reported lost\n", what.c_str());
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -837,6 +953,8 @@ int main(int argc, char** argv) {
             ran = true;
             Timed("sync sweep", [&] { SyncSweep(probed); });
             Timed("nested finish", [&] { NestedFinish(context); });
+            Timed("sample read failure", [&] { SampleReadFailure(probed); });
+            Timed("non-standard completion", [&] { NonStandardCompletion(context); });
         }
         if (part == "retire") {
             ran = true;
@@ -860,6 +978,10 @@ int main(int argc, char** argv) {
             ran = true;
             Require(std::getenv("APS5_PROFILE_DRAW") != nullptr, "the profile part runs with APS5_PROFILE_DRAW set");
             Timed("profiled wait sweep", [&] { ProfiledWaitSweep(context); });
+        }
+        if (part == "flipread") {
+            ran = true;
+            Timed("flip read sweep", [&] { FlipReadSweep(context); });
         }
         if (!ran) Fail("no test part is named " + part);
         for (const auto& failure : failures) std::cerr << failure << '\n';
