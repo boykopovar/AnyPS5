@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -637,7 +638,7 @@ bool GnmComputeMacroLayout(std::uint32_t tileMode, std::uint32_t arrayMode, std:
     if (!std::has_single_bit(pipeTiles)) return false;
     const std::uint32_t macroAspect = AlignUp(aspect, pipeTiles);
     const std::uint32_t macroBankHeight = AlignUp(bankHeight, bankTiles);
-    if (splitBytes * bankWidth * macroBankHeight >= 0x401) NotImplemented_nid_no_patch("sceFontGraphicsGnmSurfaceInit");
+    if (splitBytes * bankWidth * macroBankHeight >= 0x401) throw std::runtime_error("sceFontGraphicsGnmSurfaceInit");
     std::uint32_t pitchAlign = macroAspect * pipes * bankWidth * 8;
     const std::uint32_t heightAlign = banks * macroBankHeight * 8 / macroAspect;
     if (GnmIsPrt(arrayMode)) {
