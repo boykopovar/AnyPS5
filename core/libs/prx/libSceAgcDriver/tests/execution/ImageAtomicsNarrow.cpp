@@ -52,6 +52,12 @@ constexpr std::uint32_t ContentionExtent = 8;
 alignas(256) std::array<std::uint32_t, ContentionValues> ContentionInput{};
 alignas(256) std::array<std::uint32_t, ContentionValues> ContentionOutput{};
 
+constexpr std::size_t NeighbourOffset = 49152;
+constexpr std::uint32_t NeighbourExtent = 8;
+constexpr std::size_t NeighbourBytes = 4096;
+alignas(256) std::array<std::uint32_t, 4> NeighbourInput{};
+alignas(256) std::array<std::uint32_t, 2> NeighbourOutput{};
+
 alignas(256) constexpr std::array<std::uint32_t, 207> Code{
     0x34020084, 0x34060087, 0xe0301000, 0x80000401, 0xe0301004, 0x80000501, 0xe0301008, 0x80000601,
     0xbf8c3f70, 0x7e100300, 0x7e120280, 0x7e140304, 0xf03c0108, 0x00020a08, 0x7e160305, 0xf03c2108,
@@ -89,6 +95,16 @@ alignas(256) constexpr std::array<std::uint32_t, 14> ContentionAdd{
 alignas(256) constexpr std::array<std::uint32_t, 14> ContentionUMax{
     0x8f118810, 0x34060082, 0x4a060611, 0xe0301000, 0x80000a03, 0xbf8c3f70, 0x7e100280,
     0x7e120280, 0xf05c2108, 0x00020a08, 0xbf8c3f70, 0xe0701000, 0x80010a03, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 14> NeighbourAdd{
+    0x34060083, 0xe0301000, 0x80000803, 0xe0301004, 0x80000a03, 0xbf8c3f70, 0x7e120280,
+    0xf0442108, 0x00020a08, 0xbf8c3f70, 0x34060082, 0xe0701000, 0x80010a03, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 14> NeighbourSwap{
+    0x34060083, 0xe0301000, 0x80000803, 0xe0301004, 0x80000a03, 0xbf8c3f70, 0x7e120280,
+    0xf03c2108, 0x00020a08, 0xbf8c3f70, 0x34060082, 0xe0701000, 0x80010a03, 0xbf810000,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 10> ReadBack{
@@ -363,6 +379,67 @@ void CheckContendedUMax(AgcDriver::VulkanDevice& device, std::uint8_t* texels, c
     Require(final == Element(format, expected), name + ": the texel holds " + Hex(final) + ", expected " + Hex(Element(format, expected)));
 }
 
+struct NeighbourUpdate {
+    std::uint32_t x;
+    std::uint32_t data;
+};
+
+std::uint8_t NeighbourPattern(std::size_t index) {
+    return static_cast<std::uint8_t>(0x3cu + 0x5bu * index);
+}
+
+void CheckNeighbours(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Format& format, bool swap, std::span<const NeighbourUpdate> updates, bool sharedWord) {
+    const auto name = std::string(swap ? "image_atomic_swap" : "image_atomic_add") + " of " + format.name + " from " + std::to_string(updates.size()) + (updates.size() == 1u ? " lane" : " lanes");
+    const auto code = swap ? std::span<const std::uint32_t>(NeighbourSwap) : std::span<const std::uint32_t>(NeighbourAdd);
+    NeighbourInput.fill(0u);
+    NeighbourOutput.fill(0xdeadbeefu);
+    for (std::size_t lane = 0; lane < updates.size(); ++lane) {
+        NeighbourInput[2u * lane] = updates[lane].x;
+        NeighbourInput[2u * lane + 1u] = updates[lane].data;
+    }
+    for (std::size_t index = 0; index < NeighbourBytes; ++index) texels[index] = NeighbourPattern(index);
+    std::vector<std::uint32_t> userData(16, 0u);
+    const auto input = BufferDescriptor(NeighbourInput.data(), static_cast<std::uint32_t>(NeighbourInput.size() * 4u));
+    const auto output = BufferDescriptor(NeighbourOutput.data(), static_cast<std::uint32_t>(NeighbourOutput.size() * 4u));
+    const auto texture = TextureDescriptor(texels, NeighbourExtent, NeighbourExtent, format.format);
+    std::copy(input.begin(), input.end(), userData.begin());
+    std::copy(output.begin(), output.end(), userData.begin() + 4);
+    std::copy(texture.begin(), texture.end(), userData.begin() + 8);
+    const auto result = Compile(device, code, userData, static_cast<std::uint32_t>(updates.size()), 32u, false);
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+    Flush(device, texels, NeighbourBytes);
+    const auto mip = Mip(format, NeighbourExtent, NeighbourExtent);
+    const auto texelBytes = format.bits / 8u;
+    std::vector<bool> updated(NeighbourBytes, false);
+    for (std::size_t lane = 0; lane < updates.size(); ++lane) {
+        const auto offset = mip.tiledOffset + static_cast<std::uint64_t>(updates[lane].x) * texelBytes;
+        if (sharedWord) Require(offset / 4u == (mip.tiledOffset + static_cast<std::uint64_t>(updates[0].x) * texelBytes) / 4u, name + ": the updated texels do not share one 32-bit word");
+        std::uint32_t old = 0;
+        for (std::uint32_t byte = 0; byte < texelBytes; ++byte) {
+            old |= static_cast<std::uint32_t>(NeighbourPattern(offset + byte)) << (8u * byte);
+            updated[offset + byte] = true;
+        }
+        const auto next = Element(format, swap ? updates[lane].data : old + updates[lane].data);
+        const auto where = name + ": lane " + std::to_string(lane) + " at x " + std::to_string(updates[lane].x);
+        Require(NeighbourOutput[lane] == old, where + " returned " + Hex(NeighbourOutput[lane]) + ", expected " + Hex(old));
+        const auto stored = TexelAt(texels, format, NeighbourExtent, NeighbourExtent, updates[lane].x, 0u);
+        Require(stored == next, where + " stored " + Hex(stored) + ", expected " + Hex(next));
+    }
+    for (std::size_t index = 0; index < NeighbourBytes; ++index) {
+        if (updated[index]) continue;
+        Require(texels[index] == NeighbourPattern(index), name + ": untouched byte " + std::to_string(index) + " holds " + Hex(texels[index]) + ", expected " + Hex(NeighbourPattern(index)));
+    }
+}
+
+void CheckNarrowNeighbours(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Format& format) {
+    const std::uint32_t first = format.bits == 8u ? 1u : 0u;
+    const std::array<NeighbourUpdate, 2> pair{{{first, 0x1a5u}, {first + 1u, 0xfffe00c3u}}};
+    for (const bool swap : {false, true}) CheckNeighbours(device, texels, format, swap, pair, true);
+    const std::array<NeighbourUpdate, 1> single{{{first + 1u, Mask(format) + 3u}}};
+    CheckNeighbours(device, texels, format, false, single, false);
+}
+
 }
 
 void CheckNarrowModesSingleSampled() {
@@ -409,6 +486,7 @@ int main() {
             Run(*device, block.Data(), format);
             Check(block.Data(), format);
         }
+        for (const auto& format : Formats) CheckNarrowNeighbours(*device, block.Data() + NeighbourOffset, format);
         for (const auto& format : Formats) {
             for (const auto waveSize : {32u, 64u}) {
                 CheckContendedAdd(*device, block.Data() + ContentionOffset, format, waveSize);
