@@ -1427,6 +1427,30 @@ void CountEmptyIndirectDraw(double readMs) {
     stats.indirectReadUs += readMs * 1000.0;
 }
 
+struct IndirectRecordReads {
+    std::mutex mutex;
+    std::unordered_map<const ShaderRecompiler::RecompileResult*, bool> onCpu;
+};
+
+IndirectRecordReads& RecordReads() {
+    static auto* reads = new IndirectRecordReads();
+    return *reads;
+}
+
+void NoteIndirectRecordsRead(const ShaderRecompiler::RecompileResult* program, bool onCpu) {
+    if (program == nullptr) return;
+    auto& reads = RecordReads();
+    std::lock_guard lock(reads.mutex);
+    reads.onCpu[program] = onCpu;
+}
+
+bool IndirectRecordsReadOnCpu(const ShaderRecompiler::RecompileResult* program) {
+    auto& reads = RecordReads();
+    std::lock_guard lock(reads.mutex);
+    const auto found = reads.onCpu.find(program);
+    return found != reads.onCpu.end() && found->second;
+}
+
 std::uint64_t EmptyIndirectDrawCount() {
     auto& stats = Profile();
     std::lock_guard lock(stats.mutex);
@@ -4600,6 +4624,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             const auto countPath = decide(args->countAddress, 4, indirect.countImport);
             if (countPath != IndirectDrawPath::Settled) indirect.path = countPath;
         }
+        if (!shaders.empty()) NoteIndirectRecordsRead(shaders.front().program, indirect.path != IndirectDrawPath::Gpu);
         if (indirect.path != IndirectDrawPath::Gpu) {
             // The reads wait for the producing batch through the flush hook, as the driver's
             // resolve did for every indirect dispatch before its GPU path.

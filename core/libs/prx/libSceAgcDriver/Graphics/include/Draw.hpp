@@ -155,6 +155,8 @@ void CountIndirectDraw(IndirectDrawPath path, double readMs, bool rewritten = fa
 std::array<std::uint64_t, static_cast<std::size_t>(IndirectDrawPath::Count)> IndirectDrawCounts();
 void CountEmptyIndirectDraw(double readMs);
 std::uint64_t EmptyIndirectDrawCount();
+void NoteIndirectRecordsRead(const ShaderRecompiler::RecompileResult* program, bool onCpu);
+bool IndirectRecordsReadOnCpu(const ShaderRecompiler::RecompileResult* program);
 
 struct DrawPassCounts {
     std::uint64_t draws = 0;
