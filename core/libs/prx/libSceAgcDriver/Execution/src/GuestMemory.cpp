@@ -2540,7 +2540,7 @@ std::uint64_t ChangedSince(std::uint64_t address, std::size_t bytes, std::uint64
     return tracker.generation.load(std::memory_order_relaxed);
 }
 
-std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written) {
+std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, bool skipRewatch) {
     written.clear();
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return 0;
     auto& tracker = Tracker();
@@ -2595,15 +2595,17 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
         const auto blockStart = tracker.blockBegin(block);
         const auto noted = tracker.cpuPages.find(block);
         const auto window = tracker.windowPages.find(block);
+        const auto rewatch = skipRewatch ? tracker.rewatchStamps.find(block) : tracker.rewatchStamps.end();
+        const auto skipped = rewatch != tracker.rewatchStamps.end() ? rewatch->second : 0u;
         std::array<bool, WritePagesPerBlock> listed{};
         bool any = false;
         for (std::size_t page = 0; page < WritePagesPerBlock; ++page) {
             if (std::max<std::uint64_t>(begin, blockStart + page * WritePageBytes) >= std::min<std::uint64_t>(stop, blockStart + (page + 1) * WritePageBytes)) continue;
             const bool stored = noted != tracker.cpuPages.end() && noted->second.pages[page] > since;
             any = any || stored;
-            listed[page] = stored || (window != tracker.windowPages.end() && window->second.pages[page] > since);
+            listed[page] = (stored && noted->second.pages[page] != skipped) || (window != tracker.windowPages.end() && window->second.pages[page] > since);
         }
-        if (cpu && !any) {
+        if (cpu && !any && tracker.cpuStampOf(block) != skipped) {
             append(begin, stop);
             continue;
         }
