@@ -163,8 +163,8 @@ int APS5_VABI sceKernelCancelEventFlag(KernelEventFlag ef, std::uint64_t setPatt
 extern "C" {
 
 void* APS5_VABI __tls_get_addr_nid_postfix(const KernelTlsIndex* index);
-int APS5_VABI physhm_open_nid_postfix(void);
-int APS5_VABI physhm_unlink_nid_postfix(void);
+int APS5_VABI physhm_open_nid_postfix(const char* path, int flags, int mode);
+int APS5_VABI physhm_unlink_nid_postfix(const char* path);
 int APS5_VABI sceKernelUnknown16(void);
 int APS5_VABI sceKernelPrintBacktraceWithModuleInfo(void);
 int APS5_VABI sceKernelGetProcessAbiType(int pid);
