@@ -1,5 +1,6 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #ifdef APS5_AGC_ALLOCATION_COUNT
@@ -309,6 +310,9 @@ PFN_vkGetDeviceProcAddr originalProc = nullptr;
 PFN_vkWaitSemaphoresKHR originalWaitSemaphores = nullptr;
 PFN_vkWaitForFences originalWaitForFences = nullptr;
 std::atomic<WaitProbe*> probe{nullptr};
+PFN_vkDestroyImageView originalDestroyImageView = nullptr;
+VkImageView watchedView = VK_NULL_HANDLE;
+bool watchedViewDestroyed = false;
 
 void SetBatchFences(bool fences) {
 #ifdef _WIN32
@@ -339,7 +343,13 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice device, std::uint32_t coun
     return originalWaitForFences(device, count, fences, waitAll, timeout);
 }
 
+VKAPI_ATTR void VKAPI_CALL DestroyImageView(VkDevice device, VkImageView view, const VkAllocationCallbacks* allocator) {
+    if (view == watchedView) watchedViewDestroyed = true;
+    originalDestroyImageView(device, view, allocator);
+}
+
 PFN_vkVoidFunction VKAPI_CALL Resolve(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkDestroyImageView") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&DestroyImageView);
     if (std::strcmp(name, "vkWaitForFences") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&WaitForFences);
     if (std::strcmp(name, "vkWaitSemaphoresKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&WaitSemaphores);
     return originalProc(device, name);
@@ -349,6 +359,7 @@ Graphics::Context Probed(const Graphics::Context& context) {
     originalProc = context.deviceProc;
     originalWaitSemaphores = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR");
     originalWaitForFences = context.Function<PFN_vkWaitForFences>("vkWaitForFences");
+    originalDestroyImageView = context.Function<PFN_vkDestroyImageView>("vkDestroyImageView");
     auto probed = context;
     probed.functions = nullptr;
     probed.deviceProc = &Resolve;
@@ -467,6 +478,98 @@ void NestedFinish(const Graphics::Context& context) {
     std::printf("a nested finish: the outer batch's writes stayed published through the inner finish\n");
 }
 
+void ReserveKeptLimits(const Graphics::Context& context) {
+    Graphics::Recorder recorder(context, true);
+    const auto first = KeepSentinel(recorder);
+    bool refused = false;
+    try {
+        recorder.ReserveKept(std::numeric_limits<std::size_t>::max());
+    } catch (const std::length_error&) {
+        refused = true;
+    }
+    if (!refused) Fail("ReserveKept accepted more objects than a batch can keep");
+    if (first.expired()) Fail("a refused ReserveKept released an object the batch kept");
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    constexpr std::size_t reserved = 1000;
+    recorder.ReserveKept(reserved);
+    std::vector<std::shared_ptr<void>> objects;
+    for (std::size_t index = 0; index < reserved; ++index) objects.push_back(std::make_shared<int>(0));
+    BeginAllocationCount_nid_no_patch();
+    for (auto& object : objects) recorder.Keep(std::move(object));
+    const auto made = EndAllocationCount_nid_no_patch();
+    if (made != 0) Fail("keeping " + std::to_string(reserved) + " reserved objects made " + std::to_string(made) + " allocations");
+#endif
+    Drain(recorder, "ReserveKept");
+    std::printf("ReserveKept: refused an overflowing reservation; reserved keeps made no allocation\n");
+}
+
+constexpr std::uint64_t RetiredDepth = 0x7f0000100000ull;
+
+struct RetiredRelease {
+    bool failed = false;
+    bool threw = false;
+    bool destroyedWhileHeld = false;
+    bool released = false;
+};
+
+RetiredRelease ReleaseRetiredDepth(const Graphics::Context& probed, std::size_t failAfter) {
+    RetiredRelease outcome;
+    Hold hold(probed);
+    {
+        Graphics::Recorder recorder(probed, true);
+        ReleaseOnExit release{hold};
+        recorder.Activate();
+        constexpr VkExtent2D extent{64, 64};
+        watchedView = Graphics::DepthSurfaceView(probed, {RetiredDepth, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0});
+        watchedViewDestroyed = false;
+        Graphics::RetireDepthSurfaces(probed.device, RetiredDepth, Graphics::DepthSliceBytes(extent, 4u));
+        recorder.OpenBatch();
+        recorder.HoldNextSubmit(hold.semaphore, 1);
+        recorder.Submit();
+        const auto releasedBefore = Graphics::DepthSurfacesReleased();
+        ArmAllocationFailure(failAfter);
+        try {
+            Graphics::DepthSurfaceView(probed, {RetiredDepth + 0x100000u, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0});
+        } catch (const std::exception&) {
+            outcome.threw = true;
+        }
+        outcome.failed = DisarmAllocationFailure();
+        outcome.destroyedWhileHeld = watchedViewDestroyed;
+        outcome.released = Graphics::DepthSurfacesReleased() != releasedBefore;
+        hold.Release();
+        Drain(recorder, "a retired depth surface release");
+        Graphics::ClearDepthSurfaces(probed.device);
+    }
+    watchedView = VK_NULL_HANDLE;
+    return outcome;
+}
+
+void RetiredDepthSweep(const Graphics::Context& probed) {
+    const std::string what = "the release of a retired depth surface while a batch is held on the GPU";
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    std::size_t cases = 0;
+    std::size_t released = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        Require(failAfter < 4096, what + ": the allocation sweep did not end");
+        const auto outcome = ReleaseRetiredDepth(probed, failAfter);
+        if (!outcome.failed) {
+            if (!outcome.released || outcome.destroyedWhileHeld) Fail(what + ": without a failure the surface was not released into the open batch");
+            break;
+        }
+        ++cases;
+        if (outcome.released) ++released;
+        if (outcome.destroyedWhileHeld) Fail(what + ", failing allocation " + std::to_string(failAfter) + ": the surface was destroyed while the batch was still held on the GPU");
+        if (!outcome.threw) Fail(what + ", failing allocation " + std::to_string(failAfter) + ": the failure was not reported");
+    }
+    if (released == 0) Fail(what + ": no failed allocation came after the surface was released");
+    std::printf("%s: %zu allocations failed one at a time, %zu of them after the surface was released\n", what.c_str(), cases, released);
+#else
+    const auto outcome = ReleaseRetiredDepth(probed, 0);
+    if (!outcome.released || outcome.destroyedWhileHeld) Fail(what + ": the surface was not released into the open batch");
+    std::printf("%s: skipped the allocation sweep, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
+#endif
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -488,6 +591,11 @@ int main(int argc, char** argv) {
             ran = true;
             Timed("sync sweep", [&] { SyncSweep(probed); });
             Timed("nested finish", [&] { NestedFinish(context); });
+        }
+        if (part == "retire") {
+            ran = true;
+            Timed("reserve kept", [&] { ReserveKeptLimits(context); });
+            Timed("retired depth sweep", [&] { RetiredDepthSweep(probed); });
         }
         if (!ran) Fail("no test part is named " + part);
         for (const auto& failure : failures) std::cerr << failure << '\n';
