@@ -155,14 +155,16 @@ def default_replay(build):
     raise SystemExit(f"no library_oracle_replay under {build}; build it with: cmake --build {build} --target library_oracle_replay")
 
 
-def required_modules(binary, run=subprocess.run):
+def required_modules(binary, modules, run=subprocess.run):
     try:
-        done = run([str(binary), "--required-modules"], capture_output=True, timeout=60)
+        done = run([str(binary), "--required-modules", str(modules)], capture_output=True, timeout=60, env=environment(modules))
     except (OSError, subprocess.SubprocessError):
         return None
     if done.returncode != 0:
         return None
-    names = [line.split("\t", 1)[1].strip() for line in text(done.stdout).splitlines() if line.startswith("MODULE\t")]
+    rows = [line.split("\t") for line in text(done.stdout).splitlines()]
+    names = {row[1].strip(): "" for row in rows if row[0] == "MODULE" and len(row) > 1}
+    names.update({row[1]: row[2].strip() for row in rows if row[0] == "UNLOADABLE" and len(row) > 2 and row[1] in names})
     return names or None
 
 
@@ -176,11 +178,19 @@ def module_warning(absent, modules):
     return f"warning: {', '.join(absent)} is not in {modules}; a MISSING case that needs one of them is a build gap, not a missing export"
 
 
+def load_warning(names, absent, modules):
+    failures = [f"{name} ({reason})" for name, reason in names.items() if reason and name not in absent]
+    if not failures:
+        return None
+    return f"warning: {', '.join(failures)} in {modules} does not load; a MISSING case that needs one of them is a load failure, not a missing export"
+
+
 def missing_warning(binary, modules, findings, run=subprocess.run):
     if not any(kind == "missing" for kind, _ in findings.values()):
         return None
-    names = required_modules(binary, run=run)
-    return module_warning(absent_modules(modules, names) if names else [], modules)
+    names = required_modules(binary, modules, run=run) or {}
+    absent = absent_modules(modules, names)
+    return "\n".join(note for note in (module_warning(absent, modules), load_warning(names, absent, modules)) if note) or None
 
 
 def main(argv=None):
