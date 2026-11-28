@@ -1787,6 +1787,42 @@ bool CopyGuestInChunked(std::vector<std::uint8_t>& destination, const void* sour
     return true;
 }
 
+bool ValidateGuestWritable(void* address, std::size_t bytes) {
+    if (bytes == 0) return true;
+    const auto start = reinterpret_cast<std::uintptr_t>(address);
+    if (start == 0 || bytes - 1 > std::numeric_limits<std::uintptr_t>::max() - start) return false;
+    std::array<std::uint8_t, 4096> chunk{};
+    for (std::size_t checked = 0; checked < bytes;) {
+        const std::size_t step = std::min(chunk.size(), bytes - checked);
+        void* const current = reinterpret_cast<void*>(start + checked);
+        if (!CopyGuestIn(chunk.data(), current, step) || !CopyGuestOut(current, chunk.data(), step)) {
+            return false;
+        }
+        checked += step;
+    }
+    return true;
+}
+
+bool StageJobBuffers(JobHeader& header, std::vector<AjmBuffer>& buffers, std::vector<std::vector<std::uint8_t>>& stagedInputs) {
+    stagedInputs.clear();
+    stagedInputs.reserve(header.inputCount);
+    for (std::uint32_t index = 0; index < header.inputCount; ++index) {
+        AjmBuffer& input = buffers[index];
+        if (input.size == 0) continue;
+        auto& storage = stagedInputs.emplace_back();
+        if (!CopyGuestInChunked(storage, input.ptr, input.size)) return false;
+        input.ptr = storage.data();
+    }
+    for (std::uint32_t index = header.inputCount; index < buffers.size(); ++index) {
+        const AjmBuffer& output = buffers[index];
+        if (output.size != 0 && !ValidateGuestWritable(output.ptr, output.size)) return false;
+    }
+    if (header.sideband && header.sidebandSize != 0) {
+        if (!ValidateGuestWritable(header.sideband, header.sidebandSize)) return false;
+    }
+    return true;
+}
+
 bool PrepareBatchOutputs(AjmBatchError* error, std::uint32_t* batch, std::uint32_t& id) {
     if (!batch) return false;
     if (error) {
@@ -1797,7 +1833,8 @@ bool PrepareBatchOutputs(AjmBatchError* error, std::uint32_t* batch, std::uint32
     return CopyGuestOut(batch, &id, sizeof(id));
 }
 
-int CommitBatch(std::uint32_t context, std::uint32_t id) {
+int CommitBatch(std::uint32_t context, std::uint32_t* batch, std::uint32_t id) {
+    if (!CopyGuestOut(batch, &id, sizeof(id))) return SCE_AJM_ERROR_INVALID_PARAMETER;
     std::lock_guard lock(g_batchLock);
     g_batches.emplace(id, context);
     return 0;
@@ -2275,6 +2312,7 @@ int APS5_VABI sceAjmBatchStart(uint32_t context, const AjmBatchInfo* info, int p
     struct ParsedJob {
         JobHeader header;
         std::vector<AjmBuffer> buffers;
+        std::vector<std::vector<std::uint8_t>> stagedInputs;
     };
     std::vector<ParsedJob> jobs;
     while (remaining != 0) {
@@ -2304,12 +2342,15 @@ int APS5_VABI sceAjmBatchStart(uint32_t context, const AjmBatchInfo* info, int p
         remaining -= record.bytes;
         if (remaining != 0) cursor += record.bytes;
     }
+    for (ParsedJob& entry : jobs) {
+        if (!StageJobBuffers(entry.header, entry.buffers, entry.stagedInputs)) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    }
     std::uint32_t id = 0;
     if (!PrepareBatchOutputs(error, batch, id)) return SCE_AJM_ERROR_INVALID_PARAMETER;
     for (const ParsedJob& entry : jobs) {
         Execute(entry.header, entry.buffers.data(), entry.buffers.data() + entry.header.inputCount);
     }
-    return CommitBatch(context, id);
+    return CommitBatch(context, batch, id);
 }
 
 int APS5_VABI sceAjmBatchWait(uint32_t context, uint32_t batch, uint32_t timeout, AjmBatchError* error) {
@@ -2415,6 +2456,11 @@ int APS5_VABI sceAjmBatchStartBuffer(uint32_t context, const uint8_t* batch, uin
         }
         const auto kind = ConsoleChunkKind(words[0]);
         if (kind == ConsoleChunk::Job) {
+            if (words[1] == 0) {
+                refusal.offset = sizeof(words);
+                accepted = false;
+                break;
+            }
             if (!CopyGuestInChunked(jobStorage, batch + bodyOffset, words[1])) {
                 return SCE_AJM_ERROR_INVALID_PARAMETER;
             }
@@ -2431,10 +2477,14 @@ int APS5_VABI sceAjmBatchStartBuffer(uint32_t context, const uint8_t* batch, uin
         }
         return SCE_AJM_ERROR_MALFORMED_BATCH;
     }
+    std::vector<std::vector<std::vector<std::uint8_t>>> stagedInputs(jobs.size());
+    for (std::size_t index = 0; index < jobs.size(); ++index) {
+        if (!StageJobBuffers(jobs[index].header, jobs[index].buffers, stagedInputs[index])) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    }
     std::uint32_t id = 0;
     if (!PrepareBatchOutputs(error, batch_id, id)) return SCE_AJM_ERROR_INVALID_PARAMETER;
     for (const ConsoleJob& job : jobs) Execute(job.header, job.buffers.data(), job.buffers.data() + job.header.inputCount);
-    return CommitBatch(context, id);
+    return CommitBatch(context, batch_id, id);
 }
 
 }

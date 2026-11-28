@@ -2731,6 +2731,36 @@ void TestBatchGuestPointers(std::uint32_t context) {
     Require(sceAjmBatchStart(context, &info, SCE_AJM_PRIORITY_MIN, &error, &batchId) == 0);
     Require(error.error_code == 0 && batchId != 0xdeadbeefu && !statisticsUntouched());
 
+    alignas(std::uint32_t) std::uint8_t overlapSideband[24];
+    std::memset(overlapSideband, 0xA5, sizeof(overlapSideband));
+    std::vector<std::uint8_t> overlapStorage(64);
+    AjmBatchInfo overlapInfo{};
+    Require(sceAjmBatchInitialize(overlapStorage.data(), overlapStorage.size(), &overlapInfo) == 0);
+    Require(sceAjmBatchJobGetStatistics(&overlapInfo, 1.0f, overlapSideband) == 0);
+    auto* overlappingBatchId = reinterpret_cast<std::uint32_t*>(overlapSideband);
+    *overlappingBatchId = 0xdeadbeefu;
+    Require(sceAjmBatchStart(context, &overlapInfo, SCE_AJM_PRIORITY_MIN, &error, overlappingBatchId) == 0);
+    Require(*overlappingBatchId != 0 && *overlappingBatchId != 0xdeadbeefu);
+    Require(sceAjmBatchWait(context, *overlappingBatchId, 0, &error) == 0);
+
+    std::vector<std::uint8_t> badJobStorage(256);
+    AjmBatchInfo badJobInfo{};
+    std::memset(statistics, 0xA5, sizeof(statistics));
+    Require(sceAjmBatchInitialize(badJobStorage.data(), badJobStorage.size(), &badJobInfo) == 0);
+    Require(sceAjmBatchJobGetStatistics(&badJobInfo, 1.0f, statistics) == 0);
+    Require(sceAjmBatchJobRun(&badJobInfo, 0, 0, reinterpret_cast<const void*>(0x10), 16, statistics, sizeof(statistics), statistics, sizeof(statistics)) == 0);
+    std::uint32_t badJobBatchId = 0xdeadbeefu;
+    errno = 71;
+    Require(sceAjmBatchStart(context, &badJobInfo, SCE_AJM_PRIORITY_MIN, &error, &badJobBatchId) == invalidParameter);
+    Require(errno == 71 && badJobBatchId == 0xdeadbeefu && statisticsUntouched());
+
+    Require(sceAjmBatchInitialize(badJobStorage.data(), badJobStorage.size(), &badJobInfo) == 0);
+    Require(sceAjmBatchJobGetStatistics(&badJobInfo, 1.0f, statistics) == 0);
+    Require(sceAjmBatchJobGetStatistics(&badJobInfo, 1.0f, reinterpret_cast<void*>(0x10)) == 0);
+    errno = 71;
+    Require(sceAjmBatchStart(context, &badJobInfo, SCE_AJM_PRIORITY_MIN, &error, &badJobBatchId) == invalidParameter);
+    Require(errno == 71 && badJobBatchId == 0xdeadbeefu && statisticsUntouched());
+
     errno = 71;
     Require(sceAjmBatchWait(context, batchId, 0, reinterpret_cast<AjmBatchError*>(0x10)) == invalidParameter);
     Require(errno == 71);
@@ -2807,6 +2837,21 @@ void TestBatchGuestPointers(std::uint32_t context) {
     errno = 71;
     Require(sceAjmBatchStartBuffer(context, reinterpret_cast<const std::uint8_t*>(consoleJob.Data()), static_cast<std::uint32_t>(consoleJob.Bytes()), 0, &error, straddlingBatchId) == invalidParameter);
     Require(errno == 71 && controlResult[0] == -1 && controlResult[1] == -1);
+
+    const std::uint32_t emptyJobChunk[2] = {0, 0};
+    error = AjmBatchError{};
+    Require(sceAjmBatchStartBuffer(context, reinterpret_cast<const std::uint8_t*>(emptyJobChunk), sizeof(emptyJobChunk), 0, &error, &consoleId) == static_cast<int>(0x80930011));
+    Require(error.error_code == static_cast<int>(0x80930011) && error.job_addr == emptyJobChunk && error.cmd_offset == 8u && consoleId == 0xdeadbeefu);
+
+    ConsoleBatch badConsoleInput;
+    badConsoleInput.Chunk(0, instance, 40);
+    badConsoleInput.Buffer(2, reinterpret_cast<const void*>(0x10), sizeof(initialize));
+    badConsoleInput.Chunk(3, 0, 0x6001);
+    badConsoleInput.Buffer(18, controlResult, sizeof(controlResult));
+    controlResult[0] = controlResult[1] = -1;
+    errno = 71;
+    Require(sceAjmBatchStartBuffer(context, reinterpret_cast<const std::uint8_t*>(badConsoleInput.Data()), static_cast<std::uint32_t>(badConsoleInput.Bytes()), 0, &error, &consoleId) == invalidParameter);
+    Require(errno == 71 && consoleId == 0xdeadbeefu && controlResult[0] == -1 && controlResult[1] == -1);
 
     error.error_code = -1;
     Require(sceAjmBatchStartBuffer(context, reinterpret_cast<const std::uint8_t*>(consoleJob.Data()), static_cast<std::uint32_t>(consoleJob.Bytes()), 0, &error, &consoleId) == 0);
