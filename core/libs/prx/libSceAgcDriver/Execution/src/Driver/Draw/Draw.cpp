@@ -329,7 +329,7 @@ struct CpuIndirectProgramsStorage {};
 
 struct CpuIndirectProgram {
     bool classified = false;
-    const ShaderRecompiler::RecompileResult* program = nullptr;
+    std::uint64_t variant = 0;
 };
 
 std::unordered_map<std::uint64_t, CpuIndirectProgram>& CpuIndirectPrograms() {
@@ -569,7 +569,14 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     const auto recordDraws = [&](const Pm4::DrawArguments& arguments) { return arguments.count != 0 && arguments.instances != 0 && (!drawParameters.indexed || !drawParameters.indirect->indexLimitKnown || arguments.firstVertexOrIndex < drawParameters.indexCount); };
     if (emptyIndirectSkip && drawParameters.indirect && !programs.empty()) {
         const auto known = cpuIndirectPrograms.find(programs.front().binary.codeAddress);
-        if (known != cpuIndirectPrograms.end() && (known->second.classified || Graphics::IndirectRecordsReadOnCpu(known->second.program))) {
+        const auto settledRecords = [&] {
+            const auto& records = *drawParameters.indirect;
+            const auto& context = localDevice->graphicsContext();
+            if (Graphics::IndirectRecordsPending(context, records.arguments, static_cast<std::size_t>(std::max<std::uint64_t>(records.RangeBytes(), records.recordBytes)))) return false;
+            return !records.countIndirect || !Graphics::IndirectRecordsPending(context, records.countAddress, 4);
+        };
+        const bool learned = known != cpuIndirectPrograms.end() && !known->second.classified && Graphics::IndirectRecordsReadOnCpu(known->second.variant) && settledRecords();
+        if (known != cpuIndirectPrograms.end() && (known->second.classified || learned)) {
             const auto& indirect = *drawParameters.indirect;
             recordQueuedLabelsBeforeRead(submission.queue);
             const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1049,7 +1056,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         const auto& result = *programResults[i];
         if (i == 0 && drawParameters.indirect) {
             indirectCpu = ClassifyIndirectDraw(result, graphics, programs.front(), localDevice, drawParameters, traceIndirect);
-            if (EmptyIndirectSkip()) CpuIndirectPrograms()[programs.front().binary.codeAddress] = {indirectCpu.has_value(), &result};
+            if (EmptyIndirectSkip()) CpuIndirectPrograms()[programs.front().binary.codeAddress] = {indirectCpu.has_value(), result.variantId};
         } else if (i == 0) {
             fold(result, drawParameters);
         }

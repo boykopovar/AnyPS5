@@ -1429,7 +1429,7 @@ void CountEmptyIndirectDraw(double readMs) {
 
 struct IndirectRecordReads {
     std::mutex mutex;
-    std::unordered_map<const ShaderRecompiler::RecompileResult*, bool> onCpu;
+    std::unordered_map<std::uint64_t, bool> onCpu;
 };
 
 IndirectRecordReads& RecordReads() {
@@ -1437,18 +1437,31 @@ IndirectRecordReads& RecordReads() {
     return *reads;
 }
 
-void NoteIndirectRecordsRead(const ShaderRecompiler::RecompileResult* program, bool onCpu) {
-    if (program == nullptr) return;
+void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu) {
+    if (variant == 0) return;
     auto& reads = RecordReads();
     std::lock_guard lock(reads.mutex);
-    reads.onCpu[program] = onCpu;
+    reads.onCpu[variant] = onCpu;
 }
 
-bool IndirectRecordsReadOnCpu(const ShaderRecompiler::RecompileResult* program) {
+bool IndirectRecordsReadOnCpu(std::uint64_t variant) {
+    if (variant == 0) return false;
     auto& reads = RecordReads();
     std::lock_guard lock(reads.mutex);
-    const auto found = reads.onCpu.find(program);
+    const auto found = reads.onCpu.find(variant);
     return found != reads.onCpu.end() && found->second;
+}
+
+bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0) return false;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{address, address + bytes}}};
+    if (StorageTexture::AnyPendingOverlaps(ranges)) return true;
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+    std::lock_guard lock(GuestMemory::GpuMutex());
+    const auto overlaps = [&](const auto& writer) { return writer->CopiedWritesOverlap(address, bytes); };
+    if (context.copiedWriters != nullptr && std::any_of(context.copiedWriters->begin(), context.copiedWriters->end(), overlaps)) return true;
+    const auto drawWriters = DrawCopiedWriters();
+    return std::any_of(drawWriters->begin(), drawWriters->end(), overlaps);
 }
 
 std::uint64_t EmptyIndirectDrawCount() {
@@ -4624,7 +4637,10 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             const auto countPath = decide(args->countAddress, 4, indirect.countImport);
             if (countPath != IndirectDrawPath::Settled) indirect.path = countPath;
         }
-        if (!shaders.empty()) NoteIndirectRecordsRead(shaders.front().program, indirect.path != IndirectDrawPath::Gpu);
+        if (!shaders.empty() && shaders.front().program != nullptr) {
+            const bool writerPending = indirect.path == IndirectDrawPath::PendingImage || indirect.path == IndirectDrawPath::PendingLabelOrCopy;
+            NoteIndirectRecordsRead(shaders.front().program->variantId, indirect.path != IndirectDrawPath::Gpu && !writerPending);
+        }
         if (indirect.path != IndirectDrawPath::Gpu) {
             // The reads wait for the producing batch through the flush hook, as the driver's
             // resolve did for every indirect dispatch before its GPU path.
