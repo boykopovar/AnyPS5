@@ -1817,7 +1817,55 @@ void volumeSlicesReuseMemo(AgcDriver::VulkanDevice& device) {
     device.WaitIdle();
 }
 
-const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 34> Scenarios{{
+void proofStampConcurrentBreaks(AgcDriver::VulkanDevice&) {
+    constexpr std::uint64_t Base = 0x40000000ull;
+    constexpr std::size_t Span = 65536u;
+    constexpr std::size_t Writers = 4u;
+    constexpr std::size_t Iterations = 10000u;
+    constexpr std::uint64_t Total = Writers * Iterations;
+    const auto stampBefore = AgcDriver::GuestMemory::ProofStamp(Base, Span);
+    const auto serialBefore = AgcDriver::GuestMemory::ProofSerial();
+    std::atomic<std::uint64_t> completed{0};
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> writers;
+    writers.reserve(Writers);
+    for (std::size_t worker = 0; worker < Writers; ++worker) {
+        writers.emplace_back([&, worker] {
+            for (std::size_t i = 0; i < Iterations; ++i) {
+                if ((i & 255u) == 0u && worker == 0u) AgcDriver::GuestMemory::BreakProofs();
+                else AgcDriver::GuestMemory::BreakProofsRange(Base, Span);
+                completed.fetch_add(1, std::memory_order_release);
+            }
+        });
+    }
+    auto prev = stampBefore;
+    for (;;) {
+        const auto s1 = AgcDriver::GuestMemory::ProofStamp(Base, Span);
+        if (s1 < prev) {
+            failed.store(true, std::memory_order_relaxed);
+            break;
+        }
+        prev = s1;
+        const auto doneBefore = completed.load(std::memory_order_acquire);
+        if (doneBefore + Writers + 1u > Total) break;
+        const auto target = doneBefore + Writers + 1u;
+        while (completed.load(std::memory_order_acquire) < target) std::this_thread::yield();
+        const auto s2 = AgcDriver::GuestMemory::ProofStamp(Base, Span);
+        if (s2 <= s1) {
+            failed.store(true, std::memory_order_relaxed);
+            break;
+        }
+        prev = s2;
+    }
+    for (auto& writer : writers) writer.join();
+    Require(!failed.load(std::memory_order_relaxed), "ProofStamp went backwards or stayed unchanged past a completed concurrent break");
+    const auto stampAfter = AgcDriver::GuestMemory::ProofStamp(Base, Span);
+    const auto serialAfter = AgcDriver::GuestMemory::ProofSerial();
+    Require(stampAfter - stampBefore == Total, "concurrent BreakProofsRange lost a slot increment");
+    Require(serialAfter - serialBefore == Total, "concurrent BreakProofsRange lost a serial increment");
+}
+
+const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 35> Scenarios{{
     {"repeated draws", repeatedDraws},
     {"volume slices reuse memo", volumeSlicesReuseMemo},
     {"CPU write", cpuWrite},
@@ -1851,7 +1899,8 @@ const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 34>
     {"depth surface created elsewhere", surfaceCreatedElsewhere},
     {"depth write on a repeated target", depthWriteOnRepeatedTarget},
     {"cached depth overlap", cachedDepthOverlap},
-    {"memo hit path", memoHitPath}
+    {"memo hit path", memoHitPath},
+    {"concurrent proof stamp breaks", proofStampConcurrentBreaks}
 }};
 
 }
