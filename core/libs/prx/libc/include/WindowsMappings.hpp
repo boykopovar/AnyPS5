@@ -487,21 +487,13 @@ public:
         return static_cast<char*>(alias) + lead;
     }
 
-    void UnmapAlias(void* alias) {
+    void UnmapAlias(void* alias) noexcept {
         if (alias == nullptr) return;
-        {
-            std::lock_guard lock(mutex);
-            if (const auto found = splitAliases.find(reinterpret_cast<std::uintptr_t>(alias)); found != splitAliases.end()) {
-                const auto error = releaseAlias(found->first, found->second);
-                splitAliases.erase(found);
-                if (error != ERROR_SUCCESS) throw std::system_error(static_cast<int>(error), std::system_category(), "unmap a run of a shared guest alias");
-                return;
-            }
+        try {
+            unmapAlias(alias);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[guest-arena] shared guest alias %p was not unmapped (%s); its address space stays reserved\n", alias, error.what());
         }
-        SYSTEM_INFO system{};
-        GetSystemInfo(&system);
-        const auto base = reinterpret_cast<std::uintptr_t>(alias) & ~(static_cast<std::uintptr_t>(system.dwAllocationGranularity) - 1);
-        if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(base), 0)) fail("unmap shared guest alias");
     }
 
     bool ProtectsItself(std::uintptr_t address, std::size_t bytes) {
@@ -1796,6 +1788,22 @@ private:
         }
         splitAliases.emplace(base, bytes);
         return reserved;
+    }
+
+    void unmapAlias(void* alias) {
+        {
+            std::lock_guard lock(mutex);
+            if (const auto found = splitAliases.find(reinterpret_cast<std::uintptr_t>(alias)); found != splitAliases.end()) {
+                const auto error = releaseAlias(found->first, found->second);
+                splitAliases.erase(found);
+                if (error != ERROR_SUCCESS) throw std::system_error(static_cast<int>(error), std::system_category(), "unmap a run of a shared guest alias");
+                return;
+            }
+        }
+        SYSTEM_INFO system{};
+        GetSystemInfo(&system);
+        const auto base = reinterpret_cast<std::uintptr_t>(alias) & ~(static_cast<std::uintptr_t>(system.dwAllocationGranularity) - 1);
+        if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(base), 0)) fail("unmap shared guest alias");
     }
 
     DWORD releaseAlias(std::uintptr_t base, std::size_t bytes) {
