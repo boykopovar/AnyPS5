@@ -3806,6 +3806,16 @@ void Recorder::KeepThroughHold(std::shared_ptr<void> object) {
     holdKept.push_back(std::move(object));
 }
 
+void Recorder::ReserveKeptThroughHold() {
+    GuestMemory::AssertGpuLockHeld("Recorder::ReserveKeptThroughHold");
+    if (const auto hold = GuestMemory::GpuHoldSerial(); hold != holdKeptSerial) {
+        holdKept.clear();
+        holdKeptSerial = hold;
+    }
+    ReserveKept(1);
+    if (holdKept.size() == holdKept.capacity()) holdKept.reserve(std::max<std::size_t>(4, 2 * holdKept.capacity()));
+}
+
 void Recorder::dropStaleHoldKept() {
     if (!holdKept.empty() && holdKeptSerial != GuestMemory::GpuHoldSerial() && GuestMemory::GpuMutex().HeldByThisThread()) holdKept.clear();
 }

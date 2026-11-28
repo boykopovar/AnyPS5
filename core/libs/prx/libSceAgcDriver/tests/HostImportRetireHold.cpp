@@ -3,6 +3,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#ifdef APS5_AGC_ALLOCATION_COUNT
+#include "AllocationCounter.hpp"
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -401,6 +404,75 @@ void BusyRetireOutlivesALaterBatch() {
     Expect(!Live(retired), "the dropped import outlived every batch of its hold");
 }
 
+void FailedRetireKeepsTheImport() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    std::size_t failed = 0;
+    std::size_t failAfter = 0;
+    for (;; ++failAfter) {
+        if (failAfter == 4096) {
+            Expect(false, "the allocation sweep over a retiring build did not end");
+            return;
+        }
+        const auto at = "failing allocation " + std::to_string(failAfter) + " of a build that retires an import";
+        Heap heap;
+        ActiveRecorder active;
+        auto& recorder = *active.recorder;
+        const auto context = mockContext();
+        const auto pinnedBefore = HostImportCounters().retiredPinnedBytes;
+        bool reached = false;
+        VkBuffer retired = VK_NULL_HANDLE;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            recorder.Keep(std::make_shared<int>(0));
+            const auto* taken = HostImportFor(context, heap.Address(), 4096);
+            Expect(taken != nullptr, at + ": the first range was not imported");
+            if (taken == nullptr) return;
+            retired = taken->buffer;
+            heap.Grow();
+            FailAllocationsAfter_nid_no_patch(failAfter);
+            try {
+                PromoteThroughBuild(context);
+                static_cast<void>(HostImportFor(context, heap.Address(RangeBytes), 4096));
+            } catch (const std::bad_alloc&) {
+            }
+            reached = !AllocationFailurePending_nid_no_patch();
+            StopAllocationFailures_nid_no_patch();
+            if (reached) {
+                ++failed;
+                Expect(Live(retired), at + ": the import was destroyed while the hold that took it can still record with it");
+            }
+            mock.submitted.clear();
+            recorder.Submit();
+            recorder.Commands();
+            recorder.Submit();
+            Expect(mock.submitted.size() == 2, at + ": the hold did not submit the batch open at the drop and a later one apart");
+            if (mock.submitted.size() != 2) return;
+            mock.signaled.at(mock.submitted[0]) = true;
+            recorder.Reap();
+            Expect(Live(retired), at + ": the import was destroyed when the batch open at the drop completed, while a later batch of the hold that took it is in flight");
+        }
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            Expect(Live(retired), at + ": the import was destroyed at the unlock of the hold that took it, while a later batch of that hold is in flight");
+            mock.signaled.at(mock.submitted[1]) = true;
+            recorder.Reap();
+            PromoteThroughBuild(context);
+            static_cast<void>(HostImportFor(context, heap.Address(RangeBytes), 4096));
+            recorder.Sync();
+        }
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            recorder.Sync();
+        }
+        Expect(!Live(retired), at + ": the import outlived every batch of the holds that could use it");
+        Expect(HostImportCounters().retiredPinnedBytes == pinnedBefore, at + ": the import's pinned bytes were still counted once it was released");
+        if (!reached) break;
+    }
+    Expect(failed != 0, "no allocation of a build that retires an import failed");
+    std::printf("a failed retirement: %zu failed allocations kept the import alive\n", failed);
+#endif
+}
+
 void RecentImportFollowsReplacement() {
     Heap heap;
     ActiveRecorder active;
@@ -582,6 +654,7 @@ int main() {
         WindowPromotionOutlivesTheHold();
         IdleRetireOutlivesTheHold();
         BusyRetireOutlivesALaterBatch();
+        FailedRetireKeepsTheImport();
         AgcDriver::Tests::RunHostImportFailureTests(mockContext(), false);
         RecentImportFollowsReplacement();
         PinnedBytesBoundTheBudget();

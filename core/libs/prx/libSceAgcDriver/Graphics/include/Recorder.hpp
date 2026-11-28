@@ -221,6 +221,7 @@ public:
     void ReserveKept(std::size_t objects);
     bool KeepWithOutstanding(const std::shared_ptr<void>& object) noexcept;
     void KeepThroughHold(std::shared_ptr<void> object);
+    void ReserveKeptThroughHold();
     void ReserveRetention(std::size_t additional);
     template<typename T>
     void Retain(const std::shared_ptr<T>& object) {
