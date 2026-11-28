@@ -662,6 +662,53 @@ void UnitChangedDuringItsPublish() {
     duringPublish = nullptr;
 }
 
+void FailedDeviceChangeParksEveryImport() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    static const auto replacementDevice = reinterpret_cast<VkDevice>(mock.next++);
+    std::size_t failed = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        if (failAfter == 4096) {
+            Expect(false, "the allocation sweep over a device change did not end");
+            return;
+        }
+        const auto at = "failing allocation " + std::to_string(failAfter) + " of a device change";
+        Heap heap;
+        Heap other;
+        const auto context = mockContext();
+        auto replacement = context;
+        replacement.device = replacementDevice;
+        bool reached = false;
+        std::array<VkBuffer, 2> old{};
+        {
+            ActiveRecorder active;
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            const auto* first = HostImportFor(context, heap.Address(), 4096);
+            const auto* second = HostImportFor(context, other.Address(), 4096);
+            Expect(first != nullptr && second != nullptr, at + ": the ranges were not imported");
+            if (first == nullptr || second == nullptr) return;
+            old = {first->buffer, second->buffer};
+            FailAllocationsAfter_nid_no_patch(failAfter);
+            try {
+                static_cast<void>(HostImportFor(replacement, heap.Address(), 4096));
+            } catch (const std::bad_alloc&) {
+            }
+            reached = !AllocationFailurePending_nid_no_patch();
+            StopAllocationFailures_nid_no_patch();
+            if (reached) ++failed;
+            static_cast<void>(HostImportFor(replacement, heap.Address(), 4096));
+            Expect(HostImportsIdentity(replacement).device == replacement.device, at + ": a lookup after the failed device change left the imports on the old device");
+            Expect(Live(old[0]) && Live(old[1]), at + ": an import of the old device was destroyed before its device was cleared");
+        }
+        ClearHostImports(context.device);
+        Expect(!Live(old[0]) && !Live(old[1]), at + ": an import of the old device was never destroyed");
+        ClearHostImports(replacement.device);
+        if (!reached) break;
+    }
+    Expect(failed != 0, "no allocation of a device change failed");
+    std::printf("a failed device change: %zu failed allocations parked every import of the old device\n", failed);
+#endif
+}
+
 void RecentImportFollowsReplacement() {
     Heap heap;
     ActiveRecorder active;
@@ -847,6 +894,7 @@ int main() {
         FailedReconcileWalksAgain();
         FailedPublishKeepsTheUnitLive();
         UnitChangedDuringItsPublish();
+        FailedDeviceChangeParksEveryImport();
         AgcDriver::Tests::RunHostImportFailureTests(mockContext(), false);
         RecentImportFollowsReplacement();
         PinnedBytesBoundTheBudget();

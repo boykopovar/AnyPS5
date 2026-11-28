@@ -2907,14 +2907,17 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
 #ifdef _WIN32
         drainSettles(state);
 #endif
+        auto* parking = state.device != VK_NULL_HANDLE && state.destroyBuffer != nullptr && state.freeMemory != nullptr && !state.imports.empty() ? &state.parked[state.device] : nullptr;
+        if (parking != nullptr) parking->reserve(parking->size() + state.imports.size());
         while (!state.imports.empty()) {
-            auto node = state.imports.extract(state.imports.begin());
-            if (state.device != VK_NULL_HANDLE && state.destroyBuffer != nullptr && state.freeMemory != nullptr) {
-                auto parked = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, std::move(node));
+            if (parking != nullptr) {
+                auto parked = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory);
+                parked->node = state.imports.extract(state.imports.begin());
                 parked->Pin();
-                state.parked[state.device].push_back(std::move(parked));
+                parking->push_back(std::move(parked));
                 continue;
             }
+            const auto node = state.imports.extract(state.imports.begin());
 #ifdef _WIN32
             GuestArena::GuestArenaUnmapAlias_nid_postfix(node.mapped().alias);
 #endif
