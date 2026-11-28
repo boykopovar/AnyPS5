@@ -138,6 +138,8 @@ struct Outcome {
     bool lostWhileHeld = false;
     bool failed = false;
     bool waited = false;
+    bool tracked = false;
+    unsigned completions = 0;
 };
 
 void ArmAllocationFailure(std::size_t allocations) {
@@ -179,6 +181,7 @@ Outcome HeldSubmit(const Graphics::Context& context, std::size_t failAfter) {
         watch = KeepSentinel(recorder);
         recorder.NotePendingWrite(HeldWrite, 256);
         RecordMarker(context, recorder, marker.buffer);
+        recorder.OnComplete([&] { ++outcome.completions; });
         recorder.HoldNextSubmit(hold.semaphore, 1);
         ArmAllocationFailure(failAfter);
         try {
@@ -187,6 +190,7 @@ Outcome HeldSubmit(const Graphics::Context& context, std::size_t failAfter) {
             outcome.threw = true;
         }
         outcome.failed = DisarmAllocationFailure();
+        outcome.tracked = recorder.InFlightBatches() == 1;
         outcome.lostWhileHeld = watch.expired();
         hold.Release();
         static_cast<void>(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device));
@@ -197,6 +201,19 @@ Outcome HeldSubmit(const Graphics::Context& context, std::size_t failAfter) {
     return outcome;
 }
 
+bool CaptureTracing() {
+    return std::getenv("APS5_CAPTURE_TRACE") != nullptr;
+}
+
+void CheckSubmitOutcome(const std::string& at, const Outcome& outcome, std::size_t& failedAfterSubmit) {
+    if (!outcome.executed && !outcome.threw) Fail(at + ": the submit neither ran the batch nor reported the failure");
+    if (!outcome.executed) return;
+    if (outcome.lostWhileHeld) Fail(at + ": the kept object was destroyed while the batch was still held on the GPU");
+    if (!outcome.tracked) Fail(at + ": the batch reached the GPU without being tracked in flight");
+    if (outcome.completions != 1) Fail(at + ": the completion of the submitted batch ran " + std::to_string(outcome.completions) + " times");
+    if (outcome.threw) ++failedAfterSubmit;
+}
+
 void SubmitSweep(const Graphics::Context& context) {
     const std::string what = "a submit of a batch held on the GPU";
 #ifdef APS5_AGC_ALLOCATION_COUNT
@@ -205,15 +222,15 @@ void SubmitSweep(const Graphics::Context& context) {
     for (std::size_t failAfter = 0;; ++failAfter) {
         Require(failAfter < 4096, what + ": the allocation sweep did not end");
         const auto outcome = HeldSubmit(context, failAfter);
-        if (!outcome.failed) break;
+        if (!outcome.failed) {
+            CheckSubmitOutcome(what + " without a failure", outcome, failedAfterSubmit);
+            break;
+        }
         ++cases;
-        const auto at = what + ", failing allocation " + std::to_string(failAfter);
-        if (outcome.executed && outcome.lostWhileHeld) Fail(at + ": the kept object was destroyed while the batch was still held on the GPU");
-        if (outcome.executed && outcome.threw) ++failedAfterSubmit;
-        if (!outcome.executed && !outcome.threw) Fail(at + ": the submit neither ran the batch nor reported the failure");
+        CheckSubmitOutcome(what + ", failing allocation " + std::to_string(failAfter), outcome, failedAfterSubmit);
     }
     if (cases == 0) Fail(what + ": the submit made no allocation to fail");
-    if (failedAfterSubmit != 0) Fail(what + ": " + std::to_string(failedAfterSubmit) + " failed allocations threw after the batch reached the GPU");
+    if (CaptureTracing() && failedAfterSubmit == 0) Fail(what + ": with capture tracing on, no failed allocation came after the batch reached the GPU");
     std::printf("%s: %zu allocations failed one at a time, %zu threw after the batch reached the GPU\n", what.c_str(), cases, failedAfterSubmit);
 #else
     const auto outcome = HeldSubmit(context, 0);
@@ -268,6 +285,7 @@ Outcome GrowingSubmit(const Graphics::Context& context, std::size_t submits, std
         watch = KeepSentinel(recorder);
         recorder.NotePendingWrite(HeldWrite, 256);
         RecordMarker(context, recorder, marker.buffer);
+        recorder.OnComplete([&] { ++outcome.completions; });
         recorder.HoldNextSubmit(hold.semaphore, 1);
         ArmAllocationFailure(failAfter);
         try {
@@ -276,6 +294,7 @@ Outcome GrowingSubmit(const Graphics::Context& context, std::size_t submits, std
             outcome.threw = true;
         }
         outcome.failed = DisarmAllocationFailure();
+        outcome.tracked = recorder.InFlightBatches() == submits;
         outcome.lostWhileHeld = watch.expired();
         earlierLost = static_cast<std::size_t>(std::count_if(earlier.begin(), earlier.end(), [](const auto& object) { return object.expired(); }));
         hold.Release();
@@ -297,6 +316,7 @@ void InFlightGrowth(const Graphics::Context& context) {
         return;
     }
     std::size_t cases = 0;
+    std::size_t failedAfterSubmit = 0;
     for (std::size_t failAfter = 0; failAfter < growth.allocations; ++failAfter) {
         std::size_t earlierLost = 0;
         const auto outcome = GrowingSubmit(context, growth.submit, failAfter, earlierLost);
@@ -306,12 +326,10 @@ void InFlightGrowth(const Graphics::Context& context) {
             continue;
         }
         ++cases;
-        if (outcome.executed && outcome.lostWhileHeld) Fail(at + ": the kept object was destroyed while the batch was still held on the GPU");
-        if (outcome.executed && outcome.threw) Fail(at + ": the submit threw after the batch reached the GPU");
-        if (!outcome.executed && !outcome.threw) Fail(at + ": the submit neither ran the batch nor reported the failure");
+        CheckSubmitOutcome(at, outcome, failedAfterSubmit);
         if (earlierLost != 0) Fail(at + ": " + std::to_string(earlierLost) + " objects kept by earlier held batches were destroyed");
     }
-    std::printf("%s: submit %zu grew the list with %zu allocations, each failed in turn\n", what.c_str(), growth.submit, cases);
+    std::printf("%s: submit %zu grew the list with %zu allocations, each failed in turn, %zu after the batch reached the GPU\n", what.c_str(), growth.submit, cases, failedAfterSubmit);
 #else
     static_cast<void>(context);
     std::printf("%s: skipped, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
@@ -1118,10 +1136,11 @@ int main(int argc, char** argv) {
         bool ran = false;
         SetBatchFences(false);
         const auto probed = Probed(context);
-        if (part == "submit") {
+        if (part == "submit" || part == "capture") {
             ran = true;
+            Require(CaptureTracing() == (part == "capture"), "only the capture part runs with APS5_CAPTURE_TRACE set");
             Timed("submit sweep", [&] { SubmitSweep(context); });
-            Timed("in-flight growth", [&] { InFlightGrowth(context); });
+            if (part == "submit") Timed("in-flight growth", [&] { InFlightGrowth(context); });
         }
         if (part == "finish") {
             ran = true;
