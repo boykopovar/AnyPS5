@@ -586,6 +586,30 @@ int UnlinkNamedFile(const char* path) {
     ::CloseHandle(objectHandle);
     return Fail(NamedGuestError(EEXIST));
 }
+int UnlinkNamedPhysFile(const char* path) {
+  int validationError = 0;
+  const auto hostName = NamedPhysHostName(path, validationError);
+  if (validationError != 0) return Fail(NamedGuestError(validationError) ? NamedGuestError(validationError) : GuestInvalid);
+  HostShmLock namespaceLock;
+  if (namespaceLock.Error() != 0) {
+    errno = namespaceLock.Error();
+    if (const int guest = NamedGuestError(errno)) return Fail(guest);
+    throw std::runtime_error("physhm_unlink: locking the host shared-memory namespace failed, errno=" + std::to_string(errno));
+  }
+#ifdef _WIN32
+  const auto objectPath = WindowsNamedObjectPath(hostName);
+  if (::DeleteFileW(objectPath.c_str())) return 0;
+  const DWORD nativeError = ::GetLastError();
+  if (nativeError == ERROR_FILE_NOT_FOUND) return Fail(NamedGuestError(ENOENT));
+  if (const int guest = WindowsNamedError(nativeError)) return Fail(NamedGuestError(guest));
+  throw std::runtime_error("physhm_unlink: unlinking the host named object failed, errno=" + std::to_string(nativeError));
+#else
+  if (UnlinkHostNamedObject(hostName) == 0) return 0;
+  const int error = errno;
+  if (const int guest = NamedGuestError(error)) return Fail(guest);
+  throw std::runtime_error("physhm_unlink: unlinking the host named object failed, errno=" + std::to_string(error));
+#endif
+}
 
 int SetSharedMemoryModeInternal(int descriptor, int mode) {
     if (!IsHostSharedMemoryDescriptor(descriptor)) return -2;
