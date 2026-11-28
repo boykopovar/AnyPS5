@@ -210,6 +210,7 @@ private:
     VkFormat depthFormat = VK_FORMAT_UNDEFINED;
     VkFormat blockFormat = VK_FORMAT_UNDEFINED;
     bool repackCopy = false;
+    TextureRepack copyRepack = TextureRepack::Float10_11_11;
     std::uint32_t copyWidth = 0, copyHeight = 0, copyLevels = 0, copyLayers = 0, copyElementBytes = 0;
     std::uint32_t copyTexelsPerElement = 4;
 };
@@ -373,6 +374,7 @@ public:
     static void StoreReadbackBeforeLabel(const char* reason, VkDevice device = VK_NULL_HANDLE);
     static std::size_t StoreDrawnLinear(const char* reason);
     static void NoteFlip();
+    static std::uint64_t FlipSerial();
     static std::size_t StoreDrawnLinearTouching(const char* reason, const std::function<bool(std::uint64_t, std::uint64_t)>& touches, bool all);
     static bool AnyPending();
     static void FlushDumpSelected(const char* reason);
@@ -425,6 +427,7 @@ public:
         bool checked = false;
     };
     static constexpr std::uint64_t DeadImagePresents = 2;
+    static constexpr std::uint64_t CapIdlePresents = 120;
     static void ClassifyAccess(std::uint64_t address, std::size_t bytes, AccessClassification& out);
     // The flush hook's skip (C4, Recorder.cpp FlushForAccess): whether every image FlushPending
     // would store for the access keeps every 64 KiB block of it (the keep rule of writeBackLayers:
@@ -499,6 +502,7 @@ public:
     static bool OrderedFlushArmedForTest();
     // A consumer found the image current and used it (Refresh, the fast revalidation).
     void NoteProved() const;
+    std::uint64_t ProvedPresent() const { return provedPresent.load(std::memory_order_relaxed); }
     void NoteUsed() const {
         if (!usedUnlisted.load(std::memory_order_relaxed)) usedUnlisted.store(true, std::memory_order_relaxed);
     }
@@ -694,6 +698,8 @@ private:
     // APS5_BLOCK_WRITEBACK_EACH=1 stores the touched units only).
     void writeBack(std::uint64_t address, std::size_t bytes);
     void writeBackLayers(const std::vector<bool>& layers);
+    void noteGpuWrite(std::uint32_t first, std::uint32_t count);
+    void keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer);
     void releaseReadTraps(bool sharingPages);
     void storeTrappedOverlaps(const char* reason);
     bool unchangedSinceBaseline(std::uint64_t from, std::uint64_t to) const;
@@ -958,6 +964,9 @@ private:
     std::uint64_t trackedLayerBytes = 0;
     std::vector<std::uint64_t> layerGeneration;
     std::vector<std::uint64_t> layerPendingSince;
+    std::vector<std::uint64_t> gpuWrittenAt;
+    std::vector<std::byte> pendingSnapshot;
+    std::vector<bool> pendingSnapshotHeld;
     std::vector<std::uint64_t> completionKept;
     UnitFlags layerPending;
     std::vector<bool> layerBehind;
