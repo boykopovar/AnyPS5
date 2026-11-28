@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include <array>
@@ -5,6 +6,14 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+
+namespace AgcDriver::DriverDetail {
+struct DriverTestAccess {
+    static std::shared_ptr<DispatchVariant> PatchBufferWords(const DispatchVariant& variant, std::span<const std::pair<std::uint32_t, std::uint32_t>> live) {
+        return Driver::patchBufferWords(variant, live);
+    }
+};
+}
 
 namespace {
 
@@ -50,6 +59,30 @@ void CheckRange(std::uint64_t bufferAddress, std::uint32_t stride, std::uint32_t
     Check(unknown.dataPositions.empty(), "buffer relocation accepted an unknown buffer range");
 }
 
+void CheckBothDescriptorWordsArePatched() {
+    using namespace ShaderRecompiler;
+    using namespace AgcDriver::DriverDetail;
+    auto compiled = std::make_shared<RecompileResult>();
+    DescriptorBinding buffers;
+    buffers.role = DescriptorRole::GuestBuffers;
+    buffers.guestDescriptor = {0x00004000u, 0x00010010u, 0x00000040u, 0x31016facu};
+    compiled->bindings.push_back(buffers);
+    DispatchVariant variant;
+    variant.compiled = compiled;
+    variant.words = {0x00004000u, 0x00010010u};
+    variant.dataPositions = {0u, 1u};
+    variant.bufferWordBuffers = {
+        {{0u, 0u, 0x00004000u, false}},
+        {{0u, 1u, 0x00010010u, true}},
+    };
+    const std::array live{std::pair<std::uint32_t, std::uint32_t>{0u, 0x00008000u}, std::pair<std::uint32_t, std::uint32_t>{1u, 0x00020010u}};
+    const auto patched = DriverTestAccess::PatchBufferWords(variant, live);
+    Check(patched != nullptr, "both-word buffer relocation was refused");
+    Check(patched->compiled->bindings[0].guestDescriptor[0] == 0x00008000u, "the low descriptor word did not take the new base");
+    Check(patched->compiled->bindings[0].guestDescriptor[1] == 0x00020010u, "the high descriptor word did not take the new base");
+    Check(patched->words[0] == 0x00008000u && patched->words[1] == 0x00020010u, "the staged table words do not match the patched descriptors");
+}
+
 }
 
 int main() {
@@ -65,6 +98,7 @@ int main() {
         CheckRange(base, 16u, 4u, base - 16u, true);
         CheckRange(base, 0u, 64u, 0x200004000ull, true);
         CheckRange(base, 0x3fffu, 0xffffffffu, base + 0x100000000ull, false);
+        CheckBothDescriptorWordsArePatched();
         std::cout << "Buffer base tagging preserves captured byte/strided buffers and 48-bit ranges\n";
         return 0;
     } catch (const std::exception& error) {
