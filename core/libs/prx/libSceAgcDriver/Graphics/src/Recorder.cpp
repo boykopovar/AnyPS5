@@ -217,15 +217,17 @@ constexpr std::uint32_t SampleDumpPushBytes = 40;
 std::atomic<std::uint64_t> dumpsQueued{0}, dumpsQueuedInPass{0}, dumpsAtOnce{0}, segmentsClosed{0}, dumpFolds{0}, capacityFolds{0};
 
 struct SamplePoolCache {
+    static constexpr std::size_t Capacity = 256;
+    SamplePoolCache(VkDevice device, PFN_vkDestroyQueryPool destroy) : device(device), destroy(destroy) { free.reserve(Capacity); }
     VkDevice device;
     PFN_vkDestroyQueryPool destroy;
     AgcDriver::Mutex mutex;
     std::vector<VkQueryPool> free;
     bool closed = false;
-    void put(VkQueryPool pool) {
+    void put(VkQueryPool pool) noexcept {
         {
             std::lock_guard lock(mutex);
-            if (!closed && free.size() < 256) {
+            if (!closed && free.size() < Capacity) {
                 free.push_back(pool);
                 return;
             }
@@ -3163,9 +3165,7 @@ void Recorder::RecordUncounted(const std::function<void(CommandState&)>& record)
 void Recorder::takeSegmentPool(Batch& batch) {
     auto cache = std::static_pointer_cast<SamplePoolCache>(segmentPools);
     if (cache == nullptr) {
-        cache = std::make_shared<SamplePoolCache>();
-        cache->device = context.device;
-        cache->destroy = context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool");
+        cache = std::make_shared<SamplePoolCache>(context.device, context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool"));
         segmentPools = cache;
     }
     if (batch.segmentPool != nullptr) batch.kept.push_back(std::move(batch.segmentPool));
@@ -3567,9 +3567,7 @@ bool Recorder::RecordBoundChangedCopy(VkCommandBuffer commands, BoundWords resul
 void Recorder::beginSamples(Batch& batch) {
     auto cache = std::static_pointer_cast<SamplePoolCache>(samplePools);
     if (sampleCounterState > 0 && cache == nullptr) {
-        cache = std::make_shared<SamplePoolCache>();
-        cache->device = context.device;
-        cache->destroy = context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool");
+        cache = std::make_shared<SamplePoolCache>(context.device, context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool"));
         samplePools = cache;
     }
     batch.samples = sampleCounterState > 0 ? cache->take() : VK_NULL_HANDLE;

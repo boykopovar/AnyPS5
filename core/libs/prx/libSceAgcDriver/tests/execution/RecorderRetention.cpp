@@ -29,6 +29,7 @@
 namespace AgcDriver::Graphics {
 
 struct RecorderTestAccess {
+    static bool SegmentMode(const Recorder& recorder) { return recorder.segmentMode(); }
     static void DestroyParkedChain(std::size_t length) {
         auto head = std::make_unique<Recorder::Batch>();
         for (std::size_t index = 1; index < length; ++index) {
@@ -932,6 +933,48 @@ void SampleReadFailure(const Graphics::Context& probed) {
     std::printf("%s: the batch finished with its completion, the samples were reported lost\n", what.c_str());
 }
 
+void SampleSweep(const Graphics::Context& context, bool segments) {
+    const std::string what = segments ? "a sync finishing a batch with an occlusion segment pool" : "a sync finishing a batch counting occlusion samples";
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    const auto counted = segments ? context : WithoutDeviceAddresses(context);
+    std::size_t cases = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        Require(failAfter < 4096, what + ": the allocation sweep did not end");
+        const auto at = what + ", failing allocation " + std::to_string(failAfter);
+        unsigned completions = 0;
+        bool failed = false;
+        {
+            Graphics::Recorder recorder(counted, true);
+            recorder.Activate();
+            recorder.CountSamples();
+            if (Graphics::RecorderTestAccess::SegmentMode(recorder) != segments) {
+                std::printf("%s: skipped, the device %s occlusion segments\n", what.c_str(), segments ? "has no" : "only takes");
+                return;
+            }
+            if (segments) recorder.PrepareSampleSlot();
+            else recorder.OpenBatch();
+            recorder.OnComplete([&] { ++completions; });
+            recorder.Submit();
+            ArmAllocationFailure(failAfter);
+            try {
+                recorder.Sync();
+            } catch (const std::exception&) {
+            }
+            failed = DisarmAllocationFailure();
+            Drain(recorder, at);
+        }
+        if (completions != 1) Fail(at + ": the completion ran " + std::to_string(completions) + " times");
+        if (!failed) break;
+        ++cases;
+    }
+    if (cases == 0) Fail(what + ": the sync made no allocation to fail");
+    std::printf("%s: %zu allocations failed one at a time without ending the process\n", what.c_str(), cases);
+#else
+    static_cast<void>(context);
+    std::printf("%s: skipped, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
+#endif
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -982,6 +1025,11 @@ int main(int argc, char** argv) {
         if (part == "flipread") {
             ran = true;
             Timed("flip read sweep", [&] { FlipReadSweep(context); });
+        }
+        if (part == "samples") {
+            ran = true;
+            Timed("sample sweep", [&] { SampleSweep(context, false); });
+            Timed("segment sweep", [&] { SampleSweep(context, true); });
         }
         if (!ran) Fail("no test part is named " + part);
         for (const auto& failure : failures) std::cerr << failure << '\n';
