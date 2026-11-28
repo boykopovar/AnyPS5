@@ -136,6 +136,14 @@ bool SignalBlocked(ThreadSignals& self, int guest) {
     return (self.blocked[SignalWord(guest)].load() & SignalBit(guest)) != 0 || HeldByHandler(self, guest);
 }
 bool SignalBlocked(int guest) { return SignalBlocked(CurrentSignals(), guest); }
+// Delivers a raise HoldRaisedException or HoldBlockedDelivery held for this thread once its mask no
+// longer blocks the signal: after a mask change, sigsuspend and the end of a handler whose mask held it.
+bool DeliverHeldRaise(ThreadSignals& self) {
+    const int raised = self.raised.load();
+    if (raised == 0 || SignalBlocked(self, raised) || self.raised.exchange(0) == 0) return false;
+    DeliverHeldException(raised);
+    return true;
+}
 
 struct SignalThreads {
     std::mutex lock;
@@ -378,6 +386,7 @@ auto HoldDuring(int guest, int flags, Call&& call) {
         target.fetch_and(~(replaced[word] & ~before[word]));
         target.fetch_or(replaced[word] & before[word]);
     }
+    DeliverHeldRaise(self);
     return returned;
 }
 
@@ -971,11 +980,7 @@ int ChangeBlockedMask(int how, const GuestSignalSet* set, GuestSignalSet* previo
     const bool faulted = guestPrevious != nullptr && !GuestCopyOut_nid_no_patch(guestPrevious, previousSet, sizeof(*previousSet));
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (DeliverUnblockedPending() && caught != nullptr) *caught = true;
-    const int raised = self.raised.load();
-    if (raised != 0 && !SignalBlocked(self, raised) && self.raised.exchange(0) != 0) {
-        DeliverHeldException(raised);
-        if (caught != nullptr) *caught = true;
-    }
+    if (DeliverHeldRaise(self) && caught != nullptr) *caught = true;
     if (faulted) { *__error_nid_postfix() = 14; return -1; }
     return 0;
 }
@@ -1225,9 +1230,7 @@ int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
     }
     std::optional<GuestSignalSet> contextMask;
     try {
-        const int raised = self.raised.load();
-        if (raised != 0 && !SignalBlocked(self, raised) && self.raised.exchange(0) != 0) DeliverHeldException(raised);
-        else WaitForDeliverableSignal(&interrupted, &contextMask);
+        if (!DeliverHeldRaise(self)) WaitForDeliverableSignal(&interrupted, &contextMask);
     } catch (...) {
         std::lock_guard lock(registration);
         for (int word = 0; word < 4; ++word) self.blocked[word].store(previous.bits[word]);

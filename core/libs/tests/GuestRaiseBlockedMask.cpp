@@ -7,6 +7,8 @@
 #include <thread>
 
 static constexpr int SigUsr1 = 30;
+static constexpr int SigUsr2 = 31;
+static constexpr int SaRestart = 0x2;
 static constexpr int SigBlock = 1;
 static constexpr int SigUnblock = 2;
 static constexpr GuestSignalSet Usr1Set{{1u << (SigUsr1 - 1), 0, 0, 0}};
@@ -63,6 +65,21 @@ static void* APS5_VABI Worker(void*) {
     return nullptr;
 }
 
+// A thread that never changes its mask holds SIGUSR1 only while a SIGUSR2 handler whose mask has it
+// runs: a raise in that window waits for the handler to return and then runs on that thread.
+static void APS5_VABI HoldingHandler(int) {
+    step.store(10);
+    WaitStep(11);
+    SpinBlocked(4, "a raise reached a thread whose running handler's mask blocks the signal");
+}
+
+static void* APS5_VABI HandlerWorker(void*) {
+    Require(raise_nid_postfix(SigUsr2) == 0, "raising SIGUSR2 on the handler worker failed");
+    Require(deliveries.load() == 5, "the raise held by a handler's mask was not delivered when the handler returned");
+    Require(deliveredOn.load() == scePthreadSelf(), "the raise held by a handler's mask ran on another thread");
+    return nullptr;
+}
+
 int main() {
     std::atomic<bool> done{false};
     std::thread watchdog([&done] {
@@ -90,6 +107,14 @@ int main() {
     Require(sceKernelRaiseException(worker, SigUsr1) == 0, "raising at a thread that blocks the signal before sigsuspend failed");
     step.store(8);
     Require(scePthreadJoin(worker, nullptr) == 0, "joining the worker failed");
+    const GuestSigaction holding{reinterpret_cast<std::uintptr_t>(&HoldingHandler), SaRestart, {{1u << (SigUsr1 - 1), 0, 0, 0}}};
+    Require(sigaction_nid_postfix(SigUsr2, &holding, nullptr) == 0, "installing the SIGUSR2 handler failed");
+    Pthread handlerWorker = nullptr;
+    Require(scePthreadCreate(&handlerWorker, nullptr, HandlerWorker, nullptr, "holding") == 0, "creating the handler worker failed");
+    WaitStep(10);
+    Require(sceKernelRaiseException(handlerWorker, SigUsr1) == 0, "raising at a thread in a handler that blocks the signal failed");
+    step.store(11);
+    Require(scePthreadJoin(handlerWorker, nullptr) == 0, "joining the handler worker failed");
     Require(sceKernelRemoveExceptionHandler(SigUsr1) == 0, "removing the handler failed");
     std::printf("%d raises delivered\n", deliveries.load());
     done.store(true);
