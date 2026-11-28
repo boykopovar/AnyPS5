@@ -1626,7 +1626,7 @@ void CachedStorageFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* pla
     AgcDriver::Graphics::ClearDepthSurfaces(context.device);
 }
 
-std::vector<std::uint32_t> ReadStorageImage(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::StorageTexture& texture, VkExtent2D extent) {
+std::vector<std::uint32_t> ReadStorageImage(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::StorageTexture& texture, VkExtent2D extent, std::uint32_t layer = 0) {
     device.WaitIdle();
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -1642,7 +1642,7 @@ std::vector<std::uint32_t> ReadStorageImage(AgcDriver::VulkanDevice& device, con
         before.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
         VkBufferImageCopy region{};
-        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1};
         region.imageExtent = {extent.width, extent.height, 1};
         context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, texture.Image(), VK_IMAGE_LAYOUT_GENERAL, readback.Handle(), 1, &region);
         VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1876,6 +1876,109 @@ void BorrowedUnitFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plan
     owner.reset();
 }
 
+void LayerTransitionFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
+    const std::string what = "a linear two-layer 128x128 R32F array image with results 0.125 pending in layer 0, uploaded on the device through a linear buffer and a recorded copy, whose refresh of a CPU write to layer 1 failed, refreshed again";
+    constexpr VkExtent2D extent{128, 128};
+    auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    context.singlePassStorage = false;
+    for (std::uint32_t layer = 0; layer < 2u; ++layer) FillPlane(plane + layer * PlaneBytes, 0.25f);
+    AgcDriver::Graphics::GuestTextureResource resource{};
+    resource.baseAddress = Address(plane);
+    resource.width = extent.width;
+    resource.height = extent.height;
+    resource.depthOrLastArray = 1;
+    resource.mipCount = 1;
+    resource.allocatedMipCount = 1;
+    resource.tileMode = AgcDriver::Graphics::TextureTileMode::kLinear;
+    resource.dimension = AgcDriver::Graphics::TextureDimension::k2DArray;
+    resource.format = Format32Float;
+    resource.dstSelX = 4;
+    resource.dstSelY = 5;
+    resource.dstSelZ = 6;
+    resource.dstSelW = 7;
+    std::shared_ptr<AgcDriver::Graphics::StorageTexture> texture;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        Require(recorder != nullptr && recorder->Device() == context.device, what + ": no recorder is active on the device");
+        texture = AgcDriver::Graphics::StorageTexture::Create(context, *context.detiler, resource, 0);
+        Require(!texture->BlockUnits() && texture->TrackedUnits() == 2u, what + ": the image is not tracked as two layers");
+    }
+    const auto storeResults = [&] {
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            WriteStorageRect(device, *texture, extent, 0.125f);
+            texture->MarkSliceDirty(0, 1);
+        }
+        device.WaitIdle();
+    };
+    storeResults();
+    const auto refresh = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        static_cast<void>(texture->Refresh());
+    };
+    const auto requireLayers = [&](float depth, const std::string& at) {
+        const auto pending = ReadStorageImage(device, *texture, extent, 0);
+        const auto written = ReadStorageImage(device, *texture, extent, 1);
+        const auto result = std::bit_cast<std::uint32_t>(0.125f);
+        const auto bits = std::bit_cast<std::uint32_t>(depth);
+        const auto wrongPending = static_cast<std::size_t>(std::count_if(pending.begin(), pending.end(), [result](std::uint32_t texel) { return texel != result; }));
+        const auto wrongWritten = static_cast<std::size_t>(std::count_if(written.begin(), written.end(), [bits](std::uint32_t texel) { return texel != bits; }));
+        if (wrongPending != 0u) failures.push_back(at + ", read back from the image: " + std::to_string(wrongPending) + " texels of layer 0 do not hold its results 0.125");
+        if (wrongWritten != 0u) failures.push_back(at + ", read back from the image: " + std::to_string(wrongWritten) + " texels of layer 1 do not hold the CPU's last depth " + std::to_string(depth));
+    };
+    FillPlane(plane + PlaneBytes, 0.5f);
+    bool imported = false;
+    bool recorded = false;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        static_cast<void>(texture->Refresh());
+        imported = AgcDriver::Graphics::ExistingHostImportFor(context, Address(plane), 2u * PlaneBytes) != nullptr;
+        const auto read = AgcDriver::Graphics::Recorder::Active()->DescribePendingRead(Address(plane) + PlaneBytes, PlaneBytes);
+        recorded = read.has_value() && read->open && read->kind == AgcDriver::Graphics::Recorder::ReadKind::StorageUpload;
+    }
+    if (!imported || !AgcDriver::Graphics::Recorder::ReadTracking()) {
+        skipped.push_back(what + ": " + (imported ? "read tracking is off (APS5_COPY_READ_TRACKING=0), so the recorded upload cannot be told apart" : "no host import covers the array (APS5_NO_HOST_IMPORT, APS5_HOST_IMPORT_MIB or an import the device refused), so the refresh uploads through the CPU"));
+        device.WaitIdle();
+        texture.reset();
+        return;
+    }
+    Require(recorded, what + ": the refresh of layer 1 over a host import did not record the import upload into the open batch");
+    Require(texture->AnyLayerPending(), what + ": layer 0 is not pending after the refresh of layer 1");
+    requireLayers(0.5f, what + ", before any failure");
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    std::size_t aborted = 0;
+    std::size_t partial = 0;
+    std::size_t failAfter = 0;
+    for (;; ++failAfter) {
+        Require(failAfter < 4096u, what + ": the allocation sweep did not end");
+        const float depth = failAfter % 2u == 0u ? 0.75f : 0.5f;
+        const auto at = what + ", failing from allocation " + std::to_string(failAfter);
+        if (!texture->AnyLayerPending()) storeResults();
+        FillPlane(plane + PlaneBytes, depth);
+        bool failed = false;
+        const auto counted = AllocationsUpTo(failAfter, refresh, failed);
+        aborted += failed;
+        partial += failed && texture->AnyLayerPending();
+        try {
+            refresh();
+        } catch (const std::exception& error) {
+            failures.push_back(at + ": the refresh again threw: " + error.what());
+            break;
+        }
+        requireLayers(depth, at);
+        if (counted < failAfter) break;
+    }
+    if (aborted == 0u) failures.push_back(what + ": no failed allocation left the refresh");
+    if (partial == 0u) failures.push_back(what + ": no failed refresh left layer 0 pending, so no refresh again replaced layer 1 alone");
+    std::printf("%s: %zu of %zu refreshes aborted, layer 0 still pending after %zu\n", what.c_str(), aborted, failAfter + 1u, partial);
+#else
+    skipped.push_back(what + ", failing at each allocation: the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds");
+#endif
+    device.WaitIdle();
+    texture.reset();
+}
+
 int Report() {
     if (!failures.empty()) {
         std::string text;
@@ -1926,6 +2029,8 @@ int main(int argc, char** argv) {
                 PendingUnitFailureCase(*device, block.Plane(4));
             } else if (part == "borrow") {
                 BorrowedUnitFailureCase(*device, block.Plane(0));
+            } else if (part == "layers") {
+                LayerTransitionFailureCase(*device, block.Plane(0));
             } else {
                 failures.push_back("no test part is named " + part);
             }
