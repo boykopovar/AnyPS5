@@ -15,6 +15,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ReferenceStorage.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -1264,7 +1265,10 @@ bool Recorder::FlushDrawIndices(Recorder* recorder, std::uint64_t address, std::
     if (recorder == nullptr || bytes == 0 || GuestMemory::GpuMutex().DepthOnThisThread() != 1 || InCompletion() || Active() != recorder) return true;
     if (recorder->timeline == VK_NULL_HANDLE || HookLockedWait() || GuestMemory::CurrentFlushHook() != &FlushForAccess || !recorder->PendingWriteOverlaps(address, bytes)) return true;
     PerformanceTimer timing("Graphics.Draw.index_wait");
-    return flushForAccess(address, bytes, recorder, deviceCurrent);
+    const auto hold = GuestMemory::GpuHoldSerial();
+    if (!flushForAccess(address, bytes, recorder, deviceCurrent)) return false;
+    if (GuestMemory::GpuHoldSerial() != hold) RequireNoMultisampleTarget(address, bytes, "an index buffer read", DepthReadCause::Reuse);
+    return true;
 }
 
 static bool CheckpointMarkersEnabled() {

@@ -801,7 +801,7 @@ bool drawIndexFlushTests(const Device& device) {
     DrawIndexWaitProbe::nativeResolve = context.deviceProc;
     context.deviceProc = DrawIndexWaitProbe::resolve;
     std::lock_guard gpu(GpuMutex());
-    auto data = std::make_shared<Buffer>(context, sizeof(std::uint32_t) * 2, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    auto data = std::make_shared<Buffer>(context, 65536u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     const auto address = reinterpret_cast<std::uint64_t>(data->Bytes().data());
     constexpr auto bytes = sizeof(std::uint32_t);
     auto recorder = std::make_unique<Recorder>(context, true);
@@ -867,6 +867,25 @@ bool drawIndexFlushTests(const Device& device) {
         recorder->Submit();
     }), "the index flush aborted with the same recorder active");
     Require(!recorder->PendingWriteOverlaps(address, bytes) && read() == 3, "the index flush missed a GPU write recorded during the unlocked wait");
+
+    {
+        ColorTarget target{};
+        target.extent = {128, 128};
+        target.samples = 1;
+        target.coverageSamples = 4;
+        target.fmaskAddress = address;
+        RequireNoMultisampleTarget(address, bytes, "an index buffer read", DepthReadCause::Reuse);
+        write(0);
+        bool rejected = false;
+        try {
+            interleaveWait([&] { GuardOneFragmentFmask(context, target); });
+        } catch (const std::runtime_error& error) {
+            const std::string_view message = error.what();
+            rejected = message.find("an index buffer read") != std::string_view::npos && message.find("FMASK") != std::string_view::npos;
+        }
+        ClearMultisampleTargets(context.device);
+        Require(rejected && GpuMutex().DepthOnThisThread() == 1, "the relocked draw index flush missed a new multisample target guard");
+    }
 
     bool deviceCurrent = true;
     std::uint32_t deviceCheckDepth = 0;
