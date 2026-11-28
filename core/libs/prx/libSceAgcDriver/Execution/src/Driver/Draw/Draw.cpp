@@ -327,8 +327,13 @@ void FinishLeaseWritesBeforeRead() {
 
 struct CpuIndirectProgramsStorage {};
 
-std::unordered_map<std::uint64_t, bool>& CpuIndirectPrograms() {
-    return HostThreadLocal<std::unordered_map<std::uint64_t, bool>, CpuIndirectProgramsStorage>();
+struct CpuIndirectProgram {
+    bool classified = false;
+    const ShaderRecompiler::RecompileResult* program = nullptr;
+};
+
+std::unordered_map<std::uint64_t, CpuIndirectProgram>& CpuIndirectPrograms() {
+    return HostThreadLocal<std::unordered_map<std::uint64_t, CpuIndirectProgram>, CpuIndirectProgramsStorage>();
 }
 
 }
@@ -564,7 +569,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     const auto recordDraws = [&](const Pm4::DrawArguments& arguments) { return arguments.count != 0 && arguments.instances != 0 && (!drawParameters.indexed || !drawParameters.indirect->indexLimitKnown || arguments.firstVertexOrIndex < drawParameters.indexCount); };
     if (emptyIndirectSkip && drawParameters.indirect && !programs.empty()) {
         const auto known = cpuIndirectPrograms.find(programs.front().binary.codeAddress);
-        if (known != cpuIndirectPrograms.end() && known->second) {
+        if (known != cpuIndirectPrograms.end() && (known->second.classified || Graphics::IndirectRecordsReadOnCpu(known->second.program))) {
             const auto& indirect = *drawParameters.indirect;
             recordQueuedLabelsBeforeRead(submission.queue);
             const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1044,7 +1049,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         const auto& result = *programResults[i];
         if (i == 0 && drawParameters.indirect) {
             indirectCpu = ClassifyIndirectDraw(result, graphics, programs.front(), localDevice, drawParameters, traceIndirect);
-            if (EmptyIndirectSkip()) CpuIndirectPrograms()[programs.front().binary.codeAddress] = indirectCpu.has_value() || Graphics::IndirectRecordsReadOnCpu(&result);
+            if (EmptyIndirectSkip()) CpuIndirectPrograms()[programs.front().binary.codeAddress] = {indirectCpu.has_value(), &result};
         } else if (i == 0) {
             fold(result, drawParameters);
         }

@@ -210,12 +210,17 @@ void EmptyIndirectDrawsAfterAMemoryPathReadSkipTheirStages() {
     const auto disabled = AgcDriver::Graphics::IndirectDrawCounts()[static_cast<std::size_t>(Path::Disabled)] - paths[static_cast<std::size_t>(Path::Disabled)];
     Require(disabled == 1 && WrittenPixels(0) == Width * Height, "the first indirect draw did not read its record on the CPU under APS5_NO_GPU_INDIRECT_DRAW and draw its triangle (" + std::to_string(disabled) + " CPU reads, " + std::to_string(WrittenPixels(0)) + " pixels)");
     const auto empty = AgcDriver::Graphics::EmptyIndirectDrawCount();
-    Submit({1, 2, 3});
-    const auto skipped = AgcDriver::Graphics::EmptyIndirectDrawCount() - empty;
+    Submit({1});
+    const auto afterNoInstances = AgcDriver::Graphics::EmptyIndirectDrawCount();
+    Require(afterNoInstances - empty == 1, "the first empty indirect draw after a draw whose records the memory-state decision read on the CPU was skipped before its stages " + std::to_string(afterNoInstances - empty) + " times, expected once");
     Require(WrittenPixels(1) == 0, "the indirect draw whose record has no instances wrote " + std::to_string(WrittenPixels(1)) + " pixels, expected none");
+    Submit({2});
+    const auto afterNoVertices = AgcDriver::Graphics::EmptyIndirectDrawCount();
+    Require(afterNoVertices - afterNoInstances == 1, "the second empty indirect draw was skipped before its stages " + std::to_string(afterNoVertices - afterNoInstances) + " times, expected once");
     Require(WrittenPixels(2) == 0, "the indirect draw whose record has no vertices wrote " + std::to_string(WrittenPixels(2)) + " pixels, expected none");
+    Submit({3});
+    Require(AgcDriver::Graphics::EmptyIndirectDrawCount() == afterNoVertices, "the indirect draw whose record draws was skipped as empty");
     Require(WrittenPixels(3) == Width * Height, "the indirect draw after the empty ones wrote " + std::to_string(WrittenPixels(3)) + " of " + std::to_string(Width * Height) + " pixels");
-    Require(skipped >= 1, "none of the empty indirect draws of a program whose records were read on the CPU by the memory-state decision was skipped before its stages were built");
 }
 
 }
