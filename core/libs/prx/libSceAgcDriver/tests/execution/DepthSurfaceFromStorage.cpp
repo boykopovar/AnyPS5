@@ -1400,6 +1400,96 @@ void SyncFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
     AgcDriver::Graphics::ClearDepthSurfaces(context.device);
 }
 
+void PendingMirrorSyncFailureCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane) {
+    const std::string what = "a mirrored 192x136 D32 depth surface with GPU depth 0.25 pending in unit 0 of its mirror, whose sync of a CPU write to unit 3 failed, bound again";
+    if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(Address(plane), 4u * PlaneBytes)) {
+        skipped.push_back(what + ": the plane is not write-watched here");
+        return;
+    }
+    constexpr std::uint32_t writtenUnit = 3;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto surface = Plane(plane, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle());
+    const auto target = Target(surface, PatternExtent);
+    for (std::uint32_t block = 0; block < 4u; ++block) FillPlane(plane + block * PlaneBytes, 0.75f);
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, surface, {.depthTest = true, .depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f}, PatternExtent, PatternPixels), PatternTexels, what + ": the draw writing depth 0.25");
+    flushFaultArmed = true;
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(FaultWhenFlushSelected);
+    bool threw = false;
+    try {
+        static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(plane), PlaneBytes));
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("injected flush fault") != std::string::npos;
+    }
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(nullptr);
+    Require(!flushFaultArmed && threw, what + ": the store of unit 0 did not fail once its flush selected the mirror");
+    Require(AgcDriver::Graphics::StorageTexture::FindPending(Address(plane), PlaneBytes) != nullptr, what + ": unit 0 is not pending in the mirror after its failed store");
+    const auto bind = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::Graphics::DepthSurfaceView(context, target);
+    };
+    const auto requireDepth = [&](float depth, const std::string& at) {
+        try {
+            bind();
+        } catch (const std::exception& error) {
+            failures.push_back(at + ": the bind again threw: " + error.what());
+            return;
+        }
+        const auto texels = ReadDepthImage(device, target);
+        const auto written = std::bit_cast<std::uint32_t>(depth);
+        const auto drawn = std::bit_cast<std::uint32_t>(0.25f);
+        std::size_t wrongWritten = 0;
+        std::size_t wrongDrawn = 0;
+        for (std::uint32_t y = 0; y < PatternExtent.height; ++y) {
+            for (std::uint32_t x = 0; x < PatternExtent.width; ++x) {
+                const auto texel = texels[static_cast<std::size_t>(y) * PatternExtent.width + x];
+                if (TexelOffset(x, y) / PlaneBytes == writtenUnit) wrongWritten += texel != written;
+                else wrongDrawn += texel != drawn;
+            }
+        }
+        if (wrongWritten != 0u) failures.push_back(at + ", read back from the depth image: " + std::to_string(wrongWritten) + " texels of unit 3 do not hold the CPU's last depth " + std::to_string(depth));
+        if (wrongDrawn != 0u) failures.push_back(at + ", read back from the depth image: " + std::to_string(wrongDrawn) + " texels outside unit 3 do not hold the drawn depth 0.25");
+    };
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    std::size_t aborted = 0;
+    std::size_t kept = 0;
+    std::size_t failAfter = 0;
+    for (;; ++failAfter) {
+        Require(failAfter < 4096u, what + ": the allocation sweep did not end");
+        if (!AgcDriver::GuestMemory::Watched(Address(plane), 4u * PlaneBytes)) {
+            skipped.push_back(what + ", from allocation " + std::to_string(failAfter) + ": the mirror's host import took the plane out of write tracking");
+            break;
+        }
+        const float depth = failAfter % 2u == 0u ? 0.5f : 0.125f;
+        FillPlane(plane + writtenUnit * PlaneBytes, depth);
+        bool failed = false;
+        const auto counted = AllocationsUpTo(failAfter, bind, failed);
+        aborted += failed;
+        kept += failed && AgcDriver::Graphics::StorageTexture::FindPending(Address(plane), PlaneBytes) != nullptr;
+        requireDepth(depth, what + ", failing from allocation " + std::to_string(failAfter));
+        if (counted < failAfter) break;
+    }
+    if (aborted == 0u) failures.push_back(what + ": no failed allocation left the bind");
+    if (kept == 0u) failures.push_back(what + ": no failed bind kept the mirror with unit 0 pending");
+    std::printf("%s: %zu of %zu binds aborted, the mirror kept with unit 0 pending after %zu\n", what.c_str(), aborted, failAfter + 1u, kept);
+#else
+    static_cast<void>(requireDepth);
+    skipped.push_back(what + ", failing at each allocation: the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds");
+#endif
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(plane), 4u * PlaneBytes));
+    device.WaitIdle();
+    std::size_t unstored = 0;
+    for (std::uint32_t y = 0; y < PatternExtent.height; ++y) {
+        for (std::uint32_t x = 0; x < PatternExtent.width; ++x) {
+            if (TexelOffset(x, y) / PlaneBytes == writtenUnit) continue;
+            float stored = 0.0f;
+            std::memcpy(&stored, plane + TexelOffset(x, y), sizeof(stored));
+            unstored += stored != 0.25f;
+        }
+    }
+    if (unstored != 0u) failures.push_back(what + ", flushed: " + std::to_string(unstored) + " texels outside unit 3 in guest memory do not hold the drawn depth 0.25");
+    AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+}
+
 void StagingKeepCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane) {
     const std::string what = "a 192x136 D32 depth surface copying its changed plane from its mirror through its staging buffer, with direct depth copies and transfer passes off, in a batch then held on the GPU";
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -1812,6 +1902,7 @@ int main(int argc, char** argv) {
                 StaleOwnerFlushFailureCase(*device, shaders, block.Plane(88));
             } else if (part == "sync") {
                 SyncFailureCase(*device, block.Plane(0));
+                PendingMirrorSyncFailureCase(*device, shaders, block.Plane(8));
             } else if (part == "batch") {
                 PendingBatchFaultCase(*device, block.Plane(32), block.Plane(33), false);
                 PendingBatchFaultCase(*device, block.Plane(84), block.Plane(85), true);
