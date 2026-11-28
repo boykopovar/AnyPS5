@@ -411,12 +411,23 @@ void RequireBaseAlignment(const std::uint64_t base, const std::uint64_t alignmen
         throw Domain::RelinkerException("Fixed Linux base " + Hex(base) + " is not a multiple of the PT_LOAD alignment " + Hex(alignment));
 }
 
-void RebaseProgramHeaders(std::vector<std::uint8_t>& buf, const std::uint64_t tableOffset, const std::uint16_t entrySize, const std::uint16_t count, const std::uint64_t base) {
+void RebaseProgramHeaders(std::vector<std::uint8_t>& buf, const std::uint64_t tableOffset, const std::uint16_t entrySize, const std::uint16_t count, const std::uint64_t base, std::optional<Domain::ProgramHeader> pageZeroAlias) {
     for (std::uint16_t index = 0; index < count; ++index) {
         const auto header = static_cast<std::size_t>(tableOffset + static_cast<std::uint64_t>(index) * entrySize);
         const auto type = Io::ReadU32(buf, header + kPhdrTypeOffset);
         if (type == PT_NULL || type == PT_GNU_STACK)
             continue;
+        if (pageZeroAlias && type == PT_LOAD &&
+            Io::ReadU32(buf, header + kPhdrFlagsOffset) == pageZeroAlias->Flags &&
+            Io::ReadU64(buf, header + kPhdrOffsetOffset) == pageZeroAlias->Offset &&
+            Io::ReadU64(buf, header + kPhdrVaddrOffset) == pageZeroAlias->MappedAddress &&
+            Io::ReadU64(buf, header + kPhdrPaddrOffset) == pageZeroAlias->PhysicalAddress &&
+            Io::ReadU64(buf, header + kPhdrFileSizeOffset) == pageZeroAlias->FileSize &&
+            Io::ReadU64(buf, header + kPhdrMemSizeOffset) == pageZeroAlias->MemorySize &&
+            Io::ReadU64(buf, header + kPhdrAlignOffset) == pageZeroAlias->Alignment) {
+            pageZeroAlias = std::nullopt;
+            continue;
+        }
         const auto address = Rebased(base, Io::ReadU64(buf, header + kPhdrVaddrOffset), "Program header address");
         if (type == PT_LOAD) {
             RequireBaseAlignment(base, Io::ReadU64(buf, header + kPhdrAlignOffset));
@@ -436,7 +447,8 @@ LinuxElfPatcher::LinuxElfPatcher(
     std::shared_ptr<ISectionHeaderTableBuilder> sectionHeaderTableBuilder,
     std::shared_ptr<Io::IByteWriter> byteWriter,
     std::optional<std::uint64_t> fixedBase,
-    bool traceImports
+    bool traceImports,
+    bool pageZeroAlias
 )
     : _entryStubBuilder(std::move(entryStubBuilder))
     , _programHeaderLayoutBuilder(std::move(programHeaderLayoutBuilder))
@@ -444,6 +456,7 @@ LinuxElfPatcher::LinuxElfPatcher(
     , _byteWriter(std::move(byteWriter))
     , _fixedBase(fixedBase)
     , _traceImports(traceImports)
+    , _pageZeroAlias(pageZeroAlias)
 {
 }
 
@@ -853,7 +866,9 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
 
     std::uint64_t tableOff = phOff;
     std::uint16_t tableSlots = phNum;
-    if (const auto required = _programHeaderLayoutBuilder->RequiredProgramHeaderCount(originalHeaders); required > phNum && required <= std::numeric_limits<std::uint16_t>::max()) {
+    const bool pageZeroLoadRequested = _pageZeroAlias && _fixedBase && *_fixedBase != 0 &&
+        std::any_of(originalHeaders.begin(), originalHeaders.end(), [](const Domain::ProgramHeader& ph) { return ph.Type == PT_LOAD && ph.MappedAddress == 0; });
+    if (const auto required = _programHeaderLayoutBuilder->RequiredProgramHeaderCount(originalHeaders) + (pageZeroLoadRequested ? std::size_t{1} : std::size_t{0}); required > phNum && required <= std::numeric_limits<std::uint16_t>::max()) {
         alignBuf(buf, kPhdrHeaderAlignment);
         tableOff = static_cast<std::uint64_t>(buf.size());
         tableSlots = static_cast<std::uint16_t>(required);
@@ -870,6 +885,23 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
                 RequireBaseAlignment(*_fixedBase, header.Alignment);
     const auto movedLoadAlignment = SeparateSharedLoadPages(buf, headers);
 
+    std::optional<Domain::ProgramHeader> pageZeroAlias;
+    if (pageZeroLoadRequested) {
+        for (const auto& header : headers) {
+            if (header.Type != PT_LOAD || header.MappedAddress != 0)
+                continue;
+            Domain::ProgramHeader alias{};
+            alias.Type = PT_LOAD;
+            alias.Flags = header.Flags | PF_R | PF_W;
+            alias.Offset = header.Offset;
+            alias.FileSize = std::min(header.FileSize, kDefaultLoadAlignment);
+            alias.MemorySize = kDefaultLoadAlignment;
+            alias.Alignment = header.Alignment > kDefaultLoadAlignment ? header.Alignment : kDefaultLoadAlignment;
+            pageZeroAlias = alias;
+            break;
+        }
+    }
+
     ProgramHeaderLayoutRequest layoutRequest{};
     layoutRequest.PhOff = tableOff;
     layoutRequest.PhEntSize = phEntSize;
@@ -883,11 +915,12 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
     layoutRequest.InterpOffset = interpOff;
     layoutRequest.InterpSize = interpSize;
     layoutRequest.MovedLoadAlignment = movedLoadAlignment;
+    layoutRequest.PageZeroAlias = pageZeroAlias;
 
     const std::uint16_t writtenPh = _programHeaderLayoutBuilder->WriteLayout(buf, layoutRequest);
     _byteWriter->WriteU16(buf, kEhdrPhNumOffset, writtenPh);
     if (_fixedBase)
-        RebaseProgramHeaders(buf, tableOff, phEntSize, writtenPh, base);
+        RebaseProgramHeaders(buf, tableOff, phEntSize, writtenPh, base, pageZeroAlias);
 
     std::uint64_t relroStart = 0;
     std::uint64_t relroEnd = 0;
