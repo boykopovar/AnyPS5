@@ -1119,14 +1119,40 @@ void PendingCopySourceCase(AgcDriver::VulkanDevice& device, std::uint8_t* depth,
     if (result.checked && result.released == 0u) failures.push_back(what + ": the surface it was copied from was not released into the next batch");
     RequireHeldBatch(result, what);
 }
+
+int Report() {
+    if (!failures.empty()) {
+        std::string text;
+        for (const auto& failure : failures) text += failure + "\n";
+        throw std::runtime_error(text);
+    }
+    for (const auto& reason : skipped) std::printf("not checked: %s\n", reason.c_str());
+    std::printf("depth surface from storage tests passed, %zu cases not checked\n", skipped.size());
+    return 0;
+}
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const std::string part = argc > 1 ? argv[1] : "seed";
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const auto shaders = DepthFastClearHarness::Compile(*device);
         GuestBlock block;
+        if (part != "seed") {
+            if (part == "batch") {
+                PendingBatchFaultCase(*device, block.Plane(32), block.Plane(33), false);
+                PendingBatchFaultCase(*device, block.Plane(84), block.Plane(85), true);
+                DrawnOwnerDiscardCase(*device, shaders, block.Plane(86), block.Plane(87));
+                DiscardAllocationFailureCase(*device, block.Plane(87));
+                PendingCopySourceCase(*device, block.Plane(37), block.Plane(43), block.Plane(44), block.Plane(45), block.Plane(47));
+            } else if (part == "msaa") {
+                MultisampleAbortCase(*device, block.Plane(83));
+            } else {
+                failures.push_back("no test part is named " + part);
+            }
+            return Report();
+        }
         GuestBlock untouched(PlaneBytes, false);
         NewSurfaceCase(*device, shaders, block.Plane(0), VK_FORMAT_D32_SFLOAT, false, "a new D32 depth surface over a pending R32F storage write");
         NewSurfaceCase(*device, shaders, block.Plane(1), VK_FORMAT_D16_UNORM, false, "a new D16 depth surface over a pending R16 unorm storage write");
@@ -1204,22 +1230,7 @@ int main() {
         static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(block.Plane(18)), PlaneBytes));
         RequireCount(DepthFastClearHarness::Draw(*device, shaders, stored, {.depthTest = false, .stencilTest = true, .stencil = writeTwo}), Covered, "a mirrored D32S8 depth surface writing stencil 2 after its stencil plane was stored through a read");
         RequireCount(DepthFastClearHarness::Draw(*device, shaders, stored, {.depthTest = false, .stencilTest = true, .stencil = equalTwo}), Covered, "a mirrored D32S8 depth surface whose stencil plane was stored through a read and drawn again, tested EQUAL to 2 on the next bind");
-        PendingBatchFaultCase(*device, block.Plane(32), block.Plane(33), false);
-        PendingBatchFaultCase(*device, block.Plane(84), block.Plane(85), true);
-        DrawnOwnerDiscardCase(*device, shaders, block.Plane(86), block.Plane(87));
-        DiscardAllocationFailureCase(*device, block.Plane(87));
-        PendingCopySourceCase(*device, block.Plane(37), block.Plane(43), block.Plane(44), block.Plane(45), block.Plane(47));
-
-        MultisampleAbortCase(*device, block.Plane(83));
-
-        if (!failures.empty()) {
-            std::string text;
-            for (const auto& failure : failures) text += failure + "\n";
-            throw std::runtime_error(text);
-        }
-        for (const auto& reason : skipped) std::printf("not checked: %s\n", reason.c_str());
-        std::printf("depth surface from storage tests passed, %zu cases not checked\n", skipped.size());
-        return 0;
+        return Report();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
