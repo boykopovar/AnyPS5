@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -342,6 +343,16 @@ std::atomic<unsigned> missingLookups{0};
 PFN_vkGetQueryPoolResults originalGetQueryPoolResults = nullptr;
 std::atomic<bool> failQueryResults{false};
 std::atomic<unsigned> failedQueryResults{0};
+std::atomic<std::thread::id> failingThread{};
+
+struct IdleScript {
+    unsigned failing = 0;
+    Hold* release = nullptr;
+    bool lost = false;
+    std::function<void()> proved;
+    unsigned calls = 0;
+};
+std::atomic<IdleScript*> idleScript{nullptr};
 
 void SetBatchFences(bool fences) {
 #ifdef _WIN32
@@ -363,6 +374,10 @@ void NoteWait() {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL WaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info, std::uint64_t timeout) {
+    if (failWaits.load() && std::this_thread::get_id() == failingThread.load()) {
+        failedWaits.fetch_add(1);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     NoteWait();
     return originalWaitSemaphores(device, info, timeout);
 }
@@ -390,6 +405,13 @@ VKAPI_ATTR VkResult VKAPI_CALL GetQueryPoolResults(VkDevice device, VkQueryPool 
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL DeviceWaitIdle(VkDevice device) {
+    if (auto* script = idleScript.load()) {
+        if (++script->calls <= script->failing) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (script->release != nullptr) script->release->Release();
+        const auto result = originalDeviceWaitIdle(device);
+        if (script->proved) script->proved();
+        return script->lost ? VK_ERROR_DEVICE_LOST : result;
+    }
     if (failWaits.load()) {
         idleCalls.fetch_add(1);
         if (!idleProves.load()) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -975,6 +997,115 @@ void SampleSweep(const Graphics::Context& context, bool segments) {
 #endif
 }
 
+struct Teardown {
+    unsigned completions = 0;
+    unsigned idles = 0;
+    bool keptUntilProved = false;
+    bool outlived = false;
+    bool published = false;
+    bool waiterReturned = false;
+};
+
+Teardown HeldTeardown(const Graphics::Context& context, const Graphics::Context& probed, bool timeline, bool lost) {
+    Teardown outcome;
+    Hold hold(context);
+    ReleaseOnExit releaseLast{hold};
+    std::weak_ptr<int> watch;
+    IdleScript script;
+    script.failing = 1;
+    script.release = &hold;
+    script.lost = lost;
+    script.proved = [&] { outcome.keptUntilProved = !watch.expired(); };
+    WaitProbe watched;
+    std::thread waiter;
+    std::mutex goMutex;
+    std::condition_variable goChanged;
+    bool go = false;
+    {
+        Graphics::Recorder recorder(probed, timeline);
+        recorder.Activate();
+        watch = KeepSentinel(recorder, 4096);
+        recorder.OnComplete([&] { ++outcome.completions; });
+        recorder.NotePendingWrite(HeldWrite, 256);
+        recorder.HoldNextSubmit(hold.semaphore, 1);
+        const auto serial = recorder.SubmitAndEpoch();
+        if (timeline) {
+            waiter = std::thread([&] {
+                {
+                    std::unique_lock lock(goMutex);
+                    goChanged.wait(lock, [&] { return go; });
+                }
+                try {
+                    recorder.WaitSerial(serial);
+                } catch (const std::exception&) {
+                }
+                outcome.waiterReturned = true;
+            });
+            watched.audited = waiter.get_id();
+            probe.store(&watched);
+            {
+                std::lock_guard lock(goMutex);
+                go = true;
+            }
+            goChanged.notify_all();
+            std::unique_lock lock(watched.mutex);
+            watched.changed.wait(lock, [&] { return watched.waiting; });
+        }
+        failingThread.store(std::this_thread::get_id());
+        failWaits.store(true);
+        idleScript.store(&script);
+    }
+    idleScript.store(nullptr);
+    failWaits.store(false);
+    failingThread.store({});
+    probe.store(nullptr);
+    if (waiter.joinable()) waiter.join();
+    outcome.idles = script.calls;
+    outcome.outlived = !watch.expired();
+    outcome.published = Graphics::Recorder::SnapshotWriteOverlaps(HeldWrite, 256);
+    return outcome;
+}
+
+void TeardownAfterFailedSync(const Graphics::Context& context, const Graphics::Context& probed, bool timeline, bool lost) {
+    const std::string what = std::string("a recorder destroyed after its sync failed") + (timeline ? ", with a timeline waiter" : ", with batch fences") + (lost ? ", the device lost" : ", the device idle succeeding");
+    const auto outcome = HeldTeardown(context, probed, timeline, lost);
+    if (outcome.idles != 2) Fail(what + ": the teardown made " + std::to_string(outcome.idles) + " device idles, not the failed one and its own");
+    if (!outcome.keptUntilProved) Fail(what + ": the batch's objects were destroyed before a device idle proved the batch complete");
+    if (outcome.outlived) Fail(what + ": the batch's objects outlived their recorder");
+    if (outcome.published) Fail(what + ": the batch's writes stayed in the pending-write snapshot");
+    if (outcome.completions != (lost ? 0u : 1u)) Fail(what + ": the completion ran " + std::to_string(outcome.completions) + " times");
+    if (timeline && !outcome.waiterReturned) Fail(what + ": the timeline waiter did not return");
+    std::printf("%s: the teardown finished the batch after its own device idle, %u completions\n", what.c_str(), outcome.completions);
+}
+
+void TeardownWithoutIdle(const Graphics::Context& probed) {
+    IdleScript script;
+    script.failing = 2;
+    {
+        Graphics::Recorder recorder(probed, false);
+        recorder.Activate();
+        KeepSentinel(recorder);
+        recorder.Submit();
+        failingThread.store(std::this_thread::get_id());
+        failWaits.store(true);
+        idleScript.store(&script);
+    }
+    idleScript.store(nullptr);
+    failWaits.store(false);
+    failingThread.store({});
+    std::printf("the recorder teardown returned after %u failed device idles\n", script.calls);
+}
+
+int RunPart(const char* self, const char* part) {
+#ifdef _WIN32
+    const std::string command = "\"\"" + std::string(self) + "\" " + part + "\"";
+#else
+    const std::string command = "'" + std::string(self) + "' " + part;
+#endif
+    std::fflush(stdout);
+    return std::system(command.c_str());
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1030,6 +1161,23 @@ int main(int argc, char** argv) {
             ran = true;
             Timed("sample sweep", [&] { SampleSweep(context, false); });
             Timed("segment sweep", [&] { SampleSweep(context, true); });
+        }
+        if (part == "teardown") {
+            ran = true;
+            Timed("teardown, fences", [&] { TeardownAfterFailedSync(context, probed, false, false); });
+            Timed("teardown, device lost", [&] { TeardownAfterFailedSync(context, probed, false, true); });
+        }
+        if (part == "teardown_waiter") {
+            ran = true;
+            Timed("teardown, timeline waiter", [&] { TeardownAfterFailedSync(context, probed, true, false); });
+        }
+        if (part == "teardown_fails") {
+            ran = true;
+            if (RunPart(argv[0], "teardown_fails_child") == 0) Fail("a recorder teardown that no device idle proved did not stop the process");
+        }
+        if (part == "teardown_fails_child") {
+            ran = true;
+            TeardownWithoutIdle(probed);
         }
         if (!ran) Fail("no test part is named " + part);
         for (const auto& failure : failures) std::cerr << failure << '\n';
