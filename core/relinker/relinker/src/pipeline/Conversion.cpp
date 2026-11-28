@@ -54,6 +54,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     if (options.WindowsDiagnostics && options.Target != TargetSystem::Windows) throw Domain::RelinkerException("Windows diagnostics require the Windows target");
     if (options.LinuxFixedBase && options.Target != TargetSystem::Linux) throw Domain::RelinkerException("A fixed Linux base requires the Linux target");
     if (options.MacosFixedBase && options.Target != TargetSystem::MacOs) throw Domain::RelinkerException("A fixed macOS base requires the macOS target");
+    if (options.LinuxPageZeroAlias && options.Target != TargetSystem::Linux) throw Domain::RelinkerException("The page-zero alias requires the Linux target");
     const bool windows = options.Target == TargetSystem::Windows;
     const bool macos = options.Target == TargetSystem::MacOs;
     for (const auto& [copy, kept, match] : RemoveBackupCopies(input.Modules, options.FunctionSymbolRoots))
@@ -193,7 +194,8 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
             std::make_shared<Elfpatcher::SectionHeaderTableBuilder>(byteWriter),
             byteWriter,
             linuxBase,
-            options.TraceImports
+            options.TraceImports,
+            options.LinuxPageZeroAlias
         );
     }
 
