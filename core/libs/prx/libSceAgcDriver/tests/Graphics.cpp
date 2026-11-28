@@ -10822,6 +10822,32 @@ void registeredReadableCoverTests() {
     Require(RegisteredReadableEnd(base) == base + block, "RegisteredReadableEnd missed a gpu-only allocation");
     remove(0);
     remove(1);
+    add(0, true);
+    auto pin = GuestAllocations::GuestAllocationsLookup_nid_postfix(base, false);
+    Require(pin != nullptr && pin->address == base, "a registered allocation must be found");
+    std::atomic<bool> removed{false};
+    std::thread remover([&] {
+        remove(0);
+        removed.store(true);
+    });
+    const auto retiring = [&] {
+        const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        return std::none_of(lease.begin(), lease.end(), [&](const auto& range) { return range->address == base; });
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!retiring() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    const bool retired = retiring() && !removed.load();
+    const bool covered = RegisteredReadableCovers(base, block, &pieces) && pieces.size() == 1 && pieces[0].address == base && RegisteredReadableEnd(base) == base + block;
+    pin.reset();
+    remover.join();
+    Require(retired, "a pinned allocation being removed must leave new leases");
+    Require(covered, "an allocation a removal waits on must stay covered for registered queries");
+    Require(removed.load() && !RegisteredReadableCovers(base, block), "a removed allocation must not be covered once its pin is gone");
+    add(0, true);
+    const std::weak_ptr<const GuestAllocations::Range> held = GuestAllocations::GuestAllocationsLookup_nid_postfix(base, false);
+    Require(RegisteredReadableCovers(base, block, &pieces) && pieces.size() == 1 && RegisteredReadableEnd(base) == base + block, "a registered allocation must be covered");
+    Require(held.use_count() == 1, "a registered query kept a reference to the range it answered for");
+    remove(0);
     ::operator delete(memory, std::align_val_t{block});
 }
 
