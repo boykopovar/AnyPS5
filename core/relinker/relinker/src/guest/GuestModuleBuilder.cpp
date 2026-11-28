@@ -140,6 +140,8 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (discovered.contains(path)) throw Domain::RelinkerException("Duplicate module path: " + Io::Utf8Path(path));
         paths.push_back(path);
         auto image = GuestImageReader().Read(path, std::move(module.Bytes), windows, functionSymbolRoots);
+        if ((windows || macos) && image.HasTlsDescriptors)
+            throw Domain::RelinkerException("TLS descriptors in guest modules require Linux output: " + Io::Utf8Path(path));
         image.PatchedRanges = std::move(module.PatchedRanges);
         discovered.emplace(path, std::move(image));
     }
