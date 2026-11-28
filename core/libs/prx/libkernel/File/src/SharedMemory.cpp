@@ -611,6 +611,13 @@ int UnlinkNamedPhysFile(const char* path) {
 #endif
 }
 
+extern "C" int APS5_VABI physhm_unlink_nid_postfix(const char* path) {
+  std::string copy;
+  if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return Fail(error);
+  path = copy.c_str();
+  return UnlinkNamedPhysFile(path);
+}
+
 int SetSharedMemoryModeInternal(int descriptor, int mode) {
     if (!IsHostSharedMemoryDescriptor(descriptor)) return -2;
     const auto rawHandle = ::_get_osfhandle(descriptor);
@@ -1210,7 +1217,7 @@ extern "C" int APS5_VABI shm_unlink_nid_postfix(const char* path) {
 #endif
 }
 
-extern "C" int APS5_VABI physhm_open_nid_postfix(const char* path, int flags, int mode) {
+extern "C" int APS5_VABI physhm_open_nid_postfix(const char* path, int flags, mode_t mode) {
   const int accessMode = flags & SCE_KERNEL_O_ACCMODE;
   if (accessMode != SCE_KERNEL_O_RDONLY && accessMode != SCE_KERNEL_O_RDWR) return Fail(GuestInvalid);
   if ((flags & ~AcceptedFlags) != 0) return Fail(GuestInvalid);
@@ -1233,9 +1240,3 @@ extern "C" int APS5_VABI physhm_open_nid_postfix(const char* path, int flags, in
   throw std::runtime_error("creating the host anonymous file failed, errno=" + std::to_string(error));
 }
 
-extern "C" int APS5_VABI physhm_unlink_nid_postfix(const char* path) {
-  std::string copy;
-  if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return Fail(error);
-  path = copy.c_str();
-  return UnlinkNamedPhysFile(path);
-}
