@@ -1073,7 +1073,8 @@ private:
     // Returns false when the locked path must run instead (no timeline, nested acquisition, off).
     bool syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int source, const void* site);
     // `source` is the CountSync source the wait is attributed to.
-    void finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow = false);
+    VkResult awaitBatch(Batch& batch, int source);
+    void finish(bool wait, int source, bool releaseNow = false);
     void discard(std::unique_ptr<Batch> batch) noexcept;
     void park(std::unique_ptr<Batch> batch) noexcept;
     void removeLabels(Batch& batch);
