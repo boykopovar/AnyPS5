@@ -291,6 +291,24 @@ void TestStoreAfterCommit(const std::array<std::uint32_t, Threads>& offsets, std
     }
 }
 
+void TestFlushAfterCommit(const std::array<std::uint32_t, Threads>& offsets, std::uint32_t view, bool wholeUnit) {
+    const auto through = ViewName(view) + (wholeUnit ? " (whole block)" : " (one page)");
+    const auto begin = wholeUnit ? std::size_t{0} : static_cast<std::size_t>(offsets[0]) & ~(Page - 1u);
+    const auto bytes = wholeUnit ? Block : Page;
+    const auto hidden = [&](std::uint32_t x) { return offsets[x] >= begin && offsets[x] < begin + bytes; };
+    Surface surface(Untouched);
+    Protect(surface.texels, begin, bytes, false);
+    Dispatch(surface.texels, StoreCode);
+    Protect(surface.texels, begin, bytes, true);
+    Flush();
+    for (std::uint32_t x = 0; x < Threads; ++x) {
+        const auto value = surface.texels[offsets[x] / 4u];
+        Require(!hidden(x) || value == Untouched, "non-resident storage store: guest memory of texel " + std::to_string(x) + " holds " + Hex(value) + " after a flush once the pages the store could not reach were committed again" + through);
+    }
+    Load(surface.texels, view);
+    for (std::uint32_t x = 0; x < Threads; ++x) Require(!hidden(x) || Output[x] == Untouched, "non-resident storage store: texel " + std::to_string(x) + " reads " + Hex(Output[x]) + " after a flush once the pages the store could not reach were committed again" + through);
+}
+
 void Run() {
     const auto offsets = TexelOffsets();
     for (const auto view : {Type2D, Type2DArray}) {
@@ -298,6 +316,8 @@ void Run() {
         TestPartialUnit(offsets, view);
         TestStoreAfterCommit(offsets, view, true);
         TestStoreAfterCommit(offsets, view, false);
+        TestFlushAfterCommit(offsets, view, true);
+        TestFlushAfterCommit(offsets, view, false);
     }
 }
 
