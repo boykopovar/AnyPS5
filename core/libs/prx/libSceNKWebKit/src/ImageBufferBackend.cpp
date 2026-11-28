@@ -74,6 +74,14 @@ bool IsGuestWritablePreservingErrno(void* destination, std::size_t bytes) {
     return ok;
 }
 
+bool IsGuestReadablePreservingErrno(const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    const bool ok = GuestReadable_nid_no_patch(source, bytes);
+    errno = savedErrno;
+    return ok;
+}
+
 bool RowRangeFits(const void* base, std::size_t stride, std::size_t height, std::size_t rowBytes) {
     if (!base || height == 0) return false;
     const auto baseAddress = reinterpret_cast<std::uintptr_t>(base);
@@ -155,20 +163,39 @@ void CopyUnpremultipliedToUnpremultiplied(WebCore::ColorFormat srcColorFormat, c
 }
 
 template <void (*CopyFunctor)(WebCore::ColorFormat, const std::uint8_t*, WebCore::ColorFormat, std::uint8_t*)>
+void ConvertPixelRow(WebCore::ColorFormat srcColorFormat, const std::uint8_t* srcRow,
+                     WebCore::ColorFormat destColorFormat, std::uint8_t* destRow, std::size_t rowBytes) {
+    for (std::size_t x = 0; x < rowBytes; x += 4) {
+        CopyFunctor(srcColorFormat, srcRow + x, destColorFormat, destRow + x);
+    }
+}
+
+template <void (*CopyFunctor)(WebCore::ColorFormat, const std::uint8_t*, WebCore::ColorFormat, std::uint8_t*)>
 void CopyImagePixelsUnaccelerated(WebCore::ColorFormat srcColorFormat, std::size_t srcBytesPerRow, const std::uint8_t* srcRows,
                                   WebCore::ColorFormat destColorFormat, std::size_t destBytesPerRow, std::uint8_t* destRows,
                                   std::size_t rowBytes, std::size_t height,
                                   std::vector<std::uint8_t>& srcRow, std::vector<std::uint8_t>& destRow,
                                   const char* caller) {
+    if (srcBytesPerRow == 0) {
+        if (!CopyGuestInPreservingErrno(srcRow.data(), srcRows, rowBytes)) {
+            NotImplemented_nid_no_patch(caller);
+        }
+        ConvertPixelRow<CopyFunctor>(srcColorFormat, srcRow.data(), destColorFormat, destRow.data(), rowBytes);
+        for (std::size_t y = 0; y < height; ++y) {
+            std::uint8_t* const guestDest = destRows + y * destBytesPerRow;
+            if (!CopyGuestOutPreservingErrno(guestDest, destRow.data(), rowBytes)) {
+                NotImplemented_nid_no_patch(caller);
+            }
+        }
+        return;
+    }
     for (std::size_t y = 0; y < height; ++y) {
         const std::uint8_t* const guestSrc = srcRows + y * srcBytesPerRow;
         std::uint8_t* const guestDest = destRows + y * destBytesPerRow;
         if (!CopyGuestInPreservingErrno(srcRow.data(), guestSrc, rowBytes)) {
             NotImplemented_nid_no_patch(caller);
         }
-        for (std::size_t x = 0; x < rowBytes; x += 4) {
-            CopyFunctor(srcColorFormat, srcRow.data() + x, destColorFormat, destRow.data() + x);
-        }
+        ConvertPixelRow<CopyFunctor>(srcColorFormat, srcRow.data(), destColorFormat, destRow.data(), rowBytes);
         if (!CopyGuestOutPreservingErrno(guestDest, destRow.data(), rowBytes)) {
             NotImplemented_nid_no_patch(caller);
         }
@@ -229,14 +256,26 @@ void APS5_VABI _ZNK7WebCore18ImageBufferBackend15copyImagePixelsENS_22AlphaPremu
         NotImplemented_nid_no_patch(__func__);
     }
 
-    std::vector<std::uint8_t> srcRow(rowBytes);
-    std::vector<std::uint8_t> destRow(rowBytes);
-    for (std::size_t y = 0; y < height; ++y) {
-        if (!CopyGuestInPreservingErrno(srcRow.data(), srcRows + y * srcStride, rowBytes) ||
-            !IsGuestWritablePreservingErrno(destRows + y * destStride, rowBytes)) {
+    if (srcStride == 0) {
+        if (!IsGuestReadablePreservingErrno(srcRows, rowBytes)) {
             NotImplemented_nid_no_patch(__func__);
         }
+        for (std::size_t y = 0; y < height; ++y) {
+            if (!IsGuestWritablePreservingErrno(destRows + y * destStride, rowBytes)) {
+                NotImplemented_nid_no_patch(__func__);
+            }
+        }
+    } else {
+        for (std::size_t y = 0; y < height; ++y) {
+            if (!IsGuestReadablePreservingErrno(srcRows + y * srcStride, rowBytes) ||
+                !IsGuestWritablePreservingErrno(destRows + y * destStride, rowBytes)) {
+                NotImplemented_nid_no_patch(__func__);
+            }
+        }
     }
+
+    std::vector<std::uint8_t> srcRow(rowBytes);
+    std::vector<std::uint8_t> destRow(rowBytes);
 
     if (srcAlphaFormat == destAlphaFormat) {
         if (srcAlphaFormat == WebCore::AlphaPremultiplication::Premultiplied) {

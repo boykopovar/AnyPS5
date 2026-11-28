@@ -185,6 +185,15 @@ void TestStridesPaddingZeroStrideAndInPlace() {
         WebCore::AlphaPremultiplication::Premultiplied, WebCore::ColorFormat::BGRA, 8, inPlace.data(), &rowSize);
     const std::array<std::uint8_t, 8> expectedInPlace = {0, 0, 0, 0, 200, 150, 100, 255};
     CHECK(std::memcmp(inPlace.data(), expectedInPlace.data(), 8) == 0);
+
+    std::vector<std::uint8_t> zeroStrideInPlace = {10, 20, 30, 255, 0x99, 0x99, 0x99, 0x99};
+    const WebCore::IntSize oneByTwo{1, 2};
+    _ZNK7WebCore18ImageBufferBackend15copyImagePixelsENS_22AlphaPremultiplicationENS_11ColorFormatEjPhS1_S2_jS3_RKNS_7IntSizeE(
+        nullptr,
+        WebCore::AlphaPremultiplication::Unpremultiplied, WebCore::ColorFormat::RGBA, 0, zeroStrideInPlace.data(),
+        WebCore::AlphaPremultiplication::Unpremultiplied, WebCore::ColorFormat::BGRA, 4, zeroStrideInPlace.data(), &oneByTwo);
+    const std::array<std::uint8_t, 8> expectedZeroStrideInPlace = {30, 20, 10, 255, 30, 20, 10, 255};
+    CHECK(std::memcmp(zeroStrideInPlace.data(), expectedZeroStrideInPlace.data(), 8) == 0);
 }
 
 void TestEmptyDimensions() {
@@ -274,6 +283,12 @@ void TestInvalidArgumentsAndFaultSafety() {
         _ZNK7WebCore18ImageBufferBackend15copyImagePixelsENS_22AlphaPremultiplicationENS_11ColorFormatEjPhS1_S2_jS3_RKNS_7IntSizeE(
             nullptr, WebCore::AlphaPremultiplication::Premultiplied, WebCore::ColorFormat::RGBA, 8, src.data(),
             WebCore::AlphaPremultiplication::Premultiplied, WebCore::ColorFormat::RGBA, 8, unmapped, &validSize);
+    }));
+    const WebCore::IntSize largeWidthSize{0x10000000, 1};
+    CHECK(ThrowsNotImplemented([&] {
+        _ZNK7WebCore18ImageBufferBackend15copyImagePixelsENS_22AlphaPremultiplicationENS_11ColorFormatEjPhS1_S2_jS3_RKNS_7IntSizeE(
+            nullptr, WebCore::AlphaPremultiplication::Premultiplied, WebCore::ColorFormat::RGBA, 0, unmapped,
+            WebCore::AlphaPremultiplication::Premultiplied, WebCore::ColorFormat::RGBA, 0, unmapped, &largeWidthSize);
     }));
     CHECK(dest == destBefore);
 
