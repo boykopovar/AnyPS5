@@ -593,8 +593,6 @@ void DrawPipeline::run() {
         ~CommitterScope() { committerPipeline = nullptr; }
     } const committerScope{this};
     PerformanceTrace::BindThread("draw committer");
-    // Timers in a commit (Graphics.Draw and below) record into the thread's context; without one the
-    // timing log drops everything the committer does.
     PerformanceContext timingContext(FrameTiming::Async());
     ReserveCommitterCore();
     StartCommitterSampler();
