@@ -1399,6 +1399,82 @@ void SyncFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
     AgcDriver::Graphics::ClearDepthSurfaces(context.device);
 }
 
+void StagingKeepCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane) {
+    const std::string what = "a 192x136 D32 depth surface copying its changed plane from its mirror through its staging buffer, with direct depth copies and transfer passes off, in a batch then held on the GPU";
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    PFN_vkSignalSemaphore signal = nullptr;
+    try {
+        signal = context.Function<PFN_vkSignalSemaphore>("vkSignalSemaphore");
+    } catch (const std::runtime_error&) {
+        try {
+            signal = context.Function<PFN_vkSignalSemaphoreKHR>("vkSignalSemaphoreKHR");
+        } catch (const std::runtime_error&) {
+        }
+    }
+    VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    const VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+    VkSemaphore hold = VK_NULL_HANDLE;
+    if (signal == nullptr || context.Function<PFN_vkCreateSemaphore>("vkCreateSemaphore")(context.device, &info, nullptr, &hold) != VK_SUCCESS) {
+        skipped.push_back(what + ": the device has no timeline semaphores to hold a batch on the GPU");
+        return;
+    }
+    AgcDriver::Graphics::SetDirectDepthCopy(false);
+    AgcDriver::Graphics::SetDepthTransferPasses(false);
+    for (std::uint32_t block = 0; block < 4u; ++block) FillPlane(plane + block * PlaneBytes, 0.75f);
+    const auto surface = Plane(plane, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle());
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, surface, {.depthTest = true, .depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f}, PatternExtent, PatternPixels), PatternTexels, "a 192x136 D32 depth surface writing depth 0.25 with direct depth copies and transfer passes off");
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(plane), 4u * PlaneBytes));
+    FillPlane(plane, 0.5f);
+    const auto target = Target(surface, PatternExtent);
+    std::weak_ptr<AgcDriver::Graphics::DeviceBuffer> staging;
+    bool recorded = false;
+    long heldOwners = 0;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        if (recorder != nullptr && recorder->Device() == context.device) {
+            recorder->Sync();
+            AgcDriver::Graphics::DepthSurfaceView(context, target);
+            staging = AgcDriver::Graphics::DepthMirrorStagingForTest(context.device, target);
+            recorded = recorder->Recording() && !staging.expired();
+            if (recorded) {
+                recorder->HoldNextSubmit(hold, 1);
+                recorder->Submit();
+                heldOwners = staging.use_count();
+            }
+        }
+    }
+    VkSemaphoreSignalInfo signalInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+    signalInfo.semaphore = hold;
+    signalInfo.value = 1;
+    static_cast<void>(signal(context.device, &signalInfo));
+    device.WaitIdle();
+    bool dropped = false;
+    if (recorded) {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::Graphics::DepthSurfaceView(context, Target(Plane(plane + PlaneBytes, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle())));
+        dropped = AgcDriver::Graphics::DepthMirrorStagingForTest(context.device, target).expired();
+        if (auto* recorder = AgcDriver::Graphics::Recorder::Active(); recorder != nullptr && recorder->Device() == context.device) {
+            recorder->Sync();
+            recorder->FlushDeferredReleases();
+        }
+    }
+    device.WaitIdle();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!staging.expired() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    context.Function<PFN_vkDestroySemaphore>("vkDestroySemaphore")(context.device, hold, nullptr);
+    AgcDriver::Graphics::SetDirectDepthCopy(true);
+    AgcDriver::Graphics::SetDepthTransferPasses(true);
+    if (!recorded) {
+        skipped.push_back(what + ": the bind recorded no copy through the staging buffer (the CPU write was not seen)");
+        return;
+    }
+    if (heldOwners < 2) failures.push_back(what + ": the held batch did not keep the staging buffer its copy names, so only the surface's mirror owned it");
+    if (!dropped) failures.push_back(what + ": a 64x32 surface over the second block did not drop the mirror");
+    else if (!staging.expired()) failures.push_back(what + ": the staging buffer outlived the held batch and the dropped mirror");
+}
+
 int Report() {
     if (!failures.empty()) {
         std::string text;
@@ -1439,6 +1515,8 @@ int main(int argc, char** argv) {
                 DrawnOwnerDiscardCase(*device, shaders, block.Plane(86), block.Plane(87));
                 DiscardAllocationFailureCase(*device, block.Plane(87));
                 PendingCopySourceCase(*device, block.Plane(37), block.Plane(43), block.Plane(44), block.Plane(45), block.Plane(47));
+            } else if (part == "staging") {
+                StagingKeepCase(*device, shaders, block.Plane(0));
             } else if (part == "msaa") {
                 MultisampleAbortCase(*device, block.Plane(83));
             } else {

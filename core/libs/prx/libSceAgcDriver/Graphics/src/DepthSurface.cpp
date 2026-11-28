@@ -2245,6 +2245,10 @@ public:
     std::uint64_t sampleShadowWritten = 0u;
     bool sampleShadowStencil = false;
 
+    std::weak_ptr<DeviceBuffer> MirrorStaging() const {
+        return mirrorPlane.staging;
+    }
+
 private:
     struct PublicationPlane {
         static constexpr std::size_t PageBytes = 4096u;
@@ -2671,6 +2675,7 @@ private:
         if (!direct && !passes && plane.staging == nullptr) plane.staging = std::make_shared<DeviceBuffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         const auto commands = recorder != nullptr ? recorder->Commands() : batch->Handle();
         if (recorder != nullptr) recorder->Keep(storage);
+        if (recorder != nullptr && !direct && !passes) recorder->Keep(plane.staging);
         const std::uint32_t timing = recorder != nullptr ? recorder->BeginGpuTiming(Recorder::CommandClass::Copy) : 0u;
         const VkBufferImageCopy planeRegion{0, 0, 0, {stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, {0, 0, 0}, {target.extent.width, target.extent.height, 1}};
         std::vector<VkBufferImageCopy> planeRegions;
@@ -5553,6 +5558,14 @@ VkImage DepthSurfaceImageForTest(VkDevice device, const DepthTarget& target) {
     if (found == depthOwners().end()) return VK_NULL_HANDLE;
     const auto& owner = *found->second.surface;
     return owner.active->load(std::memory_order_acquire) && !owner.retired && sameSurface(owner.target, target) ? owner.image : VK_NULL_HANDLE;
+}
+
+std::weak_ptr<DeviceBuffer> DepthMirrorStagingForTest(VkDevice device, const DepthTarget& target) {
+    std::lock_guard lock(surfacesMutex());
+    const auto found = depthOwners().find({device, target.address});
+    if (found == depthOwners().end()) return {};
+    const auto& owner = *found->second.surface;
+    return sameSurface(owner.target, target) ? owner.MirrorStaging() : std::weak_ptr<DeviceBuffer>{};
 }
 
 bool DepthSurfaceAt(std::uint64_t address) {
