@@ -825,8 +825,14 @@ GuestLocale::InputIterator APS5_VABI CharNumGetPointer(const GuestLocale::Facet*
             *state = IosFailBit;
             *value = nullptr;
         } else {
-            *value = reinterpret_cast<void*>(static_cast<std::uintptr_t>(parsedValue));
-            if (parsed.badGrouping) *state = IosFailBit;
+            const auto pointerValue = static_cast<std::uintptr_t>(parsedValue);
+            if (static_cast<unsigned long long>(pointerValue) != parsedValue) {
+                *state = IosFailBit;
+                *value = nullptr;
+            } else {
+                *value = reinterpret_cast<void*>(pointerValue);
+                if (parsed.badGrouping) *state = IosFailBit;
+            }
         }
     }
     if (InputEnded(inFirst, inLast)) *state |= IosEofBit;
