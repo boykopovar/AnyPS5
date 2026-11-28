@@ -1347,6 +1347,58 @@ void RestoreCapacityCase(AgcDriver::VulkanDevice& device, std::uint8_t* stored, 
     std::printf("%s: restored with 0 to %zu others pending\n", what.c_str(), count);
 }
 
+void SyncFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
+    const std::string what = "a mirrored 64x32 D32 depth surface whose sync of a CPU write failed, bound again";
+    if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(Address(plane), PlaneBytes)) {
+        skipped.push_back(what + ": the plane is not write-watched here");
+        return;
+    }
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto target = Target(Plane(plane, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle()));
+    const auto bind = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::Graphics::DepthSurfaceView(context, target);
+    };
+    const auto requireDepth = [&](float depth, const std::string& at) {
+        try {
+            bind();
+        } catch (const std::exception& error) {
+            failures.push_back(at + ": the bind again threw: " + error.what());
+            return;
+        }
+        const auto texels = ReadDepthImage(device, target);
+        const auto bits = std::bit_cast<std::uint32_t>(depth);
+        const auto wrong = static_cast<std::size_t>(std::count_if(texels.begin(), texels.end(), [bits](std::uint32_t texel) { return texel != bits; }));
+        if (wrong != 0u) failures.push_back(at + ", read back from the depth image: " + std::to_string(wrong) + " of " + std::to_string(texels.size()) + " texels do not hold the CPU's last depth " + std::to_string(depth));
+    };
+    FillPlane(plane, 0.25f);
+    requireDepth(0.25f, what + ", first bind");
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    std::size_t aborted = 0;
+    std::size_t failAfter = 0;
+    for (;; ++failAfter) {
+        Require(failAfter < 4096u, what + ": the allocation sweep did not end");
+        if (!AgcDriver::GuestMemory::Watched(Address(plane), PlaneBytes)) {
+            skipped.push_back(what + ", from allocation " + std::to_string(failAfter) + ": the mirror's host import took the plane out of write tracking");
+            break;
+        }
+        const float depth = failAfter % 2u == 0u ? 0.75f : 0.25f;
+        FillPlane(plane, depth);
+        bool failed = false;
+        const auto counted = AllocationsUpTo(failAfter, bind, failed);
+        aborted += failed;
+        requireDepth(depth, what + ", failing from allocation " + std::to_string(failAfter));
+        if (counted < failAfter) break;
+    }
+    if (aborted == 0u) failures.push_back(what + ": no failed allocation left the bind");
+    std::printf("%s: %zu of %zu binds aborted\n", what.c_str(), aborted, failAfter + 1u);
+#else
+    skipped.push_back(what + ", failing at each allocation: the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds");
+#endif
+    device.WaitIdle();
+    AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+}
+
 int Report() {
     if (!failures.empty()) {
         std::string text;
@@ -1379,6 +1431,8 @@ int main(int argc, char** argv) {
                 if (coldFailure) std::rethrow_exception(coldFailure);
                 RestoreCapacityCase(*device, block.Plane(4), block.Plane(5), 16, block.Plane(3));
                 StaleOwnerFlushFailureCase(*device, shaders, block.Plane(88));
+            } else if (part == "sync") {
+                SyncFailureCase(*device, block.Plane(0));
             } else if (part == "batch") {
                 PendingBatchFaultCase(*device, block.Plane(32), block.Plane(33), false);
                 PendingBatchFaultCase(*device, block.Plane(84), block.Plane(85), true);

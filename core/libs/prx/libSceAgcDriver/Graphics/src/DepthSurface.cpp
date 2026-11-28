@@ -2107,10 +2107,14 @@ public:
                 mirrorPlane.storage = StorageTexture::Create(context, *context.detiler, resource, 0);
                 ++mirrorEpoch;
             } else {
-                static_cast<void>(mirrorPlane.storage->Refresh());
+                try {
+                    static_cast<void>(mirrorPlane.storage->Refresh());
+                } catch (...) {
+                    if (!mirrorPlane.storage->AnyLayerPending()) DropMirror();
+                    throw;
+                }
             }
         }
-        unitGeneration.assign(unitGeneration.size(), generation);
         const auto mirror = mirrorPlane.storage;
         if (StoresUnits(*mirror)) {
             const auto rects = mirror->UnitRects(changed);
@@ -2119,6 +2123,7 @@ public:
             ClearStale();
             copyPlane(mirrorPlane, mirror, false, false, true);
         }
+        unitGeneration.assign(unitGeneration.size(), generation);
         written = ++depthWrites;
     }
 
@@ -2135,8 +2140,10 @@ public:
         GuestMemory::CollectWrites(resource.baseAddress, bytes);
         const auto generation = GuestMemory::TrackerGeneration();
         const bool changed = stencilGeneration != 0u && GuestMemory::WrittenSince(resource.baseAddress, bytes, stencilGeneration);
-        stencilGeneration = generation;
-        if (!changed || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) return;
+        if (!changed || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) {
+            stencilGeneration = generation;
+            return;
+        }
         StorageTexture::NoteRefreshWork();
         stencilStale = false;
         {
@@ -2145,10 +2152,19 @@ public:
                 ~Syncing() { flag = false; }
             } guard{syncing};
             syncing = true;
-            if (stencilMirror.storage == nullptr) stencilMirror.storage = StorageTexture::Create(context, *context.detiler, resource, 0);
-            else static_cast<void>(stencilMirror.storage->Refresh());
+            if (stencilMirror.storage == nullptr) {
+                stencilMirror.storage = StorageTexture::Create(context, *context.detiler, resource, 0);
+            } else {
+                try {
+                    static_cast<void>(stencilMirror.storage->Refresh());
+                } catch (...) {
+                    if (!stencilMirror.storage->AnyLayerPending()) stencilMirror = {};
+                    throw;
+                }
+            }
         }
         copyPlane(stencilMirror, stencilMirror.storage, true, false, true);
+        stencilGeneration = generation;
         written = ++depthWrites;
     }
 
