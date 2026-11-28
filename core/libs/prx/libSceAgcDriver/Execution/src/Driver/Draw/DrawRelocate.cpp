@@ -298,7 +298,7 @@ void Driver::learnPendingRelocation() {
     drawDecodes[pending.aliases.structure] = std::move(donor);
 }
 
-void Driver::relocateDrawEntry(const QueueState& queue, const DrawAliasKeys& aliases, std::shared_ptr<DrawEntry>& entry, std::shared_ptr<const DrawDecode>& decode, std::vector<DrawUserPatch>& patches) {
+void Driver::relocateDrawEntry(const QueueState& queue, const DrawAliasKeys& aliases, std::shared_ptr<DrawEntry>& entry, std::shared_ptr<const DrawDecode>& decode, std::vector<DrawUserPatch>& patches, std::vector<std::uint64_t>& stageDonorKeys) {
     auto& counters = drawRelocationCounters;
     ++counters.lookups;
     const auto known = drawDecodes.find(aliases.structure);
@@ -312,12 +312,12 @@ void Driver::relocateDrawEntry(const QueueState& queue, const DrawAliasKeys& ali
     std::vector<DrawUserPatch> current;
     bool complete = true;
     bool mixedOwners = false;
-    drawStageDonorKeys.assign(programs.size(), 0);
+    stageDonorKeys.assign(programs.size(), 0);
     for (std::size_t i = 0; i < programs.size(); ++i) {
         const auto& program = programs[i];
         if (i < shared->roles.size() && shared->roles[i] == ShaderRecompiler::ProgramRole::GeometryBack) continue;
         const auto found = i < stageKeys.size() && stageKeys[i] != 0 ? drawStageDonors.find(aliases.Key(stageKeys[i], program.userDataBase)) : drawStageDonors.end();
-        if (found != drawStageDonors.end()) drawStageDonorKeys[i] = found->first;
+        if (found != drawStageDonors.end()) stageDonorKeys[i] = found->first;
         const auto owner = found != drawStageDonors.end() ? found->second.owner.lock() : nullptr;
         const auto cachedOwner = found != drawStageDonors.end() ? drawCache.find(found->second.ownerKey) : drawCache.end();
         const bool liveOwner = owner != nullptr && cachedOwner != drawCache.end() && cachedOwner->second.get() == owner.get();
