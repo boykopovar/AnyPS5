@@ -257,8 +257,27 @@ std::string NamedHostName(const char* path, int& error) {
         hostName += "0123456789abcdef"[byte & 15];
     }
     error = 0;
-    return hostName;
+      return hostName;
 }
+    std::string NamedPhysHostName(const char* path, int& error) {
+  if (path == nullptr) { error = EFAULT; return {}; }
+  std::size_t length = 0;
+  while (length < 1024 && path[length] != '\0') ++length;
+  if (length == 1024) { error = ENAMETOOLONG; return {}; }
+  if (length == 0 || path[0] != '/') { error = EINVAL; return {}; }
+  const auto digest = Nid::Sha1(std::vector<std::uint8_t>(path, path + length));
+  std::string hostName;
+  #ifndef _WIN32
+    hostName = "/anyps5-physhm-";
+  #endif
+  for (const auto byte : digest) {
+    hostName += "0123456789abcdef"[byte >> 4];
+    hostName += "0123456789abcdef"[byte & 15];
+  }
+  error = 0;
+  return hostName;
+}
+
 
 #ifdef _WIN32
 int WindowsNamedError(DWORD error) {
