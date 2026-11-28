@@ -1516,15 +1516,18 @@ void StagingKeepCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarnes
     const auto surface = Plane(plane, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle());
     RequireCount(DepthFastClearHarness::Draw(device, shaders, surface, {.depthTest = true, .depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f}, PatternExtent, PatternPixels), PatternTexels, "a 192x136 D32 depth surface writing depth 0.25 with direct depth copies and transfer passes off");
     static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(plane), 4u * PlaneBytes));
+    const bool watched = AgcDriver::GuestMemory::WriteWatched() && AgcDriver::GuestMemory::Watched(Address(plane), PlaneBytes);
     FillPlane(plane, 0.5f);
     const auto target = Target(surface, PatternExtent);
     std::weak_ptr<AgcDriver::Graphics::DeviceBuffer> staging;
+    bool recording = false;
     bool recorded = false;
     long heldOwners = 0;
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         auto* recorder = AgcDriver::Graphics::Recorder::Active();
         if (recorder != nullptr && recorder->Device() == context.device) {
+            recording = true;
             recorder->Sync();
             AgcDriver::Graphics::DepthSurfaceView(context, target);
             staging = AgcDriver::Graphics::DepthMirrorStagingForTest(context.device, target);
@@ -1557,8 +1560,13 @@ void StagingKeepCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarnes
     context.Function<PFN_vkDestroySemaphore>("vkDestroySemaphore")(context.device, hold, nullptr);
     AgcDriver::Graphics::SetDirectDepthCopy(true);
     AgcDriver::Graphics::SetDepthTransferPasses(true);
+    if (!recording) {
+        skipped.push_back(what + ": no recorder is active on the device");
+        return;
+    }
     if (!recorded) {
-        skipped.push_back(what + ": the bind recorded no copy through the staging buffer (the CPU write was not seen)");
+        if (watched) failures.push_back(what + ": the plane was write-watched before the CPU write, but the bind recorded no copy through the staging buffer");
+        else skipped.push_back(what + ": the plane is not write-watched here, so the bind cannot see the CPU write");
         return;
     }
     if (heldOwners < 2) failures.push_back(what + ": the held batch did not keep the staging buffer its copy names, so only the surface's mirror owned it");
