@@ -473,6 +473,52 @@ void FailedRetireKeepsTheImport() {
 #endif
 }
 
+void FailedReconcileWalksAgain() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    constexpr std::uint64_t defaultWindow = std::uint64_t{64} << 20u;
+    struct RestoreWindow {
+        ~RestoreWindow() { SetHostImportRangeWindow(defaultWindow); }
+    } restore;
+    std::size_t failed = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        if (failAfter == 4096) {
+            Expect(false, "the allocation sweep over a reconciliation did not end");
+            return;
+        }
+        const auto at = "failing allocation " + std::to_string(failAfter) + " of a reconciliation";
+        SetHostImportRangeWindow(defaultWindow);
+        Heap heap;
+        ActiveRecorder active;
+        const auto context = mockContext();
+        bool reached = false;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            Expect(HostImportFor(context, heap.Address(), 4096) != nullptr, at + ": the first range was not imported");
+            heap.Grow();
+            SetHostImportRangeWindow(defaultWindow / 2);
+            FailAllocationsAfter_nid_no_patch(failAfter);
+            try {
+                static_cast<void>(HostImportSerial(context, heap.Address(), 4096, true));
+            } catch (const std::bad_alloc&) {
+            }
+            reached = !AllocationFailurePending_nid_no_patch();
+            StopAllocationFailures_nid_no_patch();
+            if (reached) {
+                ++failed;
+                Expect(HostImportsIdentity(context).device == VK_NULL_HANDLE, at + ": the imports were reported reconciled with the registry although the walk failed");
+            }
+            static_cast<void>(HostImportSerial(context, heap.Address(), 4096, true));
+            Expect(HostImportsIdentity(context).device == context.device, at + ": a lookup after the failed walk left the imports unreconciled");
+            PromoteThroughBuild(context);
+            Expect(ExistingHostImportFor(context, heap.Address(), 2 * RangeBytes) != nullptr, at + ": the grown run of a kept import was never promoted after the walk that saw it failed");
+        }
+        if (!reached) break;
+    }
+    Expect(failed != 0, "no allocation of a reconciliation failed");
+    std::printf("a failed reconciliation: %zu failed allocations left the walk to the next lookup\n", failed);
+#endif
+}
+
 void RecentImportFollowsReplacement() {
     Heap heap;
     ActiveRecorder active;
@@ -655,6 +701,7 @@ int main() {
         IdleRetireOutlivesTheHold();
         BusyRetireOutlivesALaterBatch();
         FailedRetireKeepsTheImport();
+        FailedReconcileWalksAgain();
         AgcDriver::Tests::RunHostImportFailureTests(mockContext(), false);
         RecentImportFollowsReplacement();
         PinnedBytesBoundTheBudget();

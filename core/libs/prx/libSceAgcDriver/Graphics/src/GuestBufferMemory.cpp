@@ -2952,6 +2952,16 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     if (state.freeMemory == nullptr) state.freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     if (generation == state.refreshedGeneration) return;
+    struct UnfinishedWalk {
+        HostImports& state;
+        std::uint64_t generation;
+        bool armed = true;
+        ~UnfinishedWalk() {
+            if (!armed) return;
+            state.refreshedGeneration = generation;
+            state.refreshedWindow = 0;
+        }
+    } unfinished{state, state.refreshedGeneration};
     state.refreshedGeneration = generation;
     state.gateRefusals.clear();
     const auto budget = effectiveBudget(context, state);
@@ -3034,6 +3044,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         if (run.blocked == GrowthBlock::Failed) run.blocked = GrowthBlock::Untried;
     }
     resetGrowthFloor(state);
+    unfinished.armed = false;
 }
 
 void promoteGrowth(const Context& context, HostImports& state, const GuestAllocations::Lease& lease) {
