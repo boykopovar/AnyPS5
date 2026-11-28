@@ -427,6 +427,21 @@ struct RetiredDirectImport {
 };
 #endif
 
+struct ImportSnapshotEntry {
+    std::uint64_t base;
+    std::uint64_t end;
+    const HostImport* entry;
+    bool dmaBuf;
+};
+
+struct ImportSnapshot {
+    VkDevice device = VK_NULL_HANDLE;
+    std::uint64_t refreshedGeneration = 0;
+    std::uint64_t epoch = 0;
+    std::uint64_t version = 0;
+    std::vector<ImportSnapshotEntry> entries;
+};
+
 struct HostImports {
     ImportsMutex mutex;
     VkDevice device = VK_NULL_HANDLE;
@@ -498,7 +513,7 @@ struct HostImports {
     std::uint64_t settlesParked = 0;
     std::uint64_t settleUnmapWaits = 0;
 #endif
-    std::uint64_t useCounter = 0;
+    std::atomic<std::uint64_t> useCounter{0};
     std::uint64_t buildFloor = 0;
     std::uint64_t frameFloor = 0;
     std::uint64_t previousFrameFloor = 0;
@@ -522,11 +537,94 @@ struct HostImports {
     std::uint64_t recentEpoch = std::numeric_limits<std::uint64_t>::max();
     std::size_t recentSize = 0;
     std::size_t recentNext = 0;
+    AtomicSharedPtr<const ImportSnapshot> publishedSnapshot;
+    std::atomic<std::uint64_t> snapshotVersion{0};
+    std::atomic<bool> pendingSettlesActive{false};
 };
 
 HostImports& Imports() {
     static auto& imports = *new HostImports;
     return imports;
+}
+
+void publishImportSnapshot(HostImports& state) {
+    auto snapshot = std::make_shared<ImportSnapshot>();
+    snapshot->device = state.device;
+    snapshot->refreshedGeneration = state.refreshedGeneration;
+    snapshot->epoch = state.epoch;
+    snapshot->version = state.snapshotVersion.load(std::memory_order_relaxed) + 1;
+    snapshot->entries.reserve(state.imports.size());
+    for (const auto& [base, entry] : state.imports) {
+        snapshot->entries.push_back({entry.base, entry.base + entry.bytes, &entry, entry.dmaBuf});
+    }
+#ifdef _WIN32
+    state.pendingSettlesActive.store(!state.pendingSettles.empty(), std::memory_order_release);
+#endif
+    state.publishedSnapshot.store(std::move(snapshot), std::memory_order_release);
+    state.snapshotVersion.fetch_add(1, std::memory_order_release);
+}
+
+struct ThreadImportCache {
+    std::shared_ptr<const ImportSnapshot> snapshot;
+    std::uint64_t version = 0;
+    std::array<ImportSnapshotEntry, 4> mru{};
+    std::size_t next = 0;
+};
+
+const ImportSnapshot* currentImportSnapshot(const Context& context, const HostImports& state, ThreadImportCache& cache) {
+    const auto version = state.snapshotVersion.load(std::memory_order_acquire);
+    if (version == 0) return nullptr;
+    if (cache.snapshot == nullptr || cache.version != version) {
+        auto latest = state.publishedSnapshot.load(std::memory_order_acquire);
+        if (latest == nullptr || latest->version != version) return nullptr;
+        cache.snapshot = std::move(latest);
+        cache.version = version;
+        cache.mru = {};
+        cache.next = 0;
+    }
+    const auto* snap = cache.snapshot.get();
+    if (snap->device != context.device || snap->refreshedGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) return nullptr;
+    return snap;
+}
+
+const ImportSnapshotEntry* findInImportSnapshot(const ImportSnapshot& snap, ThreadImportCache& cache, std::uint64_t begin, std::uint64_t end) {
+    for (const auto& item : cache.mru) {
+        if (item.entry != nullptr && begin >= item.base && end <= item.end) return &item;
+    }
+    const auto found = std::upper_bound(snap.entries.begin(), snap.entries.end(), begin, [](std::uint64_t value, const ImportSnapshotEntry& item) { return value < item.base; });
+    if (found == snap.entries.begin()) return nullptr;
+    const auto& item = *std::prev(found);
+    if (begin < item.base || end > item.end) return nullptr;
+    const auto slot = cache.next++ & 3u;
+    cache.mru[slot] = item;
+    return &cache.mru[slot];
+}
+
+std::uint64_t loadLastUse(const HostImport& entry) {
+    return std::atomic_ref<std::uint64_t>(entry.lastUse).load(std::memory_order_relaxed);
+}
+
+void storeLastUse(const HostImport& entry, std::uint64_t value) {
+    std::atomic_ref<std::uint64_t>(entry.lastUse).store(value, std::memory_order_relaxed);
+}
+
+std::uint64_t nextUseStamp(HostImports& state) {
+    return state.useCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+void touchLastUse(HostImports& state, const HostImport& entry) {
+    storeLastUse(entry, nextUseStamp(state));
+}
+
+const HostImport* lookupImportLockFree(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, std::uint64_t* epochOut = nullptr) {
+    thread_local ThreadImportCache cache;
+    const auto* snap = currentImportSnapshot(context, state, cache);
+    if (snap == nullptr) return nullptr;
+    if (epochOut != nullptr) *epochOut = snap->epoch;
+    const auto* hit = findInImportSnapshot(*snap, cache, begin, end);
+    if (hit == nullptr) return nullptr;
+    touchLastUse(state, *hit->entry);
+    return hit->entry;
 }
 
 bool recentImportsEnabled() {
@@ -538,7 +636,7 @@ const HostImport* recentImport(HostImports& state, std::uint64_t begin, std::uin
     if (state.recentEpoch != state.epoch || state.recentSize != state.imports.size()) return nullptr;
     for (const auto* entry : state.recentImports) {
         if (entry != nullptr && begin >= entry->base && end <= entry->base + entry->bytes) {
-            entry->lastUse = ++state.useCounter;
+            touchLastUse(state, *entry);
             return entry;
         }
     }
@@ -582,6 +680,7 @@ SettleBatch* forgetSettle(HostImports& state, std::uint64_t base) {
         if (batch.busy) running = &batch;
     }
     state.pendingSettles.erase(found);
+    state.pendingSettlesActive.store(!state.pendingSettles.empty(), std::memory_order_release);
     return running;
 }
 
@@ -599,6 +698,7 @@ void drainSettles(HostImports& state) {
     state.pendingSettles.clear();
     state.settleWanted.clear();
     state.settleReady.clear();
+    state.pendingSettlesActive.store(false, std::memory_order_release);
 }
 
 void releaseSettleBatches(VkDevice device, ImportSettle& settle) {
@@ -794,6 +894,7 @@ void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, H
     state.liveBytes -= it->second.pinnedBytes;
     if (it->second.label) state.labelBytes -= std::min(state.labelBytes, it->second.pinnedBytes);
     auto holder = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, state.imports.extract(it));
+    publishImportSnapshot(state);
 #ifdef _WIN32
     rememberRetiredDirectImport(state, *holder);
     if (reading != nullptr) {
@@ -1669,6 +1770,7 @@ void settleUnwatchedImports(const Context& context, HostImports& state) {
     reapSettleBatches(context, state);
     rewatchSettledImports(state);
     submitSettleBatch(context, state);
+    state.pendingSettlesActive.store(!state.pendingSettles.empty(), std::memory_order_release);
 }
 
 void settleImportsNow(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end) {
@@ -2125,9 +2227,10 @@ bool sameRange(const HostImport& entry, const GuestAllocations::Lease& lease) {
 }
 
 std::uint64_t effectiveUse(const HostImports& state, const HostImport& entry) {
-    if (entry.spaceSerial == 0) return entry.lastUse;
+    const auto lastUse = loadLastUse(entry);
+    if (entry.spaceSerial == 0) return lastUse;
     const auto found = state.spaceUses.find(entry.spaceSerial);
-    return found == state.spaceUses.end() ? entry.lastUse : std::max(entry.lastUse, found->second);
+    return found == state.spaceUses.end() ? lastUse : std::max(lastUse, found->second);
 }
 
 bool pointerHeld(const HostImports& state, const HostImport& entry) {
@@ -2149,7 +2252,7 @@ bool hasFrameHistory(const HostImports& state) {
 bool evictable(const HostImports& state, const HostImport& entry) {
     if (pointerHeld(state, entry)) return false;
     if (state.mirrorsYield && mirrorStandsIn(entry)) return true;
-    if (!hasFrameHistory(state)) return effectiveUse(state, entry) + ProtectedUses < state.useCounter;
+    if (!hasFrameHistory(state)) return effectiveUse(state, entry) + ProtectedUses < state.useCounter.load(std::memory_order_relaxed);
     return effectiveUse(state, entry) < state.previousFrameFloor;
 }
 
@@ -2169,7 +2272,8 @@ struct MirrorsYield {
 };
 
 bool evictingRefusalCurrent(const HostImports& state, const EvictingRefusal& refusal, std::uint64_t budget) {
-    return refusal.epoch == state.epoch && refusal.frames == state.framesEnded && refusal.pinnedBytes == pinnedTotal(state) && refusal.immediate == retireFreesAtOnce(true) && budget <= refusal.budget && refusal.window == importWindow.load(std::memory_order_relaxed) && state.useCounter < refusal.ready && (state.buildFloor <= refusal.floor || state.useCounter < refusal.readyHeld);
+    const auto uses = state.useCounter.load(std::memory_order_relaxed);
+    return refusal.epoch == state.epoch && refusal.frames == state.framesEnded && refusal.pinnedBytes == pinnedTotal(state) && refusal.immediate == retireFreesAtOnce(true) && budget <= refusal.budget && refusal.window == importWindow.load(std::memory_order_relaxed) && uses < refusal.ready && (state.buildFloor <= refusal.floor || uses < refusal.readyHeld);
 }
 
 void noteRetiredUnwatched(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, const HostImport& entry, const GuestAllocations::Lease& lease) {
@@ -2452,6 +2556,7 @@ void coverGrowth(HostImports& state, std::uint64_t base, std::uint64_t bytes) {
     if (first == last) return;
     state.growth.erase(first, last);
     resetGrowthFloor(state);
+    publishImportSnapshot(state);
 }
 
 // The bytes retireLeastRecent could free outside [begin, end). Before two frames have ended the imports age by lookups as they
@@ -2506,7 +2611,7 @@ const HostImport* importAllocation(const Context& context, HostImports& state, s
         if (const auto* current = findImport(state, address, end)) return current;
     } else if (!fresh) {
         if (const auto* current = peekImport(state, address, address + 1); current != nullptr && current->joined && sameRange(*current, lease)) {
-            current->lastUse = ++state.useCounter;
+            touchLastUse(state, *current);
             return current;
         }
     }
@@ -2642,7 +2747,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         return nullptr;
     }
     if (const auto found = state.imports.find(base); found != state.imports.end() && sameRun(found->second, run)) {
-        found->second.lastUse = ++state.useCounter;
+        touchLastUse(state, found->second);
         return &found->second;
     }
     if (alignment == 0 || base % alignment != 0 || bytes % alignment != 0) return nullptr;
@@ -2721,7 +2826,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     }
     const auto evictable = !label && evict && live + bytes > budget ? std::min(evictableBytes(state, base, base + bytes, ready, readyHeld), freed ? std::numeric_limits<std::uint64_t>::max() : immediate ? allowance - retired - replaced : 0) : 0;
     if (!label && live + bytes > budget + evictable) {
-        if (state.heapRetrying && !immediate && !joined && state.heapOwedBytes == 0) {
+        if (state.heapRetrying && !immediate && !joined && state.heapOwedBytes == 0 && GuestMemory::GpuMutex().HeldByThisThread()) {
             auto idleReady = std::numeric_limits<std::uint64_t>::max();
             auto idleReadyHeld = std::numeric_limits<std::uint64_t>::max();
             if (const auto idle = evictableBytes(state, base, base + bytes, idleReady, idleReadyHeld); idle != 0 && live + bytes <= budget + idle) {
@@ -2979,7 +3084,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     if (trace) std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx ok (%zu live, %.1f MiB live, %.1f MiB ever)%s by %s\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), state.imports.size() + 1, state.liveBytes / 1048576.0, importedBytes / 1048576.0, joined ? ", joined at bind" : "", ImportRequesterName(requester));
     forgetTrapRefusals(state, [&](const auto& refusal) { return base <= refusal.first.first && refusal.first.first + refusal.first.second <= base + bytes; });
     entry.joined = joined;
-    entry.lastUse = ++state.useCounter;
+    storeLastUse(entry, nextUseStamp(state));
     state.pendingImports.insert(base);
 #ifdef _WIN32
     if (deferredSettles.load(std::memory_order_relaxed) && entry.alias == nullptr && settlesPrivateImports(context, state) && writable) {
@@ -2998,6 +3103,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         ++state.inserted;
         importSetChanged();
     }
+    publishImportSnapshot(state);
     coverGrowth(state, base, bytes);
     owner.armed = false;
     rewatchRetired(state, std::move(unwatched));
@@ -3098,6 +3204,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.heapOwedFired = false;
         state.refreshedGeneration = 0;
         bumpEpoch(state);
+        publishImportSnapshot(state);
     }
     if (state.destroyBuffer == nullptr) state.destroyBuffer = context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer");
     if (state.freeMemory == nullptr) state.freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
@@ -3186,6 +3293,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         if (run.blocked == GrowthBlock::Failed) run.blocked = GrowthBlock::Untried;
     }
     resetGrowthFloor(state);
+    publishImportSnapshot(state);
 }
 
 void promoteGrowth(const Context& context, HostImports& state, const GuestAllocations::Lease& lease) {
@@ -3233,7 +3341,7 @@ const HostImport* findImport(HostImports& state, std::uint64_t begin, std::uint6
     }
     const auto* entry = peekImport(state, begin, end);
     if (entry != nullptr) {
-        entry->lastUse = ++state.useCounter;
+        touchLastUse(state, *entry);
         if (recentImportsEnabled()) rememberImport(state, entry);
     }
     return entry;
@@ -3333,6 +3441,7 @@ bool refreshedFromLoggedChanges(const Context& context, HostImports& state) {
     state.gateRefusals.clear();
     forgetTrapRefusalsBefore(state, current);
     state.pendingImports.clear();
+    publishImportSnapshot(state);
     return true;
 }
 
@@ -4313,7 +4422,7 @@ bool heapMirrorWatched(ImageMirror& mirror) {
 bool importsNow(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t address) {
     if (context.hostImportAlignment == 0) return false;
     if (importsStale(context, state)) return true;
-    const MirrorsYield yield(state, state.useCounter + 1);
+    const MirrorsYield yield(state, state.useCounter.load(std::memory_order_relaxed) + 1);
     return importAllocation(context, state, address, lease, ImportRequester::Build, 0, true) != nullptr;
 }
 
@@ -5103,6 +5212,7 @@ void ClearHostImports(VkDevice device, bool retiringDevice) {
     state.device = VK_NULL_HANDLE;
     state.refreshedGeneration = 0;
     bumpEpoch(state);
+    publishImportSnapshot(state);
 }
 
 namespace {
@@ -5402,7 +5512,7 @@ void NoteHostImportFrame() {
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
     state.previousFrameFloor = state.frameFloor;
-    state.frameFloor = state.useCounter + 1;
+    state.frameFloor = state.useCounter.load(std::memory_order_relaxed) + 1;
     ++state.framesEnded;
     forgetTrapRefusals(state, [&](const auto& refusal) { return state.framesEnded - refusal.second.frame >= TrapRefusalFrames; });
 }
@@ -5664,8 +5774,11 @@ std::uint64_t HostImportsSettled() {
 
 const HostImport* HostImportFor(const Context& context, std::uint64_t address, std::size_t bytes, ImportRequester requester) {
     if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return nullptr;
-    ensurePinWaiter();
     auto& state = Imports();
+    if (GuestMemory::GpuMutex().HeldByThisThread() && !state.pendingSettlesActive.load(std::memory_order_acquire)) {
+        if (const auto* entry = lookupImportLockFree(context, state, address, address + bytes)) return entry;
+    }
+    ensurePinWaiter();
     std::lock_guard lock(state.mutex);
 #ifdef _WIN32
     settleUnwatchedImports(context, state);
@@ -5692,6 +5805,13 @@ bool ImportsHeldByThisThread() {
 bool HostImportUsesDmaBuf(const Context& context, std::uint64_t address, std::size_t bytes) {
     if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& state = Imports();
+    {
+        thread_local ThreadImportCache cache;
+        if (const auto* snap = currentImportSnapshot(context, state, cache)) {
+            const auto* hit = findInImportSnapshot(*snap, cache, address, address + bytes);
+            return hit != nullptr && hit->dmaBuf;
+        }
+    }
     std::lock_guard lock(state.mutex);
     if (importsStale(context, state)) return false;
     const auto* entry = peekImport(state, address, address + bytes);
@@ -5700,13 +5820,16 @@ bool HostImportUsesDmaBuf(const Context& context, std::uint64_t address, std::si
 
 const HostImport* HostImportJoinedFor(const Context& context, std::uint64_t address, std::size_t bytes) {
     if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return nullptr;
-    ensurePinWaiter();
     auto& state = Imports();
+    const auto end = address + bytes;
+    if (GuestMemory::GpuMutex().HeldByThisThread() && !state.pendingSettlesActive.load(std::memory_order_acquire)) {
+        if (const auto* entry = lookupImportLockFree(context, state, address, end)) return entry;
+    }
+    ensurePinWaiter();
     std::lock_guard lock(state.mutex);
 #ifdef _WIN32
     settleUnwatchedImports(context, state);
 #endif
-    const auto end = address + bytes;
     if (!importsStale(context, state) || refreshedFromLoggedChanges(context, state)) {
         if (const auto* entry = findImport(state, address, end)) return entry;
     }
@@ -5721,6 +5844,9 @@ const HostImport* HostImportJoinedFor(const Context& context, std::uint64_t addr
 const HostImport* ExistingHostImportFor(const Context& context, std::uint64_t address, std::size_t bytes) {
     if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return nullptr;
     auto& state = Imports();
+    if (GuestMemory::GpuMutex().HeldByThisThread()) {
+        if (const auto* entry = lookupImportLockFree(context, state, address, address + bytes)) return entry;
+    }
     std::lock_guard lock(state.mutex);
     if (importsStale(context, state)) return nullptr;
     return findImport(state, address, address + bytes);
@@ -6113,13 +6239,13 @@ void GuestBufferMemory::RecordEvicted(std::uint64_t address) {
 namespace {
 
 void stampSpaceUse(HostImports& state, const GuestBufferMemory::AddressSpace& space) {
-    const auto stamp = ++state.useCounter;
+    const auto stamp = nextUseStamp(state);
     static const bool stampOnce = std::getenv("APS5_NO_SPACE_STAMP_ONCE") == nullptr;
     auto& spaceUse = state.spaceUses[space.serial];
     if (!stampOnce || spaceUse == 0) {
         for (const auto& region : space.base) {
             if (region.direct == nullptr) continue;
-            region.direct->lastUse = stamp;
+            storeLastUse(*region.direct, stamp);
             if (stampOnce) region.direct->spaceSerial = space.serial;
         }
     }
@@ -6128,7 +6254,7 @@ void stampSpaceUse(HostImports& state, const GuestBufferMemory::AddressSpace& sp
         const auto oldest = std::min_element(state.spaceUses.begin(), state.spaceUses.end(), [](const auto& left, const auto& right) { return left.second < right.second; });
         for (auto& [base, entry] : state.imports) {
             if (entry.spaceSerial != oldest->first) continue;
-            entry.lastUse = std::max(entry.lastUse, oldest->second);
+            storeLastUse(entry, std::max(loadLastUse(entry), oldest->second));
             entry.spaceSerial = 0;
         }
         state.spaceUses.erase(oldest);
@@ -6248,7 +6374,7 @@ void GuestBufferMemory::AcquireRegistered() {
                 auto expected = published;
                 spaces.current.compare_exchange_strong(expected, current);
             }
-            importFloor = state.useCounter + 1;
+            importFloor = state.useCounter.load(std::memory_order_relaxed) + 1;
             if (hit) {
                 stampSpaceUse(state, *current);
             }
@@ -6291,7 +6417,7 @@ void GuestBufferMemory::AcquireRegistered() {
             auto& state = Imports();
             std::lock_guard lock(state.mutex);
             if (importable) refreshImports(context, state, lease);
-            if (importFloor == 0) importFloor = state.useCounter + 1;
+            if (importFloor == 0) importFloor = state.useCounter.load(std::memory_order_relaxed) + 1;
             state.buildFloor = importFloor;
             if (importable) promoteGrowth(context, state, lease);
             // Taken before the pass: the imports it takes are the registry's ones (just reconciled, so
@@ -7025,7 +7151,7 @@ bool GuestBufferMemory::takeSpace(std::shared_ptr<const AddressSpace> current) {
                 return false;
             }
         }
-        importFloor = state.useCounter + 1;
+        importFloor = state.useCounter.load(std::memory_order_relaxed) + 1;
         stampSpaceUse(state, *current);
     }
     spaces.hits.fetch_add(1, std::memory_order_relaxed);
@@ -7766,7 +7892,7 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
     if (context.hostImportAlignment != 0) {
         auto& state = Imports();
         std::lock_guard lock(state.mutex);
-        if (importFloor == 0) importFloor = state.useCounter + 1;
+        if (importFloor == 0) importFloor = state.useCounter.load(std::memory_order_relaxed) + 1;
         const bool stale = importsStale(context, state);
         for (auto& region : regions) {
             if (region.mirror != nullptr) continue;
@@ -7893,7 +8019,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     if (context.hostImportAlignment != 0) {
         auto& state = Imports();
         std::lock_guard lock(state.mutex);
-        state.buildFloor = importFloor != 0 ? importFloor : state.useCounter + 1;
+        state.buildFloor = importFloor != 0 ? importFloor : state.useCounter.load(std::memory_order_relaxed) + 1;
     }
     // Registered ranges to import from. Address-based shaders hold their lease until write-back;
     // descriptor-only uploads acquire one only when the registry changed or an import must be made
@@ -7982,49 +8108,54 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         bool copyOnGpu = false;
         if (context.hostImportAlignment != 0) {
             auto& state = Imports();
-            std::lock_guard lock(state.mutex);
-            // Imports are made on demand for the registered range around each region.
-            if (!importsRefreshed) {
-                if (importsStale(context, state)) refreshImports(context, state, importRanges());
-                importsRefreshed = true;
-            }
-            // An import taken by UploadPrepare (or at the lease) is still the registry's unless one
-            // was dropped since.
-            const HostImport* entry = region.direct != nullptr && state.epoch == importsEpoch ? region.direct : nullptr;
-            region.direct = nullptr;
-            if (entry == nullptr) entry = findImport(state, region.begin, region.end);
-            const bool sparseRun = region.sparseHeap && region.sparse;
-            if (entry == nullptr && !sparseRun) {
-                entry = importAccess(context, state, region.begin, region.end, importRanges(), ImportRequester::Build);
-            }
+            const HostImport* entry = nullptr;
             bool runImport = false;
-            static const bool sparseImport = std::getenv("APS5_NO_SPARSE_HEAP_IMPORT") == nullptr;
-            if (sparseImport && entry == nullptr && sparseRun && !region.backed.empty() && region.backed.front().first == region.begin) {
-                const auto committedEnd = region.backed.back().second;
-                const auto neededEnd = std::min(region.end, std::max(committedEnd, std::max(region.lastView, region.begin) + 4u));
-                const auto covers = [&](const HostImport* candidate) { return candidate != nullptr && candidate->base <= region.begin && candidate->base + candidate->bytes >= neededEnd; };
-                entry = findImport(state, region.begin, neededEnd);
-                if (entry == nullptr && runCovers(importRanges(), region.begin, neededEnd)) entry = importAllocation(context, state, region.begin, importRanges(), ImportRequester::Build, neededEnd);
-                if (!covers(entry)) entry = nullptr;
-                const auto& lease = importRanges();
-                const auto index = leasedIndexContaining(lease, region.begin);
-                if (entry == nullptr && index != lease.size() && lease[index]->address == region.begin) {
-                    const auto* low = peekImport(state, region.begin, region.begin + 1);
-                    const auto joinBase = low != nullptr && low->joined ? low->base : region.begin;
-                    const auto joins = state.sparseRunJoins.find(joinBase);
-                    const auto made = joins == state.sparseRunJoins.end() ? 0u : joins->second;
-                    const auto seen = state.sparseRunEnds.find(region.begin);
-                    if (seen != state.sparseRunEnds.end() && seen->second == committedEnd && made < MaxSparseRunJoins) {
-                        entry = importJoined(context, state, region.begin, neededEnd, lease);
-                        if (covers(entry) && ++state.sparseRunJoins[entry->base] == MaxSparseRunJoins) std::fprintf(stderr, "[gpu] the sparse heap at 0x%llx was joined into one import %u times; it is not joined again and is copied once its run outgrows the import\n", static_cast<unsigned long long>(entry->base), MaxSparseRunJoins);
-                    }
-                    state.sparseRunEnds[region.begin] = committedEnd;
-                }
-                if (!covers(entry)) entry = nullptr;
-                runImport = entry != nullptr;
+            if (importsRefreshed) {
+                std::uint64_t snapEpoch = 0;
+                const auto* fast = lookupImportLockFree(context, state, region.begin, region.end, &snapEpoch);
+                if (region.direct != nullptr && snapEpoch == importsEpoch) entry = region.direct;
+                else entry = fast;
+                region.direct = nullptr;
             }
-            // A staged region (see stagingEligible) is copied out of the import even when aligned;
-            // without a recorder to record the copies it binds in place like any other.
+            if (entry == nullptr) {
+                std::lock_guard lock(state.mutex);
+                if (!importsRefreshed) {
+                    if (importsStale(context, state)) refreshImports(context, state, importRanges());
+                    importsRefreshed = true;
+                }
+                entry = region.direct != nullptr && state.epoch == importsEpoch ? region.direct : nullptr;
+                region.direct = nullptr;
+                if (entry == nullptr) entry = findImport(state, region.begin, region.end);
+                const bool sparseRun = region.sparseHeap && region.sparse;
+                if (entry == nullptr && !sparseRun) {
+                    entry = importAccess(context, state, region.begin, region.end, importRanges(), ImportRequester::Build);
+                }
+                static const bool sparseImport = std::getenv("APS5_NO_SPARSE_HEAP_IMPORT") == nullptr;
+                if (sparseImport && entry == nullptr && sparseRun && !region.backed.empty() && region.backed.front().first == region.begin) {
+                    const auto committedEnd = region.backed.back().second;
+                    const auto neededEnd = std::min(region.end, std::max(committedEnd, std::max(region.lastView, region.begin) + 4u));
+                    const auto covers = [&](const HostImport* candidate) { return candidate != nullptr && candidate->base <= region.begin && candidate->base + candidate->bytes >= neededEnd; };
+                    entry = findImport(state, region.begin, neededEnd);
+                    if (entry == nullptr && runCovers(importRanges(), region.begin, neededEnd)) entry = importAllocation(context, state, region.begin, importRanges(), ImportRequester::Build, neededEnd);
+                    if (!covers(entry)) entry = nullptr;
+                    const auto& lease = importRanges();
+                    const auto index = leasedIndexContaining(lease, region.begin);
+                    if (entry == nullptr && index != lease.size() && lease[index]->address == region.begin) {
+                        const auto* low = peekImport(state, region.begin, region.begin + 1);
+                        const auto joinBase = low != nullptr && low->joined ? low->base : region.begin;
+                        const auto joins = state.sparseRunJoins.find(joinBase);
+                        const auto made = joins == state.sparseRunJoins.end() ? 0u : joins->second;
+                        const auto seen = state.sparseRunEnds.find(region.begin);
+                        if (seen != state.sparseRunEnds.end() && seen->second == committedEnd && made < MaxSparseRunJoins) {
+                            entry = importJoined(context, state, region.begin, neededEnd, lease);
+                            if (covers(entry) && ++state.sparseRunJoins[entry->base] == MaxSparseRunJoins) std::fprintf(stderr, "[gpu] the sparse heap at 0x%llx was joined into one import %u times; it is not joined again and is copied once its run outgrows the import\n", static_cast<unsigned long long>(entry->base), MaxSparseRunJoins);
+                        }
+                        state.sparseRunEnds[region.begin] = committedEnd;
+                    }
+                    if (!covers(entry)) entry = nullptr;
+                    runImport = entry != nullptr;
+                }
+            }
             const bool staged = recorder != nullptr && stagingEligible(region, addressable);
             if (entry != nullptr && !staged && bindableInPlace(HostImportOffset(*entry, region.begin), addressable)) {
                 region.direct = entry;
@@ -8034,15 +8165,9 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
                     if (count <= 8 || count % 1000 == 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] sparse heap imported in place: 0x%llx+0x%llx, %d times\n", static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(entry->bytes), count);
                 }
                 region.snapshot.clear();
-                // A buffer UploadPrepare made for a GPU copy is not needed: the import serves the
-                // region in place (Descriptor prefers `direct`), and a kept buffer would count as copied.
                 region.buffer.reset();
                 region.deviceLocal = false;
             } else if (entry != nullptr && recorder != nullptr && (staged || gpuCopyEligible(region) || copyBehindGpuWork(region, true))) {
-                // Misaligned in the import (or staged): the GPU copies the sub-range out of it. The
-                // handle and base are taken now, under the import lock: a reconcile by the flush
-                // below could retire the entry (the batch opened below keeps a retired import's
-                // buffer alive).
                 copyOnGpu = true;
                 region.deviceLocal = staged;
                 region.copySource = entry->buffer;
@@ -10240,7 +10365,7 @@ bool TouchHostImportsIfUnchanged(const Context& context, const HostImportsProof&
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
     if (state.device != proof.device || state.epoch != proof.epoch || state.refreshedGeneration != proof.refreshedGeneration || importsStale(context, state)) return false;
-    for (const auto* import : imports) import->lastUse = ++state.useCounter;
+    for (const auto* import : imports) touchLastUse(state, *import);
     return true;
 }
 

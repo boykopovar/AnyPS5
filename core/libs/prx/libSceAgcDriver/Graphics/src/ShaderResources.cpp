@@ -5241,21 +5241,80 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
     }
     if (EpochProofs() && !perUseTextures) {
         const auto epoch = GuestMemory::CollectEpoch();
-        const auto proof = GuestMemory::ProofSerial();
+        const auto proof = [&] {
+            auto stamp = GuestMemory::ProofStamp(0, 0);
+            for (const auto& region : directRegions) stamp += GuestMemory::ProofStamp(region.begin, static_cast<std::size_t>(region.end - region.begin));
+            for (const auto& [begin, end] : guestMemory.Writes()) stamp += GuestMemory::ProofStamp(begin, static_cast<std::size_t>(end - begin));
+            for (const auto& range : describedRanges) {
+                stamp += GuestMemory::ProofStamp(range.address, static_cast<std::size_t>(range.bytes));
+                if (range.dccAddress != 0) stamp += GuestMemory::ProofStamp(range.dccAddress, DccKeyBytes(range.bytes));
+            }
+            for (const auto& image : storageTextures) {
+                if (image == nullptr) continue;
+                stamp += GuestMemory::ProofStamp(image->Descriptor().baseAddress, static_cast<std::size_t>(image->GuestBytes()));
+                if (image->Descriptor().dccAddress != 0) stamp += GuestMemory::ProofStamp(image->Descriptor().dccAddress, DccKeyBytes(image->GuestBytes()));
+            }
+            return stamp;
+        }();
         const auto pending = StorageTexture::PendingSerial();
         const auto retired = RetiredImportSerial();
         const auto depth = DepthSurfacesSerial();
-        if (epoch != 0 && provedEpoch == epoch && provedProof == proof && provedPending == pending && provedRetired == retired && provedDepth == depth) {
-            static const bool verify = std::getenv("APS5_VERIFY_DRAW_PIPELINE") != nullptr;
-            thread_local std::uint64_t reuses = 0;
-            if (verify && ++reuses % 64u == 0u) {
-                const bool ok = revalidateFull(shaders, report);
-                noteEpochProof(true, true, !ok);
-                return ok;
+        if (epoch != 0 && provedEpoch == epoch && provedProof == proof && provedRetired == retired && provedDepth == depth) {
+            bool pendingOk = provedPending == pending;
+            if (!pendingOk) {
+                pendingOk = true;
+                for (const auto& region : directRegions) {
+                    if (!StorageTexture::PendingClear(region.begin, static_cast<std::size_t>(region.end - region.begin))) {
+                        pendingOk = false;
+                        break;
+                    }
+                }
+                for (const auto& [begin, end] : guestMemory.Writes()) {
+                    if (!pendingOk) break;
+                    if (!StorageTexture::PendingClear(begin, static_cast<std::size_t>(end - begin))) {
+                        pendingOk = false;
+                        break;
+                    }
+                }
+                for (const auto& range : describedRanges) {
+                    if (!pendingOk) break;
+                    if (!StorageTexture::PendingClear(range.address, static_cast<std::size_t>(range.bytes)) || (range.dccAddress != 0 && !StorageTexture::PendingClear(range.dccAddress, DccKeyBytes(range.bytes)))) {
+                        pendingOk = false;
+                        break;
+                    }
+                }
+                for (const auto& image : storageTextures) {
+                    if (!pendingOk) break;
+                    if (image == nullptr) continue;
+                    if (!StorageTexture::PendingClear(image->Descriptor().baseAddress, static_cast<std::size_t>(image->GuestBytes())) || (image->Descriptor().dccAddress != 0 && !StorageTexture::PendingClear(image->Descriptor().dccAddress, DccKeyBytes(image->GuestBytes())))) {
+                        pendingOk = false;
+                        break;
+                    }
+                }
+                if (pendingOk) provedPending = pending;
             }
-            if (report != nullptr) *report = {ProofPath::Full, ProofFailure::None};
-            noteEpochProof(true, false, false);
-            return true;
+            if (pendingOk && guestMemory.StagingDecisionsCurrent()) {
+                static const bool verify = std::getenv("APS5_VERIFY_DRAW_PIPELINE") != nullptr;
+                thread_local std::uint64_t reuses = 0;
+                if (verify && ++reuses % 64u == 0u) {
+                    const bool ok = revalidateFull(shaders, report);
+                    noteEpochProof(true, true, !ok);
+                    return ok;
+                }
+                if (auto* recorder = Recorder::Active(); recorder != nullptr) {
+                    try {
+                        guestMemory.RecordStagingCopies(*recorder);
+                    } catch (const std::exception& error) {
+                        std::fprintf(stderr, "[resources] staging copies of a reused build failed: %s\n", error.what());
+                        if (report != nullptr) *report = {ProofPath::Full, ProofFailure::Other};
+                        provedEpoch = 0;
+                        return false;
+                    }
+                }
+                if (report != nullptr) *report = {ProofPath::Fast, ProofFailure::None};
+                noteEpochProof(true, false, false);
+                return true;
+            }
         }
         const bool ok = revalidateFull(shaders, report);
         noteEpochProof(false, false, false);

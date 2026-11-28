@@ -2395,7 +2395,7 @@ public:
     std::uint64_t Version() const { return version; }
     bool SurelyClear(std::uint64_t address, std::size_t bytes) const {
         const auto current = published.load(std::memory_order_acquire);
-        return current != nullptr && current->version == changes.load(std::memory_order_acquire) && !Overlaps(current->ranges, address, bytes);
+        return current != nullptr && current->version == changes.load(std::memory_order_acquire) && (!current->mayOverlap(address, bytes) || !Overlaps(current->ranges, address, bytes));
     }
     bool ClearOnThread(std::uint64_t address, std::size_t bytes) const {
         struct CopyTag {};
@@ -2406,13 +2406,51 @@ public:
             if (current == nullptr || current->version != version) return false;
             copy = std::move(current);
         }
-        return !Overlaps(copy->ranges, address, bytes);
+        return !copy->mayOverlap(address, bytes) || !Overlaps(copy->ranges, address, bytes);
     }
 
 private:
     struct Snapshot {
         std::uint64_t version = 0;
         Ranges ranges;
+        std::array<std::uint64_t, 4> mask{};
+        bool empty = true;
+
+        static std::uint32_t bitFor(std::uint64_t block) {
+            return static_cast<std::uint32_t>((block ^ (block >> 8)) & 255u);
+        }
+
+        void addMask(std::uint64_t begin, std::uint64_t end) {
+            if (end <= begin) return;
+            empty = false;
+            const auto first = begin >> 16;
+            const auto last = (end - 1) >> 16;
+            if (last - first >= 256u) {
+                mask.fill(~std::uint64_t{0});
+                return;
+            }
+            for (auto block = first; block <= last; ++block) {
+                const auto bit = bitFor(block);
+                mask[bit >> 6] |= std::uint64_t{1} << (bit & 63u);
+            }
+        }
+
+        bool mayOverlap(std::uint64_t address, std::size_t bytes) const {
+            if (empty || bytes == 0) return false;
+            const auto end = bytes > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + bytes;
+            const auto first = address >> 16;
+            const auto last = (end - 1) >> 16;
+            if (first == last) {
+                const auto bit = bitFor(first);
+                return ((mask[bit >> 6] >> (bit & 63u)) & 1u) != 0;
+            }
+            if (last - first >= 256u) return true;
+            for (auto block = first; block <= last; ++block) {
+                const auto bit = bitFor(block);
+                if (((mask[bit >> 6] >> (bit & 63u)) & 1u) != 0) return true;
+            }
+            return false;
+        }
     };
 
     static bool Overlaps(const Ranges& ranges, std::uint64_t address, std::size_t bytes) {
@@ -2438,7 +2476,11 @@ private:
         }
         ranges.resize(merged);
         indexed = version;
-        published.store(std::make_shared<const Snapshot>(Snapshot{version, ranges}), std::memory_order_release);
+        auto snapshot = std::make_shared<Snapshot>();
+        snapshot->version = version;
+        snapshot->ranges = ranges;
+        for (const auto& range : ranges) snapshot->addMask(range.first, range.second);
+        published.store(std::move(snapshot), std::memory_order_release);
     }
     std::vector<StorageTexture*> textures;
     Ranges ranges;
@@ -3124,13 +3166,19 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
     const bool scoped = firstLayer != 0 || lastLayer != trackedLayers;
     const bool epochProofs = ShaderResources::EpochProofs();
     const auto epoch = epochProofs ? GuestMemory::CollectEpoch() : 0;
-    if (epoch != 0 && provedEpoch.load(std::memory_order_relaxed) == epoch && provedProof.load(std::memory_order_relaxed) == GuestMemory::ProofSerial() && provedPending.load(std::memory_order_relaxed) == PendingSerial() && !ChangedOutsideWatch()) {
+    const auto proofStamp = [&] {
+        auto stamp = GuestMemory::ProofStamp(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+        if (descriptor.dccAddress != 0) stamp += GuestMemory::ProofStamp(descriptor.dccAddress, DccKeyBytes(guestBytes));
+        return stamp;
+    };
+    const auto currentProof = epoch != 0 ? proofStamp() : 0;
+    if (epoch != 0 && provedEpoch.load(std::memory_order_relaxed) == epoch && provedProof.load(std::memory_order_relaxed) == currentProof && provedPending.load(std::memory_order_relaxed) == PendingSerial() && !ChangedOutsideWatch()) {
         NoteProved();
         refreshesProved.fetch_add(1, std::memory_order_relaxed);
         epochRefreshes.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
-    const auto proofBefore = GuestMemory::ProofSerial();
+    const auto proofBefore = epoch != 0 ? currentProof : proofStamp();
     const auto pendingBefore = PendingSerial();
     CompletePendingCpuWrites(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     if (descriptor.dccAddress != 0) CompletePendingCpuWrites(context, descriptor.dccAddress, DccKeyBytes(guestBytes));
@@ -6113,13 +6161,21 @@ bool& GpuOrderedSkipped() {
 
 }
 
+bool StorageTexture::PendingClear(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0) return true;
+    auto& pending = Pending();
+    if (pending.flushingCount.load(std::memory_order_acquire) != 0) return false;
+    if (!pending.textures.ClearOnThread(address, bytes)) return false;
+    return !AnyShadowedOverlaps(address, bytes);
+}
+
 bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device) {
     if (!FlushDepthPlanes(address, bytes, DepthPlaneScope::Overlapped, scope).empty()) waitForIdlePublish(reason);
     if (published != nullptr) *published = false;
     const auto nothingToStore = [&] {
         auto& pending = Pending();
         if (pending.flushingCount.load(std::memory_order_acquire) != 0) return false;
-        if (!pending.textures.SurelyClear(address, bytes)) {
+        if (!pending.textures.ClearOnThread(address, bytes)) {
             std::lock_guard lock(pending.mutex);
             const auto* exempt = Refreshing::Get();
             if (pending.textures.MayOverlap(address, bytes) && std::any_of(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) { return texture != except && texture != exempt && texture->overlaps(address, bytes) && texture->pendingUnitInside(address, bytes); })) return false;
