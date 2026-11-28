@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -39,6 +40,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -66,7 +68,7 @@ constexpr std::uint32_t TileDepth64KB = 0x18;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::size_t PlaneBytes = 65536;
-constexpr std::size_t BlockBytes = 88 * PlaneBytes;
+constexpr std::size_t BlockBytes = 92 * PlaneBytes;
 constexpr std::uint32_t RowPasses = 15;
 
 alignas(256) constexpr std::array<std::uint32_t, 9> StoreRowCode{
@@ -905,6 +907,95 @@ void DisplacedMirrorOwnerCase(AgcDriver::VulkanDevice& device, const DepthFastCl
     if (wrong != 0u) failures.push_back(what + ", read back from the depth image: " + std::to_string(wrong) + " of " + std::to_string(texels.size()) + " texels hold neither the old surface's 0.25 inside its extent nor the CPU's 0.75 outside it");
 }
 
+bool flushFaultArmed = false;
+
+void FaultWhenFlushSelected() {
+    if (!std::exchange(flushFaultArmed, false)) return;
+    throw std::runtime_error("injected flush fault");
+}
+
+void StaleOwnerFlushFailureCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane) {
+    const std::string what = "a new 192x136 D32 depth surface at the plane of a 64x32 surface that wrote 0.25 there on the GPU after the CPU wrote 0.75, whose bind failed while it stored the old surface's depth, then bound again";
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto target = Target(Plane(plane, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle()), PatternExtent);
+    const auto drawOwner = [&] {
+        device.WaitIdle();
+        AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+        for (std::uint32_t block = 0; block < 4u; ++block) FillPlane(plane + block * PlaneBytes, 0.75f);
+        RequireCount(DepthFastClearHarness::Draw(device, shaders, Plane(plane, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle()), {.depthTest = true, .depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f}), Covered, "a 64x32 D32 depth surface writing depth 0.25 on the GPU over a 0.75 plane");
+    };
+    const auto bind = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::Graphics::DepthSurfaceView(context, target);
+    };
+    const auto requireContents = [&](const std::string& at) {
+        try {
+            bind();
+        } catch (const std::exception& error) {
+            failures.push_back(at + ": the bind again threw: " + error.what());
+            return;
+        }
+        const auto texels = ReadDepthImage(device, target);
+        std::uint32_t wrong = 0;
+        for (std::uint32_t y = 0; y < PatternExtent.height; ++y) {
+            for (std::uint32_t x = 0; x < PatternExtent.width; ++x) wrong += texels[static_cast<std::size_t>(y) * PatternExtent.width + x] != (x < Width && y < Height ? 0x3e800000u : 0x3f400000u);
+        }
+        if (wrong != 0u) failures.push_back(at + ", read back from the depth image: " + std::to_string(wrong) + " of " + std::to_string(texels.size()) + " texels hold neither the old surface's 0.25 inside its extent nor the CPU's 0.75 outside it");
+    };
+
+    drawOwner();
+    flushFaultArmed = true;
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(FaultWhenFlushSelected);
+    bool threw = false;
+    try {
+        bind();
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("injected flush fault") != std::string::npos;
+    }
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(nullptr);
+    if (flushFaultArmed || !threw) failures.push_back(what + ", failing once the flush selected the old surface's store: the fault was not reached or did not leave the bind");
+    flushFaultArmed = false;
+    requireContents(what + ", failing once the flush selected the old surface's store");
+
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    drawOwner();
+    std::size_t counted = 0;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        BeginAllocationCount_nid_no_patch();
+        try {
+            AgcDriver::Graphics::DepthSurfaceView(context, target);
+        } catch (const std::exception&) {
+        }
+        counted = EndAllocationCount_nid_no_patch();
+    }
+    std::size_t aborted = 0;
+    for (std::size_t failAfter = 0; failAfter < counted; ++failAfter) {
+        const auto at = what + ", failing from allocation " + std::to_string(failAfter);
+        drawOwner();
+        bool failed = false;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            FailEveryAllocationAfter_nid_no_patch(failAfter);
+            try {
+                AgcDriver::Graphics::DepthSurfaceView(context, target);
+            } catch (const std::exception&) {
+                failed = true;
+            }
+            StopAllocationFailures_nid_no_patch();
+        }
+        aborted += failed;
+        requireContents(at);
+    }
+    device.WaitIdle();
+    AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+    if (aborted == 0u) failures.push_back(what + ": no failed allocation left the bind");
+    std::printf("%s: %zu of %zu allocations aborted the bind when they failed\n", what.c_str(), aborted, counted);
+#else
+    skipped.push_back(what + ", failing at each allocation: the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds");
+#endif
+}
+
 void CurrentOwnerImageCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* depth, std::uint8_t* firstStencil, std::uint8_t* secondStencil) {
     const DepthFastClearHarness::Surface first{Address(depth), Address(firstStencil), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT};
     const DepthFastClearHarness::Surface second{Address(depth), Address(secondStencil), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT};
@@ -1120,6 +1211,142 @@ void PendingCopySourceCase(AgcDriver::VulkanDevice& device, std::uint8_t* depth,
     RequireHeldBatch(result, what);
 }
 
+void RequireStoredRow(const std::uint8_t* plane, const std::uint8_t* reference, const std::string& what) {
+    if (std::memcmp(plane, reference, PlaneBytes) != 0) failures.push_back(what + ": guest memory does not hold the row the storage image stored");
+}
+
+std::size_t AllocationsUpTo(std::size_t limit, const std::function<void()>& call, bool& failed) {
+    failed = false;
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    BeginAllocationCount_nid_no_patch();
+    FailEveryAllocationAfter_nid_no_patch(limit);
+#endif
+    try {
+        call();
+    } catch (const std::exception&) {
+        failed = true;
+    }
+    std::size_t counted = 0;
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    StopAllocationFailures_nid_no_patch();
+    counted = EndAllocationCount_nid_no_patch();
+#else
+    static_cast<void>(limit);
+#endif
+    return counted;
+}
+
+void ReferenceRow(AgcDriver::VulkanDevice& device, std::uint8_t* reference) {
+    Fill(reference, VK_FORMAT_D32_SFLOAT);
+    StoreRow(device, reference, VK_FORMAT_D32_SFLOAT, 1);
+    AgcDriver::Graphics::StorageTexture::FlushPending(Address(reference), PlaneBytes, nullptr, "test");
+    device.WaitIdle();
+    std::uint32_t changed = 0;
+    for (std::size_t offset = 0; offset < PlaneBytes; offset += sizeof(float)) {
+        float value = 0.0f;
+        std::memcpy(&value, reference + offset, sizeof(value));
+        changed += value != 0.25f;
+    }
+    Require(changed != 0u, "the reference row did not reach guest memory through a clean flush");
+}
+
+void ColdFlushFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* first, std::uint8_t* reference) {
+    const std::string what = "three pending R32F storage rows stored by the first flush of the process, with every allocation from the n-th of the flush on failing";
+    std::vector<std::vector<std::uint8_t>> filled;
+    for (std::uint32_t row = 0; row < 3u; ++row) {
+        Fill(first + row * PlaneBytes, VK_FORMAT_D32_SFLOAT);
+        filled.emplace_back(first + row * PlaneBytes, first + (row + 1u) * PlaneBytes);
+        StoreRow(device, first + row * PlaneBytes, VK_FORMAT_D32_SFLOAT, 1);
+    }
+    std::size_t storedBeforeFailure = 0;
+    const auto flush = [&] { AgcDriver::Graphics::StorageTexture::FlushPending(Address(first), 3u * PlaneBytes, nullptr, "test"); };
+    std::size_t aborted = 0;
+    std::size_t failAfter = 0;
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    for (;; ++failAfter) {
+        Require(failAfter < 4096u, what + ": the allocation sweep did not end");
+        bool failed = false;
+        const auto counted = AllocationsUpTo(failAfter, flush, failed);
+        device.WaitIdle();
+        if (counted < failAfter) break;
+        aborted += failed;
+        for (std::uint32_t row = 0; row < 3u; ++row) {
+            const auto* plane = first + row * PlaneBytes;
+            if (!failed || AgcDriver::Graphics::StorageTexture::FindPending(Address(plane), PlaneBytes) != nullptr) continue;
+            if (std::memcmp(plane, filled[row].data(), PlaneBytes) == 0) failures.push_back(what + ", failing from allocation " + std::to_string(failAfter) + ": row " + std::to_string(row) + " is neither pending nor stored after the failed flush");
+            else ++storedBeforeFailure;
+        }
+        if (!failed) break;
+    }
+    if (aborted == 0u) failures.push_back(what + ": no failed allocation left the flush");
+#else
+    skipped.push_back(what + ": the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds");
+#endif
+    flush();
+    device.WaitIdle();
+    ReferenceRow(device, reference);
+    for (std::uint32_t row = 0; row < 3u; ++row) RequireStoredRow(first + row * PlaneBytes, reference, what + ", row " + std::to_string(row) + " after a clean flush");
+    std::printf("%s: %zu of %zu flushes aborted, %zu rows stored before the failure\n", what.c_str(), aborted, failAfter, storedBeforeFailure);
+}
+
+struct InjectedRestoreFault {};
+
+std::vector<std::shared_ptr<AgcDriver::Graphics::StorageTexture>> restoreOthers;
+std::size_t restoreMarks = 0;
+bool restoreArmed = false;
+
+void MarkOthersThenFail() {
+    if (!std::exchange(restoreArmed, false)) return;
+    for (std::size_t index = 0; index < restoreMarks; ++index) restoreOthers[index]->MarkDirty();
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    FailEveryAllocationAfter_nid_no_patch(0);
+#endif
+    throw InjectedRestoreFault{};
+}
+
+void RestoreCapacityCase(AgcDriver::VulkanDevice& device, std::uint8_t* stored, std::uint8_t* others, std::size_t count, const std::uint8_t* reference) {
+    const std::string what = "a pending R32F storage row whose flush failed with no allocation left, after other storage images became pending while it was selected";
+    for (std::size_t index = 0; index < count; ++index) {
+        Fill(others + index * PlaneBytes, VK_FORMAT_D32_SFLOAT);
+        StoreRow(device, others + index * PlaneBytes, VK_FORMAT_D32_SFLOAT, 1);
+    }
+    AgcDriver::Graphics::StorageTexture::FlushPending(Address(others), count * PlaneBytes, nullptr, "test");
+    device.WaitIdle();
+    for (std::size_t index = 0; index < count; ++index) {
+        auto texture = AgcDriver::Graphics::StorageTexture::FindLive(Address(others + index * PlaneBytes), PlaneBytes);
+        Require(texture != nullptr, what + ": another row's storage image is not live after its flush");
+        restoreOthers.push_back(std::move(texture));
+    }
+    Fill(stored, VK_FORMAT_D32_SFLOAT);
+    StoreRow(device, stored, VK_FORMAT_D32_SFLOAT, 1);
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(MarkOthersThenFail);
+    for (std::size_t marks = 0; marks <= count; ++marks) {
+        const auto at = what + ", " + std::to_string(marks) + " others pending";
+        restoreMarks = marks;
+        restoreArmed = true;
+        bool threw = false;
+        try {
+            AgcDriver::Graphics::StorageTexture::FlushPending(Address(stored), PlaneBytes, nullptr, "test");
+        } catch (const InjectedRestoreFault&) {
+            threw = true;
+        }
+#ifdef APS5_AGC_ALLOCATION_COUNT
+        StopAllocationFailures_nid_no_patch();
+#endif
+        if (restoreArmed || !threw) failures.push_back(at + ": the fault was not reached or did not leave the flush");
+        restoreArmed = false;
+        if (AgcDriver::Graphics::StorageTexture::FindPending(Address(stored), PlaneBytes) == nullptr) failures.push_back(at + ": the row is no longer pending after the failed flush");
+        AgcDriver::Graphics::StorageTexture::FlushPending(Address(others), count * PlaneBytes, nullptr, "test");
+        device.WaitIdle();
+    }
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(nullptr);
+    restoreOthers.clear();
+    AgcDriver::Graphics::StorageTexture::FlushPending(Address(stored), PlaneBytes, nullptr, "test");
+    device.WaitIdle();
+    RequireStoredRow(stored, reference, what + ", after a clean flush");
+    std::printf("%s: restored with 0 to %zu others pending\n", what.c_str(), count);
+}
+
 int Report() {
     if (!failures.empty()) {
         std::string text;
@@ -1140,7 +1367,19 @@ int main(int argc, char** argv) {
         const auto shaders = DepthFastClearHarness::Compile(*device);
         GuestBlock block;
         if (part != "seed") {
-            if (part == "batch") {
+            if (part == "flush") {
+                std::exception_ptr coldFailure;
+                std::thread([&] {
+                    try {
+                        ColdFlushFailureCase(*device, block.Plane(0), block.Plane(3));
+                    } catch (...) {
+                        coldFailure = std::current_exception();
+                    }
+                }).join();
+                if (coldFailure) std::rethrow_exception(coldFailure);
+                RestoreCapacityCase(*device, block.Plane(4), block.Plane(5), 16, block.Plane(3));
+                StaleOwnerFlushFailureCase(*device, shaders, block.Plane(88));
+            } else if (part == "batch") {
                 PendingBatchFaultCase(*device, block.Plane(32), block.Plane(33), false);
                 PendingBatchFaultCase(*device, block.Plane(84), block.Plane(85), true);
                 DrawnOwnerDiscardCase(*device, shaders, block.Plane(86), block.Plane(87));

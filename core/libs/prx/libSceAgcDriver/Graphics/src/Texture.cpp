@@ -53,6 +53,7 @@
 #include <mutex>
 #include <map>
 #include <limits>
+#include <new>
 #include <exception>
 #include <functional>
 #include <optional>
@@ -2139,6 +2140,18 @@ public:
     iterator begin() { return textures.begin(); }
     iterator end() { return textures.end(); }
     void push_back(StorageTexture* texture) {
+        if (textures.size() + held == textures.capacity()) textures.reserve(std::max(textures.size() + held + 1, 2 * textures.capacity()));
+        textures.push_back(texture);
+        changed();
+    }
+    template <typename Taken>
+    void EraseIf(Taken taken) {
+        if (std::erase_if(textures, taken) != 0) changed();
+    }
+    void Hold(std::size_t slots) noexcept { held += slots; }
+    void Release(std::size_t slots) noexcept { held -= slots; }
+    void PushHeld(StorageTexture* texture) noexcept {
+        --held;
         textures.push_back(texture);
         changed();
     }
@@ -2203,6 +2216,7 @@ private:
         published.store(std::make_shared<const Snapshot>(Snapshot{version, ranges}), std::memory_order_release);
     }
     std::vector<StorageTexture*> textures;
+    std::size_t held = 0;
     Ranges ranges;
     std::uint64_t version = 0;
     std::uint64_t indexed = ~std::uint64_t{0};
@@ -5333,8 +5347,8 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count)
         if (wasLent || newUnits) BumpPendingSerial();
         return;
     }
+    registerPending();
     dirty = true;
-    pending.textures.push_back(this);
     BumpPendingSerial();
 }
 
@@ -5348,10 +5362,35 @@ void StorageTexture::reconcilePending() {
         std::fill(pendingSnapshotHeld.begin(), pendingSnapshotHeld.end(), false);
     }
     if (any == dirty) return;
-    dirty = any;
-    if (any) pending.textures.push_back(this);
+    if (any) registerPending();
     else pending.textures.remove(this);
+    dirty = any;
     BumpPendingSerial();
+}
+
+void StorageTexture::reconcileHeld() noexcept {
+    auto& pending = Pending();
+    const bool any = anyLayerPending();
+    if (!any) {
+        forgetDrawn();
+        pendingSnapshot = {};
+        std::fill(pendingSnapshotHeld.begin(), pendingSnapshotHeld.end(), false);
+    }
+    if (any == dirty) return;
+    if (any) registerPending();
+    else pending.textures.remove(this);
+    dirty = any;
+    BumpPendingSerial();
+}
+
+void StorageTexture::registerPending() {
+    auto& pending = Pending();
+    if (flushSlotOwner == nullptr) {
+        pending.textures.push_back(this);
+        return;
+    }
+    flushSlotOwner = nullptr;
+    pending.textures.PushHeld(this);
 }
 
 bool StorageTexture::Dirty() const {
@@ -5740,6 +5779,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
     // The images stay alive across the scan: their last owner may be a batch's kept list, which
     // another thread releases outside the GPU mutex once the batch completed.
     std::vector<std::shared_ptr<StorageTexture>> flush;
+    std::vector<StorageTexture*> selected;
     std::vector<std::uint64_t> ownNotes;
     {
         auto& pending = Pending();
@@ -5751,52 +5791,63 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             lock.lock();
         }
         const auto* exempt = Refreshing::Get();
-        for (auto it = pending.textures.MayOverlap(address, bytes) ? pending.textures.begin() : pending.textures.end(); it != pending.textures.end();) {
-            auto* texture = *it;
-            if (texture != except && texture != exempt && (device == VK_NULL_HANDLE || texture->context.device == device) && texture->overlaps(address, bytes)) {
+        if (pending.textures.MayOverlap(address, bytes)) {
+            for (auto* texture : pending.textures) {
+                if (texture == except || texture == exempt || (device != VK_NULL_HANDLE && texture->context.device != device) || !texture->overlaps(address, bytes)) continue;
                 if (!texture->pendingUnitInside(address, bytes)) {
                     pretestSkipped.fetch_add(1, std::memory_order_relaxed);
-                    ++it;
                     continue;
                 }
-                texture->dirty = false;
-                if (const auto skips = texture->hookSkips.exchange(0, std::memory_order_relaxed); skips != 0 && texture->skippedResultsInside(address, bytes)) {
-                    flushedAfterSkip.fetch_add(1, std::memory_order_relaxed);
-                    if (PublishReasonFor(reason) == PublishReason::Hook && texture->hookSkipSite.load(std::memory_order_relaxed) == static_cast<std::uint8_t>(GuestMemory::CurrentReadSite())) flushedAfterSkipSameSite.fetch_add(1, std::memory_order_relaxed);
-                }
+                selected.push_back(texture);
                 if (auto alive = texture->weak_from_this().lock()) flush.push_back(std::move(alive));
-                it = pending.textures.erase(it);
-            } else {
-                ++it;
             }
         }
+        const auto overlapping = selected.size();
 #if defined(__APPLE__) || defined(__linux__)
         if (!flush.empty() && labelTrapsSet.load(std::memory_order_relaxed)) {
-            const auto selected = flush.size();
-            for (auto it = pending.textures.begin(); it != pending.textures.end();) {
-                auto* texture = *it;
+            const auto stores = flush.size();
+            for (auto* texture : pending.textures) {
                 const auto covered = [&](const std::shared_ptr<StorageTexture>& stored) { return stored->overlaps(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); };
-                if (texture == except || texture == exempt || !texture->readTrapped.load(std::memory_order_acquire) || std::none_of(flush.begin(), flush.begin() + static_cast<std::ptrdiff_t>(selected), covered)) {
-                    ++it;
-                    continue;
-                }
-                texture->dirty = false;
+                if (texture == except || texture == exempt || !texture->readTrapped.load(std::memory_order_acquire) || std::none_of(flush.begin(), flush.begin() + static_cast<std::ptrdiff_t>(stores), covered)) continue;
+                if (std::find(selected.begin(), selected.begin() + static_cast<std::ptrdiff_t>(overlapping), texture) != selected.begin() + static_cast<std::ptrdiff_t>(overlapping)) continue;
+                selected.push_back(texture);
                 if (auto alive = texture->weak_from_this().lock()) flush.push_back(std::move(alive));
-                it = pending.textures.erase(it);
             }
         }
 #endif
+        pending.flushing.reserve(pending.flushing.size() + flush.size());
+        for (std::size_t index = 0; index < selected.size(); ++index) {
+            auto* texture = selected[index];
+            texture->dirty = false;
+            if (index >= overlapping) continue;
+            if (const auto skips = texture->hookSkips.exchange(0, std::memory_order_relaxed); skips != 0 && texture->skippedResultsInside(address, bytes)) {
+                flushedAfterSkip.fetch_add(1, std::memory_order_relaxed);
+                if (PublishReasonFor(reason) == PublishReason::Hook && texture->hookSkipSite.load(std::memory_order_relaxed) == static_cast<std::uint8_t>(GuestMemory::CurrentReadSite())) flushedAfterSkipSameSite.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        pending.textures.EraseIf([](const StorageTexture* texture) { return !texture->dirty; });
+        pending.textures.Hold(selected.size());
+        for (const auto& texture : flush) texture->flushSlotOwner = &selected;
         // Still pending for the adjacency rule of writeBack until each one is stored.
         for (const auto& texture : flush) pending.flushing.push_back(texture.get());
         ++pending.flushingChanges;
         pending.flushingCount.store(pending.flushing.size(), std::memory_order_release);
         if (!flush.empty()) BumpPendingSerial();
-        for (const auto& texture : flush) {
-            if (texture->drawnListed) ownNotes.insert(ownNotes.end(), texture->storeNotes.begin(), texture->storeNotes.end());
-            ownNotes.insert(ownNotes.end(), texture->flushNotes.begin(), texture->flushNotes.end());
+        try {
+            for (const auto& texture : flush) {
+                if (texture->drawnListed) ownNotes.insert(ownNotes.end(), texture->storeNotes.begin(), texture->storeNotes.end());
+                ownNotes.insert(ownNotes.end(), texture->flushNotes.begin(), texture->flushNotes.end());
+            }
+        } catch (const std::bad_alloc&) {
+            ownNotes.clear();
         }
     }
     if (flush.empty()) {
+        if (!selected.empty()) {
+            auto& pending = Pending();
+            std::lock_guard lock(pending.mutex);
+            pending.textures.Release(selected.size());
+        }
         if (drawnHold.owns_lock()) drawnHold.unlock();
         const bool stored = WaitForFlushing(address, bytes, except);
         // Units shadowed over the range (another image's results retiled into the import's unit
@@ -5816,6 +5867,24 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             BumpPendingSerial();
         }
     } unregister{flush};
+    struct Restore {
+        const std::vector<std::shared_ptr<StorageTexture>>& flush;
+        const void* owner;
+        std::size_t unused;
+        bool stored = false;
+        ~Restore() {
+            auto& pending = Pending();
+            std::lock_guard lock(pending.mutex);
+            for (const auto& texture : flush) {
+                if (texture->flushSlotOwner != owner) continue;
+                if (!stored) texture->reconcileHeld();
+                if (texture->flushSlotOwner != owner) continue;
+                texture->flushSlotOwner = nullptr;
+                ++unused;
+            }
+            pending.textures.Release(unused);
+        }
+    } restore{flush, &selected, selected.size() - flush.size()};
     if (const auto hook = flushSelectedHookForTest.load(std::memory_order_acquire)) hook();
     // Debug aid: APS5_TRACE_FLUSH names what forces pending results to guest memory.
     static const bool trace = std::getenv("APS5_TRACE_FLUSH") != nullptr;
@@ -5845,60 +5914,54 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         orderedFlushSkips.fetch_add(1, std::memory_order_relaxed);
     }
     if (flushFailureForTest.exchange(false, std::memory_order_acq_rel)) {
-        for (const auto& texture : flush) texture->reconcilePending();
         flushFailureFiredForTest.store(GpuOrderedFlush() ? 2 : 1, std::memory_order_release);
         throw std::runtime_error("StorageTexture::FlushPending: injected failure for a test");
     }
     if (auto* recorder = Recorder::Active(); !orderedSkip && recorder != nullptr && !Recorder::InCompletion()) {
-        try {
-            static const bool wholeRange = std::getenv("APS5_FLUSH_WAIT_WHOLE_RANGE") != nullptr;
-            const bool publishes = !wholeRange && scope != PublishScope::None;
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> stored;
-            const auto waitRanges = [&] {
-                stored.clear();
-                if (wholeRange) {
-                    stored.emplace_back(address, address + bytes);
-                    return;
-                }
-                for (const auto& texture : flush) texture->appendStoredLayers(address, bytes, stored);
-                if (publishes) {
-                    for (const auto& range : LiveShadowedRanges(address, bytes, scope)) stored.push_back(range);
-                }
-            };
-            const auto pendingWriter = [&](const Recorder& active) {
-                constexpr std::uint64_t block = 65536;
-                std::uint64_t writer = 0;
-                if (publishes) {
-                    constexpr auto top = std::numeric_limits<std::uint64_t>::max();
-                    const auto first = address / block * block;
-                    const auto end = bytes > top - address ? top : address + bytes;
-                    const auto last = end > top - block ? end : (end + block - 1) / block * block;
-                    writer = active.PendingLeaseSerial(first, static_cast<std::size_t>(last - first));
-                }
-                for (const auto& [begin, end] : stored) {
-                    if (writer == active.OpenSerial()) break;
-                    writer = std::max(writer, active.PendingWriterSerial(begin, static_cast<std::size_t>(end - begin), ownNotes));
-                }
-                return writer;
-            };
-            const auto openWrites = [&stored](const Recorder& active) {
-                return std::any_of(stored.begin(), stored.end(), [&active](const auto& range) { return active.OpenWriteOverlaps(range.first, static_cast<std::size_t>(range.second - range.first)); });
-            };
-            for (waitRanges(); pendingWriter(*recorder) != 0; waitRanges()) {
-                recorder->Reap();
-                waitRanges();
-                const auto writer = pendingWriter(*recorder);
-                if (writer == recorder->OpenSerial()) {
-                    Recorder::CountSync(openWrites(*recorder) ? 1 : 3);
-                    recorder->Sync();
-                    break;
-                }
-                if (writer == 0) break;
-                recorder->FinishUpTo(writer);
+        static const bool wholeRange = std::getenv("APS5_FLUSH_WAIT_WHOLE_RANGE") != nullptr;
+        const bool publishes = !wholeRange && scope != PublishScope::None;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> stored;
+        const auto waitRanges = [&] {
+            stored.clear();
+            if (wholeRange) {
+                stored.emplace_back(address, address + bytes);
+                return;
             }
-        } catch (...) {
-            for (const auto& texture : flush) texture->reconcilePending();
-            throw;
+            for (const auto& texture : flush) texture->appendStoredLayers(address, bytes, stored);
+            if (publishes) {
+                for (const auto& range : LiveShadowedRanges(address, bytes, scope)) stored.push_back(range);
+            }
+        };
+        const auto pendingWriter = [&](const Recorder& active) {
+            constexpr std::uint64_t block = 65536;
+            std::uint64_t writer = 0;
+            if (publishes) {
+                constexpr auto top = std::numeric_limits<std::uint64_t>::max();
+                const auto first = address / block * block;
+                const auto end = bytes > top - address ? top : address + bytes;
+                const auto last = end > top - block ? end : (end + block - 1) / block * block;
+                writer = active.PendingLeaseSerial(first, static_cast<std::size_t>(last - first));
+            }
+            for (const auto& [begin, end] : stored) {
+                if (writer == active.OpenSerial()) break;
+                writer = std::max(writer, active.PendingWriterSerial(begin, static_cast<std::size_t>(end - begin), ownNotes));
+            }
+            return writer;
+        };
+        const auto openWrites = [&stored](const Recorder& active) {
+            return std::any_of(stored.begin(), stored.end(), [&active](const auto& range) { return active.OpenWriteOverlaps(range.first, static_cast<std::size_t>(range.second - range.first)); });
+        };
+        for (waitRanges(); pendingWriter(*recorder) != 0; waitRanges()) {
+            recorder->Reap();
+            waitRanges();
+            const auto writer = pendingWriter(*recorder);
+            if (writer == recorder->OpenSerial()) {
+                Recorder::CountSync(openWrites(*recorder) ? 1 : 3);
+                recorder->Sync();
+                break;
+            }
+            if (writer == 0) break;
+            recorder->FinishUpTo(writer);
         }
     }
     if (const auto hook = flushingHookForTest.load(std::memory_order_acquire)) hook();
@@ -5917,6 +5980,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
     }
     flushReason = previousReason;
     if (failure) std::rethrow_exception(failure);
+    restore.stored = true;
     // The stores above went into the unit shadows where slabs took them: the consumer reads the
     // import, so they are published under the same hold, after every store.
     if (scope != PublishScope::None) {
