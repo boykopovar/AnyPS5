@@ -1803,37 +1803,19 @@ bool ValidateGuestWritable(void* address, std::size_t bytes) {
     return true;
 }
 
-bool StageJobBuffers(JobHeader& header, std::vector<AjmBuffer>& buffers, std::vector<std::vector<std::uint8_t>>& stagedInputs) {
-    stagedInputs.clear();
-    stagedInputs.reserve(header.inputCount);
-    for (std::uint32_t index = 0; index < header.inputCount; ++index) {
-        AjmBuffer& input = buffers[index];
-        if (input.size == 0) continue;
-        auto& storage = stagedInputs.emplace_back();
-        if (!CopyGuestInChunked(storage, input.ptr, input.size)) return false;
-        input.ptr = storage.data();
-    }
-    for (std::uint32_t index = header.inputCount; index < buffers.size(); ++index) {
-        const AjmBuffer& output = buffers[index];
-        if (output.size != 0 && !ValidateGuestWritable(output.ptr, output.size)) return false;
-    }
-    if (header.sideband && header.sidebandSize != 0) {
-        if (!ValidateGuestWritable(header.sideband, header.sidebandSize)) return false;
-    }
+bool ValidateBatchOutputs(AjmBatchError* error, std::uint32_t* batch) {
+    if (!batch || !ValidateGuestWritable(batch, sizeof(*batch))) return false;
+    if (error && !ValidateGuestWritable(error, sizeof(*error))) return false;
     return true;
 }
 
-bool PrepareBatchOutputs(AjmBatchError* error, std::uint32_t* batch, std::uint32_t& id) {
-    if (!batch) return false;
+int RegisterBatch(std::uint32_t context, AjmBatchError* error, std::uint32_t* batch) {
+    if (!batch) return SCE_AJM_ERROR_INVALID_PARAMETER;
     if (error) {
         constexpr AjmBatchError cleared{};
-        if (!CopyGuestOut(error, &cleared, sizeof(cleared))) return false;
+        if (!CopyGuestOut(error, &cleared, sizeof(cleared))) return SCE_AJM_ERROR_INVALID_PARAMETER;
     }
-    id = g_nextBatch.fetch_add(1, std::memory_order_relaxed);
-    return CopyGuestOut(batch, &id, sizeof(id));
-}
-
-int CommitBatch(std::uint32_t context, std::uint32_t* batch, std::uint32_t id) {
+    const auto id = g_nextBatch.fetch_add(1, std::memory_order_relaxed);
     if (!CopyGuestOut(batch, &id, sizeof(id))) return SCE_AJM_ERROR_INVALID_PARAMETER;
     std::lock_guard lock(g_batchLock);
     g_batches.emplace(id, context);
@@ -2312,7 +2294,6 @@ int APS5_VABI sceAjmBatchStart(uint32_t context, const AjmBatchInfo* info, int p
     struct ParsedJob {
         JobHeader header;
         std::vector<AjmBuffer> buffers;
-        std::vector<std::vector<std::uint8_t>> stagedInputs;
     };
     std::vector<ParsedJob> jobs;
     while (remaining != 0) {
@@ -2342,15 +2323,11 @@ int APS5_VABI sceAjmBatchStart(uint32_t context, const AjmBatchInfo* info, int p
         remaining -= record.bytes;
         if (remaining != 0) cursor += record.bytes;
     }
-    for (ParsedJob& entry : jobs) {
-        if (!StageJobBuffers(entry.header, entry.buffers, entry.stagedInputs)) return SCE_AJM_ERROR_INVALID_PARAMETER;
-    }
-    std::uint32_t id = 0;
-    if (!PrepareBatchOutputs(error, batch, id)) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    if (!ValidateBatchOutputs(error, batch)) return SCE_AJM_ERROR_INVALID_PARAMETER;
     for (const ParsedJob& entry : jobs) {
         Execute(entry.header, entry.buffers.data(), entry.buffers.data() + entry.header.inputCount);
     }
-    return CommitBatch(context, batch, id);
+    return RegisterBatch(context, error, batch);
 }
 
 int APS5_VABI sceAjmBatchWait(uint32_t context, uint32_t batch, uint32_t timeout, AjmBatchError* error) {
@@ -2477,14 +2454,9 @@ int APS5_VABI sceAjmBatchStartBuffer(uint32_t context, const uint8_t* batch, uin
         }
         return SCE_AJM_ERROR_MALFORMED_BATCH;
     }
-    std::vector<std::vector<std::vector<std::uint8_t>>> stagedInputs(jobs.size());
-    for (std::size_t index = 0; index < jobs.size(); ++index) {
-        if (!StageJobBuffers(jobs[index].header, jobs[index].buffers, stagedInputs[index])) return SCE_AJM_ERROR_INVALID_PARAMETER;
-    }
-    std::uint32_t id = 0;
-    if (!PrepareBatchOutputs(error, batch_id, id)) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    if (!ValidateBatchOutputs(error, batch_id)) return SCE_AJM_ERROR_INVALID_PARAMETER;
     for (const ConsoleJob& job : jobs) Execute(job.header, job.buffers.data(), job.buffers.data() + job.header.inputCount);
-    return CommitBatch(context, batch_id, id);
+    return RegisterBatch(context, error, batch_id);
 }
 
 }
