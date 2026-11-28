@@ -7023,7 +7023,6 @@ void ShaderResources::resolveImageTables() {
         }
         ReusedTable fresh;
         fresh.bound.assign(binding.count, {});
-        fresh.elements.resize(binding.count);
         bool reusable = state.epoch != 0;
         std::vector<std::uint32_t> partners;
         resolveTableLayout(context.device, binding, table.elementBase, context.imageTableCapacity, table.representatives, partners);
@@ -7044,6 +7043,10 @@ void ShaderResources::resolveImageTables() {
                 if (partners[element] != NoRepresentative) order.push_back(element);
             }
         }
+        const auto record = [&](std::uint32_t element) -> ReusedTableElement& {
+            if (fresh.elements.empty()) fresh.elements.resize(binding.count);
+            return fresh.elements[element];
+        };
         const auto isCandidate = [&](std::uint32_t element) { return !partners.empty() && partners[element] != NoRepresentative; };
         const auto candidateEntry = [&](std::uint32_t element) {
             ReusedTableElement candidate;
@@ -7065,7 +7068,7 @@ void ShaderResources::resolveImageTables() {
                     ReusedTableElement substitute;
                     substitute.substitute = true;
                     substitute.representative = representatives[element];
-                    fresh.elements[element] = std::move(substitute);
+                    record(element) = std::move(substitute);
                 }
                 substitutes.push_back(element);
                 continue;
@@ -7080,7 +7083,7 @@ void ShaderResources::resolveImageTables() {
                         ReusedTableElement shared;
                         shared.partner = true;
                         shared.representative = partner;
-                        fresh.elements[element] = std::move(shared);
+                        record(element) = std::move(shared);
                     }
                     fresh.bound[element] = bind(element, words, textures[index], partnerResource, DescribeSurface(partnerResource).guestBytes, false);
                     if (fresh.bound[element].empty()) {
@@ -7098,7 +7101,7 @@ void ShaderResources::resolveImageTables() {
             }
             if (!decoded.rejected.empty()) {
                 table.map[faults + element] = rejectTableElement(table, words, decoded.rejected);
-                if (reusable) fresh.elements[element] = isCandidate(element) ? candidateEntry(element) : ReusedTableElement{{}, {}, {}, 0, false, true, decoded.rejected};
+                if (reusable) record(element) = isCandidate(element) ? candidateEntry(element) : ReusedTableElement{{}, {}, {}, 0, false, true, decoded.rejected};
                 continue;
             }
             const auto& resource = decoded.resource;
@@ -7153,20 +7156,20 @@ void ShaderResources::resolveImageTables() {
                 texture = lookupSampled(element, sampled);
             } catch (const std::runtime_error& error) {
                 table.map[faults + element] = rejectTableElement(table, words, error.what());
-                if (reusable) fresh.elements[element] = isCandidate(element) ? candidateEntry(element) : ReusedTableElement{{}, {}, {}, 0, false, true, error.what()};
+                if (reusable) record(element) = isCandidate(element) ? candidateEntry(element) : ReusedTableElement{{}, {}, {}, 0, false, true, error.what()};
                 continue;
             }
             if (reusable && isCandidate(element)) {
-                fresh.elements[element] = candidateEntry(element);
+                record(element) = candidateEntry(element);
             } else if (reusable) {
                 const auto& log = lookupLog();
                 const auto* looked = log.empty() ? nullptr : &log.back();
                 if (looked != nullptr && looked->object == texture.get() && looked->source == nullptr && looked->generation != 0 && looked->keys == DccKeys::Uncompressed && sampled.resource.dccAddress == 0) {
-                    fresh.elements[element] = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
+                    record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
                     fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), looked->generation});
                     fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + sampled.guestBytes);
                 } else {
-                    fresh.elements[element] = ReusedTableElement{{}, {}, {}, 0, firstLayer, false, {}, true};
+                    record(element) = ReusedTableElement{{}, {}, {}, 0, firstLayer, false, {}, true};
                 }
             }
             if (!representativeNeeded.empty() && representativeNeeded[element]) representativeSources.emplace(element, sampled.resource);
