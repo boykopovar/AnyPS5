@@ -1145,3 +1145,33 @@ extern "C" int APS5_VABI shm_unlink_nid_postfix(const char* path) {
     throw std::runtime_error("shm_unlink: removing the host named object failed, errno=" + std::to_string(error));
 #endif
 }
+
+extern "C" int APS5_VABI physhm_open_nid_postfix(const char* path, int flags, int mode) {
+  const int accessMode = flags & SCE_KERNEL_O_ACCMODE;
+  if (accessMode != SCE_KERNEL_O_RDONLY && accessMode != SCE_KERNEL_O_RDWR) return Fail(GuestInvalid);
+  if ((flags & ~AcceptedFlags) != 0) return Fail(GuestInvalid);
+  if (path != anonymousObject) {
+    std::string copy;
+    if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return Fail(error);
+    path = copy.c_str();
+    return OpenNamedPhysFile(path, flags, mode);
+  }
+  if (accessMode == SCE_KERNEL_O_RDONLY) return Fail(GuestInvalid);
+  const int descriptor = CreateAnonymousFile();
+  if (descriptor >= 0) {
+    #ifdef _WIN32
+      File::RememberDescriptor(descriptor, flags, true);
+    #endif
+    return descriptor;
+  }
+  const int error = errno;
+  if (const int guest = GuestError(error)) return Fail(guest);
+  throw std::runtime_error("creating the host anonymous file failed, errno=" + std::to_string(error));
+}
+
+extern "C" int APS5_VABI physhm_unlink_nid_postfix(const char* path) {
+  std::string copy;
+  if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return Fail(error);
+  path = copy.c_str();
+  return UnlinkNamedPhysFile(path);
+}
