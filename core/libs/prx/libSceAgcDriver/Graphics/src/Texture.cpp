@@ -3749,7 +3749,7 @@ std::vector<bool> StorageTexture::cpuUploadLayers(const std::vector<bool>& units
     return selected;
 }
 
-void StorageTexture::upload(const std::vector<bool>* layers) {
+void StorageTexture::upload(const std::vector<bool>* layers) try {
     const bool profile = LookupOutcomes::Profiled();
     const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     CompletePendingCpuWrites(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
@@ -4060,6 +4060,19 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     countStorageUpload(2, uploadedBytes);
     ++version;
     if (profile) LookupOutcomes::Add(LookupOutcomes::UploadCpu, start);
+} catch (...) {
+    forgetUpload();
+    throw;
+}
+
+void StorageTexture::forgetUpload() noexcept {
+    for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
+        if (std::as_const(layerPending)[unit]) continue;
+        layerGeneration[unit] = 0;
+        layerOriginal[unit] = false;
+    }
+    refreshGeneration();
+    provedEpoch.store(0, std::memory_order_relaxed);
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::unitRuns(const std::vector<bool>& units) const {

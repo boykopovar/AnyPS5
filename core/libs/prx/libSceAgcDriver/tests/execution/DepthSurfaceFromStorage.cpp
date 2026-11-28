@@ -1475,6 +1475,210 @@ void StagingKeepCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarnes
     else if (!staging.expired()) failures.push_back(what + ": the staging buffer outlived the held batch and the dropped mirror");
 }
 
+void CachedStorageFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
+    const std::string what = "a new 64x32 D32 depth surface over a cached R32F storage image whose refresh of a CPU write failed, bound again as a new surface";
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto target = Target(Plane(plane, VK_FORMAT_D32_SFLOAT));
+    Fill(plane, VK_FORMAT_D32_SFLOAT);
+    StoreRow(device, plane, VK_FORMAT_D32_SFLOAT, 1);
+    AgcDriver::Graphics::StorageTexture::FlushPending(Address(plane), PlaneBytes, nullptr, "test");
+    device.WaitIdle();
+    Require(AgcDriver::Graphics::StorageTexture::FindLive(Address(plane), PlaneBytes) != nullptr, what + ": the stored row is not held by a flushed, live storage image");
+    const auto bind = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::Graphics::DepthSurfaceView(context, target);
+    };
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    std::size_t aborted = 0;
+    std::size_t cached = 0;
+    std::size_t failAfter = 0;
+    for (;; ++failAfter) {
+        Require(failAfter < 4096u, what + ": the allocation sweep did not end");
+        const float depth = failAfter % 2u == 0u ? 0.75f : 0.25f;
+        const auto at = what + ", failing from allocation " + std::to_string(failAfter);
+        FillPlane(plane, depth);
+        AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+        bool failed = false;
+        const auto counted = AllocationsUpTo(failAfter, bind, failed);
+        aborted += failed;
+        device.WaitIdle();
+        AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+        cached += AgcDriver::Graphics::StorageTexture::FindLive(Address(plane), PlaneBytes) != nullptr;
+        try {
+            bind();
+        } catch (const std::exception& error) {
+            failures.push_back(at + ": the bind again threw: " + error.what());
+            break;
+        }
+        const auto texels = ReadDepthImage(device, target);
+        const auto bits = std::bit_cast<std::uint32_t>(depth);
+        const auto wrong = static_cast<std::size_t>(std::count_if(texels.begin(), texels.end(), [bits](std::uint32_t texel) { return texel != bits; }));
+        if (wrong != 0u) failures.push_back(at + ", read back from the new depth image: " + std::to_string(wrong) + " of " + std::to_string(texels.size()) + " texels do not hold the CPU's last depth " + std::to_string(depth));
+        if (counted < failAfter) break;
+    }
+    if (aborted == 0u) failures.push_back(what + ": no failed allocation left the bind");
+    if (cached == 0u) failures.push_back(what + ": no failed bind left the cached storage image live");
+    std::printf("%s: %zu of %zu binds aborted, the storage image live after %zu\n", what.c_str(), aborted, failAfter + 1u, cached);
+#else
+    static_cast<void>(bind);
+    skipped.push_back(what + ", failing at each allocation: the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds");
+#endif
+    device.WaitIdle();
+    AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+}
+
+std::vector<std::uint32_t> ReadStorageImage(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::StorageTexture& texture, VkExtent2D extent) {
+    device.WaitIdle();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto bytes = static_cast<std::size_t>(extent.width) * extent.height * 4u;
+    AgcDriver::Graphics::Buffer readback(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    std::fill(readback.Bytes().begin(), readback.Bytes().end(), std::byte{0xa5});
+    {
+        AgcDriver::Graphics::CommandBatch batch(context);
+        const auto commands = batch.Handle();
+        const auto barrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+        VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        before.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {extent.width, extent.height, 1};
+        context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, texture.Image(), VK_IMAGE_LAYOUT_GENERAL, readback.Handle(), 1, &region);
+        VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        after.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
+        batch.SubmitAndWait();
+    }
+    std::vector<std::uint32_t> words(bytes / 4u);
+    std::memcpy(words.data(), readback.Bytes().data(), bytes);
+    return words;
+}
+
+void WriteStorageRect(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::StorageTexture& texture, VkExtent2D extent, float value) {
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto bytes = static_cast<std::size_t>(extent.width) * extent.height * 4u;
+    AgcDriver::Graphics::Buffer source(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    for (std::size_t offset = 0; offset < bytes; offset += sizeof(value)) std::memcpy(source.Bytes().data() + offset, &value, sizeof(value));
+    AgcDriver::Graphics::CommandBatch batch(context);
+    const auto commands = batch.Handle();
+    const auto barrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {extent.width, extent.height, 1};
+    context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, source.Handle(), texture.Image(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    after.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
+    batch.SubmitAndWait();
+}
+
+void PendingUnitFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
+    const std::string what = "a 192x136 R32F depth mirror image of four 64 KiB units with unit 0 pending, whose refresh of a CPU write to unit 3 failed, refreshed again";
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    constexpr std::uint32_t pendingUnit = 0;
+    constexpr std::uint32_t writtenUnit = 3;
+    for (std::uint32_t unit = 0; unit < 4u; ++unit) FillPlane(plane + unit * PlaneBytes, 0.25f);
+    AgcDriver::Graphics::GuestTextureResource resource{};
+    resource.baseAddress = Address(plane);
+    resource.width = PatternExtent.width;
+    resource.height = PatternExtent.height;
+    resource.mipCount = 1;
+    resource.allocatedMipCount = 1;
+    resource.tileMode = AgcDriver::Graphics::TextureTileMode::kZ64KBX;
+    resource.dimension = AgcDriver::Graphics::TextureDimension::k2D;
+    resource.format = Format32Float;
+    resource.dstSelX = 4;
+    resource.dstSelY = 5;
+    resource.dstSelZ = 6;
+    resource.dstSelW = 7;
+    std::shared_ptr<AgcDriver::Graphics::StorageTexture> mirror;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        mirror = AgcDriver::Graphics::StorageTexture::Create(context, *context.detiler, resource, 0);
+        Require(mirror->BlockUnits() && mirror->TrackedUnits() == 4u, what + ": the image is not tracked as four 64 KiB units");
+        WriteStorageRect(device, *mirror, {128, 128}, 0.125f);
+        std::vector<bool> units(4, false);
+        units[pendingUnit] = true;
+        mirror->MarkUnitsWritten(units);
+    }
+    const auto unitOf = [](std::uint32_t x, std::uint32_t y) { return static_cast<std::uint32_t>(TexelOffset(x, y) / PlaneBytes); };
+    const auto result = std::bit_cast<std::uint32_t>(0.125f);
+    device.WaitIdle();
+    const auto refresh = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        static_cast<void>(mirror->Refresh());
+    };
+    FillPlane(plane + writtenUnit * PlaneBytes, 0.5f);
+    refresh();
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    std::size_t aborted = 0;
+    std::size_t pending = 0;
+    std::size_t failAfter = 0;
+    for (;; ++failAfter) {
+        Require(failAfter < 4096u, what + ": the allocation sweep did not end");
+        const float depth = failAfter % 2u == 0u ? 0.75f : 0.5f;
+        const auto at = what + ", failing from allocation " + std::to_string(failAfter);
+        FillPlane(plane + writtenUnit * PlaneBytes, depth);
+        bool failed = false;
+        const auto counted = AllocationsUpTo(failAfter, refresh, failed);
+        aborted += failed;
+        device.WaitIdle();
+        const bool pendingBefore = failed && mirror->AnyLayerPending();
+        pending += pendingBefore;
+        try {
+            refresh();
+        } catch (const std::exception& error) {
+            failures.push_back(at + ": the refresh again threw: " + error.what());
+            break;
+        }
+        if (pendingBefore && !mirror->AnyLayerPending()) failures.push_back(at + ": unit 0 was pending after the failed refresh and is not after the next one, though only unit 3 changed");
+        const auto texels = ReadStorageImage(device, *mirror, PatternExtent);
+        const auto bits = std::bit_cast<std::uint32_t>(depth);
+        std::size_t wrong = 0;
+        std::size_t checked = 0;
+        std::size_t replaced = 0;
+        for (std::uint32_t y = 0; y < PatternExtent.height; ++y) {
+            for (std::uint32_t x = 0; x < PatternExtent.width; ++x) {
+                const auto texel = texels[static_cast<std::size_t>(y) * PatternExtent.width + x];
+                if (unitOf(x, y) == pendingUnit) replaced += texel != result;
+                if (unitOf(x, y) != writtenUnit) continue;
+                ++checked;
+                wrong += texel != bits;
+            }
+        }
+        Require(checked != 0u, what + ": no texel lies in the written unit");
+        if (wrong != 0u) failures.push_back(at + ", read back from the image: " + std::to_string(wrong) + " of " + std::to_string(checked) + " texels of unit 3 do not hold the CPU's last depth " + std::to_string(depth));
+        if (replaced != 0u) failures.push_back(at + ", read back from the image: " + std::to_string(replaced) + " texels of unit 0 no longer hold its results 0.125");
+        if (counted < failAfter) break;
+    }
+    if (aborted == 0u) failures.push_back(what + ": no failed allocation left the refresh");
+    std::printf("%s: %zu of %zu refreshes aborted, unit 0 still pending after %zu\n", what.c_str(), aborted, failAfter + 1u, pending);
+#else
+    skipped.push_back(what + ", failing at each allocation: the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds");
+#endif
+    AgcDriver::Graphics::StorageTexture::FlushPending(Address(plane), 4u * PlaneBytes, nullptr, "test");
+    device.WaitIdle();
+    std::size_t unstored = 0;
+    for (std::uint32_t y = 0; y < PatternExtent.height; ++y) {
+        for (std::uint32_t x = 0; x < PatternExtent.width; ++x) {
+            if (unitOf(x, y) != pendingUnit) continue;
+            float stored = 0.0f;
+            std::memcpy(&stored, plane + TexelOffset(x, y), sizeof(stored));
+            unstored += stored != 0.125f;
+        }
+    }
+    if (unstored != 0u) failures.push_back(what + ", flushed: " + std::to_string(unstored) + " texels of unit 0 in guest memory do not hold its results 0.125");
+    mirror.reset();
+}
+
 int Report() {
     if (!failures.empty()) {
         std::string text;
@@ -1519,6 +1723,9 @@ int main(int argc, char** argv) {
                 StagingKeepCase(*device, shaders, block.Plane(0));
             } else if (part == "msaa") {
                 MultisampleAbortCase(*device, block.Plane(83));
+            } else if (part == "upload") {
+                CachedStorageFailureCase(*device, block.Plane(0));
+                PendingUnitFailureCase(*device, block.Plane(4));
             } else {
                 failures.push_back("no test part is named " + part);
             }
