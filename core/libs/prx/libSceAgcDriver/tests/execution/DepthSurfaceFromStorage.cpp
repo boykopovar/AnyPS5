@@ -1696,9 +1696,10 @@ AgcDriver::Graphics::GuestTextureResource FourUnitResource(std::uint8_t* plane) 
     return resource;
 }
 
-void PendingUnitFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
-    const std::string what = "a 192x136 R32F depth mirror image of four 64 KiB units with unit 0 pending, whose refresh of a CPU write to unit 3 failed, refreshed again";
-    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+void PendingUnitFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane, bool twoPass = false) {
+    const std::string what = std::string("a 192x136 R32F depth mirror image of four 64 KiB units with unit 0 pending") + (twoPass ? ", uploaded on the device through a linear buffer and a recorded copy," : ",") + " whose refresh of a CPU write to unit 3 failed, refreshed again";
+    auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if (twoPass) context.singlePassStorage = false;
     constexpr std::uint32_t pendingUnit = 0;
     constexpr std::uint32_t writtenUnit = 3;
     for (std::uint32_t unit = 0; unit < 4u; ++unit) FillPlane(plane + unit * PlaneBytes, 0.25f);
@@ -1721,7 +1722,29 @@ void PendingUnitFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane
         static_cast<void>(mirror->Refresh());
     };
     FillPlane(plane + writtenUnit * PlaneBytes, 0.5f);
-    refresh();
+    if (twoPass) {
+        bool imported = false;
+        bool recorded = false;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            static_cast<void>(mirror->Refresh());
+            imported = AgcDriver::Graphics::ExistingHostImportFor(context, Address(plane) + writtenUnit * PlaneBytes, PlaneBytes) != nullptr;
+            const auto* recorder = AgcDriver::Graphics::Recorder::Active();
+            const auto read = recorder != nullptr ? recorder->DescribePendingRead(Address(plane) + writtenUnit * PlaneBytes, PlaneBytes) : std::nullopt;
+            recorded = read.has_value() && read->open && read->kind == AgcDriver::Graphics::Recorder::ReadKind::StorageUpload;
+        }
+        if (!imported || !AgcDriver::Graphics::Recorder::ReadTracking()) {
+            skipped.push_back(what + ": " + (imported ? "read tracking is off (APS5_COPY_READ_TRACKING=0), so the recorded upload cannot be told apart" : "no host import covers unit 3 (APS5_NO_HOST_IMPORT, APS5_HOST_IMPORT_MIB or an import the device refused), so the refresh uploads through the CPU"));
+            AgcDriver::Graphics::StorageTexture::FlushPending(Address(plane), 4u * PlaneBytes, nullptr, "test");
+            device.WaitIdle();
+            mirror.reset();
+            return;
+        }
+        Require(recorded, what + ": the refresh of unit 3 over a host import did not record the import upload into the open batch");
+        Require(mirror->AnyLayerPending(), what + ": unit 0 is not pending after the refresh of unit 3");
+    } else {
+        refresh();
+    }
 #ifdef APS5_AGC_ALLOCATION_COUNT
     std::size_t aborted = 0;
     std::size_t pending = 0;
@@ -2031,6 +2054,8 @@ int main(int argc, char** argv) {
                 BorrowedUnitFailureCase(*device, block.Plane(0));
             } else if (part == "layers") {
                 LayerTransitionFailureCase(*device, block.Plane(0));
+            } else if (part == "windows") {
+                PendingUnitFailureCase(*device, block.Plane(0), true);
             } else {
                 failures.push_back("no test part is named " + part);
             }
