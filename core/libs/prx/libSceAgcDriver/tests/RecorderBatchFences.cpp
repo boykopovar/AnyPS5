@@ -214,7 +214,9 @@ VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t, const VkS
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mockDeviceWaitIdle(VkDevice) {
+    std::lock_guard lock(mockLock);
     ++mock.idleWaits;
+    if (mock.idleResult == VK_SUCCESS) CompleteUntil([](const Entry&) { return false; });
     return mock.idleResult;
 }
 
@@ -481,7 +483,7 @@ void SubmitFailure(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
-void FailedWait(Mode mode, VkResult result) {
+void FailedWait(Mode mode, VkResult result, VkResult idle = VK_SUCCESS) {
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     {
@@ -489,20 +491,35 @@ void FailedWait(Mode mode, VkResult result) {
         Batch(*recorder, 0);
         Batch(*recorder, 1);
         mock.waitResult = result;
-        bool failed = false;
+        mock.idleResult = idle;
+        const bool lost = result == VK_ERROR_DEVICE_LOST;
+        const bool proved = !lost && idle == VK_SUCCESS;
+        const std::string what = lost ? "a wait that lost the device" : proved ? "a failed wait that a device idle proved complete" : "a failed wait whose device idle failed";
+        bool threw = false;
+        bool named = false;
         try {
             recorder->Sync();
         } catch (const std::exception& error) {
-            const auto operation = mode == Mode::Fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder";
-            failed = std::string_view(error.what()).find(operation) != std::string_view::npos;
+            threw = true;
+            const auto operation = !lost ? "vkDeviceWaitIdle after recorder fence failure" : mode == Mode::Fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder";
+            named = std::string_view(error.what()).find(operation) != std::string_view::npos;
         }
-        Expect(mode, failed, "a failed wait did not report its Vulkan failure");
-        Expect(mode, recorder->InFlightBatches() == 1 && !recorder->Recording(), "a failed wait left " + Count(recorder->InFlightBatches()) + " batches in flight, not the one it did not reach");
-        Expect(mode, mock.idleWaits == (result == VK_ERROR_DEVICE_LOST ? 0u : 1u), "a failed wait settled the device " + Count(mock.idleWaits) + " times");
-        Expect(mode, !Settled(*recorder, 1), "a batch the GPU never completed counted as settled after a failed wait");
+        if (proved) {
+            Expect(mode, !threw, what + " threw");
+            Expect(mode, recorder->Idle() && !recorder->Recording(), what + " left " + Count(recorder->InFlightBatches()) + " batches in flight");
+            Expect(mode, mock.idleWaits >= 1 && mock.idleWaits <= 2, what + " settled the device " + Count(mock.idleWaits) + " times, not at most once per batch");
+            Expect(mode, Settled(*recorder, 1), what + ": the last batch did not count as settled");
+        } else {
+            const std::uint64_t kept = lost ? 1 : 2;
+            Expect(mode, threw && named, what + " did not report its Vulkan failure");
+            Expect(mode, recorder->InFlightBatches() == kept && !recorder->Recording(), what + " left " + Count(recorder->InFlightBatches()) + " batches in flight, not the " + Count(kept) + " no wait proved complete");
+            Expect(mode, mock.idleWaits == (lost ? 0u : 1u), what + " settled the device " + Count(mock.idleWaits) + " times");
+            Expect(mode, !Settled(*recorder, 1), what + ": a batch the GPU never completed counted as settled");
+        }
         mock.waitResult = VK_SUCCESS;
+        mock.idleResult = VK_SUCCESS;
         recorder->Sync();
-        Expect(mode, recorder->Idle(), "a sync after a failed wait left batches in flight");
+        Expect(mode, recorder->Idle(), what + ": a sync after it left batches in flight");
     }
     ExpectNoLeaks(mode);
 }
@@ -621,6 +638,7 @@ int main() {
             SubmitFailure(mode);
             FailedWait(mode, VK_ERROR_DEVICE_LOST);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
+            FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY);
             FailedPoll(mode);
         }
         TimelineCreationFails();
