@@ -493,8 +493,9 @@ int APS5_VABI sceVoiceQoSInitHQ(void* memory, std::uint32_t memorySize, std::int
 }
 
 int APS5_VABI sceVoiceQoSSetMode() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Locked([](QoS&) -> int {
+        throw std::runtime_error("sceVoiceQoSSetMode: absent from firmware 11.00 and 13.40 modules");
+    });
 }
 
 int APS5_VABI sceVoiceQoSTerminate() {
