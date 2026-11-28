@@ -2022,10 +2022,13 @@ void TestCertificatePolicies() {
     }
 
     {
-        LibreSslStack* policies = DecodeCertificatePolicies(FromHex("3006300406022a03"));
-        Require(sk_num_nid_postfix(policies) == 1);
-        Require(PolicyInfoAt(policies, 0, pidA)->qualifiers == nullptr);
-        FreeCertificatePolicies(policies);
+        LibreSslStack* policies = nullptr;
+        for (const std::string_view hex : {"3006300406022a03", "1006300406022a03"}) {
+            policies = DecodeCertificatePolicies(FromHex(hex));
+            Require(sk_num_nid_postfix(policies) == 1);
+            Require(PolicyInfoAt(policies, 0, pidA)->qualifiers == nullptr);
+            FreeCertificatePolicies(policies);
+        }
 
         for (const Bytes& emptyQuals : {FromHex("3008300606022a033000"), FromHex("3008300606022a031000")}) {
             policies = DecodeCertificatePolicies(emptyQuals);
@@ -2034,6 +2037,13 @@ void TestCertificatePolicies() {
             Require(info->qualifiers != nullptr && sk_num_nid_postfix(info->qualifiers) == 0);
             FreeCertificatePolicies(policies);
         }
+
+        policies = DecodeCertificatePolicies(FromHex("3016301406022a03100e300c06082b060105050702011600"));
+        Require(sk_num_nid_postfix(policies) == 1);
+        const PolicyInfo* primQuals = PolicyInfoAt(policies, 0, pidA);
+        Require(sk_num_nid_postfix(primQuals->qualifiers) == 1);
+        RequireString(PolicyQualInfoAt(primQuals->qualifiers, 0, cpsOid, 164)->d.cpsUri, 22, {});
+        FreeCertificatePolicies(policies);
 
         policies = DecodeCertificatePolicies(FromHex("301c300406022a03301406022a04300e300c06082b060105050702011600"));
         Require(sk_num_nid_postfix(policies) == 2);
@@ -2073,8 +2083,20 @@ void TestCertificatePolicies() {
                  {"3019301706022a033011300f06082b0601050507020230030c0163", 12, {'c'}},
                  {"301c301a06022a033014301206082b0601050507020230061e0400410042", 30, {0x00, 'A', 0x00, 'B'}},
                  {"301f301d06022a033017301506082b0601050507020230092c0704026162040163", 12, {'a', 'b', 'c'}},
+                 {"3022302006022a03301a301806082b06010505070202300c2c0a04026162020143130144", 12, {'a', 'b', 'C', 'D'}},
+                 {"301c301a06022a033014301206082b0601050507020230062c0480026162", 12, {'a', 'b'}},
+                 {"301c301a06022a033014301206082b0601050507020230062c0440026162", 12, {'a', 'b'}},
+                 {"301c301a06022a033014301206082b0601050507020230062c04c0026162", 12, {'a', 'b'}},
+                 {"301f301d06022a033017301506082b060105050702023009360716026162800163", 22, {'a', 'b', 'c'}},
+                 {"301f301d06022a033017301506082b0601050507020230093a0702026162410163", 26, {'a', 'b', 'c'}},
+                 {"3020301e06022a033018301606082b06010505070202300a3e081e02004180020042", 30, {0x00, 'A', 0x00, 'B'}},
+                 {"301e301c06022a033016301406082b0601050507020230082c06a00481026162", 12, {'a', 'b'}},
                  {"3020301e06022a033018301606082b06010505070202300a3e080402004104020042", 30, {0x00, 'A', 0x00, 'B'}},
-                 {"3021301f06022a033019301706082b06010505070202300b2c80040261620401630000", 12, {'a', 'b', 'c'}}}) {
+                 {"3021301f06022a033019301706082b06010505070202300b2c80040261620401630000", 12, {'a', 'b', 'c'}},
+                 {"3021301f06022a033019301706082b06010505070202300b2c80040261628001630000", 12, {'a', 'b', 'c'}},
+                 {"3021301f06022a033019301706082b06010505070202300b3680020261624001630000", 22, {'a', 'b', 'c'}},
+                 {"301f301d06022a033017301506082b0601050507020230092c0404026162040163", 12, {'a', 'b', 'c'}},
+                 {"301c301a06022a033014301206082b0601050507020230062c0204026162", 12, {'a', 'b'}}}) {
             policies = DecodeCertificatePolicies(FromHex(hex));
             notice = PolicyQualInfoAt(PolicyInfoAt(policies, 0, pidA)->qualifiers, 0, unoticeOid, 165)->d.userNotice;
             Require(notice != nullptr && notice->noticeRef == nullptr);
@@ -2104,6 +2126,16 @@ void TestCertificatePolicies() {
         Require(n0->type == 2 && n0->length == 1 && n0->data[0] == 0);
         Require(n1->type == 2 && n1->length == 1 && n1->data[0] == 7);
         Require(n2->type == 0x102 && n2->length == 1 && n2->data[0] == 1);
+        FreeCertificatePolicies(policies);
+
+        policies = DecodeCertificatePolicies(
+            FromHex("3020301e06022a033018301606082b06010505070202300a300816016f1003020101"));
+        notice = PolicyQualInfoAt(PolicyInfoAt(policies, 0, pidA)->qualifiers, 0, unoticeOid, 165)->d.userNotice;
+        Require(notice != nullptr && notice->noticeRef != nullptr && notice->expText == nullptr);
+        RequireString(notice->noticeRef->organization, 22, {'o'});
+        Require(sk_num_nid_postfix(notice->noticeRef->noticeNos) == 1);
+        Require(ASN1_INTEGER_get_nid_postfix(
+                    static_cast<const Asn1String*>(sk_value_nid_postfix(notice->noticeRef->noticeNos, 0))) == 1);
         FreeCertificatePolicies(policies);
 
         policies = DecodeCertificatePolicies(
@@ -2246,6 +2278,7 @@ void TestCertificatePolicies() {
         {FromHex("30020000"), {159}},
         {FromHex("30023100"), {168, 58, 58}},
         {FromHex("30021000"), {149, 58}},
+        {FromHex("3006100406022a03"), {149, 58}},
         {FromHex("300130"), {102, 58, 58}},
         {FromHex("30023005"), {155, 58, 58}},
         {FromHex("30023000"), {121, 58}},
@@ -2298,6 +2331,8 @@ void TestCertificatePolicies() {
         {FromHex("3017301506022a03300f300d06082b06010505070202300116"), {102, 58, 58, 58, 58, 58}},
         {FromHex("3019301706022a033011300f06082b060105050702023003160561"), {155, 58, 58, 58, 58, 58}},
         {FromHex("3018301606022a033010300e06082b0601050507020230021000"), {149, 58, 58, 58, 58}},
+        {FromHex("3023302106022a03301b301906082b06010505070202300d300b2c0404024f4b3003020101"),
+            {121, 58, 58, 58, 58}},
         {FromHex("3018301606022a033010300e06082b0601050507020230023000"), {121, 58, 58, 58, 58}},
         {FromHex("301a301806022a033012301006082b06010505070202300430020000"), {159, 58, 58, 58, 58}},
         {FromHex("301d301b06022a033015301306082b06010505070202300730051301613000"), {140, 58, 58, 58, 58, 58}},
