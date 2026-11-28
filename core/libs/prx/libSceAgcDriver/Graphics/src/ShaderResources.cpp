@@ -7239,7 +7239,7 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedR
                 const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
                 const auto address = descriptor.Base48();
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
-                const auto size = ReadBoundBytes(binding, element, BytesUpToTarget(address, descriptor.GetSize(), descriptor.Stride(), written ? nullptr : target), written);
+                const auto size = ReadBoundBytes(binding, element, BytesUpToTarget(address, guestBufferBytes(std::span<const std::uint32_t>(words, 4)), descriptor.Stride(), written ? nullptr : target), written);
                 const auto index = kept->allocations[element];
                 const auto& item = allocations[index];
                 const bool empty = size == 0 || address == 0;

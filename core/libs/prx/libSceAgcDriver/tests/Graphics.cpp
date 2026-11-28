@@ -7820,6 +7820,16 @@ void dispatchMoveTests() {
         Require(moved.has_value() && moved->size() == 1 && moved->front().address == address(nearEnd) && moved->front().size == 4096 && proof.bytes == 4096, "a moved V# with a stride overhang was snapshotted past the allocation end");
         proveAgainst(overhang, strided(nearEnd, 24, 100), proof, moved);
         Require(moved.has_value() && moved->size() == 1 && moved->front().size == 2400, "a moved V# inside the allocation was not listed at its own size");
+        {
+            auto vertex = oversized;
+            vertex.bindings[0].bufferReadBound = {8196};
+            ShaderRecompiler::RecompileResult fragment;
+            const auto color = AgcDriver::Graphics::DecodeState(makeState()).color;
+            ShaderResources drawn(context, vertex, fragment, color, 0, 0);
+            const std::array<CompiledShader, 2> stages{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+            const auto movedDraw = drawn.MovedReadOnlyBuffers(stages, recorder, &color);
+            Require(movedDraw.has_value() && movedDraw->empty(), "an unchanged V# the build cut to its allocation end was taken as moved by a draw whose read bound lies past that end");
+        }
         recorder.Sync();
         {
             auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
