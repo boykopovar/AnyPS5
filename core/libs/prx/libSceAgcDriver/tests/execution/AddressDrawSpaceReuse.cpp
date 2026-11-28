@@ -332,6 +332,10 @@ bool Rebasing() {
     return std::getenv("APS5_NO_SPACE_REBASE") == nullptr;
 }
 
+bool Transitions() {
+    return std::getenv("APS5_DRAW_TRANSITIONS") != nullptr;
+}
+
 std::uint64_t Builds() {
     const auto counters = AgcDriver::Graphics::BdaResources::TableCacheCounters();
     return counters.hits + counters.misses - AgcDriver::Graphics::AddressDrawReuseVerifications() - AgcDriver::Graphics::AddressDrawRebases();
@@ -550,7 +554,9 @@ void MappedRead(Scene& scene) {
     const auto rebased = AgcDriver::Graphics::AddressDrawRebases();
     const auto color = scene.DrawnColor();
     Require(color == 130, "address draw space reuse: a cached draw reading through a pointer into an allocation mapped after its build read " + std::to_string(color) + " instead of 130");
-    if (Rebasing()) {
+    if (Rebasing() && Transitions()) {
+        Require(outcomes[AddressDrawReuse::Reused] == 1 && outcomes.Total() == 1 && Builds() == built + 1 && AgcDriver::Graphics::AddressDrawRebases() == rebased + 1, "address draw space reuse: with APS5_DRAW_TRANSITIONS a cached draw after another draw built the new address space counted " + outcomes.Text() + ", " + std::to_string(Builds() - built) + " builds and " + std::to_string(AgcDriver::Graphics::AddressDrawRebases() - rebased) + " rebases, expected one reuse rebased onto that space and a build for the draw's own descriptor sets");
+    } else if (Rebasing()) {
         Require(outcomes[AddressDrawReuse::Reused] == 1 && outcomes.Total() == 1 && Builds() == built && AgcDriver::Graphics::AddressDrawRebases() == rebased + 1, "address draw space reuse: a cached draw after another draw built the new address space counted " + outcomes.Text() + ", " + std::to_string(Builds() - built) + " builds and " + std::to_string(AgcDriver::Graphics::AddressDrawRebases() - rebased) + " rebases, expected one reuse rebased onto that space");
     } else {
         Require(outcomes[AddressDrawReuse::SpaceChanged] == 1 && outcomes.Total() == 1 && Builds() == built + 1, "address draw space reuse: with APS5_NO_SPACE_REBASE a cached draw after another draw built the new address space counted " + outcomes.Text() + ", expected one refusal for a space change and a build");
@@ -1188,9 +1194,10 @@ constexpr std::array<NamedCase, 2> HeldCases{{
     {"held-space-in-use", HeldSpaceInUse},
 }};
 
-constexpr std::array<NamedCase, 3> TransitionCases{{
+constexpr std::array<NamedCase, 4> TransitionCases{{
     {"unchanged", UnchangedInputs},
     {"idle-free", IdleFree},
+    {"mapped-read", MappedRead},
     {"moved-vertices", MovedVertices},
 }};
 

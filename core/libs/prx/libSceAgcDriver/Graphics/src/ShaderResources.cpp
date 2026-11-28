@@ -8354,7 +8354,13 @@ bool ShaderResources::RebaseSpace() {
     auto* recorder = Recorder::Active();
     if (!spaceReuse || bda == nullptr || recorder == nullptr || (_set == VK_NULL_HANDLE && fragment.set == VK_NULL_HANDLE) || tableDescriptors.empty()) return false;
     if (!guestMemory.RebaseSpace()) return false;
-    recorder->Keep(bda->Retable(context, guestMemory));
+    spaceRebased = true;
+    try {
+        recorder->Keep(bda->Retable(context, guestMemory));
+    } catch (...) {
+        guestMemory.AbandonSpace();
+        throw;
+    }
     for (const auto position : tableDescriptors) descriptorBuffers[position] = bda->Table();
     rebound = true;
     return true;

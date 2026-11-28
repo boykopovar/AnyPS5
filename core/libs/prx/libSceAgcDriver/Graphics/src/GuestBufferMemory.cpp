@@ -6486,6 +6486,7 @@ void GuestBufferMemory::noteSpaceOwners() {
     const auto& base = space->base;
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
+    if (space->importsEpoch != state.epoch) return;
     for (const auto& [begin, end] : reads) {
         const auto found = std::upper_bound(base.begin(), base.end(), begin, [](std::uint64_t value, const Region& region) { return value < region.begin; });
         if (found == base.begin()) return;
@@ -6608,6 +6609,15 @@ bool GuestBufferMemory::RebaseSpace() {
     tableSerial = 0;
     tableRanges.reset();
     return true;
+}
+
+void GuestBufferMemory::AbandonSpace() {
+    GuestMemory::AssertGpuLockHeld("GuestBufferMemory::AbandonSpace");
+    static_cast<void>(ReleaseSpace());
+    releasedSpace.reset();
+    spaceOwnersNoted = true;
+    spaceOwnersUsable = false;
+    spaceOwners.clear();
 }
 
 bool GuestBufferMemory::takeSpace(std::shared_ptr<const AddressSpace> current) {
