@@ -1,8 +1,10 @@
 #include "HostImportFailure.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "WatchedBlock.hpp"
 #ifdef APS5_AGC_ALLOCATION_COUNT
 #include "AllocationCounter.hpp"
 #endif
@@ -10,6 +12,7 @@
 #include <windows.h>
 #endif
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -101,6 +105,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t, const VkS
 }
 
 VKAPI_ATTR void VKAPI_CALL mockCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, std::uint32_t, const VkMemoryBarrier*, std::uint32_t, const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*) {}
+VKAPI_ATTR void VKAPI_CALL mockCmdCopyBuffer(VkCommandBuffer, VkBuffer, VkBuffer, std::uint32_t, const VkBufferCopy*) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdUpdateBuffer(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, const void*) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdBeginQuery(VkCommandBuffer, VkQueryPool, std::uint32_t, VkQueryControlFlags) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdEndQuery(VkCommandBuffer, VkQueryPool, std::uint32_t) {}
@@ -178,6 +183,7 @@ PFN_vkVoidFunction VKAPI_CALL mockProc(VkDevice, const char* name) {
         {"vkEndCommandBuffer", reinterpret_cast<PFN_vkVoidFunction>(mockEndCommandBuffer)},
         {"vkQueueSubmit", reinterpret_cast<PFN_vkVoidFunction>(mockQueueSubmit)},
         {"vkCmdPipelineBarrier", reinterpret_cast<PFN_vkVoidFunction>(mockCmdPipelineBarrier)},
+        {"vkCmdCopyBuffer", reinterpret_cast<PFN_vkVoidFunction>(mockCmdCopyBuffer)},
         {"vkCmdUpdateBuffer", reinterpret_cast<PFN_vkVoidFunction>(mockCmdUpdateBuffer)},
         {"vkCmdBeginQuery", reinterpret_cast<PFN_vkVoidFunction>(mockCmdBeginQuery)},
         {"vkCmdEndQuery", reinterpret_cast<PFN_vkVoidFunction>(mockCmdEndQuery)},
@@ -519,6 +525,143 @@ void FailedReconcileWalksAgain() {
 #endif
 }
 
+constexpr std::uint64_t ShadowUnitBytes = 65536;
+
+struct ShadowedUnit {
+    const Context& context;
+    const HostImport& import;
+    std::uint64_t unit;
+    std::shared_ptr<ShadowSlab> slab;
+
+    void Mark(std::uint64_t generation) const {
+        const ShadowedRange range{unit, unit + ShadowUnitBytes, slab};
+        MarkShadowed(import, std::span(&range, 1), generation);
+    }
+
+    bool Live() const { return AnyShadowedOverlaps(unit, ShadowUnitBytes); }
+
+    std::size_t Publish() const { return PublishShadow(unit, ShadowUnitBytes, PublishScope::Whole, PublishReason::Address); }
+};
+
+template<typename Body>
+bool WithShadowedUnit(const char* what, const std::string& at, Body body) {
+    if (!UnitShadowEnabled()) {
+        std::printf("%s: skipped, unit shadows are off\n", what);
+        return false;
+    }
+    void* block = AllocateWatched(RangeBytes, Alignment);
+    if (block == nullptr) {
+        std::printf("%s: skipped, guest memory is not write-watched\n", what);
+        return false;
+    }
+    struct Release {
+        void* block;
+        ~Release() {
+            try {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            } catch (...) {
+            }
+            ReleaseWatched(block, RangeBytes);
+        }
+    } release{block};
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, RangeBytes, true, true, true);
+    }
+    ActiveRecorder active;
+    const auto context = mockContext();
+    const auto unit = reinterpret_cast<std::uint64_t>(block);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto* import = HostImportFor(context, unit, RangeBytes);
+    Expect(import != nullptr, at + ": the block was not imported");
+    if (import == nullptr) return false;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{unit, unit + ShadowUnitBytes}}};
+    if (!AgcDriver::GuestMemory::Watched(unit, ShadowUnitBytes)) AgcDriver::GuestMemory::Rewatch(span);
+    const auto destination = ShadowDestinationFor(context, *import, unit, unit + ShadowUnitBytes);
+    Expect(destination.has_value(), at + ": no shadow slab was made for a unit of the import");
+    if (!destination) return false;
+    const ShadowedUnit shadowed{context, *import, unit, destination->slab};
+    shadowed.Mark(AgcDriver::GuestMemory::TrackerGeneration());
+    Expect(shadowed.Live(), at + ": the unit was not shadowed");
+    body(shadowed);
+    active.recorder->Sync();
+    return true;
+}
+
+void FailedPublishKeepsTheUnitLive() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    std::size_t failed = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        if (failAfter == 4096) {
+            Expect(false, "the allocation sweep over a shadow publish did not end");
+            return;
+        }
+        const auto at = "failing allocation " + std::to_string(failAfter) + " of a shadow publish";
+        bool reached = false;
+        const bool ran = WithShadowedUnit("a failed shadow publish", at, [&](const ShadowedUnit& shadowed) {
+            std::size_t published = 0;
+            FailAllocationsAfter_nid_no_patch(failAfter);
+            try {
+                published = shadowed.Publish();
+            } catch (const std::bad_alloc&) {
+            }
+            reached = !AllocationFailurePending_nid_no_patch();
+            StopAllocationFailures_nid_no_patch();
+            if (reached) {
+                ++failed;
+                Expect(shadowed.Live(), at + ": a publish that failed marked the unit published, so its results never reach guest memory");
+                published = shadowed.Publish();
+            }
+            Expect(published == 1, at + ": the publish copied " + std::to_string(published) + " units, not the shadowed one");
+            Expect(!shadowed.Live(), at + ": the unit was still shadowed after its publish");
+        });
+        if (!ran) return;
+        if (!reached) break;
+    }
+    Expect(failed != 0, "no allocation of a shadow publish failed");
+    std::printf("a failed shadow publish: %zu failed allocations left the unit to the next publish\n", failed);
+#endif
+}
+
+const ShadowedUnit* duringPublish = nullptr;
+std::size_t publishedInside = 0;
+
+void PublishInsidePublish(std::uint64_t, std::uint64_t) {
+    SetPublishSelectedHook(nullptr);
+    publishedInside = duringPublish->Publish();
+}
+
+void ShadowAgainInsidePublish(std::uint64_t, std::uint64_t) {
+    SetPublishSelectedHook(nullptr);
+    duringPublish->Mark(AgcDriver::GuestMemory::TrackerGeneration() + 1);
+}
+
+void UnitChangedDuringItsPublish() {
+    WithShadowedUnit("a publish inside a publish", "a publish inside a publish", [](const ShadowedUnit& shadowed) {
+        duringPublish = &shadowed;
+        publishedInside = 0;
+        SetPublishSelectedHook(&PublishInsidePublish);
+        const auto published = shadowed.Publish();
+        SetPublishSelectedHook(nullptr);
+        Expect(published == 1 && publishedInside == 1, "a publish inside the publish of the same unit did not copy it once each");
+        Expect(!shadowed.Live(), "the unit was still shadowed after a publish inside its publish");
+        shadowed.Mark(AgcDriver::GuestMemory::TrackerGeneration() + 1);
+        Expect(shadowed.Live(), "a unit shadowed again after a publish inside its publish is not counted live");
+        Expect(shadowed.Publish() == 1 && !shadowed.Live(), "a unit shadowed again after a publish inside its publish was not published");
+    });
+    WithShadowedUnit("a unit shadowed again during its publish", "a unit shadowed again during its publish", [](const ShadowedUnit& shadowed) {
+        duringPublish = &shadowed;
+        SetPublishSelectedHook(&ShadowAgainInsidePublish);
+        const auto published = shadowed.Publish();
+        SetPublishSelectedHook(nullptr);
+        Expect(published == 1, "the publish of a unit shadowed again during it did not copy the unit");
+        Expect(shadowed.Live(), "a unit shadowed again during its publish was marked published, so its newer results never reach guest memory");
+        Expect(shadowed.Publish() == 1 && !shadowed.Live(), "a unit shadowed again during its publish was not published by the next publish");
+    });
+    duringPublish = nullptr;
+}
+
 void RecentImportFollowsReplacement() {
     Heap heap;
     ActiveRecorder active;
@@ -702,6 +845,8 @@ int main() {
         BusyRetireOutlivesALaterBatch();
         FailedRetireKeepsTheImport();
         FailedReconcileWalksAgain();
+        FailedPublishKeepsTheUnitLive();
+        UnitChangedDuringItsPublish();
         AgcDriver::Tests::RunHostImportFailureTests(mockContext(), false);
         RecentImportFollowsReplacement();
         PinnedBytesBoundTheBudget();

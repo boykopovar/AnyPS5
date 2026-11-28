@@ -399,12 +399,26 @@ public:
     PublishInProgress& operator=(const PublishInProgress&) = delete;
 };
 
+void markPublished(UnitShadow& shadow, std::uint64_t first, const std::vector<std::uint64_t>& publishedAt) {
+    std::lock_guard lock(Registry().mutex);
+    std::uint32_t marked = 0;
+    for (std::size_t k = 0; k < publishedAt.size(); ++k) {
+        const auto unit = first + k;
+        if (publishedAt[k] == 0 || shadow.generation[unit] != publishedAt[k] || shadow.published[unit] != 0) continue;
+        shadow.published[unit] = 1;
+        ++marked;
+    }
+    shadow.liveUnits -= marked;
+    if (marked != 0) liveChanged();
+}
+
 // The publish of one shadow: `selected[k]` (k = unit - first) names the units the scope chose.
 std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_t first, std::uint64_t last, const std::vector<std::uint8_t>& selected, PublishReason reason) {
     const PublishInProgress inProgress;
     auto& registry = Registry();
     std::vector<SlabCopies> copies;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    std::vector<std::uint64_t> publishedAt(selected.size(), 0);
     std::uint64_t bytes = 0;
     std::size_t units = 0;
     const auto checked = GuestMemory::TrackerGeneration();
@@ -466,9 +480,12 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
                 bytes += end - begin;
                 copied = true;
             }
-            shadow->published[unit] = 1;
-            ++ended;
-            if (!copied) continue;
+            if (!copied) {
+                shadow->published[unit] = 1;
+                ++ended;
+                continue;
+            }
+            publishedAt[k] = shadow->generation[unit];
             slab->lastUse = Recorder::Presents();
             ++units;
         }
@@ -484,6 +501,7 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
     }
     if (const auto hook = publishSelectedHook.load(std::memory_order_acquire)) hook(ranges.front().first, ranges.front().second);
     if (!publishOnCpu() || !recordCopiesOnCpu(*shadow, copies, ranges, bytes, checked)) recordCopies(*shadow, copies, ranges, bytes);
+    markPublished(*shadow, first, publishedAt);
     if (ShadowVerify()) verifyPublished(*shadow, copies);
     return units;
 }
