@@ -1106,11 +1106,30 @@ void CheckRewatchImportBesideUnwatchedImport() {
     Require(Watched(import, bytes + otherBytes), "rewatching the second import did not return both to the write watch");
 }
 
+void CheckRewatchIsNotListedAsAStore() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    const auto since = CollectWrittenBlocks(import, Block, std::numeric_limits<std::uint64_t>::max(), written);
+    UnwatchImport(import, Block / 2);
+    *reinterpret_cast<volatile std::uint8_t*>(import + Block - 1) = 0x22;
+    Rewatch(PageSpan(import, Block / 2));
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> watchedStore{{import + Block - 4096, import + Block}};
+    CollectWrittenBlocks(import, Block, since, written, true);
+    Require(written == watchedStore, "only the page stored to while watched was expected beside a rewatch");
+    CollectWrittenBlocks(import, Block, since, written);
+    Require(written.size() == 2 && written[0] == std::pair(import, import + Block / 2) && written[1] == watchedStore[0], "a caller that keeps rewatched pages did not get them");
+    *reinterpret_cast<volatile std::uint8_t*>(import + 4096) = 0x33;
+    CollectWrittenBlocks(import, Block, since, written, true);
+    Require(written.size() == 2 && written[0] == std::pair(import + 4096, import + 8192) && written[1] == watchedStore[0], "a CPU store after the rewatch was not listed");
+}
+
 void CheckRewatchImportPages() {
     CheckRewatchWholeBlockImport();
     CheckRewatchImportTail();
     CheckRewatchUnalignedImport();
     CheckRewatchImportBesideUnwatchedImport();
+    CheckRewatchIsNotListedAsAStore();
 }
 
 void CheckRewatchedDirectMemoryComparedWhenShared() {
