@@ -710,6 +710,46 @@ int OpenNamedFile(const char* path, int flags, int mode) {
 }
 #endif
 
+int OpenNamedPhysFile(const char* path, int flags, int mode) {
+  int validationError = 0;
+  const auto hostName = NamedPhysHostName(path, validationError);
+  if (validationError != 0) return Fail(NamedGuestError(validationError) ? NamedGuestError(validationError) : GuestInvalid);
+  HostShmLock namespaceLock;
+  if (namespaceLock.Error() != 0) {
+    errno = namespaceLock.Error();
+    if (const int guest = NamedGuestError(errno)) return Fail(guest);
+    throw std::runtime_error("physhm_open: locking the host shared-memory namespace failed, errno=" + std::to_string(errno));
+  }
+  int hostFlags = (flags & SCE_KERNEL_O_ACCMODE) == SCE_KERNEL_O_RDWR ? O_RDWR : O_RDONLY;
+  if (flags & SCE_KERNEL_O_CREAT) hostFlags |= O_CREAT;
+  if (flags & SCE_KERNEL_O_EXCL) hostFlags |= O_EXCL;
+  if ((flags & SCE_KERNEL_O_TRUNC) && (flags & SCE_KERNEL_O_ACCMODE) == SCE_KERNEL_O_RDWR) hostFlags |= O_TRUNC;
+  const auto permissions = (mode & 0777) & ~File::GetCreationMask_nid_no_patch();
+  bool created = false;
+  int descriptor;
+  if (flags & SCE_KERNEL_O_CREAT) {
+    descriptor = OpenHostNamedObject(hostName, hostFlags | O_CLOEXEC | O_EXCL, permissions);
+    created = descriptor >= 0;
+    if (descriptor < 0 && errno == EEXIST && !(flags & SCE_KERNEL_O_EXCL)) {
+      descriptor = OpenHostNamedObject(hostName, (hostFlags & ~(O_CREAT | O_EXCL)) | O_CLOEXEC, 0);
+    }
+  } else {
+    descriptor = OpenHostNamedObject(hostName, hostFlags | O_CLOEXEC, 0);
+  }
+  if (descriptor >= 0) {
+    if (!created || ::fchmod(descriptor, permissions) == 0) return descriptor;
+    const int error = errno;
+    ::close(descriptor);
+    UnlinkHostNamedObject(hostName);
+    if (const int guest = NamedGuestError(error)) return Fail(guest);
+    throw std::runtime_error("physhm_open: setting guest creation permissions failed, errno=" + std::to_string(error));
+  }
+  const int error = errno;
+  if (const int guest = NamedGuestError(error)) return Fail(guest);
+  throw std::runtime_error("physhm_open: opening the host named object failed, errno=" + std::to_string(error));
+}
+
+
 int CreateAnonymousFile() {
 #ifdef _WIN32
     static std::atomic<unsigned> sequence{0};
