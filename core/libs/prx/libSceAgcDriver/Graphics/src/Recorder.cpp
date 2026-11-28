@@ -5479,7 +5479,7 @@ VkResult Recorder::awaitBatch(Batch& batch, int source) {
         std::chrono::steady_clock::time_point start;
         const Recorder& recorder;
         bool signaledAtStart;
-        ~Report() {
+        void publish() {
             if (!enabled) return;
             const auto now = std::chrono::steady_clock::now();
             const auto ms = std::chrono::duration<double, std::milli>(now - start).count();
@@ -5497,6 +5497,12 @@ VkResult Recorder::awaitBatch(Batch& batch, int source) {
                 AgcDriver::ProfilePrint_nid_no_patch("[recorder] submits %llu, vkQueueSubmit mean %.1f us, max %.1f us; command buffers freed at batch release %llu, fences kept for reuse %llu\n", static_cast<unsigned long long>(submitCount), submitCount != 0 ? submitUs / static_cast<double>(submitCount) : 0.0, submitMaxUs, static_cast<unsigned long long>(commandBuffersFreed.load()), static_cast<unsigned long long>(fencesKept.load()));
                 const auto reads = Recorder::ReadCounts();
                 AgcDriver::ProfilePrint_nid_no_patch("[recorder] in-place reads: %llu noted, %llu queries, hits by reader: dispatch element %llu, gpu copy %llu, address-based %llu, indirect %llu, storage upload %llu, copy source %llu, draw input %llu, address-based read-only %llu; %llu hits on signaled batches ignored\n", static_cast<unsigned long long>(reads.noted), static_cast<unsigned long long>(reads.queries), static_cast<unsigned long long>(reads.hits[0]), static_cast<unsigned long long>(reads.hits[1]), static_cast<unsigned long long>(reads.hits[2]), static_cast<unsigned long long>(reads.hits[3]), static_cast<unsigned long long>(reads.hits[4]), static_cast<unsigned long long>(reads.hits[5]), static_cast<unsigned long long>(reads.hits[6]), static_cast<unsigned long long>(reads.hits[7]), static_cast<unsigned long long>(reads.staleIgnored));
+            }
+        }
+        ~Report() {
+            try {
+                publish();
+            } catch (...) {
             }
         }
     } report{profile, source, waitStart, *this, signaledAtStart};
@@ -5560,7 +5566,10 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
         release(*batch);
         Check(result, fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder");
     }
-    readGpuTiming(*batch);
+    try {
+        readGpuTiming(*batch);
+    } catch (...) {
+    }
     readSamples(*batch);
     if (batch->serial != 0) {
         std::lock_guard ringLock(completedMutex);

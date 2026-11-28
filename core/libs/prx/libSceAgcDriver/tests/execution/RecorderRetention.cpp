@@ -19,6 +19,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -779,6 +780,42 @@ void IdleProvedWait(const Graphics::Context& probed) {
     std::printf("%s: finished with its completion run once\n", what.c_str());
 }
 
+void ProfiledWaitSweep(const Graphics::Context& context) {
+    const std::string what = "a profiled sync whose wait report runs out of memory";
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    const auto tag = AgcDriver::GuestMemory::GpuLockThreadTag();
+    std::size_t cases = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        Require(failAfter < 4096, what + ": the allocation sweep did not end");
+        unsigned completions = 0;
+        bool failed = false;
+        {
+            Graphics::Recorder recorder(context, true);
+            recorder.Activate();
+            recorder.OnComplete([&] { ++completions; });
+            recorder.Submit();
+            AgcDriver::GuestMemory::TagGpuLockThread(0x50000u + static_cast<std::uint32_t>(failAfter));
+            ArmAllocationFailure(failAfter);
+            try {
+                recorder.Sync();
+            } catch (const std::bad_alloc&) {
+            }
+            failed = DisarmAllocationFailure();
+            Drain(recorder, what);
+        }
+        if (completions != 1) Fail(what + ", failing allocation " + std::to_string(failAfter) + ": the completion ran " + std::to_string(completions) + " times");
+        if (!failed) break;
+        ++cases;
+    }
+    AgcDriver::GuestMemory::TagGpuLockThread(tag);
+    if (cases == 0) Fail(what + ": the sync made no allocation to fail");
+    std::printf("%s: %zu allocations failed one at a time without ending the process\n", what.c_str(), cases);
+#else
+    static_cast<void>(context);
+    std::printf("%s: skipped, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
+#endif
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -818,6 +855,11 @@ int main(int argc, char** argv) {
             Timed("failed wait, no later batch", [&] { FailedWait(context, probed, false, false); });
             Timed("missing wait function", [&] { FailedWait(context, probed, true, true); });
             Timed("failed wait, idle proves completion", [&] { IdleProvedWait(probed); });
+        }
+        if (part == "profile") {
+            ran = true;
+            Require(std::getenv("APS5_PROFILE_DRAW") != nullptr, "the profile part runs with APS5_PROFILE_DRAW set");
+            Timed("profiled wait sweep", [&] { ProfiledWaitSweep(context); });
         }
         if (!ran) Fail("no test part is named " + part);
         for (const auto& failure : failures) std::cerr << failure << '\n';
