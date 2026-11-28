@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Rank the stages of an APS5_ENABLE_TIMING_LOG frame-timing.log by time per frame.
-
-Each [FrameTiming] line carries inclusive per-stage metrics as name=(count,sum_ms,max_ms[,bytes]).
-The report sums them over the frames whose flip completed in a window (seconds after the first frame)
-and prints, per stage, milliseconds and calls per frame and microseconds per call.
-
-usage: frame_timing_report.py LOG [--from S] [--to S] [--top N] [--match TEXT] [--json]
-"""
 import argparse
 import json
 import re
@@ -54,7 +46,7 @@ def summarize(lines, start=0.0, end=None):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description='Rank the stages of an APS5_ENABLE_TIMING_LOG frame-timing.log by milliseconds per frame over a window of flips.')
     parser.add_argument('log')
     parser.add_argument('--from', dest='start', type=float, default=0.0, help='window start, seconds after the first frame')
     parser.add_argument('--to', dest='end', type=float, default=None, help='window end, seconds after the first frame')
