@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -1580,12 +1581,7 @@ void WriteStorageRect(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics
     batch.SubmitAndWait();
 }
 
-void PendingUnitFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
-    const std::string what = "a 192x136 R32F depth mirror image of four 64 KiB units with unit 0 pending, whose refresh of a CPU write to unit 3 failed, refreshed again";
-    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
-    constexpr std::uint32_t pendingUnit = 0;
-    constexpr std::uint32_t writtenUnit = 3;
-    for (std::uint32_t unit = 0; unit < 4u; ++unit) FillPlane(plane + unit * PlaneBytes, 0.25f);
+AgcDriver::Graphics::GuestTextureResource FourUnitResource(std::uint8_t* plane) {
     AgcDriver::Graphics::GuestTextureResource resource{};
     resource.baseAddress = Address(plane);
     resource.width = PatternExtent.width;
@@ -1599,6 +1595,16 @@ void PendingUnitFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane
     resource.dstSelY = 5;
     resource.dstSelZ = 6;
     resource.dstSelW = 7;
+    return resource;
+}
+
+void PendingUnitFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
+    const std::string what = "a 192x136 R32F depth mirror image of four 64 KiB units with unit 0 pending, whose refresh of a CPU write to unit 3 failed, refreshed again";
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    constexpr std::uint32_t pendingUnit = 0;
+    constexpr std::uint32_t writtenUnit = 3;
+    for (std::uint32_t unit = 0; unit < 4u; ++unit) FillPlane(plane + unit * PlaneBytes, 0.25f);
+    const auto resource = FourUnitResource(plane);
     std::shared_ptr<AgcDriver::Graphics::StorageTexture> mirror;
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -1679,6 +1685,99 @@ void PendingUnitFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane
     mirror.reset();
 }
 
+void BorrowedUnitFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
+    const std::string what = "two 192x136 R32F images of four 64 KiB units over the same memory, the first with results 0.125 pending in unit 0 that the second borrowed, whose refresh of a CPU write to unit 3 failed, refreshed again";
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    constexpr std::uint32_t lentUnit = 0;
+    constexpr std::uint32_t writtenUnit = 3;
+    for (std::uint32_t unit = 0; unit < 4u; ++unit) FillPlane(plane + unit * PlaneBytes, 0.25f);
+    const auto resource = FourUnitResource(plane);
+    std::shared_ptr<AgcDriver::Graphics::StorageTexture> owner;
+    std::shared_ptr<AgcDriver::Graphics::StorageTexture> borrower;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        borrower = AgcDriver::Graphics::StorageTexture::Create(context, *context.detiler, resource, 0);
+        owner = AgcDriver::Graphics::StorageTexture::Create(context, *context.detiler, resource, 0);
+        Require(owner->BlockUnits() && owner->TrackedUnits() == 4u, what + ": the images are not tracked as four 64 KiB units");
+        owner->SetCached(true);
+        WriteStorageRect(device, *owner, {128, 128}, 0.125f);
+        std::vector<bool> units(4, false);
+        units[lentUnit] = true;
+        owner->MarkUnitsWritten(units);
+    }
+    device.WaitIdle();
+    const auto refresh = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        static_cast<void>(borrower->Refresh());
+    };
+    const auto unitOf = [](std::uint32_t x, std::uint32_t y) { return static_cast<std::uint32_t>(TexelOffset(x, y) / PlaneBytes); };
+    const auto lent = std::bit_cast<std::uint32_t>(0.125f);
+    const auto requireTexels = [&](float depth, const std::string& at) {
+        const auto texels = ReadStorageImage(device, *borrower, PatternExtent);
+        const auto bits = std::bit_cast<std::uint32_t>(depth);
+        std::size_t wrongWritten = 0;
+        std::size_t wrongLent = 0;
+        for (std::uint32_t y = 0; y < PatternExtent.height; ++y) {
+            for (std::uint32_t x = 0; x < PatternExtent.width; ++x) {
+                const auto texel = texels[static_cast<std::size_t>(y) * PatternExtent.width + x];
+                if (unitOf(x, y) == writtenUnit) wrongWritten += texel != bits;
+                if (unitOf(x, y) == lentUnit) wrongLent += texel != lent;
+            }
+        }
+        if (wrongWritten != 0u) failures.push_back(at + ", read back from the second image: " + std::to_string(wrongWritten) + " texels of unit 3 do not hold the CPU's last depth " + std::to_string(depth));
+        if (wrongLent != 0u) failures.push_back(at + ", read back from the second image: " + std::to_string(wrongLent) + " texels of unit 0 do not hold the first image's results 0.125");
+    };
+    FillPlane(plane + writtenUnit * PlaneBytes, 0.5f);
+    refresh();
+    if (!owner->AnyLayerPending()) {
+        if (AgcDriver::GuestMemory::WriteWatched() && AgcDriver::GuestMemory::Watched(Address(plane), 4u * PlaneBytes) && AgcDriver::Graphics::ExistingHostImportFor(context, Address(plane), 4u * PlaneBytes) != nullptr) failures.push_back(what + ": the second image's refresh stored the first image's results instead of borrowing them, on write-watched memory the GPU can import");
+        else skipped.push_back(what + ": the plane is not write-watched or not importable here, so the second image stores the first image's results instead of borrowing them");
+        return;
+    }
+    requireTexels(0.5f, what + ", before any failure");
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    std::size_t aborted = 0;
+    std::size_t failAfter = 0;
+    for (;; ++failAfter) {
+        Require(failAfter < 4096u, what + ": the allocation sweep did not end");
+        const float depth = failAfter % 2u == 0u ? 0.75f : 0.5f;
+        const auto at = what + ", failing from allocation " + std::to_string(failAfter);
+        FillPlane(plane + writtenUnit * PlaneBytes, depth);
+        bool failed = false;
+        const auto counted = AllocationsUpTo(failAfter, refresh, failed);
+        aborted += failed;
+        device.WaitIdle();
+        try {
+            refresh();
+        } catch (const std::exception& error) {
+            failures.push_back(at + ": the refresh again threw: " + error.what());
+            break;
+        }
+        if (!owner->AnyLayerPending()) failures.push_back(at + ": the first image's unit 0 is no longer pending after the next refresh, though only unit 3 changed");
+        requireTexels(depth, at);
+        if (counted < failAfter) break;
+    }
+    if (aborted == 0u) failures.push_back(what + ": no failed allocation left the refresh");
+    std::printf("%s: %zu of %zu refreshes aborted\n", what.c_str(), aborted, failAfter + 1u);
+#else
+    skipped.push_back(what + ", failing at each allocation: the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds");
+#endif
+    AgcDriver::Graphics::StorageTexture::FlushPending(Address(plane), 4u * PlaneBytes, nullptr, "test");
+    device.WaitIdle();
+    std::size_t unstored = 0;
+    for (std::uint32_t y = 0; y < PatternExtent.height; ++y) {
+        for (std::uint32_t x = 0; x < PatternExtent.width; ++x) {
+            if (unitOf(x, y) != lentUnit) continue;
+            float stored = 0.0f;
+            std::memcpy(&stored, plane + TexelOffset(x, y), sizeof(stored));
+            unstored += stored != 0.125f;
+        }
+    }
+    if (unstored != 0u) failures.push_back(what + ", flushed: " + std::to_string(unstored) + " texels of unit 0 in guest memory do not hold the first image's results 0.125");
+    borrower.reset();
+    owner.reset();
+}
+
 int Report() {
     if (!failures.empty()) {
         std::string text;
@@ -1726,6 +1825,8 @@ int main(int argc, char** argv) {
             } else if (part == "upload") {
                 CachedStorageFailureCase(*device, block.Plane(0));
                 PendingUnitFailureCase(*device, block.Plane(4));
+            } else if (part == "borrow") {
+                BorrowedUnitFailureCase(*device, block.Plane(0));
             } else {
                 failures.push_back("no test part is named " + part);
             }

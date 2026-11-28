@@ -4070,6 +4070,7 @@ void StorageTexture::forgetUpload() noexcept {
         if (std::as_const(layerPending)[unit]) continue;
         layerGeneration[unit] = 0;
         layerOriginal[unit] = false;
+        forgetBorrowed(unit, 1);
     }
     refreshGeneration();
     provedEpoch.store(0, std::memory_order_relaxed);
