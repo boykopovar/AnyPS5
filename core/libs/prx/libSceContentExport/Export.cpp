@@ -56,6 +56,7 @@ enum class SessionState { Idle, Ended, AfterFromData };
 std::atomic<bool> g_initialized{false};
 std::mutex g_sessionMutex;
 std::map<std::int32_t, SessionState> g_sessions;
+std::array<std::uint64_t, MaxExecution> g_sessionStarts{};
 
 bool NotInitializedForCaller() {
     return ApplicationCompiledSdkVersion() >= MemoryPoolSdkVersion && !g_initialized.load();
@@ -522,7 +523,10 @@ int APS5_VABI sceContentExportStart(void) {
     std::lock_guard lock(g_sessionMutex);
     if (!g_initialized.load()) return ErrorNotInitialized;
     for (std::int32_t expId = 0; expId < MaxExecution; ++expId) {
-        if (g_sessions.emplace(expId, SessionState::Idle).second) return expId;
+        if (g_sessions.emplace(expId, SessionState::Idle).second) {
+            ++g_sessionStarts[static_cast<std::size_t>(expId)];
+            return expId;
+        }
     }
     return ErrorExecutionMax;
 }
@@ -565,11 +569,12 @@ int APS5_VABI sceContentExportFromDataWithThumbnail(std::int32_t expId, const Co
         std::string type;
         if (thumbnailType == nullptr || CopyGuestString_nid_no_patch(thumbnailType, ThumbnailType.size() + 2, type) != 0 || type != ThumbnailType) return endExport(ErrorThumbnailType);
     }
+    const std::uint64_t start = g_sessionStarts[static_cast<std::size_t>(expId)];
     lock.unlock();
     const int result = WriteDataWithThumbnail(expId, std::strrchr(localParam.content_type, '/') + 1, content, thumbnail, path, pathBufferLength);
     lock.lock();
     const auto ended = g_sessions.find(expId);
-    if (ended != g_sessions.end()) ended->second = SessionState::Ended;
+    if (ended != g_sessions.end() && g_sessionStarts[static_cast<std::size_t>(expId)] == start) ended->second = SessionState::Ended;
     return result;
 }
 

@@ -114,6 +114,21 @@ std::int32_t APS5_VABI ProbeProgress(const void** data, std::size_t* size, void*
     return 1;
 }
 
+struct RestartProbe {
+    std::int32_t expId = 0;
+    int finished = -1;
+    int restarted = -1;
+};
+
+std::int32_t APS5_VABI RestartSession(const void** data, std::size_t* size, void* userData) {
+    auto* probe = static_cast<RestartProbe*>(userData);
+    probe->finished = sceContentExportFinish(probe->expId);
+    probe->restarted = sceContentExportStart();
+    *data = "r";
+    *size = 1;
+    return 1;
+}
+
 std::string ReadGuestFile(const std::string& guestPath) {
     std::ifstream file(ResolveDiskPath_nid_no_patch(guestPath.c_str()), std::ios::binary);
     return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -357,6 +372,11 @@ int main() {
     const ContentExportCallbackParam probeData{1, reinterpret_cast<void*>(&ProbeProgress), &probe};
     Require(sceContentExportFromDataWithThumbnail(1, &png, &probeData, "image/jpeg", &thumbnailData, nullptr, 0) == 0);
     Require(probe.progress == 100);
+    RestartProbe restart{1};
+    const ContentExportCallbackParam restartData{1, reinterpret_cast<void*>(&RestartSession), &restart};
+    Require(sceContentExportFromDataWithThumbnail(1, &png, &restartData, "image/jpeg", &thumbnailData, nullptr, 0) == 0);
+    Require(restart.finished == 0 && restart.restarted == 1);
+    Require(sceContentExportGetProgress(1) == 0);
     Require(ExportTitleIds(9, &plain, "/x", "/y", "[\"CUSA04934\"]") == InvalidContentType);
     Require(sceContentExportGetProgress(9) == 100);
     Require(ExportTitleIds(3, &plain, "/x", longestThumbnail.c_str(), longestList.c_str()) == InvalidContentType);
