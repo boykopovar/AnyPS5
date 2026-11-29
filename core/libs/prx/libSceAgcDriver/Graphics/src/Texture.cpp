@@ -8658,6 +8658,7 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
     };
     bool unsavedOutsideWatch = false;
     std::string unsavedCause;
+    const bool surfaceWatched = GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
         if (!layers[layer]) continue;
         const auto begin = layerBegin(layer);
@@ -8676,7 +8677,7 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
             if (from >= to) continue;
             const bool edge = from != at || to != at + block;
             const auto index = static_cast<std::size_t>((at - spanBegin) / block);
-            const bool isFirstStoreOnUnwatched = !GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) && !layerOriginal[layer];
+            const bool isFirstStoreOnUnwatched = !surfaceWatched && !layerOriginal[layer];
             const bool kept = isFirstStoreOnUnwatched ? false : keptAtUnwatchHolds(from, layer);
             const bool written = kept || unknown || (changedBlocks[index] == GuestMemory::BlockWritten && (compared[layer] || !edge || GuestMemory::StoredOver(from, static_cast<std::size_t>(to - from), unitBlockGeneration(layer, at))) && !cpuLeftUnchanged(layer, from, to, edge));
             if (written && !isFirstStoreOnUnwatched && (!drawn.rect || (layerTracked && !kept && !unknown && cpuBlocks[index] == 0))) {
