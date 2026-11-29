@@ -108,11 +108,15 @@ VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t, const VkS
 }
 
 VKAPI_ATTR void VKAPI_CALL mockCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, std::uint32_t, const VkMemoryBarrier*, std::uint32_t, const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*) {}
+std::array<VkBuffer, 16> copySources{};
 std::array<VkBuffer, 16> copyDestinations{};
 std::size_t copiesRecorded = 0;
 
-VKAPI_ATTR void VKAPI_CALL mockCmdCopyBuffer(VkCommandBuffer, VkBuffer, VkBuffer destination, std::uint32_t, const VkBufferCopy*) {
-    if (copiesRecorded < copyDestinations.size()) copyDestinations[copiesRecorded] = destination;
+VKAPI_ATTR void VKAPI_CALL mockCmdCopyBuffer(VkCommandBuffer, VkBuffer source, VkBuffer destination, std::uint32_t, const VkBufferCopy*) {
+    if (copiesRecorded < copyDestinations.size()) {
+        copySources[copiesRecorded] = source;
+        copyDestinations[copiesRecorded] = destination;
+    }
     ++copiesRecorded;
 }
 VKAPI_ATTR void VKAPI_CALL mockCmdUpdateBuffer(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, const void*) {}
@@ -687,11 +691,12 @@ bool WithShadowedUnit(const char* what, const std::string& at, Body body) {
         return false;
     }
     static_cast<void>(AgcDriver::GuestMemory::CollectWritesUncached(unit, ShadowUnitBytes));
-    const auto destination = ShadowDestinationFor(context, *import, unit, unit + ShadowUnitBytes);
+    auto destination = ShadowDestinationFor(context, *import, unit, unit + ShadowUnitBytes);
     Expect(destination.has_value(), at + ": no shadow slab was made for a unit of the import");
     if (!destination) return false;
-    const ShadowedUnit shadowed{context, *import, unit, destination->slab};
+    ShadowedUnit shadowed{context, *import, unit, destination->slab};
     shadowed.Mark(AgcDriver::GuestMemory::TrackerGeneration());
+    destination.reset();
     Expect(shadowed.Live(), at + ": the unit was not shadowed");
     body(shadowed);
     active.recorder->Sync();
@@ -780,6 +785,50 @@ void FailedCpuPublishKeepsItsBuffer() {
     Expect(failed != 0, "no allocation of a CPU shadow publish failed");
     Expect(recorded != 0, "no failed CPU shadow publish had recorded a copy");
     std::printf("a failed CPU shadow publish: %zu failed allocations, %zu after a copy was recorded, kept its buffer\n", failed, recorded);
+#endif
+}
+
+void FailedPublishKeepsItsSources() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    std::size_t failed = 0;
+    std::size_t recorded = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        if (failAfter == 4096) {
+            Expect(false, "the allocation sweep over a shadow publish's sources did not end");
+            return;
+        }
+        const auto at = "failing allocation " + std::to_string(failAfter) + " of a shadow publish retired after";
+        bool reached = false;
+        const bool ran = WithShadowedUnit("a failed shadow publish retired after", at, [&](ShadowedUnit& shadowed) {
+            shadowed.slab.reset();
+            copiesRecorded = 0;
+            FailAllocationsAfter_nid_no_patch(failAfter);
+            try {
+                static_cast<void>(shadowed.Publish());
+            } catch (const std::bad_alloc&) {
+            }
+            reached = !AllocationFailurePending_nid_no_patch();
+            StopAllocationFailures_nid_no_patch();
+            if (!reached) return;
+            ++failed;
+            const auto copied = std::min(copiesRecorded, copySources.size());
+            if (copied == 0) return;
+            ++recorded;
+            void* block = reinterpret_cast<void*>(shadowed.unit);
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            Expect(!shadowed.Live(), at + ": the unit stayed shadowed after its memory left the registrations");
+            for (std::size_t index = 0; index < copied; ++index) Expect(Live(copySources[index]), at + ": the slab a recorded copy reads was destroyed while its batch is open");
+            GuestAllocations::Mutation mutation;
+            mutation.Add(block, RangeBytes, true, true, true);
+        });
+        if (!ran) return;
+        if (!reached) break;
+    }
+    Expect(failed != 0, "no allocation of a shadow publish retired after failed");
+    std::printf("a failed shadow publish retired after: %zu failed allocations, %zu after a copy was recorded, kept their slabs\n", failed, recorded);
 #endif
 }
 
@@ -1346,6 +1395,7 @@ int main(int argc, char** argv) {
         if (shadows) {
             FailedPublishKeepsTheUnitLive();
             FailedCpuPublishKeepsItsBuffer();
+            FailedPublishKeepsItsSources();
             UnitChangedDuringItsPublish();
             if (failures != 0) {
                 std::fprintf(stderr, "%d shadow publish checks failed\n", failures);
