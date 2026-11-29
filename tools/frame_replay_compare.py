@@ -439,6 +439,7 @@ def run_replay_comparison(recipe, output):
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
         report["issues"].append(str(error))
     finally:
+        report["issues"] = list(dict.fromkeys(report["issues"]))
         _write_json(output / "comparison.json", report)
         try:
             report["artifacts"] = evidence.replay_tree_manifest(output, exclude=("report.json", "report.md"))
