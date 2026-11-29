@@ -290,6 +290,24 @@ void CheckFenceFailure() {
     Require(resolved.load() == 1 && first[Page] == Stored, "the fence did not store the trap in the first run before the failure");
     Require(GuestWriteWatchTrapReads_nid_postfix(firstAddress + 2 * Page, Page), "a run fenced before a failed fence could not be trapped again");
     GuestWriteWatchReleaseReads_nid_postfix(firstAddress + 2 * Page, Page);
+    Require(TrappedBytes(second) == Page && Protection(second + Page) == PAGE_NOACCESS, "a failed resolution dropped or opened its trap");
+    GuestWriteWatchBeginHostWrite_nid_postfix(second + Page, Page);
+    GuestWriteWatchEndHostWrite_nid_postfix(second + Page, Page);
+    Require(resolved.load() == 2 && second[Page] == Stored, "a host write on the thread of a failed resolution did not run the resolver again");
+    Require(GuestWriteWatchTrapReads_nid_postfix(secondAddress + Page, Page), "a page could not be trapped again after a retried resolution");
+    failingBegin.store(secondAddress, std::memory_order_release);
+    threw = false;
+    try {
+        static_cast<void>(split.Map(2 * Block, 0));
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    failingBegin.store(0, std::memory_order_release);
+    Require(threw, "a failing resolver under a section fence did not fail the mapping again");
+    std::uint8_t value = 0;
+    std::thread reader([&] { value = static_cast<volatile std::uint8_t*>(second)[Page]; });
+    reader.join();
+    Require(value == Stored && resolved.load() == 3, "a read on another thread after a failed resolution did not run the resolver again");
 }
 
 void CheckImportRefused() {

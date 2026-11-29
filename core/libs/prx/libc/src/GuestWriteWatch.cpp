@@ -2150,7 +2150,13 @@ private:
         }
         if (taken.empty()) return;
         const auto resolver = _resolver.load(std::memory_order_acquire);
-        for (const auto& [first, last] : taken) resolver(first, last);
+        std::size_t stored = 0;
+        try {
+            for (; stored < taken.size(); ++stored) resolver(taken[stored].first, taken[stored].second);
+        } catch (...) {
+            abandon(batch, std::vector(taken.begin(), taken.begin() + static_cast<std::ptrdiff_t>(stored)));
+            throw;
+        }
         const std::lock_guard lock(_lock);
         std::vector<Trap> resolved;
         for (auto it = _traps.begin(); it != _traps.end();) {
@@ -2162,6 +2168,32 @@ private:
             }
         }
         for (const auto& trap : resolved) restore(trap);
+    }
+
+    void abandon(std::uint64_t batch, const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& stored) {
+        const std::lock_guard lock(_lock);
+        std::vector<Trap> resolved;
+        for (auto it = _traps.begin(); it != _traps.end();) {
+            if (it->batch != batch) {
+                ++it;
+                continue;
+            }
+            if (std::find(stored.begin(), stored.end(), std::pair{it->begin, it->end}) != stored.end()) {
+                resolved.push_back(std::move(*it));
+                it = _traps.erase(it);
+                continue;
+            }
+            it->owner = 0;
+            it->batch = 0;
+            for (std::size_t page = 0; page < it->open.size(); ++page) {
+                if (it->open[page] == 0) continue;
+                const auto address = it->first + page * PageBytes;
+                if (protect(address, address + PageBytes, PAGE_NOACCESS)) it->open[page] = 0;
+            }
+            ++it;
+        }
+        for (const auto& trap : resolved) restore(trap);
+        ++_generation;
     }
 
     void waitForResolving(std::uintptr_t begin, std::uintptr_t end) {
