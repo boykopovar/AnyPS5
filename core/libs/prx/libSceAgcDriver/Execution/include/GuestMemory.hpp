@@ -60,6 +60,11 @@ Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes);
 void SetCompareMappedHook(void (*hook)(std::uint64_t address, std::size_t bytes));
 Compare CopyMapped(std::uint64_t address, std::span<std::byte> out);
 void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original);
+constexpr std::size_t LabelStoreWidth(std::uint64_t address, std::size_t bytes) noexcept {
+    if (bytes == sizeof(std::uint64_t) && address % sizeof(std::uint64_t) == 0) return sizeof(std::uint64_t);
+    if ((bytes == sizeof(std::uint32_t) || bytes == sizeof(std::uint64_t)) && address % sizeof(std::uint32_t) == 0) return sizeof(std::uint32_t);
+    return 0;
+}
 void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment = 1);
 // Stores the parts of `current` that differ from `original` (the guest bytes the GPU started from), so
 // guest writes made meanwhile to untouched bytes survive. Compares in 256-byte blocks.

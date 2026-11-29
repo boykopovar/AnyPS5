@@ -1009,6 +1009,9 @@ void testWrittenLabelPolledAcrossThreads() {
     check(seen == 7, "a label written by WRITE_DATA was seen before the data written ahead of it");
 }
 
+static_assert(AgcDriver::GuestMemory::LabelStoreWidth(8, 8) == 8 && AgcDriver::GuestMemory::LabelStoreWidth(4, 8) == 4 && AgcDriver::GuestMemory::LabelStoreWidth(8, 4) == 4);
+static_assert(AgcDriver::GuestMemory::LabelStoreWidth(2, 4) == 0 && AgcDriver::GuestMemory::LabelStoreWidth(0, 2) == 0 && AgcDriver::GuestMemory::LabelStoreWidth(0, 16) == 0);
+
 template <std::size_t Width>
 void testLabelWrittenWithAlignmentOne() {
     struct alignas(8) Shared {

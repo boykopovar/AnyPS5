@@ -12,7 +12,6 @@
 #include <atomic>
 #include <cstdint>
 #include <span>
-#include <stdexcept>
 #include <string>
 
 namespace AgcDriver::Pm4 {

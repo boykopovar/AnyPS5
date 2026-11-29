@@ -952,10 +952,16 @@ struct Replay {
             const SettledHold hold{true};
             if (!settled) return;
             AgcDriverPrepareCommandWrite_nid_no_patch(word.address, word.value.size());
-            for (std::size_t at = 0; at < word.value.size(); at += 4) {
-                std::uint32_t value = 0;
-                std::memcpy(&value, word.value.data() + at, sizeof(value));
-                std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(word.address + at))).store(value, std::memory_order_release);
+            if (word.value.size() == sizeof(std::uint64_t) && word.address % sizeof(std::uint64_t) == 0) {
+                std::uint64_t value = 0;
+                std::memcpy(&value, word.value.data(), sizeof(value));
+                std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(word.address))).store(value, std::memory_order_release);
+            } else {
+                for (std::size_t at = 0; at < word.value.size(); at += 4) {
+                    std::uint32_t value = 0;
+                    std::memcpy(&value, word.value.data() + at, sizeof(value));
+                    std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(word.address + at))).store(value, std::memory_order_release);
+                }
             }
             std::atomic_thread_fence(std::memory_order_seq_cst);
         }
