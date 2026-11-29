@@ -1494,6 +1494,11 @@ public:
         return target.stencilAddress != 0 && address < target.stencilAddress + stencilBytes() && target.stencilAddress < end;
     }
 
+    void AppendRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const {
+        ranges.emplace_back(target.address, target.address + depthBytes());
+        if (target.stencilAddress != 0) ranges.emplace_back(target.stencilAddress, target.stencilAddress + stencilBytes());
+    }
+
     bool PlaneCoveredBy(bool stencilPlane, std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::span<const WrittenStorageExtent> extents) const {
         const auto reaches = [&](std::uint64_t address, std::uint32_t bytesPerTexel) {
             const auto [blockWidth, blockHeight] = DepthBlockExtent(bytesPerTexel);
@@ -4384,12 +4389,25 @@ bool DepthPlanesStale() {
     return planes.begin.load(std::memory_order_acquire) < planes.end.load(std::memory_order_acquire);
 }
 
+namespace {
+
+bool holdsPendingResults(const DepthSurface& surface, std::uint64_t address, std::size_t bytes) {
+    const bool pending = surface.pendingClear != 0u || surface.AnyStale() || surface.stencilStale || surface.stencilFill.has_value() || surface.depthFill.has_value();
+    return surface.active->load(std::memory_order_acquire) && !surface.retired && pending && surface.Overlaps(address, bytes);
+}
+
+}
+
 bool DepthSurfacePendingResultsOverlap(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(surfacesMutex());
-    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) {
-        const bool pending = surface->pendingClear != 0u || surface->AnyStale() || surface->stencilStale || surface->stencilFill.has_value() || surface->depthFill.has_value();
-        return surface->active->load(std::memory_order_acquire) && !surface->retired && pending && surface->Overlaps(address, bytes);
-    });
+    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return holdsPendingResults(*surface, address, bytes); });
+}
+
+void AppendDepthSurfacePendingResultRanges(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    std::lock_guard lock(surfacesMutex());
+    for (const auto& surface : surfaces()) {
+        if (holdsPendingResults(*surface, address, bytes)) surface->AppendRanges(ranges);
+    }
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint64_t address, std::size_t bytes, DepthPlaneScope scope) {

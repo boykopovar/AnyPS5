@@ -3538,7 +3538,8 @@ bool owedRewatchUnderImageTests(const Device& device) {
     auto context = base;
     context.detiler = &detiler;
     GuestTextureResource resource{};
-    resource.baseAddress = address;
+    const auto imageAddress = address + 3 * block;
+    resource.baseAddress = imageAddress;
     resource.width = 128;
     resource.height = 128;
     resource.mipCount = 1;
@@ -3561,7 +3562,7 @@ bool owedRewatchUnderImageTests(const Device& device) {
     }
     {
         auto image = StorageTexture::Create(context, detiler, resource, 0);
-        if (Watched(address, block)) {
+        if (Watched(imageAddress, block)) {
             std::cout << "the storage image put its memory back in the write watch: an owed rewatch under a storage image not tested\n";
             image.reset();
             recorder.Sync();
@@ -3570,15 +3571,16 @@ bool owedRewatchUnderImageTests(const Device& device) {
         }
         recorder.Sync();
         ClearHostImports(context.device);
-        Require(Watched(address + block, size - block), "the memory of the retired import past the storage image was left out of the write watch");
-        Require(!Watched(address, block), "the memory under a live storage image was watched again");
+        Require(Watched(address, imageAddress - address), "the memory of the retired import before the storage image was left out of the write watch");
+        Require(Watched(imageAddress + block, address + size - imageAddress - block), "the memory of the retired import past the storage image was left out of the write watch");
+        Require(!Watched(imageAddress, block), "the memory under a live storage image was watched again");
         image->Detach();
         image.reset();
         recorder.Sync();
         recorder.FlushDeferredReleases();
     }
     Require(HostImportFor(context, reinterpret_cast<std::uint64_t>(other), block) != nullptr, "the registration past the gap was not imported");
-    const bool rewatched = Watched(address, block);
+    const bool rewatched = Watched(imageAddress, block);
     ClearHostImports(context.device);
     Require(rewatched, "the memory a storage image kept out of the write watch was not watched again by the next import once the image was gone");
     std::cout << "an owed rewatch under a storage image tests passed\n";

@@ -392,6 +392,14 @@ struct GrowthRun {
     std::uint64_t pinnedBytes = 0;
 };
 
+struct OwedRewatch {
+    std::uint64_t begin;
+    std::uint64_t end;
+    std::weak_ptr<const GuestAllocations::Range> range;
+    bool refused = false;
+    std::uint64_t refusedAt = 0;
+};
+
 struct HostImports {
     ImportsMutex mutex;
     VkDevice device = VK_NULL_HANDLE;
@@ -442,7 +450,7 @@ struct HostImports {
     // fallback keeps main's pre-probe behaviour and only an incoherent measurement skips it.
     bool dmaBufImportsCoherent = true;
     bool watchPrivateImports = false;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> retiredUnwatched;
+    std::vector<OwedRewatch> retiredUnwatched;
     std::map<VkDevice, ImportSettle> settles;
 #ifdef _WIN32
     std::map<std::uint64_t, PendingSettle> pendingSettles;
@@ -2042,23 +2050,23 @@ bool evictingRefusalCurrent(const HostImports& state, const EvictingRefusal& ref
     return refusal.epoch == state.epoch && refusal.frames == state.framesEnded && refusal.pinnedBytes == pinnedTotal(state) && refusal.immediate == retireFreesAtOnce(true) && budget <= refusal.budget && refusal.window == importWindow.load(std::memory_order_relaxed) && state.useCounter < refusal.ready && (state.buildFloor <= refusal.floor || state.useCounter < refusal.readyHeld);
 }
 
-void noteUnwatchedRange(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, const HostImport& entry, const GuestAllocations::Range& range) {
-    const auto begin = std::max(range.address, entry.base);
-    const auto end = std::min(range.address + range.bytes, entry.base + entry.bytes);
-    if (begin < end) spans.emplace_back(begin, end);
+void noteUnwatchedRange(std::vector<OwedRewatch>& owed, const HostImport& entry, const std::shared_ptr<const GuestAllocations::Range>& range) {
+    const auto begin = std::max(range->address, entry.base);
+    const auto end = std::min(range->address + range->bytes, entry.base + entry.bytes);
+    if (begin < end) owed.push_back({begin, end, range});
 }
 
-void noteRetiredUnwatched(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, const HostImport& entry, const GuestAllocations::Lease& lease) {
+void noteRetiredUnwatched(std::vector<OwedRewatch>& owed, const HostImport& entry, const GuestAllocations::Lease& lease) {
     if (!entry.unwatched) return;
     for (const auto& range : entry.ranges) {
-        if (leasedRangeOwner(lease, range->address) == range) noteUnwatchedRange(spans, entry, *range);
+        if (leasedRangeOwner(lease, range->address) == range) noteUnwatchedRange(owed, entry, range);
     }
 }
 
-void noteSurvivingUnwatched(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, const HostImport& entry, std::uint64_t removed, std::uint64_t removedEnd) {
+void noteSurvivingUnwatched(std::vector<OwedRewatch>& owed, const HostImport& entry, std::uint64_t removed, std::uint64_t removedEnd) {
     if (!entry.unwatched) return;
     for (const auto& range : entry.ranges) {
-        if (range->address >= removedEnd || removed >= range->address + range->bytes) noteUnwatchedRange(spans, entry, *range);
+        if (range->address >= removedEnd || removed >= range->address + range->bytes) noteUnwatchedRange(owed, entry, range);
     }
 }
 
@@ -2072,52 +2080,108 @@ void mergeSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans) {
     spans.resize(kept);
 }
 
-bool rewatchBlocked(std::uint64_t begin, std::uint64_t end) {
-    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> one{{{begin, end}}};
-    if (StorageTexture::AnyLiveOverlaps(one)) return true;
-    const auto first = begin & ~(writeWatchBlockBytes - 1);
-    const auto stop = (end + writeWatchBlockBytes - 1) & ~(writeWatchBlockBytes - 1);
-    return DepthSurfacePendingResultsOverlap(first, stop - first);
+bool sameRegistration(const OwedRewatch& first, const OwedRewatch& second) {
+    return !first.range.owner_before(second.range) && !second.range.owner_before(first.range);
 }
 
-void splitBlocked(std::uint64_t begin, std::uint64_t end, std::vector<std::pair<std::uint64_t, std::uint64_t>>& eligible, std::vector<std::pair<std::uint64_t, std::uint64_t>>& blocked) {
-    if (!rewatchBlocked(begin, end)) {
-        eligible.emplace_back(begin, end);
-        return;
+void mergeOwed(std::vector<OwedRewatch>& owed) {
+    std::sort(owed.begin(), owed.end(), [](const OwedRewatch& first, const OwedRewatch& second) {
+        if (!sameRegistration(first, second)) return first.range.owner_before(second.range);
+        return first.begin < second.begin;
+    });
+    std::size_t kept = 0;
+    for (std::size_t index = 0; index < owed.size(); ++index) {
+        auto& debt = owed[index];
+        if (kept != 0 && sameRegistration(owed[kept - 1], debt) && debt.begin <= owed[kept - 1].end) {
+            auto& merged = owed[kept - 1];
+            merged.end = std::max(merged.end, debt.end);
+            merged.refusedAt = merged.refused && debt.refused ? std::min(merged.refusedAt, debt.refusedAt) : 0;
+            merged.refused = merged.refused && debt.refused;
+        } else if (kept++ != index) {
+            owed[kept - 1] = std::move(debt);
+        }
     }
-    auto middle = (begin + (end - begin) / 2) & ~(writeWatchBlockBytes - 1);
-    if (middle <= begin) middle = (begin & ~(writeWatchBlockBytes - 1)) + writeWatchBlockBytes;
-    if (middle >= end) {
-        blocked.emplace_back(begin, end);
-        return;
+    owed.erase(owed.begin() + static_cast<std::ptrdiff_t>(kept), owed.end());
+}
+
+bool changedOver(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& changes, std::uint64_t begin, std::uint64_t end) {
+    const auto after = std::upper_bound(changes.begin(), changes.end(), begin, [](std::uint64_t address, const auto& change) { return address < change.second; });
+    return after != changes.end() && after->first < end;
+}
+
+void splitBlocked(std::uint64_t begin, std::uint64_t end, std::vector<std::pair<std::uint64_t, std::uint64_t>>& blockers, const auto& rewatch, const auto& keep) {
+    blockers.clear();
+    StorageTexture::AppendLiveRanges(begin, static_cast<std::size_t>(end - begin), blockers);
+    const auto first = begin & ~(writeWatchBlockBytes - 1);
+    const auto stop = (end + writeWatchBlockBytes - 1) & ~(writeWatchBlockBytes - 1);
+    AppendDepthSurfacePendingResultRanges(first, static_cast<std::size_t>(stop - first), blockers);
+    for (auto& blocker : blockers) {
+        blocker.first = std::max(begin, blocker.first & ~(writeWatchBlockBytes - 1));
+        blocker.second = std::min(end, (blocker.second + writeWatchBlockBytes - 1) & ~(writeWatchBlockBytes - 1));
     }
-    splitBlocked(begin, middle, eligible, blocked);
-    splitBlocked(middle, end, eligible, blocked);
+    std::erase_if(blockers, [](const auto& blocker) { return blocker.second <= blocker.first; });
+    mergeSpans(blockers);
+    auto cursor = begin;
+    for (const auto& [blockedBegin, blockedEnd] : blockers) {
+        if (blockedBegin > cursor) rewatch(cursor, blockedBegin);
+        keep(blockedBegin, blockedEnd);
+        cursor = blockedEnd;
+    }
+    if (cursor < end) rewatch(cursor, end);
 }
 
 void rewatchRetired(HostImports& state) {
-    auto& spans = state.retiredUnwatched;
-    if (spans.empty()) return;
-    mergeSpans(spans);
+    auto& owed = state.retiredUnwatched;
+    if (owed.empty()) return;
+    mergeOwed(owed);
+    std::vector<std::uintptr_t> addresses;
+    addresses.reserve(owed.size());
+    for (const auto& debt : owed) addresses.push_back(static_cast<std::uintptr_t>(debt.begin));
+    std::vector<std::shared_ptr<const GuestAllocations::Range>> registered(owed.size());
+    GuestAllocations::GuestAllocationsLookupEach_nid_postfix(addresses.data(), addresses.size(), registered.data());
+    auto since = std::numeric_limits<std::uint64_t>::max();
+    for (const auto& debt : owed) {
+        if (debt.refused) since = std::min(since, debt.refusedAt);
+    }
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> changes;
+    auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const bool changesKnown = since != std::numeric_limits<std::uint64_t>::max() && GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(since, changes, generation);
+    mergeSpans(changes);
+    std::vector<OwedRewatch> kept;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> eligible;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> owed;
-    for (const auto& [begin, end] : spans) {
-        auto cursor = begin;
-        auto it = state.imports.upper_bound(begin);
+    std::vector<std::size_t> owners;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> blockers;
+    for (std::size_t index = 0; index < owed.size(); ++index) {
+        const auto& debt = owed[index];
+        if (registered[index] == nullptr || registered[index] != debt.range.lock()) continue;
+        if (debt.refused && changesKnown && !changedOver(changes, debt.begin, debt.end)) {
+            kept.push_back(debt);
+            continue;
+        }
+        const auto rewatch = [&](std::uint64_t begin, std::uint64_t end) {
+            eligible.emplace_back(begin, end);
+            owners.push_back(index);
+        };
+        const auto keep = [&](std::uint64_t begin, std::uint64_t end) { kept.push_back({begin, end, debt.range}); };
+        auto cursor = debt.begin;
+        auto it = state.imports.upper_bound(debt.begin);
         if (it != state.imports.begin()) --it;
-        for (; it != state.imports.end() && it->first < end && cursor < end; ++it) {
+        for (; it != state.imports.end() && it->first < debt.end && cursor < debt.end; ++it) {
             const auto importEnd = it->first + it->second.bytes;
             if (!it->second.unwatched || importEnd <= cursor) continue;
-            if (it->first > cursor) splitBlocked(cursor, it->first, eligible, owed);
+            if (it->first > cursor) splitBlocked(cursor, it->first, blockers, rewatch, keep);
             cursor = importEnd;
         }
-        if (cursor < end) splitBlocked(cursor, end, eligible, owed);
+        if (cursor < debt.end) splitBlocked(cursor, debt.end, blockers, rewatch, keep);
     }
     if (!eligible.empty()) {
-        const auto refused = GuestMemory::Rewatch(eligible);
-        owed.insert(owed.end(), refused.begin(), refused.end());
+        std::size_t at = 0;
+        for (const auto& piece : GuestMemory::Rewatch(eligible)) {
+            while (eligible[at] != piece) ++at;
+            kept.push_back({piece.first, piece.second, owed[owners[at]].range, true, generation});
+        }
     }
-    spans.swap(owed);
+    owed.swap(kept);
 }
 
 std::uint64_t retireLeastRecent(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t wanted, std::uint64_t begin, std::uint64_t end) {
@@ -2746,7 +2810,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const bool watchedHostPointer = watching.hostPointer;
     const bool watchedDmaBuf = watching.dmaBuf;
     if (!watchedHostPointer || !watchedDmaBuf) {
-        for (const auto& range : entry.ranges) noteUnwatchedRange(state.retiredUnwatched, entry, *range);
+        for (const auto& range : entry.ranges) noteUnwatchedRange(state.retiredUnwatched, entry, range);
     }
 #ifndef _WIN32
     const bool dmaBufOnly = state.dmaBufSelected && sharedBacked(context, base, bytes);
