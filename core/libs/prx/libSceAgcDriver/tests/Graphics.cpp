@@ -1145,12 +1145,14 @@ void MsaaEnableSingleSampleTests() {
     queue.context[0x313] = 0x6001;
     refused(queue, "MSAA_ENABLE on a single-sample target with conservative rasterization");
     queue = enabled();
-    queue.userConfig[0x242] = 1;
-    Require(DrawRejection(queue, false).find("primitives other than triangles, lines and rectangles") != std::string::npos, "the precheck accepted MSAA_ENABLE on a single-sample target for points");
-    for (const auto primitive : {2u, 3u, 5u, 6u, 7u, 17u, 21u}) {
+    queue.userConfig[0x242] = 19;
+    Require(DrawRejection(queue, false).find("primitives other than triangles, lines, points and rectangles") != std::string::npos, "the precheck accepted MSAA_ENABLE on a single-sample target for a quad list");
+    for (const auto primitive : {1u, 2u, 3u, 5u, 6u, 7u, 17u, 21u}) {
         queue = enabled();
         queue.userConfig[0x242] = primitive;
-        Require(DecodeState(queue).samples == 1 && DrawRejection(queue, false).empty(), "MSAA_ENABLE on a single-sample target was refused for a triangle, line or rectangle primitive");
+        queue.context[0x280] = 0x80008;
+        queue.context[0x281] = 0x80008;
+        Require(DecodeState(queue).samples == 1 && DrawRejection(queue, false).empty(), "MSAA_ENABLE on a single-sample target was refused for a triangle, line, point or rectangle primitive");
     }
     queue = enabled();
     queue.context[0x292] = 7;
@@ -4721,6 +4723,13 @@ void multisampleTests() {
     setCmaskAddress(queue);
     const auto compressed = DecodeState(queue).colors[0];
     Require(compressed.cmaskAddress == cmaskAddress && !compressed.cmaskFastClear && compressed.cmaskBytes == 0x1000, "a multisampled COMPRESSION target did not decode its CMASK at the metablock size");
+    queue.context[0x31f] = 0;
+    queue.context[0x398] = 0;
+    const auto unaddressedCompression = DecodeState(queue).colors[0];
+    Require(unaddressedCompression.fmaskCompression && unaddressedCompression.cmaskAddress == 0u, "COMPRESSION without CMASK did not retain its mode for native ownership checks");
+    auto plainCompressionControl = unaddressedCompression;
+    plainCompressionControl.fmaskCompression = false;
+    Require(!(plainCompressionControl == unaddressedCompression), "a compression mode change did not change color target state");
     queue = multisampled();
     queue.context[0x31c] |= 0x2000;
     queue.context[0x31f] = 0;
@@ -6287,6 +6296,13 @@ struct MockVulkan {
     std::vector<bool> fragmentLibraryMultisample;
     std::vector<bool> preRasterizationBiasEnableDynamic;
     std::uint32_t pipelineCreateCount = 0;
+    struct DiscardPipeline {
+        std::size_t fragmentStages = 0;
+        std::uint32_t colorAttachments = ~0u;
+        VkFormat depthFormat = VK_FORMAT_MAX_ENUM;
+        std::vector<VkDynamicState> dynamicStates;
+    };
+    std::vector<DiscardPipeline> discardPipelines;
     std::vector<std::array<std::uint32_t, 3>> pipelineSpecializations;
     VkPipeline boundPipeline = VK_NULL_HANDLE;
     std::vector<std::byte> lastPushConstants;
@@ -6541,6 +6557,24 @@ VKAPI_ATTR VkResult VKAPI_CALL mockCreateGraphicsPipelines(VkDevice, VkPipelineC
     }
     Require(count == 1, "mock expects exactly one graphics pipeline per call");
     if ((infos[0].flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) == 0) {
+        MockVulkan::DiscardPipeline discarding;
+        bool fromLibraries = false;
+        for (auto* next = static_cast<const VkBaseInStructure*>(infos[0].pNext); next != nullptr; next = next->pNext) {
+            if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) fromLibraries = true;
+            if (next->sType != VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR) continue;
+            const auto* rendering = reinterpret_cast<const VkPipelineRenderingCreateInfoKHR*>(next);
+            discarding.colorAttachments = rendering->colorAttachmentCount;
+            discarding.depthFormat = rendering->depthAttachmentFormat;
+        }
+        if (!fromLibraries && infos[0].pRasterizationState != nullptr && infos[0].pRasterizationState->rasterizerDiscardEnable == VK_TRUE) {
+            discarding.fragmentStages = static_cast<std::size_t>(std::ranges::count_if(std::span(infos[0].pStages, infos[0].stageCount), [](const VkPipelineShaderStageCreateInfo& stage) { return stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT; }));
+            if (infos[0].pDynamicState != nullptr) discarding.dynamicStates.assign(infos[0].pDynamicState->pDynamicStates, infos[0].pDynamicState->pDynamicStates + infos[0].pDynamicState->dynamicStateCount);
+            mock.discardPipelines.push_back(discarding);
+            *pipelines = makeHandle<VkPipeline>();
+            ++mock.pipelineCreateCount;
+            ++mock.live;
+            return VK_SUCCESS;
+        }
         const auto* linked = static_cast<const VkPipelineLibraryCreateInfoKHR*>(infos[0].pNext);
         Require(linked != nullptr && linked->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR && linked->libraryCount != 0, "mock expects a graphics pipeline library or a pipeline linked from libraries");
         *pipelines = makeHandle<VkPipeline>();
@@ -8391,8 +8425,15 @@ void descriptorCacheTests() {
         Require(larger.set != rewritten.set && mock.variableDescriptorCount == 5u, "a recycled descriptor set served a larger variable image table than it was allocated for");
         const auto same = cache.AllocateRewritten(fittingLayout, fitting, true, 3u);
         Require(same.set == rewritten.set, "a recycled descriptor set was not reused for a variable image table of its own size");
+        AgcDriver::Graphics::DescriptorCache::SetAllocation taken;
+        Require(!cache.TakeRewritten(fittingLayout, 3u, taken) && taken.set == VK_NULL_HANDLE, "an empty recycle list served a set");
+        cache.Recycle(fittingLayout, same);
+        Require(!cache.TakeRewritten(fittingLayout, 5u, taken) && taken.set == VK_NULL_HANDLE, "a recycled set served another variable image count");
+        Require(!cache.TakeRewritten(fittingLayout, std::nullopt, taken) && taken.set == VK_NULL_HANDLE, "a recycled set served a layout without a variable image table");
+        Require(cache.TakeRewritten(fittingLayout, 3u, taken) && taken.set == same.set && taken.pool == same.pool && taken.variableCount == std::optional<std::uint32_t>(3u), "a recycled set was not taken back whole");
+        Require(!cache.TakeRewritten(fittingLayout, 3u, taken), "a taken set was served twice");
         cache.Free(larger);
-        cache.Free(same);
+        cache.Free(taken);
         expectFailure([&] { cache.Allocate(fittingLayout, fitting, false, 3u); }, "descriptor set exceeds the device's per-set descriptor limit");
         const std::array<VkDescriptorSetLayoutBinding, 1> excessiveBindings{{{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8193, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}}};
         const std::array<VkDescriptorBindingFlags, 1> excessiveFlags{VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT};
@@ -10151,6 +10192,65 @@ void pipelineLibrarySetTests() {
         ClearPipelineLibraries(context.device);
         Require(mock.live == 0, "shader library tests leaked Vulkan objects");
     }
+}
+
+void staticDiscardPipelineTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.dynamicColorWriteMask = true;
+    context.depthBounds = true;
+    const auto functions = CommandStateLog::stateFunctions();
+    context.functions = &functions;
+    context.limits.maxColorAttachments = 1;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.limits.framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.limits.maxFramebufferWidth = 64;
+    context.limits.maxFramebufferHeight = 64;
+    context.limits.maxFramebufferLayers = 1;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 341;
+    fragment.variantId = 342;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+    State state{};
+    state.viewport = {0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+    state.scissor = {{0, 0}, {64, 64}};
+    state.color = {0, {64, 64}, VK_FORMAT_R8G8B8A8_UNORM, 64u * 64u * 4u, 0xe4u};
+    state.colors = {state.color};
+    state.hasColorTarget = true;
+    state.blend.colorWriteMask = 15;
+    state.blends = {state.blend};
+    state.depth = DepthTarget{0, 0, {64, 64}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    state.depthTest = true;
+    state.depthBoundsTest = true;
+    state.minDepthBounds = 0.25f;
+    state.maxDepthBounds = 0.75f;
+    state.stencilReplayReference = 7u;
+    state.rasterizerDiscard = true;
+    Require(!Pipeline::Prebuild(context, state, VertexInputLayout{}, resources, shaders), "a pipeline that bakes rasterizer discard was built from pipeline libraries");
+    {
+        Pipeline pipeline(context, state, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_GENERAL);
+        Require(mock.discardPipelines.size() == 1, "a pipeline that bakes rasterizer discard was not created whole");
+        const auto& created = mock.discardPipelines.front();
+        Require(created.fragmentStages == 0, "a pipeline that bakes rasterizer discard kept its fragment shader stage");
+        Require(created.colorAttachments == 0 && created.depthFormat == VK_FORMAT_UNDEFINED, "a pipeline that bakes rasterizer discard declared attachments its render pass does not begin with");
+        Require(std::ranges::none_of(created.dynamicStates, [](VkDynamicState dynamicState) { return dynamicState == VK_DYNAMIC_STATE_STENCIL_REFERENCE || dynamicState == VK_DYNAMIC_STATE_DEPTH_BOUNDS || dynamicState == VK_DYNAMIC_STATE_BLEND_CONSTANTS || dynamicState == VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT; }), "a pipeline that bakes rasterizer discard made fragment state dynamic");
+        CommandState tracker;
+        tracker.Begin(makeHandle<VkCommandBuffer>());
+        CommandStateLog::stateLog.clear();
+        pipeline.Continue(tracker, state);
+        for (const auto& line : CommandStateLog::stateLog) {
+            Require(line.rfind("colormask", 0) != 0 && line.rfind("bounds", 0) != 0 && line.rfind("reference", 0) != 0 && line.rfind("blendconstants", 0) != 0, "a draw with a pipeline that bakes rasterizer discard set fragment state: " + line);
+        }
+        CommandStateLog::stateLog.clear();
+    }
+    ClearPipelineLibraries(context.device);
+    Require(mock.live == 0, "static discard pipeline tests leaked Vulkan objects");
 }
 
 void pipelineLibraryNarrowKeyTests() {
@@ -14379,6 +14479,18 @@ void pipelineStoreLazyBufferPoolTests() {
     Require(mock.live == 0, "lazy buffer pool pipeline tests leaked Vulkan objects");
 }
 
+void pipelineDeferredBuildCacheOffTests() {
+    using namespace AgcDriver::Graphics;
+    auto vertex = std::make_unique<ShaderRecompiler::RecompileResult>();
+    ShaderRecompiler::RecompileResult fragment;
+    vertex->spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex->variantId = 401;
+    fragment.variantId = 402;
+    std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, vertex.get(), 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    Require(!DefersPipelineBuild(shaders), "APS5_NO_PIPELINE_CACHE=1 builds every pipeline on the draw thread, so DefersPipelineBuild must not report a deferral that would skip the first-visit library prebuild");
+}
+
 void pipelineDeferredBuildTests() {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
@@ -15856,6 +15968,11 @@ int main(int argc, char** argv) {
             std::cout << "pipeline store bound follows the evicted pipelines that come back\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build-cache-off") {
+            pipelineDeferredBuildCacheOffTests();
+            std::cout << "with the pipeline cache off no pipeline build is reported as deferred\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build") {
             pipelineDeferredBuildTests();
             std::cout << "deferred pipeline builds skip cold draws and store the draw's pipeline\n";
@@ -16190,6 +16307,7 @@ int main(int argc, char** argv) {
         pipelineLibrarySetTests();
         pipelineLibraryNarrowKeyTests();
         pipelineLibraryDynamicDepthBiasTests();
+        staticDiscardPipelineTests();
         pipelineLibraryClearWaitsForBuildTests();
         tessellationPipelineLibraryCacheTests();
         framebufferOwnerTests();
