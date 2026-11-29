@@ -49,9 +49,15 @@ struct Recorder {
     GuestMemoryRec memory{};
     int selfFrees = 0;
     int otherFrees = 0;
+    int allocs = 0;
+    int reallocs = 0;
+    bool refuse = false;
 };
 
-void* APS5_VABI RecordAlloc(GuestMemoryRec*, std::int64_t size) {
+void* APS5_VABI RecordAlloc(GuestMemoryRec* memory, std::int64_t size) {
+    auto* recorder = static_cast<Recorder*>(memory->user);
+    if (recorder->refuse) return nullptr;
+    ++recorder->allocs;
     return std::malloc(static_cast<std::size_t>(size));
 }
 
@@ -66,7 +72,8 @@ void APS5_VABI RecordFree(GuestMemoryRec* memory, void* block) {
     std::free(block);
 }
 
-void* APS5_VABI RecordRealloc(GuestMemoryRec*, std::int64_t, std::int64_t size, void* block) {
+void* APS5_VABI RecordRealloc(GuestMemoryRec* memory, std::int64_t, std::int64_t size, void* block) {
+    ++static_cast<Recorder*>(memory->user)->reallocs;
     return std::realloc(block, static_cast<std::size_t>(size));
 }
 
@@ -84,6 +91,47 @@ void HostFree(FT_Memory, void* block) {
 
 void* HostRealloc(FT_Memory, long, long size, void* block) {
     return std::realloc(block, static_cast<std::size_t>(size));
+}
+
+void* RefusingAlloc(FT_Memory, long) {
+    return nullptr;
+}
+
+void GuestAllocator() {
+    Recorder refusing;
+    InitRecorder(refusing);
+    refusing.refuse = true;
+    FT_MemoryRec_ refusingMemory{nullptr, RefusingAlloc, HostFree, HostRealloc};
+    GuestLibrary* library = nullptr;
+    FT_Library oracle = nullptr;
+    const int refused = FT_New_Library(&refusingMemory, &oracle);
+    Require(refused == FT_Err_Out_Of_Memory && !oracle);
+    Require(FT_New_Library_nid_postfix(&refusing.memory, &library) == refused && !library);
+    Require(refusing.allocs == 0 && refusing.otherFrees == 0 && refusing.selfFrees == 0);
+    Recorder broken;
+    InitRecorder(broken);
+    broken.memory.realloc = nullptr;
+    Require(Throws([&] { FT_New_Library_nid_postfix(&broken.memory, &library); }) && !library);
+    Recorder recorder;
+    InitRecorder(recorder);
+    Require(FT_New_Library_nid_postfix(&recorder.memory, &library) == 0 && library);
+    Require(recorder.allocs > 0 && recorder.otherFrees == 0);
+    FT_Add_Default_Modules_nid_postfix(library);
+    const int modules = recorder.allocs;
+    const auto font = FontFixture::BuildFont(3, {});
+    GuestFaceRec* face = nullptr;
+    Require(FT_New_Memory_Face_nid_postfix(library, font.data(), static_cast<std::int64_t>(font.size()), 0, &face) == 0 && face);
+    Require(recorder.allocs > modules);
+    Require(FT_Load_Glyph_nid_postfix(face, 1, FT_LOAD_NO_SCALE) == 0);
+    recorder.refuse = true;
+    GuestFaceRec* second = nullptr;
+    Require(FT_New_Memory_Face_nid_postfix(library, font.data(), static_cast<std::int64_t>(font.size()), 0, &second) == FT_Err_Out_Of_Memory && !second);
+    recorder.refuse = false;
+    Require(FT_Done_Face_nid_postfix(face) == 0);
+    Require(FT_Done_Library(library->host) == 0);
+    Require(DestroyCacheManagers_nid_no_patch(library));
+    delete library;
+    Require(recorder.otherFrees == recorder.allocs && recorder.selfFrees == 0);
 }
 
 void NewLibrary() {
@@ -122,13 +170,13 @@ void NewLibrary() {
     Require(library->references == 1);
     Require(Throws([&] { FT_Done_FreeType_nid_postfix(library); }));
     Require(Throws([&] { FT_Done_FreeType_nid_postfix(library); }));
-    Require(library->references == 1 && library->host && recorder.selfFrees == 0 && recorder.otherFrees == 0);
+    Require(library->references == 1 && library->host && recorder.selfFrees == 0 && recorder.allocs > 0);
     Require(FT_Get_Char_Index_nid_postfix(face, 'A') == FT_Get_Char_Index(oracleFace, 'A'));
     Require(FT_Done_Library(library->host) == 0);
     Require(DestroyCacheManagers_nid_no_patch(library));
     delete library;
     Require(FT_Done_Library(oracle) == 0);
-    Require(recorder.selfFrees == 0 && recorder.otherFrees == 0);
+    Require(recorder.selfFrees == 0 && recorder.otherFrees == recorder.allocs);
 }
 
 void ReferenceLibrary() {
@@ -435,6 +483,7 @@ void AttachStream(const std::filesystem::path& root) {
 
 int main() {
     NewLibrary();
+    GuestAllocator();
     ReferenceLibrary();
     LookupRenderer();
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-freetype-library-object-" + std::to_string(std::random_device{}()));

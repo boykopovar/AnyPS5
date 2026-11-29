@@ -136,16 +136,19 @@ static bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     return ok;
 }
 
-void* HostAlloc(FT_Memory, long size) {
-    return std::malloc(static_cast<std::size_t>(size));
+void* GuestAlloc(FT_Memory memory, long size) {
+    auto* guest = static_cast<GuestMemoryRec*>(memory->user);
+    return guest->alloc(guest, size);
 }
 
-void HostFree(FT_Memory, void* block) {
-    std::free(block);
+void GuestFree(FT_Memory memory, void* block) {
+    auto* guest = static_cast<GuestMemoryRec*>(memory->user);
+    guest->free(guest, block);
 }
 
-void* HostRealloc(FT_Memory, long, long size, void* block) {
-    return std::realloc(block, static_cast<std::size_t>(size));
+void* GuestRealloc(FT_Memory memory, long current, long size, void* block) {
+    auto* guest = static_cast<GuestMemoryRec*>(memory->user);
+    return guest->realloc(guest, current, size, block);
 }
 
 bool BindGuestStream(GuestStreamBridge& bridge, GuestStreamRec* guest) {
@@ -187,8 +190,13 @@ int APS5_VABI FT_Init_FreeType_nid_postfix(GuestLibrary** alibrary) {
 
 int APS5_VABI FreeTypeNewLibrary_nid_no_patch(GuestMemoryRec* memory, GuestLibrary** alibrary) {
     if (!memory || !alibrary) return FT_Err_Invalid_Argument;
+    GuestMemoryRec record{};
+    if (!CopyGuestIn(&record, memory, sizeof(record))) NotImplemented_nid_no_patch("FT_New_Library");
+    if (!record.alloc || !record.free || !record.realloc) {
+        throw std::runtime_error("FT_New_Library: a guest FT_Memory with a null alloc, free or realloc callback is not implemented");
+    }
     auto library = std::make_unique<GuestLibrary>();
-    library->memory = std::make_unique<FT_MemoryRec_>(FT_MemoryRec_{nullptr, HostAlloc, HostFree, HostRealloc});
+    library->memory = std::make_unique<FT_MemoryRec_>(FT_MemoryRec_{memory, GuestAlloc, GuestFree, GuestRealloc});
     const FT_Error error = FT_New_Library(library->memory.get(), &library->host);
     if (error != 0) return error;
     std::unique_ptr<FT_LibraryRec_, decltype(&FT_Done_Library)> native(library->host, &FT_Done_Library);
