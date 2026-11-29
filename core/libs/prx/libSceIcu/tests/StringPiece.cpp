@@ -99,6 +99,23 @@ int main() {
             }
         }
     }
+    const Piece blank{nullptr, 0};
+    for (auto construct : {_ZN6icu_6811StringPieceC1ERKS0_i_nid_postfix, _ZN6icu_6811StringPieceC2ERKS0_i_nid_postfix}) {
+        for (auto position : {-1, 0, 1}) {
+            Piece text{bytes, 9};
+            construct(&text, &blank, position);
+            Require(text.pointer == nullptr && text.length == 0);
+        }
+    }
+    for (auto construct : {_ZN6icu_6811StringPieceC1ERKS0_ii_nid_postfix, _ZN6icu_6811StringPieceC2ERKS0_ii_nid_postfix}) {
+        for (auto position : {-1, 0, 1}) {
+            for (auto length : {-1, 0, 1}) {
+                Piece text{bytes, 9};
+                construct(&text, &blank, position, length);
+                Require(text.pointer == nullptr && text.length == 0);
+            }
+        }
+    }
     Piece text{};
     _ZN6icu_6811StringPiece3setEPKc_nid_postfix(&text, bytes);
     Require(text.pointer == bytes && text.length == 2);
@@ -118,6 +135,8 @@ int main() {
     Piece null{nullptr, 1};
     Invalid([&] { _ZN6icu_6811StringPiece7compareES0__nid_postfix(&null, first); });
     Invalid([&] { _ZN6icu_6811StringPieceC1ERKS0_i_nid_postfix(&text, &null, 0); });
+    Invalid([&] { _ZN6icu_6811StringPieceC2ERKS0_i_nid_postfix(&text, &null, 1); });
+    Invalid([&] { _ZN6icu_6811StringPieceC1ERKS0_ii_nid_postfix(&text, &null, 0, 0); });
     Invalid([&] { _ZN6icu_6811StringPieceC2ERKS0_ii_nid_postfix(&text, nullptr, 0, 0); });
     Invalid([] { _ZN6icu_6811StringPiece3setEPKc_nid_postfix(nullptr, nullptr); });
     CheckEquality();

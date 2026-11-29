@@ -38,12 +38,12 @@ void Slice(Piece* text, const Piece* source, std::int32_t position, std::int32_t
     const auto length = Require(source).length;
     if (position < 0) position = 0;
     else if (position > length) position = length;
-    if (!source->pointer) throw std::invalid_argument("StringPiece: null slice buffer");
+    if (!source->pointer && length != 0) throw std::invalid_argument("StringPiece: null slice buffer");
     if (hasCount) {
         if (count < 0) count = 0;
         else if (count > length - position) count = length - position;
     } else count = length - position;
-    Require(text).pointer = source->pointer + position;
+    Require(text).pointer = source->pointer ? source->pointer + position : nullptr;
     text->length = count;
 }
 
