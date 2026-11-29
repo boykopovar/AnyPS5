@@ -572,8 +572,8 @@ template<typename Value> GuestLocale::OutputIterator PutFormattedFloating(GuestL
 
 GuestLocale::OutputIterator APS5_VABI NumPutLong(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, std::int64_t value);
 
-GuestLocale::OutputIterator APS5_VABI NumPutBool(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, bool value) {
-    if ((stream->flags & IosBoolAlpha) == 0) return NumPutLong(nullptr, out, stream, fill, value ? 1 : 0);
+GuestLocale::OutputIterator APS5_VABI NumPutBool(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, bool value) {
+    if ((stream->flags & IosBoolAlpha) == 0) return self != nullptr ? reinterpret_cast<const GuestLocale::NumPutVtable*>(self->vtable)->putLong(self, out, stream, fill, value ? 1 : 0) : NumPutLong(nullptr, out, stream, fill, value ? 1 : 0);
     GuestLocale::GlobalLocaleHold hold;
     const GuestLocale::Facet* punct = StreamNumpunct(stream, hold);
     return PutField(out, stream, fill, TakeString(value ? Punctuation(punct).truename : Punctuation(punct).falsename, punct), 0);
