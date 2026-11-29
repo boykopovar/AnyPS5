@@ -369,8 +369,19 @@ for outcome in ('exit', 'timeout', 'interrupt'):
         process = Mock(pid=123)
         with patch.object(frame_capture_minimize.signal, "SIGKILL", 9, create=True):
             with patch.object(frame_capture_minimize.os, "killpg", side_effect=[None, PermissionError("not allowed")], create=True):
-                frame_capture_minimize.drain_replay_group(process)
+                with patch.object(frame_capture_minimize, "replay_group_has_live_member", return_value=False):
+                    frame_capture_minimize.drain_replay_group(process)
         process.wait.assert_called_once()
+        process.kill.assert_not_called()
+
+    def test_unsignalable_group_with_a_live_member_still_fails(self):
+        process = Mock(pid=123)
+        with patch.object(frame_capture_minimize.signal, "SIGKILL", 9, create=True):
+            with patch.object(frame_capture_minimize.os, "killpg", side_effect=[None, PermissionError("not allowed")], create=True):
+                with patch.object(frame_capture_minimize, "replay_group_has_live_member", return_value=True):
+                    with patch.object(frame_capture_minimize, "REPLAY_DRAIN_SECONDS", 0):
+                        with self.assertRaisesRegex(frame_capture_minimize.ReplayCleanupError, "group remains"):
+                            frame_capture_minimize.drain_replay_group(process)
         process.kill.assert_not_called()
 
     def test_process_group_that_remains_after_termination_is_fatal_and_bounded(self):

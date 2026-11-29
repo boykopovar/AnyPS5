@@ -136,6 +136,20 @@ def wait_replay_job(process, tracker, timeout):
             pass
 
 
+def replay_group_has_live_member(pgid):
+    try:
+        result = subprocess.run(["ps", "-A", "-o", "pid=,pgid=,stat="], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    if result.returncode != 0:
+        return True
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[1] == str(pgid) and not fields[2].startswith("Z"):
+            return True
+    return False
+
+
 def drain_replay_group(process):
     deadline = time.monotonic() + REPLAY_DRAIN_SECONDS
     try:
@@ -157,8 +171,11 @@ def drain_replay_group(process):
         while True:
             try:
                 os.killpg(process.pid, 0)
-            except (ProcessLookupError, PermissionError):
+            except ProcessLookupError:
                 return
+            except PermissionError:
+                if not replay_group_has_live_member(process.pid):
+                    return
             if time.monotonic() >= deadline:
                 raise RuntimeError("replay process group remains after termination")
             time.sleep(0.02)
