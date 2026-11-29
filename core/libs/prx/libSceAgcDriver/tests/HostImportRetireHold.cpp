@@ -968,6 +968,92 @@ void FailedJoinRewatchesTheRetiredImport() {
 #endif
 }
 
+void FailedPromotionRewatchesTheUncoveredTail() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    if (!RewatchRestoresTheWatch()) {
+        std::printf("a failed window promotion: skipped, memory that left the write watch is never watched again here\n");
+        return;
+    }
+    void* block = AllocateWatched(3 * RangeBytes, Alignment);
+    if (block == nullptr) {
+        std::printf("a failed window promotion: skipped, guest memory is not write-watched\n");
+        return;
+    }
+    auto* bytes = static_cast<std::byte*>(block);
+    struct Release {
+        std::byte* bytes;
+        bool registered = false;
+        ~Release() {
+            SetHostImportRangeWindow(std::uint64_t{64} << 20u);
+            try {
+                GuestAllocations::Mutation mutation;
+                if (registered) {
+                    mutation.Remove(bytes);
+                    mutation.Remove(bytes + 2 * RangeBytes);
+                }
+            } catch (...) {
+            }
+            ReleaseWatched(bytes, 3 * RangeBytes);
+        }
+    } release{bytes};
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(bytes, RangeBytes, true, true, true);
+        mutation.Add(bytes + 2 * RangeBytes, RangeBytes, true, true, true);
+        release.registered = true;
+    }
+    const auto promoted = reinterpret_cast<std::uint64_t>(bytes);
+    const auto other = promoted + 2 * RangeBytes;
+    const auto middle = promoted + RangeBytes / 2;
+    SetHostImportRangeWindow(Alignment);
+    std::size_t failed = 0;
+    std::size_t beside = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        if (failAfter == 4096) {
+            Expect(false, "the allocation sweep over a window promotion did not end");
+            return;
+        }
+        const auto at = "failing allocation " + std::to_string(failAfter) + " of a window promotion";
+        ActiveRecorder active;
+        const auto context = mockContext();
+        bool reached = false;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            ClearHostImports(context.device);
+            const auto* window = HostImportFor(context, middle, 4096);
+            if (window == nullptr || window->base != middle || window->bytes != Alignment || !window->unwatched || AgcDriver::GuestMemory::Watched(middle, Alignment)) {
+                std::printf("a failed window promotion: skipped, the first access did not import one unwatched window\n");
+                ClearHostImports(context.device);
+                return;
+            }
+            FailAllocationsAfter_nid_no_patch(failAfter);
+            try {
+                static_cast<void>(HostImportFor(context, promoted, RangeBytes));
+            } catch (const std::bad_alloc&) {
+            }
+            reached = !AllocationFailurePending_nid_no_patch();
+            StopAllocationFailures_nid_no_patch();
+            if (reached) ++failed;
+            static_cast<void>(HostImportFor(context, other, 4096));
+            const auto* kept = ExistingHostImportFor(context, middle, 4096);
+            if (kept != nullptr && kept->bytes == Alignment) {
+                ++beside;
+                Expect(AgcDriver::GuestMemory::Watched(promoted, RangeBytes / 2), at + ": the part of the registration before the window that stayed was left unwatched after the next drain");
+                Expect(AgcDriver::GuestMemory::Watched(middle + Alignment, RangeBytes / 2 - Alignment), at + ": the part of the registration past the window that stayed was left unwatched after the next drain");
+            } else if (kept == nullptr) {
+                Expect(AgcDriver::GuestMemory::Watched(promoted, RangeBytes), at + ": the registration was left unwatched with no import over it after the next drain");
+            }
+            ClearHostImports(context.device);
+        }
+        active.recorder->Sync();
+        if (!reached) break;
+    }
+    Expect(failed != 0, "no allocation of a window promotion failed");
+    Expect(beside != 0, "no failed window promotion left the window beside the owed promotion");
+    std::printf("a failed window promotion: %zu failed allocations, %zu left the window, rewatched the rest\n", failed, beside);
+#endif
+}
+
 void FailedDeviceChangeParksEveryImport() {
 #ifdef APS5_AGC_ALLOCATION_COUNT
     static const auto replacementDevice = reinterpret_cast<VkDevice>(mock.next++);
@@ -1278,6 +1364,7 @@ int main(int argc, char** argv) {
         FailedDeviceChangeParksEveryImport();
         RemovedRegistrationRewatchesTheRest();
         FailedJoinRewatchesTheRetiredImport();
+        FailedPromotionRewatchesTheUncoveredTail();
         AgcDriver::Tests::RunHostImportFailureTests(mockContext(), false);
         RecentImportFollowsReplacement();
         PinnedBytesBoundTheBudget();

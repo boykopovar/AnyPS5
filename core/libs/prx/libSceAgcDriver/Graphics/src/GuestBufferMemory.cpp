@@ -2064,19 +2064,28 @@ void noteSurvivingUnwatched(std::vector<std::pair<std::uint64_t, std::uint64_t>>
 
 void rewatchRetired(HostImports& state) {
     auto& spans = state.retiredUnwatched;
-    std::erase_if(spans, [&](const auto& span) {
-        auto it = state.imports.upper_bound(span.first);
+    if (spans.empty()) return;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> uncovered;
+    for (const auto& [begin, end] : spans) {
+        auto cursor = begin;
+        auto it = state.imports.upper_bound(begin);
         if (it != state.imports.begin()) --it;
-        for (; it != state.imports.end() && it->first < span.second; ++it) {
-            if (it->second.unwatched && span.first < it->first + it->second.bytes) return true;
+        for (; it != state.imports.end() && it->first < end && cursor < end; ++it) {
+            const auto importEnd = it->first + it->second.bytes;
+            if (!it->second.unwatched || importEnd <= cursor) continue;
+            if (it->first > cursor) uncovered.emplace_back(cursor, it->first);
+            cursor = importEnd;
         }
-        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> one{{span}};
+        if (cursor < end) uncovered.emplace_back(cursor, end);
+    }
+    std::erase_if(uncovered, [](const auto& piece) {
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> one{{piece}};
         if (StorageTexture::AnyLiveOverlaps(one)) return true;
-        const auto first = span.first & ~(writeWatchBlockBytes - 1);
-        const auto stop = (span.second + writeWatchBlockBytes - 1) & ~(writeWatchBlockBytes - 1);
+        const auto first = piece.first & ~(writeWatchBlockBytes - 1);
+        const auto stop = (piece.second + writeWatchBlockBytes - 1) & ~(writeWatchBlockBytes - 1);
         return DepthSurfacePendingResultsOverlap(first, stop - first);
     });
-    if (!spans.empty()) GuestMemory::Rewatch(spans);
+    if (!uncovered.empty()) GuestMemory::Rewatch(uncovered);
     spans.clear();
 }
 
