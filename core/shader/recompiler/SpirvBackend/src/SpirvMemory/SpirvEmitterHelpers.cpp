@@ -382,6 +382,36 @@ void DefineInputs(SpirvEmitterState& state) {
             state.module.AddAnnotation(spv::OpDecorate, state.sampleMaskInputVariable, spv::DecorationFlat);
         }
     }
+    const bool locks = state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks;
+    if (state.program.Resources().stage == IrShaderStage::Pixel && locks && !DemoteToHelperAvailable(state)) {
+        const auto read = std::find_if(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) { return input.kind == StageInputKind::HelperInvocation && input.variableId != 0u; });
+        if (read != state.inputs.end()) {
+            state.lockHelperVariable = read->variableId;
+        } else {
+            state.lockHelperVariable = DefineInterfaceVariable(state, TypeBool(state), spv::StorageClassInput, "gl_HelperInvocation");
+            state.module.AddAnnotation(spv::OpDecorate, state.lockHelperVariable, spv::DecorationBuiltIn, spv::BuiltInHelperInvocation);
+        }
+    }
+}
+
+bool DemoteToHelperAvailable(const SpirvEmitterState& state) {
+    const bool capability = std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityDemoteToHelperInvocation)) != state.supportedCapabilities.end();
+    const bool extension = std::find(state.supportedExtensions.begin(), state.supportedExtensions.end(), "SPV_EXT_demote_to_helper_invocation") != state.supportedExtensions.end();
+    return capability && (state.spirvVersion >= 0x00010600u || extension);
+}
+
+std::uint32_t EmitLockSkipsInvocation(SpirvEmitterState& state) {
+    if (state.program.Resources().stage != IrShaderStage::Pixel) return ConstantBool(state, false);
+    const auto helper = state.module.AllocateId();
+    if (state.lockHelperVariable != 0u) {
+        state.module.AddFunction(spv::OpLoad, TypeBool(state), helper, state.lockHelperVariable);
+        return helper;
+    }
+    if (!DemoteToHelperAvailable(state)) FailEmit("a texel or qword lock in a pixel program needs gl_HelperInvocation or OpIsHelperInvocationEXT");
+    state.module.EmitCapability(spv::CapabilityDemoteToHelperInvocation);
+    if (state.spirvVersion < 0x00010600u) state.module.EmitExtension("SPV_EXT_demote_to_helper_invocation");
+    state.module.AddFunction(spv::OpIsHelperInvocationEXT, TypeBool(state), helper);
+    return helper;
 }
 
 constexpr std::uint32_t MaxClipDistances = 8u;
