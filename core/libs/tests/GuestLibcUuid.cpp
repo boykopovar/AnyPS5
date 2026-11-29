@@ -81,6 +81,14 @@ int main() {
     GuestUuid empty = Parse("", 0);
     Require(uuid_is_nil_nid_postfix(&empty, nullptr) == 1);
 
+    status = 9;
+    uuid_from_string_nid_postfix("01234567-89ab-cdef-0123-456789abcdef", nullptr, &status);
+    Require(status == 0);
+    uuid_from_string_nid_postfix("01234567-89ab-cdef-0123-45678zabcdef", nullptr, &status);
+    Require(status == 2);
+    uuid_create_nil_nid_postfix(nullptr, &status);
+    Require(status == 0);
+
     Require(uuid_compare_nid_postfix(nullptr, nullptr, nullptr) == 0);
     Require(uuid_compare_nid_postfix(nullptr, &sample, nullptr) == -1);
     Require(uuid_compare_nid_postfix(&sample, nullptr, nullptr) == 1);

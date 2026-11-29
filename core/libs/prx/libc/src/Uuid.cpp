@@ -121,7 +121,7 @@ extern "C" void APS5_VABI uuid_create_nid_postfix(GuestUuid* uuid, std::uint32_t
 
 extern "C" void APS5_VABI uuid_create_nil_nid_postfix(GuestUuid* uuid, std::uint32_t* status) {
     SetStatus(status, UuidStatusOk);
-    std::memset(uuid, 0, sizeof(*uuid));
+    if (uuid != nullptr) std::memset(uuid, 0, sizeof(*uuid));
 }
 
 extern "C" std::int32_t APS5_VABI uuid_equal_nid_postfix(const GuestUuid* a, const GuestUuid* b, std::uint32_t* status) {
@@ -146,8 +146,8 @@ extern "C" void APS5_VABI uuid_from_string_nid_postfix(const char* text, GuestUu
         &parsed.clock_seq_hi_and_reserved, &parsed.clock_seq_low, &parsed.node[0],
         &parsed.node[1], &parsed.node[2], &parsed.node[3], &parsed.node[4], &parsed.node[5]);
     if (converted != 11) return;
-    *uuid = parsed;
-    const unsigned int variant = uuid->clock_seq_hi_and_reserved;
+    if (uuid != nullptr) *uuid = parsed;
+    const unsigned int variant = parsed.clock_seq_hi_and_reserved;
     if ((variant & 0x80) != 0x00 && (variant & 0xc0) != 0x80 && (variant & 0xe0) != 0xc0) {
         SetStatus(status, UuidStatusBadVersion);
     } else {
