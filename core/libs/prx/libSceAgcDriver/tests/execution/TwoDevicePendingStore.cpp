@@ -87,7 +87,7 @@ void Label(AgcDriver::VulkanDevice& device, const std::uint32_t* label) {
     {
         std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
         const std::uint32_t value = 1;
-        static_cast<void>(device.WriteLabelOnGpu(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(label)), std::as_bytes(std::span(&value, 1)), 1, 0, false));
+        static_cast<void>(device.WriteLabelOnGpu(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(label)), std::as_bytes(std::span(&value, 1)), 4, 1, 0, false));
         device.SubmitRecorded(false);
     }
     device.WaitIdle();

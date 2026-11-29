@@ -140,6 +140,7 @@ struct LabelWrite {
     std::array<std::byte, 8> inlineBytes{};
     std::size_t inlineSize = 0;
     std::span<const std::byte> Bytes() const { return inlineSize != 0 ? std::span<const std::byte>(inlineBytes).first(inlineSize) : packetBytes; }
+    std::size_t Width() const { return inlineSize != 0 ? inlineSize : sizeof(std::uint32_t); }
 };
 std::optional<LabelWrite> DecodeLabelWrite(std::span<const std::uint32_t> packet);
 // A memory store the CPU can resolve before the GPU runs it (COPY_DATA and DMA_DATA to memory,

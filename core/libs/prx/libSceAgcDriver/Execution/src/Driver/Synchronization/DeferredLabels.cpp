@@ -130,12 +130,12 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
     for (const auto& label : labels) {
         const auto bytes = std::span<const std::byte>(label.bytes).first(label.size);
         const auto stamp = ++eventSerial;
-        const int reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label.address, bytes, stamp, queue, first) : 4;
+        const int reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label.address, bytes, label.width, stamp, queue, first) : 4;
         first = false;
         countLabelOutcome(reason);
         if (reason != 0 && reason != 5) {
             if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
-            GuestMemory::Write(label.address, bytes, 4);
+            GuestMemory::WriteLabels(label.address, bytes, label.width);
             KernelWakeSleepers_nid_no_patch();
         }
         noteLabelStore(label.address, bytes, stamp, queue);

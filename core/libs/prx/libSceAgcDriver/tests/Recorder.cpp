@@ -882,7 +882,7 @@ void copiedDirectOrderingTests(const Device& device, Recorder& recorder) {
     Require(*block == 21 && block[1024] == 32, "disjoint copied and direct writes changed each other");
     const std::uint32_t label = 40;
     static_cast<void>(recorder.Commands());
-    recorder.AfterCompletions(address, std::as_bytes(std::span(&label, 1)), 1000, 0, false);
+    recorder.AfterCompletions(address, std::as_bytes(std::span(&label, 1)), 4, 1000, 0, false);
     Require(direct->Revalidate(std::span(&compute, 1)), "template reuse after a CPU completion label failed");
     update(direct, 2);
     recorder.Sync();
@@ -1480,7 +1480,7 @@ void pendingWriteSnapshotTests(const Device& device, Recorder& recorder) {
     check();
     recorder.Submit();
     device.WaitQueue();
-    recorder.AfterCompletions(labelAddress + 8, value, 2, 0, true);
+    recorder.AfterCompletions(labelAddress + 8, value, 4, 2, 0, true);
     expected.emplace_back(labelAddress + 8, labelAddress + 8 + value.size());
     check();
     note(0x40000, 16);
@@ -1749,32 +1749,32 @@ void spaceWriteSyncTests(const Device& device, Recorder& recorder) {
     const auto landed = [&](std::uint64_t address) { return std::memcmp(reinterpret_cast<const void*>(address), value.data(), value.size()) == 0; };
     const auto inside = rangeAt(2) + 0x100;
     static_cast<void>(recorder.Commands());
-    recorder.AfterCompletions(inside, value, 7000, 0, false);
+    recorder.AfterCompletions(inside, value, 4, 7000, 0, false);
     Require(Recorder::PendingCompletionLabels() == 1 && !landed(inside), "the label inside a registered range is not pending");
     build();
     Require(landed(inside) && Recorder::PendingCompletionLabels() == 0, "a build over the address space did not complete the label pending in one of its ranges");
     recorder.Sync();
     const auto gap = rangeAt(2) + bytes + 0x100;
     static_cast<void>(recorder.Commands());
-    recorder.AfterCompletions(gap, value, 7001, 0, false);
+    recorder.AfterCompletions(gap, value, 4, 7001, 0, false);
     build();
     Require(!landed(gap) && Recorder::PendingCompletionLabels() == 1, "a build over the address space completed a label outside its ranges");
     recorder.Sync();
     Require(landed(gap) && Recorder::PendingCompletionLabels() == 0, "the label outside the ranges did not land");
     static_cast<void>(recorder.Commands());
-    recorder.AfterCompletions(rangeAt(1) + 0x40, value, 7002, 0, false);
+    recorder.AfterCompletions(rangeAt(1) + 0x40, value, 4, 7002, 0, false);
     recorder.Submit();
     static_cast<void>(recorder.Commands());
-    recorder.AfterCompletions(rangeAt(3) + 0x40, value, 7003, 0, false);
+    recorder.AfterCompletions(rangeAt(3) + 0x40, value, 4, 7003, 0, false);
     build();
     Require(landed(rangeAt(1) + 0x40) && landed(rangeAt(3) + 0x40) && Recorder::PendingCompletionLabels() == 0, "a build over the address space missed a label behind an earlier sync");
     recorder.Sync();
     static_cast<void>(recorder.Commands());
-    recorder.AfterCompletions(rangeAt(1) + 0x80, value, 7004, 0, false);
+    recorder.AfterCompletions(rangeAt(1) + 0x80, value, 4, 7004, 0, false);
     bool noted = false;
     recorder.OnComplete([&] {
         static_cast<void>(recorder.Commands());
-        recorder.AfterCompletions(rangeAt(3) + 0x80, value, 7005, 0, false);
+        recorder.AfterCompletions(rangeAt(3) + 0x80, value, 4, 7005, 0, false);
         noted = true;
     });
     build();
@@ -1814,11 +1814,11 @@ void completionCountTests(const Device& device, Recorder& recorder) {
     // labels at registration, as before; the write-back then changes nothing.
     const bool countAll = std::getenv("APS5_COUNT_ALL_COMPLETION_LABELS") != nullptr || std::getenv("APS5_LABEL_STORE_ALWAYS") != nullptr;
     const std::uint64_t registered = countAll ? 2 : 0;
-    recorder.AfterCompletions(base, value, 3, 0, true);
-    recorder.AfterCompletions(base + 8, value, 4, 0, true);
+    recorder.AfterCompletions(base, value, 4, 3, 0, true);
+    recorder.AfterCompletions(base + 8, value, 4, 4, 0, true);
     Require(Recorder::PendingCompletionLabels() == registered, "a GPU-stored completion label counts before any write-back");
     Require(Recorder::PendingCompletionStores() == registered, "a GPU-stored completion label counts as a completion store before any write-back");
-    recorder.AfterCompletions(base + 0x40, value, 5, 0, false);
+    recorder.AfterCompletions(base + 0x40, value, 4, 5, 0, false);
     Require(Recorder::PendingCompletionLabels() == registered + 1, "a label the GPU has no view of is not pending");
     Require(Recorder::PendingCompletionStores() == registered + 1, "a label the GPU has no view of is not a pending completion store");
     // A late lookup (stamp <= afterStamp) of a label whose value reaches memory only through the
@@ -1861,8 +1861,8 @@ void writtenBackRunTests(const Device& device, Recorder& recorder) {
     const std::array<std::byte, 4> value{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}};
     Require(recorder.Idle() && Recorder::PendingCompletionLabels() == 0, "a fresh recorder reports pending completion labels");
     recorder.OnComplete([] {});
-    recorder.AfterCompletions(base + 0x40, value, 3, 0, true);
-    recorder.AfterCompletions(base + 0x80, value, 4, 0, true);
+    recorder.AfterCompletions(base + 0x40, value, 4, 3, 0, true);
+    recorder.AfterCompletions(base + 0x80, value, 4, 4, 0, true);
     const auto over = Recorder::WriteBacksOverLabels();
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 4> runs{{{base, base + 0x10}, {base + 0x18, base + 0x20}, {base + 0x60, base + 0x70}, {base + 0x80, base + 0x82}}};
     Recorder::NoteWrittenBack(runs);
@@ -1961,7 +1961,7 @@ void directCompletionLabelTests(Recorder& recorder) {
         value.fill(static_cast<std::byte>(bytes));
         const auto before = CollectWritesUncached(address, bytes);
         recorder.NotePendingWrite(address, bytes);
-        recorder.AfterCompletions(address, std::span(value).first(bytes), 100 + bytes, 0, false);
+        recorder.AfterCompletions(address, std::span(value).first(bytes), 4, 100 + bytes, 0, false);
         value.fill(std::byte{99});
         bool observed = false;
         Require(recorder.AfterRecordedWork([&] {
@@ -1992,7 +1992,7 @@ void afterRecordedWorkTests(const Device& device, Recorder& recorder) {
     recorder.NotePendingWrite(0x52000, 0x100);
     Require(!Recorder::PendingLabelSince().has_value(), "a write started the label flush deadline");
     Require(recorder.AfterRecordedWork([&] { ran.push_back(1); }) && Recorder::PendingCompletionLabels() == 1 && Recorder::PendingLabelSince().has_value(), "an action behind the open batch is not pending under the label flush deadline");
-    recorder.AfterCompletions(base, value, 6, 0, false);
+    recorder.AfterCompletions(base, value, 4, 6, 0, false);
     Require(recorder.AfterRecordedWork([&] { seen = memory[0]; ran.push_back(2); }) && Recorder::PendingCompletionLabels() == 3, "an action behind a completion label is not pending");
     recorder.Submit();
     Require(recorder.AfterRecordedWork([&] { ran.push_back(3); }) && Recorder::PendingCompletionLabels() == 4, "an action behind an in-flight batch is not pending");
@@ -2010,7 +2010,7 @@ void completionWaitTests(const Device& device, Recorder& recorder) {
     const std::array<std::byte, 4> gpuValue{std::byte{5}, std::byte{0}, std::byte{0}, std::byte{0}};
     auto ran = std::make_shared<bool>(false);
     recorder.NotePendingWrite(base, sizeof(memory));
-    recorder.AfterCompletions(base, gpuValue, 7, 0, true);
+    recorder.AfterCompletions(base, gpuValue, 4, 7, 0, true);
     Require(recorder.AfterRecordedWork([ran] { *ran = true; }) && Recorder::PendingCompletionLabels() != 0, "completion wait: the action behind the open batch is not pending");
     CompletePendingCpuWrites(device.GetContext(), base, sizeof(memory));
     Require(!*ran && !recorder.Idle(), "completion wait: a reader of a GPU-stored label waited for a batch whose only completion action writes no memory");
@@ -2018,7 +2018,7 @@ void completionWaitTests(const Device& device, Recorder& recorder) {
     Require(*ran && recorder.Idle(), "completion wait: the action did not run at the sync");
     const std::array<std::byte, 4> cpuValue{std::byte{9}, std::byte{0}, std::byte{0}, std::byte{0}};
     recorder.NotePendingWrite(base, sizeof(memory));
-    recorder.AfterCompletions(base + 4u, cpuValue, 8, 0, false);
+    recorder.AfterCompletions(base + 4u, cpuValue, 4, 8, 0, false);
     CompletePendingCpuWrites(device.GetContext(), base, sizeof(memory));
     Require(memory[1] == 9u && Recorder::PendingCompletionLabels() == 0, "completion wait: a reader of a label stored behind a completion did not wait for that store");
 }

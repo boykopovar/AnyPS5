@@ -37,6 +37,10 @@ inline void RequireLabel(std::uint64_t address, std::size_t bytes) {
     if (bytes != sizeof(std::uint32_t) && bytes != sizeof(std::uint64_t)) throw std::invalid_argument("a guest label is 4 or 8 bytes");
     if (address % bytes != 0) throw std::invalid_argument("a guest label is aligned to its width");
 }
+inline void RequireLabels(std::uint64_t address, std::size_t bytes, std::size_t width) {
+    RequireLabel(address, width);
+    if (bytes == 0 || bytes % width != 0) throw std::invalid_argument("guest labels are whole words of their width");
+}
 inline std::uint64_t LoadAlignedLabel(std::uint64_t address, std::size_t bytes) {
     RequireLabel(address, bytes);
     if (bytes == sizeof(std::uint64_t)) return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address)).load(std::memory_order_acquire);
@@ -66,6 +70,8 @@ constexpr std::size_t LabelStoreWidth(std::uint64_t address, std::size_t bytes) 
     return 0;
 }
 void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment = 1);
+void StoreLabelWords(std::uint64_t address, std::span<const std::byte> source, std::size_t width);
+void WriteLabels(std::uint64_t address, std::span<const std::byte> source, std::size_t width);
 // Stores the parts of `current` that differ from `original` (the guest bytes the GPU started from), so
 // guest writes made meanwhile to untouched bytes survive. Compares in 256-byte blocks.
 void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original);
@@ -149,6 +155,7 @@ void MaterializeKnownZero(std::uint64_t address, std::size_t bytes);
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void()>& store);
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void(std::span<std::byte>)>& store);
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::span<const std::byte> source);
+std::uint64_t StoreOwnLabels(std::uint64_t address, std::span<const std::byte> source, std::size_t width);
 void SetOwnStoreCompare(bool compare);
 void SetLeftWatchCompare(bool compare);
 void SeedComparedPages(std::uint64_t address, std::span<const std::byte> bytes);

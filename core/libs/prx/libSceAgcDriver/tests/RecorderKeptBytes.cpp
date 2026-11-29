@@ -389,7 +389,7 @@ void FailedSubmission(VkResult endResult, VkResult submitResult, VkResult idleRe
         kept.reset();
         recorder.NoteLabel(address + 8, std::span<const std::byte>(memory).first(4), 2, 0);
         recorder.NoteLabel(address + 16, std::span<const std::byte>(memory).first(Recorder::LabelTableBytes + 4), 3, 0);
-        recorder.AfterCompletions(address + 96, std::span<const std::byte>(memory).first(4), 4, 0, false);
+        recorder.AfterCompletions(address + 96, std::span<const std::byte>(memory).first(4), 4, 4, 0, false);
         recorder.OnComplete([&] { completed = true; });
         Expect(recorder.AfterRecordedWork([&] { completed = true; }), "the failed batch did not accept its completion");
         mock.endResult = endResult;

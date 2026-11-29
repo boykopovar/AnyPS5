@@ -154,7 +154,7 @@ std::uint64_t AddressOf(volatile const std::uint32_t* word) {
 
 int StoreLabel(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint32_t value, std::uint64_t stamp) {
     const auto bytes = std::as_bytes(std::span(&value, 1));
-    const int reason = device.WriteLabelOnGpu(address, bytes, stamp, 0);
+    const int reason = device.WriteLabelOnGpu(address, bytes, 4, stamp, 0);
     if ((reason >= 1 && reason <= 4) || reason == 7) {
         if (reason != 1 && reason != 7) device.WaitIdle();
         AgcDriver::GuestMemory::Write(address, bytes, 4);
@@ -183,7 +183,7 @@ int main() {
             const std::array<std::uint32_t, 2> value{0x76543210u, 0xfedcba98u};
             const auto bytes = std::as_bytes(std::span(value));
             const auto address = temporary.Address() + 4092;
-            const int reason = device->WriteLabelOnGpu(address, bytes, 90, 0);
+            const int reason = device->WriteLabelOnGpu(address, bytes, 4, 90, 0);
             Require(reason == 7 && AgcDriver::Graphics::HostImportLiveBytes() == imported, "an eight-byte label did not select its unimported CPU path (reason " + std::to_string(reason) + ")");
             Require(labels.Words()[1024] == pattern[0], "the targeted label returned before preceding GPU work completed");
             device->WaitIdle();
@@ -223,7 +223,7 @@ int main() {
             const auto imported = AgcDriver::Graphics::HostImportLiveBytes();
             const auto submissions = recorder->Submissions();
             const std::uint32_t value = 0x600dc0deu;
-            const int reason = device->WriteLabelOnGpu(compute.Address() + 64, std::as_bytes(std::span(&value, 1)), 91, 0x20);
+            const int reason = device->WriteLabelOnGpu(compute.Address() + 64, std::as_bytes(std::span(&value, 1)), 4, 91, 0x20);
             Require(reason == 0 && recorder->Submissions() == submissions, "a compute-queue label synced the recorder instead of importing its memory (reason " + std::to_string(reason) + ")");
             Require(AgcDriver::Graphics::HostImportLiveBytes() > imported, "the compute-queue label was recorded without importing its memory");
             device->WaitIdle();
@@ -237,7 +237,7 @@ int main() {
             Require(recorder->SubmitHeld(), "the recorder did not report its held batch");
             gate.ReleaseAfter(std::chrono::seconds(5));
             const std::uint32_t value = 0x4e1du;
-            const int reason = device->WriteLabelOnGpu(held.Address() + 64, std::as_bytes(std::span(&value, 1)), 92, 0);
+            const int reason = device->WriteLabelOnGpu(held.Address() + 64, std::as_bytes(std::span(&value, 1)), 4, 92, 0);
             Require(!gate.Expired(), "a label behind a held batch waited for the batch instead of importing its memory");
             Require(reason == 0, "a label behind a held batch was not recorded on the GPU (reason " + std::to_string(reason) + ")");
             gate.Release();
@@ -255,7 +255,7 @@ int main() {
             const auto label = [&](GuestBlock& block, std::uint64_t stamp) {
                 Require(device->FillBuffer(labels.Address() + 4096, 4096, pattern), "cannot record work before a label of a settled mapping");
                 const auto imported = AgcDriver::Graphics::HostImportLiveBytes();
-                const int reason = device->WriteLabelOnGpu(block.Address() + 128, bytes, stamp, 0);
+                const int reason = device->WriteLabelOnGpu(block.Address() + 128, bytes, 4, stamp, 0);
                 const bool grew = AgcDriver::Graphics::HostImportLiveBytes() > imported;
                 if (reason == 7) AgcDriver::GuestMemory::Write(block.Address() + 128, bytes, 4);
                 return std::pair{reason, grew};

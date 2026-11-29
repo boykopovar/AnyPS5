@@ -224,7 +224,7 @@ std::array<float, 4> Texel(const std::uint8_t* target, std::uint32_t x, std::uin
 
 bool Label(AgcDriver::VulkanDevice& device, const Block& block, std::uint32_t value, std::uint64_t& submissions, bool watched, const char* what) {
     const auto bytes = std::as_bytes(std::span(&value, 1));
-    const auto reason = device.WriteLabelOnGpu(block.Address() + LabelOffset, bytes, value, 0);
+    const auto reason = device.WriteLabelOnGpu(block.Address() + LabelOffset, bytes, 4, value, 0);
     Require(reason == 0, std::string(what) + ": the label was not recorded on the GPU (outcome " + std::to_string(reason) + ")");
     const auto* recorder = AgcDriver::Graphics::Recorder::Active();
     Require(!watched || (recorder != nullptr && recorder->Submissions() == submissions), std::string(what) + ": storing the drawn linear target before the label waited for recorded work (" + std::to_string(recorder != nullptr ? recorder->Submissions() - submissions : 0) + " submissions)");

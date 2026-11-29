@@ -930,6 +930,10 @@ struct Replay {
         std::vector<std::byte> value;
     };
 
+    static std::size_t labelWidth(std::uint64_t address, std::size_t bytes) {
+        return bytes == sizeof(std::uint64_t) && address % sizeof(std::uint64_t) == 0 ? sizeof(std::uint64_t) : sizeof(std::uint32_t);
+    }
+
     static std::vector<AgcDriver::AwaitedWait> heldWaits() {
         std::array<AgcDriver::AwaitedWait, 64> awaited{};
         const auto count = AgcDriverAwaitedWaits_nid_postfix(awaited.data(), awaited.size());
@@ -952,17 +956,7 @@ struct Replay {
             const SettledHold hold{true};
             if (!settled) return;
             AgcDriverPrepareCommandWrite_nid_no_patch(word.address, word.value.size());
-            if (word.value.size() == sizeof(std::uint64_t) && word.address % sizeof(std::uint64_t) == 0) {
-                std::uint64_t value = 0;
-                std::memcpy(&value, word.value.data(), sizeof(value));
-                std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(word.address))).store(value, std::memory_order_release);
-            } else {
-                for (std::size_t at = 0; at < word.value.size(); at += 4) {
-                    std::uint32_t value = 0;
-                    std::memcpy(&value, word.value.data() + at, sizeof(value));
-                    std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(word.address + at))).store(value, std::memory_order_release);
-                }
-            }
+            AgcDriver::GuestMemory::StoreLabelWords(word.address, word.value, labelWidth(word.address, word.value.size()));
             std::atomic_thread_fence(std::memory_order_seq_cst);
         }
     }
@@ -1002,16 +996,19 @@ struct Replay {
         const auto count = AgcDriverAwaitedWaits_nid_postfix(awaited.data(), awaited.size());
         std::vector<std::uint64_t> parked;
         std::vector<std::uint64_t> polled;
+        std::vector<std::uint64_t> polledQwords;
         for (std::size_t slot = 0; slot < count; ++slot) {
             if (rewindWait(awaited[slot])) parked.push_back(awaited[slot].address);
             else if (awaited[slot].address % 4 == 0) {
                 for (std::uint64_t word = 0; word < awaited[slot].bytes; word += 4) polled.push_back(awaited[slot].address + word);
+                if (labelWidth(awaited[slot].address, awaited[slot].bytes) == sizeof(std::uint64_t)) polledQwords.push_back(awaited[slot].address);
             }
         }
         std::ranges::sort(parked);
         std::ranges::sort(polled);
-        std::vector<std::pair<std::uint32_t*, std::uint32_t>> controls;
-        std::vector<std::pair<std::uint32_t*, std::uint32_t>> releases;
+        std::ranges::sort(polledQwords);
+        std::vector<StagedWord> controls;
+        std::vector<StagedWord> releases;
         std::vector<std::size_t> candidates;
         for (const auto* chunk : found->second) {
             if (skipped.Overlaps(*chunk)) continue;
@@ -1044,22 +1041,33 @@ struct Replay {
                 staged.push_back({wait.address, {bytes.begin() + static_cast<std::ptrdiff_t>(offset), bytes.begin() + static_cast<std::ptrdiff_t>(offset + wait.bytes)}});
             }
             std::size_t from = 0;
+            std::uint64_t qwordEnd = 0;
+            const auto heldOverlaps = [&](std::uint64_t address, std::size_t length) { return std::ranges::any_of(held, [&](const auto& wait) { return address < wait.address + wait.bytes && wait.address < address + length; }); };
             for (const auto at : candidates) {
                 const auto address = chunk->address + at;
-                if (!std::ranges::any_of(held, [&](const auto& wait) { return address < wait.address + wait.bytes && wait.address < address + sizeof(std::uint32_t); })) {
+                if (address < qwordEnd) {
+                    ++keptWords;
+                    continue;
+                }
+                if (std::ranges::binary_search(polledQwords, address) && at + sizeof(std::uint64_t) <= size && !heldOverlaps(address, sizeof(std::uint64_t))) {
+                    controls.push_back({address, {bytes.begin() + static_cast<std::ptrdiff_t>(at), bytes.begin() + static_cast<std::ptrdiff_t>(at + sizeof(std::uint64_t))}});
+                    qwordEnd = address + sizeof(std::uint64_t);
+                    ++keptWords;
+                } else if (!heldOverlaps(address, sizeof(std::uint32_t))) {
                     std::uint32_t value = 0;
                     std::memcpy(&value, bytes.data() + at, sizeof(value));
-                    if (!again || (value & AgcDriver::Pm4::RewindValid) == 0 || std::ranges::binary_search(polled, address)) (std::ranges::binary_search(parked, address) ? releases : controls).emplace_back(reinterpret_cast<std::uint32_t*>(target + at), value);
+                    if (!again || (value & AgcDriver::Pm4::RewindValid) == 0 || std::ranges::binary_search(polled, address)) (std::ranges::binary_search(parked, address) ? releases : controls).push_back({address, {bytes.begin() + static_cast<std::ptrdiff_t>(at), bytes.begin() + static_cast<std::ptrdiff_t>(at + sizeof(std::uint32_t))}});
                     ++keptWords;
                 }
                 std::memcpy(target + from, bytes.data() + from, at - from);
-                from = at + sizeof(std::uint32_t);
+                from = static_cast<std::size_t>(std::max(address + sizeof(std::uint32_t), qwordEnd) - chunk->address);
             }
             std::memcpy(target + from, bytes.data() + from, size - from);
             deltaBytes += chunk->bytes;
         }
-        for (const auto& [control, value] : controls) std::atomic_ref<std::uint32_t>(*control).store(value, std::memory_order_release);
-        for (const auto& [control, value] : releases) std::atomic_ref<std::uint32_t>(*control).store(value, std::memory_order_release);
+        for (const auto* words : {&controls, &releases}) {
+            for (const auto& word : *words) AgcDriver::GuestMemory::StoreLabelWords(word.address, word.value, word.value.size());
+        }
         return staged;
     }
 
@@ -1081,9 +1089,7 @@ struct Replay {
     }
 
     static std::uint64_t load(std::uint64_t address, std::size_t bytes) {
-        std::uint64_t value = 0;
-        std::memcpy(&value, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), bytes);
-        return value;
+        return AgcDriver::GuestMemory::LoadAlignedLabel(address, bytes);
     }
 
     static bool satisfies(const AgcDriver::AwaitedWait& wait, std::uint64_t value) {
@@ -1119,17 +1125,16 @@ struct Replay {
         const auto found = groups.find(call.values.at(0));
         if (found == groups.end()) return false;
         const auto address = wait.address;
+        const std::size_t length = wait.bytes == 8 ? 8 : 4;
         for (const auto* chunk : found->second) {
-            if (chunk->address > address || address + 4 > chunk->address + chunk->bytes || skipped.Overlaps(*chunk)) continue;
+            if (chunk->address > address || address + length > chunk->address + chunk->bytes || skipped.Overlaps(*chunk)) continue;
             const auto bytes = reader.Read(*chunk);
-            const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(wait.bytes == 8 ? 8 : 4, chunk->address + chunk->bytes - address));
-            const auto* const recorded = bytes.data() + (address - chunk->address);
-            auto* const target = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(address));
-            if (std::memcmp(target, recorded, length) == 0) return false;
+            const auto recorded = std::span(bytes).subspan(static_cast<std::size_t>(address - chunk->address), length);
             std::uint64_t value = 0;
-            std::memcpy(&value, recorded, length);
+            std::memcpy(&value, recorded.data(), length);
+            if (load(address, length) == value) return false;
             if (wait.function != 0 && !satisfies(wait, value)) return false;
-            std::memcpy(target, recorded, length);
+            AgcDriver::GuestMemory::StoreLabelWords(address, recorded, length);
             return true;
         }
         return false;
@@ -1155,7 +1160,7 @@ struct Replay {
             }
             if (!released && options.synthesize) {
                 if (const auto value = satisfying(wait, load(wait.address, bytes))) {
-                    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(wait.address)), &*value, bytes);
+                    AgcDriver::GuestMemory::StoreLabelWords(wait.address, std::as_bytes(std::span(&*value, 1)).first(bytes), bytes);
                     ++syntheticReleases;
                     released = true;
                 }
