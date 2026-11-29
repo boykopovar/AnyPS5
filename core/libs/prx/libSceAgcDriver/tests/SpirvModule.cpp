@@ -743,6 +743,84 @@ constexpr std::uint32_t spirvOp(std::uint32_t count, spv::Op code) {
     return (count << 16u) | static_cast<std::uint32_t>(code);
 }
 
+void testSpecializedIdentitiesFold() {
+    SpirvModule module;
+    module.EmitCapability(spv::CapabilityShader);
+    const auto typeVoid = module.Type(spv::OpTypeVoid);
+    const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
+    const auto typeI32 = module.Type(spv::OpTypeInt, 32u, 1u);
+    const auto zero = module.Constant(spv::OpConstant, typeU32, 0u);
+    const auto one = module.Constant(spv::OpConstant, typeU32, 1u);
+    const auto two = module.Constant(spv::OpConstant, typeU32, 2u);
+    const auto typePrivatePtr = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeU32);
+    const auto typeSignedPtr = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeI32);
+    const auto typeFunction = module.Type(spv::OpTypeFunction, typeVoid);
+    const auto input = module.DefineGlobalVariable(typePrivatePtr, spv::StorageClassPrivate);
+    struct Case {
+        spv::Op op;
+        bool constantFirst;
+        std::uint32_t constant;
+        bool keepsInput;
+        bool folds;
+    };
+    constexpr Case cases[] = {
+        {spv::OpIMul, false, 0u, false, true}, {spv::OpIMul, true, 0u, false, true}, {spv::OpIMul, true, 1u, true, true}, {spv::OpIMul, false, 1u, true, true},
+        {spv::OpIAdd, false, 0u, true, true}, {spv::OpIAdd, true, 0u, true, true}, {spv::OpISub, false, 0u, true, true}, {spv::OpBitwiseOr, true, 0u, true, true},
+        {spv::OpBitwiseXor, false, 0u, true, true}, {spv::OpBitwiseAnd, false, 0u, false, true}, {spv::OpShiftLeftLogical, false, 0u, true, true},
+        {spv::OpShiftRightLogical, false, 0u, true, true}, {spv::OpIMul, false, 2u, true, false}, {spv::OpISub, true, 0u, true, false},
+    };
+    std::vector<std::uint32_t> outputs;
+    for (std::size_t index = 0; index < std::size(cases) + 1u; ++index) outputs.push_back(module.DefineGlobalVariable(index < std::size(cases) ? typePrivatePtr : typeSignedPtr, spv::StorageClassPrivate));
+    const auto mainId = module.AllocateId();
+    module.AddFunction(spv::OpFunction, typeVoid, mainId, spv::FunctionControlMaskNone, typeFunction);
+    module.AddFunction(spv::OpLabel, module.AllocateId());
+    const auto loaded = module.AllocateId();
+    module.AddFunction(spv::OpLoad, typeU32, loaded, input);
+    const auto constantOf = [&](std::uint32_t value) { return value == 0u ? zero : value == 1u ? one : two; };
+    for (std::size_t index = 0; index < std::size(cases); ++index) {
+        const auto& item = cases[index];
+        const auto result = module.AllocateId();
+        if (item.constantFirst) module.AddFunction(item.op, typeU32, result, constantOf(item.constant), loaded);
+        else module.AddFunction(item.op, typeU32, result, loaded, constantOf(item.constant));
+        module.AddFunction(spv::OpStore, outputs[index], result);
+    }
+    const auto signedSum = module.AllocateId();
+    module.AddFunction(spv::OpIAdd, typeI32, signedSum, loaded, zero);
+    module.AddFunction(spv::OpStore, outputs.back(), signedSum);
+    module.AddFunction(spv::OpReturn);
+    module.AddFunction(spv::OpFunctionEnd);
+    const auto folded = ShaderRecompiler::SpecializeSpirv(module.Finalize());
+    std::map<std::uint32_t, std::uint32_t> stored;
+    std::map<std::uint32_t, std::uint32_t> producers;
+    std::map<std::uint32_t, std::uint32_t> constants;
+    std::map<std::uint32_t, std::uint32_t> copies;
+    bool body = false;
+    for (std::size_t cursor = 5; cursor < folded.size() && (folded[cursor] >> 16u) != 0u; cursor += folded[cursor] >> 16u) {
+        const auto op = folded[cursor] & 0xffffu;
+        const auto count = folded[cursor] >> 16u;
+        if (op == spv::OpFunction) body = true;
+        if (op == spv::OpStore) stored[folded[cursor + 1u]] = folded[cursor + 2u];
+        if (op == spv::OpConstant && count == 4u) constants[folded[cursor + 2u]] = folded[cursor + 3u];
+        if (op == spv::OpCopyObject && count == 4u) copies[folded[cursor + 2u]] = folded[cursor + 3u];
+        if (body && count >= 3u && op != spv::OpStore) producers[folded[cursor + 2u]] = op;
+    }
+    const auto loadId = std::ranges::find_if(producers, [](const auto& entry) { return entry.second == spv::OpLoad; });
+    check(loadId != producers.end(), "the identity fold module lost its input load");
+    for (std::size_t index = 0; index < std::size(cases) && loadId != producers.end(); ++index) {
+        const auto& item = cases[index];
+        const auto value = stored.at(outputs[index]);
+        if (!item.folds) {
+            check(producers.contains(value) && producers.at(value) == static_cast<std::uint32_t>(item.op), "a specialized operation that is not an identity was folded");
+        } else if (item.keepsInput) {
+            check((copies.contains(value) ? copies.at(value) : value) == loadId->first, "a specialized identity did not fold to its other operand");
+        } else {
+            check(constants.contains(value) && constants.at(value) == 0u, "a specialized multiply or and by zero did not fold to zero");
+        }
+    }
+    const auto signedValue = stored.at(outputs.back());
+    check(producers.contains(signedValue) && producers.at(signedValue) == spv::OpIAdd, "an addition of zero whose operand type differs from its result type was replaced by the operand");
+}
+
 std::vector<std::uint32_t> computeModule(std::uint32_t bound, std::initializer_list<std::uint32_t> globals, std::initializer_list<std::uint32_t> body) {
     std::vector<std::uint32_t> words{
         spv::MagicNumber, 0x00010300u, 0u, bound, 0u,
@@ -1009,6 +1087,7 @@ int main() {
     testStructExtractsAreNotShuffled();
     testPrivateCompositeTableLoadFolding();
     testSelectTreeOverSpecializedFormatFolds();
+    testSpecializedIdentitiesFold();
     testRepeatedTypesShareOneId();
     testOperandShapesDoNotCollide();
     testOperandKindsAgree();

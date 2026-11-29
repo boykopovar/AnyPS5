@@ -458,6 +458,39 @@ private:
         return found != nullptr && *found == type;
     }
 
+    std::optional<std::uint32_t> identityOperand(spv::Op op, const Instruction& instruction) const {
+        const auto left = value(instruction[3]);
+        const auto right = value(instruction[4]);
+        if (left.has_value() == right.has_value()) return std::nullopt;
+        const auto equals = [](const std::optional<std::uint32_t>& operand, std::uint32_t number) { return operand.has_value() && *operand == number; };
+        const auto kept = [&](std::size_t index) { return sameType(instruction[index], instruction[1]) ? std::optional(instruction[index]) : std::nullopt; };
+        switch (op) {
+        case spv::OpIMul:
+            if (equals(left, 0u)) return kept(3u);
+            if (equals(right, 0u)) return kept(4u);
+            if (equals(left, 1u)) return kept(4u);
+            if (equals(right, 1u)) return kept(3u);
+            return std::nullopt;
+        case spv::OpBitwiseAnd:
+            if (equals(left, 0u)) return kept(3u);
+            if (equals(right, 0u)) return kept(4u);
+            return std::nullopt;
+        case spv::OpIAdd:
+        case spv::OpBitwiseOr:
+        case spv::OpBitwiseXor:
+            if (equals(left, 0u)) return kept(4u);
+            if (equals(right, 0u)) return kept(3u);
+            return std::nullopt;
+        case spv::OpISub:
+        case spv::OpShiftLeftLogical:
+        case spv::OpShiftRightLogical:
+            if (equals(right, 0u)) return kept(3u);
+            return std::nullopt;
+        default:
+            return std::nullopt;
+        }
+    }
+
     std::optional<std::uint32_t> evaluate(const Instruction& instruction, const IdTable<std::pair<std::uint32_t, std::uint32_t>>& constPointers) const {
         const auto op = Opcode(instruction);
         if (instruction.size() < 4u) return std::nullopt;
@@ -558,6 +591,12 @@ private:
                     changed = true;
                 } else if (const auto right = value(instruction[4]); right && *right == 0u) {
                     instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], instruction[3]});
+                    changed = true;
+                }
+            }
+            if (instruction.size() == 5u && !decoratedResults.contains(instruction[2])) {
+                if (const auto kept = identityOperand(op, instruction)) {
+                    instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], *kept});
                     changed = true;
                 }
             }
