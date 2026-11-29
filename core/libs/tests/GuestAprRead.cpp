@@ -678,7 +678,8 @@ void TestCompactWriteAddress() {
         std::atomic_ref<std::uint64_t>(*target).store(0xCCCCCCCCCCCCCCCCull, std::memory_order_release);
         alignas(8) std::array<std::uint8_t, 16> memory{};
         std::memcpy(memory.data(), data, bytes);
-        const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 1, bytes, memory.data()};
+        const auto size = static_cast<std::uint32_t>(bytes);
+        const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, size, 1, size, memory.data()};
         Require(sceKernelAprSubmitCommandBuffer(&buffer, 0) == 0, why);
         Require(LoadValue(target) == value, why);
     };
