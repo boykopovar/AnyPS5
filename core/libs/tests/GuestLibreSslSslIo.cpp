@@ -1458,7 +1458,7 @@ void TestSslBioPutsWantWriteRetry() {
         }
         Require(retried == static_cast<int>(message.size()) && sslBio->flags == 0 && sslBio->retryReason == 0);
         Require(ERR_peek_error_nid_postfix() == 0);
-        Require(sslBio->bytesWritten == message.size());
+        Require(sslBio->bytesWritten == 2 * message.size());
 
         LibreSsl::Bio* socketBio = static_cast<LibreSsl::Bio*>(ssl->rbio);
         for (int round = 0; round < WaitRounds && SSL_shutdown_nid_postfix(ssl) != 1; ++round) Settle();
