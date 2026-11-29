@@ -210,7 +210,9 @@ static void Properties() {
     auto* const funcs = hb_icu_get_unicode_funcs_nid_postfix();
     Require(funcs && funcs == hb_icu_get_unicode_funcs_nid_postfix());
     Require(hb_unicode_funcs_is_immutable(funcs));
+    Require(hb_unicode_combining_class(funcs, 'A') == HB_UNICODE_COMBINING_CLASS_NOT_REORDERED);
     Require(hb_unicode_combining_class(funcs, 0x0301) == HB_UNICODE_COMBINING_CLASS_ABOVE);
+    Require(hb_unicode_combining_class(funcs, 0x0327) == HB_UNICODE_COMBINING_CLASS_ATTACHED_BELOW);
     struct CategoryCase {
         hb_codepoint_t codePoint;
         hb_unicode_general_category_t category;
@@ -228,13 +230,24 @@ static void Properties() {
     };
     for (const auto& [codePoint, category] : categories)
         Require(hb_unicode_general_category(funcs, codePoint) == category);
+    Require(hb_unicode_script(funcs, 'A') == HB_SCRIPT_LATIN);
     Require(hb_unicode_script(funcs, 0x0627) == HB_SCRIPT_ARABIC);
+    Require(hb_unicode_script(funcs, 0x03B1) == HB_SCRIPT_GREEK);
+    Require(hb_unicode_script(funcs, 0x1F600) == HB_SCRIPT_COMMON);
+    Require(hb_unicode_script(funcs, 0x0378) == HB_SCRIPT_UNKNOWN);
     Require(hb_unicode_mirroring(funcs, '(') == ')');
+    Require(hb_unicode_mirroring(funcs, ')') == '(');
+    Require(hb_unicode_mirroring(funcs, '[') == ']');
+    Require(hb_unicode_mirroring(funcs, 'A') == 'A');
     hb_codepoint_t composed = 0;
     Require(hb_unicode_compose(funcs, 'e', 0x0301, &composed) && composed == 0x00e9);
+    Require(hb_unicode_compose(funcs, 0x11099, 0x110BA, &composed) && composed == 0x1109A);
+    Require(!hb_unicode_compose(funcs, 'a', 'b', &composed));
     hb_codepoint_t first = 0;
     hb_codepoint_t second = 0;
     Require(hb_unicode_decompose(funcs, 0x00e9, &first, &second) && first == 'e' && second == 0x0301);
+    Require(hb_unicode_decompose(funcs, 0x212B, &first, &second) && first == 0x00C5 && second == 0);
+    Require(hb_unicode_decompose(funcs, 0x1109A, &first, &second) && first == 0x11099 && second == 0x110BA);
     Require(!hb_unicode_decompose(funcs, 'e', &first, &second));
     pair.UnicodeFuncs(funcs);
     Require(hb_buffer_get_unicode_funcs(pair.guest) == funcs);

@@ -104,6 +104,7 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/unormcmp.cpp
     ${ICU_SOURCE_DIR}/common/uobject.cpp
     ${ICU_SOURCE_DIR}/common/uprops.cpp
+    ${ICU_SOURCE_DIR}/common/uscript.cpp
     ${ICU_SOURCE_DIR}/common/uscript_props.cpp
     ${ICU_SOURCE_DIR}/common/ustrcase.cpp
     ${ICU_SOURCE_DIR}/common/ustring.cpp
