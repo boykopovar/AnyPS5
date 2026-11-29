@@ -11,4 +11,12 @@ configure_windows_unwind(agc_driver_mesh_tests)
 
 if(BUILD_TESTING)
     agc_add_default_test(agc_driver_mesh_tests)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME agc_driver_postdraw_color COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_postdraw.py $<TARGET_FILE:agc_driver_mesh_tests>)
+        set_tests_properties(agc_driver_postdraw_color PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77)
+        if(WIN32)
+            set_tests_properties(agc_driver_postdraw_color PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
 endif()
