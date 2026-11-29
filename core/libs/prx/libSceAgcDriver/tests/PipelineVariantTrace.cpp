@@ -107,6 +107,43 @@ void CheckLineCaps() {
     Require(printed == Tracker::LinesPerRun && Tracker::LinesPerRun == 1500u, std::to_string(printed) + " lines were printed in one run, expected 1500");
 }
 
+void CheckSmallModules() {
+    const std::uint64_t program = 0x4000u;
+    const Constants one{{S::BufferBase, 1u}};
+    const Constants two{{S::BufferBase, 2u}};
+    const Constants three{{S::BufferBase, 3u}};
+    Tracker grow;
+    RequireLine(grow.Next(program, {1u, 90000u, one}, 100000u), "", "a first pipeline under the size");
+    RequireLine(grow.Next(program, {1u, 100000u, two}, 100000u), "", "a second pipeline at the size");
+    RequireLine(grow.Next(program, {1u, 110000u, three}, 100000u),
+        "pipeline 3 of program 0x4000: 110000 SPIR-V words, the previous one 100000; compiled variant 0000000000000001, as before; differs from the previous pipeline's module in 1 of 1 values: buffer[0].word1 0x2->0x3",
+        "a pipeline over the size after two under it");
+    Tracker dip;
+    RequireLine(dip.Next(program, {1u, 110000u, one}, 100000u), "", "a first pipeline over the size");
+    RequireLine(dip.Next(program, {1u, 90000u, two}, 100000u), "", "a second pipeline under the size");
+    RequireLine(dip.Next(program, {1u, 110000u, three}, 100000u),
+        "pipeline 3 of program 0x4000: 110000 SPIR-V words, the previous one 90000; compiled variant 0000000000000001, as before; differs from the previous pipeline's module in 1 of 1 values: buffer[0].word1 0x2->0x3",
+        "a pipeline over the size after one under it");
+
+    Tracker program7;
+    std::uint32_t lines = 0;
+    for (std::uint32_t pipeline = 0; pipeline < 20u; ++pipeline) lines += program7.Next(7u, {1u, 50u, one}, 100u).empty() ? 0u : 1u;
+    Require(lines == 0u, std::to_string(lines) + " lines were printed for pipelines under the size");
+    for (std::uint32_t pipeline = 0; pipeline < 20u; ++pipeline) lines += program7.Next(7u, {1u, 200u, one}, 100u).empty() ? 0u : 1u;
+    Require(lines == Tracker::LinesPerProgram, std::to_string(lines) + " lines were printed for one program after 20 pipelines under the size, expected 8");
+
+    Tracker run;
+    std::uint64_t printed = 0;
+    for (std::uint64_t id = 1; id <= 400u; ++id) {
+        for (std::uint32_t pipeline = 0; pipeline < 6u; ++pipeline) printed += run.Next(id, {1u, 50u, one}, 100u).empty() ? 0u : 1u;
+    }
+    Require(printed == 0u, std::to_string(printed) + " lines were printed in one run for pipelines under the size");
+    for (std::uint64_t id = 1; id <= 400u; ++id) {
+        for (std::uint32_t pipeline = 0; pipeline < 6u; ++pipeline) printed += run.Next(id, {1u, 200u, one}, 100u).empty() ? 0u : 1u;
+    }
+    Require(printed == Tracker::LinesPerRun, std::to_string(printed) + " lines were printed in one run after 2400 pipelines under the size, expected 1500");
+}
+
 void CheckTrackedPrograms() {
     Tracker tracker;
     const Constants constants{{S::BufferBase, 1u}};
@@ -125,6 +162,7 @@ int main() {
         CheckPipelineLines();
         CheckNamedValuesCap();
         CheckLineCaps();
+        CheckSmallModules();
         CheckTrackedPrograms();
         std::puts("pipeline variant trace tests passed");
         return 0;

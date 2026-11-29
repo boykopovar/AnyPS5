@@ -42,13 +42,13 @@ public:
         return words;
     }
 
-    [[nodiscard]] std::string Next(std::uint64_t program, const Module& module) {
+    [[nodiscard]] std::string Next(std::uint64_t program, const Module& module, std::size_t minimumWords = 0) {
         std::vector<ShaderRecompiler::PipelineSpecializationConstant> constants(module.constants.begin(), module.constants.end());
         std::lock_guard lock(mutex);
         if (programs.size() >= TrackedPrograms && !programs.contains(program)) programs.clear();
         auto& previous = programs[program];
         std::string line;
-        if (previous.pipelines++ != 0u && previous.lines < LinesPerProgram && printed < LinesPerRun) {
+        if (previous.pipelines++ != 0u && module.words > minimumWords && previous.lines < LinesPerProgram && printed < LinesPerRun) {
             ++previous.lines;
             ++printed;
             line = describe(program, previous, module);
