@@ -474,6 +474,7 @@ inline constexpr std::uint32_t MeshLayerStrideLimit = 0xffff;
 inline constexpr std::uint32_t MeshOutputAddressDword = MeshArgumentBytes / 4;
 inline constexpr std::uint32_t MeshRestartLengthDword = MeshOutputAddressDword + 2;
 inline constexpr std::uint32_t MeshOutputHeaderBytes = 16;
+inline constexpr std::uint32_t MeshInactiveCorner = 0xffffffffu;
 
 inline std::uint32_t MeshRecordLayout(std::uint32_t clipDistances, std::uint32_t cullDistances, bool layer, std::uint32_t provokingVertex, std::uint32_t primitiveSize) {
     return clipDistances | (cullDistances << 4u) | (layer ? 0x100u : 0u) | (provokingVertex << 9u) | (primitiveSize << 11u);

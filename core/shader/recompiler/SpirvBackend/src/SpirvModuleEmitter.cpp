@@ -2324,6 +2324,12 @@ void EmitMeshBufferOutputs(SpirvEmitterState& state, std::uint32_t vertices, std
                 store(add64(record, BdaConstant(state, 16ull * slot)), TypeF32Vector(state, 4u), value);
             }
             const auto extras = MeshRecordExtraOffset(parameters);
+            for (std::uint32_t slot = 0; slot < clipDistances + cullDistances; slot++) {
+                const bool exported = std::any_of(state.outputs.begin(), state.outputs.end(), [&](const SpirvOutputBinding& binding) {
+                    return IsMeshDistance(binding.kind) && (binding.kind == StageOutputKind::ClipDistance ? binding.index : clipDistances + binding.index) == slot;
+                });
+                if (!exported) store(add64(record, BdaConstant(state, extras + 4ull * slot)), TypeF32(state), ConstantF32(state, 0u));
+            }
             for (const auto& binding : state.outputs) {
                 if (!IsMeshDistance(binding.kind)) continue;
                 const auto slot = binding.kind == StageOutputKind::ClipDistance ? binding.index : clipDistances + binding.index;
@@ -2338,14 +2344,15 @@ void EmitMeshBufferOutputs(SpirvEmitterState& state, std::uint32_t vertices, std
         EmitIfCondition(state, Binary(state, spv::OpULessThan, TypeBool(state), index, ConstantU32(state, primitiveSlots)), [&]() {
             const auto packed = MeshLoad(state, state.meshPrimitiveData, spv::StorageClassPrivate, TypeU32(state), ConstantU32(state, half));
             const auto nullBit = Binary(state, spv::OpINotEqual, TypeBool(state), EmitBinaryU32(state, spv::OpBitwiseAnd, packed, ConstantU32(state, 0x80000000u)), ConstantU32(state, 0u));
-            const auto culled = Binary(state, spv::OpLogicalOr, TypeBool(state), nullBit, Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), index, primitives));
+            const auto outOfRange = Binary(state, spv::OpLogicalOr, TypeBool(state), Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), index, primitives), Binary(state, spv::OpIEqual, TypeBool(state), vertices, ConstantU32(state, 0u)));
+            const auto culled = Binary(state, spv::OpLogicalOr, TypeBool(state), nullBit, outOfRange);
             const auto triangle = add64(triangles, mul64(EmitBinaryU32(state, spv::OpIAdd, EmitBinaryU32(state, spv::OpIMul, group, ConstantU32(state, primitiveSlots)), index), 4ull * corners));
             for (std::uint32_t component = 0; component < corners; component++) {
                 const auto field = state.module.AllocateId();
                 state.module.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), field, packed, ConstantU32(state, component * 10u), ConstantU32(state, 9u));
                 const auto vertex = state.module.AllocateId();
                 state.module.AddFunction(spv::OpExtInst, TypeU32(state), vertex, GlslStd450(state), GLSLstd450UMin, field, lastVertex);
-                const auto absolute = EmitBinaryU32(state, spv::OpIAdd, firstVertex, Select(state, TypeU32(state), culled, ConstantU32(state, 0u), vertex));
+                const auto absolute = Select(state, TypeU32(state), culled, ConstantU32(state, MeshInactiveCorner), EmitBinaryU32(state, spv::OpIAdd, firstVertex, vertex));
                 store(add64(triangle, BdaConstant(state, 4ull * component)), TypeU32(state), absolute);
             }
         });

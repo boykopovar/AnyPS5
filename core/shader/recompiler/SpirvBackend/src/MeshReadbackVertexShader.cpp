@@ -5,6 +5,7 @@
 #include "SpirvBackend/SpirvOptimizer.hpp"
 #endif
 #include <algorithm>
+#include <utility>
 #include <stdexcept>
 #include <string>
 
@@ -81,35 +82,43 @@ public:
         const auto corners = widen(loadAt(uintType, output));
         const auto records = result(spv::OpIAdd, ulongType, triangles, result(spv::OpShiftLeftLogical, ulongType, corners, constant(uintType, 2u)));
         const auto corner = widen(result(spv::OpBitcast, uintType, load(intType, vertexIndex)));
-        const auto vertex = widen(loadAt(uintType, result(spv::OpIAdd, ulongType, triangles, result(spv::OpShiftLeftLogical, ulongType, corner, constant(uintType, 2u)))));
+        const auto cornerVertex = [&](std::uint32_t at) {
+            const auto word = loadAt(uintType, result(spv::OpIAdd, ulongType, triangles, result(spv::OpShiftLeftLogical, ulongType, at, constant(uintType, 2u))));
+            const auto inactive = result(spv::OpIEqual, boolType, word, constant(uintType, MeshInactiveCorner));
+            return std::pair{inactive, widen(result(spv::OpSelect, uintType, inactive, constant(uintType, 0u), word))};
+        };
+        const auto [inactive, vertex] = cornerVertex(corner);
+        const auto zero = builder.Constant(spv::OpConstant, floatType, 0u);
+        const auto one = builder.Constant(spv::OpConstant, floatType, 0x3f800000u);
+        const auto beyond = builder.Constant(spv::OpConstant, floatType, 0x40000000u);
+        const auto zeroVector = builder.Constant(spv::OpConstantComposite, vec4FloatType, zero, zero, zero, zero);
+        const auto outsideClip = builder.Constant(spv::OpConstantComposite, vec4FloatType, beyond, zero, zero, one);
+        const auto drop = result(spv::OpCompositeConstruct, builder.Type(spv::OpTypeVector, boolType, 4u), inactive, inactive, inactive, inactive);
+        const auto activeValue = [&](std::uint32_t type, std::uint32_t value, std::uint32_t fallback) { return result(spv::OpSelect, type, type == vec4FloatType ? drop : inactive, fallback, value); };
         const auto parameterCount = static_cast<std::uint32_t>(parameters.size());
         const auto stride = constant64(MeshRecordBytes(parameterCount, layout));
         const auto record = result(spv::OpIAdd, ulongType, records, result(spv::OpIMul, ulongType, vertex, stride));
         auto stored = loadAt(vec4FloatType, record);
-        for (std::size_t i = 0; i < outputs.size(); ++i) store(outputs[i], loadAt(vec4FloatType, offset(record, 16ull * (1u + i))));
+        for (std::size_t i = 0; i < outputs.size(); ++i) store(outputs[i], activeValue(vec4FloatType, loadAt(vec4FloatType, offset(record, 16ull * (1u + i))), zeroVector));
         const auto extras = MeshRecordExtraOffset(parameterCount);
         const auto outputPointer = builder.Type(spv::OpTypePointer, spv::StorageClassOutput, floatType);
-        for (std::uint32_t i = 0; i < clipDistances; ++i) store(result(spv::OpAccessChain, outputPointer, clip, constant(intType, i)), loadAt(floatType, offset(record, extras + 4ull * i)));
-        for (std::uint32_t i = 0; i < cullDistances; ++i) store(result(spv::OpAccessChain, outputPointer, cull, constant(intType, i)), loadAt(floatType, offset(record, extras + 4ull * (clipDistances + i))));
+        for (std::uint32_t i = 0; i < clipDistances; ++i) store(result(spv::OpAccessChain, outputPointer, clip, constant(intType, i)), activeValue(floatType, loadAt(floatType, offset(record, extras + 4ull * i)), zero));
+        for (std::uint32_t i = 0; i < cullDistances; ++i) store(result(spv::OpAccessChain, outputPointer, cull, constant(intType, i)), activeValue(floatType, loadAt(floatType, offset(record, extras + 4ull * (clipDistances + i))), zero));
         if (layer) {
             const auto size = MeshRecordPrimitiveSize(layout);
             const auto primitive = result(spv::OpUDiv, ulongType, corner, constant64(size));
             const auto provokingCorner = result(spv::OpIAdd, ulongType, result(spv::OpIMul, ulongType, primitive, constant64(size)), constant64(std::min(MeshRecordProvokingVertex(layout), size - 1u)));
-            const auto provoking = widen(loadAt(uintType, result(spv::OpIAdd, ulongType, triangles, result(spv::OpShiftLeftLogical, ulongType, provokingCorner, constant(uintType, 2u)))));
+            const auto provoking = cornerVertex(provokingCorner).second;
             const auto provokingRecord = result(spv::OpIAdd, ulongType, records, result(spv::OpIMul, ulongType, provoking, stride));
             const auto base = builder.SpecializationConstant(uintType, PipelineSpecialization::MeshLayerBase, 0u);
             const auto count = builder.SpecializationConstant(uintType, PipelineSpecialization::MeshLayerCount, 0xffffffffu);
             const auto relative = result(spv::OpISub, uintType, loadAt(uintType, offset(provokingRecord, extras + 4ull * (clipDistances + cullDistances))), base);
-            const auto inside = result(spv::OpULessThan, boolType, relative, count);
+            const auto inside = result(spv::OpLogicalAnd, boolType, result(spv::OpULessThan, boolType, relative, count), result(spv::OpLogicalNot, boolType, inactive));
             store(layerOutput, result(spv::OpBitcast, intType, result(spv::OpSelect, uintType, inside, relative, constant(uintType, 0u))));
-            const auto one = builder.Constant(spv::OpConstant, floatType, 0x3f800000u);
-            const auto zero = builder.Constant(spv::OpConstant, floatType, 0u);
-            const auto beyond = builder.Constant(spv::OpConstant, floatType, 0x40000000u);
-            const auto outsideClip = builder.Constant(spv::OpConstantComposite, vec4FloatType, beyond, zero, zero, one);
             const auto keep = result(spv::OpCompositeConstruct, builder.Type(spv::OpTypeVector, boolType, 4u), inside, inside, inside, inside);
             stored = result(spv::OpSelect, vec4FloatType, keep, stored, outsideClip);
         }
-        store(position, stored);
+        store(position, activeValue(vec4FloatType, stored, outsideClip));
         builder.AddFunction(spv::OpReturn);
         builder.AddFunction(spv::OpFunctionEnd);
         return builder.Finalize();

@@ -2846,7 +2846,13 @@ std::shared_ptr<Buffer> recordMeshArguments(const Context& context, VkCommandBuf
         }
     }
     const auto record = !indirect.records.empty() ? indirect.records.front() : Pm4::ReadDrawArguments(*args, 0);
-    const auto resolved = ResolveMeshArguments(record, rules);
+    auto resolved = ResolveMeshArguments(record, asCompute ? MeshArgumentRules{rules.indexCount, rules.inputSize, rules.step, rules.primitivesPerGroup, std::numeric_limits<std::uint32_t>::max(), rules.maxInstances, rules.maxTotal, rules.firstIgnored} : rules);
+    if (asCompute && resolved.groups != 0) {
+        const auto grid = MeshComputeGridFor(context, resolved.groups, resolved.instances);
+        Require(grid.has_value(), "mesh indirect draw run as compute exceeds workgroup count limits");
+        resolved.groups = grid->groups;
+        resolved.layers = grid->layers;
+    }
     std::memcpy(arguments->Bytes().data(), &resolved, sizeof(resolved));
     return arguments;
 }
@@ -3166,7 +3172,8 @@ MeshComputeOutput recordMeshCompute(const Context& context, VkCommandBuffer comm
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
     context.BindComputePipeline(commands, pipeline.MeshCompute());
     bind(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.MeshComputeLayout());
-    pushDrawConstants(pipeline, commands, state, draw, shaders, resources, pushBytes, pushStages, arguments.DeviceAddress(), !inputs.restartTable.empty(), inputs.meshLayerStride, true);
+    const auto layerStride = indirect ? (resolved.layers > 1u ? resolved.groups : 0u) : inputs.meshLayerStride;
+    pushDrawConstants(pipeline, commands, state, draw, shaders, resources, pushBytes, pushStages, arguments.DeviceAddress(), !inputs.restartTable.empty(), layerStride, true);
     if (indirect) context.Function<PFN_vkCmdDispatchIndirect>("vkCmdDispatchIndirect")(commands, arguments.Handle(), 0);
     else context.Function<PFN_vkCmdDispatch>("vkCmdDispatch")(commands, inputs.meshGroups, draw.instanceCount, inputs.meshLayers);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
@@ -3446,7 +3453,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
                 if (set != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(prologue, point, layout, 0, 1, &set, 0, nullptr);
                 if (fragmentSet != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(prologue, point, layout, ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &fragmentSet, 0, nullptr);
             } else {
-                resources.Bind(prologue, point, layout);
+                resources.BindDrawUse(prologue, point, layout, drawUse.get());
             }
         };
         meshOutput = recordMeshCompute(context, prologue, *record.pipeline, state, draw, shaders, resources, inputs, meshIndirect, *meshArguments, bindPrologue, pushBytes, pushStages);
@@ -5116,8 +5123,9 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
     } else if (gpuIndirect) {
         rewritten = recordIndirectArguments(context, commands, recorder, recorded, indirect, scratch, argumentSnapshot, argumentBuffer, argumentOffset, countBarrier);
     }
+    const auto drawUse = recorded ? resources->BeginDrawUse(*recorder) : nullptr;
     if (meshCompute) {
-        meshOutput = recordMeshCompute(context, commands, *pipeline, state, draw, shaders, *resources, inputs, args != nullptr, *meshArguments, [&](VkPipelineBindPoint point, VkPipelineLayout layout) { resources->Bind(commands, point, layout); }, nullptr, 0);
+        meshOutput = recordMeshCompute(context, commands, *pipeline, state, draw, shaders, *resources, inputs, args != nullptr, *meshArguments, [&](VkPipelineBindPoint point, VkPipelineLayout layout) { resources->BindDrawUse(commands, point, layout, drawUse.get()); }, nullptr, 0);
         argumentBuffer = meshOutput.buffer->Handle();
         argumentOffset = 0;
         countBarrier(2);
@@ -5160,7 +5168,6 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
     APS5_LOG_OUT_DEBUG("Beginning pipeline renderExtent=%ux%u", state.renderExtent.width, state.renderExtent.height);
     pipeline->Begin(recording, *framebuffer, state.renderExtent, state, masked.has_value() ? &*masked : nullptr);
     APS5_LOG_CHARS_OUT_DEBUG("Pipeline Begin OK");
-    const auto drawUse = recorded ? resources->BeginDrawUse(*recorder) : nullptr;
     resources->BindDrawUse(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->Layout(), drawUse.get());
     if (pixelLdsSubgroup != 0u) BindPixelFunctionLds(context, commands, pipeline->Layout());
     if (UsesMeshWindow(shaders)) BindMeshWindow(context, commands, pipeline->Layout());
