@@ -1192,11 +1192,13 @@ void DrawnOwnerDiscardCase(AgcDriver::VulkanDevice& device, const DepthFastClear
     RequireCount(DepthFastClearHarness::Draw(device, shaders, owner, {}), Covered, "a D32 depth surface at its clear value 1.0, tested LESS at 0.5");
     const auto result = DiscardBehindHeldBatch(device, [&](const AgcDriver::Graphics::Context& context) {
         DepthFastClearHarness::Record(device, shaders, owner, {.depthOnly = true});
+        const bool drawn = AgcDriver::Graphics::Recorder::Active()->Recording();
         AgcDriver::Graphics::DepthSurfaceView(context, Target(Plane(plane, VK_FORMAT_D16_UNORM)));
-        return true;
+        return drawn;
     }, unrelated);
     const std::string what = "a D32 depth surface depth-tested by a depth-only draw and retired by a D16 surface at its plane in a batch then held on the GPU, then released into a discarded batch";
     if (result.empty) failures.push_back(what + ": the draw was not recorded into the batch to hold");
+    if (!result.empty && !result.recorded) failures.push_back(what + ": the depth-only draw left no open batch before the D16 surface was bound");
     if (result.checked && result.released == 0u) failures.push_back(what + ": the retired surface was not released into the next batch");
     RequireHeldBatch(result, what);
 }
@@ -1403,6 +1405,54 @@ void RestoreCapacityCase(AgcDriver::VulkanDevice& device, std::uint8_t* stored, 
     device.WaitIdle();
     RequireStoredRow(stored, reference, what + ", after a clean flush");
     std::printf("%s: restored with 0 to %zu others pending\n", what.c_str(), count);
+}
+
+const std::uint8_t* unlockObservedPlane = nullptr;
+std::thread::id unlockObserver;
+bool unlockObserved = false;
+bool pendingAtUnlock = false;
+bool armedHeldMutex = false;
+
+void ObservePendingAtUnlock() {
+    if (std::this_thread::get_id() != unlockObserver || std::exchange(unlockObserved, true)) return;
+    pendingAtUnlock = AgcDriver::Graphics::StorageTexture::FindPending(Address(unlockObservedPlane), PlaneBytes) != nullptr;
+}
+
+void ArmUnlockObserver() {
+    armedHeldMutex = AgcDriver::GuestMemory::GpuMutex().HeldByThisThread();
+    unlockObserver = std::this_thread::get_id();
+    unlockObserved = false;
+}
+
+void FailedFlushUnlockCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane, const std::uint8_t* reference) {
+    const std::string what = "a pending R32F storage row whose flush failed while it held the GPU mutex";
+    Fill(plane, VK_FORMAT_D32_SFLOAT);
+    StoreRow(device, plane, VK_FORMAT_D32_SFLOAT, 1);
+    unlockObservedPlane = plane;
+    unlockObserved = true;
+    pendingAtUnlock = false;
+    AgcDriver::GuestMemory::SetGpuUnlockHook(&ObservePendingAtUnlock);
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(&ArmUnlockObserver);
+    AgcDriver::Graphics::StorageTexture::SetFlushFailureForTest(true);
+    bool threw = false;
+    try {
+        AgcDriver::Graphics::StorageTexture::FlushPending(Address(plane), PlaneBytes, nullptr, "test");
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    AgcDriver::Graphics::StorageTexture::SetFlushFailureForTest(false);
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(nullptr);
+    unlockObserver = {};
+    { AgcDriver::Graphics::Recorder reinstallUnlockHook(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), false); }
+    if (!threw || AgcDriver::Graphics::StorageTexture::TakeFlushFailureForTest() == 0) failures.push_back(what + ": the injected failure was not reached");
+    else if (armedHeldMutex) failures.push_back(what + ": the flush held the GPU mutex before it selected the row, so the case checks nothing");
+    else if (!unlockObserved) failures.push_back(what + ": the flush did not give up the GPU mutex");
+    else if (!pendingAtUnlock) failures.push_back(what + ": the row was not pending again when the flush gave up the GPU mutex");
+    if (AgcDriver::Graphics::StorageTexture::FindPending(Address(plane), PlaneBytes) == nullptr) failures.push_back(what + ": the row is not pending after the failed flush");
+    AgcDriver::Graphics::StorageTexture::FlushPending(Address(plane), PlaneBytes, nullptr, "test");
+    device.WaitIdle();
+    RequireStoredRow(plane, reference, what + ", after a clean flush");
+    std::printf("%s: pending again before the flush gave up the GPU mutex\n", what.c_str());
 }
 
 void SyncFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
@@ -1659,7 +1709,7 @@ void CachedStorageFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* pla
         aborted += failed;
         device.WaitIdle();
         AgcDriver::Graphics::ClearDepthSurfaces(context.device);
-        cached += AgcDriver::Graphics::StorageTexture::FindLive(Address(plane), PlaneBytes) != nullptr;
+        cached += failed && AgcDriver::Graphics::StorageTexture::FindLive(Address(plane), PlaneBytes) != nullptr;
         try {
             bind();
         } catch (const std::exception& error) {
@@ -2090,6 +2140,7 @@ int main(int argc, char** argv) {
                 }).join();
                 if (coldFailure) std::rethrow_exception(coldFailure);
                 RestoreCapacityCase(*device, block.Plane(4), block.Plane(5), 16, block.Plane(3));
+                FailedFlushUnlockCase(*device, block.Plane(89), block.Plane(3));
                 StaleOwnerFlushFailureCase(*device, shaders, block.Plane(88));
             } else if (part == "sync") {
                 SyncFailureCase(*device, block.Plane(0));

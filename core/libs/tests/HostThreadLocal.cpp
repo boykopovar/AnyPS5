@@ -9,6 +9,7 @@
 
 extern "C" void TouchHostThreadLocal();
 extern "C" unsigned DestroyedHostThreadLocals();
+extern "C" bool PeekHostThreadLocal();
 
 int main() {
     for (unsigned i = 0; i < 64; ++i) {
@@ -35,5 +36,10 @@ int main() {
         while (DestroyedHostThreadLocals() < before + 8 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         if (DestroyedHostThreadLocals() != before + 8) std::abort();
     }
-
+    for (unsigned i = 0; i < 4; ++i) {
+        bool peeked = false;
+        std::thread worker([&peeked] { peeked = PeekHostThreadLocal(); });
+        worker.join();
+        if (!peeked) std::abort();
+    }
 }

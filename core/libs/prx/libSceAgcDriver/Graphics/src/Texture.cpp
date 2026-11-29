@@ -5806,10 +5806,14 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
 #if defined(__APPLE__) || defined(__linux__)
         if (!flush.empty() && labelTrapsSet.load(std::memory_order_relaxed)) {
             const auto stores = flush.size();
+            std::size_t firstSelection = 0;
             for (auto* texture : pending.textures) {
+                if (firstSelection < overlapping && texture == selected[firstSelection]) {
+                    ++firstSelection;
+                    continue;
+                }
                 const auto covered = [&](const std::shared_ptr<StorageTexture>& stored) { return stored->overlaps(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); };
                 if (texture == except || texture == exempt || !texture->readTrapped.load(std::memory_order_acquire) || std::none_of(flush.begin(), flush.begin() + static_cast<std::ptrdiff_t>(stores), covered)) continue;
-                if (std::find(selected.begin(), selected.begin() + static_cast<std::ptrdiff_t>(overlapping), texture) != selected.begin() + static_cast<std::ptrdiff_t>(overlapping)) continue;
                 selected.push_back(texture);
                 if (auto alive = texture->weak_from_this().lock()) flush.push_back(std::move(alive));
             }
@@ -5867,6 +5871,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             BumpPendingSerial();
         }
     } unregister{flush};
+    std::unique_lock<GuestMemory::GpuMutexType> gpu(GuestMemory::GpuMutex(), std::defer_lock);
     struct Restore {
         const std::vector<std::shared_ptr<StorageTexture>>& flush;
         const void* owner;
@@ -5891,7 +5896,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
     if (trace) {
         for (const auto& texture : flush) std::fprintf(stderr, "[flush] image 0x%llx+0x%llx for %s 0x%llx+0x%zx\n", static_cast<unsigned long long>(texture->descriptor.baseAddress), static_cast<unsigned long long>(texture->guestBytes), reason, static_cast<unsigned long long>(address), bytes);
     }
-    std::lock_guard gpu(GuestMemory::GpuMutex());
+    gpu.lock();
     if (!ownNotes.empty() && (flush.size() != 1 || std::any_of(flush.begin(), flush.end(), [](const std::shared_ptr<StorageTexture>& texture) { return ExistingHostImportFor(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)) == nullptr; }))) ownNotes.clear();
     auto* const orderedRecorder = Recorder::Active();
     const auto publishesNothing = [&](const Recorder& active) {
