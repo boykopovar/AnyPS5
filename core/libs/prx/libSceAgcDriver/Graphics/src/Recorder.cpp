@@ -1450,15 +1450,17 @@ Recorder::~Recorder() {
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[gpu] recorder teardown: %s\n", error.what());
     }
+    bool lost = false;
     if (!inFlight.empty()) {
         const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
         if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
             std::fprintf(stderr, "[gpu] recorder teardown: %zu batches are still in flight and the device idle failed (Vulkan result %d)\n", inFlight.size(), static_cast<int>(idle));
             std::terminate();
         }
-        if (idle == VK_ERROR_DEVICE_LOST) std::fprintf(stderr, "[gpu] recorder teardown: the device is lost, %zu batches in flight are released without their completions\n", inFlight.size());
+        lost = idle == VK_ERROR_DEVICE_LOST;
+        if (lost) std::fprintf(stderr, "[gpu] recorder teardown: the device is lost, %zu batches in flight are released without their completions\n", inFlight.size());
         while (!inFlight.empty()) {
-            if (idle == VK_ERROR_DEVICE_LOST) inFlight.front()->completions.clear();
+            if (lost) inFlight.front()->completions.clear();
             finish(false, 4);
         }
     }
@@ -1509,7 +1511,12 @@ Recorder::~Recorder() {
     if (boundChangedCopyLayout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, boundChangedCopyLayout, nullptr);
     if (boundChangedCopySetLayout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, boundChangedCopySetLayout, nullptr);
     if (sampleCounterState > 0) {
-        samplesPassed.store(SamplesTotal(), std::memory_order_release);
+        if (lost) pendingSamples.clear();
+        try {
+            samplesPassed.store(SamplesTotal(), std::memory_order_release);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[gpu] recorder teardown: the pending occlusion samples were lost: %s\n", error.what());
+        }
         if (samplePools != nullptr) std::static_pointer_cast<SamplePoolCache>(samplePools)->close();
         if (segmentPools != nullptr) std::static_pointer_cast<SamplePoolCache>(segmentPools)->close();
         context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, samplePipeline, nullptr);

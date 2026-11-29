@@ -1,0 +1,6 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Recorder teardown after a failed drain](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Recorder.cpp) (libSceAgcDriver) - when a recorder is destroyed with batches no wait proved complete, its device idle settles them: on success they finish with their completions, on `VK_ERROR_DEVICE_LOST` they are released without them (their guest write-backs and label stores never land) and the pending occlusion segments are dropped from the sample total, and on any other result the process stops with `std::terminate` rather than destroy objects the GPU may still use. The console has no equivalent state; what a title sees after a lost device is unmeasured. Closes when: device loss is reported to the title the way the console reports a GPU fault, and the recorder can keep its batches alive past a failed idle.
+- [Occlusion sample reads that fail](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Recorder.cpp) (libSceAgcDriver) - a finished batch whose `vkGetQueryPoolResults` fails, and a teardown whose pending segment read fails, report the loss on stderr and leave those samples out of the total instead of failing the sync; a title polling the sample count then reads a total short by those draws. Closes when: every sample count reaches guest memory through the segment dumps, which do not depend on a host query read.

@@ -1071,9 +1071,11 @@ struct Teardown {
     bool outlived = false;
     bool published = false;
     bool waiterReturned = false;
+    bool segmented = false;
+    unsigned queryReads = 0;
 };
 
-Teardown HeldTeardown(const Graphics::Context& context, const Graphics::Context& probed, bool timeline, bool lost) {
+Teardown HeldTeardown(const Graphics::Context& context, const Graphics::Context& probed, bool timeline, bool lost, bool samples) {
     Teardown outcome;
     Hold hold(context);
     ReleaseOnExit releaseLast{hold};
@@ -1091,6 +1093,14 @@ Teardown HeldTeardown(const Graphics::Context& context, const Graphics::Context&
     {
         Graphics::Recorder recorder(probed, timeline);
         recorder.Activate();
+        if (samples) {
+            recorder.CountSamples();
+            outcome.segmented = Graphics::RecorderTestAccess::SegmentMode(recorder);
+            if (!outcome.segmented) return outcome;
+            recorder.PrepareSampleSlot();
+            recorder.NoteSampledDraw(recorder.Commands());
+            recorder.EndPassSamples();
+        }
         watch = KeepSentinel(recorder, 4096);
         recorder.OnComplete([&] { ++outcome.completions; });
         recorder.NotePendingWrite(HeldWrite, 256);
@@ -1121,7 +1131,11 @@ Teardown HeldTeardown(const Graphics::Context& context, const Graphics::Context&
         failingThread.store(std::this_thread::get_id());
         failWaits.store(true);
         idleScript.store(&script);
+        failedQueryResults = 0;
+        failQueryResults.store(samples);
     }
+    failQueryResults.store(false);
+    outcome.queryReads = failedQueryResults.load();
     idleScript.store(nullptr);
     failWaits.store(false);
     failingThread.store({});
@@ -1133,9 +1147,15 @@ Teardown HeldTeardown(const Graphics::Context& context, const Graphics::Context&
     return outcome;
 }
 
-void TeardownAfterFailedSync(const Graphics::Context& context, const Graphics::Context& probed, bool timeline, bool lost) {
-    const std::string what = std::string("a recorder destroyed after its sync failed") + (timeline ? ", with a timeline waiter" : ", with batch fences") + (lost ? ", the device lost" : ", the device idle succeeding");
-    const auto outcome = HeldTeardown(context, probed, timeline, lost);
+void TeardownAfterFailedSync(const Graphics::Context& context, const Graphics::Context& probed, bool timeline, bool lost, bool samples = false) {
+    const std::string what = std::string("a recorder destroyed after its sync failed") + (timeline ? ", with a timeline waiter" : ", with batch fences") + (samples ? ", counting occlusion segments" : "") + (lost ? ", the device lost" : ", the device idle succeeding");
+    const auto outcome = HeldTeardown(context, probed, timeline, lost, samples);
+    if (samples && !outcome.segmented) {
+        std::printf("%s: skipped, the device has no occlusion segments\n", what.c_str());
+        return;
+    }
+    if (samples && lost && outcome.queryReads != 0) Fail(what + ": the teardown read the occlusion samples of a lost device");
+    if (samples && !lost && outcome.queryReads == 0) Fail(what + ": the teardown did not read the pending occlusion samples");
     if (outcome.idles != 2) Fail(what + ": the teardown made " + std::to_string(outcome.idles) + " device idles, not the failed one and its own");
     if (!outcome.keptUntilProved) Fail(what + ": the batch's objects were destroyed before a device idle proved the batch complete");
     if (outcome.outlived) Fail(what + ": the batch's objects outlived their recorder");
@@ -1236,6 +1256,11 @@ int main(int argc, char** argv) {
             ran = true;
             Timed("teardown, fences", [&] { TeardownAfterFailedSync(context, probed, false, false); });
             Timed("teardown, device lost", [&] { TeardownAfterFailedSync(context, probed, false, true); });
+        }
+        if (part == "teardown_samples") {
+            ran = true;
+            Timed("teardown, sample read failing", [&] { TeardownAfterFailedSync(context, probed, false, false, true); });
+            Timed("teardown, device lost with samples", [&] { TeardownAfterFailedSync(context, probed, false, true, true); });
         }
         if (part == "teardown_waiter") {
             ran = true;

@@ -4,7 +4,7 @@ endif()
 
 if(BUILD_TESTING)
     set_tests_properties(agc_driver_recorder_retention PROPERTIES FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-" TIMEOUT 30)
-    foreach(part IN ITEMS finish retire park wait profile flipread samples teardown teardown_waiter teardown_fails capture)
+    foreach(part IN ITEMS finish retire park wait profile flipread samples teardown teardown_samples teardown_waiter teardown_fails capture)
         add_test(NAME agc_driver_recorder_retention_${part} COMMAND agc_driver_recorder_retention_tests ${part})
         set_tests_properties(agc_driver_recorder_retention_${part} PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
         if(WIN32)
