@@ -2751,9 +2751,11 @@ const std::string& postDrawArm() {
     return path;
 }
 
-unsigned reservePostDraw() {
+unsigned reservePostDraw(const State& state, const Pm4::DrawParameters& draw) {
     const auto& arm = postDrawArm();
     if (arm.empty()) return 0;
+    static const bool meshIndirectOnly = std::getenv("APS5_POST_DRAW_MESH_INDIRECT_ONLY") != nullptr;
+    if (meshIndirectOnly && (!state.stages.mesh || !draw.indirect)) return 0;
     static const unsigned budget = [] {
         unsigned count = 0;
         const char* value = std::getenv("APS5_POST_DRAW_COUNT");
@@ -3219,7 +3221,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     auto* recorder = record.recorder;
     auto& resources = *record.resources;
     const auto* args = record.indirect != nullptr ? record.indirect->args : nullptr;
-    PostDrawProbe probe{record.targets.empty() ? 0u : reservePostDraw()};
+    PostDrawProbe probe{record.targets.empty() ? 0u : reservePostDraw(state, draw)};
     const bool gpuIndirect = args != nullptr && record.indirect->path == IndirectDrawPath::Gpu;
     using CommandClass = Recorder::CommandClass;
     const auto countBarrier = [&](std::uint32_t count) { Recorder::CountBarriers(CommandClass::Draw, count); };
@@ -5059,7 +5061,7 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
         report(outcome.waited ? (outcome.reason == SyncLease ? " recorded then waited (lease)" : " recorded then waited (copied writes)") : completion ? " recorded with completion" : " recorded");
         return;
     }
-    PostDrawProbe probe{targets.empty() ? 0u : reservePostDraw()};
+    PostDrawProbe probe{targets.empty() ? 0u : reservePostDraw(state, draw)};
     if (prepared.passAttachments) attachmentMemo().valid = false;
     const bool gpuIndirect = args != nullptr && indirect.path == IndirectDrawPath::Gpu;
     const auto touches = [&](std::uint64_t begin, std::uint64_t end) {

@@ -6,8 +6,8 @@ import sys
 from tempfile import TemporaryDirectory
 
 
-def run_fixture(executable, directory, env, *args):
-    result = subprocess.run([executable, *args], cwd=directory, env=env, timeout=120)
+def run_fixture(executable, directory, env):
+    result = subprocess.run([executable], cwd=directory, env=env, timeout=120)
     if result.returncode == 77:
         sys.exit(77)
     result.check_returncode()
@@ -38,19 +38,22 @@ def command_fields(lines, prefix, names):
 
 
 def check_mesh(executable, directory, arm, env, gpu):
+    arm.touch()
     env["APS5_POST_DRAW_COUNT"] = "6"
+    env["APS5_POST_DRAW_MESH_INDIRECT_ONLY"] = "1"
     if gpu:
         env.pop("APS5_NO_GPU_INDIRECT_DRAW", None)
         env["APS5_NO_SETTLED_INDIRECT_READ"] = "1"
     else:
         env["APS5_NO_GPU_INDIRECT_DRAW"] = "1"
-    run_fixture(executable, directory, env, "--arm-indirect", arm)
+    run_fixture(executable, directory, env)
     reports = list(directory.glob("capture.arm.draw-*.txt"))
     assert len(reports) == 6
     cpu_source, gpu_source = "resolverCpuInput[0]", "resolverGpuInput[0]"
     observed = {cpu_source: set(), gpu_source: set()}
     for path in reports:
         lines = path.read_text().splitlines()
+        assert "indirect=1" in lines[0].split(), lines[0]
         source = next(tag for tag in observed if any(line.startswith(tag + " ") for line in lines))
         record = command_fields(lines, source, "count instances firstVertexOrIndex")
         grid = command_fields(lines, "vkCmdDrawMeshTasksIndirectEXT", "bufferOffset drawCount groupCountX groupCountY groupCountZ resolvedIndexCount firstIndex")

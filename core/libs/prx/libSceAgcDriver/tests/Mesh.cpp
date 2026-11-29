@@ -282,7 +282,7 @@ void CheckTriangles(const char* what) {
 
 }
 
-int main(int argc, char** argv) {
+int main() {
     try {
 #ifdef _WIN32
         _putenv_s("ANYPS5_NO_SHADER_CACHE", "1");
@@ -504,11 +504,6 @@ int main(int argc, char** argv) {
             ClearPixels();
             DrawMesh(device, {WideSubgroup, draw, VertexBufferDescriptor(Scrambled.data(), static_cast<std::uint32_t>(Scrambled.size()))});
         };
-        if (argc == 3 && std::strcmp(argv[1], "--arm-indirect") == 0) {
-            auto* arm = std::fopen(argv[2], "wx");
-            Require(arm != nullptr, "cannot arm the synthetic indirect draws");
-            std::fclose(arm);
-        }
         drawIndirect(static_cast<std::uint32_t>(Indices.size()), 1, 0);
         CheckTriangles("indirect indexed triangle list");
         drawIndirect(3u * 10u, 1, 3u * 5u);
