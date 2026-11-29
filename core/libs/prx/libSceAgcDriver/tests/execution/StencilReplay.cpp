@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "StencilReplay.hpp"
@@ -892,6 +893,16 @@ int main() {
             for (const std::size_t plane : {std::size_t{0}, StencilOffset}) {
                 Require(!feedbackRefused(heap + ValueOffset + 0x100u, false, recordedHeapDepth), "an export with a cached build over a buffer outside its depth and stencil planes was refused");
                 Require(feedbackRefused(heap + plane + 0x2000u, false, recordedHeapDepth), plane == 0u ? "an export whose cached build moved its read-only buffer onto its own depth plane was not refused" : "an export whose cached build moved its read-only buffer onto its own stencil plane was not refused");
+            }
+            const auto recordedOtherDepth = [](AgcDriver::Graphics::State& state) {
+                state.color.tileMode = AgcDriver::Graphics::ColorTileMode::RenderTarget;
+                state.colors = {state.color};
+            };
+            for (const std::size_t plane : {std::size_t{0}, StencilOffset}) {
+                device->WaitIdle();
+                AgcDriver::Graphics::SharedResourceCache().Clear();
+                Require(!feedbackRefused(heap + plane + 0x2000u, false, recordedOtherDepth), "an export with a buffer over memory no bound plane covers was refused");
+                Require(!feedbackRefused(heap + ValueOffset + 0x100u, false, recordedHeapDepth), plane == 0u ? "an export whose cached build moved its read-only buffer off its own depth plane was refused" : "an export whose cached build moved its read-only buffer off its own stencil plane was refused");
             }
             CachedShaders = false;
             if ((limits.framebufferColorSampleCounts & limits.framebufferDepthSampleCounts & limits.framebufferStencilSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0u) {

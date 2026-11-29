@@ -4558,7 +4558,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             const auto boundPlane = [&](std::uint64_t address, std::uint64_t length) {
                 return std::ranges::any_of(planes, [&](const auto& plane) { return plane.first != 0u && address < plane.first + plane.second && plane.first < address + length; });
             };
-            const auto planeRead = [&](const auto& plane) { return plane.first != 0u && (resources->DescriptorRangesOverlap(plane.first, static_cast<std::size_t>(plane.second)) || inputOverlaps(plane.first, plane.second)); };
+            const auto planeRead = [&](const auto& plane) { return plane.first != 0u && (resources->DescriptorRangesOverlap(plane.first, static_cast<std::size_t>(plane.second), resolved.moved) || inputOverlaps(plane.first, plane.second)); };
             const auto movedRead = [&](const ShaderResources::MovedBuffer& entry) { return entry.address != 0u && boundPlane(entry.address, entry.size); };
             Require(!std::ranges::any_of(planes, planeRead) && !std::ranges::any_of(resolved.moved, movedRead), "stencil replay refuses depth or stencil feedback reads");
             for (const auto& shader : shaders) {

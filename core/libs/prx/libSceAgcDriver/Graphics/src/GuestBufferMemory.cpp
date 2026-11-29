@@ -9226,10 +9226,19 @@ bool GuestBufferMemory::InPlaceReadsOverlap(std::uint64_t address, std::size_t b
     return std::any_of(regions.begin(), regions.end(), [&](const auto& region) { return overlaps(region, inPlaceEnd(region)); });
 }
 
-bool GuestBufferMemory::DescriptorRangesOverlap(std::uint64_t address, std::size_t bytes) const {
+bool GuestBufferMemory::DescriptorRangesOverlap(std::uint64_t address, std::size_t bytes, std::span<const std::pair<std::uint64_t, std::uint64_t>> superseded) const {
     const auto end = address + bytes;
     const auto overlaps = [&](const auto& range) { return address < range.second && range.first < end; };
-    return std::any_of(reads.begin(), reads.end(), overlaps) || std::any_of(writes.begin(), writes.end(), overlaps);
+    if (std::any_of(writes.begin(), writes.end(), overlaps)) return true;
+    std::vector<bool> used(superseded.size(), false);
+    for (const auto& range : reads) {
+        if (!overlaps(range)) continue;
+        std::size_t match = 0;
+        while (match < superseded.size() && (used[match] || superseded[match] != range)) ++match;
+        if (match == superseded.size()) return true;
+        used[match] = true;
+    }
+    return false;
 }
 
 void GuestBufferMemory::DeviceReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& result) const {
