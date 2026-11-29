@@ -12669,7 +12669,7 @@ void unorm4_4_4_4TargetTests() {
         killing.context[0x203] = 0x40u;
         killing.context[0x10b] = 0x00050050u;
         killing.context[0x10c] = killing.context[0x10d] = 0x01ffff01u;
-        for (const auto& [control, shaderControl, what] : {std::tuple{0x00700717u, 0x40u, "a stencil write"}, std::tuple{0x00700706u, 0x40u, "ZFUNC NEVER"}, std::tuple{0x00700716u, 0x1040u, "DEPTH_BEFORE_SHADER"}}) {
+        for (const auto& [control, shaderControl, what] : {std::tuple{0x00700717u, 0x40u, "a stencil write"}, std::tuple{0x00700706u, 0x40u, "ZFUNC NEVER"}, std::tuple{0x00700716u, 0x1040u, "DEPTH_BEFORE_SHADER"}, std::tuple{0x0070071eu, 0x40u, "a depth-bounds test, which the merge pass would run against the depth the depth pass wrote"}}) {
             auto refused = killing;
             refused.context[0x200] = control;
             refused.context[0x203] = shaderControl;
