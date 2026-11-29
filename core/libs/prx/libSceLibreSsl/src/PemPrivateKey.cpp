@@ -607,8 +607,8 @@ DecryptResult DerivePbes2(const Algorithm& algorithm, const char* pass, int pass
         if (kdfParameters.length) return DecryptResult::KdfSequenceLengthMismatch;
         if (!PrfDigest(AlgorithmNid(prf), type)) return DecryptResult::UnsupportedPrf;
     }
-    if (!iterations || iterations > std::numeric_limits<unsigned int>::max())
-        return DecryptResult::DecodeError;
+    if (!iterations || iterations > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
+        return DecryptResult::PbeUnsupportedRounds;
     derived.kind = kind;
     derived.keyLength = keyLength;
     derived.ivLength = ivLength;

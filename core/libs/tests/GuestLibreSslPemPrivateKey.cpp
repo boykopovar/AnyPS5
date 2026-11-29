@@ -452,6 +452,26 @@ CWCGSAFlAwQBAgQQCQoLDA0ODxABAgMEBQYHCAQQAQIDBAUGBwgJCgsMDQ4PEA==
 -----END ENCRYPTED PRIVATE KEY-----
 )pem";
 
+constexpr char Pbes2ZeroIterationsKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFwwSAYJKoZIhvcNAQUNMDswGgYJKoZIhvcNAQUMMA0ECAECAwQFBgcIAgEAMB0G
+CWCGSAFlAwQBAgQQCgsMDQ4PEBESExQVFhcYGQQQAAECAwQFBgcICQoLDA0ODw==
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char Pbes2IntOverflowIterationsKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MGAwTAYJKoZIhvcNAQUNMD8wHgYJKoZIhvcNAQUMMBEECAECAwQFBgcIAgUAgAAA
+ADAdBglghkgBZQMEAQIEEAoLDA0ODxAREhMUFRYXGBkEEAABAgMEBQYHCAkKCwwN
+Dg8=
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char Pbes2UintOverflowIterationsKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MGAwTAYJKoZIhvcNAQUNMD8wHgYJKoZIhvcNAQUMMBEECAECAwQFBgcIAgUBAAAA
+ADAdBglghkgBZQMEAQIEEAoLDA0ODxAREhMUFRYXGBkEEAABAgMEBQYHCAkKCwwN
+Dg8=
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
 constexpr char EncryptedUnknownPkcs8Key[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
 MIIBrjBIBgkqhkiG9w0BBQ0wOzAaBgkqhkiG9w0BBQwwDQQIAQIDBAUGBwgCAQEw
 HQYJYIZIAWUDBAECBBAJCgsMDQ4PEAECAwQFBgcIBIIBYKULYgQTOzIdaFjMJhJG
@@ -1019,7 +1039,10 @@ void TestEncryptedPkcs8() {
         {AesMisalignedCiphertextKey, {Error(6, 109), Error(35, 116), Error(35, 117), Error(9, 13)}},
         {DesEmptyCiphertextKey, {Error(6, 109), Error(35, 116), Error(35, 117), Error(9, 13)}},
         {DesMisalignedCiphertextKey, {Error(6, 109), Error(35, 116), Error(35, 117), Error(9, 13)}},
-        {AesBadPaddingCiphertextKey, {Error(6, 100), Error(35, 116), Error(35, 117), Error(9, 13)}}
+        {AesBadPaddingCiphertextKey, {Error(6, 100), Error(35, 116), Error(35, 117), Error(9, 13)}},
+        {Pbes2ZeroIterationsKey, {Error(6, 135), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
+        {Pbes2IntOverflowIterationsKey, {Error(6, 135), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
+        {Pbes2UintOverflowIterationsKey, {Error(6, 135), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}}
     };
     for (const auto& failure : failures) {
         ERR_clear_error_nid_postfix();
