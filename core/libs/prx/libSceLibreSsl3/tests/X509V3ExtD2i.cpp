@@ -104,7 +104,7 @@ constexpr std::uint64_t Error(int reason) {
     return 0x0dfff000u | static_cast<std::uint64_t>(reason);
 }
 
-void RequireQueue(std::initializer_list<int> reasons) {
+void RequireQueue(const std::vector<int>& reasons) {
     for (const int reason : reasons) Require(ERR_get_error_nid_postfix() == Error(reason));
     Require(ERR_get_error_nid_postfix() == 0);
 }
@@ -113,13 +113,15 @@ void DrainErrors() {
     while (ERR_get_error_nid_postfix() != 0) {}
 }
 
+using Bytes = std::vector<unsigned char>;
+
 struct Fixture {
     LibreSslAsn1Object object{};
     Asn1String encoded{};
     LibreSsl3X509Extension extension{};
-    std::vector<unsigned char> der;
+    Bytes der;
 
-    Fixture(int nid, std::initializer_list<unsigned char> bytes) : der(bytes) {
+    Fixture(int nid, Bytes bytes) : der(std::move(bytes)) {
         object.nid = nid;
         encoded.length = static_cast<std::int32_t>(der.size());
         encoded.type = 4;
@@ -129,8 +131,8 @@ struct Fixture {
         extension.value = &encoded;
     }
 
-    Fixture(int nid, const unsigned char* oid, std::int32_t oidLength, std::initializer_list<unsigned char> bytes)
-        : der(bytes) {
+    Fixture(int nid, const unsigned char* oid, std::int32_t oidLength, Bytes bytes)
+        : der(std::move(bytes)) {
         object.nid = nid;
         object.length = oidLength;
         object.data = oid;
@@ -247,7 +249,7 @@ void TestGeneralizedTime() {
     value = static_cast<Asn1String*>(X509V3_EXT_d2i_nid_postfix(&archiveCutoff.extension));
     Require(value != nullptr && value->length == 15 && value->type == 24);
     FreeString(value);
-    for (const auto bytes : std::initializer_list<std::initializer_list<unsigned char>>{
+    for (const Bytes& bytes : std::vector<Bytes>{
              {0x18, 0x0f, '2', '0', '2', '4', '1', '3', '0', '2', '0', '3', '0', '4', '0', '5', 'Z'},
              {0x18, 0x0f, '2', '0', '2', '4', '0', '2', '3', '0', '0', '3', '0', '4', '0', '5', 'Z'},
              {0x18, 0x0f, '2', '0', '2', '4', '0', '2', '0', '3', '2', '4', '0', '4', '0', '5', 'Z'},
@@ -282,7 +284,7 @@ void TestObjects() {
     Require(std::memcmp(object->data, holdInstruction.der.data() + 2, 6) == 0);
     Require(OBJ_obj2nid_nid_postfix(reinterpret_cast<const LibreSslAsn1Object*>(object)) == 1);
     ASN1_OBJECT_free_nid_postfix(reinterpret_cast<Asn1Object_nid_no_patch*>(object));
-    for (const auto bytes : std::initializer_list<std::initializer_list<unsigned char>>{
+    for (const Bytes& bytes : std::vector<Bytes>{
              {0x06, 0x00},
              {0x06, 0x02, 0x80, 0x01},
              {0x06, 0x01, 0x80}}) {
@@ -332,7 +334,7 @@ void TestAuthorityKeyId() {
     Require(id != nullptr && id->keyId == nullptr && id->issuer == nullptr && id->serial == nullptr);
     FreeAuthorityKeyId(id);
     RequireQueue({});
-    for (const auto bytes : std::initializer_list<std::initializer_list<unsigned char>>{
+    for (const Bytes& bytes : std::vector<Bytes>{
              {0x30, 0x08, 0xa1, 0x06, 0x82, 0x02, 'a', 'b', 0xa0, 0x00},
              {0x30, 0x80, 0x80, 0x01, 0x01, 0x00, 0x00},
              {0x30, 0x05, 0xa0, 0x03, 0x04, 0x01, 0x01}}) {
@@ -392,7 +394,7 @@ void TestAuthorityKeyIssuer() {
     Require(allocations.empty());
     RequireQueue({});
 
-    for (const auto bytes : std::initializer_list<std::initializer_list<unsigned char>>{
+    for (const Bytes& bytes : std::vector<Bytes>{
              {0x30, 0x09, 0xa1, 0x07, 0xa2, 0x05, 0x04, 0x03, 'a', '.', 'b'},
              {0x30, 0x0b, 0xa1, 0x09, 0xa2, 0x80, 0x04, 0x03, 'a', '.', 'b', 0x00, 0x00}}) {
         Fixture constructedDns(90, bytes);
@@ -406,8 +408,7 @@ void TestAuthorityKeyIssuer() {
         RequireQueue({});
     }
 
-    const auto checkMalformedConstructed = [](std::initializer_list<unsigned char> bytes,
-                                              std::initializer_list<int> queue) {
+    const auto checkMalformedConstructed = [](const Bytes& bytes, const std::vector<int>& queue) {
         Fixture malformedConstructed(90, bytes);
         Require(X509V3_EXT_d2i_nid_postfix(&malformedConstructed.extension) == nullptr);
         Require(allocations.empty());
@@ -416,7 +417,7 @@ void TestAuthorityKeyIssuer() {
     checkMalformedConstructed({0x30, 0x06, 0xa1, 0x04, 0xa2, 0x02, 0x00, 0x00}, {159, 58, 58, 58});
     checkMalformedConstructed({0x30, 0x04, 0xa1, 0x02, 0xa2, 0x80}, {137, 58, 58, 58});
 
-    for (const auto bytes : std::initializer_list<std::initializer_list<unsigned char>>{
+    for (const Bytes& bytes : std::vector<Bytes>{
              {0x30, 0x02, 0x81, 0x00},
              {0x30, 0x06, 0xa1, 0x04, 0x82, 0x03, 'a', 'b'},
              {0x30, 0x04, 0xa1, 0x02, 0x84, 0x00},
@@ -449,10 +450,10 @@ void TestAuthorityKeyIssuer() {
 
 void TestMalformedAuthorityKeyId() {
     struct Case {
-        std::initializer_list<unsigned char> bytes;
-        std::initializer_list<int> queue;
+        Bytes bytes;
+        std::vector<int> queue;
     };
-    for (const Case& item : std::initializer_list<Case>{
+    for (const Case& item : std::vector<Case>{
              {{0x31, 0x00}, {168, 58}},
              {{0x10, 0x00}, {149}},
              {{0x30, 0x05, 0x80, 0x01}, {155, 58}},
@@ -475,8 +476,6 @@ void TestMalformedAuthorityKeyId() {
     Require(ERR_get_error_nid_postfix() != 0);
     DrainErrors();
 }
-
-using Bytes = std::vector<unsigned char>;
 
 struct MalformedValue {
     Bytes bytes;
@@ -1293,6 +1292,8 @@ void TestAuthorityInfoAccess() {
     const std::vector<MalformedValue> malformed{
         {{}, {102, 58}},
         {FromHex("30"), {102, 58}},
+        {FromHex("30ff01"), {102, 58}},
+        {FromHex("308901000000000000000100"), {102, 58}},
         {FromHex("3100"), {168, 58}},
         {FromHex("0000"), {168, 58}},
         {FromHex("1080"), {102, 58}},
@@ -1677,6 +1678,15 @@ void TestCrlDistPoints() {
         Require(sk_num_nid_postfix(dp->distpoint->name.fullname) == 1);
         RequireString(GeneralNameAt(dp->distpoint->name.fullname, 0, 6)->value, 22, {'t', 'e', 's', 't'});
         FreeCrlDistPoints(points);
+
+        points = DecodeCrlDistPoints(nid, FromHex("30123010a00ea00c868900000000000000000161"));
+        Require(sk_num_nid_postfix(points) == 1);
+        dp = DistPointAt(points, 0);
+        Require(dp->distpoint != nullptr && dp->distpoint->type == 0 && dp->distpoint->dpname == nullptr);
+        Require(dp->reasons == nullptr && dp->crlIssuer == nullptr);
+        Require(sk_num_nid_postfix(dp->distpoint->name.fullname) == 1);
+        RequireString(GeneralNameAt(dp->distpoint->name.fullname, 0, 6)->value, 22, {'a'});
+        FreeCrlDistPoints(points);
         Require(allocations.empty());
     }
 
@@ -1763,6 +1773,8 @@ void TestCrlDistPoints() {
     const std::vector<MalformedValue> malformed{
         {{}, {102, 58}},
         {FromHex("30"), {102, 58}},
+        {FromHex("30ff01"), {102, 58}},
+        {FromHex("308901000000000000000100"), {102, 58}},
         {FromHex("3100"), {168, 58}},
         {FromHex("0000"), {168, 58}},
         {FromHex("1080"), {102, 58}},
@@ -1792,6 +1804,8 @@ void TestCrlDistPoints() {
         {FromHex("30083006a004a0020000"), {159, 58, 58, 58, 58}},
         {FromHex("30083006a004a0028900"), {143, 58, 58, 58, 58, 58}},
         {FromHex("30083006a004a0028205"), {155, 58, 58, 58, 58, 58, 58, 58, 58}},
+        {FromHex("300e300ca00aa00886ff010203040506"), {102, 58, 58, 58, 58, 58, 58, 58, 58}},
+        {FromHex("30123010a00ea00c868901000000000000000161"), {102, 58, 58, 58, 58, 58, 58, 58, 58}},
         {FromHex("30093007a005a003830161"), {156, 58, 58, 58, 58, 58, 58, 58}},
         {FromHex("30053003a00181"), {102, 58, 58, 58, 58, 58}},
         {FromHex("30063004a0028180"), {102, 58, 58, 58, 58, 58}},
