@@ -134,6 +134,31 @@ void GuestAllocator() {
     Require(recorder.otherFrees == recorder.allocs && recorder.selfFrees == 0);
 }
 
+int faceFinalizations = 0;
+
+void APS5_VABI CountFaceFinalization(void*) {
+    ++faceFinalizations;
+}
+
+void ReferenceFace() {
+    GuestLibrary* library = nullptr;
+    Require(FT_Init_FreeType_nid_postfix(&library) == 0);
+    const auto font = FontFixture::BuildFont(3, {});
+    GuestFaceRec* face = nullptr;
+    Require(FT_New_Memory_Face_nid_postfix(library, font.data(), static_cast<std::int64_t>(font.size()), 0, &face) == 0 && face);
+    face->generic.finalizer = CountFaceFinalization;
+    faceFinalizations = 0;
+    const std::uint32_t glyph = FT_Get_Char_Index_nid_postfix(face, 'A');
+    Require(FT_Reference_Face_nid_postfix(face) == 0);
+    Require(FT_Done_Face_nid_postfix(face) == 0);
+    Require(faceFinalizations == 0 && library->faces.size() == 1 && FaceOf(face) && !FaceOf(face)->finalized);
+    Require(FT_Get_Char_Index_nid_postfix(face, 'A') == glyph);
+    Require(FT_Load_Glyph_nid_postfix(face, 1, FT_LOAD_NO_SCALE) == 0 && face->glyph && face->glyph->format != 0);
+    Require(FT_Done_Face_nid_postfix(face) == 0);
+    Require(faceFinalizations == 1 && library->faces.empty());
+    Require(FT_Done_FreeType_nid_postfix(library) == 0 && faceFinalizations == 1);
+}
+
 void NewLibrary() {
     Recorder recorder;
     InitRecorder(recorder);
@@ -498,6 +523,7 @@ void AttachStream(const std::filesystem::path& root) {
 int main() {
     NewLibrary();
     GuestAllocator();
+    ReferenceFace();
     ReferenceLibrary();
     LookupRenderer();
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-freetype-library-object-" + std::to_string(std::random_device{}()));
