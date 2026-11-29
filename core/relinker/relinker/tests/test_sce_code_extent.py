@@ -27,6 +27,9 @@ INVALID = bytes.fromhex("41 41 41 41 41 41 66 66 66 66 2e 0f 1f 84 00 00 00 00 0
 TLS_LOAD = bytes.fromhex("64 48 8b 04 25 00 00 00 00 c3")
 FS_SUBTRACT = bytes.fromhex("64 2d 65 6c 66 2e")
 LATER_FUNCTION = 0x300
+RED_ZONE_LEAF = bytes.fromhex("53 41 56 41 57 48 89 7c 24 f0 48 8b 04 24 48 8b 44 24 08 41 5f 41 5e 5b c3")
+SWITCH = bytes.fromhex("48 8d 0d 15 00 00 00 48 63 04 b9 48 01 c8 ff e0 31 c0 c3 b8 01 00 00 00 c3 90 90 90 f4 ff ff ff f7 ff ff ff")
+OVERLONG = bytes.fromhex("66" * 16 + "90")
 
 
 def fixture(sce_block=True, plt_push_offset=8, gap=0, interpreter_pointer=False, data_pointer=False, gap_entry=False,
@@ -151,12 +154,12 @@ def fixture(sce_block=True, plt_push_offset=8, gap=0, interpreter_pointer=False,
     return image, plt
 
 
-def run(relinker, work, name, built, expected_error=None, target="windows", expected_output=None, absent_bytes=None):
+def run(relinker, work, name, built, expected_error=None, target="windows", expected_output=None, absent_bytes=None, options=()):
     image, plt = built
     source = work / (name + ".elf")
     output = work / (name + ".out")
     source.write_bytes(image)
-    result = subprocess.run([str(relinker), "--skip-sce-module", "--" + target, "--registry", str(source), str(output)],
+    result = subprocess.run([str(relinker), "--skip-sce-module", "--" + target, *options, "--registry", str(source), str(output)],
                             capture_output=True, text=True, timeout=20)
     if expected_error is None:
         assert result.returncode == 0 and output.exists(), (name, result.stdout, result.stderr)
@@ -200,6 +203,23 @@ def lea_fixture(target, gap_bytes):
     image, plt = fixture(early_function=True, gap_bytes=gap_bytes)
     image[FUNCTION:FUNCTION + 8] = lea_function(target) + b"\xc3"
     return image, plt
+
+
+def red_zone_fixture(switch=False, gap_data=False):
+    leaf = FUNCTION + 0x40 if switch else FUNCTION
+    functions = ([(FUNCTION, len(SWITCH))] if switch else []) + ([(EARLY_FUNCTION, FUNCTION_SIZE)] if gap_data else []) + [(leaf, 0x20)]
+    image, plt = fixture(gap=0x80, functions=functions)
+    if switch:
+        image[FUNCTION:FUNCTION + len(SWITCH)] = SWITCH
+    image[leaf:leaf + len(RED_ZONE_LEAF)] = RED_ZONE_LEAF
+    if gap_data:
+        image[EARLY_FUNCTION + 0x20:EARLY_FUNCTION + 0x20 + len(OVERLONG)] = OVERLONG
+    return image, plt
+
+
+def red_zone_framed(functions):
+    return ("Red-zone framing: %d functions, 1 leaf functions keep values below RSP, 1 framed (1 without a frame pointer, "
+            "1 rsp operands moved, 2 in 1 operand stubs; 1 exits)" % functions)
 
 
 def main():
@@ -285,6 +305,9 @@ def main():
                 fixture(sce_block=False, gap_data_then_syscall=True), "Forbidden syscall instruction", target=target)
             run(relinker, work, "gap-callback-syscall-" + target,
                 fixture(sce_block=False, gap_callback_syscall_undecodable=True), "Forbidden syscall instruction", target=target)
+        for name, switch, gap_data in (("data-after-plt", False, False), ("gap-data", False, True), ("jump-table", True, False)):
+            run(relinker, work, "sce-red-zone-" + name, red_zone_fixture(switch, gap_data), options=("--frame-red-zone",),
+                expected_output=red_zone_framed(2 if switch or gap_data else 1))
         run(relinker, work, "sce-tls-rewrite-over-lea-target", entry_overlap_fixture(),
             "TLS rewrite would overwrite an executable entry point (offset 0x304)")
     print("SCE code extent tests passed")

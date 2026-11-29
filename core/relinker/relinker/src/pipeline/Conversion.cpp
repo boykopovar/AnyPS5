@@ -21,6 +21,7 @@
 #include <codegen/IAmd64OnlyConverter.hpp>
 #include <codegen/x86/RedZoneFramer.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
+#include <relinker/analysis/RelativeJumpTables.hpp>
 #include <map>
 #include <codegen/CodegenException.hpp>
 #include <algorithm>
@@ -29,6 +30,7 @@
 #include <string>
 #include <vector>
 #include <relinker/pipeline/Conversion.hpp>
+#include <span>
 #include <sstream>
 #include <bit>
 #include <domain/InputProgress.hpp>
@@ -122,8 +124,16 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
         std::vector<Codegen::RedZoneFunction> functions;
         for (const auto& region : Relinker::UnusedNidFilter::ReadExceptionFunctions(sourceBytes, headers, {}, {})) functions.push_back({region.Begin, region.End});
         if (functions.empty()) throw Domain::RelinkerException("Red-zone framing needs function bounds from the executable's .eh_frame, and it has none");
+        std::vector<std::pair<VirtualAddress, VirtualAddress>> unwindRanges;
+        for (const auto& function : functions) unwindRanges.emplace_back(function.Begin, function.End);
+        std::sort(unwindRanges.begin(), unwindRanges.end());
+        std::vector<Domain::CodeRange> tables;
+        for (const auto& segment : codeSegments)
+            if (segment.Offset <= sourceBytes.size() && segment.FileSize <= sourceBytes.size() - segment.Offset)
+                for (const auto& table : Relinker::FindRelativeJumpTables(std::span<const std::uint8_t>(sourceBytes).subspan(segment.Offset, segment.FileSize), segment.MappedAddress, unwindRanges))
+                    tables.push_back({table.Begin, table.End});
         Codegen::RedZoneFrameReport report;
-        auto framed = Codegen::FrameRedZoneFunctions(sourceBytes, codeSegments, functions, trampolines, report, displacements);
+        auto framed = Codegen::FrameRedZoneFunctions(sourceBytes, codeSegments, functions, trampolines, report, displacements, tables);
         for (const auto& moved : displacements) {
             if (moved.Offset > sourceBytes.size() || moved.Bytes.size() > sourceBytes.size() - moved.Offset)
                 throw Domain::RelinkerException("Red-zone displacement exceeds source image", moved.Offset);
