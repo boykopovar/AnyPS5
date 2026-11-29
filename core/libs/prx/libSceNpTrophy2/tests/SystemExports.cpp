@@ -88,17 +88,29 @@ void testSystemContextAndCallbacks() {
 void testSystemIconUriBuilders() {
     TestNpCommId empty{};
     TestNpCommId comm{{'N', 'P', 'W', 'R', '1', '2', '3', '4', '5'}, '\0', 7, '\0'};
+    TestNpCommId maxComm{{'N', 'P', 'W', 'R', '1', '2', '3', '4', '5'}, '\0', 99, '\0'};
+    TestNpCommId badComm100{{'N', 'P', 'W', 'R', '1', '2', '3', '4', '5'}, '\0', 100, '\0'};
+    TestNpCommId badCommMax{{'N', 'P', 'W', 'R', '1', '2', '3', '4', '5'}, '\0', 255, '\0'};
     char buf[128];
 
     std::memset(buf, 0xA5, sizeof(buf));
     require(sceNpTrophy2SystemBuildTitleIconUri(nullptr, buf, sizeof(buf)) == kErrInvalidArgument, "BuildTitleIconUri null comm");
     require(sceNpTrophy2SystemBuildTitleIconUri(&empty, buf, sizeof(buf)) == kErrInvalidArgument, "BuildTitleIconUri empty comm");
+    require(sceNpTrophy2SystemBuildTitleIconUri(&badComm100, buf, sizeof(buf)) == kErrInvalidArgument, "BuildTitleIconUri num 100");
+    require(static_cast<unsigned char>(buf[0]) == 0xA5, "BuildTitleIconUri num 100 leaves buf untouched");
+    require(sceNpTrophy2SystemBuildTitleIconUri(&badCommMax, buf, sizeof(buf)) == kErrInvalidArgument, "BuildTitleIconUri num 255");
+    require(static_cast<unsigned char>(buf[0]) == 0xA5, "BuildTitleIconUri num 255 leaves buf untouched");
     require(sceNpTrophy2SystemBuildTitleIconUri(&comm, nullptr, sizeof(buf)) == kErrBufferTooSmall, "BuildTitleIconUri null buf");
     require(sceNpTrophy2SystemBuildTitleIconUri(&comm, buf, 34) == kErrBufferTooSmall, "BuildTitleIconUri small buf");
     require(sceNpTrophy2SystemBuildTitleIconUri(&comm, buf, sizeof(buf)) == SCE_NP_TROPHY2_OK, "BuildTitleIconUri valid");
     require(std::strcmp(buf, "trp2://localfile/NPWR12345_07/icon") == 0, "BuildTitleIconUri text");
+    std::memset(buf, 0xA5, sizeof(buf));
+    require(sceNpTrophy2SystemBuildTitleIconUri(&maxComm, buf, sizeof(buf)) == SCE_NP_TROPHY2_OK, "BuildTitleIconUri num 99");
+    require(std::strcmp(buf, "trp2://localfile/NPWR12345_99/icon") == 0, "BuildTitleIconUri num 99 text");
 
     std::memset(buf, 0xA5, sizeof(buf));
+    require(sceNpTrophy2SystemBuildGroupIconUri(&badComm100, 1, buf, sizeof(buf)) == kErrInvalidArgument, "BuildGroupIconUri num 100");
+    require(static_cast<unsigned char>(buf[0]) == 0xA5, "BuildGroupIconUri num 100 leaves buf untouched");
     require(sceNpTrophy2SystemBuildGroupIconUri(&comm, std::numeric_limits<int>::min(), buf, sizeof(buf)) == kErrInvalidGroupId, "BuildGroupIconUri INT_MIN");
     require(sceNpTrophy2SystemBuildGroupIconUri(&comm, -2, buf, sizeof(buf)) == kErrInvalidGroupId, "BuildGroupIconUri -2");
     require(sceNpTrophy2SystemBuildGroupIconUri(&comm, 0, buf, sizeof(buf)) == kErrInvalidGroupId, "BuildGroupIconUri 0");
@@ -114,18 +126,24 @@ void testSystemIconUriBuilders() {
     require(std::strcmp(buf, "trp2://localfile/NPWR12345_07/trophyGroups/50/icon") == 0, "BuildGroupIconUri 50 text");
 
     std::memset(buf, 0xA5, sizeof(buf));
+    require(sceNpTrophy2SystemBuildTrophyIconUri(&badComm100, 0, buf, sizeof(buf)) == kErrInvalidArgument, "BuildTrophyIconUri num 100");
+    require(static_cast<unsigned char>(buf[0]) == 0xA5, "BuildTrophyIconUri num 100 leaves buf untouched");
     require(sceNpTrophy2SystemBuildTrophyIconUri(&comm, -1, buf, sizeof(buf)) == kErrInvalidTrophyId, "BuildTrophyIconUri -1");
     require(sceNpTrophy2SystemBuildTrophyIconUri(&comm, 1000, buf, sizeof(buf)) == kErrInvalidTrophyId, "BuildTrophyIconUri 1000");
     require(sceNpTrophy2SystemBuildTrophyIconUri(&comm, 999, buf, sizeof(buf)) == SCE_NP_TROPHY2_OK, "BuildTrophyIconUri 999");
     require(std::strcmp(buf, "trp2://localfile/NPWR12345_07/trophies/999/icon") == 0, "BuildTrophyIconUri 999 text");
 
     std::memset(buf, 0xA5, sizeof(buf));
+    require(sceNpTrophy2SystemBuildRewardIconUri(&badComm100, 0, buf, sizeof(buf)) == kErrInvalidArgument, "BuildRewardIconUri num 100");
+    require(static_cast<unsigned char>(buf[0]) == 0xA5, "BuildRewardIconUri num 100 leaves buf untouched");
     require(sceNpTrophy2SystemBuildRewardIconUri(&comm, -1, buf, sizeof(buf)) == kErrInvalidTrophyId, "BuildRewardIconUri -1");
     require(sceNpTrophy2SystemBuildRewardIconUri(&comm, 1000, buf, sizeof(buf)) == kErrInvalidTrophyId, "BuildRewardIconUri 1000");
     require(sceNpTrophy2SystemBuildRewardIconUri(&comm, 12, buf, sizeof(buf)) == SCE_NP_TROPHY2_OK, "BuildRewardIconUri 12");
     require(std::strcmp(buf, "trp2://localfile/NPWR12345_07/rewards/12/icon") == 0, "BuildRewardIconUri 12 text");
 
     std::memset(buf, 0xA5, sizeof(buf));
+    require(sceNpTrophy2SystemBuildBgImageIconUri(&badComm100, 0, buf, sizeof(buf)) == kErrInvalidArgument, "BuildBgImageIconUri num 100");
+    require(static_cast<unsigned char>(buf[0]) == 0xA5, "BuildBgImageIconUri num 100 leaves buf untouched");
     require(sceNpTrophy2SystemBuildBgImageIconUri(&comm, -1, buf, sizeof(buf)) == kErrInvalidTrophyId, "BuildBgImageIconUri -1");
     require(sceNpTrophy2SystemBuildBgImageIconUri(&comm, 1000, buf, sizeof(buf)) == kErrInvalidTrophyId, "BuildBgImageIconUri 1000");
     require(sceNpTrophy2SystemBuildBgImageIconUri(&comm, 3, buf, sizeof(buf)) == SCE_NP_TROPHY2_OK, "BuildBgImageIconUri 3");
