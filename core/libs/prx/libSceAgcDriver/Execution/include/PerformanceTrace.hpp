@@ -40,6 +40,34 @@ namespace AgcDriver {
 
 class VulkanDevice;
 
+enum class TransferReason : std::size_t {
+    BufferUpload,
+    InputMirror,
+    ResidentMirror,
+    ResidentMirrorReadback,
+    StagingCopyIn,
+    StagingCopyBack,
+    BufferWriteBack,
+    StorageImageWriteBack,
+    DetileUpload,
+    HostImportBound,
+};
+
+inline constexpr std::array<std::string_view, 10> TransferReasonNames{
+    "buffer_upload", "input_mirror", "resident_mirror", "resident_mirror_readback", "staging_copy_in",
+    "staging_copy_back", "buffer_write_back", "storage_image_write_back", "detile_upload", "host_import_bound",
+};
+
+static_assert(TransferReasonNames.size() == static_cast<std::size_t>(TransferReason::HostImportBound) + 1);
+
+using TransferBytes = std::array<std::uint64_t, TransferReasonNames.size()>;
+
+inline TransferBytes TransferBytesSince(const TransferBytes& now, const TransferBytes& before) {
+    TransferBytes result{};
+    for (std::size_t index = 0; index < result.size(); ++index) result[index] = now[index] - before[index];
+    return result;
+}
+
 class TraceWindow {
 public:
     using Clock = std::chrono::steady_clock;
@@ -344,6 +372,7 @@ struct TraceSummary {
     std::uint64_t firstPresent = 0;
     double gpuBusyMs = 0;
     std::uint64_t ownedDrawUnbound = 0;
+    std::optional<TransferBytes> transferBytes;
     std::string trace;
     std::optional<std::pair<double, double>> interval;
     std::optional<TraceHost> host;
@@ -786,6 +815,23 @@ public:
             output += ':' + std::to_string(value);
         }
         output += '}';
+        if (summary.transferBytes) {
+            const auto& bytes = *summary.transferBytes;
+            std::uint64_t total = 0;
+            for (const auto value : bytes) total += value;
+            const auto emitTransfers = [&](const char* field, const auto& format) {
+                output += ",\"";
+                output += field;
+                output += "\":{";
+                for (std::size_t index = 0; index < bytes.size(); ++index) {
+                    AppendString(output, TransferReasonNames[index]);
+                    output += ':' + format(bytes[index]) + ',';
+                }
+                output += "\"total\":" + format(total) + '}';
+            };
+            emitTransfers("transfer_bytes", [](std::uint64_t value) { return std::to_string(value); });
+            emitTransfers("transfer_bytes_per_present", [&](std::uint64_t value) { return number(static_cast<double>(value) * perPresent); });
+        }
         output += ",\"trace_dropped\":";
         output += dropped ? "true" : "false";
         if (!droppedList.empty()) {
@@ -955,6 +1001,12 @@ public:
     static void CountOwnedDraw(const char* scope, std::uint64_t amount = 1);
     static std::uint64_t OwnedDrawUnbound();
 
+    static void Transferred(TransferReason reason, std::uint64_t bytes) {
+        if (bytes != 0 && Recording()) AddTransferred(reason, bytes);
+    }
+
+    static TransferBytes TransferredBytes();
+
     static void SetOverlayTotals(bool on);
     static bool OverlayTotals();
     static std::optional<std::vector<TraceThreadTotals>> ThreadTotals();
@@ -966,12 +1018,14 @@ private:
     friend void ::AgcDriverTraceCount_nid_postfix(const char* scope);
 
     static TraceThread* bindNamed();
+    static void AddTransferred(TransferReason reason, std::uint64_t bytes);
 
     static void OpenInterval(std::chrono::steady_clock::time_point now, std::uint64_t present);
     static void FlushInterval(std::chrono::steady_clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
 
     static std::atomic<bool> recording;
     static std::atomic<std::uint64_t> ownedDrawUnbound;
+    static std::array<std::atomic<std::uint64_t>, TransferReasonNames.size()> transferred;
     static std::atomic<bool> buffering;
     inline static std::atomic<std::uint64_t> presentCount{0};
     static thread_local TraceThread* local;

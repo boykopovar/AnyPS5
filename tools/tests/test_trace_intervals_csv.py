@@ -29,6 +29,17 @@ class IntervalCsvTests(unittest.TestCase):
         self.assertEqual(float(rows[1]["start_s"]), 30.0)
         self.assertEqual(rows[1]["interval"], "2")
 
+    def test_transfer_bytes_are_exported_per_present(self):
+        first = interval_line(0.0, 30.0, 20.0, 5.0, transfer_bytes={"staging_copy_in": 1800 * 1024 * 1024, "detile_upload": 900 * 1024 * 1024, "total": 2700 * 1024 * 1024})
+        second = interval_line(30.0, 60.0, 20.0, 5.0)
+        rows = list(csv.DictReader(io.StringIO(trace_intervals_csv.render(trace_digest.digest_intervals([first, second])), newline="")))
+        self.assertEqual(float(rows[0]["transfer_mib_per_present"]), 1.5)
+        self.assertEqual(float(rows[0]["staging_copy_in_mib_per_present"]), 1.0)
+        self.assertEqual(float(rows[0]["detile_upload_mib_per_present"]), 0.5)
+        self.assertEqual(float(rows[0]["host_import_bound_mib_per_present"]), 0.0)
+        self.assertEqual(rows[1]["transfer_mib_per_present"], "")
+        self.assertEqual(rows[1]["staging_copy_in_mib_per_present"], "")
+
     def test_text_quoting_and_absent_maps_round_trip(self):
         name = 'phase, "界"\r\nnext'
         first = interval_line(0.0, 30.0, 20.0, 5.0, top_phases_ms_per_frame={name: 7.5}, worker_busy_pct={name: 120.0})
