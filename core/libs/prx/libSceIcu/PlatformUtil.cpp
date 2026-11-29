@@ -96,28 +96,6 @@ std::int32_t CompareNames(const char* left, const char* right, bool ebcdic) {
     }
 }
 
-std::uint8_t* Convert(std::uint8_t* destination, const std::uint8_t* source, std::int32_t count, bool toEbcdic) {
-    Require(source);
-    auto* result = destination;
-    if (count == -1) {
-        const auto length = std::strlen(reinterpret_cast<const char*>(source));
-        count = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(length + 1));
-    }
-    while (*source && count > 0) {
-        auto value = toEbcdic ? EbcdicFromAscii[*source++] : AsciiFromEbcdic[*source++];
-        if (toEbcdic && !value) value = 0x6f;
-        *Require(destination) = value;
-        ++destination;
-        --count;
-    }
-    while (count > 0) {
-        *Require(destination) = 0;
-        ++destination;
-        --count;
-    }
-    return result;
-}
-
 void APS5_VABI PrintError_nid_no_patch(const Icu::UDataSwapper* swapper, const char* format, ...) {
     if (!swapper->printError) return;
     Icu::TraceArguments arguments;
@@ -247,50 +225,8 @@ void APS5_VABI uprv_sortArray_nid_postfix(void* array, std::int32_t count, std::
     else InsertionSort(static_cast<char*>(array), count, width, compare, context, temporary);
 }
 
-std::int8_t APS5_VABI uprv_isASCIILetter_nid_postfix(char value) {
-    return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z');
-}
-
 std::int32_t APS5_VABI uprv_compareASCIIPropertyNames_nid_postfix(const char* left, const char* right) {
     return CompareNames(left, right, false);
-}
-
-std::int32_t APS5_VABI uprv_compareEBCDICPropertyNames_nid_postfix(const char* left, const char* right) {
-    return CompareNames(left, right, true);
-}
-
-std::int32_t APS5_VABI uprv_compareInvEbcdicAsAscii_nid_postfix(const char* left, const char* right) {
-    Require(left);
-    Require(right);
-    for (;;) {
-        const auto first = static_cast<std::uint8_t>(*left++);
-        const auto second = static_cast<std::uint8_t>(*right++);
-        if (first != second) {
-            const auto mappedFirst = AsciiFromEbcdic[first];
-            const auto mappedSecond = AsciiFromEbcdic[second];
-            const int firstOrder = !first ? 0 : mappedFirst && Invariant(mappedFirst) ? mappedFirst : -static_cast<int>(first);
-            const int secondOrder = !second ? 0 : mappedSecond && Invariant(mappedSecond) ? mappedSecond : -static_cast<int>(second);
-            return firstOrder - secondOrder;
-        }
-        if (!first) return 0;
-    }
-}
-
-char APS5_VABI uprv_ebcdicToAscii_nid_postfix(char value) {
-    return static_cast<char>(AsciiFromEbcdic[static_cast<std::uint8_t>(value)]);
-}
-
-char APS5_VABI uprv_ebcdicToLowercaseAscii_nid_postfix(char value) {
-    const auto byte = static_cast<std::uint8_t>(value);
-    return byte == 0xe0 ? '|' : static_cast<char>(Lower(AsciiFromEbcdic[byte]));
-}
-
-std::uint8_t* APS5_VABI uprv_aestrncpy_nid_postfix(std::uint8_t* destination, const std::uint8_t* source, std::int32_t count) {
-    return Convert(destination, source, count, false);
-}
-
-std::uint8_t* APS5_VABI uprv_eastrncpy_nid_postfix(std::uint8_t* destination, const std::uint8_t* source, std::int32_t count) {
-    return Convert(destination, source, count, true);
 }
 
 std::int32_t APS5_VABI uprv_ebcdicFromAscii_nid_postfix(const Icu::UDataSwapper* swapper, const void* input, std::int32_t length, void* output, std::int32_t* status) {

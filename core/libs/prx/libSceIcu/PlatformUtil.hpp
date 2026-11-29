@@ -41,14 +41,7 @@ static_assert(offsetof(UDataSwapper, printErrorContext) == 88);
 extern "C" {
 std::int32_t APS5_VABI uprv_stableBinarySearch_nid_postfix(char*, std::int32_t, void*, std::int32_t, Icu::ArrayComparator, const void*);
 void APS5_VABI uprv_sortArray_nid_postfix(void*, std::int32_t, std::int32_t, Icu::ArrayComparator, const void*, std::int8_t, std::int32_t*);
-std::int8_t APS5_VABI uprv_isASCIILetter_nid_postfix(char);
 std::int32_t APS5_VABI uprv_compareASCIIPropertyNames_nid_postfix(const char*, const char*);
-std::int32_t APS5_VABI uprv_compareEBCDICPropertyNames_nid_postfix(const char*, const char*);
-std::int32_t APS5_VABI uprv_compareInvEbcdicAsAscii_nid_postfix(const char*, const char*);
-char APS5_VABI uprv_ebcdicToAscii_nid_postfix(char);
-char APS5_VABI uprv_ebcdicToLowercaseAscii_nid_postfix(char);
-std::uint8_t* APS5_VABI uprv_aestrncpy_nid_postfix(std::uint8_t*, const std::uint8_t*, std::int32_t);
-std::uint8_t* APS5_VABI uprv_eastrncpy_nid_postfix(std::uint8_t*, const std::uint8_t*, std::int32_t);
 std::int32_t APS5_VABI uprv_ebcdicFromAscii_nid_postfix(const Icu::UDataSwapper*, const void*, std::int32_t, void*, std::int32_t*);
 std::int32_t APS5_VABI uprv_itou_nid_postfix(char16_t*, std::int32_t, std::uint32_t, std::uint32_t, std::int32_t);
 std::int8_t APS5_VABI uprv_pathIsAbsolute_nid_postfix(const char*);
