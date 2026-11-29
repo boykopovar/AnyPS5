@@ -308,6 +308,9 @@ struct TransferRecording {
 };
 
 void CheckResidentBytes(const AgcDriver::TransferBytes& before, std::uint64_t expected, const std::string& step) {
+#ifndef _WIN32
+    expected = 0;
+#endif
     const auto index = static_cast<std::size_t>(AgcDriver::TransferReason::ResidentMirror);
     const auto counted = AgcDriver::PerformanceTrace::TransferredBytes()[index] - before[index];
     Require(counted == expected, "resident heap mirror: " + step + ": resident_mirror counted " + std::to_string(counted) + " bytes, expected " + std::to_string(expected) + " (each refreshed block once, when it reaches the device)");

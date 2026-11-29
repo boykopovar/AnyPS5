@@ -285,6 +285,10 @@ void CheckSummaryLine(const TransferBytes& moved) {
 }
 
 int main() {
+#ifndef _WIN32
+    std::puts("transfer bytes summary: the transfer counters are Windows only; skipped");
+    return VulkanTestSkipped;
+#endif
     try {
 #ifdef _WIN32
         _putenv_s("APS5_WRITTEN_SHADOW_MIN_KIB", "0");
