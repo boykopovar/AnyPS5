@@ -2743,6 +2743,45 @@ void recordCaptureBarrier(const Context& context, VkCommandBuffer commands) {
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
 }
 
+const std::string& postDrawArm() {
+    static const std::string path = [] {
+        const char* value = std::getenv("APS5_POST_DRAW_ARM");
+        return value ? std::string(value) : std::string{};
+    }();
+    return path;
+}
+
+unsigned reservePostDraw() {
+    const auto& arm = postDrawArm();
+    if (arm.empty()) return 0;
+    static const unsigned budget = [] {
+        unsigned count = 0;
+        const char* value = std::getenv("APS5_POST_DRAW_COUNT");
+        if (!value) return 1u;
+        const auto end = value + std::strlen(value);
+        const auto parsed = std::from_chars(value, end, count);
+        return parsed.ec == std::errc{} && parsed.ptr == end && count <= 32 ? count : 0u;
+    }();
+    static std::atomic<unsigned> taken{0};
+    unsigned index = taken.load(std::memory_order_relaxed);
+    if (index >= budget) return 0;
+    if (index == 0) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(arm, error)) return 0;
+    }
+    do {
+        if (index >= budget) return 0;
+    } while (!taken.compare_exchange_weak(index, index + 1, std::memory_order_relaxed));
+    return index + 1;
+}
+
+struct PostDrawProbe {
+    unsigned ordinal = 0;
+    std::shared_ptr<Buffer> raw;
+    std::optional<Pm4::DrawArguments> cpuRecord;
+    MeshArgumentRules rules{};
+};
+
 std::shared_ptr<Buffer> meshArgumentBuffer(const Context& context, std::span<const std::uint32_t> restartTable) {
     const auto tableBytes = restartTable.empty() ? 0u : sizeof(std::uint32_t) * (restartTable.size() + 1u);
     auto arguments = std::make_shared<Buffer>(context, ShaderRecompiler::MeshArgumentBytes + tableBytes, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
@@ -2763,19 +2802,31 @@ std::shared_ptr<Buffer> directMeshArguments(const Context& context, const Pm4::D
     return arguments;
 }
 
-std::shared_ptr<Buffer> recordMeshArguments(const Context& context, VkCommandBuffer commands, Recorder* recorder, bool recorded, const State& state, const Pm4::DrawParameters& draw, const IndirectRecord& indirect, const std::function<void(std::uint32_t)>& countBarrier, std::span<const std::uint32_t> restartTable) {
+std::shared_ptr<Buffer> recordMeshArguments(const Context& context, VkCommandBuffer commands, Recorder* recorder, bool recorded, const State& state, const Pm4::DrawParameters& draw, const IndirectRecord& indirect, const std::function<void(std::uint32_t)>& countBarrier, std::span<const std::uint32_t> restartTable, PostDrawProbe& probe) {
     const auto* args = indirect.args;
     const auto rules = MeshArgumentRulesFor(context, *state.stages.mesh, draw);
     auto arguments = meshArgumentBuffer(context, restartTable);
+    if (probe.ordinal) probe.rules = rules;
     if (indirect.path == IndirectDrawPath::Gpu && recorder != nullptr && indirect.argumentImport->address != 0) {
         const std::array<std::uint32_t, 8> words{rules.indexCount, rules.inputSize, rules.step, rules.primitivesPerGroup, rules.maxGroups, rules.maxInstances, rules.maxTotal, rules.firstIgnored};
         if (recorder->RecordMeshArguments(commands, indirect.argumentImport->address + (args->arguments - indirect.argumentImport->base), arguments->DeviceAddress(), words)) {
+            if (probe.ordinal) {
+                probe.raw = std::make_shared<Buffer>(context, args->recordBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+                RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                CopyBuffer(context, commands, indirect.argumentImport->buffer, HostImportOffset(*indirect.argumentImport, args->arguments),
+                           probe.raw->Handle(), 0, args->recordBytes);
+                RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+                if (recorded) recorder->Keep(probe.raw);
+            }
             countBarrier(2);
             if (recorded) recorder->NotePendingRead(args->arguments, static_cast<std::size_t>(args->RangeBytes()), Recorder::ReadKind::Indirect);
             return arguments;
         }
     }
     const auto record = !indirect.records.empty() ? indirect.records.front() : Pm4::ReadDrawArguments(*args, 0);
+    if (probe.ordinal) probe.cpuRecord = record;
     const auto resolved = ResolveMeshArguments(record, rules);
     std::memcpy(arguments->Bytes().data(), &resolved, sizeof(resolved));
     return arguments;
@@ -3161,13 +3212,14 @@ struct TargetBinding;
 void capturePostDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw,
                      std::span<const CompiledShader> shaders, const DrawTraceContext* trace,
                      std::span<const std::shared_ptr<StorageTexture>> targets,
-                     std::span<const TargetBinding> bindings = {});
+                     const PostDrawProbe& probe, const std::shared_ptr<Buffer>& meshArguments, std::span<const TargetBinding> bindings = {});
 
 void recordDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawOutcome& outcome, DrawTimer& timer, double& ownWaitedMs, const DrawTraceContext* trace = nullptr) {
     std::uint32_t subdraw = 0;
     auto* recorder = record.recorder;
     auto& resources = *record.resources;
     const auto* args = record.indirect != nullptr ? record.indirect->args : nullptr;
+    PostDrawProbe probe{record.targets.empty() ? 0u : reservePostDraw()};
     const bool gpuIndirect = args != nullptr && record.indirect->path == IndirectDrawPath::Gpu;
     using CommandClass = Recorder::CommandClass;
     const auto countBarrier = [&](std::uint32_t count) { Recorder::CountBarriers(CommandClass::Draw, count); };
@@ -3343,7 +3395,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             meshArguments = state.tessellationCapture->header;
             argumentBuffer = meshArguments->Handle();
         } else if (meshIndirect) {
-            meshArguments = recordMeshArguments(context, cb, recorder, true, state, draw, *record.indirect, countBarrier, inputs.restartTable);
+            meshArguments = recordMeshArguments(context, cb, recorder, true, state, draw, *record.indirect, countBarrier, inputs.restartTable, probe);
             argumentBuffer = meshArguments->Handle();
         } else if (gpuIndirect) {
             rewritten = recordIndirectArguments(context, cb, recorder, true, *record.indirect, scratch, argumentSnapshot, argumentBuffer, argumentOffset, countBarrier);
@@ -3479,7 +3531,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         if (timer.profile) ownWaitedMs += Recorder::ThreadWaitedMs() - ownBefore;
         timer.phase(PhaseSync);
     }
-    capturePostDraw(context, state, draw, shaders, trace, record.targets);
+    capturePostDraw(context, state, draw, shaders, trace, record.targets, probe, meshArguments);
 }
 
 // The state with the outputs the pixel shader lacks masked: Vulkan leaves attachments a pixel
@@ -3557,39 +3609,14 @@ struct TargetBinding {
     std::unique_ptr<Buffer> dump;
 };
 
-const std::string& postDrawArm() {
-    static const std::string path = [] {
-        const char* value = std::getenv("APS5_POST_DRAW_ARM");
-        return value ? std::string(value) : std::string{};
-    }();
-    return path;
-}
-
 void capturePostDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw,
                      std::span<const CompiledShader> shaders, const DrawTraceContext* trace,
                      std::span<const std::shared_ptr<StorageTexture>> targets,
-                     std::span<const TargetBinding> bindings) {
-    const auto& arm = postDrawArm();
-    if (arm.empty() || targets.empty()) return;
-    static const unsigned budget = [] {
-        unsigned count = 0;
-        const char* value = std::getenv("APS5_POST_DRAW_COUNT");
-        if (!value) return 1u;
-        const auto end = value + std::strlen(value);
-        const auto parsed = std::from_chars(value, end, count);
-        return parsed.ec == std::errc{} && parsed.ptr == end && count <= 32 ? count : 0u;
-    }();
-    static std::atomic<unsigned> taken{0};
-    unsigned index = taken.load(std::memory_order_relaxed);
-    if (index >= budget) return;
-    if (index == 0) {
-        std::error_code error;
-        if (!std::filesystem::is_regular_file(arm, error)) return;
-    }
-    do {
-        if (index >= budget) return;
-    } while (!taken.compare_exchange_weak(index, index + 1, std::memory_order_relaxed));
-    const auto filename = arm + ".draw-" + std::to_string(index + 1) + ".txt";
+                     const PostDrawProbe& probe, const std::shared_ptr<Buffer>& meshArguments, std::span<const TargetBinding> bindings) {
+    if (targets.empty()) return;
+    const auto ordinal = probe.ordinal;
+    if (!ordinal) return;
+    const auto filename = postDrawArm() + ".draw-" + std::to_string(ordinal) + ".txt";
     std::unique_ptr<std::FILE, decltype(&std::fclose)> output(std::fopen(filename.c_str(), "wx"), std::fclose);
     if (!output) {
         std::fprintf(stderr, "[post-draw] could not create %s\n", filename.c_str());
@@ -3597,12 +3624,59 @@ void capturePostDraw(const Context& context, const State& state, const Pm4::Draw
     }
     auto* file = output.get();
     const DrawTraceContext identity = trace ? *trace : DrawTraceContext{};
-    std::fprintf(file, "draw=%u submission=%llu queue=%u offset=%zu token=%llu indices=%u instances=%u indirect=%d\n",
-                 index + 1, static_cast<unsigned long long>(identity.submission), identity.queue, identity.offset, static_cast<unsigned long long>(identity.token),
-                 draw.indexCount, draw.instanceCount, int(draw.indirect.has_value()));
+    std::fprintf(file, "draw=%u submission=%llu queue=%u offset=%zu token=%llu %s=%u %s=%u indirect=%d\n",
+                 ordinal, static_cast<unsigned long long>(identity.submission), identity.queue, identity.offset, static_cast<unsigned long long>(identity.token),
+                 draw.indirect ? "packetIndices" : "indices", draw.indexCount,
+                 draw.indirect ? "packetInstances" : "instances", draw.instanceCount, int(draw.indirect.has_value()));
     for (const auto& shader : shaders)
         if (shader.program) std::fprintf(file, "stage=%u variant=%llx\n", unsigned(shader.stage), static_cast<unsigned long long>(shader.program->variantId));
+    const auto& vp = state.viewport;
+    std::fprintf(file, "raster topology=%u discard=%d cull=%u frontFace=%u polygon=%u depthTest=%d depthWrite=%d depthCompare=%u stencil=%d render=%ux%ux%u\n",
+                 unsigned(state.topology), int(state.rasterizerDiscard), state.cullMode, unsigned(state.frontFace), unsigned(state.polygonMode),
+                 int(state.depthTest), int(state.depthWrite), unsigned(state.depthCompare), int(state.stencilTest),
+                 state.renderExtent.width, state.renderExtent.height, state.renderLayers);
+    std::fprintf(file, "viewport=%g,%g,%g,%g depth=%g,%g scissor=%d,%d,%u,%u extraViewports=%zu viewportScissors=%zu\n",
+                 vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth, state.scissor.offset.x, state.scissor.offset.y,
+                 state.scissor.extent.width, state.scissor.extent.height, state.extraViewports.size(), state.viewportScissors.size());
     bool synced = false;
+    if (draw.indirect && meshArguments && (probe.raw || probe.cpuRecord)) {
+        if (context.recorder) context.recorder->Sync();
+        synced = true;
+        const auto& args = *draw.indirect;
+        MeshArguments consumed;
+        std::memcpy(&consumed, meshArguments->Bytes().data(), sizeof(consumed));
+        std::fprintf(file, "vkCmdDrawMeshTasksIndirectEXT drawCount=1 bufferOffset=0 groupCountX=%u groupCountY=%u groupCountZ=%u resolvedIndexCount=%u firstIndex=%u\n",
+                     consumed.groups, consumed.instances, consumed.layers, consumed.indexCount, consumed.firstIndex);
+        const auto& rules = probe.rules;
+        std::fprintf(file, "meshRule indexCount=%u inputSize=%u step=%u primitivesPerGroup=%u maxGroups=%u maxInstances=%u maxTotal=%u firstIgnored=%u\n",
+                     rules.indexCount, rules.inputSize, rules.step, rules.primitivesPerGroup, rules.maxGroups, rules.maxInstances, rules.maxTotal, rules.firstIgnored);
+        std::fprintf(file, "sourceAddress=%llx packetMaxRecords=%u stride=%u recordBytes=%u countIndirect=%d countAddress=%llx vertexRule=%u vertexConstant=%u instanceRule=%u instanceConstant=%u\n",
+                     static_cast<unsigned long long>(args.arguments), args.count, args.stride, args.recordBytes, int(args.countIndirect), static_cast<unsigned long long>(args.countAddress),
+                     unsigned(args.vertexRule), args.vertexConstant, unsigned(args.instanceRule), args.instanceConstant);
+        auto original = probe.cpuRecord;
+        if (probe.raw) {
+            std::array<std::uint32_t, 5> words{};
+            std::memcpy(words.data(), probe.raw->Bytes().data(), args.recordBytes);
+            original = Pm4::DrawArguments{words[0], words[1], words[2], args.recordBytes == 20 ? words[3] : 0u, words[args.recordBytes / 4 - 1]};
+        }
+        const auto print = [&](const char* origin, const Pm4::DrawArguments& rec) {
+            std::fprintf(file, "%s count=%u instances=%u firstVertexOrIndex=%u vertexOffset=%d firstInstance=%u\n",
+                         origin, rec.count, rec.instances, rec.firstVertexOrIndex, static_cast<std::int32_t>(rec.vertexOffset), rec.firstInstance);
+        };
+        if (original) print(probe.raw ? "resolverGpuInput[0]" : "resolverCpuInput[0]", *original);
+        try {
+            const auto mirror = Pm4::ReadDrawArgumentsUnsynced(args, 0);
+            print("postSyncGuestMirror[0]", mirror);
+            if (original) {
+                const bool same = original->count == mirror.count && original->instances == mirror.instances &&
+                    original->firstVertexOrIndex == mirror.firstVertexOrIndex && original->vertexOffset == mirror.vertexOffset &&
+                    original->firstInstance == mirror.firstInstance;
+                std::fprintf(file, "sourceEqualsPostSyncMirror=%d\n", int(same));
+            }
+        } catch (const std::exception&) {
+            std::fputs("postSyncGuestMirror[0] unavailable\n", file);
+        }
+    }
     for (std::size_t i = 0; i < targets.size(); ++i) {
         const auto& color = state.colors[i];
         const auto& texture = targets[i];
@@ -4985,6 +5059,7 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
         report(outcome.waited ? (outcome.reason == SyncLease ? " recorded then waited (lease)" : " recorded then waited (copied writes)") : completion ? " recorded with completion" : " recorded");
         return;
     }
+    PostDrawProbe probe{targets.empty() ? 0u : reservePostDraw()};
     if (prepared.passAttachments) attachmentMemo().valid = false;
     const bool gpuIndirect = args != nullptr && indirect.path == IndirectDrawPath::Gpu;
     const auto touches = [&](std::uint64_t begin, std::uint64_t end) {
@@ -5060,7 +5135,7 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
         meshArguments = state.tessellationCapture->header;
         argumentBuffer = meshArguments->Handle();
     } else if (state.stages.mesh && args != nullptr) {
-        meshArguments = recordMeshArguments(context, commands, recorder, recorded, state, draw, indirect, countBarrier, inputs.restartTable);
+        meshArguments = recordMeshArguments(context, commands, recorder, recorded, state, draw, indirect, countBarrier, inputs.restartTable, probe);
         argumentBuffer = meshArguments->Handle();
     } else if (!inputs.restartTable.empty()) {
         meshArguments = directMeshArguments(context, draw, inputs.restartTable);
@@ -5217,7 +5292,7 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
             if (profile) ownWaitedMs += Recorder::ThreadWaitedMs() - ownBefore;
             timer.phase(PhaseSync);
         }
-        capturePostDraw(context, state, draw, shaders, prepared.trace, owners, targets);
+        capturePostDraw(context, state, draw, shaders, prepared.trace, owners, probe, meshArguments, targets);
         report(outcome.waited ? (outcome.reason == SyncLease ? " recorded then waited (lease)" : " recorded then waited (copied writes)") : completion ? " recorded with completion" : " recorded");
         return;
     }
@@ -5291,7 +5366,7 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
     } else {
         report(" synchronous");
     }
-    capturePostDraw(context, state, draw, shaders, prepared.trace, owners, targets);
+    capturePostDraw(context, state, draw, shaders, prepared.trace, owners, probe, meshArguments, targets);
     APS5_LOG_CHARS_OUT_DEBUG("Draw finished");
 }
 
