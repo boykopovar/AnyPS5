@@ -266,6 +266,33 @@ void TestScratchLoadTranslation() {
         }
         EXPECT_EQ(foundBaseAdd, true);
     }
+
+    {
+        const std::array<std::uint32_t, 2> words = {0xF4140044u, 0x00000000u};
+        const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(words), 0u);
+        EXPECT_EQ(inst.family, RdnaInstructionFamily::SMEM);
+        EXPECT_EQ(inst.source0.kind, RdnaOperandKind::ScalarRegister);
+        EXPECT_EQ(inst.source0.reg, 8u);
+
+        IrProgram program;
+        auto& block = program.CreateBlock();
+        program.SetEntryBlock(block);
+        TranslationContext context(program, block, 256);
+        context.TranslateInstruction(inst);
+
+        const IrValue* load = nullptr;
+        for (const auto* val : block.Instructions()) {
+            if (val->Opcode() == IrOpcode::LoadAddressU32) load = val;
+        }
+        EXPECT_EQ(load != nullptr, true);
+        if (load == nullptr) return;
+        EXPECT_EQ(load->ArgumentCount(), 4u);
+        const IrValue* high = load->Argument(2);
+        EXPECT_EQ(high != nullptr, true);
+        if (high == nullptr) return;
+        EXPECT_EQ(high->HasImmediate(), false);
+        EXPECT_EQ(high->Opcode() == IrOpcode::GetScalarRegister, true);
+    }
 }
 
 }

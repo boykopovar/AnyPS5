@@ -64,7 +64,8 @@ bool TranslationContext::sScratchLoad(const RdnaInstruction& inst) {
     memory.dataDwords = inst.dataDwordCount;
     memory.componentCount = inst.dataDwordCount;
     IrValue& resource = ir.Emit(IrOpcode::GetScratchResource, IrOpcodeType(IrOpcode::GetScratchResource), {});
-    IrValue& offset = ir.IAdd(readU32(inst.source0).Value(), readU32(inst.source1).Value());
+    const std::array<IrU32, 2> base = readU32Pair(inst.source0);
+    IrValue& low = ir.IAdd(base[0].Value(), readU32(inst.source1).Value());
     std::array<IrValue*, 16u> loaded{};
     for (std::uint32_t component = 0u; component < memory.dataDwords; ++component) {
         MemoryInfo scalar = memory;
@@ -72,7 +73,7 @@ bool TranslationContext::sScratchLoad(const RdnaInstruction& inst) {
         scalar.dataDwords = 1u;
         scalar.componentIndex = component;
         const MemoryFlags flags = addMemoryInfo(scalar, inst.programCounter);
-        loaded[component] = &ir.Emit(IrOpcode::LoadAddressU32, IrOpcodeType(IrOpcode::LoadAddressU32), {&resource, &offset, &ir.Constant(0u), &ir.ConstantBool(true)}, flags);
+        loaded[component] = &ir.Emit(IrOpcode::LoadAddressU32, IrOpcodeType(IrOpcode::LoadAddressU32), {&resource, &low, &base[1].Value(), &ir.ConstantBool(true)}, flags);
     }
     for (std::uint32_t component = 0u; component < memory.dataDwords; ++component) {
         writeOperand(scalarDestinationOperand(inst.destination, component), loaded[component]);
