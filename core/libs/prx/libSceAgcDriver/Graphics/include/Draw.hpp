@@ -239,6 +239,7 @@ enum class DrawStopForTest { None = 0, ReturnAfterResolve = 1, ThrowAfterResolve
 void SetSpaceKeepFailuresForTest(std::uint32_t count);
 void SetDrawStopAfterResolveForTest(DrawStopForTest stop);
 void SetPreparedDrawDeviceForTest(PreparedDraw& prepared, VkDevice device);
+void SetPreparedDrawContentKeyForTest(PreparedDraw& prepared, std::vector<std::uint32_t> key);
 const std::vector<std::uint32_t>* PreparedDrawContentKeyForTest(const PreparedDraw& prepared);
 std::vector<std::uint32_t> CommitterContentKeyForTest(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders);
 enum class TargetMemoEvent : std::uint8_t {

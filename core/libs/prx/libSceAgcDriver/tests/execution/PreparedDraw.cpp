@@ -193,6 +193,24 @@ void PlansPreparedOnAnotherThreadAreCommittedAfterItEnds(AgcDriver::VulkanDevice
     Require(counts.planned == 3 && counts.used == 3 && counts.inlinePlans == 0, "prepared draw: the committer did not take the three plans prepared on another thread (" + Counts(counts) + ")");
 }
 
+void RetainedPlansAreCheckedAgainstTheCommittersKey(AgcDriver::VulkanDevice& device, Scene& scene) {
+    auto prepared = device.PrepareDraw(scene.state, scene.draw, scene.shaders, true);
+    Require(prepared != nullptr, "prepared draw: the draw for the retained key check was not prepared");
+    const auto* early = AgcDriver::Graphics::PreparedDrawContentKeyForTest(*prepared);
+    Require(early != nullptr && early->size() > 3u, "prepared draw: the plan for the retained key check has no resource content key");
+    auto wrong = *early;
+    wrong.back() ^= 1u;
+    AgcDriver::Graphics::SetPreparedDrawContentKeyForTest(*prepared, wrong);
+    std::string keyError;
+    try {
+        scene.Draw(prepared.get(), scene.draw, true, "a draw whose retained plan has a wrong resource content key");
+    } catch (const std::exception& error) {
+        keyError = error.what();
+    }
+    Require(keyError.find("made before the commit") != std::string::npos, "prepared draw: a retained plan with a wrong resource content key was not caught (got '" + keyError + "')");
+    static_cast<void>(AgcDriver::Graphics::TakePreparedDrawCounts());
+}
+
 void LateContentKeysEqualEarlyOnesAndTellDrawsApart(AgcDriver::VulkanDevice& device, Scene& scene) {
     constexpr std::array<std::uint32_t, 5> yellowPixelCode{0x7e0002f2u, 0x7e0202f2u, 0xf800180fu, 0x00010100u, 0xbf810000u};
     const auto pushBytes = static_cast<std::uint32_t>(scene.vertex.pushConstants.size());
@@ -301,6 +319,8 @@ void Run(AgcDriver::VulkanDevice& device) {
     }
 
     if (std::getenv("APS5_VERIFY_DRAW_PLAN") != nullptr && std::getenv("APS5_NO_DRAW_KEY_TRIM") != nullptr) PlansKeepTheirOwnContentKey(device, scene);
+
+    if (std::getenv("APS5_VERIFY_EARLY_DRAW_KEY") != nullptr && std::getenv("APS5_VERIFY_DRAW_PLAN") == nullptr && keyAtPrepare) RetainedPlansAreCheckedAgainstTheCommittersKey(device, scene);
 
     LateContentKeysEqualEarlyOnesAndTellDrawsApart(device, scene);
     PlansPreparedOnAnotherThreadAreCommittedAfterItEnds(device, scene);

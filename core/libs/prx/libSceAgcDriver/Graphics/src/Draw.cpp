@@ -2015,6 +2015,8 @@ const DrawPlan& takePlan(const Context& context, const State& state, const Pm4::
     auto& counters = preparedDrawCounters();
     if (prepared != nullptr && prepared->plan.has_value()) {
         counters.used.Add();
+        static const bool verifyKey = std::getenv("APS5_VERIFY_EARLY_DRAW_KEY") != nullptr;
+        if (verifyKey && prepared->plan->contentKey != nullptr) Require(*prepared->plan->contentKey == drawContentKey(context, state, draw, shaders), "the draw resource key made before the commit differs from the commit's");
         outcome.validateMemoized = prepared->validateMemoized;
         outcome.validateHit = prepared->validateHit;
         return *prepared->plan;
@@ -2057,6 +2059,10 @@ PreparedDrawPtr PrepareDraw(const Context& context, const State& state, const Pm
 
 void SetPreparedDrawDeviceForTest(PreparedDraw& prepared, VkDevice device) {
     prepared.device = device;
+}
+
+void SetPreparedDrawContentKeyForTest(PreparedDraw& prepared, std::vector<std::uint32_t> key) {
+    prepared.contentKey = std::move(key);
 }
 
 const std::vector<std::uint32_t>* PreparedDrawContentKeyForTest(const PreparedDraw& prepared) {
