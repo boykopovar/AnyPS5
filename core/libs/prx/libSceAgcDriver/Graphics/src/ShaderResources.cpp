@@ -8613,10 +8613,10 @@ std::span<const std::byte> ShaderResources::AddressTableBytes() const {
 bool ShaderResources::RebaseSpace() {
     auto* recorder = Recorder::Active();
     if (!spaceReuse || bda == nullptr || recorder == nullptr || (_set == VK_NULL_HANDLE && fragment.set == VK_NULL_HANDLE) || tableDescriptors.empty()) return false;
-    if (!guestMemory.RebaseSpace()) return false;
-    spaceRebased = true;
     try {
-        recorder->Keep(bda->Retable(context, guestMemory));
+        if (!guestMemory.RebaseSpace()) return false;
+        spaceRebased = true;
+        bda->Retable(context, guestMemory, *recorder);
     } catch (...) {
         guestMemory.AbandonSpace();
         throw;

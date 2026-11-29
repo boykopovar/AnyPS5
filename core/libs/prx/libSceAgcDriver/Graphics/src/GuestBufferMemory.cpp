@@ -6504,6 +6504,7 @@ void GuestBufferMemory::noteSpaceOwners() {
         const auto& region = *std::prev(found);
         if (end > region.end) return;
         if (std::any_of(spaceOwners.begin(), spaceOwners.end(), [&](const SpaceOwner& owner) { return owner.begin == region.begin; })) continue;
+        if (region.direct == nullptr && region.mirror == nullptr) return;
         spaceOwners.push_back({region.begin, region.end, region.bufferEnd, region.direct != nullptr ? importSerialLocked(*region.direct) : 0, region.mirror, region.buffer, region.writable, region.runCut, region.sparse, region.hostBacked});
     }
     spaceOwnersUsable = true;
