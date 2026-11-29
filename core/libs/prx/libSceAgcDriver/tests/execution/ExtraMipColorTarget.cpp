@@ -40,6 +40,14 @@ namespace {
 
 using namespace AgcDriver::Graphics;
 
+void SetEnvironmentVariable(const char* name, const char* value) {
+#ifdef _WIN32
+    if (_putenv_s(name, value) != 0) throw std::runtime_error(std::string("cannot set ") + name);
+#else
+    if ((*value == '\0' ? unsetenv(name) : setenv(name, value, 1)) != 0) throw std::runtime_error(std::string("cannot set ") + name);
+#endif
+}
+
 struct GuestBlock {
     std::vector<std::byte> storage;
     std::byte* registered;
@@ -283,10 +291,20 @@ void CheckDraw(AgcDriver::VulkanDevice& device, bool recorded, std::uint32_t lay
         recorder.emplace(context);
         recorder->Activate();
     }
+    const auto passBefore = DrawPassTotals();
+    const auto recordedBefore = passBefore[0].draws + passBefore[1].draws;
+    TakeVkDrawCounts();
     DrawTarget(context, device, color);
+    const auto drawCounts = TakeVkDrawCounts();
+    Require(drawCounts.direct == 1u, "extra-mip draw did not issue one direct Vulkan draw");
+    const auto passAfter = DrawPassTotals();
+    const auto recordedAfter = passAfter[0].draws + passAfter[1].draws;
     if (recorded) {
         Require(recorder->Recording(), "extra-mip draw did not leave recorded GPU work");
+        Require(recordedAfter == recordedBefore + 1u, "extra-mip recorded mode did not take the recorded draw path");
         recorder->Sync();
+    } else {
+        Require(recordedAfter == recordedBefore, "extra-mip immediate mode fell back to the recorded draw path");
     }
     StorageTexture::FlushAllPending("idle");
     if (recorded) recorder->Sync();
@@ -548,6 +566,10 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc == 2 ? argv[1] : "";
         Require(argc == 1 || mode == "--recorded" || mode == "--immediate" || mode == "--readback" || mode == "--clearmip" || mode == "--mirror", "unknown extra-mip fixture mode");
+        if (mode == "--recorded" || mode == "--immediate") {
+            SetEnvironmentVariable("APS5_PROFILE_DRAW", "1");
+            if (mode == "--immediate") SetEnvironmentVariable("APS5_SYNC_DRAWS", "1");
+        }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (mode == "--readback") { CheckReadback(*device); return 0; }

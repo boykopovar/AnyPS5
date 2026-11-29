@@ -336,7 +336,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     }
     const bool storage = base.resourceClass == ImageResourceClass::Storage;
     const bool table = base.table != NoTable;
-    const auto past = ResourceMaterializer::LevelsPastChain(descriptor);
+    const auto past = ResourceMaterializer::LevelsPastChain(base, descriptor);
     const auto uses = base.levelUses;
     const bool unsupportedBaseLoad = past.base && (uses & ImageLevelUseLoad) != 0u && !ResourceMaterializer::UsesExtraMipLoad(base, descriptor);
     if (!storage && (past.levels != 0u || past.base) && ((uses & (ImageLevelUseMipLoad | ImageLevelUseLodQuery)) != 0u || unsupportedBaseLoad || (past.levels != 0u && table && (uses & ImageLevelUseQuery) != 0u))) {
@@ -2751,8 +2751,8 @@ RuntimeImageModeMatch ResourceMaterializer::TryRuntimeImageMode(const ImageResou
     return reject(reason, message + words);
 }
 
-ViewLevelsPastChain ResourceMaterializer::LevelsPastChain(const DescriptorValue& descriptor) {
-    if (descriptor.dwordCount != 8u || nullImageDescriptor(descriptor)) return {};
+ViewLevelsPastChain ResourceMaterializer::LevelsPastChain(const ImageResource& image, const DescriptorValue& descriptor) {
+    if (descriptor.dwordCount != 8u || nullImageDescriptor(image, descriptor)) return {};
     const auto type = rawImageType(descriptor);
     if (type < ImageType::Color1D || type == ImageType::Color2DMsaa || type == ImageType::Color2DMsaaArray) return {};
     const auto& words = descriptor.dwords;
@@ -2774,7 +2774,7 @@ bool ResourceMaterializer::UsesExtraMipLoad(const ImageResource& image, const De
     const auto base = (descriptor.dwords[3] >> 12u) & 0xfu;
     const auto last = (descriptor.dwords[3] >> 16u) & 0xfu;
     const auto maxMip = (descriptor.dwords[5] >> 4u) & 0xfu;
-    return base == last && base <= maxMip && LevelsPastChain(descriptor).base;
+    return base == last && base <= maxMip && LevelsPastChain(image, descriptor).base;
 }
 
 std::uint32_t ResourceMaterializer::RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes) {

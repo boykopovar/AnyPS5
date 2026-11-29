@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -475,18 +476,26 @@ VkImageCreateInfo upload(const Context& context, TextureDetiler& detiler, const 
     return info;
 }
 
-std::size_t copiesOfLevel(std::uint32_t level) {
-    std::size_t count = 0;
-    for (const auto& [target, layers] : mock.copies) count += layers.mipLevel == level ? 1u : 0u;
-    return count;
+void checkLevelLayersCopiedOnce(VkImage image, std::uint32_t level, std::uint32_t expectedLayers, const std::string& what) {
+    std::vector<std::size_t> counts(expectedLayers, 0u);
+    for (const auto& [target, layers] : mock.copies) {
+        if (target != image || layers.mipLevel != level) continue;
+        const auto count = layers.layerCount == VK_REMAINING_ARRAY_LAYERS ? expectedLayers - layers.baseArrayLayer : layers.layerCount;
+        Require(layers.baseArrayLayer < expectedLayers && count != 0u && layers.baseArrayLayer + count <= expectedLayers, what + ": a copy wrote outside the expected layers of level " + std::to_string(level));
+        for (std::uint32_t layer = layers.baseArrayLayer; layer < layers.baseArrayLayer + count; ++layer) ++counts[layer];
+    }
+    for (std::uint32_t layer = 0u; layer < expectedLayers; ++layer) {
+        Require(counts[layer] == 1u, what + ": level " + std::to_string(level) + " layer " + std::to_string(layer) + " was copied " + std::to_string(counts[layer]) + " times");
+    }
 }
 
 void TestLevelsPastTheFullChain(const Context& context, TextureDetiler& detiler) {
     constexpr std::uint32_t layers = 4;
     const auto descriptor = arrayTexture(0x1003000000, FormatBc3Srgb, 28, 1, layers, 10);
     const auto info = upload(context, detiler, descriptor, "28x1 BC3 with 10 levels");
+    const auto image = mock.images.begin()->first;
     Require(info.mipLevels == 5, "a 28x1 BC3 texture of 10 guest levels must keep the 5 levels its extent has");
-    for (std::uint32_t level = 0; level < 5; ++level) Require(copiesOfLevel(level) == layers, "level " + std::to_string(level) + " of every layer must be uploaded");
+    for (std::uint32_t level = 0; level < 5; ++level) checkLevelLayersCopiedOnce(image, level, layers, "28x1 BC3 with 10 levels");
 
     auto pastChain = descriptor;
     pastChain.baseLevel = 7;
@@ -516,8 +525,9 @@ void TestClearedMipRanges(const Context& context, TextureDetiler& detiler) {
 
 void TestFullChainsAreUnchanged(const Context& context, TextureDetiler& detiler) {
     const auto full = upload(context, detiler, arrayTexture(0x1068400000, FormatBc3Srgb, 64, 64, 2, 7), "64x64 BC3 with 7 levels");
+    const auto image = mock.images.begin()->first;
     Require(full.mipLevels == 7, "a full 64x64 chain of 7 levels must keep all of them");
-    for (std::uint32_t level = 0; level < 7; ++level) Require(copiesOfLevel(level) == 2, "every level of a full chain must be uploaded");
+    for (std::uint32_t level = 0; level < 7; ++level) checkLevelLayersCopiedOnce(image, level, 2u, "64x64 BC3 with 7 levels");
     const auto partial = upload(context, detiler, arrayTexture(0x1068500000, FormatR8G8B8A8Unorm, 64, 32, 1, 3), "64x32 RGBA8 with 3 levels");
     Require(partial.mipLevels == 3, "a partial chain must keep its own level count");
 }
@@ -699,15 +709,17 @@ void TestStorageLevelsPastTheFullChain(const Context& context, TextureDetiler& d
         const auto info = mock.images.at(image);
         Require(info.mipLevels == 5 && info.arrayLayers == layers && mock.images.size() == 6, "a 28x1 storage surface needs its five-level chain and five extra 1x1 images");
         for (std::uint32_t level = 0; level < 5; ++level) {
-            Require(std::count_if(mock.copies.begin(), mock.copies.end(), [&](const auto& copy) { return copy.first == image && copy.second.mipLevel == level; }) == layers, "every layer of the core storage chain must be uploaded once");
+            checkLevelLayersCopiedOnce(image, level, layers, "28x1 core storage chain");
         }
         checkInsideImage(image, info, "28x1 core storage image");
+        std::unordered_set<VkImage> seenImages{image};
         for (std::uint32_t level = 5; level < 10; ++level) {
             const auto extra = texture->Image(level);
             Require(extra != image, "an extra guest mip aliases the physical chain");
+            Require(seenImages.insert(extra).second, "an extra guest mip reuses another extra mip's image");
             const auto& created = mock.images.at(extra);
             Require(created.extent.width == 1 && created.extent.height == 1 && created.mipLevels == 1 && created.arrayLayers == layers, "an extra guest mip is not backed by a legal 1x1 image");
-            Require(std::count_if(mock.copies.begin(), mock.copies.end(), [&](const auto& copy) { return copy.first == extra && copy.second.mipLevel == 0; }) == layers, "every layer of an extra guest mip must be uploaded once");
+            checkLevelLayersCopiedOnce(extra, 0u, layers, "28x1 extra guest mip " + std::to_string(level));
             const auto storageViews = mock.views.size();
             static_cast<void>(texture->StorageView(level, false));
             Require(mock.views.size() == storageViews + 1u && mock.views.back().first == extra && mock.views.back().second.baseMipLevel == 0u, "a storage view did not name its requested extra backing");
@@ -878,7 +890,8 @@ void TestUnmappedLastPhysicalMip() {
     mock.requireLastPhysicalMip = true;
     const auto info = upload(context, detiler, descriptor, "unmapped last physical mip");
     mock.requireLastPhysicalMip = false;
-    Require(info.mipLevels == 1u && copiesOfLevel(0u) == 1u, "the last exposed physical mip was not initialized from its full snapshot");
+    Require(info.mipLevels == 1u, "the last exposed physical mip did not keep one mip level");
+    checkLevelLayersCopiedOnce(mock.images.begin()->first, 0u, 1u, "unmapped last physical mip");
     std::printf("unmapped last physical mip: full-snapshot upload retained\n");
 }
 
@@ -890,7 +903,7 @@ void TestStorageFullChainIsUnchanged(const Context& context, TextureDetiler& det
     const auto texture = StorageTexture::Create(context, detiler, descriptor, 6);
     const auto [image, info] = storageImage("64x32 storage with 7 levels");
     Require(info.mipLevels == 7, "a full 64x32 storage chain of 7 levels must keep all of them");
-    for (std::uint32_t level = 0; level < 7; ++level) Require(copiesOfLevel(level) == 1, "every level of a full storage chain must be uploaded");
+    for (std::uint32_t level = 0; level < 7; ++level) checkLevelLayersCopiedOnce(image, level, 1u, "64x32 storage with 7 levels");
     checkInsideImage(image, info, "64x32 storage upload");
 }
 
@@ -951,6 +964,12 @@ ShaderRecompiler::DescriptorValue imageWords(std::uint32_t type, std::uint32_t w
 }
 
 void TestShaderLevelsPastTheView(const Context& context, TextureDetiler& detiler) {
+    ShaderRecompiler::ImageResource image{};
+    image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+    image.numericClass = ShaderRecompiler::IrTextureNumericClass::Float;
+    image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2DArray;
+    image.read = true;
+    image.levelUses = ShaderRecompiler::ImageLevelUseQuery;
     struct Case {
         const char* what;
         ShaderRecompiler::DescriptorValue words;
@@ -972,17 +991,11 @@ void TestShaderLevelsPastTheView(const Context& context, TextureDetiler& detiler
         static_cast<void>(upload(context, detiler, descriptor, item.what));
         const auto& view = mock.views.front().second;
         const auto guestLevels = descriptor.lastLevel - descriptor.baseLevel + 1u;
-        const auto past = ShaderRecompiler::ResourceMaterializer::LevelsPastChain(item.words);
+        const auto past = ShaderRecompiler::ResourceMaterializer::LevelsPastChain(image, item.words);
         Require(past.levels == item.past && guestLevels - view.levelCount == item.past, std::string(item.what) + ": the shader adds " + std::to_string(past.levels) + " levels to the view's " + std::to_string(view.levelCount) + ", the T# names " + std::to_string(guestLevels));
         Require(past.base == item.base && (view.baseMipLevel != descriptor.baseLevel) == item.base, std::string(item.what) + ": the shader and the view disagree on whether the base level lies past the chain");
     }
 
-    ShaderRecompiler::ImageResource image{};
-    image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
-    image.numericClass = ShaderRecompiler::IrTextureNumericClass::Float;
-    image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2DArray;
-    image.read = true;
-    image.levelUses = ShaderRecompiler::ImageLevelUseQuery;
     ShaderRecompiler::ShaderInfo info;
     info.images = {image};
     info.runtimeImageModes = {ShaderRecompiler::ResourceMaterializer::RuntimeImageModes(image)};
@@ -1018,6 +1031,20 @@ void TestShaderLevelsPastTheView(const Context& context, TextureDetiler& detiler
     const auto registration = ShaderRecompiler::DescriptorBindingBuilder{}.Prepare(layout, info, ShaderRecompiler::IrShaderStage::Compute, snapshot, {}, true);
     Require(registration.imageMetadata.size() == 1u && ((registration.imageMetadata[0].metadata.flags >> ShaderRecompiler::RuntimeAbi::LevelsPastViewShift) & ShaderRecompiler::RuntimeAbi::LevelsPastViewMask) == 5u, "image_get_resinfo of a 28x1 T# of levels 0-9: the runtime image metadata does not carry the 5 levels its view lacks");
 
+    auto unsetFormat = imageWords(9, 32, 32, 1, 0, 6, 6);
+    unsetFormat.dwords[1] &= ~(0x1ffu << 20u);
+    Require(ShaderRecompiler::ResourceMaterializer::NullImageDescriptor(image, unsetFormat), "format-unset sampled descriptor with nonzero address was not treated as null");
+    const auto unsetPast = ShaderRecompiler::ResourceMaterializer::LevelsPastChain(image, unsetFormat);
+    Require(unsetPast.levels == 0u && !unsetPast.base, "a format-unset null-like sampled descriptor reported extra levels past the chain");
+    ShaderRecompiler::ResourceSnapshot unsetSnapshot;
+    unsetSnapshot.images = {unsetFormat};
+    layout.runtimeImageCount = 0u;
+    const auto unsetDirect = ShaderRecompiler::DescriptorBindingBuilder{}.Prepare(layout, info, ShaderRecompiler::IrShaderStage::Compute, unsetSnapshot);
+    Require(std::ranges::count(unsetDirect.specialization, ShaderRecompiler::PipelineSpecializationConstant{ShaderRecompiler::PipelineSpecialization::LevelsPastViewBase, 0u}) == 1, "a format-unset null-like sampled descriptor specialized non-zero levels past the view");
+    layout.runtimeImageCount = 1u;
+    const auto unsetRegistration = ShaderRecompiler::DescriptorBindingBuilder{}.Prepare(layout, info, ShaderRecompiler::IrShaderStage::Compute, unsetSnapshot, {}, true);
+    Require(unsetRegistration.imageMetadata.size() == 1u && ((unsetRegistration.imageMetadata[0].metadata.flags >> ShaderRecompiler::RuntimeAbi::LevelsPastViewShift) & ShaderRecompiler::RuntimeAbi::LevelsPastViewMask) == 0u, "a format-unset null-like sampled descriptor carried extra levels in runtime metadata");
+
     const auto accepts = [&](std::uint8_t uses, std::uint32_t table, const ShaderRecompiler::DescriptorValue& words) {
         auto used = image;
         used.levelUses = uses;
@@ -1037,7 +1064,7 @@ void TestShaderLevelsPastTheView(const Context& context, TextureDetiler& detiler
     const ShaderRecompiler::DescriptorValue extraBase{{0x30a72300u, 0xc4b00000u, 0x0007c007u, 0xd0966facu, 0x0000003fu, 0x00700070u, 0u, 0u}, 8u};
     const auto decoded = DecodeTextureResource(extraBase.dwords);
     Require(decoded.baseAddress == 0x30a7230000u && decoded.format == 75u && decoded.width == 32u && decoded.height == 32u && decoded.dimension == TextureDimension::k2DArray && decoded.depthOrLastArray == 63u && decoded.mipCount == 8u && decoded.baseLevel == 6u && decoded.lastLevel == 6u, "a single extra-base array view decoded to another surface");
-    const auto pastBase = ShaderRecompiler::ResourceMaterializer::LevelsPastChain(extraBase);
+    const auto pastBase = ShaderRecompiler::ResourceMaterializer::LevelsPastChain(image, extraBase);
     Require(pastBase.levels == 0u && pastBase.base, "a single extra-base view lost its unrepresented base");
     Require(accepts(ShaderRecompiler::ImageLevelUseLoad, ShaderRecompiler::NoTable, extraBase), "a plain load of one backed extra array mip must be served");
     Require(!accepts(ShaderRecompiler::ImageLevelUseLoad, 0u, extraBase), "an extra array mip load through an image table must be refused");

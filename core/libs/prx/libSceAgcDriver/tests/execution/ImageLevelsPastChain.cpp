@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -170,11 +172,28 @@ void CheckResinfoAt(AgcDriver::VulkanDevice& device, std::span<const std::uint32
     }
 }
 
+bool LlvmpipeBeforeMesa25_3(const AgcDriver::VulkanDevice& device) {
+    if (device.DriverId() != VK_DRIVER_ID_MESA_LLVMPIPE && !device.DeviceName().starts_with("llvmpipe")) return false;
+    const auto info = device.DriverInfo();
+    unsigned major = 0;
+    unsigned minor = 0;
+    if (const auto pos = info.find("Mesa "); pos != std::string::npos) {
+        if (std::sscanf(info.c_str() + pos, "Mesa %u.%u", &major, &minor) != 2) return true;
+        return major < 25u || (major == 25u && minor < 3u);
+    }
+    char* end = nullptr;
+    const auto version = std::strtoul(info.c_str(), &end, 10);
+    if (end == info.c_str() || *end != '\0') return true;
+    major = VK_API_VERSION_MAJOR(version);
+    minor = VK_API_VERSION_MINOR(version);
+    return major < 25u || (major == 25u && minor < 3u);
+}
+
 void CheckResinfo(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t type, std::uint32_t layers, std::uint32_t base, std::uint32_t last = GuestLevels - 1u) {
     const auto levels = last - base + 1u;
     for (std::uint32_t lod = 0; lod <= levels + 1u; ++lod) CheckResinfoAt(device, code, type, layers, base, [lod](std::uint32_t) { return lod; }, last);
     for (const auto lod : {31u, 0xffffffffu}) CheckResinfoAt(device, code, type, layers, base, [lod](std::uint32_t) { return lod; }, last);
-    if (device.DeviceName().starts_with("llvmpipe")) {
+    if (LlvmpipeBeforeMesa25_3(device)) {
         std::puts("skipped the image_get_resinfo dispatches whose LOD differs between invocations: llvmpipe before Mesa 25.3 answers a size query of a vector of invocations at the LOD of its first");
         return;
     }
@@ -241,18 +260,19 @@ void CheckStorageWriteBack(AgcDriver::VulkanDevice& device, std::uint32_t tile) 
     }
     device.WaitIdle();
     const std::string name = std::string("image_store to level 0 of a 28x1 ") + (tile == TileLinear ? "linear" : "R64KBX") + " R32_UINT surface of 10 levels";
-    std::vector<std::uint32_t> stored;
-    for (std::size_t index = 0; index < surfaceBytes / 4u; ++index) {
-        if (texels[index] != Untouched) stored.push_back(texels[index]);
-    }
-    std::ranges::sort(stored);
-    std::vector<std::uint32_t> expected(Width);
-    for (std::uint32_t x = 0; x < Width; ++x) expected[x] = x;
-    Require(stored == expected, name + ": " + std::to_string(stored.size()) + " dwords of the surface changed, expected the 28 texels of level 0 and no byte of levels 1-9");
+    const auto& mip = geometry.mips.at(0);
+    std::vector<std::uint32_t> expected(surfaceBytes / 4u, Untouched);
     if (tile == TileLinear) {
-        const auto* level = texels + geometry.mips.at(0).tiledOffset / 4u;
-        for (std::uint32_t x = 0; x < Width; ++x) Require(level[x] == x, name + ": texel " + std::to_string(x) + " of level 0 holds " + std::to_string(level[x]));
+        for (std::uint32_t x = 0; x < Width; ++x) expected[mip.tiledOffset / 4u + x] = x;
+    } else {
+        const auto [blockBytes, blockWidth, blockHeight] = AgcDriver::Graphics::ThinBlockLayout(AgcDriver::Graphics::TextureTileMode::kR64KBX, 4u);
+        const AgcDriver::Graphics::ColorTargetLayout layout(mip.tail ? blockWidth : mip.width, mip.tail ? blockHeight : mip.height, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4u);
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            const auto offset = mip.tiledOffset + layout.Offset((mip.tail ? mip.tailX : 0u) + x, mip.tail ? mip.tailY : 0u);
+            expected[offset / 4u] = x;
+        }
     }
+    Require(std::equal(expected.begin(), expected.end(), texels), name + ": write-back did not place the 28 texels of level 0 at their expected guest offsets or modified sibling mips or padding");
 }
 
 }

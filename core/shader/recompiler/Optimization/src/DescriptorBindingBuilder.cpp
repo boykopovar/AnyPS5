@@ -617,7 +617,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
     }
     for (std::uint32_t index = 0; index < info.images.size() && !registrationModules; ++index) {
         if (info.images[index].table != NoTable || (info.images[index].levelUses & ImageLevelUseQuery) == 0u) continue;
-        plan.specialization.push_back({PipelineSpecialization::LevelsPastViewBase + index, ResourceMaterializer::LevelsPastChain(snapshot.images.at(index)).levels});
+        plan.specialization.push_back({PipelineSpecialization::LevelsPastViewBase + index, ResourceMaterializer::LevelsPastChain(info.images[index], snapshot.images.at(index)).levels});
     }
     plan.bindings.reserve(layout.descriptors.size());
     for (const auto& logical : layout.descriptors) {
@@ -713,7 +713,8 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
         plan.bindings.push_back(std::move(entry));
     }
     for (std::uint32_t resource = 0; resource < info.images.size() && registrationModules && layout.runtimeImageCount != 0u; ++resource) {
-        if (info.images[resource].table != NoTable) continue;
+        const auto& image = info.images[resource];
+        if (image.table != NoTable) continue;
         if (resource >= layout.runtimeImageCount) fail("runtime image metadata exceeds compact layout");
         const auto& descriptor = snapshot.images.at(resource);
         RuntimeAbi::ResourceMetadata metadata{};
@@ -722,7 +723,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
         if (imageModes[resource] > RuntimeAbi::ImageModeMask) fail("runtime image mode exceeds its metadata field");
         metadata.flags = imageModes[resource] << 1u | (registrationModules ? (compareStates[resource] & RuntimeAbi::CompareStateMask) << RuntimeAbi::CompareStateShift : 0u);
         if (descriptor.dwords[0] == 0u && (descriptor.dwords[1] & 0xffu) == 0u) metadata.flags |= 1u;
-        metadata.flags |= (ResourceMaterializer::LevelsPastChain(descriptor).levels & RuntimeAbi::LevelsPastViewMask) << RuntimeAbi::LevelsPastViewShift;
+        metadata.flags |= (ResourceMaterializer::LevelsPastChain(image, descriptor).levels & RuntimeAbi::LevelsPastViewMask) << RuntimeAbi::LevelsPastViewShift;
         plan.imageMetadata.push_back({resource, layout.ImageMetadataDword() + resource * static_cast<std::uint32_t>(sizeof(metadata) / sizeof(std::uint32_t)), metadata});
     }
     if (layout.runtimeStateDwords != 0u) {

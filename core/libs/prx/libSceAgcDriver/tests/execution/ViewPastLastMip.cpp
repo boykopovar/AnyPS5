@@ -102,6 +102,20 @@ void Check(const std::uint32_t* texels, bool last, const std::string& step) {
     for (auto index = TailBlockBytes / 4u; index < SurfaceBytes / 4u; ++index) Require(texels[index] == Untouched, step + ": byte offset " + std::to_string(index * 4u) + " of levels 0 and 1 changed");
 }
 
+struct Registration {
+    void* data;
+    Registration(void* data, std::size_t bytes) : data(data) {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(data, bytes, true, true, true);
+    }
+    ~Registration() {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(data);
+    }
+    Registration(const Registration&) = delete;
+    Registration& operator=(const Registration&) = delete;
+};
+
 void CheckSampledExtraMip(AgcDriver::VulkanDevice& device) {
     using namespace AgcDriver::Graphics;
     std::array<std::uint32_t, 8> texture{0x30a72300u, 0xc4b00000u, 0x0007c007u, 0xd0966facu, 0x0000003fu, 0x00700070u, 0u, 0u};
@@ -112,6 +126,7 @@ void CheckSampledExtraMip(AgcDriver::VulkanDevice& device) {
     std::vector<std::uint32_t> storage((surfaceBytes + 0x10000u) / sizeof(std::uint32_t), Untouched);
     const auto address = (reinterpret_cast<std::uintptr_t>(storage.data()) + 0xffffu) & ~std::uintptr_t{0xffffu};
     auto* texels = reinterpret_cast<std::uint32_t*>(address);
+    Registration registration(texels, surfaceBytes);
     texture[0] = static_cast<std::uint32_t>(address >> 8u);
     texture[1] = (texture[1] & ~0xffu) | static_cast<std::uint32_t>((address >> 40u) & 0xffu);
     const auto value = [](std::uint32_t level, std::uint32_t layer, std::uint32_t channel) {
@@ -128,10 +143,6 @@ void CheckSampledExtraMip(AgcDriver::VulkanDevice& device) {
             const auto offset = geometry.GuestOffset(layer, mip) + tailOffset;
             for (std::uint32_t channel = 0; channel < 4u; ++channel) texels[offset / sizeof(std::uint32_t) + channel] = value(level, layer, channel);
         }
-    }
-    {
-        GuestAllocations::Mutation mutation;
-        mutation.Add(texels, surfaceBytes, true, true, true);
     }
     alignas(256) std::array<std::uint32_t, LoadLayers * WordsPerLane> result{};
     const auto resultAddress = reinterpret_cast<std::uintptr_t>(result.data());
@@ -151,10 +162,6 @@ void CheckSampledExtraMip(AgcDriver::VulkanDevice& device) {
             }
         }
     }
-    {
-        GuestAllocations::Mutation mutation;
-        mutation.Remove(texels);
-    }
 }
 
 }
@@ -163,20 +170,15 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        std::vector<std::uint32_t> storage((SurfaceBytes + 0x10000u) / 4u);
-        auto* texels = reinterpret_cast<std::uint32_t*>((reinterpret_cast<std::uintptr_t>(storage.data()) + 0xffffu) & ~std::uintptr_t{0xffffu});
-        std::fill(texels, texels + SurfaceBytes / 4u, Untouched);
         {
-            GuestAllocations::Mutation mutation;
-            mutation.Add(texels, SurfaceBytes, true, true, true);
-        }
-        Store(*device, texels, 3u, StorePastCode);
-        Check(texels, false, "store through level 3");
-        Store(*device, texels, 2u, StoreLastCode);
-        Check(texels, true, "store through level 2 after level 3");
-        {
-            GuestAllocations::Mutation mutation;
-            mutation.Remove(texels);
+            std::vector<std::uint32_t> storage((SurfaceBytes + 0x10000u) / 4u);
+            auto* texels = reinterpret_cast<std::uint32_t*>((reinterpret_cast<std::uintptr_t>(storage.data()) + 0xffffu) & ~std::uintptr_t{0xffffu});
+            Registration registration(texels, SurfaceBytes);
+            std::fill(texels, texels + SurfaceBytes / 4u, Untouched);
+            Store(*device, texels, 3u, StorePastCode);
+            Check(texels, false, "store through level 3");
+            Store(*device, texels, 2u, StoreLastCode);
+            Check(texels, true, "store through level 2 after level 3");
         }
         CheckSampledExtraMip(*device);
         std::puts("view past the last mip tests passed");
