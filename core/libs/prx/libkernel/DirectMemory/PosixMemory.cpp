@@ -315,15 +315,8 @@ int APS5_VABI munmap_nid_postfix(void* address, std::size_t length) noexcept {
         SetError(error);
         return -1;
     };
-    std::size_t rounded;
-    const auto offset = reinterpret_cast<std::uintptr_t>(address) & (PS5_PAGE_SIZE - 1);
-    const auto start = reinterpret_cast<std::uintptr_t>(address) - offset;
-    if (length == 0 || length > std::numeric_limits<std::size_t>::max() - offset ||
-        !RoundLength(length + offset, rounded) || start == 0 ||
-        rounded > std::numeric_limits<std::uintptr_t>::max() - start)
-        return failed(GuestInvalid);
     try {
-        if (sceKernelMunmap(start, rounded) != 0) return failed(GuestInvalid);
+        if (sceKernelMunmap(reinterpret_cast<std::uintptr_t>(address), length) != 0) return failed(GuestInvalid);
         return 0;
     } catch (const std::bad_alloc&) {
         return failed(GuestNoMemory);
@@ -433,9 +426,11 @@ int APS5_VABI mincore_nid_postfix(const void* address, std::size_t length, char*
             VirtualQueryInfo info{};
             sceKernelVirtualQuery(reinterpret_cast<const void*>(pageCursor), 0, &info, sizeof(info));
             const auto extentEnd = std::min<std::uintptr_t>(info.end, chunkEnd);
+            std::uintptr_t reservedStart = 0;
+            std::uintptr_t reservedEnd = 0;
             std::fill_n(chunk.data() + (pageCursor - cursor) / PS5_PAGE_SIZE,
                         (extentEnd - pageCursor) / PS5_PAGE_SIZE,
-                        static_cast<char>(info.is_committed != 0 ? 1 : 0));
+                        static_cast<char>(GuestReservation(pageCursor, &reservedStart, &reservedEnd) ? 0 : 1));
             pageCursor = extentEnd;
         }
         if (!GuestCopyOut_nid_no_patch(vec + (cursor - first) / PS5_PAGE_SIZE, chunk.data(), chunkPages)) {
