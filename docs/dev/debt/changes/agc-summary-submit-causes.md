@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Summary submits and GPU-write waits](../../../core/libs/prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp) (libSceAgcDriver) - `submits` counts only the recorder's batch submits (`Recorder::Submit`); the presentation's own submit, the guest buffer settle submits and the one-off graphics submits of `Resources.cpp` are not counted. A cause is the innermost cause site on the submitting thread, set by the caller of `submitOpenWork` (`end_of_submission` at a submission's end or its deferred completion, `open_work` before a rewound submission's tail); a submit with no cause site around it, including the recorder's own submits for a CPU access, a flip, a suspend point, a deferred interrupt and the presenter, counts as `other`. A label commit both past its deadline and at the batch cap counts as `label_deadline`. `gpu_write_waits` counts the unlocked hook waits only; a wait that keeps the GPU mutex (`APS5_HOOK_LOCKED_WAIT`, a nested hook or no timeline semaphore) is not counted. Closes when: every `vkQueueSubmit` and every wait for a GPU write needed by a CPU access has a cause.

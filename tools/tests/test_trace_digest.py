@@ -594,6 +594,71 @@ class TraceDigestTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             trace_digest.validate_interval(first)
 
+    def test_submits_and_gpu_write_waits_are_digested_per_present(self):
+        first = interval_line(0.0, 30.0, 20.0, 5.0, presents=100,
+                              submits={"label_deadline": 6000, "batch_cap": 1500, "guest_wait": 300, "end_of_submission": 100,
+                                       "open_work": 50, "other": 50, "total": 8000},
+                              gpu_write_waits={"count": 250, "ms": 125.0})
+        second = interval_line(30.0, 60.0, 20.0, 5.0)
+        for line in (first, second):
+            trace_digest.validate_interval(line)
+        result = trace_digest.digest_intervals([first, second])
+        row = result["intervals"][0]
+        self.assertEqual(row["submits"], first["submits"])
+        self.assertEqual(row["gpu_write_waits"], first["gpu_write_waits"])
+        self.assertEqual(row["submits_per_present"], {"label_deadline": 60.0, "batch_cap": 15.0, "guest_wait": 3.0, "end_of_submission": 1.0,
+                                                      "open_work": 0.5, "other": 0.5, "total": 80.0})
+        self.assertEqual(row["gpu_write_waits_per_present"], {"count": 2.5, "ms": 1.25})
+        self.assertIsNone(result["intervals"][1]["submits_per_present"])
+        self.assertIsNone(result["intervals"][1]["gpu_write_waits_per_present"])
+        text = trace_digest.markdown_intervals(result)
+        self.assertIn("| # | submits per present | label_deadline | batch_cap | guest_wait | end_of_submission | open_work | other "
+                      "| GPU-write waits per present | GPU-write wait ms per present |", text)
+        self.assertIn("|---|---|---|---|---|---|---|---|---|---|", text)
+        self.assertIn("| 1 | 80.0 | 60.0 | 15.0 | 3.0 | 1.0 | 0.5 | 0.5 | 2.5 | 1.25 |", text)
+        self.assertIn("| 2 | - | - | - | - | - | - | - | - | - |", text)
+
+    def test_submit_causes_without_counts_are_left_out_of_the_table(self):
+        line = interval_line(0.0, 30.0, 20.0, 5.0, presents=10,
+                             submits={"label_deadline": 20, "batch_cap": 0, "guest_wait": 0, "end_of_submission": 0, "open_work": 0, "other": 10, "total": 30})
+        trace_digest.validate_interval(line)
+        result = trace_digest.digest_intervals([line])
+        self.assertIsNone(result["intervals"][0]["gpu_write_waits_per_present"])
+        text = trace_digest.markdown_intervals(result)
+        self.assertIn("| # | submits per present | label_deadline | other | GPU-write waits per present | GPU-write wait ms per present |", text)
+        self.assertIn("| 1 | 3.0 | 2.0 | 1.0 | - | - |", text)
+
+    def test_submits_without_total_derive_it_from_the_causes(self):
+        line = interval_line(0.0, 30.0, 20.0, 5.0, presents=10, submits={"other": 4, "label_deadline": 6})
+        trace_digest.validate_interval(line)
+        row = trace_digest.digest_intervals([line])["intervals"][0]
+        rates = row["submits_per_present"]
+        self.assertEqual(set(rates), {"other", "label_deadline", "total"})
+        for name, expected in (("other", 0.4), ("label_deadline", 0.6), ("total", 1.0)):
+            self.assertAlmostEqual(rates[name], expected, msg=name)
+
+    def test_submits_without_presents_are_zero_per_present(self):
+        line = interval_line(0.0, 30.0, 20.0, 5.0, presents=0, frame_ms={"p50": 0.0, "p90": 0.0, "p99": 0.0, "max": 0.0},
+                             submits={"other": 4, "total": 4}, gpu_write_waits={"count": 2, "ms": 3.0})
+        trace_digest.validate_interval(line)
+        row = trace_digest.digest_intervals([line])["intervals"][0]
+        self.assertEqual(row["submits_per_present"], {"other": 0.0, "total": 0.0})
+        self.assertEqual(row["gpu_write_waits_per_present"], {"count": 0.0, "ms": 0.0})
+
+    def test_window_digest_prints_submits_and_gpu_write_waits(self):
+        events = [{"name": "thread_name", "ph": "M", "tid": 1, "args": {"name": "worker"}},
+                  {"name": "present", "ph": "i", "ts": 0, "args": {"present": 1}},
+                  {"name": "present", "ph": "i", "ts": 15000, "args": {"present": 2}},
+                  complete(1, "Driver.Packet", 1000, 4000)]
+        summary = dict(SUMMARY, submits={"label_deadline": 30, "batch_cap": 0, "guest_wait": 3, "end_of_submission": 0, "open_work": 0, "other": 6, "total": 39},
+                       gpu_write_waits={"count": 6, "ms": 4.5})
+        lines = trace_digest.markdown(trace_digest.digest(trace_digest.Trace(events), summary=summary)).splitlines()
+        self.assertIn("Submits 13.0 per present (label_deadline 10.0, other 2.0, guest_wait 1.0); "
+                      "waits for GPU writes 2.0 per present, 1.50 ms per present", lines)
+        plain = trace_digest.markdown(trace_digest.digest(trace_digest.Trace(events), summary=dict(SUMMARY)))
+        self.assertNotIn("Submits", plain)
+        self.assertNotIn("waits for GPU writes", plain)
+
     def test_empty_summary_jsonl_files_remain_valid(self):
         path = self.trace.with_name("aps5-summary.jsonl")
         for text in ("", "\n \t\r\n"):
@@ -1679,6 +1744,18 @@ class IntervalSchemaTests(unittest.TestCase):
         changes += [("worker_busy_pct", value) for value in ([], None, {"worker": "busy"}, {"worker": -1})]
         changes += [("top_phases_ms_per_frame", value) for value in ([], {"phase": True}, {"phase": float("nan")})]
         changes += [("trace_dropped", value) for value in (None, 0, "false")]
+        for field, value in changes:
+            with self.subTest(field=field, value=value):
+                self.write({**baseline, field: value})
+                with self.assertRaisesRegex(ValueError, r"summary\.jsonl:4:"):
+                    trace_digest.load_intervals(self.path)
+
+    def test_invalid_submits_and_gpu_write_waits_are_rejected(self):
+        baseline = interval_line(0, 1, 20, 1)
+        changes = [("submits", value) for value in ([], "1", {"other": -1}, {"other": 1.5}, {"other": True}, {"other": "2"})]
+        changes += [("gpu_write_waits", value) for value in ([], {}, {"ms": 1.0}, {"count": -1, "ms": 1.0}, {"count": 1.5, "ms": 1.0},
+                                                             {"count": True, "ms": 1.0}, {"count": 1}, {"count": 1, "ms": -1.0},
+                                                             {"count": 1, "ms": float("nan")}, {"count": 1, "ms": float("inf")}, {"count": 1, "ms": "1"})]
         for field, value in changes:
             with self.subTest(field=field, value=value):
                 self.write({**baseline, field: value})

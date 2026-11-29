@@ -42,7 +42,7 @@ from the saved log.
 | `APS5_TRACE_BIGBUF` | Each copied or written-back guest-memory range of at least 1 MiB. |
 | `APS5_TRACE_BDA` | Shader memory accesses that make a program use the buffer-device-address path. |
 | `APS5_TRACE_BUFFER_WRITTEN` | Guest buffer elements classified as writable or read-only after descriptor population. |
-| `APS5_TRACE_CAPSYNC` | Waits for GPU writes needed by CPU accesses, including submission and range details. |
+| `APS5_TRACE_CAPSYNC` | Waits for GPU writes needed by CPU accesses, including submission and range details. The trace summary line counts the same waits in `gpu_write_waits` without this switch. |
 | `APS5_TRACE_CONTEXT_STATE` | PM4 context-state operations and registers written while context state is pushed. |
 | `APS5_TRACE_COPY_HLE` | Pending host-side copies, their ranges, GPU batches and known writers. |
 | `APS5_TRACE_DCC_KEYS` | Display and storage-image DCC key reads, writes, fills and clears. |

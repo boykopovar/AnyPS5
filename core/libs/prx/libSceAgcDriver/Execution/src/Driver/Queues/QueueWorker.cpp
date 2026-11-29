@@ -127,8 +127,12 @@ void Driver::completeSubmission(std::uint64_t serial, std::uint64_t received, st
         }
     } complete{*this, serial, received, labelWrites};
     try {
-        if (flipWork != nullptr) finishFlipWork(flipWork, submitFlipWork(0));
-        else submitOpenWork(progress);
+        if (flipWork != nullptr) {
+            finishFlipWork(flipWork, submitFlipWork(0));
+        } else {
+            const PerformanceTrace::SubmitCauseScope cause(SubmitCause::EndOfSubmission);
+            submitOpenWork(progress);
+        }
     } catch (const ProcessShutdown&) {
         throw;
     } catch (...) {
@@ -331,7 +335,10 @@ void Driver::run(std::uint32_t id) noexcept {
             }
             retireLabelTakes(id, submission.received);
             execute(submission);
-            if (submission.progress && submission.rewindTail == nullptr && !completionDeferred()) submitOpenWork(submission.progress);
+            if (submission.progress && submission.rewindTail == nullptr && !completionDeferred()) {
+                const PerformanceTrace::SubmitCauseScope cause(SubmitCause::EndOfSubmission);
+                submitOpenWork(submission.progress);
+            }
             if (traceGpu) std::fprintf(stderr, "[gpu] %.1f done serial=%llu queue=0x%x\n", TraceMs(), static_cast<unsigned long long>(submission.serial), id);
             const auto completeStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             PerformanceContext completionContext(id == 0 ? frameTiming() : FrameTiming::Async());
