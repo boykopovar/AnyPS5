@@ -30,6 +30,12 @@ namespace IcuDataMemoryOwnership {
 
 namespace {
 
+struct TrustedRecord {
+    const void* pHeader;
+    void* mapAddr;
+    void* map;
+};
+
 std::mutex registryMutex;
 std::unordered_map<void*, TrustedRecord> registry;
 
@@ -41,14 +47,32 @@ void Register(void* pointer, const void* pHeader, void* mapAddr, void* map) {
     registry[pointer] = TrustedRecord{pHeader, mapAddr, map};
 }
 
-bool TryTake(void* pointer, TrustedRecord& out) {
+bool TryClose(void* pointer) {
     if (!pointer) return false;
     std::lock_guard<std::mutex> lock(registryMutex);
     auto it = registry.find(pointer);
     if (it == registry.end()) return false;
-    out = it->second;
+    const TrustedRecord trusted = it->second;
     registry.erase(it);
+#if defined(_WIN32)
+    if (trusted.map && trusted.pHeader) {
+        UnmapViewOfFile(const_cast<void*>(trusted.pHeader));
+        CloseHandle(static_cast<HANDLE>(trusted.map));
+    }
+#else
+    if (trusted.map && trusted.mapAddr && trusted.pHeader) {
+        const auto length = static_cast<char*>(trusted.map) - static_cast<char*>(trusted.mapAddr);
+        if (length > 0) munmap(trusted.mapAddr, static_cast<std::size_t>(length));
+    }
+#endif
+    uprv_free(pointer);
     return true;
+}
+
+bool IsRegistered(void* pointer) {
+    if (!pointer) return false;
+    std::lock_guard<std::mutex> lock(registryMutex);
+    return registry.find(pointer) != registry.end();
 }
 
 }
@@ -64,20 +88,7 @@ void APS5_VABI udata_close_nid_postfix(UDataMemory* data) {
     errno = savedErrno;
     if (!readable) throw std::invalid_argument(__func__);
 
-    IcuDataMemoryOwnership::TrustedRecord trusted{};
-    if (IcuDataMemoryOwnership::TryTake(data, trusted)) {
-#if defined(_WIN32)
-        if (trusted.map && trusted.pHeader) {
-            UnmapViewOfFile(const_cast<void*>(trusted.pHeader));
-            CloseHandle(static_cast<HANDLE>(trusted.map));
-        }
-#else
-        if (trusted.map && trusted.mapAddr && trusted.pHeader) {
-            const auto length = static_cast<char*>(trusted.map) - static_cast<char*>(trusted.mapAddr);
-            if (length > 0) munmap(trusted.mapAddr, static_cast<std::size_t>(length));
-        }
-#endif
-        uprv_free(data);
+    if (IcuDataMemoryOwnership::TryClose(data)) {
         errno = savedErrno;
         return;
     }

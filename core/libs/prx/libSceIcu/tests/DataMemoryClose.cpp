@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <cmemory.h>
 #include <cstring>
+#include <thread>
 #include <type_traits>
 #include <udatamem.h>
+#include <vector>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -198,8 +200,7 @@ void TrustedClosePreservesErrno() {
     errno = 0x41;
     udata_close_nid_postfix(data);
     Require(errno == 0x41);
-    IcuDataMemoryOwnership::TrustedRecord remaining{};
-    Require(!IcuDataMemoryOwnership::TryTake(data, remaining));
+    Require(!IcuDataMemoryOwnership::IsRegistered(data));
 #if defined(_WIN32)
     MEMORY_BASIC_INFORMATION information{};
     Require(VirtualQuery(view, &information, sizeof(information)) == sizeof(information));
@@ -219,8 +220,7 @@ void ReusedAddressLifecycle() {
     Require(first != nullptr);
     IcuDataMemoryOwnership::Register(first, nullptr, nullptr, nullptr);
     udata_close_nid_postfix(first);
-    IcuDataMemoryOwnership::TrustedRecord remaining{};
-    Require(!IcuDataMemoryOwnership::TryTake(first, remaining));
+    Require(!IcuDataMemoryOwnership::IsRegistered(first));
 
     UDataMemory* unregistered = UDataMemory_createNewInstance(&status);
     Require(status == U_ZERO_ERROR);
@@ -378,11 +378,47 @@ void ForgedMapping() {
 }
 #endif
 
+void ConcurrentLifecycle() {
+    std::vector<std::thread> workers;
+    workers.reserve(4);
+    for (int worker = 0; worker < 4; ++worker) {
+        workers.emplace_back([] {
+            for (int iteration = 0; iteration < 250; ++iteration) {
+                UErrorCode status = U_ZERO_ERROR;
+                UDataMemory* data = UDataMemory_createNewInstance(&status);
+                Require(status == U_ZERO_ERROR);
+                Require(data != nullptr);
+                if (iteration % 25 == 0) {
+#if defined(_WIN32)
+                    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, nullptr);
+                    Require(mapping != nullptr);
+                    void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 4096);
+                    Require(view != nullptr);
+                    IcuDataMemoryOwnership::Register(data, view, view, mapping);
+#else
+                    const auto pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+                    void* mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    Require(mapping != MAP_FAILED);
+                    IcuDataMemoryOwnership::Register(data, mapping, mapping, static_cast<char*>(mapping) + pageSize);
+#endif
+                } else {
+                    IcuDataMemoryOwnership::Register(data, nullptr, nullptr, nullptr);
+                }
+                errno = 0x33;
+                udata_close_nid_postfix(data);
+                Require(errno == 0x33);
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+}
+
 void Run() {
     Null();
     ThrowUnreadable();
     TrustedClosePreservesErrno();
     ReusedAddressLifecycle();
+    ConcurrentLifecycle();
     Stack();
     Parity();
     Mapping();
