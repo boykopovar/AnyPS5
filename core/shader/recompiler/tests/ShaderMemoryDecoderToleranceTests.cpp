@@ -287,11 +287,36 @@ void TestScratchLoadTranslation() {
         EXPECT_EQ(load != nullptr, true);
         if (load == nullptr) return;
         EXPECT_EQ(load->ArgumentCount(), 4u);
+        const IrValue* low = load->Argument(1);
+        EXPECT_EQ(low != nullptr, true);
+        if (low == nullptr) return;
+        EXPECT_EQ(low->Opcode() == IrOpcode::CompositeExtractU32x2, true);
         const IrValue* high = load->Argument(2);
         EXPECT_EQ(high != nullptr, true);
         if (high == nullptr) return;
         EXPECT_EQ(high->HasImmediate(), false);
-        EXPECT_EQ(high->Opcode() == IrOpcode::GetScalarRegister, true);
+        EXPECT_EQ(high->Opcode() == IrOpcode::IAdd32, true);
+        if (high->Opcode() != IrOpcode::IAdd32) return;
+        const IrValue* carried = high->Argument(0);
+        EXPECT_EQ(carried != nullptr, true);
+        if (carried == nullptr) return;
+        EXPECT_EQ(carried->Opcode() == IrOpcode::IAdd32, true);
+        if (carried->Opcode() != IrOpcode::IAdd32) return;
+        const IrValue* baseHigh = carried->Argument(0);
+        EXPECT_EQ(baseHigh != nullptr, true);
+        if (baseHigh != nullptr) EXPECT_EQ(baseHigh->Opcode() == IrOpcode::GetScalarRegister, true);
+        const IrValue* carry = carried->Argument(1);
+        EXPECT_EQ(carry != nullptr, true);
+        if (carry == nullptr) return;
+        EXPECT_EQ(carry->Opcode() == IrOpcode::CompositeExtractU32x2, true);
+        const IrValue* sign = high->Argument(1);
+        EXPECT_EQ(sign != nullptr, true);
+        if (sign != nullptr) EXPECT_EQ(sign->Opcode() == IrOpcode::ShiftRightArithmetic32, true);
+        std::uint32_t carryAdds = 0u;
+        for (const auto* val : block.Instructions()) {
+            if (val->Opcode() == IrOpcode::IAddCarry32) ++carryAdds;
+        }
+        EXPECT_EQ(carryAdds, 1u);
     }
 }
 
