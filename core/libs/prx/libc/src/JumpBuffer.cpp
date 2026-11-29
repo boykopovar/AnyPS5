@@ -147,18 +147,15 @@ asm(".text\n"
     APS5_JUMP_ASM_CALL("abort")
     "    ud2\n"
     APS5_ASM_FUNCTION("_longjmp_nid_postfix")
+#ifdef _WIN32
     "    mov %rdi, %rbx\n"
     "    mov %esi, %r12d\n"
     "    and $-16, %rsp\n"
-    APS5_JUMP_ASM_CALL("JumpBufferRestoreMask_nid_no_patch")
-    "    test %al, %al\n"
-    "    jz 2f\n"
-#ifdef _WIN32
     "    mov 16(%rbx), %rdi\n"
     "    call GuestStackSwitch_nid_no_patch\n"
-#endif
     "    mov %rbx, %rdi\n"
     "    mov %r12d, %esi\n"
+#endif
     "    sub $8, %rsp\n"
     "    stmxcsr (%rsp)\n"
     "    mov 68(%rdi), %eax\n"
@@ -181,7 +178,4 @@ asm(".text\n"
     "    mov 48(%rdi), %r14\n"
     "    mov 56(%rdi), %r15\n"
     "    fldcw 64(%rdi)\n"
-    "    jmp *0(%rdi)\n"
-    "2:\n"
-    APS5_JUMP_ASM_CALL("abort")
-    "    ud2\n");
+    "    jmp *0(%rdi)\n");
