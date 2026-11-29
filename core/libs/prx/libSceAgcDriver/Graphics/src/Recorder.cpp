@@ -1356,8 +1356,8 @@ struct Recorder::ProgressWatcher {
     std::atomic<std::uint32_t> wakes{0};
     std::thread thread;
 
-    ProgressWatcher(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphoresKHR waitSemaphores, PFN_vkGetSemaphoreCounterValueKHR counterValue) {
-        thread = std::thread([this, device, timeline, waitSemaphores, counterValue] {
+    ProgressWatcher(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphoresKHR waitSemaphores, PFN_vkGetSemaphoreCounterValueKHR counterValue, std::atomic<bool>& lost) {
+        thread = std::thread([this, device, timeline, waitSemaphores, counterValue, &lost] {
             CpuTopology::PinHelperThread("GPU progress watcher");
             std::uint64_t seen = 0;
             for (;;) {
@@ -1374,12 +1374,15 @@ struct Recorder::ProgressWatcher {
                 info.pValues = &target;
                 const auto result = waitSemaphores(device, &info, 50'000'000ull);
                 if (result == VK_TIMEOUT) continue;
+                if (result == VK_ERROR_DEVICE_LOST) lost.store(true, std::memory_order_relaxed);
                 if (result != VK_SUCCESS) {
                     std::fprintf(stderr, "[gpu] progress watcher: vkWaitSemaphoresKHR failed (%d), watcher stops\n", static_cast<int>(result));
                     return;
                 }
                 std::uint64_t value = target;
-                if (counterValue(device, timeline, &value) != VK_SUCCESS) value = target;
+                const auto read = counterValue(device, timeline, &value);
+                if (read == VK_ERROR_DEVICE_LOST) lost.store(true, std::memory_order_relaxed);
+                if (read != VK_SUCCESS) value = target;
                 seen = std::max(target, value);
                 KernelWakeSleepers_nid_no_patch();
             }
@@ -5070,7 +5073,7 @@ void Recorder::Submit() {
     DestroyDeferredAtIdle(context);
     if (timeline != VK_NULL_HANDLE && !progressWatcher) {
         progressWatcher = std::make_unique<ProgressWatcher>(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"),
-                                                            context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR"));
+                                                            context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR"), deviceLost);
     }
     inFlight.emplace_back();
     struct ReleaseUnfilledSlot {
@@ -5413,7 +5416,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         // Registered before the release: a teardown can only start once the mutex is free.
         const UnlockedWaiter waiter{myId};
         mutex.unlock();
-        result = WaitTimeline(device, semaphore, waitSemaphores, targetSerial);
+        result = noteLoss(WaitTimeline(device, semaphore, waitSemaphores, targetSerial));
         // Read before the relock: the GPU wait, not the wait for the mutex behind it.
         if (profile || trace) waited = std::chrono::steady_clock::now();
     }
@@ -5459,7 +5462,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         Check(result, "vkWaitSemaphoresKHR recorder");
         return true;
     }
-    Check(noteLoss(result), "vkWaitSemaphoresKHR recorder");
+    Check(result, "vkWaitSemaphoresKHR recorder");
     // The completions up to the target, under the mutex again; the fences are signaled, so the
     // waits inside finish() return at once (charged to the same site entry). Another thread may
     // have finished some meanwhile.
@@ -5590,8 +5593,8 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
     batch->nextFinishing = finishing;
     finishing = batch.get();
     if (result != VK_SUCCESS) Check(result, fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder");
+    if (!deviceLost) readSamples(*batch);
     if (!deviceLost) {
-        readSamples(*batch);
         try {
             readGpuTiming(*batch);
             if (batch->serial != 0 && !deviceLost) {
