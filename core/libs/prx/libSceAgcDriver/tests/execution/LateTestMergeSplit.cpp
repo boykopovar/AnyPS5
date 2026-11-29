@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -23,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -332,12 +334,15 @@ void RunDepthClear() {
     Require(refused, what + " was split and drawn");
 }
 
-void RunRefusedBeforeDepth(const ColorTargetLayout& layout, bool maskExport) {
+enum class Refusal { MaskExport, QuadMask, CountingQuery };
+
+void RunRefusedBeforeDepth(const ColorTargetLayout& layout, Refusal refusal) {
+    const bool maskExport = refusal == Refusal::MaskExport;
     const auto* killingBoth = PixelProgram(6, {0.5f, 0.25f, 0.125f, 0.5f}, true, false, true);
     const auto* plain = PixelProgram(1, {0.0f, 0.0f, 0.0f, 1.0f}, false);
     const std::array<float, 4> probeColor{1.0f, 0.5f, 0.25f, 1.0f};
     const auto* probe = PixelProgram(2, probeColor, false);
-    const std::string what = std::string("a late-test merge beside an additively blended RGBA8 target whose draw ") + (maskExport ? "exports a sample mask (DB_SHADER_CONTROL MASK_EXPORT_ENABLE, SPI_SHADER_Z_FORMAT 9)" : "runs with a quad pixel mask (PA_SC_AA_MASK_X0Y0_X1Y0 0x0000ffff)");
+    const std::string what = std::string("a late-test merge beside an additively blended RGBA8 target whose draw ") + (maskExport ? "exports a sample mask (DB_SHADER_CONTROL MASK_EXPORT_ENABLE, SPI_SHADER_Z_FORMAT 9)" : refusal == Refusal::QuadMask ? "runs with a quad pixel mask (PA_SC_AA_MASK_X0Y0_X1Y0 0x0000ffff)" : "runs while occlusion queries count samples");
     std::vector<std::uint32_t> before(layout.Bytes() / 4u);
     for (std::size_t index = 0; index < before.size(); ++index) before[index] = (12u << 5u) | (13u << 16u) | (14u << 27u) | static_cast<std::uint32_t>(index & 0x1fu);
     std::memcpy(ColorMemory, before.data(), layout.Bytes());
@@ -347,7 +352,13 @@ void RunRefusedBeforeDepth(const ColorTargetLayout& layout, bool maskExport) {
     Submit({BackgroundLess, plain, DepthTest | DepthWrite | Always, 0u, 0u, 0u}, (what + ", the background depth").c_str());
     Pass refusedPass{Middle, killingBoth, DepthTest | DepthWrite | LessEqual, LateKill | (maskExport ? 0x100u : 0u), 0xffu, PremultipliedOver, VertexCode.data(), false, true};
     if (maskExport) refusedPass.zFormat = 9u;
-    if (!maskExport) refusedPass.aaMask = 0x0000ffffu;
+    if (refusal == Refusal::QuadMask) refusedPass.aaMask = 0x0000ffffu;
+    if (refusal == Refusal::CountingQuery) {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        Require(recorder != nullptr, what + ": the driver has no command recorder to count samples");
+        recorder->CountSamples();
+    }
     Submit(refusedPass, what.c_str());
     Submit({ProbeLess, probe, DepthTest | Less, 0u, 0xfu, 0u}, (what + ", the depth probe").c_str());
     const auto stored = ReadBack(layout.Bytes());
@@ -575,11 +586,11 @@ int main(int argc, char** argv) {
             std::puts("a late-test merge whose draw clears depth was refused before either pass");
             return 0;
         }
-        if (argc == 2 && (std::string(argv[1]) == "--mask-export" || std::string(argv[1]) == "--quad-mask")) {
-            const bool maskExport = std::string(argv[1]) == "--mask-export";
-            RunRefusedBeforeDepth(layout, maskExport);
+        if (argc == 2 && (std::string(argv[1]) == "--mask-export" || std::string(argv[1]) == "--quad-mask" || std::string(argv[1]) == "--counting-query")) {
+            const auto refusal = std::string(argv[1]) == "--mask-export" ? Refusal::MaskExport : std::string(argv[1]) == "--quad-mask" ? Refusal::QuadMask : Refusal::CountingQuery;
+            RunRefusedBeforeDepth(layout, refusal);
             try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
-            std::printf("a late-test merge whose draw %s was skipped whole, depth and both targets unchanged\n", maskExport ? "exports a sample mask" : "runs with a quad pixel mask");
+            std::printf("a late-test merge whose draw %s was skipped whole, depth and both targets unchanged\n", refusal == Refusal::MaskExport ? "exports a sample mask" : refusal == Refusal::QuadMask ? "runs with a quad pixel mask" : "runs while occlusion queries count samples");
             return 0;
         }
         const auto* killing = PixelProgram(0, {0.5f, 0.25f, 0.125f, 0.5f}, true);
