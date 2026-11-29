@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -37,6 +38,18 @@ PFN_vkCmdDraw NativeDraw = nullptr;
 PFN_vkCmdDrawIndexed NativeDrawIndexed = nullptr;
 std::atomic<std::uint64_t> GraphicsDraws{0u};
 
+struct RecordedDraw {
+    bool indexed;
+    std::uint32_t count;
+    std::uint32_t instances;
+    std::uint32_t first;
+    std::int32_t vertexOffset;
+    std::uint32_t firstInstance;
+};
+std::mutex TraceLock;
+std::vector<RecordedDraw> DrawTrace;
+std::vector<RecordedDraw> LastTrace;
+
 VKAPI_ATTR void VKAPI_CALL CountBind(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipeline pipeline) {
     if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) ++GraphicsBinds;
     NativeBind(commands, point, pipeline);
@@ -44,11 +57,19 @@ VKAPI_ATTR void VKAPI_CALL CountBind(VkCommandBuffer commands, VkPipelineBindPoi
 
 VKAPI_ATTR void VKAPI_CALL CountDraw(VkCommandBuffer commands, std::uint32_t vertices, std::uint32_t instances, std::uint32_t firstVertex, std::uint32_t firstInstance) {
     ++GraphicsDraws;
+    {
+        const std::lock_guard lock(TraceLock);
+        DrawTrace.push_back({false, vertices, instances, firstVertex, 0, firstInstance});
+    }
     NativeDraw(commands, vertices, instances, firstVertex, firstInstance);
 }
 
 VKAPI_ATTR void VKAPI_CALL CountDrawIndexed(VkCommandBuffer commands, std::uint32_t indices, std::uint32_t instances, std::uint32_t firstIndex, std::int32_t vertexOffset, std::uint32_t firstInstance) {
     ++GraphicsDraws;
+    {
+        const std::lock_guard lock(TraceLock);
+        DrawTrace.push_back({true, indices, instances, firstIndex, vertexOffset, firstInstance});
+    }
     NativeDrawIndexed(commands, indices, instances, firstIndex, vertexOffset, firstInstance);
 }
 
@@ -204,9 +225,17 @@ void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelC
     if (alterDraw) alterDraw(draw);
     const auto bindsBefore = GraphicsBinds.load();
     const auto drawsBefore = GraphicsDraws.load();
+    {
+        const std::lock_guard lock(TraceLock);
+        DrawTrace.clear();
+    }
     device.Draw(state, draw, shaders);
     device.WaitIdle();
     LastDraws = GraphicsDraws.load() - drawsBefore;
+    {
+        const std::lock_guard lock(TraceLock);
+        LastTrace = DrawTrace;
+    }
     if (!pixelResult.stencilReferences.empty()) Require(GraphicsBinds.load() - bindsBefore == ExpectedBinds, "stencil replay rebound its shader pipeline within an original draw");
 }
 
@@ -515,6 +544,12 @@ int main() {
                 draw.indirect->vertexRule = IndirectDraw::Rule::Constant;
                 draw.indirect->vertexConstant = 1u;
             }, indexedVertices);
+            std::array<std::uint32_t, 2> perInstance{};
+            for (const auto& command : LastTrace) {
+                Require(command.indexed && command.instances == 1u && command.vertexOffset == 1 && (command.firstInstance == 7u || command.firstInstance == 8u), "an indexed indirect record replayed a command with " + std::to_string(command.instances) + " instances from instance " + std::to_string(command.firstInstance) + " and base vertex " + std::to_string(command.vertexOffset));
+                ++perInstance[command.firstInstance - 7u];
+            }
+            Require(perInstance[0] != 0u && perInstance[0] == perInstance[1], "an indexed indirect record replayed " + std::to_string(perInstance[0]) + " commands of instance 7 and " + std::to_string(perInstance[1]) + " of instance 8");
             Draw(*device, PlainPixelCode, plain, equal(0u));
             Check(all, "an indexed indirect record replays with the constant base vertex and its own instances");
         }
