@@ -6,6 +6,7 @@
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/RdnaImageOpDecoder.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include "RdnaDecoder/DiagnosticSink.hpp"
 #include "SpirvBackend/SpirvBufferFormat.hpp"
 #include "ThreadOwned.hpp"
 #include "ImageTableAbi.hpp"
@@ -73,6 +74,26 @@ ShaderBufferResource decodeBufferDescriptor(const DescriptorValue& value) {
         result.fields[i] = value.dwords[i];
     }
     return result;
+}
+
+bool plainReadFlags(const ImageResource& mode) {
+    const bool multisampled = mode.dimension == RdnaImageDimension::Dim2DMsaa || mode.dimension == RdnaImageDimension::Dim2DMsaaArray;
+    return !multisampled && !mode.constantSwizzle && mode.packedFormat == IrBufferFormat::Invalid && !mode.depthBits && !mode.depthUnorm16 && !mode.srgbDecode && !mode.cube && !mode.layerRows && (mode.emulatedCompare & EmulatedCompare::Enabled) == 0u;
+}
+
+bool rawSintFormat(IrBufferFormat format) {
+    switch (format) {
+        case IrBufferFormat::Format8_8SInt: case IrBufferFormat::Format8_8_8_8SInt:
+        case IrBufferFormat::Format16SInt: case IrBufferFormat::Format16_16SInt: case IrBufferFormat::Format16_16_16_16SInt:
+        case IrBufferFormat::Format32SInt: case IrBufferFormat::Format32_32SInt: case IrBufferFormat::Format32_32_32_32SInt:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool rawFloat16Format(IrBufferFormat format) {
+    return format == IrBufferFormat::Format16Float || format == IrBufferFormat::Format16_16Float || format == IrBufferFormat::Format16_16_16_16Float;
 }
 
 bool nullImageDescriptor(const DescriptorValue& descriptor) {
@@ -523,7 +544,7 @@ void reportTables() {
         skips += " " + std::string(NarrowSkipNames[reason]) + "=" + std::to_string(count);
         if (reason == static_cast<std::size_t>(NarrowSkip::KeyScan)) skips += " (up to " + std::to_string(counters.narrowPositions.exchange(0, std::memory_order_relaxed)) + " positions, APS5_IMAGE_TABLE_KEY_SCAN " + std::to_string(TableKeyScanLimit()) + ")";
     }
-    std::fprintf(stderr, "[image-table] (10 s): %llu snapshots, %llu tables, %llu keys, %llu selected records, structural poison:%s, narrowing %llu applied / %llu skipped%s%s, reused %llu unwritten / %llu compared, %.1f ms\n",
+    ShaderRecompiler::ProfileLine("[image-table] (10 s): %llu snapshots, %llu tables, %llu keys, %llu selected records, structural poison:%s, narrowing %llu applied / %llu skipped%s%s, reused %llu unwritten / %llu compared, %.1f ms\n",
         static_cast<unsigned long long>(snapshots), static_cast<unsigned long long>(counters.tables.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.keys.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.selected.exchange(0, std::memory_order_relaxed)), poison.empty() ? " none" : poison.c_str(),
         static_cast<unsigned long long>(counters.narrowed.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.narrowSkipped.exchange(0, std::memory_order_relaxed)), skips.empty() ? "" : ":", skips.c_str(), static_cast<unsigned long long>(counters.reusedUnwritten.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.reusedCompared.exchange(0, std::memory_order_relaxed)), static_cast<double>(counters.nanoseconds.exchange(0, std::memory_order_relaxed)) / 1e6);
 }
@@ -2708,6 +2729,26 @@ std::uint32_t ResourceMaterializer::RuntimeImageMode(const ImageResource& image,
     const auto match = TryRuntimeImageMode(image, descriptor, modes);
     if (!match.mode.has_value()) throw std::runtime_error(match.detail);
     return *match.mode;
+}
+
+std::uint32_t ResourceMaterializer::StorageReadImage(const ShaderInfo& info, std::uint32_t sampled) {
+    const auto& read = info.images.at(sampled);
+    if (read.resourceClass != ImageResourceClass::Sampled || read.table != NoTable || read.depthCompare || read.packed || read.byElements != 0u) return NoTable;
+    for (std::uint32_t index = 0u; index < info.images.size(); ++index) {
+        const auto& image = info.images[index];
+        if (image.resourceClass != ImageResourceClass::Storage || image.source != read.source || image.dimension != read.dimension || image.r128 != read.r128) continue;
+        if (image.written && !image.atomic && !image.targetMerge && image.table == NoTable && image.mipMode == ImageMipMode::None && !image.packed && image.byElements == 0u) return index;
+    }
+    return NoTable;
+}
+
+bool ResourceMaterializer::StorageReadCandidate(const ImageResource& storage, const ImageResource& sampled) {
+    if (!plainReadFlags(storage) || !plainReadFlags(sampled) || storage.dimension != sampled.dimension) return false;
+    if (sampled.conversionFormat != IrBufferFormat::Invalid) return storage.conversionFormat == sampled.conversionFormat && storage.numericClass == IrTextureNumericClass::Uint && sampled.numericClass == IrTextureNumericClass::Uint && GetImageFormatInfo(sampled.conversionFormat).packedBitfield;
+    if (storage.conversionFormat == IrBufferFormat::Invalid) return storage.numericClass == sampled.numericClass && (sampled.numericClass == IrTextureNumericClass::Uint || sampled.numericClass == IrTextureNumericClass::Float);
+    if (storage.numericClass != IrTextureNumericClass::Uint) return false;
+    if (sampled.numericClass == IrTextureNumericClass::Sint) return rawSintFormat(storage.conversionFormat);
+    return sampled.numericClass == IrTextureNumericClass::Float && rawFloat16Format(storage.conversionFormat);
 }
 
 std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
