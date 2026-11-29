@@ -104,6 +104,12 @@ void Branches() {
     Check(!_ZN6icu_6810UCharsTrie15findUniqueValueEPKDsaRi_nid_postfix(tree, -3, &value) && value == 99);
     value = 0;
     Check(_ZN6icu_6810UCharsTrie25findUniqueValueFromBranchEPKDsiaRi_nid_postfix(tree + 1, 6, 0, &value) == tree + 8 && value == 1);
+    const char16_t lastLower[]{5, u'd', 6, u'd', 0x8001, u'e', 0x8001, u'f', 0x8001, u'a', 0x8001, u'b', 0x8001, u'c', 0x8002};
+    value = 0;
+    Check(_ZN6icu_6810UCharsTrie15findUniqueValueEPKDsaRi_nid_postfix(lastLower, 0, &value) && value == 1);
+    const char16_t split[]{5, u'd', 6, u'd', 0x8001, u'e', 0x8001, u'f', 0x8001, u'a', 0x8002, u'b', 0x8002, u'c', 0x8002};
+    value = 0;
+    Check(_ZN6icu_6810UCharsTrie15findUniqueValueEPKDsaRi_nid_postfix(split, 0, &value) && value == 1);
     const char16_t different[]{1, u'a', 0x8001, u'b', 0x8002};
     Check(!_ZN6icu_6810UCharsTrie15findUniqueValueEPKDsaRi_nid_postfix(different, 0, &value));
     const char16_t negative[]{0xffff, 0xffff, 0xffff};

@@ -95,6 +95,12 @@ void Branches() {
     Check(!_ZN6icu_689BytesTrie15findUniqueValueEPKhaRi_nid_postfix(tree, -1, &value) && value == 99);
     value = 0;
     Check(_ZN6icu_689BytesTrie25findUniqueValueFromBranchEPKhiaRi_nid_postfix(tree + 1, 6, 0, &value) == tree + 8 && value == 1);
+    const std::uint8_t lastLower[]{5, 'd', 6, 'd', 0x23, 'e', 0x23, 'f', 0x23, 'a', 0x23, 'b', 0x23, 'c', 0x25};
+    value = 0;
+    Check(_ZN6icu_689BytesTrie15findUniqueValueEPKhaRi_nid_postfix(lastLower, 0, &value) && value == 1);
+    const std::uint8_t split[]{5, 'd', 6, 'd', 0x23, 'e', 0x23, 'f', 0x23, 'a', 0x25, 'b', 0x25, 'c', 0x25};
+    value = 0;
+    Check(_ZN6icu_689BytesTrie15findUniqueValueEPKhaRi_nid_postfix(split, 0, &value) && value == 1);
     const std::uint8_t different[]{1, 'a', 0x23, 'b', 0x25};
     Check(!_ZN6icu_689BytesTrie15findUniqueValueEPKhaRi_nid_postfix(different, 0, &value));
     trie = {nullptr, bytes, bytes + 5, -1};
