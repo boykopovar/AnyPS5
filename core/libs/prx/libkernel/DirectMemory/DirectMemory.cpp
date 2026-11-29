@@ -168,6 +168,12 @@ static bool AtStackReserveBottom(std::uintptr_t start, std::uintptr_t end) {
 }
 
 static int mprotect(void* addr, size_t len, int prot) {
+    struct TrapFence {
+        void* addr;
+        size_t len;
+        TrapFence(void* fencedAddr, size_t fencedLen) : addr(fencedAddr), len(fencedLen) { GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(addr, len); }
+        ~TrapFence() { GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(addr, len); }
+    } const fence(addr, len);
     GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(addr), len, WinProtFromPosix(prot));
     if (prot != PROT_NONE && KernelArena::Get().Owns(addr, len)) CommitArenaRange(addr, len, WinProtFromPosix(prot));
     auto cursor = reinterpret_cast<std::uintptr_t>(addr);
@@ -1735,14 +1741,19 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
         const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(insidePointer, insideBytes, nativeProtection);
         if (error != 0) errno = error;
         const bool protectedPages = error == 0;
-#else
-        bool protectedPages = mprotect(insidePointer, insideBytes, nativeProtection) == 0;
-#if defined(__linux__)
+#elif defined(__linux__)
+        const auto protect = [&] {
+            const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(insidePointer, insideBytes, nativeProtection);
+            if (error != 0) errno = error;
+            return error == 0;
+        };
+        bool protectedPages = protect();
         if (!protectedPages && errno == ENOMEM) {
             MapUnmappedPages(insidePointer, static_cast<std::size_t>((stackEnd & ~hostPageMask) - inside));
-            protectedPages = mprotect(insidePointer, insideBytes, nativeProtection) == 0;
+            protectedPages = protect();
         }
-#endif
+#else
+        const bool protectedPages = mprotect(insidePointer, insideBytes, nativeProtection) == 0;
 #endif
         if (!protectedPages) throw std::system_error(errno, std::generic_category(), "mprotect failed");
         if (inside != requested) RecordProtection(requestedPointer, static_cast<std::size_t>(inside - requested), prot);
@@ -1781,7 +1792,7 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
     for (const auto& [span, spanBytes] : spans) mutation.RequireUnpinned(span, spanBytes);
     for (const auto& [span, spanBytes] : spans) {
         mutation.Protect(span, spanBytes, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0, [&] {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
             if (const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(const_cast<void*>(span), spanBytes, nativeProtection); error != 0)
                 throw std::system_error(error, std::generic_category(), "mprotect failed");
 #else
@@ -1826,6 +1837,30 @@ int DoMunmap(void* addr, size_t len) {
     return 0;
 }
 
+static bool RegisteredPiecesReleasable(const GuestAllocations::Mutation& mutation, const void* addr, size_t len) {
+    bool releasable = true;
+    mutation.ForRegistered(addr, len, [&](const void* piece, std::size_t bytes) { releasable = releasable && mutation.Covers(piece, bytes); });
+    return releasable;
+}
+
+static bool ArenaUsedOutsideRegistered(const GuestAllocations::Mutation& mutation, const void* addr, size_t len) {
+    if (!GuestArena::GuestArenaAvailable_nid_postfix()) return false;
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    auto cursor = start;
+    bool used = false;
+    const auto checkGapBefore = [&](std::uintptr_t end) {
+        std::uintptr_t usedStart = 0, usedEnd = 0;
+        if (cursor < end && GuestArena::GuestArenaNextUsed_nid_no_patch(cursor, &usedStart, &usedEnd) && usedStart < end) used = true;
+    };
+    mutation.ForRegistered(addr, len, [&](const void* piece, std::size_t bytes) {
+        const auto base = reinterpret_cast<std::uintptr_t>(piece);
+        checkGapBefore(base);
+        cursor = base + bytes;
+    });
+    checkGapBefore(start + len);
+    return used;
+}
+
 int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
     ValidateOutput(addr);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
@@ -1842,13 +1877,16 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
                 return 0;
             }
         }
-        mutation.RequireAvailable(*addr, len);
-        std::uintptr_t usedStart = 0, usedEnd = 0;
-        if (GuestArena::GuestArenaAvailable_nid_postfix() &&
-            GuestArena::GuestArenaNextUsed_nid_no_patch(reinterpret_cast<std::uintptr_t>(*addr), &usedStart, &usedEnd) &&
-            usedStart < reinterpret_cast<std::uintptr_t>(*addr) + len && reinterpret_cast<std::uintptr_t>(*addr) < usedEnd) {
-            return SCE_KERNEL_ERROR_ENOMEM;
+        if (!RegisteredPiecesReleasable(mutation, *addr, len)) mutation.RequireAvailable(*addr, len);
+        RequireResidentUnpinned(mutation, reinterpret_cast<std::uintptr_t>(*addr), len);
+        mutation.RequireUnpinned(*addr, len);
+        if (ArenaUsedOutsideRegistered(mutation, *addr, len)) return SCE_KERNEL_ERROR_ENOMEM;
+        try {
+            ValidateRange(*addr, len, ValidateAlignment(alignment));
+        } catch (const std::invalid_argument&) {
+            return SCE_KERNEL_ERROR_EINVAL;
         }
+        ReplaceFixedOverlap(mutation, *addr, len, flags);
     }
     constexpr int GuestMapNoCoalesce = 0x400000;
     void* mapped = nullptr;
