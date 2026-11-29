@@ -581,8 +581,10 @@ int main() {
         {
             alignas(256) const std::array<std::uint32_t, 8> records{3u, 1u, 0u, 0u, 3u, 2u, 0u, 0xffffffffu};
             bool overflowRefused = false;
+            const auto drawsBefore = GraphicsDraws.load();
             try { Draw(*device, ordered, exported, replace(), 0u, 0u, false, {}, [&](AgcDriver::Pm4::DrawParameters& draw) { draw.indirect = indirectDraw(records.data(), 0x2cu, 16u, 2u); }); } catch (const std::exception& error) { overflowRefused = std::string(error.what()).find("draw indices overflow") != std::string::npos; }
             Require(overflowRefused, "an indirect record whose instances overflow was not refused");
+            Require(GraphicsDraws.load() == drawsBefore, "an indirect draw refused for overflow recorded " + std::to_string(GraphicsDraws.load() - drawsBefore) + " commands of its valid records");
         }
         {
             alignas(256) const std::array<std::uint32_t, 8> records{0u, 1u, 0u, 0u, 3u, 0u, 0u, 0u};
