@@ -671,17 +671,27 @@ void TestCompactWriteAddress() {
     auto* target = reinterpret_cast<std::uint64_t*>(storage.Data() + 0x100);
     const auto address = reinterpret_cast<std::uint64_t>(target);
     Require((address >> 40u) == 0u, "APR compact write-address test needs a target below 2^40");
-    for (const std::uint32_t value : {std::uint32_t{0}, std::uint32_t{4}, std::uint32_t{15}}) {
+    const auto marker = [address](std::uint32_t code, std::uint32_t value) {
+        return code | (value << 12u) | (static_cast<std::uint32_t>((address >> 32u) & 0xffu) << 16u);
+    };
+    const auto submit = [target](const void* data, std::size_t bytes, std::uint32_t value, const char* why) {
         std::atomic_ref<std::uint64_t>(*target).store(0xCCCCCCCCCCCCCCCCull, std::memory_order_release);
-        const std::array<std::uint32_t, 3> record{
-            0x205u | (value << 12u) | (static_cast<std::uint32_t>((address >> 32u) & 0xffu) << 16u),
-            static_cast<std::uint32_t>(address), 0u};
-        alignas(8) std::array<std::uint8_t, sizeof(record)> memory{};
-        std::memcpy(memory.data(), record.data(), sizeof(record));
-        const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, sizeof(memory), 1, sizeof(memory), memory.data()};
-        Require(sceKernelAprSubmitCommandBuffer(&buffer, 0) == 0, "APR rejected a compact write-address command buffer");
-        Require(LoadValue(target) == value, "APR compact write-address wrote the wrong value or none at all");
+        alignas(8) std::array<std::uint8_t, 16> memory{};
+        std::memcpy(memory.data(), data, bytes);
+        const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 1, bytes, memory.data()};
+        Require(sceKernelAprSubmitCommandBuffer(&buffer, 0) == 0, why);
+        Require(LoadValue(target) == value, why);
+    };
+    for (const std::uint32_t value : {std::uint32_t{0}, std::uint32_t{4}, std::uint32_t{15}}) {
+        const std::array<std::uint32_t, 3> wide{marker(0x205u, value), static_cast<std::uint32_t>(address), 0u};
+        submit(wide.data(), sizeof(wide), value, "APR 12-byte compact write-address wrote the wrong value or none at all");
+        const std::array<std::uint32_t, 2> narrow{marker(0x105u, value), static_cast<std::uint32_t>(address)};
+        submit(narrow.data(), sizeof(narrow), value, "APR 8-byte compact write-address wrote the wrong value or none at all");
     }
+    const std::array<std::uint32_t, 3> framed{0x2002u, marker(0x105u, 7u), static_cast<std::uint32_t>(address)};
+    submit(framed.data(), sizeof(framed), 7u, "APR did not consume the 4-byte framing record before the write");
+    const std::array<std::uint32_t, 3> fenced{marker(0x105u, 3u), static_cast<std::uint32_t>(address), 0x1006u};
+    submit(fenced.data(), sizeof(fenced), 3u, "APR did not consume the trailing 4-byte fence record after the write");
 }
 
 #ifdef _WIN32
