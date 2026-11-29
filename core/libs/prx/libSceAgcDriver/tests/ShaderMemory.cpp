@@ -11113,6 +11113,13 @@ void verifyAnisotropicUnnormalizedSampler() {
     rows.maxArrayLayers = 2u;
     const DescriptorValue rowsDescriptor{{0x00002000u, 0x03800000u, 0x0000c000u, 0xc0000facu, 3u, 0u, 0u, 0u}, 8u};
     expectFailure([&] { static_cast<void>(populate(rows, rowsDescriptor, sampler, anisotropic)); }, "samples a 1D array laid out as rows of a 2D image", "unnormalized anisotropic samplers: a 1D array laid out as rows of a 2D image was scaled");
+    const DescriptorValue mirroredAnisotropic{{0x00008489u, 0x00fff000u, 0x05f00000u, 0u}, 4u};
+    SamplerResource implicitOffset{};
+    implicitOffset.uses = SamplerUseImplicitLod | SamplerUseOffset;
+    const auto scaledFlag = [](const BindingAllocationResult& allocation) { return allocation.bindings.back().samplerScaledUnnormalized == std::vector<bool>{true}; };
+    require(scaledFlag(populate(plane, planeDescriptor, sampler, mirroredAnisotropic)), "unnormalized anisotropic samplers: a mirrored S# without texel offsets was not scaled");
+    require(scaledFlag(populate(plane, planeDescriptor, implicitOffset, anisotropic)), "unnormalized anisotropic samplers: an unmirrored implicit-LOD sample with a texel offset was not scaled");
+    require(!scaledFlag(populate(plane, planeDescriptor, implicitOffset, mirroredAnisotropic)), "unnormalized anisotropic samplers: a mirrored implicit-LOD sample with a texel offset was scaled, which applies the offset after the mirror");
 }
 
 void verifyNullVolumeUnnormalizedSampler() {

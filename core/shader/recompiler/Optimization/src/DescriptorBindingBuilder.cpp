@@ -344,10 +344,12 @@ UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, const ResourceSnapsh
                 planar = planar && image.table == NoTable && !mode.cube && (mode.dimension == RdnaImageDimension::Dim1D || mode.dimension == RdnaImageDimension::Dim2D) &&
                          ResourceMaterializer::UnnormalizedSampleMismatch(mode) == nullptr;
             }
-            if (planar) {
+            const auto mirrorsAxis = [](std::uint32_t clamp) { return clamp == 1u || clamp == 3u || clamp == 7u; };
+            const auto mirroredAxes = (mirrorsAxis(scaledWords[0] & 7u) ? 1u : 0u) | (mirrorsAxis((scaledWords[0] >> 3u) & 7u) ? 2u : 0u);
+            const bool offsetAfterMirror = mirroredAxes != 0u && (sampler.uses & SamplerUseImplicitLod) != 0u && (sampler.uses & SamplerUseOffset) != 0u && !FoldsTexelOffsets(sampler);
+            if (planar && !offsetAfterMirror) {
                 proof.samplersScaled[r] = true;
-                const auto mirrorsAxis = [](std::uint32_t clamp) { return clamp == 1u || clamp == 3u || clamp == 7u; };
-                proof.mirroredAxes[r] = (mirrorsAxis(scaledWords[0] & 7u) ? 1u : 0u) | (mirrorsAxis((scaledWords[0] >> 3u) & 7u) ? 2u : 0u);
+                proof.mirroredAxes[r] = mirroredAxes;
                 continue;
             }
         }
