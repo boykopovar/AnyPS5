@@ -267,6 +267,7 @@ struct Context {
     bool occlusionQueryPrecise = false;
     bool depthBounds = false;
     bool depthBiasClamp = false;
+    bool depthClipEnable = false;
     bool dualSrcBlend = false;
     bool logicOp = false;
     bool samplerFilterMinmax = false;
