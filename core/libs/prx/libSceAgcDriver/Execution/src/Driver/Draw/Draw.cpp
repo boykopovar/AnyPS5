@@ -572,7 +572,13 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         const auto settledRecords = [&] {
             const auto& records = *drawParameters.indirect;
             const auto& context = localDevice->graphicsContext();
-            if (Graphics::IndirectRecordsPending(context, records.arguments, static_cast<std::size_t>(std::max<std::uint64_t>(records.RangeBytes(), records.recordBytes)))) return false;
+            const auto argumentBytes = static_cast<std::size_t>(std::max<std::uint64_t>(records.RangeBytes(), records.recordBytes));
+            if (DrawFinisher::Busy()) {
+                auto& finisher = DrawFinisher::Get();
+                if (finisher.PendingOverlaps(records.arguments, records.arguments + argumentBytes)) return false;
+                if (records.countIndirect && finisher.PendingOverlaps(records.countAddress, records.countAddress + 4)) return false;
+            }
+            if (Graphics::IndirectRecordsPending(context, records.arguments, argumentBytes)) return false;
             return !records.countIndirect || !Graphics::IndirectRecordsPending(context, records.countAddress, 4);
         };
         const bool learned = known != cpuIndirectPrograms.end() && !known->second.classified && Graphics::IndirectRecordsReadOnCpu(known->second.variant) && settledRecords();
