@@ -1,6 +1,8 @@
 #include "HostImportFailure.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -105,7 +107,13 @@ VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t, const VkS
 }
 
 VKAPI_ATTR void VKAPI_CALL mockCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, std::uint32_t, const VkMemoryBarrier*, std::uint32_t, const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*) {}
-VKAPI_ATTR void VKAPI_CALL mockCmdCopyBuffer(VkCommandBuffer, VkBuffer, VkBuffer, std::uint32_t, const VkBufferCopy*) {}
+std::array<VkBuffer, 16> copyDestinations{};
+std::size_t copiesRecorded = 0;
+
+VKAPI_ATTR void VKAPI_CALL mockCmdCopyBuffer(VkCommandBuffer, VkBuffer, VkBuffer destination, std::uint32_t, const VkBufferCopy*) {
+    if (copiesRecorded < copyDestinations.size()) copyDestinations[copiesRecorded] = destination;
+    ++copiesRecorded;
+}
 VKAPI_ATTR void VKAPI_CALL mockCmdUpdateBuffer(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, const void*) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdBeginQuery(VkCommandBuffer, VkQueryPool, std::uint32_t, VkQueryControlFlags) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdEndQuery(VkCommandBuffer, VkQueryPool, std::uint32_t) {}
@@ -575,6 +583,7 @@ bool WithShadowedUnit(const char* what, const std::string& at, Body body) {
     }
     ActiveRecorder active;
     const auto context = mockContext();
+    static_cast<void>(GetBufferPool(context));
     const auto unit = reinterpret_cast<std::uint64_t>(block);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     const auto* import = HostImportFor(context, unit, RangeBytes);
@@ -630,6 +639,56 @@ void FailedPublishKeepsTheUnitLive() {
     }
     Expect(failed != 0, "no allocation of a shadow publish failed");
     std::printf("a failed shadow publish: %zu failed allocations left the unit to the next publish\n", failed);
+#endif
+}
+
+void FailedCpuPublishKeepsItsBuffer() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    std::size_t failed = 0;
+    std::size_t recorded = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        if (failAfter == 4096) {
+            Expect(false, "the allocation sweep over a CPU shadow publish did not end");
+            return;
+        }
+        const auto at = "failing allocation " + std::to_string(failAfter) + " of a CPU shadow publish";
+        bool reached = false;
+        const bool ran = WithShadowedUnit("a failed CPU shadow publish", at, [&](const ShadowedUnit& shadowed) {
+            const PublishOnCpuScope onCpu;
+            std::size_t published = 0;
+            copiesRecorded = 0;
+            FailAllocationsAfter_nid_no_patch(failAfter);
+            try {
+                published = shadowed.Publish();
+            } catch (const std::bad_alloc&) {
+            }
+            reached = !AllocationFailurePending_nid_no_patch();
+            StopAllocationFailures_nid_no_patch();
+            if (reached) {
+                ++failed;
+                const auto copied = std::min(copiesRecorded, copyDestinations.size());
+                for (std::size_t index = 0; index < copied; ++index) {
+                    ++recorded;
+                    const auto destination = copyDestinations[index];
+                    Expect(Live(destination), at + ": the buffer a recorded copy writes was destroyed while its batch is open");
+                    std::vector<std::unique_ptr<Buffer>> probes;
+                    for (std::size_t probe = 0; probe < 16; ++probe) {
+                        probes.push_back(std::make_unique<Buffer>(shadowed.context, static_cast<std::size_t>(mock.sizes.at(destination)), VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+                        Expect(probes.back()->Handle() != destination, at + ": the buffer a recorded copy writes went back to the pool while its batch is open");
+                    }
+                    Expect(Live(destination), at + ": the buffer a recorded copy writes was taken from the pool and destroyed while its batch is open");
+                }
+                Expect(shadowed.Live(), at + ": a CPU publish that failed marked the unit published");
+                published = shadowed.Publish();
+            }
+            Expect(published == 1, at + ": the CPU publish copied " + std::to_string(published) + " units, not the shadowed one");
+        });
+        if (!ran) return;
+        if (!reached) break;
+    }
+    Expect(failed != 0, "no allocation of a CPU shadow publish failed");
+    Expect(recorded != 0, "no failed CPU shadow publish had recorded a copy");
+    std::printf("a failed CPU shadow publish: %zu failed allocations, %zu after a copy was recorded, kept its buffer\n", failed, recorded);
 #endif
 }
 
@@ -899,6 +958,7 @@ int main(int argc, char** argv) {
     try {
         if (shadows) {
             FailedPublishKeepsTheUnitLive();
+            FailedCpuPublishKeepsItsBuffer();
             UnitChangedDuringItsPublish();
             if (failures != 0) {
                 std::fprintf(stderr, "%d shadow publish checks failed\n", failures);

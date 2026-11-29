@@ -283,28 +283,19 @@ bool recordCopiesOnCpu(const UnitShadow& shadow, const std::vector<SlabCopies>& 
         std::uint64_t size;
     };
     std::vector<Piece> pieces;
-    const auto commands = recorder->Commands();
-    const auto timing = recorder->BeginGpuTiming(Recorder::CommandClass::ShadowPublish);
-    constexpr VkAccessFlags transferAccess = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, transferAccess);
-    Recorder::CountBarriers(Recorder::CommandClass::ShadowPublish);
-    const auto copyBuffer = context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
+    std::vector<std::vector<VkBufferCopy>> regions;
+    regions.reserve(copies.size());
     std::uint64_t offset = 0;
     for (const auto& entry : copies) {
-        std::vector<VkBufferCopy> regions;
+        auto& slabRegions = regions.emplace_back();
+        slabRegions.reserve(entry.regions.size());
         for (const auto& region : entry.regions) {
-            regions.push_back({region.srcOffset, offset, region.size});
+            slabRegions.push_back({region.srcOffset, offset, region.size});
             pieces.push_back({shadow.importBase + region.dstOffset - shadow.importLead, offset, region.size});
             offset += region.size;
         }
-        copyBuffer(commands, entry.slab->buffer, host->Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
-        recorder->Keep(entry.slab);
     }
-    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
-    Recorder::CountBarriers(Recorder::CommandClass::ShadowPublish);
-    recorder->EndGpuTiming(timing, bytes);
-    recorder->NotePendingWrites(ranges);
-    recorder->OnComplete([host, pieces = std::move(pieces), checked] {
+    std::function<void()> complete = [host, pieces = std::move(pieces), checked] {
         host->Invalidate();
         for (const auto& piece : pieces) {
             for (std::uint64_t at = piece.address; at < piece.address + piece.size;) {
@@ -315,7 +306,21 @@ bool recordCopiesOnCpu(const UnitShadow& shadow, const std::vector<SlabCopies>& 
                 at = next;
             }
         }
-    });
+    };
+    const auto commands = recorder->Commands();
+    recorder->Keep(host);
+    for (const auto& entry : copies) recorder->Keep(entry.slab);
+    recorder->NotePendingWrites(ranges);
+    const auto timing = recorder->BeginGpuTiming(Recorder::CommandClass::ShadowPublish);
+    constexpr VkAccessFlags transferAccess = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, transferAccess);
+    Recorder::CountBarriers(Recorder::CommandClass::ShadowPublish);
+    const auto copyBuffer = context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
+    for (std::size_t index = 0; index < copies.size(); ++index) copyBuffer(commands, copies[index].slab->buffer, host->Handle(), static_cast<std::uint32_t>(regions[index].size()), regions[index].data());
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    Recorder::CountBarriers(Recorder::CommandClass::ShadowPublish);
+    recorder->EndGpuTiming(timing, bytes);
+    recorder->OnComplete(std::move(complete));
     return true;
 }
 
