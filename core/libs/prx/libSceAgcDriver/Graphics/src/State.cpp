@@ -1983,6 +1983,10 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         result.renderExtent = {std::max(screenBottomRight & 0xffffu, 1u), std::max(screenBottomRight >> 16u, 1u)};
         APS5_LOG_OUT_DEBUG("Render extent from screen=%ux%u", result.renderExtent.width, result.renderExtent.height);
     }
+    if (const auto& split = queue.splitRenderExtent) {
+        Require((result.hasColorTarget || result.depth) && (*split)[0] <= result.renderExtent.width && (*split)[1] <= result.renderExtent.height, "a pass of a late-test merge split whose targets do not cover the unsplit draw's render extent");
+        result.renderExtent = {(*split)[0], (*split)[1]};
+    }
     result.quadSampleMask = decodeQuadSampleMask(cx, result.samples);
     result.pixelEarlyZ = !PixelProgramSkipped(queue) && PixelEarlyZ(read(cx, 0x203));
     result.pixelKill = !PixelProgramSkipped(queue) && (read(cx, 0x203) & 0x40u) != 0;

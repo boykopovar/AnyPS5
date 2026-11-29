@@ -214,6 +214,7 @@ struct Pass {
     std::uint32_t renderControl = 0;
     std::uint32_t zFormat = 0;
     std::uint32_t aaMask = 0xffffffffu;
+    std::uint32_t colorWidth = Width;
 };
 
 void Submit(const Pass& pass, const char* what) {
@@ -232,7 +233,7 @@ void Submit(const Pass& pass, const char* what) {
         {0x8e, pass.targetMask}, {0x8f, 0xf}, {0x202, 0xcc0010},
         {0x1c4, pass.zFormat}, {0x1c5, 9}, {0x1c3, 4},
         {0x318, static_cast<std::uint32_t>(color >> 8u)}, {0x390, static_cast<std::uint32_t>(color >> 40u)},
-        {0x31b, 0}, {0x31c, Float11_11_10Info}, {0x31d, 0}, {0x3b0, ((Width - 1u) << 14u) | (Height - 1u)}, {0x3b8, TiledAttrib3},
+        {0x31b, 0}, {0x31c, Float11_11_10Info}, {0x31d, 0}, {0x3b0, ((pass.colorWidth - 1u) << 14u) | (Height - 1u)}, {0x3b8, TiledAttrib3},
         {0x1e0, pass.blendControl},
         {0xc, 0}, {0xd, extent}, {0x81, 0x80000000}, {0x82, extent}, {0x90, 0x80000000}, {0x91, extent}, {0x94, 0x80000000}, {0x95, extent},
         {0x10f, std::bit_cast<std::uint32_t>(Width / 2.0f)}, {0x110, std::bit_cast<std::uint32_t>(Width / 2.0f)},
@@ -405,6 +406,71 @@ void RunEqualDepth(const ColorTargetLayout& layout) {
     Require(refused, what + " under LESS was split, so its EQUAL merge pass blended fragments LESS rejects");
 }
 
+void RunNarrowMerge() {
+    const ColorTargetLayout narrow(Half, Height, ColorTileMode::RenderTarget, 4);
+    const ColorTargetLayout wide(Width, Height, ColorTileMode::RenderTarget, 4);
+    const std::array<float, 4> splitColor{0.5f, 0.25f, 0.125f, 0.5f};
+    const std::array<float, 4> probeColor{1.0f, 0.5f, 0.25f, 1.0f};
+    const auto* killingBoth = PixelProgram(6, splitColor, true, false, true);
+    const auto* plain = PixelProgram(1, {0.0f, 0.0f, 0.0f, 1.0f}, false);
+    const auto* probe = PixelProgram(2, probeColor, false);
+    const std::string what = "a late-test merge split into a 32-pixel-wide 11_11_10 target beside a 64-pixel-wide RGBA8 target and a 64-pixel-wide depth target";
+    const auto before = FillColor(narrow);
+    std::vector<std::uint32_t> secondBefore(wide.Bytes() / 4u);
+    for (std::size_t index = 0; index < secondBefore.size(); ++index) secondBefore[index] = 0x20202020u + static_cast<std::uint32_t>((index * 0x0b070503u) & 0x1f1f1f1fu);
+    std::memcpy(SecondMemory, secondBefore.data(), wide.Bytes());
+    Submit({BackgroundLess, plain, DepthTest | DepthWrite | Always, 0u, 0u, 0u}, (what + ", the background depth").c_str());
+    Pass split{Middle, killingBoth, DepthTest | DepthWrite | LessEqual, LateKill, 0xffu, PremultipliedOver, VertexCode.data(), false, true};
+    split.colorWidth = Half;
+    Submit(split, (what + ", the split draw").c_str());
+    const auto stored = ReadBack(narrow.Bytes());
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Half; ++x) {
+            const auto index = narrow.Offset(x, y) / 4u;
+            const bool kept = ((x ^ y) & 1u) == 0u;
+            const auto expected = kept ? Written(splitColor, before[index], true) : before[index];
+            if (stored[index] == expected) continue;
+            char detail[192];
+            std::snprintf(detail, sizeof(detail), ": pixel (%u, %u) %s holds 0x%08x, expected 0x%08x (it held 0x%08x)", x, y, kept ? "kept by the kill" : "killed", stored[index], expected, before[index]);
+            throw std::runtime_error(what + detail);
+        }
+    }
+    const auto second = ReadBack(wide.Bytes(), SecondMemory);
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            const auto index = wide.Offset(x, y) / 4u;
+            const bool drawn = x < Half && ((x ^ y) & 1u) == 0u;
+            bool matches = second[index] == secondBefore[index];
+            if (drawn) {
+                matches = true;
+                for (std::uint32_t channel = 0; channel < 4u; ++channel) {
+                    const auto value = static_cast<int>((second[index] >> (8u * channel)) & 0xffu);
+                    const auto held = static_cast<int>((secondBefore[index] >> (8u * channel)) & 0xffu);
+                    matches = matches && std::abs(value - held - static_cast<int>(std::lround(splitColor[channel] * 255.0f))) <= 1;
+                }
+            }
+            if (matches) continue;
+            char detail[256];
+            std::snprintf(detail, sizeof(detail), ": second-target pixel (%u, %u) %s holds 0x%08x (it held 0x%08x)", x, y, drawn ? "drawn by the depth pass" : x >= Half ? "outside the unsplit draw's 32-pixel render extent" : "killed", second[index], secondBefore[index]);
+            throw std::runtime_error(what + detail);
+        }
+    }
+    const auto probed = FillColor(wide);
+    Submit({ProbeLess, probe, DepthTest | Less, 0u, 0xfu, 0u}, (what + ", the depth probe").c_str());
+    const auto after = ReadBack(wide.Bytes());
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            const auto index = wide.Offset(x, y) / 4u;
+            const bool depthWritten = x < Half && ((x ^ y) & 1u) == 0u;
+            const auto expected = depthWritten ? probed[index] : Written(probeColor, probed[index], false);
+            if (after[index] == expected) continue;
+            char detail[256];
+            std::snprintf(detail, sizeof(detail), ": probed pixel (%u, %u) %s holds 0x%08x, expected 0x%08x (it held 0x%08x)", x, y, depthWritten ? "whose depth the split draw wrote" : x >= Half ? "outside the unsplit draw's 32-pixel render extent" : "killed", after[index], expected, probed[index]);
+            throw std::runtime_error(what + detail);
+        }
+    }
+}
+
 struct Case {
     const char* name;
     std::uint32_t compare;
@@ -495,6 +561,12 @@ int main(int argc, char** argv) {
             RunEqualDepth(layout);
             try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
             std::puts("a late-test merge at the stored depth blended once under LEQUAL and was refused before either pass under LESS");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--narrow-merge") {
+            RunNarrowMerge();
+            try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
+            std::puts("a late-test merge split into a target narrower than its other targets drew both passes inside the unsplit draw's render extent");
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--depth-clear") {

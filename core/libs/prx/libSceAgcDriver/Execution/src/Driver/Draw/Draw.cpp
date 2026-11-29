@@ -124,8 +124,10 @@ std::string_view TrimmedReason(std::string_view reason) {
 
 }
 
-DrawVerdict Driver::drawLateTestMergeSplit(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, std::uint32_t targets, std::string& rejected) {
+DrawVerdict Driver::drawLateTestMergeSplit(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, const DrawSplit& split, std::string& rejected) {
+    const auto targets = split.targets;
     require(targets != 0 && queue.context.contains(0x8e) && queue.context.contains(0x200), "a late-test merge split needs its target bits, CB_TARGET_MASK and DB_DEPTH_CONTROL");
+    require(split.width != 0 && split.height != 0 && !queue.splitRenderExtent, "a late-test merge split needs the unsplit draw's render extent and runs one split at a time");
     const auto mask = readRegister(queue.context, 0x8e);
     const auto depthControl = readRegister(queue.context, 0x200);
     struct Restore {
@@ -135,10 +137,12 @@ DrawVerdict Driver::drawLateTestMergeSplit(QueueState& queue, std::span<const st
         ~Restore() {
             queue.context[0x8e] = mask;
             queue.context[0x200] = depthControl;
+            queue.splitRenderExtent.reset();
         }
     } restore{queue, mask, depthControl};
+    queue.splitRenderExtent = std::array<std::uint32_t, 2>{split.width, split.height};
     queue.context[0x8e] = mask & ~targets;
-    std::uint32_t splitAgain = 0;
+    DrawSplit splitAgain;
     const auto depthPass = draw(queue, packet, submission, packetOffset, rejected, splitAgain);
     require(depthPass != DrawVerdict::Split, "the depth pass of a late-test merge split asked to split again");
     if (depthPass == DrawVerdict::Rejected) return depthPass;
@@ -208,7 +212,7 @@ struct DrawTail {
     QueueState* queue = nullptr;
     std::span<const std::uint32_t> packet;
     std::string* rejected = nullptr;
-    std::uint32_t* splitTargets = nullptr;
+    DrawSplit* split = nullptr;
     std::uint64_t traceToken = 0;
     VulkanDevice::DrawTraceContext trace{};
     std::string ownRejected;
@@ -360,7 +364,7 @@ std::unordered_map<std::uint64_t, bool>& CpuIndirectPrograms() {
 
 }
 
-DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, std::string& rejected, std::uint32_t& splitTargets) {
+DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, std::string& rejected, DrawSplit& split) {
     PerformanceTimer timing("Driver.Draw");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     auto tailHolder = std::make_shared<DrawTail>();
@@ -579,7 +583,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     const auto& graphics = decode->state;
     const auto writesMemory = [](const DrawProgram& program) { return ProgramWritesMemory(*program.snapshot, program.codeOffset) || (program.tailContinuation != nullptr && ProgramWritesMemory(*program.tailContinuation, 0)); };
     if (const auto targets = Graphics::LateTestMergeSplitTargets(queue.context, graphics, decode->pixel, localDevice->Target().supportedCapabilities); targets != 0 && std::ranges::none_of(decode->programs, writesMemory)) {
-        splitTargets = targets;
+        split = {targets, graphics.renderExtent.width, graphics.renderExtent.height};
         return DrawVerdict::Split;
     }
     auto& pixel = tail.pixel;
@@ -864,7 +868,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     tail.queue = &queue;
     tail.packet = packet;
     tail.rejected = &rejected;
-    tail.splitTargets = &splitTargets;
+    tail.split = &split;
     tail.gpuLock = &gpuLock;
     return finishDraw(tail, timing);
 }
@@ -1130,7 +1134,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     }
 
     if (tail.queue != nullptr && pipelined && !deferredLabels().labels.empty()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Labels, 0x100, "draw_capture");
-    if (recordQueuedLabelsAfterCapture(submission.queue, memory)) return draw(*tail.queue, packet, submission, packetOffset, rejected, *tail.splitTargets);
+    if (recordQueuedLabelsAfterCapture(submission.queue, memory)) return draw(*tail.queue, packet, submission, packetOffset, rejected, *tail.split);
 
     bool rectListBuilt = false;
 
@@ -1304,7 +1308,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     if (tail.queue != nullptr && capturedMemoryChanged(memory, snapshots)) {
                         gpuLock.unlock();
                         const RecaptureScope recapture;
-                        return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.splitTargets);
+                        return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
                     }
                     auto captured = std::make_shared<std::vector<Pm4::DrawArguments>>(std::move(records));
                     args.capturedRecords = captured;
@@ -1445,7 +1449,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 runCaptureCheckHook();
                 if (tail.queue != nullptr && capturedMemoryChanged(memory)) {
                     const RecaptureScope recapture;
-                    return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.splitTargets);
+                    return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
                 }
                 phaseTiming.Phase(DrawRowVectors);
                 auto writes = drawWriteRanges(graphics, stages);
@@ -1471,7 +1475,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 if (tail.queue != nullptr && capturedMemoryChanged(memory, snapshots)) {
                     gpuLock.unlock();
                     const RecaptureScope recapture;
-                    return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.splitTargets);
+                    return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
                 }
             }
             recordedOne = true;
@@ -1516,7 +1520,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         runCaptureCheckHook();
         if (capturedMemoryChanged(memory)) {
             const RecaptureScope recapture;
-            if (tail.queue != nullptr) return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.splitTargets);
+            if (tail.queue != nullptr) return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
             restartFinishedDraw(tail);
             return finishDraw(tail, timing);
         }
@@ -1544,7 +1548,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     if (tail.queue != nullptr && capturedMemoryChanged(memory, snapshots)) {
         gpuLock.unlock();
         const RecaptureScope recapture;
-        return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.splitTargets);
+        return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
     }
     noteDrawWriters(stages, submission.queue);
     phaseTiming.Phase(DrawRowVectors);

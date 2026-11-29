@@ -168,6 +168,8 @@ std::uint64_t Driver::drawRegisterKey(const QueueState& queue, const ShaderRegis
         (*components)[4] = DrawShaderSetKey(queue, registry);
     }
     mix(deviceSerial);
+    mix(queue.splitRenderExtent ? (static_cast<std::uint64_t>((*queue.splitRenderExtent)[0]) << 32u) | (*queue.splitRenderExtent)[1] : 0u);
+    if (aliased) mixOther(queue.splitRenderExtent ? (static_cast<std::uint64_t>((*queue.splitRenderExtent)[0]) << 32u) | (*queue.splitRenderExtent)[1] : 0u);
     for (const auto base : {0x008u, 0x048u, 0x088u, 0x0c8u, 0x108u, 0x148u}) {
         const auto low = queue.shader.find(base);
         const auto high = queue.shader.find(base + 1);

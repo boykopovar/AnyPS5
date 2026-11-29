@@ -97,8 +97,8 @@ std::optional<DrawVerdict> Driver::precheckDraw(const QueueState& queue, const S
     if (const auto copy = Graphics::DecodeDepthCopyPass(queue)) {
         require(!drawParameters.indirect, "indirect DB depth copies are unsupported");
         auto copyDraw = DepthCopyDraw(queue, *copy);
-        std::uint32_t splitTargets = 0;
-        const auto verdict = draw(copyDraw, packet, submission, packetOffset, rejected, splitTargets);
+        DrawSplit split;
+        const auto verdict = draw(copyDraw, packet, submission, packetOffset, rejected, split);
         require(verdict != DrawVerdict::Split, "a DB depth copy asked for a late-test merge split");
         return verdict;
     }
