@@ -2809,7 +2809,7 @@ std::uint64_t Recorder::DrawStageTimingKey(std::span<const std::pair<std::uint32
 
 std::uint32_t Recorder::BeginInPassGpuTiming(std::uint64_t key) {
     if (open == nullptr || !open->classTimed || open->queries == VK_NULL_HANDLE) return NoTiming;
-    return beginTiming(key);
+    return beginTiming(key, true);
 }
 
 VkQueryPool Recorder::timingPool() {
@@ -2833,7 +2833,7 @@ VkQueryPool Recorder::timingQueries(const Batch& batch, std::size_t index) {
     return more < batch.morePools.size() ? batch.morePools[more] : VK_NULL_HANDLE;
 }
 
-std::uint32_t Recorder::beginTiming(std::uint64_t key) {
+std::uint32_t Recorder::beginTiming(std::uint64_t key, bool insidePass) {
     const bool full = open->classTimed;
     if (!full && !(key == BatchTimingKey && BatchStampsEnabled())) return NoTiming;
     const auto commands = open->commands;
@@ -2844,7 +2844,7 @@ std::uint32_t Recorder::beginTiming(std::uint64_t key) {
     }
     const auto used = open->timedKeys.size();
     auto capacity = full ? (open->morePools.size() + 1) * MaxTimedRanges : std::size_t{1};
-    if (full && !open->renderPass.open && used + TimingHeadroom >= capacity && open->morePools.size() + 1 < MaxTimingPools) {
+    if (full && !insidePass && !open->renderPass.open && used + TimingHeadroom >= capacity && open->morePools.size() + 1 < MaxTimingPools) {
         open->morePools.reserve(open->morePools.size() + 1);
         open->morePools.push_back(timingPool());
         if (open->morePools.back() == VK_NULL_HANDLE) {

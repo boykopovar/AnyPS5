@@ -2076,6 +2076,28 @@ int gpuTimingSampledTests(const Device& device) {
     Recorder recorder(context);
     recorder.Activate();
     constexpr std::uint32_t Ranges = 1200;
+    constexpr std::uint32_t PoolRanges = 512;
+    constexpr std::uint32_t Headroom = 64;
+    Require(Recorder::ClassTimingSampled(), "the first present is not a sampled one");
+    auto filled = Recorder::NoTiming;
+    do {
+        filled = recorder.BeginGpuTiming(Recorder::CommandClass::Copy);
+        Require(filled != Recorder::NoTiming, "a sampled batch dropped a class range inside its first query pool");
+        recorder.EndGpuTiming(filled);
+    } while (filled + 2 < PoolRanges - Headroom);
+    const auto drawRange = recorder.BeginGpuTiming(Recorder::CommandClass::Draw);
+    Require(drawRange == filled + 1 && recorder.TimingPoolsCreated() == 1, "a draw range with more than the headroom free took a second query pool");
+    const auto inPassRange = recorder.BeginInPassGpuTiming(Recorder::DrawTimingKey(1));
+    Require(inPassRange == drawRange + 1, "a range inside a render pass was not allocated from the pool the batch holds");
+    Require(recorder.TimingPoolsCreated() == 1, "a range inside a render pass took a new query pool, which records a pool reset inside the pass");
+    recorder.EndGpuTiming(inPassRange);
+    recorder.EndGpuTiming(drawRange);
+    const auto afterPass = recorder.BeginGpuTiming(Recorder::CommandClass::Copy);
+    Require(afterPass == inPassRange + 1 && recorder.TimingPoolsCreated() == 2, "the first range outside the render pass did not take the next query pool");
+    recorder.EndGpuTiming(afterPass);
+    recorder.Submit();
+    recorder.Sync();
+    Require(recorder.Idle(), "the batch with a range inside a render pass did not complete");
     std::uint64_t sampledPresents = 0;
     std::uint64_t poolsAfterFirst = 0;
     for (int round = 0; round < 6; ++round) {
