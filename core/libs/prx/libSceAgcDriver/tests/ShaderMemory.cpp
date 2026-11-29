@@ -8663,9 +8663,12 @@ void verifyMeshConfiguration() {
     require(fan.InputPrimitiveSize() == 3u && fan.InputPrimitiveStep() == 1u && fan.InputVertexCount(30u) == 32u && fan.InputPrimitiveCount(32u) == 30u && fan.InputPrimitiveCount(2u) == 0u, "triangle fan subgroup sizes changed");
     ShaderMeshInputInfo lines;
     lines.inputPrimitive = 2u;
+    ShaderMeshInputInfo lineStrip;
+    lineStrip.inputPrimitive = 3u;
     ShaderMeshInputInfo points;
     points.inputPrimitive = 1u;
     require(lines.InputPrimitiveSize() == 2u && lines.InputPrimitiveStep() == 2u && points.InputPrimitiveSize() == 1u && points.InputVertexCount(5u) == 5u, "line or point subgroup sizes changed");
+    require(lineStrip.InputPrimitiveSize() == 2u && lineStrip.InputPrimitiveStep() == 1u && lineStrip.InputVertexCount(63u) == 64u && lineStrip.InputPrimitiveCount(64u) == 63u && lineStrip.InputPrimitiveCount(1u) == 0u, "line-strip subgroup sizes changed");
 
     static constexpr std::array<std::uint32_t, 1> code{0xbf810000u};
     RecompileRequest request{};
@@ -8798,6 +8801,10 @@ void verifyMeshConfiguration() {
         request.graphics->mesh->threadsPerGroup = threads;
         expectFailure([&] { static_cast<void>(PrepareResourceProgram(request)); }, "mesh shader translation configuration is not supported", "mesh translation accepted a partial wave or overflowing wave count");
     }
+    request.context.waveSize = 64u;
+    request.target.subgroupSize = 32u;
+    request.graphics->mesh = MeshConfiguration{3u, 63u, 64u, 256u, 192u, 192u, 256u, 0u, 4u};
+    require(PrepareResourceProgram(request).WaveSize() == 64u, "a wave64 line-strip mesh program with 63 primitives per group was rejected");
 }
 
 ShaderRecompiler::ShaderPixelStageInfo twoParameterPixel() {
