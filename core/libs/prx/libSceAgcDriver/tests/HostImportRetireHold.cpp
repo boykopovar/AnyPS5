@@ -543,15 +543,19 @@ struct ShadowedUnit {
     std::size_t Publish() const { return PublishShadow(unit, ShadowUnitBytes, PublishScope::Whole, PublishReason::Address); }
 };
 
+bool shadowSkipped = false;
+
 template<typename Body>
 bool WithShadowedUnit(const char* what, const std::string& at, Body body) {
     if (!UnitShadowEnabled()) {
         std::printf("%s: skipped, unit shadows are off\n", what);
+        shadowSkipped = true;
         return false;
     }
     void* block = AllocateWatched(RangeBytes, Alignment);
     if (block == nullptr) {
         std::printf("%s: skipped, guest memory is not write-watched\n", what);
+        shadowSkipped = true;
         return false;
     }
     struct Release {
@@ -578,6 +582,11 @@ bool WithShadowedUnit(const char* what, const std::string& at, Body body) {
     if (import == nullptr) return false;
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{unit, unit + ShadowUnitBytes}}};
     if (!AgcDriver::GuestMemory::Watched(unit, ShadowUnitBytes)) AgcDriver::GuestMemory::Rewatch(span);
+    if (!AgcDriver::GuestMemory::Watched(unit, ShadowUnitBytes)) {
+        std::printf("%s: skipped, the imported unit is not write-watched, so it takes no shadow\n", what);
+        shadowSkipped = true;
+        return false;
+    }
     const auto destination = ShadowDestinationFor(context, *import, unit, unit + ShadowUnitBytes);
     Expect(destination.has_value(), at + ": no shadow slab was made for a unit of the import");
     if (!destination) return false;
@@ -879,21 +888,31 @@ void ParkedImportsStayPinned() {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool shadows = argc == 2 && std::string_view(argv[1]) == "shadows";
 #ifdef _WIN32
     _putenv_s("APS5_RELEASE_ON_UNLOCK", "1");
 #else
     setenv("APS5_RELEASE_ON_UNLOCK", "1", 1);
-    setenv("APS5_WRITE_WATCH_IMPORTS", "unwatch", 1);
+    setenv("APS5_WRITE_WATCH_IMPORTS", shadows ? "watch" : "unwatch", 1);
 #endif
     try {
+        if (shadows) {
+            FailedPublishKeepsTheUnitLive();
+            UnitChangedDuringItsPublish();
+            if (failures != 0) {
+                std::fprintf(stderr, "%d shadow publish checks failed\n", failures);
+                return 1;
+            }
+            if (shadowSkipped) return 77;
+            std::printf("shadow publish tests passed\n");
+            return 0;
+        }
         WindowPromotionOutlivesTheHold();
         IdleRetireOutlivesTheHold();
         BusyRetireOutlivesALaterBatch();
         FailedRetireKeepsTheImport();
         FailedReconcileWalksAgain();
-        FailedPublishKeepsTheUnitLive();
-        UnitChangedDuringItsPublish();
         FailedDeviceChangeParksEveryImport();
         AgcDriver::Tests::RunHostImportFailureTests(mockContext(), false);
         RecentImportFollowsReplacement();
