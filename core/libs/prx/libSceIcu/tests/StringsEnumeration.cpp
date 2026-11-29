@@ -88,7 +88,7 @@ void FailedGrowth() {
     Require(!uenum_unextDefault_nid_postfix(chars, &length, &status) && status == 7);
     failReallocation = false;
     Require(chars->baseContext == firstBuffer && liveBlocks == 1);
-    Dispose(chars);
+    uenum_close_nid_postfix(chars);
     Require(liveBlocks == 0);
 }
 
