@@ -823,17 +823,18 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
                 const std::size_t pos = hasRex + 1;
                 const std::uint16_t immKind = desc & kImmMask;
                 const bool rexW = hasRex != 0 && (b0 & RexWBit) != 0;
-                const std::size_t tail = _modRmTailUnchecked(data, pos);
-                const std::size_t modRmBytes = (desc & kFlagHasModRm) != 0 ? tail : 0;
-                return pos + modRmBytes + _fastOneByteImm(immKind, rexW, data[pos]);
+                if ((desc & kFlagHasModRm) != 0) [[likely]] {
+                    const std::size_t tail = _modRmTailUnchecked(data, pos);
+                    return pos + tail + _fastOneByteImm(immKind, rexW, data[pos]);
+                }
+                return pos + (immKind == ImmMovReg ? (rexW ? ImmSize64 : ImmSize32) : kFastBaseImm[immKind]);
             }
             if (opcode == TwoByteOpcodeEscape) {
                 const std::uint8_t op2 = data[hasRex + 1];
                 const std::uint16_t desc2 = kTwoByteTable[op2];
                 if ((desc2 & (kTwoFlagSse4aPrefix | kTwoFlagRegOnlyModRm)) == 0) [[likely]] {
                     const std::size_t pos = hasRex + 2 + ((desc2 & kTwoFlagThreeByte) != 0 ? 1u : 0u);
-                    const std::size_t tail = _modRmTailUnchecked(data, pos);
-                    const std::size_t modRmBytes = (desc2 & kTwoFlagHasModRm) != 0 ? tail : 0;
+                    const std::size_t modRmBytes = (desc2 & kTwoFlagHasModRm) != 0 ? _modRmTailUnchecked(data, pos) : 0;
                     return pos + modRmBytes + kFastBaseImm[desc2 & kImmMask];
                 }
             }
@@ -855,41 +856,31 @@ DecodedInstructionInfo X64InstructionDecoder::DecodeInstruction(const std::uint8
                 const std::uint8_t rex = hasRex != 0 ? b0 : 0;
                 const bool rexW = (rex & RexWBit) != 0;
                 const std::uint16_t immKind = desc & kImmMask;
-                const std::uint8_t modrm = data[pos];
-                const std::uint8_t m = kModRmTable[modrm];
-                const std::size_t tail = _modRmTailUnchecked(data, pos);
                 const bool hasModRm = (desc & kFlagHasModRm) != 0;
-                const std::size_t imm = _fastOneByteImm(immKind, rexW, modrm);
-                info.Length = pos + (hasModRm ? tail : 0) + imm;
                 info.OpcodeOffset = hasRex;
                 info.Opcode = opcode;
                 info.RexPrefix = rex;
 
-                if ((desc & (kFlagRelBranch | kFlagReturn | kFlagGrp5)) == 0) [[likely]] {
-                    const std::uint8_t reg = static_cast<std::uint8_t>((modrm >> ModRmRegShift) & ModRmRegMask);
-                    const bool isMem = (m & kModRmMemBit) != 0;
-                    const bool isRipRel = hasModRm && (m & kModRmRipRelBit) != 0;
-                    info.HasModRm = hasModRm;
-                    info.ModRmByte = hasModRm ? modrm : 0;
-                    info.ModRmOffset = hasModRm ? pos : 0;
-                    info.ModRmRegField = hasModRm ? reg : 0;
-                    info.HasMemoryOperand = hasModRm ? (isMem && (desc & kFlagNoMem) == 0) : ((desc & kFlagImplicitMem) != 0);
-                    info.HasRipRelativeDisp = isRipRel;
-                    info.RipRelativeDispOffset = isRipRel ? (pos + 1) : 0;
-                    info.FlowKind = ControlFlowKind::Sequential;
-                    return info;
-                }
-                if (hasModRm) {
+                if (hasModRm) [[likely]] {
+                    const std::uint8_t modrm = data[pos];
+                    const std::uint8_t m = kModRmTable[modrm];
+                    const std::size_t tail = _modRmTailUnchecked(data, pos);
                     const std::uint8_t reg = static_cast<std::uint8_t>((modrm >> ModRmRegShift) & ModRmRegMask);
                     const bool isMem = (m & kModRmMemBit) != 0;
                     const bool isRipRel = (m & kModRmRipRelBit) != 0;
+                    info.Length = pos + tail + _fastOneByteImm(immKind, rexW, modrm);
                     info.HasModRm = true;
                     info.ModRmByte = modrm;
                     info.ModRmOffset = pos;
                     info.ModRmRegField = reg;
-                    info.HasMemoryOperand = isMem;
                     info.HasRipRelativeDisp = isRipRel;
                     info.RipRelativeDispOffset = isRipRel ? (pos + 1) : 0;
+                    if ((desc & kFlagGrp5) == 0) [[likely]] {
+                        info.HasMemoryOperand = isMem && (desc & kFlagNoMem) == 0;
+                        info.FlowKind = ControlFlowKind::Sequential;
+                        return info;
+                    }
+                    info.HasMemoryOperand = isMem;
                     if (reg == 2) {
                         info.FlowKind = isRipRel ? ControlFlowKind::Call : ControlFlowKind::IndirectCall;
                     } else if (reg == 4) {
@@ -909,6 +900,13 @@ DecodedInstructionInfo X64InstructionDecoder::DecodeInstruction(const std::uint8
                     } else {
                         info.FlowKind = ControlFlowKind::Sequential;
                     }
+                    return info;
+                }
+
+                info.Length = pos + (immKind == ImmMovReg ? (rexW ? ImmSize64 : ImmSize32) : kFastBaseImm[immKind]);
+                if ((desc & (kFlagRelBranch | kFlagReturn)) == 0) [[likely]] {
+                    info.HasMemoryOperand = (desc & kFlagImplicitMem) != 0;
+                    info.FlowKind = ControlFlowKind::Sequential;
                     return info;
                 }
                 if ((desc & kFlagRelBranch) != 0) {
@@ -933,18 +931,18 @@ DecodedInstructionInfo X64InstructionDecoder::DecodeInstruction(const std::uint8
                 if ((desc2 & (kTwoFlagSse4aPrefix | kTwoFlagRegOnlyModRm | kTwoFlagSpecialMem)) == 0) [[likely]] {
                     DecodedInstructionInfo info{};
                     const std::size_t pos = hasRex + 2 + ((desc2 & kTwoFlagThreeByte) != 0 ? 1u : 0u);
-                    const std::uint8_t modrm = data[pos];
                     const bool hasModRm = (desc2 & kTwoFlagHasModRm) != 0;
-                    const std::size_t tail = _modRmTailUnchecked(data, pos);
-                    info.Length = pos + (hasModRm ? tail : 0) + kFastBaseImm[desc2 & kImmMask];
                     info.OpcodeOffset = hasRex;
                     info.Opcode = op2;
                     info.IsTwoByteOpcode = true;
                     info.RexPrefix = hasRex != 0 ? b0 : 0;
 
-                    if (hasModRm) {
+                    if (hasModRm) [[likely]] {
+                        const std::uint8_t modrm = data[pos];
                         const std::uint8_t m = kModRmTable[modrm];
+                        const std::size_t tail = _modRmTailUnchecked(data, pos);
                         const bool isRipRel = (m & kModRmRipRelBit) != 0;
+                        info.Length = pos + tail + kFastBaseImm[desc2 & kImmMask];
                         info.HasModRm = true;
                         info.ModRmByte = modrm;
                         info.ModRmOffset = pos;
@@ -956,6 +954,7 @@ DecodedInstructionInfo X64InstructionDecoder::DecodeInstruction(const std::uint8
                         return info;
                     }
 
+                    info.Length = pos + kFastBaseImm[desc2 & kImmMask];
                     if ((desc2 & kTwoFlagRelBranch) != 0) {
                         std::int32_t disp = 0;
                         std::memcpy(&disp, data + pos, 4);
