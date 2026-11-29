@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
+#include "prx/libSceAgcDriver/Execution/include/DisplayBuffer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
@@ -856,12 +857,13 @@ void CheckClaimedTargets(AgcDriver::VulkanDevice& device) {
         Require(AgcDriver::Graphics::MultisampledColorBytes(wide.color) == 2u * BlockBytes && AgcDriver::Graphics::MultisampledColorBytes(narrow.color) == BlockBytes, "the 2x target does not span the 4x target and one more block");
         Draw(device, wide);
         device.WaitIdle();
-        std::string refusal;
-        try { Draw(device, narrow); }
-        catch (const std::runtime_error& error) { refusal = error.what(); }
-        Require(refusal.find("overlap another native owner") != std::string::npos, "an incompatible target shape did not refuse unpublished native samples");
-        Require(Refused(reused.Address() + BlockBytes, 0x1000u, "a read after a refused narrower target"), "a refused narrower target retired the original owner's tail");
-        Require(Refused(reused.Address(), 0x1000u, "a read of the original target after a refused replacement"), "a refused narrower target retired the original owner");
+        const auto previous = AgcDriver::Graphics::ReadMultisampleTargetColorSnapshot_nid_no_patch(context, wide.color);
+        Draw(device, narrow);
+        const auto replacement = AgcDriver::Graphics::ReadMultisampleTargetColorSnapshot_nid_no_patch(context, narrow.color);
+        Require(std::equal(replacement.original.begin(), replacement.original.end(), previous.current.begin()), "a different-sample replacement imported stale guest samples");
+        Require(std::equal(previous.current.begin(), previous.current.end(), reinterpret_cast<const std::byte*>(reused.data)), "a narrower replacement lost the old owner's complete footprint");
+        Require(!Refused(reused.Address() + BlockBytes, 0x1000u, "a read after a narrower target"), "the published original owner's tail is still guarded");
+        Require(Refused(reused.Address(), 0x1000u, "a read of the replacement target"), "a narrower replacement did not guard its own native samples");
     }
     if (context.storageImageMultisample) {
         Block color(BlockBytes);
@@ -1813,10 +1815,12 @@ void UniformInitialRefusals(AgcDriver::VulkanDevice& device) {
     Require(original && original->active->load(std::memory_order_acquire), "uniform initialization did not retain its owner");
     auto alias = color;
     alias.format = VK_FORMAT_R32G32_SFLOAT;
-    refuses(alias, "overlap another native owner");
+    PrepareMultisampleTargetForDraw_nid_no_patch(context, alias);
     const auto current = MultisampleColorTargetOver(color.address, static_cast<std::size_t>(MultisampledColorBytes(color)));
-    Require(current && current->active == original->active && original->active->load(std::memory_order_acquire), "refused replacement retired the original owner");
-    CheckUniform(LoadSamples(device, block), Ones, "after refused owner replacement");
+    Require(current && current->active != original->active && !original->active->load(std::memory_order_acquire), "a prepared format replacement did not publish and replace its owner");
+    const auto replacement = ReadMultisampleTargetColorSnapshot_nid_no_patch(context, alias);
+    Require(replacement.original == replacement.current, "a uniform format replacement changed the published samples or padding");
+    Require(std::equal(replacement.original.begin(), replacement.original.end(), reinterpret_cast<const std::byte*>(block.data)), "the uniform format replacement imported different guest bytes");
     Block depthMemory(4u * BlockBytes, true), htile(BlockBytes, true);
     DepthTarget depth{depthMemory.Address(), 0u, {Side, Side}, VK_FORMAT_D32_SFLOAT, 0.0f, 0u, htile.Address(), false, Samples};
     depth.depthSwizzle = 24u;
@@ -2068,8 +2072,35 @@ void CompressionPublication(AgcDriver::VulkanDevice& device) {
     std::printf("compressed color: uniform rendering, snapshot/publication refusal, resident transition and nonuniform import refusal passed\n");
 }
 
-int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, bool automatic) {
+int InitialReuse(AgcDriver::VulkanDevice& device) {
     using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if (!InitialCountSupported(context, VK_FORMAT_R16G16B16A16_SFLOAT, Samples)) return VulkanTestSkipped;
+    Block reused(2u * BlockBytes);
+    StoreInitial(reused, Samples, 0u, false);
+    const auto wide = TargetState(DecodeTarget(reused.Address(), SampleShift, {4u * Side, 4u * Side}));
+    const auto narrow = DecodeTarget(reused);
+    Require(MultisampledColorBytes(wide.color) == reused.bytes && MultisampledColorBytes(narrow) == BlockBytes, "the reused initial color footprints differ from two blocks and one block");
+    Draw(device, wide);
+    device.WaitIdle();
+    const auto previous = ReadMultisampleTargetColorSnapshot_nid_no_patch(context, wide.color);
+    const auto* begin = reinterpret_cast<const std::byte*>(reused.data);
+    Require(previous.current != previous.original, "the reuse control has no newer GPU samples");
+    Require(std::equal(previous.original.begin(), previous.original.end(), begin), "the reuse control published before replacement");
+    PrepareMultisampleTargetForDraw_nid_no_patch(context, narrow);
+    const auto replacement = ReadMultisampleTargetColorSnapshot_nid_no_patch(context, narrow);
+    Require(std::equal(replacement.original.begin(), replacement.original.end(), previous.current.begin()), "replacement imported stale guest bytes instead of the old owner's GPU samples");
+    Require(replacement.current == replacement.original, "replacement initialization changed the published samples or padding");
+    Require(std::equal(previous.current.begin(), previous.current.end(), begin), "replacement lost the old owner's samples outside its own footprint");
+    RequireReadbackRefused(context, wide.color, "requires an existing resident target");
+    std::puts("native color initial reuse: a 4x replacement imports the old owner's actual GPU samples and preserves its complete footprint");
+    return 0;
+}
+
+int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, std::string_view route) {
+    using namespace AgcDriver::Graphics;
+    const bool automatic = route != "explicit";
+    Require(route == "explicit" || route == "cpu" || route == "display" || route == "display_texels", "unknown publication read route");
     Require(cause == "live" || cause == "claimed" || cause == "written" || cause == "same_cpu" || cause == "same_driver" || cause == "same_gpu" || cause == "adjacent_driver", "unknown publication reuse case");
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if (!InitialCountSupported(context, VK_FORMAT_R16G16B16A16_SFLOAT, Samples)) return VulkanTestSkipped;
@@ -2109,8 +2140,16 @@ int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, b
     }
     if (automatic) {
         std::array<std::byte, 16> read{};
-        AgcDriver::GuestMemory::Read(block.Address(), read);
-        Require(std::equal(read.begin(), read.end(), expected.begin()), "the synchronized read changed the reused or live owner's bytes");
+        if (route == "cpu") {
+            AgcDriver::GuestMemory::Read(block.Address(), read);
+            Require(std::equal(read.begin(), read.end(), expected.begin()), "the synchronized read changed the reused or live owner's bytes");
+        } else {
+            const AgcDriver::DisplayBuffer display{block.Address(), 0x8000000022000000ull, Side, Side, 1u};
+            const auto image = route == "display" ? AgcDriver::ReadDisplayBuffer(display) : AgcDriver::ReadDisplayBufferTexels(display);
+            const auto footprint = std::span(expected).first(AgcDriver::DisplayBufferSize(display));
+            const auto expectedImage = route == "display" ? AgcDriver::DecodeDisplayBuffer(display, footprint) : AgcDriver::DisplayBufferTexels(display, footprint);
+            Require(image == expectedImage, "the display read observed stale bytes of a native color owner");
+        }
     } else PublishMultisampleTargetColor_nid_no_patch(context, color);
     Require(std::equal(expected.begin(), expected.end(), begin), "publication overwrote reused guest data or lost live native samples");
     RequireReadbackRefused(context, color, "requires an existing resident target");
@@ -2119,7 +2158,7 @@ int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, b
     return 0;
 }
 
-void Publication(AgcDriver::VulkanDevice& device) {
+void Publication(AgcDriver::VulkanDevice& device, bool automatic = false) {
     using namespace AgcDriver::Graphics;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     std::uint32_t exercised = 0;
@@ -2197,8 +2236,17 @@ void Publication(AgcDriver::VulkanDevice& device) {
                     MultisampleTargetView(context, color, retained, &oldImage);
                 }
                 std::vector<std::byte> read(block.bytes);
-                PublishMultisampleTargetColor_nid_no_patch(context, color);
-                AgcDriver::GuestMemory::Read(block.Address(), read);
+                if (automatic) {
+                    std::array<std::byte, 128> adjacent{};
+                    AgcDriver::GuestMemory::Read(block.Address() + colorBytes, adjacent);
+                    Require(ReadMultisampleTargetSamples_nid_no_patch(context, color).size() == Side * Side * fragments * 8u, "an adjacent CPU read retired the color owner");
+                    if (profile == 0u) AgcDriver::GuestMemory::Read(block.Address(), read);
+                    else if (profile == 1u) AgcDriver::GuestMemory::ReadCommitted(block.Address(), read);
+                    else AgcDriver::GuestMemory::ReadCommittedUnsynced(block.Address(), read);
+                } else {
+                    PublishMultisampleTargetColor_nid_no_patch(context, color);
+                    AgcDriver::GuestMemory::Read(block.Address(), read);
+                }
                 RequireNoMultisampleTarget(block.Address(), colorBytes, "after explicit publication");
                 RequireReadbackRefused(context, color, "requires an existing resident target");
                 Require(read == expected, "published guest color differs from MIMG samples, padding or neighboring bytes");
@@ -2226,9 +2274,12 @@ void Publication(AgcDriver::VulkanDevice& device) {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         auto* recorder = context.recorder != nullptr ? context.recorder : Recorder::Active();
         Require(recorder != nullptr, "the publication fixture has no owning recorder");
-        recorder->OnComplete([completed, color, context, completionRefusal] {
+        recorder->OnComplete([completed, color, context, automatic, completionRefusal] {
             try {
-                PublishMultisampleTargetColor_nid_no_patch(context, color);
+                if (automatic) {
+                    std::array<std::byte, 4> word{};
+                    AgcDriver::GuestMemory::Read(completed->Address(), word);
+                } else PublishMultisampleTargetColor_nid_no_patch(context, color);
             } catch (const std::exception& error) {
                 *completionRefusal = error.what();
             }
@@ -2236,7 +2287,7 @@ void Publication(AgcDriver::VulkanDevice& device) {
             NoteColorMetadataFill(completed->Address(), completed->bytes, FillOnes);
         });
     }
-    PublishMultisampleTargetColor_nid_no_patch(context, color);
+    if (!automatic) PublishMultisampleTargetColor_nid_no_patch(context, color);
     std::vector<std::uint32_t> read(completed->bytes / sizeof(std::uint32_t));
     AgcDriver::GuestMemory::Read(completed->Address(), std::as_writable_bytes(std::span(read)));
     Require(completionRefusal->find("during a recorder completion") != std::string::npos, "recursive publication from a completion was not refused: " + *completionRefusal);
@@ -2793,11 +2844,12 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--native-vertex-input") return NativeVertexInput(device);
         if (argc == 4 && std::string_view(argv[1]) == "--reused-publication") {
-            Require(std::string_view(argv[3]) == "explicit" || std::string_view(argv[3]) == "cpu", "unknown publication reuse path");
-            return ReusedPublication(*device, argv[2], std::string_view(argv[3]) == "cpu");
+            return ReusedPublication(*device, argv[2], argv[3]);
         }
         if (argc == 2 && std::string_view(argv[1]) == "--compression-publication") { CompressionPublication(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--publication") { Publication(*device); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--cpu-publication") { Publication(*device, true); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--initial-reuse") return InitialReuse(*device);
         if (argc == 2 && std::string_view(argv[1]) == "--publication-mappings") return PublicationMappings(*device);
         if (argc == 2 && std::string_view(argv[1]) == "--readback") { Readback(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--snapshot") { ColorSnapshots(*device); return 0; }
@@ -2845,12 +2897,11 @@ int main(int argc, char** argv) {
         CheckFirstSampleReads(*device, TargetDescriptor(zeroed, SampleShift), std::vector<std::array<float, 4>>(Side * Side * Samples), false, "from zeroed color memory no draw rendered to");
         Block aliased(4u * BlockBytes);
         Draw(*device, TargetState(DecodeSwappedTarget(aliased)), 0, 2u, Unorm8PixelCode);
-        const auto originalAliasSamples = LoadSamples(*device, aliased, Format8888Unorm);
-        std::string aliasRefusal;
-        try { Draw(*device, TargetState(DecodeTarget(aliased))); }
-        catch (const std::runtime_error& error) { aliasRefusal = error.what(); }
-        Require(aliasRefusal.find("overlap another native owner") != std::string::npos, "an unrelated-format draw did not refuse unpublished native samples");
-        Require(LoadSamples(*device, aliased, Format8888Unorm) == originalAliasSamples, "a refused unrelated-format draw changed the original native samples");
+        AgcDriver::Graphics::NoteColorMetadataFill(aliased.Address(), static_cast<std::size_t>(AgcDriver::Graphics::MultisampledColorBytes(DecodeTarget(aliased))), 0u);
+        Draw(*device, TargetState(DecodeTarget(aliased)));
+        const auto aliasedSamples = LoadSamples(*device, aliased);
+        CheckSamples(state, aliasedSamples, {});
+        CheckFirstSampleReads(*device, TargetDescriptor(aliased, SampleShift), aliasedSamples, true, "from a 4x RGBA16F target drawn after a BGRA8 target and a full color fill at the same address");
         std::puts("DIM 2D image_load, image_sample_lz and image_sample_l reads of a 4x color target return each pixel's sample 0");
         Block swapped(4u * BlockBytes);
         Draw(*device, TargetState(DecodeSwappedTarget(swapped)), 0, 2u, Unorm8PixelCode);
