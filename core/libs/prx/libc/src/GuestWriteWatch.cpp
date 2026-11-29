@@ -309,16 +309,25 @@ private:
     }
 
     void cut(std::uintptr_t begin, std::uintptr_t end) {
+        if (_links.empty()) return;
+        std::vector<decltype(_links)::iterator> hit;
+        for (auto it = _links.lower_bound(begin > _linkBytes ? begin - _linkBytes : 0); it != _links.end() && it->first < end; ++it) {
+            const auto bytes = it->second.end - it->first;
+            if (!(begin < it->first + bytes)) continue;
+            hit.push_back(it);
+            const auto [first, last] = _links.equal_range(it->second.partner);
+            for (auto mirror = first; mirror != last; ++mirror) {
+                if (mirror->second.end - mirror->first == bytes && mirror->second.partner == it->first) hit.push_back(mirror);
+            }
+        }
+        std::sort(hit.begin(), hit.end(), [](const auto& left, const auto& right) { return &*left < &*right; });
+        hit.erase(std::unique(hit.begin(), hit.end()), hit.end());
         std::vector<std::pair<std::uintptr_t, Link>> kept;
-        for (auto it = _links.begin(); it != _links.end();) {
+        for (const auto it : hit) {
             const auto from = it->first;
             const auto bytes = it->second.end - from;
             const auto partner = it->second.partner;
-            if (!(from < end && begin < from + bytes) && !(partner < end && begin < partner + bytes)) {
-                ++it;
-                continue;
-            }
-            it = _links.erase(it);
+            _links.erase(it);
             _linkVersion.fetch_add(1, std::memory_order_release);
             std::vector<std::pair<std::uintptr_t, std::uintptr_t>> pieces{{0, bytes}};
             for (const auto base : {from, partner}) {
