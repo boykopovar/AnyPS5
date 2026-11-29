@@ -28,7 +28,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
+#include <mutex>
 #include <span>
 #include <string>
 #include <utility>
@@ -160,7 +162,7 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, const Block& k
     return color;
 }
 
-void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode) {
+void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, const std::function<void()>& beforeDraw = {}) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -219,6 +221,12 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         {ShaderStage::Fragment, pixelResult.get(), PixelPushOffset(vertexPush, target)}
     }};
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangle.size()), 0, 1, 0, false};
+    if (!beforeDraw) {
+        device.Draw(state, draw, shaders);
+        return;
+    }
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    beforeDraw();
     device.Draw(state, draw, shaders);
 }
 
@@ -258,6 +266,32 @@ struct KeyCase {
     const char* code;
 };
 
+constexpr std::array<KeyCase, 2> OneChannelDifferentCases{{
+    {0x40, DccKeys::Clear0001, "0001"},
+    {0x80, DccKeys::Clear1110, "1110"},
+}};
+
+std::uint16_t AlphaWord(std::uint32_t swap) {
+    return static_cast<std::uint16_t>(swap < 2u ? 0xf000u : 0x000fu);
+}
+
+std::uint16_t ClearWord(DccKeys keys, std::uint32_t swap) {
+    return keys == DccKeys::Clear0001 ? AlphaWord(swap) : static_cast<std::uint16_t>(~AlphaWord(swap));
+}
+
+void RequireUncompressedKeys(const Block& keys, const std::string& what) {
+    std::array<std::uint8_t, KeyBytes> after{};
+    AgcDriver::GuestMemory::Read(keys.Address(), std::as_writable_bytes(std::span(after)), 1);
+    Require(std::all_of(after.begin(), after.end(), [](std::uint8_t key) { return key == 0xff; }), what + " left compressed DCC keys");
+}
+
+void DrawAndStore(AgcDriver::VulkanDevice& device, Block& block, Block& keys, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode, std::uint32_t seed) {
+    Fill(block, seed);
+    std::memset(keys.data, 0xff, KeyBytes);
+    Draw(device, color, Float32Export, pixelCode);
+    static_cast<void>(ReadBack(device, block));
+}
+
 void ClearTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::span<const std::pair<std::uint32_t, std::uint32_t>> swaps, std::span<const std::uint32_t> distinctChannels) {
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
     Require(layout.Bytes() == block.bytes && block.bytes / 256u == KeyBytes && keys.bytes >= KeyBytes, "the test surface or its keys disagree with the target's layout");
@@ -288,12 +322,58 @@ void ClearTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std:
                 Draw(device, color, Float32Export, distinctChannels);
                 const std::string what = std::string("a draw into a 4_4_4_4 unorm target with component swap ") + std::to_string(swap) + " under " + item.code + " DCC keys (round " + std::to_string(round) + ")";
                 ExpectSurface(device, block, layout, before, drawn, what);
-                std::array<std::uint8_t, KeyBytes> after{};
-                AgcDriver::GuestMemory::Read(keys.Address(), std::as_writable_bytes(std::span(after)), 1);
-                Require(std::all_of(after.begin(), after.end(), [](std::uint8_t key) { return key == 0xff; }), what + " left compressed DCC keys");
+                RequireUncompressedKeys(keys, what);
             }
         }
     }
+}
+
+void MetadataPassTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::span<const std::pair<std::uint32_t, std::uint32_t>> swaps, std::span<const std::uint32_t> distinctChannels) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
+    std::uint32_t seed = 1000;
+    for (const auto& [swap, drawn] : swaps) {
+        for (const auto mode : {AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear, AgcDriver::Graphics::ColorMetadataPass::Mode::DccDecompress}) {
+            for (const auto& item : OneChannelDifferentCases) {
+                const auto color = DecodeTarget(block, keys, swap);
+                DrawAndStore(device, block, keys, color, distinctChannels, ++seed);
+                std::memset(keys.data, item.key, KeyBytes);
+                AgcDriver::Graphics::ColorMetadataPass pass{};
+                pass.mode = mode;
+                pass.targets = {color};
+                device.ColorMetadataPass(pass);
+                const auto word = ClearWord(item.keys, swap);
+                const std::vector<std::uint16_t> cleared(block.bytes / 2u, word);
+                const std::string what = std::string(mode == AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear ? "a fast-clear eliminate" : "a DCC decompress") + " of a drawn 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " under " + item.code + " DCC keys";
+                ExpectSurface(device, block, layout, cleared, word, what);
+                RequireUncompressedKeys(keys, what);
+                Draw(device, color, Float32Export, distinctChannels);
+                ExpectSurface(device, block, layout, cleared, drawn, what + ", then a draw");
+            }
+        }
+    }
+}
+
+bool PendingKeyFillTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::span<const std::pair<std::uint32_t, std::uint32_t>> swaps, std::span<const std::uint32_t> distinctChannels) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
+    std::uint32_t seed = 2000;
+    for (const auto& [swap, drawn] : swaps) {
+        for (const auto& item : OneChannelDifferentCases) {
+            const auto color = DecodeTarget(block, keys, swap);
+            DrawAndStore(device, block, keys, color, distinctChannels, ++seed);
+            const std::string what = std::string("a second draw into a 4_4_4_4 unorm target with component swap ") + std::to_string(swap) + " after a pending GPU fill of its DCC keys with " + item.code;
+            const std::uint32_t word = item.key * 0x01010101u;
+            const std::array<std::uint32_t, 4> pattern{word, word, word, word};
+            bool recorded = true;
+            Draw(device, color, Float32Export, distinctChannels, [&] {
+                recorded = device.FillBuffer(keys.Address(), KeyBytes, pattern);
+                Require(!recorded || AgcDriver::Graphics::DccKeyWritersPending(keys.Address(), KeyBytes), what + ": the recorded fill is not a pending key writer");
+            });
+            if (!recorded) return false;
+            ExpectSurface(device, block, layout, std::vector<std::uint16_t>(block.bytes / 2u, ClearWord(item.keys, swap)), drawn, what);
+            RequireUncompressedKeys(keys, what);
+        }
+    }
+    return true;
 }
 
 void RefusalTests(const Block& block, const Block& keys) {
@@ -325,7 +405,10 @@ int main() {
         constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 2> alphaLowSwaps{{{2u, 0x127eu}, {3u, 0x721eu}}};
         ClearTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels);
         ClearTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
-        std::puts("DCC 4_4_4_4 unorm color target tests passed");
+        MetadataPassTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels);
+        MetadataPassTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
+        const bool filled = PendingKeyFillTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels) && PendingKeyFillTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
+        std::puts(filled ? "DCC 4_4_4_4 unorm color target tests passed" : "DCC 4_4_4_4 unorm color target tests passed; the pending key fill cases did not run: the device records no GPU fill of the keys");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
