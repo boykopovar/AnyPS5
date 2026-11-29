@@ -556,6 +556,7 @@ enum class CmaskState { Expanded, Cleared, Partial };
 struct CmaskProof {
     std::size_t bytes = 0;
     std::uint64_t generation = 0;
+    std::uint64_t tiles = 0;
 };
 
 AgcDriver::Mutex& cmaskProofMutex() {
@@ -568,17 +569,17 @@ std::unordered_map<std::uint64_t, CmaskProof>& cmaskProofs() {
     return proofs;
 }
 
-bool cmaskProved(std::uint64_t address, std::size_t bytes) {
+bool cmaskProved(std::uint64_t address, std::size_t bytes, std::uint64_t tiles = 0) {
     if (GuestMemory::CollectWrites(address, bytes) == 0) return false;
     std::lock_guard lock(cmaskProofMutex());
     const auto found = cmaskProofs().find(address);
-    return found != cmaskProofs().end() && found->second.bytes == bytes && !GuestMemory::StoredOver(address, bytes, found->second.generation);
+    return found != cmaskProofs().end() && found->second.bytes == bytes && (found->second.tiles == 0 || found->second.tiles == tiles) && !GuestMemory::StoredOver(address, bytes, found->second.generation);
 }
 
-void proveCmask(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+void proveCmask(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::uint64_t tiles = 0) {
     std::lock_guard lock(cmaskProofMutex());
     if (generation == 0) cmaskProofs().erase(address);
-    else cmaskProofs()[address] = {bytes, generation};
+    else cmaskProofs()[address] = {bytes, generation, tiles};
 }
 
 void requireCmaskCodes(std::uint32_t codes) {
@@ -699,7 +700,8 @@ bool materializeGcnCmaskClear(const ColorTarget& color, const std::shared_ptr<St
     const GcnCmaskLayout layout(color.extent.width, color.extent.height);
     const bool ordered = gcnCmaskTileOrdered(color, layout);
     const auto bytes = color.cmaskBytes;
-    if (cmaskProved(color.cmaskAddress, bytes)) return false;
+    const auto tileSet = ordered ? (std::uint64_t{color.extent.width} << 32u) | color.extent.height : std::uint64_t{0};
+    if (cmaskProved(color.cmaskAddress, bytes, tileSet)) return false;
     const auto collected = GuestMemory::CollectWrites(color.cmaskAddress, bytes);
     const auto mask = readCmaskBytes(color.cmaskAddress, bytes, cmaskAlignment);
     const bool oneFragment = color.coverageSamples > color.samples;
@@ -718,7 +720,7 @@ bool materializeGcnCmaskClear(const ColorTarget& color, const std::shared_ptr<St
         }
     }
     if (clearedTiles == 0) {
-        proveCmask(color.cmaskAddress, bytes, collected);
+        proveCmask(color.cmaskAddress, bytes, collected, tileSet);
         return false;
     }
     const auto texel = clearTexel(color, DccKeys::ClearRegister);

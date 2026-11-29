@@ -52,8 +52,8 @@ constexpr std::size_t ColorBytes = Width * Height * 4u;
 constexpr std::size_t CmaskBytes = 128u;
 constexpr std::size_t Slot = 0x10000;
 constexpr std::size_t FmaskBytes = Width * Height;
-constexpr std::size_t BlockBytes = 80u * Slot;
-constexpr std::size_t Vertices = 79u * Slot;
+constexpr std::size_t BlockBytes = 96u * Slot;
+constexpr std::size_t Vertices = 95u * Slot;
 constexpr std::uint32_t Thin2D = 14u;
 constexpr std::uint32_t TiledWidth = 512;
 constexpr std::uint32_t TiledHeight = 512;
@@ -159,6 +159,8 @@ constexpr Case TiledPartial{22u * Slot, 38u * Slot};
 constexpr Case TiledCodeOne{39u * Slot, 55u * Slot};
 constexpr Case TiledUnknownCode{56u * Slot, 72u * Slot};
 constexpr Case SmallTiledPartial{73u * Slot, 74u * Slot};
+constexpr Case ProofSmall{75u * Slot, 76u * Slot};
+constexpr Case ProofLarge{77u * Slot, 76u * Slot};
 
 AgcDriver::Graphics::ColorTarget DecodeTarget(const LowBlock& block, const Case& at) {
     AgcDriver::Registers cx;
@@ -182,8 +184,8 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const LowBlock& block, const Case&
     return target;
 }
 
-AgcDriver::Graphics::ColorTarget DecodeTiledTarget(const LowBlock& block, const Case& at, std::uint32_t size = TiledWidth) {
-    const auto cmaskSlice = static_cast<std::size_t>((size + 511u) / 512u * 512u) * ((size + 255u) / 256u * 256u) / 128u;
+AgcDriver::Graphics::ColorTarget DecodeTiledTarget(const LowBlock& block, const Case& at, std::uint32_t size = TiledWidth, std::size_t slice = 0) {
+    const auto cmaskSlice = slice != 0u ? slice : static_cast<std::size_t>((size + 511u) / 512u * 512u) * ((size + 255u) / 256u * 256u) / 128u;
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.At(at.color) >> 8u);
     cx[0x319] = size / 8u - 1u;
@@ -446,7 +448,21 @@ int main() {
         }
         Require(singleUnknown.find("CMASK code 0x5 of a single-sample GCN color target is not implemented") != std::string::npos, "CMASK code 0x5 of a single-sample GCN target was not refused by name: " + singleUnknown);
 
-        std::printf("GCN single-sample fast clear tests passed: a cleared CMASK materializes the clear color under a draw (%zu clear, %zu drawn texels), an expanded CMASK keeps the texels, mixed codes are refused, an eliminate stores the clear color, a 4-sample 1-fragment target clears under code 0, keeps its texels under code 0xc and refuses code 0x5, a draw into slice 1 of a single-sample or 1-fragment array clears that slice through its own CMASK and keeps slice 0, a partial CMASK of a 2D thin target clears only its tiles in the addrlib tile order, codes 1 to 3 of a single-sample target are fast clears, and code 0x5 and a partial CMASK smaller than addrlib's padded CMASK are refused\n", clearedRed, clearedGreen);
+        std::array<std::uint8_t, TiledCmaskBytes> outside{};
+        outside.fill(0xffu);
+        const auto outsideNibble = AgcDriver::Graphics::GcnCmaskLayout(TiledWidth, TiledHeight).Nibble(32u, 0u);
+        outside[outsideNibble / 2u] &= static_cast<std::uint8_t>(~(0xfu << ((outsideNibble % 2u) * 4u)));
+        Fill(block.At(ProofSmall.cmask), TiledCmaskBytes, outside);
+        Fill(block.At(ProofSmall.color), static_cast<std::size_t>(SmallTiledSize) * SmallTiledSize * 4u, Blue);
+        Eliminate(*device, DecodeTiledTarget(block, ProofSmall, SmallTiledSize, TiledCmaskBytes));
+        Require(Count(Stored(block.At(ProofSmall.color), static_cast<std::size_t>(SmallTiledSize) * SmallTiledSize * 4u), Blue) == SmallTiledSize * SmallTiledSize, "the fast clear eliminate of a 128x128 2D thin GCN target changed its texels although none of its tiles is cleared");
+        Fill(block.At(ProofLarge.color), TiledColorBytes, Blue);
+        Eliminate(*device, DecodeTiledTarget(block, ProofLarge));
+        const auto proofMismatches = TiledTexelsMismatching(Stored(block.At(ProofLarge.color), TiledColorBytes), {{32u, 0u}});
+        Require(proofMismatches == 0u, "the fast clear eliminate of a 512x512 2D thin GCN target, over a CMASK whose only cleared tile (32,0) lies outside a 128x128 target that used it first, did not store the clear color in tile (32,0) alone: " + std::to_string(proofMismatches) + " texels differ");
+        Require(AllBytes(Stored(block.At(ProofLarge.cmask), TiledCmaskBytes), 0xffu), "the fast clear eliminate of a 512x512 2D thin GCN target after a 128x128 target used its CMASK did not expand it");
+
+        std::printf("GCN single-sample fast clear tests passed: a cleared CMASK materializes the clear color under a draw (%zu clear, %zu drawn texels), an expanded CMASK keeps the texels, mixed codes are refused, an eliminate stores the clear color, a 4-sample 1-fragment target clears under code 0, keeps its texels under code 0xc and refuses code 0x5, a draw into slice 1 of a single-sample or 1-fragment array clears that slice through its own CMASK and keeps slice 0, a partial CMASK of a 2D thin target clears only its tiles in the addrlib tile order, codes 1 to 3 of a single-sample target are fast clears, code 0x5 and a partial CMASK smaller than addrlib's padded CMASK are refused, and a larger target clears a tile that a smaller target over the same CMASK did not cover\n", clearedRed, clearedGreen);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
