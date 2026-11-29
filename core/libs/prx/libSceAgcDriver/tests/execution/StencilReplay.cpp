@@ -560,6 +560,54 @@ int main() {
             Require(overflowRefused, "an indirect record whose instances overflow was not refused");
         }
         {
+            const auto edgeRefused = [&](std::span<const std::uint32_t> records, bool indexed) {
+                try {
+                    Draw(*device, ordered, exported, replace(), indexed ? 6u : 0u, 0u, false, {}, [&](AgcDriver::Pm4::DrawParameters& draw) {
+                        if (indexed) {
+                            draw.indexed = true;
+                            draw.indexAddress = reinterpret_cast<std::uintptr_t>(indices.data());
+                            draw.indexSize = 4u;
+                            draw.indirect = indirectDraw(records.data(), 0x25u, 20u, static_cast<std::uint32_t>(records.size() / 5u));
+                            draw.indirect->vertexRule = IndirectDraw::Rule::Constant;
+                            draw.indirect->vertexConstant = 1u;
+                        } else {
+                            draw.indirect = indirectDraw(records.data(), 0x2cu, 16u, static_cast<std::uint32_t>(records.size() / 4u));
+                        }
+                    }, indexed ? std::span<const std::array<float, 4>>(indexedVertices) : std::span<const std::array<float, 4>>(Vertices));
+                } catch (const std::exception& error) {
+                    if (std::string_view(error.what()).find("draw indices overflow") == std::string_view::npos) throw;
+                    return true;
+                }
+                return false;
+            };
+            alignas(256) const std::array<std::uint32_t, 4> lastInstance{3u, 1u, 0u, 0xffffffffu};
+            Draw(*device, PlainPixelCode, plain, replace(0x33u));
+            Require(!edgeRefused(lastInstance, false), "a non-indexed indirect record whose instances end at 2^32 was refused");
+            Draw(*device, PlainPixelCode, plain, equal(255u));
+            Check(all, "a non-indexed indirect record whose instances end at 2^32 replays");
+            alignas(256) const std::array<std::uint32_t, 8> lastVertex{3u, 1u, 0u, 0u, 3u, 1u, 0xfffffffdu, 0u};
+            Draw(*device, PlainPixelCode, plain, replace(0x33u));
+            Require(!edgeRefused(lastVertex, false), "a non-indexed indirect record whose vertices end at 2^32 was refused");
+            Draw(*device, PlainPixelCode, plain, equal(255u));
+            Check(all, "a non-indexed indirect record whose vertices end at 2^32 keeps the stencil of the record before it");
+            alignas(256) const std::array<std::uint32_t, 4> pastVertex{3u, 1u, 0xfffffffeu, 0u};
+            Require(edgeRefused(pastVertex, false), "a non-indexed indirect record whose vertices pass 2^32 was not refused");
+            alignas(256) const std::array<std::uint32_t, 4> pastCount{0xffffffffu, 1u, 2u, 0u};
+            Require(edgeRefused(pastCount, false), "a non-indexed indirect record whose vertex count passes 2^32 was not refused");
+            alignas(256) const std::array<std::uint32_t, 5> indexedLastInstance{3u, 1u, 0u, 0u, 0xffffffffu};
+            Draw(*device, PlainPixelCode, plain, replace(0x33u));
+            Require(!edgeRefused(indexedLastInstance, true), "an indexed indirect record whose instances end at 2^32 was refused");
+            Draw(*device, PlainPixelCode, plain, equal(255u));
+            Check(all, "an indexed indirect record whose instances end at 2^32 replays");
+            alignas(256) const std::array<std::uint32_t, 5> indexedPastInstance{3u, 2u, 0u, 0u, 0xffffffffu};
+            Require(edgeRefused(indexedPastInstance, true), "an indexed indirect record whose instances pass 2^32 was not refused");
+            alignas(256) const std::array<std::uint32_t, 10> indexedWideCount{0xffffffffu, 1u, 3u, 0u, 0u, 3u, 1u, 0xffffffffu, 0u, 0u};
+            Draw(*device, PlainPixelCode, plain, replace(0x33u));
+            Require(!edgeRefused(indexedWideCount, true), "an indexed indirect record with a count of 2^32 - 1 was refused");
+            Draw(*device, PlainPixelCode, plain, equal(0u));
+            Check(all, "an indexed indirect record with a count of 2^32 - 1 is clamped to the bound indices and a first index of 2^32 - 1 is skipped");
+        }
+        {
             alignas(256) const std::array<std::uint32_t, 8> records{0u, 1u, 0u, 0u, 3u, 0u, 0u, 0u};
             Draw(*device, PlainPixelCode, plain, replace(0x33u));
             ExpectedBinds = 0u;
@@ -903,6 +951,47 @@ int main() {
                 AgcDriver::Graphics::SharedResourceCache().Clear();
                 Require(!feedbackRefused(heap + plane + 0x2000u, false, recordedOtherDepth), "an export with a buffer over memory no bound plane covers was refused");
                 Require(!feedbackRefused(heap + ValueOffset + 0x100u, false, recordedHeapDepth), plane == 0u ? "an export whose cached build moved its read-only buffer off its own depth plane was refused" : "an export whose cached build moved its read-only buffer off its own stencil plane was refused");
+            }
+            constexpr std::array<std::uint32_t, 13> pairDeclared{
+                0x7e060f00u, 0xe0302000u, 0x80000603u, 0xe0302000u, 0x80010503u, 0xbf8c3f70u,
+                0x4a0c0d05u,
+                0x7e0e02f2u, 0xf8000082u, 6u << 8u,
+                0xf800180fu, 0x07070707u, 0xbf810000u
+            };
+            const auto pairRefused = [&](const void* first, const void* second, const std::function<void(AgcDriver::Graphics::State&)>& alter) {
+                const auto firstBuffer = BufferDescriptor(first, 4u, Width);
+                const auto secondBuffer = BufferDescriptor(second, 4u, Width);
+                std::vector<std::uint32_t> data(firstBuffer.begin(), firstBuffer.end());
+                data.insert(data.end(), secondBuffer.begin(), secondBuffer.end());
+                try {
+                    Draw(*device, pairDeclared, exported, replace(), 3u, 1u, false, alter, {}, vertices, VertexCode, data);
+                } catch (const std::exception& error) {
+                    if (std::string_view(error.what()).find("depth or stencil feedback reads") == std::string_view::npos) throw;
+                    return true;
+                }
+                return false;
+            };
+            for (const std::size_t plane : {std::size_t{0}, StencilOffset}) {
+                const std::string where = plane == 0u ? "depth" : "stencil";
+                const auto* const base = heap + plane + 0x2000u;
+                const auto* const shifted = base + 0x80u;
+                const auto* const away = heap + ValueOffset + 0x100u;
+                const auto* const farther = heap + ValueOffset + 0x200u;
+                const auto cached = [&](const void* first, const void* second) {
+                    device->WaitIdle();
+                    AgcDriver::Graphics::SharedResourceCache().Clear();
+                    Require(!pairRefused(first, second, recordedOtherDepth), "an export with two buffers over memory no bound plane covers was refused");
+                };
+                cached(base, shifted);
+                Require(pairRefused(away, shifted, recordedHeapDepth), "an export whose cached build moved one of two partially overlapping read-only buffers off its own " + where + " plane was not refused for the one left on it");
+                cached(base, shifted);
+                Require(pairRefused(base, away, recordedHeapDepth), "an export whose cached build moved the second of two partially overlapping read-only buffers off its own " + where + " plane was not refused for the first left on it");
+                cached(base, shifted);
+                Require(!pairRefused(away, farther, recordedHeapDepth), "an export whose cached build moved two partially overlapping read-only buffers off its own " + where + " plane was refused");
+                cached(base, base);
+                Require(pairRefused(away, base, recordedHeapDepth), "an export whose cached build moved one of two read-only buffers over the same range off its own " + where + " plane was not refused for the one left on it");
+                cached(base, base);
+                Require(!pairRefused(away, farther, recordedHeapDepth), "an export whose cached build moved two read-only buffers over the same range off its own " + where + " plane was refused");
             }
             CachedShaders = false;
             if ((limits.framebufferColorSampleCounts & limits.framebufferDepthSampleCounts & limits.framebufferStencilSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0u) {
