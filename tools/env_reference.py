@@ -442,21 +442,55 @@ def _computed_decl_anchor(prefixes=PREFIXES):
     return re.compile(r'"(?:' + prefix + r')[A-Za-z0-9_]*"\s*\+\s*(?:std::)?to_string\s*\(')
 
 
-def _loop_body_end(text, at):
-    while at < len(text) and text[at].isspace():
+_CONTROL_HEAD = re.compile(r'(?P<keyword>if|for|while|switch)\b\s*(?=\()')
+_DO_HEAD = re.compile(r'do\b')
+_ELSE_HEAD = re.compile(r'\s*else\b')
+_WHILE_TAIL = re.compile(r'\s*while\b\s*(?=\()')
+
+
+def _closing(code, at):
+    depth = 0
+    for index in range(at, len(code)):
+        if code[index] in "([{":
+            depth += 1
+        elif code[index] in ")]}":
+            depth -= 1
+            if depth == 0:
+                return index
+    return len(code)
+
+
+def _statement_end(code, at):
+    while at < len(code) and code[at].isspace():
         at += 1
-    if at < len(text) and text[at] == "{":
-        depth = 0
-        for index in range(at, len(text)):
-            if text[index] == "{":
-                depth += 1
-            elif text[index] == "}":
-                depth -= 1
-                if depth == 0:
-                    return index
-        return len(text)
-    end = text.find(";", at)
-    return len(text) if end < 0 else end
+    if at >= len(code):
+        return len(code)
+    if code[at] == "{":
+        return _closing(code, at)
+    head = _CONTROL_HEAD.match(code, at)
+    if head:
+        end = _statement_end(code, _closing(code, head.end()) + 1)
+        other = _ELSE_HEAD.match(code, end + 1) if head.group("keyword") == "if" else None
+        return _statement_end(code, other.end()) if other else end
+    head = _DO_HEAD.match(code, at)
+    if head:
+        end = _statement_end(code, head.end())
+        tail = _WHILE_TAIL.match(code, end + 1)
+        if tail is None:
+            return end
+        semicolon = code.find(";", _closing(code, tail.end()))
+        return len(code) if semicolon < 0 else semicolon
+    depth = 0
+    for index in range(at, len(code)):
+        if code[index] in "([{":
+            depth += 1
+        elif code[index] in ")]}":
+            if depth == 0:
+                return index
+            depth -= 1
+        elif code[index] == ";" and depth == 0:
+            return index
+    return len(code)
 
 
 def computed_reads(text, prefixes=PREFIXES):
@@ -472,7 +506,8 @@ def computed_reads(text, prefixes=PREFIXES):
     readers = list(reader.finditer(text))
     if not readers:
         return []
-    loops = [(match.start(), match.group("slot"), match.group("start"), match.group("bound"), _loop_body_end(text, match.end()))
+    code = _scan_cpp(text, blank_raw_char=True, blank_string=True, preserve_eol=True)
+    loops = [(match.start(), match.group("slot"), match.group("start"), match.group("bound"), _statement_end(code, match.end()))
              for match in loop.finditer(text)]
     names, wildcards = {}, {}
     for match in declarations:

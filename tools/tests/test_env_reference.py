@@ -97,6 +97,20 @@ class ComputedEnvironmentTests(unittest.TestCase):
                     self.assertEqual(set(env_reference.reads([root / "core"], BOTH)),
                                      {"ANYPS5_PAD_PLAYER_*" + ("_SERIAL" if suffix else "")})
 
+    def test_a_loop_body_ends_where_its_statement_ends(self):
+        declaration = ('const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot + 1) + "_SERIAL";\n'
+                       'std::getenv(name.c_str());\n')
+        expanded = {"ANYPS5_PAD_PLAYER_1_SERIAL", "ANYPS5_PAD_PLAYER_2_SERIAL"}
+        for body, expected in (
+                ('for (int slot = 0; slot < 2; ++slot)\n    if (enabled) {\n        consume(slot);\n' + declaration + '}\n', expanded),
+                ('for (int slot = 0; slot < 2; ++slot)\n    if (enabled) consume(slot);\n    else {\n' + declaration + '}\n', expanded),
+                ('for (int slot = 0; slot < 2; ++slot) {\n    consume("}", \'}\');\n' + declaration + '}\n', expanded),
+                ('for (int slot = 0; slot < 2; ++slot) { consume("{", \'{\'); }\nconst int slot = current_slot();\n' + declaration,
+                 {"ANYPS5_PAD_PLAYER_*_SERIAL"})):
+            with self.subTest(body=body):
+                root = self.fixture(body)
+                self.assertEqual(set(env_reference.reads([root / "core"], BOTH)), expected)
+
     def test_computed_names_use_the_exclusive_loop_bound(self):
         for start, bound, expected in ((2, 4, {"ANYPS5_PAD_PLAYER_3_SERIAL", "ANYPS5_PAD_PLAYER_4_SERIAL"}),
                                        (2, 2, set()), (0, 0, set())):
