@@ -1,13 +1,22 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
+#include "prx/libc/include/HostThread.hpp"
 #include "ShaderCacheDirectory.hpp"
+#include "ShaderDiskCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/MappedCacheFile.hpp"
 #include <algorithm>
+#include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <limits>
 #include <map>
+#include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -29,6 +38,52 @@ bool profiling() {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     return profile;
 }
+
+constexpr std::size_t CheckedSaveBytes = std::size_t{64} << 20u;
+constexpr std::uint64_t LargestDefaultReserveBytes = std::uint64_t{4096} << 20u;
+
+std::atomic<std::uint64_t> mappedSaves{0};
+std::atomic<std::uint64_t> mappedWindows{0};
+std::atomic<std::uint64_t> postponedSaves{0};
+
+struct HostMemory {
+    std::uint64_t available = 0;
+    std::uint64_t installed = 0;
+};
+
+HostMemory hostMemory() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) return {status.ullAvailPhys, status.ullTotalPhys};
+#endif
+    return {};
+}
+
+std::optional<std::uint64_t> setting(const char* name, const char* text, unsigned shift, unsigned index) {
+    if (text == nullptr || *text == '\0') return std::nullopt;
+    const auto value = PipelineCache::ParseSetting(text, shift);
+    static std::atomic<std::uint32_t> reported{0};
+    if (!value.has_value() && (reported.fetch_or(1u << index, std::memory_order_relaxed) & (1u << index)) == 0) std::fprintf(stderr, "[pipeline-cache] ignoring %s=%s: not a whole number in range; using the default\n", name, text);
+    return value;
+}
+
+std::uint64_t saveReserveBytes(const HostMemory& memory) {
+    const auto value = setting("APS5_PIPELINE_CACHE_SAVE_FREE_MB", std::getenv("APS5_PIPELINE_CACHE_SAVE_FREE_MB"), 20u, 0u);
+    return value.has_value() ? *value : std::min(LargestDefaultReserveBytes, memory.installed / 16u);
+}
+
+#ifdef _WIN32
+std::optional<std::size_t> mappedSaveFromBytes() {
+    const char* text = std::getenv("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB");
+    if (text != nullptr && std::strcmp(text, "off") == 0) return std::nullopt;
+    return setting("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", text, 20u, 1u);
+}
+
+std::size_t saveWindowBytes() {
+    return setting("APS5_PIPELINE_CACHE_SAVE_WINDOW_KIB", std::getenv("APS5_PIPELINE_CACHE_SAVE_WINDOW_KIB"), 10u, 2u).value_or(std::uint64_t{64} << 20u);
+}
+#endif
 
 std::mutex& pathMutex(const std::filesystem::path& path) {
     struct Registry {
@@ -52,9 +107,11 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
             std::snprintf(digits, sizeof(digits), "%02x", static_cast<unsigned>(byte));
             uuid += digits;
         }
+        char version[17];
+        std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::SourceVersion()));
         char name[160];
         std::snprintf(name, sizeof(name), "vk-pipelines-%04x-%04x-%08x-%s.bin", properties.vendorID, properties.deviceID, properties.driverVersion, uuid.c_str());
-        path = directory / "driver" / name;
+        path = directory / version / name;
     }
     std::vector<std::byte> initialData;
     if (!path.empty()) {
@@ -77,7 +134,7 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
     }
     Check(result, "vkCreatePipelineCache");
     try {
-        if (!path.empty()) saver = std::thread([this] { run(); });
+        if (!path.empty()) saver = Libc::StartHostThread([this] { run(); });
     } catch (...) {
         context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, cache, nullptr);
         throw;
@@ -101,19 +158,19 @@ std::span<const std::byte> PipelineCache::File::Payload() const {
     return std::span(contents).subspan(sizeof(FileHeader));
 }
 
-PipelineCache::File PipelineCache::readFile(const std::filesystem::path& source) const {
+PipelineCache::File PipelineCache::readFile() const {
     File file;
-    if (source.empty()) {
+    if (path.empty()) {
         file.state = FileState::Missing;
         return file;
     }
-    if (!ShaderRecompiler::ReadWholeFile(source, file.contents)) {
+    if (!ShaderRecompiler::ReadWholeFile(path, file.contents)) {
         std::error_code error;
 #ifdef _WIN32
-        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(source, error);
+        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
         const bool exists = !error && std::filesystem::exists(native, error);
 #else
-        const bool exists = std::filesystem::exists(source, error);
+        const bool exists = std::filesystem::exists(path, error);
 #endif
         file.state = exists || error ? FileState::Unreadable : FileState::Missing;
         return file;
@@ -181,37 +238,7 @@ std::optional<PipelineCache::FileHeader> PipelineCache::readHeader() const {
 }
 
 void PipelineCache::load(std::vector<std::byte>& initialData) {
-    auto file = readFile(path);
-    bool imported = false;
-    if (file.state == FileState::Missing) {
-        std::error_code error;
-        const auto root = path.parent_path().parent_path();
-#ifdef _WIN32
-        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(root, error);
-#else
-        const auto& native = root;
-#endif
-        std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> candidates;
-        if (!error) {
-            for (std::filesystem::directory_iterator it(native, error), end; !error && it != end; it.increment(error)) {
-                const auto name = it->path().filename().string();
-                if (name.size() != 16 || name.find_first_not_of("0123456789abcdef") != std::string::npos) continue;
-                const auto candidate = it->path() / path.filename();
-                const auto time = std::filesystem::last_write_time(candidate, error);
-                if (!error) candidates.emplace_back(time, candidate);
-                error.clear();
-            }
-        }
-        std::ranges::sort(candidates, std::greater{});
-        for (const auto& [time, candidate] : candidates) {
-            auto legacy = readFile(candidate);
-            if (legacy.state != FileState::Valid) continue;
-            file = std::move(legacy);
-            imported = true;
-            std::fprintf(stderr, "[pipeline-cache] imported compatible legacy cache from %s\n", candidate.string().c_str());
-            break;
-        }
-    }
+    auto file = readFile();
     if (file.state == FileState::Missing) return;
     if (file.state == FileState::Unreadable) {
         std::fprintf(stderr, "[pipeline-cache] cannot read %s; starting empty\n", path.string().c_str());
@@ -224,9 +251,9 @@ void PipelineCache::load(std::vector<std::byte>& initialData) {
     initialData = std::move(file.contents);
     initialData.erase(initialData.begin(), initialData.begin() + sizeof(FileHeader));
     loadedBytes = initialData.size();
-    settledBytes = imported ? 0 : initialData.size();
-    settledFile = imported ? std::nullopt : std::optional(file.header);
-    holdsFile = !imported;
+    settledBytes = initialData.size();
+    settledFile = file.header;
+    holdsFile = true;
     std::fprintf(stderr, "[pipeline-cache] loaded %.1f KiB from %s\n", static_cast<double>(initialData.size()) / 1024.0, path.string().c_str());
 }
 
@@ -242,15 +269,15 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return;
     }
     const auto onDisk = readHeader();
-    if (!final && !waitForPipelines && liveBytes == settledBytes && onDisk == settledFile) return;
+    if (liveBytes == settledBytes && onDisk == settledFile) return;
     const bool fileUnchanged = holdsFile && settledFile.has_value() && onDisk == settledFile;
+    if (!fileUnchanged) holdsFile = false;
     const auto started = std::chrono::steady_clock::now();
-    const auto settle = [&](const std::optional<FileHeader>& file, bool includesFile = false) {
+    const auto settle = [&](const std::optional<FileHeader>& file) {
         settledBytes = liveBytes;
         settledFile = file;
-        holdsFile = includesFile;
     };
-    auto disk = fileUnchanged ? File{} : readFile(path);
+    auto disk = fileUnchanged ? File{} : readFile();
     if (disk.state == FileState::Unreadable) {
         std::fprintf(stderr, "[pipeline-cache] cannot read %s; not saving over it\n", path.string().c_str());
         return;
@@ -296,23 +323,48 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     const auto source = merged != VK_NULL_HANDLE ? merged : cache;
     std::size_t size = 0;
     std::vector<std::byte> file;
+    std::byte* contents = nullptr;
+#ifdef _WIN32
+    std::unique_ptr<MappedCacheFile> mapped;
+#endif
     {
         auto synchronizationLock = source == cache ? snapshot() : PipelineCacheSynchronization::SnapshotLock{};
         if (source == cache && !synchronizationLock.owns_lock()) return;
         if (getData(context.device, source, &size, nullptr) != VK_SUCCESS || size == 0) return;
-        bool complete = false;
-        for (unsigned attempt = 0; attempt < 3; ++attempt) {
-            file.resize(sizeof(FileHeader) + size);
-            const auto capacity = size;
-            const auto result = getData(context.device, source, &size, file.data() + sizeof(FileHeader));
-            if (result == VK_SUCCESS && size <= capacity) {
-                complete = true;
-                break;
-            }
-            if (result != VK_INCOMPLETE || getData(context.device, source, &size, nullptr) != VK_SUCCESS) return;
+        if (merged != VK_NULL_HANDLE && size == disk.header.dataBytes) {
+            settle(disk.header);
+            return;
         }
-        if (!complete) return;
-        file.resize(sizeof(FileHeader) + size);
+        const auto affordable = [&](std::uint64_t held) {
+            if (final || size < CheckedSaveBytes) return true;
+            const auto memory = hostMemory();
+            const auto reserve = saveReserveBytes(memory);
+            if (reserve == 0 || memory.available == 0 || (memory.available >= held && memory.available - held >= reserve)) return true;
+            const auto postponed = postponedSaves.fetch_add(1, std::memory_order_relaxed) + 1;
+            static std::atomic<std::int64_t> nextReport{0};
+            const auto now = static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            auto due = nextReport.load(std::memory_order_relaxed);
+            if (now >= due && nextReport.compare_exchange_strong(due, now + 60, std::memory_order_relaxed)) std::fprintf(stderr, "[pipeline-cache] not saving %.1f KiB now: the host has %.0f MiB of memory free, the save would hold %.0f MiB and %.0f MiB are to stay free (APS5_PIPELINE_CACHE_SAVE_FREE_MB); %llu saves put off so far\n", static_cast<double>(size) / 1024.0, static_cast<double>(memory.available) / 1048576.0, static_cast<double>(held) / 1048576.0, static_cast<double>(reserve) / 1048576.0, static_cast<unsigned long long>(postponed));
+            return false;
+        };
+#ifdef _WIN32
+        if (const auto from = mappedSaveFromBytes(); from.has_value() && size >= *from) {
+            const auto window = saveWindowBytes();
+            if (!affordable(window != 0 && window < size / 4 ? 4 * static_cast<std::uint64_t>(window) : size)) return;
+            std::error_code error;
+            const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+            if (!error) mapped = MappedCacheFile::Create(native, sizeof(FileHeader) + size, window, [](std::function<void()> body) { return Libc::StartHostThread(std::move(body)); });
+            if (mapped != nullptr) contents = mapped->Data();
+            else std::fprintf(stderr, "[pipeline-cache] cannot map a new file beside %s; saving from a buffer\n", path.string().c_str());
+        }
+#endif
+        if (contents == nullptr) {
+            if (!affordable(size)) return;
+            file.resize(sizeof(FileHeader) + size);
+            contents = file.data();
+        }
+        const auto result = getData(context.device, source, &size, contents + sizeof(FileHeader));
+        if (result != VK_SUCCESS && result != VK_INCOMPLETE) return;
     }
     destroyMerged.Reset();
     if (size < floor) {
@@ -320,20 +372,55 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         settle(fileUnchanged ? *settledFile : disk.header);
         return;
     }
-    const FileHeader header{FileMagic, FileFormat, size, ShaderRecompiler::HashBytes(std::span(file).subspan(sizeof(FileHeader)))};
-    if ((fileUnchanged && header == *settledFile) || (mergedWithFile && header == disk.header)) {
-        settle(header, source == cache);
-        return;
+    const FileHeader header{FileMagic, FileFormat, size, ShaderRecompiler::HashBytes(std::span<const std::byte>(contents + sizeof(FileHeader), size))};
+    std::memcpy(contents, &header, sizeof(header));
+    bool throughMapping = false;
+#ifdef _WIN32
+    if (mapped != nullptr) {
+        mappedWindows.fetch_add(mapped->WindowsOpened(), std::memory_order_relaxed);
+        if (const auto failures = mapped->ReleaseFailures(); failures != 0) std::fprintf(stderr, "[pipeline-cache] %llu parts of the mapped file could not be written out or dropped from the working set while the driver filled it\n", static_cast<unsigned long long>(failures));
+        if (!mapped->Commit(sizeof(FileHeader) + size)) {
+            std::fprintf(stderr, "[pipeline-cache] cannot write %s\n", path.string().c_str());
+            return;
+        }
+        mapped.reset();
+        mappedSaves.fetch_add(1, std::memory_order_relaxed);
+        throughMapping = true;
     }
-    std::memcpy(file.data(), &header, sizeof(header));
-    if (!ShaderRecompiler::WriteFileAtomically(path, file)) {
-        std::fprintf(stderr, "[pipeline-cache] cannot write %s\n", path.string().c_str());
-        return;
+#endif
+    if (!throughMapping) {
+        file.resize(sizeof(FileHeader) + size);
+        if (!ShaderRecompiler::WriteFileAtomically(path, file)) {
+            std::fprintf(stderr, "[pipeline-cache] cannot write %s\n", path.string().c_str());
+            return;
+        }
     }
-    settle(header, source == cache);
-    if (final || profiling()) std::fprintf(stderr, "[pipeline-cache] saved %.1f KiB to %s in %.1f ms%s%s\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), mergedWithFile ? " (merged with the file)" : "", final ? " (teardown)" : "");
+    settle(header);
+    if (source == cache) holdsFile = true;
+    if (final || profiling()) std::fprintf(stderr, "[pipeline-cache] saved %.1f KiB to %s in %.1f ms%s%s%s\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), mergedWithFile ? " (merged with the file)" : "", throughMapping ? " (written through a mapped file)" : "", final ? " (teardown)" : "");
 } catch (const std::bad_alloc&) {
     std::fputs("[pipeline-cache] save skipped: host memory exhausted\n", stderr);
+}
+
+std::uint64_t PipelineCache::MappedSaves() {
+    return mappedSaves.load(std::memory_order_relaxed);
+}
+
+std::uint64_t PipelineCache::MappedSaveWindows() {
+    return mappedWindows.load(std::memory_order_relaxed);
+}
+
+std::optional<std::uint64_t> PipelineCache::ParseSetting(std::string_view text, unsigned shift) {
+    std::uint64_t value = 0;
+    const auto* end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
+    if (value > (std::numeric_limits<std::uint64_t>::max() >> shift)) return std::nullopt;
+    return value << shift;
+}
+
+std::uint64_t PipelineCache::PostponedSaves() {
+    return postponedSaves.load(std::memory_order_relaxed);
 }
 
 void PipelineCache::SaveNow() {

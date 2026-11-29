@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -27,6 +28,10 @@ public:
     PipelineCacheSynchronization& Synchronization() { return synchronization; }
     void SaveNow();
     void SaveUnlessBusy();
+    static std::uint64_t MappedSaves();
+    static std::uint64_t MappedSaveWindows();
+    static std::uint64_t PostponedSaves();
+    static std::optional<std::uint64_t> ParseSetting(std::string_view text, unsigned shift);
 
     friend struct PipelineCacheTestAccess;
 
@@ -47,7 +52,7 @@ private:
         std::span<const std::byte> Payload() const;
     };
 
-    File readFile(const std::filesystem::path& source) const;
+    File readFile() const;
     std::optional<FileHeader> readHeader() const;
     void load(std::vector<std::byte>& initialData);
     void save(bool final, bool waitForPipelines);
