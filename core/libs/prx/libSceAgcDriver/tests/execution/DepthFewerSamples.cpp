@@ -248,8 +248,13 @@ int main() {
         std::puts("a two-sample stencil target under a four-sample rasterizer kept the coverage of the first two samples and refused a pixel shader that stores to memory");
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << error.what() << '\n';
+        const std::string what = error.what();
         try { AgcDriverShutdown_nid_postfix(); } catch (...) {}
+        if (what.find("cannot hold 2 samples on this device") != std::string::npos) {
+            std::printf("skipped, the device lacks two-sample depth/stencil targets (%s)\n", what.c_str());
+            return VulkanTestSkipped;
+        }
+        std::cerr << what << '\n';
         return 1;
     }
 }
