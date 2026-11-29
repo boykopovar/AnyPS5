@@ -19,7 +19,7 @@ inline constexpr std::uint32_t GroupListOffsetDword = 6u;
 inline constexpr std::uint32_t RoundDword = 7u;
 inline constexpr std::uint32_t HeaderDwords = 8u;
 
-enum class Action : std::uint32_t { ClearTarget, SaveTarget, Save, Load, SaveSelected, SaveState, LoadTarget, LoadState, StoreTarget };
+enum class Action : std::uint32_t { ClearTarget, SaveTarget, Save, Load, SaveSelected, SaveState, LoadTarget, LoadState, StoreTarget, SavePick, LoadPick, SaveMarker, Repeat };
 enum class Area : std::uint32_t { Exit };
 
 inline constexpr std::uint32_t VectorRegisters = 256u;
@@ -60,30 +60,41 @@ struct Plan {
     std::uint32_t targetRegister = 0;
     std::uint64_t selectedTarget = 0;
     std::span<const std::uint32_t> assumed;
+    std::uint32_t pickRegister = 0;
+    std::uint32_t markerSlot = 0;
 };
 
 [[nodiscard]] constexpr std::uint32_t AreaSlots(std::uint32_t vectorCount) {
     return vectorCount;
 }
 
-[[nodiscard]] constexpr std::uint32_t AreaBase(Area area, std::uint32_t vectorCount) {
-    return static_cast<std::uint32_t>(area) * AreaSlots(vectorCount);
+[[nodiscard]] constexpr std::uint32_t TargetSlot(std::uint32_t) {
+    return 0u;
 }
 
-[[nodiscard]] constexpr std::uint32_t TargetSlot(std::uint32_t vectorCount) {
-    return AreaSlots(vectorCount);
+[[nodiscard]] constexpr std::uint32_t PickSlot() {
+    return 2u;
+}
+
+[[nodiscard]] constexpr std::uint32_t MarkerSlot() {
+    return 3u;
+}
+
+[[nodiscard]] constexpr std::uint32_t AreaBase(Area area, std::uint32_t vectorCount) {
+    return 4u + static_cast<std::uint32_t>(area) * AreaSlots(vectorCount);
 }
 
 [[nodiscard]] constexpr std::uint32_t TotalSlots(std::uint32_t vectorCount) {
-    return TargetSlot(vectorCount) + 2u;
+    return AreaBase(Area::Exit, vectorCount) + AreaSlots(vectorCount);
 }
 
-inline constexpr std::uint32_t HeaderWords = 4u;
+inline constexpr std::uint32_t HeaderWords = 6u;
 inline constexpr std::uint32_t PointWords = 4u;
 
 [[nodiscard]] inline std::vector<std::uint32_t> Encode(const Plan& plan) {
     if (SlotCount(plan.registers) != plan.vectorCount) throw std::invalid_argument("split state plan names registers of " + std::to_string(SlotCount(plan.registers)) + " slots for " + std::to_string(plan.vectorCount) + " slots");
-    std::vector<std::uint32_t> words{static_cast<std::uint32_t>(plan.registers.size()), plan.targetRegister, static_cast<std::uint32_t>(plan.selectedTarget), static_cast<std::uint32_t>(plan.selectedTarget >> 32u)};
+    std::vector<std::uint32_t> words{static_cast<std::uint32_t>(plan.registers.size()), plan.targetRegister, static_cast<std::uint32_t>(plan.selectedTarget), static_cast<std::uint32_t>(plan.selectedTarget >> 32u), plan.pickRegister, plan.markerSlot};
+    if (plan.pickRegister >= VectorRegisters) throw std::invalid_argument("split state plan picks register " + std::to_string(plan.pickRegister));
     words.insert(words.end(), plan.registers.begin(), plan.registers.end());
     words.push_back(static_cast<std::uint32_t>(plan.assumed.size()));
     words.insert(words.end(), plan.assumed.begin(), plan.assumed.end());
@@ -113,10 +124,13 @@ struct DecodedPlan {
         if (reg < ScalarBase || reg >= ScalarBase + ScalarRegisters || std::find(decoded.registers.begin(), decoded.registers.end(), reg) == decoded.registers.end()) throw std::invalid_argument("split state plan assumes register " + std::to_string(reg));
     }
     for (std::size_t word = pointsAt; word < words.size(); word += PointWords) {
-        if (words[word + 1u] > 1u || words[word + 2u] > static_cast<std::uint32_t>(Action::StoreTarget) || words[word + 3u] > static_cast<std::uint32_t>(Area::Exit)) throw std::invalid_argument("split state plan holds an unknown point");
+        if (words[word + 1u] > 1u || words[word + 2u] > static_cast<std::uint32_t>(Action::Repeat) || words[word + 3u] > static_cast<std::uint32_t>(Area::Exit)) throw std::invalid_argument("split state plan holds an unknown point");
         decoded.points.push_back({words[word], words[word + 1u] != 0u, static_cast<Action>(words[word + 2u]), static_cast<Area>(words[word + 3u])});
     }
+    if (words[4] >= VectorRegisters) throw std::invalid_argument("split state plan picks register " + std::to_string(words[4]));
     decoded.plan = {std::span<const Point>(), std::span<const std::uint32_t>(), SlotCount(decoded.registers), words[1], words[2] | (static_cast<std::uint64_t>(words[3]) << 32u)};
+    decoded.plan.pickRegister = words[4];
+    decoded.plan.markerSlot = words[5];
     return decoded;
 }
 

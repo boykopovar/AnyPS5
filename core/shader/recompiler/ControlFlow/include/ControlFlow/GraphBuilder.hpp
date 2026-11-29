@@ -82,11 +82,13 @@ struct TableCallSplit {
 struct SplitTableCallProgram {
     std::vector<std::uint32_t> code;
     std::vector<std::uint32_t> plan;
+    bool shared = false;
 };
 
 struct SplitTableCallPrograms {
     SplitTableCallProgram entry;
     std::vector<SplitTableCallProgram> callees;
+    SplitTableCallProgram repeat;
     SplitTableCallProgram resume;
     std::uint32_t stateVectors = 0;
     bool continuation = false;
