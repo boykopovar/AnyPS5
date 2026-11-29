@@ -428,6 +428,43 @@ void SummaryFields() {
     Check(merged.find("shader prepare") == merged.rfind("shader prepare"), "threads with one name were listed twice");
 }
 
+void SummaryCpuTime() {
+    const auto origin = Clock::now();
+    AgcDriver::TraceSummary summary;
+    summary.commit = "abc";
+    summary.window = "frames 0:4";
+    summary.gpuBusyMs = 8;
+    const std::vector<Clock::time_point> presents{origin, origin + milliseconds(16), origin + milliseconds(32), origin + milliseconds(48), origin + milliseconds(64)};
+    std::vector<TraceThread::Snapshot> threads{
+        {"queue worker 0x0", {}, {{"Driver.Packet", nullptr, milliseconds(32), 4}}, false},
+        {"shader prepare", {}, {}, false},
+        {"shader prepare", {}, {}, false},
+        {"presenter", {}, {}, false},
+        {"title", {}, {}, false},
+    };
+    const auto without = TraceFormat::Summary(summary, threads, presents);
+    Check(without.find("process_cpu_ms_per_present") == std::string::npos, "a summary without process CPU time wrote process_cpu_ms_per_present");
+    Check(without.find("thread_cpu_ms_per_present") == std::string::npos, "a summary without process CPU time wrote thread_cpu_ms_per_present");
+    threads[0].cpu = microseconds(1000);
+    threads[1].cpu = milliseconds(3);
+    threads[2].cpu = milliseconds(5);
+    threads[3].cpu = microseconds(0);
+    summary.processCpu = milliseconds(50);
+    const auto line = TraceFormat::Summary(summary, threads, presents);
+    Check(line.find("\"gpu_busy_ms_per_present\":2.000,\"process_cpu_ms_per_present\":12.500,\"thread_cpu_ms_per_present\":{\"presenter\":0.000,\"queue worker 0x0\":0.250,\"shader prepare\":2.000},\"worker_busy_pct\":{\"queue worker 0x0\":50.000}") != std::string::npos,
+          "the CPU times per present were not written after gpu_busy_ms_per_present, per thread name, with shared names summed and threads without a time left out");
+    Check(line.find("\"title\"") == std::string::npos, "a thread without a CPU time was listed");
+    auto empty = summary;
+    empty.processCpu = Clock::duration{};
+    std::vector<TraceThread::Snapshot> none{{"presenter", {}, {}, false}};
+    Check(TraceFormat::Summary(empty, none, presents).find("\"process_cpu_ms_per_present\":0.000,\"thread_cpu_ms_per_present\":{},") != std::string::npos, "a process CPU time of zero with no thread times was not written as zero and an empty object");
+    const std::vector<Clock::time_point> single{origin};
+    const auto unpresented = TraceFormat::Summary(summary, threads, single);
+    Check(unpresented.find("\"presents\":0,") != std::string::npos && unpresented.find("\"process_cpu_ms_per_present\":0.000,\"thread_cpu_ms_per_present\":{\"presenter\":0.000,\"queue worker 0x0\":0.000,\"shader prepare\":0.000}") != std::string::npos,
+          "a summary with no presents did not write zero CPU time per present");
+    Check(TraceFormat::Summary(summary, threads, {}).find("\"process_cpu_ms_per_present\":0.000") != std::string::npos, "a summary with no present timestamps did not write zero CPU time per present");
+}
+
 void SummaryRetainsAllPhases() {
     const auto origin = Clock::now();
     AgcDriver::TraceSummary summary;
@@ -883,6 +920,7 @@ int main() {
         EventsShape();
         BatchIds();
         SummaryFields();
+        SummaryCpuTime();
         SummaryRetainsAllPhases();
         SummaryAllPhaseTotals();
         GpuClock();
