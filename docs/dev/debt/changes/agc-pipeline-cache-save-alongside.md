@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [Periodic pipeline cache saves skip busy intervals]
+
+- [Periodic pipeline cache saves skip busy intervals](../../../core/libs/prx/libSceAgcDriver/Graphics/src/PipelineCache.cpp) (libSceAgcDriver) - a periodic save snapshots the Vulkan pipeline cache only when no pipeline creation holds it (`TryLockForSnapshot`), tries again every 100 ms after a skip, and after `APS5_PIPELINE_CACHE_SAVE_BUSY_SECONDS` of skips saves without the lock. A blocking snapshot would queue behind a long creation and, through the writer-preferring `shared_mutex`, hold every later creation (Yōtei, PPSA26344, froze at frame 797-799). A crash while creations overlap loses the pipelines built since the last save: within the bound, and on Intel GPUs at any length, where the default is 0 because Intel's Windows driver faulted in `vkGetPipelineCacheData` during pipeline creation (issue #4781). Whether it still faults, or Mesa's Intel driver does, is not checked; whether a save without the lock delays creation inside the driver is not measured.
