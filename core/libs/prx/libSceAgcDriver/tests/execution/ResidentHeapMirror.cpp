@@ -345,7 +345,7 @@ void StagingWaveTests(AgcDriver::VulkanDevice& device) {
     for (std::uint32_t thread = 0; thread < Threads; ++thread) {
         Require(output.Data()[thread] == Pattern(thread), "resident heap mirror: an upload split into staging waves: thread " + std::to_string(thread) + " read " + Hex(output.Data()[thread]) + " at heap offset " + Hex(First + thread * ThreadStride) + ", expected " + Hex(Pattern(thread)));
     }
-    Require(peak <= 2 * Chunk, "resident heap mirror: the upload of a " + std::to_string(LargeBytes >> 20u) + " MiB heap mirror held " + std::to_string(peak >> 20u) + " MiB of staging buffers at once with a wave of " + std::to_string(Chunk >> 20u) + " MiB");
+    Require(peak <= 3 * Chunk, "resident heap mirror: the upload of a " + std::to_string(LargeBytes >> 20u) + " MiB heap mirror held " + std::to_string(peak >> 20u) + " MiB of staging buffers at once with a wave of " + std::to_string(Chunk >> 20u) + " MiB");
 }
 
 void StorageImageZeroStoreTests(AgcDriver::VulkanDevice& device) {

@@ -637,7 +637,10 @@ void ResidentBuffer::flush() {
                 if (filled == StagingChunkBytes) {
                     if (staged >= wave) {
                         record();
-                        if (auto* recorder = Recorder::Active(); recorder != nullptr && !Recorder::InCompletion()) recorder->Sync();
+                        if (auto* recorder = Recorder::Active(); recorder != nullptr && !Recorder::InCompletion()) {
+                            recorder->Sync();
+                            Recorder::ReleaseFinishedKeeps();
+                        }
                     }
                     const auto remaining = total - (region.srcOffset + done);
                     chunks.push_back({std::make_shared<StagingChunk>(context, static_cast<std::size_t>(std::min(StagingChunkBytes, remaining))), {}});
