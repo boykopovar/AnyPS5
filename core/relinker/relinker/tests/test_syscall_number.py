@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-CONSTANT = bytes.fromhex("48c7c009000000") + bytes.fromhex("4989ca") + b"\x0f\x05\xc3"
+CONSTANT = bytes.fromhex("48c7c014000000") + bytes.fromhex("4989ca") + b"\x0f\x05\xc3"
 UNSIGNED = bytes.fromhex("b839000000") + b"\x0f\x05\xc3"
 INT80 = bytes.fromhex("b80b000000") + b"\xcd\x80\xc3"
 REGISTER = bytes.fromhex("4889f8") + b"\x0f\x05\xc3"
@@ -73,7 +73,7 @@ def main():
                 raise AssertionError((name, "a rejected input still produced an output"))
             return result.stderr
 
-        for name, code, expected in (("constant", CONSTANT, "syscall number 9"),
+        for name, code, expected in (("constant", CONSTANT, "syscall number 20"),
                                      ("unsigned", UNSIGNED, "syscall number 57"),
                                      ("int80", INT80, "syscall number 11"),
                                      ("prefixed-constant", PREFIXED_CONSTANT, "syscall number 9"),

@@ -1,0 +1,5 @@
+# relinker
+
+## change [SDK pathconf syscall routing]
+
+- [SDK syscall stub routing](../../../core/relinker/relinker/src/pipeline/RelinkerPipeline.cpp) returns libkernel's -1 and errno where a PS5 running the raw stub returns the positive errno with the carry flag set, and reaches the export's throws (`symlink` with an absolute target). It covers only the exact ps5-payload-dev stubs 9 (`link`), 57 (`symlink`), 58 (`readlink`) and 191 (`pathconf`), `48 c7 c0 <n> 00 00 00 49 89 ca 0f 05 c3`, in the executable and [bundled guest modules](../../../core/relinker/relinker/src/guest/GuestModuleBuilder.cpp): `FF 25 <disp32>` + 7 NOPs through the image's zero-addend `JUMP_SLOT`, `GLOB_DAT` or `R_X86_64_64` libkernel import, or else a `GLOB_DAT` import of the `libkernel_sys.prx` NID added in the first aligned 8 bytes after a writable `PT_LOAD`, inside its last 4 KiB page and outside RELRO. With neither, the stub is refused, or becomes `UD2` with `--trap-sdk-syscall-stubs`; other numbered and generic stubs stay refused or trapped.
