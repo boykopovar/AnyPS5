@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from unittest.mock import Mock, patch
 
@@ -123,6 +124,18 @@ class FrameReplayReportTests(unittest.TestCase):
         self.assertEqual(parsed["raw"], raw)
         with self.assertRaisesRegex(ValueError, "contradictory invocation host reports"):
             report.parse_replay_host_report(raw + raw.replace("os: uname failed", "os: no source"), COMMIT)
+
+    def test_a_largest_log_is_parsed_without_holding_its_lines(self):
+        filler = "validation layer output\n"
+        text = HOST + filler * ((report.MAX_LOG_BYTES - len(HOST)) // len(filler))
+        tracemalloc.start()
+        try:
+            parsed = report.parse_replay_host_report(text, COMMIT)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(parsed["raw"], HOST)
+        self.assertLess(peak, 2 * report.MAX_LOG_BYTES)
 
     def test_validation_diagnostics_in_stdout_and_stderr(self):
         for stdout_bytes in (False, True):
