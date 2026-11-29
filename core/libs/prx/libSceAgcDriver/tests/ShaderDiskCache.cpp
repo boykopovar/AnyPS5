@@ -1668,12 +1668,15 @@ void verifyBufferAlignmentSpecialization() {
         }
         return atomics;
     };
-    require(countAtomics(aligned) == 0u, "aligned DWORD store retained unaligned atomic updates");
+    const bool runtimeAlignment = PipelineSpecialization::RuntimeBufferAlignment(true, false);
+    if (runtimeAlignment) require(countAtomics(aligned) == 2u, "a DWORD store whose base misalignment is read at run time does not hold the two updates of the partial words");
+    else require(countAtomics(aligned) == 0u, "aligned DWORD store retained unaligned atomic updates");
     for (std::uint32_t offset = 1; offset < 4u; ++offset) {
         request.userData[0] = 0x10000000u + offset;
         const auto unaligned = Recompile(request.request);
         require(unaligned.variantId == aligned.variantId && diskMisses() == misses, "base alignment repeated static shader preparation");
         require(countAtomics(unaligned) == 2u, "unaligned DWORD store did not split into two atomic updates");
+        if (runtimeAlignment) require(unaligned.spirv.data() == aligned.spirv.data(), "another base misalignment gave another module although it is read at run time");
         request.userData[0] += 0x10000u;
         const auto relocated = Recompile(request.request);
         require(unaligned.spirv.data() == relocated.spirv.data(), "relocation with unchanged alignment rebuilt the buffer specialization");
@@ -1739,7 +1742,8 @@ void verifyBindingPlanSelection() {
     };
     snapshot.buffers[0].dwords[0] |= 2u;
     const auto atomicPlan = builder.Prepare(compiled.layout, info, IrShaderStage::Compute, snapshot);
-    require(std::ranges::any_of(atomicPlan.specialization, [](const PipelineSpecializationConstant& constant) { return constant.id == PipelineSpecialization::BufferBase + 3u && constant.value == 2u; }), "a buffer atomic V# off a DWORD boundary did not record its misalignment");
+    if (PipelineSpecialization::RuntimeBufferAlignment(true, false)) require(std::ranges::none_of(atomicPlan.specialization, [](const PipelineSpecializationConstant& constant) { return constant.id == PipelineSpecialization::BufferBase + 2u || constant.id == PipelineSpecialization::BufferBase + 3u; }), "a buffer atomic V# whose misalignment is read at run time still has it as a constant");
+    else require(std::ranges::any_of(atomicPlan.specialization, [](const PipelineSpecializationConstant& constant) { return constant.id == PipelineSpecialization::BufferBase + 3u && constant.value == 2u; }), "a buffer atomic V# off a DWORD boundary did not record its misalignment");
     snapshot.buffers[0].dwords[0] &= ~3u;
     info.buffers[1].typedAlignment = 2u;
     snapshot.buffers[1].dwords[0] |= 2u;
