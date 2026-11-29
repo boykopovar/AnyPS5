@@ -1,5 +1,9 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
+#ifdef _WIN32
+#include "prx/libkernel/Pthread/include/Cancel.hpp"
+#include "prx/libkernel/Pthread/include/Cond.hpp"
+#endif
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "SceTypes.hpp"
@@ -234,6 +238,53 @@ static void DefersCancelUntilResume() {
     Require(scePthreadJoin(thread, &result) == SCE_OK && result == CANCELED, "a cancel requested while suspended did not take effect after resume");
 }
 
+#ifdef _WIN32
+struct CondWaiter {
+    PthreadMutex mutex = nullptr;
+    PthreadCond cond = nullptr;
+    std::atomic<int> stage{0};
+};
+
+static void APS5_VABI UnlockCondMutex(void* opaque) {
+    Require(scePthreadMutexUnlock(&static_cast<CondWaiter*>(opaque)->mutex) == SCE_OK, "scePthreadMutexUnlock failed in the cleanup handler");
+}
+
+static void* APS5_VABI WaitUntilCanceled(void* opaque) {
+    auto* waiter = static_cast<CondWaiter*>(opaque);
+    Require(scePthreadMutexLock(&waiter->mutex) == SCE_OK, "scePthreadMutexLock failed in the waiter");
+    pthread_cleanup_push_nid_postfix(UnlockCondMutex, waiter);
+    waiter->stage.store(1);
+    for (;;) Require(scePthreadCondWait(&waiter->cond, &waiter->mutex) == SCE_OK, "scePthreadCondWait failed in the waiter");
+}
+
+static void CancelReturnsForThreadSuspendedInWait() {
+    CondWaiter waiter;
+    Require(scePthreadMutexInit(&waiter.mutex, nullptr, "cancel-wait") == SCE_OK, "scePthreadMutexInit failed");
+    Require(scePthreadCondInit(&waiter.cond, nullptr, "cancel-wait") == SCE_OK, "scePthreadCondInit failed");
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, WaitUntilCanceled, &waiter, "cancel-wait") == SCE_OK, "scePthreadCreate failed");
+    while (waiter.stage.load() == 0) std::this_thread::yield();
+    std::this_thread::sleep_for(STOPPED_WINDOW);
+    Require(pthread_suspend_np_nid_postfix(thread) == 0, "pthread_suspend_np of a thread in scePthreadCondWait failed");
+    std::atomic<bool> canceled{false};
+    std::thread canceler([&] {
+        Require(scePthreadCancel(thread) == SCE_OK, "scePthreadCancel of a thread suspended in scePthreadCondWait failed");
+        canceled.store(true);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + PROGRESS_LIMIT;
+    while (!canceled.load()) {
+        Require(std::chrono::steady_clock::now() < deadline, "scePthreadCancel of a thread suspended in scePthreadCondWait did not return while the thread stayed suspended");
+        std::this_thread::yield();
+    }
+    canceler.join();
+    Require(pthread_resume_np_nid_postfix(thread) == 0, "pthread_resume_np failed");
+    void* result = nullptr;
+    Require(scePthreadJoin(thread, &result) == SCE_OK && result == CANCELED, "a cancel requested while the thread was suspended in scePthreadCondWait did not take effect after resume");
+    Require(scePthreadCondDestroy(&waiter.cond) == SCE_OK, "scePthreadCondDestroy failed");
+    Require(scePthreadMutexDestroy(&waiter.mutex) == SCE_OK, "scePthreadMutexDestroy failed");
+}
+#endif
+
 static void SuspendsAdoptedThread() {
     Worker worker;
     std::atomic<Pthread> adopted{nullptr};
@@ -285,6 +336,9 @@ int main() {
     KeepsTimedlockThreadAfterItsWaitEnds();
     SuspendsWhileThreadsComeAndGo();
     DefersCancelUntilResume();
+#ifdef _WIN32
+    CancelReturnsForThreadSuspendedInWait();
+#endif
     SuspendsAdoptedThread();
     SuspendsAdoptedThreadThatExits();
     std::puts("guest_pthread_suspend: ok");
