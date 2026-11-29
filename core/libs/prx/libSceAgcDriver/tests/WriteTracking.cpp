@@ -1140,7 +1140,7 @@ void CheckRewatchesOfOneBlockAreNotListed() {
     Require(written.size() == 1 && written[0] == std::pair(import, import + 4096), "a CPU store after two rewatches of its block was not listed alone");
 }
 
-void CheckRewatchBeforeSecondUnwatchIsNotListed() {
+void CheckRewatchBeforeSecondUnwatchIsListed() {
     ImportFixture fixture(2 * Block, 2 * Block);
     const auto import = fixture.Base();
     std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
@@ -1149,7 +1149,7 @@ void CheckRewatchBeforeSecondUnwatchIsNotListed() {
     Rewatch(PageSpan(import, 4096));
     UnwatchImport(import, 4096);
     CollectWrittenBlocks(import, Block, since, written, true);
-    Require(written.empty(), "a rewatch before a second unwatch was listed as a CPU store");
+    Require(written.size() == 1 && written[0] == std::pair(import, import + 4096), "a rewatch before a second unwatch was not listed as a CPU store");
 }
 
 void CheckRewatchImportPages() {
@@ -1159,7 +1159,7 @@ void CheckRewatchImportPages() {
     CheckRewatchImportBesideUnwatchedImport();
     CheckRewatchIsNotListedAsAStore();
     std::string failures;
-    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsNotListed}) {
+    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed}) {
         try {
             check();
         } catch (const std::exception& error) {
