@@ -1027,7 +1027,7 @@ void testNormalizationReadsSixtyFourBitSwitchLiterals() {
         spirvOp(4, spv::OpConstant), 2u, 33u, 3u,
     }, {
         spirvOp(3, spv::OpSelectionMerge), 40u, 0u,
-        spirvOp(6, spv::OpSwitch), 31u, 40u, 32u, 0u, 41u,
+        spirvOp(6, spv::OpSwitch), 31u, 40u, 0u, 32u, 41u,
         spirvOp(2, spv::OpLabel), 41u,
         spirvOp(5, spv::OpIAdd), 2u, 12u, 33u, 32u,
         spirvOp(3, spv::OpStore), 9u, 12u,
@@ -1037,7 +1037,9 @@ void testNormalizationReadsSixtyFourBitSwitchLiterals() {
     const auto normalized = normalizedOrEmpty(module, "a module with a 64-bit switch was not normalized");
     const auto constants = constantsOf(normalized);
     const auto switches = instructionsOf(normalized, spv::OpSwitch);
-    check(switches.size() == 1u && switches[0][3] == 32u && switches[0][4] == 0u && switches[0][5] == 41u, "a 64-bit OpSwitch case literal or target was rewritten");
+    const auto adds = instructionsOf(normalized, spv::OpIAdd);
+    check(adds.size() == 1u && adds[0][3] == adds[0][4] && adds[0][3] != 32u, "the constant named by the 64-bit switch literal's high word was not renumbered");
+    check(switches.size() == 1u && switches[0][3] == 0u && switches[0][4] == 32u && switches[0][5] == 41u, "a 64-bit OpSwitch case literal or target was rewritten");
     check(switches.size() == 1u && constants.contains(switches[0][1]) && constants.at(switches[0][1]) == std::vector<std::uint32_t>{5u, 0u}, "the 64-bit switch selector does not name its canonical constant");
 }
 
