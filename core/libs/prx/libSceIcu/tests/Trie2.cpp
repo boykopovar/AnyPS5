@@ -247,6 +247,32 @@ void Allocation() {
     }
 }
 
+void Unaligned() {
+    for (int width = 0; width <= 1; ++width) {
+        std::int32_t status = 0;
+        auto* trie = utrie2_openDummy_nid_postfix(width, 0x12345678, 0x87654321, &status);
+        Require(trie && status == 0);
+        const auto size = trie->length;
+        std::vector<unsigned char> bytes(static_cast<std::size_t>(size) + 4);
+        auto* memory = bytes.data() + 2;
+        std::memcpy(memory, trie->memory, static_cast<std::size_t>(size));
+        auto copy = *trie;
+        copy.memory = memory;
+        copy.isMemoryOwned = 0;
+        copy.index = reinterpret_cast<const std::uint16_t*>(memory + 16);
+        const auto* values = memory + 16 + 2112 * 2;
+        if (width == 0) copy.data16 = reinterpret_cast<const std::uint16_t*>(values);
+        else copy.data32 = reinterpret_cast<const std::uint32_t*>(values);
+        const auto initialValue = width == 0 ? 0x5678u : 0x12345678u;
+        const auto errorValue = width == 0 ? 0x4321u : 0x87654321u;
+        for (int character : {0, 0x41, 0xd800, 0xffff, 0x10000, 0x10ffff})
+            Require(utrie2_get32_nid_postfix(&copy, character) == initialValue);
+        Require(utrie2_get32_nid_postfix(&copy, -1) == errorValue && utrie2_get32_nid_postfix(&copy, 0x110000) == errorValue);
+        Require(utrie2_get32FromLeadSurrogateCodeUnit_nid_postfix(&copy, 0xdbff) == initialValue);
+        utrie2_close_nid_postfix(trie);
+    }
+}
+
 int main() {
     std::int32_t status = 0;
     u_setMemoryFunctions_nid_postfix(&memoryContext, CountedAllocate_nid_no_patch, CountedReallocate_nid_no_patch,
@@ -255,6 +281,7 @@ int main() {
     Allocation();
     Dummy();
     Structured();
+    Unaligned();
     Errors();
     std::puts("ICU Trie2 tests passed");
 }

@@ -41,21 +41,28 @@ bool IsLead(std::int32_t character) {
     return (static_cast<std::uint32_t>(character) & 0xfffffc00) == 0xd800;
 }
 
+template<typename TValue>
+TValue Read(const TValue* base, std::int32_t offset) {
+    TValue value;
+    std::memcpy(&value, reinterpret_cast<const std::uint8_t*>(base) + static_cast<std::size_t>(offset) * sizeof(TValue), sizeof(value));
+    return value;
+}
+
 std::uint16_t Index(const Trie& trie, std::int32_t offset) {
     if (!trie.index || offset < 0 || offset >= trie.indexLength)
         throw std::invalid_argument("UTrie2: invalid index access");
-    return trie.index[offset];
+    return Read(trie.index, offset);
 }
 
 std::uint32_t FrozenValue(const Trie& trie, std::int32_t offset, bool words) {
     if (words) {
         if (!trie.index || offset < 0 || static_cast<std::int64_t>(offset) >= static_cast<std::int64_t>(trie.indexLength) + trie.dataLength)
             throw std::invalid_argument("UTrie2: invalid 16-bit data access");
-        return trie.index[offset];
+        return Read(trie.index, offset);
     }
-    if (!trie.data32 || offset < 0 || offset >= trie.dataLength || (reinterpret_cast<std::uintptr_t>(trie.data32) & 3))
+    if (!trie.data32 || offset < 0 || offset >= trie.dataLength)
         throw std::invalid_argument("UTrie2: invalid 32-bit data access");
-    return trie.data32[offset];
+    return Read(trie.data32, offset);
 }
 
 std::int32_t CodePointIndex(const Trie& trie, std::int32_t character, std::int32_t asciiOffset) {
@@ -128,12 +135,12 @@ Icu::Trie2* APS5_VABI utrie2_openFromSerialized_nid_postfix(std::int32_t width, 
     trie.memory = const_cast<void*>(data);
     trie.index = reinterpret_cast<const std::uint16_t*>(static_cast<const std::uint8_t*>(data) + 16);
     if (width == 0) {
-        trie.data16 = trie.index + trie.indexLength;
+        trie.data16 = reinterpret_cast<const std::uint16_t*>(static_cast<const std::uint8_t*>(data) + 16 + trie.indexLength * 2);
         trie.initialValue = FrozenValue(trie, trie.dataNullOffset, true);
         if (trie.dataLength <= 128) throw std::invalid_argument("UTrie2: missing error value");
-        trie.errorValue = trie.data16[128];
+        trie.errorValue = Read(trie.data16, 128);
     } else {
-        trie.data32 = reinterpret_cast<const std::uint32_t*>(trie.index + trie.indexLength);
+        trie.data32 = reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(data) + 16 + trie.indexLength * 2);
         trie.initialValue = FrozenValue(trie, trie.dataNullOffset, false);
         trie.errorValue = FrozenValue(trie, 128, false);
     }
