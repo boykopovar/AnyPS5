@@ -279,14 +279,14 @@ std::optional<std::vector<TraceThreadTotals>> PerformanceTrace::ThreadTotals() {
     return threads;
 }
 
-void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present) {
+void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present, const TransferBytes& transfers) {
     auto& state = session();
     state.interval->Restart(now - state.first);
     state.intervalOpen = true;
     state.intervalFirstPresent = present;
     state.intervalGpuBusy = VulkanDevice::PresentCounts().gpuBusyMs;
     state.intervalOwnedUnbound = OwnedDrawUnbound();
-    state.intervalTransfers = TransferredBytes();
+    state.intervalTransfers = transfers;
     state.intervalPresents.assign(1, now);
     if (summaryWriter()) return;
     summaryWriter() = std::make_unique<ProfileOutput>([directory = traceDirectory()](std::string_view text) {
@@ -302,7 +302,7 @@ void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present
     ProfilePrint_nid_no_patch("[trace] summarizing %s from present %llu\n", state.interval->Describe().c_str(), static_cast<unsigned long long>(present));
 }
 
-void PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device) {
+TransferBytes PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device) {
     auto& state = session();
     state.intervalBase.resize(state.threads.size());
     std::vector<TraceThread::Snapshot> snapshots;
@@ -316,13 +316,14 @@ void PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t width,
     }
     auto summary = identity(width, height, device);
     summary.ownedDrawUnbound = OwnedDrawUnbound() - state.intervalOwnedUnbound;
-    summary.transferBytes = TransferBytesSince(TransferredBytes(), state.intervalTransfers);
+    const auto transfers = TransferredBytes();
+    summary.transferBytes = TransferBytesSince(transfers, state.intervalTransfers);
     summary.window = state.interval->Describe();
     summary.firstPresent = state.intervalFirstPresent;
     summary.gpuBusyMs = VulkanDevice::PresentCounts().gpuBusyMs - state.intervalGpuBusy;
     summary.interval = std::make_pair(seconds(state.intervalPresents.front() - state.first), seconds(now - state.first));
     summaryWriter()->Write(TraceFormat::Summary(summary, snapshots, state.intervalPresents));
-    if (!state.bench) return;
+    if (!state.bench) return transfers;
     TraceBench::Keep(state.benchIntervals, std::make_shared<const TraceBenchInterval>(TraceBenchInterval{summary.interval->first, summary.interval->second, summary.firstPresent, width, height, summary.gpuBusyMs, TraceFormat::FrameMicroseconds(state.intervalPresents)}), state.benchDropped);
     if (!benchWriter()) {
         const auto name = "aps5-bench-" + summary.commit + "-" + std::to_string(processId()) + ".json.gz";
@@ -339,6 +340,7 @@ void PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t width,
         ProfilePrint_nid_no_patch("[trace] benchmark frames go to %s, rewritten every interval\n", name.c_str());
     }
     benchWriter()->Write(TraceBenchSnapshot{std::move(summary), state.benchIntervals, state.benchDropped});
+    return transfers;
 }
 
 void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const VulkanDevice* device) {
@@ -357,12 +359,12 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     const auto edge = state.window ? state.window->Present(present, now - state.first) : TraceWindow::Edge::None;
     if (state.interval) {
         if (!state.intervalOpen) {
-            OpenInterval(now, present);
+            OpenInterval(now, present, TransferredBytes());
         } else {
             state.intervalPresents.push_back(now);
             if (state.interval->Due(now - state.first)) {
-                FlushInterval(now, width, height, device);
-                OpenInterval(now, present);
+                const auto transfers = FlushInterval(now, width, height, device);
+                OpenInterval(now, present, transfers);
             }
         }
     }

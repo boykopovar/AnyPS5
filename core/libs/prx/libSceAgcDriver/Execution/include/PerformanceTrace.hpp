@@ -1020,8 +1020,8 @@ private:
     static TraceThread* bindNamed();
     static void AddTransferred(TransferReason reason, std::uint64_t bytes);
 
-    static void OpenInterval(std::chrono::steady_clock::time_point now, std::uint64_t present);
-    static void FlushInterval(std::chrono::steady_clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
+    static void OpenInterval(std::chrono::steady_clock::time_point now, std::uint64_t present, const TransferBytes& transfers);
+    static TransferBytes FlushInterval(std::chrono::steady_clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
 
     static std::atomic<bool> recording;
     static std::atomic<std::uint64_t> ownedDrawUnbound;
