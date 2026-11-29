@@ -1655,6 +1655,111 @@ static void CheckFixedVirtualReservation() {
     Require(sceKernelVirtualQuery(hostOccupied, 0, &hostInfo, sizeof(hostInfo)) != 0);
 }
 
+static void CheckFixedReservationOverPartlyMappedRange() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t length = page * 4;
+    const auto requireReserved = [](unsigned char* base) {
+        VirtualQueryInfo info{};
+        Require(sceKernelVirtualQuery(base, 0, &info, sizeof(info)) == 0);
+        Require(!info.is_committed && !info.is_direct && !info.is_flexible && info.protection == 0);
+        Require(info.start == reinterpret_cast<std::uintptr_t>(base) && info.end == reinterpret_cast<std::uintptr_t>(base) + length);
+    };
+    void* range = nullptr;
+    Require(sceKernelReserveVirtualRange(&range, length, 0, 0) == 0);
+    auto* base = static_cast<unsigned char*>(range);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), length) == 0);
+    std::size_t budget = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&budget) == 0);
+    void* flexible = base + page;
+    Require(sceKernelMapFlexibleMemory(&flexible, page * 2, 3, 0x10) == 0 && flexible == base + page);
+    static_cast<unsigned char*>(flexible)[0] = 0x6b;
+    static_cast<unsigned char*>(flexible)[page] = 0x6b;
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &phys) == 0);
+    constexpr std::size_t coarse = 0x100000;
+    void* misaligned = (reinterpret_cast<std::uintptr_t>(base) & (coarse - 1)) == 0 ? base + page * 2 : base;
+    void* const requested = misaligned;
+    Require(sceKernelReserveVirtualRange(&misaligned, page * 2, 0x10, coarse) == SCE_KERNEL_ERROR_EINVAL);
+    Require(misaligned == requested && static_cast<unsigned char*>(flexible)[0] == 0x6b && static_cast<unsigned char*>(flexible)[page] == 0x6b);
+    void* fixed = base;
+    Require(sceKernelReserveVirtualRange(&fixed, length, 0x10, 0) == 0 && fixed == base);
+    requireReserved(base);
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == budget);
+    void* again = base;
+    Require(sceKernelMapFlexibleMemory(&again, length, 3, 0x10) == 0 && again == base);
+    Require(base[page] == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), length) == 0);
+    void* direct = base + page * 3;
+    Require(sceKernelMapDirectMemory(&direct, page, 3, 0x10, phys, 0) == 0 && direct == base + page * 3);
+    void* pooled = nullptr;
+    Require(sceKernelMemoryPoolReserve(base, length, 0, 0x10, &pooled) == 0 && pooled == base);
+    requireReserved(base);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), length) == 0);
+    auto* hostOccupied = reinterpret_cast<unsigned char*>(0x7ffffc000ull + GuestArena::GuestAddressOffset);
+    void* below = hostOccupied - page;
+    Require(sceKernelMapFlexibleMemory(&below, page, 3, 0x10) == 0 && below == hostOccupied - page);
+    static_cast<unsigned char*>(below)[0] = 0x2d;
+    void* blocked = below;
+    Require(sceKernelReserveVirtualRange(&blocked, page * 2, 0x10, 0) == SCE_KERNEL_ERROR_ENOMEM);
+    VirtualQueryInfo kept{};
+    Require(sceKernelVirtualQuery(below, 0, &kept, sizeof(kept)) == 0 && kept.is_flexible && kept.protection == 3);
+    Require(static_cast<unsigned char*>(below)[0] == 0x2d);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(below), page) == 0);
+    auto* hostEnd = reinterpret_cast<unsigned char*>(0x1000000000ull + GuestArena::GuestAddressOffset);
+    void* above = hostEnd;
+    Require(sceKernelMapFlexibleMemory(&above, page, 3, 0x10) == 0 && above == hostEnd);
+    hostEnd[0] = 0x4e;
+    void* straddling = hostEnd - page;
+    Require(sceKernelReserveVirtualRange(&straddling, page * 2, 0x10, 0) == SCE_KERNEL_ERROR_ENOMEM);
+    Require(sceKernelVirtualQuery(above, 0, &kept, sizeof(kept)) == 0 && kept.is_flexible && kept.protection == 3);
+    Require(hostEnd[0] == 0x4e);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(above), page) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page) == 0);
+}
+
+static GuestAllocations::Lease reservationPin;
+static unsigned char* reservationGap = nullptr;
+static bool reservationGapClaimed = false;
+
+static bool ClaimGapWhileTheReservationWaits(std::uintptr_t, std::size_t) {
+    if (!reservationGapClaimed) {
+        GuestArena::GuestArenaMarkUsed_nid_postfix(reservationGap, 0x4000);
+        reservationGapClaimed = true;
+    }
+    reservationPin.clear();
+    return true;
+}
+
+static void CheckFixedReservationChecksAfterTheLeaseWait() {
+    constexpr std::size_t page = 0x4000;
+    void* range = nullptr;
+    Require(sceKernelReserveVirtualRange(&range, page * 2, 0, 0) == 0);
+    auto* base = static_cast<unsigned char*>(range);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 2) == 0);
+    void* flexible = base;
+    Require(sceKernelMapFlexibleMemory(&flexible, page, 3, 0x10) == 0 && flexible == base);
+    base[0] = 0x39;
+    reservationGap = base + page;
+    reservationPin = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&ClaimGapWhileTheReservationWaits);
+    int result = 0;
+    bool threw = false;
+    void* fixed = base;
+    try {
+        result = sceKernelReserveVirtualRange(&fixed, page * 2, 0x10, 0);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    reservationPin.clear();
+    Require(reservationGapClaimed && !threw && result == SCE_KERNEL_ERROR_ENOMEM);
+    VirtualQueryInfo kept{};
+    Require(sceKernelVirtualQuery(base, 0, &kept, sizeof(kept)) == 0 && kept.is_flexible && base[0] == 0x39);
+    GuestArena::GuestArenaRelease_nid_postfix(reservationGap, page);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page) == 0);
+}
+
 static void CheckHintInsideReservation() {
     constexpr std::size_t page = 0x4000;
     void* reserved = nullptr;
@@ -1707,6 +1812,13 @@ static void CheckReservedRangeIsNotCommitted() {
     Require(sceKernelVirtualQuery(static_cast<unsigned char*>(reserved) + page, 0, &info, sizeof(info)) == 0);
     Require(!info.is_committed && info.protection == 0);
     Require(info.start == start + page && info.end == start + page * 2);
+    char resident[2] = {0x55, 0x55};
+    Require(mincore_nid_postfix(reserved, page * 2, resident) == 0 && resident[0] == 1 && resident[1] == 0);
+    Require(sceKernelMprotect(fixed, page, 0) == 0);
+    Require(sceKernelVirtualQuery(reserved, 0, &info, sizeof(info)) == 0);
+    Require(info.is_committed && info.is_direct && info.protection == 0);
+    resident[0] = resident[1] = 0x55;
+    Require(mincore_nid_postfix(reserved, page * 2, resident) == 0 && resident[0] == 1 && resident[1] == 0);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(reserved), page * 2) == 0);
     Require(sceKernelReleaseDirectMemory(phys, page) == 0);
 }
@@ -4400,8 +4512,11 @@ static void CheckVirtualQuerySplitFlexibleRanges() {
         Require(info.start == reinterpret_cast<std::uintptr_t>(bytes + page * index));
         Require(info.end == info.start + page);
         Require(info.protection == (index == 1 ? 1 : 3));
-        Require(info.is_committed && info.is_flexible && !info.is_direct);
+        Require(!info.is_committed && info.is_flexible && !info.is_direct);
     }
+    int local = 0;
+    VirtualQueryInfo stack{};
+    Require(sceKernelVirtualQuery(&local, 0, &stack, sizeof(stack)) == 0 && !stack.is_committed && !stack.is_direct);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(bytes + page), page) == 0);
     for (std::size_t index : {std::size_t{0}, std::size_t{2}}) {
         VirtualQueryInfo info{};
@@ -4438,7 +4553,7 @@ static void CheckVirtualQueryWireLayout() {
     std::memcpy(&end, bytes + 8, sizeof(end));
     std::memcpy(&protection, bytes + 24, sizeof(protection));
     Require(start == reinterpret_cast<std::uintptr_t>(mapped) && end == start + page);
-    Require(protection == 3 && bytes[32] == 0x11); // flexible and committed
+    Require(protection == 3 && bytes[32] == 0x01);
     Require(std::memcmp(bytes + 33, name, sizeof(name)) == 0);
     Require(bytes[65] == 0 && bytes[66] == 0);
     Require(std::all_of(bytes + 67, bytes + 72, [](auto byte) { return byte == 0; }));
@@ -4803,6 +4918,33 @@ static void CheckArenaFirstFitAfterPartialRelease() {
     GuestArenaRelease_nid_postfix(wrapped, page);
 }
 
+static void CheckArenaHintInsideHostRegion() {
+    constexpr std::size_t page = 0x4000;
+    using namespace GuestArena;
+    const std::uintptr_t hint = 0x0000002000000000ull + GuestAddressOffset;
+#ifdef _WIN32
+    std::uintptr_t arenaBase = 0;
+    std::size_t arenaBytes = 0;
+    GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
+    for (std::uintptr_t low = arenaBase; low < 0x80000000ull; low += page) {
+        if (!GuestArenaHostRegionOverlaps_nid_postfix(low, 1)) continue;
+        const auto highest = GuestArenaHighestFree_nid_no_patch(page, page);
+        void* placed = GuestArenaAllocateFromHint_nid_postfix(low, page, page);
+        Require(reinterpret_cast<std::uintptr_t>(placed) > low && reinterpret_cast<std::uintptr_t>(placed) < highest);
+        GuestArenaRelease_nid_postfix(placed, page);
+        break;
+    }
+    if (!GuestArenaHostRegionOverlaps_nid_postfix(hint, page)) return;
+#else
+    if (!GuestArenaOverlapsHostRegion_nid_no_patch(hint, page)) return;
+#endif
+    const auto highest = GuestArenaHighestFree_nid_no_patch(page, page);
+    void* placed = GuestArenaAllocateFromHint_nid_postfix(hint, page, page);
+    Require(reinterpret_cast<std::uintptr_t>(placed) == highest);
+    Require(reinterpret_cast<std::uintptr_t>(placed) > hint);
+    GuestArenaRelease_nid_postfix(placed, page);
+}
+
 static void CheckArenaFirstFitAgainstPageModel() {
     constexpr std::size_t page = 0x4000;
     constexpr std::size_t pages = 128;
@@ -4861,6 +5003,20 @@ static void CheckArenaFirstFitAgainstPageModel() {
     GuestArenaRelease_nid_postfix(reinterpret_cast<void*>(begin), page * (pages + 8));
 }
 
+static int imageData = 1;
+
+static void CheckImagePagesAreNotCommitted() {
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.RegisterMainImage();
+    }
+    for (const void* address : {static_cast<const void*>(&imageData), reinterpret_cast<const void*>(&CheckImagePagesAreNotCommitted)}) {
+        VirtualQueryInfo info{};
+        Require(sceKernelVirtualQuery(address, 0, &info, sizeof(info)) == 0);
+        Require(!info.is_committed && !info.is_flexible && !info.is_direct);
+    }
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_PIN_WAIT_MS", "1000");
@@ -4884,6 +5040,7 @@ int main(int argc, char** argv) {
     CheckResidentMappingBookkeepingStaysSmall();
     CheckArenaFirstFitAcrossDefaultAndLowRanges();
     CheckArenaFirstFitAfterPartialRelease();
+    CheckArenaHintInsideHostRegion();
     CheckArenaFirstFitAgainstPageModel();
     CheckAvailableDirectMemoryIsLargestFreeBlock();
     CheckOverlapQueriesSeeRangesStartingBelowTheAddress();
@@ -4943,6 +5100,8 @@ int main(int argc, char** argv) {
     CheckHintedVirtualReservation();
     CheckReservationHintWithoutRoomAbove();
     CheckFixedVirtualReservation();
+    CheckFixedReservationOverPartlyMappedRange();
+    CheckFixedReservationChecksAfterTheLeaseWait();
     CheckReservedRangeIsNotCommitted();
     CheckHintInsideReservation();
     CheckNoOverwriteRefusesLiveMapping();
@@ -5211,4 +5370,5 @@ int main(int argc, char** argv) {
         Require(range.bytes == superpage + page && range.readable && range.writable);
     }
     Require(munmap_nid_postfix(aligned, superpage + page) == 0);
+    CheckImagePagesAreNotCommitted();
 }
