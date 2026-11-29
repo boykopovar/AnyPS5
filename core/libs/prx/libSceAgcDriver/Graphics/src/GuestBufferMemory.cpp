@@ -2062,10 +2062,45 @@ void noteSurvivingUnwatched(std::vector<std::pair<std::uint64_t, std::uint64_t>>
     }
 }
 
+void mergeSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans) {
+    std::sort(spans.begin(), spans.end());
+    std::size_t kept = 0;
+    for (std::size_t index = 0; index < spans.size(); ++index) {
+        if (kept != 0 && spans[index].first <= spans[kept - 1].second) spans[kept - 1].second = std::max(spans[kept - 1].second, spans[index].second);
+        else spans[kept++] = spans[index];
+    }
+    spans.resize(kept);
+}
+
+bool rewatchBlocked(std::uint64_t begin, std::uint64_t end) {
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> one{{{begin, end}}};
+    if (StorageTexture::AnyLiveOverlaps(one)) return true;
+    const auto first = begin & ~(writeWatchBlockBytes - 1);
+    const auto stop = (end + writeWatchBlockBytes - 1) & ~(writeWatchBlockBytes - 1);
+    return DepthSurfacePendingResultsOverlap(first, stop - first);
+}
+
+void splitBlocked(std::uint64_t begin, std::uint64_t end, std::vector<std::pair<std::uint64_t, std::uint64_t>>& eligible, std::vector<std::pair<std::uint64_t, std::uint64_t>>& blocked) {
+    if (!rewatchBlocked(begin, end)) {
+        eligible.emplace_back(begin, end);
+        return;
+    }
+    auto middle = (begin + (end - begin) / 2) & ~(writeWatchBlockBytes - 1);
+    if (middle <= begin) middle = (begin & ~(writeWatchBlockBytes - 1)) + writeWatchBlockBytes;
+    if (middle >= end) {
+        blocked.emplace_back(begin, end);
+        return;
+    }
+    splitBlocked(begin, middle, eligible, blocked);
+    splitBlocked(middle, end, eligible, blocked);
+}
+
 void rewatchRetired(HostImports& state) {
     auto& spans = state.retiredUnwatched;
     if (spans.empty()) return;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> uncovered;
+    mergeSpans(spans);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> eligible;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> owed;
     for (const auto& [begin, end] : spans) {
         auto cursor = begin;
         auto it = state.imports.upper_bound(begin);
@@ -2073,20 +2108,16 @@ void rewatchRetired(HostImports& state) {
         for (; it != state.imports.end() && it->first < end && cursor < end; ++it) {
             const auto importEnd = it->first + it->second.bytes;
             if (!it->second.unwatched || importEnd <= cursor) continue;
-            if (it->first > cursor) uncovered.emplace_back(cursor, it->first);
+            if (it->first > cursor) splitBlocked(cursor, it->first, eligible, owed);
             cursor = importEnd;
         }
-        if (cursor < end) uncovered.emplace_back(cursor, end);
+        if (cursor < end) splitBlocked(cursor, end, eligible, owed);
     }
-    std::erase_if(uncovered, [](const auto& piece) {
-        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> one{{piece}};
-        if (StorageTexture::AnyLiveOverlaps(one)) return true;
-        const auto first = piece.first & ~(writeWatchBlockBytes - 1);
-        const auto stop = (piece.second + writeWatchBlockBytes - 1) & ~(writeWatchBlockBytes - 1);
-        return DepthSurfacePendingResultsOverlap(first, stop - first);
-    });
-    if (!uncovered.empty()) GuestMemory::Rewatch(uncovered);
-    spans.clear();
+    if (!eligible.empty()) {
+        const auto refused = GuestMemory::Rewatch(eligible);
+        owed.insert(owed.end(), refused.begin(), refused.end());
+    }
+    spans.swap(owed);
 }
 
 std::uint64_t retireLeastRecent(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t wanted, std::uint64_t begin, std::uint64_t end) {

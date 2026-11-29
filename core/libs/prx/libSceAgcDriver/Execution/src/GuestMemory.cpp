@@ -2954,19 +2954,26 @@ void Unwatch(std::uint64_t address, std::size_t bytes) {
     unwatchLocked(tracker, address, bytes);
 }
 
-void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+std::vector<std::pair<std::uint64_t, std::uint64_t>> Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> refused;
 #ifdef _WIN32
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
     tracker.initialize();
-    if (!tracker.watched) return;
+    if (!tracker.watched) return refused;
+    refused.reserve(ranges.size());
+    const auto failWalk = importWalkFailureForTest.load(std::memory_order_acquire);
+    const auto failSpan = importWalkFailureSpanForTest.load(std::memory_order_acquire);
     bool restored = false;
     for (const auto& [begin, end] : ranges) {
         if (end <= begin || begin < tracker.base || end - tracker.base > tracker.size || (begin - tracker.base) % WritePageBytes != 0 || (end - tracker.base) % WritePageBytes != 0) continue;
         const auto bytes = static_cast<std::size_t>(end - begin);
         if (tracker.coverage.Covers(begin, bytes)) continue;
         GuestArena::GuestArenaCompareWhenShared_nid_no_patch(static_cast<std::uintptr_t>(begin), bytes);
-        if (!walkWrites(tracker, begin, end, StampKind::Cpu) || !tracker.coverage.Restore(begin, bytes)) continue;
+        if ((failWalk == 3 && (failSpan == 0 || (begin <= failSpan && failSpan < end))) || !walkWrites(tracker, begin, end, StampKind::Cpu) || !tracker.coverage.Restore(begin, bytes)) {
+            refused.emplace_back(begin, end);
+            continue;
+        }
         ++tracker.generation;
         tracker.noteCpuStore(begin, end, tracker.generation);
         tracker.notePages(tracker.rewatchPages, begin, end, tracker.generation);
@@ -2982,6 +2989,7 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
 #else
     static_cast<void>(ranges);
 #endif
+    return refused;
 }
 
 bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function<bool()>& import, bool staysWatched, bool importMayWriteGuest) {

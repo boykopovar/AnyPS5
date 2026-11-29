@@ -1103,6 +1103,62 @@ void FailedPromotionRewatchesTheUncoveredTail() {
 #endif
 }
 
+void RefusedRewatchStaysOwed() {
+    if (!RewatchRestoresTheWatch()) {
+        std::printf("a refused rewatch: skipped, memory that left the write watch is never watched again here\n");
+        return;
+    }
+    void* block = AllocateWatched(3 * RangeBytes, Alignment);
+    if (block == nullptr) {
+        std::printf("a refused rewatch: skipped, guest memory is not write-watched\n");
+        return;
+    }
+    auto* bytes = static_cast<std::byte*>(block);
+    struct Release {
+        std::byte* bytes;
+        bool registered = false;
+        ~Release() {
+            AgcDriver::GuestMemory::SetImportWalkFailureForTest(0);
+            try {
+                GuestAllocations::Mutation mutation;
+                if (registered) {
+                    mutation.Remove(bytes);
+                    mutation.Remove(bytes + 2 * RangeBytes);
+                }
+            } catch (...) {
+            }
+            ReleaseWatched(bytes, 3 * RangeBytes);
+        }
+    } release{bytes};
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(bytes, RangeBytes, true, true, true);
+        mutation.Add(bytes + 2 * RangeBytes, RangeBytes, true, true, true);
+        release.registered = true;
+    }
+    const auto first = reinterpret_cast<std::uint64_t>(bytes);
+    const auto other = first + 2 * RangeBytes;
+    ActiveRecorder active;
+    const auto context = mockContext();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    ClearHostImports(context.device);
+    const auto* import = HostImportFor(context, first, RangeBytes);
+    if (import == nullptr || !import->unwatched || AgcDriver::GuestMemory::Watched(first, RangeBytes)) {
+        std::printf("a refused rewatch: skipped, the registration was not imported unwatched\n");
+        ClearHostImports(context.device);
+        return;
+    }
+    AgcDriver::GuestMemory::SetImportWalkFailureForTest(3, first);
+    ClearHostImports(context.device);
+    Expect(!AgcDriver::GuestMemory::Watched(first, RangeBytes), "a refused rewatch: the registration was watched again although its walk was refused");
+    AgcDriver::GuestMemory::SetImportWalkFailureForTest(0);
+    static_cast<void>(HostImportFor(context, other, 4096));
+    Expect(AgcDriver::GuestMemory::Watched(first, RangeBytes), "a refused rewatch: the registration was left unwatched after the next drain, so the refused rewatch was forgotten");
+    ClearHostImports(context.device);
+    active.recorder->Sync();
+    std::printf("a refused rewatch: the registration stayed owed and was watched again by the next drain\n");
+}
+
 void FailedDeviceChangeParksEveryImport() {
 #ifdef APS5_AGC_ALLOCATION_COUNT
     static const auto replacementDevice = reinterpret_cast<VkDevice>(mock.next++);
@@ -1415,6 +1471,7 @@ int main(int argc, char** argv) {
         RemovedRegistrationRewatchesTheRest();
         FailedJoinRewatchesTheRetiredImport();
         FailedPromotionRewatchesTheUncoveredTail();
+        RefusedRewatchStaysOwed();
         AgcDriver::Tests::RunHostImportFailureTests(mockContext(), false);
         RecentImportFollowsReplacement();
         PinnedBytesBoundTheBudget();
