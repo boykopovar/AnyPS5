@@ -102,12 +102,12 @@ bool DispatchMissItemsEnabled() {
 
 void StartStagedBuild(const std::shared_ptr<VulkanDevice>& device, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& staged, std::uint64_t address) {
     static std::mutex mutex;
-    static std::set<ShaderRecompiler::PipelineIdentity> started;
+    static std::map<std::weak_ptr<VulkanDevice>, std::set<ShaderRecompiler::PipelineIdentity>, std::owner_less<std::weak_ptr<VulkanDevice>>> started;
     const auto identity = staged->Identity();
     if (identity.Empty()) return;
     {
         std::lock_guard lock(mutex);
-        if (!started.insert(identity).second) return;
+        if (!started[std::weak_ptr<VulkanDevice>(device)].insert(identity).second) return;
     }
     std::fprintf(stderr, "[staged-form] 0x%llx: building the window-select form in the background; its dispatches run the array form until it is built\n", static_cast<unsigned long long>(address));
     SubmitComputePrebuild([device, staged, address] {
