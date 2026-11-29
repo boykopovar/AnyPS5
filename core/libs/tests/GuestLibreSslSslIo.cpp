@@ -1259,9 +1259,14 @@ void TestSslBioLoopback() {
     constexpr int WritePending = 13;
     constexpr int DoStateMachine = 101;
     constexpr int WantRead = BioFlagRead | BioFlagShouldRetry;
+    Gate handshakeGate;
     Gate gate;
     Scenario scenario;
+    scenario.handshake = false;
     scenario.server = [&](Tls& tls, int) {
+        handshakeGate.Wait();
+        Require(Handshake(tls) == EngineResult::Done);
+        Require(tls.PeerServerName() == Host);
         std::vector<std::uint8_t> received(5);
         ReadExact(tls, received.data(), received.size());
         Require(std::memcmp(received.data(), "hello", received.size()) == 0);
@@ -1285,6 +1290,7 @@ void TestSslBioLoopback() {
 
         Require(BIO_ctrl_nid_postfix(sslBio, DoStateMachine, 0, nullptr) == -1);
         Require(sslBio->flags == WantRead && sslBio->retryReason == 0);
+        handshakeGate.Open();
         int result = -1;
         for (int round = 0; round < WaitRounds && result == -1; ++round) {
             Settle();
