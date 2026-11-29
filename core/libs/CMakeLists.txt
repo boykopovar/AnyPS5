@@ -1247,6 +1247,17 @@ if(BUILD_TESTING)
             set_tests_properties(guest_sce_pthread_suspend PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>")
         endif()
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_library(guest_pthread_suspend_late_module MODULE tests/GuestPthreadSuspendLateModule.cpp)
+            set_target_properties(guest_pthread_suspend_late_module PROPERTIES
+                PREFIX ""
+                OUTPUT_NAME "suspend_late"
+                SUFFIX ".guest.prx")
+            add_dependencies(guest_sce_pthread_suspend_tests guest_pthread_suspend_late_module)
+            target_compile_definitions(guest_sce_pthread_suspend_tests PRIVATE
+                "LATE_GUEST_MODULE=\"$<TARGET_FILE:guest_pthread_suspend_late_module>\"")
+            target_link_libraries(guest_sce_pthread_suspend_tests PRIVATE ${CMAKE_DL_LIBS})
+        endif()
     endif()
 
     add_test_executable(guest_np_party_tests tests/GuestNpParty.cpp)

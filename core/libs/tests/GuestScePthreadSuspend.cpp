@@ -14,8 +14,11 @@
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/System/include/UserContext.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include <cerrno>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <signal.h>
+#include <unistd.h>
 #endif
 
 static constexpr int SCE_OK = 0;
@@ -343,6 +346,82 @@ static void SuspendDefersHostSignalHandlers() {
     Require(sigaction_nid_postfix(GUEST_SIGINT, &previous, nullptr) == 0, "restoring the guest SIGINT disposition failed");
 }
 
+static constexpr int LATE_ROUNDS = 5;
+using LateSpin = void (*)(std::atomic<std::uint64_t>*, const std::atomic<bool>*);
+
+struct LateWorker {
+    int pipe[2]{-1, -1};
+    std::atomic<std::uint64_t> progress{0};
+    std::atomic<bool> stop{false};
+    std::atomic<int> rounds{0};
+    std::atomic<bool> started{false};
+};
+
+static void* APS5_VABI RunLateSpins(void* opaque) {
+    auto* worker = static_cast<LateWorker*>(opaque);
+    worker->started.store(true);
+    for (;;) {
+        LateSpin spin = nullptr;
+        ssize_t got = 0;
+        do got = read(worker->pipe[0], &spin, sizeof(spin));
+        while (got < 0 && errno == EINTR);
+        Require(got == static_cast<ssize_t>(sizeof(spin)), "reading the late module entry failed");
+        if (spin == nullptr) return FINISHED;
+        spin(&worker->progress, &worker->stop);
+        worker->rounds.fetch_add(1);
+    }
+}
+
+static void SuspendStopsThreadInModuleLoadedDuringSuspend() {
+    LateWorker worker;
+    Require(pipe(worker.pipe) == 0, "creating the late module pipe failed");
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, RunLateSpins, &worker, "late") == SCE_OK, "scePthreadCreate failed");
+    while (!worker.started.load()) std::this_thread::yield();
+    for (int round = 0; round < LATE_ROUNDS; ++round) {
+        std::this_thread::sleep_for(BLOCK_WINDOW);
+        worker.stop.store(false);
+        std::atomic<bool> suspended{false};
+        std::thread suspender([&] {
+            Require(scePthreadSuspend(thread) == SCE_OK, "scePthreadSuspend did not return SCE_OK");
+            suspended.store(true);
+        });
+        std::this_thread::sleep_for(BLOCK_WINDOW);
+        void* module = dlopen(LATE_GUEST_MODULE, RTLD_NOW | RTLD_LOCAL);
+        Require(module != nullptr, "loading the late guest module failed");
+        auto spin = reinterpret_cast<LateSpin>(dlsym(module, "LateGuestSpin"));
+        Require(spin != nullptr, "the late guest module has no LateGuestSpin");
+        Require(write(worker.pipe[1], &spin, sizeof(spin)) == static_cast<ssize_t>(sizeof(spin)), "handing the late module entry to the worker failed");
+        const auto deadline = std::chrono::steady_clock::now() + PROGRESS_LIMIT;
+        while (!suspended.load()) {
+            Require(std::chrono::steady_clock::now() < deadline, "scePthreadSuspend did not stop a thread running in a guest module loaded while the suspend waited");
+            std::this_thread::yield();
+        }
+        suspender.join();
+        const std::uint64_t stopped = worker.progress.load();
+        std::this_thread::sleep_for(STOPPED_WINDOW);
+        Require(worker.progress.load() == stopped, "a thread in a late guest module kept running after scePthreadSuspend");
+        Require(scePthreadResume(thread) == SCE_OK, "scePthreadResume failed");
+        const auto progressDeadline = std::chrono::steady_clock::now() + PROGRESS_LIMIT;
+        while (worker.progress.load() <= stopped) {
+            Require(std::chrono::steady_clock::now() < progressDeadline, "a thread in a late guest module did not continue after scePthreadResume");
+            std::this_thread::yield();
+        }
+        worker.stop.store(true);
+        const auto roundDeadline = std::chrono::steady_clock::now() + PROGRESS_LIMIT;
+        while (worker.rounds.load() <= round) {
+            Require(std::chrono::steady_clock::now() < roundDeadline, "the worker did not leave the late guest module");
+            std::this_thread::yield();
+        }
+        Require(dlclose(module) == 0, "unloading the late guest module failed");
+    }
+    const LateSpin finish = nullptr;
+    Require(write(worker.pipe[1], &finish, sizeof(finish)) == static_cast<ssize_t>(sizeof(finish)), "stopping the late module worker failed");
+    void* result = nullptr;
+    Require(scePthreadJoin(thread, &result) == SCE_OK && result == FINISHED, "joining the late module worker failed");
+    close(worker.pipe[0]);
+    close(worker.pipe[1]);
+}
 #endif
 
 static void SuspendErrorsThrow() {
@@ -406,6 +485,7 @@ int main() {
     SuspendStopsThreadOfParkSignalBlockingCreator();
     ExceptionHandlerContextMoveDropsSuspendSafeMarker();
     SuspendDefersHostSignalHandlers();
+    SuspendStopsThreadInModuleLoadedDuringSuspend();
 #endif
     SuspendErrorsThrow();
     SuspendAllStopsEveryOtherThread();

@@ -1637,6 +1637,7 @@ bool RequestGuestThreadPark(PthreadPrivate* thread) {
             if (result != 0) throw std::system_error(result, std::generic_category(), "pthread_suspend_np: cannot signal the target thread");
         }
         TimedWait::SleepNanos(attempts % YieldsPerSleep == 0 ? RetryNanos : ResendNanos);
+        if (attempts % YieldsPerSleep == 0) RefreshGuestRanges();
         ParkCurrentGuestThread_nid_no_patch();
     }
 #else
