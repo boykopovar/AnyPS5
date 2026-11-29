@@ -25,7 +25,7 @@ public:
     BdaResources(const BdaResources&) = delete;
     BdaResources& operator=(const BdaResources&) = delete;
     VkDescriptorBufferInfo Table() const;
-    std::shared_ptr<Buffer> Retable(const Context& context, const GuestBufferMemory& memory);
+    void Retable(const Context& context, const GuestBufferMemory& memory, Recorder& recorder);
     std::span<const std::byte> TableBytes() const;
     bool TableGuardCurrent(VkDevice device, std::span<const ShaderRecompiler::BdaAbi::Range> ranges);
     VkDescriptorBufferInfo Fault() const;
