@@ -1162,6 +1162,7 @@ void CheckUnwatchKeepsRewatchOfOtherPages() {
     Rewatch(PageSpan(import, 4096));
     Rewatch(PageSpan(import + 8192, 4096));
     UnwatchImport(import, 4096);
+    Require(Rewatched(import + 8192, 4096), "unwatching one page cleared the rewatch stamp of another page in its block");
     CollectWrittenBlocks(import, Block, since, written, true);
     Require(written.size() == 1 && written[0] == std::pair(import, import + 4096), "a rewatched page was listed as a CPU store after another page of its block left the watch");
 }
