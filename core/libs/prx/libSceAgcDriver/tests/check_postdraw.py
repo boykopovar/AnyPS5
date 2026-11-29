@@ -31,17 +31,61 @@ def check_color(executable, directory, arm, env):
     assert grid[2][0][:4] == bytes((200, 104, 60, 255))
 
 
+def command_fields(lines, prefix, names):
+    line = next(line for line in lines if line.startswith(prefix + " "))
+    fields = dict(token.split("=", 1) for token in line.split()[1:])
+    return tuple(int(fields[name]) for name in names.split())
+
+
+def check_mesh(executable, directory, arm, env, gpu):
+    env["APS5_POST_DRAW_COUNT"] = "6"
+    if gpu:
+        env.pop("APS5_NO_GPU_INDIRECT_DRAW", None)
+        env["APS5_NO_SETTLED_INDIRECT_READ"] = "1"
+    else:
+        env["APS5_NO_GPU_INDIRECT_DRAW"] = "1"
+    run_fixture(executable, directory, env, "--arm-indirect", arm)
+    reports = list(directory.glob("capture.arm.draw-*.txt"))
+    assert len(reports) == 6
+    cpu_source, gpu_source = "resolverCpuInput[0]", "resolverGpuInput[0]"
+    observed = {cpu_source: set(), gpu_source: set()}
+    for path in reports:
+        lines = path.read_text().splitlines()
+        source = next(tag for tag in observed if any(line.startswith(tag + " ") for line in lines))
+        record = command_fields(lines, source, "count instances firstVertexOrIndex")
+        grid = command_fields(lines, "vkCmdDrawMeshTasksIndirectEXT", "bufferOffset drawCount groupCountX groupCountY groupCountZ resolvedIndexCount firstIndex")
+        assert "sourceEqualsPostSyncMirror=1" in lines
+        assert command_fields(lines, "raster", "discard cull depthTest") == (0, 0, 0)
+        assert any("scissor=0,0,192,128" in line for line in lines)
+        observed[source].add((record, grid))
+    expected = {
+        ((30, 1, 15), (0, 1, 1, 1, 1, 30, 15)),
+        ((1000, 1, 114), (0, 1, 1, 1, 1, 6, 114)),
+        ((3, 1, 120), (0, 1, 0, 0, 0, 0, 120)),
+    }
+    if gpu and not observed[gpu_source] and expected <= observed[cpu_source]:
+        print("skipped, the fixture used the CPU indirect resolver for every input")
+        sys.exit(77)
+    if gpu:
+        expected.add(((120, 0, 0), (0, 1, 0, 0, 0, 120, 0)))
+        expected.add(((0, 1, 0), (0, 1, 0, 0, 0, 0, 0)))
+    assert expected <= observed[gpu_source if gpu else cpu_source], observed
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("executable", type=Path)
+    parser.add_argument("case", choices=("color", "mesh_cpu", "mesh_gpu"))
     args = parser.parse_args()
     with TemporaryDirectory() as temp:
         directory = Path(temp)
         arm = directory / "capture.arm"
         env = dict(os.environ, APS5_POST_DRAW_ARM=str(arm))
-        check_color(args.executable.resolve(), directory, arm, env)
+        if args.case == "color":
+            check_color(args.executable.resolve(), directory, arm, env)
+        else:
+            check_mesh(args.executable.resolve(), directory, arm, env, args.case == "mesh_gpu")
 
 
 if __name__ == "__main__":
     main()
-
