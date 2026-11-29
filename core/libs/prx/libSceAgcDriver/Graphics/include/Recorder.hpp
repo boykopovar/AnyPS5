@@ -1047,7 +1047,11 @@ private:
     TFunction function(TFunction resolved, FunctionName name) const {
         return resolved != nullptr ? resolved : context.Function<TFunction>(name);
     }
-    VkResult fenceStatus(VkFence fence) const { return function(getFenceStatus, "vkGetFenceStatus")(context.device, fence); }
+    VkResult fenceStatus(VkFence fence) const { return noteLoss(function(getFenceStatus, "vkGetFenceStatus")(context.device, fence)); }
+    VkResult noteLoss(VkResult result) const {
+        if (result == VK_ERROR_DEVICE_LOST) deviceLost.store(true, std::memory_order_relaxed);
+        return result;
+    }
     bool gpuDone(const Batch& batch) const;
     std::uint64_t readTimeline() const;
     void recordBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) const;
@@ -1117,6 +1121,8 @@ private:
     VkSemaphore timeline = VK_NULL_HANDLE;
     bool fenceless = false;
     mutable std::uint64_t reachedSerial = 0;
+    mutable std::atomic<bool> deviceLost{false};
+    bool tearingDown = false;
     VkSemaphore submitHold = VK_NULL_HANDLE;
     std::uint64_t submitHoldValue = 0;
     std::uint64_t heldSerial = 0;

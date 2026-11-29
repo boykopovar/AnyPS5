@@ -31,6 +31,7 @@ namespace AgcDriver::Graphics {
 
 struct RecorderTestAccess {
     static bool SegmentMode(const Recorder& recorder) { return recorder.segmentMode(); }
+    static void SetSampleCounter(Recorder& recorder, std::uint64_t value) { std::memcpy(recorder.sampleCounter->Bytes().data(), &value, sizeof(value)); }
     static void DestroyParkedChain(std::size_t length) {
         auto head = std::make_unique<Recorder::Batch>();
         for (std::size_t index = 1; index < length; ++index) {
@@ -197,7 +198,7 @@ Outcome HeldSubmit(const Graphics::Context& context, std::size_t failAfter) {
         outcome.tracked = recorder.InFlightBatches() == 1;
         outcome.lostWhileHeld = watch.expired();
         hold.Release();
-        static_cast<void>(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device));
+        if (context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device) != VK_SUCCESS) Fail("a held submit, failing allocation " + std::to_string(failAfter) + ": the device idle before the marker read failed");
         outcome.executed = marker.Executed();
         Drain(recorder, "a held submit");
     }
@@ -211,7 +212,10 @@ bool CaptureTracing() {
 
 void CheckSubmitOutcome(const std::string& at, const Outcome& outcome, std::size_t& failedAfterSubmit) {
     if (!outcome.executed && !outcome.threw) Fail(at + ": the submit neither ran the batch nor reported the failure");
-    if (!outcome.executed) return;
+    if (!outcome.executed) {
+        if (outcome.completions != 0) Fail(at + ": the completion of a batch that never ran ran " + std::to_string(outcome.completions) + " times");
+        return;
+    }
     if (outcome.lostWhileHeld) Fail(at + ": the kept object was destroyed while the batch was still held on the GPU");
     if (!outcome.tracked) Fail(at + ": the batch reached the GPU without being tracked in flight");
     if (outcome.completions != 1) Fail(at + ": the completion of the submitted batch ran " + std::to_string(outcome.completions) + " times");
@@ -227,6 +231,7 @@ void SubmitSweep(const Graphics::Context& context) {
         Require(failAfter < 4096, what + ": the allocation sweep did not end");
         const auto outcome = HeldSubmit(context, failAfter);
         if (!outcome.failed) {
+            if (outcome.threw || !outcome.executed) Fail(what + " without a failure: the submit " + (outcome.threw ? "threw" : "did not run the batch"));
             CheckSubmitOutcome(what + " without a failure", outcome, failedAfterSubmit);
             break;
         }
@@ -238,7 +243,7 @@ void SubmitSweep(const Graphics::Context& context) {
     std::printf("%s: %zu allocations failed one at a time, %zu threw after the batch reached the GPU\n", what.c_str(), cases, failedAfterSubmit);
 #else
     const auto outcome = HeldSubmit(context, 0);
-    if (outcome.lostWhileHeld || !outcome.executed) Fail(what + ": the batch did not run while keeping its objects");
+    if (outcome.threw || outcome.lostWhileHeld || !outcome.executed) Fail(what + ": the batch did not run while keeping its objects, or the submit threw");
     std::printf("%s: skipped the allocation sweep, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
 #endif
 }
@@ -302,7 +307,7 @@ Outcome GrowingSubmit(const Graphics::Context& context, std::size_t submits, std
         outcome.lostWhileHeld = watch.expired();
         earlierLost = static_cast<std::size_t>(std::count_if(earlier.begin(), earlier.end(), [](const auto& object) { return object.expired(); }));
         hold.Release();
-        static_cast<void>(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device));
+        if (context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device) != VK_SUCCESS) Fail("a submit growing the in-flight list, failing allocation " + std::to_string(failAfter) + ": the device idle before the marker read failed");
         outcome.executed = marker.Executed();
         Drain(recorder, "a submit growing the in-flight list");
     }
@@ -431,6 +436,10 @@ VKAPI_ATTR VkResult VKAPI_CALL DeviceWaitIdle(VkDevice device) {
         if (++script->calls <= script->failing) return VK_ERROR_OUT_OF_HOST_MEMORY;
         if (script->release != nullptr) script->release->Release();
         const auto result = originalDeviceWaitIdle(device);
+        if (result != VK_SUCCESS) {
+            Fail("a scripted device idle failed on the device (Vulkan result " + std::to_string(static_cast<int>(result)) + ")");
+            return result;
+        }
         if (script->proved) script->proved();
         return script->lost ? VK_ERROR_DEVICE_LOST : result;
     }
@@ -540,27 +549,27 @@ void SyncSweep(const Graphics::Context& probed) {
         Require(failAfter < 4096, what + ": the allocation sweep did not end");
         const auto outcome = HeldSync(probed, failAfter);
         CheckHeldSync(what + ", failing allocation " + std::to_string(failAfter), outcome);
+        if (outcome.lostWhileHeld) Fail(what + ", failing allocation " + std::to_string(failAfter) + ": the kept object was destroyed while the batch was still held on the GPU");
         if (!outcome.failed) {
-            if (!outcome.waited) Fail(what + ": the sync without a failure did not wait for the held batch");
+            if (outcome.threw || !outcome.waited) Fail(what + ": the sync without a failure " + (outcome.threw ? "threw" : "did not wait for the held batch"));
             break;
         }
         ++cases;
         if (outcome.waited) ++waited;
-        if (outcome.lostWhileHeld) Fail(what + ", failing allocation " + std::to_string(failAfter) + ": the kept object was destroyed while the batch was still held on the GPU");
     }
     if (cases == 0) Fail(what + ": the sync made no allocation to fail");
     std::printf("%s: %zu allocations failed one at a time, %zu of them before the sync waited for the hold\n", what.c_str(), cases, cases - waited);
 #else
     const auto outcome = HeldSync(probed, 0);
     CheckHeldSync(what, outcome);
-    if (outcome.lostWhileHeld || !outcome.waited) Fail(what + ": the batch was not waited for while keeping its objects");
+    if (outcome.threw || outcome.lostWhileHeld || !outcome.waited) Fail(what + ": the batch was not waited for while keeping its objects, or the sync threw");
     std::printf("%s: skipped the allocation sweep, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
 #endif
     SetBatchFences(true);
     const auto fenced = HeldSync(probed, std::numeric_limits<std::size_t>::max());
     SetBatchFences(false);
     CheckHeldSync(what + " with batch fences", fenced);
-    if (fenced.lostWhileHeld || !fenced.waited) Fail(what + ": a sync on a recorder with batch fences did not wait for the held batch while keeping its objects");
+    if (fenced.threw || fenced.lostWhileHeld || !fenced.waited) Fail(what + ": a sync on a recorder with batch fences did not wait for the held batch while keeping its objects, or threw");
 }
 
 void NestedFinish(const Graphics::Context& context) {
@@ -668,7 +677,7 @@ void RetiredDepthSweep(const Graphics::Context& probed) {
         Require(failAfter < 4096, what + ": the allocation sweep did not end");
         const auto outcome = ReleaseRetiredDepth(probed, failAfter);
         if (!outcome.failed) {
-            if (!outcome.released || outcome.destroyedWhileHeld) Fail(what + ": without a failure the surface was not released into the open batch");
+            if (outcome.threw || !outcome.released || outcome.destroyedWhileHeld) Fail(what + ": without a failure the surface was not released into the open batch, or the release threw");
             break;
         }
         ++cases;
@@ -680,7 +689,7 @@ void RetiredDepthSweep(const Graphics::Context& probed) {
     std::printf("%s: %zu allocations failed one at a time, %zu of them after the surface was released\n", what.c_str(), cases, released);
 #else
     const auto outcome = ReleaseRetiredDepth(probed, 0);
-    if (!outcome.released || outcome.destroyedWhileHeld) Fail(what + ": the surface was not released into the open batch");
+    if (outcome.threw || !outcome.released || outcome.destroyedWhileHeld) Fail(what + ": the surface was not released into the open batch, or the release threw");
     std::printf("%s: skipped the allocation sweep, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
 #endif
 }
@@ -1090,8 +1099,19 @@ struct Teardown {
     bool published = false;
     bool waiterReturned = false;
     bool segmented = false;
+    bool handshake = true;
     unsigned queryReads = 0;
+    std::uint64_t samplesBefore = 0;
+    std::uint64_t samplesAfter = 0;
 };
+
+constexpr std::uint64_t PoisonedSampleCount = 0x5a5a5a5a5a5a5a5aull;
+constexpr auto HandshakeBound = std::chrono::seconds(10);
+
+std::uint64_t PublishedSamples(const Graphics::Context& context) {
+    Graphics::Recorder reader(context, false);
+    return reader.SamplesTotal();
+}
 
 Teardown HeldTeardown(const Graphics::Context& context, const Graphics::Context& probed, bool timeline, bool lost, bool samples) {
     Teardown outcome;
@@ -1108,6 +1128,7 @@ Teardown HeldTeardown(const Graphics::Context& context, const Graphics::Context&
     std::mutex goMutex;
     std::condition_variable goChanged;
     bool go = false;
+    outcome.samplesBefore = PublishedSamples(context);
     {
         Graphics::Recorder recorder(probed, timeline);
         recorder.Activate();
@@ -1135,6 +1156,11 @@ Teardown HeldTeardown(const Graphics::Context& context, const Graphics::Context&
                 } catch (const std::exception&) {
                 }
                 outcome.waiterReturned = true;
+                {
+                    std::lock_guard lock(watched.mutex);
+                    watched.returned = true;
+                }
+                watched.changed.notify_all();
             });
             watched.audited = waiter.get_id();
             probe.store(&watched);
@@ -1144,8 +1170,16 @@ Teardown HeldTeardown(const Graphics::Context& context, const Graphics::Context&
             }
             goChanged.notify_all();
             std::unique_lock lock(watched.mutex);
-            watched.changed.wait(lock, [&] { return watched.waiting; });
+            outcome.handshake = watched.changed.wait_for(lock, HandshakeBound, [&] { return watched.waiting || watched.returned; }) && watched.waiting;
+            lock.unlock();
+            if (!outcome.handshake) {
+                hold.Release();
+                waiter.join();
+                probe.store(nullptr);
+                return outcome;
+            }
         }
+        if (outcome.segmented) Graphics::RecorderTestAccess::SetSampleCounter(recorder, PoisonedSampleCount);
         failingThread.store(std::this_thread::get_id());
         failWaits.store(true);
         idleScript.store(&script);
@@ -1162,6 +1196,7 @@ Teardown HeldTeardown(const Graphics::Context& context, const Graphics::Context&
     outcome.idles = script.calls;
     outcome.outlived = !watch.expired();
     outcome.published = Graphics::Recorder::SnapshotWriteOverlaps(HeldWrite, 256);
+    outcome.samplesAfter = PublishedSamples(context);
     return outcome;
 }
 
@@ -1172,7 +1207,12 @@ void TeardownAfterFailedSync(const Graphics::Context& context, const Graphics::C
         std::printf("%s: skipped, the device has no occlusion segments\n", what.c_str());
         return;
     }
+    if (!outcome.handshake) {
+        Fail(what + ": the timeline waiter returned before it waited for the held batch, or did not wait within " + std::to_string(HandshakeBound.count()) + " s");
+        return;
+    }
     if (samples && lost && outcome.queryReads != 0) Fail(what + ": the teardown read the occlusion samples of a lost device");
+    if (samples && lost && outcome.samplesAfter != outcome.samplesBefore) Fail(what + ": the teardown published the sample counter of a lost device (" + std::to_string(outcome.samplesAfter) + ", was " + std::to_string(outcome.samplesBefore) + ")");
     if (samples && !lost && outcome.queryReads == 0) Fail(what + ": the teardown did not read the pending occlusion samples");
     if (outcome.idles != 2) Fail(what + ": the teardown made " + std::to_string(outcome.idles) + " device idles, not the failed one and its own");
     if (!outcome.keptUntilProved) Fail(what + ": the batch's objects were destroyed before a device idle proved the batch complete");
@@ -1181,6 +1221,44 @@ void TeardownAfterFailedSync(const Graphics::Context& context, const Graphics::C
     if (outcome.completions != (lost ? 0u : 1u)) Fail(what + ": the completion ran " + std::to_string(outcome.completions) + " times");
     if (timeline && !outcome.waiterReturned) Fail(what + ": the timeline waiter did not return");
     std::printf("%s: the teardown finished the batch after its own device idle, %u completions\n", what.c_str(), outcome.completions);
+}
+
+void TeardownSubmittingDuringDrain(const Graphics::Context& context, const Graphics::Context& probed) {
+    const std::string what = "a recorder destroyed after its sync failed, a completion submitting a batch during the drain";
+    Marker marker(context);
+    Hold hold(context);
+    Hold late(context);
+    IdleScript script;
+    script.failing = 1;
+    script.release = &hold;
+    unsigned lateCompletions = 0;
+    bool lateExecuted = false;
+    {
+        Graphics::Recorder recorder(probed, false);
+        recorder.Activate();
+        recorder.OnComplete([&] {
+            RecordMarker(context, recorder, marker.buffer);
+            recorder.OnComplete([&] {
+                ++lateCompletions;
+                lateExecuted = marker.Executed();
+            });
+            recorder.HoldNextSubmit(late.semaphore, 1);
+            script.release = &late;
+            recorder.Submit();
+        });
+        recorder.HoldNextSubmit(hold.semaphore, 1);
+        recorder.Submit();
+        failingThread.store(std::this_thread::get_id());
+        failWaits.store(true);
+        idleScript.store(&script);
+    }
+    idleScript.store(nullptr);
+    failWaits.store(false);
+    failingThread.store({});
+    if (script.calls != 3) Fail(what + ": the teardown made " + std::to_string(script.calls) + " device idles, not the failed one and one for each round of the drain");
+    if (lateCompletions != 1) Fail(what + ": the completion of the batch submitted during the drain ran " + std::to_string(lateCompletions) + " times");
+    if (!lateExecuted) Fail(what + ": the batch submitted during the drain was finished before the GPU ran it");
+    std::printf("%s: the later batch finished after a device idle that covered it\n", what.c_str());
 }
 
 void TeardownWithoutIdle(const Graphics::Context& probed) {
@@ -1218,6 +1296,10 @@ int main(int argc, char** argv) {
         const std::string part = argc > 1 ? argv[1] : "submit";
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (const auto* active = Graphics::Recorder::Active(); active == nullptr || !active->HasTimeline()) {
+            std::printf("skipped: the device has no timeline semaphores to hold a batch on the GPU\n");
+            return VulkanTestSkipped;
+        }
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         const auto context = device->graphicsContext();
         bool ran = false;
@@ -1274,6 +1356,7 @@ int main(int argc, char** argv) {
             ran = true;
             Timed("teardown, fences", [&] { TeardownAfterFailedSync(context, probed, false, false); });
             Timed("teardown, device lost", [&] { TeardownAfterFailedSync(context, probed, false, true); });
+            Timed("teardown, submit during the drain", [&] { TeardownSubmittingDuringDrain(context, probed); });
         }
         if (part == "teardown_samples") {
             ran = true;
