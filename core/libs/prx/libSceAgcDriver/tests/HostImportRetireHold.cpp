@@ -535,6 +535,94 @@ void FailedReconcileWalksAgain() {
 #endif
 }
 
+void FailedWalkKeepsTheGrowthOfAnUntouchedImport() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    constexpr std::uint64_t window = 2 * Alignment;
+    struct RestoreWindows {
+        ~RestoreWindows() {
+            SetHostImportWindow(0);
+            SetHostImportRangeWindow(std::uint64_t{64} << 20u);
+        }
+    } restore;
+    std::size_t failed = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        if (failAfter == 4096) {
+            Expect(false, "the allocation sweep over a partial walk did not end");
+            return;
+        }
+        const auto at = "failing allocation " + std::to_string(failAfter) + " of a walk retried by an upload";
+        Heap heap;
+        ActiveRecorder active;
+        const auto context = mockContext();
+        const auto address = (heap.Address(2 * RangeBytes) + window - 1) & ~(window - 1);
+        auto* first = reinterpret_cast<void*>(address);
+        auto* second = reinterpret_cast<void*>(address + Alignment);
+        bool reached = false;
+        struct Registrations {
+            void* first;
+            void* second;
+            bool added = false;
+            ~Registrations() {
+                try {
+                    GuestAllocations::Mutation mutation;
+                    if (added) mutation.Remove(second);
+                    mutation.Remove(first);
+                } catch (...) {
+                }
+            }
+        } registrations{first, second};
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            ClearHostImports(context.device);
+            SetHostImportWindow(0);
+            SetHostImportRangeWindow(std::uint64_t{64} << 20u);
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Add(first, Alignment, true, true, true);
+            }
+            const auto* small = HostImportFor(context, address, 4096);
+            Expect(small != nullptr && small->bytes == Alignment, at + ": the first registration was not imported alone");
+            if (small == nullptr) return;
+            const auto serial = HostImportSerial(context, address, 4096, false);
+            Expect(HostImportCounters().growing == 0, at + ": a run was owed growth before the adjacent registration");
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Add(second, Alignment, true, true, true);
+                registrations.added = true;
+            }
+            SetHostImportWindow(window);
+            {
+                GuestBufferMemory attempt(context);
+                attempt.UploadPrepare(false);
+                FailAllocationsAfter_nid_no_patch(failAfter);
+                try {
+                    attempt.UploadFinish(false);
+                } catch (const std::bad_alloc&) {
+                }
+                reached = !AllocationFailurePending_nid_no_patch();
+                StopAllocationFailures_nid_no_patch();
+            }
+            if (reached) {
+                ++failed;
+                Expect(HostImportsIdentity(context).device == VK_NULL_HANDLE, at + ": the imports were reported reconciled although the walk failed");
+            }
+            {
+                GuestBufferMemory retry(context);
+                retry.Upload(false);
+                retry.WriteBack();
+            }
+            Expect(HostImportsIdentity(context).device == context.device, at + ": the upload after the failed walk left the imports unreconciled");
+            Expect(HostImportCounters().growing == 1, at + ": the walk after the failed one did not owe the kept import its grown run");
+            Expect(HostImportSerial(context, address, 4096, false) == serial, at + ": the kept import was replaced");
+            ClearHostImports(context.device);
+        }
+        if (!reached) break;
+    }
+    Expect(failed != 0, "no allocation of a walk retried by an upload failed");
+    std::printf("a failed walk retried by an upload: %zu failed allocations kept the growth of an untouched import\n", failed);
+#endif
+}
+
 constexpr std::uint64_t ShadowUnitBytes = 65536;
 
 struct ShadowedUnit {
@@ -1185,6 +1273,7 @@ int main(int argc, char** argv) {
         BusyRetireOutlivesALaterBatch();
         FailedRetireKeepsTheImport();
         FailedReconcileWalksAgain();
+        FailedWalkKeepsTheGrowthOfAnUntouchedImport();
         FailedDeviceChangeParksEveryImport();
         RemovedRegistrationRewatchesTheRest();
         FailedJoinRewatchesTheRetiredImport();
