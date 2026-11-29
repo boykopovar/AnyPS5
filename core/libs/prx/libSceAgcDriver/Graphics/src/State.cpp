@@ -686,7 +686,7 @@ constexpr std::array<std::array<std::int8_t, 2>, 2> StandardLocations2{{{4, 4}, 
 constexpr std::array<std::array<std::int8_t, 2>, 4> StandardLocations4{{{-2, -6}, {6, -2}, {-6, 2}, {2, 6}}};
 constexpr std::array<std::array<std::int8_t, 2>, 8> StandardLocations8{{{1, -3}, {-1, 3}, {5, 1}, {-3, -5}, {-5, 5}, {-7, -1}, {3, 7}, {7, -7}}};
 
-std::string nonTriangleRejection(const QueueState& queue, const char* message, bool rectangles = false, bool lines = false) {
+std::string nonTriangleRejection(const QueueState& queue, const char* message, bool rectangles = false, bool lines = false, bool points = false) {
     const auto word = [](const Registers& registers, std::uint32_t offset, RegisterBank bank = RegisterBank::Context) -> std::optional<std::uint32_t> {
         const auto it = find(registers, offset, bank);
         if (it == registers.end()) return std::nullopt;
@@ -703,7 +703,7 @@ std::string nonTriangleRejection(const QueueState& queue, const char* message, b
             const auto topology = (*parameters >> 5u) & 7u;
             if ((domain != 1u && domain != 2u) || (topology != 2u && topology != 3u)) return zeroMessage(0x2db, *parameters, message);
         }
-    } else if (const auto primitive = word(queue.userConfig, 0x242, RegisterBank::UserConfig); primitive && *primitive != 4u && *primitive != 5u && *primitive != 6u && *primitive != 21u && !(rectangles && (*primitive == 7u || *primitive == 17u)) && !(lines && (*primitive == 2u || *primitive == 3u))) {
+    } else if (const auto primitive = word(queue.userConfig, 0x242, RegisterBank::UserConfig); primitive && *primitive != 4u && *primitive != 5u && *primitive != 6u && *primitive != 21u && !(rectangles && (*primitive == 7u || *primitive == 17u)) && !(lines && (*primitive == 2u || *primitive == 3u)) && !(points && *primitive == 1u)) {
         return zeroMessage(0x242, *primitive, message);
     }
     return {};
@@ -722,7 +722,7 @@ std::string singleSampleMsaaRejection(const QueueState& queue) {
     }
     if (const auto alphaToMask = word(cx, 0x2dc); alphaToMask && (*alphaToMask & 1u) != 0 && !(ditheredAlphaToCoverageWord(*alphaToMask) && alphaToCoverageDisabled(cx))) return zeroMessage(0x2dc, *alphaToMask, "MSAA_ENABLE on a single-sample target with alpha-to-coverage");
     if (const auto conservative = word(cx, 0x313); conservative && (*conservative & ~0x001f6000u) != 0) return zeroMessage(0x313, *conservative, "MSAA_ENABLE on a single-sample target with conservative rasterization");
-    return nonTriangleRejection(queue, "MSAA_ENABLE on a single-sample target for primitives other than triangles, lines and rectangles", true, true);
+    return nonTriangleRejection(queue, "MSAA_ENABLE on a single-sample target for primitives other than triangles, lines, points and rectangles", true, true, true);
 }
 
 std::string singleSampleDepthScanRejection(const QueueState& queue) {
@@ -841,14 +841,46 @@ bool rasterizesSampleZeroOnly(const Registers& cx, const State& state) {
     return (inputs & refused) == 0;
 }
 
-void rasterizeSampleZero(State& state) {
-    std::array<std::uint8_t, 32> sampleZero{};
-    for (std::uint32_t pixel = 0; pixel < 4; ++pixel) sampleZero[pixel * 8u] = state.sampleLocations[pixel * 8u];
-    state.samples = 1;
+std::uint8_t standardLocationBits(std::uint32_t samples, std::uint32_t sample) {
+    if (samples == 1) return 0;
+    const auto& standard = samples == 2 ? StandardLocations2[sample] : samples == 4 ? StandardLocations4[sample] : StandardLocations8[sample];
+    return static_cast<std::uint8_t>((standard[0] & 0xf) | ((standard[1] & 0xf) << 4u));
+}
+
+void rasterizeLeadingSamples(State& state, std::uint32_t samples) {
+    std::array<std::uint8_t, 32> leading{};
+    bool custom = false;
+    bool grid = false;
+    for (std::uint32_t pixel = 0; pixel < 4; ++pixel) {
+        for (std::uint32_t sample = 0; sample < samples; ++sample) {
+            const auto bits = state.sampleLocations[pixel * 8u + sample];
+            leading[pixel * 8u + sample] = bits;
+            custom |= bits != standardLocationBits(samples, sample);
+            grid |= bits != state.sampleLocations[sample];
+        }
+    }
+    state.samples = samples;
+    state.leadingSamples = true;
     state.perSampleShading = false;
-    state.sampleLocations = sampleZero;
-    state.customSampleLocations = std::any_of(sampleZero.begin(), sampleZero.end(), [](std::uint8_t bits) { return bits != 0; });
-    state.sampleLocationGrid = sampleZero[8] != sampleZero[0] || sampleZero[16] != sampleZero[0] || sampleZero[24] != sampleZero[0];
+    state.sampleLocations = leading;
+    state.customSampleLocations = custom;
+    state.sampleLocationGrid = grid;
+}
+
+void requireLeadingDepthSamples(const QueueState& queue, const State& state, bool writesColor) {
+    const auto& cx = queue.context;
+    Require(!writesColor, "a depth target with fewer samples than the rasterizer is unsupported for draws that write a color target");
+    Require(!state.alphaToCoverage, "a depth target with fewer samples than the rasterizer is unsupported with alpha-to-coverage");
+    Require(!state.perSampleShading, "a depth target with fewer samples than the rasterizer is unsupported with PS_ITER_SAMPLE");
+    if (!PixelProgramSkipped(queue)) {
+        const auto inputs = read(cx, 0x1b3) & read(cx, 0x1b4);
+        if ((inputs & (SampleZeroRefusedInputs | PixelSampleRateInputs)) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x1b3, inputs, "a depth target with fewer samples than the rasterizer with a centroid, sample, ancillary or coverage pixel input"));
+        if (const auto control = read(cx, 0x203); (control & 0x101u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x203, control, "a depth target with fewer samples than the rasterizer with a depth or sample-mask export"));
+    }
+    const auto eqaaEntry = find(cx, 0x201);
+    const auto eqaa = eqaaEntry == cx.end() ? 0u : eqaaEntry->second;
+    if ((eqaa & 0x0f000000u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x201, eqaa, "a depth target with fewer samples than the rasterizer with overrasterization (DB_EQAA)"));
+    if ((eqaa & 0x000c0000u) != 0 && (read(cx, 0x200) & 2u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x201, eqaa, "a depth target with fewer samples than the rasterizer with a depth test and Z interpolation (DB_EQAA)"));
 }
 
 bool documentedRop(std::uint32_t rop) {
@@ -1399,10 +1431,10 @@ ShaderStages DecodeShaderStages(const QueueState& queue, bool vertexWorkgroup) {
         const auto primitives = group & 0x1ffu;
         validate(!fastLaunch || (!vertexWorkgroup && vertices == 1 && primitives == 1), "fast launch other than one vertex and one primitive per subgroup is unsupported");
         const auto maxVertices = read(queue.context, 0x1ff);
-        const auto verticesPerPrimitive = vertexWorkgroup ? 3u : read(queue.context, 0x2ce);
         const auto outputType = read(queue.context, 0x29b);
-        validate(outputType == 2 || ((outputType == 0 || outputType == 1) && !vertexWorkgroup), "VGT_GS_OUT_PRIM_TYPE other than a triangle strip, or a point list or line strip from a geometry program, is unsupported");
+        validate(outputType == 2 || (outputType == 1 && (!vertexWorkgroup || inputPrimitive == 2)) || (outputType == 0 && !vertexWorkgroup), "VGT_GS_OUT_PRIM_TYPE other than a triangle strip, a line strip from a geometry program or a line list, or a point list from a geometry program, is unsupported");
         const auto outputSize = outputType == 0 ? 1u : outputType == 1 ? 2u : 3u;
+        const auto verticesPerPrimitive = vertexWorkgroup ? outputSize : read(queue.context, 0x2ce);
         validate((inputPrimitive == 1 || inputPrimitive == 2 || inputPrimitive == 4 || inputPrimitive == 5 || inputPrimitive == 6) && verticesPerPrimitive >= outputSize, "unsupported geometry input or output assembly");
         const auto inputSize = inputPrimitive == 1 ? 1u : inputPrimitive == 2 ? 2u : 3u;
         validate(vertices >= inputSize && maxVertices != 0 && (!vertexWorkgroup || maxVertices >= inputSize) && maxVertices <= 256 && verticesPerPrimitive <= 256, "invalid geometry subgroup output");
@@ -1831,9 +1863,8 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     zero(cx, 0x292, ScanModeMask & ~1u, "scan conversion mode");
     if (depthKeepsSampleZero && (read(cx, 0x292) & 1u) == 0) {
         const bool filled = result.topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST && result.topology != VK_PRIMITIVE_TOPOLOGY_LINE_LIST && result.topology != VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
-        const auto sampleIndex = (read(cx, 0x293) & PixelShaderIteratesSamples) != 0u ? ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::Ancillary) : 0u;
-        const auto sampleInputs = read(cx, 0x1b3) & read(cx, 0x1b4) & (sampleIndex | ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage));
-        Require(filled && !result.alphaToCoverage && (PixelProgramSkipped(queue) || sampleInputs == 0) && (read(cx, 0x203) & 0x100u) == 0 && (read(cx, 0x201) & 0x0f080000u) == 0, "a one-sample depth target under a multisampled rasterizer without MSAA_ENABLE is unsupported for points or lines and with alpha-to-coverage, a sample index input under PS_ITER_SAMPLE, a coverage input, a sample-mask export, or DB_EQAA source Z interpolation or overrasterization");
+        const auto coverageInput = read(cx, 0x1b3) & read(cx, 0x1b4) & ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage);
+        Require(filled && !result.alphaToCoverage && (PixelProgramSkipped(queue) || coverageInput == 0) && (read(cx, 0x203) & 0x100u) == 0 && (read(cx, 0x201) & 0x0f080000u) == 0, "a one-sample depth target under a multisampled rasterizer without MSAA_ENABLE is unsupported for points or lines and with alpha-to-coverage, a coverage input, a sample-mask export, or DB_EQAA source Z interpolation or overrasterization");
         result.samples = 1;
         result.customSampleLocations = false;
         result.sampleLocations.fill(0);
@@ -1856,7 +1887,11 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     Require(sampleCoverageSupported(queue, result.samples, result.perSampleShading), "SAMPLE_COVERAGE in a multisampled pixel shader that runs per sample, or reads sample-rate or ancillary inputs, is unsupported (the input holds the whole pixel's coverage, gl_SampleMaskIn only the invocation's samples)");
     if (depthKeepsSampleZero && result.samples > 1) {
         Require(rasterizesSampleZeroOnly(cx, result), "the depth target's sample count differs from the rasterizer's");
-        rasterizeSampleZero(result);
+        rasterizeLeadingSamples(result, 1);
+    }
+    if (result.depth && result.depth->samples > 1 && result.depth->samples < result.samples && (read(cx, 0x292) & 1u) != 0) {
+        requireLeadingDepthSamples(queue, result, ColorExportCount(cx, ColorWriteMask(cx), ColorExportSlots(read(cx, 0x8f)).Span()) != 0);
+        rasterizeLeadingSamples(result, result.depth->samples);
     }
     if (result.depth && result.depth->samples > 1 && result.samples == 1) {
         Require(!result.alphaToCoverage, "a single-sample scan into a multisampled depth target with alpha-to-coverage is unsupported");
@@ -1950,7 +1985,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         }
         const bool merged = color.samples == 1u && color.coverageSamples == 1u && !result.depth && !result.perSampleShading && (result.colors.empty() || result.mergedCoverage) && overrasterized(cx, result.samples);
         Require(color.coverageSamples == color.samples || color.coverageSamples == result.samples || (result.samples == 1u && (read(cx, 0x292) & 1u) == 0), "a one-fragment color target's sample count differs from the rasterizer's");
-        if (!merged && color.samples == 1 && result.colors.empty() && !result.depth && rasterizesSampleZeroOnly(cx, result)) rasterizeSampleZero(result);
+        if (!merged && color.samples == 1 && result.colors.empty() && !result.depth && rasterizesSampleZeroOnly(cx, result)) rasterizeLeadingSamples(result, 1);
         const bool truncated = color.samples == 1u && result.samples > 1u && result.depth && result.depth->samples == result.samples && (result.colors.empty() || result.truncatedCoverage) && !overrasterized(cx, result.samples);
         Require((color.samples == result.samples && !result.mergedCoverage && !result.truncatedCoverage) || merged || truncated, "a color target's sample count differs from the rasterizer's");
         Require(color.coverageSamples == color.samples || result.samples == 1u || staticAnchors(cx, result.depth->samples), "a one-fragment color target is supported only with static DB_EQAA anchors at the depth target's sample count");
@@ -2477,6 +2512,7 @@ ColorTarget DecodeGcnColorBuffer(const Registers& cx, std::uint32_t slot) {
     ColorTarget color{};
     color.slot = slot;
     const auto info = read(cx, 0x31c + stride);
+    color.fmaskCompression = (info & 0x4000u) != 0u;
     const auto number = (info >> 8u) & 7u;
     const auto swap = (info >> 11u) & 3u;
     const auto decoded = DecodeColorFormat((info >> 2u) & 0x1fu, number, swap);
@@ -2561,6 +2597,7 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
     ColorTarget color{};
     color.slot = slot;
     const auto info = read(cx, 0x31c + stride);
+    color.fmaskCompression = (info & 0x4000u) != 0u;
     const auto number = (info >> 8u) & 7u;
     const auto swap = (info >> 11u) & 3u;
     APS5_LOG_OUT_DEBUG("Color %u info=0x%x number=%u swap=%u", slot, info, number, swap);
@@ -2679,7 +2716,6 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
     if (WordPacked(color.packing) && (info & 0x10000000u) != 0) throw std::runtime_error("AGC graphics: DCC-compressed " + std::string(PackedColorTargetName(color.packing)) + " color targets are unsupported");
     Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || (info & 0x00040000u) == 0, "truncating (ROUND_MODE) 10_11_11 unorm color targets are unsupported");
     Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 || (info & 0x00040000u) == 0, "truncating (ROUND_MODE) 4_4_4_4 unorm color targets are unsupported");
-    Require(color.packing != ShaderRecompiler::ColorExportPacking::Float11_11_10 || (info & 0x00040000u) != 0, "rounding (ROUND_MODE 0) 11_11_10 float color targets are unsupported");
     for (std::uint32_t word = 0; word < 2; ++word) {
         const auto clear = find(cx, 0x323 + word + stride);
         color.clearWords[word] = clear == cx.end() ? 0u : clear->second;
