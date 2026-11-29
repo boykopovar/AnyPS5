@@ -18,6 +18,7 @@
 #endif
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -126,7 +127,16 @@ double Presents(const std::string& line) {
 
 AllocationCounts LineCounts(const std::string& line, AllocationPool pool) {
     const auto object = PoolObject(line, "device_allocations", pool);
-    const auto read = [&](std::string_view key) { return static_cast<std::uint64_t>(Value(object, key)); };
+    const auto read = [&](std::string_view key) {
+        const auto at = object.find("\"" + std::string(key) + "\":");
+        Check(at != std::string::npos, "no " + std::string(key) + " in " + object);
+        const auto* first = object.data() + at + key.size() + 3;
+        const auto* last = object.data() + object.size();
+        std::uint64_t value = 0;
+        const auto [end, error] = std::from_chars(first, last, value);
+        Check(error == std::errc() && end != first && end != last && (*end == ',' || *end == '}'), std::string(key) + " is not an unsigned integer in " + object);
+        return value;
+    };
     return {read("allocations"), read("allocated_bytes"), read("frees"), read("freed_bytes")};
 }
 
@@ -406,6 +416,7 @@ int Staging() {
     const auto shadows = Delta(before, AllocationPool::StagingShadow);
     Check(shadows.allocations >= StoreCodes.size(), "a run that staged the written buffers of four builds made fewer than four staging shadows: " + Describe(shadows));
     Check(shadows.allocatedBytes == shadows.allocations * BufferBytes && shadows.freedBytes == shadows.frees * BufferBytes, "staging shadows of the 256-byte written buffers were not counted at their size: " + Describe(shadows));
+    Check(shadows.frees != 0, "no staging shadow of the run was released inside the window: " + Describe(shadows));
     Check(shadows.frees <= shadows.allocations, "more staging shadows were freed than made: " + Describe(shadows));
     const auto beforeRefusal = PerformanceTrace::AllocationTotals();
     const auto refusals = Graphics::StagingShadowsRefused();
@@ -438,8 +449,8 @@ int Staging() {
 
 int Interval() {
     const auto directory = TraceDirectory();
-    const auto start = Clock::now();
     PerformanceTrace::Present(1, 1, nullptr);
+    auto opened = Clock::now();
     Check(PerformanceTrace::Recording(), "the first present did not open the interval");
     {
         Graphics::ReferenceStorage store(64 * KiB);
@@ -447,9 +458,10 @@ int Interval() {
         store.Return(store.Copy(Pattern(16 * KiB), now), now);
         Check(store.ReleaseIdle(now + Graphics::ReferenceStorage::IdleLimit + std::chrono::seconds(1)) == 16 * KiB, "the idle reference was not released");
     }
-    std::this_thread::sleep_until(start + std::chrono::milliseconds(1100));
+    std::this_thread::sleep_until(opened + std::chrono::milliseconds(1100));
     PerformanceTrace::Present(1, 1, nullptr);
-    std::this_thread::sleep_until(start + std::chrono::milliseconds(2200));
+    opened = Clock::now();
+    std::this_thread::sleep_until(opened + std::chrono::milliseconds(1100));
     PerformanceTrace::Present(1, 1, nullptr);
     PerformanceTrace::StopOutput();
     const auto lines = SummaryLines(directory, "\"interval_start_s\"", 2);

@@ -36,17 +36,29 @@ INTERVAL_IDENTITY_KEYS = (*INTERVAL_IDENTITY_STRINGS, *OPTIONAL_INTEGERS, "dirty
 ALLOCATION_POOLS = ("buffer_pool", "reference_storage", "staging_shadow", "host_import")
 ALLOCATION_FIELDS = ("allocations", "allocated_bytes", "frees", "freed_bytes")
 MIB = 1024 * 1024
+COUNTER_MAX = 2 ** 64 - 1
+
+
+def allocation_maps(record, field):
+    if field not in record:
+        return None
+    pools = record[field]
+    if not isinstance(pools, dict) or any(not isinstance(name, str) or not isinstance(counts, dict) for name, counts in pools.items()):
+        raise ValueError(f"{field} must map pool names to objects")
+    return pools
 
 
 def validate_device_allocations(record):
-    pools = record.get("device_allocations")
-    if pools is None:
-        return
-    if not isinstance(pools, dict) or any(not isinstance(name, str) or not isinstance(counts, dict) for name, counts in pools.items()):
-        raise ValueError("device_allocations must map pool names to objects")
-    for name, counts in pools.items():
-        if any(type(counts.get(field)) is not int or counts[field] < 0 for field in ALLOCATION_FIELDS):
-            raise ValueError(f"device_allocations.{name} must have non-negative integer {', '.join(ALLOCATION_FIELDS)}")
+    pools = allocation_maps(record, "device_allocations")
+    for name, counts in (pools or {}).items():
+        if any(type(counts.get(field)) is not int or not 0 <= counts[field] <= COUNTER_MAX for field in ALLOCATION_FIELDS):
+            raise ValueError(f"device_allocations.{name} must have {', '.join(ALLOCATION_FIELDS)} as integers from 0 to {COUNTER_MAX}")
+    rates = allocation_maps(record, "device_allocations_per_present")
+    for name, counts in (rates or {}).items():
+        for field in ALLOCATION_FIELDS:
+            if field not in counts:
+                raise ValueError(f"device_allocations_per_present.{name} has no {field}")
+            interval_number(counts[field], f"device_allocations_per_present.{name}.{field}")
 
 
 def allocation_pools(records):

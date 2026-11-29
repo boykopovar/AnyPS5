@@ -9,4 +9,8 @@ if(BUILD_TESTING AND WIN32 AND TARGET agc_driver_device_allocations_summary_test
     set_tests_properties(agc_driver_device_allocations_summary_interval PROPERTIES ENVIRONMENT "APS5_TRACE_SUMMARY_EVERY=1")
     set_property(TEST ${agcDeviceAllocationsTests} APPEND PROPERTY ENVIRONMENT_MODIFICATION
         "APS5_TRACE_SECONDS=unset:" "APS5_TRACE_TRIGGER_FILE=unset:" "APS5_TRACE_BENCH=unset:" "APS5_TRACE_EVENTS=unset:" "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    set_property(TEST agc_driver_device_allocations_summary_window agc_driver_device_allocations_summary_staging APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_TRACE_SUMMARY_EVERY=unset:")
+    set_property(TEST agc_driver_device_allocations_summary_interval APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_TRACE_FRAMES=unset:")
+    set_property(TEST agc_driver_device_allocations_summary APPEND PROPERTY ENVIRONMENT_MODIFICATION
+        "APS5_TRACE_FRAMES=unset:" "APS5_TRACE_SECONDS=unset:" "APS5_TRACE_TRIGGER_FILE=unset:" "APS5_TRACE_SUMMARY_EVERY=unset:" "APS5_TRACE_BENCH=unset:")
 endif()

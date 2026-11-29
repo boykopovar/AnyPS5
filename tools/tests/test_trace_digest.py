@@ -1954,6 +1954,27 @@ class DeviceAllocationDigestTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(result.stdout, "")
 
+    def test_null_out_of_range_and_bad_rate_allocations_are_rejected(self):
+        rate = allocation_counts(0.5, 1024.0, 0.25, 0.0)
+        cases = [
+            ({"device_allocations": None}, r"device_allocations must map pool names to objects"),
+            ({"device_allocations": {"buffer_pool": allocation_counts(0, 2 ** 64, 0, 0)}}, r"device_allocations\.buffer_pool .*18446744073709551615"),
+            ({"device_allocations": {"buffer_pool": allocation_counts(0, 10 ** 400, 0, 0)}}, r"device_allocations\.buffer_pool"),
+            ({"device_allocations_per_present": None}, r"device_allocations_per_present must map pool names to objects"),
+            ({"device_allocations_per_present": {"host_import": dict(rate, frees="bad")}}, r"device_allocations_per_present\.host_import\.frees"),
+            ({"device_allocations_per_present": {"host_import": dict(rate, frees=-0.5)}}, r"device_allocations_per_present\.host_import\.frees"),
+            ({"device_allocations_per_present": {"host_import": dict(rate, frees=float("inf"))}}, r"device_allocations_per_present\.host_import\.frees"),
+            ({"device_allocations_per_present": {"host_import": {key: value for key, value in rate.items() if key != "freed_bytes"}}}, r"device_allocations_per_present\.host_import has no freed_bytes"),
+        ]
+        for changes, message in cases:
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(ValueError, message):
+                    trace_digest.validate_interval(interval_line(0, 1, 20, 1, **changes))
+        largest = allocation_counts(0, 2 ** 64 - 1, 0, 0)
+        trace_digest.validate_interval(interval_line(0, 1, 20, 1, device_allocations={"buffer_pool": largest}, device_allocations_per_present={"buffer_pool": rate}))
+        text = trace_digest.markdown_intervals(trace_digest.digest_intervals([interval_line(0, 1, 20, 1, device_allocations={"buffer_pool": largest})]))
+        self.assertIn("| 1 | 0 / 0 (17592186044416.0 / 0.0 MiB) |", text)
+
     def test_command_line_rejects_bad_device_allocations_without_a_traceback(self):
         self.path.write_text(json.dumps(interval_line(0, 1, 20, 1, device_allocations={"buffer_pool": allocation_counts(-1, 0, 0, 0)})) + "\n", encoding="utf-8")
         result = subprocess.run([sys.executable, trace_digest.__file__, str(self.path)], capture_output=True, text=True, encoding="utf-8", timeout=20)
