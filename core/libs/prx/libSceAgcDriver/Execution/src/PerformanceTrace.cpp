@@ -74,13 +74,27 @@ std::optional<Clock::duration> processCpu() {
 #endif
 }
 
+#ifdef _WIN32
+struct HandleCloser {
+    void operator()(HANDLE handle) const {
+        ::CloseHandle(handle);
+    }
+};
+#endif
+
 class ThreadCpu {
 public:
+    ThreadCpu() = default;
+    ThreadCpu(const ThreadCpu&) = delete;
+    ThreadCpu& operator=(const ThreadCpu&) = delete;
+    ThreadCpu(ThreadCpu&&) noexcept = default;
+    ThreadCpu& operator=(ThreadCpu&&) noexcept = default;
+
     static ThreadCpu Current() {
         ThreadCpu clock;
 #ifdef _WIN32
-        clock.handle = ::OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, ::GetCurrentThreadId());
-        if (clock.handle == nullptr) throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "OpenThread");
+        clock.handle.reset(::OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, ::GetCurrentThreadId()));
+        if (!clock.handle) throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "OpenThread");
         clock.bound = *clock.Read();
 #endif
         return clock;
@@ -92,7 +106,7 @@ public:
         FILETIME exited{};
         FILETIME kernel{};
         FILETIME user{};
-        if (!::GetThreadTimes(handle, &created, &exited, &kernel, &user))
+        if (!::GetThreadTimes(handle.get(), &created, &exited, &kernel, &user))
             throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "GetThreadTimes");
         return cpuTime(kernel, user);
 #else
@@ -106,7 +120,7 @@ public:
 
 private:
 #ifdef _WIN32
-    HANDLE handle = nullptr;
+    std::unique_ptr<void, HandleCloser> handle;
 #endif
     Clock::duration bound{};
 };
@@ -323,7 +337,7 @@ void PerformanceTrace::BindThread(const char* name, std::size_t capacity) {
     std::lock_guard lock(state.mutex);
     local = bound.get();
     state.threads.push_back(std::move(bound));
-    state.threadCpu.push_back(clock);
+    state.threadCpu.push_back(std::move(clock));
 }
 
 TraceThread* PerformanceTrace::bindNamed() {
@@ -334,7 +348,7 @@ TraceThread* PerformanceTrace::bindNamed() {
     std::lock_guard lock(state.mutex);
     local = bound.get();
     state.threads.push_back(std::move(bound));
-    state.threadCpu.push_back(clock);
+    state.threadCpu.push_back(std::move(clock));
     return local;
 }
 

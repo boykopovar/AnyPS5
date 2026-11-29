@@ -365,6 +365,7 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
         window_end = interval_number(window["ms"], "window.ms") * 1000.0
         if not math.isfinite(window_end):
             raise ValueError("window.ms is too large to convert to microseconds")
+        validate_cpu(summary)
     frames = trace.frames(window_end)
     span_us = frames[-1][2] - frames[0][1] if frames else 0.0
     count = max(len(frames), 1)
