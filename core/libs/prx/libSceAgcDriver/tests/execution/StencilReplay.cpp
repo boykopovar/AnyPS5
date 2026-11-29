@@ -618,7 +618,15 @@ int main() {
                 0xf800180fu, 0x07070707u, 0xbf810000u
             };
             alignas(256) const std::array<std::uint32_t, 4> record{3u, 1u, 0u, 0u};
-            Draw(*device, PlainPixelCode, plain, replace(0xeeu));
+            auto halfDepth = Vertices;
+            for (auto& vertex : halfDepth) vertex[2] = 0.5f;
+            auto probeDepth = Vertices;
+            for (auto& vertex : probeDepth) vertex[2] = 0.625f;
+            Draw(*device, PlainPixelCode, plain, replace(0xeeu), 3u, 1u, false, [](AgcDriver::Graphics::State& state) {
+                state.depthTest = true;
+                state.depthWrite = true;
+                state.depthCompare = VK_COMPARE_OP_ALWAYS;
+            }, {}, halfDepth);
             const auto singleDraws = LastDraws;
             Draw(*device, fullscreen, 0x45u, replace(), 0u, 0u, false, [](AgcDriver::Graphics::State& state) {
                 state.depthTest = true;
@@ -631,6 +639,12 @@ int main() {
             });
             Check(even, "an indirect fullscreen triangle with depth, kill and an unbounded operation-value export");
             Require(LastDraws == singleDraws + (bitPasses ? 9u : 255u), "an indirect unbounded replace export recorded " + std::to_string(LastDraws + 1u - singleDraws) + " passes");
+            Draw(*device, PlainPixelCode, plain, VkStencilOpState{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xffu, 0u, 0u}, 3u, 1u, false, [](AgcDriver::Graphics::State& state) {
+                state.depthTest = true;
+                state.depthWrite = false;
+                state.depthCompare = VK_COMPARE_OP_LESS;
+            }, {}, probeDepth);
+            Check(even, "an indirect fullscreen triangle writes its exported depth where it is kept");
             Draw(*device, PlainPixelCode, plain, equal(4u));
             Check([](std::uint32_t x, std::uint32_t) { return x == 4u; }, "each kept column replaces its own operation value");
             Draw(*device, PlainPixelCode, plain, equal(0xeeu));
