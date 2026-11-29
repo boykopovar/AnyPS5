@@ -566,6 +566,7 @@ int main() {
                 draw.indirect->vertexConstant = 1u;
             }, indexedVertices);
             Check(all, "a single-reference indexed indirect draw");
+            Require(LastTrace.size() == 1u && LastTrace[0].indexed && LastTrace[0].first == 3u && LastTrace[0].count == 3u && LastTrace[0].instances == 1u, "a single-reference indexed indirect draw recorded " + std::to_string(LastTrace.size()) + " commands, the first from index " + std::to_string(LastTrace.empty() ? 0u : LastTrace[0].first) + " with " + std::to_string(LastTrace.empty() ? 0u : LastTrace[0].count) + " indices");
             Draw(*device, PlainPixelCode, plain, equal(0x5au));
             Check(all, "indexed records past the bound index count are skipped and longer ones clamped");
         }
