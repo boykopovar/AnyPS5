@@ -7034,15 +7034,15 @@ namespace {
 
 void noteVariantSurface(const GuestTextureResource& chosen, std::span<const std::uint32_t> representatives, std::span<const std::size_t> elementTextures, std::uint32_t representative) {
     const auto address = chosen.baseAddress;
-    std::size_t members = 1;
-    for (std::size_t element = 0; element < representatives.size() && element < elementTextures.size(); ++element) {
-        if (representatives[element] == representative && elementTextures[element] == elementTextures[representative]) ++members;
-    }
     static std::mutex mutex;
     static std::unordered_set<std::uint64_t> seen;
     {
         std::lock_guard lock(mutex);
         if (seen.size() >= 4096u || !seen.insert(address).second) return;
+    }
+    std::size_t members = 1;
+    for (std::size_t element = 0; element < representatives.size() && element < elementTextures.size(); ++element) {
+        if (representatives[element] == representative && elementTextures[element] == elementTextures[representative]) ++members;
     }
     TextureCounts().variantSurfaces.fetch_add(1, std::memory_order_relaxed);
     std::fprintf(stderr, "[textures] surface 0x%llx has %zu dynamic-resolution variants in one image table; they share the %ux%u texture\n", static_cast<unsigned long long>(address), members, chosen.width, chosen.height);
