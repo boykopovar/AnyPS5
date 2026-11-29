@@ -351,6 +351,7 @@ struct LateReader {
     std::uint64_t end = 0;
     std::atomic<bool> started{false};
     std::atomic<bool> checking{false};
+    std::atomic<bool> heldAcrossEnd{false};
     std::atomic<bool> flushDone{false};
     std::atomic<bool> done{false};
     std::atomic<bool> restPending{true};
@@ -365,6 +366,7 @@ void HoldCheckUntilFlushEnds(std::uint64_t, std::size_t) {
     if (!onLateReader) return;
     auto& reader = *lateReader;
     if (reader.checking.exchange(true, std::memory_order_acq_rel)) return;
+    reader.heldAcrossEnd.store(!reader.flushDone.load(std::memory_order_acquire), std::memory_order_release);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (!reader.flushDone.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::microseconds(200));
 }
@@ -412,7 +414,7 @@ void ReadAsPieceStoreEndsStoresRest(bool indexWithoutImage, std::atomic<std::uin
     reader.thread.join();
     AgcDriver::Graphics::StorageTexture::SetFlushingCheckHookForTest(nullptr);
     lateReader = nullptr;
-    Require(reader.checking.load(std::memory_order_acquire), "the read never checked for a flush in progress while the first piece was stored");
+    Require(reader.checking.load(std::memory_order_acquire) && reader.heldAcrossEnd.load(std::memory_order_acquire), "the read never checked for a flush in progress while the first piece was stored");
     Require(!reader.restPending.load(std::memory_order_acquire), indexWithoutImage ? "a read that found the registry clear while the first piece was stored left the rest of the image pending" : "a read that listed no image while the first piece was stored left the rest of the image pending");
     Require(reader.sawStored.load(std::memory_order_acquire), "a read made while the first piece was stored read the rest of the image without its results");
     Require(Contains(reader.begin, reader.end), "the rest of the large image never reached guest memory");
