@@ -74,10 +74,12 @@ void StopsAtAZeroWordCount() {
 
 void FormatsTheDetails() {
     const auto shape = AgcDriver::DescribeSpirvShape(TwoFunctions().words);
-    const auto atUse = AgcDriver::ComputePipelineBuildDetails(0x1064a9b000ull, false, shape);
+    const auto atUse = AgcDriver::ComputePipelineBuildDetails(0x1064a9b000ull, AgcDriver::ComputeBuildOrigin::AtUse, shape);
     Require(atUse == "program 0x1064a9b000, at use; " + Describe(shape), "a build at use was described as \"" + atUse + "\"");
-    const auto ahead = AgcDriver::ComputePipelineBuildDetails(0x1064a9b000ull, true, shape);
+    const auto ahead = AgcDriver::ComputePipelineBuildDetails(0x1064a9b000ull, AgcDriver::ComputeBuildOrigin::Ahead, shape);
     Require(ahead == "program 0x1064a9b000, ahead; " + Describe(shape), "a build ahead was described as \"" + ahead + "\"");
+    const auto replayed = AgcDriver::ComputePipelineBuildDetails(0, AgcDriver::ComputeBuildOrigin::JournalReplay, shape);
+    Require(replayed == "program 0x0, journal replay; " + Describe(shape), "a journal replay build was described as \"" + replayed + "\"");
 }
 
 }
