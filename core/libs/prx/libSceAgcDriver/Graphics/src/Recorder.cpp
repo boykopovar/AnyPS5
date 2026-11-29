@@ -1445,28 +1445,27 @@ Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(co
 }
 
 Recorder::~Recorder() {
+    tearingDown = true;
     if (!deviceLost) {
         try {
             Sync();
         } catch (const std::exception& error) {
             std::fprintf(stderr, "[gpu] recorder teardown: %s\n", error.what());
+        } catch (...) {
+            std::fprintf(stderr, "[gpu] recorder teardown: the sync failed with a non-standard exception\n");
         }
     }
-    if (open != nullptr) discard(std::move(open));
-    bool lossReported = false;
-    while (!inFlight.empty()) {
+    for (bool lossReported = false;;) {
+        if (open != nullptr) discard(std::move(open));
+        if (inFlight.empty()) break;
         const auto provedThrough = submissions;
-        const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
+        const auto idle = noteLoss(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device));
         if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
             std::fprintf(stderr, "[gpu] recorder teardown: %zu batches are still in flight and the device idle failed (Vulkan result %d)\n", inFlight.size(), static_cast<int>(idle));
             std::terminate();
         }
-        if (idle == VK_ERROR_DEVICE_LOST) deviceLost = true;
         if (deviceLost && !std::exchange(lossReported, true)) std::fprintf(stderr, "[gpu] recorder teardown: the device is lost, %zu batches in flight are released without their completions\n", inFlight.size());
-        while (!inFlight.empty() && inFlight.front()->serial <= provedThrough) {
-            if (deviceLost) inFlight.front()->completions.clear();
-            finish(false, 4);
-        }
+        while (!inFlight.empty() && inFlight.front()->serial <= provedThrough) finish(false, 4);
     }
     ForgetHtileMasks_nid_no_patch(id);
     progressWatcher.reset();
@@ -2978,7 +2977,7 @@ std::uint64_t Recorder::SamplesTotal() {
     std::memcpy(&total, sampleCounter->Bytes().data(), sizeof(total));
     for (const auto& segment : pendingSamples) {
         std::uint64_t samples = 0;
-        Check(context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, segment.handle, segment.slot, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults occlusion");
+        Check(noteLoss(context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, segment.handle, segment.slot, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)), "vkGetQueryPoolResults occlusion");
         total += samples;
     }
     pendingSamples.clear();
@@ -3628,7 +3627,7 @@ void Recorder::readSamples(Batch& batch) {
     };
     for (const auto pool : batch.endedSamples) read(pool);
     read(batch.samples);
-    if (result != VK_SUCCESS) {
+    if (noteLoss(result) != VK_SUCCESS) {
         std::fprintf(stderr, "[gpu] the occlusion samples of a finished batch were lost: vkGetQueryPoolResults returned %d\n", static_cast<int>(result));
         return;
     }
@@ -3638,7 +3637,7 @@ void Recorder::readSamples(Batch& batch) {
 void Recorder::readGpuTiming(Batch& batch) {
     if (batch.queries == VK_NULL_HANDLE || batch.timedKeys.empty()) return;
     std::vector<std::uint64_t> stamps(batch.timedKeys.size() * 2);
-    const auto result = context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, batch.queries, 0, static_cast<std::uint32_t>(stamps.size()), stamps.size() * sizeof(std::uint64_t), stamps.data(), sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT);
+    const auto result = noteLoss(context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, batch.queries, 0, static_cast<std::uint32_t>(stamps.size()), stamps.size() * sizeof(std::uint64_t), stamps.data(), sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT));
     if (result != VK_SUCCESS) return;
     const auto period = context.limits.timestampPeriod;
     if (!GpuTimingEnabled()) {
@@ -4471,7 +4470,7 @@ bool Recorder::signaled(const Batch& batch) const {
 
 std::uint64_t Recorder::readTimeline() const {
     std::uint64_t value = 0;
-    if (function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR")(context.device, timeline, &value) == VK_SUCCESS && value > reachedSerial) reachedSerial = value;
+    if (noteLoss(function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR")(context.device, timeline, &value)) == VK_SUCCESS && value > reachedSerial) reachedSerial = value;
     return reachedSerial;
 }
 
@@ -5083,8 +5082,7 @@ void Recorder::Submit() {
     const auto submitStart = std::chrono::steady_clock::now();
     batch->submitStarted.store(true, std::memory_order_release);
     const auto result = function(queueSubmit, "vkQueueSubmit")(context.queue, 1, &submission, batch->fence);
-    if (result == VK_ERROR_DEVICE_LOST) {
-        deviceLost = true;
+    if (noteLoss(result) == VK_ERROR_DEVICE_LOST) {
         const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
         if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
     }
@@ -5174,7 +5172,7 @@ void Recorder::WaitSerial(std::uint64_t serial) {
         unlockedWaits.fetch_add(1, std::memory_order_relaxed);
         unlockedWaitedUs.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
     }
-    Check(result, "vkWaitSemaphoresKHR recorder");
+    Check(noteLoss(result), "vkWaitSemaphoresKHR recorder");
 }
 
 bool Recorder::WaitSerialFor(std::uint64_t serial, std::uint64_t timeoutNanos) {
@@ -5187,7 +5185,7 @@ bool Recorder::WaitSerialFor(std::uint64_t serial, std::uint64_t timeoutNanos) {
     wait.pValues = &serial;
     const auto result = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR")(context.device, &wait, timeoutNanos);
     if (result == VK_TIMEOUT) return false;
-    Check(result, "vkWaitSemaphoresKHR submission progress");
+    Check(noteLoss(result), "vkWaitSemaphoresKHR submission progress");
     return true;
 }
 
@@ -5461,7 +5459,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         Check(result, "vkWaitSemaphoresKHR recorder");
         return true;
     }
-    Check(result, "vkWaitSemaphoresKHR recorder");
+    Check(noteLoss(result), "vkWaitSemaphoresKHR recorder");
     // The completions up to the target, under the mutex again; the fences are signaled, so the
     // waits inside finish() return at once (charged to the same site entry). Another thread may
     // have finished some meanwhile.
@@ -5547,14 +5545,11 @@ VkResult Recorder::awaitBatch(Batch& batch, int source) {
         result = waitFences(context.device, 1, &batch.fence, VK_TRUE, 5'000'000'000ull);
     }
     if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
-        const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
-        if (idle == VK_ERROR_DEVICE_LOST) deviceLost = true;
-        Check(idle, "vkDeviceWaitIdle after recorder fence failure");
+        Check(noteLoss(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device)), "vkDeviceWaitIdle after recorder fence failure");
         std::fprintf(stderr, "[gpu] recorder batch wait failed (Vulkan result %d); a device idle proved the batch complete\n", static_cast<int>(result));
         return VK_SUCCESS;
     }
-    if (result == VK_ERROR_DEVICE_LOST) deviceLost = true;
-    return result;
+    return noteLoss(result);
 }
 
 void Recorder::finish(bool wait, int source, bool releaseNow) {
@@ -5599,7 +5594,7 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
         readSamples(*batch);
         try {
             readGpuTiming(*batch);
-            if (batch->serial != 0) {
+            if (batch->serial != 0 && !deviceLost) {
                 auto reads = FlipReadCheck() ? notedReads(*batch) : decltype(Completed::reads){};
                 std::lock_guard ringLock(completedMutex);
                 auto& entry = completed[batch->serial % completed.size()];
@@ -5625,6 +5620,7 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
             ~InCompletion() { HostThreadSlot<int, CompletionDepthSlot>::Set(completionDepth() - 1); }
         } inCompletion;
         for (auto& action : batch->completions) {
+            if (tearingDown && deviceLost) break;
             try {
                 try {
                     action();

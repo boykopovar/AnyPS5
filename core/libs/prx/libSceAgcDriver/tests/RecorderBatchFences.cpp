@@ -534,8 +534,11 @@ void FailedWait(Mode mode, VkResult result, VkResult idle = VK_SUCCESS) {
     ExpectNoLeaks(mode);
 }
 
-void TeardownAfterLoss(Mode mode, bool atSubmit) {
-    const std::string what = atSubmit ? "a teardown after a submit lost the device" : "a teardown whose wait lost the device";
+enum class Loss { Wait, Submit, SerialWait, Poll };
+
+void TeardownAfterLoss(Mode mode, Loss loss) {
+    if (loss == Loss::SerialWait && mode == Mode::NoTimeline) return;
+    const std::string what = loss == Loss::Submit ? "a teardown after a submit lost the device" : loss == Loss::SerialWait ? "a teardown after a serial wait lost the device" : loss == Loss::Poll ? "a teardown after a poll lost the device" : "a teardown whose wait lost the device";
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     std::array<unsigned, 2> completions{};
@@ -545,7 +548,7 @@ void TeardownAfterLoss(Mode mode, bool atSubmit) {
             recorder->OnComplete([&completions, index] { ++completions[index]; });
             Batch(*recorder, index);
         }
-        if (atSubmit) {
+        if (loss == Loss::Submit) {
             mock.submitResult = VK_ERROR_DEVICE_LOST;
             bool threw = false;
             try {
@@ -555,6 +558,20 @@ void TeardownAfterLoss(Mode mode, bool atSubmit) {
             }
             Expect(mode, threw, what + ": the lost submission did not report its failure");
             mock.submitResult = VK_SUCCESS;
+        } else if (loss == Loss::SerialWait) {
+            mock.waitResult = VK_ERROR_DEVICE_LOST;
+            bool threw = false;
+            try {
+                static_cast<void>(recorder->WaitSerialFor(1, 0));
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            Expect(mode, threw, what + ": the lost wait did not report its failure");
+            mock.waitResult = VK_SUCCESS;
+        } else if (loss == Loss::Poll) {
+            mock.pollResult = VK_ERROR_DEVICE_LOST;
+            Expect(mode, !recorder->Reap(), what + ": a reap retired batches whose completion could not be read");
+            mock.pollResult = VK_SUCCESS;
         } else {
             mock.waitResult = VK_ERROR_DEVICE_LOST;
         }
@@ -566,13 +583,41 @@ void TeardownAfterLoss(Mode mode, bool atSubmit) {
     ExpectNoLeaks(mode);
 }
 
+void TeardownLosingInCompletion(Mode mode) {
+    const std::string what = "a teardown whose completion lost the device";
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    std::array<unsigned, 3> completions{};
+    {
+        const auto recorder = Make(mode);
+        auto* self = recorder.get();
+        recorder->OnComplete([&completions, self] {
+            ++completions[0];
+            mock.submitResult = VK_ERROR_DEVICE_LOST;
+            Batch(*self, 4);
+        });
+        recorder->OnComplete([&completions] { ++completions[1]; });
+        Batch(*recorder, 0);
+        recorder->OnComplete([&completions] { ++completions[2]; });
+        Batch(*recorder, 1);
+    }
+    Expect(mode, completions[0] == 1 && completions[1] == 0 && completions[2] == 0, what + " ran the completions " + Count(completions[0]) + ", " + Count(completions[1]) + " and " + Count(completions[2]) + " times, not 1, 0 and 0");
+    ExpectNoLeaks(mode);
+}
+
 void TeardownWithUnsubmittedBatch(Mode mode) {
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     unsigned discarded = 0;
+    unsigned lateDiscarded = 0;
     unsigned completed = 0;
     {
         const auto recorder = Make(mode);
+        auto* self = recorder.get();
+        recorder->OnComplete([self, &lateDiscarded] {
+            self->OpenBatch();
+            self->OnDiscard([&lateDiscarded] { ++lateDiscarded; });
+        });
         Batch(*recorder, 0);
         recorder->OpenBatch();
         recorder->OnComplete([&completed] { ++completed; });
@@ -582,6 +627,7 @@ void TeardownWithUnsubmittedBatch(Mode mode) {
     }
     Expect(mode, discarded == 1, "a teardown whose sync failed before submitting the open batch ran its discard actions " + Count(discarded) + " times");
     Expect(mode, completed == 0, "a teardown whose sync failed before submitting the open batch ran its completion");
+    Expect(mode, lateDiscarded == 1, "a teardown discarded the batch a completion opened during its drain " + Count(lateDiscarded) + " times");
     ExpectNoLeaks(mode);
 }
 
@@ -701,8 +747,11 @@ int main() {
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_DEVICE_LOST);
-            TeardownAfterLoss(mode, false);
-            TeardownAfterLoss(mode, true);
+            TeardownAfterLoss(mode, Loss::Wait);
+            TeardownAfterLoss(mode, Loss::Submit);
+            TeardownAfterLoss(mode, Loss::SerialWait);
+            TeardownAfterLoss(mode, Loss::Poll);
+            TeardownLosingInCompletion(mode);
             TeardownWithUnsubmittedBatch(mode);
             FailedPoll(mode);
         }
