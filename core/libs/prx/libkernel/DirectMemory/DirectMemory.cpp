@@ -1057,6 +1057,20 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
             const auto phys = static_cast<std::uint64_t>(physStart);
             auto existing = g_directMappings.upper_bound(address);
             if (existing != g_directMappings.begin() && (--existing)->first <= address && existing->second.end >= address + len && existing->second.phys + (address - existing->first) == phys && existing->second.nativeProtection == nativeProtection) {
+#if defined(__linux__)
+                if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(address, len)) {
+                    std::lock_guard protectionLock(g_protectionLock);
+                    const auto next = g_protections.upper_bound(address);
+                    if (next != g_protections.begin()) {
+                        const auto& current = std::prev(next)->second;
+                        if (current.end >= address + len && LinuxProtFromSce(current.prot) == nativeProtection) {
+                            ValidatePhysicalRange(phys, len);
+                            RequireNotReleasing(phys, len);
+                            return;
+                        }
+                    }
+                }
+#endif
                 AddMapping(address, len, phys, nativeProtection, false);
                 return;
             }
