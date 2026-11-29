@@ -302,9 +302,9 @@ void ReadDuringIdlePieceStoresRest(bool throughHook, std::atomic<std::uint32_t>&
         std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
         hold.Release();
         Require(Pending(reader.begin, reader.end), "the large image has no pending results");
-        AgcDriver::Graphics::StorageTexture::SetFlushingHookForTest(&StartReaderInsidePiece);
+        AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(&StartReaderInsidePiece);
         finished = AgcDriver::Graphics::StorageTexture::FlushAllPendingUntil("idle", AgcDriver::GuestMemory::YieldToGpuMutexWaiters([] { return false; }));
-        AgcDriver::Graphics::StorageTexture::SetFlushingHookForTest(nullptr);
+        AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(nullptr);
     }
     Require(reader.started.load(std::memory_order_acquire), "the idle store of the large image never flushed a piece");
     reader.thread.join();
