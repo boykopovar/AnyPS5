@@ -181,6 +181,31 @@ static void CheckWriteFlushErrno(const std::string& base) {
             [](FileStream* s) { char b = 'F'; return fwrite_nid_postfix(&b, 1, 1, s) == 1; },
             'F'
         },
+        {
+            [](FileStream* s) { return fprintf_nid_postfix(s, "%s", "6") == -1; },
+            [](FileStream* s) { return fprintf_nid_postfix(s, "%s", "G") == 1; },
+            'G'
+        },
+        {
+            [](FileStream* s) { return fprintf_nid_postfix(s, "%.0f", 7.0) == -1; },
+            [](FileStream* s) { return fprintf_nid_postfix(s, "%.0f", 8.0) == 1; },
+            '8'
+        },
+        {
+            [](FileStream* s) { return fprintf_s_nid_postfix(s, "%s", "9") == -1; },
+            [](FileStream* s) { return fprintf_s_nid_postfix(s, "%s", "I") == 1; },
+            'I'
+        },
+        {
+            [](FileStream* s) { return fwprintf_nid_postfix(s, u"%d", 1) == -1; },
+            [](FileStream* s) { return fwprintf_nid_postfix(s, u"J") == 1; },
+            'J'
+        },
+        {
+            [](FileStream* s) { return fwprintf_s_nid_postfix(s, u"%d", 2) == -1; },
+            [](FileStream* s) { return fwprintf_s_nid_postfix(s, u"K") == 1; },
+            'K'
+        },
     };
 
     for (const auto& testCase : writerCases) {
@@ -248,6 +273,41 @@ static void CheckWriteFlushErrno(const std::string& base) {
         Require(fflush_nid_postfix(&stream) == EOF);
         Require(errno == 35);
         Require(ferror_nid_postfix(&stream) != 0);
+        drainPipe();
+        Require(stream.Close() == 0);
+    }
+    {
+        fillPipe();
+        const int writeFd = ::dup(fds[1]);
+        Require(writeFd >= 0);
+        auto* native = ::fdopen(writeFd, "wb");
+        Require(native != nullptr);
+        char streamBuf[512];
+        Require(std::setvbuf(native, streamBuf, _IOFBF, sizeof(streamBuf)) == 0);
+        FileStream stream(native);
+        char payload[16] = "seek test";
+        Require(fwrite_nid_postfix(payload, 1, sizeof(payload), &stream) == sizeof(payload));
+        errno = 0;
+        Require(fseeko_nid_postfix(&stream, 0, SEEK_SET) == -1);
+        Require(errno == 35);
+        Require(ferror_nid_postfix(&stream) != 0);
+        drainPipe();
+        Require(stream.Close() == 0);
+    }
+    {
+        fillPipe();
+        const int writeFd = ::dup(fds[1]);
+        Require(writeFd >= 0);
+        auto* native = ::fdopen(writeFd, "wb");
+        Require(native != nullptr);
+        char streamBuf[512];
+        Require(std::setvbuf(native, streamBuf, _IOFBF, sizeof(streamBuf)) == 0);
+        FileStream stream(native);
+        char payload[16] = "rewind test";
+        Require(fwrite_nid_postfix(payload, 1, sizeof(payload), &stream) == sizeof(payload));
+        errno = 0;
+        rewind_nid_postfix(&stream);
+        Require(errno == 35);
         drainPipe();
         Require(stream.Close() == 0);
     }

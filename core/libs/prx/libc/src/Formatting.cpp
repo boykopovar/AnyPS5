@@ -19,6 +19,7 @@
 #include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/HostErrno.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/SonyCrt.hpp"
 
@@ -738,6 +739,15 @@ int APS5_VABI vasprintf_nid_postfix(char** destination, const char* format, VaLi
     }
 }
 
+static int WriteFormatted(const std::string& text, int count, std::FILE* native) {
+    const int previousError = errno;
+    errno = 0;
+    const bool written = std::fwrite(text.data(), 1, static_cast<size_t>(count), native) == static_cast<size_t>(count);
+    const int nativeError = errno;
+    errno = nativeError != 0 ? GuestErrnoFromHost_nid_no_patch(nativeError) : previousError;
+    return written ? count : -1;
+}
+
 int APS5_VABI vfprintf_nid_postfix(FileStream* stream, const char* format, VaList* args) {
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return -1; }
@@ -747,19 +757,21 @@ int APS5_VABI vfprintf_nid_postfix(FileStream* stream, const char* format, VaLis
 #ifdef _WIN32
     std::string buffer;
     const int count = LibcDetail::FormatWindows(nullptr, 0, format, args, &buffer);
-    const int result = std::fwrite(buffer.data(), 1, static_cast<size_t>(count), native) ==
-        static_cast<size_t>(count) ? count : -1;
+    const int result = WriteFormatted(buffer, count, native);
 #else
     if (RequiresGuestFormatting(format)) {
         std::string buffer;
         const int count = LibcDetail::FormatWindows(nullptr, 0, format, args, &buffer);
-        const int result = std::fwrite(buffer.data(), 1, static_cast<size_t>(count), native) == static_cast<size_t>(count) ? count : -1;
+        const int result = WriteFormatted(buffer, count, native);
         stream->SyncStatus();
         return result;
     }
     std::va_list copy;
     va_copy(copy, *reinterpret_cast<std::va_list*>(args));
+    const int previousError = errno;
+    errno = 0;
     const int result = std::vfprintf(native, format, copy);
+    errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError;
     va_end(copy);
 #endif
     stream->SyncStatus();
@@ -1053,7 +1065,7 @@ static int WriteSecure(FileStream* stream, const char* format, const void* args)
     } catch (const LibcDetail::FormatConstraintViolation&) {
         return -1;
     }
-    const int result = std::fwrite(text.data(), 1, static_cast<size_t>(count), native) == static_cast<size_t>(count) ? count : -1;
+    const int result = WriteFormatted(text, count, native);
     stream->SyncStatus();
     return result;
 }
