@@ -1445,22 +1445,26 @@ Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(co
 }
 
 Recorder::~Recorder() {
-    try {
-        Sync();
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "[gpu] recorder teardown: %s\n", error.what());
+    if (!deviceLost) {
+        try {
+            Sync();
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[gpu] recorder teardown: %s\n", error.what());
+        }
     }
-    bool lost = false;
-    if (!inFlight.empty()) {
+    if (open != nullptr) discard(std::move(open));
+    bool lossReported = false;
+    while (!inFlight.empty()) {
+        const auto provedThrough = submissions;
         const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
         if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
             std::fprintf(stderr, "[gpu] recorder teardown: %zu batches are still in flight and the device idle failed (Vulkan result %d)\n", inFlight.size(), static_cast<int>(idle));
             std::terminate();
         }
-        lost = idle == VK_ERROR_DEVICE_LOST;
-        if (lost) std::fprintf(stderr, "[gpu] recorder teardown: the device is lost, %zu batches in flight are released without their completions\n", inFlight.size());
-        while (!inFlight.empty()) {
-            if (lost) inFlight.front()->completions.clear();
+        if (idle == VK_ERROR_DEVICE_LOST) deviceLost = true;
+        if (deviceLost && !std::exchange(lossReported, true)) std::fprintf(stderr, "[gpu] recorder teardown: the device is lost, %zu batches in flight are released without their completions\n", inFlight.size());
+        while (!inFlight.empty() && inFlight.front()->serial <= provedThrough) {
+            if (deviceLost) inFlight.front()->completions.clear();
             finish(false, 4);
         }
     }
@@ -1511,11 +1515,14 @@ Recorder::~Recorder() {
     if (boundChangedCopyLayout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, boundChangedCopyLayout, nullptr);
     if (boundChangedCopySetLayout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, boundChangedCopySetLayout, nullptr);
     if (sampleCounterState > 0) {
-        if (lost) pendingSamples.clear();
-        try {
-            samplesPassed.store(SamplesTotal(), std::memory_order_release);
-        } catch (const std::exception& error) {
-            std::fprintf(stderr, "[gpu] recorder teardown: the pending occlusion samples were lost: %s\n", error.what());
+        if (deviceLost) {
+            std::fprintf(stderr, "[gpu] recorder teardown: the device is lost, the occlusion sample total is not published\n");
+        } else {
+            try {
+                samplesPassed.store(SamplesTotal(), std::memory_order_release);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "[gpu] recorder teardown: the pending occlusion samples were lost: %s\n", error.what());
+            }
         }
         if (samplePools != nullptr) std::static_pointer_cast<SamplePoolCache>(samplePools)->close();
         if (segmentPools != nullptr) std::static_pointer_cast<SamplePoolCache>(segmentPools)->close();
@@ -5077,6 +5084,7 @@ void Recorder::Submit() {
     batch->submitStarted.store(true, std::memory_order_release);
     const auto result = function(queueSubmit, "vkQueueSubmit")(context.queue, 1, &submission, batch->fence);
     if (result == VK_ERROR_DEVICE_LOST) {
+        deviceLost = true;
         const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
         if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
     }
@@ -5540,10 +5548,12 @@ VkResult Recorder::awaitBatch(Batch& batch, int source) {
     }
     if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
         const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
+        if (idle == VK_ERROR_DEVICE_LOST) deviceLost = true;
         Check(idle, "vkDeviceWaitIdle after recorder fence failure");
         std::fprintf(stderr, "[gpu] recorder batch wait failed (Vulkan result %d); a device idle proved the batch complete\n", static_cast<int>(result));
         return VK_SUCCESS;
     }
+    if (result == VK_ERROR_DEVICE_LOST) deviceLost = true;
     return result;
 }
 
@@ -5585,22 +5595,24 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
     batch->nextFinishing = finishing;
     finishing = batch.get();
     if (result != VK_SUCCESS) Check(result, fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder");
-    readSamples(*batch);
-    try {
-        readGpuTiming(*batch);
-        if (batch->serial != 0) {
-            auto reads = FlipReadCheck() ? notedReads(*batch) : decltype(Completed::reads){};
-            std::lock_guard ringLock(completedMutex);
-            auto& entry = completed[batch->serial % completed.size()];
-            entry.serial = batch->serial;
-            entry.gpuStartNs = batch->gpuStartNs;
-            entry.gpuEndNs = batch->gpuEndNs;
-            entry.submittedAt = batch->submittedAt;
-            entry.fenceSeenAt = std::chrono::steady_clock::now();
-            entry.readGeneration = batch->readGeneration;
-            entry.reads = std::move(reads);
+    if (!deviceLost) {
+        readSamples(*batch);
+        try {
+            readGpuTiming(*batch);
+            if (batch->serial != 0) {
+                auto reads = FlipReadCheck() ? notedReads(*batch) : decltype(Completed::reads){};
+                std::lock_guard ringLock(completedMutex);
+                auto& entry = completed[batch->serial % completed.size()];
+                entry.serial = batch->serial;
+                entry.gpuStartNs = batch->gpuStartNs;
+                entry.gpuEndNs = batch->gpuEndNs;
+                entry.submittedAt = batch->submittedAt;
+                entry.fenceSeenAt = std::chrono::steady_clock::now();
+                entry.readGeneration = batch->readGeneration;
+                entry.reads = std::move(reads);
+            }
+        } catch (...) {
         }
-    } catch (...) {
     }
     // Completions store GPU results to guest memory; a failing one is reported, the rest still run.
     // Timed (APS5_PROFILE_DRAW) with the release of the kept objects: both run under whichever hold

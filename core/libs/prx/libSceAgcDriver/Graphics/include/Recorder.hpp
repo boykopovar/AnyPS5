@@ -1116,6 +1116,7 @@ private:
     VkSemaphore timeline = VK_NULL_HANDLE;
     bool fenceless = false;
     mutable std::uint64_t reachedSerial = 0;
+    bool deviceLost = false;
     VkSemaphore submitHold = VK_NULL_HANDLE;
     std::uint64_t submitHoldValue = 0;
     std::uint64_t heldSerial = 0;
