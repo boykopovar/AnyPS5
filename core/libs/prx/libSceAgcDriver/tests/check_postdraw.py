@@ -17,11 +17,12 @@ def check_color(executable, directory, arm, env):
     arm.touch()
     first = directory / "capture.arm.draw-1.txt"
     first.write_text("existing report")
-    env["APS5_POST_DRAW_COUNT"] = "2"
+    env["APS5_POST_DRAW_COUNT"] = "3"
+    env["APS5_POST_DRAW_RGB_ORDINAL"] = "2"
     run_fixture(executable, directory, env)
     assert first.read_text() == "existing report"
     second = directory / "capture.arm.draw-2.txt"
-    assert set(directory.glob("capture.arm.draw-*.txt")) == {first, second}
+    assert set(directory.glob("capture.arm.draw-*.txt")) == {first, second, directory / "capture.arm.draw-3.txt"}
     lines = second.read_text().splitlines()
     header = next(i for i, line in enumerate(lines) if line.startswith("storageFormat=37 grid=16x16 "))
     grid = [[bytes.fromhex(token) for token in line.split()] for line in lines[header + 1:]]
@@ -29,6 +30,16 @@ def check_color(executable, directory, arm, env):
     assert all(len(texel) == 16 and texel[4:] == bytes(12) for row in grid for texel in row)
     assert grid[0][0][:4] == bytes((16, 24, 40, 255))
     assert grid[2][0][:4] == bytes((200, 104, 60, 255))
+    ppm = second.with_suffix(".ppm")
+    assert set(directory.glob("*.ppm")) == {ppm}
+    header, extent, limit, rgb = ppm.read_bytes().split(b"\n", 3)
+    assert (header, extent, limit) == (b"P6", b"192 128", b"255")
+    assert len(rgb) == 192 * 128 * 3
+    for y, row in enumerate(grid):
+        for x, texel in enumerate(row):
+            px, py = (2 * x + 1) * 192 // 32, (2 * y + 1) * 128 // 32
+            offset = 3 * (py * 192 + px)
+            assert rgb[offset:offset + 3] == texel[:3], (px, py)
 
 
 def command_fields(lines, prefix, names):
@@ -83,7 +94,8 @@ def main():
     with TemporaryDirectory() as temp:
         directory = Path(temp)
         arm = directory / "capture.arm"
-        env = dict(os.environ, APS5_POST_DRAW_ARM=str(arm))
+        env = {key: value for key, value in os.environ.items() if not key.startswith("APS5_POST_DRAW_")}
+        env["APS5_POST_DRAW_ARM"] = str(arm)
         if args.case == "color":
             check_color(args.executable.resolve(), directory, arm, env)
         else:

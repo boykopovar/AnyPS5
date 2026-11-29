@@ -2751,19 +2751,20 @@ const std::string& postDrawArm() {
     return path;
 }
 
+unsigned postDrawOrdinal(const char* value, unsigned fallback) {
+    if (!value) return fallback;
+    unsigned ordinal = 0;
+    const char* end = value + std::strlen(value);
+    const auto parsed = std::from_chars(value, end, ordinal);
+    return parsed.ec == std::errc{} && parsed.ptr == end && ordinal <= 32 ? ordinal : 0u;
+}
+
 unsigned reservePostDraw(const State& state, const Pm4::DrawParameters& draw) {
     const auto& arm = postDrawArm();
     if (arm.empty()) return 0;
     static const bool meshIndirectOnly = std::getenv("APS5_POST_DRAW_MESH_INDIRECT_ONLY") != nullptr;
     if (meshIndirectOnly && (!state.stages.mesh || !draw.indirect)) return 0;
-    static const unsigned budget = [] {
-        unsigned count = 0;
-        const char* value = std::getenv("APS5_POST_DRAW_COUNT");
-        if (!value) return 1u;
-        const auto end = value + std::strlen(value);
-        const auto parsed = std::from_chars(value, end, count);
-        return parsed.ec == std::errc{} && parsed.ptr == end && count <= 32 ? count : 0u;
-    }();
+    static const unsigned budget = postDrawOrdinal(std::getenv("APS5_POST_DRAW_COUNT"), 1u);
     static std::atomic<unsigned> taken{0};
     unsigned index = taken.load(std::memory_order_relaxed);
     if (index >= budget) return 0;
@@ -3618,7 +3619,8 @@ void capturePostDraw(const Context& context, const State& state, const Pm4::Draw
     if (targets.empty()) return;
     const auto ordinal = probe.ordinal;
     if (!ordinal) return;
-    const auto filename = postDrawArm() + ".draw-" + std::to_string(ordinal) + ".txt";
+    const auto stem = postDrawArm() + ".draw-" + std::to_string(ordinal);
+    const auto filename = stem + ".txt";
     std::unique_ptr<std::FILE, decltype(&std::fclose)> output(std::fopen(filename.c_str(), "wx"), std::fclose);
     if (!output) {
         std::fprintf(stderr, "[post-draw] could not create %s\n", filename.c_str());
@@ -3693,7 +3695,7 @@ void capturePostDraw(const Context& context, const State& state, const Pm4::Draw
         if (!synced && context.recorder) context.recorder->Sync();
         synced = true;
         constexpr unsigned grid = 16, stride = 16;
-        std::array<VkBufferImageCopy, grid * grid> regions{};
+        std::array<VkBufferImageCopy, grid * grid + 1> regions{};
         const auto width = std::min(grid, color.extent.width);
         const auto height = std::min(grid, color.extent.height);
         if (!width || !height) continue;
@@ -3709,20 +3711,50 @@ void capturePostDraw(const Context& context, const State& state, const Pm4::Draw
                 region.imageExtent = {1, 1, 1};
             }
         }
-        Buffer host(context, width * height * stride, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        std::ranges::fill(host.Bytes(), std::byte{});
+        static const unsigned rgbOrdinal = postDrawOrdinal(std::getenv("APS5_POST_DRAW_RGB_ORDINAL"), 0u);
+        const auto format = texture ? texture->ImageFormat() : color.format;
+        const auto pixels = std::uint64_t(color.extent.width) * color.extent.height;
+        const bool fullRgb = ordinal == rgbOrdinal && color.slot == 0 && pixels <= 16u * 1024u * 1024u &&
+            (format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB);
+        auto regionCount = width * height;
+        const auto gridBytes = regionCount * stride;
+        if (fullRgb) {
+            auto& image = regions[regionCount++];
+            image.bufferOffset = gridBytes;
+            image.imageSubresource = regions.front().imageSubresource;
+            image.imageOffset.z = regions.front().imageOffset.z;
+            image.imageExtent = {color.extent.width, color.extent.height, 1};
+        }
+        Buffer host(context, gridBytes + (fullRgb ? pixels * 4 : 0), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        std::ranges::fill(host.Bytes().first(gridBytes), std::byte{});
         CommandBatch batch(context);
         const auto commands = batch.Handle();
         memoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                       VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         context.Resolved(&DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(
             commands, texture ? texture->Image() : temporary->Image(),
-            texture ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, host.Handle(), width * height, regions.data());
+            texture ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, host.Handle(), regionCount, regions.data());
         memoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         batch.SubmitAndWait();
-        std::fprintf(file, "storageFormat=%u grid=%ux%u raw little-endian texels padded to 16 bytes\n",
-                     unsigned(texture ? texture->ImageFormat() : color.format), width, height);
+        if (fullRgb) {
+            const auto path = stem + ".ppm";
+            std::unique_ptr<std::FILE, decltype(&std::fclose)> image(std::fopen(path.c_str(), "wbx"), std::fclose);
+            if (image) {
+                bool written = std::fprintf(image.get(), "P6\n%u %u\n255\n", color.extent.width, color.extent.height) > 0;
+                std::vector<std::byte> row(std::size_t(color.extent.width) * 3);
+                const auto* rgba = host.Bytes().data() + gridBytes;
+                for (unsigned y = 0; written && y < color.extent.height; ++y) {
+                    for (unsigned x = 0; x < color.extent.width; ++x, rgba += 4)
+                        std::memcpy(row.data() + 3 * x, rgba, 3);
+                    written = std::fwrite(row.data(), 1, row.size(), image.get()) == row.size();
+                }
+                if (std::fclose(image.release()) != 0 || !written) std::fputs("could not write the complete RGB image\n", file);
+            } else {
+                std::fputs("could not create the RGB image\n", file);
+            }
+        }
+        std::fprintf(file, "storageFormat=%u grid=%ux%u raw little-endian texels padded to 16 bytes\n", unsigned(format), width, height);
         for (unsigned y = 0; y < height; ++y) {
             for (unsigned x = 0; x < width; ++x) {
                 for (unsigned b = 0; b < stride; ++b)
