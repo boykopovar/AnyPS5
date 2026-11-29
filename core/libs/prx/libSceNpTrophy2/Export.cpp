@@ -103,7 +103,7 @@ int readAndValidateCommId(const void* npCommId, char* uriBuf, char (&commStr)[13
     if (!copyInPreservingErrno(&id, npCommId, sizeof(id))) {
         return kErrInvalidArgument;
     }
-    if (isEmptyNpCommId(id)) {
+    if (isEmptyNpCommId(id) || id.num > 99) {
         return kErrInvalidArgument;
     }
     formatNpCommId(id, commStr);
