@@ -14,6 +14,7 @@
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/System/include/UserContext.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include <pthread.h>
 #include <signal.h>
 #endif
 
@@ -292,6 +293,56 @@ static void ExceptionHandlerContextMoveDropsSuspendSafeMarker() {
     Require(scePthreadMutexDestroy(&waiter.mutex) == SCE_OK, "scePthreadMutexDestroy failed");
     Require(sceKernelRemoveExceptionHandler(GUEST_SIGUSR1) == SCE_OK, "sceKernelRemoveExceptionHandler failed");
 }
+
+static constexpr int GUEST_SIGINT = 2;
+static std::atomic<int> interrupts{0};
+
+static void APS5_VABI CountInterrupt(int) {
+    interrupts.fetch_add(1);
+}
+
+struct HostWorker {
+    std::atomic<std::uint64_t> progress{0};
+    std::atomic<bool> stop{false};
+    std::atomic<bool> started{false};
+    pthread_t host{};
+};
+
+static void* APS5_VABI SpinWithHostThread(void* opaque) {
+    auto* worker = static_cast<HostWorker*>(opaque);
+    worker->host = pthread_self();
+    worker->started.store(true);
+    while (!worker->stop.load()) worker->progress.fetch_add(1);
+    return FINISHED;
+}
+
+static void SuspendDefersHostSignalHandlers() {
+    GuestSigaction action{reinterpret_cast<std::uintptr_t>(&CountInterrupt), 0, {}};
+    GuestSigaction previous{};
+    Require(sigaction_nid_postfix(GUEST_SIGINT, &action, &previous) == 0, "installing a guest SIGINT handler failed");
+    HostWorker worker;
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, SpinWithHostThread, &worker, "sigint") == SCE_OK, "scePthreadCreate failed");
+    while (!worker.started.load()) std::this_thread::yield();
+    Require(scePthreadSuspend(thread) == SCE_OK, "scePthreadSuspend did not return SCE_OK");
+    const std::uint64_t stopped = worker.progress.load();
+    Require(pthread_kill(worker.host, SIGINT) == 0, "sending SIGINT to the suspended thread failed");
+    std::this_thread::sleep_for(STOPPED_WINDOW);
+    Require(interrupts.load() == 0, "a guest SIGINT handler ran on a thread suspended by scePthreadSuspend");
+    Require(worker.progress.load() == stopped, "a thread suspended by scePthreadSuspend kept running after a host SIGINT");
+    Require(scePthreadResume(thread) == SCE_OK, "scePthreadResume failed");
+    const auto deadline = std::chrono::steady_clock::now() + PROGRESS_LIMIT;
+    while (interrupts.load() == 0) {
+        Require(std::chrono::steady_clock::now() < deadline, "a SIGINT sent to a suspended thread was not delivered after scePthreadResume");
+        std::this_thread::yield();
+    }
+    Require(interrupts.load() == 1, "a SIGINT sent to a suspended thread was delivered more than once");
+    worker.stop.store(true);
+    void* result = nullptr;
+    Require(scePthreadJoin(thread, &result) == SCE_OK && result == FINISHED, "joining the SIGINT worker failed");
+    Require(sigaction_nid_postfix(GUEST_SIGINT, &previous, nullptr) == 0, "restoring the guest SIGINT disposition failed");
+}
+
 #endif
 
 static void SuspendErrorsThrow() {
@@ -354,6 +405,7 @@ int main() {
 #ifdef __linux__
     SuspendStopsThreadOfParkSignalBlockingCreator();
     ExceptionHandlerContextMoveDropsSuspendSafeMarker();
+    SuspendDefersHostSignalHandlers();
 #endif
     SuspendErrorsThrow();
     SuspendAllStopsEveryOtherThread();

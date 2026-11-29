@@ -1562,8 +1562,8 @@ void InstallParkSignal() {
         struct sigaction action{};
         action.sa_sigaction = ParkOnSignal;
         action.sa_flags = SA_SIGINFO | SA_RESTART;
-        sigemptyset(&action.sa_mask);
-        sigaddset(&action.sa_mask, SIGUSR1);
+        sigfillset(&action.sa_mask);
+        for (const int fault : {SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP}) sigdelset(&action.sa_mask, fault);
         if (sigaction(ParkSignal, &action, nullptr) != 0)
             throw std::system_error(errno, std::generic_category(), "pthread_suspend_np: cannot install the host signal handler");
         return true;
