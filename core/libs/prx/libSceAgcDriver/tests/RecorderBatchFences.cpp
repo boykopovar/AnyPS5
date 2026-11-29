@@ -1,8 +1,10 @@
+#include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -12,10 +14,19 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+
+namespace AgcDriver::Graphics {
+
+struct RecorderTestAccess {
+    static bool DeviceLost(const Recorder& recorder) { return recorder.deviceLost.load(); }
+};
+
+}
 
 using namespace AgcDriver::Graphics;
 
@@ -67,7 +78,14 @@ struct MockDevice {
     VkResult waitResult = VK_SUCCESS;
     VkResult pollResult = VK_SUCCESS;
     VkResult idleResult = VK_SUCCESS;
+    VkResult queueIdleResult = VK_SUCCESS;
+    VkResult watcherWaitResult = VK_TIMEOUT;
+    VkResult watcherCounterResult = VK_SUCCESS;
+    VkResult waiterResult = VK_TIMEOUT;
+    std::function<void()> beforeWaiterResult;
 };
+
+thread_local bool unlockedWaiter = false;
 
 MockDevice mock;
 std::mutex mockLock;
@@ -168,7 +186,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockGetSemaphoreCounterValue(VkDevice, VkSemaphor
     std::lock_guard lock(mockLock);
     if (!Owner()) {
         *value = mock.timelineValue;
-        return VK_SUCCESS;
+        return mock.watcherCounterResult;
     }
     ++mock.counterReads;
     if (mock.pollResult != VK_SUCCESS) return mock.pollResult;
@@ -177,7 +195,12 @@ VKAPI_ATTR VkResult VKAPI_CALL mockGetSemaphoreCounterValue(VkDevice, VkSemaphor
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mockWaitSemaphores(VkDevice, const VkSemaphoreWaitInfo* info, std::uint64_t) {
+    if (unlockedWaiter) {
+        if (mock.beforeWaiterResult) mock.beforeWaiterResult();
+        return mock.waiterResult;
+    }
     if (!Owner()) {
+        if (mock.watcherWaitResult != VK_TIMEOUT) return mock.watcherWaitResult;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return VK_TIMEOUT;
     }
@@ -220,6 +243,12 @@ VKAPI_ATTR VkResult VKAPI_CALL mockDeviceWaitIdle(VkDevice) {
     return mock.idleResult;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL mockQueueWaitIdle(VkQueue) {
+    return mock.queueIdleResult;
+}
+
+VKAPI_ATTR void VKAPI_CALL mockDestroyBuffer(VkDevice, VkBuffer, const VkAllocationCallbacks*) {}
+VKAPI_ATTR void VKAPI_CALL mockFreeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdUpdateBuffer(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, const void*) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, std::uint32_t, const VkMemoryBarrier*, std::uint32_t, const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdBeginQuery(VkCommandBuffer, VkQueryPool, std::uint32_t, VkQueryControlFlags) {}
@@ -247,6 +276,9 @@ PFN_vkVoidFunction VKAPI_CALL mockProc(VkDevice, const char* name) {
         {"vkEndCommandBuffer", reinterpret_cast<PFN_vkVoidFunction>(mockEndCommandBuffer)},
         {"vkQueueSubmit", reinterpret_cast<PFN_vkVoidFunction>(mockQueueSubmit)},
         {"vkDeviceWaitIdle", reinterpret_cast<PFN_vkVoidFunction>(mockDeviceWaitIdle)},
+        {"vkQueueWaitIdle", reinterpret_cast<PFN_vkVoidFunction>(mockQueueWaitIdle)},
+        {"vkDestroyBuffer", reinterpret_cast<PFN_vkVoidFunction>(mockDestroyBuffer)},
+        {"vkFreeMemory", reinterpret_cast<PFN_vkVoidFunction>(mockFreeMemory)},
         {"vkCmdUpdateBuffer", reinterpret_cast<PFN_vkVoidFunction>(mockCmdUpdateBuffer)},
         {"vkCmdPipelineBarrier", reinterpret_cast<PFN_vkVoidFunction>(mockCmdPipelineBarrier)},
         {"vkCmdBeginQuery", reinterpret_cast<PFN_vkVoidFunction>(mockCmdBeginQuery)},
@@ -486,15 +518,19 @@ void SubmitFailure(Mode mode) {
 void FailedWait(Mode mode, VkResult result, VkResult idle = VK_SUCCESS) {
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    std::array<unsigned, 2> completions{};
     {
         const auto recorder = Make(mode);
-        Batch(*recorder, 0);
-        Batch(*recorder, 1);
+        for (int index = 0; index < 2; ++index) {
+            recorder->OnComplete([&completions, index] { ++completions[index]; });
+            Batch(*recorder, index);
+        }
         mock.waitResult = result;
         mock.idleResult = idle;
         const bool lost = result == VK_ERROR_DEVICE_LOST;
         const bool proved = !lost && idle == VK_SUCCESS;
-        const std::string what = lost ? "a wait that lost the device" : proved ? "a failed wait that a device idle proved complete" : "a failed wait whose device idle failed";
+        const bool deviceLost = lost || idle == VK_ERROR_DEVICE_LOST;
+        const std::string what = lost ? "a wait that lost the device" : proved ? "a failed wait that a device idle proved complete" : idle == VK_ERROR_DEVICE_LOST ? "a failed wait whose device idle lost the device" : "a failed wait whose device idle failed";
         bool threw = false;
         bool named = false;
         try {
@@ -520,7 +556,236 @@ void FailedWait(Mode mode, VkResult result, VkResult idle = VK_SUCCESS) {
         mock.idleResult = VK_SUCCESS;
         recorder->Sync();
         Expect(mode, recorder->Idle(), what + ": a sync after it left batches in flight");
+        const unsigned first = lost ? 0 : 1;
+        Expect(mode, completions[0] == first && completions[1] == 1, what + ": the batches' completions ran " + Count(completions[0]) + " and " + Count(completions[1]) + " times, not " + Count(first) + " and 1");
+        std::size_t missing = 0;
+        const auto recorded = recorder->CompletedBatches(0, 2, missing).size();
+        Expect(mode, recorded == (deviceLost ? 0u : 2u), what + ": " + Count(recorded) + " batches were recorded as completed");
     }
+    ExpectNoLeaks(mode);
+}
+
+enum class Loss { Wait, Submit, SerialWait, Poll };
+
+void TeardownAfterLoss(Mode mode, Loss loss) {
+    if (loss == Loss::SerialWait && mode == Mode::NoTimeline) return;
+    const std::string what = loss == Loss::Submit ? "a teardown after a submit lost the device" : loss == Loss::SerialWait ? "a teardown after a serial wait lost the device" : loss == Loss::Poll ? "a teardown after a poll lost the device" : "a teardown whose wait lost the device";
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    std::array<unsigned, 2> completions{};
+    {
+        const auto recorder = Make(mode);
+        for (int index = 0; index < 2; ++index) {
+            recorder->OnComplete([&completions, index] { ++completions[index]; });
+            Batch(*recorder, index);
+        }
+        if (loss == Loss::Submit) {
+            mock.submitResult = VK_ERROR_DEVICE_LOST;
+            bool threw = false;
+            try {
+                Batch(*recorder, 2);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            Expect(mode, threw, what + ": the lost submission did not report its failure");
+            mock.submitResult = VK_SUCCESS;
+        } else if (loss == Loss::SerialWait) {
+            mock.waitResult = VK_ERROR_DEVICE_LOST;
+            bool threw = false;
+            try {
+                static_cast<void>(recorder->WaitSerialFor(1, 0));
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            Expect(mode, threw, what + ": the lost wait did not report its failure");
+            mock.waitResult = VK_SUCCESS;
+        } else if (loss == Loss::Poll) {
+            mock.pollResult = VK_ERROR_DEVICE_LOST;
+            Expect(mode, !recorder->Reap(), what + ": a reap retired batches whose completion could not be read");
+            mock.pollResult = VK_SUCCESS;
+        } else {
+            mock.waitResult = VK_ERROR_DEVICE_LOST;
+        }
+        mock.idleResult = VK_SUCCESS;
+        mock.idleWaits = 0;
+    }
+    Expect(mode, mock.idleWaits == 1, what + " settled the device " + Count(mock.idleWaits) + " times");
+    Expect(mode, completions[0] == 0 && completions[1] == 0, what + " ran the completions " + Count(completions[0]) + " and " + Count(completions[1]) + " times after the device reported success");
+    ExpectNoLeaks(mode);
+}
+
+bool LossSeen(const Recorder& recorder) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!AgcDriver::Graphics::RecorderTestAccess::DeviceLost(recorder)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+void TeardownAfterWatcherLoss(Mode mode, bool counter) {
+    if (mode == Mode::NoTimeline) return;
+    const std::string what = counter ? "a teardown after the progress watcher's counter read lost the device" : "a teardown after the progress watcher's wait lost the device";
+    Begin(mode);
+    mock.watcherWaitResult = counter ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+    mock.watcherCounterResult = counter ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    std::array<unsigned, 2> completions{};
+    {
+        const auto recorder = Make(mode);
+        for (int index = 0; index < 2; ++index) {
+            recorder->OnComplete([&completions, index] { ++completions[index]; });
+            Batch(*recorder, index);
+        }
+        Expect(mode, LossSeen(*recorder), what + ": the recorder did not take the loss");
+        mock.idleWaits = 0;
+    }
+    Expect(mode, mock.idleWaits == 1, what + " settled the device " + Count(mock.idleWaits) + " times");
+    Expect(mode, completions[0] == 0 && completions[1] == 0, what + " ran the completions " + Count(completions[0]) + " and " + Count(completions[1]) + " times");
+    ExpectNoLeaks(mode);
+}
+
+void TeardownAfterUnlockedWaitLoss(Mode mode) {
+    if (mode == Mode::NoTimeline) return;
+    const std::string what = "a teardown while a sync's unlocked wait lost the device";
+    Begin(mode);
+    auto& mutex = AgcDriver::GuestMemory::GpuMutex();
+    std::mutex gate;
+    std::condition_variable changed;
+    bool waiting = false;
+    bool relocked = false;
+    bool waitThrew = false;
+    std::array<unsigned, 2> completions{};
+    std::unique_lock gpu(mutex);
+    std::thread waiter;
+    {
+        const auto recorder = Make(mode);
+        for (int index = 0; index < 2; ++index) {
+            recorder->OnComplete([&completions, index] { ++completions[index]; });
+            Batch(*recorder, index);
+        }
+        mock.waiterResult = VK_ERROR_DEVICE_LOST;
+        mock.beforeWaiterResult = [&] {
+            std::unique_lock lock(gate);
+            waiting = true;
+            changed.notify_all();
+            changed.wait(lock, [&] { return relocked; });
+        };
+        auto* target = recorder.get();
+        waiter = std::thread([&mutex, &waitThrew, target] {
+            unlockedWaiter = true;
+            std::lock_guard hold(mutex);
+            try {
+                target->SyncThrough(Address(1), Length, true);
+            } catch (const std::exception&) {
+                waitThrew = true;
+            }
+        });
+        gpu.unlock();
+        bool entered = false;
+        {
+            std::unique_lock lock(gate);
+            entered = changed.wait_for(lock, std::chrono::seconds(10), [&] { return waiting; });
+        }
+        const auto release = [&] {
+            {
+                std::lock_guard lock(gate);
+                relocked = true;
+            }
+            changed.notify_all();
+        };
+        if (!entered) {
+            release();
+            waiter.join();
+        }
+        gpu.lock();
+        if (entered) release();
+        Expect(mode, entered, what + ": the sync did not wait without the GPU mutex");
+        Expect(mode, entered && LossSeen(*recorder), what + ": the recorder did not take the loss before the teardown");
+        mock.idleWaits = 0;
+    }
+    gpu.unlock();
+    if (waiter.joinable()) waiter.join();
+    Expect(mode, waitThrew, what + ": the sync did not report the loss");
+    Expect(mode, mock.idleWaits == 1, what + ": the teardown settled the device " + Count(mock.idleWaits) + " times");
+    Expect(mode, completions[0] == 0 && completions[1] == 0, what + ": the teardown ran the completions " + Count(completions[0]) + " and " + Count(completions[1]) + " times");
+    ExpectNoLeaks(mode);
+}
+
+void TeardownAfterDeferredDrainLoss(Mode mode) {
+    const std::string what = "a teardown after a deferred destruction drain lost the device";
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    std::array<unsigned, 2> completions{};
+    auto context = mockContext();
+    context.deviceProc = DeferDestructionToIdle(context.device, mockProc);
+    {
+        const auto recorder = std::make_unique<Recorder>(context, mode != Mode::NoTimeline);
+        SetBatchFences(false);
+        for (int index = 0; index < 2; ++index) {
+            recorder->OnComplete([&completions, index] { ++completions[index]; });
+            Batch(*recorder, index);
+        }
+        const auto destroyBuffer = context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer");
+        for (std::uintptr_t index = 0; index < 512; ++index) destroyBuffer(context.device, reinterpret_cast<VkBuffer>(mock.next++), nullptr);
+        mock.queueIdleResult = VK_ERROR_DEVICE_LOST;
+        Batch(*recorder, 2);
+        mock.queueIdleResult = VK_SUCCESS;
+        Expect(mode, DeferredObjects(context.device) == 0, what + ": the deferred objects were not drained");
+        Expect(mode, AgcDriver::Graphics::RecorderTestAccess::DeviceLost(*recorder), what + ": the recorder did not take the loss");
+        mock.idleWaits = 0;
+    }
+    DestroyDeferredObjects(context.device);
+    Expect(mode, mock.idleWaits == 1, what + " settled the device " + Count(mock.idleWaits) + " times");
+    Expect(mode, completions[0] == 0 && completions[1] == 0, what + " ran the completions " + Count(completions[0]) + " and " + Count(completions[1]) + " times");
+    ExpectNoLeaks(mode);
+}
+
+void TeardownLosingInCompletion(Mode mode) {
+    const std::string what = "a teardown whose completion lost the device";
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    std::array<unsigned, 3> completions{};
+    {
+        const auto recorder = Make(mode);
+        auto* self = recorder.get();
+        recorder->OnComplete([&completions, self] {
+            ++completions[0];
+            mock.submitResult = VK_ERROR_DEVICE_LOST;
+            Batch(*self, 4);
+        });
+        recorder->OnComplete([&completions] { ++completions[1]; });
+        Batch(*recorder, 0);
+        recorder->OnComplete([&completions] { ++completions[2]; });
+        Batch(*recorder, 1);
+    }
+    Expect(mode, completions[0] == 1 && completions[1] == 0 && completions[2] == 0, what + " ran the completions " + Count(completions[0]) + ", " + Count(completions[1]) + " and " + Count(completions[2]) + " times, not 1, 0 and 0");
+    ExpectNoLeaks(mode);
+}
+
+void TeardownWithUnsubmittedBatch(Mode mode) {
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    unsigned discarded = 0;
+    unsigned lateDiscarded = 0;
+    unsigned completed = 0;
+    {
+        const auto recorder = Make(mode);
+        auto* self = recorder.get();
+        recorder->OnComplete([self, &lateDiscarded] {
+            self->OpenBatch();
+            self->OnDiscard([&lateDiscarded] { ++lateDiscarded; });
+        });
+        Batch(*recorder, 0);
+        recorder->OpenBatch();
+        recorder->OnComplete([&completed] { ++completed; });
+        recorder->OnDiscard([&discarded] { ++discarded; });
+        recorder->DeferDispatchBarrier(1, {}, {});
+        recorder->AfterRun([](Recorder&) { throw std::runtime_error("injected failure after a dispatch run"); });
+    }
+    Expect(mode, discarded == 1, "a teardown whose sync failed before submitting the open batch ran its discard actions " + Count(discarded) + " times");
+    Expect(mode, completed == 0, "a teardown whose sync failed before submitting the open batch ran its completion");
+    Expect(mode, lateDiscarded == 1, "a teardown discarded the batch a completion opened during its drain " + Count(lateDiscarded) + " times");
     ExpectNoLeaks(mode);
 }
 
@@ -639,6 +904,17 @@ int main() {
             FailedWait(mode, VK_ERROR_DEVICE_LOST);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY);
+            FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_DEVICE_LOST);
+            TeardownAfterLoss(mode, Loss::Wait);
+            TeardownAfterLoss(mode, Loss::Submit);
+            TeardownAfterLoss(mode, Loss::SerialWait);
+            TeardownAfterLoss(mode, Loss::Poll);
+            TeardownLosingInCompletion(mode);
+            TeardownAfterWatcherLoss(mode, false);
+            TeardownAfterWatcherLoss(mode, true);
+            TeardownAfterUnlockedWaitLoss(mode);
+            TeardownAfterDeferredDrainLoss(mode);
+            TeardownWithUnsubmittedBatch(mode);
             FailedPoll(mode);
         }
         TimelineCreationFails();

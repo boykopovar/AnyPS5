@@ -304,7 +304,10 @@ bool ExerciseUpload(const Fixture& fixture) {
         }
         const bool reached = failViewAt.exchange(0) <= 0;
         Balanced(fixture, before, std::string(name) + ", failing view " + std::to_string(failAt));
-        if (!reached) break;
+        if (!reached) {
+            if (threw) Fail(std::string(name) + ", failing view " + std::to_string(failAt) + ": the upload threw although no view creation failed");
+            break;
+        }
         ++views;
         if (!threw) Fail(std::string(name) + ", failing view " + std::to_string(failAt) + ": the failure was not reported");
     }
@@ -326,7 +329,10 @@ bool ExerciseUpload(const Fixture& fixture) {
             failed = !AllocationFailurePending_nid_no_patch();
             StopAllocationFailures_nid_no_patch();
         }
-        if (!failed) break;
+        if (!failed) {
+            if (threw) Fail(std::string(name) + ", failing allocation " + std::to_string(failAfter) + ": the upload threw although no allocation failed");
+            break;
+        }
         ++cases;
         const auto at = std::string(name) + ", failing allocation " + std::to_string(failAfter);
         if (!threw) Fail(at + ": the upload did not report the failure");
