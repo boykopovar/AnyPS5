@@ -4,6 +4,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel/File/include/File.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <array>
 #include <atomic>
@@ -33,6 +34,11 @@ static void Require(bool value, int line) {
     }
 }
 #define Check(value) Require((value), __LINE__)
+
+static void WaitAio(std::int32_t id) {
+    std::int32_t state = 0;
+    Check(sceKernelAioWaitRequest(id, &state, nullptr) == 0 && (state == 3 || state == 0x10003));
+}
 
 static void DeleteAio(std::int32_t id) {
     std::int32_t removed = -1;
@@ -81,6 +87,7 @@ static void CheckBadPositionedDescriptors() {
                 std::int32_t id = 0;
                 Check((write ? sceKernelAioSubmitWriteCommands(&request, 1, 1, &id)
                              : sceKernelAioSubmitReadCommands(&request, 1, 1, &id)) == 0);
+                WaitAio(id);
                 Check(result.state == 3 && result.return_value == SCE_KERNEL_ERROR_EBADF);
                 std::int32_t removed = -1;
                 Check(sceKernelAioDeleteRequest(id, &removed) == 0);
@@ -120,8 +127,9 @@ static void CheckCompletionWrites() {
         std::int32_t ids[2]{-7, -7};
         GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(NoticeCompletionWrite);
         const int submitted = submit(requests, 2, 1, ids);
-        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
         Check(submitted == 0);
+        for (const auto id : ids) if (id > 0) WaitAio(id);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
         for (std::size_t index = 0; index < 2; ++index) {
             Check(g_completionResults[index].return_value == 1 && g_completionResults[index].state == 3);
             Check(g_completionWrites[index] == 1);
@@ -134,8 +142,9 @@ static void CheckCompletionWrites() {
         ids[0] = ids[1] = -7;
         GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(NoticeCompletionWrite);
         const int failedTransfers = submit(requests, 2, 1, ids);
-        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
         Check(failedTransfers == 0);
+        for (const auto id : ids) if (id > 0) WaitAio(id);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
         for (std::size_t index = 0; index < 2; ++index) {
             Check(g_completionResults[index].return_value == SCE_KERNEL_ERROR_EBADF && g_completionResults[index].state == 3);
             Check(g_completionWrites[index] == 1);
@@ -166,7 +175,7 @@ static void CheckCompletionWrites() {
             {1, 1, &second, static_cast<KernelAioResult*>(readOnly), fd}};
         std::int32_t ids[2]{-7, -7};
         Check(submit(requests, 2, 1, ids) == SCE_KERNEL_ERROR_EFAULT);
-        Check(completed.return_value == 1 && completed.state == 3 && second == 'z');
+        Check(completed.return_value == -7 && completed.state == 7 && second == 'z');
         Check(ids[0] == -7 && ids[1] == -7);
     }
     UnmapReadOnlyPage(readOnly);
@@ -177,6 +186,7 @@ static void CheckCompletionWrites() {
     KernelAioRwRequest request{0, 0, nullptr, &result, fd};
     std::int32_t id = -7;
     Check(sceKernelAioSubmitReadCommands(&request, 1, 1, &id) == 0 && id > 0);
+    WaitAio(id);
     DeleteAio(id);
     Check(sceKernelClose(fd) == 0 && std::filesystem::remove(file));
 }
@@ -319,8 +329,10 @@ int main(int argc, char** argv) {
     Check(sceKernelAioSubmitReadCommands(requests, 1, 1, &pollFirstId) == 0);
     std::int32_t pollFirst = 0;
     std::int32_t cancelFirst = 0;
-    Check(sceKernelAioCancelRequest(pollFirstId, &cancelFirst) == 0 && cancelFirst == 3);
-    Check(sceKernelAioPollRequest(pollFirstId, &pollFirst) == 0 && pollFirst == 3);
+    do {
+        Check(sceKernelAioPollRequest(pollFirstId, &pollFirst) == 0);
+    } while (pollFirst == 2);
+    Check(pollFirst == 3);
     Check(sceKernelAioPollRequest(pollFirstId, &pollFirst) == 0 && pollFirst == 0x10003);
     Check(sceKernelAioCancelRequest(pollFirstId, &cancelFirst) == 0 && cancelFirst == 3);
     Check(sceKernelAioDeleteRequest(pollFirstId, &cancelFirst) == 0 && cancelFirst == 0);
@@ -398,11 +410,11 @@ int main(int argc, char** argv) {
     std::int32_t batchReadIds[2] = {0, 0};
     Check(sceKernelAioSubmitReadCommandsMultiple(batchReads, 2, 1, batchReadIds) == 0);
     Check(batchReadIds[0] > 0 && batchReadIds[1] > 0 && batchReadIds[0] != batchReadIds[1]);
-    Check(batchReadSuccessResult.state == 3 && batchReadSuccessResult.return_value == 4);
-    Check(batchReadErrorResult.state == 3 && batchReadErrorResult.return_value == SCE_KERNEL_ERROR_EINVAL);
     std::int32_t batchReadStates[2] = {0, 0};
     Check(sceKernelAioWaitRequests(batchReadIds, 2, batchReadStates, 1, nullptr) == 0);
     Check(batchReadStates[0] == 3 && batchReadStates[1] == 3);
+    Check(batchReadSuccessResult.state == 3 && batchReadSuccessResult.return_value == 4);
+    Check(batchReadErrorResult.state == 3 && batchReadErrorResult.return_value == SCE_KERNEL_ERROR_EINVAL);
     std::array<char, 4> batchWriteData = {'A', 'B', 'C', 'D'};
     KernelAioResult batchWriteSuccessResult{-1, 0};
     KernelAioResult batchWriteErrorResult{-1, 0};
@@ -413,11 +425,11 @@ int main(int argc, char** argv) {
     std::int32_t batchWriteIds[2] = {0, 0};
     Check(sceKernelAioSubmitWriteCommandsMultiple(batchWrites, 2, 1, batchWriteIds) == 0);
     Check(batchWriteIds[0] > 0 && batchWriteIds[1] > 0 && batchWriteIds[0] != batchWriteIds[1]);
-    Check(batchWriteSuccessResult.state == 3 && batchWriteSuccessResult.return_value == 4);
-    Check(batchWriteErrorResult.state == 3 && batchWriteErrorResult.return_value == SCE_KERNEL_ERROR_EINVAL);
     std::int32_t batchWriteStates[2] = {0, 0};
     Check(sceKernelAioWaitRequests(batchWriteIds, 2, batchWriteStates, 1, nullptr) == 0);
     Check(batchWriteStates[0] == 3 && batchWriteStates[1] == 3);
+    Check(batchWriteSuccessResult.state == 3 && batchWriteSuccessResult.return_value == 4);
+    Check(batchWriteErrorResult.state == 3 && batchWriteErrorResult.return_value == SCE_KERNEL_ERROR_EINVAL);
     std::array<char, 4> patch = {'W', 'X', 'Y', 'Z'};
     KernelAioResult patchResult{-1, 0};
     KernelAioResult badResult{-1, 0};
@@ -429,11 +441,11 @@ int main(int argc, char** argv) {
     Check(sceKernelAioSubmitWriteCommandsMultiple(writeBatch, 2, 1, writeIds) == 0);
     Check(sceKernelLseek(batchFd, 0, 1) == 2);
     Check(writeIds[0] > 0 && writeIds[1] > 0 && writeIds[0] != writeIds[1]);
-    Check(patchResult.state == 3 && patchResult.return_value == 4);
-    Check(badResult.state == 3 && badResult.return_value == SCE_KERNEL_ERROR_EBADF);
     std::int32_t writeStates[2] = {0, 0};
     Check(sceKernelAioWaitRequests(writeIds, 2, writeStates, 1, nullptr) == 0);
     Check(writeStates[0] == 3 && writeStates[1] == 3);
+    Check(patchResult.state == 3 && patchResult.return_value == 4);
+    Check(badResult.state == 3 && badResult.return_value == SCE_KERNEL_ERROR_EBADF);
     std::int32_t polledStates[2] = {0, 0};
     Check(sceKernelAioPollRequests(writeIds, 2, polledStates) == 0);
     Check(polledStates[0] == 0x10003 && polledStates[1] == 0x10003);
@@ -448,14 +460,13 @@ int main(int argc, char** argv) {
     std::int32_t readIds[2] = {0, 0};
     Check(sceKernelAioSubmitReadCommandsMultiple(readBatch, 2, 1, readIds) == 0);
     Check(readIds[0] > 0 && readIds[1] > 0 && readIds[0] != readIds[1]);
+    std::int32_t readStates[2] = {0, 0};
+    Check(sceKernelAioWaitRequests(readIds, 2, readStates, 1, nullptr) == 0);
+    Check(readStates[0] == 3 && readStates[1] == 3);
     Check(readBackResult.state == 3 && readBackResult.return_value == 4);
     Check(std::memcmp(readBack.data(), "WXYZ", 4) == 0);
     Check(tailResult.state == 3 && tailResult.return_value == 4);
     Check(std::memcmp(tail.data(), seed.data() + 60, 4) == 0);
-    std::int32_t readStates[2] = {0, 0};
-    std::uint32_t timeout = 1000;
-    Check(sceKernelAioWaitRequests(readIds, 2, readStates, 2, &timeout) == 0);
-    Check(readStates[0] == 3 && readStates[1] == 3);
     std::int32_t cancelled = 0;
     Check(sceKernelAioCancelRequest(readIds[0], &cancelled) == 0);
     Check(cancelled == 3);
@@ -542,12 +553,25 @@ int main(int argc, char** argv) {
     Check(sceKernelAioDeleteRequests(writeIds, 2, nullptr) == SCE_KERNEL_ERROR_EFAULT);
     const int faultFd = sceKernelOpen(file.string().c_str(), SCE_KERNEL_O_RDONLY, 0);
     Check(faultFd >= 0);
+    const int retained = RetainAioDescriptor_nid_no_patch(faultFd);
+    Check(retained >= 0 && retained != faultFd);
+    Check(close_nid_postfix(retained) == -1 && *__error_nid_postfix() == (SCE_KERNEL_ERROR_EBADF & 0xffff));
+    Check(dup_nid_postfix(retained) == -1 && *__error_nid_postfix() == (SCE_KERNEL_ERROR_EBADF & 0xffff));
+    Check(dup2_nid_postfix(faultFd, retained) == -1 && *__error_nid_postfix() == (SCE_KERNEL_ERROR_EBUSY & 0xffff));
+    ReleaseAioDescriptor_nid_no_patch(retained);
     std::array<char, 4> faultBuffer{};
     KernelAioResult faultResult{-1, 0};
     KernelAioRwRequest faultRequest{0, faultBuffer.size(), faultBuffer.data(), &faultResult, faultFd};
     const auto finished = [&] {
         std::int32_t requestId = 0;
-        Check(sceKernelAioSubmitReadCommands(&faultRequest, 1, 1, &requestId) == 0 && faultResult.state == 3);
+        Check(sceKernelAioSubmitReadCommands(&faultRequest, 1, 1, &requestId) == 0);
+        KernelAioResult fenceResult{-1, 0};
+        KernelAioRwRequest fence{0, 0, nullptr, &fenceResult, -1};
+        std::int32_t fenceId = 0;
+        Check(sceKernelAioSubmitReadCommands(&fence, 1, 1, &fenceId) == 0);
+        WaitAio(fenceId);
+        DeleteAio(fenceId);
+        Check(faultResult.state == 3);
         return requestId;
     };
     auto* unreadable = reinterpret_cast<std::int32_t*>(0x10);
@@ -639,8 +663,12 @@ int main(int argc, char** argv) {
                 KernelAioResult result{-1, 0};
                 KernelAioRwRequest request{offset, bytes.size(), bytes.data(), &result, sharedFd};
                 std::int32_t requestId = 0;
-                if (sceKernelAioSubmitReadCommands(&request, 1, 1, &requestId) != 0 || result.state != 3 ||
-                    result.return_value != 16 || std::memcmp(bytes.data(), sharedContents.data() + offset, 16) != 0) {
+                if (sceKernelAioSubmitReadCommands(&request, 1, 1, &requestId) != 0) {
+                    misread = true;
+                    return;
+                }
+                WaitAio(requestId);
+                if (result.state != 3 || result.return_value != 16 || std::memcmp(bytes.data(), sharedContents.data() + offset, 16) != 0) {
                     misread = true;
                 }
                 DeleteAio(requestId);

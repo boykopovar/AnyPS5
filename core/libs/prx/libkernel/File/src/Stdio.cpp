@@ -36,6 +36,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <unordered_set>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -969,6 +970,85 @@ static bool HasNonDirectoryPrefix(const std::filesystem::path& native) {
     return false;
 }
 
+namespace {
+struct DescriptorMutations {
+    std::mutex mutex;
+    std::unordered_set<int> aio;
+};
+
+DescriptorMutations& DescriptorMutationState() {
+    static auto* mutations = new DescriptorMutations;
+    return *mutations;
+}
+
+int CloseNativeDescriptor(int d) {
+#ifdef _WIN32
+    const auto positioned = File::LockPositionedTransfer(d);
+#endif
+    File::ForgetClosedDescriptor(d);
+#ifdef _WIN32
+    const int shared = File::CloseSharedMemoryDescriptor_nid_no_patch(d);
+    if (shared != -2) return shared;
+    return WithoutParameterHandler([d] { return ::_close(d); });
+#else
+    return ::close(d);
+#endif
+}
+
+int DuplicateNativeDescriptor(int d) {
+#ifdef _WIN32
+    const int duplicate = WithoutParameterHandler([d] { return ::_dup(d); });
+#else
+    const int duplicate = ::dup(d);
+#endif
+    if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
+    try {
+#ifdef _WIN32
+        File::DuplicateSharedMemoryDescriptor_nid_no_patch(d, duplicate);
+#endif
+        DuplicateKsemDescriptor(d, duplicate);
+        File::DuplicateDirectoryDescriptor(d, duplicate);
+        if (File::IsRandomDevice(d)) File::RememberRandomDevice(duplicate);
+        File::ShareDescriptor(d, duplicate);
+        DuplicateJitSharedMemory(d, duplicate);
+    } catch (...) {
+        EqueueDescriptorClosed(duplicate);
+        CloseNativeDescriptor(duplicate);
+        throw;
+    }
+    return duplicate;
+}
+
+int AioDescriptorReplacementError(const DescriptorMutations& mutations, int from, int to) {
+    if (mutations.aio.contains(from)) return GUEST_EBADF;
+    if (mutations.aio.contains(to)) return SCE_KERNEL_ERROR_EBUSY & 0xffff;
+    return 0;
+}
+}
+
+extern "C" int RetainAioDescriptor_nid_no_patch(int source) {
+    auto& mutations = DescriptorMutationState();
+    std::lock_guard replacement(mutations.mutex);
+    if (mutations.aio.contains(source) || IsKqueueDescriptor_nid_no_patch(source)) return PosixFailure(GUEST_EBADF);
+    const int retained = DuplicateNativeDescriptor(source);
+    if (retained < 0) return retained;
+    try {
+        mutations.aio.insert(retained);
+    } catch (...) {
+        EqueueDescriptorClosed(retained);
+        CloseNativeDescriptor(retained);
+        throw;
+    }
+    return retained;
+}
+
+extern "C" void ReleaseAioDescriptor_nid_no_patch(int descriptor) {
+    EqueueDescriptorClosed(descriptor);
+    auto& mutations = DescriptorMutationState();
+    std::lock_guard replacement(mutations.mutex);
+    if (mutations.aio.erase(descriptor) != 0) CloseNativeDescriptor(descriptor);
+}
+
 int File::DuplicateFrom(int fd, int start) {
 #ifdef _WIN32
     GuestResourceLimit openFileLimit{};
@@ -980,6 +1060,9 @@ int File::DuplicateFrom(int fd, int start) {
     for (const int descriptor : below) close_nid_postfix(descriptor);
     return duplicate < 0 ? PosixFailure(error) : duplicate;
 #else
+    auto& mutations = DescriptorMutationState();
+    std::lock_guard replacement(mutations.mutex);
+    if (mutations.aio.contains(fd)) return PosixFailure(GUEST_EBADF);
     const int duplicate = ::fcntl(fd, F_DUPFD, start);
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     DuplicateKsemDescriptor(fd, duplicate);
@@ -1109,17 +1192,10 @@ int APS5_VABI close_nid_postfix(int d) {
     }
     if (GuestSockets::IsOpen(d)) return GuestSockets::Close(d);
     EqueueDescriptorClosed(d);
-#ifdef _WIN32
-    const auto positioned = File::LockPositionedTransfer(d);
-#endif
-    File::ForgetClosedDescriptor(d);
-#ifdef _WIN32
-    const int shared = File::CloseSharedMemoryDescriptor_nid_no_patch(d);
-    if (shared != -2) return shared;
-    return WithoutParameterHandler([d] { return ::_close(d); });
-#else
-    return ::close(d);
-#endif
+    auto& mutations = DescriptorMutationState();
+    std::lock_guard replacement(mutations.mutex);
+    if (mutations.aio.contains(d)) return PosixFailure(GUEST_EBADF);
+    return CloseNativeDescriptor(d);
 }
 
 int APS5_VABI _close_nid_postfix(int descriptor) {
@@ -1153,19 +1229,10 @@ int APS5_VABI dup_nid_postfix(int d) {
     if (GuestSockets::IsOpen(d)) return GuestSockets::Duplicate(d);
     if (d < 0) return PosixFailure(GUEST_EBADF);
     if (IsKqueueDescriptor_nid_no_patch(d)) throw std::runtime_error(std::string(__func__) + ": duplicating a kqueue descriptor is not supported");
-#ifdef _WIN32
-    const int duplicate = WithoutParameterHandler([d] { return ::_dup(d); });
-    if (duplicate >= 0) File::DuplicateSharedMemoryDescriptor_nid_no_patch(d, duplicate);
-#else
-    const int duplicate = ::dup(d);
-#endif
-    if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
-    DuplicateKsemDescriptor(d, duplicate);
-    File::DuplicateDirectoryDescriptor(d, duplicate);
-    if (File::IsRandomDevice(d)) File::RememberRandomDevice(duplicate);
-    File::ShareDescriptor(d, duplicate);
-    DuplicateJitSharedMemory(d, duplicate);
-    return duplicate;
+    auto& mutations = DescriptorMutationState();
+    std::lock_guard replacement(mutations.mutex);
+    if (mutations.aio.contains(d)) return PosixFailure(GUEST_EBADF);
+    return DuplicateNativeDescriptor(d);
 }
 
 int APS5_VABI sceKernelRdup(int pid, int fd) {
@@ -1183,6 +1250,9 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     if (GuestSockets::IsOpen(from)) {
         if (from != to && to <= 2)
             throw std::runtime_error(std::string(__func__) + ": moving a guest socket onto standard descriptor " + std::to_string(to) + " is not supported");
+        auto& mutations = DescriptorMutationState();
+        std::lock_guard replacement(mutations.mutex);
+        if (const int error = AioDescriptorReplacementError(mutations, from, to)) return PosixFailure(error);
         if (GuestSockets::DuplicateTo(from, to) < 0) return -1;
         if (from == to) return to;
         File::ForgetRandomDevice(to);
@@ -1193,6 +1263,9 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
 #endif
         return to;
     }
+    auto& mutations = DescriptorMutationState();
+    std::lock_guard replacement(mutations.mutex);
+    if (const int error = AioDescriptorReplacementError(mutations, from, to)) return PosixFailure(error);
     const bool sourceIsRandom = File::IsRandomDevice(from);
     if (from != to && IsKqueueDescriptor_nid_no_patch(from)) throw std::runtime_error(std::string(__func__) + ": duplicating a kqueue descriptor is not supported");
 #ifdef _WIN32
