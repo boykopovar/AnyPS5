@@ -519,6 +519,11 @@ def declared_constants(commentless, prefixes=PREFIXES):
         start = end
         while start > 0 and (commentless[start - 1].isalnum() or commentless[start - 1] == "_"):
             start -= 1
+        before = start
+        while before > 0 and commentless[before - 1].isspace():
+            before -= 1
+        if commentless.endswith((".", "->", "::"), 0, before):
+            continue
         if start < end and (commentless[start].isascii() and (commentless[start].isalpha() or commentless[start] == "_")):
             found.setdefault(commentless[start:end], set()).add(match.group("name"))
     return found

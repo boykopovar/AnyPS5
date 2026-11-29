@@ -656,15 +656,28 @@ class EnvReferenceTests(unittest.TestCase):
                 self.assertIn("APS5_SPLIT_NAME", found)
 
     def test_a_local_array_with_a_long_extent_is_a_constant(self):
-        local = "static const char NAME[\n" + " " * 64 + "32] = \"APS5_LOCAL_NAME\";\n"
+        body = ("const char* pick() {\n    static const char NAME[\n" + " " * 64 + "32] = \"APS5_LOCAL_NAME\";\n"
+                "    return std::getenv(NAME);\n}\n")
         root = self.fixture()
-        (root / "core" / "Local.cpp").write_text(local + "const char* value = std::getenv(NAME);\n", encoding="utf-8")
+        (root / "core" / "Local.cpp").write_text(body, encoding="utf-8")
         self.assertIn("APS5_LOCAL_NAME", env_reference.reads([root / "core"]))
         root = self.fixture()
         (root / "core" / "Names.hpp").write_text('static const char NAME[] = "APS5_HEADER_NAME";\n', encoding="utf-8")
-        (root / "core" / "Other.cpp").write_text(
-            '#include "Names.hpp"\n' + local + "const char* value = std::getenv(NAME);\n", encoding="utf-8")
+        (root / "core" / "Other.cpp").write_text('#include "Names.hpp"\n' + body, encoding="utf-8")
         self.assertNotIn("APS5_HEADER_NAME", env_reference.reads([root / "core"]))
+
+    def test_a_member_array_assignment_is_not_a_constant(self):
+        for target in ("config.MODE[0]", "config->MODE[0]", "Config::MODE[0]"):
+            with self.subTest(target=target):
+                root = self.fixture()
+                (root / "core" / "Names.hpp").write_text('static const char MODE[] = "APS5_REAL_MODE";\n', encoding="utf-8")
+                (root / "core" / "Other.cpp").write_text(
+                    '#include "Names.hpp"\n'
+                    f'void set() {{ {target} = "APS5_OTHER_MODE"; }}\n'
+                    "const char* value = std::getenv(MODE);\n", encoding="utf-8")
+                found = env_reference.reads([root / "core"])
+                self.assertIn("APS5_REAL_MODE", found)
+                self.assertNotIn("APS5_OTHER_MODE", found)
 
     def test_a_commented_out_declaration_is_not_a_constant(self):
         root = self.fixture()
