@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +37,10 @@ public:
     static std::uint64_t PostponedSaves();
     static bool AffordsSave(std::uint64_t available, std::uint64_t held, std::uint64_t reserve, std::uint64_t putOffInARow);
     static std::optional<std::uint64_t> ParseSetting(std::string_view text, unsigned shift);
+    void NoteComputeCreate(std::chrono::steady_clock::duration elapsed);
+    bool BackgroundCheckpointActive();
+    void WaitForBackgroundCheckpoint();
+    void SetForegroundPrebuildPending(bool pending);
 
     friend struct PipelineCacheTestAccess;
 
@@ -60,6 +65,8 @@ private:
     std::optional<FileHeader> readHeader() const;
     void load(std::vector<std::byte>& initialData);
     void save(bool final, bool waitForPipelines);
+    void saveSnapshot(bool final, bool waitForPipelines, bool retried, bool& busy);
+    void armCheckpointLocked();
     void run();
 
     Context context;
@@ -74,6 +81,10 @@ private:
     std::uint64_t putOffInARow = 0;
     std::mutex mutex;
     std::condition_variable wake;
+    unsigned busyAttempts = 0;
+    bool foregroundPrebuildPending = false;
+    std::chrono::steady_clock::duration pendingComputeTime{};
+    std::chrono::steady_clock::time_point checkpointUntil{};
     bool stopping = false;
     std::atomic<bool> skippedSave{false};
     std::thread saver;
