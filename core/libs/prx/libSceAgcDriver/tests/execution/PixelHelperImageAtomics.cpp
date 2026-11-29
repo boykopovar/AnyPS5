@@ -253,6 +253,10 @@ int main() {
             std::printf("skipped, subgroup size %u cannot hold a wave32\n", device->Target().subgroupSize);
             return VulkanTestSkipped;
         }
+        if (!TargetHasCapability(device->Target(), spv::CapabilityStorageImageReadWithoutFormat) || !TargetHasCapability(device->Target(), spv::CapabilityStorageImageWriteWithoutFormat)) {
+            std::puts("skipped, the device lacks shaderStorageImageReadWithoutFormat or shaderStorageImageWriteWithoutFormat");
+            return VulkanTestSkipped;
+        }
         GuestBlock block;
         for (const bool shared : {false, true}) {
             for (const auto& format : Formats) {
