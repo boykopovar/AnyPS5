@@ -210,7 +210,7 @@ void CheckGuestMemory(const std::vector<std::uint8_t>& png, const std::vector<st
     source.offset = 0;
     const std::vector<std::uint8_t> truncated(png.begin(), png.begin() + 10);
     source.png = &truncated;
-    Require(scePngDecDecodeWithInputControl(decoder.handle, &param, guestInfo) == static_cast<std::int32_t>(0x80690012));
+    Require(scePngDecDecodeWithInputControl(decoder.handle, &param, guestInfo) == static_cast<std::int32_t>(0x80690010));
     Require(std::all_of(bytes, bytes + sizeof(info), [](auto byte) { return byte == 0xA5; }));
 
     output.Protect(false);
@@ -392,7 +392,6 @@ void CheckReusedWorkMemory(const std::vector<std::uint8_t>& png, const std::vect
 
 void CheckStreamHeaderValidation(const std::vector<std::uint8_t>& rgbPng, const std::vector<std::uint8_t>& expectedRgbImage) {
     constexpr std::int32_t invalidData = static_cast<std::int32_t>(0x80690010);
-    constexpr std::int32_t decodeError = static_cast<std::int32_t>(0x80690012);
     const std::vector<std::uint8_t> palette(std::begin(PALETTE_TRNS), std::end(PALETTE_TRNS));
     const auto parseWith = [](std::uint32_t maxWidth, const std::vector<std::uint8_t>& input, std::size_t chunkSize, PngDecImageInfo& info, Source& source) {
         TestDecoder decoder(maxWidth);
@@ -410,19 +409,19 @@ void CheckStreamHeaderValidation(const std::vector<std::uint8_t>& rgbPng, const 
     std::vector<std::uint8_t> oversizedChunk(palette.begin(), palette.begin() + 33);
     oversizedChunk.insert(oversizedChunk.end(), {0x80, 0x00, 0x00, 0x00, 't', 'E', 'X', 't'});
     oversizedChunk.insert(oversizedChunk.end(), 4096, 0);
-    Require(parseWith(2, oversizedChunk, 64, info, source) == decodeError);
+    Require(parseWith(2, oversizedChunk, 64, info, source) == invalidData);
     Require(source.calls <= 2 && source.offset <= 128);
 
     std::vector<std::uint8_t> invalidType(palette.begin(), palette.begin() + 33);
     invalidType.insert(invalidType.end(), {0x00, 0x00, 0x00, 0x01, 'a', 'B', '1', 'd'});
     invalidType.insert(invalidType.end(), 4096, 0);
-    Require(parseWith(2, invalidType, 64, info, source) == decodeError);
+    Require(parseWith(2, invalidType, 64, info, source) == invalidData);
     Require(source.calls <= 2 && source.offset <= 128);
 
     std::vector<std::uint8_t> badHeaderCrc = palette;
     badHeaderCrc[32] ^= 1u;
     badHeaderCrc.insert(badHeaderCrc.end(), 4096, 0);
-    Require(parseWith(2, badHeaderCrc, 8, info, source) == decodeError);
+    Require(parseWith(2, badHeaderCrc, 8, info, source) == invalidData);
     Require(source.offset <= 64);
 
     std::vector<std::uint8_t> zeroWidthHeader(palette.begin(), palette.begin() + 8);
@@ -447,34 +446,46 @@ void CheckStreamHeaderValidation(const std::vector<std::uint8_t>& rgbPng, const 
     std::vector<std::uint8_t> shortPalette(palette.begin(), palette.begin() + 33);
     const std::vector<std::uint8_t> tenPalette(10, 0x11);
     AppendTestChunk(shortPalette, "PLTE", tenPalette);
-    shortPalette.insert(shortPalette.end(), palette.begin() + 73, palette.end());
+    shortPalette.insert(shortPalette.end(), 4096, 0);
     Require(parseWith(2, shortPalette, 7, info, source) == invalidData);
+    Require(source.offset <= 128);
+
+    std::vector<std::uint8_t> hugePalette(palette.begin(), palette.begin() + 33);
+    hugePalette.insert(hugePalette.end(), {0x00, 0x10, 0x00, 0x00, 'P', 'L', 'T', 'E'});
+    hugePalette.insert(hugePalette.end(), 4096, 0);
+    Require(parseWith(2, hugePalette, 7, info, source) == invalidData);
+    Require(source.offset <= 128);
 
     std::vector<std::uint8_t> badPaletteCrc = palette;
     badPaletteCrc[56] ^= 1u;
     badPaletteCrc.insert(badPaletteCrc.end(), 4096, 0);
-    Require(parseWith(2, badPaletteCrc, 7, info, source) == decodeError);
+    Require(parseWith(2, badPaletteCrc, 7, info, source) == invalidData);
     Require(source.offset <= 128);
 
     std::vector<std::uint8_t> duplicatePalette(palette.begin(), palette.begin() + 57);
     duplicatePalette.insert(duplicatePalette.end(), palette.begin() + 33, palette.end());
+    duplicatePalette.insert(duplicatePalette.end(), 4096, 0);
     Require(parseWith(2, duplicatePalette, 7, info, source) == invalidData);
+    Require(source.offset <= 128);
 
     std::vector<std::uint8_t> endBeforeIdat(palette.begin(), palette.begin() + 33);
     AppendTestChunk(endBeforeIdat, "IEND", {});
     endBeforeIdat.insert(endBeforeIdat.end(), 4096, 0);
-    Require(parseWith(2, endBeforeIdat, 7, info, source) == decodeError);
+    Require(parseWith(2, endBeforeIdat, 7, info, source) == invalidData);
     Require(source.offset <= 128);
 
     std::vector<std::uint8_t> unknownCritical(palette.begin(), palette.begin() + 33);
     const std::vector<std::uint8_t> criticalPayload = {1, 2, 3, 4};
     AppendTestChunk(unknownCritical, "CRIT", criticalPayload);
     unknownCritical.insert(unknownCritical.end(), 4096, 0);
-    Require(parseWith(2, unknownCritical, 7, info, source) == decodeError);
+    Require(parseWith(2, unknownCritical, 7, info, source) == invalidData);
     Require(source.offset <= 128);
 
+    const std::vector<std::uint8_t> truncatedChunkHeader(palette.begin(), palette.begin() + 37);
+    Require(parseWith(2, truncatedChunkHeader, 7, info, source) == invalidData);
+
     const std::vector<std::uint8_t> truncatedPalette(palette.begin(), palette.begin() + 45);
-    Require(parseWith(2, truncatedPalette, 7, info, source) == decodeError);
+    Require(parseWith(2, truncatedPalette, 7, info, source) == invalidData);
 
     const std::vector<std::uint8_t> shortSignature = {0x89, 0x50, 0x4E, 0x47};
     Require(parseWith(2, shortSignature, 7, info, source) == invalidData);
@@ -518,6 +529,30 @@ void CheckStreamHeaderValidation(const std::vector<std::uint8_t>& rgbPng, const 
     textParam.alpha_value = 0x77;
     Require(scePngDecDecodeWithInputControl(rgbDecoder.handle, &textParam, &textInfo) == static_cast<std::int32_t>((IMAGE_WIDTH << 16) | IMAGE_HEIGHT));
     Require(decodedImage == expectedRgbImage);
+
+    std::vector<std::uint8_t> largeAncillary(rgbPng.begin(), rgbPng.begin() + 33);
+    std::vector<std::uint8_t> largeText(16384, 'x');
+    largeText[1] = 0;
+    AppendTestChunk(largeAncillary, "tEXt", largeText);
+    AppendTestChunk(largeAncillary, "tEXt", largeText);
+    largeAncillary.insert(largeAncillary.end(), rgbPng.begin() + 33, rgbPng.end());
+    TestDecoder ancillaryDecoder(IMAGE_WIDTH);
+    Source ancillarySource{&largeAncillary, 0, 16};
+    PngDecInputControlParam ancillaryParam{};
+    ancillaryParam.input = &ReadChunk;
+    ancillaryParam.input_argument = &ancillarySource;
+    ancillaryParam.operation = 0x10;
+    PngDecImageInfo ancillaryInfo{};
+    Require(scePngDecDecodeWithInputControl(ancillaryDecoder.handle, &ancillaryParam, &ancillaryInfo) == 0);
+    Require(ancillaryInfo.image_width == IMAGE_WIDTH && ancillaryInfo.image_height == IMAGE_HEIGHT);
+    Require(ancillarySource.offset < largeAncillary.size());
+    std::vector<std::uint8_t> ancillaryImage(expectedRgbImage.size(), 0);
+    ancillaryParam.operation = 0x20;
+    ancillaryParam.image_mem_addr = ancillaryImage.data();
+    ancillaryParam.image_mem_size = static_cast<std::uint32_t>(ancillaryImage.size());
+    ancillaryParam.alpha_value = 0x77;
+    Require(scePngDecDecodeWithInputControl(ancillaryDecoder.handle, &ancillaryParam, &ancillaryInfo) == static_cast<std::int32_t>((IMAGE_WIDTH << 16) | IMAGE_HEIGHT));
+    Require(ancillaryImage == expectedRgbImage);
 }
 
 }
@@ -610,7 +645,7 @@ int main() {
         param.input = &ReadChunk;
         param.input_argument = &source;
         param.operation = 0x10;
-        Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == static_cast<std::int32_t>(0x80690012));
+        Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == static_cast<std::int32_t>(0x80690010));
     }
 
     {
