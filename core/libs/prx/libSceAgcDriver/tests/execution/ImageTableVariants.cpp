@@ -576,11 +576,11 @@ void StoreKeys(AgcDriver::VulkanDevice& device, const std::uint8_t* keys, std::u
     device.Dispatch(ShaderRecompiler::Recompile(request), 1, 1, 1, {}, AddressOf(code.data()));
 }
 
-void RunPendingTail(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+bool RunPendingTail(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     constexpr std::size_t Unaligned = 4;
     if (device.graphicsContext().limits.minStorageBufferOffsetAlignment <= Unaligned) {
         std::printf("pending key tail case skipped: minStorageBufferOffsetAlignment %llu binds the key store in place\n", static_cast<unsigned long long>(device.graphicsContext().limits.minStorageBufferOffsetAlignment));
-        return;
+        return false;
     }
     Prepare(block);
     std::size_t narrowKeys = 0;
@@ -594,6 +594,7 @@ void RunPendingTail(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     StoreKeys(device, block.KeyBytes() + narrowKeys + Unaligned, static_cast<std::uint32_t>(wideKeys - narrowKeys - 2u * Unaligned));
     Require(Dispatch(device, result, 1, FullDescriptorTableCode.data()) == clear, "image table variants: the narrow 1_5_5_5 variant under a 0001 clear borrowed the stored texels of the wide variant, whose key tail a pending copied store made uncompressed");
     Require(Dispatch(device, result, 0, FullDescriptorTableCode.data()) == std::vector<std::uint32_t>(Lanes, 0u), "image table variants: the wide 1_5_5_5 variant whose key tail a copied store made uncompressed did not read its stored texels");
+    return true;
 }
 
 void RunPendingStorageTail(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
@@ -831,7 +832,7 @@ void RunCachedRegisterClear(AgcDriver::VulkanDevice& device, const GuestBlock& b
     };
     Require(path("under uniform uncompressed keys") == ShaderResources::ProofPath::Fast, "image table variants: the set whose layered 1_5_5_5 variants share one texture did not take the fast proof under uniform uncompressed keys");
     std::fill_n(block.KeyBytes(), wideKeys, std::uint8_t{0x20});
-    static_cast<void>(path("once its uncompressed keys became a register clear, which reads as stored too"));
+    Require(path("once its uncompressed keys became a register clear, which reads as stored too") == ShaderResources::ProofPath::Full, "image table variants: the set whose layered 1_5_5_5 variants share one texture did not take the full walk right after its uncompressed keys became a register clear");
     Require(path("after its full walk under register-clear keys") == ShaderResources::ProofPath::Fast, "image table variants: once the uncompressed keys of the layered 1_5_5_5 variants became a register clear, the set that proved current again never took the fast proof again");
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -1017,7 +1018,7 @@ int main(int argc, char** argv) {
             RunIndexedDraw(*device, block, NarrowStore::SameBytes);
             RunIndexedDraw(*device, block, NarrowStore::SameBytesAfterWide);
         } else if (mode == "--pending-copy-tail") {
-            RunPendingTail(*device, block);
+            if (!RunPendingTail(*device, block)) return VulkanTestSkipped;
         } else {
             throw std::runtime_error("image table variants: unknown mode " + std::string(mode));
         }
