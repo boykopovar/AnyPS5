@@ -524,7 +524,10 @@ def declared_constants(commentless, prefixes=PREFIXES):
 def shadowed_names(commentless, prefixes=PREFIXES):
     literal = _declared_rhs(tuple(prefixes))
     names = set()
+    offset = 0
     for line in commentless.split("\n"):
+        start = offset
+        offset += len(line) + 1
         if "constexpr" in line:
             continue
         for match in SHADOW.finditer(line):
@@ -532,7 +535,7 @@ def shadowed_names(commentless, prefixes=PREFIXES):
             if match.group("after") == "[":
                 extent = ARRAY_EXTENT.match(line, after)
                 after = extent.end() if extent else after
-            if literal.match(line, after):
+            if literal.match(commentless, start + after):
                 continue
             names.add(match.group("name"))
     return names

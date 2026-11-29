@@ -644,6 +644,16 @@ class EnvReferenceTests(unittest.TestCase):
                 found = env_reference.reads([root / "core"])
                 self.assertNotIn("APS5_REAL_MODE", found)
 
+    def test_a_constant_whose_initializer_ends_on_the_next_line_is_read(self):
+        for declaration in ('static const char* NAME = "APS5_SPLIT_NAME"\n;', 'static const char NAME[] =\n    "APS5_SPLIT_NAME";'):
+            with self.subTest(declaration=declaration):
+                root = self.fixture()
+                (root / "core" / "Split.cpp").write_text(
+                    f"{declaration}\n"
+                    "const char* value = std::getenv(NAME);\n", encoding="utf-8")
+                found = env_reference.reads([root / "core"])
+                self.assertIn("APS5_SPLIT_NAME", found)
+
     def test_a_commented_out_declaration_is_not_a_constant(self):
         root = self.fixture()
         (root / "core" / "Comment.hpp").write_text('// static constexpr const char* NAME = "APS5_COMMENT_ONLY";\n', encoding="utf-8")
