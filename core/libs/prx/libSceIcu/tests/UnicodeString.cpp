@@ -142,6 +142,14 @@ void ExtractAndEscape() {
     Require(_ZNK6icu_6813UnicodeString10unescapeAtERi_nid_postfix(&escaped, &offset) == -1 && offset == 15);
     Invalid([&] { _ZNK6icu_6813UnicodeString10unescapeAtERi_nid_postfix(&escaped, nullptr); });
     Invalid([&] { _ZNK6icu_6813UnicodeString9doExtractEiiPDsi_nid_postfix(&text, 0, 1, nullptr, 0); });
+    _ZNK6icu_6813UnicodeString9doExtractEiiPDsi_nid_postfix(&text, 2, 0, nullptr, 0);
+    _ZNK6icu_6813UnicodeString9doExtractEiiPDsi_nid_postfix(&text, 5, 3, nullptr, 0);
+    String bogus{};
+    bogus.storage.fields.lengthAndFlags = 1;
+    buffer.fill(0xa55a);
+    _ZNK6icu_6813UnicodeString9doExtractEiiPDsi_nid_postfix(&bogus, 0, 4, buffer.data(), 0);
+    _ZNK6icu_6813UnicodeString9doExtractEiiPDsi_nid_postfix(&bogus, 0, 0, nullptr, 0);
+    Require(std::all_of(buffer.begin(), buffer.end(), [](char16_t unit) { return unit == 0xa55a; }));
 }
 
 void InvalidPointers() {

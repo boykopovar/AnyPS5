@@ -498,8 +498,9 @@ std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString10unescapeAtERi_nid_postfix(con
 
 void APS5_VABI _ZNK6icu_6813UnicodeString9doExtractEiiPDsi_nid_postfix(const String* text, std::int32_t start, std::int32_t count, char16_t* destination, std::int32_t destinationStart) {
     Pin(text, start, count);
+    if (count <= 0) return;
     if (!Array(text) || !destination) throw std::invalid_argument("UnicodeString: null extraction buffer");
-    if (Array(text) + start != destination + destinationStart && count > 0)
+    if (Array(text) + start != destination + destinationStart)
         std::memmove(destination + destinationStart, Array(text) + start, static_cast<std::size_t>(count) * sizeof(char16_t));
 }
 
