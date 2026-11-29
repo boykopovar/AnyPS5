@@ -683,6 +683,11 @@ bool gcnCmaskTileOrdered(const ColorTarget& color, const GcnCmaskLayout& layout)
     return (color.tileMode == ColorTileMode::GcnThin2D || color.tileMode == ColorTileMode::GcnDisplay2D) && !color.cmaskLinear && layout.Bytes() <= color.cmaskBytes;
 }
 
+std::uint64_t cmaskTileSet(const ColorTarget& color) {
+    if (!ColorTileModeIsGcn(color.tileMode) || !gcnCmaskTileOrdered(color, GcnCmaskLayout(color.extent.width, color.extent.height))) return 0;
+    return (std::uint64_t{color.extent.width} << 32u) | color.extent.height;
+}
+
 std::vector<std::uint32_t> gcnCmaskClearedTiles(const GcnCmaskLayout& layout, std::span<const std::byte> mask, bool oneFragment) {
     std::vector<std::uint32_t> cleared;
     for (std::uint32_t tileY = 0; tileY < layout.TilesY(); ++tileY) {
@@ -695,12 +700,20 @@ std::vector<std::uint32_t> gcnCmaskClearedTiles(const GcnCmaskLayout& layout, st
     return cleared;
 }
 
+std::vector<std::byte> expandGcnCmaskTiles(const GcnCmaskLayout& layout, std::vector<std::byte> mask, const std::vector<std::uint32_t>& cleared) {
+    for (const auto tile : cleared) {
+        const auto nibble = layout.Nibble(tile % layout.TilesX(), tile / layout.TilesX());
+        mask[nibble / 2u] |= static_cast<std::byte>(0xfu << ((nibble % 2u) * 4u));
+    }
+    return mask;
+}
+
 bool materializeGcnCmaskClear(const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
     constexpr std::size_t cmaskAlignment = 128;
     const GcnCmaskLayout layout(color.extent.width, color.extent.height);
     const bool ordered = gcnCmaskTileOrdered(color, layout);
     const auto bytes = color.cmaskBytes;
-    const auto tileSet = ordered ? (std::uint64_t{color.extent.width} << 32u) | color.extent.height : std::uint64_t{0};
+    const auto tileSet = cmaskTileSet(color);
     if (cmaskProved(color.cmaskAddress, bytes, tileSet)) return false;
     const auto collected = GuestMemory::CollectWrites(color.cmaskAddress, bytes);
     const auto mask = readCmaskBytes(color.cmaskAddress, bytes, cmaskAlignment);
@@ -724,14 +737,14 @@ bool materializeGcnCmaskClear(const ColorTarget& color, const std::shared_ptr<St
         return false;
     }
     const auto texel = clearTexel(color, DccKeys::ClearRegister);
-    const std::vector<std::byte> expanded(bytes, std::byte{0xff});
+    const auto expanded = ordered ? expandGcnCmaskTiles(layout, mask, cleared) : std::vector<std::byte>(bytes, std::byte{0xff});
     if (clearedTiles != tiles) {
         Require(ordered, "a GCN CMASK that fast clears only some tiles of a color target that is not 2D tiled, through a linear CMASK (CB_COLOR_INFO CMASK_IS_LINEAR), or with a CMASK_SLICE smaller than addrlib's padded CMASK is not implemented");
         const ColorTargetLayout surface(color.extent.width, color.extent.height, color.tileMode, color.elementBytes, color.pipeBankXor);
         storeCmaskClearTexels(color, surface, layout.TilesX(), layout.TilesY(), &cleared, texel);
         if (resident != nullptr) resident->Refresh();
         GuestMemory::Write(color.cmaskAddress, expanded, cmaskAlignment);
-        proveCmask(color.cmaskAddress, bytes, GuestMemory::CollectWrites(color.cmaskAddress, bytes));
+        proveCmask(color.cmaskAddress, bytes, GuestMemory::CollectWrites(color.cmaskAddress, bytes), tileSet);
         return false;
     }
     const char* refusal = nullptr;
@@ -746,7 +759,7 @@ bool materializeGcnCmaskClear(const ColorTarget& color, const std::shared_ptr<St
         if (resident != nullptr) resident->Refresh();
     }
     GuestMemory::Write(color.cmaskAddress, expanded, cmaskAlignment);
-    proveCmask(color.cmaskAddress, bytes, GuestMemory::CollectWrites(color.cmaskAddress, bytes));
+    proveCmask(color.cmaskAddress, bytes, GuestMemory::CollectWrites(color.cmaskAddress, bytes), tileSet);
     return filled;
 }
 
@@ -4186,7 +4199,7 @@ bool metadataProved(const ColorTarget& color) {
     const auto keys = std::max<std::size_t>(colorKeyCount(color, color.bytes), 1u);
     const bool proved = (color.dccAddress == 0 || GuestMemory::CollectWrites(color.dccAddress, keys) != 0) &&
         (color.chainDccAddress == 0 || GuestMemory::CollectWrites(color.chainDccAddress, keys) != 0) &&
-        (color.cmaskAddress == 0 || cmaskProved(color.cmaskAddress, color.cmaskBytes));
+        (color.cmaskAddress == 0 || cmaskProved(color.cmaskAddress, color.cmaskBytes, cmaskTileSet(color)));
     if (!proved) noteTargetMemo(TargetMemoEvent::Metadata);
     return proved;
 }
@@ -4283,7 +4296,7 @@ const char* targetObligation(const Context& context, const State& state, std::sp
         const auto layers = color.arrayLastSlice != 0 ? color.layers : 0u;
         if (const auto* owed = binding.resident->RefreshObligation(layers != 0 ? color.arraySlice : 0u, layers)) return owed;
         if (const auto* owed = DepthPlanesObligation(context.device, color.MemoryAddress(), color.bytes)) return owed;
-        if (color.cmaskAddress == 0 || cmaskProved(color.cmaskAddress, color.cmaskBytes)) continue;
+        if (color.cmaskAddress == 0 || cmaskProved(color.cmaskAddress, color.cmaskBytes, cmaskTileSet(color))) continue;
         std::vector<std::uint32_t> cleared;
         if (readCmask(color, CmaskLayout(color.extent.width, color.extent.height), cleared) != CmaskState::Expanded) return "a CMASK clear";
     }
