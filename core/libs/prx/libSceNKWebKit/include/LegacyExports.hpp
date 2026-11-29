@@ -1131,7 +1131,6 @@ void APS5_VABI _ZN7WebCore17FrameLoaderClient29dispatchGlobalObjectAvailableERNS
 int APS5_VABI _ZN7WebCore12PrintContext16isPageBoxVisibleEPNS_5FrameEi();
 int APS5_VABI _ZN7WebCore12PrintContextC1EPNS_5FrameE();
 int APS5_VABI _ZN7WebCore8Document13setVlinkColorERKN3WTF6StringE();
-int APS5_VABI _ZN7WebCore14SecurityPolicy22generateReferrerHeaderENS_14ReferrerPolicyERKN3WTF3URLERKNS2_6StringE();
 int APS5_VABI _ZN7WebCore18TextureMapperLayer5paintEv();
 int APS5_VABI _ZNK7WebCore17CSSPrimitiveValue14getStringValueEv();
 int APS5_VABI _ZN7WebCore28DisplayRefreshMonitorManager17displayWasUpdatedEj();
