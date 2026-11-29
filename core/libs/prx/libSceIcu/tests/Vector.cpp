@@ -43,6 +43,17 @@ std::int32_t APS5_VABI StableCompare(const void* context, const void* left, cons
     return Compare(*static_cast<const Element*>(left), *static_cast<const Element*>(right));
 }
 
+struct Record {
+    std::int32_t key;
+    std::int32_t identity;
+};
+
+std::int32_t APS5_VABI KeyCompare(const void*, const void* left, const void* right) {
+    const auto first = static_cast<const Record*>(static_cast<const Element*>(left)->pointer)->key;
+    const auto second = static_cast<const Record*>(static_cast<const Element*>(right)->pointer)->key;
+    return first < second ? -1 : first > second ? 1 : 0;
+}
+
 void APS5_VABI Assign(Element* destination, Element* source) { *destination = *source; }
 
 void Basics() {
@@ -164,6 +175,19 @@ void Sorting() {
             Check(vector.count == length && status == 0);
             for (int index = 0; index < length; ++index) Check(vector.elements[index].integer == sorted[index]);
         }
+    }
+    std::array<Record, 14> records{};
+    _ZN6icu_687UVector17removeAllElementsEv_nid_postfix(&vector);
+    for (int index = 0; index < static_cast<int>(records.size()); ++index) {
+        records[index] = {(index * 5 + 3) % 4, index};
+        _ZN6icu_687UVector10addElementEPvR10UErrorCode_nid_postfix(&vector, &records[index], &status);
+    }
+    _ZN6icu_687UVector19sortWithUComparatorEPFiPKvS2_S2_ES2_R10UErrorCode_nid_postfix(&vector, KeyCompare, nullptr, &status);
+    Check(vector.count == static_cast<int>(records.size()) && status == 0);
+    for (int index = 1; index < vector.count; ++index) {
+        const auto* previous = static_cast<const Record*>(vector.elements[index - 1].pointer);
+        const auto* current = static_cast<const Record*>(vector.elements[index].pointer);
+        Check(previous->key < current->key || (previous->key == current->key && previous->identity < current->identity));
     }
     status = 3;
     _ZN6icu_687UVector4sortEPFa8UElementS1_ER10UErrorCode_nid_postfix(&vector, nullptr, &status);
