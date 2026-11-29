@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/TextureDetile_spv.h"
@@ -14,6 +16,8 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -137,8 +141,61 @@ TextureDetiler::TextureDetiler(const Context& context) : context(context) {
     }
 }
 
+TextureDetiler::TextureDetiler(const Context& context, Retired) : context(context) {
+}
+
 TextureDetiler::~TextureDetiler() {
+    if (!recorders.empty() && retireToRecorders()) return;
     release();
+}
+
+bool TextureDetiler::retireToRecorders() noexcept {
+    try {
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        std::vector<Recorder*> busy;
+        for (const auto& [recorder, id] : recorders) {
+            if (Recorder::Alive(id) && !recorder->Idle()) busy.push_back(recorder);
+        }
+        if (busy.empty()) return false;
+        std::shared_ptr<TextureDetiler> retired(new TextureDetiler(context, Retired{}));
+        retired->adopt(*this);
+        for (auto* recorder : busy) {
+            if (!recorder->KeepWithOutstanding(retired)) {
+                static_cast<void>(new (std::nothrow) std::shared_ptr<TextureDetiler>(retired));
+                break;
+            }
+        }
+        return true;
+    } catch (...) {
+        return true;
+    }
+}
+
+void TextureDetiler::adopt(TextureDetiler& other) noexcept {
+    descriptorLayout = std::exchange(other.descriptorLayout, VK_NULL_HANDLE);
+    pipelineLayout = std::exchange(other.pipelineLayout, VK_NULL_HANDLE);
+    module = std::exchange(other.module, VK_NULL_HANDLE);
+    pipelines = std::exchange(other.pipelines, {});
+    descriptorSets = std::exchange(other.descriptorSets, {});
+    cmaskDescriptorLayout = std::exchange(other.cmaskDescriptorLayout, VK_NULL_HANDLE);
+    cmaskPipelineLayout = std::exchange(other.cmaskPipelineLayout, VK_NULL_HANDLE);
+    cmaskPipeline = std::exchange(other.cmaskPipeline, VK_NULL_HANDLE);
+    cmaskDescriptorSets = std::exchange(other.cmaskDescriptorSets, {});
+    cmaskErrors = std::move(other.cmaskErrors);
+    imageDescriptorLayout = std::exchange(other.imageDescriptorLayout, VK_NULL_HANDLE);
+    imagePipelineLayout = std::exchange(other.imagePipelineLayout, VK_NULL_HANDLE);
+    imageModule = std::exchange(other.imageModule, VK_NULL_HANDLE);
+    repackModule = std::exchange(other.repackModule, VK_NULL_HANDLE);
+    repackPipeline = std::exchange(other.repackPipeline, VK_NULL_HANDLE);
+    imageWordModule = std::exchange(other.imageWordModule, VK_NULL_HANDLE);
+    wordModule = std::exchange(other.wordModule, VK_NULL_HANDLE);
+    imageDescriptorSets = std::exchange(other.imageDescriptorSets, {});
+    readbackDescriptorLayout = std::exchange(other.readbackDescriptorLayout, VK_NULL_HANDLE);
+    readbackPipelineLayout = std::exchange(other.readbackPipelineLayout, VK_NULL_HANDLE);
+    readbackModules = std::exchange(other.readbackModules, {});
+    readbackPipelines = std::exchange(other.readbackPipelines, {});
+    readbackDescriptorSets = std::exchange(other.readbackDescriptorSets, {});
+    multisampleUploadModule = std::exchange(other.multisampleUploadModule, VK_NULL_HANDLE);
 }
 
 void TextureDetiler::release() noexcept {
@@ -180,6 +237,11 @@ VkFormat TextureDetiler::ImageElementFormat(std::uint32_t elementBytes) {
     }
 }
 
+bool TextureDetiler::UsesWordGroups(bool wordGroupsFaulty, std::uint32_t elementBytes, bool equation, bool retile, bool image) {
+    if (wordGroupsFaulty || elementBytes >= 4u) return false;
+    return image ? retile && !equation : !retile || !equation;
+}
+
 VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elementBytes, bool retile, bool thick, bool image) {
     Require(std::has_single_bit(elementBytes) && elementBytes <= 16u, "unsupported element size for texture detiling");
     const auto key = PipelineKey(tileMode, elementBytes, retile, thick, image);
@@ -215,7 +277,7 @@ VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elem
         values[2] = 2u;
         std::copy(equation->bits.begin(), equation->bits.end(), values.begin() + 4);
     }
-    const bool words = elementBytes < 4u && (image ? retile && values[2] != 2u : !retile || values[2] != 2u);
+    const bool words = UsesWordGroups(context.detileWordGroupsFaulty, elementBytes, values[2] == 2u, retile, image);
     auto& shader = image ? (words ? imageWordModule : imageModule) : (words ? wordModule : module);
     if (shader == VK_NULL_HANDLE) {
         if (!image) shader = CreateShaderModule(context, TEXTURE_DETILE_WORDS_SPV, sizeof(TEXTURE_DETILE_WORDS_SPV), "vkCreateShaderModule detile words");
@@ -333,9 +395,15 @@ void TextureDetiler::Dispatch(VkCommandBuffer commands, TextureTileMode tileMode
     context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, groupsX, groupsY, 1);
 }
 
-void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint64_t bytes, bool depthToFloat) {
+void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint64_t bytes, TextureRepack repack) {
     Require(commands != VK_NULL_HANDLE && source != VK_NULL_HANDLE && destination != VK_NULL_HANDLE, "a texel repack needs a command buffer and its buffers");
-    Require(bytes != 0 && bytes % 4u == 0 && sourceOffset % 4u == 0 && destinationOffset % 4u == 0, "a texel repack needs whole aligned words");
+    const std::uint64_t texelBytes = repack == TextureRepack::Rotate1_5_5_5 ? 2u : 4u;
+    Require(bytes != 0 && bytes % texelBytes == 0 && sourceOffset % texelBytes == 0 && destinationOffset % 4u == sourceOffset % 4u, "a texel repack needs whole aligned texels");
+    const std::uint32_t skipLow = sourceOffset % 4u != 0u ? 1u : 0u;
+    const std::uint32_t skipHigh = (sourceOffset + bytes) % 4u != 0u ? 1u : 0u;
+    bytes += sourceOffset % 4u + 2u * skipHigh;
+    sourceOffset -= sourceOffset % 4u;
+    destinationOffset -= destinationOffset % 4u;
     if (repackPipeline == VK_NULL_HANDLE) {
         repackModule = CreateShaderModule(context, TEXTURE_REPACK_SPV, sizeof(TEXTURE_REPACK_SPV), "vkCreateShaderModule repack");
         VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -355,6 +423,7 @@ void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, s
     const auto destinationRange = destinationOffset - destinationDescriptorOffset + bytes;
     Require(sourceRange <= context.limits.maxStorageBufferRange && destinationRange <= context.limits.maxStorageBufferRange, "a texel repack exceeds the device's storage buffer range");
     const auto words = bytes / 4u;
+    if (skipLow != 0u || skipHigh != 0u) RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     constexpr std::uint64_t rowWords = 64u * 1024u;
     const auto rows = (words + rowWords - 1u) / rowWords;
     Require(words <= UINT32_MAX && rows <= context.limits.maxComputeWorkGroupCount[1], "a texel repack exceeds the device's dispatch limits");
@@ -373,7 +442,7 @@ void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, s
     context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
     context.BindComputePipeline(commands, repackPipeline);
     context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
-    const std::array<std::uint32_t, 5> push{static_cast<std::uint32_t>(sourceOffset - sourceDescriptorOffset), static_cast<std::uint32_t>(destinationOffset - destinationDescriptorOffset), static_cast<std::uint32_t>(words), static_cast<std::uint32_t>(std::min(words, rowWords)), static_cast<std::uint32_t>(depthToFloat)};
+    const std::array<std::uint32_t, 7> push{static_cast<std::uint32_t>(sourceOffset - sourceDescriptorOffset), static_cast<std::uint32_t>(destinationOffset - destinationDescriptorOffset), static_cast<std::uint32_t>(words), static_cast<std::uint32_t>(std::min(words, rowWords)), static_cast<std::uint32_t>(repack), skipLow, skipHigh};
     context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push.data());
     context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, static_cast<std::uint32_t>((std::min(words, rowWords) + 63u) / 64u), static_cast<std::uint32_t>(rows), 1);
 }

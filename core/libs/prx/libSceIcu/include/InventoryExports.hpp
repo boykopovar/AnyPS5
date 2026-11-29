@@ -21,8 +21,6 @@ int APS5_VABI ubrk_setText();
 int APS5_VABI ubrk_setUText();
 int APS5_VABI ucnv_cbFromUWriteBytes();
 const char* APS5_VABI ucnv_getCanonicalName(const char* alias, const char* standard, std::int32_t* status);
-int APS5_VABI ucnv_setFromUCallBack();
-int APS5_VABI ucnv_setToUCallBack();
 int APS5_VABI ucurr_getName();
 int APS5_VABI ucurr_openISOCurrencies();
 std::int32_t APS5_VABI uloc_canonicalize(const char* locale, char* result, std::int32_t capacity, std::int32_t* status);
