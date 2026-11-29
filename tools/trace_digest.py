@@ -452,6 +452,7 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
         validate_device_allocations(summary)
         submits_per_present(summary)
         gpu_write_waits_per_present(summary)
+        validate_cpu(summary)
     frames = trace.frames(window_end)
     span_us = frames[-1][2] - frames[0][1] if frames else 0.0
     count = max(len(frames), 1)
