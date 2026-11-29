@@ -305,7 +305,7 @@ std::string RenderGlobalData(uptr address, const char* format, bool* found) {
         }
         ++cursor;
         switch (*cursor) {
-        case '%': text += "%%"; break;
+        case '%': text.push_back('%'); break;
         case 's': text += StripPathPrefix(file); break;
         case 'l': text += Format("%zu", static_cast<std::size_t>(line)); break;
         case 'g': text += name; break;

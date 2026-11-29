@@ -290,6 +290,8 @@ void Symbolize() {
                     char global[64] = "stale";
                     __sanitizer_symbolize_global(reinterpret_cast<std::uintptr_t>(AsanStacksData), "%g:%l", global, sizeof(global));
                     Require(std::strcmp(global, "AsanStacksData:0") == 0, "symbolize_global from the symbol table");
+                    __sanitizer_symbolize_global(reinterpret_cast<std::uintptr_t>(AsanStacksData), "100%% %g", global, sizeof(global));
+                    Require(std::strcmp(global, "100% AsanStacksData") == 0, "symbolize_global prints %% as one percent sign");
                     struct GlobalDescriptor {
                         std::uintptr_t beg, size, sizeWithRedzone;
                         const char* name;
