@@ -587,7 +587,10 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 if (const auto* route = FindSdkSyscallRoute(routed.SyscallNumber)) {
                     const Domain::VirtualAddress stubVAddr = header.MappedAddress + routed.StubOffset;
                     auto routeTarget = FindGuestRouteImportAddress(image, *route, stubVAddr + 6);
-                    const bool bundledLibrary = findGuest(SdkSyscallRouteLibraryName(image.Dependencies)) != guestNames.end();
+                    auto bundled = findGuest(SdkSyscallRouteLibraryName(image.Dependencies));
+                    if (bundled == guestNames.end())
+                        bundled = std::find_if(guestNames.begin(), guestNames.end(), [&](const auto& entry) { return ModuleStem(entry.first, windows) == ModuleStem(std::string(SdkSyscallRouteLibrary), false); });
+                    const bool bundledLibrary = bundled != guestNames.end();
                     if (!routeTarget && !bundledLibrary) {
                         if (const auto slot = FindSdkSyscallRouteSlot(image.Headers, stubVAddr + 6)) {
                             auto& load = image.Headers[slot->Header];
@@ -648,7 +651,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                         image.Bytes[header.Offset + opcodeOffset + 1] = 0x0B;
                     } else {
                         const auto where = " in " + Io::Utf8Path(image.SourcePath);
-                        throw Domain::RelinkerException(bundledLibrary ? SdkSyscallRouteFailure(*route, where, SdkSyscallRouteLibraryName(image.Dependencies) + " is a bundled module, so no import of it is added") : SdkSyscallRouteFailure(*route, where), stubVAddr);
+                        throw Domain::RelinkerException(bundledLibrary ? SdkSyscallRouteFailure(*route, where, bundled->first + " is a bundled module, so no import of it is added") : SdkSyscallRouteFailure(*route, where), stubVAddr);
                     }
                 }
             }
