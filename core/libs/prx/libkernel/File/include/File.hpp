@@ -89,4 +89,12 @@ std::int64_t TransferInParts(int descriptor, const iovec* iov, int iovcnt, const
 extern "C" int RetainAioDescriptor_nid_no_patch(int source);
 extern "C" void ReleaseAioDescriptor_nid_no_patch(int descriptor);
 
+namespace File {
+int CloseGuestDescriptor(int descriptor);
+#ifndef _WIN32
+void* BeginClosingRecordLockDescriptor(int descriptor);
+void EndClosingRecordLockDescriptor(void* closing);
+#endif
+}
+
 #endif

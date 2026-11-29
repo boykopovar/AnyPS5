@@ -34,9 +34,10 @@
 #include <cstdarg>
 #include <deque>
 #include <filesystem>
+#include <list>
+#include <map>
 #include <memory>
 #include <mutex>
-#include <unordered_set>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -971,9 +972,36 @@ static bool HasNonDirectoryPrefix(const std::filesystem::path& native) {
 }
 
 namespace {
+#ifndef _WIN32
+using RecordLockFile = std::pair<dev_t, ino_t>;
+
+struct RecordLockState {
+    std::size_t waiting = 0;
+    bool mayHoldLocks = false;
+};
+#endif
+
+struct AioDescriptorEntry {
+    int descriptor = -1;
+#ifndef _WIN32
+    int source = -1;
+    std::size_t users = 1;
+    RecordLockFile file;
+#endif
+};
+
 struct DescriptorMutations {
     std::mutex mutex;
-    std::unordered_set<int> aio;
+    std::list<AioDescriptorEntry> aio;
+#ifndef _WIN32
+    std::map<RecordLockFile, RecordLockState> recordLocks;
+#endif
+
+    auto FindAio(int descriptor) {
+        return std::find_if(aio.begin(), aio.end(), [descriptor](const auto& entry) { return entry.descriptor == descriptor; });
+    }
+
+    bool IsAio(int descriptor) { return FindAio(descriptor) != aio.end(); }
 };
 
 DescriptorMutations& DescriptorMutationState() {
@@ -995,22 +1023,30 @@ int CloseNativeDescriptor(int d) {
 #endif
 }
 
-int DuplicateNativeDescriptor(int d) {
+int DuplicateNativeFd(int d) {
 #ifdef _WIN32
-    const int duplicate = WithoutParameterHandler([d] { return ::_dup(d); });
+    return WithoutParameterHandler([d] { return ::_dup(d); });
 #else
-    const int duplicate = ::dup(d);
+    return ::dup(d);
 #endif
+}
+
+void CopyNativeDescriptorState(int source, int duplicate) {
+#ifdef _WIN32
+    File::DuplicateSharedMemoryDescriptor_nid_no_patch(source, duplicate);
+#endif
+    DuplicateKsemDescriptor(source, duplicate);
+    File::DuplicateDirectoryDescriptor(source, duplicate);
+    if (File::IsRandomDevice(source)) File::RememberRandomDevice(duplicate);
+    File::ShareDescriptor(source, duplicate);
+    DuplicateJitSharedMemory(source, duplicate);
+}
+
+int DuplicateNativeDescriptor(int d) {
+    const int duplicate = DuplicateNativeFd(d);
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     try {
-#ifdef _WIN32
-        File::DuplicateSharedMemoryDescriptor_nid_no_patch(d, duplicate);
-#endif
-        DuplicateKsemDescriptor(d, duplicate);
-        File::DuplicateDirectoryDescriptor(d, duplicate);
-        if (File::IsRandomDevice(d)) File::RememberRandomDevice(duplicate);
-        File::ShareDescriptor(d, duplicate);
-        DuplicateJitSharedMemory(d, duplicate);
+        CopyNativeDescriptorState(d, duplicate);
     } catch (...) {
         EqueueDescriptorClosed(duplicate);
         CloseNativeDescriptor(duplicate);
@@ -1019,34 +1055,170 @@ int DuplicateNativeDescriptor(int d) {
     return duplicate;
 }
 
-int AioDescriptorReplacementError(const DescriptorMutations& mutations, int from, int to) {
-    if (mutations.aio.contains(from)) return GUEST_EBADF;
-    if (mutations.aio.contains(to)) return SCE_KERNEL_ERROR_EBUSY & 0xffff;
+int AioDescriptorReplacementError(DescriptorMutations& mutations, int from, int to) {
+    if (mutations.IsAio(from)) return GUEST_EBADF;
+    if (mutations.IsAio(to)) return SCE_KERNEL_ERROR_EBUSY & 0xffff;
     return 0;
 }
+
+auto CloseAioDescriptor(DescriptorMutations& mutations, std::list<AioDescriptorEntry>::iterator entry) {
+    EqueueDescriptorClosed(entry->descriptor);
+    CloseNativeDescriptor(entry->descriptor);
+    return mutations.aio.erase(entry);
 }
+
+#ifndef _WIN32
+std::optional<RecordLockFile> RecordLockFileOf(int descriptor) {
+    struct stat status{};
+    if (::fstat(descriptor, &status) != 0) return std::nullopt;
+    return RecordLockFile{status.st_dev, status.st_ino};
+}
+
+void ReleaseUnlockedAioDescriptors(DescriptorMutations& mutations, const RecordLockFile& file) {
+    const auto locks = mutations.recordLocks.find(file);
+    if (locks == mutations.recordLocks.end() || locks->second.waiting != 0 || locks->second.mayHoldLocks) return;
+    mutations.recordLocks.erase(locks);
+    for (auto entry = mutations.aio.begin(); entry != mutations.aio.end();) {
+        if (entry->users == 0 && entry->file == file) entry = CloseAioDescriptor(mutations, entry);
+        else ++entry;
+    }
+}
+
+void ForgetAioSource(DescriptorMutations& mutations, int source) {
+    for (auto& entry : mutations.aio)
+        if (entry.source == source) entry.source = -1;
+}
+
+void ClearRecordLocks(DescriptorMutations& mutations, const std::optional<RecordLockFile>& file) {
+    if (!file) return;
+    const auto locks = mutations.recordLocks.find(*file);
+    if (locks == mutations.recordLocks.end()) return;
+    locks->second.mayHoldLocks = false;
+    ReleaseUnlockedAioDescriptors(mutations, *file);
+}
+
+struct ClosingRecordLockDescriptor {
+    std::unique_lock<std::mutex> lock;
+    std::optional<RecordLockFile> file;
+};
+#endif
+}
+
+int File::CloseGuestDescriptor(int descriptor) {
+    EqueueDescriptorClosed(descriptor);
+    auto& mutations = DescriptorMutationState();
+    std::lock_guard replacement(mutations.mutex);
+    if (mutations.IsAio(descriptor)) { errno = EBADF; return -1; }
+#ifndef _WIN32
+    const auto file = RecordLockFileOf(descriptor);
+    ForgetAioSource(mutations, descriptor);
+#endif
+    const int result = CloseNativeDescriptor(descriptor);
+#ifndef _WIN32
+    if (result == 0) ClearRecordLocks(mutations, file);
+#endif
+    return result;
+}
+
+#ifndef _WIN32
+void* File::BeginClosingRecordLockDescriptor(int descriptor) {
+    auto& mutations = DescriptorMutationState();
+    std::unique_lock guard(mutations.mutex);
+    const auto file = RecordLockFileOf(descriptor);
+    auto closing = std::make_unique<ClosingRecordLockDescriptor>(std::move(guard), file);
+    ForgetAioSource(mutations, descriptor);
+    return closing.release();
+}
+
+void File::EndClosingRecordLockDescriptor(void* closing) {
+    if (!closing) return;
+    const std::unique_ptr<ClosingRecordLockDescriptor> state(static_cast<ClosingRecordLockDescriptor*>(closing));
+    const int error = errno;
+    ClearRecordLocks(DescriptorMutationState(), state->file);
+    errno = error;
+}
+
+int File::SetHostRecordLock(int fd, int command, struct flock& lock) {
+    auto& mutations = DescriptorMutationState();
+    std::unique_lock guard(mutations.mutex);
+    if (mutations.IsAio(fd)) { errno = EBADF; return -1; }
+    const auto file = RecordLockFileOf(fd);
+    if (!file) return -1;
+    if (lock.l_type == F_UNLCK) {
+        const int result = ::fcntl(fd, command, &lock);
+        if (result == 0 && lock.l_whence == SEEK_SET && lock.l_start == 0 && lock.l_len == 0)
+            ClearRecordLocks(mutations, file);
+        return result;
+    }
+    auto& state = mutations.recordLocks[*file];
+    const bool wait = command == F_SETLKW;
+    if (wait) {
+        ++state.waiting;
+        guard.unlock();
+    }
+    const int result = ::fcntl(fd, command, &lock);
+    const int error = errno;
+    if (wait) {
+        guard.lock();
+        --state.waiting;
+    }
+    if (result == 0) state.mayHoldLocks = true;
+    ReleaseUnlockedAioDescriptors(mutations, *file);
+    errno = error;
+    return result;
+}
+#endif
 
 extern "C" int RetainAioDescriptor_nid_no_patch(int source) {
     auto& mutations = DescriptorMutationState();
     std::lock_guard replacement(mutations.mutex);
-    if (mutations.aio.contains(source) || IsKqueueDescriptor_nid_no_patch(source)) return PosixFailure(GUEST_EBADF);
-    const int retained = DuplicateNativeDescriptor(source);
-    if (retained < 0) return retained;
+    if (mutations.IsAio(source) || IsKqueueDescriptor_nid_no_patch(source)) return PosixFailure(GUEST_EBADF);
+#ifndef _WIN32
+    const auto file = RecordLockFileOf(source);
+    if (!file) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
+    const auto existing = std::find_if(mutations.aio.begin(), mutations.aio.end(), [source, &file](const auto& entry) {
+        return entry.source == source && entry.file == *file;
+    });
+    if (existing != mutations.aio.end()) {
+        ++existing->users;
+        return existing->descriptor;
+    }
+#endif
+    auto& entry = mutations.aio.emplace_front();
+    const int retained = DuplicateNativeFd(source);
+    if (retained < 0) {
+        mutations.aio.pop_front();
+        return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
+    }
+    entry.descriptor = retained;
     try {
-        mutations.aio.insert(retained);
+        CopyNativeDescriptorState(source, retained);
     } catch (...) {
-        EqueueDescriptorClosed(retained);
-        CloseNativeDescriptor(retained);
+#ifndef _WIN32
+        if (mutations.recordLocks.contains(*file)) {
+            entry.file = *file;
+            entry.users = 0;
+        } else
+#endif
+        CloseAioDescriptor(mutations, mutations.aio.begin());
         throw;
     }
+#ifndef _WIN32
+    entry.source = source;
+    entry.file = *file;
+#endif
     return retained;
 }
 
 extern "C" void ReleaseAioDescriptor_nid_no_patch(int descriptor) {
-    EqueueDescriptorClosed(descriptor);
     auto& mutations = DescriptorMutationState();
     std::lock_guard replacement(mutations.mutex);
-    if (mutations.aio.erase(descriptor) != 0) CloseNativeDescriptor(descriptor);
+    const auto entry = mutations.FindAio(descriptor);
+    if (entry == mutations.aio.end()) return;
+#ifndef _WIN32
+    if (--entry->users != 0 || mutations.recordLocks.contains(entry->file)) return;
+#endif
+    CloseAioDescriptor(mutations, entry);
 }
 
 int File::DuplicateFrom(int fd, int start) {
@@ -1062,7 +1234,7 @@ int File::DuplicateFrom(int fd, int start) {
 #else
     auto& mutations = DescriptorMutationState();
     std::lock_guard replacement(mutations.mutex);
-    if (mutations.aio.contains(fd)) return PosixFailure(GUEST_EBADF);
+    if (mutations.IsAio(fd)) return PosixFailure(GUEST_EBADF);
     const int duplicate = ::fcntl(fd, F_DUPFD, start);
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     DuplicateKsemDescriptor(fd, duplicate);
@@ -1191,11 +1363,8 @@ int APS5_VABI close_nid_postfix(int d) {
         return -1;
     }
     if (GuestSockets::IsOpen(d)) return GuestSockets::Close(d);
-    EqueueDescriptorClosed(d);
-    auto& mutations = DescriptorMutationState();
-    std::lock_guard replacement(mutations.mutex);
-    if (mutations.aio.contains(d)) return PosixFailure(GUEST_EBADF);
-    return CloseNativeDescriptor(d);
+    const int result = File::CloseGuestDescriptor(d);
+    return result < 0 && errno == EBADF ? PosixFailure(GUEST_EBADF) : result;
 }
 
 int APS5_VABI _close_nid_postfix(int descriptor) {
@@ -1231,7 +1400,7 @@ int APS5_VABI dup_nid_postfix(int d) {
     if (IsKqueueDescriptor_nid_no_patch(d)) throw std::runtime_error(std::string(__func__) + ": duplicating a kqueue descriptor is not supported");
     auto& mutations = DescriptorMutationState();
     std::lock_guard replacement(mutations.mutex);
-    if (mutations.aio.contains(d)) return PosixFailure(GUEST_EBADF);
+    if (mutations.IsAio(d)) return PosixFailure(GUEST_EBADF);
     return DuplicateNativeDescriptor(d);
 }
 
@@ -1253,8 +1422,15 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
         auto& mutations = DescriptorMutationState();
         std::lock_guard replacement(mutations.mutex);
         if (const int error = AioDescriptorReplacementError(mutations, from, to)) return PosixFailure(error);
+#ifndef _WIN32
+        const auto replaced = from != to ? RecordLockFileOf(to) : std::nullopt;
+#endif
         if (GuestSockets::DuplicateTo(from, to) < 0) return -1;
         if (from == to) return to;
+#ifndef _WIN32
+        ForgetAioSource(mutations, to);
+        ClearRecordLocks(mutations, replaced);
+#endif
         File::ForgetRandomDevice(to);
         File::ForgetArchivedFile(to);
         File::ForgetDirectoryDescriptor(to);
@@ -1300,8 +1476,11 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     }
     if (to == 1) PreserveHostStandardOutput();
     if (to == 2) PreserveHostStandardError();
+    const auto replaced = RecordLockFileOf(to);
     const int result = ::dup2(from, to);
     if (result < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
+    ForgetAioSource(mutations, to);
+    ClearRecordLocks(mutations, replaced);
     File::ForgetDirectoryDescriptor(to);
     File::DuplicateDirectoryDescriptor(from, to);
     EqueueDescriptorClosed(to);

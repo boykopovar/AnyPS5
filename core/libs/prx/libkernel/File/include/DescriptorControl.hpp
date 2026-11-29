@@ -5,12 +5,19 @@
 #include <exception>
 #include <vector>
 
+#ifndef _WIN32
+struct flock;
+#endif
+
 namespace File {
 
 enum class FcntlArgument { None, Int, Pointer };
 
 FcntlArgument FcntlArgumentOf(int command);
 int Fcntl(int fd, int command, std::intptr_t argument);
+#ifndef _WIN32
+int SetHostRecordLock(int fd, int command, struct flock& lock);
+#endif
 bool IoctlRequestMalformed(std::uint64_t request);
 bool CopyIoctlInput(std::uint64_t request, const void* argument, std::vector<unsigned char>& input);
 int Ioctl(int fd, std::uint64_t request, void* argument);

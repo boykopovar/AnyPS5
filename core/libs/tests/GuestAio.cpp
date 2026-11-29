@@ -8,6 +8,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -24,7 +25,10 @@
 #include <windows.h>
 extern "C" _invalid_parameter_handler _set_thread_local_invalid_parameter_handler(_invalid_parameter_handler);
 #else
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 static void Require(bool value, int line) {
@@ -44,6 +48,63 @@ static void DeleteAio(std::int32_t id) {
     std::int32_t removed = -1;
     Check(sceKernelAioDeleteRequest(id, &removed) == 0 && removed == 0);
 }
+
+#ifndef _WIN32
+static void CheckExternalRecordLock(const char* path, bool blocked) {
+    const pid_t child = ::fork();
+    Check(child >= 0);
+    if (child == 0) {
+        const int fd = ::open(path, O_RDWR);
+        if (fd < 0) ::_exit(2);
+        struct flock lock{};
+        lock.l_type = F_WRLCK;
+        lock.l_whence = SEEK_SET;
+        const int result = ::fcntl(fd, F_SETLK, &lock);
+        if (result == 0) ::_exit(0);
+        ::_exit(errno == EACCES || errno == EAGAIN ? 1 : 2);
+    }
+    int status = 0;
+    Check(::waitpid(child, &status, 0) == child && WIFEXITED(status));
+    Check(WEXITSTATUS(status) == (blocked ? 1 : 0));
+}
+
+static void CheckRecordLockThroughCompletion(const std::filesystem::path& file) {
+    constexpr int SetLock = 12;
+    constexpr std::int16_t Unlock = 2;
+    constexpr std::int16_t WriteLock = 3;
+    struct {
+        std::int64_t start;
+        std::int64_t length;
+        std::int32_t pid;
+        std::int16_t type;
+        std::int16_t whence;
+        std::int32_t system;
+    } lock{0, 0, 0, WriteLock, 0, 0};
+    const int lockFd = sceKernelOpen(file.c_str(), SCE_KERNEL_O_RDWR, 0);
+    const int aioFd = sceKernelOpen(file.c_str(), SCE_KERNEL_O_RDONLY, 0);
+    Check(lockFd >= 0 && aioFd >= 0);
+    Check(sceKernelFcntl(lockFd, SetLock, &lock) == 0);
+    CheckExternalRecordLock(file.c_str(), true);
+
+    for (int i = 0; i < 2; ++i) {
+        char byte = 0;
+        KernelAioResult result{-1, 0};
+        KernelAioRwRequest request{0, 1, &byte, &result, aioFd};
+        std::int32_t id = 0;
+        Check(sceKernelAioSubmitReadCommands(&request, 1, 1, &id) == 0);
+        WaitAio(id);
+        Check(result.state == 3 && result.return_value == 1 && byte == '0');
+        CheckExternalRecordLock(file.c_str(), true);
+        DeleteAio(id);
+    }
+
+    lock.type = Unlock;
+    Check(sceKernelFcntl(lockFd, SetLock, &lock) == 0);
+    CheckExternalRecordLock(file.c_str(), false);
+    Check(sceKernelClose(aioFd) == 0);
+    Check(sceKernelClose(lockFd) == 0);
+}
+#endif
 
 static void* MapReadOnlyPage() {
 #ifdef _WIN32
@@ -205,6 +266,9 @@ int main(int argc, char** argv) {
     const auto file = root / "data.bin";
     const std::string seed = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     { std::ofstream stream(file, std::ios::binary); stream << seed; }
+#ifndef _WIN32
+    CheckRecordLockThroughCompletion(file);
+#endif
     static_assert(sizeof(KernelAioSchedulingParam) == 20);
     std::array<KernelAioSchedulingParam, 3> defaults{};
     defaults.fill({7, 7, 7, 7, 7});
@@ -555,6 +619,7 @@ int main(int argc, char** argv) {
     Check(faultFd >= 0);
     const int retained = RetainAioDescriptor_nid_no_patch(faultFd);
     Check(retained >= 0 && retained != faultFd);
+    Check(sceKernelClose(retained) == SCE_KERNEL_ERROR_EBADF);
     Check(close_nid_postfix(retained) == -1 && *__error_nid_postfix() == (SCE_KERNEL_ERROR_EBADF & 0xffff));
     Check(dup_nid_postfix(retained) == -1 && *__error_nid_postfix() == (SCE_KERNEL_ERROR_EBADF & 0xffff));
     Check(dup2_nid_postfix(faultFd, retained) == -1 && *__error_nid_postfix() == (SCE_KERNEL_ERROR_EBUSY & 0xffff));
