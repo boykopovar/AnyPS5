@@ -7026,9 +7026,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
             return words.value_or(PipelineVariantTrace::DefaultMinimumWords);
         }();
         static PipelineVariantTrace trace;
-        if (shader.spirv.size() > minimumWords) {
-            if (const auto line = trace.Next(programAddress, {shader.variantId, shader.spirv.size(), *shader.preparedConstants}); !line.empty()) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
-        }
+        if (const auto line = trace.Next(programAddress, {shader.variantId, shader.spirv.size(), *shader.preparedConstants}, minimumWords); !line.empty()) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
     }
     if (Graphics::PipelineBuildStartLogging()) Graphics::LogComputePipelineBuildStart(shader);
     CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, objects->layout, pipelineFlags, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization);
