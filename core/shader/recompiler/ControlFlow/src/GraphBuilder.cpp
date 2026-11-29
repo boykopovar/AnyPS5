@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -2627,6 +2628,11 @@ struct SharedSplitCallee {
     bool lds = false;
 };
 
+std::uint64_t hashSplitWords(std::uint64_t hash, std::span<const std::uint32_t> words) {
+    for (const auto word : words) hash = (hash ^ word) * 0x100000001b3ull;
+    return hash;
+}
+
 std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, const TableCall& call, const TableCallee& callee, const TableCallSplit& split) {
     const auto loopIndex = instructionIndexOfProgramCounter(program, split.loopProgramCounter);
     const auto callIndex = instructionIndexOfProgramCounter(program, split.callProgramCounter);
@@ -2762,7 +2768,20 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
             return std::nullopt;
         })[0];
     };
-    const auto calleeLiveness = std::pair{liveFrom(SplitRegisters{}), liveFrom(SplitRegisters{}.set())};
+    const auto calleeLiveness = [&] {
+        static std::mutex mutex;
+        static std::map<std::array<std::uint64_t, 2>, std::pair<SplitRegisters, SplitRegisters>> cache;
+        const std::array<std::uint64_t, 2> key{hashSplitWords(0xcbf29ce484222325ull, callee.code), callee.code.size()};
+        {
+            std::lock_guard lock(mutex);
+            if (const auto found = cache.find(key); found != cache.end()) return found->second;
+        }
+        const auto result = std::pair{liveFrom(SplitRegisters{}), liveFrom(SplitRegisters{}.set())};
+        std::lock_guard lock(mutex);
+        if (cache.size() >= 16384u) cache.clear();
+        cache.emplace(key, result);
+        return result;
+    }();
     const auto calleeIn = [&](const SplitRegisters& leaving) {
         return calleeLiveness.first | (leaving & calleeLiveness.second);
     };
@@ -2853,6 +2872,21 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
     return shared;
 }
 
+std::optional<SharedSplitCallee> cachedSharedSplitCallee(const RdnaProgram& program, std::uint64_t programHash, const TableCall& call, const TableCallee& callee, const TableCallSplit& split) {
+    static std::mutex mutex;
+    static std::map<std::array<std::uint64_t, 8>, std::optional<SharedSplitCallee>> cache;
+    const std::array<std::uint64_t, 8> key{programHash, program.code.size(), callee.target, hashSplitWords(0xcbf29ce484222325ull, callee.code), callee.code.size(), static_cast<std::uint64_t>(split.loopProgramCounter) << 32u | split.callProgramCounter, static_cast<std::uint64_t>(split.exitProgramCounter) << 32u | call.programCounter, static_cast<std::uint64_t>(call.targetRegister) << 32u | call.linkRegister};
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = cache.find(key); found != cache.end()) return found->second;
+    }
+    auto result = sharedSplitCallee(program, call, callee, split);
+    std::lock_guard lock(mutex);
+    if (cache.size() >= 16384u) cache.clear();
+    cache.emplace(key, result);
+    return result;
+}
+
 SplitTableCallProgram splitProgram(std::vector<std::uint32_t> code, const TableCall& call, std::span<const std::uint32_t> vectors, std::uint64_t selectedTarget, std::initializer_list<SplitStateAbi::Point> points, std::uint32_t pickRegister = 0u, std::uint32_t markerSlot = 0u) {
     const std::vector<SplitStateAbi::Point> stored(points);
     SplitStateAbi::Plan plan{stored, vectors, static_cast<std::uint32_t>(vectors.size()), call.targetRegister, selectedTarget};
@@ -2874,8 +2908,9 @@ SplitTableCallPrograms BuildSplitTableCallPrograms(const RdnaProgram& program, c
     std::uint32_t sharedVectors = 0;
     std::optional<std::uint32_t> marker;
     std::optional<std::uint32_t> pickVector;
+    const auto programHash = hashSplitWords(0xcbf29ce484222325ull, program.code);
     for (const auto& callee : callees) {
-        shared.push_back(sharedSplitCallee(program, call, callee, split));
+        shared.push_back(cachedSharedSplitCallee(program, programHash, call, callee, split));
         if (!shared.back()) continue;
         sharedVectors = std::max(sharedVectors, shared.back()->vectors);
         if (shared.back()->marker && marker && *marker != *shared.back()->marker) {
