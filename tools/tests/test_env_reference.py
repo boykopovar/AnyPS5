@@ -645,7 +645,8 @@ class EnvReferenceTests(unittest.TestCase):
                 self.assertNotIn("APS5_REAL_MODE", found)
 
     def test_a_constant_whose_initializer_ends_on_the_next_line_is_read(self):
-        for declaration in ('static const char* NAME = "APS5_SPLIT_NAME"\n;', 'static const char NAME[] =\n    "APS5_SPLIT_NAME";'):
+        for declaration in ('static const char* NAME = "APS5_SPLIT_NAME"\n;', 'static const char NAME[] =\n    "APS5_SPLIT_NAME";',
+                            'static const char NAME[\n16] = "APS5_SPLIT_NAME";'):
             with self.subTest(declaration=declaration):
                 root = self.fixture()
                 (root / "core" / "Split.cpp").write_text(

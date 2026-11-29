@@ -531,11 +531,11 @@ def shadowed_names(commentless, prefixes=PREFIXES):
         if "constexpr" in line:
             continue
         for match in SHADOW.finditer(line):
-            after = match.start("after")
+            position = start + match.start("after")
             if match.group("after") == "[":
-                extent = ARRAY_EXTENT.match(line, after)
-                after = extent.end() if extent else after
-            if literal.match(commentless, start + after):
+                extent = ARRAY_EXTENT.match(commentless, position)
+                position = extent.end() if extent else position
+            if literal.match(commentless, position):
                 continue
             names.add(match.group("name"))
     return names
