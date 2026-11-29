@@ -57,6 +57,8 @@ void Fail(std::string failure) {
 constexpr std::uint64_t HeldWrite = 0x7f0000000000ull;
 constexpr std::uint64_t OuterWrite = 0x7f0000010000ull;
 constexpr std::uint64_t InnerWrite = 0x7f0000020000ull;
+constexpr std::uint64_t HeldLabel = 0x7f0000050000ull;
+constexpr std::size_t HeldKeptBytes = 4096;
 
 struct Hold {
     explicit Hold(const Graphics::Context& context) : context(context) {
@@ -140,6 +142,8 @@ struct Outcome {
     bool waited = false;
     bool tracked = false;
     unsigned completions = 0;
+    std::size_t labels = 0;
+    std::size_t keptBytes = 0;
 };
 
 void ArmAllocationFailure(std::size_t allocations) {
@@ -473,8 +477,11 @@ Outcome HeldSync(const Graphics::Context& probed, std::size_t failAfter) {
         Graphics::Recorder recorder(probed, true);
         ReleaseOnExit release{hold};
         recorder.Activate();
-        watch = KeepSentinel(recorder);
+        watch = KeepSentinel(recorder, HeldKeptBytes);
         recorder.NotePendingWrite(HeldWrite, 256);
+        const std::uint32_t value = 1;
+        recorder.NoteLabel(HeldLabel, std::as_bytes(std::span(&value, 1)), 1, 0);
+        recorder.OnComplete([&] { ++outcome.completions; });
         recorder.HoldNextSubmit(hold.semaphore, 1);
         recorder.Submit();
         probe.store(&watched);
@@ -511,9 +518,17 @@ Outcome HeldSync(const Graphics::Context& probed, std::size_t failAfter) {
             outcome.failed = DisarmAllocationFailure();
         }
         Drain(recorder, "a held sync");
+        outcome.labels = recorder.PendingLabels();
+        outcome.keptBytes = recorder.InFlightKeptBytes();
     }
     if (!watch.expired()) Fail("a held sync, failing allocation " + std::to_string(failAfter) + ": the kept object outlived its recorder");
     return outcome;
+}
+
+void CheckHeldSync(const std::string& at, const Outcome& outcome) {
+    if (outcome.completions != 1) Fail(at + ": the completion ran " + std::to_string(outcome.completions) + " times");
+    if (outcome.labels != 0) Fail(at + ": " + std::to_string(outcome.labels) + " label entries of the finished batch stayed in the table");
+    if (outcome.keptBytes != 0) Fail(at + ": " + std::to_string(outcome.keptBytes) + " kept bytes stayed counted in flight");
 }
 
 void SyncSweep(const Graphics::Context& probed) {
@@ -524,6 +539,7 @@ void SyncSweep(const Graphics::Context& probed) {
     for (std::size_t failAfter = 0;; ++failAfter) {
         Require(failAfter < 4096, what + ": the allocation sweep did not end");
         const auto outcome = HeldSync(probed, failAfter);
+        CheckHeldSync(what + ", failing allocation " + std::to_string(failAfter), outcome);
         if (!outcome.failed) {
             if (!outcome.waited) Fail(what + ": the sync without a failure did not wait for the held batch");
             break;
@@ -536,12 +552,14 @@ void SyncSweep(const Graphics::Context& probed) {
     std::printf("%s: %zu allocations failed one at a time, %zu of them before the sync waited for the hold\n", what.c_str(), cases, cases - waited);
 #else
     const auto outcome = HeldSync(probed, 0);
+    CheckHeldSync(what, outcome);
     if (outcome.lostWhileHeld || !outcome.waited) Fail(what + ": the batch was not waited for while keeping its objects");
     std::printf("%s: skipped the allocation sweep, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
 #endif
     SetBatchFences(true);
     const auto fenced = HeldSync(probed, std::numeric_limits<std::size_t>::max());
     SetBatchFences(false);
+    CheckHeldSync(what + " with batch fences", fenced);
     if (fenced.lostWhileHeld || !fenced.waited) Fail(what + ": a sync on a recorder with batch fences did not wait for the held batch while keeping its objects");
 }
 
