@@ -82,7 +82,7 @@ jobs:
           status=$?
           set -e
           printf '%s\n' "$output"
-          if [ "$status" -eq 2 ]; then
+          if [ "$status" -eq 3 ]; then
             echo "The changed sources are not part of the Linux build configuration"
             exit 0
           fi

@@ -712,7 +712,7 @@ def main(argv=None):
         return 1
     if not checked:
         print(f"no translation unit to check in {args.build}", file=sys.stderr)
-        return 2
+        return 3
     print(f"{checked} translation units compile")
     return 0
 

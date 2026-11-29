@@ -264,7 +264,7 @@ class CheckCompileRecordedCommandTests(CheckCompileFixture):
     def test_nothing_checked_is_a_distinct_result(self):
         self.manifest([])
         result = self.tool("orphan.cpp")
-        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.returncode, 3)
         self.assertIn("orphan.cpp: no compile command in", result.stderr)
         self.assertIn("no translation unit to check in", result.stderr)
 
