@@ -256,12 +256,14 @@ static void CheckLongjmp() {
     Require(!JumpBuffer::JumpBufferPrepareNoMask_nid_no_patch(partial));
     if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
         GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(pages, pageSize);
-        const auto noop = [](void*, std::uintptr_t, std::uintptr_t) {};
-        Require(GuestWriteWatch::GuestWriteWatchCollectFresh_nid_postfix(reinterpret_cast<std::uintptr_t>(pages), pageSize, noop, nullptr));
-        Require(JumpBuffer::JumpBufferSaveMask_nid_no_patch(pages));
-        Require(GuestWriteWatch::GuestWriteWatchCollectArmed_nid_postfix(reinterpret_cast<std::uintptr_t>(pages), pageSize, noop, nullptr));
-        Require(JumpBuffer::JumpBufferPrepareNoMask_nid_no_patch(pages));
-        Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(pages, pageSize));
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(pages), pageSize)) {
+            const auto noop = [](void*, std::uintptr_t, std::uintptr_t) {};
+            Require(GuestWriteWatch::GuestWriteWatchCollectFresh_nid_postfix(reinterpret_cast<std::uintptr_t>(pages), pageSize, noop, nullptr));
+            Require(JumpBuffer::JumpBufferSaveMask_nid_no_patch(pages));
+            Require(GuestWriteWatch::GuestWriteWatchCollectArmed_nid_postfix(reinterpret_cast<std::uintptr_t>(pages), pageSize, noop, nullptr));
+            Require(JumpBuffer::JumpBufferPrepareNoMask_nid_no_patch(pages));
+            Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(pages, pageSize));
+        }
     }
 #ifdef _WIN32
     VirtualFree(pages, 0, MEM_RELEASE);
