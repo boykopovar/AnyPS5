@@ -230,7 +230,7 @@ constexpr StorageClearCase storageClearCases[]{
     {Format8888Unorm, true, 0x40, 0xff000000u}, {Format8888Unorm, true, 0x80, 0x00ffffffu},
 };
 
-bool CheckStorageClearPixels(const AgcDriver::Graphics::Context& context, VkImage image, const StorageClearCase& test, bool refilled) {
+bool CheckStorageClearPixels(const AgcDriver::Graphics::Context& context, VkImage image, const StorageClearCase& test, const char* stage) {
     using namespace AgcDriver::Graphics;
     const auto bytes = Side * Side * (test.format == Format16Unorm ? 2u : 4u);
     Buffer readback(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -245,13 +245,13 @@ bool CheckStorageClearPixels(const AgcDriver::Graphics::Context& context, VkImag
     batch.SubmitAndWait();
     readback.Invalidate();
     const auto pixels = readback.Bytes();
-    const auto expected = refilled ? ~test.expectedWord : test.expectedWord;
+    const auto expected = test.expectedWord;
     for (std::size_t offset = 0; offset < bytes; offset += sizeof(expected)) {
         std::uint32_t actual;
         std::memcpy(&actual, pixels.data() + offset, sizeof(actual));
         if (actual != expected) {
             std::fprintf(stderr, "%s format %u alphaOnMsb %d key 0x%02x byte %zu: expected %08x, read %08x\n",
-                         refilled ? "refill" : "upload", test.format, test.alphaOnMsb, refilled ? test.key ^ 0xc0 : test.key, offset, expected, actual);
+                         stage, test.format, test.alphaOnMsb, test.key, offset, expected, actual);
             return false;
         }
     }
@@ -262,22 +262,36 @@ void RunStorageClear(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     unsigned failures = 0;
-    for (const auto& test : storageClearCases) {
+    for (auto test : storageClearCases) {
         auto* keys = block + KeysOffset;
         std::memset(block, 0x55, SurfaceBytes);
         std::memset(keys, test.key, KeyBytes);
         AgcDriver::GuestMemory::BumpCollectEpoch();
         const auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(block, keys, test.format, test.alphaOnMsb));
-        const auto image = AgcDriver::Graphics::CachedStorageSurface(context, resource);
+        auto image = AgcDriver::Graphics::CachedStorageSurface(context, resource);
         const auto initialKey = test.key == 0x40 ? DccKeys::Clear0001 : DccKeys::Clear1110;
         Require(image && image->UploadedKeys() == initialKey, "storage upload did not use the DCC clear");
         device.WaitIdle();
-        if (!CheckStorageClearPixels(context, image->Image(), test, false)) ++failures;
-        const auto nextKey = static_cast<std::uint8_t>(test.key ^ 0xc0);
-        std::memset(keys, nextKey, KeyBytes);
-        Require(StorageTexture::ClearByKeysFill(AddressOf(keys), KeyBytes, nextKey) == 1, "the key fill did not clear the resident image");
+        if (!CheckStorageClearPixels(context, image->Image(), test, "upload")) ++failures;
+        if (test.format == Format16Unorm) {
+            test.alphaOnMsb = !test.alphaOnMsb;
+            test.expectedWord = ~test.expectedWord;
+            const auto rebound = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(block, keys, test.format, test.alphaOnMsb));
+            if (AgcDriver::Graphics::RepeatStorageSurface(context, rebound, image)) {
+                std::fprintf(stderr, "repeat reused the old alpha placement for key 0x%02x, requested alphaOnMsb %d\n", test.key, test.alphaOnMsb);
+                ++failures;
+            }
+            image = AgcDriver::Graphics::CachedStorageSurface(context, rebound);
+            device.WaitIdle();
+            if (!CheckStorageClearPixels(context, image->Image(), test, "rebind")) ++failures;
+            Require(AgcDriver::Graphics::RepeatStorageSurface(context, rebound, image) == image, "unchanged DCC placement did not reuse the resident image");
+        }
+        test.key ^= 0xc0;
+        test.expectedWord = ~test.expectedWord;
+        std::memset(keys, test.key, KeyBytes);
+        Require(StorageTexture::ClearByKeysFill(AddressOf(keys), KeyBytes, test.key) == 1, "the key fill did not clear the resident image");
         device.WaitIdle();
-        if (!CheckStorageClearPixels(context, image->Image(), test, true)) ++failures;
+        if (!CheckStorageClearPixels(context, image->Image(), test, "refill")) ++failures;
         block += BlockBytes;
     }
     Require(failures == 0, "a storage image DCC clear selected the wrong component");
