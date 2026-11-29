@@ -1435,10 +1435,14 @@ ShaderStages DecodeShaderStages(const QueueState& queue, bool vertexWorkgroup) {
         validate(outputType == 2 || (outputType == 1 && (!vertexWorkgroup || inputPrimitive == 2)) || (outputType == 0 && !vertexWorkgroup), "VGT_GS_OUT_PRIM_TYPE other than a triangle strip, a line strip from a geometry program or a line list, or a point list from a geometry program, is unsupported");
         const auto outputSize = outputType == 0 ? 1u : outputType == 1 ? 2u : 3u;
         const auto verticesPerPrimitive = vertexWorkgroup ? outputSize : read(queue.context, 0x2ce);
-        validate((inputPrimitive == 1 || inputPrimitive == 2 || inputPrimitive == 4 || inputPrimitive == 5 || inputPrimitive == 6) && verticesPerPrimitive >= outputSize, "unsupported geometry input or output assembly");
-        const auto inputSize = inputPrimitive == 1 ? 1u : inputPrimitive == 2 ? 2u : 3u;
+        if (!((inputPrimitive == 1 || inputPrimitive == 2 || inputPrimitive == 3 || inputPrimitive == 4 || inputPrimitive == 5 || inputPrimitive == 6) && verticesPerPrimitive >= outputSize)) {
+            std::ostringstream assembly;
+            assembly << "unsupported geometry input or output assembly (VGT_PRIMITIVE_TYPE=" << std::dec << inputPrimitive << " VGT_GS_OUT_PRIM_TYPE=0x" << std::hex << outputType << " VGT_GS_MAX_VERT_OUT=" << std::dec << verticesPerPrimitive << ")";
+            validate(false, assembly.str().c_str());
+        }
+        const auto inputSize = inputPrimitive == 1 ? 1u : inputPrimitive == 2 || inputPrimitive == 3 ? 2u : 3u;
         validate(vertices >= inputSize && maxVertices != 0 && (!vertexWorkgroup || maxVertices >= inputSize) && maxVertices <= 256 && verticesPerPrimitive <= 256, "invalid geometry subgroup output");
-        const auto inputStep = inputPrimitive == 5 || inputPrimitive == 6 ? 1u : inputSize;
+        const auto inputStep = inputPrimitive == 3 || inputPrimitive == 5 || inputPrimitive == 6 ? 1u : inputSize;
         const auto outputLimit = vertexWorkgroup ? (maxVertices - inputSize) / inputStep + 1u : maxVertices / verticesPerPrimitive;
         const auto groupPrimitives = std::min({primitives, (vertices - inputSize) / inputStep + 1u, outputLimit});
         validate(groupPrimitives != 0, "geometry subgroup contains no primitives");
