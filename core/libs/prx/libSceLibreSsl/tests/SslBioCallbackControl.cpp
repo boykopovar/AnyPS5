@@ -303,22 +303,8 @@ void TestAttachedControls() {
 
     Require(BIO_free_nid_postfix(sslBio) == 1, "free the attached SSL BIO");
     Require(ERR_get_error_nid_postfix() == Uninitialized && ERR_get_error_nid_postfix() == 0, "freeing an attached SSL queues the shutdown error");
-    Require(readBio->references == 1, "freeing the SSL releases its reference on the read BIO");
+    Require(readBio->references == 1, "BIO_free with BIO_CLOSE releases SSL's reference and keeps next_bio's reference");
     Require(BIO_free_nid_postfix(readBio) == 1, "free the read BIO");
-
-    Bio* noCloseBio = BIO_new_nid_postfix(BIO_f_ssl_nid_postfix());
-    LibreSslSsl* noCloseSsl = SSL_new_nid_postfix(context);
-    Bio* noCloseRead = BIO_new_nid_postfix(BIO_s_mem_nid_postfix());
-    Require(noCloseBio != nullptr && noCloseSsl != nullptr && noCloseRead != nullptr, "BIO_NOCLOSE SSL BIO");
-    noCloseSsl->rbio = noCloseRead;
-    Require(BIO_ctrl_nid_postfix(noCloseBio, SetSsl, 0, noCloseSsl) == 1 && noCloseBio->shutdown == 0 && noCloseBio->initialized == 1,
-        "attaching with BIO_NOCLOSE clears shutdown");
-    Require(BIO_free_nid_postfix(noCloseBio) == 1, "free BIO_NOCLOSE SSL BIO");
-    Require(ERR_get_error_nid_postfix() == Uninitialized && ERR_get_error_nid_postfix() == 0,
-        "freeing BIO_NOCLOSE SSL BIO still shuts down SSL");
-    Require(noCloseRead->references == 2, "BIO_NOCLOSE keeps SSL alive");
-    SSL_free_nid_postfix(noCloseSsl);
-    Require(noCloseRead->references == 1 && BIO_free_nid_postfix(noCloseRead) == 1, "freeing SSL after BIO_NOCLOSE releases its reference");
 
     LibreSslSsl* renegSsl = SSL_new_nid_postfix(context);
     Bio* renegBio = BIO_new_nid_postfix(BIO_f_ssl_nid_postfix());
@@ -330,6 +316,112 @@ void TestAttachedControls() {
     Require(ThrowsRuntimeError([&] { BIO_ctrl_nid_postfix(renegBio, DoStateMachine, 0, nullptr); },
         "SSL_do_handshake: pending renegotiation"), "handshake with pending S3I renegotiation throws");
     Require(BIO_free_nid_postfix(renegBio) == 1, "free renegotiation SSL BIO");
+
+    SSL_CTX_free_nid_postfix(context);
+}
+
+std::int64_t APS5_VABI CountReadBioFree(Bio* bio, int operation, const char*, int, std::int64_t, std::int64_t result) {
+    if (operation == 1 && bio->callbackArgument) {
+        ++(*reinterpret_cast<int*>(bio->callbackArgument));
+    }
+    return result;
+}
+
+void APS5_VABI CountSslFree(void*, void* pointer, LibreSslExData*, int, std::int64_t, void*) {
+    if (pointer) {
+        ++(*static_cast<int*>(pointer));
+    }
+}
+
+struct TrackedSslAttachment {
+    LibreSslSsl* ssl = nullptr;
+    Bio* readBio = nullptr;
+    Bio* sslBio = nullptr;
+    int sslFreed = 0;
+    int readFreed = 0;
+};
+
+void AttachTrackedReadBio(LibreSslCtx* context, int closeFlag, int sslFreeIndex, TrackedSslAttachment& attachment) {
+    constexpr int SetSsl = 109;
+    attachment.ssl = SSL_new_nid_postfix(context);
+    attachment.readBio = BIO_new_nid_postfix(BIO_s_mem_nid_postfix());
+    attachment.sslBio = BIO_new_nid_postfix(BIO_f_ssl_nid_postfix());
+    Require(attachment.ssl != nullptr && attachment.readBio != nullptr && attachment.sslBio != nullptr, "tracked SSL BIO attachment");
+    attachment.readBio->callback = CountReadBioFree;
+    attachment.readBio->callbackArgument = reinterpret_cast<char*>(&attachment.readFreed);
+    Require(SSL_set_ex_data_nid_postfix(attachment.ssl, sslFreeIndex, &attachment.sslFreed) == 1, "attach SSL ex_data counter");
+    attachment.ssl->rbio = attachment.readBio;
+    Require(attachment.readBio->references == 1 && attachment.sslFreed == 0 && attachment.readFreed == 0, "initial read BIO reference count is 1");
+    Require(BIO_ctrl_nid_postfix(attachment.sslBio, SetSsl, closeFlag, attachment.ssl) == 1, "BIO_set_ssl returns 1");
+    Require(attachment.sslBio->shutdown == closeFlag && attachment.sslBio->initialized == 1 && attachment.sslBio->next == attachment.readBio,
+        "BIO_set_ssl records shutdown, init and next");
+    Require(attachment.readBio->references == 2 && attachment.sslFreed == 0 && attachment.readFreed == 0,
+        "BIO_set_ssl increments the read BIO reference count to 2");
+}
+
+void TestReadBioLifecycle() {
+    constexpr std::uint64_t Uninitialized = 0x1404e114;
+    constexpr int BioNoClose = 0;
+    constexpr int BioClose = 1;
+
+    LibreSslCtx* context = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    Require(context != nullptr, "lifecycle SSL context");
+    const int sslFreeIndex = SSL_get_ex_new_index_nid_postfix(0, nullptr, nullptr, nullptr, CountSslFree);
+    Require(sslFreeIndex >= 0, "SSL ex_data free index");
+
+    {
+        TrackedSslAttachment closeSingle{};
+        AttachTrackedReadBio(context, BioClose, sslFreeIndex, closeSingle);
+        ERR_clear_error_nid_postfix();
+        Require(BIO_free_nid_postfix(closeSingle.sslBio) == 1, "BIO_free on BIO_CLOSE SSL BIO returns 1");
+        Require(ERR_get_error_nid_postfix() == Uninitialized && ERR_get_error_nid_postfix() == 0,
+            "BIO_free on BIO_CLOSE SSL BIO queues shutdown error");
+        Require(closeSingle.sslFreed == 1 && closeSingle.readFreed == 0 && closeSingle.readBio->references == 1,
+            "BIO_free with BIO_CLOSE frees SSL and leaves the next_bio reference on the read BIO");
+        Require(BIO_free_nid_postfix(closeSingle.readBio) == 1 && closeSingle.readFreed == 1,
+            "BIO_free on the read BIO frees it after BIO_CLOSE BIO_free");
+    }
+
+    {
+        TrackedSslAttachment noCloseSingle{};
+        AttachTrackedReadBio(context, BioNoClose, sslFreeIndex, noCloseSingle);
+        ERR_clear_error_nid_postfix();
+        Require(BIO_free_nid_postfix(noCloseSingle.sslBio) == 1, "BIO_free on BIO_NOCLOSE SSL BIO returns 1");
+        Require(ERR_get_error_nid_postfix() == Uninitialized && ERR_get_error_nid_postfix() == 0,
+            "BIO_free on BIO_NOCLOSE SSL BIO shuts down SSL");
+        Require(noCloseSingle.sslFreed == 0 && noCloseSingle.readFreed == 0 && noCloseSingle.readBio->references == 2,
+            "BIO_free with BIO_NOCLOSE keeps SSL alive and preserves both read BIO references");
+        SSL_free_nid_postfix(noCloseSingle.ssl);
+        Require(noCloseSingle.sslFreed == 1 && noCloseSingle.readFreed == 0 && noCloseSingle.readBio->references == 1,
+            "SSL_free after BIO_NOCLOSE BIO_free drops SSL's reference and keeps the filter's reference");
+        Require(BIO_free_nid_postfix(noCloseSingle.readBio) == 1 && noCloseSingle.readFreed == 1,
+            "BIO_free on the read BIO frees it after BIO_NOCLOSE teardown");
+    }
+
+    {
+        TrackedSslAttachment closeChain{};
+        AttachTrackedReadBio(context, BioClose, sslFreeIndex, closeChain);
+        ERR_clear_error_nid_postfix();
+        LibreSslFreeBioChain_nid_no_patch(closeChain.sslBio);
+        Require(ERR_get_error_nid_postfix() == Uninitialized && ERR_get_error_nid_postfix() == 0,
+            "BIO_free_all on BIO_CLOSE SSL BIO shuts down SSL");
+        Require(closeChain.sslFreed == 1 && closeChain.readFreed == 1,
+            "BIO_free_all with BIO_CLOSE frees both SSL and the chained read BIO");
+    }
+
+    {
+        TrackedSslAttachment noCloseChain{};
+        AttachTrackedReadBio(context, BioNoClose, sslFreeIndex, noCloseChain);
+        ERR_clear_error_nid_postfix();
+        LibreSslFreeBioChain_nid_no_patch(noCloseChain.sslBio);
+        Require(ERR_get_error_nid_postfix() == Uninitialized && ERR_get_error_nid_postfix() == 0,
+            "BIO_free_all on BIO_NOCLOSE SSL BIO shuts down SSL");
+        Require(noCloseChain.sslFreed == 0 && noCloseChain.readFreed == 0 && noCloseChain.readBio->references == 1,
+            "BIO_free_all with BIO_NOCLOSE drops the filter's reference and leaves SSL holding the read BIO");
+        SSL_free_nid_postfix(noCloseChain.ssl);
+        Require(noCloseChain.sslFreed == 1 && noCloseChain.readFreed == 1,
+            "SSL_free after BIO_NOCLOSE BIO_free_all frees SSL and the read BIO");
+    }
 
     SSL_CTX_free_nid_postfix(context);
 }
@@ -358,6 +450,7 @@ int main() {
     SSL_CTX_free_nid_postfix(context);
     TestUnattached();
     TestAttachedControls();
+    TestReadBioLifecycle();
     Require(allocations == 0, "every allocation is released");
     return 0;
 }
