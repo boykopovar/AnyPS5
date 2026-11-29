@@ -162,6 +162,7 @@ void APS5_VABI u_cleanup_nid_postfix() {
     {
         const std::lock_guard native(NativeLock);
         Icu::StringSearchRegistry::Cleanup();
+        Icu::BreakIterator::Cleanup();
         u_cleanup();
         const std::lock_guard lock(MemoryLock);
         Memory = {};
