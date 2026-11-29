@@ -182,7 +182,7 @@ void SharedImageReclaim(AgcDriver::VulkanDevice& device, std::uint64_t base) {
     Require(*reinterpret_cast<const std::uint32_t*>(base) == 0x3f800000u, "reclaim lost the completed shader store");
 }
 
-enum class RetainedBatchCase { Budget, ReleaseOpen, ReleaseSubmitted, EvictSubmitted };
+enum class RetainedBatchCase { Budget, ReleaseOpen, ReleaseSubmitted, EvictSubmitted, ClearSubmitted };
 
 void CheckReleasedUpload(AgcDriver::VulkanDevice& device, Recorder& recorder, std::uint64_t address, RetainedBatchCase scenario) {
     const bool submitted = scenario != RetainedBatchCase::ReleaseOpen;
@@ -203,13 +203,16 @@ void CheckReleasedUpload(AgcDriver::VulkanDevice& device, Recorder& recorder, st
             const auto replacement = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(address - SurfaceBytes));
             const auto next = AgcDriver::Graphics::CachedStorageSurface(context, replacement);
             Require(next && next->Cached(), "replacement upload was not cached");
+        } else if (scenario == RetainedBatchCase::ClearSubmitted) {
+            AgcDriver::Graphics::ClearCachedTextures(device.Device());
         } else {
             Require(AgcDriver::Graphics::ReleaseTextureCaches(bytes) == 0, "cache release physically freed an upload still held by a batch");
         }
         const auto held = uploaded.lock();
         Require(held && !held->Cached(), "cache release did not evict the batch's upload");
-        Require(retainedBytes() == before + bytes, "cache release did not charge the evicted upload to its batch");
-        Require(scenario != RetainedBatchCase::ReleaseSubmitted || !recorder.Recording(), "cache release opened a new batch for a submitted upload");
+        const auto charged = retainedBytes();
+        Require(scenario == RetainedBatchCase::ClearSubmitted ? charged >= before + bytes : charged == before + bytes, "cache release did not charge the evicted upload to its batch");
+        Require((scenario != RetainedBatchCase::ReleaseSubmitted && scenario != RetainedBatchCase::ClearSubmitted) || !recorder.Recording(), "cache release opened a new batch for a submitted upload");
     }
     device.WaitIdle();
     Require(uploaded.expired(), "the evicted upload survived completion of its batch");
@@ -390,6 +393,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--release-open") return RetainedBatch(RetainedBatchCase::ReleaseOpen);
         if (argc == 2 && std::string(argv[1]) == "--release-submitted") return RetainedBatch(RetainedBatchCase::ReleaseSubmitted);
         if (argc == 2 && std::string(argv[1]) == "--evict-submitted") return RetainedBatch(RetainedBatchCase::EvictSubmitted);
+        if (argc == 2 && std::string(argv[1]) == "--clear-submitted") return RetainedBatch(RetainedBatchCase::ClearSubmitted);
         if (argc == 2 && std::string(argv[1]) == "--stalled") return Stalled(true);
         if (argc == 2 && std::string(argv[1]) == "--stalled-unset") return Stalled(false);
         const bool budgetOnly = argc == 2 && std::string(argv[1]) == "--budget-only";
