@@ -1,9 +1,5 @@
 # libSceFreeTypeOt
 
-## change The FT_Glyph_Transform, FT_Glyph_StrokeBorder, FT_Glyph_To_Bitmap and FT_New_Library NIDs
-
-- The FT_Glyph_Transform, FT_Glyph_StrokeBorder and FT_Glyph_To_Bitmap NIDs (`AVEEb57HhUw`, `BBRhYfYBDgU`, `c1nbr8oSWlg`) in [Export.cpp](../../../core/libs/prx/libSceFreeTypeOt/Export.cpp) are identified, but their provider-specific prototypes and behavior remain unverified. Their named helpers retain the explicit inventory aliases and throw; the separate libSceFreeType implementations do not supply this provider.
-
 ## change The 17 `sceFreeTypeOtUnknown_*_nid_no_patch` exports
 
 - The 15 `sceFreeTypeOtUnknown_*_nid_no_patch` exports in [Export.cpp](../../../core/libs/prx/libSceFreeTypeOt/Export.cpp) are present in the PS5 3.20 export inventory from [PS5-3.20_Libs](https://github.com/DNNDHH/PS5-3.20_Libs). Their prototypes and behavior are unverified. Each uses the no-parameter import-resolution convention and throws through `NotImplemented_nid_no_patch`; these declarations make no ABI or behavior claim.
