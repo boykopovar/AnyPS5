@@ -10827,6 +10827,12 @@ void registeredReadableCoverTests() {
     Require(RegisteredReadableCovers(base + block, block, &pieces) && pieces.size() == 1 && !pieces[0].writable && pieces[0].gpu, "a gpu-read allocation without cpu access must be covered as read-only");
     Require(RegisteredReadableCovers(base, 2 * block, &pieces) && pieces.size() == 2, "adjacent gpu-only allocations must be covered together");
     Require(RegisteredReadableEnd(base) == base + block, "RegisteredReadableEnd missed a gpu-only allocation");
+    std::weak_ptr<const GuestAllocations::Range> unrelated = GuestAllocations::GuestAllocationsLookup_nid_postfix(base + block, false);
+    Require(unrelated.use_count() == 1, "an unleased allocation started with an unexpected extra reference");
+    Require(RegisteredReadableCovers(base, block), "single-range coverage lookup failed");
+    Require(unrelated.use_count() == 1, "RegisteredReadableCovers must not retain or lease unrelated allocations");
+    Require(RegisteredReadableEnd(base) == base + block, "single-range end lookup failed");
+    Require(unrelated.use_count() == 1, "RegisteredReadableEnd must not retain or lease unrelated allocations");
     remove(0);
     remove(1);
     ::operator delete(memory, std::align_val_t{block});
