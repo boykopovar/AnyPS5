@@ -15,6 +15,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libc/include/general/LogMacros.hpp"
 #include <atomic>
 #include <array>
 #include <algorithm>
@@ -200,6 +201,39 @@ void noteFinisherHandOff(bool handed) {
     const auto tenSeconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 10;
     if (reportedAt.exchange(tenSeconds, std::memory_order_relaxed) == tenSeconds) return;
     AgcDriver::ProfilePrint_nid_no_patch("[finisher] draws (10 s): %llu handed to the draw finisher, %llu finished on the worker%s\n", static_cast<unsigned long long>(handedOff.exchange(0)), static_cast<unsigned long long>(kept.exchange(0)), DrawFinisher::DrainText().c_str());
+}
+
+}
+
+namespace {
+
+void QueueLibrariesAhead(const std::shared_ptr<VulkanDevice>& device, const Graphics::ShaderStages& stageSet, const std::vector<Graphics::CompiledShader>& stages, const std::vector<std::shared_ptr<const ShaderRecompiler::RecompileResult>>& compiledStages, const std::vector<StageCapture>& captures, const std::vector<StageDataHit>& stageData, const std::vector<std::shared_ptr<DispatchVariant>>& matched, const std::vector<std::shared_ptr<DispatchVariant>>& fresh) {
+    static const bool enabled = std::getenv("APS5_NO_LIBRARIES_AHEAD") == nullptr;
+    if (!enabled || device == nullptr || !device->QueueGraphicsLibrariesAhead(stages)) return;
+    std::vector<std::shared_ptr<const void>> candidates(compiledStages.begin(), compiledStages.end());
+    for (const auto& capture : captures) candidates.insert(candidates.end(), {capture.compiled, capture.registeredViews});
+    for (const auto& hit : stageData) candidates.push_back(hit.compiled);
+    for (const auto* variants : {&matched, &fresh}) {
+        for (const auto& variant : *variants) {
+            if (variant != nullptr) candidates.insert(candidates.end(), {variant->compiled, variant->registeredViews});
+        }
+    }
+    std::vector<std::shared_ptr<const void>> owners;
+    const auto own = [&](const void* pointer) {
+        if (pointer == nullptr) return true;
+        const auto found = std::ranges::find_if(candidates, [&](const std::shared_ptr<const void>& owner) { return owner.get() == pointer; });
+        if (found == candidates.end()) return false;
+        owners.push_back(*found);
+        return true;
+    };
+    if (!std::ranges::all_of(stages, [&](const Graphics::CompiledShader& stage) { return own(stage.program) && own(stage.registeredImageViews); })) return;
+    SubmitUrgentLibraryPrebuild([device, stageSet, stages, owners = std::move(owners)] {
+        try {
+            static_cast<void>(device->PrebuildGraphicsLibrariesOnFirstVisit(stageSet, stages, true));
+        } catch (const std::exception& error) {
+            APS5_LOG_OUT("shader library prebuild skipped: %s", error.what());
+        }
+    });
 }
 
 }
@@ -1494,6 +1528,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         const auto epoch = DrawFinisher::OnFinisherThread() ? tail.epoch : DrawPipeline::EpochToken().load(std::memory_order_relaxed);
         auto reads = QueuedDrawReadRanges(drawParameters, stages);
         auto contentKey = recipe == nullptr && DrawFinisher::OnFinisherThread() ? localDevice->DrawContentKey(decode->state, drawParameters, stages) : std::vector<std::uint32_t>{};
+        QueueLibrariesAhead(localDevice, graphics.stages, stages, compiledStages, stageCaptures, stageData, matched, fresh);
         auto commit = [this, contentKey = std::move(contentKey), localDevice = std::move(localDevice), decode = std::move(decode), drawParameters, stages = std::move(stages), snapshots = std::move(snapshots), recipe = std::move(recipe), recipeStages = std::move(recipeStages), drawKey, recipeDonor, shape = tail.shapeKey, commitQueue, commitPacket, epoch, trace = trace, writablePrograms = std::move(writablePrograms), results = std::move(results), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)]() mutable {
             DrawPipeline::FollowEpoch(epoch);
             GuestMemory::SetCurrentPacket(commitPacket, commitQueue);
