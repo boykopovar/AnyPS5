@@ -53,6 +53,32 @@ namespace {
 std::mutex sharedDescriptorAccessMutex;
 std::unordered_map<int, bool> sharedDescriptorAccess;
 
+const std::wstring& WindowsUserSid() {
+    static const std::wstring sid = [] {
+        HANDLE token = nullptr;
+        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token))
+            throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "opening the current process token");
+        DWORD size = 0;
+        ::GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+        DWORD error = ::GetLastError();
+        std::vector<std::uint8_t> information(size);
+        if (error != ERROR_INSUFFICIENT_BUFFER ||
+            !::GetTokenInformation(token, TokenUser, information.data(), size, &size)) {
+            error = error == ERROR_INSUFFICIENT_BUFFER ? ::GetLastError() : error;
+            ::CloseHandle(token);
+            throw std::system_error(static_cast<int>(error), std::system_category(), "reading the current process user");
+        }
+        ::CloseHandle(token);
+        LPWSTR value = nullptr;
+        if (!::ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(information.data())->User.Sid, &value))
+            throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "formatting the current process user");
+        std::wstring result(value);
+        ::LocalFree(value);
+        return result;
+    }();
+    return sid;
+}
+
 const std::wstring& WindowsNamedRoot() {
     static const std::wstring root = [] {
         const auto directory = std::filesystem::temp_directory_path();
@@ -67,7 +93,8 @@ const std::wstring& WindowsNamedRoot() {
         ::CloseHandle(handle);
         if (error != ERROR_SUCCESS)
             throw std::system_error(static_cast<int>(error), std::system_category(), "resolving the named shared-memory temporary root");
-        return (std::filesystem::path(std::wstring(pathBuffer.data(), length)) / L"AnyPS5" / L"shm").wstring();
+        return (std::filesystem::path(std::wstring(pathBuffer.data(), length)) /
+                (L"AnyPS5-" + WindowsUserSid()) / L"shm").wstring();
     }();
     return root;
 }
@@ -284,7 +311,7 @@ std::filesystem::path WindowsNamedPath(const std::string& name) {
 
 void EnsurePrivateWindowsDirectory(const std::filesystem::path& path, bool objectDirectory = false) {
     const std::wstring ownerRights = objectDirectory ? L"0x001701ff" : L"FA";
-    const std::wstring policy = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;" + ownerRights + L";;;OW)";
+    const std::wstring policy = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;" + ownerRights + L";;;" + WindowsUserSid() + L")";
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(
             policy.c_str(), SDDL_REVISION_1, &descriptor, nullptr))
@@ -320,9 +347,10 @@ void EnsurePrivateWindowsDirectory(const std::filesystem::path& path, bool objec
 }
 
 DWORD SetWindowsNamedPermissions(HANDLE handle, int mode) {
-    std::wstring policy = L"D:P(A;OICI;FA;;;SY)(A;;WD;;;OW)";
-    if ((mode & 0400) != 0) policy += L"(A;;GRGXWD;;;OW)";
-    if ((mode & 0200) != 0) policy += L"(A;;GWSDWD;;;OW)";
+    const auto& user = WindowsUserSid();
+    std::wstring policy = L"D:P(A;OICI;FA;;;SY)(A;;WD;;;" + user + L")";
+    if ((mode & 0400) != 0) policy += L"(A;;GRGXWD;;;" + user + L")";
+    if ((mode & 0200) != 0) policy += L"(A;;GWSDWD;;;" + user + L")";
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(policy.c_str(), SDDL_REVISION_1, &descriptor, nullptr))
         return ::GetLastError();

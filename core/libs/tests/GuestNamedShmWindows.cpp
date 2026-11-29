@@ -5,6 +5,7 @@
 #include "nid/Sha1.hpp"
 #include <windows.h>
 #include <aclapi.h>
+#include <sddl.h>
 #include <io.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -77,6 +78,64 @@ void RequireNoAdministratorsAccess(HANDLE handle) {
         "named shared-memory object grants access to the Administrators group");
 }
 
+std::wstring CurrentUserSid() {
+    HANDLE token = nullptr;
+    Require(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token) != FALSE,
+            "opening the current process token failed");
+    DWORD size = 0;
+    ::GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    std::vector<std::uint8_t> information(size);
+    const BOOL queried = ::GetTokenInformation(token, TokenUser, information.data(), size, &size);
+    ::CloseHandle(token);
+    Require(queried != FALSE, "reading the current process user failed");
+    LPWSTR value = nullptr;
+    Require(::ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(information.data())->User.Sid, &value) != FALSE,
+            "formatting the current process user failed");
+    std::wstring sid(value);
+    ::LocalFree(value);
+    return sid;
+}
+
+std::filesystem::path NamedObjectDirectory() {
+    return std::filesystem::temp_directory_path() / (L"AnyPS5-" + CurrentUserSid()) / L"shm";
+}
+
+void RequireCurrentUserAccess(const std::filesystem::path& directory, DWORD requiredAccess) {
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    const DWORD result = ::GetNamedSecurityInfoW(const_cast<LPWSTR>(directory.c_str()), SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &descriptor);
+    Require(result == ERROR_SUCCESS && dacl != nullptr, "reading named shared-memory directory permissions failed");
+    HANDLE token = nullptr;
+    Require(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token) != FALSE,
+            "opening the current process token failed");
+    DWORD size = 0;
+    ::GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    std::vector<std::uint8_t> information(size);
+    const BOOL queried = ::GetTokenInformation(token, TokenUser, information.data(), size, &size);
+    ::CloseHandle(token);
+    Require(queried != FALSE, "reading the current process user failed");
+    const PSID user = reinterpret_cast<TOKEN_USER*>(information.data())->User.Sid;
+    ACL_SIZE_INFORMATION aclInformation{};
+    bool grantsUser = false;
+    if (::GetAclInformation(dacl, &aclInformation, sizeof(aclInformation), AclSizeInformation)) {
+        for (DWORD index = 0; index < aclInformation.AceCount; ++index) {
+            void* rawAce = nullptr;
+            if (!::GetAce(dacl, index, &rawAce)) continue;
+            const auto* header = static_cast<const ACE_HEADER*>(rawAce);
+            if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
+            const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(rawAce);
+            if (::EqualSid(const_cast<DWORD*>(&ace->SidStart), user) != FALSE &&
+                (ace->Mask & requiredAccess) == requiredAccess) {
+                grantsUser = true;
+                break;
+            }
+        }
+    }
+    ::LocalFree(descriptor);
+    Require(grantsUser, "named shared-memory directory does not grant the current user sufficient explicit access");
+}
+
 void RequireNoUnlinkedFiles(const std::string& name) {
     const auto digest = Nid::Sha1(std::vector<std::uint8_t>(name.begin(), name.end()));
     std::string prefix;
@@ -84,7 +143,7 @@ void RequireNoUnlinkedFiles(const std::string& name) {
         prefix += "0123456789abcdef"[byte >> 4];
         prefix += "0123456789abcdef"[byte & 15];
     }
-    const auto directory = std::filesystem::temp_directory_path() / L"AnyPS5" / L"shm";
+    const auto directory = NamedObjectDirectory();
     if (!std::filesystem::exists(directory)) return;
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         const auto filename = entry.path().filename().string();
@@ -312,6 +371,8 @@ void Run(std::string_view selection) {
     *__error_nid_postfix() = 73;
     const int original = shm_open_nid_postfix(name.c_str(), ReadWrite | Create | Exclusive, 0600);
     Require(original >= 0 && *__error_nid_postfix() == 73, "exclusive creation failed or changed guest errno");
+    RequireCurrentUserAccess(NamedObjectDirectory().parent_path(), FILE_ALL_ACCESS);
+    RequireCurrentUserAccess(NamedObjectDirectory(), 0x001701ff);
     VerifyUntrackedDescriptor(original);
     Require(ftruncate_nid_postfix(original, 64) == 0, "sizing the named object failed");
     const int reopened = shm_open_nid_postfix(name.c_str(), ReadWrite, 0);
