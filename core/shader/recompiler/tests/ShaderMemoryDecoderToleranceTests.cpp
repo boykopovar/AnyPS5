@@ -218,6 +218,36 @@ void Test64BitScalarDescriptorVccLoAndRefusals() {
     ExpectThrows({0xDC308000u, 0x00690001u}, "FLAT scalar address register range overflow");
 }
 
+void TestScratchLoadTranslation() {
+    const std::array<std::array<std::uint32_t, 2>, 3> forms = {{
+        {0xF4140040u, 0x00000000u},
+        {0xF4180040u, 0x00000000u},
+        {0xF41C0040u, 0x00000000u},
+    }};
+    const std::array<std::uint32_t, 3> counts = {1u, 2u, 4u};
+    for (std::size_t form = 0u; form < forms.size(); ++form) {
+        const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(forms[form]), 0u);
+        EXPECT_EQ(inst.family, RdnaInstructionFamily::SMEM);
+        EXPECT_EQ(inst.source0.kind, RdnaOperandKind::ScalarRegister);
+        EXPECT_EQ(inst.dataDwordCount, counts[form]);
+
+        IrProgram program;
+        auto& block = program.CreateBlock();
+        program.SetEntryBlock(block);
+        TranslationContext context(program, block, 256);
+        context.TranslateInstruction(inst);
+
+        std::uint32_t loads = 0u;
+        bool foundScratchResource = false;
+        for (const auto* val : block.Instructions()) {
+            if (val->Opcode() == IrOpcode::GetScratchResource) foundScratchResource = true;
+            if (val->Opcode() == IrOpcode::LoadAddressU32) ++loads;
+        }
+        EXPECT_EQ(foundScratchResource, true);
+        EXPECT_EQ(loads, counts[form]);
+    }
+}
+
 }
 
 int main() {
@@ -225,5 +255,6 @@ int main() {
     TestDsWriteAddtidTolerance();
     TestDsReadAddtidTolerance();
     Test64BitScalarDescriptorVccLoAndRefusals();
+    TestScratchLoadTranslation();
     return 0;
 }
