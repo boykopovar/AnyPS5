@@ -815,6 +815,8 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
     return budget;
 }
 
+constexpr std::size_t StorageCapEvictionsPerSurface = 4;
+
 std::size_t storageEntries() {
     static const std::size_t entries = [] {
         const char* text = std::getenv("APS5_STORAGE_CACHE_ENTRIES");
@@ -1809,12 +1811,26 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             if (auto* recorder = Recorder::Active(); keepNew && recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread() && recorder->Recording()) recorder->Keep(entry.texture);
             entry.accounted = heldBytes(*entry.texture);
             const auto budget = storageBudget(context, cache.bytes + entry.accounted);
+            const auto present = Recorder::Presents();
+            std::size_t capped = 0;
             while (!cache.entries.empty()) {
                 const bool overBudget = cache.bytes + entry.accounted > budget;
-                if (!overBudget && cache.entries.size() < storageEntries()) break;
+                if (!overBudget && (cache.entries.size() < storageEntries() || capped == StorageCapEvictionsPerSurface)) break;
                 const auto back = std::prev(cache.entries.end());
-                if (back->texture->TakeUsed()) cache.entries.splice(cache.entries.begin(), cache.entries, back);
-                else evicted.push_back(evictStorage(cache, back, true, overBudget ? "cache eviction" : "entry cap"));
+                if (!overBudget && present != 0u) {
+                    if (back->lastPresent + StorageTexture::CapIdlePresents >= present) break;
+                    if (back->texture->ProvedPresent() + StorageTexture::CapIdlePresents >= present) {
+                        back->lastPresent = present;
+                        cache.entries.splice(cache.entries.begin(), cache.entries, back);
+                        continue;
+                    }
+                }
+                if (back->texture->TakeUsed()) {
+                    cache.entries.splice(cache.entries.begin(), cache.entries, back);
+                } else {
+                    evicted.push_back(evictStorage(cache, back, true, overBudget ? "cache eviction" : "entry cap"));
+                    if (!overBudget) ++capped;
+                }
             }
             cache.bytes += entry.accounted;
             texture = entry.texture;
@@ -4433,7 +4449,7 @@ void noteEpochProof(bool reused, bool verified, bool failed) {
     const auto count = (reused ? reuses : proofs).fetch_add(1, std::memory_order_relaxed) + 1u;
     static const bool report = std::getenv("APS5_PROFILE_DRAW") != nullptr || std::getenv("APS5_VERIFY_DRAW_PIPELINE") != nullptr || std::getenv("APS5_PIPELINE_STATS") != nullptr;
     if (!report) return;
-    if (count % 262144u == 0u || (count & (count - 1u)) == 0u) std::fprintf(stderr, "[epoch-proofs] resource proofs: %llu reused the epoch's, %llu proved; verify: %llu checked, %llu failed; storage refreshes reused %llu\n", static_cast<unsigned long long>(reuses.load()), static_cast<unsigned long long>(proofs.load()), static_cast<unsigned long long>(checks.load()), static_cast<unsigned long long>(failures.load()), static_cast<unsigned long long>(StorageTexture::epochRefreshes.load()));
+    if (count % 262144u == 0u || (count & (count - 1u)) == 0u) AgcDriver::ProfilePrint_nid_no_patch("[epoch-proofs] resource proofs: %llu reused the epoch's, %llu proved; verify: %llu checked, %llu failed; storage refreshes reused %llu\n", static_cast<unsigned long long>(reuses.load()), static_cast<unsigned long long>(proofs.load()), static_cast<unsigned long long>(checks.load()), static_cast<unsigned long long>(failures.load()), static_cast<unsigned long long>(StorageTexture::epochRefreshes.load()));
 }
 }
 
@@ -5757,15 +5773,18 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
     return {set, pool, chain.size() - 1, updateAfterBind, VK_NULL_HANDLE, {}, variableCount, {}};
 }
 
+bool DescriptorCache::TakeRewritten(VkDescriptorSetLayout layout, std::optional<std::uint32_t> variableCount, SetAllocation& taken) {
+    std::lock_guard lock(mutex);
+    const auto found = recycled.find({layout, variableCount.value_or(0u)});
+    if (found == recycled.end() || found->second.empty()) return false;
+    taken = std::move(found->second.back());
+    found->second.pop_back();
+    return true;
+}
+
 DescriptorCache::SetAllocation DescriptorCache::AllocateRewritten(VkDescriptorSetLayout layout, std::span<const VkDescriptorPoolSize> sizes, bool updateAfterBind, std::optional<std::uint32_t> variableCount) {
-    {
-        std::lock_guard lock(mutex);
-        if (const auto found = recycled.find({layout, variableCount.value_or(0u)}); found != recycled.end() && !found->second.empty()) {
-            const auto allocation = found->second.back();
-            found->second.pop_back();
-            return allocation;
-        }
-    }
+    SetAllocation taken;
+    if (TakeRewritten(layout, variableCount, taken)) return taken;
     return Allocate(layout, sizes, updateAfterBind, variableCount);
 }
 
@@ -6850,8 +6869,8 @@ void ShaderResources::resolveImageTables() {
                 return decoded;
             }
             decoded.guestBytes = SurfaceGuestBytes(resource);
-            if (!GuestMemory::Accessible(reinterpret_cast<const void*>(resource.baseAddress), static_cast<std::size_t>(decoded.guestBytes)) && GuestMemory::CommittedRanges(resource.baseAddress, static_cast<std::size_t>(decoded.guestBytes), false).empty()) {
-                decoded.rejected = "AGC graphics: the table entry's surface at 0x" + HexText(resource.baseAddress) + " (0x" + HexText(decoded.guestBytes) + " bytes) is not mapped";
+            if (!GuestMemory::Accessible(reinterpret_cast<const void*>(resource.baseAddress), 1u)) {
+                decoded.rejected = "AGC graphics: the table entry's surface at 0x" + HexText(resource.baseAddress) + " (0x" + HexText(decoded.guestBytes) + " bytes) is not mapped at its base address";
                 return decoded;
             }
             static_cast<void>(ResolveTextureFormat(resource.format));
@@ -6907,6 +6926,25 @@ void ShaderResources::resolveImageTables() {
             }
             return bind(element, sampled.words, std::move(texture), sampled.resource, sampled.guestBytes, decoded.firstLayer);
         };
+        const auto flushTableKeys = [&](const auto& wanted) {
+            if (!TableKeyFlushEnabled() || !GuestMemory::GpuMutex().HeldByThisThread()) return;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> keyRanges;
+            for (std::uint32_t element = 0; element < binding.count; ++element) {
+                if (static_cast<std::uint64_t>(table.elementBase) + element >= context.imageTableCapacity) continue;
+                if (element < binding.imageWritten.size() && binding.imageWritten[element]) continue;
+                if (!wanted(element)) continue;
+                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
+                DecodedEntry decoded;
+                try {
+                    decoded = decodeEntry(element, words);
+                } catch (const std::runtime_error&) {
+                    continue;
+                }
+                if (!decoded.rejected.empty() || decoded.resource.dccAddress == 0 || decoded.guestBytes == 0) continue;
+                keyRanges.emplace_back(decoded.resource.dccAddress, decoded.resource.dccAddress + DccKeyBytes(decoded.guestBytes));
+            }
+            static_cast<void>(FlushTableKeys(keyRanges));
+        };
         const auto state = CurrentTableState();
         std::vector<std::shared_ptr<Texture>> cached;
         const bool storageTable = std::find(binding.imageWritten.begin(), binding.imageWritten.end(), true) != binding.imageWritten.end();
@@ -6924,6 +6962,7 @@ void ShaderResources::resolveImageTables() {
             table.representatives = reused->representatives;
             const bool replay = TableReplay() && reused->replayable && reused->imageSamplers == binding.imageSamplers && reused->samplers == samplerKey;
             if (!replay) reused->bound.assign(binding.count, {});
+            flushTableKeys([&](std::uint32_t element) { return reused->elements[element].live; });
             auto next = cached.begin();
             for (std::uint32_t element = 0; element < binding.count; ++element) {
                 const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
@@ -6983,6 +7022,7 @@ void ShaderResources::resolveImageTables() {
         for (const auto representative : representatives) {
             if (representative != NoRepresentative) representativeNeeded[representative] = true;
         }
+        flushTableKeys([&](std::uint32_t element) { return representatives.empty() || representatives[element] == NoRepresentative; });
         std::unordered_map<std::uint32_t, GuestTextureResource> representativeSources;
         std::vector<std::uint32_t> substitutes;
         std::vector<std::uint32_t> order;
@@ -7677,32 +7717,40 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
 void ShaderResources::writeDrawSets(DrawBindings& result, std::span<const std::size_t> selected, const BdaResources* faultRecord) const {
     Require(context.descriptorCache != nullptr, "draw snapshots require a descriptor cache");
     std::array<bool, 2> described{};
+    for (const auto& binding : bindings) described[setOf(binding)] = true;
     thread_local std::array<std::vector<VkDescriptorPoolSize>, 2>* countsSlot = nullptr;
-    auto& counts = ShaderRecompiler::ThreadOwned(countsSlot);
-    for (auto& sizes : counts) sizes.clear();
-    for (const auto& binding : bindings) {
-        const auto set = setOf(binding);
-        described[set] = true;
-        const auto count = (binding.flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0 ? std::max(1u, static_cast<std::uint32_t>(binding.imageAllocations.size())) : binding.layout.descriptorCount;
-        if (count == 0) continue;
-        auto& sizes = counts[set];
-        const auto held = std::find_if(sizes.begin(), sizes.end(), [&](const VkDescriptorPoolSize& entry) { return entry.type == binding.layout.descriptorType; });
-        if (held != sizes.end()) held->descriptorCount += count;
-        else sizes.push_back({binding.layout.descriptorType, count});
-    }
-    for (auto& sizes : counts) std::sort(sizes.begin(), sizes.end(), [](const VkDescriptorPoolSize& a, const VkDescriptorPoolSize& b) { return a.type < b.type; });
-    const auto sizesOf = [&](std::size_t set) { return std::span<const VkDescriptorPoolSize>(counts[set]); };
+    bool counted = false;
+    const auto sizesOf = [&](std::size_t set) {
+        auto& counts = ShaderRecompiler::ThreadOwned(countsSlot);
+        if (!counted) {
+            counted = true;
+            for (auto& sizes : counts) sizes.clear();
+            for (const auto& binding : bindings) {
+                const auto count = (binding.flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0 ? std::max(1u, static_cast<std::uint32_t>(binding.imageAllocations.size())) : binding.layout.descriptorCount;
+                if (count == 0) continue;
+                auto& sizes = counts[setOf(binding)];
+                const auto held = std::find_if(sizes.begin(), sizes.end(), [&](const VkDescriptorPoolSize& entry) { return entry.type == binding.layout.descriptorType; });
+                if (held != sizes.end()) held->descriptorCount += count;
+                else sizes.push_back({binding.layout.descriptorType, count});
+            }
+            for (auto& sizes : counts) std::sort(sizes.begin(), sizes.end(), [](const VkDescriptorPoolSize& a, const VkDescriptorPoolSize& b) { return a.type < b.type; });
+        }
+        return std::span<const VkDescriptorPoolSize>(counts[set]);
+    };
     const auto variableOf = [&](std::size_t set) { return tableBindings[set] != std::numeric_limits<std::size_t>::max() ? std::optional<std::uint32_t>(std::max(1u, static_cast<std::uint32_t>(bindings[tableBindings[set]].imageAllocations.size()))) : std::nullopt; };
     result.cache = context.descriptorCache;
+    const auto take = [&](VkDescriptorSetLayout setLayout, std::size_t set, DescriptorCache::SetAllocation& slot) {
+        const auto variable = variableOf(set);
+        if (!result.cache->TakeRewritten(setLayout, variable, slot)) slot = result.cache->Allocate(setLayout, sizesOf(set), updateAfterBind, variable);
+        Require(slot.set != VK_NULL_HANDLE, "draw snapshot descriptor allocation failed");
+    };
     if (described[0] || splitSets) {
-        result.allocation = result.cache->AllocateRewritten(_layout, sizesOf(0), updateAfterBind, variableOf(0));
+        take(_layout, 0, result.allocation);
         result.layout = _layout;
-        Require(result.allocation.set != VK_NULL_HANDLE, "draw snapshot descriptor allocation failed");
     }
     if (described[1] || splitSets) {
-        result.fragmentAllocation = result.cache->AllocateRewritten(fragment.layout, sizesOf(1), updateAfterBind, variableOf(1));
+        take(fragment.layout, 1, result.fragmentAllocation);
         result.fragmentLayout = fragment.layout;
-        Require(result.fragmentAllocation.set != VK_NULL_HANDLE, "draw snapshot descriptor allocation failed");
     }
     thread_local std::vector<VkDescriptorBufferInfo>* buffersSlot = nullptr;
     auto& buffers = ShaderRecompiler::ThreadOwned(buffersSlot);
