@@ -32,10 +32,10 @@ constexpr std::uint16_t kEtCore = 4;
 constexpr std::uint16_t kEtSceDynExec = 0xfe10;
 constexpr std::uint16_t kEtSceDynamic = 0xfe18;
 
-const NidReference* FindRouteImport(const std::vector<NidReference>& nidRefs, const SdkSyscallRoute& route) {
+const NidReference* FindRouteImport(const std::vector<NidReference>& nidRefs, const SdkSyscallRoute& route, const VirtualAddress rip) {
     const NidReference* candidate = nullptr;
     for (const auto& ref : nidRefs) {
-        if (ref.Addend != 0 || !IsSdkSyscallRouteLibrary(ref.Library) || !IsSdkSyscallRouteSymbolType(ref.SymbolType) || !IsSdkSyscallRouteName(route, ref.Nid))
+        if (ref.Addend != 0 || !IsSdkSyscallRouteLibrary(ref.Library) || !IsSdkSyscallRouteSymbolType(ref.SymbolType) || !IsSdkSyscallRouteName(route, ref.Nid) || !IsSdkSyscallRouteReachable(ref.RelocationAddress, rip))
             continue;
         const unsigned rank = SdkSyscallRouteRelocationRank(ref.RelocationTypeValue);
         if (rank == 0)
@@ -613,9 +613,9 @@ RelinkResult RelinkerPipeline::Relink() {
             if (const auto* route = FindSdkSyscallRoute(routed.SyscallNumber)) {
                 const VirtualAddress stubVAddr = segmentVAddr + routed.StubOffset;
                 std::optional<VirtualAddress> routeTarget;
-                if (const auto* imported = FindRouteImport(nidRefs, *route))
+                if (const auto* imported = FindRouteImport(nidRefs, *route, stubVAddr + 6))
                     routeTarget = imported->RelocationAddress;
-                else if (const auto* added = FindRouteImport(routedImports, *route))
+                else if (const auto* added = FindRouteImport(routedImports, *route, stubVAddr + 6))
                     routeTarget = added->RelocationAddress;
                 else if (const auto slot = FindSdkSyscallRouteSlot(programHeaders, stubVAddr + 6)) {
                     auto& load = programHeaders[slot->Header];

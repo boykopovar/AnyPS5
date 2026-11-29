@@ -27,7 +27,7 @@ namespace Relinker {
 
 namespace {
 
-std::optional<Domain::VirtualAddress> FindGuestRouteImportAddress(const GuestImage& image, const SdkSyscallRoute& route) {
+std::optional<Domain::VirtualAddress> FindGuestRouteImportAddress(const GuestImage& image, const SdkSyscallRoute& route, const Domain::VirtualAddress rip) {
     std::optional<Domain::VirtualAddress> candidate;
     for (const auto* table : {&image.Dynamic.RelaPltData, &image.Dynamic.RelaData}) {
         for (std::size_t position = 0; position + 24 <= table->size(); position += 24) {
@@ -49,6 +49,9 @@ std::optional<Domain::VirtualAddress> FindGuestRouteImportAddress(const GuestIma
                 continue;
             }
             const auto target = Io::ReadU64(*table, position);
+            if (!IsSdkSyscallRouteReachable(target, rip)) {
+                continue;
+            }
             if (rank == 3) {
                 return target;
             }
@@ -583,16 +586,16 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             for (const auto& routed : routedStubs) {
                 if (const auto* route = FindSdkSyscallRoute(routed.SyscallNumber)) {
                     const Domain::VirtualAddress stubVAddr = header.MappedAddress + routed.StubOffset;
-                    auto routeTarget = FindGuestRouteImportAddress(image, *route);
-                    if (!routeTarget) {
+                    auto routeTarget = FindGuestRouteImportAddress(image, *route, stubVAddr + 6);
+                    const bool bundledLibrary = findGuest(SdkSyscallRouteLibraryName(image.Dependencies)) != guestNames.end();
+                    if (!routeTarget && !bundledLibrary) {
                         if (const auto slot = FindSdkSyscallRouteSlot(image.Headers, stubVAddr + 6)) {
                             auto& load = image.Headers[slot->Header];
                             load.MemorySize = slot->Address + 8 - load.MappedAddress;
                             const auto libraryName = SdkSyscallRouteNeededLibrary(image.Dependencies);
                             const auto host = hostLibrary(libraryName);
-                            const bool hosted = findGuest(libraryName) == guestNames.end();
-                            if (hosted && std::find(moduleHostLibraries[index].begin(), moduleHostLibraries[index].end(), host) == moduleHostLibraries[index].end()) moduleHostLibraries[index].push_back(host);
-                            if (windows && hosted && uniqueHosts.insert(host).second) {
+                            if (std::find(moduleHostLibraries[index].begin(), moduleHostLibraries[index].end(), host) == moduleHostLibraries[index].end()) moduleHostLibraries[index].push_back(host);
+                            if (windows && uniqueHosts.insert(host).second) {
                                 hostLibraries.push_back(host);
                                 dynamic.NeededLibraries.push_back(host);
                                 addNeeded(host);
@@ -644,7 +647,8 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                         image.Bytes[header.Offset + opcodeOffset] = 0x0F;
                         image.Bytes[header.Offset + opcodeOffset + 1] = 0x0B;
                     } else {
-                        throw Domain::RelinkerException(SdkSyscallRouteFailure(*route, " in " + Io::Utf8Path(image.SourcePath)), stubVAddr);
+                        const auto where = " in " + Io::Utf8Path(image.SourcePath);
+                        throw Domain::RelinkerException(bundledLibrary ? SdkSyscallRouteFailure(*route, where, SdkSyscallRouteLibraryName(image.Dependencies) + " is a bundled module, so no import of it is added") : SdkSyscallRouteFailure(*route, where), stubVAddr);
                     }
                 }
             }

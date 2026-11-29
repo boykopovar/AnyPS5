@@ -493,7 +493,7 @@ std::vector<std::size_t> SyscallScanner::ScanCodeSectionForSyscalls(const std::v
             return;
 
         if (routedStubs != nullptr && kind == ForbiddenInstruction::Invocation) {
-            if (const auto number = SdkSyscallStubNumber(codeSection, opcode, limit); number && FindSdkSyscallRoute(*number) != nullptr) {
+            if (const auto number = SdkSyscallStubNumber(codeSection, opcode, limit); number && FindSdkSyscallRoute(*number) != nullptr && recent.Contains(codeSectionOffset + opcode - 10u)) {
                 routedStubs->push_back({opcode - 10u, 13u, *number});
                 std::ostringstream message;
                 message << "Routing SDK syscall stub " << *number << " at code offset 0x" << std::hex << (match.Offset - 10u) << '\n';

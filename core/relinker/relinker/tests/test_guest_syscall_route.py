@@ -428,6 +428,82 @@ def check_module_routes(relinker, work):
     assert LIBKERNEL_SYS not in needed_libraries(image), needed_libraries(image)
 
 
+def far_executable():
+    image = bytearray(fixture(STUB_191, data_size=0xF00)) + bytearray(0x200)
+    struct.pack_into("<Q", image, 24, 0x100001000)
+    struct.pack_into("<IIQQQQQQ", image, 64 + 3 * 56, 1, 6, 0, 0x100000000, 0x100000000, 0, 0xF00, 0x1000)
+    struct.pack_into("<IIQQQQQQ", image, 64 + 4 * 56, 1, 5, 0x1200, 0x100001000, 0x100001000, 0x200, 0x200, 0x1000)
+    image[0x1200:0x1200 + 13] = STUB_191
+    return bytes(image)
+
+
+def far_module():
+    image = bytearray(guest_module_fixture(STUB_191)) + bytearray(0x100)
+    struct.pack_into("<H", image, 56, 5)
+    struct.pack_into("<IIQQQQQQ", image, 64 + 3 * 56, 1, 6, 0, 0x100002000, 0x100002000, 0, 0x400, 0x100)
+    struct.pack_into("<IIQQQQQQ", image, 64 + 4 * 56, 1, 5, 0xA00, 0x100001000, 0x100001000, 0x100, 0x100, 0x100)
+    image[0xA00:0xA00 + 13] = STUB_191
+    return bytes(image)
+
+
+def check_review_cases(relinker, work):
+    interior = bytes.fromhex("48 b8 90 48 c7 c0 09 00 00 00 49 89 ca 0f 05 c3")
+    source = work / "interior_window.elf"
+    output = work / "interior_window.out"
+    source.write_bytes(fixture(interior, import_symbol=None, data_size=0xF00))
+    result = convert(relinker, source, output, "--skip-sce-module")
+    assert result.returncode != 0, (result.stdout, result.stderr)
+    assert "Forbidden syscall instruction at code offset 0x100d" in result.stderr, result.stderr
+    assert "Routing SDK syscall stub" not in result.stdout + result.stderr, result.stdout
+
+    source = work / "far_stub.elf"
+    output = work / "far_stub.out"
+    source.write_bytes(far_executable())
+    result = convert(relinker, source, output, "--skip-sce-module")
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    relinked = output.read_bytes()
+    loads = elf_loads(relinked)
+    base = min(header[3] for header in loads if header[1] & 1) - 0x1000
+    assert jump_target(elf_bytes_at(relinked, loads, base + 0x1000, 13), base + 0x1000) == base + 0x800
+    assert jump_target(elf_bytes_at(relinked, loads, base + 0x100001000, 13), base + 0x100001000) == base + 0x100000F00
+    assert (base + 0x100000F00, 6, nid("pathconf")) in relocations(relinked), relocations(relinked)
+
+    case_dir = work / "far_module"
+    (case_dir / "sce_module").mkdir(parents=True)
+    (case_dir / "sce_module" / "sample.prx").write_bytes(far_module())
+    source = case_dir / "input.elf"
+    source.write_bytes(main_fixture())
+    result = convert(relinker, source, case_dir / "output.elf")
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    image = (case_dir / "app0" / "sce_module" / "sample.prx.guest.prx").read_bytes()
+    assert jump_target(elf_bytes_at(image, elf_loads(image), 0x1040, 13), 0x1040) == 0x2050
+    assert jump_target(elf_bytes_at(image, elf_loads(image), 0x100001000, 13), 0x100001000) == 0x100002400
+    assert (0x100002400, 6, nid("pathconf")) in relocations(image), relocations(image)
+
+    for platform in ("linux", "windows", "macos"):
+        case_dir = work / f"bundled_kernel_{platform}"
+        modules = case_dir / "sce_module"
+        modules.mkdir(parents=True)
+        (modules / "sample.prx").write_bytes(guest_module_fixture(STUB_9, import_symbol=None))
+        kernel = provider(0)
+        strings = b"\0" + nid("link").encode() + b"\0"
+        kernel[0x800:0x800 + len(strings)] = strings
+        struct.pack_into("<Q", kernel, 0x618, len(strings))
+        (modules / LIBKERNEL_SYS).write_bytes(kernel)
+        source = case_dir / "input.elf"
+        source.write_bytes(main_fixture())
+        options = ["--windows"] if platform == "windows" else ["--macos"] if platform == "macos" else []
+        result = convert(relinker, source, case_dir / "output.bin", *options)
+        assert result.returncode != 0, (platform, result.stdout, result.stderr)
+        assert "Homebrew ps5-payload-dev syscall stub 9 cannot be routed: missing libkernel link import in " in result.stderr, result.stderr
+        assert "libkernel_sys.prx is a bundled module" in result.stderr, result.stderr
+        result = convert(relinker, source, case_dir / "output_trapped.bin", "--trap-sdk-syscall-stubs", *options)
+        assert result.returncode == 0, (platform, result.stdout, result.stderr)
+        if platform == "linux":
+            image = (case_dir / "app0" / "sce_module" / "sample.prx.guest.prx").read_bytes()
+            assert elf_bytes_at(image, elf_loads(image), 0x1040, 13)[10:12] == b"\x0f\x0b"
+
+
 def check_native_windows(relinker, work):
     import ctypes
     ctypes.windll.kernel32.SetErrorMode(0x8003)
@@ -852,6 +928,7 @@ def main():
 
         check_executable_routes(relinker, work)
         check_module_routes(relinker, work)
+        check_review_cases(relinker, work)
 
     if os.name == "nt":
         with fixture_directory("anyps5-syscall-route-native-") as directory:

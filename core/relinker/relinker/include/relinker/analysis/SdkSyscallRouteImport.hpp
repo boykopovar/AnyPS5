@@ -35,11 +35,20 @@ inline unsigned SdkSyscallRouteRelocationRank(const std::uint32_t relocationType
     return 0;
 }
 
-inline std::string SdkSyscallRouteNeededLibrary(std::vector<std::string>& libraries) {
+inline std::string SdkSyscallRouteLibraryName(const std::vector<std::string>& libraries) {
     const auto library = std::find_if(libraries.begin(), libraries.end(), [](const std::string& name) { return Domain::NeededLibraryName(name) == SdkSyscallRouteLibrary; });
-    if (library != libraries.end()) return *library;
-    libraries.emplace_back(SdkSyscallRouteLibrary);
-    return libraries.back();
+    return library == libraries.end() ? std::string(SdkSyscallRouteLibrary) : *library;
+}
+
+inline std::string SdkSyscallRouteNeededLibrary(std::vector<std::string>& libraries) {
+    auto library = SdkSyscallRouteLibraryName(libraries);
+    if (std::find(libraries.begin(), libraries.end(), library) == libraries.end()) libraries.push_back(library);
+    return library;
+}
+
+inline bool IsSdkSyscallRouteReachable(const Domain::VirtualAddress target, const Domain::VirtualAddress rip) {
+    const auto distance = static_cast<std::int64_t>(target) - static_cast<std::int64_t>(rip);
+    return distance >= std::numeric_limits<std::int32_t>::min() && distance <= std::numeric_limits<std::int32_t>::max();
 }
 
 struct SdkSyscallRouteSlot {
@@ -67,15 +76,14 @@ inline std::optional<SdkSyscallRouteSlot> FindSdkSyscallRouteSlot(const std::vec
             return covers(other, end, address + 8);
         });
         if (taken) continue;
-        const auto distance = static_cast<std::int64_t>(address) - static_cast<std::int64_t>(rip);
-        if (distance < std::numeric_limits<std::int32_t>::min() || distance > std::numeric_limits<std::int32_t>::max()) continue;
+        if (!IsSdkSyscallRouteReachable(address, rip)) continue;
         return SdkSyscallRouteSlot{index, address};
     }
     return std::nullopt;
 }
 
-inline std::string SdkSyscallRouteFailure(const SdkSyscallRoute& route, const std::string& where = {}) {
-    return "Homebrew ps5-payload-dev syscall stub " + std::to_string(route.Number) + " cannot be routed: missing libkernel " + std::string(route.Export) + " import" + where + ", and there is no room for an 8-byte import slot after a writable PT_LOAD segment within reach of the stub";
+inline std::string SdkSyscallRouteFailure(const SdkSyscallRoute& route, const std::string& where = {}, const std::string& reason = "there is no room for an 8-byte import slot after a writable PT_LOAD segment within reach of the stub") {
+    return "Homebrew ps5-payload-dev syscall stub " + std::to_string(route.Number) + " cannot be routed: missing libkernel " + std::string(route.Export) + " import" + where + ", and " + reason;
 }
 
 }
