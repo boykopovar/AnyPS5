@@ -19211,7 +19211,7 @@ void keysFillTests(const Device& device, Recorder& recorder) {
     constexpr std::size_t oneChannelKeys = oneChannelBytes / 256;
     resource.format = 1;
     Require(DescribeSurface(resource).guestBytes == oneChannelBytes, "the one-channel key fill surface has an unexpected size");
-    {
+    if (StorageFormatAvailable(context, 1)) {
         auto image = StorageTexture::Create(context, detiler, resource, 0);
         const auto holds = [&](std::uint8_t texel) {
             Buffer readback(context, oneChannelBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
