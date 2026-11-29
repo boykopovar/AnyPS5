@@ -6724,6 +6724,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
                 throw std::runtime_error(text);
             }
             const std::uint32_t stepX = limit[0] / groupMultiplier;
+            Graphics::Require(stepX != 0u, "Vulkan dispatch: maxComputeWorkGroupCount[0] holds fewer workgroups than one split guest workgroup needs");
             const auto dispatchChunk = context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch");
             bool firstChunk = true;
             for (std::uint32_t zBase = 0; zBase < record.z; zBase += limit[2]) {

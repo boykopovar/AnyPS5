@@ -51,7 +51,7 @@ const ShaderWorkgroupInputInfo* ShaderWorkgroupInputFor(const SpirvEmitterState&
 
 std::uint32_t SplitWaveCount(const SpirvEmitterState& state, const ShaderWorkgroupInputInfo& workgroup) {
     const auto& program = state.program;
-    if (program.Resources().stage != IrShaderStage::Compute || state.inputInfo.compute == nullptr || state.inputInfo.compute->partialGroups) return 1u;
+    if (program.Resources().stage != IrShaderStage::Compute || program.Metadata().splitState || state.inputInfo.compute == nullptr || state.inputInfo.compute->partialGroups) return 1u;
     const auto threads = std::max(workgroup.threadsNum[0], 1u) * std::max(workgroup.threadsNum[1], 1u) * std::max(workgroup.threadsNum[2], 1u);
     if (threads <= 64u || threads % 64u != 0u) return 1u;
     if (program.Info().sharedMemoryBytes != 0u || program.Info().scratchDwords != 0u) return 1u;
