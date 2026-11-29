@@ -54,7 +54,7 @@ int main() {
         Require(_ZNK6icu_6810CharString7extractEPciR10UErrorCode_nid_postfix(&text, nullptr, capacity, &status) == 4);
         Require(status == (capacity == 0 ? 15 : 1));
     }
-    std::int32_t status = 0;
+    std::int32_t status = -124;
     Require(_ZNK6icu_6810CharString7extractEPciR10UErrorCode_nid_postfix(&text, text.buffer.pointer, 40, &status) == 4);
     Require(status == 0 && text.buffer.pointer[4] == 0);
     Require(_ZN6icu_6810CharString8truncateEi_nid_postfix(&text, 100) == &text && text.length == 4);
