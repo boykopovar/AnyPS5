@@ -1887,13 +1887,16 @@ class DeviceAllocationDigestTests(unittest.TestCase):
         self.path = self.root / "aps5-summary.jsonl"
 
     def test_interval_table_lists_each_owner_with_counts_and_mebibytes(self):
-        first = interval_line(0.0, 30.0, 20.0, 5.0, device_allocations=DEVICE_ALLOCATIONS)
+        rates = {name: {field: value / 1800 for field, value in counts.items()} for name, counts in DEVICE_ALLOCATIONS.items()}
+        first = interval_line(0.0, 30.0, 20.0, 5.0, device_allocations=DEVICE_ALLOCATIONS, device_allocations_per_present=rates)
         second = interval_line(30.0, 60.0, 20.0, 5.0)
         for line in (first, second):
             trace_digest.validate_interval(line)
         result = trace_digest.digest_intervals([first, second])
         self.assertEqual(result["intervals"][0]["device_allocations"], DEVICE_ALLOCATIONS)
         self.assertIsNone(result["intervals"][1]["device_allocations"])
+        self.assertEqual(result["intervals"][0]["device_allocations_per_present"], rates)
+        self.assertIsNone(result["intervals"][1]["device_allocations_per_present"])
         text = trace_digest.markdown_intervals(result)
         self.assertIn("Allocations / frees per interval (MiB allocated / freed)", text)
         self.assertIn("| # | buffer_pool | reference_storage | staging_shadow | host_import |", text)

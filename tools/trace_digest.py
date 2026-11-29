@@ -674,7 +674,8 @@ def digest_intervals(lines):
                      "busiest_worker": {"thread": busiest[0], "pct": busiest[1]} if busiest else None,
                      "top_phase": {"name": largest[0], "ms_per_frame": largest[1]} if largest else None,
                      "trace_dropped": line.get("trace_dropped", False), "owned_draw_counts": line.get("owned_draw_counts"),
-                     "graphics_track": line.get("graphics_track"), "device_allocations": line.get("device_allocations")})
+                     "graphics_track": line.get("graphics_track"), "device_allocations": line.get("device_allocations"),
+                     "device_allocations_per_present": line.get("device_allocations_per_present")})
     first = lines[0] if lines else {}
     keys = INTERVAL_IDENTITY_KEYS
     changed = [index for index in range(1, len(lines)) if any(lines[index].get(key) != lines[index - 1].get(key) for key in keys)]
