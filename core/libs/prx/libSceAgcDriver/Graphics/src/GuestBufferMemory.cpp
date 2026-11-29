@@ -3858,19 +3858,24 @@ bool compareBlock(const RefreshBlock& block) {
         auto* target = block.mirror->buffer->Bytes().data() + offset;
         if (block.fill == SparseZero) std::memset(target, 0, block.length);
         else std::memcpy(target, guest, block.length);
+        AgcDriver::PerformanceTrace::Transferred(block.mirror->heap ? AgcDriver::TransferReason::ResidentMirror : AgcDriver::TransferReason::InputMirror, block.length);
         return true;
     }
     if (block.mirror->heap) {
         const auto index = static_cast<std::size_t>(block.address / 65536 - block.mirror->base / 65536);
         auto* target = block.mirror->buffer->Bytes().data() + offset;
         const bool same = block.generation != 0 && std::memcmp(target, guest, block.length) == 0;
-        if (!same) std::memcpy(target, guest, block.length);
+        if (!same) {
+            std::memcpy(target, guest, block.length);
+            AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::ResidentMirror, block.length);
+        }
         block.mirror->generations[index] = block.generation;
         return !same;
     }
     if (std::memcmp(block.mirror->shadow.data() + offset, guest, block.length) == 0) return false;
     std::memcpy(block.mirror->buffer->Bytes().data() + offset, guest, block.length);
     std::memcpy(block.mirror->shadow.data() + offset, guest, block.length);
+    AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::InputMirror, block.length);
     return true;
 }
 
@@ -4492,6 +4497,7 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
             cursor = static_cast<std::size_t>(last - mirror->base);
         }
         if (sparse) std::memset(target.data() + cursor, 0, target.size() - cursor);
+        AgcDriver::PerformanceTrace::Transferred(heap ? AgcDriver::TransferReason::ResidentMirror : AgcDriver::TransferReason::InputMirror, target.size());
         mirror->committed = std::move(pieces);
     }
     if (range->HostWritable() && !heap) mirror->shadow.assign(mirror->buffer->Bytes().begin(), mirror->buffer->Bytes().end());
@@ -8324,6 +8330,11 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         copyRegion(region, addressable);
         if (profile) copyUs += microsecondsSince(copyStart);
     }
+    if (AgcDriver::PerformanceTrace::Recording()) {
+        for (const auto& region : regions) {
+            if (region.direct != nullptr) AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::HostImportBound, inPlaceEnd(region) - region.begin);
+        }
+    }
     if (addressable) StoreDepthExpandWrites(context);
     if (heapsEnd > heapsBegin) {
         const auto queried = static_cast<std::size_t>(heapsEnd - heapsBegin);
@@ -8539,6 +8550,7 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
         readBytes += region.snapshot.size();
     }
     if (sparseSpans) insertUploaded(context, region.begin, region.backed, allocated, usage, region.buffer, 0, std::move(sparseSpans));
+    AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferUpload, readBytes);
     region.snapshot.clear();
     if (uploadGeneration != 0 && uploadUnchanged(region.begin, region.sparse, region.backed, static_cast<std::size_t>(allocated), uploadGeneration)) insertUploaded(context, region.begin, region.backed, static_cast<std::size_t>(allocated), usage, region.buffer, uploadGeneration);
     if (profile) readUs.fetch_add(microsecondsSince(readStart), std::memory_order_relaxed);
@@ -8982,6 +8994,7 @@ void recordPassShadowCopyBack(const Context& context, PassShadow& shadow, Record
     for (const auto& [from, to] : owed) {
         recordStagedCopyBack(context, recorder, commands, StagedCopyBack{shadow.buffer, shadow.snapshot, shadow.copySource, shadow.copySourceBase, shadow.copySourceAddress, shadow.begin, shadow.end}, from, to);
         copiedBytes += to - from;
+        AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::StagingCopyBack, to - from);
         if (profile) {
             Copies().gpuCopyBacks.fetch_add(1, std::memory_order_relaxed);
             Copies().gpuCopyBackBytes.fetch_add(to - from, std::memory_order_relaxed);
@@ -9270,6 +9283,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
             }
         } else {
             CopyBuffer(context, commands, copySource, copyOffset, region->buffer->Handle(), 0, bytes);
+            AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::StagingCopyIn, bytes);
         }
         if (region->resident) {
             residentCopied(region->begin, region->end, region->buffer);
@@ -9423,6 +9437,7 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
             // would have stored there itself had the range been bindable.
             recordStagedCopyBack(context, recorder, commands, StagedCopyBack{region.buffer, region.shadowCopy, region.copySource, region.copySourceBase, region.copySourceAddress, region.begin, region.end}, from, to);
             copiedBytes += to - from;
+            AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::StagingCopyBack, to - from);
             if (region.resident && residentShadowed(region.begin, region.end, region.buffer)) {
                 auto readback = std::make_shared<Buffer>(context, to - from, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
@@ -10219,6 +10234,7 @@ void GuestBufferMemory::WriteBack() {
                         Require(reference.size() == last - first, "heap mirror write-back has no reference");
                         if (storeRuns) tally.comparedBytes.fetch_add(last - first, std::memory_order_relaxed);
                         store(first, mapped(first, last), reference);
+                        AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferWriteBack, last - first);
                     }
                     const auto pages = storeRuns && storedPages.has_value() ? clipPieces(*storedPages, begin, served) : Pieces{};
                     constexpr std::uint64_t page = ShaderRecompiler::BdaAbi::StorePageBytes;
@@ -10231,6 +10247,7 @@ void GuestBufferMemory::WriteBack() {
                             const auto current = mapped(first, last);
                             store(first, current, maskedOriginal(*entry, at, first, current));
                             tally.maskedBytes.fetch_add(current.size(), std::memory_order_relaxed);
+                            AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferWriteBack, current.size());
                             tally.comparedBytes.fetch_add(current.size(), std::memory_order_relaxed);
                         }
                     }
@@ -10241,6 +10258,7 @@ void GuestBufferMemory::WriteBack() {
             const auto current = mirror.buffer->Bytes().subspan(offset, length);
             GuestMemory::WriteChanged(begin, current, std::span<const std::byte>(mirror.shadow).subspan(offset, length));
             std::memcpy(mirror.shadow.data() + offset, current.data(), length);
+            AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferWriteBack, length);
             continue;
         }
         if (region.gpuCopy) {
@@ -10262,6 +10280,7 @@ void GuestBufferMemory::WriteBack() {
             // sub-range are stored whole, which is what the copy-back would have done. There is no
             // reference copy to diff against (the copy in never passed through the CPU).
             GuestMemory::Write(begin, region.buffer->Bytes().subspan(static_cast<std::size_t>(begin - region.begin), static_cast<std::size_t>(end - begin)));
+            AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferWriteBack, end - begin);
             if (profile) Copies().stagingStores.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
@@ -10272,6 +10291,7 @@ void GuestBufferMemory::WriteBack() {
             const auto first = static_cast<std::size_t>(begin - region.begin);
             const auto length = static_cast<std::size_t>(end - begin);
             storeChanged(begin, region.buffer->Bytes().subspan(first, length), std::span<const std::byte>(region.uploaded).subspan(static_cast<std::size_t>(begin - region.uploadedBegin), length), GuestMemory::WriteChangedKeepingGuest);
+            AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferWriteBack, length);
             continue;
         }
         std::size_t packed = 0;
@@ -10281,6 +10301,7 @@ void GuestBufferMemory::WriteBack() {
             if (from < to) {
                 const auto length = static_cast<std::size_t>(to - from);
                 storeChanged(from, region.buffer->Bytes().subspan(static_cast<std::size_t>(from - region.begin), length), std::span<const std::byte>(region.uploaded).subspan(packed + static_cast<std::size_t>(from - first), length), GuestMemory::WriteChangedKeepingGuest);
+                AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferWriteBack, length);
             }
             packed += static_cast<std::size_t>(last - first);
         }
