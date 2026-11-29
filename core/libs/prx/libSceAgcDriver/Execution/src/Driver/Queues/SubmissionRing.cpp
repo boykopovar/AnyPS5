@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -39,6 +40,7 @@ constexpr std::size_t MaximumRingWords = std::size_t{1} << 22u;
 constexpr int StalePeriods = 4;
 constexpr std::size_t MaximumCapacity = 4096;
 constexpr std::size_t MaximumStallSeconds = 86400;
+constexpr std::size_t MaximumOrderHoldMicroseconds = 1000000;
 constexpr std::size_t PayloadWordsShown = 8;
 
 std::chrono::steady_clock::time_point realStallClock() { return std::chrono::steady_clock::now(); }
@@ -262,6 +264,12 @@ bool dump(std::string_view reason, bool failing, std::string_view detail = {}) {
             continue;
         }
         const auto first = recorded > capacity ? recorded - capacity : 0;
+        std::vector<Entry> copied;
+        if (!failing) {
+            copied.reserve(static_cast<std::size_t>(recorded - first));
+            for (auto ordinal = first; ordinal < recorded; ++ordinal) copied.push_back(ring.entries[ordinal % capacity]);
+            lock.unlock();
+        }
         line.Add("[pm4 ring] queue 0x%zx: %llu submissions recorded, last %llu kept", queue, static_cast<unsigned long long>(recorded), static_cast<unsigned long long>(recorded - first));
         written = line.Write() && written;
         if (const auto packets = ring.workPackets.load(std::memory_order_acquire); packets != 0) {
@@ -270,7 +278,7 @@ bool dump(std::string_view reason, bool failing, std::string_view detail = {}) {
             written = line.Write() && written;
         }
         for (auto ordinal = first; ordinal < recorded; ++ordinal) {
-            const auto& entry = ring.entries[ordinal % capacity];
+            const auto& entry = failing ? ring.entries[ordinal % capacity] : copied[static_cast<std::size_t>(ordinal - first)];
             line.Add("[pm4 ring] queue 0x%zx #%llu serial %llu t=%llu.%llu ms: %zu dwords from 0x%llx%s, first %zu kept", queue, static_cast<unsigned long long>(ordinal + 1), static_cast<unsigned long long>(entry.serial),
                      static_cast<unsigned long long>(entry.tenthsOfMs / 10), static_cast<unsigned long long>(entry.tenthsOfMs % 10),
                      entry.dwords, static_cast<unsigned long long>(entry.guest), entry.rewindTail ? " (rewind tail)" : "", entry.kept);
@@ -332,6 +340,16 @@ std::chrono::seconds StallWatchdogPeriod() {
     return value;
 }
 
+std::chrono::microseconds OrderHoldWait() {
+    static const std::chrono::microseconds value = [] {
+        constexpr auto reason = "APS5_ORDER_HOLD_WAIT_US must be a number of microseconds from 1 to 1000000";
+        const auto microseconds = environmentCount("APS5_ORDER_HOLD_WAIT_US", 200, MaximumOrderHoldMicroseconds, reason);
+        require(microseconds != 0, reason);
+        return std::chrono::microseconds(microseconds);
+    }();
+    return value;
+}
+
 void SetStallClock(StallClock clock) {
     stallClock.store(clock != nullptr ? clock : realStallClock);
 }
@@ -352,6 +370,7 @@ bool StallPromptEnabled() {
 
 bool ReadSubmissionRingSettings() {
     StallWatchdogPeriod();
+    OrderHoldWait();
     StallPromptEnabled();
     if (SubmissionRingCapacity() == 0) return false;
     keptWords();
