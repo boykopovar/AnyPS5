@@ -134,6 +134,11 @@ static void ExerciseGuestOutputs() {
         };
         for (const std::uint32_t capacity : {0u, 1u, 2u, 3u, 4u, 5u, 8u, UINT32_MAX}) {
             reset(capacity);
+            if (!net && capacity == UINT32_MAX) {
+                Require(get(output, length) == -1 && *error == 22 && *length == capacity);
+                Require(std::all_of(output, output + sizeof(int), [](unsigned char value) { return value == 0xa5; }));
+                continue;
+            }
 #ifdef _WIN32
             std::array<void*, 32> written{};
             std::size_t count = written.size();
