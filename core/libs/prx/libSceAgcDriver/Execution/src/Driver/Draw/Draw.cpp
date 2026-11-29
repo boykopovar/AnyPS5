@@ -138,18 +138,25 @@ DrawVerdict Driver::drawLateTestMergeSplit(QueueState& queue, std::span<const st
             queue.context[0x8e] = mask;
             queue.context[0x200] = depthControl;
             queue.splitRenderExtent.reset();
+            queue.splitPrepare = false;
         }
     } restore{queue, mask, depthControl};
     queue.splitRenderExtent = std::array<std::uint32_t, 2>{split.width, split.height};
-    queue.context[0x8e] = mask & ~targets;
-    DrawSplit splitAgain;
-    const auto depthPass = draw(queue, packet, submission, packetOffset, rejected, splitAgain);
-    require(depthPass != DrawVerdict::Split, "the depth pass of a late-test merge split asked to split again");
+    const auto mergeControl = (depthControl & ~0x74u) | (static_cast<std::uint32_t>(VK_COMPARE_OP_EQUAL) << 4u);
+    const auto pass = [&](bool merge, bool prepare) {
+        queue.context[0x8e] = merge ? mask & targets : mask & ~targets;
+        queue.context[0x200] = merge ? mergeControl : depthControl;
+        queue.splitPrepare = prepare;
+        DrawSplit splitAgain;
+        const auto verdict = draw(queue, packet, submission, packetOffset, rejected, splitAgain);
+        require(verdict != DrawVerdict::Split, merge ? "the merge pass of a late-test merge split still writes depth or stencil" : "the depth pass of a late-test merge split asked to split again");
+        return verdict;
+    };
+    if (pass(false, true) == DrawVerdict::Rejected || pass(true, true) == DrawVerdict::Rejected) return DrawVerdict::Rejected;
+    const SynchronousDrawCompileScope synchronous;
+    const auto depthPass = pass(false, false);
     if (depthPass == DrawVerdict::Rejected) return depthPass;
-    queue.context[0x8e] = mask & targets;
-    queue.context[0x200] = (depthControl & ~0x74u) | (static_cast<std::uint32_t>(VK_COMPARE_OP_EQUAL) << 4u);
-    const auto mergePass = draw(queue, packet, submission, packetOffset, rejected, splitAgain);
-    require(mergePass != DrawVerdict::Split, "the merge pass of a late-test merge split still writes depth or stencil");
+    const auto mergePass = pass(true, false);
     if (mergePass == DrawVerdict::Rejected) return mergePass;
     return depthPass == DrawVerdict::Drawn || mergePass == DrawVerdict::Drawn ? DrawVerdict::Drawn : DrawVerdict::Nothing;
 }
@@ -805,7 +812,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     tail.dumpTarget = dumpTarget;
     tail.dumpSlot1 = dumpSlot1;
     tail.packetOffset = packetOffset;
-    const bool handOff = pipelined && !drawParameters.indirect && !lockedPrepare && !dumpGraphics && dumpTarget == 0 && dumpSlot1 == 0 && !tracePrograms && !verifyDrawDataHits() && deferredLabels().labels.empty() && DrawFinisher::Enabled();
+    const bool handOff = pipelined && !drawParameters.indirect && !queue.splitRenderExtent && !lockedPrepare && !dumpGraphics && dumpTarget == 0 && dumpSlot1 == 0 && !tracePrograms && !verifyDrawDataHits() && deferredLabels().labels.empty() && DrawFinisher::Enabled();
     if (handOff) {
         tail.epoch = DrawPipeline::EpochToken().load(std::memory_order_relaxed);
         tail.submissionSerial = submission.serial;
@@ -1223,6 +1230,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             stages.insert(stages.begin() + 1, {{Stage::TessellationControl, &results[first], 0}, {Stage::TessellationEvaluation, &results[first + 1], 0}});
         }
     }
+    if (tail.queue != nullptr && tail.queue->splitPrepare) return DrawVerdict::Nothing;
     std::vector<Graphics::GuestMemorySnapshot> snapshots;
     const auto snapshot = [&] {
         snapshots.clear();

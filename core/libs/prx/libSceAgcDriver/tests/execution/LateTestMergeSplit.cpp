@@ -19,6 +19,7 @@
 #endif
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -482,6 +484,51 @@ void RunNarrowMerge() {
     }
 }
 
+void RunPendingMerge(const ColorTargetLayout& layout) {
+    const std::array<float, 4> splitColor{0.5f, 0.25f, 0.125f, 0.5f};
+    const auto* killingBoth = PixelProgram(5, splitColor, true, false, true);
+    const std::string what = "a late-test merge split beside an additively blended RGBA8 target whose passes compile in the background (APS5_ASYNC_DRAW_COMPILE)";
+    std::vector<std::uint32_t> secondBefore(layout.Bytes() / 4u);
+    for (std::size_t index = 0; index < secondBefore.size(); ++index) secondBefore[index] = 0x20202020u + static_cast<std::uint32_t>((index * 0x0b070503u) & 0x1f1f1f1fu);
+    for (int attempt = 0; attempt < 400; ++attempt) {
+        const auto before = FillColor(layout);
+        std::memcpy(SecondMemory, secondBefore.data(), layout.Bytes());
+        Submit({Middle, killingBoth, DepthTest | DepthWrite | Always, LateKill, 0xffu, PremultipliedOver, VertexCode.data(), false, true}, what.c_str());
+        const auto stored = ReadBack(layout.Bytes());
+        const auto second = ReadBack(layout.Bytes(), SecondMemory);
+        const bool merged = stored != before;
+        const bool depthPassed = second != secondBefore;
+        if (merged != depthPassed) {
+            char detail[160];
+            std::snprintf(detail, sizeof(detail), " drew only its %s on attempt %d", depthPassed ? "depth pass (the RGBA8 target changed, the 11_11_10 merge target did not)" : "merge pass", attempt);
+            throw std::runtime_error(what + detail);
+        }
+        if (!merged) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
+        Require(attempt != 0, what + " drew on its first attempt, so no pass waited on a background compile");
+        for (std::uint32_t y = 0; y < Height; ++y) {
+            for (std::uint32_t x = 0; x < Width; ++x) {
+                const auto index = layout.Offset(x, y) / 4u;
+                const bool kept = ((x ^ y) & 1u) == 0u;
+                bool matches = stored[index] == (kept ? Written(splitColor, before[index], true) : before[index]);
+                for (std::uint32_t channel = 0; channel < 4u; ++channel) {
+                    const auto value = static_cast<int>((second[index] >> (8u * channel)) & 0xffu);
+                    const auto held = static_cast<int>((secondBefore[index] >> (8u * channel)) & 0xffu);
+                    matches = matches && std::abs(value - held - (kept ? static_cast<int>(std::lround(splitColor[channel] * 255.0f)) : 0)) <= (kept ? 1 : 0);
+                }
+                if (matches) continue;
+                char detail[224];
+                std::snprintf(detail, sizeof(detail), ": pixel (%u, %u) %s holds 0x%08x and 0x%08x in the second target (they held 0x%08x and 0x%08x)", x, y, kept ? "kept by the kill" : "killed", stored[index], second[index], before[index], secondBefore[index]);
+                throw std::runtime_error(what + detail);
+            }
+        }
+        return;
+    }
+    throw std::runtime_error(what + " was not drawn in 400 attempts");
+}
+
 struct Case {
     const char* name;
     std::uint32_t compare;
@@ -578,6 +625,12 @@ int main(int argc, char** argv) {
             RunNarrowMerge();
             try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
             std::puts("a late-test merge split into a target narrower than its other targets drew both passes inside the unsplit draw's render extent");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--pending-merge") {
+            RunPendingMerge(layout);
+            try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
+            std::puts("a late-test merge split whose passes compile in the background was skipped whole until both passes could draw");
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--depth-clear") {
