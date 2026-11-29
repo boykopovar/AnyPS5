@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 #ifdef _WIN32
@@ -538,6 +539,101 @@ void CheckCreateRollback(std::array<std::byte, 64>& process) {
 #endif
 }
 
+void CheckCreateLayoutAndOverlap(std::array<std::byte, 64>& process) {
+    SetSdkVersion(process, 0x4000000);
+    const SdecConfig2 config = Config(51, 16, 16, 1, 1);
+    const SdecRecord qRecord = QueryRecord(1, 0, 0);
+    const SdecRecord2 cRecord = CreateRecord(1, 0, 0);
+    SdecMemory memory{};
+    std::uint32_t dpbFrames = 0;
+    Require(sceSdecQueryMemorySw2(&config, &qRecord, 1, &memory, &dpbFrames, 1, nullptr) == 0, "layout test query failed");
+
+    std::vector<std::byte> block0(memory.blocks[0].size, std::byte{0xCC});
+    std::vector<std::byte> block1(memory.blocks[1].size, std::byte{UntouchedByte});
+    std::vector<std::byte> block2(memory.blocks[2].size, std::byte{UntouchedByte});
+    const auto block0Addr = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block0.data()));
+    const auto block1Addr = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block1.data()));
+    const auto block2Addr = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block2.data()));
+
+    const int attributes = 0;
+    void* const sentinel = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x12345));
+    void* handle = sentinel;
+    constexpr std::uint64_t u64Max = std::numeric_limits<std::uint64_t>::max();
+    for (const std::uint64_t badBase : {
+        u64Max - memory.blocks[0].size + 1,
+        u64Max - 0x10,
+        u64Max - 0x28,
+        u64Max - 0x38,
+        u64Max - 0x100,
+    }) {
+        SdecMemory overflowMem = memory;
+        overflowMem.blocks[0].base = badBase;
+        overflowMem.blocks[1].base = block1Addr;
+        overflowMem.blocks[2].base = block2Addr;
+        handle = sentinel;
+        errno = 79;
+        Require(sceSdecCreateSw2(&config, &attributes, &cRecord, &overflowMem, &handle) == Invalid, "overflowing blocks[0] layout must return Invalid");
+        Require(errno == 79, "overflowing blocks[0] layout must preserve errno");
+        Require(handle == sentinel, "overflowing blocks[0] layout must leave handle untouched");
+    }
+
+    SdecMemory block1Overflow = memory;
+    block1Overflow.blocks[0].base = block0Addr;
+    block1Overflow.blocks[1].base = u64Max - 0x100;
+    block1Overflow.blocks[2].base = block2Addr;
+    handle = sentinel;
+    errno = 80;
+    Require(sceSdecCreateSw2(&config, &attributes, &cRecord, &block1Overflow, &handle) == Invalid, "overflowing blocks[1] range must return Invalid");
+    Require(errno == 80, "overflowing blocks[1] range must preserve errno");
+    Require(handle == sentinel, "overflowing blocks[1] range must leave handle untouched");
+    Require(IsAllByte(block0.data(), block0.size(), std::byte{0xCC}), "overflowing blocks[1] must leave block0 untouched");
+
+    const std::uint64_t expectedWs = block0Addr + 0x18;
+    const std::uint64_t expectedCodec = ((expectedWs + 0x20) & ~std::uint64_t{0x1f}) + 0x20;
+    for (const std::uint64_t overlapBase : {
+        block0Addr,
+        expectedWs,
+        expectedCodec + 0x40,
+        block0Addr + memory.blocks[0].size - memory.blocks[1].size,
+    }) {
+        SdecMemory overlapMem = memory;
+        overlapMem.blocks[0].base = block0Addr;
+        overlapMem.blocks[1].base = overlapBase;
+        overlapMem.blocks[2].base = block2Addr;
+        handle = sentinel;
+        errno = 81;
+        Require(sceSdecCreateSw2(&config, &attributes, &cRecord, &overlapMem, &handle) == Invalid, "overlapping blocks[1] must return Invalid");
+        Require(errno == 81, "overlapping blocks[1] must preserve errno");
+        Require(handle == sentinel, "overlapping blocks[1] must leave handle untouched");
+        Require(IsAllByte(block0.data(), block0.size(), std::byte{0xCC}), "overlapping blocks[1] must leave block0 untouched");
+    }
+
+    SdecMemory disjointMem = memory;
+    disjointMem.blocks[0].base = block0Addr;
+    disjointMem.blocks[1].base = block1Addr;
+    disjointMem.blocks[2].base = block2Addr;
+    const std::size_t codecOff = static_cast<std::size_t>(expectedCodec - block0Addr);
+    for (void** const badHandle : {
+        reinterpret_cast<void**>(block0.data()),
+        reinterpret_cast<void**>(block0.data() + codecOff),
+        reinterpret_cast<void**>(block1.data()),
+    }) {
+        errno = 82;
+        Require(sceSdecCreateSw2(&config, &attributes, &cRecord, &disjointMem, badHandle) == Invalid, "overlapping output handle must return Invalid");
+        Require(errno == 82, "overlapping output handle must preserve errno");
+        Require(IsAllByte(block0.data(), block0.size(), std::byte{0xCC}), "overlapping output handle must leave block0 untouched");
+        Require(IsAllByte(block1.data(), block1.size(), std::byte{UntouchedByte}), "overlapping output handle must leave block1 untouched");
+    }
+
+    handle = sentinel;
+    errno = 83;
+    Require(sceSdecCreateSw2(&config, &attributes, &cRecord, &disjointMem, &handle) == 0, "disjoint create must succeed");
+    Require(errno == 83, "disjoint create must preserve errno");
+    Require(handle == block0.data(), "disjoint create must store handle");
+    Require(IsAllByte(block1.data(), block1.size(), std::byte{0}), "disjoint create must zero block1");
+    Require(sceSdecDestroySw2(handle) == 0, "disjoint destroy failed");
+}
+
 } // namespace
 
 int main() {
@@ -548,6 +644,7 @@ int main() {
     CheckCreate(process);
     CheckCreateAndDestroyLifecycle(process);
     CheckCreateRollback(process);
+    CheckCreateLayoutAndOverlap(process);
     std::puts("Sdec query memory 2 tests passed");
     return 0;
 }
