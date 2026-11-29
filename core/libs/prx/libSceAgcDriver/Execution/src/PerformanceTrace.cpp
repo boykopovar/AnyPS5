@@ -281,7 +281,7 @@ std::optional<std::vector<TraceThreadTotals>> PerformanceTrace::ThreadTotals() {
     return threads;
 }
 
-void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present, const Allocations& allocations) {
+void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present, const Allocations& allocations, const TransferBytes& transfers) {
     auto& state = session();
     state.interval->Restart(now - state.first);
     state.intervalOpen = true;
@@ -289,7 +289,7 @@ void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present
     state.intervalGpuBusy = VulkanDevice::PresentCounts().gpuBusyMs;
     state.intervalOwnedUnbound = OwnedDrawUnbound();
     state.intervalAllocations = allocations;
-    state.intervalTransfers = TransferredBytes();
+    state.intervalTransfers = transfers;
     state.intervalPresents.assign(1, now);
     if (summaryWriter()) return;
     summaryWriter() = std::make_unique<ProfileOutput>([directory = traceDirectory()](std::string_view text) {
@@ -305,7 +305,7 @@ void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present
     ProfilePrint_nid_no_patch("[trace] summarizing %s from present %llu\n", state.interval->Describe().c_str(), static_cast<unsigned long long>(present));
 }
 
-Allocations PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device) {
+Allocations PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device, const TransferBytes& transfers) {
     auto& state = session();
     state.intervalBase.resize(state.threads.size());
     std::vector<TraceThread::Snapshot> snapshots;
@@ -323,7 +323,7 @@ Allocations PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t
 #ifdef _WIN32
     summary.allocations = AllocationsSince(allocations, state.intervalAllocations);
 #endif
-    summary.transferBytes = TransferBytesSince(TransferredBytes(), state.intervalTransfers);
+    summary.transferBytes = TransferBytesSince(transfers, state.intervalTransfers);
     summary.window = state.interval->Describe();
     summary.firstPresent = state.intervalFirstPresent;
     summary.gpuBusyMs = VulkanDevice::PresentCounts().gpuBusyMs - state.intervalGpuBusy;
@@ -365,12 +365,13 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     const auto edge = state.window ? state.window->Present(present, now - state.first) : TraceWindow::Edge::None;
     if (state.interval) {
         if (!state.intervalOpen) {
-            OpenInterval(now, present, AllocationTotals());
+            OpenInterval(now, present, AllocationTotals(), TransferredBytes());
         } else {
             state.intervalPresents.push_back(now);
             if (state.interval->Due(now - state.first)) {
-                const auto allocations = FlushInterval(now, width, height, device);
-                OpenInterval(now, present, allocations);
+                const auto transfers = TransferredBytes();
+                const auto allocations = FlushInterval(now, width, height, device, transfers);
+                OpenInterval(now, present, allocations, transfers);
             }
         }
     }
