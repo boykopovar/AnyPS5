@@ -452,25 +452,22 @@ static void SuspendDefersHostSignalHandlers() {
 static constexpr int LATE_ROUNDS = 5;
 using LateSpin = void (*)(std::atomic<std::uint64_t>*, const std::atomic<bool>*);
 
+extern "C" int LateHostRunEntry(int descriptor, std::atomic<bool>* waiting, std::atomic<std::uint64_t>* progress, const std::atomic<bool>* stop);
+
 struct LateWorker {
     int pipe[2]{-1, -1};
     std::atomic<std::uint64_t> progress{0};
     std::atomic<bool> stop{false};
+    std::atomic<bool> waiting{false};
     std::atomic<int> rounds{0};
-    std::atomic<bool> started{false};
 };
 
 static void* APS5_VABI RunLateSpins(void* opaque) {
     auto* worker = static_cast<LateWorker*>(opaque);
-    worker->started.store(true);
     for (;;) {
-        LateSpin spin = nullptr;
-        ssize_t got = 0;
-        do got = read(worker->pipe[0], &spin, sizeof(spin));
-        while (got < 0 && errno == EINTR);
-        Require(got == static_cast<ssize_t>(sizeof(spin)), "reading the late module entry failed");
-        if (spin == nullptr) return FINISHED;
-        spin(&worker->progress, &worker->stop);
+        const int ran = LateHostRunEntry(worker->pipe[0], &worker->waiting, &worker->progress, &worker->stop);
+        Require(ran >= 0, "reading the late module entry failed");
+        if (ran == 0) return FINISHED;
         worker->rounds.fetch_add(1);
     }
 }
@@ -480,9 +477,12 @@ static void SuspendStopsThreadInModuleLoadedDuringSuspend() {
     Require(pipe(worker.pipe) == 0, "creating the late module pipe failed");
     Pthread thread = nullptr;
     Require(scePthreadCreate(&thread, nullptr, RunLateSpins, &worker, "late") == SCE_OK, "scePthreadCreate failed");
-    while (!worker.started.load()) std::this_thread::yield();
     for (int round = 0; round < LATE_ROUNDS; ++round) {
-        std::this_thread::sleep_for(BLOCK_WINDOW);
+        const auto waitingDeadline = std::chrono::steady_clock::now() + PROGRESS_LIMIT;
+        while (!worker.waiting.load()) {
+            Require(std::chrono::steady_clock::now() < waitingDeadline, "the worker never waited in host code for the late module entry");
+            std::this_thread::yield();
+        }
         worker.stop.store(false);
         std::atomic<bool> suspended{false};
         std::thread suspender([&] {
@@ -501,6 +501,7 @@ static void SuspendStopsThreadInModuleLoadedDuringSuspend() {
             std::this_thread::yield();
         }
         suspender.join();
+        Require(!worker.waiting.load(), "scePthreadSuspend returned before the worker left host code for the late guest module");
         const std::uint64_t stopped = worker.progress.load();
         std::this_thread::sleep_for(STOPPED_WINDOW);
         Require(worker.progress.load() == stopped, "a thread in a late guest module kept running after scePthreadSuspend");

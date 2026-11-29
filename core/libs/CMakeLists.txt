@@ -1254,6 +1254,8 @@ if(BUILD_TESTING)
                 OUTPUT_NAME "suspend_late"
                 SUFFIX ".guest.prx")
             add_dependencies(guest_sce_pthread_suspend_tests guest_pthread_suspend_late_module)
+            add_library(guest_pthread_suspend_late_host SHARED tests/GuestPthreadSuspendLateHost.cpp)
+            target_link_libraries(guest_sce_pthread_suspend_tests PRIVATE guest_pthread_suspend_late_host)
             target_compile_definitions(guest_sce_pthread_suspend_tests PRIVATE
                 "LATE_GUEST_MODULE=\"$<TARGET_FILE:guest_pthread_suspend_late_module>\"")
             target_link_libraries(guest_sce_pthread_suspend_tests PRIVATE ${CMAKE_DL_LIBS})
