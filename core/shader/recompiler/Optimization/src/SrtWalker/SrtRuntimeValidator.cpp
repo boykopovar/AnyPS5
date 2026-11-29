@@ -105,6 +105,15 @@ bool RuntimeValidator::Validate(IrValue* raw, bool requireUniform) {
         _activeMask = activeMask;
         return finish(valid);
     }
+    if (op == IrOpcode::ReadLane) {
+        if (StageHasHelperLanes(_program.stage) || inst.ArgumentCount() != 2 || inst.Argument(0)->Type() != IrType::U32 || inst.Argument(1)->Type() != IrType::U32 || !ScalarLaneSelector(inst.Argument(1))) {
+            return finish(false);
+        }
+        if (_type == RuntimeValueType::Integer && !Validate(inst.Argument(1), false)) {
+            return finish(false);
+        }
+        return finish(Validate(inst.Argument(0)));
+    }
     if (op == IrOpcode::GetSrtResource) {
         if (inst.ArgumentCount() != 0) {
             return finish(false);
