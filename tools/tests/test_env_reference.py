@@ -87,6 +87,16 @@ class ComputedEnvironmentTests(unittest.TestCase):
                                     '}\n')
                 self.assertEqual(env_reference.reads([root / "core"], BOTH), {})
 
+    def test_a_computed_name_after_its_loop_ends_is_a_pattern(self):
+        for loop in ('for (int slot = 0; slot < 2; ++slot) { consume(slot); }\n', 'for (int slot = 0; slot < 2; ++slot) consume(slot);\n'):
+            for suffix in ("", ' + "_SERIAL"'):
+                with self.subTest(loop=loop, suffix=suffix):
+                    root = self.fixture(loop + 'const int slot = current_slot();\n'
+                                        f'const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot){suffix};\n'
+                                        'const char* value = std::getenv(name.c_str());\n')
+                    self.assertEqual(set(env_reference.reads([root / "core"], BOTH)),
+                                     {"ANYPS5_PAD_PLAYER_*" + ("_SERIAL" if suffix else "")})
+
     def test_computed_names_use_the_exclusive_loop_bound(self):
         for start, bound, expected in ((2, 4, {"ANYPS5_PAD_PLAYER_3_SERIAL", "ANYPS5_PAD_PLAYER_4_SERIAL"}),
                                        (2, 2, set()), (0, 0, set())):

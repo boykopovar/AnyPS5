@@ -442,6 +442,23 @@ def _computed_decl_anchor(prefixes=PREFIXES):
     return re.compile(r'"(?:' + prefix + r')[A-Za-z0-9_]*"\s*\+\s*(?:std::)?to_string\s*\(')
 
 
+def _loop_body_end(text, at):
+    while at < len(text) and text[at].isspace():
+        at += 1
+    if at < len(text) and text[at] == "{":
+        depth = 0
+        for index in range(at, len(text)):
+            if text[index] == "{":
+                depth += 1
+            elif text[index] == "}":
+                depth -= 1
+                if depth == 0:
+                    return index
+        return len(text)
+    end = text.find(";", at)
+    return len(text) if end < 0 else end
+
+
 def computed_reads(text, prefixes=PREFIXES):
     if "to_string" not in text or ".c_str" not in text:
         return []
@@ -455,11 +472,11 @@ def computed_reads(text, prefixes=PREFIXES):
     readers = list(reader.finditer(text))
     if not readers:
         return []
-    loops = [(match.start(), match.group("slot"), match.group("start"), match.group("bound"))
+    loops = [(match.start(), match.group("slot"), match.group("start"), match.group("bound"), _loop_body_end(text, match.end()))
              for match in loop.finditer(text)]
     names, wildcards = {}, {}
     for match in declarations:
-        expand = max((item for item in loops if item[0] < match.start() and item[1] == match.group("slot")),
+        expand = max((item for item in loops if item[0] < match.start() < item[4] and item[1] == match.group("slot")),
                      default=None)
         bound = _loop_bound(expand[3], text) if expand else None
         ident = match.group("ident")
