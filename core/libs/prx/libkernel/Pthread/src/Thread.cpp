@@ -947,11 +947,11 @@ static void finishThread(PthreadPrivate* self, void* retval) {
         throw std::runtime_error("Guest thread is already finishing");
     CurrentGuestState().finishing = true;
     CurrentGuestState().exiting = true;
-    UnregisterStack(self);
     if (const auto callback = threadDtors.load())
         callback();
     ThreadLifecycle::RunKeyDtors();
     ThreadLifecycle::ReleaseRobustUmutexes();
+    UnregisterStack(self);
     {
         std::unique_lock<std::mutex> lk(self->_join_mtx);
         self->_retval = retval;
