@@ -34,5 +34,10 @@ int main() {
     *__error_nid_postfix() = 0;
     Require(radixsort_nid_postfix(sample, 2, table, 0) == -1);
     Require(*__error_nid_postfix() == 22);
+
+    Require(radixsort_nid_postfix(nullptr, 0, nullptr, 0) == 0);
+    Require(radixsort_nid_postfix(nullptr, -1, nullptr, 0) == 0);
+    Require(sradixsort_nid_postfix(nullptr, 0, nullptr, 0) == 0);
+    Require(sradixsort_nid_postfix(nullptr, -1, nullptr, 0) == 0);
     return 0;
 }

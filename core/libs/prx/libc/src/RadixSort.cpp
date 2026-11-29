@@ -250,6 +250,7 @@ extern "C" int APS5_VABI radixsort_nid_postfix(const unsigned char** a, int n, c
     Byte tr0[256];
     const Byte* tr = nullptr;
     if (!SetUpTable(tab, endch, tr, tr0)) return -1;
+    if (n <= 0) return 0;
     ROrderUnstable(a, n, 0, tr, endch);
     return 0;
 }
@@ -258,6 +259,7 @@ extern "C" int APS5_VABI sradixsort_nid_postfix(const unsigned char** a, int n, 
     Byte tr0[256];
     const Byte* tr = nullptr;
     if (!SetUpTable(tab, endch, tr, tr0)) return -1;
+    if (n <= 0) return 0;
     if (n < RadixThreshold) {
         SimpleSort(a, n, 0, tr, endch);
         return 0;
