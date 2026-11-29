@@ -54,6 +54,7 @@ struct MockDevice {
     std::map<VkDeviceMemory, VkDeviceSize> importedMemories;
     std::map<VkDeviceMemory, std::vector<std::byte>> contents;
     std::uint64_t nextAddress = 0x500000000ull;
+    VkResult createBufferResult = VK_SUCCESS;
 };
 
 MockDevice mock;
@@ -129,6 +130,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockGetMemoryHostPointerProperties(VkDevice, VkEx
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mockCreateBuffer(VkDevice, const VkBufferCreateInfo* info, const VkAllocationCallbacks*, VkBuffer* buffer) {
+    if (mock.createBufferResult != VK_SUCCESS) return mock.createBufferResult;
     *buffer = reinterpret_cast<VkBuffer>(mock.next++);
     mock.buffers.insert(*buffer);
     mock.sizes[*buffer] = info->size;
@@ -730,6 +732,153 @@ void UnitChangedDuringItsPublish() {
     duringPublish = nullptr;
 }
 
+bool RewatchRestoresTheWatch() {
+    void* block = AllocateWatched(RangeBytes, Alignment);
+    if (block == nullptr) return false;
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, address + 4096}}};
+    AgcDriver::GuestMemory::Unwatch(address, 4096);
+    AgcDriver::GuestMemory::Rewatch(span);
+    const bool restored = AgcDriver::GuestMemory::Watched(address, 4096);
+    ReleaseWatched(block, RangeBytes);
+    return restored;
+}
+
+void RemovedRegistrationRewatchesTheRest() {
+    if (!RewatchRestoresTheWatch()) {
+        std::printf("a removed registration under a joined import: skipped, memory that left the write watch is never watched again here\n");
+        return;
+    }
+    void* block = AllocateWatched(2 * RangeBytes, Alignment);
+    if (block == nullptr) {
+        std::printf("a removed registration under a joined import: skipped, guest memory is not write-watched\n");
+        return;
+    }
+    auto* bytes = static_cast<std::byte*>(block);
+    bool second = false;
+    struct Release {
+        std::byte* bytes;
+        bool& second;
+        ~Release() {
+            try {
+                GuestAllocations::Mutation mutation;
+                if (second) mutation.Remove(bytes + RangeBytes);
+                mutation.Remove(bytes);
+            } catch (...) {
+            }
+            ReleaseWatched(bytes, 2 * RangeBytes);
+        }
+    } release{bytes, second};
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(bytes, RangeBytes, true, true, true);
+    }
+    ActiveRecorder active;
+    const auto context = mockContext();
+    const auto first = reinterpret_cast<std::uint64_t>(block);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Expect(HostImportFor(context, first, 4096) != nullptr, "a removed registration under a joined import: the first registration was not imported");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(bytes + RangeBytes, RangeBytes, true, true, true);
+        second = true;
+    }
+    PromoteThroughBuild(context);
+    const auto* run = ExistingHostImportFor(context, first, 2 * RangeBytes);
+    if (run == nullptr || !run->unwatched || run->ranges.size() != 2) {
+        std::printf("a removed registration under a joined import: skipped, the run over both registrations was not imported unwatched\n");
+        return;
+    }
+    Expect(!AgcDriver::GuestMemory::Watched(first, RangeBytes), "a removed registration under a joined import: the registration under an unwatched import is still watched");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(bytes + RangeBytes);
+        second = false;
+    }
+    Expect(ExistingHostImportFor(context, first, 4096) == nullptr || ExistingHostImportFor(context, first, 4096)->ranges.size() == 1, "a removed registration under a joined import: the import over the removed registration was kept");
+    Expect(AgcDriver::GuestMemory::Watched(first, RangeBytes), "a removed registration under a joined import: the registration that stayed is unwatched after the import over both was retired");
+    Expect(!AgcDriver::GuestMemory::Watched(first + RangeBytes, RangeBytes), "a removed registration under a joined import: the removed registration was watched again");
+    AgcDriver::GuestMemory::Unwatch(first, RangeBytes);
+    ClearHostImports(context.device);
+    Expect(!AgcDriver::GuestMemory::Watched(first, RangeBytes), "a removed registration under a joined import: a later retirement watched the stayed registration again, so its rewatch was owed twice");
+    active.recorder->Sync();
+}
+
+void FailedJoinRewatchesTheRetiredImport() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    if (!RewatchRestoresTheWatch()) {
+        std::printf("a failed join over an unwatched import: skipped, memory that left the write watch is never watched again here\n");
+        return;
+    }
+    std::size_t failed = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        if (failAfter == 4096) {
+            Expect(false, "the allocation sweep over a join that retires an unwatched import did not end");
+            return;
+        }
+        const auto at = "failing allocation " + std::to_string(failAfter) + " of a join over an unwatched import";
+        void* block = AllocateWatched(2 * RangeBytes, Alignment);
+        if (block == nullptr) {
+            std::printf("a failed join over an unwatched import: skipped, guest memory is not write-watched\n");
+            return;
+        }
+        auto* bytes = static_cast<std::byte*>(block);
+        bool second = false;
+        struct Release {
+            std::byte* bytes;
+            bool& second;
+            ~Release() {
+                try {
+                    GuestAllocations::Mutation mutation;
+                    if (second) mutation.Remove(bytes + RangeBytes);
+                    mutation.Remove(bytes);
+                } catch (...) {
+                }
+                ReleaseWatched(bytes, 2 * RangeBytes);
+            }
+        } release{bytes, second};
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(bytes, RangeBytes, true, true, true);
+        }
+        ActiveRecorder active;
+        const auto context = mockContext();
+        const auto first = reinterpret_cast<std::uint64_t>(block);
+        bool reached = false;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            Expect(HostImportFor(context, first, 4096) != nullptr, at + ": the first registration was not imported");
+            PromoteThroughBuild(context);
+            const auto* taken = ExistingHostImportFor(context, first, RangeBytes);
+            if (taken == nullptr || !taken->unwatched || AgcDriver::GuestMemory::Watched(first, RangeBytes)) {
+                std::printf("a failed join over an unwatched import: skipped, the first registration was not imported unwatched\n");
+                ClearHostImports(context.device);
+                return;
+            }
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Add(bytes + RangeBytes, RangeBytes, true, true, true);
+                second = true;
+            }
+            FailAllocationsAfter_nid_no_patch(failAfter);
+            try {
+                PromoteThroughBuild(context);
+            } catch (const std::bad_alloc&) {
+            }
+            reached = !AllocationFailurePending_nid_no_patch();
+            StopAllocationFailures_nid_no_patch();
+            if (reached) ++failed;
+            ClearHostImports(context.device);
+            Expect(AgcDriver::GuestMemory::Watched(first, 2 * RangeBytes), at + ": the registration under the unwatched import the join retired stayed unwatched after every import was cleared");
+        }
+        active.recorder->Sync();
+        if (!reached) break;
+    }
+    Expect(failed != 0, "no allocation of a join over an unwatched import failed");
+    std::printf("a failed join over an unwatched import: %zu failed allocations left its rewatch owed\n", failed);
+#endif
+}
+
 void FailedDeviceChangeParksEveryImport() {
 #ifdef APS5_AGC_ALLOCATION_COUNT
     static const auto replacementDevice = reinterpret_cast<VkDevice>(mock.next++);
@@ -805,6 +954,69 @@ std::uint64_t PhysicalImportBytes() {
 struct RestoreBudget {
     ~RestoreBudget() { SetHostImportBudget(0); }
 };
+
+void FailedImportRewatchesWhatItEvicted() {
+    if (!RewatchRestoresTheWatch()) {
+        std::printf("an import evicted for a failed one: skipped, memory that left the write watch is never watched again here\n");
+        return;
+    }
+    void* block = AllocateWatched(3 * RangeBytes, Alignment);
+    if (block == nullptr) {
+        std::printf("an import evicted for a failed one: skipped, guest memory is not write-watched\n");
+        return;
+    }
+    auto* bytes = static_cast<std::byte*>(block);
+    struct Release {
+        std::byte* bytes;
+        bool registered = false;
+        ~Release() {
+            mock.createBufferResult = VK_SUCCESS;
+            try {
+                GuestAllocations::Mutation mutation;
+                if (registered) {
+                    mutation.Remove(bytes);
+                    mutation.Remove(bytes + 2 * RangeBytes);
+                }
+            } catch (...) {
+            }
+            ReleaseWatched(bytes, 3 * RangeBytes);
+        }
+    } release{bytes};
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(bytes, RangeBytes, true, true, true);
+        mutation.Add(bytes + 2 * RangeBytes, RangeBytes, true, true, true);
+        release.registered = true;
+    }
+    const RestoreBudget restore;
+    const auto context = mockContext();
+    const auto evicted = reinterpret_cast<std::uint64_t>(bytes);
+    const auto failing = evicted + 2 * RangeBytes;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    ClearHostImports(context.device);
+    const auto* taken = HostImportFor(context, evicted, 4096);
+    if (taken == nullptr || !taken->unwatched || AgcDriver::GuestMemory::Watched(taken->base, static_cast<std::size_t>(taken->bytes))) {
+        std::printf("an import evicted for a failed one: skipped, the first registration was not imported unwatched\n");
+        ClearHostImports(context.device);
+        return;
+    }
+    const auto base = taken->base;
+    const auto size = taken->bytes;
+    NoteHostImportFrame();
+    NoteHostImportFrame();
+    {
+        GuestBufferMemory later(context);
+        later.Upload(false);
+        later.WriteBack();
+    }
+    SetHostImportBudget(size);
+    mock.createBufferResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+    Expect(HostImportFor(context, failing, 4096) == nullptr, "an import evicted for a failed one: the import whose buffer could not be made was made");
+    mock.createBufferResult = VK_SUCCESS;
+    Expect(ExistingHostImportFor(context, evicted, 4096) == nullptr, "an import evicted for a failed one: the budget kept the first import");
+    Expect(AgcDriver::GuestMemory::Watched(base, static_cast<std::size_t>(size)), "an import evicted for a failed one: the memory of the import evicted to make room stayed unwatched after the import failed");
+    ClearHostImports(context.device);
+}
 
 void PinnedBytesBoundTheBudget() {
     constexpr std::uint64_t budget = 8 * RangeBytes;
@@ -974,12 +1186,15 @@ int main(int argc, char** argv) {
         FailedRetireKeepsTheImport();
         FailedReconcileWalksAgain();
         FailedDeviceChangeParksEveryImport();
+        RemovedRegistrationRewatchesTheRest();
+        FailedJoinRewatchesTheRetiredImport();
         AgcDriver::Tests::RunHostImportFailureTests(mockContext(), false);
         RecentImportFollowsReplacement();
         PinnedBytesBoundTheBudget();
         RepeatedPromotionsStayInTheBudget();
         RetiredBytesReleaseOnce();
         ParkedImportsStayPinned();
+        FailedImportRewatchesWhatItEvicted();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

@@ -442,6 +442,7 @@ struct HostImports {
     // fallback keeps main's pre-probe behaviour and only an incoherent measurement skips it.
     bool dmaBufImportsCoherent = true;
     bool watchPrivateImports = false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> retiredUnwatched;
     std::map<VkDevice, ImportSettle> settles;
 #ifdef _WIN32
     std::map<std::uint64_t, PendingSettle> pendingSettles;
@@ -2041,17 +2042,28 @@ bool evictingRefusalCurrent(const HostImports& state, const EvictingRefusal& ref
     return refusal.epoch == state.epoch && refusal.frames == state.framesEnded && refusal.pinnedBytes == pinnedTotal(state) && refusal.immediate == retireFreesAtOnce(true) && budget <= refusal.budget && refusal.window == importWindow.load(std::memory_order_relaxed) && state.useCounter < refusal.ready && (state.buildFloor <= refusal.floor || state.useCounter < refusal.readyHeld);
 }
 
+void noteUnwatchedRange(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, const HostImport& entry, const GuestAllocations::Range& range) {
+    const auto begin = std::max(range.address, entry.base);
+    const auto end = std::min(range.address + range.bytes, entry.base + entry.bytes);
+    if (begin < end) spans.emplace_back(begin, end);
+}
+
 void noteRetiredUnwatched(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, const HostImport& entry, const GuestAllocations::Lease& lease) {
     if (!entry.unwatched) return;
     for (const auto& range : entry.ranges) {
-        if (leasedRangeOwner(lease, range->address) != range) continue;
-        const auto begin = std::max(range->address, entry.base);
-        const auto end = std::min(range->address + range->bytes, entry.base + entry.bytes);
-        if (begin < end) spans.emplace_back(begin, end);
+        if (leasedRangeOwner(lease, range->address) == range) noteUnwatchedRange(spans, entry, *range);
     }
 }
 
-void rewatchRetired(const HostImports& state, std::vector<std::pair<std::uint64_t, std::uint64_t>> spans) {
+void noteSurvivingUnwatched(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, const HostImport& entry, std::uint64_t removed, std::uint64_t removedEnd) {
+    if (!entry.unwatched) return;
+    for (const auto& range : entry.ranges) {
+        if (range->address >= removedEnd || removed >= range->address + range->bytes) noteUnwatchedRange(spans, entry, *range);
+    }
+}
+
+void rewatchRetired(HostImports& state) {
+    auto& spans = state.retiredUnwatched;
     std::erase_if(spans, [&](const auto& span) {
         auto it = state.imports.upper_bound(span.first);
         if (it != state.imports.begin()) --it;
@@ -2065,11 +2077,12 @@ void rewatchRetired(const HostImports& state, std::vector<std::pair<std::uint64_
         return DepthSurfacePendingResultsOverlap(first, stop - first);
     });
     if (!spans.empty()) GuestMemory::Rewatch(spans);
+    spans.clear();
 }
 
 std::uint64_t retireLeastRecent(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t wanted, std::uint64_t begin, std::uint64_t end) {
     std::uint64_t freed = 0;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    auto& unwatched = state.retiredUnwatched;
     while (freed < wanted) {
         auto oldest = state.imports.end();
         for (auto it = state.imports.begin(); it != state.imports.end(); ++it) {
@@ -2081,7 +2094,6 @@ std::uint64_t retireLeastRecent(const Context& context, HostImports& state, cons
         noteRetiredUnwatched(unwatched, oldest->second, lease);
         retireImport(context.device, state, oldest, lease);
     }
-    rewatchRetired(state, std::move(unwatched));
     return freed;
 }
 
@@ -2481,7 +2493,7 @@ const HostImport* importJoined(const Context& context, HostImports& state, std::
 
 bool reserveLabelImport(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t base, std::uint64_t bytes) {
     if (bytes > LabelImportLimit) return false;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    auto& unwatched = state.retiredUnwatched;
     bool reserved = true;
     while (state.labelBytes + bytes > LabelImportLimit) {
         auto oldest = state.imports.end();
@@ -2496,7 +2508,7 @@ bool reserveLabelImport(const Context& context, HostImports& state, const GuestA
         noteRetiredUnwatched(unwatched, oldest->second, lease);
         retireImport(context.device, state, oldest, lease);
     }
-    rewatchRetired(state, std::move(unwatched));
+    rewatchRetired(state);
     return reserved;
 }
 
@@ -2590,6 +2602,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             auto idleReadyHeld = std::numeric_limits<std::uint64_t>::max();
             if (const auto idle = evictableBytes(state, base, base + bytes, idleReady, idleReadyHeld); idle != 0 && live + bytes <= budget + idle) {
                 retireLeastRecent(context, state, lease, live + bytes - budget, base, base + bytes);
+                rewatchRetired(state);
                 state.heapOwedBase = base;
                 state.heapOwedBytes = bytes;
                 state.heapOwedAt = state.heapBuilds;
@@ -2627,6 +2640,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const UntrappedImport untrapped(base, bytes);
     if (!untrapped.Held()) return nullptr;
     if (!label && live + bytes > budget) retireLeastRecent(context, state, lease, live + bytes - budget, base, base + bytes);
+    rewatchRetired(state);
     ImportConstruction owner(context, base, bytes);
     auto& entry = owner.entry;
     entry.range = run.ranges.front();
@@ -2691,6 +2705,9 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
 #endif
     const bool watchedHostPointer = watching.hostPointer;
     const bool watchedDmaBuf = watching.dmaBuf;
+    if (!watchedHostPointer || !watchedDmaBuf) {
+        for (const auto& range : entry.ranges) noteUnwatchedRange(state.retiredUnwatched, entry, *range);
+    }
 #ifndef _WIN32
     const bool dmaBufOnly = state.dmaBufSelected && sharedBacked(context, base, bytes);
 #else
@@ -2806,7 +2823,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     if (requester == ImportRequester::ColorTarget && !GuestMemory::Watched(base, static_cast<std::size_t>(bytes))) return failedImport();
     first = state.imports.lower_bound(base);
     if (first != state.imports.begin() && std::prev(first)->second.base + std::prev(first)->second.bytes > base) --first;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    auto& unwatched = state.retiredUnwatched;
     for (auto it = first; it != state.imports.end() && it->first < base + bytes;) {
         const auto next = std::next(it);
         noteRetiredUnwatched(unwatched, it->second, lease);
@@ -2853,7 +2870,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     }
     coverGrowth(state, base, bytes);
     owner.armed = false;
-    rewatchRetired(state, std::move(unwatched));
+    rewatchRetired(state);
     return &placed->second;
 }
 
@@ -2986,7 +3003,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     };
     std::erase_if(state.sparseRunEnds, [&](const auto& entry) { return affected(entry.first, 1) && !starts(entry.first); });
     std::erase_if(state.sparseRunJoins, [&](const auto& entry) { return affected(entry.first, 1) && !starts(entry.first); });
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    auto& unwatched = state.retiredUnwatched;
     std::vector<std::uint64_t> kept;
     const auto check = [&](std::map<std::uint64_t, HostImport>::iterator it) {
         if (sameRange(it->second, lease)) {
@@ -3018,7 +3035,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
             if (const auto it = state.imports.find(base); it != state.imports.end()) check(it);
         }
     }
-    rewatchRetired(state, std::move(unwatched));
+    rewatchRetired(state);
     for (auto it = state.failed.begin(); it != state.failed.end();) it = !affected(it->second.base, it->second.bytes) || sameRange(it->second, lease, budget) ? std::next(it) : state.failed.erase(it);
     for (auto it = state.failedJoins.begin(); it != state.failedJoins.end();) it = !affected(it->second.base, it->second.bytes) || sameRun(it->second, joinedRun(lease, it->second.base, it->second.base + it->second.bytes)) ? std::next(it) : state.failedJoins.erase(it);
     for (auto it = state.failedBlocks.begin(); it != state.failedBlocks.end();) it = !affected(it->first.first, it->first.second) || sameRun(it->second, exactRun(lease, it->first.first, it->first.second)) ? std::next(it) : state.failedBlocks.erase(it);
@@ -4531,10 +4548,12 @@ bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_
                     break;
                 }
                 const auto next = std::next(it);
+                noteSurvivingUnwatched(imports.retiredUnwatched, it->second, address, end);
                 retireImport(imports.device, imports, it, lease, false);
                 it = next;
                 retired = true;
             }
+            rewatchRetired(imports);
         }
         if (!needed) break;
         lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
@@ -4876,7 +4895,7 @@ void ClearHostImports(VkDevice device) {
         state.settles.erase(found);
     }
     if (state.device != device) return;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    auto& unwatched = state.retiredUnwatched;
     GuestAllocations::Lease lease;
     if (std::any_of(state.imports.begin(), state.imports.end(), [](const auto& import) { return import.second.unwatched; })) {
         lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
@@ -4890,7 +4909,7 @@ void ClearHostImports(VkDevice device) {
 #endif
     }
     state.imports.clear();
-    rewatchRetired(state, std::move(unwatched));
+    rewatchRetired(state);
     state.pendingImports.clear();
     state.growth.clear();
     state.growthFloor = std::numeric_limits<std::uint64_t>::max();
