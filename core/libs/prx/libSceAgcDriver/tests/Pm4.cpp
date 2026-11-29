@@ -1009,6 +1009,30 @@ void testWrittenLabelPolledAcrossThreads() {
     check(seen == 7, "a label written by WRITE_DATA was seen before the data written ahead of it");
 }
 
+template <std::size_t Words>
+void testWriteDataPublishesEachDword() {
+    struct alignas(8) Shared {
+        std::array<std::uint32_t, 4> label{};
+        std::uint32_t payload = 0;
+    };
+    static Shared shared;
+    for (std::uint32_t round = 1; round <= 32; ++round) {
+        for (auto& word : shared.label) std::atomic_ref<std::uint32_t>(word).store(0, std::memory_order_relaxed);
+        std::thread writer([round] {
+            AgcDriver::QueueState state;
+            shared.payload = round;
+            const auto* const label = shared.label.data();
+            if constexpr (Words == 2) execute(state, makePacket(0x37, {0x100, low(label), high(label), round, round}));
+            else execute(state, makePacket(0x37, {0x100, low(label), high(label), round, round, round}));
+        });
+        const auto polled = reinterpret_cast<std::uint64_t>(&shared.label[Words - 1]);
+        while (AgcDriver::Pm4::LoadLabel(polled, sizeof(std::uint32_t)) != round) std::this_thread::yield();
+        const auto seen = shared.payload;
+        writer.join();
+        check(seen == round, "the last dword of a multi-dword WRITE_DATA was seen before the data written ahead of it");
+    }
+}
+
 static_assert(AgcDriver::GuestMemory::LabelStoreWidth(8, 8) == 8 && AgcDriver::GuestMemory::LabelStoreWidth(4, 8) == 4 && AgcDriver::GuestMemory::LabelStoreWidth(8, 4) == 4);
 static_assert(AgcDriver::GuestMemory::LabelStoreWidth(2, 4) == 0 && AgcDriver::GuestMemory::LabelStoreWidth(0, 2) == 0 && AgcDriver::GuestMemory::LabelStoreWidth(0, 16) == 0);
 
@@ -3241,7 +3265,7 @@ int main(int argc, char** argv) {
         const std::pair<const char*, void (*)()> ringModes[]{
             {"ring", testSubmissionRing}, {"ring-empty", testEmptySubmissionRing}, {"ring-disabled", testDisabledSubmissionRing},
             {"ring-invalid", testInvalidSubmissionRing}, {"ring-report", testSubmissionRingFailureReport}, {"stall-watchdog", testStallWatchdog},
-            {"stall-watchdog-invalid", testInvalidStallWatchdog}, {"stall-watchdog-rewind", testStallWatchdogRewind}, {"stall-watchdog-order", testStallWatchdogOrder}, {"order-signal", testOrderHoldWake}, {"order-hold-wait-invalid", testInvalidOrderHoldWait}, {"order-hold-wait-zero", testInvalidOrderHoldWait}, {"stall-clock", testStallClock}, {"stall-prompt-invalid", testInvalidStallPrompt}, {"stall-prompt-off", testStallPromptOff}, {"stall-prompt-zero", testStallPromptOff}, {"stall-prompt-rearm", testStallPromptRearm}, {"stall-prompt-real", testStallPromptRealPath}, {"stall-prompt-reentry", testStallPromptOneAtATime}, {"stall-prompt-quit", testStallPromptQuit}, {"stall-prompt-lock", testStallPromptLock}, {"stall-prompt-lock-unavailable", testStallPromptLockUnavailable}, {"rewind-trace", testRewindTailTrace}, {"rewind-copy", testRewindControlCopy}, {"rewind-size", testRewindSize}, {"written-label-thread", testWrittenLabelPolledAcrossThreads}, {"written-label-alignment-one-dword", testLabelWrittenWithAlignmentOne<4>}, {"written-label-alignment-one-qword", testLabelWrittenWithAlignmentOne<8>}, {"unreadable-label-trace", testUnreadableLabelTrace}};
+            {"stall-watchdog-invalid", testInvalidStallWatchdog}, {"stall-watchdog-rewind", testStallWatchdogRewind}, {"stall-watchdog-order", testStallWatchdogOrder}, {"order-signal", testOrderHoldWake}, {"order-hold-wait-invalid", testInvalidOrderHoldWait}, {"order-hold-wait-zero", testInvalidOrderHoldWait}, {"stall-clock", testStallClock}, {"stall-prompt-invalid", testInvalidStallPrompt}, {"stall-prompt-off", testStallPromptOff}, {"stall-prompt-zero", testStallPromptOff}, {"stall-prompt-rearm", testStallPromptRearm}, {"stall-prompt-real", testStallPromptRealPath}, {"stall-prompt-reentry", testStallPromptOneAtATime}, {"stall-prompt-quit", testStallPromptQuit}, {"stall-prompt-lock", testStallPromptLock}, {"stall-prompt-lock-unavailable", testStallPromptLockUnavailable}, {"rewind-trace", testRewindTailTrace}, {"rewind-copy", testRewindControlCopy}, {"rewind-size", testRewindSize}, {"written-label-thread", testWrittenLabelPolledAcrossThreads}, {"written-label-alignment-one-dword", testLabelWrittenWithAlignmentOne<4>}, {"written-label-alignment-one-qword", testLabelWrittenWithAlignmentOne<8>}, {"write-data-label-second-dword", testWriteDataPublishesEachDword<2>}, {"write-data-label-third-dword", testWriteDataPublishesEachDword<3>}, {"unreadable-label-trace", testUnreadableLabelTrace}};
         if (argc == 2 && std::string(argv[1]) == "ring-report-heap") {
 #ifdef _WIN32
             testSubmissionRingFailureReportHeap();
