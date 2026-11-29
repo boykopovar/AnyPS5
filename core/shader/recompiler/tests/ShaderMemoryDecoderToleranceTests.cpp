@@ -246,6 +246,27 @@ void TestScratchLoadTranslation() {
         EXPECT_EQ(foundScratchResource, true);
         EXPECT_EQ(loads, counts[form]);
     }
+
+    // A non-zero base must reach the address: s[4:5] with s0 as the offset.
+    {
+        const std::array<std::uint32_t, 2> words = {0xF4140042u, 0x00000000u};
+        const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(words), 0u);
+        EXPECT_EQ(inst.family, RdnaInstructionFamily::SMEM);
+        EXPECT_EQ(inst.source0.kind, RdnaOperandKind::ScalarRegister);
+        EXPECT_EQ(inst.source0.reg, 4u);
+
+        IrProgram program;
+        auto& block = program.CreateBlock();
+        program.SetEntryBlock(block);
+        TranslationContext context(program, block, 256);
+        context.TranslateInstruction(inst);
+
+        bool foundBaseAdd = false;
+        for (const auto* val : block.Instructions()) {
+            if (val->Opcode() == IrOpcode::IAdd32) foundBaseAdd = true;
+        }
+        EXPECT_EQ(foundBaseAdd, true);
+    }
 }
 
 }
