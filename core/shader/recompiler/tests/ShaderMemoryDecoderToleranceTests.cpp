@@ -247,7 +247,6 @@ void TestScratchLoadTranslation() {
         EXPECT_EQ(loads, counts[form]);
     }
 
-    // A non-zero base must reach the address: s[4:5] with s0 as the offset.
     {
         const std::array<std::uint32_t, 2> words = {0xF4140042u, 0x00000000u};
         const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(words), 0u);
