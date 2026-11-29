@@ -560,9 +560,13 @@ bool DecodeAny(Asn1Type*& value, Reader& input) {
     return DecodeContent(value, input, object, type, header);
 }
 
+void ValidateStack(const LibreSslStack* stack) {
+    if (stack->num > 0 && !stack->data) throw std::invalid_argument("d2i_ASN1_SEQUENCE_ANY: stack without an element array");
+}
+
 void FreeStack(LibreSslStack* stack) {
     if (!stack) return;
-    if (stack->num > 0 && !stack->data) throw std::invalid_argument("d2i_ASN1_SEQUENCE_ANY: stack without an element array");
+    ValidateStack(stack);
     while (stack->num > 0) ASN1_TYPE_free_nid_postfix(reinterpret_cast<Asn1Type*>(stack->data[--stack->num]));
     sk_free_nid_postfix(stack);
 }
@@ -623,26 +627,34 @@ LibreSslStack* APS5_VABI d2i_ASN1_SEQUENCE_ANY_nid_postfix(LibreSslStack** outpu
     if (!input) throw std::invalid_argument("d2i_ASN1_SEQUENCE_ANY: null input");
     const unsigned char* const start = GuestLoad(input);
     if (!start && length != 0) throw std::invalid_argument("d2i_ASN1_SEQUENCE_ANY: null input");
-    LibreSslStack* value = output ? GuestLoad(output) : nullptr;
-    if (output) GuestStore(output, value);
+    LibreSslStack* const previous = output ? GuestLoad(output) : nullptr;
+    if (output) GuestStore(output, previous);
     GuestStore(input, start);
+    if (previous) ValidateStack(previous);
     Reader reader(start, static_cast<std::size_t>(length));
-    const bool decoded = DecodeSequence(value, reader);
-    const unsigned char* advanced = reader.data;
+    LibreSslStack* decoded = nullptr;
+    bool complete = false;
     try {
-        if (output) GuestStore(output, value);
-        if (decoded) GuestStore(input, advanced);
+        complete = DecodeSequence(decoded, reader);
+        const unsigned char* advanced = reader.data;
+        if (complete) {
+            if (output) GuestStore(output, decoded);
+            GuestStore(input, advanced);
+        } else if (output) {
+            GuestStore(output, static_cast<LibreSslStack*>(nullptr));
+        }
     } catch (...) {
         if (output) {
-            LibreSslStack* const empty = nullptr;
             const int savedErrno = errno;
-            GuestCopyOut_nid_no_patch(output, &empty, sizeof(empty));
+            const bool restored = GuestCopyOut_nid_no_patch(output, &previous, sizeof(previous));
             errno = savedErrno;
+            if (!restored) throw std::runtime_error("d2i_ASN1_SEQUENCE_ANY: the output slot could not be restored");
         }
-        if (value) FreeStack(value);
+        if (decoded) FreeStack(decoded);
         throw;
     }
-    return value;
+    if (previous) FreeStack(previous);
+    return complete ? decoded : nullptr;
 }
 
 }
