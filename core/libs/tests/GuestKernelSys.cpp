@@ -101,6 +101,10 @@ void ThreadAndSessionTests(int descriptor) {
     Require(socketDescriptor >= 0);
     Require(tcsetsid_nid_postfix(socketDescriptor, session) == -1 && Error() == 49);
     Require(close_nid_postfix(socketDescriptor) == 0);
+    int localPair[2] = {-1, -1};
+    Require(socketpair_nid_postfix(1, 1, 0, localPair) == 0);
+    Require(tcsetsid_nid_postfix(localPair[0], session) == -1 && Error() == 45);
+    Require(close_nid_postfix(localPair[0]) == 0 && close_nid_postfix(localPair[1]) == 0);
 }
 
 bool ChrootThrows(const std::string& path) {
