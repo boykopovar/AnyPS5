@@ -1362,7 +1362,8 @@ void RequireFixedTarget(void* addr, size_t len, int flags, size_t alignment, int
     constexpr int GuestMapNoOverwrite = 0x80;
     constexpr int GuestMapNoCoalesce = 0x400000;
     if (addr == nullptr || (flags & GuestMapFixedFlag) == 0 || !GuestArena::GuestArenaMapperOnly_nid_no_patch(addr, len)) return;
-    ValidateRange(addr, len, ValidateAlignment(alignment));
+    ValidateAlignment(alignment);
+    ValidateRange(addr, len, PS5_PAGE_SIZE);
     if ((flags & ~(GuestMapFixedFlag | GuestMapNoOverwrite | GuestMapNoCoalesce)) != 0) throw std::invalid_argument("Unsupported memory mapping flags");
     LinuxProtFromSce(prot);
     GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);

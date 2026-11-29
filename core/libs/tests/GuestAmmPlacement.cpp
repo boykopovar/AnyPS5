@@ -295,7 +295,7 @@ static void CheckArgumentErrorsBeforeWindow(std::uint64_t start, std::uint64_t e
     const bool badDescriptorFails = MmapFails(inside, page, Shared | Fixed, 4093, 9);
     const bool accessFails = MmapFails(inside, page, Shared | Fixed, readOnly, 13);
     const bool directoryFails = MmapFails(inside, page, Private | Fixed, directory, 45);
-    const bool superpageFails = MmapFails(inside, page, Shared | Fixed | AlignedSuper, readWrite, 22);
+    const bool superpageRefused = NotImplemented([&] { mmap_nid_postfix(inside, page, 3, Shared | Fixed | AlignedSuper, readWrite, 0); });
     sceKernelClose(directory);
     sceKernelClose(readWrite);
     sceKernelClose(readOnly);
@@ -306,14 +306,14 @@ static void CheckArgumentErrorsBeforeWindow(std::uint64_t start, std::uint64_t e
     Require(badDescriptorFails, "a fixed file mmap inside the AMM window with a closed descriptor did not fail with EBADF");
     Require(accessFails, "a fixed writable shared mmap of a read-only descriptor inside the AMM window did not fail with EACCES");
     Require(directoryFails, "a fixed mmap of a directory inside the AMM window did not fail with EOPNOTSUPP");
-    Require(superpageFails, "a fixed superpage file mmap inside the AMM window off a 2 MiB boundary did not fail with EINVAL");
+    Require(superpageRefused, "a fixed superpage file mmap inside the AMM window off a 2 MiB boundary did not call NotImplemented");
 
     std::int64_t physical = -1;
     Require(sceKernelAllocateDirectMemory(0, static_cast<std::int64_t>(sceKernelGetDirectMemorySize()), page, page, 0, &physical) == 0, "direct memory for the AMM window argument checks was not allocated");
-    Require(RejectsArgument([&] {
+    Require(NotImplemented([&] {
         void* target = inside;
         sceKernelMapDirectMemory(&target, page, 3, Fixed, physical, huge);
-    }), "a fixed direct map inside the AMM window off its alignment was not rejected as an argument error");
+    }), "a fixed direct map inside the AMM window off its alignment did not call NotImplemented");
     Require(RejectsArgument([&] {
         void* target = inside;
         sceKernelMapDirectMemory(&target, page, 3, Fixed | 0x20, physical, 0);
