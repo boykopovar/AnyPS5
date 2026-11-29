@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -163,7 +164,9 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, const Block& k
     return color;
 }
 
-void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, const std::function<void()>& beforeDraw = {}) {
+void Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTarget color, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, const std::function<void()>& beforeDraw = {}) {
+    const bool merged = color.mergeBlend != 0u;
+    if (merged) color.partialWriteMask = AgcDriver::Graphics::PackedWriteMask(color.componentMapping, 0xfu);
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -194,7 +197,7 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     state.cullMode = VK_CULL_MODE_NONE;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     VkPipelineColorBlendAttachmentState blend{};
-    blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    blend.colorWriteMask = merged ? 0u : VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
     state.blends = {blend};
     state.blend = blend;
     state.blendConstants = {};
@@ -214,6 +217,8 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     fragment.shader.code = snapshot.code;
     fragment.context.pixel = AgcDriver::Graphics::DecodePixelStageInfo(context, AgcDriver::Graphics::ExportMappings(state));
     fragment.context.pixel->targetExportPacking = AgcDriver::Graphics::ExportPackings(state);
+    fragment.context.pixel->targetMerges = AgcDriver::Graphics::ExportTargetMerges(state);
+    Require(fragment.context.pixel->targetMerges.size() == (merged ? 1u : 0u) && (!merged || (fragment.context.pixel->targetMerges.front().mask == 0xffffu && fragment.context.pixel->targetMerges.front().blendControl == color.mergeBlend && AgcDriver::Graphics::DecodeTextureResource(fragment.context.pixel->targetMerges.front().descriptor).dccAddress == color.dccAddress)), "the draw's target merge disagrees with its blend or lost the target's DCC keys");
     const ShaderRecompiler::SrtRuntime runtime{};
     const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
     const auto pixelResult = invocation.Materialize(*invocation.Capture(runtime));
@@ -267,6 +272,30 @@ struct KeyCase {
     const char* code;
 };
 
+constexpr std::array<KeyCase, 6> KeyCases{{
+    {0xff, DccKeys::Uncompressed, "uncompressed"},
+    {0x00, DccKeys::Clear0000, "0000"},
+    {0x40, DccKeys::Clear0001, "0001"},
+    {0x80, DccKeys::Clear1110, "1110"},
+    {0xc0, DccKeys::Clear1111, "1111"},
+    {0x20, DccKeys::ClearRegister, "register"},
+}};
+
+std::vector<std::uint16_t> FillUnderKeys(Block& block, Block& keys, const KeyCase& item, std::uint32_t swap, std::uint32_t seed) {
+    auto before = Fill(block, seed);
+    std::memset(keys.data, item.key, KeyBytes);
+    const auto alphaWord = static_cast<std::uint16_t>(swap < 2u ? 0xf000u : 0x000fu);
+    switch (item.keys) {
+        case DccKeys::Clear0000: std::fill(before.begin(), before.end(), static_cast<std::uint16_t>(0x0000u)); break;
+        case DccKeys::Clear0001: std::fill(before.begin(), before.end(), alphaWord); break;
+        case DccKeys::Clear1110: std::fill(before.begin(), before.end(), static_cast<std::uint16_t>(~alphaWord)); break;
+        case DccKeys::Clear1111: std::fill(before.begin(), before.end(), static_cast<std::uint16_t>(0xffffu)); break;
+        case DccKeys::ClearRegister: std::fill(before.begin(), before.end(), RegisterWord); break;
+        default: break;
+    }
+    return before;
+}
+
 constexpr std::array<KeyCase, 2> OneChannelDifferentCases{{
     {0x40, DccKeys::Clear0001, "0001"},
     {0x80, DccKeys::Clear1110, "1110"},
@@ -296,29 +325,11 @@ void DrawAndStore(AgcDriver::VulkanDevice& device, Block& block, Block& keys, co
 void ClearTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::span<const std::pair<std::uint32_t, std::uint32_t>> swaps, std::span<const std::uint32_t> distinctChannels) {
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
     Require(layout.Bytes() == block.bytes && block.bytes / 256u == KeyBytes && keys.bytes >= KeyBytes, "the test surface or its keys disagree with the target's layout");
-    constexpr std::array<KeyCase, 6> cases{{
-        {0xff, DccKeys::Uncompressed, "uncompressed"},
-        {0x00, DccKeys::Clear0000, "0000"},
-        {0x40, DccKeys::Clear0001, "0001"},
-        {0x80, DccKeys::Clear1110, "1110"},
-        {0xc0, DccKeys::Clear1111, "1111"},
-        {0x20, DccKeys::ClearRegister, "register"},
-    }};
     std::uint32_t seed = 0;
     for (const auto& [swap, drawn] : swaps) {
-        const auto alphaWord = static_cast<std::uint16_t>(swap < 2u ? 0xf000u : 0x000fu);
         for (int round = 0; round < 2; ++round) {
-            for (const auto& item : cases) {
-                auto before = Fill(block, ++seed);
-                std::memset(keys.data, item.key, KeyBytes);
-                switch (item.keys) {
-                    case DccKeys::Clear0000: std::fill(before.begin(), before.end(), static_cast<std::uint16_t>(0x0000u)); break;
-                    case DccKeys::Clear0001: std::fill(before.begin(), before.end(), alphaWord); break;
-                    case DccKeys::Clear1110: std::fill(before.begin(), before.end(), static_cast<std::uint16_t>(~alphaWord)); break;
-                    case DccKeys::Clear1111: std::fill(before.begin(), before.end(), static_cast<std::uint16_t>(0xffffu)); break;
-                    case DccKeys::ClearRegister: std::fill(before.begin(), before.end(), RegisterWord); break;
-                    default: break;
-                }
+            for (const auto& item : KeyCases) {
+                const auto before = FillUnderKeys(block, keys, item, swap, ++seed);
                 const auto color = DecodeTarget(block, keys, swap);
                 Draw(device, color, Float32Export, distinctChannels);
                 const std::string what = std::string("a draw into a 4_4_4_4 unorm target with component swap ") + std::to_string(swap) + " under " + item.code + " DCC keys (round " + std::to_string(round) + ")";
@@ -384,6 +395,73 @@ FillCases PendingKeyFillTests(AgcDriver::VulkanDevice& device, Block& block, Blo
     return cases;
 }
 
+std::uint16_t BlendedWord(std::uint16_t stored, std::uint8_t mapping, const std::array<float, 4>& rgba, bool additive) {
+    const float alpha = std::clamp(rgba[3], 0.0f, 1.0f);
+    std::uint32_t word = 0;
+    for (std::uint32_t field = 0; field < 4u; ++field) {
+        const auto component = (mapping >> (2u * field)) & 3u;
+        const float source = std::clamp(rgba[component], 0.0f, 1.0f);
+        const float destination = static_cast<float>((stored >> (4u * field)) & 0xfu) / 15.0f;
+        const float blended = component == 3u || additive ? source + destination : source * alpha + destination * (1.0f - alpha);
+        word |= static_cast<std::uint32_t>(std::nearbyint(std::clamp(blended, 0.0f, 1.0f) * 15.0f)) << (4u * field);
+    }
+    return static_cast<std::uint16_t>(word);
+}
+
+void ExpectBlended(AgcDriver::VulkanDevice& device, const Block& block, const ColorTargetLayout& layout, const std::vector<std::uint16_t>& before, std::uint8_t mapping, const std::array<float, 4>& rgba, bool additive, const std::string& what) {
+    const auto stored = ReadBack(device, block);
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            const auto index = layout.Offset(x, y) / 2u;
+            const bool inside = x < ScissorWidth;
+            const std::uint32_t expected = inside ? BlendedWord(before[index], mapping, rgba, additive) : before[index];
+            if (stored[index] == expected) continue;
+            char detail[192];
+            std::snprintf(detail, sizeof(detail), ": pixel (%u, %u) %s the scissor holds 0x%04x, expected 0x%04x (stored before 0x%04x)", x, y, inside ? "inside" : "outside", stored[index], expected, before[index]);
+            throw std::runtime_error(what + detail);
+        }
+    }
+}
+
+AgcDriver::Graphics::ColorTarget BlendedTarget(const Block& block, const Block& keys, std::uint32_t swap, bool additive) {
+    namespace Packing = ShaderRecompiler::Packed4444Blend;
+    const auto over = Packing::EncodeEquation(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD);
+    const auto add = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD);
+    auto color = DecodeTarget(block, keys, swap);
+    color.mergeBlend = Packing::Encode(color.componentMapping, additive ? add : over, add);
+    return color;
+}
+
+std::uint32_t BlendTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::span<const std::uint32_t> swaps, const std::array<float, 4>& rgba, std::span<const std::uint32_t> pixelCode) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
+    std::uint32_t seed = 0x100;
+    std::uint32_t draws = 0;
+    for (const auto swap : swaps) {
+        const bool additive = (swap & 1u) != 0u;
+        for (const auto& item : KeyCases) {
+            const auto before = FillUnderKeys(block, keys, item, swap, ++seed);
+            const auto color = BlendedTarget(block, keys, swap, additive);
+            Draw(device, color, Float32Export, pixelCode);
+            const std::string what = std::string("a ") + (additive ? "ONE/ONE" : "SRC_ALPHA/ONE_MINUS_SRC_ALPHA") + " blend into a 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " under " + item.code + " DCC keys";
+            ExpectBlended(device, block, layout, before, color.componentMapping, rgba, additive, what);
+            RequireUncompressedKeys(keys, what);
+            ++draws;
+        }
+    }
+    return draws;
+}
+
+void NonResidentBlendRefusal(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::span<const std::uint32_t> pixelCode) {
+    static_cast<void>(FillUnderKeys(block, keys, KeyCases.front(), 0u, 0x200u));
+    try {
+        Draw(device, BlendedTarget(block, keys, 0u, false), Float32Export, pixelCode);
+    } catch (const std::exception& error) {
+        Require(std::string(error.what()).find("merged into its resident image") != std::string::npos, std::string("a blend into a non-resident DCC 4_4_4_4 unorm target was refused for another reason: ") + error.what());
+        return;
+    }
+    throw std::runtime_error("a blend into a non-resident DCC 4_4_4_4 unorm target, which merges only into a resident image, was drawn");
+}
+
 void RefusalTests(const Block& block, const Block& keys) {
     auto cx = TargetRegisters(block, keys, 2u);
     cx[0x31d] = (1u << 12u) | (1u << 15u);
@@ -429,7 +507,17 @@ int main(int argc, char** argv) {
         ClearTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
         MetadataPassTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels);
         MetadataPassTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
-        std::puts("DCC 4_4_4_4 unorm color target tests passed (the pending key fill cases are the --pending-key-fill entry)");
+        constexpr std::array<float, 4> blendedChannels{1.25f, 0.2f, 7.0f / 15.0f, 0.6f};
+        const auto blendedProgram = Float32Program(blendedChannels);
+        if (std::getenv("APS5_NO_RESIDENT_TARGETS") != nullptr) {
+            NonResidentBlendRefusal(*device, alphaHigh, alphaHighKeys, blendedProgram);
+            std::puts("DCC 4_4_4_4 unorm color target tests passed; a blend into a non-resident target was refused (the pending key fill cases are the --pending-key-fill entry)");
+            return 0;
+        }
+        constexpr std::array<std::uint32_t, 2> alphaHighBlendSwaps{0u, 1u};
+        constexpr std::array<std::uint32_t, 2> alphaLowBlendSwaps{2u, 3u};
+        const auto blended = BlendTests(*device, alphaHigh, alphaHighKeys, alphaHighBlendSwaps, blendedChannels, blendedProgram) + BlendTests(*device, alphaLow, alphaLowKeys, alphaLowBlendSwaps, blendedChannels, blendedProgram);
+        std::printf("DCC 4_4_4_4 unorm color target tests passed, with %u blended draws through the pixel-interlock merge (the pending key fill cases are the --pending-key-fill entry)\n", blended);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
