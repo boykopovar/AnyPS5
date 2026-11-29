@@ -522,7 +522,7 @@ def declared_constants(commentless, prefixes=PREFIXES):
 
 
 def shadowed_names(commentless, prefixes=PREFIXES):
-    literal = literal_start(prefixes)
+    literal = _declared_rhs(tuple(prefixes))
     names = set()
     for line in commentless.split("\n"):
         if "constexpr" in line:

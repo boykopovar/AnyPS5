@@ -631,6 +631,19 @@ class EnvReferenceTests(unittest.TestCase):
         found = env_reference.reads([root / "core"])
         self.assertNotIn("APS5_REAL_MODE", found)
 
+    def test_a_local_with_a_concatenated_literal_is_not_a_read_of_that_constant(self):
+        for local in ('const char* MODE = "APS5_LOCAL_" "MODE";', 'const char MODE[] = "APS5_LOCAL_" "MODE";',
+                      'static const char MODE [16] = "APS5_LOCAL_" "MODE";'):
+            with self.subTest(local=local):
+                root = self.fixture()
+                (root / "core" / "Names.hpp").write_text('static constexpr const char* MODE = "APS5_REAL_MODE";\n',
+                                                          encoding="utf-8")
+                (root / "core" / "Other.cpp").write_text(
+                    '#include "Names.hpp"\n'
+                    f"const char* pick() {{ {local} return std::getenv(MODE); }}\n", encoding="utf-8")
+                found = env_reference.reads([root / "core"])
+                self.assertNotIn("APS5_REAL_MODE", found)
+
     def test_a_commented_out_declaration_is_not_a_constant(self):
         root = self.fixture()
         (root / "core" / "Comment.hpp").write_text('// static constexpr const char* NAME = "APS5_COMMENT_ONLY";\n', encoding="utf-8")
