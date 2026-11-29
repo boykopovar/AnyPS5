@@ -114,6 +114,9 @@ void TestCreate() {
     Check(narrowNoCopy.impl->data == literal && Equals8(narrowNoCopy, "li"), __LINE__);
     Check(IsEmptyStatic(_ZN3WTF10StringImpl20createWithoutCopyingEPKDsj(wideText, 0)), __LINE__);
     Check(IsEmptyStatic(_ZN3WTF10StringImpl20createWithoutCopyingEPKhj(Latin1(literal), 0)), __LINE__);
+    Check(Throws<std::invalid_argument>([] { _ZN3WTF10StringImpl20createWithoutCopyingEPKDsj(nullptr, 2); }), __LINE__);
+    Check(Throws<std::invalid_argument>([] { _ZN3WTF10StringImpl20createWithoutCopyingEPKhj(nullptr, 2); }), __LINE__);
+    Check(Throws<std::invalid_argument>([] { _ZN3WTF10StringImpl17createFromLiteralEPKcj(nullptr, 2); }), __LINE__);
 }
 
 void TestReplace() {

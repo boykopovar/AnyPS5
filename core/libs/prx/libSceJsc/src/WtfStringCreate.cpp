@@ -261,6 +261,7 @@ String CreateCopy(Text source) {
 }
 
 String CreateWithoutCopying(const void* characters, unsigned length, bool is8Bit) {
+    if (length && !characters) throw std::invalid_argument("WTF::StringImpl::createWithoutCopying: null characters with a nonzero length");
     void* storage = Allocate(sizeof(StringImpl));
     return String(new (storage) StringImpl{2, length, characters, is8Bit ? Jsc::WtfAbi::StringImplFlag8Bit : 0u});
 }
@@ -411,11 +412,19 @@ template<bool AllowEmptyEntries> StringVector Split(const String* self, const St
             if (!pattern.impl->length) throw std::invalid_argument("WTF::String::split: empty separator loops forever in WebKit");
             std::size_t end;
             while ((end = _ZN3WTF10StringImpl4findEPS0_j(string.impl, pattern.impl, start)) != NotFound) {
-                if (AllowEmptyEntries || start != end) parts.push_back(Substring(*string.impl, start, static_cast<unsigned>(end) - start).Release());
+                if (AllowEmptyEntries || start != end) {
+                    String part = Substring(*string.impl, start, static_cast<unsigned>(end) - start);
+                    parts.push_back(part.impl);
+                    part.Release();
+                }
                 start = static_cast<unsigned>(end) + pattern.impl->length;
             }
         }
-        if (AllowEmptyEntries || start != length) parts.push_back(string.impl ? Substring(*string.impl, start, MaxLength).Release() : nullptr);
+        if (AllowEmptyEntries || start != length) {
+            String part = string.impl ? Substring(*string.impl, start, MaxLength) : String();
+            parts.push_back(part.impl);
+            part.Release();
+        }
         StringVector result;
         if (!parts.empty()) {
             result.buffer = static_cast<String*>(Allocate(parts.size() * sizeof(String)));
