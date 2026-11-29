@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <span>
@@ -238,8 +239,8 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     const auto vertexResult = ShaderRecompiler::Recompile(vertex);
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
 
-    const bool partial = exportedMask != 0xfu;
-    color.partialWriteMask = partial ? AgcDriver::Graphics::PackedWriteMask(color.componentMapping, exportedMask) : 0u;
+    const bool mergeTarget = exportedMask != 0xfu || color.mergeBlend != 0u;
+    color.partialWriteMask = mergeTarget ? AgcDriver::Graphics::PackedWriteMask(color.componentMapping, exportedMask) : 0u;
     AgcDriver::Graphics::State state{};
     state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, waveSize, waveSize, std::nullopt, std::nullopt};
     state.colors = {color};
@@ -253,7 +254,7 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     state.cullMode = VK_CULL_MODE_NONE;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     VkPipelineColorBlendAttachmentState blend{};
-    blend.colorWriteMask = partial ? 0u : VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    blend.colorWriteMask = mergeTarget ? 0u : VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
     state.blends = {blend};
     state.blend = blend;
     state.blendConstants = {};
@@ -282,12 +283,14 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     fragment.context.pixel->targetExportPacking = AgcDriver::Graphics::ExportPackings(state);
     fragment.context.pixel->targetMerges = AgcDriver::Graphics::ExportTargetMerges(state);
     Require(fragment.context.pixel->pixelKillEnable == ((setup.shaderControl & LateKill) != 0u) && !fragment.context.pixel->earlyZ && std::ranges::all_of(fragment.context.pixel->targetMerges, [&](const ShaderRecompiler::TargetMerge& merge) { return merge.depthStencilWrites == (setup.depth != 0 && setup.depthWrite); }), "the draw's pixel kill under late tests or its depth and stencil writes did not decode");
-    Require(fragment.context.pixel->targetMerges.size() == (partial ? 1u : 0u) && (!partial || fragment.context.pixel->targetMerges.front().mask == color.partialWriteMask), "the draw's target merge disagrees with its write mask");
+    Require(fragment.context.pixel->targetMerges.size() == (mergeTarget ? 1u : 0u) &&
+        (!mergeTarget || (fragment.context.pixel->targetMerges.front().mask == color.partialWriteMask &&
+            fragment.context.pixel->targetMerges.front().blendControl == color.mergeBlend)), "the draw's target merge disagrees with its write mask or blend");
     const ShaderRecompiler::SrtRuntime runtime{};
     const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
     const auto pixelResult = invocation.Materialize(*invocation.Capture(runtime));
     const bool registered = pixelResult->variantId == ShaderRecompiler::GetPreparedArtifact(*handle).variantId;
-    Require(registered != partial, partial ? "the merging draw reused the registered pixel shader" : "the full write did not use the registered pixel shader");
+    Require(registered != mergeTarget, mergeTarget ? "the merging draw reused the registered pixel shader" : "the full write did not use the registered pixel shader");
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {ShaderStage::Vertex, &vertexResult, 0},
         {ShaderStage::Fragment, pixelResult.get(), PixelPushOffset(vertexPush, target)}
@@ -325,6 +328,27 @@ std::vector<std::uint16_t> Fill(Block& block, std::uint32_t seed) {
     for (std::size_t index = 0; index < words.size(); ++index) words[index] = static_cast<std::uint16_t>(((index + seed) * 0x9e3779b9u) >> 11u);
     std::memcpy(block.data, words.data(), block.bytes);
     return words;
+}
+
+void BlendedWrites(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout) {
+    namespace Packing = ShaderRecompiler::Packed4444Blend;
+    const auto rgb = Packing::EncodeEquation(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD);
+    const auto alphaAdd = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD);
+    const auto alphaSubtract = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_REVERSE_SUBTRACT);
+    const auto pixelCode = Float32Program({1.25f, 0.8f, std::numeric_limits<float>::quiet_NaN(), 0.4f});
+    auto color = DecodeTarget(block, 1u);
+    color.mergeBlend = Packing::Encode(color.componentMapping, rgb, alphaAdd);
+    std::vector<std::uint16_t> before(block.bytes / 2u, 0xc369u);
+    std::memcpy(block.data, before.data(), block.bytes);
+    Require(Draw(device, color, 0xfu, Float32Export, pixelCode) == 0xffffu, "a fully blended target must merge its entire packed word");
+    ExpectSurface(device, block, layout, before, 0xf885u, 0xffffu, "source-over RGB and additive alpha in the alternate component order");
+
+    color = DecodeTarget(block, 3u);
+    color.mergeBlend = Packing::Encode(color.componentMapping, rgb, alphaSubtract);
+    std::fill(before.begin(), before.end(), 0x963cu);
+    std::memcpy(block.data, before.data(), block.bytes);
+    Require(Draw(device, color, 0x9u, Float32Export, pixelCode) == 0x00ffu, "the reversed packed blend must write only its red and alpha fields");
+    ExpectSurface(device, block, layout, before, 0x0086u, 0x00ffu, "a reversed-order partial blend with independent alpha subtraction");
 }
 
 struct Case {
@@ -483,6 +507,7 @@ int main() {
         const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
         Block block(layout.Bytes());
         const auto color = DecodeTarget(block, 2u);
+        BlendedWrites(*device, block, layout);
         Require(AgcDriver::Graphics::PackedWriteMask(color.componentMapping, 1u) == 0xf000u && AgcDriver::Graphics::PackedWriteMask(color.componentMapping, 8u) == 0x000fu && AgcDriver::Graphics::PackedWriteMask(color.componentMapping, 5u) == 0xf0f0u, "the export components did not map to the guest nibbles (X in 15..12, W in 3..0)");
         const std::array<Case, 9> cases{{
             {0x1u, 0xf000u, {1.0f, 0.0f, 0.0f, 0.0f}},
