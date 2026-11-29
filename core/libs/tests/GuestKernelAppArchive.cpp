@@ -1111,6 +1111,33 @@ void MappingEndOfFile(const char* directory) {
 }
 
 #ifdef _WIN32
+void MappingBackingWithoutExecuteWindows(const std::filesystem::path& root) {
+    const auto directory = root / "no-execute-temp";
+    std::filesystem::create_directories(directory);
+    PSECURITY_DESCRIPTOR noExecute = nullptr;
+    Check(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FRFWSD;;;WD)", SDDL_REVISION_1, &noExecute, nullptr) != 0);
+    Check(SetFileSecurityW(directory.c_str(), DACL_SECURITY_INFORMATION, noExecute) != 0);
+    LocalFree(noExecute);
+    std::vector<wchar_t> previous(32768);
+    const DWORD previousLength = GetEnvironmentVariableW(L"TMP", previous.data(), static_cast<DWORD>(previous.size()));
+    Check(previousLength < previous.size());
+    Check(SetEnvironmentVariableW(L"TMP", (directory.wstring() + L"\\").c_str()) != 0);
+    const auto path = "/app0/Mapped/" + std::to_string(BigSize) + ".bin";
+    const auto expected = AppArchiveFixture::Pattern(BigSize);
+    const int fd = sceKernelOpen(path.c_str(), SCE_KERNEL_O_RDONLY, 0);
+    int backing = -1;
+    const bool mapped = fd >= 0 && AppArchiveMappingDescriptor_nid_no_patch(fd, 0, MapPage, &backing) && backing >= 0;
+    Check(SetEnvironmentVariableW(L"TMP", previousLength == 0 ? nullptr : previous.data()) != 0);
+    Check(mapped);
+    const ACCESS_MASK access = WindowsHandleAccess_nid_no_patch(reinterpret_cast<HANDLE>(_get_osfhandle(backing)), backing, "MappingBackingWithoutExecuteWindows");
+    Check((access & FILE_READ_DATA) != 0 && (access & (FILE_EXECUTE | FILE_WRITE_DATA | FILE_APPEND_DATA)) == 0);
+    std::vector<char> bytes(MapPage);
+    Check(sceKernelPread(backing, bytes.data(), bytes.size(), 0) == static_cast<std::int64_t>(MapPage));
+    Check(std::memcmp(bytes.data(), expected.data(), MapPage) == 0);
+    Check(_close(backing) == 0 && sceKernelClose(fd) == 0);
+    std::filesystem::remove_all(directory);
+}
+
 void MappingExecutableHandleWindows(const std::filesystem::path& root) {
     const auto path = root / "executable-handle.bin";
     const auto expected = AppArchiveFixture::Pattern(MapPage);
@@ -1177,6 +1204,7 @@ void Mappings(const std::filesystem::path& root) {
     MappingProtections();
 #ifdef _WIN32
     MappingExecutableHandleWindows(root);
+    MappingBackingWithoutExecuteWindows(root);
 #endif
 #if defined(__linux__) || defined(_WIN32)
     const auto archivePartial = MappingPartialRead(("/app0/Mapped/" + std::to_string(BigSize) + ".bin").c_str());
