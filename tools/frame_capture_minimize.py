@@ -157,7 +157,7 @@ def drain_replay_group(process):
         while True:
             try:
                 os.killpg(process.pid, 0)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 return
             if time.monotonic() >= deadline:
                 raise RuntimeError("replay process group remains after termination")

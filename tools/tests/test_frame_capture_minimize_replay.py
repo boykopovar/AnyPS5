@@ -365,6 +365,14 @@ for outcome in ('exit', 'timeout', 'interrupt'):
         process.kill.assert_called_once()
         process.wait.assert_called_once()
 
+    def test_process_group_that_became_unsignalable_is_treated_as_gone(self):
+        process = Mock(pid=123)
+        with patch.object(frame_capture_minimize.signal, "SIGKILL", 9, create=True):
+            with patch.object(frame_capture_minimize.os, "killpg", side_effect=[None, PermissionError("not allowed")], create=True):
+                frame_capture_minimize.drain_replay_group(process)
+        process.wait.assert_called_once()
+        process.kill.assert_not_called()
+
     def test_process_group_that_remains_after_termination_is_fatal_and_bounded(self):
         process = Mock(pid=123)
         with patch.object(frame_capture_minimize.signal, "SIGKILL", 9, create=True):
