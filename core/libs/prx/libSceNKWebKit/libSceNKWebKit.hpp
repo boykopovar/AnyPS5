@@ -137,6 +137,7 @@
 #include "prx/libSceNKWebKit/include/HtmlSpaceTrimExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfParkingLotExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorBindingTraitsExports.hpp"
+#include "prx/libSceNKWebKit/include/ProtectionSpaceCompareExports.hpp"
 #include "prx/libSceNKWebKit/include/ScrollingConstraintsExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreCookieExports.hpp"
 #include "prx/libSceNKWebKit/include/BmallocIsoHeapExports.hpp"
