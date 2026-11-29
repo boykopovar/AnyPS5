@@ -452,20 +452,21 @@ static void SuspendDefersHostSignalHandlers() {
 static constexpr int LATE_ROUNDS = 5;
 using LateSpin = void (*)(std::atomic<std::uint64_t>*, const std::atomic<bool>*);
 
-extern "C" int LateHostRunEntry(int descriptor, std::atomic<bool>* waiting, std::atomic<std::uint64_t>* progress, const std::atomic<bool>* stop);
+extern "C" int LateHostRunEntry(int descriptor, std::atomic<bool>* waiting, std::atomic<std::uint64_t>* interrupted, std::atomic<std::uint64_t>* progress, const std::atomic<bool>* stop);
 
 struct LateWorker {
     int pipe[2]{-1, -1};
     std::atomic<std::uint64_t> progress{0};
     std::atomic<bool> stop{false};
     std::atomic<bool> waiting{false};
+    std::atomic<std::uint64_t> interrupted{0};
     std::atomic<int> rounds{0};
 };
 
 static void* APS5_VABI RunLateSpins(void* opaque) {
     auto* worker = static_cast<LateWorker*>(opaque);
     for (;;) {
-        const int ran = LateHostRunEntry(worker->pipe[0], &worker->waiting, &worker->progress, &worker->stop);
+        const int ran = LateHostRunEntry(worker->pipe[0], &worker->waiting, &worker->interrupted, &worker->progress, &worker->stop);
         Require(ran >= 0, "reading the late module entry failed");
         if (ran == 0) return FINISHED;
         worker->rounds.fetch_add(1);
@@ -484,12 +485,17 @@ static void SuspendStopsThreadInModuleLoadedDuringSuspend() {
             std::this_thread::yield();
         }
         worker.stop.store(false);
+        const std::uint64_t interrupted = worker.interrupted.load();
         std::atomic<bool> suspended{false};
         std::thread suspender([&] {
             Require(scePthreadSuspend(thread) == SCE_OK, "scePthreadSuspend did not return SCE_OK");
             suspended.store(true);
         });
-        std::this_thread::sleep_for(BLOCK_WINDOW);
+        const auto signalDeadline = std::chrono::steady_clock::now() + PROGRESS_LIMIT;
+        while (worker.interrupted.load() == interrupted) {
+            Require(std::chrono::steady_clock::now() < signalDeadline, "scePthreadSuspend never signalled the worker waiting in host code");
+            std::this_thread::yield();
+        }
         void* module = dlopen(LATE_GUEST_MODULE, RTLD_NOW | RTLD_LOCAL);
         Require(module != nullptr, "loading the late guest module failed");
         auto spin = reinterpret_cast<LateSpin>(dlsym(module, "LateGuestSpin"));
