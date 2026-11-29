@@ -322,8 +322,8 @@ Allocations PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t
     const auto allocations = AllocationTotals();
 #ifdef _WIN32
     summary.allocations = AllocationsSince(allocations, state.intervalAllocations);
-#endif
     summary.transferBytes = TransferBytesSince(transfers, state.intervalTransfers);
+#endif
     summary.window = state.interval->Describe();
     summary.firstPresent = state.intervalFirstPresent;
     summary.gpuBusyMs = VulkanDevice::PresentCounts().gpuBusyMs - state.intervalGpuBusy;
@@ -435,8 +435,8 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     summary.ownedDrawUnbound = OwnedDrawUnbound() - state.windowOwnedUnbound;
 #ifdef _WIN32
     summary.allocations = AllocationsSince(windowAllocations, state.windowAllocations);
-#endif
     summary.transferBytes = TransferBytesSince(TransferredBytes(), state.windowTransfers);
+#endif
     summary.window = state.window->Describe();
     summary.firstPresent = state.firstPresent;
     summary.gpuBusyMs = VulkanDevice::PresentCounts().gpuBusyMs - state.gpuBusyAtOpen;
