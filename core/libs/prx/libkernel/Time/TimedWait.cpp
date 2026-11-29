@@ -18,6 +18,7 @@
 #include <pthread.h>
 #include <system_error>
 #include <time.h>
+#include <unistd.h>
 #endif
 
 namespace TimedWait {
@@ -539,9 +540,45 @@ namespace {
 constinit thread_local std::atomic<int> deferralDepth{0};
 constinit thread_local std::atomic<int> deferredSignal{0};
 constinit thread_local std::atomic<int> suspendSafeDepth{0};
-constinit thread_local std::atomic<std::uint64_t> leftWaitRip{0};
-constinit thread_local std::atomic<std::uint64_t> leftWaitRsp{0};
-constinit thread_local std::atomic<int> leftWaitDepth{0};
+constexpr std::size_t LeftWaitCapacity = 32;
+
+struct LeftWait {
+    std::atomic<std::uint64_t> rip{0};
+    std::atomic<std::uint64_t> rsp{0};
+    std::atomic<int> depth{0};
+};
+
+constinit thread_local std::array<LeftWait, LeftWaitCapacity> leftWaits{};
+
+int TakeLeftWait(std::uint64_t rip, std::uint64_t rsp) {
+    for (auto& left : leftWaits) {
+        if (left.depth.load() != 0 && left.rip.load() == rip && left.rsp.load() == rsp) return left.depth.exchange(0);
+    }
+    return 0;
+}
+
+void RecordLeftWait(std::uint64_t rip, std::uint64_t rsp, int depth) {
+    LeftWait* slot = nullptr;
+    for (auto& left : leftWaits) {
+        if (left.depth.load() == 0) {
+            if (slot == nullptr) slot = &left;
+            continue;
+        }
+        if (left.rip.load() == rip && left.rsp.load() == rsp) {
+            left.depth.store(depth);
+            return;
+        }
+    }
+    if (slot == nullptr) {
+        static constexpr char message[] = "sceKernelRaiseException: exception handlers left more than 32 suspend-safe waits of one thread without resuming them\n";
+        const auto written = write(STDERR_FILENO, message, sizeof(message) - 1);
+        static_cast<void>(written);
+        std::abort();
+    }
+    slot->rip.store(rip);
+    slot->rsp.store(rsp);
+    slot->depth.store(depth);
+}
 
 class DeliveryAllowance {
 public:
@@ -600,15 +637,9 @@ SuspendSafeWaitHidden::~SuspendSafeWaitHidden() {
 
 void SuspendSafeWaitHidden::ResumeAt(std::uint64_t interruptedRip, std::uint64_t interruptedRsp, std::uint64_t rip, std::uint64_t rsp) {
     if (rip == interruptedRip && rsp == interruptedRsp) return;
-    if (depth != 0) {
-        leftWaitRip.store(interruptedRip);
-        leftWaitRsp.store(interruptedRsp);
-        leftWaitDepth.store(depth);
-        depth = 0;
-        return;
-    }
-    if (leftWaitDepth.load() == 0 || rip != leftWaitRip.load() || rsp != leftWaitRsp.load()) return;
-    depth = leftWaitDepth.exchange(0);
+    const int left = depth;
+    depth = TakeLeftWait(rip, rsp);
+    if (left != 0) RecordLeftWait(interruptedRip, interruptedRsp, left);
 }
 
 #ifdef __APPLE__

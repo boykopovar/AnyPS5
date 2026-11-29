@@ -197,7 +197,7 @@ static void SuspendStopsThreadOfParkSignalBlockingCreator() {
     Finish(spin, workers[0]);
 }
 
-enum class ContextMove : int { Keep, Escape, Restore };
+enum class ContextMove : int { Keep, Escape, EscapeIntoWait, Restore };
 
 static constexpr int GUEST_SIGUSR1 = 30;
 static constexpr auto BLOCK_WINDOW = std::chrono::milliseconds(20);
@@ -214,12 +214,28 @@ static std::atomic<int> escapedMarked{-1};
     std::abort();
 }
 
+static PthreadMutex secondWaitMutex = nullptr;
+static std::atomic<bool> inSecondWait{false};
+
+[[noreturn]] static void APS5_VABI EscapedIntoSecondWait() {
+    escapedMarked.store(TimedWait::InSuspendSafeWait() ? 1 : 0);
+    contextMove.store(ContextMove::Keep);
+    inSecondWait.store(true);
+    scePthreadMutexLock(&secondWaitMutex);
+    std::abort();
+}
+
 static void APS5_VABI MoveContext(int, void* opaque) {
     auto& context = static_cast<UserUcontext*>(opaque)->mcontext;
     switch (contextMove.load()) {
     case ContextMove::Escape:
         waitContext = context;
         context.rip = reinterpret_cast<std::uint64_t>(&EscapedFromWait);
+        context.rsp = reinterpret_cast<std::uint64_t>(escapeStack + sizeof(escapeStack)) - sizeof(std::uint64_t);
+        break;
+    case ContextMove::EscapeIntoWait:
+        waitContext = context;
+        context.rip = reinterpret_cast<std::uint64_t>(&EscapedIntoSecondWait);
         context.rsp = reinterpret_cast<std::uint64_t>(escapeStack + sizeof(escapeStack)) - sizeof(std::uint64_t);
         break;
     case ContextMove::Restore:
@@ -293,6 +309,46 @@ static void ExceptionHandlerContextMoveDropsSuspendSafeMarker() {
     void* result = nullptr;
     Require(scePthreadJoin(thread, &result) == SCE_OK && result == FINISHED, "joining the mutex waiter failed");
     Require(waiter.markedAfter.load() == 0, "a mutex wait an exception handler moved back into left the suspend-safe marker set after it returned");
+    Require(scePthreadMutexDestroy(&waiter.mutex) == SCE_OK, "scePthreadMutexDestroy failed");
+    Require(sceKernelRemoveExceptionHandler(GUEST_SIGUSR1) == SCE_OK, "sceKernelRemoveExceptionHandler failed");
+}
+
+static void ExceptionHandlerReturnFromSecondWaitRestoresFirstMarker() {
+    Require(sceKernelInstallExceptionHandler(GUEST_SIGUSR1, reinterpret_cast<void*>(&MoveContext)) == SCE_OK, "sceKernelInstallExceptionHandler failed");
+    deliveries.store(0);
+    escapedMarked.store(-1);
+    inSecondWait.store(false);
+    MutexWaiter waiter;
+    Require(scePthreadMutexInit(&waiter.mutex, nullptr, nullptr) == SCE_OK, "scePthreadMutexInit failed");
+    Require(scePthreadMutexInit(&secondWaitMutex, nullptr, nullptr) == SCE_OK, "scePthreadMutexInit failed");
+    Require(scePthreadMutexLock(&waiter.mutex) == SCE_OK, "scePthreadMutexLock in the holding thread failed");
+    Require(scePthreadMutexLock(&secondWaitMutex) == SCE_OK, "scePthreadMutexLock of the second mutex in the holding thread failed");
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, LockThenReport, &waiter, "two waits") == SCE_OK, "scePthreadCreate failed");
+    while (!waiter.started.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(BLOCK_WINDOW);
+    contextMove.store(ContextMove::EscapeIntoWait);
+    Require(sceKernelRaiseException(thread, GUEST_SIGUSR1) == SCE_OK, "sceKernelRaiseException failed");
+    WaitForDeliveries(1, "the exception handler never ran in the first mutex wait");
+    const auto deadline = std::chrono::steady_clock::now() + PROGRESS_LIMIT;
+    while (!inSecondWait.load()) {
+        Require(std::chrono::steady_clock::now() < deadline, "the thread moved out of its first mutex wait never reached the second");
+        std::this_thread::yield();
+    }
+    Require(escapedMarked.load() == 0, "a thread an exception handler moved out of its mutex wait kept the wait's suspend-safe marker");
+    std::this_thread::sleep_for(BLOCK_WINDOW);
+    contextMove.store(ContextMove::Restore);
+    Require(sceKernelRaiseException(thread, GUEST_SIGUSR1) == SCE_OK, "sceKernelRaiseException failed");
+    WaitForDeliveries(2, "the exception handler never ran in the second mutex wait");
+    std::this_thread::sleep_for(BLOCK_WINDOW);
+    SuspendWithin(thread, "scePthreadSuspend of a thread an exception handler moved from a second mutex wait back into its first did not return");
+    Require(scePthreadResume(thread) == SCE_OK, "scePthreadResume failed");
+    Require(scePthreadMutexUnlock(&waiter.mutex) == SCE_OK, "scePthreadMutexUnlock in the holding thread failed");
+    void* result = nullptr;
+    Require(scePthreadJoin(thread, &result) == SCE_OK && result == FINISHED, "joining the two-wait thread failed");
+    Require(waiter.markedAfter.load() == 0, "a mutex wait an exception handler moved back into from a second wait left the suspend-safe marker set after it returned");
+    Require(scePthreadMutexUnlock(&secondWaitMutex) == SCE_OK, "scePthreadMutexUnlock of the second mutex failed");
+    Require(scePthreadMutexDestroy(&secondWaitMutex) == SCE_OK, "scePthreadMutexDestroy of the second mutex failed");
     Require(scePthreadMutexDestroy(&waiter.mutex) == SCE_OK, "scePthreadMutexDestroy failed");
     Require(sceKernelRemoveExceptionHandler(GUEST_SIGUSR1) == SCE_OK, "sceKernelRemoveExceptionHandler failed");
 }
@@ -484,6 +540,7 @@ int main() {
 #ifdef __linux__
     SuspendStopsThreadOfParkSignalBlockingCreator();
     ExceptionHandlerContextMoveDropsSuspendSafeMarker();
+    ExceptionHandlerReturnFromSecondWaitRestoresFirstMarker();
     SuspendDefersHostSignalHandlers();
     SuspendStopsThreadInModuleLoadedDuringSuspend();
 #endif
