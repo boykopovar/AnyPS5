@@ -5098,8 +5098,8 @@ std::uint64_t StorageTexture::OccasionalLabelStores() {
 
 void StorageTexture::noteGpuWrite(std::uint32_t first, std::uint32_t count) {
     if (gpuWrittenAt.size() != trackedLayers) {
-        gpuWrittenAt.assign(trackedLayers, 0);
         pendingSnapshotHeld.assign(trackedLayers, false);
+        gpuWrittenAt.assign(trackedLayers, 0);
     }
     const auto last = std::min<std::uint32_t>(first + count, trackedLayers);
     bool starts = false;
