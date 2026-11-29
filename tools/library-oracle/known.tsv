@@ -13,9 +13,6 @@ agcbuild_AcbDmaData_c	diff	the recording passes six of the export's ten argument
 agcbuild_AcbInitializeDefaultHardwareState_a	throw	AnyPS5 throws for arguments the console encodes
 agcbuild_AcbInitializeDefaultHardwareState_b	throw	AnyPS5 throws for arguments the console encodes
 agcbuild_AcbInitializeDefaultHardwareState_c	throw	AnyPS5 throws for arguments the console encodes
-agcbuild_AcbPrimeUtcl2_a	diff	the console writes PRIME_UTCL2 (opcode 0x5d) where AnyPS5 writes a NOP
-agcbuild_AcbPrimeUtcl2_b	diff	the console writes PRIME_UTCL2 (opcode 0x5d) where AnyPS5 writes a NOP
-agcbuild_AcbPrimeUtcl2_c	diff	the console writes PRIME_UTCL2 (opcode 0x5d) where AnyPS5 writes a NOP
 agcbuild_AcbResetQueue_b	diff	the packet differs from the console's; not yet analysed
 agcbuild_AcbSetFlip_a	diff	the console returns null and writes nothing for these arguments
 agcbuild_AcbSetFlip_b	diff	the console returns null and writes nothing for these arguments
@@ -29,9 +26,9 @@ agcbuild_CbBranch_c	diff	more than six arguments; the console's stack arguments 
 agcbuild_CbCondWrite_a	diff	more than six arguments; the console's stack arguments are not known
 agcbuild_CbCondWrite_b	diff	more than six arguments; the console's stack arguments are not known
 agcbuild_CbCondWrite_c	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_CbReleaseMem_a	throw	AnyPS5 throws for arguments the console encodes
-agcbuild_CbReleaseMem_b	throw	AnyPS5 throws for arguments the console encodes
-agcbuild_CbReleaseMem_c	throw	AnyPS5 throws for arguments the console encodes
+agcbuild_CbReleaseMem_a	diff	more than six arguments; the console's stack arguments are not known
+agcbuild_CbReleaseMem_b	diff	more than six arguments; the console's stack arguments are not known
+agcbuild_CbReleaseMem_c	diff	more than six arguments; the console's stack arguments are not known
 agcbuild_DcbAtomicGds_a	diff	more than six arguments; the console's stack arguments are not known
 agcbuild_DcbAtomicGds_b	diff	more than six arguments; the console's stack arguments are not known
 agcbuild_DcbAtomicGds_c	diff	more than six arguments; the console's stack arguments are not known
@@ -55,9 +52,6 @@ agcbuild_DcbDrawIndexIndirect_b	diff	modifier bit 1 adds fields to the second an
 agcbuild_DcbGetLodStats_a	throw	AnyPS5 throws for arguments the console encodes
 agcbuild_DcbGetLodStats_b	throw	AnyPS5 throws for arguments the console encodes
 agcbuild_DcbGetLodStats_c	throw	AnyPS5 throws for arguments the console encodes
-agcbuild_DcbPrimeUtcl2_a	diff	the console writes PRIME_UTCL2 (opcode 0x5d) where AnyPS5 writes a NOP
-agcbuild_DcbPrimeUtcl2_b	diff	the console writes PRIME_UTCL2 (opcode 0x5d) where AnyPS5 writes a NOP
-agcbuild_DcbPrimeUtcl2_c	diff	the console writes PRIME_UTCL2 (opcode 0x5d) where AnyPS5 writes a NOP
 agcbuild_DcbResetQueue_b	diff	the packet differs from the console's; not yet analysed
 agcbuild_DcbSetFlip_a	diff	the console returns null and writes nothing for these arguments
 agcbuild_DcbSetFlip_b	diff	the console returns null and writes nothing for these arguments
