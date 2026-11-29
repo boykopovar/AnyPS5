@@ -86,6 +86,8 @@ void CheckFlexible() {
     Require(sceKernelMapFlexibleMemory(readOnly, GuestPageSize, ReadWrite, 0) == SCE_KERNEL_ERROR_EFAULT);
     Require(sceKernelMapNamedFlexibleMemory(unmapped, GuestPageSize, ReadWrite, 0, "slot") == SCE_KERNEL_ERROR_EFAULT);
     Require(sceKernelMapNamedFlexibleMemory(readOnly, GuestPageSize, ReadWrite, 0, "slot") == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelMapNamedSystemFlexibleMemory(unmapped, GuestPageSize, ReadWrite, 0, "slot") == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelMapNamedSystemFlexibleMemory(readOnly, GuestPageSize, ReadWrite, 0, "slot") == SCE_KERNEL_ERROR_EFAULT);
     Require(*readOnly == nullptr && AvailableFlexible() == before);
 
     void* mapped = nullptr;
@@ -95,6 +97,9 @@ void CheckFlexible() {
     void* fixed = mapped;
     Require(sceKernelMapNamedFlexibleMemory(&fixed, GuestPageSize, ReadWrite, MapFixed, "slot") == 0 && fixed == mapped);
     Unmap(fixed);
+    void* system = mapped;
+    Require(sceKernelMapNamedSystemFlexibleMemory(&system, GuestPageSize, ReadWrite, MapFixed, "slot") == 0 && system == mapped);
+    Unmap(system);
 }
 
 void CheckDirect() {
@@ -106,6 +111,8 @@ void CheckDirect() {
     Require(sceKernelMapDirectMemory(readOnly, GuestPageSize, ReadWrite, 0, physical, 0) == SCE_KERNEL_ERROR_EFAULT);
     Require(sceKernelMapDirectMemory2(unmapped, GuestPageSize, 0, ReadWrite, 0, physical, 0) == SCE_KERNEL_ERROR_EFAULT);
     Require(sceKernelMapDirectMemory2(readOnly, GuestPageSize, 0, ReadWrite, 0, physical, 0) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelMapNamedDirectMemory(unmapped, GuestPageSize, ReadWrite, 0, physical, 0, "slot") == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelMapNamedDirectMemory(readOnly, GuestPageSize, ReadWrite, 0, physical, 0, "slot") == SCE_KERNEL_ERROR_EFAULT);
     Require(*readOnly == nullptr);
 
     void* mapped = nullptr;
@@ -116,6 +123,10 @@ void CheckDirect() {
     Require(sceKernelMapDirectMemory2(&fixed, GuestPageSize, 0, ReadWrite, MapFixed, physical, 0) == 0 && fixed == mapped);
     Require(static_cast<volatile unsigned char*>(fixed)[0] == 2);
     Unmap(fixed);
+    void* named = mapped;
+    Require(sceKernelMapNamedDirectMemory(&named, GuestPageSize, ReadWrite, MapFixed, physical, 0, "slot") == 0 && named == mapped);
+    Require(static_cast<volatile unsigned char*>(named)[0] == 2);
+    Unmap(named);
     Require(sceKernelReleaseDirectMemory(physical, GuestPageSize) == 0);
 }
 
