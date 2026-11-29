@@ -439,6 +439,16 @@ void TestDigestedNesting() {
     RequireRefused(DigestedNested(15), 219);
 }
 
+std::vector<unsigned char> DigestedWithAlgor(const std::vector<unsigned char>& algor) {
+    std::vector<unsigned char> body = Wrap(0x02, {0x00});
+    body.insert(body.end(), algor.begin(), algor.end());
+    const std::vector<unsigned char> inner = ContentInfo(Pkcs7Oid(1), {});
+    body.insert(body.end(), inner.begin(), inner.end());
+    const std::vector<unsigned char> digest = Wrap(0x04, {0xaa});
+    body.insert(body.end(), digest.begin(), digest.end());
+    return ContentInfo(Pkcs7Oid(5), Wrap(0x30, body));
+}
+
 void TestDigestedOutOfMemory(const std::vector<unsigned char>& der) {
     for (std::size_t fail = 0; fail != 10000; ++fail) {
         ERR_clear_error_nid_postfix();
@@ -463,6 +473,88 @@ void TestDigestedAllocationFailures() {
     TestDigestedOutOfMemory(std::vector<unsigned char>(std::begin(DigestedData), std::end(DigestedData)));
     TestDigestedOutOfMemory(std::vector<unsigned char>(std::begin(DigestedDetached), std::end(DigestedDetached)));
     TestDigestedOutOfMemory(std::vector<unsigned char>(std::begin(DigestedWithData), std::end(DigestedWithData)));
+    TestDigestedOutOfMemory(DigestedWithAlgor({0x30, 0x06, 0x06, 0x02, 0x2a, 0x03, 0x30, 0x00}));
+    TestDigestedOutOfMemory(DigestedWithAlgor({0x30, 0x09, 0x06, 0x02, 0x2a, 0x03, 0x30, 0x03, 0x02, 0x01, 0x05}));
+}
+
+void TestAlgorithmParameters() {
+    const std::vector<unsigned char> emptySeqAlgor{0x30, 0x06, 0x06, 0x02, 0x2a, 0x03, 0x30, 0x00};
+    LibreSsl3Pkcs7* pkcs7 = DecodeClean(DigestedWithAlgor(emptySeqAlgor));
+    const auto* digest = static_cast<const LibreSsl3Pkcs7Digest*>(pkcs7->d);
+    Require(digest != nullptr && digest->md != nullptr && digest->md->algorithm != nullptr);
+    const auto* algOid = static_cast<const Asn1Object_nid_no_patch*>(digest->md->algorithm);
+    Require(algOid->length == 2 && algOid->data[0] == 0x2a && algOid->data[1] == 0x03);
+    Require(digest->md->parameter != nullptr && digest->md->parameter->type == 16);
+    const auto* seq = static_cast<const Asn1String*>(digest->md->parameter->value);
+    Require(seq != nullptr && seq->type == 16 && seq->flags == 0 && seq->length == 2);
+    Require(seq->data[0] == 0x30 && seq->data[1] == 0x00);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    const std::vector<unsigned char> nonEmptySeqAlgor{0x30, 0x09, 0x06, 0x02, 0x2a, 0x03, 0x30, 0x03, 0x02, 0x01, 0x05};
+    pkcs7 = DecodeClean(DigestedWithAlgor(nonEmptySeqAlgor));
+    digest = static_cast<const LibreSsl3Pkcs7Digest*>(pkcs7->d);
+    Require(digest->md != nullptr && digest->md->parameter != nullptr && digest->md->parameter->type == 16);
+    seq = static_cast<const Asn1String*>(digest->md->parameter->value);
+    Require(seq != nullptr && seq->type == 16 && seq->flags == 0 && seq->length == 5);
+    const unsigned char expectedSeq[] = {0x30, 0x03, 0x02, 0x01, 0x05};
+    Require(std::memcmp(seq->data, expectedSeq, sizeof(expectedSeq)) == 0);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    const std::vector<unsigned char> emptySet = Wrap(0x31, {});
+    std::vector<unsigned char> signedBody = Wrap(0x02, {0x01});
+    const std::vector<unsigned char> mdAlgs = Wrap(0x31, emptySeqAlgor);
+    signedBody.insert(signedBody.end(), mdAlgs.begin(), mdAlgs.end());
+    const std::vector<unsigned char> signedContents = ContentInfo(Pkcs7Oid(1), {});
+    signedBody.insert(signedBody.end(), signedContents.begin(), signedContents.end());
+    signedBody.insert(signedBody.end(), emptySet.begin(), emptySet.end());
+    pkcs7 = DecodeClean(ContentInfo(Pkcs7Oid(2), Wrap(0x30, signedBody)));
+    const auto* signedData = static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d);
+    Require(signedData != nullptr && signedData->mdAlgs != nullptr && signedData->mdAlgs->num == 1);
+    const auto* mdAlg = At<LibreSsl3X509Algor>(signedData->mdAlgs, 0);
+    Require(mdAlg->parameter != nullptr && mdAlg->parameter->type == 16);
+    seq = static_cast<const Asn1String*>(mdAlg->parameter->value);
+    Require(seq != nullptr && seq->length == 2 && seq->data[0] == 0x30 && seq->data[1] == 0x00);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    pkcs7 = DecodeClean(DigestedWithAlgor({0x30, 0x04, 0x06, 0x02, 0x2a, 0x03}));
+    Require(static_cast<const LibreSsl3Pkcs7Digest*>(pkcs7->d)->md->parameter == nullptr);
+    PKCS7_free_nid_postfix(pkcs7);
+
+    pkcs7 = DecodeClean(DigestedWithAlgor({0x30, 0x06, 0x06, 0x02, 0x2a, 0x03, 0x05, 0x00}));
+    const auto* nullParam = static_cast<const LibreSsl3Pkcs7Digest*>(pkcs7->d)->md->parameter;
+    Require(nullParam != nullptr && nullParam->type == 5 && nullParam->value == nullptr);
+    PKCS7_free_nid_postfix(pkcs7);
+
+    pkcs7 = DecodeClean(DigestedWithAlgor({0x30, 0x07, 0x06, 0x02, 0x2a, 0x03, 0x02, 0x01, 0x07}));
+    const auto* intParam = static_cast<const LibreSsl3Pkcs7Digest*>(pkcs7->d)->md->parameter;
+    Require(intParam != nullptr && intParam->type == 2);
+    const auto* intVal = static_cast<const Asn1String*>(intParam->value);
+    Require(intVal != nullptr && intVal->type == 2 && intVal->length == 1 && intVal->data[0] == 0x07);
+    PKCS7_free_nid_postfix(pkcs7);
+
+    pkcs7 = DecodeClean(DigestedWithAlgor({0x30, 0x08, 0x06, 0x02, 0x2a, 0x03, 0x04, 0x02, 0xaa, 0xbb}));
+    const auto* octParam = static_cast<const LibreSsl3Pkcs7Digest*>(pkcs7->d)->md->parameter;
+    Require(octParam != nullptr && octParam->type == 4);
+    const auto* octVal = static_cast<const Asn1String*>(octParam->value);
+    Require(octVal != nullptr && octVal->type == 4 && octVal->length == 2 && octVal->data[0] == 0xaa && octVal->data[1] == 0xbb);
+    PKCS7_free_nid_postfix(pkcs7);
+
+    pkcs7 = DecodeClean(DigestedWithAlgor({0x30, 0x08, 0x06, 0x02, 0x2a, 0x03, 0x06, 0x02, 0x2a, 0x04}));
+    const auto* objParam = static_cast<const LibreSsl3Pkcs7Digest*>(pkcs7->d)->md->parameter;
+    Require(objParam != nullptr && objParam->type == 6);
+    const auto* objVal = static_cast<const Asn1Object_nid_no_patch*>(objParam->value);
+    Require(objVal != nullptr && objVal->length == 2 && objVal->data[0] == 0x2a && objVal->data[1] == 0x04);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    RequireRefused(DigestedWithAlgor({0x30, 0x07, 0x06, 0x02, 0x2a, 0x03, 0x30, 0x03, 0x02}), 155);
+    RequireRefused(DigestedWithAlgor({0x30, 0x08, 0x06, 0x02, 0x2a, 0x03, 0x30, 0x00, 0x05, 0x00}), 148);
+    RequireThrows([] { Decode(DigestedWithAlgor({0x30, 0x06, 0x06, 0x02, 0x2a, 0x03, 0x10, 0x00})); });
+    RequireThrows([] { Decode(DigestedWithAlgor({0x30, 0x06, 0x06, 0x02, 0x2a, 0x03, 0x31, 0x00})); });
+    allocations.clear();
 }
 
 void TestDataAndOtherTypes() {
@@ -734,6 +826,7 @@ int main() {
     TestDigestedErrors();
     TestDigestedNesting();
     TestDigestedAllocationFailures();
+    TestAlgorithmParameters();
     TestDataAndOtherTypes();
     TestOutputAndErrors();
     TestLongFormLengths();
