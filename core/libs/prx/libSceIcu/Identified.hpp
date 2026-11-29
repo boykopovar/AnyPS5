@@ -16,8 +16,13 @@ int APS5_VABI res_getTableItemByIndex_nid_postfix();
 int APS5_VABI res_getTableItemByKey_nid_postfix();
 int APS5_VABI res_read_nid_postfix();
 int APS5_VABI u_charDigitValue_nid_postfix(std::int32_t character);
-int APS5_VABI u_charFromName_nid_postfix();
-int APS5_VABI u_charName_nid_postfix();
+using GuestEnumCharNamesFn = std::int8_t(APS5_VABI*)(void* context, std::int32_t code,
+                                                  std::int32_t nameChoice, const char* name,
+                                                  std::int32_t length);
+std::int32_t APS5_VABI u_charFromName_nid_postfix(std::int32_t nameChoice, const char* name, std::int32_t* status);
+std::int32_t APS5_VABI u_charName_nid_postfix(std::int32_t code, std::int32_t nameChoice, char* buffer,
+                                              std::int32_t bufferLength, std::int32_t* status);
 int APS5_VABI u_digit_nid_postfix(std::int32_t character, std::int8_t radix);
-int APS5_VABI u_enumCharNames_nid_postfix();
+void APS5_VABI u_enumCharNames_nid_postfix(std::int32_t start, std::int32_t limit, GuestEnumCharNamesFn fn,
+                                           void* context, std::int32_t nameChoice, std::int32_t* status);
 }

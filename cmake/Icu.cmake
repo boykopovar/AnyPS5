@@ -45,7 +45,37 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/patternprops.cpp
     ${ICU_SOURCE_DIR}/common/propname.cpp
     ${ICU_SOURCE_DIR}/common/putil.cpp
+    ${ICU_SOURCE_DIR}/common/brkeng.cpp
+    ${ICU_SOURCE_DIR}/common/brkiter.cpp
+    ${ICU_SOURCE_DIR}/common/dictbe.cpp
+    ${ICU_SOURCE_DIR}/common/filteredbrk.cpp
+    ${ICU_SOURCE_DIR}/common/rbbi.cpp
+    ${ICU_SOURCE_DIR}/common/rbbi_cache.cpp
     ${ICU_SOURCE_DIR}/common/rbbidata.cpp
+    ${ICU_SOURCE_DIR}/common/rbbinode.cpp
+    ${ICU_SOURCE_DIR}/common/rbbirb.cpp
+    ${ICU_SOURCE_DIR}/common/rbbiscan.cpp
+    ${ICU_SOURCE_DIR}/common/rbbisetb.cpp
+    ${ICU_SOURCE_DIR}/common/rbbistbl.cpp
+    ${ICU_SOURCE_DIR}/common/rbbitblb.cpp
+    ${ICU_SOURCE_DIR}/common/chariter.cpp
+    ${ICU_SOURCE_DIR}/common/locbased.cpp
+    ${ICU_SOURCE_DIR}/common/locutil.cpp
+    ${ICU_SOURCE_DIR}/common/lstmbe.cpp
+    ${ICU_SOURCE_DIR}/common/resbund.cpp
+    ${ICU_SOURCE_DIR}/common/serv.cpp
+    ${ICU_SOURCE_DIR}/common/servlk.cpp
+    ${ICU_SOURCE_DIR}/common/servlkf.cpp
+    ${ICU_SOURCE_DIR}/common/servls.cpp
+    ${ICU_SOURCE_DIR}/common/servnotf.cpp
+    ${ICU_SOURCE_DIR}/common/servrbf.cpp
+    ${ICU_SOURCE_DIR}/common/servslkf.cpp
+    ${ICU_SOURCE_DIR}/common/stringtriebuilder.cpp
+    ${ICU_SOURCE_DIR}/common/ubrk.cpp
+    ${ICU_SOURCE_DIR}/common/ucharstriebuilder.cpp
+    ${ICU_SOURCE_DIR}/common/uchriter.cpp
+    ${ICU_SOURCE_DIR}/common/usetiter.cpp
+    ${ICU_SOURCE_DIR}/common/ustack.cpp
     ${ICU_SOURCE_DIR}/common/ruleiter.cpp
     ${ICU_SOURCE_DIR}/common/stringpiece.cpp
     ${ICU_SOURCE_DIR}/common/uarrsort.cpp
@@ -88,6 +118,7 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/udatamem.cpp
     ${ICU_SOURCE_DIR}/common/udataswp.cpp
     ${ICU_SOURCE_DIR}/common/uhash.cpp
+    ${ICU_SOURCE_DIR}/common/uhash_us.cpp
     ${ICU_SOURCE_DIR}/common/uinvchar.cpp
     ${ICU_SOURCE_DIR}/common/umapfile.cpp
     ${ICU_SOURCE_DIR}/common/umath.cpp
