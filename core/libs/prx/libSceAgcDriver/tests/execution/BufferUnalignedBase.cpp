@@ -124,6 +124,15 @@ void RequireModule(const ShaderRecompiler::SpirvContentHash& module, const Shade
     Require((module == base) == runtime, "buffer unaligned base: " + what + (runtime ? " got another module although the fields that differ are read at run time" : " kept the module although the fields that differ are specialization constants"));
 }
 
+bool ExactRobustLoads(AgcDriver::VulkanDevice& device) {
+    return device.Target().robustBufferAccess2 && device.Target().exactRobustLoads;
+}
+
+void RequireStrideModule(const ShaderRecompiler::SpirvContentHash& module, const ShaderRecompiler::SpirvContentHash& base, bool runtime, bool lengthChecked, const std::string& what) {
+    if (runtime || !lengthChecked) RequireModule(module, base, runtime, what);
+    else Require(module == base, "buffer unaligned base: " + what + " got another module although its stride reaches only the scalar read's size check, which a device without exact robust loads leaves to the binding's length when the V# base and size are constant multiples of 4");
+}
+
 struct Binding {
     std::uint32_t viewOffset = 0;
     std::uint32_t storeOffset = 0;
@@ -313,18 +322,23 @@ void RunSharedModules(AgcDriver::VulkanDevice& device) {
     const bool written = RuntimeWrittenAlignment();
     const bool stride = RuntimeWords("APS5_NO_RUNTIME_BUFFER_STRIDE");
     const bool format = RuntimeWords("APS5_NO_RUNTIME_BUFFER_FORMAT");
+    const bool exactLoads = ExactRobustLoads(device);
     const auto base = Run(device, {});
+    ShaderRecompiler::SpirvContentHash moved{};
     for (const auto& [view, store] : {std::pair{2u, 1u}, std::pair{3u, 3u}, std::pair{1u, 2u}}) {
-        RequireModule(Run(device, {view, store}), base, readOnly && written, "the view at +" + std::to_string(view) + " with the stores at +" + std::to_string(store));
+        const auto module = Run(device, {view, store});
+        if (view == 2u) moved = module;
+        RequireModule(module, base, readOnly && written, "the view at +" + std::to_string(view) + " with the stores at +" + std::to_string(store));
     }
-    RequireModule(Run(device, {0u, 0u, 16u}), base, stride, "a view with a stride of 16");
+    RequireStrideModule(Run(device, {0u, 0u, 16u}), base, stride, !exactLoads && !readOnly, "a view with a stride of 16");
+    RequireModule(Run(device, {2u, 1u, 16u}), moved, stride, "a view at +2 with a stride of 16 and the stores at +1");
     RequireModule(Run(device, {0u, 0u, 0u, 2u << 28u}), base, format, "the raw input and result buffers with another bounds mode");
     const auto atomic = RunAtomic(device, 1u);
     for (const auto misalignment : {2u, 3u}) {
         const auto module = RunAtomic(device, misalignment);
         if (written) RequireModule(module, atomic, true, "an atomic buffer at +" + std::to_string(misalignment));
     }
-    std::printf("buffer unaligned base: dispatches whose bound buffers differ in base misalignment, stride or raw bounds mode: alignment %s, written alignment %s, stride %s, raw dword 3 %s\n", readOnly ? "at run time" : "constants", written ? "at run time" : "constants", stride ? "at run time" : "constants", format ? "at run time" : "constants");
+    std::printf("buffer unaligned base: dispatches whose bound buffers differ in base misalignment, stride or raw bounds mode: alignment %s, written alignment %s, stride %s, raw dword 3 %s, exact robust loads %s\n", readOnly ? "at run time" : "constants", written ? "at run time" : "constants", stride ? "at run time" : "constants", format ? "at run time" : "constants", exactLoads ? "yes" : "no");
 }
 
 void RunRecompiledModules(AgcDriver::VulkanDevice& device) {
