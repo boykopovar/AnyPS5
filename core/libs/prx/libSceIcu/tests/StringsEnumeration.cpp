@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,6 +35,63 @@ const char* APS5_VABI FailedNext_nid_no_patch(Icu::UEnumeration*, std::int32_t* 
     return "a";
 }
 
+bool failReallocation = false;
+int liveBlocks = 0;
+
+void* APS5_VABI HeapAllocate_nid_no_patch(std::size_t size) {
+    auto* memory = std::malloc(size);
+    if (memory) ++liveBlocks;
+    return memory;
+}
+
+void APS5_VABI HeapFree_nid_no_patch(void* memory) {
+    if (memory) --liveBlocks;
+    std::free(memory);
+}
+
+void* APS5_VABI HeapCalloc_nid_no_patch(std::size_t count, std::size_t size) {
+    auto* memory = std::calloc(count, size);
+    if (memory) ++liveBlocks;
+    return memory;
+}
+
+void* APS5_VABI HeapReallocate_nid_no_patch(void* memory, std::size_t size) {
+    if (failReallocation) return nullptr;
+    auto* result = std::realloc(memory, size);
+    if (result && !memory) ++liveBlocks;
+    return result;
+}
+
+void* APS5_VABI HeapAlign_nid_no_patch(std::size_t, std::size_t) {
+    return nullptr;
+}
+
+void* APS5_VABI HeapRealign_nid_no_patch(void*, std::size_t, std::size_t) {
+    return nullptr;
+}
+
+int APS5_VABI HeapPosixAlign_nid_no_patch(void**, std::size_t, std::size_t) {
+    return 12;
+}
+
+void FailedGrowth() {
+    const std::string longText(100, 'y');
+    const char* strings[] = {"ab", longText.c_str()};
+    std::int32_t status = 0;
+    std::int32_t length = 0;
+    auto* chars = uenum_openCharStringsEnumeration_nid_postfix(strings, 2, &status);
+    Require(chars && !status);
+    Require(std::u16string(uenum_unextDefault_nid_postfix(chars, &length, &status)) == u"ab" && length == 2);
+    auto* firstBuffer = chars->baseContext;
+    Require(firstBuffer && liveBlocks == 1);
+    failReallocation = true;
+    Require(!uenum_unextDefault_nid_postfix(chars, &length, &status) && status == 7);
+    failReallocation = false;
+    Require(chars->baseContext == firstBuffer && liveBlocks == 1);
+    Dispose(chars);
+    Require(liveBlocks == 0);
+}
+
 const char* APS5_VABI OverflowNext_nid_no_patch(Icu::UEnumeration*, std::int32_t* length, std::int32_t*) {
     *length = std::numeric_limits<std::int32_t>::max();
     return "a";
@@ -42,7 +100,12 @@ const char* APS5_VABI OverflowNext_nid_no_patch(Icu::UEnumeration*, std::int32_t
 }
 
 int main() {
-    ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
+    const std::array<void*, 10> heap{reinterpret_cast<void*>(HeapAllocate_nid_no_patch), reinterpret_cast<void*>(HeapFree_nid_no_patch),
+        reinterpret_cast<void*>(HeapCalloc_nid_no_patch), reinterpret_cast<void*>(HeapReallocate_nid_no_patch),
+        reinterpret_cast<void*>(HeapAlign_nid_no_patch), reinterpret_cast<void*>(HeapRealign_nid_no_patch),
+        reinterpret_cast<void*>(HeapPosixAlign_nid_no_patch)};
+    ApplicationHeapRegister_nid_no_patch(heap.data());
+    FailedGrowth();
     std::int32_t status = 0;
     Require(!uenum_openCharStringsEnumeration_nid_postfix(nullptr, -1, &status) && !status);
     Require(!uenum_openUCharStringsEnumeration_nid_postfix(nullptr, 1, &status) && !status);

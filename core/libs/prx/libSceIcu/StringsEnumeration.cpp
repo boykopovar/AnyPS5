@@ -46,9 +46,10 @@ void* Buffer(Icu::UEnumeration* enumeration, std::int32_t capacity) {
         if (capacity > std::numeric_limits<std::int32_t>::max() - 8)
             throw std::invalid_argument("ICU enumeration: padded capacity overflow");
         capacity += 8;
-        enumeration->baseContext = realloc_nid_postfix(buffer, sizeof(std::int32_t) + static_cast<std::size_t>(capacity));
-        buffer = static_cast<EnumBuffer*>(enumeration->baseContext);
-        if (!buffer) return nullptr;
+        auto* grown = realloc_nid_postfix(buffer, sizeof(std::int32_t) + static_cast<std::size_t>(capacity));
+        if (!grown) return nullptr;
+        enumeration->baseContext = grown;
+        buffer = static_cast<EnumBuffer*>(grown);
         buffer->length = capacity;
     }
     return &buffer->data;
