@@ -831,18 +831,33 @@ private:
 
 class SectionTrapFence {
 public:
-    SectionTrapFence(void* section, std::uint64_t offset, std::size_t bytes) : _runs(WindowsMappings::Get().ResidentRunsOfSection(section, offset, bytes)) {
-        for (const auto& [begin, end] : _runs) GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(end - begin));
+    SectionTrapFence(void* section, std::uint64_t offset, std::size_t bytes) {
+        const auto runs = WindowsMappings::Get().ResidentRunsOfSection(section, offset, bytes);
+        _runs.reserve(runs.size());
+        try {
+            for (const auto& run : runs) {
+                GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(reinterpret_cast<const void*>(run.first), static_cast<std::size_t>(run.second - run.first));
+                _runs.push_back(run);
+            }
+        } catch (...) {
+            release();
+            throw;
+        }
     }
 
     ~SectionTrapFence() {
-        for (const auto& [begin, end] : _runs) GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(end - begin));
+        release();
     }
 
     SectionTrapFence(const SectionTrapFence&) = delete;
     SectionTrapFence& operator=(const SectionTrapFence&) = delete;
 
 private:
+    void release() {
+        for (const auto& [begin, end] : _runs) GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(end - begin));
+        _runs.clear();
+    }
+
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _runs;
 };
 
@@ -1114,7 +1129,14 @@ bool GuestArenaTryBeginHostWrite_nid_no_patch(void* pointer, std::size_t bytes) 
 #ifdef _WIN32
 bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes) {
     GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
-    if (WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes, false)) return true;
+    bool open = false;
+    try {
+        open = WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes, false);
+    } catch (...) {
+        GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+        throw;
+    }
+    if (open) return true;
     GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
     return false;
 }

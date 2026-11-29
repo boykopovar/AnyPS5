@@ -260,6 +260,38 @@ void CheckDoubleMapOffset() {
     Require(TrappedBytes(run) == Page && Protection(run + Page) == PAGE_NOACCESS, "mapping one run of a section again dropped a trap in another run of it");
 }
 
+std::atomic<std::uintptr_t> failingBegin{0};
+
+void ResolveOrFail(std::uintptr_t begin, std::uintptr_t end) {
+    const auto failing = failingBegin.load(std::memory_order_acquire);
+    if (failing != 0 && begin < failing + Block && failing < end) throw std::runtime_error("the resolver failed");
+    Resolve(begin, end);
+}
+
+void CheckFenceFailure() {
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveOrFail), "cannot set the read trap resolver");
+    Backing split(2 * Block);
+    auto* first = split.Map(Block, 0);
+    auto* second = split.Map(Block, Block);
+    std::memset(first, Fresh, Block);
+    std::memset(second, Fresh, Block);
+    const auto firstAddress = reinterpret_cast<std::uintptr_t>(first);
+    const auto secondAddress = reinterpret_cast<std::uintptr_t>(second);
+    Require(GuestWriteWatchTrapReads_nid_postfix(firstAddress + Page, Page) && GuestWriteWatchTrapReads_nid_postfix(secondAddress + Page, Page), "a page of each run of the section was not trapped");
+    failingBegin.store(secondAddress, std::memory_order_release);
+    bool threw = false;
+    try {
+        static_cast<void>(split.Map(2 * Block, 0));
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    failingBegin.store(0, std::memory_order_release);
+    Require(threw, "a failing resolver under a section fence did not fail the mapping");
+    Require(resolved.load() == 1 && first[Page] == Stored, "the fence did not store the trap in the first run before the failure");
+    Require(GuestWriteWatchTrapReads_nid_postfix(firstAddress + 2 * Page, Page), "a run fenced before a failed fence could not be trapped again");
+    GuestWriteWatchReleaseReads_nid_postfix(firstAddress + 2 * Page, Page);
+}
+
 void CheckImportRefused() {
     Backing writable;
     Backing readOnly;
@@ -343,7 +375,7 @@ void CheckImport() {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected readfile, writefile, alias, aliasimport, doublemap, mapshared, mapfile, mapoffset, resetwatch, import or importrefused");
+        Require(argc == 2, "expected readfile, writefile, alias, aliasimport, doublemap, mapshared, mapfile, mapoffset, resetwatch, import, importrefused or fencefailure");
         const std::string mode = argv[1];
         Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve), "cannot set the read trap resolver");
         if (mode == "readfile") CheckReadFile();
@@ -357,6 +389,7 @@ int main(int argc, char** argv) {
         else if (mode == "resetwatch") CheckResetWatch();
         else if (mode == "import") CheckImport();
         else if (mode == "importrefused") CheckImportRefused();
+        else if (mode == "fencefailure") CheckFenceFailure();
         else throw std::runtime_error("unknown mode");
         return 0;
     } catch (const std::exception& error) {
