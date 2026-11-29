@@ -139,6 +139,34 @@ std::string SoftwareFallbackWarning(VkPhysicalDeviceType selectedType, std::stri
     return "Vulkan warning: selected software device " + std::string(selectedName) + " because hardware GPU " + std::string(hardwareName) + " " + reason + "; performance may be poor";
 }
 
+SpirvShape DescribeSpirvShape(std::span<const std::uint32_t> words) {
+    SpirvShape shape;
+    std::size_t functionStart = 0;
+    for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u; cursor += words[cursor] >> 16u) {
+        switch (words[cursor] & 0xffffu) {
+            case spv::OpFunction:
+                ++shape.functions;
+                functionStart = cursor;
+                break;
+            case spv::OpFunctionEnd:
+                shape.largestFunctionWords = std::max(shape.largestFunctionWords, cursor + (words[cursor] >> 16u) - functionStart);
+                break;
+            case spv::OpLoopMerge: ++shape.loops; break;
+            case spv::OpSwitch: ++shape.switches; break;
+            case spv::OpSelectionMerge: ++shape.selections; break;
+            case spv::OpFunctionCall: ++shape.calls; break;
+            default: break;
+        }
+    }
+    return shape;
+}
+
+std::string ComputePipelineBuildDetails(std::uint64_t program, bool ahead, const SpirvShape& shape) {
+    char text[256];
+    std::snprintf(text, sizeof(text), "program 0x%llx, %s; %zu functions, largest %zu words, %zu loops, %zu switches, %zu selections, %zu calls", static_cast<unsigned long long>(program), ahead ? "ahead" : "at use", shape.functions, shape.largestFunctionWords, shape.loops, shape.switches, shape.selections, shape.calls);
+    return text;
+}
+
 DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents) {
     DeviceQueuePlan plan;
     const auto count = static_cast<std::uint32_t>(families.size());
@@ -465,6 +493,7 @@ struct ComputePipelineObjects {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkDescriptorSetLayout resourcesLayout = VK_NULL_HANDLE;
     bool storePages = false;
+    std::uint64_t programAddress = 0;
     std::mutex splitMutex;
     std::map<std::array<std::uint32_t, 4>, VkPipeline> splitPipelines;
     ~ComputePipelineObjects() {
@@ -6634,6 +6663,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     const auto start = std::chrono::steady_clock::now();
     auto objects = std::make_shared<ComputePipelineObjects>();
     objects->device = state->device;
+    objects->programAddress = programAddress;
     objects->destroyModule = state->DeviceFunction<PFN_vkDestroyShaderModule>("vkDestroyShaderModule");
     objects->destroyLayout = state->DeviceFunction<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout");
     objects->destroyPipeline = state->DeviceFunction<PFN_vkDestroyPipeline>("vkDestroyPipeline");
@@ -6696,7 +6726,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         if (buildingAhead) computePipelinesCreatedAhead.fetch_add(1, std::memory_order_relaxed);
     }
     Graphics::LogPipelineStatistics_nid_no_patch(context, objects->pipeline);
-    if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline for %zu SPIR-V words in %.0f ms (program 0x%llx)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), static_cast<unsigned long long>(programAddress));
+    if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline for %zu SPIR-V words in %.0f ms (%s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), ComputePipelineBuildDetails(programAddress, buildingAhead, DescribeSpirvShape(shader.spirv.Words())).c_str());
     return objects;
 }
 
@@ -6708,6 +6738,10 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     for (std::uint32_t component = 0; component < ShaderRecompiler::PipelineSpecialization::WorkgroupOffsetWords; ++component) replaced.push_back({ShaderRecompiler::PipelineSpecialization::WorkgroupOffsetBase + component, base[component]});
     if (storePages) replaced.push_back({ShaderRecompiler::PipelineSpecialization::StorePages, 1u});
     const Graphics::PipelineSpecialization specialization(shader, context.atomicLockTable, replaced);
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    const bool reported = profile && shader.spirv.size() > 100000;
+    const auto start = std::chrono::steady_clock::now();
+    if (reported) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline variant for %zu SPIR-V words (program 0x%llx, workgroup base %u %u %u%s)\n", shader.spirv.size(), static_cast<unsigned long long>(objects.programAddress), base[0], base[1], base[2], storePages ? ", store pages" : "");
     VkShaderModule module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
     VkPipeline pipeline = VK_NULL_HANDLE;
     try {
@@ -6720,6 +6754,7 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     computePipelinesCreated.fetch_add(1, std::memory_order_relaxed);
     state->computePipelinesCreated.fetch_add(1, std::memory_order_relaxed);
     if (GuestMemory::GpuMutex().HeldByThisThread()) computePipelinesCreatedLocked.fetch_add(1, std::memory_order_relaxed);
+    if (reported) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline variant for %zu SPIR-V words in %.0f ms (workgroup base %u %u %u%s, %s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), base[0], base[1], base[2], storePages ? ", store pages" : "", ComputePipelineBuildDetails(objects.programAddress, buildingAhead, DescribeSpirvShape(shader.spirv.Words())).c_str());
     objects.splitPipelines.emplace(key, pipeline);
     return pipeline;
 }

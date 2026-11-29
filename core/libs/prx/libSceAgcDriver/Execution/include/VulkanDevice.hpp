@@ -58,6 +58,18 @@ enum class PresentationRejection { None, MissingSwapchain, NoSurfaceQueue };
 
 std::string SoftwareFallbackWarning(VkPhysicalDeviceType selectedType, std::string_view selectedName, std::string_view hardwareName, PresentationRejection rejection, bool requested);
 
+struct SpirvShape {
+    std::size_t functions = 0;
+    std::size_t largestFunctionWords = 0;
+    std::size_t loops = 0;
+    std::size_t switches = 0;
+    std::size_t selections = 0;
+    std::size_t calls = 0;
+};
+
+SpirvShape DescribeSpirvShape(std::span<const std::uint32_t> words);
+std::string ComputePipelineBuildDetails(std::uint64_t program, bool ahead, const SpirvShape& shape);
+
 class VulkanUnavailable final : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
