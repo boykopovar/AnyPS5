@@ -312,7 +312,12 @@ int APS5_VABI scePthreadMutexTimedlock(PthreadMutex* mutex, KernelUseconds usec)
         return sceTimedOut;
     }
     return acquireMutex(current, [=](auto& native) {
-        return TimedWait::AcquireUntil(current, deadline, [&] { return native.try_lock(); }, [&](std::uint64_t micros) { return native.try_lock_for(std::chrono::microseconds(micros)); });
+        return TimedWait::AcquireUntil(current, deadline, [&] { return native.try_lock(); }, [&](std::uint64_t micros) {
+#ifndef _WIN32
+            const TimedWait::SuspendSafeWait safe;
+#endif
+            return native.try_lock_for(std::chrono::microseconds(micros));
+        });
     }, sceTimedOut, false);
 }
 

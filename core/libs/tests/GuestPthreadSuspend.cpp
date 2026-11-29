@@ -18,6 +18,7 @@ static constexpr int ROUNDS = 40;
 static constexpr int GUEST_STEPS = 20000;
 static constexpr auto STOPPED_WINDOW = std::chrono::milliseconds(10);
 static constexpr auto PROGRESS_LIMIT = std::chrono::seconds(5);
+static constexpr KernelUseconds TIMEDLOCK_USEC = 20000000;
 static void* const FINISHED = reinterpret_cast<void*>(std::uintptr_t{7});
 static void* const CANCELED = reinterpret_cast<void*>(std::uintptr_t{1});
 
@@ -159,6 +160,35 @@ static void KeepsBlockedThreadAfterItsWaitEnds() {
     Require(scePthreadMutexDestroy(&locker.mutex) == SCE_OK, "scePthreadMutexDestroy failed");
 }
 
+static void* APS5_VABI TimedlockAfterRelease(void* opaque) {
+    auto* locker = static_cast<Locker*>(opaque);
+    locker->stage.store(1);
+    Require(scePthreadMutexTimedlock(&locker->mutex, TIMEDLOCK_USEC) == SCE_OK, "scePthreadMutexTimedlock failed in the worker");
+    locker->stage.store(2);
+    Require(scePthreadMutexUnlock(&locker->mutex) == SCE_OK, "scePthreadMutexUnlock failed in the worker");
+    return FINISHED;
+}
+
+static void KeepsTimedlockThreadAfterItsWaitEnds() {
+    Locker locker;
+    Require(scePthreadMutexInit(&locker.mutex, nullptr, "suspend-timed") == SCE_OK, "scePthreadMutexInit failed");
+    Require(scePthreadMutexLock(&locker.mutex) == SCE_OK, "scePthreadMutexLock failed");
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, TimedlockAfterRelease, &locker, "timed-locker") == SCE_OK, "scePthreadCreate failed");
+    while (locker.stage.load() == 0) std::this_thread::yield();
+    std::this_thread::sleep_for(STOPPED_WINDOW);
+    const auto start = std::chrono::steady_clock::now();
+    Require(pthread_suspend_np_nid_postfix(thread) == 0, "pthread_suspend_np of a thread blocked in scePthreadMutexTimedlock failed");
+    Require(std::chrono::steady_clock::now() - start < PROGRESS_LIMIT, "pthread_suspend_np of a thread blocked in scePthreadMutexTimedlock waited for its timeout");
+    Require(scePthreadMutexUnlock(&locker.mutex) == SCE_OK, "scePthreadMutexUnlock failed");
+    std::this_thread::sleep_for(STOPPED_WINDOW);
+    Require(locker.stage.load() == 1, "a thread suspended in scePthreadMutexTimedlock took the mutex released while it was suspended");
+    Require(pthread_resume_np_nid_postfix(thread) == 0, "pthread_resume_np failed");
+    void* result = nullptr;
+    Require(scePthreadJoin(thread, &result) == SCE_OK && result == FINISHED && locker.stage.load() == 2, "the resumed thread did not take the mutex in scePthreadMutexTimedlock");
+    Require(scePthreadMutexDestroy(&locker.mutex) == SCE_OK, "scePthreadMutexDestroy failed");
+}
+
 struct Churn {
     std::atomic<std::uint64_t> threads{0};
     std::atomic<bool> stop{false};
@@ -252,6 +282,7 @@ int main() {
     SuspendsRunningThread(Nap, "nap", false);
     SuspendsRunningThread(Rename, "rename", true);
     KeepsBlockedThreadAfterItsWaitEnds();
+    KeepsTimedlockThreadAfterItsWaitEnds();
     SuspendsWhileThreadsComeAndGo();
     DefersCancelUntilResume();
     SuspendsAdoptedThread();
