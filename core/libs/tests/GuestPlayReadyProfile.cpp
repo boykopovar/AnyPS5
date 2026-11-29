@@ -71,6 +71,21 @@ int main() {
     scePlayReadyProfileEnter(1, 1, 1);
     Require(buffer == stopped);
 
+    buffer.fill(std::byte{0x5A});
+    scePlayReadyProfileStart(buffer.data(), 4);
+    scePlayReadyProfileEnter(1, 0, 0);
+    scePlayReadyProfileEnter(2, 0, 0);
+    scePlayReadyProfileEnter(3, 0, 0);
+    scePlayReadyProfileEnter(4, 0, 0);
+    scePlayReadyProfileEnter(5, 0, 0);
+    const auto exhausted = buffer;
+    scePlayReadyProfileLeave();
+    Require(buffer == exhausted);
+    scePlayReadyProfileLeave();
+    Require(ReadU64(buffer.data() + 3 * EntryBytes + 16) < 10'000'000ull);
+    Require(ReadU64(buffer.data() + 2 * EntryBytes + 16) == 0x5A5A5A5A5A5A5A5Aull);
+    scePlayReadyProfileStop();
+
     scePlayReadyProfileStart(buffer.data(), 4);
     scePlayReadyProfileEnter(6, 7, 8);
     Require(buffer[0] == std::byte{1});

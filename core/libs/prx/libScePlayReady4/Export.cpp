@@ -25,6 +25,7 @@ struct ProfileState {
     std::uint64_t used = 0;
     bool paused = false;
     std::uint64_t depth = 0;
+    std::uint64_t unrecorded = 0;
     std::array<std::uint64_t, ProfileStackSize> stack {};
 };
 
@@ -212,9 +213,10 @@ void APS5_VABI scePlayReadyProfileClear() {
 void APS5_VABI scePlayReadyProfileEnter(int first, int second, int third) {
     auto& profile = Profile();
     std::lock_guard lock(profile.mutex);
-    if (profile.paused || profile.buffer == nullptr || profile.used >= profile.capacity) return;
-    if (profile.depth > ProfileMaxDepth - 1) {
+    if (profile.paused || profile.buffer == nullptr) return;
+    if (profile.used >= profile.capacity || profile.depth > ProfileMaxDepth - 1) {
         ++profile.depth;
+        ++profile.unrecorded;
         return;
     }
     auto* entry = ProfileEntry(profile.buffer, profile.used);
@@ -231,9 +233,11 @@ void APS5_VABI scePlayReadyProfileLeave() {
     auto& profile = Profile();
     std::lock_guard lock(profile.mutex);
     if (profile.paused || profile.buffer == nullptr || profile.depth == 0) return;
-    const std::uint64_t previousDepth = profile.depth;
     --profile.depth;
-    if (previousDepth > ProfileMaxDepth) return;
+    if (profile.unrecorded != 0) {
+        --profile.unrecorded;
+        return;
+    }
     auto* entry = ProfileEntry(profile.buffer, profile.stack[profile.depth]);
     std::uint64_t timestamp = 0;
     ReadProfileBytes(&timestamp, entry + 8, sizeof(timestamp), "scePlayReadyProfileLeave: unreadable entry timestamp");
@@ -260,6 +264,8 @@ void APS5_VABI scePlayReadyProfileStart(void* buffer, std::uint64_t entries) {
     profile.buffer = buffer;
     profile.capacity = entries;
     profile.used = 0;
+    profile.depth = 0;
+    profile.unrecorded = 0;
     profile.paused = false;
 }
 
