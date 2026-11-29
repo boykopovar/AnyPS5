@@ -18,6 +18,7 @@ from test_macos_output import MachO
 PROVIDED = 43
 RESOLVED = 'Needed module {} is resolved on the executable (--executable-module {})'
 NAMED = ('--executable-module', 'SyntheticMain')
+HOST_LIBRARY = 'Needed module {0} resolved on the executable (--executable-module) is also a host library: {1}'
 
 
 def executable(needed=(), info=0x12, visibility=0, section=1, value=0x4020, tls=False):
@@ -45,13 +46,17 @@ def executable(needed=(), info=0x12, visibility=0, section=1, value=0x4020, tls=
     return image
 
 
-def consumer(symbol='provide', info=0x12, needed='SyntheticMain', module='SyntheticMain', relocation=6, qualifier='#A#B', export='relay'):
+def consumer(symbol='provide', info=0x12, needed='SyntheticMain', module='SyntheticMain', relocation=6, qualifier='#A#B', export='relay', also=(), init=False):
     image = guest_fixture(PLAIN_SITE)
     strings = b'\0' + export.encode() + b'#A#A\0' + (symbol + qualifier).encode() + b'\0' + needed.encode() + b'\0'
     needed_offset = len(strings) - len(needed) - 1
     if module != needed:
         strings += module.encode() + b'\0'
     module_offset = len(strings) - len(module) - 1
+    also_offsets = []
+    for name in also:
+        also_offsets.append(len(strings))
+        strings += name.encode() + b'\0'
     image[0x800:0x800 + len(strings)] = strings
     struct.pack_into('<IIIIII', image, 0x840, 1, 3, 1, 0, 2, 0)
     struct.pack_into('<IBBHQQ', image, 0x898, 1, 0x12, 0, 1, 0x1000, 15)
@@ -59,18 +64,23 @@ def consumer(symbol='provide', info=0x12, needed='SyntheticMain', module='Synthe
     struct.pack_into('<QQq', image, 0x900, 0x2320, (2 << 32) | relocation, 0)
     dynamic(image, 0x600, 176, [(5, 0x2200), (10, len(strings)), (6, 0x2280), (11, 24),
                                 (4, 0x2240), (7, 0x2300), (8, 24), (9, 24),
-                                (1, needed_offset), (0x61000045, (1 << 48) | module_offset)])
+                                (1, needed_offset), (0x61000045, (1 << 48) | module_offset)]
+            + [(1, offset) for offset in also_offsets] + ([(12, 0x1010)] if init else []))
     code = b'\x48\x83\xec\x08\xff\x15' + struct.pack('<i', 0x2320 - 0x100a) + b'\x48\x83\xc4\x08\xc3'
     image[0x400:0x400 + len(code)] = code
     return image
 
 
-def convert(relinker, work, name, system, options=(), guest=None, main=None, extra=None):
+def convert(relinker, work, name, system, options=(), guest=None, main=None, extra=None, extra_directory='sce_module', libraries=()):
     case = work / name / system
     (case / 'sce_module').mkdir(parents=True)
     (case / 'sce_module' / 'consumer.prx').write_bytes(consumer() if guest is None else guest)
+    (case / extra_directory).mkdir(exist_ok=True)
     for filename, image in (extra or {}).items():
-        (case / 'sce_module' / filename).write_bytes(image)
+        (case / extra_directory / filename).write_bytes(image)
+    for library in libraries:
+        (case / 'libs').mkdir(exist_ok=True)
+        (case / 'libs' / library).write_bytes(b'')
     source = case / 'input.elf'
     source.write_bytes(main if main is not None else executable(('probe.so',) if system == 'linux' else ()))
     output = case / ('output.exe' if system == 'windows' else 'output.elf')
@@ -269,14 +279,40 @@ def check_rejected(relinker, work):
     for system in ('windows', 'linux', 'macos'):
         result, output, module = convert(relinker, work, 'host-slot', system, ('--executable-module', 'libc'),
                                          consumer(needed='libc.prx', module='libc'), executable(('libkernel.prx',)))
-        if system == 'windows':
-            assert result.returncode == 2 and 'Needed module libc.prx resolved on the executable (--executable-module) is also a host library: libc.prx' in result.stderr, \
-                (result.returncode, result.stdout, result.stderr)
-            assert not output.exists(), system
-        else:
+        if system == 'linux':
             assert result.returncode == 0, (system, result.stdout, result.stderr)
-            dependencies = needed_libraries(module.read_bytes()) if system == 'linux' else MachO(module.read_bytes()).dylibs
-            assert not any(name.endswith('libc.prx') for name in dependencies), (system, dependencies)
+            assert not any(name.endswith('libc.prx') for name in needed_libraries(module.read_bytes())), needed_libraries(module.read_bytes())
+            assert 'libc.prx' not in needed_libraries(output.read_bytes()), needed_libraries(output.read_bytes())
+        else:
+            assert result.returncode == 2 and HOST_LIBRARY.format('libc.prx', 'libc.prx') in result.stderr, (system, result.returncode, result.stdout, result.stderr)
+            assert not output.exists(), system
+    kernel = ('--executable-module', 'libkernel')
+    for label, options, guest, extra, directory, libraries, main, library, rejected in (
+            ('init', kernel, consumer(needed='libkernel.prx', module='libkernel', init=True), None, 'sce_module', (), None,
+             ('libkernel.prx',) * 2, ('linux', 'macos')),
+            ('deferred-init', kernel + ('--module-dir', 'plugins'), None,
+             {'later.prx': consumer(needed='libkernel.prx', module='libkernel', export='later', init=True)}, 'plugins', (), None,
+             ('libkernel.prx',) * 2, ('linux', 'macos')),
+            ('other-init', kernel, consumer(needed='libkernel.prx', module='libkernel'),
+             {'other.prx': consumer(needed='libSceOther.prx', module='libSceOther', export='other', init=True)}, 'sce_module', (), None,
+             ('libkernel.prx',) * 2, ('linux', 'macos')),
+            ('libc-internal', ('--executable-module', 'libc'), consumer(needed='libc.prx', module='libc', also=('libSceLibcInternal.prx',)), None, 'sce_module', (), None,
+             ('libc.prx',) * 2, ('windows', 'linux', 'macos')),
+            ('kernel-sys', ('--executable-module', 'libkernel_sys'), consumer(needed='libkernel_sys.prx', module='libkernel_sys'), None, 'sce_module',
+             ('libkernel_sys.prx',), executable(('libkernel.prx',)), ('libkernel_sys.prx',) * 2, ('windows', 'linux', 'macos')),
+            ('other-deferred-init', kernel + ('--module-dir', 'plugins'), consumer(needed='libkernel.prx', module='libkernel'),
+             {'later.prx': consumer(needed='libSceOther.prx', module='libSceOther', export='later', init=True)}, 'plugins', (), None,
+             ('libkernel.prx',) * 2, ('linux', 'macos')),
+            ('alias', ('--executable-module', 'libSceSsl2', '--module-dir', 'plugins'), None,
+             {'later.prx': consumer(needed='libSceSsl2.prx', module='libSceSsl2', export='later', also=('libSceSsl.prx',))}, 'plugins', (), None,
+             ('libSceSsl2.prx', 'libSceSsl.prx'), ('windows', 'linux', 'macos'))):
+        for system in ('windows', 'linux', 'macos'):
+            result, output, module = convert(relinker, work, 'added-' + label, system, options, guest, main, extra, directory, libraries)
+            if system in rejected:
+                assert result.returncode == 2 and HOST_LIBRARY.format(*library) in result.stderr, (label, system, result.returncode, result.stdout, result.stderr)
+                assert not output.exists() and not module.exists(), (label, system)
+            else:
+                assert result.returncode == 0 and module.exists(), (label, system, result.stdout, result.stderr)
     result, output, module = convert(relinker, work, 'unscoped', 'windows', NAMED, consumer(qualifier=''))
     assert result.returncode == 0, (result.stdout, result.stderr)
     if os.name == 'nt':

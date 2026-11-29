@@ -536,6 +536,13 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         });
         if (available && uniqueHosts.insert(provider).second) hostLibraries.push_back(provider);
     }
+    std::set<std::string> loadedHosts;
+    for (const auto& name : uniqueHosts) loadedHosts.insert(Domain::NeededLibraryName(name));
+    for (const auto& hosts : moduleHostLibraries) for (const auto& name : hosts) loadedHosts.insert(Domain::NeededLibraryName(name));
+    for (std::size_t index = 0; !windows && index < images.size(); ++index)
+        for (const auto& dependency : images[index].Dependencies)
+            if (const auto library = Domain::NeededLibraryName(dependency); onExecutable(dependency) && loadedHosts.contains(library))
+                throw Domain::RelinkerException("Needed module " + dependency + " resolved on the executable (--executable-module) is also a host library: " + library);
     dynamic.NeededLibraries = hostLibraries;
     dynamic.DynamicSegmentData.clear();
     const auto addNeeded = [&](const std::string& name) {
