@@ -214,15 +214,20 @@ void DispatchDrainAttempt(Slot& slot, std::uint32_t attempt) {
     const auto before = WorkerDrains();
     const auto waitsBefore = pipeline.DrainWaits();
     std::atomic<bool> release{false};
+    std::atomic<bool> observerStarted{false};
     slot.spinDescriptor = {Low(slot.spinOutput.data()), High(slot.spinOutput.data()) & 0xffffu, sizeof(slot.spinOutput), 0x31016facu};
-    pipeline.Enqueue([&release] {
+    pipeline.Enqueue([&release, &observerStarted] {
         const auto start = std::chrono::steady_clock::now();
-        while (!release.load(std::memory_order_acquire) && std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        while (!release.load(std::memory_order_acquire)) {
+            if (!observerStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() - start >= std::chrono::seconds(30)) break;
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
     }, {});
     std::vector<std::uint32_t> graphics;
     Dispatch(graphics, SpinCode.data(), {Low(slot.spinDescriptor.data()), High(slot.spinDescriptor.data()), 64});
     WriteData(graphics, &slot.graphicsDone, 2000 + attempt);
     SubmitGraphics(graphics);
+    observerStarted.store(true, std::memory_order_release);
     const auto submitted = std::chrono::steady_clock::now();
     while (pipeline.DrainWaits() == waitsBefore && pipeline.Outstanding() < 2 && std::chrono::steady_clock::now() - submitted < std::chrono::seconds(10)) std::this_thread::sleep_for(std::chrono::microseconds(100));
     const bool waited = pipeline.DrainWaits() != waitsBefore;
