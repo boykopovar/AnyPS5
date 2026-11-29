@@ -315,9 +315,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     }
     const bool storage = base.resourceClass == ImageResourceClass::Storage;
     const bool table = base.table != NoTable;
-    // A short cube's face limit is a specialization constant built from its direct descriptor; a record
-    // selected through a runtime image table carries no descriptor words, so it keeps the refusal.
-    if (decoded.cube && (storage || table || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (storage || table || !base.shortCubeCompatible)) {
+    if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (storage || table || !base.shortCubeCompatible)) {
         return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is implemented only for sampling, mip-0 loads and dimension queries; stores, atomics and loads at a mip level through it are not implemented");
     }
     decoded.fmask = IsFmaskTextureFormat(format);
@@ -2712,11 +2710,6 @@ std::uint32_t ResourceMaterializer::RuntimeImageMode(const ImageResource& image,
     return *match.mode;
 }
 
-std::uint32_t ResourceMaterializer::ShortCubeFaceLimit(const DescriptorValue& descriptor) {
-    if (!descriptorIsShortCube(descriptor)) return 0u;
-    return (descriptor.dwords[4] & 0x1fffu) - ((descriptor.dwords[4] >> 16u) & 0x1fffu) + 1u;
-}
-
 std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
     const auto& image = info.images[index];
     const auto& descriptor = snapshot.images[index];
@@ -2748,6 +2741,11 @@ std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, co
 
 std::uint32_t ResourceMaterializer::EmulatedCompareState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
     return emulatedCompareState(info, snapshot, index);
+}
+
+std::uint32_t ResourceMaterializer::ShortCubeFaceLimit(const DescriptorValue& descriptor) {
+    if (!descriptorIsShortCube(descriptor)) return 0u;
+    return (descriptor.dwords[4] & 0x1fffu) - ((descriptor.dwords[4] >> 16u) & 0x1fffu) + 1u;
 }
 
 void ResourceMaterializer::ApplyStaticInterface(IrProgram& program, bool nativeSampleOffsets) const {

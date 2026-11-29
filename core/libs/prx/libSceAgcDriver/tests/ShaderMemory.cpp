@@ -13043,7 +13043,11 @@ void verifyShortCubeMode() {
     image.sampledOnly = true;
     descriptor.dwords[4] = 4u;
     image.table = 0u;
-    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is implemented only for sampling", "a cube with five slices selected through an image table was accepted");
+    const auto tableSampledModes = ResourceMaterializer::RuntimeImageModes(image);
+    require(tableSampledModes[ResourceMaterializer::RuntimeImageMode(image, descriptor, tableSampledModes)].cube, "a sampled cube with five slices selected through an image table did not select a cube runtime mode");
+    image.sampledOnly = false;
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is implemented only for sampling", "a loaded cube with five slices selected through an image table was accepted");
+    image.sampledOnly = true;
     image.table = NoTable;
     const auto directModes = ResourceMaterializer::RuntimeImageModes(image);
     require(directModes[ResourceMaterializer::RuntimeImageMode(image, descriptor, directModes)].cube, "a direct sampled cube with five slices did not select a cube runtime mode");
@@ -13055,9 +13059,6 @@ void verifyShortCubeMode() {
 
 void verifyShortCubeQueryMode() {
     using namespace ShaderRecompiler;
-    // A cube descriptor of five slices whose only access is image_get_resinfo through a 2D address: the
-    // admission keeps shortCubeCompatible, but the merge clears cubeFaceCompatible, so the image needs the
-    // query-only twin of the cube face mode to have a runtime mode at all.
     ImageResource image{};
     image.resourceClass = ImageResourceClass::Sampled;
     image.dimension = RdnaImageDimension::Dim2D;
