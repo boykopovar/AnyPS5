@@ -1108,7 +1108,7 @@ void RefusedRewatchWaitsForAChange() {
         std::printf("a refused rewatch: skipped, memory that left the write watch is never watched again here\n");
         return;
     }
-    void* block = AllocateWatched(4 * RangeBytes, Alignment);
+    void* block = AllocateWatched(6 * RangeBytes, Alignment);
     if (block == nullptr) {
         std::printf("a refused rewatch: skipped, guest memory is not write-watched\n");
         return;
@@ -1127,10 +1127,11 @@ void RefusedRewatchWaitsForAChange() {
                 if (rest) {
                     mutation.Remove(bytes + RangeBytes);
                     mutation.Remove(bytes + 3 * RangeBytes);
+                    mutation.Remove(bytes + 5 * RangeBytes);
                 }
             } catch (...) {
             }
-            ReleaseWatched(bytes, 4 * RangeBytes);
+            ReleaseWatched(bytes, 6 * RangeBytes);
         }
     } release{bytes};
     {
@@ -1138,12 +1139,14 @@ void RefusedRewatchWaitsForAChange() {
         mutation.Add(bytes, RangeBytes, true, true, true);
         mutation.Add(bytes + RangeBytes, RangeBytes, true, true, true);
         mutation.Add(bytes + 3 * RangeBytes, RangeBytes, true, true, true);
+        mutation.Add(bytes + 5 * RangeBytes, RangeBytes, true, true, true);
         release.first = true;
         release.rest = true;
     }
     const auto first = reinterpret_cast<std::uint64_t>(bytes);
     const auto second = first + RangeBytes;
     const auto other = first + 3 * RangeBytes;
+    const auto spare = first + 5 * RangeBytes;
     ActiveRecorder active;
     const auto context = mockContext();
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -1161,19 +1164,40 @@ void RefusedRewatchWaitsForAChange() {
     ClearHostImports(context.device);
     Expect(AgcDriver::GuestMemory::Watched(second, RangeBytes), "a refused rewatch: the registration beside a refused one was left unwatched");
     Expect(!AgcDriver::GuestMemory::Watched(first, RangeBytes), "a refused rewatch: the registration was watched again although its walk was refused");
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(other, RangeBytes);
+    const auto* overOther = HostImportFor(context, other, RangeBytes);
+    if (overOther == nullptr || !overOther->unwatched || AgcDriver::GuestMemory::Watched(other, RangeBytes)) {
+        std::printf("a refused rewatch: skipped, the registration past the gap was not imported unwatched\n");
+        ClearHostImports(context.device);
+        return;
+    }
+    AgcDriver::GuestMemory::SetImportWalkFailureForTest(3, other);
+    ClearHostImports(context.device);
+    Expect(!AgcDriver::GuestMemory::Watched(other, RangeBytes), "a refused rewatch: a registration refused after a change over it was watched again");
+    Expect(!AgcDriver::GuestMemory::Watched(first, RangeBytes), "a refused rewatch: a later refusal watched an earlier refused registration again");
     SetHostImportRangeWindow(Alignment);
     std::size_t window = 0;
     const auto walks = AgcDriver::GuestMemory::RewatchWalks();
-    for (; window < 3; ++window) static_cast<void>(HostImportFor(context, other + window * Alignment, 4096));
-    Expect(AgcDriver::GuestMemory::RewatchWalks() == walks, "a refused rewatch: later drains walked the refused registration again although nothing changed");
+    for (; window < 3; ++window) static_cast<void>(HostImportFor(context, spare + window * Alignment, 4096));
+    Expect(AgcDriver::GuestMemory::RewatchWalks() == walks, "a refused rewatch: later drains walked a refused registration again although nothing changed since its refusal");
     AgcDriver::GuestMemory::SetImportWalkFailureForTest(0);
-    static_cast<void>(HostImportFor(context, other + window++ * Alignment, 4096));
+    static_cast<void>(HostImportFor(context, spare + window++ * Alignment, 4096));
     Expect(!AgcDriver::GuestMemory::Watched(first, RangeBytes), "a refused rewatch: a drain watched the refused registration again although nothing changed");
+    Expect(!AgcDriver::GuestMemory::Watched(other, RangeBytes), "a refused rewatch: a drain watched a registration refused after a change over it again although nothing changed since");
     GuestAllocations::GuestAllocationsInvalidate_nid_postfix(first, RangeBytes);
-    static_cast<void>(HostImportFor(context, other + window++ * Alignment, 4096));
+    static_cast<void>(HostImportFor(context, spare + window++ * Alignment, 4096));
     Expect(AgcDriver::GuestMemory::Watched(first, RangeBytes), "a refused rewatch: the registration was left unwatched after its mapping changed, so the refused rewatch was forgotten");
+    Expect(!AgcDriver::GuestMemory::Watched(other, RangeBytes), "a refused rewatch: a change over one refused registration retried another");
     ClearHostImports(context.device);
     SetHostImportRangeWindow(std::uint64_t{64} << 20u);
+    const auto* overRefused = HostImportFor(context, other, RangeBytes);
+    if (overRefused == nullptr || !overRefused->unwatched) {
+        std::printf("a refused rewatch: skipped, the refused registration past the gap was not imported again\n");
+        ClearHostImports(context.device);
+        return;
+    }
+    ClearHostImports(context.device);
+    Expect(AgcDriver::GuestMemory::Watched(other, RangeBytes), "a refused rewatch: a retired import over a refused registration did not retry its rewatch");
     const auto* again = HostImportFor(context, first, RangeBytes);
     if (again == nullptr || !again->unwatched || AgcDriver::GuestMemory::Watched(first, RangeBytes)) {
         std::printf("a refused rewatch: skipped, the registration was not imported unwatched again\n");
@@ -1192,7 +1216,7 @@ void RefusedRewatchWaitsForAChange() {
     Expect(AgcDriver::GuestMemory::RewatchWalks() == removed, "a refused rewatch: the drain walked the owed rewatch of a registration that is gone");
     ClearHostImports(context.device);
     active.recorder->Sync();
-    std::printf("a refused rewatch: the registration beside it was watched again, unchanged drains walked nothing, a change retried it and a removal dropped it\n");
+    std::printf("a refused rewatch: the registration beside it was watched again, unchanged drains walked neither of two refusals made at different generations, a change retried only the registration it covered and a removal dropped it\n");
 }
 
 void FailedDeviceChangeParksEveryImport() {

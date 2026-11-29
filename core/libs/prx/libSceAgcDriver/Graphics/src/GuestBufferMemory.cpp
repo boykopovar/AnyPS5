@@ -397,7 +397,6 @@ struct OwedRewatch {
     std::uint64_t end;
     std::weak_ptr<const GuestAllocations::Range> range;
     bool refused = false;
-    std::uint64_t refusedAt = 0;
 };
 
 struct HostImports {
@@ -451,6 +450,7 @@ struct HostImports {
     bool dmaBufImportsCoherent = true;
     bool watchPrivateImports = false;
     std::vector<OwedRewatch> retiredUnwatched;
+    std::uint64_t owedChangesSeen = 0;
     std::map<VkDevice, ImportSettle> settles;
 #ifdef _WIN32
     std::map<std::uint64_t, PendingSettle> pendingSettles;
@@ -2084,6 +2084,11 @@ bool sameRegistration(const OwedRewatch& first, const OwedRewatch& second) {
     return !first.range.owner_before(second.range) && !second.range.owner_before(first.range);
 }
 
+bool joinsOwed(const OwedRewatch& merged, const OwedRewatch& debt) {
+    if (!sameRegistration(merged, debt)) return false;
+    return merged.refused == debt.refused ? debt.begin <= merged.end : debt.begin < merged.end;
+}
+
 void mergeOwed(std::vector<OwedRewatch>& owed) {
     std::sort(owed.begin(), owed.end(), [](const OwedRewatch& first, const OwedRewatch& second) {
         if (!sameRegistration(first, second)) return first.range.owner_before(second.range);
@@ -2092,10 +2097,9 @@ void mergeOwed(std::vector<OwedRewatch>& owed) {
     std::size_t kept = 0;
     for (std::size_t index = 0; index < owed.size(); ++index) {
         auto& debt = owed[index];
-        if (kept != 0 && sameRegistration(owed[kept - 1], debt) && debt.begin <= owed[kept - 1].end) {
+        if (kept != 0 && joinsOwed(owed[kept - 1], debt)) {
             auto& merged = owed[kept - 1];
             merged.end = std::max(merged.end, debt.end);
-            merged.refusedAt = merged.refused && debt.refused ? std::min(merged.refusedAt, debt.refusedAt) : 0;
             merged.refused = merged.refused && debt.refused;
         } else if (kept++ != index) {
             owed[kept - 1] = std::move(debt);
@@ -2139,13 +2143,10 @@ void rewatchRetired(HostImports& state) {
     for (const auto& debt : owed) addresses.push_back(static_cast<std::uintptr_t>(debt.begin));
     std::vector<std::shared_ptr<const GuestAllocations::Range>> registered(owed.size());
     GuestAllocations::GuestAllocationsLookupEach_nid_postfix(addresses.data(), addresses.size(), registered.data());
-    auto since = std::numeric_limits<std::uint64_t>::max();
-    for (const auto& debt : owed) {
-        if (debt.refused) since = std::min(since, debt.refusedAt);
-    }
+    const bool anyRefused = std::any_of(owed.begin(), owed.end(), [](const OwedRewatch& debt) { return debt.refused; });
     std::vector<std::pair<std::uint64_t, std::uint64_t>> changes;
     auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-    const bool changesKnown = since != std::numeric_limits<std::uint64_t>::max() && GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(since, changes, generation);
+    const bool changesKnown = anyRefused && GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(state.owedChangesSeen, changes, generation);
     mergeSpans(changes);
     std::vector<OwedRewatch> kept;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> eligible;
@@ -2178,10 +2179,11 @@ void rewatchRetired(HostImports& state) {
         std::size_t at = 0;
         for (const auto& piece : GuestMemory::Rewatch(eligible)) {
             while (eligible[at] != piece) ++at;
-            kept.push_back({piece.first, piece.second, owed[owners[at]].range, true, generation});
+            kept.push_back({piece.first, piece.second, owed[owners[at]].range, true});
         }
     }
     owed.swap(kept);
+    state.owedChangesSeen = generation;
 }
 
 std::uint64_t retireLeastRecent(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t wanted, std::uint64_t begin, std::uint64_t end) {

@@ -3570,19 +3570,31 @@ bool owedRewatchUnderImageTests(const Device& device) {
             return false;
         }
         recorder.Sync();
+        struct Disarm {
+            ~Disarm() { SetImportWalkFailureForTest(0); }
+        } disarm;
+        SetImportWalkFailureForTest(3, address);
         ClearHostImports(context.device);
-        Require(Watched(address, imageAddress - address), "the memory of the retired import before the storage image was left out of the write watch");
+        Require(!Watched(address, imageAddress - address), "the memory before the storage image was watched again although its walk was refused");
         Require(Watched(imageAddress + block, address + size - imageAddress - block), "the memory of the retired import past the storage image was left out of the write watch");
         Require(!Watched(imageAddress, block), "the memory under a live storage image was watched again");
+        const auto walks = RewatchWalks();
+        Require(HostImportFor(context, reinterpret_cast<std::uint64_t>(other), block) != nullptr, "the registration past the gap was not imported");
+        Require(RewatchWalks() == walks, "a drain walked a refused piece beside a storage image again although nothing changed");
+        SetImportWalkFailureForTest(0);
         image->Detach();
         image.reset();
         recorder.Sync();
         recorder.FlushDeferredReleases();
     }
-    Require(HostImportFor(context, reinterpret_cast<std::uint64_t>(other), block) != nullptr, "the registration past the gap was not imported");
-    const bool rewatched = Watched(imageAddress, block);
     ClearHostImports(context.device);
-    Require(rewatched, "the memory a storage image kept out of the write watch was not watched again by the next import once the image was gone");
+    Require(Watched(imageAddress, block), "the memory a storage image kept out of the write watch was not watched again by the next drain once the image was gone");
+    Require(!Watched(address, imageAddress - address), "the refused memory before the storage image was watched again although nothing changed");
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(address, size);
+    Require(HostImportFor(context, reinterpret_cast<std::uint64_t>(other), block) != nullptr, "the registration past the gap was not imported again");
+    const bool rewatched = Watched(address, imageAddress - address);
+    ClearHostImports(context.device);
+    Require(rewatched, "the refused memory before the storage image was not watched again after a change over it");
     std::cout << "an owed rewatch under a storage image tests passed\n";
     return true;
 }
