@@ -145,7 +145,13 @@ constexpr int FunctionUnknown = 0xfff;
 constexpr int ReasonMallocFailure = 65;
 constexpr int ReasonBadPasswordRead = 104;
 constexpr int ReasonAsn1NestedError = 58;
+constexpr int ReasonAsn1BadObjectHeader = 102;
+constexpr int ReasonAsn1FieldMissing = 121;
+constexpr int ReasonAsn1NullWrongLength = 144;
+constexpr int ReasonAsn1SequenceLengthMismatch = 148;
+constexpr int ReasonAsn1TooLong = 155;
 constexpr int ReasonAsn1WrongTag = 168;
+constexpr int ReasonAsn1InvalidObjectEncoding = 216;
 constexpr int ReasonUnsupportedPrivateKeyAlgorithm = 118;
 constexpr int ReasonPrivateKeyDecodeError = 145;
 constexpr int ReasonUnsupportedAlgorithm = 156;
@@ -159,6 +165,7 @@ constexpr int ReasonWrongFinalBlockLength = 109;
 constexpr int ReasonUnsupportedPrf = 125;
 constexpr int ReasonCipherParameterError = 122;
 constexpr int ReasonUnsupportedKeyLength = 123;
+constexpr int ReasonUnsupportedNumberOfRounds = 135;
 constexpr int ReasonPkcs12AlgorithmCipherInitError = 115;
 constexpr int ReasonPkcs12DecodeError = 101;
 constexpr int ReasonPkcs12CipherFinalError = 116;
@@ -219,9 +226,11 @@ struct Cursor {
 
 enum class Field { Present, Absent, Failed };
 enum class CipherKind { Aes, Des3, Des };
-enum class DecryptResult { Success, BadDecrypt, WrongFinalBlockLength, UnknownPbe, DecodeError, UnsupportedKdf,
+enum class DecryptResult { Success, BadDecrypt, WrongFinalBlockLength, UnknownPbe, DecodeError, Pkcs12DecodeError,
+                           PbeMissingIteration, Pkcs12MissingIteration, PbeUnsupportedRounds, UnsupportedKdf,
                            UnsupportedCipher, UnsupportedPrf, CipherParameterError, KdfParameterWrongTag,
-                           UnsupportedKeyLength };
+                           KdfSequenceLengthMismatch, PrfSequenceTooLong, PrfAlgorithmTooLong, PrfAlgorithmWrongTag,
+                           PrfMissingOid, PrfInvalidOid, PrfTrailingData, PrfNullLengthError, UnsupportedKeyLength };
 
 struct Algorithm {
     const unsigned char* object;
@@ -508,7 +517,7 @@ bool Pbes1KeyIv(const char* pass, int passlen, const Element& salt, std::uint64_
     const auto* info = mbedtls_md_info_from_type(type);
     if (!info) return false;
     const std::size_t digestLength = mbedtls_md_get_size(info);
-    if (digestLength < 16 || salt.length <= 0 || !iterations) return false;
+    if (digestLength < 16 || salt.length < 0 || !iterations) return false;
     std::array<unsigned char, MBEDTLS_MD_MAX_SIZE> digest {};
     WipeGuard digestGuard {digest.data(), digest.size()};
     MdContextGuard contextGuard;
@@ -516,7 +525,7 @@ bool Pbes1KeyIv(const char* pass, int passlen, const Element& salt, std::uint64_
     if (mbedtls_md_setup(&contextGuard.context, info, 0) != 0) return false;
     if (mbedtls_md_starts(&contextGuard.context) != 0 ||
         mbedtls_md_update(&contextGuard.context, reinterpret_cast<const unsigned char*>(pass), static_cast<std::size_t>(passlen)) != 0 ||
-        mbedtls_md_update(&contextGuard.context, salt.content, static_cast<std::size_t>(salt.length)) != 0 ||
+        (salt.length && mbedtls_md_update(&contextGuard.context, salt.content, static_cast<std::size_t>(salt.length)) != 0) ||
         mbedtls_md_finish(&contextGuard.context, digest.data()) != 0) return false;
     for (std::uint64_t round = 1; round < iterations; ++round) {
         if (mbedtls_md_starts(&contextGuard.context) != 0 ||
@@ -526,6 +535,37 @@ bool Pbes1KeyIv(const char* pass, int passlen, const Element& salt, std::uint64_
     std::memcpy(key, digest.data(), 8);
     std::memcpy(iv, digest.data() + 8, 8);
     return true;
+}
+
+DecryptResult ReadPrfAlgorithm(Cursor& kdfParameters, Algorithm& prf, const char* function) {
+    Element sequence {};
+    if (ReadField(kdfParameters, -1, sequence) == Field::Failed) return DecryptResult::PrfSequenceTooLong;
+    if (sequence.tag != Sequence || sequence.tagClass != 0 || !sequence.constructed)
+        return DecryptResult::KdfParameterWrongTag;
+    if (sequence.indefinite) UnsupportedEncoding(function, "indefinite-length SEQUENCE");
+    Advance(kdfParameters, sequence);
+    Cursor fields {sequence.content, sequence.length};
+    if (!fields.length) return DecryptResult::PrfMissingOid;
+    Element object {};
+    if (!ReadHeader(fields.data, fields.length, object)) return DecryptResult::PrfAlgorithmTooLong;
+    if (object.tag != ObjectIdentifier || object.tagClass != 0) return DecryptResult::PrfAlgorithmWrongTag;
+    if (object.constructed) UnsupportedEncoding(function, "constructed string");
+    Advance(fields, object);
+    if (!ValidObject(object)) return DecryptResult::PrfInvalidOid;
+    prf = {object.content, object.length, false, false, Element{}};
+    if (fields.length) {
+        Element parameter {};
+        if (!ReadHeader(fields.data, fields.length, parameter)) return DecryptResult::PrfAlgorithmTooLong;
+        if (parameter.tagClass == 0 && parameter.tag == 5 && parameter.length != 0)
+            return DecryptResult::PrfNullLengthError;
+        if (!ValidAny(parameter, function)) return DecryptResult::DecodeError;
+        Advance(fields, parameter);
+        prf.parameter = true;
+        prf.parameterElement = parameter;
+        prf.nullParameter = parameter.tagClass == 0 && parameter.tag == 5;
+    }
+    if (fields.length) return DecryptResult::PrfTrailingData;
+    return DecryptResult::Success;
 }
 
 DecryptResult DerivePbes2(const Algorithm& algorithm, const char* pass, int passlen, DerivedKey& derived) {
@@ -551,7 +591,9 @@ DecryptResult DerivePbes2(const Algorithm& algorithm, const char* pass, int pass
         return DecryptResult::DecodeError;
     Element next {};
     const Field nextField = ReadField(kdfParameters, -1, next);
-    if (nextField == Field::Failed) return DecryptResult::DecodeError;
+    if (nextField == Field::Failed)
+        return kdfParameters.length && *kdfParameters.data == 0x30 ? DecryptResult::PrfSequenceTooLong
+                                                                  : DecryptResult::DecodeError;
     if (nextField == Field::Present && next.tag == Integer && next.tagClass == 0 && !next.constructed) {
         std::uint64_t declaredKeyLength = 0;
         if (ReadInteger(kdfParameters, declaredKeyLength) != Field::Present) return DecryptResult::DecodeError;
@@ -559,16 +601,13 @@ DecryptResult DerivePbes2(const Algorithm& algorithm, const char* pass, int pass
     }
     mbedtls_md_type_t type = MBEDTLS_MD_SHA1;
     if (kdfParameters.length) {
-        Element trailing {};
-        if (ReadField(kdfParameters, -1, trailing) == Field::Present &&
-            (trailing.tag != Sequence || trailing.tagClass != 0 || !trailing.constructed)) {
-            return DecryptResult::KdfParameterWrongTag;
-        }
         Algorithm prf;
-        if (!ReadAlgorithm(kdfParameters, prf, __func__)) return DecryptResult::DecodeError;
+        const DecryptResult prfResult = ReadPrfAlgorithm(kdfParameters, prf, __func__);
+        if (prfResult != DecryptResult::Success) return prfResult;
+        if (kdfParameters.length) return DecryptResult::KdfSequenceLengthMismatch;
         if (!PrfDigest(AlgorithmNid(prf), type)) return DecryptResult::UnsupportedPrf;
     }
-    if (kdfParameters.length || !iterations || iterations > std::numeric_limits<unsigned int>::max())
+    if (!iterations || iterations > std::numeric_limits<unsigned int>::max())
         return DecryptResult::DecodeError;
     derived.kind = kind;
     derived.keyLength = keyLength;
@@ -580,7 +619,7 @@ DecryptResult DerivePbes2(const Algorithm& algorithm, const char* pass, int pass
                                          static_cast<std::uint32_t>(keyLength), derived.key) == 0 ? DecryptResult::Success : DecryptResult::BadDecrypt;
 }
 
-bool DerivePbe(const Algorithm& algorithm, const char* pass, int passlen, DerivedKey& derived) {
+DecryptResult DerivePbe(const Algorithm& algorithm, const char* pass, int passlen, DerivedKey& derived) {
     const int nid = AlgorithmNid(algorithm);
     mbedtls_md_type_t type;
     CipherKind kind;
@@ -595,22 +634,32 @@ bool DerivePbe(const Algorithm& algorithm, const char* pass, int passlen, Derive
         kind = CipherKind::Des;
         keyLength = 8;
     } else {
-        return false;
+        return DecryptResult::UnknownPbe;
     }
+    const DecryptResult decodeError =
+        kind == CipherKind::Des3 ? DecryptResult::Pkcs12DecodeError : DecryptResult::DecodeError;
     Cursor parameters;
-    if (!SequenceParameter(algorithm, parameters)) return false;
+    if (!SequenceParameter(algorithm, parameters)) return decodeError;
     Element salt;
-    std::uint64_t iterations = 1;
-    if (!ReadPrimitive(parameters, OctetString, salt, __func__) || ReadInteger(parameters, iterations) == Field::Failed ||
-        parameters.length || !iterations || iterations > std::numeric_limits<unsigned int>::max()) return false;
+    std::uint64_t iterations = 0;
+    if (!ReadPrimitive(parameters, OctetString, salt, __func__)) return decodeError;
+    const Field iterField = ReadInteger(parameters, iterations);
+    if (iterField == Field::Absent)
+        return kind == CipherKind::Des3 ? DecryptResult::Pkcs12MissingIteration : DecryptResult::PbeMissingIteration;
+    if (iterField == Field::Failed || parameters.length) return decodeError;
+    if (!iterations || iterations > std::numeric_limits<unsigned int>::max())
+        return kind == CipherKind::Des3 ? DecryptResult::Pkcs12DecodeError : DecryptResult::PbeUnsupportedRounds;
     derived.kind = kind;
     derived.keyLength = keyLength;
     derived.ivLength = ivLength;
     derived.blockSize = 8;
     if (kind == CipherKind::Des3)
-        return Pkcs12KeyGenUni(pass, passlen, salt, 1, iterations, keyLength, derived.key, type) &&
-               Pkcs12KeyGenUni(pass, passlen, salt, 2, iterations, ivLength, derived.iv, type);
-    return Pbes1KeyIv(pass, passlen, salt, iterations, type, derived.key, derived.iv);
+        return (Pkcs12KeyGenUni(pass, passlen, salt, 1, iterations, keyLength, derived.key, type) &&
+                Pkcs12KeyGenUni(pass, passlen, salt, 2, iterations, ivLength, derived.iv, type))
+                   ? DecryptResult::Success
+                   : DecryptResult::Pkcs12DecodeError;
+    return Pbes1KeyIv(pass, passlen, salt, iterations, type, derived.key, derived.iv) ? DecryptResult::Success
+                                                                                      : DecryptResult::DecodeError;
 }
 
 DecryptResult DecryptCipher(const DerivedKey& derived, const Element& encrypted, std::vector<unsigned char>& output) {
@@ -677,13 +726,19 @@ DecryptResult DecryptPrivateKey(const Algorithm& algorithm, const Element& encry
     if (nid != Pbes2Nid && nid != PbeSha1ThreeDesNid && nid != PbeMd5DesNid && nid != PbeSha1DesNid)
         return DecryptResult::UnknownPbe;
     const DecryptResult result = nid == Pbes2Nid ? DerivePbes2(algorithm, pass, passlen, derived) :
-        (DerivePbe(algorithm, pass, passlen, derived) ? DecryptResult::Success : DecryptResult::DecodeError);
+                                                 DerivePbe(algorithm, pass, passlen, derived);
     if (result != DecryptResult::Success) return result;
     return DecryptCipher(derived, encrypted, output);
 }
 
 void PutError(int library, int reason) {
     LibreSslPutError_nid_no_patch(library, FunctionUnknown, reason, __FILE__, __LINE__);
+}
+
+void PushAsn1DecodeError(int reason, int nestedCount, int decodeLibrary, int decodeReason) {
+    PutError(Asn1Library, reason);
+    for (int count = 0; count < nestedCount; ++count) PutError(Asn1Library, ReasonAsn1NestedError);
+    PutError(decodeLibrary, decodeReason);
 }
 
 void PushDecryptFailure(int reason) {
@@ -697,11 +752,42 @@ void PushAlgorithmFailure(DecryptResult result) {
     switch (result) {
     case DecryptResult::UnknownPbe: PutError(EvpLibrary, ReasonUnknownPbeAlgorithm); break;
     case DecryptResult::DecodeError: PutError(EvpLibrary, ReasonDecodeError); break;
+    case DecryptResult::Pkcs12DecodeError: PutError(Pkcs12Library, ReasonPkcs12DecodeError); break;
+    case DecryptResult::PbeMissingIteration:
+        PushAsn1DecodeError(ReasonAsn1FieldMissing, 0, EvpLibrary, ReasonDecodeError);
+        break;
+    case DecryptResult::Pkcs12MissingIteration:
+        PushAsn1DecodeError(ReasonAsn1FieldMissing, 0, Pkcs12Library, ReasonPkcs12DecodeError);
+        break;
+    case DecryptResult::PbeUnsupportedRounds: PutError(EvpLibrary, ReasonUnsupportedNumberOfRounds); break;
     case DecryptResult::KdfParameterWrongTag:
-        PutError(Asn1Library, ReasonAsn1WrongTag);
-        PutError(Asn1Library, ReasonAsn1NestedError);
-        PutError(Asn1Library, ReasonAsn1NestedError);
-        PutError(EvpLibrary, ReasonDecodeError);
+        PushAsn1DecodeError(ReasonAsn1WrongTag, 2, EvpLibrary, ReasonDecodeError);
+        break;
+    case DecryptResult::KdfSequenceLengthMismatch:
+        PushAsn1DecodeError(ReasonAsn1SequenceLengthMismatch, 0, EvpLibrary, ReasonDecodeError);
+        break;
+    case DecryptResult::PrfSequenceTooLong:
+        PutError(Asn1Library, ReasonAsn1TooLong);
+        PushAsn1DecodeError(ReasonAsn1BadObjectHeader, 2, EvpLibrary, ReasonDecodeError);
+        break;
+    case DecryptResult::PrfAlgorithmTooLong:
+        PutError(Asn1Library, ReasonAsn1TooLong);
+        PushAsn1DecodeError(ReasonAsn1BadObjectHeader, 3, EvpLibrary, ReasonDecodeError);
+        break;
+    case DecryptResult::PrfAlgorithmWrongTag:
+        PushAsn1DecodeError(ReasonAsn1WrongTag, 3, EvpLibrary, ReasonDecodeError);
+        break;
+    case DecryptResult::PrfMissingOid:
+        PushAsn1DecodeError(ReasonAsn1FieldMissing, 1, EvpLibrary, ReasonDecodeError);
+        break;
+    case DecryptResult::PrfInvalidOid:
+        PushAsn1DecodeError(ReasonAsn1InvalidObjectEncoding, 2, EvpLibrary, ReasonDecodeError);
+        break;
+    case DecryptResult::PrfTrailingData:
+        PushAsn1DecodeError(ReasonAsn1SequenceLengthMismatch, 1, EvpLibrary, ReasonDecodeError);
+        break;
+    case DecryptResult::PrfNullLengthError:
+        PushAsn1DecodeError(ReasonAsn1NullWrongLength, 2, EvpLibrary, ReasonDecodeError);
         break;
     case DecryptResult::UnsupportedKdf: PutError(EvpLibrary, ReasonUnsupportedKeyDerivationFunction); break;
     case DecryptResult::UnsupportedCipher: PutError(EvpLibrary, ReasonUnsupportedCipher); break;

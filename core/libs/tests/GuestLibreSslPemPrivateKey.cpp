@@ -281,6 +281,119 @@ cUBQUydQHd2Bbk8UCAJJoGWVgj6L0veTus4IHcqVdb8JTAUp8nbL5/cvFbHP
 -----END ENCRYPTED PRIVATE KEY-----
 )pem";
 
+constexpr char EmptySaltPbeMd5DesKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIBeDASBgkqhkiG9w0BBQMwBQQAAgEBBIIBYOIvG5FEkYI4xMy3hpwYqKSlBv2Q
+qH1OQkMFxTY/8nteF+ozex25IML2lblbQmtYSV+A6D6ip4gvx/xQnFviRrqWpQ6P
+2LNVhhtwYMDFOW03/1q8yKWKr9efktjhbzf1VEonUyb9HbvXECowxkSeO4LrvgJj
+9Z34U3Bl2EMKkSVEX7ukQJ+EbEiyAbdTKx80iCh0BP0g4V+gZWDs+KEvODOydkuV
+M53tVE2+IkOjkjpi4j5HgztSDGBTViy9ENnaKzOEZG5RU5cSESNIAvQTMn9PG4OS
+RaAiBlTRV7YPe9YzapmOTeuJ0dJVY0VmAJIpT/0Ux8bu/Cs1Qvp4SlzlhjIDrWjN
+bPG4EqeF8hGUAa+AumsuTjs+BbmKeIlTLrwrfx4fUN3SzC6i4/1DxNKTUCNoYtMH
+txGd1WXq+KoH6bwPJdatAJYLOEYF9XuzJELvPFLAm0xarmJYJiNyfIsi/BE=
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char EmptySaltPbeSha1DesKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIBeDASBgkqhkiG9w0BBQowBQQAAgEBBIIBYDkKD5UXHFSRj0dcNoYG6yDmfVDe
+j7Q+qm0KJGpABapAEC4kdgy1vVUcoo7QS7sJAM6JYV+QKMDUlkAl3RLMkkCN+kMl
+caGHP66dey8bCq16wkHS7H/96WPypkjN0HPRyJ6L5MUsVJsYa8PF64zfn6jBMhel
+zSCVcwo54wTxU/td0FJ0Nc4tIeCy2MUNm3GClXy0M8TqfET0kjKndVxrbWPOFNYq
+Bs7hpKjihxLHPVeA3QvDeiwIfbZ481KBXx04i0Exg9tqqSzirGEctrjdaO2tvoG3
+4kJRJf+1+kIOwbngk1c2Xrrw2c52oDhevs1UDn9Dkyu4wqgcQ/0mutM4Phy2f2Il
+mZ1ihBrKkfXSsOXCSZQNAmRjO9m7fUv1wdo1DgiKtIU13Mly/QkOFEU6jV3iQIMl
+ACQR3nU1mFaOc3oM8DXAQIJeFQQbmn1fCdfZhWfJQT5NTuLHuT+HxrBhhJQ=
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char PbeMd5DesIterOneKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIBgDAaBgkqhkiG9w0BBQMwDQQIAQIDBAUGBwgCAQEEggFgWO5gB6esABRtjZnE
+YmxNTYiiwotSLZS92Lz+iRenwA+UY893HMEJMGu3r5We3T2ZZiIgFHkcfxos7jbf
+7rBOuPwuCYN9UX9SlN7A68qfBL//p2BcLbz8i30oUDnHIgVNJnSGfAFC6XRD84cC
+nRdy8kjU3AJZglCCHfVhNL9mWmDwgVRdK4/HsbgQLiOICvursQyft7WL/nvT1sPt
+4OEW8hEqp7iTNQpDBYjFioq87FMLYHXkglJxD/MRo8xjYSw/I6XmlhqLX/cxnHRz
+4uN29GwdpOf/eHTR82ym88pgMusFi04iNAXp9hERiim3nZZwLz25P1gsHGC1KCBq
+BR5SzCqjmzgCP57OMeyVrEA79x8tyKNIe3z4d52rQCLUz7nmd/bQexe+t2OmNELp
+0alu1RUkZ9mVU4uC6E01xXsgiRNYJNO264pEYSDskmgORiXYQfEye4AE0a5OoqOl
+y8YNrg==
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char PbeSha1DesIterOneKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIBgDAaBgkqhkiG9w0BBQowDQQIAQIDBAUGBwgCAQEEggFgEzhUr+jz+9sN6w7V
+KITUeoz7cawNqKQGGrfZf0cFtHn98QT1FnVl9JQJGXHoaym2sCLePLE4m67HlfvX
+V2UI0Cq124/Y3q2XYgioLyle95aiv022XAtfSm5WaXFLXTGo43Qi/6/NYBv8oYOX
+u7CBRThobZzAIMDYtrKoU2Y+2jmXF45cjJsYtbBxwjNsVlodtwwc8/9YCT45DrpW
+gFWHNTSWUQVvuDdzYCUE6+8UIZcgW/ktLmJzjEYU8lVh+qQ4E1W5MaBcmrk3L4F7
+DYh+LzhZ+f9BABtLmdZGFvo5CEr4fDP5MEntusjbPT0mCaHcnrdH8V8ccCXsI5jd
+E4jzyOMfLzV9+bsv/9Uriwki3gBiWmwHqwRoO9dTHOGKi+lEVcP8AJB5HEudaNAl
+oKvYh4w7o0hzXbHOSPnNpUzxM4RopoweAi/bWHz9FLpLSm3FK+p0ePrOB6raFOtW
+amrbAQ==
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char PbeSha1ThreeDesIterOneKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIBgTAbBgoqhkiG9w0BDAEDMA0ECAECAwQFBgcIAgEBBIIBYI7BLEkK5lXMDxcy
+dG9f6yt4DIkIHJ/NzGzRim0YumFofGNNmkiCIqnla/qUoQPECklLrXbQEFBatv47
+O6MrpPv19KfEaz4cF5w+aytrm6A+N3hxfW/WYjA0S9zjLhzQ5cKULKYYB1HVnLbx
+eRhzXM4uMlVXdRbPEtvfj/LkEhpFLdBmfsE6Zd76G1kZvmO4AAs7AmGNwynrVcLk
+mRRFOx+me1ZFOAKjB5cTnFRG4/RGbKQow4Ci4llaBDJF+CsFpmnj8Ca5i69F8Fy3
+wSjTqC8k/Y1wPf4pzuIKziWTqjrcQkOaHQ95xEhGfhMj8GS4k92wh1Rbx75mI09t
+GGp94YGUo6nhuG1x+/UL6ExPZjuSr+rW/8rbtjpudNve3ndH06WJWAJmnFWDUjDS
+HDR63xMSl7X3HepYdIesK+o5G2lOrJ2hQGzy3xDHK+4Ea2VK7tkBgSZ8Ssw4lxwK
+lSod3AA=
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char MissingIterPbeMd5DesKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MCswFwYJKoZIhvcNAQUDMAoECAECAwQFBgcIBBAAAAAAAAAAAAAAAAAAAAAA
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char MissingIterPbeSha1DesKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MCswFwYJKoZIhvcNAQUKMAoECAECAwQFBgcIBBAAAAAAAAAAAAAAAAAAAAAA
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char MissingIterPbeSha1ThreeDesKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MCwwGAYKKoZIhvcNAQwBAzAKBAgBAgMEBQYHCAQQAAAAAAAAAAAAAAAAAAAAAA==
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char TruncatedPrfKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MGEwTQYJKoZIhvcNAQUNMEAwHwYJKoZIhvcNAQUMMBIECAECAwQFBgcIAgEBMAMG
+BSowHQYJYIZIAWUDBAECBBAKCwwNDg8QEQECAwQFBgcIBBAAAAAAAAAAAAAAAAAA
+AAAA
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char TruncatedPrfSequenceKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MGEwTQYJKoZIhvcNAQUNMEAwHwYJKoZIhvcNAQUMMBIECAECAwQFBgcIAgEBMAUG
+ASowHQYJYIZIAWUDBAECBBAKCwwNDg8QEQECAwQFBgcIBBAAAAAAAAAAAAAAAAAA
+AAAA
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char TrailingKdfParamAfterPrfKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MGwwWAYJKoZIhvcNAQUNMEswKgYJKoZIhvcNAQUMMB0ECAECAwQFBgcIAgEBMAwG
+CCqGSIb3DQIJBQAFADAdBglghkgBZQMEAQIEEAoLDA0ODxARAQIDBAUGBwgEEAAA
+AAAAAAAAAAAAAAAAAAA=
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char TrailingPrfParamKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MGwwWAYJKoZIhvcNAQUNMEswKgYJKoZIhvcNAQUMMB0ECAECAwQFBgcIAgEBMA4G
+CCqGSIb3DQIJBQAFADAdBglghkgBZQMEAQIEEAoLDA0ODxARAQIDBAUGBwgEEAAA
+AAAAAAAAAAAAAAAAAAA=
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char NonOidPrfKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MGAwTAYJKoZIhvcNAQUNMD8wHgYJKoZIhvcNAQUMMBEECAECAwQFBgcIAgEBMAIF
+ADAdBglghkgBZQMEAQIEEAoLDA0ODxARAQIDBAUGBwgEEAAAAAAAAAAAAAAAAAAA
+AAA=
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
 constexpr char KeyLengthMismatchKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
 MF8wSwYJKoZIhvcNAQUNMD4wHQYJKoZIhvcNAQUMMBAECAECAwQFBgcIAgEBAgEY
 MB0GCWCGSAFlAwQBAgQQCQoLDA0ODxABAgMEBQYHCAQQAAAAAAAAAAAAAAAAAAAA
@@ -877,16 +990,25 @@ void TestEncryptedPkcs8() {
     RequireEncryptedRsa(RsaPbes2Aes256HmacSha256Key, "sha256pass");
     for (const char* fixture : {Aes192Key, DesCbcKey, Sha224Key, Sha384Key, Sha512Key,
                                 PbeMd5DesKey, PbeSha1DesKey, SmallPbeSha1ThreeDesKey, EmptySaltPbeSha1ThreeDesKey,
-                                KeyLengthMatchKey, KeyLengthAbsentKey})
+                                EmptySaltPbeMd5DesKey, EmptySaltPbeSha1DesKey, PbeMd5DesIterOneKey,
+                                PbeSha1DesIterOneKey, PbeSha1ThreeDesIterOneKey, KeyLengthMatchKey, KeyLengthAbsentKey})
         RequireEncryptedRsa(fixture, "fixture", 512);
 
     const struct { const char* fixture; std::initializer_list<std::uint64_t> errors; } failures[] {
         {UnknownPbeKey, {Error(6, 121), Error(35, 115), Error(35, 117), Error(9, 13)}},
         {InvalidPbeParameterKey, {Error(6, 114), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
+        {MissingIterPbeMd5DesKey, {Error(13, 121), Error(6, 114), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
+        {MissingIterPbeSha1DesKey, {Error(13, 121), Error(6, 114), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
+        {MissingIterPbeSha1ThreeDesKey, {Error(13, 121), Error(35, 101), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
         {UnsupportedKdfKey, {Error(6, 124), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
         {UnsupportedCipherKey, {Error(6, 107), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
         {UnsupportedPrfKey, {Error(6, 125), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
         {InvalidKdfParameterKey, {Error(6, 114), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
+        {TruncatedPrfKey, {Error(13, 155), Error(13, 102), Error(13, 58), Error(13, 58), Error(13, 58), Error(6, 114), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
+        {TruncatedPrfSequenceKey, {Error(13, 155), Error(13, 102), Error(13, 58), Error(13, 58), Error(6, 114), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
+        {TrailingKdfParamAfterPrfKey, {Error(13, 148), Error(6, 114), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
+        {TrailingPrfParamKey, {Error(13, 148), Error(13, 58), Error(6, 114), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
+        {NonOidPrfKey, {Error(13, 168), Error(13, 58), Error(13, 58), Error(13, 58), Error(6, 114), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
         {InvalidCipherParameterKey, {Error(13, 109), Error(6, 122), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
         {DecodeFailureKey, {Error(13, 168), Error(13, 58), Error(35, 101), Error(9, 13)}},
         {KeyLengthOctetStringKey, {Error(13, 168), Error(13, 58), Error(13, 58), Error(6, 114), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
