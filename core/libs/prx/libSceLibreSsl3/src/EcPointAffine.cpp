@@ -145,8 +145,10 @@ int APS5_VABI EC_POINT_set_affine_coordinates_GFp_nid_postfix(const EcGroup* gro
     encoded[0] = UncompressedPoint;
     std::memcpy(encoded.data() + 1, xb.data(), size);
     std::memcpy(encoded.data() + 1 + size, yb.data(), size);
-    if (mbedtls_ecp_point_read_binary(&group->group, &point->point, encoded.data(), encoded.size()) != 0)
+    if (mbedtls_ecp_point_read_binary(&group->group, &point->point, encoded.data(), encoded.size()) != 0) {
+        PutError(EcRPointIsNotOnCurve);
         return 0;
+    }
     if (mbedtls_ecp_check_pubkey(&group->group, &point->point) != 0) {
         PutError(EcRPointIsNotOnCurve);
         return 0;
