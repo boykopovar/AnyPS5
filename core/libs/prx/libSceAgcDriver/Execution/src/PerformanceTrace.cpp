@@ -284,12 +284,12 @@ std::optional<std::vector<TraceThreadTotals>> PerformanceTrace::ThreadTotals() {
 void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present, const Allocations& allocations) {
     auto& state = session();
     state.interval->Restart(now - state.first);
+    if (!state.intervalOpen) state.intervalSubmitWaits = SubmitWaits();
     state.intervalOpen = true;
     state.intervalFirstPresent = present;
     state.intervalGpuBusy = VulkanDevice::PresentCounts().gpuBusyMs;
     state.intervalOwnedUnbound = OwnedDrawUnbound();
     state.intervalAllocations = allocations;
-    state.intervalSubmitWaits = SubmitWaits();
     state.intervalPresents.assign(1, now);
     if (summaryWriter()) return;
     summaryWriter() = std::make_unique<ProfileOutput>([directory = traceDirectory()](std::string_view text) {
@@ -323,7 +323,9 @@ Allocations PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t
 #ifdef _WIN32
     summary.allocations = AllocationsSince(allocations, state.intervalAllocations);
 #endif
-    summary.submitWaits = SubmitWaitCountsSince(SubmitWaits(), state.intervalSubmitWaits);
+    const auto submitWaits = SubmitWaits();
+    summary.submitWaits = SubmitWaitCountsSince(submitWaits, state.intervalSubmitWaits);
+    state.intervalSubmitWaits = submitWaits;
     summary.window = state.interval->Describe();
     summary.firstPresent = state.intervalFirstPresent;
     summary.gpuBusyMs = VulkanDevice::PresentCounts().gpuBusyMs - state.intervalGpuBusy;
