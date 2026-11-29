@@ -13410,6 +13410,28 @@ void unorm4_4_4_4TargetTests() {
             Require(AgcDriver::Graphics::FillDccClear(AgcDriver::Graphics::ColorTargetDccClearFormat(keyed.color), clear.keys, keyed.color.dccAlphaOnMsb, std::as_writable_bytes(std::span(words))) && std::ranges::all_of(words, [&](std::uint16_t word) { return word == clear.word; }), std::string("a ") + AgcDriver::Graphics::DccKeysName(clear.keys) + " clear of a 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " did not fill its nibbles");
         }
     }
+    {
+        constexpr std::uint32_t mipSide = 128;
+        constexpr std::size_t mipBlockAlignment = 65536;
+        constexpr std::size_t mipKeysOffset = std::size_t{1} << 19u;
+        std::vector<std::byte> mipBlock(mipBlockAlignment + 2 * mipKeysOffset);
+        const auto mipAddress = (reinterpret_cast<std::uintptr_t>(mipBlock.data()) + mipBlockAlignment - 1) / mipBlockAlignment * mipBlockAlignment;
+        const auto mipKeys = mipAddress + mipKeysOffset;
+        for (const std::uint32_t swap : {0u, 1u, 2u, 3u}) {
+            changed = queue;
+            changed.context[0x31c] = (changed.context[0x31c] & ~(3u << 11u)) | (swap << 11u) | 0x10000000u;
+            changed.context[0x318] = static_cast<std::uint32_t>(mipAddress >> 8u);
+            changed.context[0x390] = static_cast<std::uint32_t>(mipAddress >> 40u);
+            changed.context[0x325] = static_cast<std::uint32_t>(mipKeys >> 8u);
+            changed.context[0x3a8] = static_cast<std::uint32_t>(mipKeys >> 40u);
+            changed.context[0x3b0] = (3u << 28u) | ((mipSide - 1u) << 14u) | (mipSide - 1u);
+            changed.context[0x3b8] |= (static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::RenderTarget) << 14u) | (1u << 30u);
+            expectFailure([&] { static_cast<void>(AgcDriver::Graphics::DecodeColorBuffer(changed.context, 0)); }, "DCC-compressed mipmapped 4_4_4_4 unorm color targets");
+            changed.context[0x31c] &= ~0x10000000u;
+            const auto plain = AgcDriver::Graphics::DecodeColorBuffer(changed.context, 0);
+            Require(plain.format == VK_FORMAT_R16_UINT && plain.mipCount == 4u && plain.dccAddress == 0 && plain.chainDccAddress == 0, "a mipmapped 4_4_4_4 unorm target without DCC with component swap " + std::to_string(swap) + " was refused or kept keys");
+        }
+    }
     changed = queue;
     changed.context[0x31c] |= 0x10000000u;
     changed.context[0x325] = 0x1234;
