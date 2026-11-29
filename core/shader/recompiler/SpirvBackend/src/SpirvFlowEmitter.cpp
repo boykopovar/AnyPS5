@@ -1297,7 +1297,13 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
             emittedNonPhi = true;
         }
         if (state.waveLdsScope != 0) {
-            const auto access = SharedAccessOf(inst->Opcode());
+            auto access = SharedAccessOf(inst->Opcode());
+            if (access == SharedAccess::None) {
+                const auto address = AddressOpcodeInfoOf(inst->Opcode()).access;
+                const auto index = inst->Flags<MemoryFlags>().index;
+                const auto& memory = state.program.Resources().memoryInfo;
+                if (address != AddressAccess::None && index < memory.size() && RoutesApertures(state, memory[index])) access = address == AddressAccess::Read ? SharedAccess::Read : address == AddressAccess::Write ? SharedAccess::Write : SharedAccess::Atomic;
+            }
             if (inst->Opcode() == IrOpcode::Barrier) {
                 ldsWritten = false;
                 ldsRead = false;
