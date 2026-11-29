@@ -655,6 +655,17 @@ class EnvReferenceTests(unittest.TestCase):
                 found = env_reference.reads([root / "core"])
                 self.assertIn("APS5_SPLIT_NAME", found)
 
+    def test_a_local_array_with_a_long_extent_is_a_constant(self):
+        local = "static const char NAME[\n" + " " * 64 + "32] = \"APS5_LOCAL_NAME\";\n"
+        root = self.fixture()
+        (root / "core" / "Local.cpp").write_text(local + "const char* value = std::getenv(NAME);\n", encoding="utf-8")
+        self.assertIn("APS5_LOCAL_NAME", env_reference.reads([root / "core"]))
+        root = self.fixture()
+        (root / "core" / "Names.hpp").write_text('static const char NAME[] = "APS5_HEADER_NAME";\n', encoding="utf-8")
+        (root / "core" / "Other.cpp").write_text(
+            '#include "Names.hpp"\n' + local + "const char* value = std::getenv(NAME);\n", encoding="utf-8")
+        self.assertNotIn("APS5_HEADER_NAME", env_reference.reads([root / "core"]))
+
     def test_a_commented_out_declaration_is_not_a_constant(self):
         root = self.fixture()
         (root / "core" / "Comment.hpp").write_text('// static constexpr const char* NAME = "APS5_COMMENT_ONLY";\n', encoding="utf-8")
