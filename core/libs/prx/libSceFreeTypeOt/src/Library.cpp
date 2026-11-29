@@ -3,6 +3,12 @@
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <ft2build.h>
+#include FT_RENDER_H
+
+#include <cerrno>
+#include <cstddef>
+
 extern "C" {
 
 int APS5_VABI FT_Reference_Library_nid_postfix(FreeType::GuestLibrary* library) {
@@ -14,16 +20,6 @@ int APS5_VABI FT_New_Library_nid_postfix(FreeType::GuestMemoryRec* memory, FreeT
 }
 
 }
-
-#if defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
-extern "C" void* APS5_VABI FT_Lookup_Renderer_nid_postfix(FreeType::GuestLibrary*, std::uint32_t, void**) {
-    NotImplemented_nid_no_patch(__func__);
-}
-#else
-#include <freetype/internal/ftobjs.h>
-
-#include <cerrno>
-#include <cstddef>
 
 namespace {
 
@@ -39,6 +35,21 @@ FT_Library ReadLibrary(FreeType::GuestLibrary* library) {
     if (!CopyIn(&host, &library->host, sizeof(host)) || !host) NotImplemented_nid_no_patch("FT_Lookup_Renderer");
     return host;
 }
+
+}
+
+#if defined(ANYPS5_FREETYPEOT_SYSTEM_DEPS)
+extern "C" void* APS5_VABI FT_Lookup_Renderer_nid_postfix(FreeType::GuestLibrary* library, std::uint32_t format, void** node) {
+    if (!library) return nullptr;
+    if (node) NotImplemented_nid_no_patch("FT_Lookup_Renderer");
+    const FT_Library host = ReadLibrary(library);
+    if (!FreeType::InGlyphFormatRange(format)) return nullptr;
+    return FT_Get_Renderer(host, static_cast<FT_Glyph_Format>(format));
+}
+#else
+#include <freetype/internal/ftobjs.h>
+
+namespace {
 
 FT_ListNode ReadNode(FT_Library library, void** node) {
     FT_ListNode current = nullptr;
