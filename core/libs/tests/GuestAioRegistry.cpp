@@ -270,13 +270,22 @@ static void CheckAioProcessingOwnership(bool fail) {
     Check(!waiterDone.load() && result.state == 7);
     Check(sceKernelClose(fd) == 0);
     Check(dup2_nid_postfix(replacementFd, fd) == fd);
+    std::int32_t waitAllIds[]{completed, concurrent};
+    std::int32_t waitAllStates[]{-7, -7};
+    std::thread multiWaiter([&] {
+        Check(sceKernelAioWaitRequests(waitAllIds, 2, waitAllStates, 1, nullptr) == 0);
+    });
+    const auto multiWaiterDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (AioProcessingWaitersForTest_nid_no_patch() < 2 && std::chrono::steady_clock::now() < multiWaiterDeadline) std::this_thread::yield();
+    Check(AioProcessingWaitersForTest_nid_no_patch() == 2);
     {
         std::lock_guard lock(g_aioGateMutex);
         g_aioGateReleased = true;
         g_aioGateChanged.notify_all();
     }
     waiter.join();
-    Check(sceKernelAioWaitRequest(concurrent, &state, nullptr) == 0 && state == 3);
+    multiWaiter.join();
+    Check(waitAllStates[0] == 0x10003 && waitAllStates[1] == 3);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     Check(waiterDone.load() && waited == 3 && submittedId == pending);
     Check(AioProcessingWaitersForTest_nid_no_patch() == 0);
