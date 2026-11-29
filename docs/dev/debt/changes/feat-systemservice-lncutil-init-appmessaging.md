@@ -3,7 +3,7 @@
 ## add Silent stubs
 
 - [sceLncUtilInitialize](../../../core/libs/prx/libSceSystemService/Export.cpp) (libSceSystemService) - connects to no launcher service, since AnyPS5 has no shell that launches, suspends or ends applications: every call returns success and keeps no state
-- [sceAppMessagingTryReceiveMsg](../../../core/libs/prx/libSceSystemService/Export.cpp) (libSceSystemService) - reports that no message is waiting (`NO_MESSAGE`, 0x80C50005) and writes nothing to the buffer: AnyPS5 has no shell or other application that sends the title messages, and `sceAppMessagingSendMsg` throws, so nothing is ever queued. A null buffer returns `NULL_POINTER` (0x80C50004)
+- [sceAppMessagingTryReceiveMsg](../../../core/libs/prx/libSceSystemService/AppMessaging.cpp) (libSceSystemService) - drains the host inbox that `sceAppMessagingSendMsg` fills in the same process, returning `NO_MESSAGE` (0x80C50005) with the buffer unchanged when it is empty and `NULL_POINTER` (0x80C50004) for a null or unreadable buffer, which keeps a queued message. The console's cross-process delivery is unmeasured.
 
 ## add Unknown function info
 

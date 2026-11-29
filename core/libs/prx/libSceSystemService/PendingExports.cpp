@@ -130,49 +130,7 @@ static_assert(offsetof(LncShellUiAppStatus, appCategoryType) == 1324);
 static_assert(offsetof(LncShellUiAppStatus, appBootMode) == 1328);
 static_assert(offsetof(LncShellUiAppStatus, appBootSubMode) == 1332);
 
-static_assert(sizeof(AppMessagingMessage) == 8216);
-static_assert(offsetof(AppMessagingMessage, sender) == 0);
-static_assert(offsetof(AppMessagingMessage, messageType) == 4);
-static_assert(offsetof(AppMessagingMessage, payload) == 8);
-static_assert(offsetof(AppMessagingMessage, payloadSize) == 8200);
-static_assert(offsetof(AppMessagingMessage, timestamp) == 8208);
-
 extern "C" {
-
-int APS5_VABI sceAppMessagingClearEventFlag(std::int32_t appId, std::uint64_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingReceiveMsg(AppMessagingMessage* message) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSendMsg(std::uint32_t appId, std::uint32_t messageId, const void* data, std::size_t size, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSendMsgToShellCore(std::uint32_t messageId, const void* data, std::size_t size, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSendMsgToShellUI(std::uint32_t messageId, const void* data, std::size_t size, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSetEventFlag(std::int32_t appId, std::uint64_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingTryGetEventFlag(std::uint64_t mask, std::uint64_t* flags, std::uint8_t clear) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
 
 int APS5_VABI sceLncUtilAcquireCpuBudgetOfExtraAudioDevices() {
     NotImplemented_nid_no_patch(__func__);
