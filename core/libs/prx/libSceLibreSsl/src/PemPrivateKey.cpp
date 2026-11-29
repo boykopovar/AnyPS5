@@ -155,8 +155,10 @@ constexpr int ReasonUnknownPbeAlgorithm = 121;
 constexpr int ReasonKeygenFailure = 120;
 constexpr int ReasonUnsupportedKeyDerivationFunction = 124;
 constexpr int ReasonUnsupportedCipher = 107;
+constexpr int ReasonWrongFinalBlockLength = 109;
 constexpr int ReasonUnsupportedPrf = 125;
 constexpr int ReasonCipherParameterError = 122;
+constexpr int ReasonUnsupportedKeyLength = 123;
 constexpr int ReasonPkcs12AlgorithmCipherInitError = 115;
 constexpr int ReasonPkcs12DecodeError = 101;
 constexpr int ReasonPkcs12CipherFinalError = 116;
@@ -217,8 +219,9 @@ struct Cursor {
 
 enum class Field { Present, Absent, Failed };
 enum class CipherKind { Aes, Des3, Des };
-enum class DecryptResult { Success, BadDecrypt, UnknownPbe, DecodeError, UnsupportedKdf, UnsupportedCipher,
-                           UnsupportedPrf, CipherParameterError, KdfParameterWrongTag };
+enum class DecryptResult { Success, BadDecrypt, WrongFinalBlockLength, UnknownPbe, DecodeError, UnsupportedKdf,
+                           UnsupportedCipher, UnsupportedPrf, CipherParameterError, KdfParameterWrongTag,
+                           UnsupportedKeyLength };
 
 struct Algorithm {
     const unsigned char* object;
@@ -372,7 +375,6 @@ Field ReadInteger(Cursor& cursor, std::uint64_t& value) {
         if (result > (std::numeric_limits<std::uint64_t>::max() - byte) / 256) return Field::Failed;
         result = result * 256 + byte;
     }
-    if (!result) return Field::Failed;
     Advance(cursor, integer);
     value = result;
     return Field::Present;
@@ -439,7 +441,7 @@ bool Pkcs12KeyGenUni(const char* pass, int passlen, const Element& salt, int id,
     if (!info) return false;
     const int blockSize = MdBlockSize(type);
     const std::size_t digestLength = mbedtls_md_get_size(info);
-    if (blockSize <= 0 || !digestLength || salt.length <= 0 || !iterations || !length) return false;
+    if (blockSize <= 0 || !digestLength || salt.length < 0 || !iterations || !length) return false;
     std::vector<unsigned char> unicode;
     unicode.reserve((static_cast<std::size_t>(passlen) + 1) * 2);
     for (int index = 0; index < passlen; ++index) {
@@ -455,7 +457,8 @@ bool Pkcs12KeyGenUni(const char* pass, int passlen, const Element& salt, int id,
     const std::size_t passBlocks = static_cast<std::size_t>(blockSize) * ((passLength + blockSize - 1) / blockSize);
     std::vector<unsigned char> input(saltBlocks + passBlocks);
     VectorWipeGuard inputGuard {input};
-    for (std::size_t index = 0; index < saltBlocks; ++index) input[index] = salt.content[index % saltLength];
+    if (saltLength)
+        for (std::size_t index = 0; index < saltBlocks; ++index) input[index] = salt.content[index % saltLength];
     for (std::size_t index = 0; index < passBlocks; ++index) input[saltBlocks + index] = unicode[index % passLength];
     std::vector<unsigned char> d(static_cast<std::size_t>(blockSize), static_cast<unsigned char>(id));
     std::vector<unsigned char> digest(digestLength);
@@ -551,8 +554,8 @@ DecryptResult DerivePbes2(const Algorithm& algorithm, const char* pass, int pass
     if (nextField == Field::Failed) return DecryptResult::DecodeError;
     if (nextField == Field::Present && next.tag == Integer && next.tagClass == 0 && !next.constructed) {
         std::uint64_t declaredKeyLength = 0;
-        if (ReadInteger(kdfParameters, declaredKeyLength) != Field::Present || declaredKeyLength != keyLength)
-            return DecryptResult::DecodeError;
+        if (ReadInteger(kdfParameters, declaredKeyLength) != Field::Present) return DecryptResult::DecodeError;
+        if (declaredKeyLength != keyLength) return DecryptResult::UnsupportedKeyLength;
     }
     mbedtls_md_type_t type = MBEDTLS_MD_SHA1;
     if (kdfParameters.length) {
@@ -610,8 +613,9 @@ bool DerivePbe(const Algorithm& algorithm, const char* pass, int passlen, Derive
     return Pbes1KeyIv(pass, passlen, salt, iterations, type, derived.key, derived.iv);
 }
 
-bool DecryptCipher(const DerivedKey& derived, const Element& encrypted, std::vector<unsigned char>& output) {
-    if (encrypted.length <= 0 || encrypted.length % derived.blockSize != 0) return false;
+DecryptResult DecryptCipher(const DerivedKey& derived, const Element& encrypted, std::vector<unsigned char>& output) {
+    if (encrypted.length <= 0 || encrypted.length % derived.blockSize != 0)
+        return DecryptResult::WrongFinalBlockLength;
     output.assign(static_cast<std::size_t>(encrypted.length), 0);
     bool decrypted = false;
     if (derived.kind == CipherKind::Aes) {
@@ -647,21 +651,21 @@ bool DecryptCipher(const DerivedKey& derived, const Element& encrypted, std::vec
     }
     if (!decrypted || output.empty()) {
         mbedtls_platform_zeroize(output.data(), output.size());
-        return false;
+        return DecryptResult::BadDecrypt;
     }
     const unsigned padding = output.back();
     if (padding < 1 || padding > static_cast<unsigned>(derived.blockSize) || padding > output.size()) {
         mbedtls_platform_zeroize(output.data(), output.size());
-        return false;
+        return DecryptResult::BadDecrypt;
     }
     for (std::size_t index = 0; index < padding; ++index) {
         if (output[output.size() - 1 - index] != padding) {
             mbedtls_platform_zeroize(output.data(), output.size());
-            return false;
+            return DecryptResult::BadDecrypt;
         }
     }
     output.resize(output.size() - padding);
-    return true;
+    return DecryptResult::Success;
 }
 
 DecryptResult DecryptPrivateKey(const Algorithm& algorithm, const Element& encrypted, const char* pass, int passlen,
@@ -675,15 +679,15 @@ DecryptResult DecryptPrivateKey(const Algorithm& algorithm, const Element& encry
     const DecryptResult result = nid == Pbes2Nid ? DerivePbes2(algorithm, pass, passlen, derived) :
         (DerivePbe(algorithm, pass, passlen, derived) ? DecryptResult::Success : DecryptResult::DecodeError);
     if (result != DecryptResult::Success) return result;
-    return DecryptCipher(derived, encrypted, output) ? DecryptResult::Success : DecryptResult::BadDecrypt;
+    return DecryptCipher(derived, encrypted, output);
 }
 
 void PutError(int library, int reason) {
     LibreSslPutError_nid_no_patch(library, FunctionUnknown, reason, __FILE__, __LINE__);
 }
 
-void PushDecryptFailure() {
-    PutError(EvpLibrary, ReasonBadDecrypt);
+void PushDecryptFailure(int reason) {
+    PutError(EvpLibrary, reason);
     PutError(Pkcs12Library, ReasonPkcs12CipherFinalError);
     PutError(Pkcs12Library, ReasonPkcs12DecryptError);
     LibreSsl::PutPemError(Asn1Library);
@@ -702,6 +706,7 @@ void PushAlgorithmFailure(DecryptResult result) {
     case DecryptResult::UnsupportedKdf: PutError(EvpLibrary, ReasonUnsupportedKeyDerivationFunction); break;
     case DecryptResult::UnsupportedCipher: PutError(EvpLibrary, ReasonUnsupportedCipher); break;
     case DecryptResult::UnsupportedPrf: PutError(EvpLibrary, ReasonUnsupportedPrf); break;
+    case DecryptResult::UnsupportedKeyLength: PutError(EvpLibrary, ReasonUnsupportedKeyLength); break;
     case DecryptResult::CipherParameterError:
         PutError(Asn1Library, 109);
         PutError(EvpLibrary, ReasonCipherParameterError);
@@ -846,7 +851,8 @@ void* APS5_VABI PEM_read_bio_PrivateKey_nid_postfix(LibreSsl::Bio* bio, void** k
         if (decryptResult != DecryptResult::Success) {
             mbedtls_platform_zeroize(passbuf, sizeof(passbuf));
             mbedtls_platform_zeroize(decrypted.data(), decrypted.size());
-            if (decryptResult == DecryptResult::BadDecrypt) PushDecryptFailure();
+            if (decryptResult == DecryptResult::BadDecrypt) PushDecryptFailure(ReasonBadDecrypt);
+            else if (decryptResult == DecryptResult::WrongFinalBlockLength) PushDecryptFailure(ReasonWrongFinalBlockLength);
             else PushAlgorithmFailure(decryptResult);
             return nullptr;
         }
@@ -865,11 +871,7 @@ void* APS5_VABI PEM_read_bio_PrivateKey_nid_postfix(LibreSsl::Bio* bio, void** k
             return nullptr;
         }
         result = Pkcs8ToKey(info, __func__);
-        if (!result) {
-            mbedtls_platform_zeroize(decrypted.data(), decrypted.size());
-            LibreSsl::PutPemError(Asn1Library);
-            return nullptr;
-        }
+        mbedtls_platform_zeroize(decrypted.data(), decrypted.size());
         if (key) {
             EVP_PKEY_free_nid_postfix(ReadGuestKeySlot(key, __func__));
             WriteGuestKeySlot(key, result, __func__);

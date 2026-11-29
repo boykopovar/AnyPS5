@@ -269,6 +269,90 @@ ce6GoyUeDGaNh41RdjlDX34CgbhPQQjX1XLS5Bza9oCZEmIEyoFEZdmj+Kwx+mhW
 -----END ENCRYPTED PRIVATE KEY-----
 )pem";
 
+constexpr char EmptySaltPbeSha1ThreeDesKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIBeTATBgoqhkiG9w0BDAEDMAUEAAIBAQSCAWA1w8Oq38gEOXUiKtsrt3Tis4w4
+fAcGFP/z17fF7PW072H9J60e/DbU8oolZMjF4vFBU2BNuqpCxvRBf2VcYsm77zLE
+EJ7QJOTvKYZNse2AKFBqlLAyZrqiFbqBJ07DisN2tOUmsAqQP5GlRM7wHtZgLM94
+ZNjikDdBiC3WXLCdjUA2i3hcdncprSIbjcqeLxP6pO+N2ALyfSn/9EamJEchNQqS
+PQJtabctWXqrKwzRfdjNYOLGpebFNfy5u3thFuWQabk9mF45039LfyxFmJb0xgEg
+wnWKEtVwZlG77LGuRMA+FXUrgl671NYhXybG0RCbSERPXLzOXomm8tok/JCllj26
+/lkJFHrL3+qmwLMWtKOY1fOdQgq0sgago0+G6BB9EQvZE++mQshjHCY05vmoYTeI
+cUBQUydQHd2Bbk8UCAJJoGWVgj6L0veTus4IHcqVdb8JTAUp8nbL5/cvFbHP
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char KeyLengthMismatchKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MF8wSwYJKoZIhvcNAQUNMD4wHQYJKoZIhvcNAQUMMBAECAECAwQFBgcIAgEBAgEY
+MB0GCWCGSAFlAwQBAgQQCQoLDA0ODxABAgMEBQYHCAQQAAAAAAAAAAAAAAAAAAAA
+AA==
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char KeyLengthZeroKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MF8wSwYJKoZIhvcNAQUNMD4wHQYJKoZIhvcNAQUMMBAECAECAwQFBgcIAgEBAgEA
+MB0GCWCGSAFlAwQBAgQQCQoLDA0ODxABAgMEBQYHCAQQAAAAAAAAAAAAAAAAAAAA
+AA==
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char KeyLengthMatchKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIBsTBLBgkqhkiG9w0BBQ0wPjAdBgkqhkiG9w0BBQwwEAQIAQIDBAUGBwgCAQEC
+ARAwHQYJYIZIAWUDBAECBBAJCgsMDQ4PEAECAwQFBgcIBIIBYKULYgQTOzIdaFjM
+JhJGo7b0aFn+A+uWcCAlt4MGiYCFWPLfk27+dqLHs0tlQwrQQXJKAb33C3yaleRP
+9RNl/jY5haBEanbTEZx5oxpJaQwnL0GP/RpzhhjLdekBny/MPxehxVoWpJFir5p0
+PO735ut/5KzTWGOUe73NiN+ELZ6DXEODP8UAaVc4v1QG3+mK/h2v+t0L0Di4+2JS
+pn3FJ7gwC35+S/36mj8OGp0Y2I2VSKPNhXZWNl9Ve4uGJMQa1Qva/E0WrAkCtIkZ
+2KqL+tJ2d5WdhhlCQX+NvU4KT/50ZE2i/0ueoh3GBeHExonrC+y77qTVQSSYmtwf
+ZhmNmfUec3Y7lj4I3Na76TOMVTOoh9RpkNoEU1yi+O4RiRRy4BhGD9rR1tTxBxWU
+lfvXOih4QPpHr3hTp6aKUrhup0p0mI4ripUX35heXgNyeUGNdMGCGi6IwVIiWJVR
+qq/Z/AA=
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char AesEmptyCiphertextKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MEwwSAYJKoZIhvcNAQUNMDswGgYJKoZIhvcNAQUMMA0ECAECAwQFBgcIAgEBMB0G
+CWCGSAFlAwQBAgQQCQoLDA0ODxABAgMEBQYHCAQA
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char AesMisalignedCiphertextKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFswSAYJKoZIhvcNAQUNMDswGgYJKoZIhvcNAQUMMA0ECAECAwQFBgcIAgEBMB0G
+CWCGSAFlAwQBAgQQCQoLDA0ODxABAgMEBQYHCAQPAQIDBAUGBwgJCgsMDQ4P
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char DesEmptyCiphertextKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MEAwPAYJKoZIhvcNAQUNMC8wGgYJKoZIhvcNAQUMMA0ECAECAwQFBgcIAgEBMBEG
+BSsOAwIHBAgJCgsMDQ4PEAQA
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char DesMisalignedCiphertextKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MEcwPAYJKoZIhvcNAQUNMC8wGgYJKoZIhvcNAQUMMA0ECAECAwQFBgcIAgEBMBEG
+BSsOAwIHBAgJCgsMDQ4PEAQHAQIDBAUGBw==
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char AesBadPaddingCiphertextKey[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFwwSAYJKoZIhvcNAQUNMDswGgYJKoZIhvcNAQUMMA0ECAECAwQFBgcIAgEBMB0G
+CWCGSAFlAwQBAgQQCQoLDA0ODxABAgMEBQYHCAQQAQIDBAUGBwgJCgsMDQ4PEA==
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
+constexpr char EncryptedUnknownPkcs8Key[] = R"pem(-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIBrjBIBgkqhkiG9w0BBQ0wOzAaBgkqhkiG9w0BBQwwDQQIAQIDBAUGBwgCAQEw
+HQYJYIZIAWUDBAECBBAJCgsMDQ4PEAECAwQFBgcIBIIBYKULYgQTOzIdaFjMJhJG
+o7agesxHPNOCaJooP2b8qWT/C3vFqyrO5fX3SCN7pSVmLsAwzN7z4h8nBTACtFLQ
+hprygvjuOM3PxTIWmGtw/zq4uVdLJdaYZOBiErI3Ndt2KwhKbTGLkOuqXxEYOO0X
+ikO7NUcZP8EArvR5BQR6n+NGw63eIb/pbcIXJFIj/It0ndEGpinXycLLbu5V5DC8
+IF+vIn2ZB3N/9k2tmXElB3d3Uj671kjv1bjjoh2zddy+O1in7DVWusgnSdNNgwma
+f/MuKNReNCiO2XLPVoFchSOdkJ+ufiBqCwjkBf8Q19CrOuHXYtbd12MqbsHwdXdl
+odt5KkFVqw9kcxijar5Fa8ALIFItfxawmiUAEy6C9lqXFtz5p0AxaQhkK1jqkmYe
+nK9pTV4SVHYdEmvC/Vi31ORZj5d0yP5CLtVc8TgWJHyJt5hS71pBRbh0dvL7cqw6
+juI=
+-----END ENCRYPTED PRIVATE KEY-----
+)pem";
+
 constexpr char RsaKey[] =
     "-----BEGIN RSA PRIVATE KEY-----\n"
     "MIIBPAIBAAJBANLAVsNYAwOloR0kh+ZkPXB3lVX6JLGayh8DxN0X5T14XJKqV0dy\n"
@@ -792,7 +876,8 @@ void TestEncryptedPkcs8() {
     RequireEncryptedRsa(RsaPbeSha1ThreeDesKey, "pbe1pass");
     RequireEncryptedRsa(RsaPbes2Aes256HmacSha256Key, "sha256pass");
     for (const char* fixture : {Aes192Key, DesCbcKey, Sha224Key, Sha384Key, Sha512Key,
-                                PbeMd5DesKey, PbeSha1DesKey, SmallPbeSha1ThreeDesKey, KeyLengthAbsentKey})
+                                PbeMd5DesKey, PbeSha1DesKey, SmallPbeSha1ThreeDesKey, EmptySaltPbeSha1ThreeDesKey,
+                                KeyLengthMatchKey, KeyLengthAbsentKey})
         RequireEncryptedRsa(fixture, "fixture", 512);
 
     const struct { const char* fixture; std::initializer_list<std::uint64_t> errors; } failures[] {
@@ -805,7 +890,14 @@ void TestEncryptedPkcs8() {
         {InvalidCipherParameterKey, {Error(13, 109), Error(6, 122), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
         {DecodeFailureKey, {Error(13, 168), Error(13, 58), Error(35, 101), Error(9, 13)}},
         {KeyLengthOctetStringKey, {Error(13, 168), Error(13, 58), Error(13, 58), Error(6, 114), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
-        {KeyLengthNullKey, {Error(13, 168), Error(13, 58), Error(13, 58), Error(6, 114), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}}
+        {KeyLengthNullKey, {Error(13, 168), Error(13, 58), Error(13, 58), Error(6, 114), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
+        {KeyLengthMismatchKey, {Error(6, 123), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
+        {KeyLengthZeroKey, {Error(6, 123), Error(6, 120), Error(35, 115), Error(35, 117), Error(9, 13)}},
+        {AesEmptyCiphertextKey, {Error(6, 109), Error(35, 116), Error(35, 117), Error(9, 13)}},
+        {AesMisalignedCiphertextKey, {Error(6, 109), Error(35, 116), Error(35, 117), Error(9, 13)}},
+        {DesEmptyCiphertextKey, {Error(6, 109), Error(35, 116), Error(35, 117), Error(9, 13)}},
+        {DesMisalignedCiphertextKey, {Error(6, 109), Error(35, 116), Error(35, 117), Error(9, 13)}},
+        {AesBadPaddingCiphertextKey, {Error(6, 100), Error(35, 116), Error(35, 117), Error(9, 13)}}
     };
     for (const auto& failure : failures) {
         ERR_clear_error_nid_postfix();
@@ -864,6 +956,16 @@ void TestEncryptedPkcs8() {
     Require(ReadBioWithPass(RsaAes128CbcSha1Key, &SupplyPassword, &wrong, &slot) == nullptr && slot == preserved &&
             preservedRsa->references == 2 && wrong.calls == 1);
     RequireErrors({Error(6, 100), Error(35, 116), Error(35, 117), Error(9, 13)});
+    Require(ReadBioWithPass(DecodeFailureKey, nullptr, const_cast<char*>("fixture"), &slot) == nullptr && slot == preserved &&
+            preservedRsa->references == 2);
+    RequireErrors({Error(13, 168), Error(13, 58), Error(35, 101), Error(9, 13)});
+    Require(ReadBioWithPass(EncryptedUnknownPkcs8Key, nullptr, const_cast<char*>("wrongpass"), &slot) == nullptr &&
+            slot == preserved && preservedRsa->references == 2);
+    RequireErrors({Error(6, 100), Error(35, 116), Error(35, 117), Error(9, 13)});
+    static_cast<TestPkey*>(preserved)->references = 2;
+    Require(ReadBioWithPass(EncryptedUnknownPkcs8Key, nullptr, const_cast<char*>("fixture"), &slot) == nullptr &&
+            slot == nullptr && static_cast<TestPkey*>(preserved)->references == 1 && preservedRsa->references == 2);
+    RequireErrors({Error(6, 156), Error(6, 118), Error(9, 13)});
     EVP_PKEY_free_nid_postfix(preserved);
     RSA_free_nid_postfix(preservedRsa);
 }
