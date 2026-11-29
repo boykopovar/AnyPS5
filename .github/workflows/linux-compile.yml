@@ -28,7 +28,7 @@ env:
 jobs:
   linux-compile:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
         with:
@@ -60,6 +60,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends ninja-build libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev mesa-vulkan-drivers
       - name: Configure the Linux build
         run: cmake -S . -B build $CONFIGURE
+      - name: Build the AGC library and its generated headers
+        run: cmake --build build --target libSceAgcDriver -- -j 4
       - id: sources
         name: List the changed library sources
         env:
