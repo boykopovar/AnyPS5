@@ -442,7 +442,7 @@ def _computed_decl_anchor(prefixes=PREFIXES):
     return re.compile(r'"(?:' + prefix + r')[A-Za-z0-9_]*"\s*\+\s*(?:std::)?to_string\s*\(')
 
 
-_CONTROL_HEAD = re.compile(r'(?P<keyword>if|for|while|switch)\b\s*(?=\()')
+_CONTROL_HEAD = re.compile(r'(?P<keyword>if|for|while|switch)\b(?:(?<=if)\s*constexpr\b)?\s*(?=\()')
 _DO_HEAD = re.compile(r'do\b')
 _ELSE_HEAD = re.compile(r'\s*else\b')
 _WHILE_TAIL = re.compile(r'\s*while\b\s*(?=\()')
