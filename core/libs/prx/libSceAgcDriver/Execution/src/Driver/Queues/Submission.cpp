@@ -219,6 +219,10 @@ void Driver::copyCommands(Submission& submission, const std::uint32_t* guest, st
 
 bool Driver::copySegment(Submission& submission, const std::uint32_t* guest, std::size_t words, std::size_t& budget, std::size_t depth, const std::uint32_t* origin) {
     require(depth < MaximumSegmentDepth, "command buffer jumps nest too deeply (a jump loop?)");
+    const std::uint32_t* markGuest = guest;
+    std::size_t markWords = words;
+    std::size_t sinceMark = 0;
+    std::size_t markSpan = 1;
     for (;;) {
         const std::uint32_t* chained = nullptr;
         std::size_t chainedWords = 0;
@@ -227,6 +231,13 @@ bool Driver::copySegment(Submission& submission, const std::uint32_t* guest, std
         guest = chained;
         words = chainedWords;
         origin = nullptr;
+        require(guest != markGuest || words != markWords, "a chained indirect buffer leads back to a buffer of its own chain (a jump loop)");
+        if (++sinceMark == markSpan) {
+            markGuest = guest;
+            markWords = words;
+            sinceMark = 0;
+            markSpan *= 2;
+        }
     }
 }
 
@@ -813,6 +824,13 @@ void Driver::executeRewindTail(const Submission& stalled) {
     if (APS5_ENABLE_TIMING_LOG) tail.copiedAt = std::chrono::steady_clock::now();
     validate(tail, stalled.rewindTail);
     readRegisterLists(tail);
+    const auto scan = ReferencedPrograms(tail.commands, tail.registerLists);
+    std::shared_ptr<const ShaderRegistry> registry;
+    {
+        std::lock_guard lock(mutex);
+        registry = shaders;
+    }
+    if (registry != nullptr) AwaitReferencedPreparations(*registry, scan.addresses);
     if (LibraryPrebuildsWaiting()) PrioritizeLibraryPrebuilds(BoundGraphicsPrograms(tail));
     if (APS5_ENABLE_TIMING_LOG) tail.validatedAt = std::chrono::steady_clock::now();
     waitForFlipRoom(tail);
@@ -880,7 +898,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     const bool holdsWork = holdFlipBehindWorker(submission, cpuFlip);
     std::shared_ptr<FlipWork> earlierFlipWork;
     const auto scan = ReferencedPrograms(submission.commands, submission.registerLists);
-    if (!scan.complete || submission.rewindTail != nullptr) {
+    if (!scan.complete) {
         AwaitRegistrationPreparation();
     } else {
         std::shared_ptr<const ShaderRegistry> registry;
