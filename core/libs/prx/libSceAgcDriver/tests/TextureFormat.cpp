@@ -276,9 +276,7 @@ void convertedDccClearTests() {
         reject([&] { read(format, 0x80); }, "DCC clear code 1110 of converted texture format " + std::to_string(format));
         Require(read(format, 0x00) == DccKeys::Clear0000 && read(format, 0xc0) == DccKeys::Clear1111, "converted texture format " + std::to_string(format) + " must keep its 0000 and 1111 DCC clear codes");
     }
-    Require(read(20, 0x00) == DccKeys::Clear0000 && read(20, 0xc0) == DccKeys::Clear1111, "format 20 must keep its 0000 and 1111 DCC clear codes");
-    reject([&] { static_cast<void>(read(20, 0x40)); }, "DCC clear code 0001 of a one-channel format (VkFormat 98)");
-    reject([&] { static_cast<void>(read(20, 0x80)); }, "DCC clear code 1110 of a one-channel format (VkFormat 98)");
+    Require(read(20, 0x40) == DccKeys::Clear0001 && read(20, 0x80) == DccKeys::Clear1110, "format 20 must keep its 0001 and 1110 DCC clear codes");
 }
 
 void singleDccKeysTests() {
@@ -371,15 +369,11 @@ void dccClearChannelTests() {
     };
     for (const std::uint32_t format : {1u, 2u, 5u, 6u, 7u, 8u, 11u, 12u, 13u}) {
         const auto name = "guest format " + std::to_string(format);
-        Require(read(format, 0x00) == DccKeys::Clear0000 && read(format, 0xc0) == DccKeys::Clear1111, name + " must keep its 0000 and 1111 DCC clear codes");
-        reject([&] { static_cast<void>(read(format, 0x40)); }, "DCC clear code 0001 of a one-channel format");
-        reject([&] { static_cast<void>(read(format, 0x80)); }, "DCC clear code 1110 of a one-channel format");
+        Require(read(format, 0x00) == DccKeys::Clear0000 && read(format, 0x40) == DccKeys::Clear0001 && read(format, 0x80) == DccKeys::Clear1110 && read(format, 0xc0) == DccKeys::Clear1111, name + " must keep its 0000, 0001, 1110 and 1111 DCC clear codes");
     }
-    for (const auto keys : {DccKeys::Clear0001, DccKeys::Clear1110}) reject([&] { static_cast<void>(FillDccClear(VK_FORMAT_R64_UINT, keys, false, texels)); }, std::string("DCC clear code ") + DccKeysName(keys) + " of a one-channel format");
     for (const auto format : {VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SNORM, VK_FORMAT_R8_SINT, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R32_SFLOAT}) {
         for (const bool alphaOnMsb : {false, true}) {
-            Require(FillDccClear(format, DccKeys::Clear1111, alphaOnMsb, texels), "a one-channel 1111 DCC clear was not encoded");
-            for (const auto keys : {DccKeys::Clear0001, DccKeys::Clear1110}) reject([&] { static_cast<void>(FillDccClear(format, keys, alphaOnMsb, texels)); }, std::string("DCC clear code ") + DccKeysName(keys) + " of a one-channel format");
+            for (const auto keys : {DccKeys::Clear0001, DccKeys::Clear1110, DccKeys::Clear1111}) Require(FillDccClear(format, keys, alphaOnMsb, texels), std::string("a one-channel ") + DccKeysName(keys) + " DCC clear was not encoded");
         }
     }
     for (const bool alphaOnMsb : {false, true}) {

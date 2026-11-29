@@ -27,7 +27,6 @@
 #include <mutex>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -343,13 +342,6 @@ std::uint64_t GuestBytes(const Scenario& scenario) {
 void RunTwoFormatViews(AgcDriver::VulkanDevice& device, const Scenario& clear, const Scenario& stored) {
     std::array<std::byte, 2> probe{};
     Require(AgcDriver::Graphics::FillDccClear(AgcDriver::Graphics::ResolveTextureFormat(Format88Unorm), AgcDriver::Graphics::DccKeys::Clear0001, false, probe), "R8G8_UNORM cannot encode the clear used by the two-format test");
-    bool refused = false;
-    try {
-        static_cast<void>(AgcDriver::Graphics::FillDccClear(AgcDriver::Graphics::ResolveTextureFormat(Format16Unorm), AgcDriver::Graphics::DccKeys::Clear0001, false, probe));
-    } catch (const std::runtime_error& error) {
-        refused = std::string(error.what()).find("DCC clear code 0001 of a one-channel format") != std::string::npos;
-    }
-    Require(refused, "R16_UNORM encoded the one-channel 0001 clear it cannot place");
     Require(!AgcDriver::Graphics::FillDccClear(AgcDriver::Graphics::ResolveTextureFormat(Format565Unorm), AgcDriver::Graphics::DccKeys::Clear0001, false, probe), "R5G6B5 unexpectedly encodes the clear used by the two-format test");
     if (!AgcDriver::GuestMemory::Watched(AddressOf(clear.keys), KeyBytes)) {
         std::puts("skipped, the two-format keys are outside the write watch: a format-keyed proof cannot be observed");

@@ -15085,6 +15085,22 @@ bool pendingKeyStoreTests(const Device& device, Recorder& recorder) {
     recorder.NotePendingFill(address, keyCount / 2, 0x00);
     Require(CurrentDccKeys(address, surfaceBytes) == DccKeys::Mixed && recorder.PendingWriteOverlaps(address, keyCount), "a pending 0000 fill over half of uncompressed keys did not read as mixed without a wait");
     recorder.Sync();
+    std::memset(keys, 0x40, keyCount);
+    GuestTextureResource oneChannel{};
+    oneChannel.baseAddress = address + bytes;
+    oneChannel.format = 7;
+    oneChannel.dccAddress = address;
+    recorder.NotePendingWrite(address, keyCount / 2);
+    const auto oneChannelWaits = KeyWaitCounts();
+    std::optional<DccKeys> oneChannelKeys;
+    try {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        oneChannelKeys = WaitForKeyWriters(oneChannel, surfaceBytes);
+    } catch (const std::runtime_error& error) {
+        Require(false, std::string("the key writers of R16 keys holding 0001 under a pending write of unknown bytes threw: ") + error.what());
+    }
+    Require(!oneChannelKeys.has_value() && KeyWaitCounts().synced == oneChannelWaits.synced + 1 && !recorder.PendingWriteOverlaps(address, keyCount), "the key writers of R16 keys holding 0001 under a pending write of unknown bytes were not synchronized");
+    recorder.Sync();
 #ifdef _WIN32
     auto* edgeBlock = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * bytes, MEM_RESERVE, PAGE_NOACCESS));
     Require(edgeBlock != nullptr && VirtualAlloc(edgeBlock, bytes, MEM_COMMIT, PAGE_READWRITE) != nullptr, "cannot reserve the key block past committed memory");
@@ -19191,6 +19207,36 @@ void keysFillTests(const Device& device, Recorder& recorder) {
         Require(holds({0, 255, 255, 255}), "a 1110 key fill cleared at once did not store its alpha in the first channel of a surface whose DCC alpha is not on the most significant channel");
     }
     recorder.Sync();
+    constexpr std::size_t oneChannelBytes = side * side;
+    constexpr std::size_t oneChannelKeys = oneChannelBytes / 256;
+    resource.format = 1;
+    Require(DescribeSurface(resource).guestBytes == oneChannelBytes, "the one-channel key fill surface has an unexpected size");
+    {
+        auto image = StorageTexture::Create(context, detiler, resource, 0);
+        const auto holds = [&](std::uint8_t texel) {
+            Buffer readback(context, oneChannelBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            const auto commands = recorder.Commands();
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageExtent = {side, side, 1};
+            context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, readback.Handle(), 1, &copy);
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+            recorder.Submit();
+            device.WaitQueue();
+            recorder.Sync();
+            const auto pixels = readback.Bytes();
+            return std::all_of(pixels.begin(), pixels.end(), [&](std::byte pixel) { return std::to_integer<std::uint8_t>(pixel) == texel; });
+        };
+        for (const auto& [key, texel] : {std::pair<std::uint8_t, std::uint8_t>{0x40, 0}, std::pair<std::uint8_t, std::uint8_t>{0x80, 255}}) {
+            recorder.Sync();
+            std::memset(keys, key, oneChannelKeys);
+            Require(StorageTexture::NoteKeysFill(keysAddress, oneChannelKeys, key) == 1, "a key fill did not cover the one-channel surface");
+            Require(StorageTexture::ClearByKeysFill(keysAddress, oneChannelKeys, key) == 1, "a key fill did not clear the one-channel surface at once");
+            Require(holds(texel), "a key fill of " + std::to_string(key) + " cleared at once did not store " + std::to_string(texel) + " in the only channel of an R8 surface whose DCC alpha is not on the most significant channel");
+        }
+    }
+    recorder.Sync();
 }
 
 void integerClearTests(const Device& device) {
@@ -19200,17 +19246,8 @@ void integerClearTests(const Device& device) {
         if (!StorageFormatAvailable(context, format)) continue;
         ++tested;
         Require(StorageClearAvailable(context, format, true, DccKeys::Clear0000), "an integer storage format refused the 0000 clear");
-        for (const auto keys : {DccKeys::Clear1111, DccKeys::ClearRegister, DccKeys::Uncompressed}) {
+        for (const auto keys : {DccKeys::Clear0001, DccKeys::Clear1110, DccKeys::Clear1111, DccKeys::ClearRegister, DccKeys::Uncompressed}) {
             Require(!StorageClearAvailable(context, format, true, keys), "an integer storage format took a clear code other than 0000");
-        }
-        for (const auto keys : {DccKeys::Clear0001, DccKeys::Clear1110}) {
-            std::string refusal;
-            try {
-                static_cast<void>(StorageClearAvailable(context, format, true, keys));
-            } catch (const std::runtime_error& error) {
-                refusal = error.what();
-            }
-            Require(refusal.find(std::string("DCC clear code ") + DccKeysName(keys) + " of a one-channel format") != std::string::npos, "a one-channel integer storage format did not refuse an asymmetric clear code as the other one-channel formats do");
         }
     }
     Require(tested == 3, "an integer storage format has no storage form");
