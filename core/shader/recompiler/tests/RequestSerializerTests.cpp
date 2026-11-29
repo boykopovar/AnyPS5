@@ -200,9 +200,30 @@ void VerifyTessellationInstancePatches() {
 
 }
 
+std::vector<std::uint8_t> Version64Bytes(std::vector<std::uint8_t> bytes) {
+    Require(bytes.size() > 16u && bytes[4] == 65u);
+    const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
+    Require(!replay.request.context.pixel.has_value() || std::ranges::none_of(replay.request.context.pixel->targetMerges, [](const auto& merge) { return merge.mask != 0u; }));
+    bytes[4] = 64u;
+    return bytes;
+}
+
+std::vector<std::uint8_t> Version63Bytes(std::vector<std::uint8_t> bytes) {
+    bytes = Version64Bytes(std::move(bytes));
+    Require(bytes.size() > 16u && bytes[4] == 64u);
+    const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
+    Require(replay.request.context.splitState.empty());
+    const std::size_t barycentrics = replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics ? 1u : 0u;
+    const auto at = bytes.end() - static_cast<std::ptrdiff_t>(8u + barycentrics);
+    Require(std::all_of(at, at + 8, [](std::uint8_t value) { return value == 0u; }));
+    bytes.erase(at, at + 8);
+    bytes[4] = 63u;
+    return bytes;
+}
+
 std::string SerializeVersion56(const ShaderRecompiler::RecompileRequest& request) {
-    auto bytes = DecodeBase64(ShaderRecompiler::RequestSerializer{}.Serialize(request));
-    Require(bytes.size() > 14u && bytes[4] == 64u);
+    auto bytes = Version63Bytes(DecodeBase64(ShaderRecompiler::RequestSerializer{}.Serialize(request)));
+    Require(bytes.size() > 14u && bytes[4] == 63u);
     bytes.resize(bytes.size() - 6u);
     bytes[4] = 56u;
     return EncodeBase64(bytes);
@@ -225,8 +246,8 @@ void VerifyTargetOptions() {
                     Require(replay.request.target.maxImageArrayLayers == layers);
                     Require(replay.request.target.float16WidenNans == widen && replay.request.target.float16NarrowNans == narrow);
                     Require(serializer.Serialize(replay.request) == encoded);
-                    auto bytes = DecodeBase64(encoded);
-                    Require(bytes[4] == 64u && bytes.back() == 0u);
+                    auto bytes = Version63Bytes(DecodeBase64(encoded));
+                    Require(bytes[4] == 63u && bytes.back() == 0u);
                     for (std::size_t missing = 1u; missing <= 6u; ++missing) {
                         auto truncated = bytes;
                         truncated.resize(truncated.size() - missing);
@@ -784,7 +805,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 65u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 66u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -899,10 +920,8 @@ int VerifyVersion56Compatibility() {
         const auto replay35 = serializer.Deserialize(EncodeBase64(version35));
         Require(replay35.request.target.spannedWaves == spanned && !replay35.request.target.float32FlushToZero);
         request.target.spannedAnySubgroup = spanned;
-        auto version62 = DecodeBase64(serializer.Serialize(request));
-        Require(std::ranges::none_of(request.context.pixel->targetMerges, [](const auto& merge) { return merge.mask != 0u; }));
-        Require(version62[4] == 64u && version62.back() == (spanned ? 1u : 0u));
-        Require(serializer.Deserialize(EncodeBase64(version62)).request.target.spannedAnySubgroup == spanned);
+        auto version62 = Version63Bytes(DecodeBase64(serializer.Serialize(request)));
+        Require(version62[4] == 63u && version62.back() == (spanned ? 1u : 0u));
         version62[4] = 62u;
         Require(serializer.Deserialize(EncodeBase64(version62)).request.target.spannedAnySubgroup == spanned);
         auto version57 = version62;
@@ -1205,6 +1224,17 @@ void VerifyTargetMergeBlendConstants() {
     Require(replay.request.context.pixel.has_value() && replay.request.context.pixel->targetMerges.size() == 2u);
     Require(replay.request.context.pixel->targetMerges[0].blendConstants == first.blendConstants && replay.request.context.pixel->targetMerges[1].blendConstants == second.blendConstants);
     Require(serializer.Serialize(replay.request) == encoded);
+    request.context.pixel->targetMerges = {first};
+    auto version64 = DecodeBase64(serializer.Serialize(request));
+    request.context.pixel->targetMerges.front().blendConstants = {};
+    const auto zeroConstants = DecodeBase64(serializer.Serialize(request));
+    Require(version64.size() == zeroConstants.size());
+    const auto constantsAt = std::mismatch(version64.begin(), version64.end(), zeroConstants.begin()).first;
+    Require(constantsAt != version64.end());
+    version64.erase(constantsAt, constantsAt + 16);
+    version64[4] = 64u;
+    const auto version64Replay = serializer.Deserialize(EncodeBase64(version64));
+    Require(version64Replay.request.context.pixel.has_value() && version64Replay.request.context.pixel->targetMerges == request.context.pixel->targetMerges);
     auto truncated = DecodeBase64(encoded);
     truncated.resize(truncated.size() - 4u);
     bool rejected = false;
@@ -1231,12 +1261,13 @@ void VerifySingleSampleVersion63() {
     for (const auto mode : {ShaderRecompiler::SingleSampleDither::E701, ShaderRecompiler::SingleSampleDither::Rounded18701}) {
         request.context.pixel->ditheredAlphaSamples = 1u;
         request.context.pixel->singleSampleDither = mode;
-        const auto bytes = DecodeBase64(serializer.Serialize(request));
-        Require(bytes[4] == 64u);
+        const auto current = DecodeBase64(serializer.Serialize(request));
+        const auto bytes = Version63Bytes(current);
+        Require(bytes[4] == 63u);
         const auto replay = serializer.Deserialize(EncodeBase64(bytes));
         Require(replay.request.context.pixel->singleSampleDither == mode && replay.request.context.pixel->ditheredAlphaSamples == 1u);
         Require(replay.request.target.maxImageArrayLayers == 4097u && replay.request.target.fixedPushSlots && replay.request.target.spannedAnySubgroup);
-        Require(serializer.Serialize(replay.request) == EncodeBase64(bytes));
+        Require(serializer.Serialize(replay.request) == EncodeBase64(current));
         for (const auto version : {53u, 54u, 55u, 56u, 57u, 62u}) {
             auto previous = bytes;
             previous[4] = version;
@@ -1264,7 +1295,7 @@ void VerifySingleSampleVersion63() {
         for (const auto samples : {2u, 8u}) {
             request.context.pixel->ditheredAlphaSamples = samples;
             request.context.pixel->singleSampleDither = ShaderRecompiler::SingleSampleDither::None;
-            auto legacy = DecodeBase64(serializer.Serialize(request));
+            auto legacy = Version63Bytes(DecodeBase64(serializer.Serialize(request)));
             legacy[4] = version;
             if (version < 57u) legacy.resize(legacy.size() - 6u);
             else if (version < 62u) legacy.pop_back();
@@ -1273,7 +1304,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{64u, 5u}, std::pair{65u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{66u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1287,7 +1318,35 @@ void VerifySingleSampleVersion63() {
     }
 }
 
+void VerifySplitState() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    const std::vector<std::uint32_t> state{3u, 7u, 11u};
+    ShaderRecompiler::RecompileRequest request{};
+    request.context.splitState = state;
+    const auto encoded = serializer.Serialize(request);
+    auto bytes = Version64Bytes(DecodeBase64(encoded));
+    Require(bytes[4] == 64u);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(std::ranges::equal(replay.request.context.splitState, state));
+    Require(serializer.Serialize(replay.request) == encoded);
+    for (std::size_t missing = 1u; missing <= 4u * state.size(); ++missing) {
+        auto truncated = bytes;
+        truncated.resize(truncated.size() - missing);
+        bool rejected = false;
+        try {
+            static_cast<void>(serializer.Deserialize(EncodeBase64(truncated)));
+        } catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()) == "RequestSerializer: truncated data";
+        }
+        Require(rejected);
+    }
+    bytes.resize(bytes.size() - 8u - 4u * state.size());
+    bytes[4] = 63u;
+    Require(serializer.Deserialize(EncodeBase64(bytes)).request.context.splitState.empty());
+}
+
 int main() {
+    VerifySplitState();
     VerifySingleSampleVersion63();
     VerifyTargetOptions();
     VerifyTargetMergeBlendConstants();
