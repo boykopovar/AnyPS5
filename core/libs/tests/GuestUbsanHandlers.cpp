@@ -140,17 +140,17 @@ static_assert(offsetof(ImplicitConversionData, kind) == 32);
 static_assert(offsetof(InvalidBuiltinData, kind) == 16);
 static_assert(offsetof(NonNullArgData, index) == 32);
 
-constexpr auto Int = Integer(5, true, "int");
-constexpr auto UInt = Integer(5, false, "unsigned int");
-constexpr auto ULong = Integer(6, false, "unsigned long");
-constexpr auto Long = Integer(6, true, "long");
-constexpr auto Int128 = Integer(7, true, "__int128");
-constexpr auto UChar = Integer(3, false, "unsigned char");
-constexpr auto Bool = Integer(3, false, "bool");
-constexpr auto Double = Float(64, "double");
-constexpr auto FloatT = Float(32, "float");
-constexpr auto LongDouble = Float(80, "long double");
-constexpr auto IntArray = Type<7>{0xffff, 0, "int[4]"};
+constexpr auto Int = Integer(5, true, "'int'");
+constexpr auto UInt = Integer(5, false, "'unsigned int'");
+constexpr auto ULong = Integer(6, false, "'unsigned long'");
+constexpr auto Long = Integer(6, true, "'long'");
+constexpr auto Int128 = Integer(7, true, "'__int128'");
+constexpr auto UChar = Integer(3, false, "'unsigned char'");
+constexpr auto Bool = Integer(3, false, "'bool'");
+constexpr auto Double = Float(64, "'double'");
+constexpr auto FloatT = Float(32, "'float'");
+constexpr auto LongDouble = Float(80, "'long double'");
+constexpr auto IntArray = Type<9>{0xffff, 0, "'int[4]'"};
 
 std::string Summary(const char* where) {
     return std::string("SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior ") + where + " in \n";

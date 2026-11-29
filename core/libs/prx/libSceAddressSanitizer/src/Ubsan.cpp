@@ -194,7 +194,7 @@ std::string RenderPointer(std::uintptr_t value) {
 }
 
 std::string RenderType(const TypeDescriptor& type) {
-    return "'" + type.name + "'";
+    return type.name;
 }
 
 std::string RenderValue(const Value& value) {
