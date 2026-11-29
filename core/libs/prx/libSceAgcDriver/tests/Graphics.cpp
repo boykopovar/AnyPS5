@@ -14199,6 +14199,15 @@ void unorm4_4_4_4TargetTests() {
             words.fill(0x5a5au);
             Require(AgcDriver::Graphics::FillDccClear(AgcDriver::Graphics::ColorTargetDccClearFormat(keyed.color), clear.keys, keyed.color.dccAlphaOnMsb, std::as_writable_bytes(std::span(words))) && std::ranges::all_of(words, [&](std::uint16_t word) { return word == clear.word; }), std::string("a ") + AgcDriver::Graphics::DccKeysName(clear.keys) + " clear of a 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " did not fill its nibbles");
         }
+        auto blended = changed;
+        blended.context[0x8e] = 0xfu;
+        blended.context[0x1e0] = 0x40000504u;
+        const auto blendedState = AgcDriver::Graphics::DecodeState(blended);
+        const auto blendedMerges = AgcDriver::Graphics::ExportTargetMerges(blendedState);
+        Require(blendedMerges.size() == 1u && blendedState.color.mergeBlend != 0u && blendedMerges[0].mask == 0xffffu && blendedMerges[0].blendControl == blendedState.color.mergeBlend, "a source-over blend into a DCC 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " did not merge in the pixel shader");
+        const auto blendedSurface = AgcDriver::Graphics::DecodeTextureResource(blendedMerges[0].descriptor);
+        const auto expectedSurface = AgcDriver::Graphics::TargetMergeSurface(blendedState.color);
+        Require(blendedSurface.dccAddress == 0x123400u && blendedSurface.dccAlphaOnMsb == alphaOnMsb && blendedSurface.dccPipeAligned == expectedSurface.dccPipeAligned && blendedSurface.baseAddress == expectedSurface.baseAddress && blendedSurface.format == expectedSurface.format && blendedSurface.tileMode == expectedSurface.tileMode && blendedSurface.width == expectedSurface.width && blendedSurface.height == expectedSurface.height, "the merge descriptor of a blended DCC 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " lost the target's DCC keys");
     }
     {
         constexpr std::uint32_t mipSide = 128;

@@ -2426,6 +2426,7 @@ ColorTarget StagedMergeTarget(const ColorTarget& staged) {
 }
 
 GuestTextureResource TargetMergeSurface(const ColorTarget& color) {
+    Require(color.arrayLastSlice == 0u || color.dccAddress == 0u, "a merge into a 2D array color target with DCC keys is not implemented: the merge surface starts at the array, the keys at the viewed slice");
     auto surface = color.arrayLastSlice != 0u ? ArraySurfaceForTarget(color) : SurfaceForTarget(color);
     if (color.samples > 1u) {
         Require(surface.baseAddress == color.surfaceAddress && surface.dimension == TextureDimension::k2D && surface.mipCount == 1u, "a merged multisampled color target does not start at its single-level surface");
