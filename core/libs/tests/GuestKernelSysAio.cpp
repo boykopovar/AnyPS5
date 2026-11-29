@@ -279,6 +279,12 @@ void Validation(int file, int readOnly) {
     Require(aio_fsync_nid_postfix(OSync, &ksemSync) == -1 && Error() == Einval);
     Require(ksem_destroy_nid_postfix(semaphore) == 0);
 
+    const int shared = shm_open_nid_postfix(reinterpret_cast<const char*>(1), 2, 0600);
+    Require(shared >= 0);
+    auto sharedSync = Request(shared, nullptr, 0);
+    Require(aio_fsync_nid_postfix(OSync, &sharedSync) == -1 && Error() == Einval && sharedSync.error == Einval);
+    Require(close_nid_postfix(shared) == 0);
+
     auto sync = Request(file, nullptr, 0);
     Require(aio_fsync_nid_postfix(0, &sync) == -1 && Error() == Einval);
     Require(aio_fsync_nid_postfix(ODsync, &sync) == -1 && Error() == Einval);
