@@ -936,6 +936,55 @@ void NonStandardCompletion(const Graphics::Context& context) {
     std::printf("%s: the later completion still ran\n", what.c_str());
 }
 
+void CompletionReportSweep(const Graphics::Context& context, bool unaligned) {
+    const std::string what = unaligned ? "a sync whose unaligned-access completion failure is reported out of memory" : "a sync whose completion failure is reported out of memory";
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    std::size_t cases = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        Require(failAfter < 4096, what + ": the allocation sweep did not end");
+        const auto at = what + ", failing allocation " + std::to_string(failAfter);
+        const std::string message = "the first completion failed with a message no short string holds";
+        const auto instruction = static_cast<std::uint32_t>(0x7e000000u + failAfter);
+        unsigned later = 0;
+        bool threw = false;
+        bool failed = false;
+        {
+            Graphics::Recorder recorder(context, true);
+            recorder.Activate();
+            if (unaligned) {
+                const Graphics::BdaUnalignedAccess failure(message, instruction);
+                recorder.OnComplete([failure] { throw failure; });
+            } else {
+                const std::runtime_error failure(message);
+                recorder.OnComplete([failure] { throw failure; });
+            }
+            recorder.OnComplete([&] { ++later; });
+            recorder.Submit();
+            ArmAllocationFailure(failAfter);
+            try {
+                recorder.Sync();
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            failed = DisarmAllocationFailure();
+            Drain(recorder, at);
+        }
+        if (later != 1) Fail(at + ": the later completion ran " + std::to_string(later) + " times");
+        if (!failed) {
+            if (threw) Fail(what + " without a failure: the sync threw");
+            break;
+        }
+        ++cases;
+    }
+    if (cases == 0) Fail(what + ": the sync made no allocation to fail");
+    std::printf("%s: %zu allocations failed one at a time\n", what.c_str(), cases);
+#else
+    static_cast<void>(context);
+    static_cast<void>(unaligned);
+    std::printf("%s: skipped, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
+#endif
+}
+
 Graphics::Context WithoutDeviceAddresses(const Graphics::Context& context) {
     auto legacy = context;
     legacy.bufferDeviceAddress = false;
@@ -1148,6 +1197,8 @@ int main(int argc, char** argv) {
             Timed("nested finish", [&] { NestedFinish(context); });
             Timed("sample read failure", [&] { SampleReadFailure(probed); });
             Timed("non-standard completion", [&] { NonStandardCompletion(context); });
+            Timed("completion report sweep", [&] { CompletionReportSweep(context, false); });
+            Timed("unaligned completion report sweep", [&] { CompletionReportSweep(context, true); });
         }
         if (part == "retire") {
             ran = true;
