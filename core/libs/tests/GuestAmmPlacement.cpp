@@ -121,17 +121,6 @@ static bool RejectsArgument(TCall call) {
     return false;
 }
 
-template <typename TCall>
-static bool RejectsRange(TCall call) {
-    const auto before = NotImplementedCalls_nid_no_patch();
-    try {
-        call();
-    } catch (const std::runtime_error& error) {
-        return NotImplementedCalls_nid_no_patch() == before && std::string(error.what()) == "invalid guest allocation range";
-    }
-    return false;
-}
-
 static void* const MapFailed = reinterpret_cast<void*>(static_cast<std::uintptr_t>(-1));
 constexpr int PrivateAnonymous = 0x1002;
 constexpr int Fixed = 0x10;
@@ -145,6 +134,11 @@ constexpr int KernelFault = static_cast<int>(0x8002000E);
 static bool MmapFails(void* address, std::size_t bytes, int flags, int descriptor, int error) {
     *__error_nid_postfix() = 0;
     return mmap_nid_postfix(address, bytes, 3, flags, descriptor, 0) == MapFailed && *__error_nid_postfix() == error;
+}
+
+static bool MunmapFails(void* address, std::size_t bytes) {
+    *__error_nid_postfix() = 0;
+    return munmap_nid_postfix(address, bytes) == -1 && *__error_nid_postfix() == 22;
 }
 
 static void CheckTitleMapsIntoWindow(std::uint64_t start, std::uint64_t page) {
@@ -272,9 +266,10 @@ static void CheckTitleChangesInWindow(std::uint64_t start, std::uint64_t page) {
     Require(sceKernelReleaseFlexibleMemory(inside, 0) == 0, "an empty sceKernelReleaseFlexibleMemory inside the AMM window did not succeed");
     Require(sceKernelSetVirtualRangeName(inside, page, nullptr) == KernelFault, "sceKernelSetVirtualRangeName inside the AMM window with a null name did not fail with EFAULT");
 
-    Require(sceKernelMunmap(address, page + 1) == KernelInvalid, "a sceKernelMunmap of a partial page inside the AMM window did not fail with EINVAL");
-    Require(RejectsRange([&] { sceKernelMunmap(start - page, std::numeric_limits<std::uint64_t>::max() - (page - 1)); }), "a sceKernelMunmap from the user range whose end wraps did not reject its range as on the base");
-    Require(RejectsRange([&] { sceKernelMunmap(start + 16 * page, std::numeric_limits<std::uint64_t>::max() - (page - 1)); }), "a sceKernelMunmap from inside the AMM window whose end wraps did not reject its range as on the base");
+    Require(NotImplemented([&] { sceKernelMunmap(address, page + 1); }), "a sceKernelMunmap of a partial page inside the AMM window did not call NotImplemented");
+    Require(NotImplemented([&] { munmap_nid_postfix(reinterpret_cast<char*>(inside) + 2, std::numeric_limits<std::size_t>::max()); }), "a munmap inside the AMM window whose rounded length wraps to one page did not call NotImplemented");
+    Require(sceKernelMunmap(start - page, std::numeric_limits<std::uint64_t>::max() - (page - 1)) == KernelInvalid, "a sceKernelMunmap from the user range whose end wraps did not fail with EINVAL");
+    Require(sceKernelMunmap(start + 16 * page, std::numeric_limits<std::uint64_t>::max() - (page - 1)) == KernelInvalid, "a sceKernelMunmap from inside the AMM window whose end wraps did not fail with EINVAL");
     Require(sceKernelMtypeprotect(inside, page, 0, 0x8) == KernelInvalid, "a sceKernelMtypeprotect with an undefined protection did not fail with EINVAL");
     Require(sceKernelMemoryPoolCommit(reinterpret_cast<char*>(inside) + 1, page, 0, 3, 0) == KernelInvalid, "a misaligned sceKernelMemoryPoolCommit did not fail with EINVAL");
     Require(sceKernelMemoryPoolCommit(inside, page, 0, 0x8, 0) == KernelInvalid, "a sceKernelMemoryPoolCommit with an undefined protection did not fail with EINVAL");
@@ -288,6 +283,8 @@ static void CheckArgumentErrorsBeforeWindow(std::uint64_t start, std::uint64_t e
     constexpr int AlignedSuper = 0x1000000;
     void* const inside = reinterpret_cast<void*>(start + 16 * page);
     Require(MmapFails(nullptr, end, PrivateAnonymous | Fixed, -1, 22), "a fixed anonymous mmap at null across the AMM window did not fail with EINVAL");
+    Require(MunmapFails(nullptr, end), "a munmap at null across the AMM window did not fail with EINVAL");
+    Require(MunmapFails(inside, 0x800000000000 - (start + 16 * page) + page), "a munmap from inside the AMM window past the user address end did not fail with EINVAL");
 
     const auto path = WriteSeedFile("anyps5-amm-window-order-", 2 * page);
     const int readOnly = sceKernelOpen(path.string().c_str(), SCE_KERNEL_O_RDONLY, 0);

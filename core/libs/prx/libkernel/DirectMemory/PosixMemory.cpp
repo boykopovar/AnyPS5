@@ -345,7 +345,12 @@ int APS5_VABI munmap_nid_postfix(void* address, std::size_t length) {
         SetError(error);
         return -1;
     };
-    GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(address, length);
+    constexpr std::uintptr_t mask = PS5_PAGE_SIZE - 1;
+    const auto first = reinterpret_cast<std::uintptr_t>(address);
+    const auto start = first & ~mask;
+    const std::size_t rounded = (length + (first - start) + mask) & ~mask;
+    if (length != 0 && start >= GuestUserAddressStart && start + rounded >= start && start + rounded <= GuestUserAddressEnd)
+        GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(reinterpret_cast<void*>(start), rounded);
     try {
         if (sceKernelMunmap(reinterpret_cast<std::uintptr_t>(address), length) != 0) return failed(GuestInvalid);
         return 0;
