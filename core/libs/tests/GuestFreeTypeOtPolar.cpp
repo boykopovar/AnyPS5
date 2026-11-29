@@ -1,4 +1,7 @@
 #include "prx/libSceFreeTypeOt/include/Polar.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +13,24 @@ namespace {
 using FreeType::GuestVector;
 
 constexpr std::int64_t Degree = 1 << 16;
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteBytes = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteBytes) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -93,12 +114,71 @@ void Rotate() {
     Require(Throws([] { sceFreeTypeOtVectorFromPolar_nid_no_patch(reinterpret_cast<GuestVector*>(0x10), Degree, 0); }), "an unwritable vector throws");
 }
 
+void HostWriteAndErrno() {
+    const ScopedHostWriteHook hostWriteHook;
+
+    auto expectHostWrite = [](const void* pointer, std::size_t bytes) {
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(pointer);
+        g_expectedHostWriteBytes = bytes;
+        g_expectedHostWriteHits = 0;
+    };
+
+    GuestVector vector{3 * Degree, 4 * Degree};
+    std::int64_t length = 11;
+    std::int64_t angle = 22;
+    auto* badInt64 = reinterpret_cast<std::int64_t*>(std::uintptr_t{0x10});
+    auto* badVector = reinterpret_cast<GuestVector*>(std::uintptr_t{0x10});
+
+    expectHostWrite(badInt64, sizeof(std::int64_t));
+    errno = 71;
+    Require(Throws([&] { sceFreeTypeOtVectorPolarize_nid_no_patch(&vector, badInt64, &angle); }), "polarize bad length throws");
+    Require(g_expectedHostWriteHits == 1 && angle == 22 && errno == 71, "polarize bad length opens HostWrite and preserves errno");
+
+    expectHostWrite(badInt64, sizeof(std::int64_t));
+    errno = 72;
+    Require(Throws([&] { sceFreeTypeOtVectorPolarize_nid_no_patch(&vector, &length, badInt64); }), "polarize bad angle throws");
+    Require(g_expectedHostWriteHits == 1 && length == 11 && errno == 72, "polarize bad angle opens HostWrite and preserves errno");
+
+    expectHostWrite(&length, sizeof(length));
+    errno = EBUSY;
+    sceFreeTypeOtVectorPolarize_nid_no_patch(&vector, &length, &angle);
+    Require(length == 5 * Degree && angle == 3481920 && g_expectedHostWriteHits == 2 && errno == EBUSY, "polarize valid length opens HostWrite and preserves errno");
+
+    expectHostWrite(&angle, sizeof(angle));
+    errno = EBUSY;
+    sceFreeTypeOtVectorPolarize_nid_no_patch(&vector, &length, &angle);
+    Require(length == 5 * Degree && angle == 3481920 && g_expectedHostWriteHits == 2 && errno == EBUSY, "polarize valid angle opens HostWrite and preserves errno");
+
+    expectHostWrite(badVector, sizeof(GuestVector));
+    errno = 73;
+    Require(Throws([&] { sceFreeTypeOtVectorFromPolar_nid_no_patch(badVector, Degree, 30 * Degree); }), "from polar bad vector throws");
+    Require(g_expectedHostWriteHits == 1 && errno == 73, "from polar bad vector opens HostWrite and preserves errno");
+
+    GuestVector outVector{-1, -1};
+    expectHostWrite(&outVector, sizeof(outVector));
+    errno = EBUSY;
+    sceFreeTypeOtVectorFromPolar_nid_no_patch(&outVector, Degree, 30 * Degree);
+    Require(outVector.x == 56756 && outVector.y == 32768 && g_expectedHostWriteHits == 2 && errno == EBUSY, "from polar valid vector opens HostWrite and preserves errno");
+
+    expectHostWrite(badVector, sizeof(GuestVector));
+    errno = 74;
+    Require(Throws([&] { sceFreeTypeOtVectorRotate_nid_no_patch(badVector, 90 * Degree); }), "rotate bad vector throws");
+    Require(g_expectedHostWriteHits == 1 && errno == 74, "rotate bad vector opens HostWrite and preserves errno");
+
+    GuestVector rotVector{Degree, 0};
+    expectHostWrite(&rotVector, sizeof(rotVector));
+    errno = EBUSY;
+    sceFreeTypeOtVectorRotate_nid_no_patch(&rotVector, 90 * Degree);
+    Require(rotVector.x == 0 && rotVector.y == Degree && g_expectedHostWriteHits == 2 && errno == EBUSY, "rotate valid vector opens HostWrite and preserves errno");
+}
+
 }
 
 int main() {
     Lengths();
     Polarize();
     Rotate();
+    HostWriteAndErrno();
     std::puts("Guest FreeType Ot polar tests passed");
     return 0;
 }
