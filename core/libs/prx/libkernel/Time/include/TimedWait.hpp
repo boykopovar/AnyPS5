@@ -178,7 +178,7 @@ public:
     ~SuspendSafeWaitHidden();
     SuspendSafeWaitHidden(const SuspendSafeWaitHidden&) = delete;
     SuspendSafeWaitHidden& operator=(const SuspendSafeWaitHidden&) = delete;
-    void Abandon();
+    void ResumeAt(std::uint64_t interruptedRip, std::uint64_t interruptedRsp, std::uint64_t rip, std::uint64_t rsp);
 
 private:
     int depth;

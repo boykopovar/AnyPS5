@@ -1192,7 +1192,7 @@ void Deliver(int signum, siginfo_t*, void* context) {
     {
         TimedWait::SuspendSafeWaitHidden hidden;
         CallHandler(handler, RaisedSignal, ucontext);
-        if (ucontext.mcontext.rip != interruptedRip || ucontext.mcontext.rsp != interruptedRsp) hidden.Abandon();
+        hidden.ResumeAt(interruptedRip, interruptedRsp, ucontext.mcontext.rip, ucontext.mcontext.rsp);
     }
     ToHost(ucontext.mcontext, host);
 }

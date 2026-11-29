@@ -539,6 +539,9 @@ namespace {
 constinit thread_local std::atomic<int> deferralDepth{0};
 constinit thread_local std::atomic<int> deferredSignal{0};
 constinit thread_local std::atomic<int> suspendSafeDepth{0};
+constinit thread_local std::atomic<std::uint64_t> leftWaitRip{0};
+constinit thread_local std::atomic<std::uint64_t> leftWaitRsp{0};
+constinit thread_local std::atomic<int> leftWaitDepth{0};
 
 class DeliveryAllowance {
 public:
@@ -595,8 +598,17 @@ SuspendSafeWaitHidden::~SuspendSafeWaitHidden() {
     suspendSafeDepth.store(depth);
 }
 
-void SuspendSafeWaitHidden::Abandon() {
-    depth = 0;
+void SuspendSafeWaitHidden::ResumeAt(std::uint64_t interruptedRip, std::uint64_t interruptedRsp, std::uint64_t rip, std::uint64_t rsp) {
+    if (rip == interruptedRip && rsp == interruptedRsp) return;
+    if (depth != 0) {
+        leftWaitRip.store(interruptedRip);
+        leftWaitRsp.store(interruptedRsp);
+        leftWaitDepth.store(depth);
+        depth = 0;
+        return;
+    }
+    if (leftWaitDepth.load() == 0 || rip != leftWaitRip.load() || rsp != leftWaitRsp.load()) return;
+    depth = leftWaitDepth.exchange(0);
 }
 
 #ifdef __APPLE__

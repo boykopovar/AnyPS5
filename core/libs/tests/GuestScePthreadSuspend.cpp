@@ -242,6 +242,20 @@ static void* APS5_VABI LockThenReport(void* opaque) {
     return FINISHED;
 }
 
+static void SuspendWithin(Pthread thread, const char* message) {
+    std::atomic<bool> suspended{false};
+    std::thread suspender([&] {
+        Require(scePthreadSuspend(thread) == SCE_OK, "scePthreadSuspend did not return SCE_OK");
+        suspended.store(true);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + PROGRESS_LIMIT;
+    while (!suspended.load()) {
+        Require(std::chrono::steady_clock::now() < deadline, message);
+        std::this_thread::yield();
+    }
+    suspender.join();
+}
+
 static void WaitForDeliveries(int expected, const char* message) {
     const auto deadline = std::chrono::steady_clock::now() + PROGRESS_LIMIT;
     while (deliveries.load() < expected) {
@@ -268,6 +282,9 @@ static void ExceptionHandlerContextMoveDropsSuspendSafeMarker() {
     Require(sceKernelRaiseException(thread, GUEST_SIGUSR1) == SCE_OK, "sceKernelRaiseException failed");
     WaitForDeliveries(3, "the thread moved out of its mutex wait never moved back");
     Require(escapedMarked.load() == 0, "a thread an exception handler moved out of its mutex wait kept the wait's suspend-safe marker");
+    std::this_thread::sleep_for(BLOCK_WINDOW);
+    SuspendWithin(thread, "scePthreadSuspend of a thread an exception handler moved back into its mutex wait did not return");
+    Require(scePthreadResume(thread) == SCE_OK, "scePthreadResume failed");
     Require(scePthreadMutexUnlock(&waiter.mutex) == SCE_OK, "scePthreadMutexUnlock in the holding thread failed");
     void* result = nullptr;
     Require(scePthreadJoin(thread, &result) == SCE_OK && result == FINISHED, "joining the mutex waiter failed");
