@@ -419,17 +419,18 @@ void appendKey(std::vector<std::byte>& key, const TValue& value) {
     key.insert(key.end(), bytes.begin(), bytes.end());
 }
 
-RasterDepthClamp EffectiveDepthClamp(const Context& context, const State& state) {
-    if (!context.depthClamp || (state.depthClamp == RasterDepthClamp::WithClip && !context.depthClipEnable)) return RasterDepthClamp::Disabled;
-    return state.depthClamp;
-}
-
 bool FallbackDepth16(const Context& context, const State& state) {
     return state.depth.has_value() && state.depth->format == VK_FORMAT_D16_UNORM_S8_UINT && HostDepthFormat(context, state.depth->format) != VK_FORMAT_D16_UNORM_S8_UINT;
 }
 
 bool QuantizesDepth16(const Context& context, const State& state) {
     return FallbackDepth16(context, state) && (state.depthTest || state.depthWrite);
+}
+
+RasterDepthClamp EffectiveDepthClamp(const Context& context, const State& state) {
+    if (!context.depthClamp) return RasterDepthClamp::Disabled;
+    if (state.depthClamp == RasterDepthClamp::WithClip && (!context.depthClipEnable || QuantizesDepth16(context, state))) return RasterDepthClamp::Disabled;
+    return state.depthClamp;
 }
 
 std::uint32_t QuantizeDepth16Step(float value) {
