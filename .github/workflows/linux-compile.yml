@@ -66,8 +66,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --jq '.[] | select(.status != "removed") | .filename' |
-            grep -Ei '^core/.*\.(c|cc|cpp|cxx)$' > "$RUNNER_TEMP/sources.txt" || true
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --jq '.[] | select(.status != "removed") | .filename' > "$RUNNER_TEMP/files.txt"
+          status=0
+          grep -Ei '^core/.*\.(c|cc|cpp|cxx)$' "$RUNNER_TEMP/files.txt" > "$RUNNER_TEMP/sources.txt" || status=$?
+          if [ "$status" -gt 1 ]; then exit "$status"; fi
           echo "count=$(wc -l < "$RUNNER_TEMP/sources.txt")" >> "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/sources.txt"
       - name: Check that the changed library sources compile
@@ -78,7 +81,7 @@ jobs:
           status=$?
           set -e
           printf '%s\n' "$output"
-          if [ "$status" -ne 0 ] && printf '%s\n' "$output" | grep -q 'no translation unit to check'; then
+          if [ "$status" -ne 0 ] && [ "$output" = "no translation unit to check in build" ]; then
             echo "The changed sources are not part of the Linux build configuration"
             exit 0
           fi
