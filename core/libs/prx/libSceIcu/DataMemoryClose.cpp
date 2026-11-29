@@ -15,12 +15,10 @@
 #include <cmemory.h>
 #include <cerrno>
 #include <cstring>
-#include <deque>
 #include <mutex>
 #include <stdexcept>
 #include <udatamem.h>
 #include <unordered_map>
-#include <unordered_set>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -32,62 +30,24 @@ namespace IcuDataMemoryOwnership {
 
 namespace {
 
-constexpr std::size_t MaxQuarantinedEntries = 256;
+std::mutex registryMutex;
+std::unordered_map<void*, TrustedRecord> registry;
 
-struct OwnershipState {
-    std::mutex mutex;
-    std::unordered_map<void*, TrustedRecord> registry;
-    std::unordered_set<void*> quarantined;
-    std::deque<void*> quarantineOrder;
-
-    ~OwnershipState() {
-        std::lock_guard<std::mutex> lock(mutex);
-        for (void* pointer : quarantineOrder) {
-            uprv_free(pointer);
-        }
-        quarantineOrder.clear();
-        quarantined.clear();
-    }
-};
-
-OwnershipState& State() {
-    static OwnershipState state;
-    return state;
-}
-
-}
-
-bool IsQuarantined(void* pointer) {
-    if (!pointer) return false;
-    auto& state = State();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    return state.quarantined.find(pointer) != state.quarantined.end();
 }
 
 void Register(void* pointer, const void* pHeader, void* mapAddr, void* map) {
     if (!pointer) return;
-    auto& state = State();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    state.registry[pointer] = TrustedRecord{pHeader, mapAddr, map};
+    std::lock_guard<std::mutex> lock(registryMutex);
+    registry[pointer] = TrustedRecord{pHeader, mapAddr, map};
 }
 
-bool TryTakeAndQuarantine(void* pointer, TrustedRecord& out, void*& evictedToFree) {
-    evictedToFree = nullptr;
+bool TryTake(void* pointer, TrustedRecord& out) {
     if (!pointer) return false;
-    auto& state = State();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    auto it = state.registry.find(pointer);
-    if (it == state.registry.end()) return false;
+    std::lock_guard<std::mutex> lock(registryMutex);
+    auto it = registry.find(pointer);
+    if (it == registry.end()) return false;
     out = it->second;
-    state.registry.erase(it);
-    if (state.quarantined.insert(pointer).second) {
-        state.quarantineOrder.push_back(pointer);
-        if (state.quarantineOrder.size() > MaxQuarantinedEntries) {
-            evictedToFree = state.quarantineOrder.front();
-            state.quarantineOrder.pop_front();
-            state.quarantined.erase(evictedToFree);
-        }
-    }
+    registry.erase(it);
     return true;
 }
 
@@ -97,7 +57,6 @@ extern "C" {
 
 void APS5_VABI udata_close_nid_postfix(UDataMemory* data) {
     if (!data) return;
-    if (IcuDataMemoryOwnership::IsQuarantined(data)) return;
 
     const int savedErrno = errno;
     UDataMemory local{};
@@ -106,8 +65,7 @@ void APS5_VABI udata_close_nid_postfix(UDataMemory* data) {
     if (!readable) throw std::invalid_argument(__func__);
 
     IcuDataMemoryOwnership::TrustedRecord trusted{};
-    void* evictedToFree = nullptr;
-    if (IcuDataMemoryOwnership::TryTakeAndQuarantine(data, trusted, evictedToFree)) {
+    if (IcuDataMemoryOwnership::TryTake(data, trusted)) {
 #if defined(_WIN32)
         if (trusted.map && trusted.pHeader) {
             UnmapViewOfFile(const_cast<void*>(trusted.pHeader));
@@ -119,12 +77,7 @@ void APS5_VABI udata_close_nid_postfix(UDataMemory* data) {
             if (length > 0) munmap(trusted.mapAddr, static_cast<std::size_t>(length));
         }
 #endif
-        UDataMemory cleared{};
-        cleared.length = -1;
-        std::memcpy(data, &cleared, sizeof(cleared));
-        if (evictedToFree) {
-            uprv_free(evictedToFree);
-        }
+        uprv_free(data);
         errno = savedErrno;
         return;
     }

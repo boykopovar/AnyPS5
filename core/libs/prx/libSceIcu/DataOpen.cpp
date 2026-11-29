@@ -65,11 +65,10 @@ UDataMemory* OpenData(const char* path, const char* type, const char* name, std:
         const bool written = GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing));
         if (!written) NotImplemented_nid_no_patch(caller);
     }
-    auto* released = data.release();
-    if (released && U_SUCCESS(hostStatus)) {
-        IcuDataMemoryOwnership::Register(released, released->pHeader, released->mapAddr, released->map);
+    if (data && U_SUCCESS(hostStatus)) {
+        IcuDataMemoryOwnership::Register(data.get(), data->pHeader, data->mapAddr, data->map);
     }
-    return released;
+    return data.release();
 }
 
 }

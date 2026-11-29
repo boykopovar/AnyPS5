@@ -171,7 +171,7 @@ void ReadOnlyWriteback() {
 #endif
 }
 
-void TrustedDoubleCloseAndErrno() {
+void TrustedClosePreservesErrno() {
     errno = 0;
     UErrorCode status = U_ZERO_ERROR;
     UDataMemory* data = UDataMemory_createNewInstance(&status);
@@ -198,8 +198,8 @@ void TrustedDoubleCloseAndErrno() {
     errno = 0x41;
     udata_close_nid_postfix(data);
     Require(errno == 0x41);
-    Require(IcuDataMemoryOwnership::IsQuarantined(data));
-    udata_close_nid_postfix(data);
+    IcuDataMemoryOwnership::TrustedRecord remaining{};
+    Require(!IcuDataMemoryOwnership::TryTake(data, remaining));
 #if defined(_WIN32)
     MEMORY_BASIC_INFORMATION information{};
     Require(VirtualQuery(view, &information, sizeof(information)) == sizeof(information));
@@ -212,34 +212,48 @@ void TrustedDoubleCloseAndErrno() {
 #endif
 }
 
-void QuarantineEvictionAndUnregisteredReuse() {
+void ReusedAddressLifecycle() {
     UErrorCode status = U_ZERO_ERROR;
     UDataMemory* first = UDataMemory_createNewInstance(&status);
     Require(status == U_ZERO_ERROR);
     Require(first != nullptr);
     IcuDataMemoryOwnership::Register(first, nullptr, nullptr, nullptr);
     udata_close_nid_postfix(first);
-    Require(IcuDataMemoryOwnership::IsQuarantined(first));
-
-    for (std::size_t index = 0; index < 256; ++index) {
-        UDataMemory* next = UDataMemory_createNewInstance(&status);
-        Require(status == U_ZERO_ERROR);
-        Require(next != nullptr);
-        Require(next != first);
-        IcuDataMemoryOwnership::Register(next, nullptr, nullptr, nullptr);
-        udata_close_nid_postfix(next);
-    }
-
-    Require(!IcuDataMemoryOwnership::IsQuarantined(first));
+    IcuDataMemoryOwnership::TrustedRecord remaining{};
+    Require(!IcuDataMemoryOwnership::TryTake(first, remaining));
 
     UDataMemory* unregistered = UDataMemory_createNewInstance(&status);
     Require(status == U_ZERO_ERROR);
     Require(unregistered != nullptr);
-    Require(!IcuDataMemoryOwnership::IsQuarantined(unregistered));
     unregistered->length = 99;
     udata_close_nid_postfix(unregistered);
     RequireInitialized(*unregistered);
     uprv_free(unregistered);
+
+    UDataMemory* reregistered = UDataMemory_createNewInstance(&status);
+    Require(status == U_ZERO_ERROR);
+    Require(reregistered != nullptr);
+#if defined(_WIN32)
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, nullptr);
+    Require(mapping != nullptr);
+    void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 4096);
+    Require(view != nullptr);
+    IcuDataMemoryOwnership::Register(reregistered, view, view, mapping);
+    udata_close_nid_postfix(reregistered);
+    MEMORY_BASIC_INFORMATION information{};
+    Require(VirtualQuery(view, &information, sizeof(information)) == sizeof(information));
+    Require(information.State == MEM_FREE);
+#else
+    const auto pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED);
+    IcuDataMemoryOwnership::Register(reregistered, mapping, mapping, static_cast<char*>(mapping) + pageSize);
+    udata_close_nid_postfix(reregistered);
+    errno = 0;
+    unsigned char residency = 0;
+    Require(mincore(mapping, pageSize, &residency) == -1);
+    Require(errno == ENOMEM);
+#endif
 }
 
 void Heap() {
@@ -367,8 +381,8 @@ void ForgedMapping() {
 void Run() {
     Null();
     ThrowUnreadable();
-    TrustedDoubleCloseAndErrno();
-    QuarantineEvictionAndUnregisteredReuse();
+    TrustedClosePreservesErrno();
+    ReusedAddressLifecycle();
     Stack();
     Parity();
     Mapping();
