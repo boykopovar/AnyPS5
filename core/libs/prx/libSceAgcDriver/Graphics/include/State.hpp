@@ -65,6 +65,7 @@ struct ColorTarget {
     std::uint64_t cmaskAddress = 0;
     std::size_t cmaskBytes = 0;
     bool cmaskFastClear = false;
+    bool fmaskCompression = false;
     std::uint32_t eqaaFragments = 0;
     std::uint64_t surfaceAddress = 0;
     VkExtent2D surfaceExtent{};
@@ -100,7 +101,7 @@ struct ColorTarget {
             bytes == other.bytes && componentMapping == other.componentMapping && tileMode == other.tileMode && elementBytes == other.elementBytes &&
             packing == other.packing && dccAddress == other.dccAddress && chainDccAddress == other.chainDccAddress &&
             dccAlphaOnMsb == other.dccAlphaOnMsb && dccPipeAligned == other.dccPipeAligned && cmaskAddress == other.cmaskAddress &&
-            cmaskBytes == other.cmaskBytes && cmaskFastClear == other.cmaskFastClear && eqaaFragments == other.eqaaFragments &&
+            cmaskBytes == other.cmaskBytes && cmaskFastClear == other.cmaskFastClear && fmaskCompression == other.fmaskCompression && eqaaFragments == other.eqaaFragments &&
             surfaceAddress == other.surfaceAddress && surfaceExtent.width == other.surfaceExtent.width &&
             surfaceExtent.height == other.surfaceExtent.height && mipCount == other.mipCount && mip == other.mip && mipTail == other.mipTail &&
             clearWords == other.clearWords && slot == other.slot && depth == other.depth && depthSlice == other.depthSlice &&
@@ -210,6 +211,7 @@ struct State {
     bool perSampleShading = false;
     bool mergedCoverage = false;
     bool truncatedCoverage = false;
+    bool leadingSamples = false;
     VkConservativeRasterizationModeEXT conservativeRasterization = VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
     VkRect2D scissor;
     VkCullModeFlags cullMode;
@@ -265,7 +267,8 @@ bool ReordersSamples(const SampleOrder& order);
 std::uint32_t InvertSampleOrder(std::uint32_t order);
 std::uint32_t HostSampleBits(std::uint32_t guestBits, std::uint32_t order);
 bool SampleMaskFollowsOrder(const State& state, const SampleOrder& order);
-std::array<std::uint16_t, 4> QuadSampleMasks(const State& state, const SampleOrder& order);
+bool SampleMaskInShader(const State& state, const SampleOrder& order, bool staticMaskStopsShading);
+std::array<std::uint16_t, 4> QuadSampleMasks(const State& state, const SampleOrder& order, bool staticMaskStopsShading = true);
 std::array<std::uint8_t, 8> ExportMappings(const State& state);
 std::array<ShaderRecompiler::ColorExportPacking, 8> ExportPackings(const State& state);
 std::uint32_t PackedWriteMask(std::uint8_t componentMapping, std::uint32_t exportedMask);
