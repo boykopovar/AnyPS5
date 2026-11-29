@@ -4982,8 +4982,8 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
     };
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
         if (!layers[layer] || gpuWrittenAt[layer] == 0) continue;
-        GuestMemory::CollectWrittenBlocks(layerBegin(layer), static_cast<std::size_t>(layerBytes(layer)), gpuWrittenAt[layer], written, true);
         const bool held = !blockUnits && pendingSnapshotHeld[layer] && pendingSnapshot.size() == guestBytes;
+        GuestMemory::CollectWrittenBlocks(layerBegin(layer), static_cast<std::size_t>(layerBytes(layer)), gpuWrittenAt[layer], written, !held);
         for (const auto& [begin, end] : written) {
             if (!held) {
                 guard(begin, end);

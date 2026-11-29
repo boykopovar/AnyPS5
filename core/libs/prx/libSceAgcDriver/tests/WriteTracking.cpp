@@ -1124,12 +1124,49 @@ void CheckRewatchIsNotListedAsAStore() {
     Require(written.size() == 2 && written[0] == std::pair(import + 4096, import + 8192) && written[1] == watchedStore[0], "a CPU store after the rewatch was not listed");
 }
 
+void CheckRewatchesOfOneBlockAreNotListed() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    const auto since = CollectWrittenBlocks(import, Block, std::numeric_limits<std::uint64_t>::max(), written);
+    UnwatchImport(import, 4096);
+    UnwatchImport(import + 8192, 4096);
+    Rewatch(PageSpan(import, 4096));
+    Rewatch(PageSpan(import + 8192, 4096));
+    CollectWrittenBlocks(import, Block, since, written, true);
+    Require(written.empty(), "two rewatches of one block were listed as CPU stores");
+    *reinterpret_cast<volatile std::uint8_t*>(import) = 0x22;
+    CollectWrittenBlocks(import, Block, since, written, true);
+    Require(written.size() == 1 && written[0] == std::pair(import, import + 4096), "a CPU store after two rewatches of its block was not listed alone");
+}
+
+void CheckRewatchBeforeSecondUnwatchIsNotListed() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    const auto since = CollectWrittenBlocks(import, Block, std::numeric_limits<std::uint64_t>::max(), written);
+    UnwatchImport(import, 4096);
+    Rewatch(PageSpan(import, 4096));
+    UnwatchImport(import, 4096);
+    CollectWrittenBlocks(import, Block, since, written, true);
+    Require(written.empty(), "a rewatch before a second unwatch was listed as a CPU store");
+}
+
 void CheckRewatchImportPages() {
     CheckRewatchWholeBlockImport();
     CheckRewatchImportTail();
     CheckRewatchUnalignedImport();
     CheckRewatchImportBesideUnwatchedImport();
     CheckRewatchIsNotListedAsAStore();
+    std::string failures;
+    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsNotListed}) {
+        try {
+            check();
+        } catch (const std::exception& error) {
+            failures += std::string(failures.empty() ? "" : "; ") + error.what();
+        }
+    }
+    Require(failures.empty(), failures);
 }
 
 void CheckRewatchedDirectMemoryComparedWhenShared() {
