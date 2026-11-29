@@ -32,6 +32,10 @@ static constexpr std::size_t VectorReferenceCountOffset = 0x30;
 static constexpr std::size_t StringVectorReferenceCountOffset = 0x38;
 static constexpr std::size_t ScalarVectorReferenceCountOffset = 0x20;
 
+struct VectorHandleStorage {
+    alignas(8) unsigned char bytes[0x48 + 0x10] {};
+};
+
 struct DestroyCase {
     Destroy destroy;
     std::size_t referenceCountOffset;
@@ -276,7 +280,8 @@ static void TestMatchTeamVectorSize() {
     deleterCalls = 0;
     deletedObject = nullptr;
 
-    IntrusivePtr vector;
+    VectorHandleStorage vectorStorage;
+    IntrusivePtr& vector = *reinterpret_cast<IntrusivePtr*>(vectorStorage.bytes);
     _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V116RequestMatchTeamEEEEC1EPNS2_10LibContextE(&vector, context.value());
     Require(_ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V116RequestMatchTeamEEEE4sizeEv(&vector) == 0);
 
@@ -302,7 +307,8 @@ static void TestVectorPushBackReleasesElements() {
     deleterCalls = 0;
     deletedObject = nullptr;
 
-    IntrusivePtr vector;
+    VectorHandleStorage vectorStorage;
+    IntrusivePtr& vector = *reinterpret_cast<IntrusivePtr*>(vectorStorage.bytes);
     _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEEC1EPNS2_10LibContextE(&vector, context.value());
 
     Require(vector.object == nullptr);
@@ -358,7 +364,8 @@ static void TestVectorCopyFromSelfPreservesElements() {
     IntrusivePtr source{sourceBody, RecordDelete, &context};
 
     NpCppWebApiTest::LibContext ownerContext;
-    IntrusivePtr vector;
+    VectorHandleStorage vectorStorage;
+    IntrusivePtr& vector = *reinterpret_cast<IntrusivePtr*>(vectorStorage.bytes);
     _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V127ResponsePlayerSessionPlayerEEEEC1EPNS2_10LibContextE(&vector, ownerContext.value());
     Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V127ResponsePlayerSessionPlayerEEEE8copyFromERKS9_(&vector, &source) == 0);
     Require(_ZNK3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V127ResponsePlayerSessionPlayerEEEE4sizeEv(&vector) == 2);
@@ -455,7 +462,8 @@ static void TestAdoptedStringVectorCountsReferences() {
     deleterCalls = 0;
     deletedObject = nullptr;
 
-    IntrusivePtr vector;
+    VectorHandleStorage vectorStorage;
+    IntrusivePtr& vector = *reinterpret_cast<IntrusivePtr*>(vectorStorage.bytes);
     _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEEC1EPS6_PFvS8_EPNS2_10LibContextE(&vector, body, RecordDelete, &context);
 
     Require(vector.object == body);
@@ -512,7 +520,8 @@ static void TestScalarVectorAssignment() {
 static void TestVectorFunctionsAcceptTheHandleObject() {
     NpCppWebApiTest::LibContext context;
 
-    IntrusivePtr vector;
+    VectorHandleStorage vectorStorage;
+    IntrusivePtr& vector = *reinterpret_cast<IntrusivePtr*>(vectorStorage.bytes);
     _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_7Matches2V116RequestMatchTeamEEEEC1EPNS2_10LibContextE(&vector, context.value());
     unsigned char object[ObjectSize];
     std::memset(object, 0x5a, sizeof(object));
@@ -565,7 +574,8 @@ static void TestVectorAliasedGrowth() {
         WriteCount(object, 0, 1);
         deleterCalls = 0;
         deletedObject = nullptr;
-        IntrusivePtr vector{};
+        VectorHandleStorage vectorStorage;
+        IntrusivePtr& vector = *reinterpret_cast<IntrusivePtr*>(vectorStorage.bytes);
         _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEEC1EPNS2_10LibContextE(&vector, context.value());
         IntrusivePtr owner{object, RecordDelete, context.value()};
         for (unsigned index = 0; index < 4; ++index)
@@ -738,7 +748,8 @@ static void TestObjectsOutlivingContext() {
     auto* body = static_cast<unsigned char*>(NpCppWebApiContextAllocate(&context, ObjectSize));
     Require(body != nullptr);
     std::memset(body, 0, ObjectSize);
-    IntrusivePtr vectorPointer;
+    VectorHandleStorage vectorPointerStorage;
+    IntrusivePtr& vectorPointer = *reinterpret_cast<IntrusivePtr*>(vectorPointerStorage.bytes);
     _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEEC1EPS6_PNS2_10LibContextE(&vectorPointer, body, &context);
 
     Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
@@ -813,7 +824,8 @@ static void TestStringSetContextMigratesBuffer() {
 static void TestVectorReserveUsesContext() {
     NpCppWebApiTest::LibContext context;
     const auto baseline = MspaceStats(context);
-    IntrusivePtr vector {};
+    VectorHandleStorage vectorStorage;
+    IntrusivePtr& vector = *reinterpret_cast<IntrusivePtr*>(vectorStorage.bytes);
     _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&vector, context.value());
     CommonString element {};
     _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&element, context.value());
@@ -830,13 +842,15 @@ static void TestVectorReserveUsesContext() {
 
 static void TestVectorCopyFromKeepsHostStorage() {
     NpCppWebApiTest::LibContext source;
-    IntrusivePtr target {};
+    VectorHandleStorage targetStorage;
+    IntrusivePtr& target = *reinterpret_cast<IntrusivePtr*>(targetStorage.bytes);
     _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&target, nullptr);
     CommonString host {};
     _ZN3sce2Np9CppWebApi6Common6StringC1Ev(&host);
     Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&host, "host") == 0);
     Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8pushBackERKS4_(&target, &host) == 0);
-    IntrusivePtr from {};
+    VectorHandleStorage fromStorage;
+    IntrusivePtr& from = *reinterpret_cast<IntrusivePtr*>(fromStorage.bytes);
     _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&from, source.value());
     CommonString remote {};
     _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&remote, source.value());
@@ -858,14 +872,16 @@ static void TestVectorCopyFromKeepsHostStorage() {
 static void TestTaggedStringVectorRelease() {
     NpCppWebApiTest::LibContext context;
     const auto baseline = MspaceStats(context);
-    IntrusivePtr vector {};
+    VectorHandleStorage vectorStorage;
+    IntrusivePtr& vector = *reinterpret_cast<IntrusivePtr*>(vectorStorage.bytes);
     _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&vector, context.value());
     CommonString element {};
     _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&element, context.value());
     Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&element, "tag") == 0);
     Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8pushBackERKS4_(&vector, &element) == 0);
     void* taggedBody = vector.object;
-    IntrusivePtr wrapper {};
+    VectorHandleStorage wrapperStorage;
+    IntrusivePtr& wrapper = *reinterpret_cast<IntrusivePtr*>(wrapperStorage.bytes);
     _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEEC1EPS6_PNS2_10LibContextE(&wrapper, taggedBody, context.value());
     _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEED1Ev(&vector);
     Require(wrapper.object == taggedBody);
@@ -958,7 +974,8 @@ static void TestUserProfileBoolAndSize() {
 
     // a body created by pushBack is host-side, so size reads it
     NpCppWebApiTest::LibContext context;
-    IntrusivePtr vector;
+    VectorHandleStorage vectorStorage;
+    IntrusivePtr& vector = *reinterpret_cast<IntrusivePtr*>(vectorStorage.bytes);
     _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEEC1EPNS2_10LibContextE(&vector, context.value());
     const IntrusivePtr element{nullptr, nullptr, context.value()};
     Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEE8pushBackERKS8_(&vector, &element) == 0);
@@ -1052,7 +1069,8 @@ static void TestResidualAccessors() {
     std::memset(element, 0x5a, sizeof(element));
     WriteCount(element, 0, 1);
     NpCppWebApiTest::LibContext vectorContext;
-    IntrusivePtr vector{};
+    VectorHandleStorage vectorStorage;
+    IntrusivePtr& vector = *reinterpret_cast<IntrusivePtr*>(vectorStorage.bytes);
     _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEEC1EPNS2_10LibContextE(&vector, vectorContext.value());
     IntrusivePtr owner{element, RecordDelete, &context};
     for (unsigned index = 0; index < 3; ++index)

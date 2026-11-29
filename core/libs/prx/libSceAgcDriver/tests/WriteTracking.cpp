@@ -230,6 +230,43 @@ void CheckStoredOverUsesPageEvidence() {
     Require(!StoredOver(base + Page, Page, before), "a page-local CPU write made an untouched page in the same block count as stored over");
 }
 
+#ifdef _WIN32
+std::atomic<int> storeWalks{0};
+std::atomic<std::uint8_t*> storeWalkWrite{nullptr};
+
+void WriteInSecondWalk(int point) {
+    if (point == 1 && storeWalks.fetch_add(1) == 1) *storeWalkWrite.load() = 0x7e;
+}
+
+void CheckStoredOverSeesWriteBesideDriverStore() {
+    constexpr std::size_t Page = 4096;
+    auto* memory = static_cast<std::uint8_t*>(AllocateWatched(Block));
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    std::memset(memory, 0x11, Block);
+    const auto before = CollectWrites(base, Block);
+    Require(before != 0, "the stored-over beside-store fixture was not collected");
+
+    const std::vector<std::byte> original(3 * Page, std::byte{0x11});
+    auto current = original;
+    current[0x10] = std::byte{0x5a};
+    storeWalks = 0;
+    storeWalkWrite = memory + 2 * Page + 0x20;
+    struct ResetHook {
+        ~ResetHook() { SetObservationHookForTest(nullptr); }
+    } reset;
+    SetObservationHookForTest(&WriteInSecondWalk);
+    WriteChanged(base, current, original);
+    SetObservationHookForTest(nullptr);
+    Require(storeWalks.load() == 2 && memory[2 * Page + 0x20] == 0x7e && memory[0x10] == 0x5a, "the write-back and the write during it did not both happen");
+
+    Require(StoredOver(base, Page, before), "a driver store was not reported as stored over");
+    Require(StoredOver(base + 2 * Page, Page, before), "a CPU write made during a driver store, in a page the store did not change, was not reported as stored over");
+    Require(!UnchangedSince(base + 2 * Page, Page, before), "a CPU write made during a driver store, in a page the store did not change, reads as unchanged");
+    Require(!UnchangedSinceLastCollect(base + 2 * Page, Page, before), "a CPU write made during a driver store, in a page the store did not change, reads as unchanged since the last collect");
+    Require(!StoredOver(base + Page, Page, before), "a page neither the store nor the write touched was reported as stored over");
+}
+#endif
+
 void CheckRepeatedNeighbourStores() {
     void* memory = AllocateWatched(3 * Block);
     const auto base = reinterpret_cast<std::uint64_t>(memory);
@@ -1069,11 +1106,81 @@ void CheckRewatchImportBesideUnwatchedImport() {
     Require(Watched(import, bytes + otherBytes), "rewatching the second import did not return both to the write watch");
 }
 
+void CheckRewatchIsNotListedAsAStore() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    const auto since = CollectWrittenBlocks(import, Block, std::numeric_limits<std::uint64_t>::max(), written);
+    UnwatchImport(import, Block / 2);
+    *reinterpret_cast<volatile std::uint8_t*>(import + Block - 1) = 0x22;
+    Rewatch(PageSpan(import, Block / 2));
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> watchedStore{{import + Block - 4096, import + Block}};
+    CollectWrittenBlocks(import, Block, since, written, true);
+    Require(written == watchedStore, "only the page stored to while watched was expected beside a rewatch");
+    CollectWrittenBlocks(import, Block, since, written);
+    Require(written.size() == 2 && written[0] == std::pair(import, import + Block / 2) && written[1] == watchedStore[0], "a caller that keeps rewatched pages did not get them");
+    *reinterpret_cast<volatile std::uint8_t*>(import + 4096) = 0x33;
+    CollectWrittenBlocks(import, Block, since, written, true);
+    Require(written.size() == 2 && written[0] == std::pair(import + 4096, import + 8192) && written[1] == watchedStore[0], "a CPU store after the rewatch was not listed");
+}
+
+void CheckRewatchesOfOneBlockAreNotListed() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    const auto since = CollectWrittenBlocks(import, Block, std::numeric_limits<std::uint64_t>::max(), written);
+    UnwatchImport(import, 4096);
+    UnwatchImport(import + 8192, 4096);
+    Rewatch(PageSpan(import, 4096));
+    Rewatch(PageSpan(import + 8192, 4096));
+    CollectWrittenBlocks(import, Block, since, written, true);
+    Require(written.empty(), "two rewatches of one block were listed as CPU stores");
+    *reinterpret_cast<volatile std::uint8_t*>(import) = 0x22;
+    CollectWrittenBlocks(import, Block, since, written, true);
+    Require(written.size() == 1 && written[0] == std::pair(import, import + 4096), "a CPU store after two rewatches of its block was not listed alone");
+}
+
+void CheckRewatchBeforeSecondUnwatchIsListed() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    const auto since = CollectWrittenBlocks(import, Block, std::numeric_limits<std::uint64_t>::max(), written);
+    UnwatchImport(import, 4096);
+    Rewatch(PageSpan(import, 4096));
+    UnwatchImport(import, 4096);
+    CollectWrittenBlocks(import, Block, since, written, true);
+    Require(written.size() == 1 && written[0] == std::pair(import, import + 4096), "a rewatch before a second unwatch was not listed as a CPU store");
+}
+
+void CheckUnwatchKeepsRewatchOfOtherPages() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    const auto since = CollectWrittenBlocks(import, Block, std::numeric_limits<std::uint64_t>::max(), written);
+    UnwatchImport(import, 4096);
+    UnwatchImport(import + 8192, 4096);
+    Rewatch(PageSpan(import, 4096));
+    Rewatch(PageSpan(import + 8192, 4096));
+    UnwatchImport(import, 4096);
+    CollectWrittenBlocks(import, Block, since, written, true);
+    Require(written.size() == 1 && written[0] == std::pair(import, import + 4096), "a rewatched page was listed as a CPU store after another page of its block left the watch");
+}
+
 void CheckRewatchImportPages() {
     CheckRewatchWholeBlockImport();
     CheckRewatchImportTail();
     CheckRewatchUnalignedImport();
     CheckRewatchImportBesideUnwatchedImport();
+    CheckRewatchIsNotListedAsAStore();
+    std::string failures;
+    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages}) {
+        try {
+            check();
+        } catch (const std::exception& error) {
+            failures += std::string(failures.empty() ? "" : "; ") + error.what();
+        }
+    }
+    Require(failures.empty(), failures);
 }
 
 void CheckRewatchedDirectMemoryComparedWhenShared() {
@@ -2918,6 +3025,9 @@ int main(int argc, char** argv) {
         CheckSharedBlock();
         CheckStoredOverUsesPageEvidence();
         CheckDriverStoredOver();
+#ifdef _WIN32
+        CheckStoredOverSeesWriteBesideDriverStore();
+#endif
         CheckRepeatedNeighbourStores();
         CheckStoredAllSince();
         CheckSharedBlockProofs();
