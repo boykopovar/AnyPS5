@@ -42,6 +42,8 @@
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <charconv>
+#include <filesystem>
 #include <optional>
 #include <cstdio>
 #include <cstdlib>
@@ -3155,6 +3157,12 @@ bool ParallelAtlasEnabled() {
     return enabled;
 }
 
+struct TargetBinding;
+void capturePostDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw,
+                     std::span<const CompiledShader> shaders, const DrawTraceContext* trace,
+                     std::span<const std::shared_ptr<StorageTexture>> targets,
+                     std::span<const TargetBinding> bindings = {});
+
 void recordDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, DrawInputs& inputs, BorrowedDraw& record, DrawOutcome& outcome, DrawTimer& timer, double& ownWaitedMs, const DrawTraceContext* trace = nullptr) {
     std::uint32_t subdraw = 0;
     auto* recorder = record.recorder;
@@ -3471,6 +3479,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         if (timer.profile) ownWaitedMs += Recorder::ThreadWaitedMs() - ownBefore;
         timer.phase(PhaseSync);
     }
+    capturePostDraw(context, state, draw, shaders, trace, record.targets);
 }
 
 // The state with the outputs the pixel shader lacks masked: Vulkan leaves attachments a pixel
@@ -3547,6 +3556,106 @@ struct TargetBinding {
     VkImageView stagedTarget = VK_NULL_HANDLE;
     std::unique_ptr<Buffer> dump;
 };
+
+const std::string& postDrawArm() {
+    static const std::string path = [] {
+        const char* value = std::getenv("APS5_POST_DRAW_ARM");
+        return value ? std::string(value) : std::string{};
+    }();
+    return path;
+}
+
+void capturePostDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw,
+                     std::span<const CompiledShader> shaders, const DrawTraceContext* trace,
+                     std::span<const std::shared_ptr<StorageTexture>> targets,
+                     std::span<const TargetBinding> bindings) {
+    const auto& arm = postDrawArm();
+    if (arm.empty() || targets.empty()) return;
+    static const unsigned budget = [] {
+        unsigned count = 0;
+        const char* value = std::getenv("APS5_POST_DRAW_COUNT");
+        if (!value) return 1u;
+        const auto end = value + std::strlen(value);
+        const auto parsed = std::from_chars(value, end, count);
+        return parsed.ec == std::errc{} && parsed.ptr == end && count <= 32 ? count : 0u;
+    }();
+    static std::atomic<unsigned> taken{0};
+    unsigned index = taken.load(std::memory_order_relaxed);
+    if (index >= budget) return;
+    if (index == 0) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(arm, error)) return;
+    }
+    do {
+        if (index >= budget) return;
+    } while (!taken.compare_exchange_weak(index, index + 1, std::memory_order_relaxed));
+    const auto filename = arm + ".draw-" + std::to_string(index + 1) + ".txt";
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> output(std::fopen(filename.c_str(), "wx"), std::fclose);
+    if (!output) {
+        std::fprintf(stderr, "[post-draw] could not create %s\n", filename.c_str());
+        return;
+    }
+    auto* file = output.get();
+    const DrawTraceContext identity = trace ? *trace : DrawTraceContext{};
+    std::fprintf(file, "draw=%u submission=%llu queue=%u offset=%zu token=%llu indices=%u instances=%u indirect=%d\n",
+                 index + 1, static_cast<unsigned long long>(identity.submission), identity.queue, identity.offset, static_cast<unsigned long long>(identity.token),
+                 draw.indexCount, draw.instanceCount, int(draw.indirect.has_value()));
+    for (const auto& shader : shaders)
+        if (shader.program) std::fprintf(file, "stage=%u variant=%llx\n", unsigned(shader.stage), static_cast<unsigned long long>(shader.program->variantId));
+    bool synced = false;
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        const auto& color = state.colors[i];
+        const auto& texture = targets[i];
+        std::fprintf(file, "slot=%u address=%llx extent=%ux%u format=%u mip=%u layer=%u z=%u samples=%u mapping=%u\n",
+                     color.slot, static_cast<unsigned long long>(color.address), color.extent.width, color.extent.height, unsigned(color.format),
+                     color.mip, color.arraySlice, color.depthSlice, color.samples, unsigned(color.componentMapping));
+        const auto* temporary = bindings.empty() ? nullptr : bindings[i].target.get();
+        if ((!texture && !temporary) || color.samples != 1 || (texture && IsBlockCompressed(texture->Descriptor().format))) {
+            std::fputs("unavailable: requires a readable uncompressed single-sample target\n", file);
+            continue;
+        }
+        if (!synced && context.recorder) context.recorder->Sync();
+        synced = true;
+        constexpr unsigned grid = 16, stride = 16;
+        std::array<VkBufferImageCopy, grid * grid> regions{};
+        const auto width = std::min(grid, color.extent.width);
+        const auto height = std::min(grid, color.extent.height);
+        if (!width || !height) continue;
+        const bool volume = texture && texture->Descriptor().dimension == TextureDimension::k3D;
+        const auto layer = texture && !volume ? texture->Descriptor().baseArray + color.arraySlice : 0u;
+        for (unsigned y = 0; y < height; ++y) {
+            for (unsigned x = 0; x < width; ++x) {
+                auto& region = regions[y * width + x];
+                region.bufferOffset = (y * width + x) * stride;
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, texture ? color.mip : 0u, layer, 1};
+                region.imageOffset = {int((2ull * x + 1) * color.extent.width / (2 * width)),
+                                      int((2ull * y + 1) * color.extent.height / (2 * height)), volume ? int(color.depthSlice) : 0};
+                region.imageExtent = {1, 1, 1};
+            }
+        }
+        Buffer host(context, width * height * stride, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        std::ranges::fill(host.Bytes(), std::byte{});
+        CommandBatch batch(context);
+        const auto commands = batch.Handle();
+        memoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        context.Resolved(&DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(
+            commands, texture ? texture->Image() : temporary->Image(),
+            texture ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, host.Handle(), width * height, regions.data());
+        memoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                      VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        batch.SubmitAndWait();
+        std::fprintf(file, "storageFormat=%u grid=%ux%u raw little-endian texels padded to 16 bytes\n",
+                     unsigned(texture ? texture->ImageFormat() : color.format), width, height);
+        for (unsigned y = 0; y < height; ++y) {
+            for (unsigned x = 0; x < width; ++x) {
+                for (unsigned b = 0; b < stride; ++b)
+                    std::fprintf(file, "%02x", unsigned(host.Bytes()[(y * width + x) * stride + b]));
+                std::fputc(x + 1 == width ? '\n' : ' ', file);
+            }
+        }
+    }
+}
 
 struct PreparedDraw {
     explicit PreparedDraw(bool profile) : timer(profile) {}
@@ -5108,6 +5217,7 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
             if (profile) ownWaitedMs += Recorder::ThreadWaitedMs() - ownBefore;
             timer.phase(PhaseSync);
         }
+        capturePostDraw(context, state, draw, shaders, prepared.trace, owners, targets);
         report(outcome.waited ? (outcome.reason == SyncLease ? " recorded then waited (lease)" : " recorded then waited (copied writes)") : completion ? " recorded with completion" : " recorded");
         return;
     }
@@ -5181,6 +5291,7 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
     } else {
         report(" synchronous");
     }
+    capturePostDraw(context, state, draw, shaders, prepared.trace, owners, targets);
     APS5_LOG_CHARS_OUT_DEBUG("Draw finished");
 }
 
