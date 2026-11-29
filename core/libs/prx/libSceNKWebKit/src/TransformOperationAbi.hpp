@@ -27,6 +27,7 @@
  * Derived from Source/WebCore/platform/graphics/transforms/ScaleTransformOperation.h@c55364d53f971f63a709976f168d932d558b8909
  * Derived from Source/WebCore/platform/graphics/transforms/SkewTransformOperation.h@c55364d53f971f63a709976f168d932d558b8909
  * Derived from Source/WebCore/platform/graphics/transforms/MatrixTransformOperation.h@c55364d53f971f63a709976f168d932d558b8909
+ * Pinned upstream commit: https://github.com/WebKit/WebKit/tree/c55364d53f971f63a709976f168d932d558b8909
  */
 
 #pragma once
