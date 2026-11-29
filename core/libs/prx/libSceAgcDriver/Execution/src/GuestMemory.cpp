@@ -1705,6 +1705,15 @@ struct WriteTracker {
         }
     }
 
+    void forgetRewatchedPages(std::uint64_t block, std::uint64_t begin, std::uint64_t end) {
+        const auto found = rewatchPages.find(block);
+        if (found == rewatchPages.end()) return;
+        auto& pages = found->second.pages;
+        const auto blockStart = blockBegin(block);
+        for (auto page = (std::max(begin, blockStart) - blockStart) / WritePageBytes; page < pages.size() && blockStart + page * WritePageBytes < end; ++page) pages[page] = 0;
+        if (std::ranges::all_of(pages, [](std::uint64_t stamp) { return stamp == 0; })) rewatchPages.erase(found);
+    }
+
     bool blockPartWatched(std::uint64_t first, std::uint64_t stop) const {
 #ifdef _WIN32
         for (auto page = first; page < stop; page = (page / WritePageBytes + 1) * WritePageBytes) {
@@ -2823,7 +2832,7 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
     if (bytes != 0 && (!tracker.rewatchStamps.empty() || !tracker.rewatchPages.empty())) {
         for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
             tracker.rewatchStamps.erase(block);
-            tracker.rewatchPages.erase(block);
+            tracker.forgetRewatchedPages(block, address, address + bytes);
         }
     }
 #else
