@@ -1002,7 +1002,12 @@ public:
     static std::uint64_t OwnedDrawUnbound();
 
     static void Transferred(TransferReason reason, std::uint64_t bytes) {
+#ifdef _WIN32
         if (bytes != 0 && Recording()) AddTransferred(reason, bytes);
+#else
+        static_cast<void>(reason);
+        static_cast<void>(bytes);
+#endif
     }
 
     static TransferBytes TransferredBytes();
