@@ -327,6 +327,13 @@ void vertexPointListTests() {
         if (sprite == 1u << 17u) {
             const auto state = AgcDriver::Graphics::DecodeState(queue);
             Require(state.vertexPoints && state.pointSpriteControl == 0x486au, "PT_SPRITE_TEX did not keep the SPI_INTERP_CONTROL_0 point sprite fields");
+            std::vector<AgcDriver::Graphics::RegisterRead> reads;
+            {
+                const AgcDriver::Graphics::RegisterReadLogScope logScope(&reads);
+                static_cast<void>(AgcDriver::Graphics::DecodeState(queue));
+            }
+            Require(std::ranges::any_of(reads, [](const auto& read) { return read.bank == AgcDriver::Graphics::RegisterBank::Context && read.offset == 0x1b5u; }), "the point sprite decode did not record its SPI_INTERP_CONTROL_0 read");
+            for (const auto read : reads) Require(AgcDriver::Graphics::DrawKeyCovers(read), "DrawKeyRegisters lacks a register the point sprite decode reads: " + std::to_string(read.offset));
             queue.context[0x192] = 0;
             Require(AgcDriver::Graphics::DecodeState(queue).pointSpriteControl == 0u, "point sprite fields were kept without a PT_SPRITE_TEX input");
             queue.context[0x192] = sprite;
