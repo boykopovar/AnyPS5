@@ -41,8 +41,10 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/statvfs.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "prx/libc/include/General.hpp"
 #elif defined(__APPLE__)
 #include <unistd.h>
 #endif
@@ -3677,6 +3679,25 @@ static void CheckFlexibleMemorySharedBacking() {
     Require(!GuestArena::GuestArenaSharedBacking_nid_postfix(address + page * 2, page, &file, &offset) && file == -1);
 }
 
+static void CheckHostMappingInForkedChild() {
+    constexpr std::size_t page = 0x4000;
+    void* inherited = ::mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(inherited != MAP_FAILED);
+    Require(GuestWritable_nid_no_patch(inherited, page));
+    const pid_t child = fork();
+    Require(child >= 0);
+    if (child == 0) {
+        void* own = ::mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        const bool seen = own != MAP_FAILED && GuestWritable_nid_no_patch(own, page);
+        const bool dropped = ::munmap(inherited, page) == 0 && !GuestWritable_nid_no_patch(inherited, page);
+        _exit(seen && dropped ? 0 : 1);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    Require(GuestWritable_nid_no_patch(inherited, page));
+    Require(::munmap(inherited, page) == 0);
+}
+
 static void CheckFlexibleMemoryFallbacks() {
     constexpr std::size_t page = 0x4000;
     void* mapped = nullptr;
@@ -4997,6 +5018,7 @@ int main(int argc, char** argv) {
     CheckDirectMemoryBackingNeedsNoFilesystem();
     CheckDirectMemorySharedBackingRuns();
     CheckFlexibleMemorySharedBacking();
+    CheckHostMappingInForkedChild();
     CheckFlexibleMemoryFallbacks();
     CheckDirectMemorySharedBacking();
     CheckVirtualQueryFindsNeighbours();

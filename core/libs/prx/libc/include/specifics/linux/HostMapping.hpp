@@ -62,28 +62,34 @@ struct Mapping {
 };
 
 inline int MapsFd() {
-    static std::atomic<int> cached{-1};
-    int fd = cached.load(std::memory_order_acquire);
-    if (fd >= 0) return fd;
-    const int opened = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    if (opened < 0) return -1;
-    if (cached.compare_exchange_strong(fd, opened, std::memory_order_acq_rel, std::memory_order_acquire)) return opened;
-    close(opened);
-    return fd;
+    static std::atomic<std::uint64_t> held{0};
+    const auto self = static_cast<std::uint32_t>(getpid());
+    auto current = held.load(std::memory_order_acquire);
+    while (static_cast<std::uint32_t>(current >> 32) != self) {
+        const int opened = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+        if (opened < 0) return -1;
+        const auto mine = (std::uint64_t{self} << 32) | static_cast<std::uint32_t>(opened);
+        if (held.compare_exchange_strong(current, mine, std::memory_order_acq_rel, std::memory_order_acquire)) return opened;
+        close(opened);
+    }
+    return static_cast<int>(static_cast<std::uint32_t>(current));
 }
 
-inline int QueryFd() {
-    static const int fd = [] {
-        if (std::getenv("APS5_NO_PROCMAP_QUERY") != nullptr) return -1;
-        const int opened = MapsFd();
-        if (opened < 0) return -1;
+inline bool QueryAvailable() {
+    static const bool available = [] {
+        if (std::getenv("APS5_NO_PROCMAP_QUERY") != nullptr) return false;
+        const int fd = MapsFd();
+        if (fd < 0) return false;
         procmap_query probe{};
         probe.size = sizeof(probe);
         probe.query_flags = PROCMAP_QUERY_COVERING_OR_NEXT_VMA;
-        if (ioctl(opened, PROCMAP_QUERY, &probe) == 0 || errno == ENOENT) return opened;
-        return -1;
+        return ioctl(fd, PROCMAP_QUERY, &probe) == 0 || errno == ENOENT;
     }();
-    return fd;
+    return available;
+}
+
+inline int QueryFd() {
+    return QueryAvailable() ? MapsFd() : -1;
 }
 
 inline std::mutex& ScanLock() {
