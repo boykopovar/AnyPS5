@@ -293,6 +293,9 @@ int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArg
         if (args->memory_size < std::numeric_limits<FT_Long>::min() || args->memory_size > std::numeric_limits<FT_Long>::max()) {
             throw std::runtime_error("FT_Open_Face: a font buffer size outside the host FT_Long range is not implemented");
         }
+        if (!args->memory_base && args->memory_size != 0) {
+            throw std::runtime_error("FT_Open_Face: a memory source with a null base and a nonzero size is not implemented");
+        }
         native.flags = FT_OPEN_MEMORY;
         native.memory_base = args->memory_base;
         native.memory_size = static_cast<FT_Long>(args->memory_size);
@@ -355,6 +358,9 @@ int APS5_VABI FreeTypeAttachStream_nid_no_patch(GuestFaceRec* face, const GuestO
     if (mode == FT_OPEN_MEMORY) {
         if (args.memory_size < std::numeric_limits<FT_Long>::min() || args.memory_size > std::numeric_limits<FT_Long>::max()) {
             NotImplemented_nid_no_patch("FT_Attach_Stream");
+        }
+        if (!args.memory_base && args.memory_size != 0) {
+            throw std::runtime_error("FT_Attach_Stream: a memory source with a null base and a nonzero size is not implemented");
         }
         native.flags = FT_OPEN_MEMORY;
         native.memory_base = args.memory_base;
