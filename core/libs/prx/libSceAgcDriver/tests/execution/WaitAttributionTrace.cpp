@@ -1,5 +1,6 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
@@ -25,6 +26,17 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static std::uint64_t AwaitedAddress(std::uint32_t queue) {
+        const auto index = queue == 0 ? 0 : queue - 0x20 + 1;
+        return Driver::Get().awaitedSlots[index].address.load(std::memory_order_acquire);
+    }
+};
+
+}
 
 namespace {
 
@@ -137,6 +149,15 @@ void AwaitValue(volatile std::uint32_t& target, std::uint32_t value, const char*
     }
 }
 
+void AwaitMemoryWait(std::uint32_t queue, const volatile void* target, const char* what) {
+    const auto address = reinterpret_cast<std::uint64_t>(target);
+    const auto start = std::chrono::steady_clock::now();
+    while (AgcDriver::DriverDetail::DriverTestAccess::AwaitedAddress(queue) != address) {
+        Require(std::chrono::steady_clock::now() - start < std::chrono::seconds(10), std::string(what) + " did not start");
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+}
+
 template <typename Matches>
 std::uint64_t Totals(std::string_view thread, Matches matches) {
     for (std::uint32_t tries = 0; tries < 1000; ++tries) {
@@ -203,7 +224,7 @@ void DispatchDrainAttempt(Slot& slot, std::uint32_t attempt) {
     WriteData(graphics, &slot.graphicsDone, 2000 + attempt);
     SubmitGraphics(graphics);
     const auto submitted = std::chrono::steady_clock::now();
-    while (pipeline.DrainWaits() == waitsBefore && std::chrono::steady_clock::now() - submitted < std::chrono::seconds(1)) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    while (pipeline.DrainWaits() == waitsBefore && pipeline.Outstanding() < 2 && std::chrono::steady_clock::now() - submitted < std::chrono::seconds(10)) std::this_thread::sleep_for(std::chrono::microseconds(100));
     const bool waited = pipeline.DrainWaits() != waitsBefore;
     const auto queuedBehind = pipeline.Outstanding();
     release.store(true, std::memory_order_release);
@@ -267,7 +288,7 @@ void CpuStoreAttempt(Slot& slot, std::uint32_t attempt) {
     WaitEqual(graphics, &slot.flag, attempt + 1);
     WriteData(graphics, &slot.graphicsDone, 1000 + attempt);
     SubmitGraphics(graphics);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    AwaitMemoryWait(0, &slot.flag, "the queue 0 CPU-store wait");
     slot.flag = attempt + 1;
     AwaitValue(slot.graphicsDone, 1000 + attempt, "the queue 0 submission waiting on a CPU flag");
     AgcDriverWaitIdle_nid_postfix();
