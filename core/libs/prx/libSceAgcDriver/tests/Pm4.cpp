@@ -1009,6 +1009,29 @@ void testWrittenLabelPolledAcrossThreads() {
     check(seen == 7, "a label written by WRITE_DATA was seen before the data written ahead of it");
 }
 
+template <std::size_t Width>
+void testLabelWrittenWithAlignmentOne() {
+    struct alignas(8) Shared {
+        std::array<std::uint32_t, 6> payload{};
+        std::uint64_t label = 0;
+        std::uint64_t tail = 0;
+    };
+    static Shared shared;
+    const auto label = reinterpret_cast<std::uint64_t>(&shared.label);
+    const std::array<std::uint64_t, 2> reset{};
+    AgcDriver::GuestMemory::Write(label, std::as_bytes(std::span(reset)), 1);
+    std::thread writer([label] {
+        const std::array<std::uint32_t, 6> payload{1, 2, 3, 4, 5, 6};
+        AgcDriver::GuestMemory::Write(reinterpret_cast<std::uint64_t>(shared.payload.data()), std::as_bytes(std::span(payload)), 1);
+        const std::uint64_t value = 1;
+        AgcDriver::GuestMemory::Write(label, std::as_bytes(std::span(&value, 1)).first(Width), 1);
+    });
+    while (AgcDriver::Pm4::LoadLabel(label, Width) != 1) std::this_thread::yield();
+    const auto seen = shared.payload;
+    writer.join();
+    check(seen == std::array<std::uint32_t, 6>{1, 2, 3, 4, 5, 6}, "a label written with alignment 1 was seen before the data written ahead of it");
+}
+
 void testConditionalValidation() {
     alignas(4) static std::uint32_t condition = 0;
     const auto valid = makePacket(0x22, {low(&condition), high(&condition), 0, 0x3fff});
@@ -3215,7 +3238,7 @@ int main(int argc, char** argv) {
         const std::pair<const char*, void (*)()> ringModes[]{
             {"ring", testSubmissionRing}, {"ring-empty", testEmptySubmissionRing}, {"ring-disabled", testDisabledSubmissionRing},
             {"ring-invalid", testInvalidSubmissionRing}, {"ring-report", testSubmissionRingFailureReport}, {"stall-watchdog", testStallWatchdog},
-            {"stall-watchdog-invalid", testInvalidStallWatchdog}, {"stall-watchdog-rewind", testStallWatchdogRewind}, {"stall-watchdog-order", testStallWatchdogOrder}, {"order-signal", testOrderHoldWake}, {"order-hold-wait-invalid", testInvalidOrderHoldWait}, {"order-hold-wait-zero", testInvalidOrderHoldWait}, {"stall-clock", testStallClock}, {"stall-prompt-invalid", testInvalidStallPrompt}, {"stall-prompt-off", testStallPromptOff}, {"stall-prompt-zero", testStallPromptOff}, {"stall-prompt-rearm", testStallPromptRearm}, {"stall-prompt-real", testStallPromptRealPath}, {"stall-prompt-reentry", testStallPromptOneAtATime}, {"stall-prompt-quit", testStallPromptQuit}, {"stall-prompt-lock", testStallPromptLock}, {"stall-prompt-lock-unavailable", testStallPromptLockUnavailable}, {"rewind-trace", testRewindTailTrace}, {"rewind-copy", testRewindControlCopy}, {"rewind-size", testRewindSize}, {"written-label-thread", testWrittenLabelPolledAcrossThreads}, {"unreadable-label-trace", testUnreadableLabelTrace}};
+            {"stall-watchdog-invalid", testInvalidStallWatchdog}, {"stall-watchdog-rewind", testStallWatchdogRewind}, {"stall-watchdog-order", testStallWatchdogOrder}, {"order-signal", testOrderHoldWake}, {"order-hold-wait-invalid", testInvalidOrderHoldWait}, {"order-hold-wait-zero", testInvalidOrderHoldWait}, {"stall-clock", testStallClock}, {"stall-prompt-invalid", testInvalidStallPrompt}, {"stall-prompt-off", testStallPromptOff}, {"stall-prompt-zero", testStallPromptOff}, {"stall-prompt-rearm", testStallPromptRearm}, {"stall-prompt-real", testStallPromptRealPath}, {"stall-prompt-reentry", testStallPromptOneAtATime}, {"stall-prompt-quit", testStallPromptQuit}, {"stall-prompt-lock", testStallPromptLock}, {"stall-prompt-lock-unavailable", testStallPromptLockUnavailable}, {"rewind-trace", testRewindTailTrace}, {"rewind-copy", testRewindControlCopy}, {"rewind-size", testRewindSize}, {"written-label-thread", testWrittenLabelPolledAcrossThreads}, {"written-label-alignment-one-dword", testLabelWrittenWithAlignmentOne<4>}, {"written-label-alignment-one-qword", testLabelWrittenWithAlignmentOne<8>}, {"unreadable-label-trace", testUnreadableLabelTrace}};
         if (argc == 2 && std::string(argv[1]) == "ring-report-heap") {
 #ifdef _WIN32
             testSubmissionRingFailureReportHeap();
