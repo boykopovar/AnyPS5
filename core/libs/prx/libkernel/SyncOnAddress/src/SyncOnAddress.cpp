@@ -1140,7 +1140,9 @@ int UmtxShm(void* address, std::uint64_t value, int& descriptor) {
         const ShmRegistration destroyed = found->second;
         g_shmRegistry.erase(found);
         g_shmDestroyed.push_back(destroyed.identity);
-        close_nid_postfix(destroyed.descriptor);
+        if (DescriptorIdentity(destroyed.descriptor) == destroyed.identity) {
+            close_nid_postfix(destroyed.descriptor);
+        }
         return 0;
     }
     return OpenShmRegistration(found->second, descriptor);

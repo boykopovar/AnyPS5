@@ -912,6 +912,24 @@ static void ShmSharesAPageBetweenDescriptorsOfOneKey() {
     for (const int descriptor : {looked, separate, recreated}) Require(close_nid_postfix(descriptor) == 0);
 }
 
+static void ShmDestroyLeavesAReusedDescriptorOpen() {
+    std::uint32_t scratchKey = 0;
+    std::uint32_t key = 0;
+    const int scratch = Shm(&scratchKey, UMTX_SHM_CREAT);
+    Require(scratch >= 0);
+    const int lowest = fcntl_nid_postfix(scratch, 0, 0);
+    Require(lowest >= 0 && close_nid_postfix(lowest) == 0);
+    const int created = Shm(&key, UMTX_SHM_CREAT);
+    Require(created >= 0 && created != lowest);
+    Require(close_nid_postfix(lowest) == 0);
+    const int reused = fcntl_nid_postfix(scratch, 0, lowest);
+    Require(reused == lowest && SameObject(reused, scratch));
+    Require(Shm(&key, UMTX_SHM_DESTROY) == 0);
+    Require(fcntl_nid_postfix(reused, 1) >= 0 && SameObject(reused, scratch));
+    Require(close_nid_postfix(reused) == 0 && close_nid_postfix(created) == 0);
+    Require(Shm(&scratchKey, UMTX_SHM_DESTROY) == 0 && close_nid_postfix(scratch) == 0);
+}
+
 static void ShmTakesExactlyOneOperation() {
     std::uint32_t key = 0;
     for (const std::uint64_t flags : {std::uint64_t{0}, std::uint64_t{0x10}, UMTX_SHM_CREAT | UMTX_SHM_LOOKUP, UMTX_SHM_LOOKUP | UMTX_SHM_DESTROY,
@@ -1139,6 +1157,7 @@ int main() {
     ConditionWaitRejectsAPriorityProtectedMutexWithoutLeakingAWaiter();
     ShmTakesExactlyOneOperation();
     ShmSharesAPageBetweenDescriptorsOfOneKey();
+    ShmDestroyLeavesAReusedDescriptorOpen();
     RobustListsRejectsAnOversizedParameterBlock();
     RobustMutexOfAnExitedOwnerIsRecoverable();
     RobustMutexWaiterGetsOwnerDeadWhenTheOwnerExits();
