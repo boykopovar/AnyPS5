@@ -238,6 +238,11 @@ bool CheckBindings(AgcDriver::VulkanDevice& device, const Block& block, bool dat
 }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    _putenv_s("APS5_RELEASE_ON_UNLOCK", "1");
+#else
+    setenv("APS5_RELEASE_ON_UNLOCK", "1", 1);
+#endif
     try {
         Block block;
         const auto device = OpenVulkanTestDevice();
