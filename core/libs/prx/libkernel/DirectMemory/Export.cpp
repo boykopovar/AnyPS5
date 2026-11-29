@@ -438,12 +438,20 @@ int APS5_VABI sceKernelMprotect(const void* addr, size_t len, int prot) {
 }
 
 int APS5_VABI sceKernelMunmap(uint64_t vaddr, size_t len) {
+ constexpr uint64_t mask = PS5_PAGE_SIZE - 1;
+ if (len == 0) return SCE_KERNEL_ERROR_EINVAL;
+ const auto offset = vaddr & mask;
+ vaddr -= offset;
+ len = (len + offset + mask) & ~mask;
+ const auto end = vaddr + len;
+ if (end < vaddr || vaddr < PS5_PAGE_SIZE || end > 0x800000000000) return SCE_KERNEL_ERROR_EINVAL;
+ if (len == 0) return 0;
  const int result = DoMunmap(reinterpret_cast<void*>(vaddr), len);
  if (result == 0) {
   _releaseFlexible(static_cast<uintptr_t>(vaddr), len);
-  ForgetLockedRange(static_cast<uintptr_t>(vaddr), static_cast<uintptr_t>(vaddr) + len);
+  ForgetLockedRange(static_cast<uintptr_t>(vaddr), end);
   std::lock_guard lock(g_rangeNameLock);
-  EraseRangeNames(static_cast<uintptr_t>(vaddr), static_cast<uintptr_t>(vaddr) + len);
+  EraseRangeNames(static_cast<uintptr_t>(vaddr), end);
  }
  return result;
 }
@@ -515,7 +523,7 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
    info->end = std::min(info->end, directEnd);
    info->memory_type = memoryType;
   }
-  info->is_committed = 1;
+  info->is_committed = direct ? 1u : 0u;
   ApplyRangeName(std::max<uintptr_t>(address, info->start), info);
   if (direct) info->offset = physicalOffset + info->start - directStart;
   return 0;
@@ -574,7 +582,6 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
  #endif
  info->protection = 1 | (writable ? 2 : 0) | (executable ? 4 : 0);
  info->is_flexible = 1;
- info->is_committed = 1;
  ApplyRangeName(std::max<uintptr_t>(address, info->start), info);
  return 0;
 }
