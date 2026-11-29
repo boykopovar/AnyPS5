@@ -112,38 +112,47 @@ static std::uintptr_t g_aioSourceAddress = 0;
 
 static void FailAioSource(std::uintptr_t address, std::size_t) {
     if (address != g_aioSourceAddress) return;
-    if (++g_aioSourceCalls % 2 == 0) throw std::runtime_error("AIO source fault injection");
+    ++g_aioSourceCalls;
+    throw std::runtime_error("AIO source fault injection");
 }
 
 static void CheckAioRollback() {
     const auto file = std::filesystem::path("anyps5-aio-rollback-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    { std::ofstream stream(file, std::ios::binary); stream << "zz"; Check(static_cast<bool>(stream)); }
+    { std::ofstream stream(file, std::ios::binary); stream << "zzz"; Check(static_cast<bool>(stream)); }
     const int fd = sceKernelOpen(file.string().c_str(), SCE_KERNEL_O_RDWR, 0);
     Check(fd >= 0);
-    std::array<KernelAioResult, 2> results{{{-7, 7}, {-7, 7}}};
+    std::array<KernelAioResult, 3> results{};
     char byte = 'A';
-    g_aioSourceAddress = reinterpret_cast<std::uintptr_t>(&byte);
-    KernelAioRwRequest requests[2]{{0, 1, &byte, &results[0], fd}, {1, 1, &byte, &results[1], fd}};
+    char failingByte = 'B';
+    g_aioSourceAddress = reinterpret_cast<std::uintptr_t>(&failingByte);
+    KernelAioRwRequest requests[3]{
+        {0, 1, &byte, &results[0], fd},
+        {1, 1, &failingByte, &results[1], fd},
+        {2, 1, &byte, &results[2], fd},
+    };
     for (const auto submit : {sceKernelAioSubmitWriteCommands, sceKernelAioSubmitWriteCommandsMultiple}) {
         GuestArena::GuestArenaSetHostReadHook_nid_no_patch(FailAioSource);
         for (int iteration = 0; iteration < 600; ++iteration) {
-            results = {{{-7, 7}, {-7, 7}}};
-            std::int32_t ids[2]{-7, -7};
-            bool refused = false;
+            results.fill({-7, 7});
+            std::int32_t ids[3]{-7, -7, -7};
             const auto calls = g_aioSourceCalls;
-            Check(submit(requests, 2, 1, ids) == 0 && ids[0] > 0);
-            std::int32_t state = 0;
-            if (ids[1] > 0) Check(sceKernelAioWaitRequest(ids[0], &state, nullptr) == 0 && state == 3);
-            try { sceKernelAioWaitRequest(ids[1] > 0 ? ids[1] : ids[0], &state, nullptr); }
-            catch (const std::runtime_error& error) { refused = std::strcmp(error.what(), "AIO source fault injection") == 0; }
-            Check(refused);
-            for (const auto id : ids) if (id > 0) DeleteAio(id);
-            Check(g_aioSourceCalls == calls + 2 && results[0].state == 3 && results[0].return_value == 1 && results[1].state == 7);
+            Check(submit(requests, 3, 1, ids) == 0 && ids[0] > 0);
+            const auto idCount = submit == sceKernelAioSubmitWriteCommandsMultiple ? 3 : 1;
+            std::int32_t states[3]{};
+            Check(sceKernelAioWaitRequests(ids, idCount, states, 1, nullptr) == 0);
+            for (int index = 0; index < idCount; ++index) {
+                Check(states[index] == 3);
+                DeleteAio(ids[index]);
+            }
+            Check(g_aioSourceCalls == calls + 1);
+            Check(results[0].state == 3 && results[0].return_value == 1);
+            Check(results[1].state == 3 && results[1].return_value == SCE_KERNEL_ERROR_EIO);
+            Check(results[2].state == 3 && results[2].return_value == 1);
         }
         GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     }
     Check(sceKernelClose(fd) == 0);
-    { std::ifstream stream(file, std::ios::binary); Check(stream.get() == 'A' && stream.get() == 'z' && stream.get() == std::char_traits<char>::eof()); }
+    { std::ifstream stream(file, std::ios::binary); Check(stream.get() == 'A' && stream.get() == 'z' && stream.get() == 'A' && stream.get() == std::char_traits<char>::eof()); }
     Check(std::filesystem::remove(file));
     CheckAioAdmission();
 }
@@ -247,10 +256,8 @@ static void CheckAioProcessingOwnership(bool fail) {
     Check(sceKernelAioWaitRequests(completedIds, 1, &state, 1, unreadableTimeout) == 0 && state == 0x10003);
     std::atomic<bool> waiterDone{false};
     std::int32_t waited = -7;
-    bool waitFailed = false;
     std::thread waiter([&] {
-        try { Check(sceKernelAioWaitRequest(pending, &waited, nullptr) == 0); }
-        catch (const std::runtime_error& error) { waitFailed = std::strcmp(error.what(), "AIO gated transfer failure") == 0; }
+        Check(sceKernelAioWaitRequest(pending, &waited, nullptr) == 0);
         waiterDone.store(true);
     });
     const auto waiterDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -271,15 +278,12 @@ static void CheckAioProcessingOwnership(bool fail) {
     waiter.join();
     Check(sceKernelAioWaitRequest(concurrent, &state, nullptr) == 0 && state == 3);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
-    Check(waiterDone.load() && waitFailed == fail);
+    Check(waiterDone.load() && waited == 3 && submittedId == pending);
     Check(AioProcessingWaitersForTest_nid_no_patch() == 0);
-    if (fail) {
-        Check(waited == -7 && result.state == 7);
-    } else {
-        Check(waited == 3 && submittedId == pending);
-        Check(result.state == 3 && result.return_value == 1);
-    }
+    Check(result.state == 3 && result.return_value == (fail ? SCE_KERNEL_ERROR_EIO : 1));
+    Check(sceKernelAioPollRequest(pending, &state) == 0 && state == 0x10003);
     for (const auto id : {completed, pending, concurrent}) DeleteAio(id);
+    Check(sceKernelAioPollRequest(pending, &state) == 0 && state == SCE_KERNEL_ERROR_ESRCH);
     Check(sceKernelClose(fd) == 0 && sceKernelClose(replacementFd) == 0);
     { std::ifstream stream(original, std::ios::binary); Check(stream.get() == (fail ? 'a' : 'x')); }
     { std::ifstream stream(replacement, std::ios::binary); Check(stream.get() == 'b'); }

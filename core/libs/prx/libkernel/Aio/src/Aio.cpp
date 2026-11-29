@@ -5,7 +5,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <list>
 #include <limits>
 #include <mutex>
@@ -56,7 +55,6 @@ constexpr std::uint32_t AioDefaultSplitSize = 0x100000;
 struct RequestState {
     std::int32_t id = 0;
     std::int32_t state = 0;
-    std::exception_ptr failure;
 };
 
 class AioDescriptor {
@@ -157,7 +155,7 @@ public:
             throw std::runtime_error("AIO: host request identities exhausted");
         for (std::int32_t index = 0; index < count; ++index) {
             ids[index] = static_cast<std::int32_t>(aio.nextId++);
-            *slots[index] = {ids[index], AioProcessing, {}};
+            *slots[index] = {ids[index], AioProcessing};
         }
     }
 
@@ -198,7 +196,6 @@ std::int32_t StateLocked(std::int32_t id) {
 std::int32_t ReportLocked(std::int32_t id) {
     auto* request = FindLocked(id);
     if (request == nullptr) return SCE_KERNEL_ERROR_ESRCH;
-    if (request->failure) std::rethrow_exception(request->failure);
     const auto state = request->state;
     if (state != AioProcessing) request->state |= AioReported;
     return state;
@@ -276,49 +273,49 @@ bool CanWrite(void* output, std::size_t bytes) {
     return writable;
 }
 
-void RunRequest(const KernelAioRwRequest& req, bool write) {
-    if (!CanWrite(req.result, sizeof(*req.result))) throw std::runtime_error("AIO: completion buffer is not writable");
+std::int64_t TransferResult(const KernelAioRwRequest& req, bool write) {
     const std::int64_t done = write
         ? NativePwrite(req.fd, req.buf, req.nbyte, req.offset)
         : NativePread(req.fd, req.buf, req.nbyte, req.offset);
-    KernelAioResult result{};
-    result.return_value = done;
-    result.state = AioCompleted;
-    if (done < 0) {
-        const int error = errno;
-        result.return_value = SCE_KERNEL_ERROR_EIO;
-        if (error == EBADF) result.return_value = SCE_KERNEL_ERROR_EBADF;
-        if (error == EFAULT) result.return_value = SCE_KERNEL_ERROR_EFAULT;
-        if (error == EINVAL) result.return_value = SCE_KERNEL_ERROR_EINVAL;
-        if (error == EISDIR) result.return_value = SCE_KERNEL_ERROR_EISDIR;
+    if (done >= 0) return done;
+    switch (errno) {
+        case EBADF: return SCE_KERNEL_ERROR_EBADF;
+        case EFAULT: return SCE_KERNEL_ERROR_EFAULT;
+        case EINVAL: return SCE_KERNEL_ERROR_EINVAL;
+        case EISDIR: return SCE_KERNEL_ERROR_EISDIR;
+        default: return SCE_KERNEL_ERROR_EIO;
     }
-    if (!GuestCopyOut_nid_no_patch(req.result, &result, sizeof(result)))
-        throw std::runtime_error("AIO: completion buffer is not writable");
 }
 
-void Complete(std::int32_t id, std::exception_ptr failure) {
+void RunRequest(const KernelAioRwRequest& req, bool write) {
+    KernelAioResult result{};
+    result.state = AioCompleted;
+    try {
+        result.return_value = CanWrite(req.result, sizeof(*req.result))
+            ? TransferResult(req, write) : SCE_KERNEL_ERROR_EFAULT;
+    } catch (...) {
+        result.return_value = SCE_KERNEL_ERROR_EIO;
+    }
+    try {
+        GuestCopyOut_nid_no_patch(req.result, &result, sizeof(result));
+    } catch (...) {
+    }
+}
+
+void Complete(std::int32_t id) {
     std::lock_guard lock(Aio().mutex);
-    auto* state = FindLocked(id);
-    state->failure = std::move(failure);
-    state->state = AioCompleted;
+    FindLocked(id)->state = AioCompleted;
     Aio().completed.notify_all();
 }
 
 void RunBatch(Batch& batch) {
-    std::exception_ptr failure;
     for (std::int32_t index = 0; index < batch.size; ++index) {
-        if (!failure || batch.multiple) {
-            try {
-                batch.requests[index].fd = batch.descriptors[index].Get();
-                RunRequest(batch.requests[index], batch.write);
-            } catch (...) {
-                failure = std::current_exception();
-            }
-        }
+        batch.requests[index].fd = batch.descriptors[index].Get();
+        RunRequest(batch.requests[index], batch.write);
         batch.descriptors[index].Close();
-        if (batch.multiple) Complete(batch.ids[index], std::exchange(failure, {}));
+        if (batch.multiple) Complete(batch.ids[index]);
     }
-    if (!batch.multiple) Complete(batch.ids[0], std::move(failure));
+    if (!batch.multiple) Complete(batch.ids[0]);
 }
 
 void Worker() {
