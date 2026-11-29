@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -227,10 +228,16 @@ bool dump(std::string_view reason, bool failing) {
             continue;
         }
         const auto first = recorded > capacity ? recorded - capacity : 0;
+        std::vector<Entry> copied;
+        if (!failing) {
+            copied.reserve(static_cast<std::size_t>(recorded - first));
+            for (auto ordinal = first; ordinal < recorded; ++ordinal) copied.push_back(ring.entries[ordinal % capacity]);
+            lock.unlock();
+        }
         line.Add("[pm4 ring] queue 0x%zx: %llu submissions recorded, last %llu kept", queue, static_cast<unsigned long long>(recorded), static_cast<unsigned long long>(recorded - first));
         written = line.Write() && written;
         for (auto ordinal = first; ordinal < recorded; ++ordinal) {
-            const auto& entry = ring.entries[ordinal % capacity];
+            const auto& entry = failing ? ring.entries[ordinal % capacity] : copied[static_cast<std::size_t>(ordinal - first)];
             line.Add("[pm4 ring] queue 0x%zx #%llu serial %llu t=%llu.%llu ms: %zu dwords from 0x%llx%s, first %zu kept", queue, static_cast<unsigned long long>(ordinal + 1), static_cast<unsigned long long>(entry.serial),
                      static_cast<unsigned long long>(entry.tenthsOfMs / 10), static_cast<unsigned long long>(entry.tenthsOfMs % 10),
                      entry.dwords, static_cast<unsigned long long>(entry.guest), entry.rewindTail ? " (rewind tail)" : "", entry.kept);
