@@ -686,6 +686,7 @@ bool WithShadowedUnit(const char* what, const std::string& at, Body body) {
         shadowSkipped = true;
         return false;
     }
+    static_cast<void>(AgcDriver::GuestMemory::CollectWritesUncached(unit, ShadowUnitBytes));
     const auto destination = ShadowDestinationFor(context, *import, unit, unit + ShadowUnitBytes);
     Expect(destination.has_value(), at + ": no shadow slab was made for a unit of the import");
     if (!destination) return false;
