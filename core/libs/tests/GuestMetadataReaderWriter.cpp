@@ -1,6 +1,7 @@
 #include "prx/libSceMetadataReaderWriter/libSceMetadataReaderWriter.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -23,6 +25,16 @@ bool ThrowsInvalidArgument(Callable&& callable) {
         callable();
     } catch (const std::invalid_argument&) {
         return true;
+    }
+    return false;
+}
+
+template <typename Callable>
+bool ThrowsInvalidArgumentWith(Callable&& callable, const char* text) {
+    try {
+        callable();
+    } catch (const std::invalid_argument& error) {
+        return std::string(error.what()).find(text) != std::string::npos;
     }
     return false;
 }
@@ -93,6 +105,64 @@ int main() {
     Value untouched{0u, 0u, 0u, 0xAAAAAAAA55555555ull};
     Require(_ZN23sceMetadataReaderWriter5ValueaSERS0_(&untouched, &invalid) == &untouched);
     Require(untouched.type == 4u && untouched.padding == 0u && untouched.word == 0x22u && untouched.payload == 0xAAAAAAAA55555555ull);
+
+    Value zeroType{0u, 0x1234u, 0x5555AAAA5555AAAAull, 0x7777BBBB7777BBBBull};
+    Value zeroTarget{};
+    Require(_ZN23sceMetadataReaderWriter5ValueaSERS0_(&zeroTarget, &zeroType) == &zeroTarget);
+    Require(zeroTarget.type == 0u && zeroTarget.word == zeroType.word && zeroTarget.payload == zeroType.payload);
+
+    Value wideType{0xFFFFFFFFu, 0x77u, 0x88889999AAAABBBBull, 0xCCCCDDDDEEEEFFFFull};
+    Value wideTarget{};
+    Require(_ZN23sceMetadataReaderWriter5ValueaSERS0_(&wideTarget, &wideType) == &wideTarget);
+    Require(wideTarget.type == 0xFFFFFFFFu && wideTarget.word == wideType.word && wideTarget.payload == 0u);
+
+    Value readFailure{};
+    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(&readFailure, reinterpret_cast<const void*>(1)); }));
+    Require(readFailure.type == 0u && readFailure.word == 0u && readFailure.payload == 0u);
+    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(reinterpret_cast<void*>(1), &original); }));
+    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(&assigned, nullptr); }));
+    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(nullptr, &original); }));
     Require(ThrowsInvalidArgument([] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(nullptr, nullptr); }));
+
+    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_(nullptr, source.data()); }));
+    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_(destination.data(), nullptr); }));
+    Require(ThrowsInvalidArgument([] { _ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_(nullptr, nullptr); }));
+    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(reinterpret_cast<void*>(1), source.data()); }));
+    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(destination.data(), reinterpret_cast<const void*>(1)); }));
+
+    std::memcpy(metadata.data() + 0x28, &pointer, sizeof(pointer));
+    errno = 1234;
+    Require(_ZNK23sceMetadataReaderWriter8Metadata13getFieldCountEv(metadata.data()) == 0);
+    Require(errno == 1234);
+    pointer = reinterpret_cast<std::uint64_t>(&fields);
+    fields.count = 5u;
+    std::memcpy(metadata.data() + 0x28, &pointer, sizeof(pointer));
+    errno = 4321;
+    Require(_ZNK23sceMetadataReaderWriter8Metadata13getFieldCountEv(metadata.data()) == 5);
+    Require(errno == 4321);
+    pointer = 1u;
+    std::memcpy(metadata.data() + 0x28, &pointer, sizeof(pointer));
+    errno = 5678;
+    Require(ThrowsInvalidArgument([&] { _ZNK23sceMetadataReaderWriter8Metadata13getFieldCountEv(metadata.data()); }));
+    Require(errno == 5678);
+    pointer = UINTPTR_MAX - 2u;
+    std::memcpy(metadata.data() + 0x28, &pointer, sizeof(pointer));
+    Require(ThrowsInvalidArgumentWith([&] { _ZNK23sceMetadataReaderWriter8Metadata13getFieldCountEv(metadata.data()); }, "overflows"));
+
+    errno = 2468;
+    _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(destination.data(), source.data());
+    Require(errno == 2468);
+    errno = 1357;
+    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(nullptr, nullptr); }));
+    Require(errno == 1357);
+
+    Value errnoValue{1u, 0u, 2u, 3u};
+    Value errnoTarget{};
+    errno = 9999;
+    _ZN23sceMetadataReaderWriter5ValueaSERS0_(&errnoTarget, &errnoValue);
+    Require(errno == 9999);
+    errno = 1111;
+    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(nullptr, &errnoValue); }));
+    Require(errno == 1111);
     return 0;
 }

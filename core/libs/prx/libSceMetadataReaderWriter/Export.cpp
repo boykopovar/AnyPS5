@@ -117,14 +117,15 @@ void* APS5_VABI _ZN23sceMetadataReaderWriter5ValueaSERS0_(void* self, const void
     auto* destination = static_cast<std::byte*>(self);
     const auto* origin = static_cast<const std::byte*>(source);
     std::uint32_t type = 0;
-    ReadGuestBytes(&type, origin + ValueTypeOffset, sizeof(type), "sceMetadataReaderWriter::Value::operator=: unreadable type");
-    WriteGuestBytes(destination + ValueTypeOffset, &type, sizeof(type), "sceMetadataReaderWriter::Value::operator=: unwritable type");
     std::uint64_t word = 0;
-    ReadGuestBytes(&word, origin + ValueWordOffset, sizeof(word), "sceMetadataReaderWriter::Value::operator=: unreadable word");
-    WriteGuestBytes(destination + ValueWordOffset, &word, sizeof(word), "sceMetadataReaderWriter::Value::operator=: unwritable word");
-    if (type > ValueMaxType) return self;
     std::uint64_t payload = 0;
-    ReadGuestBytes(&payload, origin + ValuePayloadOffset, sizeof(payload), "sceMetadataReaderWriter::Value::operator=: unreadable payload");
+    ReadGuestBytes(&type, origin + ValueTypeOffset, sizeof(type), "sceMetadataReaderWriter::Value::operator=: unreadable type");
+    ReadGuestBytes(&word, origin + ValueWordOffset, sizeof(word), "sceMetadataReaderWriter::Value::operator=: unreadable word");
+    const bool hasPayload = type <= ValueMaxType;
+    if (hasPayload) ReadGuestBytes(&payload, origin + ValuePayloadOffset, sizeof(payload), "sceMetadataReaderWriter::Value::operator=: unreadable payload");
+    WriteGuestBytes(destination + ValueTypeOffset, &type, sizeof(type), "sceMetadataReaderWriter::Value::operator=: unwritable type");
+    WriteGuestBytes(destination + ValueWordOffset, &word, sizeof(word), "sceMetadataReaderWriter::Value::operator=: unwritable word");
+    if (!hasPayload) return self;
     WriteGuestBytes(destination + ValuePayloadOffset, &payload, sizeof(payload), "sceMetadataReaderWriter::Value::operator=: unwritable payload");
     return self;
 }
@@ -234,6 +235,7 @@ int APS5_VABI _ZNK23sceMetadataReaderWriter8Metadata13getFieldCountEv(const void
     std::uint64_t fields = 0;
     ReadGuestBytes(&fields, static_cast<const std::byte*>(self) + MetadataFieldsOffset, sizeof(fields), "sceMetadataReaderWriter::Metadata::getFieldCount: unreadable field container");
     if (fields == 0) return 0;
+    if (fields > UINTPTR_MAX - MetadataFieldCountOffset) throw std::invalid_argument("sceMetadataReaderWriter::Metadata::getFieldCount: field container address overflows");
     std::uint32_t count = 0;
     ReadGuestBytes(&count, reinterpret_cast<const std::byte*>(fields) + MetadataFieldCountOffset, sizeof(count), "sceMetadataReaderWriter::Metadata::getFieldCount: unreadable field count");
     return static_cast<int>(count);
