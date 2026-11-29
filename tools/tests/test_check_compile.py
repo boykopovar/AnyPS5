@@ -261,10 +261,10 @@ class CheckCompileRecordedCommandTests(CheckCompileFixture):
         self.assertEqual(json.loads(seen.read_text(encoding="utf-8")),
                          ["-fsyntax-only", *flags, str(source)])
 
-    def test_nothing_checked_is_a_failure(self):
+    def test_nothing_checked_is_a_distinct_result(self):
         self.manifest([])
         result = self.tool("orphan.cpp")
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 2)
         self.assertIn("orphan.cpp: no compile command in", result.stderr)
         self.assertIn("no translation unit to check in", result.stderr)
 
