@@ -2078,6 +2078,8 @@ struct DrawInputs {
     std::uint32_t meshLayerStride = 0;
     std::vector<std::uint32_t> restartTable;
     std::uint32_t expandedIndexCount = 0;
+    bool shaderCountsSamples = false;
+    std::uint64_t countingProgram = 0;
     const VertexInputLayout& VertexLayout() const { return retainedVertexInput != nullptr ? *retainedVertexInput : vertexInput; }
 };
 
@@ -2507,11 +2509,13 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     if (draw.indexed) RequireNoMultisampleTarget(draw.indexAddress, static_cast<std::size_t>(indexBytes), "an index buffer read", DepthReadCause::Reuse);
     const bool partialWriteWithLateKill = state.pixelKill && !state.pixelEarlyZ && std::ranges::any_of(state.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0; });
     const bool sampleMaskAfterEarlyTests = SampleMaskAfterEarlyTests(context, state, shaders);
+    inputs.shaderCountsSamples = ShadersCountSamples(shaders);
+    if (inputs.shaderCountsSamples) inputs.countingProgram = std::ranges::find(shaders, ShaderRecompiler::ShaderStage::Fragment, &CompiledShader::stage)->codeAddress;
     const auto requireCompatibleSampleCounting = [&] {
-        if (!partialWriteWithLateKill && !sampleMaskAfterEarlyTests) return;
+        if (!inputs.shaderCountsSamples && !partialWriteWithLateKill && !sampleMaskAfterEarlyTests) return;
         const auto* recorder = Recorder::Active();
         if (recorder == nullptr || !recorder->CountingSamples()) return;
-        Require(!partialWriteWithLateKill, "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests cannot use while occlusion queries count samples: the early tests would count the pixels it kills");
+        Require((!inputs.shaderCountsSamples && !partialWriteWithLateKill) || (inputs.shaderCountsSamples && recorder->CountsShaderSamples()), "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, so a shader that kills pixels under late tests counts its own samples while occlusion queries count samples, which needs the device's shader sample counter and the GPU occlusion counter");
         Require(!sampleMaskAfterEarlyTests, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests would count the masked pixels");
     };
     requireCompatibleSampleCounting();
@@ -3175,7 +3179,8 @@ void CompactIndirectListRestart(const Context& context, const Pm4::DrawParameter
 // GPU-side indirect draw from `argumentBuffer` or the CPU-read records with the driver's rules.
 bool recordDrawCommandsImpl(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt) {
     bool emitted = false;
-    if (context.recorder != nullptr) context.recorder->NoteSampledDraw(commands);
+    if (context.recorder != nullptr && inputs.shaderCountsSamples) context.recorder->NoteShaderCountedDraw(commands, inputs.countingProgram);
+    else if (context.recorder != nullptr) context.recorder->NoteSampledDraw(commands);
     const auto recorded = [&](std::uint32_t index) {
         if (trace != nullptr && context.recorder != nullptr) {
             context.recorder->NoteDrawTraceToken(trace->token);
