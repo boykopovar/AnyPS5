@@ -1676,6 +1676,7 @@ struct WriteTracker {
     std::unordered_map<std::uint64_t, CpuPages> cpuStoredPages;
     std::unordered_map<std::uint64_t, CpuPages> walkPages;
     std::unordered_map<std::uint64_t, CpuPages> windowPages;
+    std::unordered_map<std::uint64_t, CpuPages> rewatchPages;
     std::map<std::uint64_t, std::uint64_t> refused;
 
     void noteCpuStore(std::uint64_t begin, std::uint64_t end, std::uint64_t stampGeneration) {
@@ -2540,7 +2541,7 @@ std::uint64_t ChangedSince(std::uint64_t address, std::size_t bytes, std::uint64
     return tracker.generation.load(std::memory_order_relaxed);
 }
 
-std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written) {
+std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, bool skipRewatch) {
     written.clear();
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return 0;
     auto& tracker = Tracker();
@@ -2595,15 +2596,17 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
         const auto blockStart = tracker.blockBegin(block);
         const auto noted = tracker.cpuPages.find(block);
         const auto window = tracker.windowPages.find(block);
+        const auto rewatch = skipRewatch ? tracker.rewatchPages.find(block) : tracker.rewatchPages.end();
+        const bool rewatched = rewatch != tracker.rewatchPages.end();
         std::array<bool, WritePagesPerBlock> listed{};
         bool any = false;
         for (std::size_t page = 0; page < WritePagesPerBlock; ++page) {
             if (std::max<std::uint64_t>(begin, blockStart + page * WritePageBytes) >= std::min<std::uint64_t>(stop, blockStart + (page + 1) * WritePageBytes)) continue;
             const bool stored = noted != tracker.cpuPages.end() && noted->second.pages[page] > since;
             any = any || stored;
-            listed[page] = stored || (window != tracker.windowPages.end() && window->second.pages[page] > since);
+            listed[page] = (stored && !(rewatched && noted->second.pages[page] == rewatch->second.pages[page])) || (window != tracker.windowPages.end() && window->second.pages[page] > since);
         }
-        if (cpu && !any) {
+        if (cpu && !any && !(rewatched && tracker.cpuStampOf(block) == std::ranges::max(rewatch->second.pages))) {
             append(begin, stop);
             continue;
         }
@@ -2817,8 +2820,11 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);
     }
-    if (bytes != 0 && !tracker.rewatchStamps.empty()) {
-        for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) tracker.rewatchStamps.erase(block);
+    if (bytes != 0 && (!tracker.rewatchStamps.empty() || !tracker.rewatchPages.empty())) {
+        for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
+            tracker.rewatchStamps.erase(block);
+            tracker.rewatchPages.erase(block);
+        }
     }
 #else
     if (GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(address), bytes)) {
@@ -2954,6 +2960,7 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
         if (!walkWrites(tracker, begin, end, StampKind::Cpu) || !tracker.coverage.Restore(begin, bytes)) continue;
         ++tracker.generation;
         tracker.noteCpuStore(begin, end, tracker.generation);
+        tracker.notePages(tracker.rewatchPages, begin, end, tracker.generation);
         for (auto block = tracker.blockOf(begin); block <= tracker.blockOf(end - 1); ++block) {
             if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
             tracker.stamp(block, tracker.generation, StampKind::Cpu);

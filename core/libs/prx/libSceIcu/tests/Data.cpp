@@ -4,6 +4,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -84,9 +85,15 @@ void Allocator() {
     iterator = ubrk_open(0, "en", large.data(), static_cast<std::int32_t>(large.size()), &status);
     Expect(iterator && status <= 0, "borrow large caller buffer");
     Expect(memory.largest < large.size() * sizeof(char16_t), "open does not allocate a copy of caller text");
-    ubrk_close(iterator);
     u_cleanup_nid_postfix();
-    Expect(memory.live == 0 && memory.allocations == memory.frees, "cleanup frees retained ICU caches before allocator reset");
+    Expect(memory.live == 0 && memory.allocations == memory.frees, "cleanup frees live iterators and ICU caches before allocator reset");
+    bool rejected = false;
+    try {
+        ubrk_current(iterator);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    Expect(rejected, "cleanup invalidates registered iterator handles");
     status = 0;
     iterator = ubrk_open(0, "en", text, 3, &status);
     Expect(iterator && status <= 0, "embedded data survives cleanup");
