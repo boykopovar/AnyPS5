@@ -1552,13 +1552,15 @@ bool InGuestRange(std::uintptr_t address) {
 void ParkOnSignal(int, siginfo_t*, void* context) {
     const int saved = errno;
     const auto address = static_cast<std::uintptr_t>(static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_RIP]);
-    if (InGuestRange(address) || TimedWait::InSuspendSafeWait()) ParkCurrentGuestThread_nid_no_patch();
+    if (InGuestRange(address) || GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(address), 1) || TimedWait::InSuspendSafeWait())
+        ParkCurrentGuestThread_nid_no_patch();
     errno = saved;
 }
 
 void InstallParkSignal() {
     static const bool installed = [] {
         static_cast<void>(Ranges());
+        static_cast<void>(GuestArena::GuestArenaAvailable_nid_postfix());
         struct sigaction action{};
         action.sa_sigaction = ParkOnSignal;
         action.sa_flags = SA_SIGINFO | SA_RESTART;

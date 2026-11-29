@@ -11,10 +11,12 @@
 #include <stdexcept>
 #include <thread>
 #ifdef __linux__
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/System/include/UserContext.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <cerrno>
+#include <cstring>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <signal.h>
@@ -353,6 +355,51 @@ static void ExceptionHandlerReturnFromSecondWaitRestoresFirstMarker() {
     Require(sceKernelRemoveExceptionHandler(GUEST_SIGUSR1) == SCE_OK, "sceKernelRemoveExceptionHandler failed");
 }
 
+static constexpr std::size_t JIT_BYTES = 0x10000;
+static constexpr int JIT_READ = 0x1;
+static constexpr int JIT_WRITE = 0x2;
+static constexpr int JIT_EXECUTE = 0x4;
+static constexpr std::array<unsigned char, 13> JIT_SPIN{0x8a, 0x06, 0x84, 0xc0, 0x75, 0x06, 0xf0, 0x48, 0xff, 0x07, 0xeb, 0xf4, 0xc3};
+using JitSpin = void (*)(std::atomic<std::uint64_t>*, const std::atomic<bool>*);
+
+struct JitWorker {
+    JitSpin spin = nullptr;
+    Worker worker;
+};
+
+static void* APS5_VABI RunJitSpin(void* opaque) {
+    auto* jit = static_cast<JitWorker*>(opaque);
+    jit->spin(&jit->worker.progress, &jit->worker.stop);
+    return FINISHED;
+}
+
+static void SuspendStopsThreadInJitArenaCode() {
+    int fd = -1;
+    Require(sceKernelJitCreateSharedMemory(nullptr, JIT_BYTES, JIT_READ | JIT_WRITE | JIT_EXECUTE, &fd) == SCE_OK, "sceKernelJitCreateSharedMemory failed");
+    void* code = nullptr;
+    Require(sceKernelJitMapSharedMemory(fd, JIT_READ | JIT_WRITE | JIT_EXECUTE, &code) == SCE_OK, "sceKernelJitMapSharedMemory failed");
+    Require(GuestArena::GuestArenaContains_nid_postfix(code, JIT_BYTES), "sceKernelJitMapSharedMemory placed the code outside the guest arena");
+    std::memcpy(code, JIT_SPIN.data(), JIT_SPIN.size());
+    JitWorker jit;
+    std::memcpy(&jit.spin, &code, sizeof(code));
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, RunJitSpin, &jit, "jit") == SCE_OK, "scePthreadCreate failed");
+    WaitForProgress(jit.worker, 0, "the JIT spinner never started");
+    for (int round = 0; round < ROUNDS; ++round) {
+        SuspendWithin(thread, "scePthreadSuspend did not stop a thread running code mapped by sceKernelJitMapSharedMemory");
+        const std::uint64_t stopped = jit.worker.progress.load();
+        std::this_thread::sleep_for(STOPPED_WINDOW);
+        Require(jit.worker.progress.load() == stopped, "a thread in JIT code kept running after scePthreadSuspend");
+        Require(scePthreadResume(thread) == SCE_OK, "scePthreadResume failed");
+        WaitForProgress(jit.worker, stopped, "a thread in JIT code did not continue after scePthreadResume");
+    }
+    jit.worker.stop.store(true);
+    void* result = nullptr;
+    Require(scePthreadJoin(thread, &result) == SCE_OK && result == FINISHED, "joining the JIT spinner failed");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(code), JIT_BYTES) == SCE_OK, "sceKernelMunmap of the JIT code failed");
+    Require(close_nid_postfix(fd) == 0, "closing the JIT shared memory failed");
+}
+
 static constexpr int GUEST_SIGINT = 2;
 static std::atomic<int> interrupts{0};
 
@@ -541,6 +588,7 @@ int main() {
     SuspendStopsThreadOfParkSignalBlockingCreator();
     ExceptionHandlerContextMoveDropsSuspendSafeMarker();
     ExceptionHandlerReturnFromSecondWaitRestoresFirstMarker();
+    SuspendStopsThreadInJitArenaCode();
     SuspendDefersHostSignalHandlers();
     SuspendStopsThreadInModuleLoadedDuringSuspend();
 #endif
