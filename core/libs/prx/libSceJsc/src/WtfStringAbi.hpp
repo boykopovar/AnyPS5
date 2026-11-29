@@ -53,14 +53,14 @@ struct ASCIILiteral {
     const char* characters;
 };
 
-struct OwnedCString {
+struct Utf8CString {
     CStringBuffer* buffer;
-    explicit OwnedCString(CStringBuffer* value = nullptr) noexcept : buffer(value) {}
-    OwnedCString(OwnedCString&& other) noexcept : buffer(std::exchange(other.buffer, nullptr)) {}
-    OwnedCString(const OwnedCString&) = delete;
-    OwnedCString& operator=(const OwnedCString&) = delete;
-    OwnedCString& operator=(OwnedCString&&) = delete;
-    ~OwnedCString();
+    explicit Utf8CString(CStringBuffer* value = nullptr) noexcept : buffer(value) {}
+    Utf8CString(Utf8CString&& other) noexcept : buffer(std::exchange(other.buffer, nullptr)) {}
+    Utf8CString(const Utf8CString&) = delete;
+    Utf8CString& operator=(const Utf8CString&) = delete;
+    Utf8CString& operator=(Utf8CString&&) = delete;
+    ~Utf8CString();
 };
 
 enum ConversionMode : int {
@@ -78,21 +78,21 @@ enum class UTF8ConversionError : int {
 
 struct ExpectedCString {
     union {
-        OwnedCString value;
+        Utf8CString value;
         UTF8ConversionError error;
     };
     bool hasValue;
-    ExpectedCString(OwnedCString&& string) noexcept : value(std::move(string)), hasValue(true) {}
+    ExpectedCString(Utf8CString&& string) noexcept : value(std::move(string)), hasValue(true) {}
     explicit ExpectedCString(UTF8ConversionError failure) noexcept : error(failure), hasValue(false) {}
     ExpectedCString(ExpectedCString&& other) noexcept : hasValue(other.hasValue) {
-        if (hasValue) new (&value) OwnedCString(std::move(other.value));
+        if (hasValue) new (&value) Utf8CString(std::move(other.value));
         else error = other.error;
     }
     ExpectedCString(const ExpectedCString&) = delete;
     ExpectedCString& operator=(const ExpectedCString&) = delete;
     ExpectedCString& operator=(ExpectedCString&&) = delete;
     ~ExpectedCString() {
-        if (hasValue) value.~OwnedCString();
+        if (hasValue) value.~Utf8CString();
     }
 };
 
@@ -130,9 +130,9 @@ static_assert(sizeof(CStringBuffer) == 16);
 static_assert(alignof(CStringBuffer) == 8);
 static_assert(offsetof(CStringBuffer, refCount) == 0);
 static_assert(offsetof(CStringBuffer, length) == 8);
-static_assert(sizeof(OwnedCString) == 8);
-static_assert(offsetof(OwnedCString, buffer) == 0);
-static_assert(!std::is_trivially_destructible_v<OwnedCString>);
+static_assert(sizeof(Utf8CString) == 8);
+static_assert(offsetof(Utf8CString, buffer) == 0);
+static_assert(!std::is_trivially_destructible_v<Utf8CString>);
 static_assert(sizeof(ConversionMode) == 4);
 static_assert(sizeof(UTF8ConversionError) == 4);
 static_assert(sizeof(ExpectedCString) == 16);

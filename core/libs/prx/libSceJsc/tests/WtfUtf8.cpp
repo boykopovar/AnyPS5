@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <string>
 
-using Jsc::WtfAbi::OwnedCString;
+using Jsc::WtfAbi::Utf8CString;
 using Jsc::WtfAbi::CStringBuffer;
 using Jsc::WtfAbi::ExpectedCString;
 using Jsc::WtfAbi::String;
@@ -34,11 +34,11 @@ template<typename Exception, typename Function> bool Throws(Function function) {
     return false;
 }
 
-std::string Bytes(const OwnedCString& string) {
+std::string Bytes(const Utf8CString& string) {
     return string.buffer ? std::string(reinterpret_cast<const char*>(string.buffer + 1), string.buffer->length) : std::string();
 }
 
-bool HoldsBytes(const OwnedCString& string, const std::string& expected) {
+bool HoldsBytes(const Utf8CString& string, const std::string& expected) {
     if (!string.buffer || string.buffer->refCount != 1 || string.buffer->length != expected.size()) return false;
     const char* data = reinterpret_cast<const char*>(string.buffer + 1);
     return !std::memcmp(data, expected.data(), expected.size()) && !data[expected.size()];
@@ -144,11 +144,11 @@ void TestStringUtf8() {
     Check(HoldsBytes(_ZNK3WTF6String10tryGetUtf8ENS_14ConversionModeE(&wide, Jsc::WtfAbi::StrictConversionReplacingUnpairedSurrogatesWithFFFD), "a\xEF\xBF\xBD"), __LINE__);
 
     String ascii = Make8("hello");
-    OwnedCString converted = _ZNK3WTF6String4utf8Ev(&ascii);
+    Utf8CString converted = _ZNK3WTF6String4utf8Ev(&ascii);
     Check(Bytes(converted) == "hello", __LINE__);
     ++converted.buffer->refCount;
     {
-        OwnedCString second(converted.buffer);
+        Utf8CString second(converted.buffer);
     }
     Check(converted.buffer->refCount == 1, __LINE__);
     Check(Throws<std::invalid_argument>([] { _ZNK3WTF6String4utf8Ev(nullptr); }), __LINE__);
