@@ -52,7 +52,7 @@ constexpr std::uint32_t LateKill = 0x40u;
 constexpr std::uint32_t DepthTest = 0x2u;
 constexpr std::uint32_t DepthWrite = 0x4u;
 constexpr std::uint32_t Less = 1u << 4u;
-constexpr std::uint32_t Greater = 4u << 4u;
+constexpr std::uint32_t LessEqual = 3u << 4u;
 constexpr std::uint32_t GreaterEqual = 6u << 4u;
 constexpr std::uint32_t Always = 7u << 4u;
 constexpr std::array<std::uint32_t, 5> CheckerboardKill{0x7e040f00u, 0x7e060f01u, 0x3a040702u, 0x36040481u, 0x7da40480u};
@@ -307,7 +307,7 @@ void RunCounting(bool vertexCounts) {
     Require(counted != 0u, what + ": the draw without a merge did not add to the counter");
     bool refused = false;
     try {
-        Submit({Middle, vertexCounts ? killing : countingKilling, DepthTest | DepthWrite | Less, LateKill, 0xfu, PremultipliedOver, vertex, true}, (what + ", the split draw").c_str());
+        Submit({Middle, vertexCounts ? killing : countingKilling, DepthTest | DepthWrite | LessEqual, LateKill, 0xfu, PremultipliedOver, vertex, true}, (what + ", the split draw").c_str());
     } catch (const std::runtime_error& error) {
         const std::string message = error.what();
         Require(message.find("kills pixels under late tests of a draw writing depth or stencil") != std::string::npos, what + " failed on another refusal: " + message);
@@ -322,7 +322,7 @@ void RunDepthClear() {
     const std::string what = "a late-test merge whose draw clears depth (DB_RENDER_CONTROL DEPTH_CLEAR_ENABLE)";
     bool refused = false;
     try {
-        Submit({Middle, killing, DepthTest | DepthWrite | Less, LateKill, 0xfu, PremultipliedOver, VertexCode.data(), false, false, 1u}, what.c_str());
+        Submit({Middle, killing, DepthTest | DepthWrite | LessEqual, LateKill, 0xfu, PremultipliedOver, VertexCode.data(), false, false, 1u}, what.c_str());
     } catch (const std::runtime_error& error) {
         const std::string message = error.what();
         Require(message.find("kills pixels under late tests of a draw writing depth or stencil") != std::string::npos, what + " failed on another refusal: " + message);
@@ -344,7 +344,7 @@ void RunRefusedBeforeDepth(const ColorTargetLayout& layout, bool maskExport) {
     for (std::size_t index = 0; index < secondBefore.size(); ++index) secondBefore[index] = 0x20202020u + static_cast<std::uint32_t>((index * 0x0b070503u) & 0x1f1f1f1fu);
     std::memcpy(SecondMemory, secondBefore.data(), layout.Bytes());
     Submit({BackgroundLess, plain, DepthTest | DepthWrite | Always, 0u, 0u, 0u}, (what + ", the background depth").c_str());
-    Pass refusedPass{Middle, killingBoth, DepthTest | DepthWrite | Less, LateKill | (maskExport ? 0x100u : 0u), 0xffu, PremultipliedOver, VertexCode.data(), false, true};
+    Pass refusedPass{Middle, killingBoth, DepthTest | DepthWrite | LessEqual, LateKill | (maskExport ? 0x100u : 0u), 0xffu, PremultipliedOver, VertexCode.data(), false, true};
     if (maskExport) refusedPass.zFormat = 9u;
     if (!maskExport) refusedPass.aaMask = 0x0000ffffu;
     Submit(refusedPass, what.c_str());
@@ -363,6 +363,48 @@ void RunRefusedBeforeDepth(const ColorTargetLayout& layout, bool maskExport) {
     }
 }
 
+std::vector<std::uint32_t> FillColor(const ColorTargetLayout& layout) {
+    std::vector<std::uint32_t> before(layout.Bytes() / 4u);
+    for (std::size_t index = 0; index < before.size(); ++index) {
+        const auto hash = static_cast<std::uint32_t>((index + 7u) * 0x9e3779b9u);
+        const auto field = [&](std::uint32_t shift, std::uint32_t mantissaBits) { return ((11u + ((hash >> shift) % 8u)) << mantissaBits) | ((hash >> (shift + 3u)) & ((1u << mantissaBits) - 1u)); };
+        before[index] = field(0u, 5u) | (field(8u, 6u) << 10u) | (field(17u, 6u) << 21u);
+    }
+    std::memcpy(ColorMemory, before.data(), layout.Bytes());
+    return before;
+}
+
+void RunEqualDepth(const ColorTargetLayout& layout) {
+    const std::array<float, 4> splitColor{0.5f, 0.25f, 0.125f, 0.5f};
+    const auto* killing = PixelProgram(0, splitColor, true);
+    const auto* plain = PixelProgram(1, {0.0f, 0.0f, 0.0f, 1.0f}, false);
+    const auto before = FillColor(layout);
+    const std::string what = "a late-test merge drawn at the stored depth";
+    Submit({Middle, plain, DepthTest | DepthWrite | Always, 0u, 0u, 0u}, (what + ", the background depth").c_str());
+    Submit({Middle, killing, DepthTest | DepthWrite | LessEqual, LateKill, 0xfu, PremultipliedOver}, (what + " under LEQUAL").c_str());
+    const auto blended = ReadBack(layout.Bytes());
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            const auto index = layout.Offset(x, y) / 4u;
+            const bool kept = ((x ^ y) & 1u) == 0u;
+            const auto expected = kept ? Written(splitColor, before[index], true) : before[index];
+            if (blended[index] == expected) continue;
+            char detail[192];
+            std::snprintf(detail, sizeof(detail), ": pixel (%u, %u) %s holds 0x%08x, expected 0x%08x (it held 0x%08x)", x, y, kept ? "kept by the kill" : "killed", blended[index], expected, before[index]);
+            throw std::runtime_error(what + " under LEQUAL" + detail);
+        }
+    }
+    bool refused = false;
+    try {
+        Submit({Middle, killing, DepthTest | DepthWrite | Less, LateKill, 0xfu, PremultipliedOver}, (what + " under LESS").c_str());
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.find("kills pixels under late tests of a draw writing depth or stencil") != std::string::npos, what + " under LESS failed on another refusal: " + message);
+        refused = true;
+    }
+    Require(refused, what + " under LESS was split, so its EQUAL merge pass blended fragments LESS rejects");
+}
+
 struct Case {
     const char* name;
     std::uint32_t compare;
@@ -374,13 +416,7 @@ struct Case {
 void Run(const ColorTargetLayout& layout, const Case& run, const std::uint32_t* killing, const std::uint32_t* plain, const std::uint32_t* probe, const std::uint32_t* killingBoth = nullptr) {
     const std::array<float, 4> splitColor{0.5f, 0.25f, 0.125f, 0.5f};
     const std::array<float, 4> probeColor{1.0f, 0.5f, 0.25f, 1.0f};
-    std::vector<std::uint32_t> before(layout.Bytes() / 4u);
-    for (std::size_t index = 0; index < before.size(); ++index) {
-        const auto hash = static_cast<std::uint32_t>((index + 7u) * 0x9e3779b9u);
-        const auto field = [&](std::uint32_t shift, std::uint32_t mantissaBits) { return ((11u + ((hash >> shift) % 8u)) << mantissaBits) | ((hash >> (shift + 3u)) & ((1u << mantissaBits) - 1u)); };
-        before[index] = field(0u, 5u) | (field(8u, 6u) << 10u) | (field(17u, 6u) << 21u);
-    }
-    std::memcpy(ColorMemory, before.data(), layout.Bytes());
+    const auto before = FillColor(layout);
     std::vector<std::uint32_t> secondBefore(layout.Bytes() / 4u);
     for (std::size_t index = 0; index < secondBefore.size(); ++index) secondBefore[index] = 0x20202020u + static_cast<std::uint32_t>((index * 0x0b070503u) & 0x1f1f1f1fu);
     if (killingBoth != nullptr) std::memcpy(SecondMemory, secondBefore.data(), layout.Bytes());
@@ -455,6 +491,12 @@ int main(int argc, char** argv) {
             std::printf("a late-test merge split whose %s shader adds to a counter was refused before either pass\n", vertexCounts ? "vertex" : "pixel");
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "--equal-depth") {
+            RunEqualDepth(layout);
+            try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
+            std::puts("a late-test merge at the stored depth blended once under LEQUAL and was refused before either pass under LESS");
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--depth-clear") {
             RunDepthClear();
             try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
@@ -473,12 +515,11 @@ int main(int argc, char** argv) {
         const auto* probe = PixelProgram(2, {1.0f, 0.5f, 0.25f, 1.0f}, false);
         const auto* killingBoth = PixelProgram(6, {0.5f, 0.25f, 0.125f, 0.5f}, true, false, true);
         for (int round = 0; round < 2; ++round) {
-            Run(layout, {"LESS", Less, BackgroundLess, OccluderLess, ProbeLess}, killing, plain, probe);
-            Run(layout, {"GREATER", Greater, BackgroundGreater, OccluderGreater, ProbeGreater}, killing, plain, probe);
+            Run(layout, {"LEQUAL", LessEqual, BackgroundLess, OccluderLess, ProbeLess}, killing, plain, probe);
             Run(layout, {"GEQUAL", GreaterEqual, BackgroundGreater, OccluderGreater, ProbeGreater}, killing, plain, probe);
         }
-        Run(layout, {"LESS", Less, BackgroundLess, OccluderLess, ProbeLess}, killing, plain, probe, killingBoth);
-        Run(layout, {"GREATER", Greater, BackgroundGreater, OccluderGreater, ProbeGreater}, killing, plain, probe, killingBoth);
+        Run(layout, {"LEQUAL", LessEqual, BackgroundLess, OccluderLess, ProbeLess}, killing, plain, probe, killingBoth);
+        Run(layout, {"GEQUAL", GreaterEqual, BackgroundGreater, OccluderGreater, ProbeGreater}, killing, plain, probe, killingBoth);
         AgcDriverShutdown_nid_postfix();
         std::puts("late-test merge splits through the driver passed, an additively blended second target drawn once by the depth pass");
         return 0;
