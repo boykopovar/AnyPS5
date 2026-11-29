@@ -45,6 +45,8 @@ constexpr std::uint64_t LargestDefaultReserveBytes = std::uint64_t{4096} << 20u;
 std::atomic<std::uint64_t> mappedSaves{0};
 std::atomic<std::uint64_t> mappedWindows{0};
 std::atomic<std::uint64_t> postponedSaves{0};
+std::atomic<std::uint64_t> busySkips{0};
+std::atomic<std::uint64_t> alongsideSaves{0};
 
 struct HostMemory {
     std::uint64_t available = 0;
@@ -72,6 +74,9 @@ std::uint64_t saveReserveBytes(const HostMemory& memory) {
     const auto value = setting("APS5_PIPELINE_CACHE_SAVE_FREE_MB", std::getenv("APS5_PIPELINE_CACHE_SAVE_FREE_MB"), 20u, 0u);
     return value.has_value() ? *value : std::min(LargestDefaultReserveBytes, memory.installed / 16u);
 }
+
+constexpr std::uint32_t IntelVendorId = 0x8086u;
+constexpr std::uint64_t DefaultSaveBusySeconds = 60;
 
 #ifdef _WIN32
 std::optional<std::size_t> mappedSaveFromBytes() {
@@ -271,17 +276,38 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     std::lock_guard pathLock(pathMutex(path));
     const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
     const auto snapshot = [&] { return waitForPipelines ? synchronization.LockForSnapshot() : synchronization.TryLockForSnapshot(); };
+    const auto busyLimit = SaveBusySeconds(properties.vendorID, std::getenv("APS5_PIPELINE_CACHE_SAVE_BUSY_SECONDS"));
+    const bool alongside = !waitForPipelines && busyLimit != 0 && busySince.has_value() && static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - *busySince).count()) >= busyLimit;
+    bool unlocked = false;
+    const auto busy = [&](const PipelineCacheSynchronization::SnapshotLock& lock) {
+        if (lock.owns_lock()) return false;
+        if (alongside) {
+            static std::atomic<bool> announced{false};
+            if (!unlocked && !announced.exchange(true, std::memory_order_relaxed)) std::fprintf(stderr, "[pipeline-cache] saving %s alongside pipeline creation: saves were skipped for at least %llu s while pipelines were being created (APS5_PIPELINE_CACHE_SAVE_BUSY_SECONDS); this is printed once per process, and each such save that is written is reported\n", path.string().c_str(), static_cast<unsigned long long>(busyLimit));
+            unlocked = true;
+            return false;
+        }
+        if (!busySince.has_value()) busySince = std::chrono::steady_clock::now();
+        ++busyPutOff;
+        busySkips.fetch_add(1, std::memory_order_relaxed);
+        skipped();
+        return true;
+    };
+    const auto notBusy = [&] {
+        busySince.reset();
+        busyPutOff = 0;
+    };
     std::size_t liveBytes = 0;
     {
         auto synchronizationLock = snapshot();
-        if (!synchronizationLock.owns_lock()) {
-            skipped();
-            return;
-        }
+        if (busy(synchronizationLock)) return;
         if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return;
     }
     const auto onDisk = readHeader();
-    if (liveBytes == settledBytes && onDisk == settledFile) return;
+    if (liveBytes == settledBytes && onDisk == settledFile) {
+        notBusy();
+        return;
+    }
     const bool fileUnchanged = holdsFile && settledFile.has_value() && onDisk == settledFile;
     if (!fileUnchanged) holdsFile = false;
     const auto started = std::chrono::steady_clock::now();
@@ -325,10 +351,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     std::vector<std::byte>().swap(disk.contents);
     if (merged != VK_NULL_HANDLE) {
         auto synchronizationLock = snapshot();
-        if (!synchronizationLock.owns_lock()) {
-            skipped();
-            return;
-        }
+        if (busy(synchronizationLock)) return;
         const auto result = context.Function<PFN_vkMergePipelineCaches>("vkMergePipelineCaches")(context.device, merged, 1, &cache);
         if (result != VK_SUCCESS) {
             std::fprintf(stderr, "[pipeline-cache] cannot merge into %s (Vulkan result %d); not saving over it\n", path.string().c_str(), static_cast<int>(result));
@@ -339,18 +362,17 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     std::size_t size = 0;
     std::vector<std::byte> file;
     std::byte* contents = nullptr;
+    bool incomplete = false;
 #ifdef _WIN32
     std::unique_ptr<MappedCacheFile> mapped;
 #endif
     {
         auto synchronizationLock = source == cache ? snapshot() : PipelineCacheSynchronization::SnapshotLock{};
-        if (source == cache && !synchronizationLock.owns_lock()) {
-            skipped();
-            return;
-        }
+        if (source == cache && busy(synchronizationLock)) return;
         if (getData(context.device, source, &size, nullptr) != VK_SUCCESS || size == 0) return;
         if (merged != VK_NULL_HANDLE && size == disk.header.dataBytes) {
             settle(disk.header);
+            notBusy();
             return;
         }
         const auto affordable = [&](std::uint64_t held) {
@@ -393,11 +415,14 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         putOffInARow = 0;
         const auto result = getData(context.device, source, &size, contents + sizeof(FileHeader));
         if (result != VK_SUCCESS && result != VK_INCOMPLETE) return;
+        incomplete = result == VK_INCOMPLETE;
     }
     destroyMerged.Reset();
     if (size < floor) {
-        std::fprintf(stderr, "[pipeline-cache] keeping %s: the merged cache has %.1f KiB, less than the %.1f KiB on disk or loaded at start\n", path.string().c_str(), static_cast<double>(size) / 1024.0, static_cast<double>(floor) / 1024.0);
+        if (incomplete) std::fprintf(stderr, "[pipeline-cache] keeping %s: the driver returned %.1f KiB of the cache, which grew after the size query, less than the %.1f KiB on disk or loaded at start\n", path.string().c_str(), static_cast<double>(size) / 1024.0, static_cast<double>(floor) / 1024.0);
+        else std::fprintf(stderr, "[pipeline-cache] keeping %s: the merged cache has %.1f KiB, less than the %.1f KiB on disk or loaded at start\n", path.string().c_str(), static_cast<double>(size) / 1024.0, static_cast<double>(floor) / 1024.0);
         settle(fileUnchanged ? *settledFile : disk.header);
+        notBusy();
         return;
     }
     const FileHeader header{FileMagic, FileFormat, size, ShaderRecompiler::HashBytes(std::span<const std::byte>(contents + sizeof(FileHeader), size))};
@@ -425,8 +450,21 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     }
     settle(header);
     if (source == cache) holdsFile = true;
-    if (retried) std::fprintf(stderr, "[pipeline-cache] saved after a skipped save: %.1f KiB to %s in %.1f ms\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
-    else if (final || profiling()) std::fprintf(stderr, "[pipeline-cache] saved %.1f KiB to %s in %.1f ms%s%s%s\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), mergedWithFile ? " (merged with the file)" : "", throughMapping ? " (written through a mapped file)" : "", final ? " (teardown)" : "");
+    const auto busyBefore = busyPutOff;
+    const auto busyFor = busySince.has_value() ? std::chrono::duration<double>(std::chrono::steady_clock::now() - *busySince).count() : 0.0;
+    notBusy();
+    if (unlocked) alongsideSaves.fetch_add(1, std::memory_order_relaxed);
+    std::string busyNote;
+    if (busyBefore != 0 || unlocked) {
+        char text[256];
+        std::snprintf(text, sizeof(text), "; saves skipped before it while pipelines were being created: %llu over %.0f s%s", static_cast<unsigned long long>(busyBefore), busyFor, unlocked ? "; taken alongside pipeline creation (APS5_PIPELINE_CACHE_SAVE_BUSY_SECONDS)" : "");
+        busyNote = text;
+    }
+    const char* const mergedNote = mergedWithFile ? " (merged with the file)" : "";
+    const char* const mappedNote = throughMapping ? " (written through a mapped file)" : "";
+    const char* const partNote = incomplete ? " (the part the driver returned; the cache grew after the size query)" : "";
+    if (retried || unlocked) std::fprintf(stderr, "[pipeline-cache] saved after a skipped save: %.1f KiB to %s in %.1f ms%s%s%s%s\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), mergedNote, mappedNote, partNote, busyNote.c_str());
+    else if (final || profiling()) std::fprintf(stderr, "[pipeline-cache] saved %.1f KiB to %s in %.1f ms%s%s%s%s%s\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), mergedNote, mappedNote, final ? " (teardown)" : "", partNote, busyNote.c_str());
 } catch (const std::bad_alloc&) {
     std::fputs("[pipeline-cache] save skipped: host memory exhausted\n", stderr);
 }
@@ -448,8 +486,20 @@ std::optional<std::uint64_t> PipelineCache::ParseSetting(std::string_view text, 
     return value << shift;
 }
 
+std::uint64_t PipelineCache::SaveBusySeconds(std::uint32_t vendorID, const char* text) {
+    return setting("APS5_PIPELINE_CACHE_SAVE_BUSY_SECONDS", text, 0u, 3u).value_or(vendorID == IntelVendorId ? 0u : DefaultSaveBusySeconds);
+}
+
 std::uint64_t PipelineCache::PostponedSaves() {
     return postponedSaves.load(std::memory_order_relaxed);
+}
+
+std::uint64_t PipelineCache::BusySkippedSaves() {
+    return busySkips.load(std::memory_order_relaxed);
+}
+
+std::uint64_t PipelineCache::AlongsideSaves() {
+    return alongsideSaves.load(std::memory_order_relaxed);
 }
 
 bool PipelineCache::AffordsSave(std::uint64_t available, std::uint64_t held, std::uint64_t reserve, std::uint64_t putOffInARow) {

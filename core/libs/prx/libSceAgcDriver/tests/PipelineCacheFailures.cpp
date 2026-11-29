@@ -18,6 +18,7 @@
 #include <new>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -57,6 +58,12 @@ std::atomic<unsigned> queries{0};
 std::atomic<unsigned> faults{0};
 std::atomic<unsigned> creations{0};
 std::size_t initialBytes = 64;
+std::atomic<bool> growArmed{false};
+unsigned growQueries = 0;
+bool growQueried = false;
+bool grown = false;
+bool incomplete = false;
+std::size_t growTo = 0;
 
 std::vector<std::byte> Payload() {
     std::vector<std::byte> bytes(initialBytes);
@@ -99,18 +106,26 @@ VKAPI_ATTR VkResult VKAPI_CALL Merge(VkDevice, VkPipelineCache destination, std:
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL Data(VkDevice, VkPipelineCache cache, std::size_t* size, void* output) {
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex);
     const auto& bytes = caches.at(cache);
-    if (output != nullptr) {
-        Check(*size >= bytes.size(), "cache snapshot buffer is too small");
-        std::memcpy(output, bytes.data(), bytes.size());
+    if (output != nullptr && *size < bytes.size()) {
+        Check(growArmed, "cache snapshot buffer is too small");
+        std::memcpy(output, bytes.data(), *size);
+        incomplete = true;
+        return VK_INCOMPLETE;
     }
+    if (output != nullptr) std::memcpy(output, bytes.data(), bytes.size());
     *size = bytes.size();
     if (output == nullptr && armed && ++queries == 2) {
         armed = false;
         ++faults;
         changed.notify_all();
         AgcDriver::Tests::SetAllocationFailureCountdown(0);
+    }
+    if (output == nullptr && growArmed && ++growQueries == 2) {
+        growQueried = true;
+        changed.notify_all();
+        Check(changed.wait_for(lock, 10s, [] { return grown; }), "the pipeline creation did not grow the cache between the size query and the copy");
     }
     return VK_SUCCESS;
 }
@@ -396,12 +411,201 @@ int RunMapped(bool lowMemory, std::unique_ptr<PipelineCache> cache, const std::f
 }
 #endif
 
+void SetEnvironment(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+template <typename TCondition>
+bool WaitFor(TCondition condition, std::chrono::milliseconds limit) {
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (!condition()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(10ms);
+    }
+    return true;
+}
+
+class PipelineCreation {
+public:
+    explicit PipelineCreation(PipelineCache& cache) : thread([this, &cache] { run(cache); }) {
+        std::unique_lock lock(mutex);
+        changed.wait(lock, [this] { return holding; });
+    }
+    ~PipelineCreation() { Release(); }
+    PipelineCreation(const PipelineCreation&) = delete;
+    PipelineCreation& operator=(const PipelineCreation&) = delete;
+
+    void Release() {
+        if (!thread.joinable()) return;
+        {
+            std::lock_guard lock(mutex);
+            release = true;
+        }
+        changed.notify_all();
+        thread.join();
+    }
+
+private:
+    void run(PipelineCache& cache) {
+        auto use = cache.Synchronization().LockForPipelineUse();
+        std::unique_lock lock(mutex);
+        holding = true;
+        changed.notify_all();
+        while (!release) {
+            changed.wait(lock, [this] { return release || (growQueried && !grown); });
+            if (growQueried && !grown) {
+                caches.at(cache.Handle()).resize(growTo, std::byte{7});
+                grown = true;
+                changed.notify_all();
+            }
+        }
+    }
+
+    bool holding = false;
+    bool release = false;
+    std::thread thread;
+};
+
+bool SameBytes(std::span<const char> file, std::span<const std::byte> cache) {
+    return file.size() == cache.size() && std::memcmp(file.data(), cache.data(), file.size()) == 0;
+}
+
+int RunBusyBounded(const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
+    Check(PipelineCache::SaveBusySeconds(13, nullptr) == 60 && PipelineCache::SaveBusySeconds(13, "") == 60 && PipelineCache::SaveBusySeconds(13, "soon") == 60 && PipelineCache::SaveBusySeconds(13, "0") == 0 && PipelineCache::SaveBusySeconds(0x8086, nullptr) == 0 && PipelineCache::SaveBusySeconds(0x8086, "5") == 5, "busy-bounded: the bound was not 60 s by default, 0 by default on Intel, or the whole number set");
+    SetEnvironment("APS5_PIPELINE_CACHE_SAVE_BUSY_SECONDS", "3");
+    std::filesystem::path file;
+    {
+        PipelineCache cache(context, properties);
+        cache.SaveNow();
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) if (entry.path().extension() == ".bin") file = entry.path();
+        Check(!file.empty() && Read(file).size() == 24 + 64, "busy-bounded: the first save did not write the new cache");
+        {
+            PipelineCache writer(context, properties);
+            Grow(writer.Handle(), 96);
+            Mark(writer.Handle(), 40, std::byte{0xb1});
+            writer.SaveNow();
+        }
+        Check(Read(file).size() == 24 + 96, "busy-bounded: the second writer did not update the cache file");
+        PipelineCreation creation(cache);
+        Grow(cache.Handle(), 128);
+        const auto skipped = PipelineCache::BusySkippedSaves();
+        const auto alongside = PipelineCache::AlongsideSaves();
+        const auto before = creations.load();
+        const auto firstSkip = std::chrono::steady_clock::now();
+        cache.SaveUnlessBusy();
+        Check(PipelineCache::BusySkippedSaves() > skipped && PipelineCache::AlongsideSaves() == alongside && Read(file).size() == 24 + 96, "busy-bounded: a save did not skip while pipeline use was locked");
+        std::this_thread::sleep_until(firstSkip + 2500ms);
+        const auto inside = PipelineCache::AlongsideSaves();
+        Check(inside == alongside || std::chrono::steady_clock::now() >= firstSkip + 3s, "busy-bounded: a save was taken alongside pipeline creation inside the bound");
+        Check(WaitFor([&] { return PipelineCache::AlongsideSaves() == alongside + 1; }, 5s), "busy-bounded: no save completed while pipeline use stayed locked past the bound");
+        Check(!cache.Synchronization().TryLockForSnapshot().owns_lock(), "busy-bounded: pipeline use was released early");
+        const auto merged = Read(file);
+        Check(merged.size() == 24 + 128 && merged[24 + 40] == static_cast<char>(0xb1) && creations == before + 1, "busy-bounded: the save taken alongside pipeline creation did not merge the other writer's file into the cache it wrote");
+        Grow(cache.Handle(), 160);
+        cache.SaveUnlessBusy();
+        Check(Read(file).size() == 24 + 128 && PipelineCache::AlongsideSaves() == alongside + 1, "busy-bounded: a save right after a written one did not skip while pipeline use was locked");
+        creation.Release();
+        cache.SaveUnlessBusy();
+        Check(Read(file).size() == 24 + 160 && PipelineCache::AlongsideSaves() == alongside + 1, "busy-bounded: the save after pipeline use was released did not write the cache");
+    }
+    {
+        PipelineCache cache(context, properties);
+        PipelineCreation creation(cache);
+        Grow(cache.Handle(), 192);
+        {
+            std::lock_guard lock(mutex);
+            growTo = 256;
+            growQueries = 0;
+            growArmed = true;
+        }
+        const auto alongside = PipelineCache::AlongsideSaves();
+        cache.SaveUnlessBusy();
+        Check(Read(file).size() == 24 + 160 && PipelineCache::AlongsideSaves() == alongside, "busy-bounded: a save of a cache loaded from its file did not skip while pipeline use was locked");
+        Check(WaitFor([&] { return PipelineCache::AlongsideSaves() == alongside + 1; }, 5s), "busy-bounded: no save of a cache loaded from its file completed alongside pipeline creation past the bound");
+        std::vector<std::byte> live;
+        {
+            std::lock_guard lock(mutex);
+            Check(grown && incomplete, "busy-bounded: the cache did not grow between the size query and the copy of the save");
+            growArmed = false;
+            live = caches.at(cache.Handle());
+        }
+        Check(live.size() == 256, "busy-bounded: the pipeline creation did not grow the cache");
+        const auto saved = Read(file);
+        Check(saved.size() == 24 + 192 && SameBytes(std::span(saved).subspan(24), std::span(live).first(192)), "busy-bounded: a cache that grew between the size query and the copy was not saved as the part the driver returned");
+        {
+            PipelineCache loaded(context, properties);
+            std::lock_guard lock(mutex);
+            Check(SameBytes(std::span(saved).subspan(24), caches.at(loaded.Handle())), "busy-bounded: the cache saved from VK_INCOMPLETE did not load");
+        }
+        creation.Release();
+        cache.SaveUnlessBusy();
+        Check(Read(file).size() == 24 + 256 && PipelineCache::AlongsideSaves() == alongside + 1, "busy-bounded: the save after pipeline use was released did not write the whole cache");
+    }
+    {
+        PipelineCache cache(context, properties);
+        const auto alongside = PipelineCache::AlongsideSaves();
+        const auto firstSkip = std::chrono::steady_clock::now();
+        {
+            PipelineCreation creation(cache);
+            const auto skipped = PipelineCache::BusySkippedSaves();
+            cache.SaveUnlessBusy();
+            Check(PipelineCache::BusySkippedSaves() > skipped, "busy-bounded: a save of an unchanged cache did not skip while pipeline use was locked");
+        }
+        cache.SaveUnlessBusy();
+        Check(Read(file).size() == 24 + 256 && PipelineCache::AlongsideSaves() == alongside, "busy-bounded: a save that found nothing new wrote the file");
+        std::this_thread::sleep_until(firstSkip + 3500ms);
+        PipelineCreation creation(cache);
+        Grow(cache.Handle(), 288);
+        const auto skipped = PipelineCache::BusySkippedSaves();
+        cache.SaveUnlessBusy();
+        Check(WaitFor([&] { return PipelineCache::BusySkippedSaves() > skipped + 5; }, 5s) && PipelineCache::AlongsideSaves() == alongside && Read(file).size() == 24 + 256, "busy-bounded: a save that found nothing new did not start the bound again");
+        creation.Release();
+        cache.SaveUnlessBusy();
+        Check(Read(file).size() == 24 + 288, "busy-bounded: the save after a restarted bound and released pipeline use did not write the cache");
+    }
+    SetEnvironment("APS5_PIPELINE_CACHE_SAVE_BUSY_SECONDS", "0");
+    {
+        PipelineCache cache(context, properties);
+        PipelineCreation creation(cache);
+        Grow(cache.Handle(), 320);
+        const auto skipped = PipelineCache::BusySkippedSaves();
+        const auto alongside = PipelineCache::AlongsideSaves();
+        cache.SaveUnlessBusy();
+        std::this_thread::sleep_for(3500ms);
+        Check(WaitFor([&] { return PipelineCache::BusySkippedSaves() > skipped + 5; }, 5s) && PipelineCache::AlongsideSaves() == alongside && Read(file).size() == 24 + 288, "busy-bounded: with the bound off a save went ahead while pipeline use was locked");
+        creation.Release();
+        cache.SaveUnlessBusy();
+        Check(Read(file).size() == 24 + 320, "busy-bounded: with the bound off the save after pipeline use was released did not write the cache");
+    }
+    SetEnvironment("APS5_PIPELINE_CACHE_SAVE_BUSY_SECONDS", "18446744073709551615");
+    {
+        PipelineCache cache(context, properties);
+        PipelineCreation creation(cache);
+        Grow(cache.Handle(), 352);
+        const auto skipped = PipelineCache::BusySkippedSaves();
+        const auto alongside = PipelineCache::AlongsideSaves();
+        cache.SaveUnlessBusy();
+        std::this_thread::sleep_for(1500ms);
+        Check(WaitFor([&] { return PipelineCache::BusySkippedSaves() > skipped + 5; }, 5s) && PipelineCache::AlongsideSaves() == alongside && Read(file).size() == 24 + 320, "busy-bounded: with the largest bound a save went ahead while pipeline use was locked");
+        creation.Release();
+        cache.SaveUnlessBusy();
+        Check(Read(file).size() == 24 + 352, "busy-bounded: with the largest bound the save after pipeline use was released did not write the cache");
+    }
+    Check(caches.empty(), "busy-bounded: leaked Vulkan objects");
+    std::puts("busy-bounded: 60 s by default and 0 on Intel; a cache skipped inside the bound, merged another writer's file alongside locked pipeline use past it and skipped again after; a cache loaded from its file saved alongside past the bound the part returned when it grew between the size query and the copy; a save that found nothing new started the bound again; with the bound off or at the largest value saves kept skipping");
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
-    Check(argc == 2, "expected startup, now, busy, destructor, worker, interval-on, interval-off, read-retry, first-save, external-merge, mapped, mapped-low-memory, mapped-sweep-retry, mapped-default, mapped-no-slot, mapped-no-protection, mapped-no-helper, mapped-working-set, mapped-stress, mapped-starved, put-off or setting");
+    Check(argc == 2, "expected startup, now, busy, busy-bounded, destructor, worker, interval-on, interval-off, read-retry, first-save, external-merge, mapped, mapped-low-memory, mapped-sweep-retry, mapped-default, mapped-no-slot, mapped-no-protection, mapped-no-helper, mapped-working-set, mapped-stress, mapped-starved, put-off or setting");
     const std::string_view mode(argv[1]);
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "busy-bounded" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -461,6 +665,7 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceProperties properties{};
     properties.vendorID = 13;
     properties.deviceID = 42;
+    if (mode == "busy-bounded") return RunBusyBounded(root, context, properties);
     if (mode == "startup") {
         failStartup = true;
         bool failed = false;
