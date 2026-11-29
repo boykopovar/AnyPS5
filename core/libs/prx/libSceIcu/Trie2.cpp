@@ -2,7 +2,6 @@
 // License & terms of use: http://www.unicode.org/copyright.html
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -25,7 +24,7 @@ static_assert(sizeof(Header) == 16 && alignof(Header) == 4);
 static_assert(offsetof(Header, options) == 4 && offsetof(Header, shiftedHighStart) == 14);
 
 void* Allocate(std::size_t size) {
-    return std::malloc(size);
+    return uprv_malloc_nid_postfix(size);
 }
 
 bool Failed(std::int32_t* status) {
@@ -108,7 +107,8 @@ Icu::Trie2* APS5_VABI utrie2_openFromSerialized_nid_postfix(std::int32_t width, 
         return nullptr;
     }
     if (!data) throw std::invalid_argument("utrie2_openFromSerialized: null data");
-    const auto& header = *static_cast<const Header*>(data);
+    Header header;
+    std::memcpy(&header, data, sizeof(header));
     if (header.signature != 0x54726932 || (header.options & 15) != width) {
         *status = 3;
         return nullptr;
@@ -165,7 +165,7 @@ Icu::Trie2* APS5_VABI utrie2_openDummy_nid_postfix(std::int32_t width, std::uint
     trie->length = 16 + 2112 * 2 + 196 * (width == 0 ? 2 : 4);
     trie->memory = Allocate(trie->length);
     if (!trie->memory) {
-        std::free(trie);
+        IcuReleaseMemory_nid_no_patch(trie);
         *status = 7;
         return nullptr;
     }
@@ -198,12 +198,12 @@ Icu::Trie2* APS5_VABI utrie2_openDummy_nid_postfix(std::int32_t width, std::uint
 
 void APS5_VABI utrie2_close_nid_postfix(Icu::Trie2* trie) {
     if (!trie) return;
-    if (trie->isMemoryOwned) std::free(trie->memory);
+    if (trie->isMemoryOwned) IcuReleaseMemory_nid_no_patch(trie->memory);
     if (trie->builder) {
-        std::free(trie->builder->data);
-        std::free(trie->builder);
+        IcuReleaseMemory_nid_no_patch(trie->builder->data);
+        IcuReleaseMemory_nid_no_patch(trie->builder);
     }
-    std::free(trie);
+    IcuReleaseMemory_nid_no_patch(trie);
 }
 
 std::int8_t APS5_VABI utrie2_isFrozen_nid_postfix(const Icu::Trie2* trie) {

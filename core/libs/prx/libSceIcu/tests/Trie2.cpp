@@ -24,6 +24,40 @@ void Invalid(TAction action) {
     Require(false);
 }
 
+template<class TValue>
+TValue Load(const void* base, std::size_t offset) {
+    TValue value;
+    std::memcpy(&value, static_cast<const unsigned char*>(base) + offset, sizeof(value));
+    return value;
+}
+
+template<class TValue>
+void Store(void* base, std::size_t offset, TValue value) {
+    std::memcpy(static_cast<unsigned char*>(base) + offset, &value, sizeof(value));
+}
+
+int allocations = 0;
+int releases = 0;
+int failingAllocation = -1;
+int memoryContext = 0;
+
+void* APS5_VABI CountedAllocate_nid_no_patch(const void* context, std::size_t size) {
+    Require(context == &memoryContext);
+    if (allocations++ == failingAllocation) return nullptr;
+    return std::malloc(size);
+}
+
+void* APS5_VABI CountedReallocate_nid_no_patch(const void*, void*, std::size_t) {
+    Require(false);
+    return nullptr;
+}
+
+void APS5_VABI CountedRelease_nid_no_patch(const void* context, void* memory) {
+    Require(context == &memoryContext);
+    ++releases;
+    std::free(memory);
+}
+
 void Dummy() {
     for (int width = 0; width <= 1; ++width) {
         std::int32_t status = -128;
@@ -48,16 +82,17 @@ void Dummy() {
         Require(serialized.front() == 0x12345678);
         status = -128;
         Require(utrie2_serialize_nid_postfix(trie, serialized.data(), size + 4, &status) == size && status == -128);
-        const auto* header = reinterpret_cast<const std::uint16_t*>(serialized.data());
+        const auto* bytes = serialized.data();
         const auto move = width == 0 ? 2112 : 0;
         const std::array<std::uint16_t, 8> expectedHeader{0x6932, 0x5472, static_cast<std::uint16_t>(width), 2112, 49, 0,
             static_cast<std::uint16_t>(move), 0};
-        Require(std::equal(expectedHeader.begin(), expectedHeader.end(), header));
-        const auto* index = header + 8;
+        for (std::size_t field = 0; field < expectedHeader.size(); ++field)
+            Require(Load<std::uint16_t>(bytes, field * 2) == expectedHeader[field]);
         for (int offset = 0; offset < 2112; ++offset)
-            Require(index[offset] == (offset < 2080 ? move >> 2 : offset < 2082 ? move + 128 : move));
+            Require(Load<std::uint16_t>(bytes, 16 + offset * 2) == (offset < 2080 ? move >> 2 : offset < 2082 ? move + 128 : move));
         for (int offset = 0; offset < 196; ++offset) {
-            const auto value = width == 0 ? index[2112 + offset] : reinterpret_cast<const std::uint32_t*>(index + 2112)[offset];
+            const std::uint32_t value = width == 0 ? Load<std::uint16_t>(bytes, 16 + (2112 + offset) * 2) :
+                Load<std::uint32_t>(bytes, 16 + 2112 * 2 + offset * 4);
             Require(value == (offset >= 128 && offset < 192 ? errorValue : initialValue));
         }
         Require(serialized.back() == 0x12345678);
@@ -78,20 +113,20 @@ void Structured() {
     for (int width = 0; width <= 1; ++width) {
         const int move = width == 0 ? 2208 : 0;
         std::vector<std::uint32_t> binary((16 + 2208 * 2 + 256 * (width == 0 ? 2 : 4)) / 4);
-        auto* header = reinterpret_cast<std::uint16_t*>(binary.data());
+        auto* bytes = binary.data();
         const std::array<std::uint16_t, 8> fields{0x6932, 0x5472, static_cast<std::uint16_t>(0xfff0 | width),
             2208, 64, 0xffff, static_cast<std::uint16_t>(move), 33};
-        std::copy(fields.begin(), fields.end(), header);
-        auto* index = header + 8;
-        std::fill_n(index, 2048, move >> 2);
-        std::fill_n(index + 2048, 32, (move + 32) >> 2);
-        index[2112] = 2140;
-        std::fill_n(index + 2140, 64, (move + 64) >> 2);
+        for (std::size_t field = 0; field < fields.size(); ++field) Store(bytes, field * 2, fields[field]);
+        const auto index = [bytes](int offset, int value) { Store(bytes, 16 + offset * 2, static_cast<std::uint16_t>(value)); };
+        for (int offset = 0; offset < 2048; ++offset) index(offset, move >> 2);
+        for (int offset = 2048; offset < 2080; ++offset) index(offset, (move + 32) >> 2);
+        index(2112, 2140);
+        for (int offset = 2140; offset < 2204; ++offset) index(offset, (move + 64) >> 2);
         for (int offset = 0; offset < 256; ++offset) {
             const auto value = offset == 128 ? 99 : offset == 252 ? 13 : offset >= 64 && offset < 96 ? 9 :
                 offset >= 32 && offset < 64 ? 7 : 5;
-            if (width == 0) index[2208 + offset] = value;
-            else reinterpret_cast<std::uint32_t*>(index + 2208)[offset] = value;
+            if (width == 0) index(2208 + offset, value);
+            else Store(bytes, 16 + 2208 * 2 + offset * 4, static_cast<std::uint32_t>(value));
         }
         std::int32_t status = 0;
         auto* trie = utrie2_openFromSerialized_nid_postfix(width, binary.data(), binary.size() * 4, nullptr, &status);
@@ -179,7 +214,45 @@ void Errors() {
 
 }
 
+void Allocation() {
+    for (int width = 0; width <= 1; ++width) {
+        allocations = releases = 0;
+        failingAllocation = 1;
+        std::int32_t status = 0;
+        Require(!utrie2_openDummy_nid_postfix(width, 1, 2, &status) && status == 7);
+        Require(allocations == 2 && releases == 1);
+        allocations = releases = 0;
+        failingAllocation = 0;
+        status = 0;
+        Require(!utrie2_openDummy_nid_postfix(width, 1, 2, &status) && status == 7);
+        Require(allocations == 1 && releases == 0);
+        allocations = releases = 0;
+        failingAllocation = -1;
+        status = 0;
+        auto* trie = utrie2_openDummy_nid_postfix(width, 1, 2, &status);
+        Require(trie && status == 0 && allocations == 2 && releases == 0);
+        std::vector<std::uint32_t> serialized(trie->length / 4);
+        Require(utrie2_serialize_nid_postfix(trie, serialized.data(), trie->length, &status) == trie->length && status == 0);
+        failingAllocation = allocations;
+        Require(!utrie2_openFromSerialized_nid_postfix(width, serialized.data(), trie->length, nullptr, &status) && status == 7);
+        Require(allocations == 3 && releases == 0);
+        failingAllocation = -1;
+        status = 0;
+        auto* reopened = utrie2_openFromSerialized_nid_postfix(width, serialized.data(), trie->length, nullptr, &status);
+        Require(reopened && status == 0 && allocations == 4);
+        utrie2_close_nid_postfix(reopened);
+        Require(releases == 1);
+        utrie2_close_nid_postfix(trie);
+        Require(releases == 3);
+    }
+}
+
 int main() {
+    std::int32_t status = 0;
+    u_setMemoryFunctions_nid_postfix(&memoryContext, CountedAllocate_nid_no_patch, CountedReallocate_nid_no_patch,
+        CountedRelease_nid_no_patch, &status);
+    Require(status == 0);
+    Allocation();
     Dummy();
     Structured();
     Errors();
