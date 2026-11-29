@@ -1187,8 +1187,8 @@ private:
     static void AddGpuWriteWait(std::chrono::steady_clock::duration waited);
     static void AddTransferred(TransferReason reason, std::uint64_t bytes);
 
-    static void OpenInterval(std::chrono::steady_clock::time_point now, std::uint64_t present, const Allocations& allocations);
-    static Allocations FlushInterval(std::chrono::steady_clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
+    static void OpenInterval(std::chrono::steady_clock::time_point now, std::uint64_t present, const Allocations& allocations, const TransferBytes& transfers);
+    static Allocations FlushInterval(std::chrono::steady_clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device, const TransferBytes& transfers);
 
     static std::atomic<bool> recording;
     static std::atomic<std::uint64_t> ownedDrawUnbound;
