@@ -177,6 +177,18 @@ class ProgressTests(unittest.TestCase):
             self.capture(pr_overlap.fetch_heads, "f" * 40, prs)
         self.assertEqual(fetches, [("fetch", "--no-write-fetch-head", "--no-tags", "-q", "https://github.com/owner/project.git", "f" * 40, "1" * 40)])
 
+    def test_detects_a_promisor_remote_without_the_partial_clone_extension(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            with patch.object(pr_overlap, "_repository_root", return_value=Path(directory)):
+                pr_overlap.git("config", "--local", "remote.origin.promisor", "false")
+                pr_overlap.git("config", "--local", "remote.origin.partialCloneFilter", "tree:0")
+                self.assertEqual(pr_overlap.partial_clone_filter(), "")
+                pr_overlap.git("config", "--local", "remote.up.stream.promisor", "yes")
+                self.assertEqual(pr_overlap.partial_clone_filter(), "")
+                pr_overlap.git("config", "--local", "remote.up.stream.partialCloneFilter", "blob:none")
+                self.assertEqual(pr_overlap.partial_clone_filter(), "blob:none")
+
     def test_missing_commits_reports_only_commits_absent_from_the_repository(self):
         with tempfile.TemporaryDirectory() as directory:
             environment = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")

@@ -368,7 +368,21 @@ def partial_clone_filter():
         remote = git("config", "--get", "extensions.partialClone").strip()
         return git("config", "--get", f"remote.{remote}.partialCloneFilter").strip()
     except subprocess.CalledProcessError:
+        pass
+
+    try:
+        keys = git("config", "--name-only", "--get-regexp", r"^remote\..+\.promisor$").splitlines()
+    except subprocess.CalledProcessError:
         return ""
+    for key in dict.fromkeys(keys):
+        try:
+            if git("config", "--type=bool", "--get", key).strip() == "true":
+                selected = git("config", "--get", key.removesuffix(".promisor") + ".partialCloneFilter").strip()
+                if selected:
+                    return selected
+        except subprocess.CalledProcessError:
+            continue
+    return ""
 
 
 def fetch_heads(base_sha, prs, check_existing=False):
