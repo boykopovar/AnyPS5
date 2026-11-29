@@ -3777,7 +3777,12 @@ void Recorder::prepareRetention(std::size_t additional) {
 }
 
 void Recorder::Keep(std::shared_ptr<void> object, std::size_t bytes) {
+    if (object == nullptr) return;
     ensureOpen();
+    const auto key = reinterpret_cast<std::uintptr_t>(object.get());
+    auto& slot = open->recentKept[(key >> 4u) & 63u];
+    if (slot == object.get()) return;
+    slot = object.get();
     open->kept.push_back(std::move(object));
     open->keptBytes += bytes;
 }
