@@ -26,12 +26,6 @@ constexpr int SCE_ACM_ERROR_BATCH_FULL = static_cast<int>(0x81940009);
 constexpr int SCE_ACM_ERROR_ALIGNMENT = static_cast<int>(0x8194000A);
 constexpr std::size_t ReverbDescriptorSize = 0x280;
 
-constexpr std::uint8_t Audio3dModeTable[3][2][4] = {
-    {{0x20, 0x00, 0x80, 0x00}, {0x00, 0x00, 0x00, 0x00}},
-    {{0x20, 0x00, 0x00, 0x00}, {0x20, 0x60, 0x00, 0x80}},
-    {{0xFC, 0x00, 0x00, 0x00}, {0xE0, 0x60, 0x00, 0x80}},
-};
-
 std::mutex g_mutex;
 std::unordered_set<AcmContextId> g_contexts;
 std::atomic<uint32_t> g_nextId{1};
@@ -416,12 +410,6 @@ int APS5_VABI sceAcmChain_Audio3dPO1_RenderPassthroughObject(
     if (sourceMode >= 2 || outputMode >= 3 || (sourceMode == 1 && outputMode == 0)) {
         return SCE_ACM_ERROR_BAD_POINTER;
     }
-    const auto& entry = Audio3dModeTable[outputMode][sourceMode];
-    const std::uint8_t low = entry[1];
-    const std::uint8_t high = entry[3];
-    if (high != low && static_cast<std::int32_t>(high) - static_cast<std::int32_t>(low) != 0x20) {
-        return SCE_ACM_ERROR_BAD_POINTER;
-    }
     if (flags > 0x3f) return SCE_ACM_ERROR_BAD_POINTER;
     std::uint8_t enabled = 0;
     if (!loadGuestAt(enabled, chain, 0x40) || enabled == 0) return SCE_ACM_ERROR_BAD_POINTER;
@@ -433,7 +421,7 @@ int APS5_VABI sceAcmChain_Audio3dPO1_RenderPassthroughObject(
         !loadGuestAt(chain44, chain, 0x44)) {
         return SCE_ACM_ERROR_BAD_POINTER;
     }
-    const std::uint32_t word68 = (high != low ? (1u << 31) : 0u) | (flags << 16) | (chain5c ^ chain0c);
+    const std::uint32_t word68 = (sourceMode == 1 ? (1u << 31) : 0u) | (flags << 16) | (chain5c ^ chain0c);
     return EncodeAudio3dPO1Object(batch, input, state, gain, flags, passthroughIndex, false, 0, word68, chain44);
 }
 
@@ -493,7 +481,7 @@ int APS5_VABI sceAcmChain_Audio3dPO2_RenderDelay(
     const auto putDesc = [&descriptor](std::size_t position, auto value) {
         std::memcpy(descriptor.data() + position, &value, sizeof(value));
     };
-    const std::uint32_t descMode = Audio3dModeTable[outputMode][sourceMode][delayMode == 0 ? 1 : 2];
+    const std::uint32_t descMode = delayMode == 0 ? (sourceMode == 1 ? 0x60u : 0u) : (outputMode == 0 ? 0x80u : 0u);
     const std::uint32_t descWord2c = (flags << 16) | (chain5c ^ chain0c);
     putDesc(0x00, Address(output));
     putDesc(0x08, inputAddress);

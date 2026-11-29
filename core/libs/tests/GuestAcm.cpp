@@ -299,6 +299,12 @@ static void TestAudio3dChainEncoders() {
     Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 0, 0, inputBuf, state, 2.0f, 1, chain) == 0 && batch.offset == 48);
     Require(dword(state, 0x00) == 0u && single(state, 0x24) == 0.0f && single(state, 0x28) == 2.0f);
     Require(dword(state, 0x68) == ((1u << 16) | (chain5c ^ chain0c)));
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 1, 0, inputBuf, state, 2.0f, 0, chain) == 0 && batch.offset == 72);
+    Require(dword(state, 0x68) == (chain5c ^ chain0c));
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 2, 0, inputBuf, state, 2.0f, 0, chain) == 0 && batch.offset == 96);
+    Require(dword(state, 0x68) == (chain5c ^ chain0c));
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 1, 2, 1, inputBuf, state, 2.0f, 0, chain) == 0 && batch.offset == 120);
+    Require(dword(state, 0x68) == ((1u << 31) | (chain5c ^ chain0c)));
 
     std::memset(commands, 0xCC, sizeof(commands));
     batch = {commands, 0, sizeof(commands)};
@@ -345,6 +351,18 @@ static void TestAudio3dChainEncoders() {
     const std::byte* const delayDesc1 = commands + sizeof(commands) - 0x100;
     Require(qword(commands, 24) == 0x008000000000000Dull && qword(commands, 32) == address(delayDesc1) && qword(commands, 40) == 0x0Aull);
     Require(dword(delayDesc1, 0x28) == 0x60u && dword(delayDesc1, 0x2c) == ((0x03u << 16) | (chain5c ^ chain0c)));
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, outputBuf, delayBuffers, 0, 0, chain) == 0);
+    Require(dword(commands + sizeof(commands) - 0x80, 0x28) == 0u);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 1, inputBuf, outputBuf, delayBuffers, 1, 0, chain) == 0);
+    Require(dword(commands + sizeof(commands) - 0x100, 0x28) == 0u);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 1, 1, inputBuf, outputBuf, delayBuffers, 0, 0, chain) == 0);
+    Require(dword(commands + sizeof(commands) - 0x180, 0x28) == 0x60u);
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 1, 2, inputBuf, outputBuf, delayBuffers, 1, 0, chain) == 0);
+    Require(dword(commands + sizeof(commands) - 0x80, 0x28) == 0u);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 2, inputBuf, outputBuf, delayBuffers, 0, 0, chain) == 0);
+    Require(dword(commands + sizeof(commands) - 0x100, 0x28) == 0u);
     AcmBatchInfo nullBufBatch{nullptr, 0, sizeof(commands)};
     Require(sceAcmChain_Audio3dPO1_Clear(&nullBufBatch, 0, chain) == BadPointer && nullBufBatch.offset == 0);
     Require(sceAcmChain_Audio3dPO1_Output(&nullBufBatch, outputBuf, 0, chain) == BadPointer && nullBufBatch.offset == 0);
