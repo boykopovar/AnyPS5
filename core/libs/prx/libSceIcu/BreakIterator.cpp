@@ -131,6 +131,15 @@ void CloseClone(void* iterator) {
     ubrk_close_78(static_cast<UBreakIterator*>(iterator));
 }
 
+void Cleanup() {
+    auto& registry = Iterators();
+    decltype(registry.iterators) owned;
+    {
+        const std::lock_guard lock(registry.mutex);
+        owned.swap(registry.iterators);
+    }
+}
+
 }
 
 extern "C" {
