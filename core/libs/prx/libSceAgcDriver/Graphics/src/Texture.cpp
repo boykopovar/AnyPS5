@@ -2219,7 +2219,7 @@ struct PendingWrites {
     // Images taken out of `textures` by a FlushPending still storing them (see adjacentPendingUnchanged).
     std::vector<StorageTexture*> flushing;
     std::atomic<std::size_t> flushingCount{0};
-    std::uint64_t flushingChanges = 0;
+    std::atomic<std::uint64_t> flushingChanges{0};
     std::vector<std::pair<std::uint64_t, std::uint64_t>> labelSpans;
     std::vector<std::uint64_t> labelReach;
     std::uint64_t labelVersion = ~std::uint64_t{0};
@@ -5716,6 +5716,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
     if (published != nullptr) *published = false;
     const auto nothingToStore = [&] {
         auto& pending = Pending();
+        const auto flushes = pending.flushingChanges.load(std::memory_order_acquire);
         if (pending.flushingCount.load(std::memory_order_acquire) != 0) return false;
         if (!pending.textures.SurelyClear(address, bytes)) {
             std::lock_guard lock(pending.mutex);
@@ -5723,6 +5724,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             if (pending.textures.MayOverlap(address, bytes) && std::any_of(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) { return texture != except && texture != exempt && texture->overlaps(address, bytes) && texture->pendingUnitInside(address, bytes); })) return false;
             if (pending.flushingCount.load(std::memory_order_acquire) != 0) return false;
         }
+        if (pending.flushingChanges.load(std::memory_order_acquire) != flushes) return false;
         return scope == PublishScope::None || !AnyShadowedOverlaps(address, bytes);
     };
     if (nothingToStore()) return false;
@@ -5795,9 +5797,11 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
 #endif
         // Still pending for the adjacency rule of writeBack until each one is stored.
         for (const auto& texture : flush) pending.flushing.push_back(texture.get());
-        ++pending.flushingChanges;
-        pending.flushingCount.store(pending.flushing.size(), std::memory_order_release);
-        if (!flush.empty()) BumpPendingSerial();
+        if (!flush.empty()) {
+            pending.flushingChanges.fetch_add(1, std::memory_order_release);
+            pending.flushingCount.store(pending.flushing.size(), std::memory_order_release);
+            BumpPendingSerial();
+        }
         for (const auto& texture : flush) {
             if (texture->drawnListed) ownNotes.insert(ownNotes.end(), texture->storeNotes.begin(), texture->storeNotes.end());
             ownNotes.insert(ownNotes.end(), texture->flushNotes.begin(), texture->flushNotes.end());
@@ -5824,7 +5828,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             auto& pending = Pending();
             std::lock_guard lock(pending.mutex);
             for (const auto& texture : flush) std::erase(pending.flushing, texture.get());
-            ++pending.flushingChanges;
+            pending.flushingChanges.fetch_add(1, std::memory_order_release);
             pending.flushingCount.store(pending.flushing.size(), std::memory_order_release);
             BumpPendingSerial();
         }
@@ -6452,7 +6456,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         const auto generation = trap ? GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix() : 0;
         auto& spans = pending.labelSpans;
         auto& reach = pending.labelReach;
-        bool spansCurrent = pending.labelVersion == pending.textures.Version() && pending.labelFlushing == pending.flushingChanges;
+        bool spansCurrent = pending.labelVersion == pending.textures.Version() && pending.labelFlushing == pending.flushingChanges.load(std::memory_order_relaxed);
         if (!spansCurrent) pending.labelSettled = false;
         bool settled = true;
         const auto sharesPage = [&](const StorageTexture* texture) {
@@ -6469,7 +6473,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
                 std::sort(spans.begin(), spans.end());
                 for (const auto& span : spans) reach.push_back(reach.empty() ? span.second : std::max(reach.back(), span.second));
                 pending.labelVersion = pending.textures.Version();
-                pending.labelFlushing = pending.flushingChanges;
+                pending.labelFlushing = pending.flushingChanges.load(std::memory_order_relaxed);
                 spansCurrent = true;
             }
             const auto first = texture->descriptor.baseAddress & ~(page - 1);
@@ -6875,11 +6879,16 @@ std::uint64_t StorageTexture::PendingSerial() {
     return pendingSerial.load(std::memory_order_acquire);
 }
 
+std::uint64_t StorageTexture::FlushingSerial() {
+    return Pending().flushingChanges.load(std::memory_order_acquire);
+}
+
 bool StorageTexture::PendingClearOnThread(std::uint64_t address, std::size_t bytes) {
     auto& pending = Pending();
+    const auto flushes = pending.flushingChanges.load(std::memory_order_acquire);
     if (!pending.textures.ClearOnThread(address, bytes)) return false;
     if (const auto hook = flushingCheckHookForTest.load(std::memory_order_acquire)) hook(address, bytes);
-    return pending.flushingCount.load(std::memory_order_acquire) == 0;
+    return pending.flushingCount.load(std::memory_order_acquire) == 0 && pending.flushingChanges.load(std::memory_order_acquire) == flushes;
 }
 
 void StorageTexture::NoteProved() const {
