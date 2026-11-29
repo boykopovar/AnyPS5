@@ -1904,7 +1904,7 @@ int APS5_VABI sockatmark_nid_postfix(int descriptor) {
     std::shared_ptr<void> owner;
     std::uintptr_t native = 0;
     if (!KernelLookupSocketNative_nid_no_patch(descriptor, &owner, &native))
-        return Fail(descriptor >= 0 && DescriptorIsOpen_nid_no_patch(descriptor) ? 38 : 9);
+        return Fail(descriptor >= 0 && DescriptorIsOpen_nid_no_patch(descriptor) ? 25 : 9);
     const auto socket = static_cast<NativeSocket>(native);
     int type = 0;
 #ifdef _WIN32
