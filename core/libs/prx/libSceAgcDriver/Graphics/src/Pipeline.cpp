@@ -71,7 +71,7 @@ bool LogicOpFormat(VkFormat format) {
 
 bool PipelineBuildStartLogging() {
     static const bool enabled = std::getenv("APS5_LOG_PIPELINE_BUILD_START") != nullptr;
-    return enabled;
+    return enabled && !PipelineJournalReplaying();
 }
 
 namespace {
