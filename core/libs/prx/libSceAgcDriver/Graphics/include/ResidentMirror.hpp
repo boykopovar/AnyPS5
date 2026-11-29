@@ -59,7 +59,7 @@ private:
     ResidentBuffer(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed);
     std::size_t blockIndex(std::uint64_t guest) const;
     void submit(const std::vector<VkSparseMemoryBind>& binds);
-    void flush(VkDeviceSize& staged);
+    void flush();
     std::shared_ptr<Buffer> readbackBatch(std::uint64_t guest, std::uint64_t bytes);
     void release() noexcept;
 

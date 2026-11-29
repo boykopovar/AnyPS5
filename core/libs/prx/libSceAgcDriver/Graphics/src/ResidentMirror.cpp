@@ -586,7 +586,7 @@ std::shared_ptr<Buffer> ResidentBuffer::readbackBatch(std::uint64_t guest, std::
     return staging;
 }
 
-void ResidentBuffer::flush(VkDeviceSize& staged) {
+void ResidentBuffer::flush() {
     GuestRuns runs;
     {
         std::lock_guard lock(changedMutex);
@@ -634,13 +634,12 @@ void ResidentBuffer::flush(VkDeviceSize& staged) {
         for (const auto& region : regions) {
             for (VkDeviceSize done = 0; done < region.size;) {
                 if (filled == StagingChunkBytes) {
-                    if (staged >= wave) {
+                    if (stagingLive.load(std::memory_order_relaxed) >= wave) {
                         record();
                         if (auto* recorder = Recorder::Active(); recorder != nullptr && !Recorder::InCompletion()) {
                             recorder->Sync();
                             Recorder::ReleaseFinishedKeeps();
                         }
-                        staged = 0;
                     }
                     const auto remaining = total - (region.srcOffset + done);
                     chunks.push_back({std::make_shared<StagingChunk>(context, static_cast<std::size_t>(std::min(StagingChunkBytes, remaining))), {}});
@@ -653,7 +652,6 @@ void ResidentBuffer::flush(VkDeviceSize& staged) {
                 if (!chunk.copies.empty() && chunk.copies.back().srcOffset + chunk.copies.back().size == filled && chunk.copies.back().dstOffset + chunk.copies.back().size == region.dstOffset + done) chunk.copies.back().size += length;
                 else chunk.copies.push_back({filled, region.dstOffset + done, length});
                 filled += length;
-                staged += length;
                 done += length;
             }
         }
@@ -686,7 +684,6 @@ void ResidentBuffer::FlushChanged(const Context& context) {
         std::lock_guard lock(devices.pendingMutex);
         waiting.swap(devices.pending);
     }
-    VkDeviceSize staged = 0;
     for (std::size_t index = 0; index < waiting.size(); ++index) {
         const auto held = waiting[index].lock();
         if (held == nullptr) continue;
@@ -696,7 +693,7 @@ void ResidentBuffer::FlushChanged(const Context& context) {
             continue;
         }
         try {
-            held->flush(staged);
+            held->flush();
         } catch (...) {
             std::lock_guard lock(devices.pendingMutex);
             devices.pending.insert(devices.pending.end(), waiting.begin() + static_cast<std::ptrdiff_t>(index) + 1, waiting.end());
