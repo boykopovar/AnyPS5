@@ -32,6 +32,7 @@
 #include <functional>
 #include <stdexcept>
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
@@ -202,6 +203,7 @@ struct CachedTexture {
     std::array<std::uint64_t, 4> untracked{};
     std::uint64_t surfaceBytes = 0;
     std::optional<CommittedSlabs> slabs;
+    std::vector<std::uint64_t> digests;
 };
 
 // Entries in use order (front = most recent) with a hash index by key: a lookup is O(1) and the
@@ -427,14 +429,33 @@ bool admitTexture(TextureCache& cache, const TextureKey& key, std::uint64_t inco
     return true;
 }
 
+struct SnapshotsHeld {
+    std::size_t copyEntries = 0;
+    std::uint64_t copyBytes = 0;
+    std::size_t digestEntries = 0;
+    std::uint64_t digestBytes = 0;
+};
+
+SnapshotsHeld snapshotsHeld(const TextureCache& cache) {
+    SnapshotsHeld held;
+    for (const auto& entry : cache.entries) {
+        held.copyEntries += entry.bytes.capacity() != 0 ? 1u : 0u;
+        held.copyBytes += entry.bytes.capacity();
+        held.digestEntries += entry.digests.capacity() != 0 ? 1u : 0u;
+        held.digestBytes += entry.digests.capacity() * sizeof(std::uint64_t);
+    }
+    return held;
+}
+
 void reportCacheCounts(TextureCache& cache, std::uint64_t budget) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     if (!profile) return;
     const auto now = std::chrono::steady_clock::now();
     if (now - cache.countsReported < std::chrono::seconds(10)) return;
     cache.countsReported = now;
+    const auto held = snapshotsHeld(cache);
     const auto counts = std::exchange(cache.counts, {});
-    AgcDriver::ProfilePrint_nid_no_patch("[texture-cache] (10 s): %llu textures cached, %llu used uncached (first use this frame with the least recently used entry used this frame or the last, or a later use with it used this frame), %llu evicted, %llu held ones passed over, %llu found changed; %llu MiB in %zu entries, budget %llu MiB, frame %llu\n", static_cast<unsigned long long>(counts.inserted), static_cast<unsigned long long>(counts.uncached), static_cast<unsigned long long>(counts.evicted), static_cast<unsigned long long>(counts.passed), static_cast<unsigned long long>(counts.stale), static_cast<unsigned long long>(cache.bytes >> 20u), cache.entries.size(), static_cast<unsigned long long>(budget >> 20u), static_cast<unsigned long long>(Recorder::Presents()));
+    AgcDriver::ProfilePrint_nid_no_patch("[texture-cache] (10 s): %llu textures cached, %llu used uncached (first use this frame with the least recently used entry used this frame or the last, or a later use with it used this frame), %llu evicted, %llu held ones passed over, %llu found changed; %llu MiB in %zu entries, budget %llu MiB, frame %llu; host copies of guest bytes kept to compare: %llu MiB in %llu entries + %llu MiB spare, %llu more entries keep %llu KiB of page digests instead (none in the budget)\n", static_cast<unsigned long long>(counts.inserted), static_cast<unsigned long long>(counts.uncached), static_cast<unsigned long long>(counts.evicted), static_cast<unsigned long long>(counts.passed), static_cast<unsigned long long>(counts.stale), static_cast<unsigned long long>(cache.bytes >> 20u), cache.entries.size(), static_cast<unsigned long long>(budget >> 20u), static_cast<unsigned long long>(Recorder::Presents()), static_cast<unsigned long long>(held.copyBytes >> 20u), static_cast<unsigned long long>(held.copyEntries), static_cast<unsigned long long>(cache.spareBytes >> 20u), static_cast<unsigned long long>(held.digestEntries), static_cast<unsigned long long>(held.digestBytes >> 10u));
 }
 
 struct ImageMemoEntry {
@@ -541,8 +562,17 @@ struct TextureCounters {
     std::atomic<std::uint64_t> untrackedCompared{0};
     std::atomic<std::uint64_t> aliasViews{0};
     std::atomic<std::uint64_t> aliasRefreshes{0};
+    std::atomic<std::uint64_t> digested{0};
+    std::atomic<std::uint64_t> digestCompares{0};
     std::atomic<std::int64_t> lastReport{0};
 };
+
+constexpr std::size_t SnapshotCompareBytes = 256u << 10u;
+constexpr std::size_t SnapshotDigestMinBytes = 4u * GuestMemory::DigestPageBytes;
+
+bool snapshotDigested(DccKeys keys, std::uint64_t generation, bool slabbed, std::size_t snapshotSize) {
+    return !RuntimeSwitches::Set(RuntimeSwitch::NoSnapshotDigest) && keys == DccKeys::Uncompressed && generation == 0 && !slabbed && snapshotSize >= SnapshotDigestMinBytes;
+}
 
 TextureCounters& TextureCounts() {
     static TextureCounters counters;
@@ -565,6 +595,7 @@ void reportTextureCounters() {
     if (nowMs - last < 10000 || !counters.lastReport.compare_exchange_strong(last, nowMs)) return;
     const auto count = [](const std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.load(std::memory_order_relaxed)); };
     AgcDriver::ProfilePrint_nid_no_patch("[textures] sampled created: %llu from storage images, %llu cleared on the GPU, %llu uploaded on the GPU from host imports, %llu snapshots (%llu snapshot reads over recorded writes inside cachedTexture, %llu storage-path fallbacks); stage-A records %llu: %llu fast hits, %llu full lookups; storage images %llu hits, %llu created, %llu own-object refreshes; image tables %llu reused (%llu found cached by the entry memo), %llu resolved; dynamic-resolution variants: %llu surfaces, %llu entries substituted, %llu entries rejected; %llu one-layer 2D array entries bound to the 2D texture of their surface; untracked snapshots %llu kept by the write-watch hint, %llu compared; views kept through a pending alias: %llu lookups, %llu revalidations\n", count(counters.fromStorage), count(counters.cleared), count(counters.imported), count(counters.snapshots), count(counters.pendingReads), count(counters.storageFallbacks), count(counters.records), count(counters.fastHits), count(counters.fastMisses), count(counters.storageHits), count(counters.storageCreated), count(counters.ownRefreshes), count(counters.tablesReused), count(counters.tableEntryMemoHits), count(counters.tablesResolved), count(counters.variantSurfaces), count(counters.variantSubstituted), count(counters.variantRejected), count(counters.arrayViewsShared), count(counters.untrackedKept), count(counters.untrackedCompared), count(counters.aliasViews), count(counters.aliasRefreshes));
+    AgcDriver::ProfilePrint_nid_no_patch("[textures] page digests: %llu snapshots made as page digests, %llu snapshot compares against page digests\n", count(counters.digested), count(counters.digestCompares));
 }
 
 // What the sampled-texture lookups on this thread proved their returned objects current against,
@@ -1275,10 +1306,14 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             // pages. The compare goes through the flush hook: it waits for recorded work over the
             // surface (counted, and named for the [hooksync] line).
             const auto equalsCommitted = [&] {
-                if (it->slabs.has_value() ? it->bytes.size() != snapshotBytes(it->slabs, bytes) : it->bytes.empty()) return false;
+                const bool digested = !it->slabs.has_value() && it->digests.size() == GuestMemory::DigestPages(address, bytes) && !it->digests.empty();
+                if (!digested && (it->slabs.has_value() ? it->bytes.size() != snapshotBytes(it->slabs, bytes) : it->bytes.empty())) return false;
                 if (Recorder::SnapshotWriteOverlaps(address, bytes)) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
                 const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureCompare);
-                return it->slabs.has_value() ? equalsCommittedSlabs(address, *it->slabs, it->bytes) : GuestMemory::EqualsCommitted(address, it->bytes);
+                if (it->slabs.has_value()) return equalsCommittedSlabs(address, *it->slabs, it->bytes);
+                if (!digested) return GuestMemory::EqualsCommitted(address, it->bytes);
+                counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
+                return GuestMemory::EqualsCommittedDigests(address, bytes, it->digests);
             };
             const auto unchanged = [&] {
                 if (it->committed != committed) return false;
@@ -1358,7 +1393,6 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         const bool pending = *keys == DccKeys::Uncompressed && Recorder::SnapshotWriteOverlaps(address, bytes);
         if (pending) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
         if (entry.slabs.has_value()) reportCommittedSlabs(resource, *entry.slabs, guestBytes);
-        constexpr std::size_t SnapshotCompareBytes = 256u << 10u;
         const bool dropped = *keys == DccKeys::Uncompressed && snapshotSize > SnapshotCompareBytes && (entry.generation != 0 || (!pending && untracked[0] != 0));
         std::shared_ptr<Buffer> staging;
         if (dropped) {
@@ -1401,6 +1435,12 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         reportTextureCounters();
         if (profile) LookupOutcomes::Add(source != nullptr ? LookupOutcomes::SampledMadeView : LookupOutcomes::SampledMadeSnapshot, start);
         return texture;
+    }
+    if (!entry.bytes.empty() && snapshotDigested(*keys, entry.generation, entry.slabs.has_value(), entry.bytes.size())) {
+        GuestMemory::PageDigests(address, entry.bytes, entry.digests);
+        if (entry.bytes.size() > SnapshotCompareBytes) parkSnapshot(cache, entry.bytes);
+        else entry.bytes = std::vector<std::byte>{};
+        counters.digested.fetch_add(1, std::memory_order_relaxed);
     }
     cache.bytes += entry.accounted;
     entry.present = Recorder::Presents();
@@ -1942,6 +1982,11 @@ TextureCacheUse TextureCacheUsage() {
         use.sampledBytes = sampled.bytes;
         use.spareEntries = sampled.spare.size();
         use.spareBytes = sampled.spareBytes;
+        const auto held = snapshotsHeld(sampled);
+        use.snapshotEntries = held.copyEntries;
+        use.snapshotBytes = held.copyBytes;
+        use.digestEntries = held.digestEntries;
+        use.digestBytes = held.digestBytes;
     }
     use.storageBytes = storageCacheBytes();
     return use;
@@ -7264,6 +7309,10 @@ std::uint64_t SampledLookupKeyProofs() {
 
 std::uint64_t SampledTexturesCleared() {
     return TextureCounts().cleared.load(std::memory_order_relaxed);
+}
+
+std::uint64_t SampledSnapshotsDigested() {
+    return TextureCounts().digested.load(std::memory_order_relaxed);
 }
 
 std::uint64_t SampledTexturesImported() {
