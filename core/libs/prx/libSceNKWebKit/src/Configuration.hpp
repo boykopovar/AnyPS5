@@ -4,8 +4,11 @@
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -40,6 +43,9 @@ class Page : public ObjectOf<ObjectType::Page> {
 public:
     bool canGoBack = false;
     bool canGoForward = false;
+    bool navigatedBack = false;
+    bool navigatedForward = false;
+    Retained<Object> currentBackForwardListItem;
     mutable Retained<Inspector> inspector;
     bool suppressScrollbarAnimations = false;
     bool hasHorizontalScrollbar = false;
@@ -205,11 +211,37 @@ public:
 
 class WebsiteDataStore final : public ObjectOf<ObjectType::WebsiteDataStore> {
 public:
+    WebsiteDataStore()
+        : configuration(Make<WebsiteDataStoreConfiguration>()),
+          cookieStore(Make<HTTPCookieStore>()) {}
     explicit WebsiteDataStore(Retained<WebsiteDataStoreConfiguration> config)
         : configuration(std::move(config)), cookieStore(Make<HTTPCookieStore>()) {}
 
     Retained<WebsiteDataStoreConfiguration> configuration;
     Retained<HTTPCookieStore> cookieStore;
+    bool resourceLoadStatisticsEnabled = false;
+    bool resourceLoadStatisticsDebugMode = false;
+    std::vector<std::string> debugPrevalentResources;
+    bool blockThirdPartyCookies = false;
+    std::uint32_t thirdPartyCookieBlockingPolicy = 0;
+    bool downgradeReferrer = false;
+    std::map<std::string, std::string> firstPartyHostCNAMEDomains;
+    std::vector<std::string> thirdPartyCNAMEDomains;
+    std::vector<std::string> sameSiteStrictCookiesHosts;
+    bool firstPartyWebsiteDataRemovalMode = false;
+    double minimumTimeBetweenDataRecordsRemoval = 0.0;
+    bool notifyPagesWhenDataRecordsWereScanned = false;
+    std::unordered_set<std::string> prevalentResourceHosts;
+    unsigned pruneEntriesDownTo = 0;
+    bool shouldClassifyResourcesBeforeDataRecordsRemoval = false;
+    std::set<std::pair<std::string, std::string>> subframeUnderTopFrameOriginPairs;
+    std::set<std::pair<std::string, std::string>> subresourceUnderTopFrameOriginPairs;
+    std::set<std::pair<std::string, std::string>> subresourceUniqueRedirectFromPairs;
+    std::set<std::pair<std::string, std::string>> subresourceUniqueRedirectToPairs;
+    double timeToLiveUserInteraction = 0.0;
+    std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectFromPairs;
+    std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectToPairs;
+    std::unordered_set<std::string> veryPrevalentResourceHosts;
 };
 
 class WebsitePolicies final : public ObjectOf<ObjectType::WebsitePolicies> {
