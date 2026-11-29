@@ -510,6 +510,20 @@ class TraceDigestTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(result.stdout, "")
 
+    def test_cli_rejects_invalid_summary_transfer_bytes(self):
+        summary = self.trace.with_name("aps5-summary.jsonl")
+        invalid = [(dict(SUMMARY, transfer_bytes=value), "transfer_bytes must map") for value in ("x", [], {"total": "1"}, {"staging_copy_in": -1})]
+        invalid.append((dict(SUMMARY, presents="4", transfer_bytes={"total": 1}), "presents must be"))
+        for record, message in invalid:
+            with self.subTest(record=record):
+                summary.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace)],
+                                        capture_output=True, text=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(result.stdout, "")
+
     def test_cli_rejects_invalid_summary_records_without_partial_output(self):
         summary = self.trace.with_name("aps5-summary.jsonl")
         explicit = summary.with_name("explicit-\u03a9.jsonl")
@@ -664,6 +678,34 @@ class TraceDigestTests(unittest.TestCase):
         plain = trace_digest.markdown(trace_digest.digest(trace_digest.Trace(events), summary=dict(SUMMARY)))
         self.assertNotIn("Submits", plain)
         self.assertNotIn("waits for GPU writes", plain)
+
+    def test_transfer_bytes_interval_rates_are_shown_by_reason(self):
+        first = interval_line(0.0, 30.0, 20.0, 5.0)
+        second = interval_line(30.0, 60.0, 20.0, 5.0)
+        moved = dict.fromkeys(trace_digest.TRANSFER_REASONS, 0)
+        moved.update(staging_copy_in=1800 * 2 * trace_digest.MIB, detile_upload=1800 * trace_digest.MIB // 2, buffer_write_back=300)
+        moved["total"] = sum(moved.values())
+        first["transfer_bytes"] = moved
+        for line in (first, second):
+            trace_digest.validate_interval(line)
+        result = trace_digest.digest_intervals([first, second])
+        self.assertEqual(result["intervals"][0]["transfer_bytes"], moved)
+        self.assertAlmostEqual(result["intervals"][0]["transfer_mib_per_present"]["staging_copy_in"], 2.0)
+        self.assertIsNone(result["intervals"][1]["transfer_mib_per_present"])
+        text = trace_digest.markdown_intervals(result)
+        self.assertIn("| # | moved MiB per present | staging_copy_in | buffer_write_back | detile_upload |", text)
+        self.assertIn("| 1 | 2.50 | 2.00 | 0.00 | 0.50 |", text)
+        self.assertIn("| 2 | - | - | - | - |", text)
+        self.assertNotIn("moved MiB per present", trace_digest.markdown_intervals(trace_digest.digest_intervals([second])))
+        first["transfer_bytes"] = {"staging_copy_in": -1}
+        with self.assertRaises(ValueError):
+            trace_digest.validate_interval(first)
+
+    def test_window_summary_reports_bytes_moved_per_present(self):
+        summary = dict(SUMMARY, presents=4, transfer_bytes={"staging_copy_in": 4 * trace_digest.MIB, "host_import_bound": 2 * trace_digest.MIB, "total": 6 * trace_digest.MIB})
+        text = trace_digest.markdown(trace_digest.digest(trace_digest.Trace(EVENTS), summary))
+        self.assertIn("Bytes moved 1.50 MiB per present (staging_copy_in 1.00, host_import_bound 0.50)", text)
+        self.assertNotIn("Bytes moved", trace_digest.markdown(trace_digest.digest(trace_digest.Trace(EVENTS), SUMMARY)))
 
     def test_empty_summary_jsonl_files_remain_valid(self):
         path = self.trace.with_name("aps5-summary.jsonl")
