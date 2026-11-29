@@ -181,11 +181,50 @@ static int LongjumpBack(int value, std::uint32_t maskAtSet, std::uint32_t maskAt
     return result;
 }
 
+static int UnderscoreLongjumpFromSetjmp(int value, std::uint32_t maskAtSet, std::uint32_t maskAtJump) {
+    std::uint64_t buffer[12]{};
+    volatile int jumped = 0;
+    SetBlockedMask(maskAtSet);
+    const int result = setjmp_nid_postfix(buffer);
+    if (jumped == 0) {
+        Require(result == 0);
+        Require(BufferWord(buffer, 72) == maskAtSet);
+        Require(BufferWord(buffer, 88) == 1);
+        jumped = 1;
+        SetBlockedMask(maskAtJump);
+        _longjmp_nid_postfix(buffer, value);
+    }
+    return result;
+}
+
+static int UnderscoreLongjumpFromUnderscoreSetjmp(int value, std::uint32_t maskAtSet, std::uint32_t maskAtJump) {
+    std::uint64_t buffer[12]{};
+    volatile int jumped = 0;
+    SetBlockedMask(maskAtSet);
+    const int result = _setjmp_nid_postfix(buffer);
+    if (jumped == 0) {
+        Require(result == 0);
+        Require(BufferWord(buffer, 88) == 0);
+        jumped = 1;
+        SetBlockedMask(maskAtJump);
+        _longjmp_nid_postfix(buffer, value);
+    }
+    return result;
+}
+
 static void CheckLongjmp() {
     Require(LongjumpBack(0, 0x5u, 0x30u) == 1);
     Require(BlockedMask() == 0x5u);
     Require(LongjumpBack(7, 0x80000009u, 0u) == 7);
     Require(BlockedMask() == 0x80000009u);
+    Require(UnderscoreLongjumpFromSetjmp(0, 0x5u, 0x30u) == 1);
+    Require(BlockedMask() == 0x5u);
+    Require(UnderscoreLongjumpFromSetjmp(9, 0x80000009u, 0u) == 9);
+    Require(BlockedMask() == 0x80000009u);
+    Require(UnderscoreLongjumpFromUnderscoreSetjmp(0, 0x5u, 0x30u) == 1);
+    Require(BlockedMask() == 0x30u);
+    Require(UnderscoreLongjumpFromUnderscoreSetjmp(-4, 0x5u, 0x12u) == -4);
+    Require(BlockedMask() == 0x12u);
     SetBlockedMask(0);
 
     Require(!JumpBuffer::JumpBufferSaveMask_nid_no_patch(nullptr));
