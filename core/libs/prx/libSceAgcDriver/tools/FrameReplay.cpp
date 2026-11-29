@@ -930,6 +930,15 @@ struct Replay {
         std::vector<std::byte> value;
     };
 
+    struct AwaitedWord {
+        enum class Publish { Control, Release, Stage };
+        std::uint64_t address;
+        std::size_t width;
+        Publish publish;
+        bool written;
+        std::array<std::byte, sizeof(std::uint64_t)> value;
+    };
+
     static std::size_t labelWidth(std::uint64_t address, std::size_t bytes) {
         return bytes == sizeof(std::uint64_t) && address % sizeof(std::uint64_t) == 0 ? sizeof(std::uint64_t) : sizeof(std::uint32_t);
     }
@@ -994,19 +1003,32 @@ struct Replay {
         awaitTailsRead();
         std::array<AgcDriver::AwaitedWait, 64> awaited{};
         const auto count = AgcDriverAwaitedWaits_nid_postfix(awaited.data(), awaited.size());
-        std::vector<std::uint64_t> parked;
-        std::vector<std::uint64_t> polled;
-        std::vector<std::uint64_t> polledQwords;
-        for (std::size_t slot = 0; slot < count; ++slot) {
-            if (rewindWait(awaited[slot])) parked.push_back(awaited[slot].address);
-            else if (awaited[slot].address % 4 == 0) {
-                for (std::uint64_t word = 0; word < awaited[slot].bytes; word += 4) polled.push_back(awaited[slot].address + word);
-                if (labelWidth(awaited[slot].address, awaited[slot].bytes) == sizeof(std::uint64_t)) polledQwords.push_back(awaited[slot].address);
+        std::vector<AwaitedWord> words;
+        const auto await = [&](std::uint64_t address, std::size_t width, AwaitedWord::Publish publish) {
+            if (address % width != 0) return;
+            const auto overlaps = [&](const AwaitedWord& word) { return word.address < address + width && address < word.address + word.width; };
+            if (const auto covering = std::ranges::find_if(words, [&](const auto& word) { return overlaps(word) && word.width >= width; }); covering != words.end()) {
+                covering->publish = std::max(covering->publish, publish);
+                return;
             }
+            for (const auto& word : words) {
+                if (overlaps(word)) publish = std::max(publish, word.publish);
+            }
+            std::erase_if(words, overlaps);
+            words.push_back({address, width, publish, false, {}});
+        };
+        const auto awaitWords = [&](const AgcDriver::AwaitedWait& wait, AwaitedWord::Publish publish) {
+            const auto width = labelWidth(wait.address, wait.bytes);
+            for (std::size_t at = 0; at < wait.bytes; at += width) await(wait.address + at, width, publish);
+        };
+        for (const auto& wait : held) awaitWords(wait, AwaitedWord::Publish::Stage);
+        for (std::size_t slot = 0; slot < count; ++slot) {
+            if (rewindWait(awaited[slot])) await(awaited[slot].address, sizeof(std::uint32_t), AwaitedWord::Publish::Release);
         }
-        std::ranges::sort(parked);
-        std::ranges::sort(polled);
-        std::ranges::sort(polledQwords);
+        for (std::size_t slot = 0; slot < count; ++slot) {
+            if (!rewindWait(awaited[slot])) awaitWords(awaited[slot], AwaitedWord::Publish::Control);
+        }
+        std::ranges::sort(words, {}, &AwaitedWord::address);
         std::vector<StagedWord> controls;
         std::vector<StagedWord> releases;
         std::vector<std::size_t> candidates;
@@ -1018,55 +1040,62 @@ struct Replay {
             reader.Read(*chunk, bytes);
             auto* const target = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(chunk->address));
             AgcDriverPrepareCommandWrite_nid_no_patch(chunk->address, size);
+            const auto firstWord = std::ranges::upper_bound(words, chunk->address, {}, [](const auto& word) { return word.address + word.width; });
+            const auto pastWords = std::find_if(firstWord, words.end(), [&](const auto& word) { return word.address >= chunk->address + size; });
+            const std::span local(firstWord, pastWords);
+            const auto copyDelta = [&](std::size_t begin, std::size_t end) {
+                for (auto& word : local) {
+                    const auto low = std::max(word.address, chunk->address + begin);
+                    const auto high = std::min(word.address + word.width, chunk->address + end);
+                    if (low >= high) continue;
+                    if (!word.written) {
+                        AgcDriverPrepareCommandWrite_nid_no_patch(word.address, word.width);
+                        const auto current = load(word.address, word.width);
+                        std::memcpy(word.value.data(), &current, word.width);
+                        word.written = true;
+                    }
+                    const auto offset = static_cast<std::size_t>(low - chunk->address);
+                    std::memcpy(target + begin, bytes.data() + begin, offset - begin);
+                    std::memcpy(word.value.data() + (low - word.address), bytes.data() + offset, static_cast<std::size_t>(high - low));
+                    begin = static_cast<std::size_t>(high - chunk->address);
+                }
+                std::memcpy(target + begin, bytes.data() + begin, end - begin);
+            };
             const auto first = static_cast<std::size_t>((4 - chunk->address % 4) % 4);
             candidates.clear();
             if (first + sizeof(std::uint32_t) <= size) {
                 candidates.push_back(first);
                 findRewindControls(bytes, first, candidates);
-                const auto scanned = candidates.size();
-                for (const auto* awaitedWords : {&parked, &polled}) {
-                    const auto pastChunk = std::ranges::lower_bound(*awaitedWords, chunk->address + size - sizeof(std::uint32_t) + 1);
-                    for (auto address = std::ranges::lower_bound(*awaitedWords, chunk->address + first); address != pastChunk; ++address) {
-                        if ((*address - chunk->address - first) % sizeof(std::uint32_t) == 0) candidates.push_back(static_cast<std::size_t>(*address - chunk->address));
-                    }
-                }
-                if (candidates.size() != scanned) {
-                    std::ranges::sort(candidates);
-                    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
-                }
-            }
-            for (const auto& wait : held) {
-                if (wait.address < chunk->address || wait.address + wait.bytes > chunk->address + size) continue;
-                const auto offset = static_cast<std::size_t>(wait.address - chunk->address);
-                staged.push_back({wait.address, {bytes.begin() + static_cast<std::ptrdiff_t>(offset), bytes.begin() + static_cast<std::ptrdiff_t>(offset + wait.bytes)}});
             }
             std::size_t from = 0;
-            std::uint64_t qwordEnd = 0;
-            const auto heldOverlaps = [&](std::uint64_t address, std::size_t length) { return std::ranges::any_of(held, [&](const auto& wait) { return address < wait.address + wait.bytes && wait.address < address + length; }); };
             for (const auto at : candidates) {
                 const auto address = chunk->address + at;
-                if (address < qwordEnd) {
-                    ++keptWords;
-                    continue;
-                }
-                if (std::ranges::binary_search(polledQwords, address) && at + sizeof(std::uint64_t) <= size && !heldOverlaps(address, sizeof(std::uint64_t))) {
-                    controls.push_back({address, {bytes.begin() + static_cast<std::ptrdiff_t>(at), bytes.begin() + static_cast<std::ptrdiff_t>(at + sizeof(std::uint64_t))}});
-                    qwordEnd = address + sizeof(std::uint64_t);
-                    ++keptWords;
-                } else if (!heldOverlaps(address, sizeof(std::uint32_t))) {
-                    std::uint32_t value = 0;
-                    std::memcpy(&value, bytes.data() + at, sizeof(value));
-                    if (!again || (value & AgcDriver::Pm4::RewindValid) == 0 || std::ranges::binary_search(polled, address)) (std::ranges::binary_search(parked, address) ? releases : controls).push_back({address, {bytes.begin() + static_cast<std::ptrdiff_t>(at), bytes.begin() + static_cast<std::ptrdiff_t>(at + sizeof(std::uint32_t))}});
-                    ++keptWords;
-                }
-                std::memcpy(target + from, bytes.data() + from, at - from);
-                from = static_cast<std::size_t>(std::max(address + sizeof(std::uint32_t), qwordEnd) - chunk->address);
+                if (std::ranges::any_of(local, [&](const auto& word) { return word.address <= address && address < word.address + word.width; })) continue;
+                std::uint32_t value = 0;
+                std::memcpy(&value, bytes.data() + at, sizeof(value));
+                if (!again || (value & AgcDriver::Pm4::RewindValid) == 0) controls.push_back({address, {bytes.begin() + static_cast<std::ptrdiff_t>(at), bytes.begin() + static_cast<std::ptrdiff_t>(at + sizeof(std::uint32_t))}});
+                ++keptWords;
+                copyDelta(from, at);
+                from = at + sizeof(std::uint32_t);
             }
-            std::memcpy(target + from, bytes.data() + from, size - from);
+            copyDelta(from, size);
             deltaBytes += chunk->bytes;
         }
-        for (const auto* words : {&controls, &releases}) {
-            for (const auto& word : *words) AgcDriver::GuestMemory::StoreLabelWords(word.address, word.value, word.value.size());
+        const auto polledAt = [&](std::uint64_t address) {
+            return std::ranges::any_of(std::span(awaited).first(count), [&](const auto& wait) { return !rewindWait(wait) && wait.address <= address && address < wait.address + wait.bytes; });
+        };
+        for (const auto& word : words) {
+            if (!word.written) continue;
+            keptWords += word.width / sizeof(std::uint32_t);
+            std::uint32_t value = 0;
+            std::memcpy(&value, word.value.data(), sizeof(value));
+            StagedWord published{word.address, {word.value.begin(), word.value.begin() + static_cast<std::ptrdiff_t>(word.width)}};
+            if (word.publish == AwaitedWord::Publish::Stage) staged.push_back(std::move(published));
+            else if (word.publish == AwaitedWord::Publish::Control) controls.push_back(std::move(published));
+            else if (!again || (value & AgcDriver::Pm4::RewindValid) == 0 || polledAt(word.address)) releases.push_back(std::move(published));
+        }
+        for (const auto* published : {&controls, &releases}) {
+            for (const auto& word : *published) AgcDriver::GuestMemory::StoreLabelWords(word.address, word.value, word.value.size());
         }
         return staged;
     }
