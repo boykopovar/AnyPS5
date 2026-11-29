@@ -693,6 +693,29 @@ void TestCompactWriteAddress() {
     submit(framed.data(), sizeof(framed), 7u, "APR did not consume the 4-byte framing record before the write");
     const std::array<std::uint32_t, 3> fenced{marker(0x105u, 3u), static_cast<std::uint32_t>(address), 0x1006u};
     submit(fenced.data(), sizeof(fenced), 3u, "APR did not consume the trailing 4-byte fence record after the write");
+    const auto reject = [](const void* data, std::size_t bytes, const char* why) {
+        alignas(8) std::array<std::uint8_t, 16> memory{};
+        std::memcpy(memory.data(), data, bytes);
+        const auto size = static_cast<std::uint32_t>(bytes);
+        const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, size, 1, size, memory.data()};
+        bool rejected = false;
+        try {
+            sceKernelAprSubmitCommandBuffer(&buffer, 0);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected, why);
+    };
+    const std::array<std::uint32_t, 2> shortWide{marker(0x205u, 1u), static_cast<std::uint32_t>(address)};
+    reject(shortWide.data(), sizeof(shortWide), "APR accepted a truncated 12-byte compact write-address command");
+    const std::array<std::uint32_t, 1> shortNarrow{marker(0x105u, 1u)};
+    reject(shortNarrow.data(), sizeof(shortNarrow), "APR accepted a truncated 8-byte compact write-address command");
+    std::atomic_ref<std::uint64_t>(*target).store(0xCCCCCCCCCCCCCCCCull, std::memory_order_release);
+    const Apr::WriteAddressCommand full = WriteValue(target, 9u);
+    alignas(8) std::array<std::uint8_t, sizeof(full)> fullMemory{};
+    std::memcpy(fullMemory.data(), &full, sizeof(full));
+    const Apr::CommandBufferObject fullBuffer{Apr::BufferType::Generic, 0, sizeof(full), 1, sizeof(full), fullMemory.data()};
+    Require(sceKernelAprSubmitCommandBuffer(&fullBuffer, 0) == 0 && LoadValue(target) == 9u, "APR consumed a full WriteAddress command (opcode 2) as a compact framing record");
 }
 
 #ifdef _WIN32
