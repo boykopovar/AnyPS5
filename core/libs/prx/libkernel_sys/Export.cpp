@@ -50,6 +50,7 @@
 #include <io.h>
 #include <sys/stat.h>
 #include "prx/libkernel/File/include/WindowsSymbolicLink.hpp"
+#include "prx/libkernel/File/include/WindowsPermissions.hpp"
 #ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
 #define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
 #endif
@@ -1055,6 +1056,11 @@ int APS5_VABI mkdirat_nid_postfix(int fd, const char* path, std::uint16_t mode) 
         }
         return static_cast<int>(Fail(GuestEio));
     }
+    const auto permissions = static_cast<std::uint16_t>((mode & 0777) & ~File::GetCreationMask_nid_no_patch());
+    if (const DWORD code = File::WindowsPermissions::Store(host, permissions); code != ERROR_SUCCESS) {
+        RemoveDirectoryW(host.wstring().c_str());
+        return static_cast<int>(Fail(GuestError(std::error_code(static_cast<int>(code), std::system_category()))));
+    }
 #else
     if (::mkdir(native.c_str(), static_cast<mode_t>(mode & 0777)) != 0) {
         const int nativeError = errno;
@@ -1127,8 +1133,8 @@ int APS5_VABI fchown_nid_postfix(int fd, std::uint32_t uid, std::uint32_t gid) {
 int APS5_VABI sched_rr_get_interval_nid_postfix(int pid, KernelTimespec* interval) {
     constexpr int GuestEsrch = 3;
     const int self = getpid_nid_postfix();
-    if (pid != 0 && pid != self) return static_cast<int>(Fail(GuestEsrch));
-    const KernelTimespec quantum{0, 94000000};
+    if (pid != 0 && pid != 1 && pid != self) return static_cast<int>(Fail(GuestEsrch));
+    const KernelTimespec quantum{0, 4000000};
     if (interval == nullptr || !GuestCopyOut_nid_no_patch(interval, &quantum, sizeof(quantum))) return static_cast<int>(Fail(GuestEfault));
     return 0;
 }
