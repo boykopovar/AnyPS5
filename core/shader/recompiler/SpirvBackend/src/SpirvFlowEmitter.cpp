@@ -126,6 +126,7 @@ void EmitReturnTerminator(SpirvValueEmitContext& ctx) {
         const auto differs = Binary(state, spv::OpBitwiseAnd, TypeU32(state), Binary(state, spv::OpBitwiseXor, TypeU32(state), reference, expected), checked);
         EmitKillIfBoolFalse(state, Binary(state, spv::OpIEqual, TypeBool(state), differs, ConstantU32(state, 0u)));
     }
+    EmitSurvivingSampleCount(state);
     EmitReturnReleasingScratch(state);
 }
 

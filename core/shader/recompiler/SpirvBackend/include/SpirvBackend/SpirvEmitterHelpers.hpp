@@ -104,6 +104,8 @@ DppTargetLane EmitDppTargetLane(SpirvEmitterState& state, std::uint32_t control)
 std::uint32_t InputVariableForKind(const SpirvEmitterState& state, StageInputKind kind);
 bool OrderedPixelShader(const SpirvEmitterState& state);
 void FlushColorTargetMerge(SpirvEmitterState& state);
+bool CountsSurvivingSamples(const SpirvEmitterState& state);
+void EmitSurvivingSampleCount(SpirvEmitterState& state);
 const SpirvInputBinding* SpirvInputBindingForParameter(const SpirvEmitterState& state, std::uint32_t location);
 std::uint32_t EmitVertexParameterComponentU32(SpirvEmitterState& state, const SpirvInputBinding& input, std::uint32_t component);
 std::uint32_t EmitInputComponentU32(SpirvEmitterState& state, StageInputKind kind, std::uint32_t component);

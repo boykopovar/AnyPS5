@@ -1139,6 +1139,37 @@ void FlushColorTargetMerge(SpirvEmitterState& state) {
     for (std::size_t entry = 0; entry < state.mergePendingVariables.size(); ++entry) FlushTargetMerge(state, entry);
 }
 
+bool CountsSurvivingSamples(const SpirvEmitterState& state) {
+    if (state.program.Resources().stage != IrShaderStage::Pixel || state.inputInfo.pixel == nullptr) return false;
+    const auto& pixel = *state.inputInfo.pixel;
+    return !pixel.merges.empty() && pixel.psPixelKillEnable && !pixel.psEarlyZ;
+}
+
+void EmitSurvivingSampleCount(SpirvEmitterState& state) {
+    if (!CountsSurvivingSamples(state)) return;
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto widen = [&](std::uint32_t value) { return Unary(state, spv::OpUConvert, u64, value); };
+    const auto low = state.module.SpecializationConstant(u32, PipelineSpecialization::SampleCounterBase, 0u);
+    const auto high = state.module.SpecializationConstant(u32, PipelineSpecialization::SampleCounterBase + 1u, 0u);
+    const auto address = Binary(state, spv::OpBitwiseOr, u64, widen(low), Binary(state, spv::OpShiftLeftLogical, u64, widen(high), ConstantU32(state, 32u)));
+    const auto device = ConstantU32(state, spv::ScopeDevice);
+    const auto relaxed = ConstantU32(state, spv::MemorySemanticsMaskNone);
+    const auto add = [&](std::uint32_t word) {
+        const auto pointer = state.module.AllocateId();
+        state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, word);
+        const auto previous = state.module.AllocateId();
+        state.module.AddFunction(spv::OpAtomicIAdd, u32, previous, pointer, device, relaxed, ConstantU32(state, 1u));
+        return previous;
+    };
+    EmitIfCondition(state, EmitCompareU32Constant(state, spv::OpINotEqual, EmitOrU32(state, low, high), 0u), [&] {
+        const auto previous = add(address);
+        EmitIfCondition(state, EmitCompareU32Constant(state, spv::OpIEqual, previous, 0xffffffffu), [&] {
+            add(Binary(state, spv::OpIAdd, u64, address, widen(ConstantU32(state, 4u))));
+        });
+    });
+}
+
 namespace {
 
 std::uint32_t MeshArray(SpirvEmitterState& state, std::uint32_t storage, std::uint32_t type, std::uint32_t count) {
@@ -2187,6 +2218,7 @@ void EmitProgram(SpirvEmitterState& state) {
             state.module.AddFunction(spv::OpKill);
             EmitLabel(state, mergeLabel);
         }
+        EmitSurvivingSampleCount(state);
         EmitReturnReleasingScratch(state);
     } else {
         StructuredFunctionState functionState;
