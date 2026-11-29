@@ -17,6 +17,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 
 #ifndef _WIN32
 int main() {
@@ -148,10 +149,77 @@ bool PollImports(const Context& context, std::uint64_t address, std::size_t byte
     return true;
 }
 
+#ifdef APS5_AGC_ALLOCATION_COUNT
+int SettledRewatchSweep(const Context& context, void* pair) {
+    const auto address = reinterpret_cast<std::uint64_t>(pair);
+    std::size_t failed = 0;
+    bool warm = false;
+    for (std::size_t failAfter = 0;;) {
+        if (failAfter == 4096) {
+            Expect(false, "the allocation sweep over the poll that rewatches a settled import did not end");
+            break;
+        }
+        const auto at = "failing allocation " + std::to_string(failAfter) + " of the " + (warm ? "poll" : "first poll") + " that rewatches a settled import";
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(pair, 2 * Unit, true, true, true);
+        }
+        hold.holding = true;
+        hold.held.clear();
+        const auto* window = HostImportFor(context, address, 16);
+        if (window == nullptr || window->base != address || window->bytes != Unit) {
+            Expect(false, at + ": the first window of the range was not imported alone");
+            break;
+        }
+        if (!window->unwatched) return Skip("host imports of write-watched memory stay watched here: no settled import to rewatch");
+        if (!PollImports(context, address, 16, [] { return !hold.held.empty(); })) {
+            if (!warm) return Skip("this device compares every Windows import: no settle read was submitted");
+            Expect(false, at + ": no settle read of the window was submitted");
+            break;
+        }
+        for (const auto fence : hold.held) Expect(hold.Real<PFN_vkWaitForFences>(context.device, "vkWaitForFences")(context.device, 1, &fence, VK_TRUE, 5'000'000'000ull) == VK_SUCCESS, at + ": the settle read did not finish on the GPU");
+        hold.holding = false;
+        hold.held.clear();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        FailAllocationsAfter_nid_no_patch(failAfter);
+        try {
+            static_cast<void>(HostImportFor(context, address, 16));
+        } catch (const std::exception&) {
+        }
+        const bool reached = !AllocationFailurePending_nid_no_patch();
+        StopAllocationFailures_nid_no_patch();
+        if (reached) ++failed;
+        const bool rewatched = PollImports(context, address, 16, [&] {
+            const auto* import = HostImportFor(context, address, 16);
+            return import != nullptr && !import->unwatched && AgcDriver::GuestMemory::Watched(address, Unit);
+        });
+        Expect(rewatched, at + ": the settled import did not return to the write watch");
+        Expect(!rewatched || AgcDriver::GuestMemory::Rewatched(address, Unit), at + ": the rewatched import's block was not stamped as rewatched");
+        ClearHostImports(context.device);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(pair);
+        }
+        if (failures != 0) break;
+        if (!std::exchange(warm, true)) continue;
+        if (!reached) break;
+        ++failAfter;
+    }
+    Expect(failed != 0, "no allocation of the poll that rewatches a settled import failed");
+    if (failures != 0) {
+        std::fprintf(stderr, "%d settled rewatch checks failed\n", failures);
+        return 1;
+    }
+    std::printf("a settled import's rewatch: %zu failed allocations each left it to be rewatched by a later poll\n", failed);
+    return 0;
+}
+#endif
+
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const std::string part = argc > 1 ? argv[1] : "retire";
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
@@ -183,6 +251,7 @@ int main() {
         const auto address = reinterpret_cast<std::uint64_t>(pair);
         std::memset(pair, 0x11, 2 * Unit);
         SetHostImportRangeWindow(Unit);
+        if (part == "rewatch") return SettledRewatchSweep(context, pair);
         std::size_t failed = 0;
         for (std::size_t failAfter = 0;; ++failAfter) {
             if (failAfter == 4096) {

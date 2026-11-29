@@ -1501,8 +1501,8 @@ void reapSettleBatches(const Context& context, HostImports& state) {
                 state.pendingSettles.erase(settle);
                 continue;
             }
-            settle->second.phase = SettlePhase::Settled;
             state.settleReady.push_back(base);
+            settle->second.phase = SettlePhase::Settled;
         }
         for (const auto alias : batch.aliases) deviceSettle.settleDestroyBuffer(context.device, alias, nullptr);
         batch.aliases.clear();
@@ -1529,10 +1529,10 @@ void rewatchSettledImports(HostImports& state) {
     if (state.settleReady.empty()) return;
     std::vector<std::uint64_t> bases;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    std::uint64_t keptCompared = 0;
     for (const auto base : state.settleReady) {
         const auto settle = state.pendingSettles.find(base);
         if (settle == state.pendingSettles.end() || settle->second.phase != SettlePhase::Settled) continue;
-        state.pendingSettles.erase(settle);
         const auto import = state.imports.find(base);
         if (import == state.imports.end() || !import->second.unwatched) continue;
         const auto first = base & ~(settleBlockBytes - 1);
@@ -1541,19 +1541,23 @@ void rewatchSettledImports(HostImports& state) {
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{first, stop}}};
         static const bool keepUnderImages = std::getenv("APS5_NO_REWATCH_UNDER_IMAGES") != nullptr;
         if (keepUnderImages && StorageTexture::AnyLiveOverlaps(span)) {
-            ++state.settlesKeptCompared;
+            ++keptCompared;
             continue;
         }
         if (DepthSurfacePendingResultsOverlap(first, stop - first)) {
-            ++state.settlesKeptCompared;
+            ++keptCompared;
             continue;
         }
         bases.push_back(base);
         ranges.emplace_back(base & ~(settlePageBytes - 1), (base + import->second.bytes + settlePageBytes - 1) & ~(settlePageBytes - 1));
     }
+    if (!ranges.empty()) GuestMemory::Rewatch(ranges);
+    for (const auto base : state.settleReady) {
+        const auto settle = state.pendingSettles.find(base);
+        if (settle != state.pendingSettles.end() && settle->second.phase == SettlePhase::Settled) state.pendingSettles.erase(settle);
+    }
     state.settleReady.clear();
-    if (ranges.empty()) return;
-    GuestMemory::Rewatch(ranges);
+    state.settlesKeptCompared += keptCompared;
     for (const auto base : bases) {
         const auto import = state.imports.find(base);
         if (import == state.imports.end() || !GuestMemory::Watched(base, static_cast<std::size_t>(import->second.bytes))) continue;

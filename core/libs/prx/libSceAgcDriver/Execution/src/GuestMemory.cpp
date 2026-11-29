@@ -2972,7 +2972,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> Rewatch(std::span<const std
         if (tracker.coverage.Covers(begin, bytes)) continue;
         rewatchWalks.fetch_add(1, std::memory_order_relaxed);
         GuestArena::GuestArenaCompareWhenShared_nid_no_patch(static_cast<std::uintptr_t>(begin), bytes);
-        if ((failWalk == 3 && (failSpan == 0 || (begin <= failSpan && failSpan < end))) || !walkWrites(tracker, begin, end, StampKind::Cpu) || !tracker.coverage.Restore(begin, bytes)) {
+        if ((failWalk == 3 && (failSpan == 0 || (begin <= failSpan && failSpan < end))) || !walkWrites(tracker, begin, end, StampKind::Cpu)) {
             refused.emplace_back(begin, end);
             continue;
         }
@@ -2984,6 +2984,10 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> Rewatch(std::span<const std
             tracker.stamp(block, tracker.generation, StampKind::Cpu);
             tracker.rewatchStamps[block] = tracker.stampOf(block);
             tracker.anyRewatchStamp.store(true, std::memory_order_release);
+        }
+        if (!tracker.coverage.Restore(begin, bytes)) {
+            refused.emplace_back(begin, end);
+            continue;
         }
         restored = true;
     }
