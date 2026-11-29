@@ -79,11 +79,13 @@ class ComputedEnvironmentTests(unittest.TestCase):
         self.assertEqual(set(env_reference.reads([root / "core"], BOTH)), {"ANYPS5_PAD_PLAYER_*"})
 
     def test_a_name_with_a_runtime_part_after_to_string_is_not_a_pattern(self):
-        root = self.fixture('for (int slot = 0; slot < 2; ++slot) {\n'
-                            '    const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot) + suffix;\n'
-                            '    if (const char* value = std::getenv(name.c_str()); value != nullptr) use(value);\n'
-                            '}\n')
-        self.assertEqual(env_reference.reads([root / "core"], BOTH), {})
+        for tail in (" + suffix", ".append(suffix)", " .append(suffix)"):
+            with self.subTest(tail=tail):
+                root = self.fixture('for (int slot = 0; slot < 2; ++slot) {\n'
+                                    f'    const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot){tail};\n'
+                                    '    if (const char* value = std::getenv(name.c_str()); value != nullptr) use(value);\n'
+                                    '}\n')
+                self.assertEqual(env_reference.reads([root / "core"], BOTH), {})
 
     def test_computed_names_use_the_exclusive_loop_bound(self):
         for start, bound, expected in ((2, 4, {"ANYPS5_PAD_PLAYER_3_SERIAL", "ANYPS5_PAD_PLAYER_4_SERIAL"}),
