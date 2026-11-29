@@ -81,6 +81,7 @@ std::atomic<bool> forcedDepthUploadImage{false};
 std::atomic<std::uint64_t> depthUploads{0};
 std::atomic<std::uint64_t> directDepthCopies{0};
 std::atomic<std::uint64_t> depthSurfaceSeeds{0};
+std::atomic<std::uint64_t> depthSurfaceSeedsUnderMultisampleTarget{0};
 
 std::uint32_t aspectCopyBytes(VkFormat format, VkImageAspectFlagBits aspect) {
     if (aspect != VK_IMAGE_ASPECT_DEPTH_BIT) return 0;
@@ -1838,6 +1839,10 @@ public:
         const auto geometry = DescribeSurface(resource);
         const auto& mip = geometry.mips.front();
         const auto planeBytes = static_cast<std::size_t>(geometry.layerBytes);
+        if (MultisampleColorTargetOverlaps(resource.baseAddress, planeBytes)) {
+            depthSurfaceSeedsUnderMultisampleTarget.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         static_cast<void>(FlushDepthPlanes(resource.baseAddress, planeBytes));
         GuestMemory::FlushGpuWrites(resource.baseAddress, planeBytes);
         GuestMemory::MaterializeKnownZero(resource.baseAddress, planeBytes);
@@ -5790,6 +5795,10 @@ std::uint64_t DirectDepthCopyCount() {
 
 std::uint64_t DepthSurfaceSeedCount() {
     return depthSurfaceSeeds.load(std::memory_order_relaxed);
+}
+
+std::uint64_t DepthSurfaceSeedsSkippedUnderMultisampleTarget() {
+    return depthSurfaceSeedsUnderMultisampleTarget.load(std::memory_order_relaxed);
 }
 
 void SetDirectDepthCopy(bool enabled) {

@@ -50,6 +50,7 @@ void SetDepthUploadImage(bool enabled);
 std::uint64_t DepthUploadCount();
 std::uint64_t DirectDepthCopyCount();
 std::uint64_t DepthSurfaceSeedCount();
+std::uint64_t DepthSurfaceSeedsSkippedUnderMultisampleTarget();
 void SetDepthTransferPasses(bool enabled);
 std::uint64_t DepthTransferPassCount();
 std::uint64_t MultisampledDepthBytes_nid_no_patch(VkExtent2D extent, std::uint32_t bytesPerTexel, std::uint32_t samples);

@@ -2,8 +2,10 @@
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
@@ -561,6 +563,61 @@ void MultisampleAbortCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) 
     static_cast<void>(plane);
     skipped.push_back(what + ": the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds");
 #endif
+}
+
+void SeedUnderMultisampleColorCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
+    const std::string what = "a new mirrored D32 depth surface bound over the memory of a live 4-sample RGBA8 color target";
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if ((context.limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0) {
+        skipped.push_back(what + ": the device has no 4-sample color targets");
+        return;
+    }
+    AgcDriver::Graphics::ColorTarget color{};
+    color.address = Address(plane);
+    color.surfaceAddress = color.address;
+    color.extent = {64, 64};
+    color.surfaceExtent = color.extent;
+    color.format = VK_FORMAT_R8G8B8A8_UNORM;
+    color.tileMode = AgcDriver::Graphics::ColorTileMode::RenderTarget;
+    color.elementBytes = 4;
+    color.bytes = PlaneBytes / 4;
+    color.samples = 4;
+    const auto colorBytes = static_cast<std::size_t>(AgcDriver::Graphics::MultisampledColorBytes(color));
+    Require(colorBytes == PlaneBytes, "the 4-sample 64x64 RGBA8 target does not take one plane");
+    FillPlane(plane, 0.25f);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        if (recorder == nullptr || recorder->Device() != context.device) {
+            skipped.push_back(what + ": no active recorder of this device holds the bind");
+            return;
+        }
+        std::shared_ptr<void> owner;
+        Require(AgcDriver::Graphics::MultisampleTargetView(context, color, owner) != VK_NULL_HANDLE && owner != nullptr, "the 4-sample color target has no view");
+        recorder->Submit();
+    }
+    device.WaitIdle();
+    Require(AgcDriver::Graphics::MultisampledColorFillAbsorbs(color.address, colorBytes, 0u), "a fill over the live 4-sample color target is not taken as its clear before the depth bind");
+    AgcDriver::Graphics::DepthTarget target{Address(plane), 0, {Width, Height}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0, false};
+    target.depthSwizzle = ZSwizzle();
+    const auto seeds = AgcDriver::Graphics::DepthSurfaceSeedCount();
+    const auto skips = AgcDriver::Graphics::DepthSurfaceSeedsSkippedUnderMultisampleTarget();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        if (AgcDriver::Graphics::DepthSurfaceView(context, target) == VK_NULL_HANDLE) failures.push_back(what + ": the bind has no view");
+        AgcDriver::Graphics::Recorder::Active()->Submit();
+    }
+    device.WaitIdle();
+    RequireCount(SeedsSince(seeds), 0, what + ", surfaces seeded from guest memory");
+    RequireCount(static_cast<std::uint32_t>(AgcDriver::Graphics::DepthSurfaceSeedsSkippedUnderMultisampleTarget() - skips), 1, what + ", seeds skipped under a multisampled color target");
+    if (!AgcDriver::Graphics::MultisampledColorFillAbsorbs(color.address, colorBytes, 0u)) failures.push_back(what + ": the bind retired the color target, so a fill over it is no longer taken as its clear");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        device.WaitIdle();
+        AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+        AgcDriver::Graphics::ClearMultisampleTargets(context.device);
+        AgcDriver::Graphics::ClearCachedTextures(context.device);
+    }
 }
 
 void PipeBankXorCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane) {
@@ -2047,6 +2104,7 @@ int main(int argc, char** argv) {
                 StagingKeepCase(*device, shaders, block.Plane(0));
             } else if (part == "msaa") {
                 MultisampleAbortCase(*device, block.Plane(83));
+                SeedUnderMultisampleColorCase(*device, block.Plane(0));
             } else if (part == "upload") {
                 CachedStorageFailureCase(*device, block.Plane(0));
                 PendingUnitFailureCase(*device, block.Plane(4));
