@@ -66,4 +66,8 @@ void DuplicateJitSharedMemory(int from, int to);
 bool IsJitSharedMemory(int descriptor);
 void GuestPageTableUsage(std::uint64_t granularity, std::uint64_t* cpu_entries, std::uint64_t* gpu_entries);
 
+void InstallPrtWriteBacking();
+void RegisterPrtRange(std::uintptr_t start, std::size_t size);
+void UnregisterPrtRange(std::uintptr_t start, std::size_t size);
+
 #endif

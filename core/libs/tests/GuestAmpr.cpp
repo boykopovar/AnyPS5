@@ -1568,6 +1568,22 @@ void TestAmmPrtAllocationFailureKeepsZeros() {
     Require(At(prt + 2 * page) == 0 && At(prt + page) == 0x61);
 }
 
+void TestAmmPrtWriteBacksOnDemand() {
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t multimapStart = 0;
+    std::uint64_t multimapEnd = 0;
+    Require(sceAmprAmmGetVirtualAddressRanges(&start, &end, &multimapStart, &multimapEnd) == 0);
+    const std::uint64_t prt = start + 28672 * page;
+    Recorder reserve;
+    Require(sceAmprAmmCommandBufferMapAsPrt(&reserve.buffer, prt, 4 * page) == 0);
+    SubmitAmm(reserve);
+    Require(At(prt) == 0 && At(prt + page) == 0 && At(prt + 2 * page) == 0);
+    At(prt + page) = 0x5A5A5A5A5A5A5A5Aull;
+    Require(At(prt + page) == 0x5A5A5A5A5A5A5A5Aull);
+    Require(At(prt) == 0 && At(prt + 2 * page) == 0);
+}
+
 void TestAmmMapFailureKeepsPoolOwnership() {
     std::uint64_t start = 0;
     std::uint64_t end = 0;
@@ -2330,6 +2346,7 @@ int main() {
     TestAmm();
     TestAmmRemapAndProtect();
     TestAmmPrt();
+    TestAmmPrtWriteBacksOnDemand();
     TestAmmPrtAllocationFailureKeepsZeros();
     TestKernelWriteCommands();
     TestAmmSubmitAfterGrowth();

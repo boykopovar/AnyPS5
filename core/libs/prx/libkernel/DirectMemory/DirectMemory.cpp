@@ -2076,3 +2076,49 @@ void DirectMemoryRemoveReleaseClaim(std::uint64_t first) {
     std::lock_guard lock(g_directLock);
     g_releaseClaims.erase(first);
 }
+
+#ifdef _WIN32
+namespace {
+std::mutex g_prtBackingLock;
+std::vector<std::pair<std::uintptr_t, std::uintptr_t>> g_prtBackingRanges;
+std::atomic<bool> g_prtBackingInstalled{false};
+
+LONG CALLBACK PrtWriteBackingHandler(EXCEPTION_POINTERS* exception) {
+    const auto& record = *exception->ExceptionRecord;
+    if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 || record.ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
+    const auto fault = static_cast<std::uintptr_t>(record.ExceptionInformation[1]);
+    {
+        std::lock_guard lock(g_prtBackingLock);
+        if (std::none_of(g_prtBackingRanges.begin(), g_prtBackingRanges.end(), [&](const auto& range) { return fault >= range.first && fault < range.second; })) return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const auto page = reinterpret_cast<void*>(fault & ~(static_cast<std::uintptr_t>(PS5_PAGE_SIZE) - 1));
+    try {
+        GuestArena::GuestArenaReset_nid_postfix(page, PS5_PAGE_SIZE);
+        GuestArena::GuestArenaCommit_nid_postfix(page, PS5_PAGE_SIZE, PAGE_READWRITE, PS5_PAGE_SIZE);
+    } catch (...) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+}
+
+void InstallPrtWriteBacking() {
+    bool expected = false;
+    if (g_prtBackingInstalled.compare_exchange_strong(expected, true)) AddVectoredExceptionHandler(1, PrtWriteBackingHandler);
+}
+
+void RegisterPrtRange(std::uintptr_t start, std::size_t size) {
+    std::lock_guard lock(g_prtBackingLock);
+    g_prtBackingRanges.emplace_back(start, start + size);
+}
+
+void UnregisterPrtRange(std::uintptr_t start, std::size_t size) {
+    const auto end = start + size;
+    std::lock_guard lock(g_prtBackingLock);
+    g_prtBackingRanges.erase(std::remove_if(g_prtBackingRanges.begin(), g_prtBackingRanges.end(), [&](const auto& range) { return range.first >= start && range.second <= end; }), g_prtBackingRanges.end());
+}
+#else
+void InstallPrtWriteBacking() {}
+void RegisterPrtRange(std::uintptr_t, std::size_t) {}
+void UnregisterPrtRange(std::uintptr_t, std::size_t) {}
+#endif

@@ -617,6 +617,7 @@ void _mapPages(AmmState& state, std::uint64_t address, const std::vector<AmmPage
 
 void _clearPrt(AmmState& state, std::uint64_t address, std::uint64_t size) {
     state.prt.erase(state.prt.lower_bound(address), state.prt.lower_bound(address + size));
+    UnregisterPrtRange(address, size);
 }
 
 void _requirePrt(AmmState& state, std::uint64_t address, std::uint64_t size) {
@@ -647,6 +648,8 @@ void _ammMapAsPrt(const Apr::AmmUnmapCommand& command) {
     _forgetPages(state, command.address, command.size);
     _zeroPrt(command.address, command.size);
     for (std::uint64_t offset = 0; offset < command.size; offset += PS5_PAGE_SIZE) state.prt.insert(command.address + offset);
+    InstallPrtWriteBacking();
+    RegisterPrtRange(command.address, command.size);
 }
 
 void _ammUnmapToPrt(const Apr::AmmUnmapCommand& command) {
