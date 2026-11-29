@@ -800,7 +800,7 @@ int APS5_VABI sceKernelSetMemoryPstate_nid_disambig1_nid_postfix(void);
 int APS5_VABI sceKernelSetNeoModeClock_nid_disambig1_nid_postfix(void);
 int APS5_VABI sceKernelSetPhysFmemLimit_nid_disambig1_nid_postfix(void);
 int APS5_VABI sceKernelSetProcessName_nid_disambig1_nid_postfix(void);
-int APS5_VABI sceKernelSetProcessProperty_nid_disambig1_nid_postfix(void);
+int APS5_VABI sceKernelSetProcessProperty_nid_disambig1_nid_postfix(const void* name, std::int64_t value1, std::int64_t value2, std::int64_t value3, std::int64_t value4);
 int APS5_VABI sceKernelSetProcessPropertyString_nid_disambig1_nid_postfix(void);
 int APS5_VABI sceKernelSetPrtAperture_nid_disambig1_nid_postfix(int index, void* addr, size_t len);
 int APS5_VABI sceKernelSetSafemode_nid_disambig1_nid_postfix(void);

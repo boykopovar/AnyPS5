@@ -3126,8 +3126,8 @@ int APS5_VABI sceKernelSetProcessName_nid_disambig1_nid_postfix(void) {
     return sceKernelSetProcessName_nid_no_patch();
 }
 
-int APS5_VABI sceKernelSetProcessProperty_nid_disambig1_nid_postfix(void) {
-    return sceKernelSetProcessProperty_nid_no_patch();
+int APS5_VABI sceKernelSetProcessProperty_nid_disambig1_nid_postfix(const void* name, std::int64_t value1, std::int64_t value2, std::int64_t value3, std::int64_t value4) {
+    return sceKernelSetProcessProperty_nid_no_patch(name, value1, value2, value3, value4);
 }
 
 int APS5_VABI sceKernelSetProcessPropertyString_nid_disambig1_nid_postfix(void) {
