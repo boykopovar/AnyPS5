@@ -2261,7 +2261,8 @@ void TestAmmOnQueueWorker() {
 
 #ifdef _WIN32
     std::array<std::uint64_t, 1> words{};
-    Require(!GuestArena::GuestArenaArmOwned_nid_no_patch(address, block, words.data(), 1, 1));
+    Require(GuestArena::GuestArenaArmOwned_nid_no_patch(address, block, words.data(), 1, 1));
+    Require(GuestArena::GuestArenaOwnedUnchanged_nid_no_patch(address, block, words.data(), 1));
 #endif
 
     Recorder unmaps;

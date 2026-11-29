@@ -26,9 +26,3 @@
 ## change [WTF mapped files]
 
 - [WTF mapped files](../../../core/libs/prx/libSceNKWebKit/src/WtfSystem.cpp) (libSceNKWebKit) - PlayStation links `mmap` through an SDK `__wrap_mmap` whose implementation is absent from the pinned source; any additional wrapper behavior is unverified. A `NotImplemented_nid_no_patch` raised inside guest `mmap_nid_postfix` propagates out of `mapFileHandle` instead of the `false` result the pinned source returns for a failed map
-
-# libSceAgcDriver
-
-## add Functional
-
-- [AMM pages in the write tracker](../../../core/libs/prx/libSceAgcDriver/Execution/src/GuestMemory.cpp) (libSceAgcDriver) - on Windows the write tracker, the page-state cache and owned-draw proofs cover only the user arena, so AMM pages are re-uploaded at every use; frame captures record them as host ranges that replay does not restore

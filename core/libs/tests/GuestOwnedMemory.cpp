@@ -280,6 +280,17 @@ static void CheckExports() {
     Require(!GuestArena::GuestArenaOwnedUnchanged_nid_no_patch(address, blockBytes, &word, 1));
     GuestArena::GuestArenaReset_nid_postfix(pointer, blockBytes);
     GuestArena::GuestArenaRelease_nid_postfix(pointer, blockBytes);
+    std::uintptr_t mapperBase = 0;
+    std::size_t mapperBytes = 0;
+    int mapperError = -1;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&mapperBase, &mapperBytes, &mapperError);
+    if (mapperError == 0 && mapperBytes >= blockBytes) {
+        auto* mapped = reinterpret_cast<void*>(mapperBase);
+        GuestArena::GuestArenaCommit_nid_postfix(mapped, blockBytes, PAGE_READWRITE, blockBytes);
+        Require(GuestArena::GuestArenaArmOwned_nid_no_patch(mapperBase, blockBytes, &word, 1, Mappings::OwnedPrivate));
+        Require(GuestArena::GuestArenaOwnedUnchanged_nid_no_patch(mapperBase, blockBytes, &word, 1));
+        GuestArena::GuestArenaReset_nid_postfix(mapped, blockBytes);
+    }
 #else
     Require(!GuestArena::GuestArenaArmOwned_nid_no_patch(0x100000, 65536, &word, 1, 1));
     Require(!GuestArena::GuestArenaOwnedUnchanged_nid_no_patch(0x100000, 65536, &word, 1));
