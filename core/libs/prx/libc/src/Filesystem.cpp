@@ -55,7 +55,7 @@ extern "C" int APS5_VABI access_nid_postfix(const char* path, int mode) {
             if (!AppArchiveLookup_nid_no_patch(resolved, &node)) throw std::logic_error("access: " + resolved.string() + " left app0.zar while checking it");
             if (mode == 0 || mode == 4 || (node.Directory && (mode & 2) == 0)) return 0;
             if ((mode & 2) == 0) { errno = 13; return -1; }
-            NotImplemented_nid_no_patch(("access for writing to the app0.zar entry " + copy).c_str());
+    errno = 13; return -1;
         }
 #ifdef _WIN32
         const auto target = FollowedPath(resolved);
