@@ -1,7 +1,6 @@
 #include "prx/libSceXml/src/NodeList.hpp"
 
 #include "prx/libc/include/General.hpp"
-#include "prx/libc/include/GuestArena.hpp"
 
 #include <cerrno>
 #include <cstring>
@@ -33,11 +32,7 @@ bool CopyOutGuest(T* destination, const T& source, std::size_t bytes = sizeof(T)
 
 bool IsGuestWritable(void* destination, std::size_t bytes) {
     const int savedErrno = errno;
-    bool writable = false;
-    {
-        const GuestArena::HostWrite write(destination, bytes);
-        writable = write.Open() && GuestWritable_nid_no_patch(destination, bytes);
-    }
+    const bool writable = GuestWritable_nid_no_patch(destination, bytes);
     errno = savedErrno;
     return writable;
 }
