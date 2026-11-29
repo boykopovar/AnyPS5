@@ -155,7 +155,7 @@ int MutexOperations::Timedlock(PthreadMutex* mutex, const KernelTimespec* abstim
     const auto deadline = std::chrono::system_clock::time_point(std::chrono::duration_cast<std::chrono::system_clock::duration>(duration));
     auto* current = resolveMutex(mutex, true);
     return acquireMutex(current, [&](auto& native) {
-#if defined(_WIN32) || defined(__linux__)
+#ifdef _WIN32
         for (;;) {
             const auto now = std::chrono::system_clock::now();
             if (now >= deadline) return native.try_lock();

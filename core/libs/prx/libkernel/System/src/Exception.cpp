@@ -1380,7 +1380,13 @@ constexpr auto ResendLongest = std::chrono::milliseconds(1);
 struct PendingRaise {
     Pthread thread;
     std::int64_t tid;
+
+    friend bool operator==(const PendingRaise&, const PendingRaise&) = default;
 };
+
+void AddOnce(std::vector<PendingRaise>& raises, const PendingRaise& raise) {
+    if (std::find(raises.begin(), raises.end(), raise) == raises.end()) raises.push_back(raise);
+}
 
 bool Resend(const PendingRaise& raise) {
     const auto live = LockLiveGuestThread(raise.thread);
@@ -1396,7 +1402,7 @@ public:
     void Add(PendingRaise raise) {
         {
             std::lock_guard lock(mutex);
-            pending.push_back(raise);
+            AddOnce(pending, raise);
             if (!started) {
                 started = true;
                 std::thread([this] { run(); }).detach();
@@ -1417,7 +1423,7 @@ private:
                 std::unique_lock lock(mutex);
                 if (sweep.empty()) wake.wait(lock, [this] { return !pending.empty(); });
                 if (!pending.empty()) delay = ResendFirst;
-                sweep.insert(sweep.end(), pending.begin(), pending.end());
+                for (const auto& raise : pending) AddOnce(sweep, raise);
                 pending.clear();
             }
             std::this_thread::sleep_for(delay);
