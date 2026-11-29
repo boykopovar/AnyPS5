@@ -2028,14 +2028,25 @@ class CpuTimeDigestTests(unittest.TestCase):
         self.assertEqual(lines[1], "Thread CPU (ms per present): a&#124;b<br>&#42;&#42;c&#42;&#42; 1.0")
 
     def test_window_cli_rejects_invalid_cpu_fields_without_traceback(self):
-        for field, value in (("process_cpu_ms_per_present", -1), ("process_cpu_ms_per_present", "1"),
-                             ("thread_cpu_ms_per_present", []), ("thread_cpu_ms_per_present", {"presenter": -0.5})):
-            with self.subTest(field=field, value=value):
-                (self.root / "aps5-summary.jsonl").write_text(json.dumps(dict(SUMMARY, **{field: value})) + "\n", encoding="utf-8")
-                result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace)], capture_output=True, text=True, encoding="utf-8", timeout=20)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(field, result.stderr)
-                self.assertNotIn("Traceback", result.stderr)
+        for field, value in (("process_cpu_ms_per_present", -1), ("process_cpu_ms_per_present", "1"), ("process_cpu_ms_per_present", float("nan")),
+                             ("thread_cpu_ms_per_present", []), ("thread_cpu_ms_per_present", {"presenter": -0.5}),
+                             ("thread_cpu_ms_per_present", {"presenter": float("inf")})):
+            for arguments in ([], ["--json"]):
+                with self.subTest(field=field, value=value, arguments=arguments):
+                    (self.root / "aps5-summary.jsonl").write_text(json.dumps(dict(SUMMARY, **{field: value})) + "\n", encoding="utf-8")
+                    result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace), *arguments], capture_output=True, text=True, encoding="utf-8", timeout=20)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(field, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_window_json_keeps_valid_cpu_fields(self):
+        (self.root / "aps5-summary.jsonl").write_text(json.dumps(dict(SUMMARY, process_cpu_ms_per_present=0, thread_cpu_ms_per_present={"presenter": 0})) + "\n", encoding="utf-8")
+        result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace), "--json"], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)["summary"]
+        self.assertEqual(summary["process_cpu_ms_per_present"], 0)
+        self.assertEqual(summary["thread_cpu_ms_per_present"], {"presenter": 0})
 
     def test_interval_rows_carry_the_cpu_fields_and_none_without_them(self):
         with_cpu = interval_line(0.0, 30.0, 20.0, 5.0, **CPU_FIELDS)
