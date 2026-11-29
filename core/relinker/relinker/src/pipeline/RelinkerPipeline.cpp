@@ -794,10 +794,19 @@ RelinkResult RelinkerPipeline::Relink() {
     const auto originalNidRefs = nidRefs;
     { std::ostringstream message; message << "NID input: " << originalNidCount << " references\n"; progress.Message(message.str()); }
 
+    std::map<VirtualAddress, VirtualAddress> localPointers;
+    for (const auto& relocation : localRelativeRelocations) {
+        if (relocation.Addend < 0) continue;
+        const auto target = static_cast<VirtualAddress>(relocation.Addend);
+        const auto [it, inserted] = localPointers.emplace(relocation.Target, target);
+        if (!inserted && it->second != target)
+            throw RelinkerException("Conflicting local defined relocation targets for slot", relocation.Target);
+    }
+
     if (unusedFilterLevel == 2) {
         if (executableSegments.size() > 1)
             throw RelinkerException("Strict NID filtering does not support multiple executable segments");
-        nidRefs = unusedNidFilter->Filter(nidRefs, raw, textSection, textVAddr);
+        nidRefs = unusedNidFilter->Filter(nidRefs, raw, textSection, textVAddr, {}, localPointers);
         if (nidRefs.size() > originalNidCount) throw RelinkerException("Strict NID filter increased the reference count");
         { std::ostringstream message; message << "Strict filtering total: " << originalNidCount << " -> " << nidRefs.size() << "; filtered=" << originalNidCount - nidRefs.size() << "\n"; progress.Message(message.str()); }
     } else if (unusedFilterLevel == 1) {
@@ -816,7 +825,7 @@ RelinkResult RelinkerPipeline::Relink() {
             { std::ostringstream message; message << "CFG/GOT filtering skipped: multiple executable segments are not modeled; "
                       << nonPltCount << " -> " << nonPltCount << "; filtered=0\n"; progress.Message(message.str()); }
         } else {
-            nonPltRefs = unusedNidFilter->Filter(nonPltRefs, raw, textSection, textVAddr, exportedFunctions);
+            nonPltRefs = unusedNidFilter->Filter(nonPltRefs, raw, textSection, textVAddr, exportedFunctions, localPointers);
             if (nonPltRefs.size() > nonPltCount) throw RelinkerException("Unused NID filter increased the reference count");
             { std::ostringstream message; message << "CFG/GOT filtering: " << nonPltCount << " -> " << nonPltRefs.size() << "; filtered=" << nonPltCount - nonPltRefs.size() << "\n"; progress.Message(message.str()); }
         }

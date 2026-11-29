@@ -232,6 +232,37 @@ def main():
         run_case("abs-overlap", overlap_abs, [],
                  expected_error="Overlapping relocation target for absolute defined symbol")
 
+        filter_image = make_image(b"\0lib.so\0local_fn\0ext\0dead\0")
+        struct.pack_into("<IBBHQQ", filter_image, 0x638, 8, (0 << 4) | 2, 2, 1, 0x220, 0)
+        struct.pack_into("<IBBHQQ", filter_image, 0x650, 17, (1 << 4) | 2, 0, 0, 0, 0)
+        struct.pack_into("<IBBHQQ", filter_image, 0x668, 21, (1 << 4) | 2, 0, 0, 0, 0)
+        third_slot = 0x310
+        filter_relocs = [
+            (SLOT, (1 << 32) | 1, 0),
+            (SECOND_SLOT, (2 << 32) | 6, 0),
+            (third_slot, (3 << 32) | 6, 0),
+        ]
+        for index, entry in enumerate(filter_relocs):
+            struct.pack_into("<QQq", filter_image, 0x700 + index * 24, *entry)
+        filter_tags = [
+            (1, 1), (5, 0x600), (10, 26), (6, 0x620), (11, 24), (0x6100003f, 96),
+            (7, 0x700), (8, len(filter_relocs) * 24), (9, 24), (0, 0),
+        ]
+        for index, tag in enumerate(filter_tags):
+            struct.pack_into("<qQ", filter_image, 0x400 + index * 16, *tag)
+        struct.pack_into("<QQ", filter_image, 120 + 32, len(filter_tags) * 16, len(filter_tags) * 16)
+        filter_image[0x200:0x207] = b"\xff\x15" + struct.pack("<i", SLOT - 0x206) + b"\xc3"
+        filter_image[0x220:0x227] = b"\xff\x15" + struct.pack("<i", SECOND_SLOT - 0x226) + b"\xc3"
+        for target, options, magic in TARGETS:
+            data, registry = run_case(f"filter-local-callee-{target}", filter_image, options, extra_args=("unused-filter=1",))
+            assert data.startswith(magic), target
+            assert [entry["nid"] for entry in registry] == ["ext"], (target, registry)
+            if target == "linux":
+                rela, _ = linux_relocations(data)
+                assert (DEFAULT_BASE + SLOT, 8, 0, DEFAULT_BASE + 0x220) in rela, rela
+                assert any(entry[0] == DEFAULT_BASE + SECOND_SLOT and entry[1] == 6 for entry in rela), rela
+                assert all(entry[0] != DEFAULT_BASE + third_slot for entry in rela), rela
+
     print(f"Local defined relocation tests passed: {case_id} cases")
 
 

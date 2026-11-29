@@ -2,6 +2,7 @@
 #define RELINKER_DOMAIN_IUNUSEDNIDFILTER_HPP
 
 #include <relinker/domain/Types.hpp>
+#include <map>
 #include <vector>
 #include <string>
 
@@ -15,7 +16,8 @@ public:
         const std::vector<std::uint8_t>& elfBytes,
         const std::vector<std::uint8_t>& textSection,
         VirtualAddress textVAddr,
-        const std::vector<VirtualAddress>& extraEntries = {}
+        const std::vector<VirtualAddress>& extraEntries = {},
+        const std::map<VirtualAddress, VirtualAddress>& extraPointers = {}
     ) = 0;
 };
 
