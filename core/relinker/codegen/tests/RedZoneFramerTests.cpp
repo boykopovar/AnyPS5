@@ -1117,6 +1117,31 @@ void skipsLeavesThatCodeInADataRangeInsideAnFdeBranchesInto() {
     require(sites.empty() && displacements.empty() && report.Skipped.at("branch into an exit") == 1, "a leaf whose exit a jmp that a data range inside another FDE hides reaches was framed");
 }
 
+Image atTopOfTheAddressSpace(Image input, const std::uint64_t base) {
+    input.bytes.resize(0x90, 0xcc);
+    input.segments = {{1, 5, 0, base, base, input.bytes.size(), input.bytes.size(), 16}};
+    for (auto& function : input.functions) function = {function.Begin - Base + base, function.End - Base + base};
+    return input;
+}
+
+void framesLeavesInASegmentWhoseEndWrapsTheAddressSpace() {
+    std::vector<std::uint8_t> body = StoreBelowPushes;
+    append(body, LoadBelowPushes);
+    constexpr std::uint64_t top = std::uint64_t{0} - 0x80;
+    const auto input = atTopOfTheAddressSpace(image({leaf(body)}), top);
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(report.Framed == 1 && sites.size() == 2 && sites[0].Address == top + 0x40, "a leaf in a segment whose end wraps the address space was not framed");
+    Codegen::TrampolineSite other{};
+    other.Address = top + 0x40;
+    other.Length = 5;
+    Codegen::RedZoneFrameReport taken;
+    std::vector<Codegen::RedZoneDisplacement> takenDisplacements;
+    const auto refused = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {other}, taken, takenDisplacements);
+    require(refused.empty() && taken.Skipped.at("overlaps another stub") == 1, "a site over another stub in a segment whose end wraps the address space was framed");
+}
+
 void framesNextToAnExecutableSegmentWithoutFdes() {
     std::vector<std::uint8_t> body = StoreBelowPushes;
     append(body, LoadBelowPushes);
@@ -1200,6 +1225,7 @@ int main() {
         skipsLeavesThatCodeInADataRangeBranchesInto();
         framesNextToAnExecutableSegmentWithoutFdes();
         skipsLeavesThatCodeInADataRangeInsideAnFdeBranchesInto();
+        framesLeavesInASegmentWhoseEndWrapsTheAddressSpace();
         std::cout << "red-zone framer tests passed\n";
         return 0;
     } catch (const std::exception& error) {

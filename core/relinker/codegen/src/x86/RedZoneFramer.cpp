@@ -340,7 +340,7 @@ void frameSegment(
     const X64InstructionDecoder decoder;
 
     const auto inSegment = [&](const std::uint64_t begin, const std::uint64_t end) -> std::optional<Domain::CodeRange> {
-        if (end <= begin || end <= ph.MappedAddress || begin >= ph.MappedAddress + segSize) return std::nullopt;
+        if (end <= begin || end <= ph.MappedAddress || (begin >= ph.MappedAddress && begin - ph.MappedAddress >= segSize)) return std::nullopt;
         return Domain::CodeRange{std::max(begin, ph.MappedAddress) - ph.MappedAddress, std::min<std::uint64_t>(end - ph.MappedAddress, segSize)};
     };
     std::vector<Domain::CodeRange> functionRanges;
@@ -402,7 +402,7 @@ void frameSegment(
     };
     std::vector<std::pair<std::size_t, std::size_t>> taken;
     for (const auto& site : existing) {
-        if (site.Address < ph.MappedAddress || site.Address >= ph.MappedAddress + segSize) continue;
+        if (site.Address < ph.MappedAddress || site.Address - ph.MappedAddress >= segSize) continue;
         const auto at = static_cast<std::size_t>(site.Address - ph.MappedAddress);
         taken.emplace_back(at, at + site.Length);
     }
