@@ -1137,16 +1137,20 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
     // only the unit shadows over the range are published; with no image over the range that
     // publish is all FlushPending would do (one registry scan, not two).
     bool stored = false;
-    std::size_t images = 0, evicted = 0;
-    const bool deferred = StorageTexture::DeferToMirror(address, bytes);
-    const bool kept = !deferred && !HookFlushCpuBlocks() && StorageTexture::AccessKeptByCpu(address, bytes, &images, &evicted);
-    if (deferred || kept || (images == 0 && !HookFlushCpuBlocks())) {
-        stored = StorageTexture::WaitForFlushing(address, bytes);
-        if (stored && !deferred && !kept) StorageTexture::FlushPending(address, bytes, nullptr, "memory access", scope, &published, waited);
-        else published = StorageTexture::PublishShadowsOnly(address, bytes, scope, "memory access", waited);
-        if (kept && HookSyncProfiled()) CountRecordedStoreSkip(RecordedStoreKey(), evicted);
-    } else {
-        stored = StorageTexture::FlushPending(address, bytes, nullptr, "memory access", scope, &published, waited);
+    for (;;) {
+        std::size_t images = 0, evicted = 0;
+        const bool flushing = StorageTexture::FlushingOverlaps(address, bytes);
+        const bool deferred = StorageTexture::DeferToMirror(address, bytes);
+        const bool kept = !deferred && !HookFlushCpuBlocks() && StorageTexture::AccessKeptByCpu(address, bytes, &images, &evicted);
+        if (deferred || kept || (images == 0 && !HookFlushCpuBlocks())) {
+            stored = StorageTexture::WaitForFlushing(address, bytes) || stored;
+            if (flushing) continue;
+            published = StorageTexture::PublishShadowsOnly(address, bytes, scope, "memory access", waited);
+            if (kept && HookSyncProfiled()) CountRecordedStoreSkip(RecordedStoreKey(), evicted);
+        } else {
+            stored = StorageTexture::FlushPending(address, bytes, nullptr, "memory access", scope, &published, waited) || stored;
+        }
+        break;
     }
     const bool publishInProgress = site == GuestMemory::ReadSite::HostWrite && AnyPublishInProgress();
     if (stored || published || publishInProgress || (completionDepth() == 0 && SnapshotOverlaps(address, bytes))) {
