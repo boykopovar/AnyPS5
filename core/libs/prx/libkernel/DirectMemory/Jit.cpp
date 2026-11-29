@@ -58,23 +58,6 @@ std::uint64_t MaxBackingBytes() {
 #endif
 }
 
-bool PreservedGuestWritable(void* address, std::size_t bytes) {
-    const PreserveErrno preserve;
-    if (bytes == 0) return true;
-    const auto start = reinterpret_cast<std::uintptr_t>(address);
-    if (start == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - start) return false;
-    if (bytes <= 8) {
-        std::array<std::uint8_t, 8> probe{};
-        if (PreservedGuestCopyIn(probe.data(), address, bytes)) return PreservedGuestCopyOut(address, probe.data(), bytes);
-    }
-    try {
-        const GuestArena::HostWrite guard(address, bytes);
-        return guard.Open() && GuestWritable_nid_no_patch(address, bytes);
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-}
-
 bool PreservedGuestCopyIn(void* destination, const void* source, std::size_t bytes) {
     const PreserveErrno preserve;
     return GuestCopyIn_nid_no_patch(destination, source, bytes);
@@ -83,6 +66,27 @@ bool PreservedGuestCopyIn(void* destination, const void* source, std::size_t byt
 bool PreservedGuestCopyOut(void* destination, const void* source, std::size_t bytes) {
     const PreserveErrno preserve;
     return GuestCopyOut_nid_no_patch(destination, source, bytes);
+}
+
+bool PreservedGuestWritable(void* address, std::size_t bytes) {
+    const PreserveErrno preserve;
+    if (bytes == 0) return true;
+    const auto start = reinterpret_cast<std::uintptr_t>(address);
+    if (start == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - start) return false;
+    try {
+        const GuestArena::HostWrite guard(address, bytes);
+        return guard.Open() && GuestWritable_nid_no_patch(address, bytes);
+    } catch (...) {
+        if (bytes <= 8) {
+            try {
+                std::array<std::uint8_t, 8> probe{};
+                return PreservedGuestCopyIn(probe.data(), address, bytes) && PreservedGuestCopyOut(address, probe.data(), bytes);
+            } catch (...) {
+                return false;
+            }
+        }
+        return false;
+    }
 }
 
 int KernelError(int error) {

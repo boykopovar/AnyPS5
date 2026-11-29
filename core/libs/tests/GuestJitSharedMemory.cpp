@@ -297,6 +297,9 @@ void OversizedAndWritablePrechecks() {
     errno = 204;
     const int aliasEmfileResult = sceKernelJitCreateAliasOfSharedMemory(fd, Read, &emfileFd);
     const int aliasEmfileErrno = errno;
+    errno = 205;
+    const int badResult = sceKernelJitCreateSharedMemory("efault-bad", Size, Read | Write | Execute, reinterpret_cast<int*>(0x10));
+    const int badErrno = errno;
 
     Require(::setrlimit(RLIMIT_NOFILE, &previous) == 0);
     Require(createResult == SCE_KERNEL_ERROR_EFAULT && createErrno == 201);
@@ -304,7 +307,48 @@ void OversizedAndWritablePrechecks() {
     Require(emfileFd == -1);
     Require(createEmfileResult == SCE_KERNEL_ERROR_EMFILE && createEmfileErrno == 203);
     Require(aliasEmfileResult == SCE_KERNEL_ERROR_EMFILE && aliasEmfileErrno == 204);
+    Require(badResult == SCE_KERNEL_ERROR_EFAULT && badErrno == 205);
 #endif
+
+    const int sharedBacking = Create(nullptr, Read | Write);
+    void* roShared = Map(sharedBacking, Read);
+    errno = 334;
+    Require(sceKernelJitCreateSharedMemory("efault-ro-shared", Size, Read | Write, static_cast<int*>(roShared)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(errno == 334);
+    errno = 335;
+    Require(sceKernelJitCreateAliasOfSharedMemory(fd, Read, static_cast<int*>(roShared)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(errno == 335);
+    errno = 336;
+    Require(sceKernelJitMapSharedMemory(fd, Read, static_cast<void**>(roShared)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(errno == 336);
+
+    void* rwShared = Map(sharedBacking, Read | Write);
+#ifdef _WIN32
+    void* watchedPage = nullptr;
+    std::size_t watchedCount = 1;
+    Require(GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(rwShared), 0x4000, &watchedPage, &watchedCount, true));
+    auto* watchedFdOut = static_cast<int*>(rwShared);
+    Require(sceKernelJitCreateSharedMemory("watched-create", Size, Read, watchedFdOut) == 0);
+    Require(*watchedFdOut >= 0);
+    Require(close_nid_postfix(*watchedFdOut) == 0);
+
+    watchedCount = 1;
+    Require(GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(rwShared), 0x4000, &watchedPage, &watchedCount, true));
+    Require(sceKernelJitCreateAliasOfSharedMemory(fd, Read, watchedFdOut) == 0);
+    Require(*watchedFdOut >= 0);
+    Require(close_nid_postfix(*watchedFdOut) == 0);
+
+    watchedCount = 1;
+    Require(GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(rwShared), 0x4000, &watchedPage, &watchedCount, true));
+    auto* watchedStartOut = reinterpret_cast<void**>(static_cast<unsigned char*>(rwShared) + 0x10);
+    *watchedStartOut = nullptr;
+    Require(sceKernelJitMapSharedMemory(fd, Read, watchedStartOut) == 0);
+    Require(*watchedStartOut != nullptr);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(*watchedStartOut), Size) == 0);
+#endif
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(rwShared), Size) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(roShared), Size) == 0);
+    Require(close_nid_postfix(sharedBacking) == 0);
 
     g_mappingObserved = false;
     GuestArena::GuestArenaSetAccessObserver_nid_postfix(&ObserveMapping);
