@@ -161,15 +161,22 @@ def replay_waitid_result(pid, options):
 
 def replay_process_exited(pid, timeout):
     result = subprocess.run(
-        [POSIX_PS, "-o", "stat=", "-p", str(pid)],
+        [POSIX_PS, "-A", "-o", "pid=", "-o", "stat="],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
         check=True, timeout=max(0.001, timeout))
-    states = result.stdout.split()
-    if not states:
-        return True
-    if len(states) != 1 or not states[0]:
-        raise RuntimeError(f"cannot parse process state for pid {pid}: {result.stdout!r}")
-    return states[0][0] in ("Z", "X", "x")
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            continue
+        fields = line.split()
+        if len(fields) != 2 or not fields[1]:
+            raise RuntimeError(f"cannot parse process-table row: {line!r}")
+        try:
+            current_pid = int(fields[0])
+        except ValueError as error:
+            raise RuntimeError(f"cannot parse process-table row: {line!r}") from error
+        if current_pid == pid:
+            return fields[1][0] in ("Z", "X", "x")
+    return True
 
 
 def wait_replay_exit(process, timeout):

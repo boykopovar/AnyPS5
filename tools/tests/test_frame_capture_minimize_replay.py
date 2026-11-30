@@ -60,8 +60,8 @@ class ReplayLifecycleTests(unittest.TestCase):
     def test_wait_replay_exit_uses_ps_when_waitid_is_unavailable(self):
         process = SimpleNamespace(pid=123, args=["replay"])
         outputs = [
-            subprocess.CompletedProcess([frame_capture_minimize.POSIX_PS], 0, "R\n", ""),
-            subprocess.CompletedProcess([frame_capture_minimize.POSIX_PS], 0, "Z+\n", ""),
+            subprocess.CompletedProcess([frame_capture_minimize.POSIX_PS], 0, "123 R\n", ""),
+            subprocess.CompletedProcess([frame_capture_minimize.POSIX_PS], 0, "123 Z+\n", ""),
         ]
         with patch.object(frame_capture_minimize, "replay_waitid_available", return_value=False), \
                 patch.object(frame_capture_minimize.subprocess, "run", side_effect=outputs) as ps, \
@@ -69,7 +69,13 @@ class ReplayLifecycleTests(unittest.TestCase):
             frame_capture_minimize.wait_replay_exit(process, 1)
         self.assertEqual(ps.call_count, 2)
         self.assertEqual(ps.call_args_list[0].args[0],
-                         [frame_capture_minimize.POSIX_PS, "-o", "stat=", "-p", "123"])
+                         [frame_capture_minimize.POSIX_PS, "-A", "-o", "pid=", "-o", "stat="])
+
+    def test_process_exit_probe_accepts_a_pid_absent_from_process_table(self):
+        completed = subprocess.CompletedProcess(
+            [frame_capture_minimize.POSIX_PS], 0, "1 Ss\n2 S+\n", "")
+        with patch.object(frame_capture_minimize.subprocess, "run", return_value=completed):
+            self.assertTrue(frame_capture_minimize.replay_process_exited(123, 1))
 
     def descendant_source(self, timeout, force_ps_wait=False):
         child = ("import os, sys, time; from pathlib import Path; "
@@ -93,11 +99,19 @@ class ReplayLifecycleTests(unittest.TestCase):
             "child_pid = int(ready.read_text(encoding='ascii'))\n"
             "deadline = time.monotonic() + 2\n"
             "while True:\n"
-            "    state = subprocess.run([target.POSIX_PS, '-o', 'stat=', '-p', str(child_pid)], capture_output=True, text=True, check=True).stdout.split()\n"
-            "    if not state or state[0][0] in ('Z', 'X', 'x'):\n"
+            "    rows = subprocess.run([target.POSIX_PS, '-A', '-o', 'pid=', '-o', 'stat='],\n"
+            "                           capture_output=True, text=True, check=True).stdout.splitlines()\n"
+            "    states = []\n"
+            "    for row in rows:\n"
+            "        fields = row.split()\n"
+            "        if len(fields) != 2:\n"
+            "            raise AssertionError(f'unparseable process row: {row!r}')\n"
+            "        if fields[0] == str(child_pid):\n"
+            "            states.append(fields[1])\n"
+            "    if not states or states[0][0] in ('Z', 'X', 'x'):\n"
             "        break\n"
             "    if time.monotonic() >= deadline:\n"
-            "        raise AssertionError(f'descendant {child_pid} is still live: {state!r}')\n"
+            "        raise AssertionError(f'descendant {child_pid} is still live: {states!r}')\n"
             "    time.sleep(.02)\n"
             if os.name == "posix" else
             "time.sleep(1.1)\n"
