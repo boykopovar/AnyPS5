@@ -4146,7 +4146,7 @@ void CheckUnevenPlanesWithStencil(Context context, std::uint32_t samples) {
     const bool copies = detiles && context.depthRangeUnrestricted && DirectDepthCopy(context, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_R32_SFLOAT);
     VkImageFormatProperties stencilSamples{};
     const bool sampledStencil = context.imageFormatProperties != nullptr && context.imageFormatProperties(context.physical, VK_FORMAT_R8_UINT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0u, &stencilSamples) == VK_SUCCESS && (stencilSamples.sampleCounts & samples) != 0u && extent.width <= stencilSamples.maxExtent.width && extent.height <= stencilSamples.maxExtent.height;
-    const bool draws = detiles && context.sampleRateShading && sampledStencil;
+    const bool draws = detiles && context.sampleRateShading && sampledStencil && (context.limits.framebufferStencilSampleCounts & samples) != 0u;
     store(flat, mixed);
     if (!draws) {
         TargetRefuses([&] { lookup(); }, "does not hold one stencil value");
@@ -6155,6 +6155,9 @@ int main(int argc, char** argv) {
                 auto unshaded = importing;
                 unshaded.sampleRateShading = false;
                 CheckUnevenPlanesWithStencil(unshaded, samples);
+                auto uncounted = importing;
+                uncounted.limits.framebufferStencilSampleCounts = 0u;
+                CheckUnevenPlanesWithStencil(uncounted, samples);
                 ++checked;
             }
             std::printf("Native depth uneven-planes cases checked=%u unavailable=%u\n", checked, unavailable);

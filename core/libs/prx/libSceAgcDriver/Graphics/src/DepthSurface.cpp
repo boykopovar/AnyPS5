@@ -506,6 +506,7 @@ bool copiesDepthSamples(const Context& context, const DepthTarget& target) {
 
 bool importsStencilSamples(const Context& context, const DepthTarget& target) {
     if (!context.sampleRateShading || context.detiler == nullptr || context.imageFormatProperties == nullptr || !context.storageImageMultisample || !context.storageImageWriteWithoutFormat) return false;
+    if ((context.limits.framebufferStencilSampleCounts & target.samples) == 0u) return false;
     VkImageFormatProperties properties{};
     return context.imageFormatProperties(context.physical, TextureDetiler::ImageElementFormat(1u), VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, importedSampleUsage, 0u, &properties) == VK_SUCCESS && (properties.sampleCounts & target.samples) != 0u && target.extent.width <= properties.maxExtent.width && target.extent.height <= properties.maxExtent.height;
 }
