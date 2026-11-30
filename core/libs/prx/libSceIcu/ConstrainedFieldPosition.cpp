@@ -1,6 +1,9 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libc/include/General.hpp"
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <new>
 
@@ -37,6 +40,17 @@ bool GuestCopyOut(void* destination, const T& value) {
     return GuestPtr<T>(destination).CopyOut(value);
 }
 
+bool GuestWritable(void* destination, std::size_t bytes) {
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(destination, bytes);
+        writable = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
+    errno = savedErrno;
+    return writable;
+}
+
 Position* Validate(const UConstrainedFieldPosition* handle, std::int32_t* error, const char* caller) {
     if (!error) APS5_INVALID_ARG_EX;
     std::int32_t currentError = 0;
@@ -60,7 +74,7 @@ Position* Validate(const UConstrainedFieldPosition* handle, std::int32_t* error,
 extern "C" {
 
 UConstrainedFieldPosition* APS5_VABI ucfpos_open_nid_postfix(std::int32_t* error) {
-    if (error && !GuestWritable_nid_no_patch(error, sizeof(*error))) {
+    if (error && !GuestWritable(error, sizeof(*error))) {
         NotImplemented_nid_no_patch(__func__);
     }
     auto* position = new (std::nothrow) Position();
@@ -111,8 +125,8 @@ void APS5_VABI ucfpos_getIndexes_nid_postfix(const UConstrainedFieldPosition* ha
     const auto* position = Validate(handle, error, __func__);
     if (!position) return;
     if (!start || !limit) APS5_INVALID_ARG_EX;
-    if (!GuestWritable_nid_no_patch(start, sizeof(*start)) ||
-        !GuestWritable_nid_no_patch(limit, sizeof(*limit))) {
+    if (!GuestWritable(start, sizeof(*start)) ||
+        !GuestWritable(limit, sizeof(*limit))) {
         NotImplemented_nid_no_patch(__func__);
     }
     if (!GuestCopyOut(start, position->start) ||
