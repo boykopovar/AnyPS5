@@ -660,7 +660,7 @@ void verifyResultMemoGrowth(const std::string& mode) {
     require(one != 0u, (name + ": a memo'd result counted no bytes").c_str());
     SetResultMemoBudget(1u);
     const auto budget = 3u * one;
-    SetResultMemoBudget(budget);
+    SetResultMemoBudget(mode == "zero" ? 0u : budget);
     const std::uint32_t working = mode == "cap" ? 6u : 5u;
     if (mode == "cap") SetResultMemoGrowthCap(4u * one);
     std::vector<std::uint64_t> misses;
@@ -670,6 +670,12 @@ void verifyResultMemoGrowth(const std::string& mode) {
         for (const auto count : misses) text += " " + std::to_string(count);
         return text;
     };
+    if (mode == "zero") {
+        require(ResultMemoBudget() == 0u, (name + ": the budget changed to " + std::to_string(ResultMemoBudget()) + " bytes although zero disables the budget").c_str());
+        require(misses[1] == 0u && misses.back() == 0u, (name + ": a result was dropped although zero disables the budget (misses per round:" + rounds() + ")").c_str());
+        SetResultMemoBudget(0u);
+        return;
+    }
     require(misses[1] == working, (name + ": a working set of " + std::to_string(working) + " results over a budget of three did not miss every result of the second round (misses per round:" + rounds() + ")").c_str());
     if (mode == "on") {
         require(std::find(misses.begin(), misses.end(), 0u) != misses.end(), (name + ": the budget did not grow until a round hit every result (misses per round:" + rounds() + ", budget " + std::to_string(ResultMemoBudget()) + " of " + std::to_string(budget) + " bytes)").c_str());
@@ -13872,9 +13878,9 @@ int main(int argc, char** argv) {
             std::cout << "The result memo keeps its most recently used results within its byte budget\n";
             return 0;
         }
-        if (argc == 2 && (std::string_view(argv[1]) == "--result-memo-growth" || std::string_view(argv[1]) == "--result-memo-growth-cap" || std::string_view(argv[1]) == "--result-memo-growth-off")) {
+        if (argc == 2 && (std::string_view(argv[1]) == "--result-memo-growth" || std::string_view(argv[1]) == "--result-memo-growth-cap" || std::string_view(argv[1]) == "--result-memo-growth-off" || std::string_view(argv[1]) == "--result-memo-growth-zero")) {
             const std::string_view option(argv[1]);
-            verifyResultMemoGrowth(option == "--result-memo-growth" ? "on" : option == "--result-memo-growth-cap" ? "cap" : "off");
+            verifyResultMemoGrowth(option == "--result-memo-growth" ? "on" : option == "--result-memo-growth-cap" ? "cap" : option == "--result-memo-growth-zero" ? "zero" : "off");
             std::cout << "The result memo budget grows while dropped results are missed again, within its cap and only when growth is on\n";
             return 0;
         }

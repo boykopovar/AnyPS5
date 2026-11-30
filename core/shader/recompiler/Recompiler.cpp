@@ -2140,10 +2140,23 @@ std::uint64_t resultMemoGrowthCap() {
 constexpr std::uint64_t ResultMemoGrowthWindow = 32;
 constexpr std::size_t ResultMemoGhostKeys = 16384;
 
+struct ResultMemoGhostKey {
+    std::uint64_t variantId = 0;
+    std::uint64_t hash = 0;
+    bool masked = false;
+    bool operator==(const ResultMemoGhostKey&) const = default;
+};
+
+struct ResultMemoGhostKeyHash {
+    std::size_t operator()(const ResultMemoGhostKey& key) const {
+        return static_cast<std::size_t>((key.variantId * 0x9e3779b97f4a7c15ull) ^ key.hash ^ (key.masked ? 0xd6e8feb86659fd93ull : 0u));
+    }
+};
+
 struct ResultMemoGhosts {
     std::mutex mutex;
-    std::unordered_map<std::uint64_t, std::uint64_t> keys;
-    std::deque<std::pair<std::uint64_t, std::uint64_t>> order;
+    std::unordered_map<ResultMemoGhostKey, std::uint64_t, ResultMemoGhostKeyHash> keys;
+    std::deque<std::pair<ResultMemoGhostKey, std::uint64_t>> order;
     std::uint64_t sequence = 0;
     std::uint64_t windowMisses = 0;
     std::uint64_t windowGhosts = 0;
@@ -2154,11 +2167,7 @@ ResultMemoGhosts& resultMemoGhosts() {
     return ghosts;
 }
 
-std::uint64_t resultMemoGhostKey(std::uint64_t variantId, std::uint64_t hash, bool masked) {
-    return (variantId * 0x9e3779b97f4a7c15ull) ^ hash ^ (masked ? 0xd6e8feb86659fd93ull : 0u);
-}
-
-void rememberTrimmedResult(std::uint64_t key) {
+void rememberTrimmedResult(const ResultMemoGhostKey& key) {
     auto& ghosts = resultMemoGhosts();
     std::lock_guard lock(ghosts.mutex);
     const auto sequence = ++ghosts.sequence;
@@ -2184,7 +2193,7 @@ void growResultMemoBudget() {
     }
 }
 
-void noteResultMemoMiss(std::span<const std::uint64_t> keys) {
+void noteResultMemoMiss(std::span<const ResultMemoGhostKey> keys) {
     auto& ghosts = resultMemoGhosts();
     bool ghost = false;
     bool grow = false;
@@ -2228,8 +2237,10 @@ std::function<void()>& resultMemoTrimHook() {
     return hook;
 }
 
-void trimResultMemo(std::uint64_t budget) {
+void trimResultMemo() {
     std::lock_guard trim(resultMemoTrimMutex());
+    const auto budget = resultMemoBudget();
+    if (budget == 0) return;
     auto& counters = resultMemoCounters();
     for (auto held = counters.heldBytes.load(std::memory_order_relaxed); held > budget; held = counters.heldBytes.load(std::memory_order_relaxed)) {
         if (auto hook = std::exchange(resultMemoTrimHook(), nullptr)) hook();
@@ -2270,7 +2281,7 @@ void trimResultMemo(std::uint64_t budget) {
                 const bool masked = table == source->maskedMemo.get();
                 for (auto& entry : *table) {
                     if (entry.result == nullptr || entry.used > threshold) continue;
-                    rememberTrimmedResult(resultMemoGhostKey(entry.variantId, entry.hash, masked));
+                    rememberTrimmedResult({entry.variantId, entry.hash, masked});
                     counters.heldBytes.fetch_sub(entry.bytes, std::memory_order_relaxed);
                     counters.heldEntries.fetch_sub(1, std::memory_order_relaxed);
                     counters.trimmed.fetch_add(1, std::memory_order_relaxed);
@@ -2530,8 +2541,8 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         result = std::make_shared<RecompileResult>(materializeResult(*variant, request, snapshot, false, patch.get(), &substitutes));
         if (profile) counters.populateNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
         counters.misses.fetch_add(1, std::memory_order_relaxed);
-        const std::array<std::uint64_t, 2> trimmedKeys{resultMemoGhostKey(variantId, hash, false), resultMemoGhostKey(variantId, maskedHash, true)};
-        noteResultMemoMiss(std::span<const std::uint64_t>(trimmedKeys.data(), masking ? 2u : 1u));
+        const std::array<ResultMemoGhostKey, 2> trimmedKeys{{{variantId, hash, false}, {variantId, maskedHash, true}}};
+        noteResultMemoMiss(std::span<const ResultMemoGhostKey>(trimmedKeys.data(), masking ? 2u : 1u));
     }
     result->cacheHit = cacheHit;
     std::shared_ptr<const RecompileResult> shared = std::move(result);
@@ -2575,7 +2586,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         shared = insert(source.memo, index, hash, nullptr, true);
         if (patch != nullptr && patch->valid) static_cast<void>(insert(source.maskedMemo, maskedIndex, maskedHash, patch, false));
     }
-    if (const auto budget = resultMemoBudget(); budget != 0 && counters.heldBytes.load(std::memory_order_relaxed) > budget) trimResultMemo(budget);
+    if (const auto budget = resultMemoBudget(); budget != 0 && counters.heldBytes.load(std::memory_order_relaxed) > budget) trimResultMemo();
     reportResultMemo();
     return shared;
 }
@@ -2933,7 +2944,7 @@ void SetResultMemoBudget(std::uint64_t bytes) {
         ghosts.windowMisses = 0;
         ghosts.windowGhosts = 0;
     }
-    if (bytes != 0 && resultMemoCounters().heldBytes.load(std::memory_order_relaxed) > bytes) trimResultMemo(bytes);
+    if (bytes != 0 && resultMemoCounters().heldBytes.load(std::memory_order_relaxed) > bytes) trimResultMemo();
 }
 
 void SetResultMemoTrimHook(std::function<void()> hook) {
