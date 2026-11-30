@@ -47,16 +47,7 @@ void APS5_VABI WKBundleNodeHandleSetHTMLInputElementAutoFillButtonEnabled() {
 void APS5_VABI WKBundlePageClickMenuItem() {
 }
 
-void APS5_VABI WKBundlePageSetBottomOverhangImage() {
-}
-
 void APS5_VABI WKBundlePageSetContextMenuClient() {
-}
-
-void APS5_VABI WKBundlePageSetPaintedObjectsCounterThreshold() {
-}
-
-void APS5_VABI WKBundlePageSetTopOverhangImage() {
 }
 
 void APS5_VABI WKContextAddSupportedPlugin() {
@@ -86,21 +77,6 @@ void APS5_VABI WKContextRefreshPlugIns() {
 void APS5_VABI WKContextSetAdditionalPluginsDirectory() {
 }
 
-void APS5_VABI WKContextSetCanHandleHTTPSServerTrustEvaluation() {
-}
-
-void APS5_VABI WKContextSetCustomWebContentServiceBundleIdentifier() {
-}
-
-void APS5_VABI WKContextSetDiskCacheSpeculativeValidationEnabled() {
-}
-
-void APS5_VABI WKContextSetIconDatabasePath() {
-}
-
-void APS5_VABI WKContextSetMaximumNumberOfProcesses() {
-}
-
 void APS5_VABI WKContextSetPlugInAutoStartOriginHashes() {
 }
 
@@ -113,46 +89,10 @@ void APS5_VABI WKContextSetPlugInAutoStartOriginsFilteringOutEntriesAddedAfterTi
 void APS5_VABI WKContextSetPrimaryWebsiteDataStore() {
 }
 
-void APS5_VABI WKContextSetProcessModel() {
-}
-
-void APS5_VABI WKContextSetUsesNetworkProcess() {
-}
-
 void APS5_VABI WKCookieManagerDeleteAllCookies() {
 }
 
 void APS5_VABI WKCookieManagerSetHTTPCookieAcceptPolicy() {
-}
-
-void APS5_VABI WKIconDatabaseCheckIntegrityBeforeOpening() {
-}
-
-void APS5_VABI WKIconDatabaseClose() {
-}
-
-void APS5_VABI WKIconDatabaseEnableDatabaseCleanup() {
-}
-
-void APS5_VABI WKIconDatabaseReleaseIconForURL() {
-}
-
-void APS5_VABI WKIconDatabaseRemoveAllIcons() {
-}
-
-void APS5_VABI WKIconDatabaseRetainIconForURL() {
-}
-
-void APS5_VABI WKIconDatabaseSetIconDataForIconURL() {
-}
-
-void APS5_VABI WKIconDatabaseSetIconDatabaseClient() {
-}
-
-void APS5_VABI WKIconDatabaseSetIconURLForPageURL() {
-}
-
-void APS5_VABI WKPreferencesSetAccelerated2DCanvasEnabled() {
 }
 
 void APS5_VABI WKPreferencesSetQTKitEnabled() {
@@ -533,6 +473,9 @@ void APS5_VABI _ZN9Inspector40ApplicationCacheBackendDispatcherHandlerD1Ev() {
 void APS5_VABI _ZN9Inspector40ApplicationCacheBackendDispatcherHandlerD2Ev() {
 }
 
+void APS5_VABI WKBundleBackForwardListClear() {
+}
+
 void APS5_VABI WKBundlePageCopyRenderLayerTree() {
 }
 
@@ -563,6 +506,9 @@ void APS5_VABI WKCookieManagerStartObservingCookieChanges() {
 void APS5_VABI WKCookieManagerStopObservingCookieChanges() {
 }
 
+void APS5_VABI WKPageHandleMediaEvent() {
+}
+
 void APS5_VABI WKPageSetUserContentExtensionsEnabled() {
 }
 
@@ -575,7 +521,22 @@ void APS5_VABI _ZN3JSC16slowValidateCellEPNS_6JSCellE() {
 void APS5_VABI _ZN3JSC23AbstractSamplingCounter4dumpEv() {
 }
 
+void APS5_VABI _ZN3JSC9Integrity22auditCellMinimallySlowERNS_2VMEPNS_6JSCellE() {
+}
+
 void APS5_VABI _ZN3PAL22registerNotifyCallbackERKN3WTF6StringEONS0_8FunctionIFvvEEE() {
+}
+
+void APS5_VABI _ZN3PAL8KillRing16setToYankedStateEv() {
+}
+
+void APS5_VABI _ZN3PAL8KillRing16startNewSequenceEv() {
+}
+
+void APS5_VABI _ZN3PAL8KillRing6appendERKN3WTF6StringE() {
+}
+
+void APS5_VABI _ZN3PAL8KillRing7prependERKN3WTF6StringE() {
 }
 
 void APS5_VABI _ZN3WTF15AutomaticThread14threadDidStartEv() {
@@ -627,6 +588,12 @@ void APS5_VABI _ZN7WebCore13GraphicsLayer17suspendAnimationsEN3WTF13MonotonicTim
 }
 
 void APS5_VABI _ZN7WebCore13JSDOMRectList14finishCreationERN3JSC2VME() {
+}
+
+void APS5_VABI _ZN7WebCore14DocumentLoader13attachToFrameEv() {
+}
+
+void APS5_VABI _ZN7WebCore14DocumentLoader23applyPoliciesToSettingsEv() {
 }
 
 void APS5_VABI _ZN7WebCore15ActiveDOMObject4stopEv() {
@@ -755,6 +722,9 @@ void APS5_VABI _ZN7WebCore21NetworkStorageSession16flushCookieStoreEv() {
 void APS5_VABI _ZN7WebCore21NetworkStorageSession29deleteAllCookiesModifiedSinceEN3WTF8WallTimeE() {
 }
 
+void APS5_VABI _ZN7WebCore21PlatformKeyboardEvent23getCurrentModifierStateERbS1_S1_S1_() {
+}
+
 void APS5_VABI _ZN7WebCore21WheelEventTestMonitor18receivedWheelEventERKNS_18PlatformWheelEventE() {
 }
 
@@ -770,7 +740,13 @@ void APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient30dispatchDidFailProvisionalLo
 void APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient31dispatchDecidePolicyForResponseERKNS_16ResourceResponseERKNS_15ResourceRequestENS_21PolicyCheckIdentifierERKN3WTF6StringEONS8_8FunctionIFvNS_12PolicyActionES7_EEE() {
 }
 
+void APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient31dispatchDidReachLayoutMilestoneEN3WTF9OptionSetINS_15LayoutMilestoneEEE() {
+}
+
 void APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient33dispatchWillPerformClientRedirectERKN3WTF3URLEdNS1_8WallTimeENS_19LockBackForwardListE() {
+}
+
+void APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient38dispatchDecidePolicyForNewWindowActionERKNS_16NavigationActionERKNS_15ResourceRequestEPNS_9FormStateERKN3WTF6StringENS_21PolicyCheckIdentifierEONS9_8FunctionIFvNS_12PolicyActionESD_EEE() {
 }
 
 void APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient39dispatchDecidePolicyForNavigationActionERKNS_16NavigationActionERKNS_15ResourceRequestERKNS_16ResourceResponseEPNS_9FormStateENS_18PolicyDecisionModeENS_21PolicyCheckIdentifierEON3WTF8FunctionIFvNS_12PolicyActionESD_EEE() {
@@ -798,6 +774,9 @@ void APS5_VABI _ZN7WebCore6Editor22writeImageToPasteboardERNS_10PasteboardERNS_7
 }
 
 void APS5_VABI _ZN7WebCore6Editor26writeSelectionToPasteboardERNS_10PasteboardE() {
+}
+
+void APS5_VABI _ZN7WebCore6Editor29handleAlternativeTextUIResultERKN3WTF6StringE() {
 }
 
 void APS5_VABI _ZN7WebCore6Widget4hideEv() {
@@ -868,5 +847,16 @@ void APS5_VABI _ZN9Inspector28InspectorScriptProfilerAgent27didCreateFrontendAnd
 
 void APS5_VABI _ZNK7WebCore15ActiveDOMObject30assertSuspendIfNeededWasCalledEv() {
 }
+
+void APS5_VABI _ZNK7WebCore17ResourceErrorBase8lazyInitEv() {
+}
+
+void APS5_VABI _ZNK7WebCore20ResourceResponseBase8lazyInitENS0_9InitLevelE() {
+}
+
+void APS5_VABI _ZNK7WebCore6Cursor19setAsPlatformCursorEv() {
+}
+
+
 
 }

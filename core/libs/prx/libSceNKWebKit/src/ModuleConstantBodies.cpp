@@ -58,11 +58,6 @@ bool APS5_VABI _ZN7WebCore17FrameLoaderClient38shouldForceUniversalAccessFromLoc
     return false;
 }
 
-void* APS5_VABI _ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(void* result) {
-    ClearBytes(result, 16, __func__);
-    return result;
-}
-
 void* APS5_VABI _ZN7WebCore21NetworkStorageSession17domCookiesForHostERKN3WTF6StringE(void* result) {
     ClearBytes(result, 16, __func__);
     return result;
