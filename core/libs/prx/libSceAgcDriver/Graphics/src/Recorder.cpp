@@ -5023,6 +5023,12 @@ void Recorder::Submit() {
         // it) fails UnchangedSince at the presenter's check (VulkanDevice RetirePresents).
         for (const auto& [begin, end] : notedReads(*open)) open->readGeneration = std::max(open->readGeneration, GuestMemory::CollectWrites(begin, end - begin));
     }
+    if (timeline != VK_NULL_HANDLE && !progressWatcher) {
+        progressWatcher = std::make_unique<ProgressWatcher>(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"),
+                                                            context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR"), deviceLost);
+    }
+    const std::uint64_t completedThrough = CompletedThrough();
+    inFlight.emplace_back();
     auto batch = std::move(open);
     struct DiscardUnsubmitted {
         Recorder& recorder;
@@ -5031,6 +5037,12 @@ void Recorder::Submit() {
             if (batch != nullptr && !batch->submitted) recorder.discard(std::move(batch));
         }
     } discardUnsubmitted{*this, batch};
+    struct ReleaseUnfilledSlot {
+        std::deque<std::unique_ptr<Batch>>* inFlight;
+        ~ReleaseUnfilledSlot() {
+            if (inFlight != nullptr) inFlight->pop_back();
+        }
+    } releaseUnfilledSlot{&inFlight};
     Check(function(endCommandBuffer, "vkEndCommandBuffer")(batch->commands), "vkEndCommandBuffer recorder");
     if (injectedSubmitFailures.load(std::memory_order_relaxed) != 0 && injectedSubmitFailures.fetch_sub(1, std::memory_order_relaxed) != 0) throw std::runtime_error("vkQueueSubmit recorder: injected failure");
     VkSubmitInfo submission{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -5041,7 +5053,7 @@ void Recorder::Submit() {
     if (CheckpointMarkersEnabled() && batch->queue == 0 && batch->predictedSerial != 0) {
         Require(batch->predictedSerial == serial, "Recorder::Submit submit serial mismatch");
         try {
-            if (const auto snapshot = GuestBufferMemory::TrySnapshotAddressSpace(); snapshot.has_value()) AgcDriver::SubmissionSnapshots::DeviceSnapshots().NoteSubmit(serial, snapshot->first, snapshot->second, AgcDriver::SubmitBracket{serial, CompletedThrough(), batch->firstToken, batch->lastToken});
+            if (const auto snapshot = GuestBufferMemory::TrySnapshotAddressSpace(); snapshot.has_value()) AgcDriver::SubmissionSnapshots::DeviceSnapshots().NoteSubmit(serial, snapshot->first, snapshot->second, AgcDriver::SubmitBracket{serial, completedThrough, batch->firstToken, batch->lastToken});
         } catch (...) {
         }
     }
@@ -5071,17 +5083,6 @@ void Recorder::Submit() {
     }
     if (hold != VK_NULL_HANDLE || timeline != VK_NULL_HANDLE) submission.pNext = &timelineInfo;
     noteLoss(DestroyDeferredAtIdle(context));
-    if (timeline != VK_NULL_HANDLE && !progressWatcher) {
-        progressWatcher = std::make_unique<ProgressWatcher>(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"),
-                                                            context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR"), deviceLost);
-    }
-    inFlight.emplace_back();
-    struct ReleaseUnfilledSlot {
-        std::deque<std::unique_ptr<Batch>>* inFlight;
-        ~ReleaseUnfilledSlot() {
-            if (inFlight != nullptr) inFlight->pop_back();
-        }
-    } releaseUnfilledSlot{&inFlight};
     const auto submitStart = std::chrono::steady_clock::now();
     batch->submitStarted.store(true, std::memory_order_release);
     const auto result = function(queueSubmit, "vkQueueSubmit")(context.queue, 1, &submission, batch->fence);
