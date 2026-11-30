@@ -154,7 +154,7 @@ private:
         std::uint64_t evictions = 0;
         std::deque<Slot>& slotsFor(const SlotKey& key) {
             const auto [found, created] = free.try_emplace(key);
-            if (created) {
+            if (created && key.usage != 0) {
                 auto bucket = key;
                 bucket.bufferBytes = 0;
                 try {
