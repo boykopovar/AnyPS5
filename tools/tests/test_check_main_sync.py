@@ -341,6 +341,24 @@ class CheckMainSyncPathTests(CheckMainSyncFixture):
             found = check_main_sync.merged_pull_requests(self.repo.path, "many-base", "HEAD", paths)
         self.assertEqual(list(found), [70004, 70003])
 
+    def test_merged_pull_history_splits_long_shared_paths_by_command_line_length(self):
+        self.repo.write("short.txt", "initial")
+        self.repo.commit("long baseline")
+        self.repo.git("tag", "long-base")
+        self.repo.write("short.txt", "changed")
+        self.repo.commit("change the short file (#70005)")
+        paths = [f"missing/{index:03}/" + "x" * 300 for index in range(150)] + ["short.txt"]
+        run = subprocess.run
+
+        def limited_run(command, *args, **kwargs):
+            if sum(len(part) + 3 for part in command) > 32767:
+                raise OSError(206, "The filename or extension is too long")
+            return run(command, *args, **kwargs)
+
+        with unittest.mock.patch.object(check_main_sync.subprocess, "run", limited_run):
+            found = check_main_sync.merged_pull_requests(self.repo.path, "long-base", "HEAD", paths)
+        self.assertEqual(list(found), [70005])
+
 
 
 

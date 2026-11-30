@@ -11,6 +11,19 @@ import base_ref
 PULL_REQUEST = re.compile(r"Merge pull request #(\d+)|\(#(\d+)\)$")
 BASES = base_ref.CANDIDATES
 PATHSPEC_CHUNK = 200
+PATHSPEC_CHARS = 24000
+
+
+def pathspec_chunks(paths):
+    chunk, size = [], 0
+    for path in paths:
+        if chunk and (len(chunk) >= PATHSPEC_CHUNK or size + len(path) + 3 > PATHSPEC_CHARS):
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(path)
+        size += len(path) + 3
+    if chunk:
+        yield chunk
 
 
 def git(repo, *args, check=True):
@@ -61,8 +74,8 @@ def merged_pull_requests(repo, mergebase, base, paths):
         return found
     log = ("--literal-pathspecs", "-c", "core.quotepath=off", "log", "--first-parent", "--no-renames", "--format=%h %s", f"{mergebase}..{base}", "--")
     touched = set()
-    for start in range(0, len(paths), PATHSPEC_CHUNK):
-        touched.update(lines(repo, *log, *paths[start:start + PATHSPEC_CHUNK]))
+    for chunk in pathspec_chunks(paths):
+        touched.update(lines(repo, *log, *chunk))
     for line in lines(repo, *log):
         match = PULL_REQUEST.search(line)
         if match and line in touched:
