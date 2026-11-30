@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -54,6 +55,7 @@ using AgcDriver::Graphics::LookupOutcomes;
 using AgcDriver::Graphics::Require;
 using AgcDriver::Graphics::StorageTexture;
 using ShaderRecompiler::ShaderStage;
+
 
 constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t Side = 128;
@@ -1262,6 +1264,203 @@ void RunMipmappedClearPendingPartialFill(AgcDriver::VulkanDevice& device, std::u
     }
 }
 
+void RunPendingMixedClearServable(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    if (!AgcDriver::Graphics::MixedKeyClearEnabled()) {
+        std::puts("pending mixed clear servable: mixed key clear is disabled: skipped");
+        return;
+    }
+    constexpr std::size_t LayerBytes = 128u * 128u * 8u;
+    constexpr std::size_t LayerKeys = 0x1000;
+    auto* texels = block;
+    auto* keys = block + 0x160000;
+    const auto surface = AddressOf(texels);
+    const auto meta = AddressOf(keys);
+    std::memset(texels, 0x55, 2 * LayerBytes);
+    std::memset(keys, 0xff, 2 * LayerKeys);
+    std::memset(keys + 2 * LayerKeys, 0xAB, 0x180000 - 0x160000 - 2 * LayerKeys);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    AgcDriver::Graphics::GuestTextureResource resource{};
+    resource.baseAddress = surface;
+    resource.width = 128;
+    resource.height = 128;
+    resource.dimension = AgcDriver::Graphics::TextureDimension::k2DArray;
+    resource.depthOrLastArray = 1;
+    resource.mipCount = 1;
+    resource.tileMode = AgcDriver::Graphics::TextureTileMode::kR64KBX;
+    resource.dccPipeAligned = true;
+    resource.format = 71;
+    resource.dccAddress = meta;
+    const auto guestBytes = AgcDriver::Graphics::DescribeSurface(resource).guestBytes;
+    auto slices = AgcDriver::Graphics::DccSlices(resource);
+    Require(slices.size() == 2, "the 2-layer DCC test surface does not have 2 slices");
+    Require(slices[0].byteOffset == 0 && slices[0].keyOffset == 0 && slices[0].keyCount == LayerKeys, "layer 0's keys are not the console's first key block");
+    Require(slices[1].byteOffset == LayerBytes && slices[1].keyOffset == LayerKeys && slices[1].keyCount == LayerKeys, "layer 1's keys are not the console's second key block");
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint32_t, 4> zeroPattern{0u, 0u, 0u, 0u};
+    Require(device.FillBuffer(meta + slices[0].keyOffset, slices[0].keyCount, zeroPattern), "the pending clear-code fill of layer 0's keys was not recorded");
+    const auto state = AgcDriver::Graphics::TextureClearKeyState(resource, guestBytes);
+    Require(state.keys == AgcDriver::Graphics::DccKeys::Uncompressed && state.mixedSignature != 0,
+            "a pending key fill that leaves one layer clear-coded and the other uncompressed was not resolved into a mixed clear (the clear-coded layer would read stale stored texels)");
+    {
+        const auto* landed = reinterpret_cast<const std::uint8_t*>(meta + slices[0].keyOffset);
+        Require(std::all_of(landed, landed + slices[0].keyCount, [](std::uint8_t b) { return b == 0x00u; }),
+                "resolving the pending mixed keys did not land the recorded fill first");
+    }
+    std::vector<std::byte> readDst(guestBytes, std::byte{0x11});
+    AgcDriver::Graphics::ReadTextureSurface(resource, state.keys, readDst);
+    Require(readDst[slices[0].byteOffset] == std::byte{0x00}, "the pending clear-coded layer of a mixed key state was read as stored");
+    Require(readDst[slices[1].byteOffset] == std::byte{0x55}, "an uncompressed layer of a mixed key state was read as a clear");
+}
+
+void RunProofExtentBeyondPrefix(std::uint8_t* block) {
+    if (!AgcDriver::Graphics::MixedKeyClearEnabled()) {
+        std::puts("proof extent beyond prefix: mixed key clear is disabled: skipped");
+        return;
+    }
+    auto* texels = block;
+    auto* keys = block + 0x200000;
+    const auto surface = AddressOf(texels);
+    const auto meta = AddressOf(keys);
+    constexpr std::size_t KeyExtent = 0x10000;
+    constexpr std::size_t LayerKeys = 0x1000;
+    constexpr std::size_t LayerBytes = 128u * 128u * 8u;
+    constexpr std::size_t Layer = 5;
+    std::memset(texels, 0x55, 0x200000);
+    std::memset(keys, 0xff, KeyExtent);
+    std::memset(keys + KeyExtent, 0xAB, 0x220000 - 0x200000 - KeyExtent);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    AgcDriver::GuestMemory::MarkWritten(meta, KeyExtent);
+    AgcDriver::Graphics::GuestTextureResource resource{};
+    resource.baseAddress = surface;
+    resource.width = 128;
+    resource.height = 128;
+    resource.dimension = AgcDriver::Graphics::TextureDimension::k2DArray;
+    resource.depthOrLastArray = 15;
+    resource.mipCount = 1;
+    resource.tileMode = AgcDriver::Graphics::TextureTileMode::kR64KBX;
+    resource.dccPipeAligned = true;
+    resource.format = 71;
+    resource.dccAddress = meta;
+    const auto guestBytes = static_cast<std::uint64_t>(0x200000);
+    Require(AgcDriver::Graphics::DccKeyBytes(guestBytes) == 0x2000, "the 16-layer 8-byte surface's key prefix is not bytes / 256");
+    Require(Layer * LayerKeys > AgcDriver::Graphics::DccKeyBytes(guestBytes), "layer 5's keys are not past the guestBytes / 256 prefix");
+    Require(AgcDriver::Graphics::DccKeyExtent(resource, guestBytes) == KeyExtent, "the pipe-aligned 16-layer key extent is not the console's 0x10000");
+    AgcDriver::Graphics::DccKeyProof proof{};
+    const auto first = AgcDriver::Graphics::ProvedClearKeyState(resource, guestBytes, proof);
+    Require(first.keys == AgcDriver::Graphics::DccKeys::Uncompressed && first.mixedSignature == 0, "all-uncompressed keys were not read as stored");
+    Require(proof.generation != 0, "no key proof was taken over the all-uncompressed keys");
+    std::memset(keys + Layer * LayerKeys, 0x00, LayerKeys);
+    AgcDriver::GuestMemory::MarkWritten(meta + Layer * LayerKeys, LayerKeys);
+    const auto second = AgcDriver::Graphics::ProvedClearKeyState(resource, guestBytes, proof);
+    Require(second.keys == AgcDriver::Graphics::DccKeys::Uncompressed && second.mixedSignature != 0,
+            "a clear-coded layer past the guestBytes / 256 prefix left the cached key proof valid (the clear-coded layer would read stale stored texels)");
+    const auto mixed = AgcDriver::Graphics::MixedKeyClearRuns(resource, guestBytes);
+    Require(mixed.has_value() && mixed->runs.size() == 1 && mixed->runs[0].first == Layer * LayerBytes / 256u && mixed->runs[0].second == (Layer + 1) * LayerBytes / 256u,
+            "the clear-coded layer's keys past the prefix do not fill exactly that layer's bytes");
+}
+
+void RunSampledProofLayoutIsolation(std::uint8_t* block) {
+    if (!AgcDriver::Graphics::MixedKeyClearEnabled()) {
+        std::puts("sampled proof layout isolation: mixed key clear is disabled: skipped");
+        return;
+    }
+    // Two descriptors over the same key bytes: a 256x256 single level and two 128x128 layers,
+    // both 8 bytes per texel, both pipe-aligned. The single level's one slice takes [0, 0x1000);
+    // the two layers take [0, 0x1000) and [0x1000, 0x2000). The first slice is clear-coded.
+    auto* texels = block;
+    auto* keys = block + 0x40000;
+    const auto meta = AddressOf(keys);
+    const auto guestBytes = static_cast<std::uint64_t>(0x40000);
+    std::memset(texels, 0x55, 0x40000);
+    std::memset(keys, 0xff, 0x2000);
+    std::memset(keys + 0x2000, 0xAB, 0x80000 - 0x40000 - 0x2000);
+    std::memset(keys, 0x00, 0x1000);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    AgcDriver::GuestMemory::MarkWritten(meta, 0x2000);
+    AgcDriver::Graphics::GuestTextureResource single{};
+    single.baseAddress = AddressOf(texels);
+    single.width = 256;
+    single.height = 256;
+    single.dimension = AgcDriver::Graphics::TextureDimension::k2D;
+    single.mipCount = 1;
+    single.tileMode = AgcDriver::Graphics::TextureTileMode::kR64KBX;
+    single.dccPipeAligned = true;
+    single.format = 71;
+    single.dccAddress = meta;
+    AgcDriver::Graphics::GuestTextureResource layered{};
+    layered.baseAddress = single.baseAddress;
+    layered.width = 128;
+    layered.height = 128;
+    layered.dimension = AgcDriver::Graphics::TextureDimension::k2DArray;
+    layered.depthOrLastArray = 1;
+    layered.mipCount = 1;
+    layered.tileMode = single.tileMode;
+    layered.dccPipeAligned = true;
+    layered.format = 71;
+    layered.dccAddress = meta;
+    AgcDriver::Graphics::DccKeyProof proof{};
+    const auto first = AgcDriver::Graphics::ProvedClearKeyState(single, guestBytes, proof);
+    Require(first.keys == AgcDriver::Graphics::DccKeys::Clear0000 && first.mixedSignature == 0, "the single level whose one slice is clear-coded is not one 0000 clear");
+    Require(proof.generation != 0, "no key proof was taken over the clear-coded single level");
+    const auto second = AgcDriver::Graphics::ProvedClearKeyState(layered, guestBytes, proof);
+    Require(second.keys == AgcDriver::Graphics::DccKeys::Uncompressed && second.mixedSignature != 0,
+            "a proof scanned for another slice layout over the same key bytes was reused (the uncompressed layer would read the clear)");
+    const auto mixed = AgcDriver::Graphics::MixedKeyClearRuns(layered, guestBytes);
+    Require(mixed.has_value() && mixed->runs.size() == 1 && mixed->runs[0].first == 0 && mixed->runs[0].second == 128u * 128u * 8u / 256u,
+            "the clear-coded layer of the two-layer surface does not fill exactly its own bytes");
+}
+
+void RunMixedClearFirstWriteExtent(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    if (!AgcDriver::Graphics::MixedKeyClearEnabled()) {
+        std::puts("mixed clear first write extent: mixed key clear is disabled: skipped");
+        return;
+    }
+    // A pipe-aligned two-layer 128x128 8-byte array: each layer's console key slice is a whole
+    // 4096-key meta block (0x1000), so the key extent (0x2000) is far larger than the guestBytes / 256
+    // prefix (0x400). Layer 1 is clear-coded; when the image is uploaded under that mixed clear and
+    // then first written, both layers' keys must read uncompressed. The pipe-aligned bit (word 6 bit 19)
+    // is what makes the console extent apply - without it the scan only sees the first 0x400 keys.
+    constexpr std::uint64_t Surface = 2 * 128u * 128u * 8u; // 0x40000
+    constexpr std::size_t Extent = 0x2000;
+    auto* texels = block;
+    auto* keys = block + Surface;
+    const auto surface = AddressOf(texels);
+    const auto meta = AddressOf(keys);
+    std::memset(texels, 0x55, Surface);
+    std::memset(keys, 0xff, Extent);
+    std::memset(keys + Extent, 0xAB, 0x80000 - Surface - Extent);
+    std::memset(keys + 0x1000, 0x00, 0x1000);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto address = AddressOf(texels);
+    const auto metaAddress = AddressOf(keys) >> 8u;
+    constexpr std::uint32_t Type2DArray = 13;
+    const auto descriptor = std::array<std::uint32_t, 8>{
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (71u << 20u) | (((128u - 1u) & 3u) << 30u),
+        ((128u - 1u) >> 2u) | ((128u - 1u) << 14u),
+        0xfacu | (TileRenderTarget64KB << 20u) | (Type2DArray << 28u),
+        1u,
+        0u,
+        (1u << 19u) | (1u << 20u) | (1u << 21u) | (static_cast<std::uint32_t>(metaAddress & 0xffu) << 24u),
+        static_cast<std::uint32_t>(metaAddress >> 8u),
+    };
+    // The pipe-aligned console extent is what this test pins: both layers' key slices (one 4096-key
+    // meta block each) sit inside it, so a scan bounded by guestBytes / 256 would only see layer 0.
+    const auto resource = AgcDriver::Graphics::DecodeTextureResource(descriptor);
+    Require(resource.dccPipeAligned, "the pipe-aligned descriptor did not decode as pipe aligned");
+    const auto extent = AgcDriver::Graphics::DccKeyExtent(resource, Surface);
+    Require(extent == Extent, "the pipe-aligned array's key extent is not the console extent (the clear-coded layer's keys would be outside the scan)");
+    std::vector<std::uint32_t> writeData(16, 0u);
+    std::copy(descriptor.begin(), descriptor.end(), writeData.begin() + 4);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Dispatch(device, WriteRowCode, writeData);
+    const auto image = AgcDriver::Graphics::StorageTexture::FindPending(surface, Surface);
+    Require(image != nullptr, "the first write into the mixed-clear array left no pending image");
+    const auto* landed = reinterpret_cast<const std::uint8_t*>(meta);
+    Require(std::all_of(landed, landed + Extent, [](std::uint8_t b) { return b == 0xffu; }),
+            "the first write into the mixed-clear image left the clear-coded layer's console keys clear-coded");
+}
+
 void RunMipmappedTarget(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     constexpr std::uint32_t ChainSide = 64;
     constexpr std::uint32_t ChainLevels = 7;
@@ -1269,8 +1468,10 @@ void RunMipmappedTarget(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     auto* keys = block + KeysOffset;
     const auto surface = AddressOf(texels);
     const auto meta = AddressOf(keys);
+    constexpr std::size_t RealKeyBytes = 4096;
     std::memset(texels, 0x55, SurfaceBytes);
-    std::memset(keys, 0x00, KeyBytes);
+    std::memset(keys, 0x00, RealKeyBytes);
+    std::memset(keys + RealKeyBytes, 0xAB, (BlockBytes - KeysOffset) - RealKeyBytes);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(surface >> 8u);
@@ -1301,15 +1502,89 @@ void RunMipKeyOffsets() {
     Require(DccMipKeyOffset(3200, 1800, 8, 5, 5, 0) == std::optional<std::size_t>{90112}, "mip 0 of the 3200x1800 chain does not start at key 90112");
     Require(DccMipKeyOffset(3200, 1800, 8, 5, 5, 1) == std::optional<std::size_t>{6 * 4096}, "mip 1 of the 3200x1800 chain does not start after mips 4, 3 and 2");
     Require(DccMipKeyOffset(3200, 1800, 8, 5, 5, 4) == std::optional<std::size_t>{0}, "the smallest mip of a chain without a tail does not start at key 0");
-    Require(DccMipKeyOffset(1024, 1024, 4, 11, 4, 0) == std::optional<std::size_t>{4 * 4096}, "mip 0 of a chain with a tail does not start after the tail block and mips 3 to 1");
-    Require(DccMipKeyOffset(1024, 1024, 4, 11, 4, 3) == std::optional<std::size_t>{4096}, "the lowest mip above the tail does not start right after the tail block");
-    Require(DccMipKeyOffset(1024, 1024, 4, 11, 4, 5) == std::optional<std::size_t>{0}, "a mip in the tail does not read the shared tail block at offset 0");
+    Require(DccMipKeyOffset(1024, 1024, 4, 11, 4, 0) == std::optional<std::size_t>{4 * 4096}, "mip 0 of a chain with a tail does not start after the shared block and mips 3 to 1");
+    Require(DccMipKeyOffset(1024, 1024, 4, 11, 4, 3) == std::optional<std::size_t>{4096}, "mip 3 of a chain with a tail does not start right after the shared block");
+    Require(DccMipKeyOffset(1024, 1024, 4, 11, 4, 5) == std::optional<std::size_t>{0}, "a mip in the tail does not read the shared block at offset 0");
     Require(!DccMipKeyOffset(1024, 1024, 4, 11, 4, 11).has_value(), "a level past the chain was given a key offset");
     Require(DccMipKeyOffset(2048, 1024, 8, 12, 5, 0) == std::optional<std::size_t>{8 * 4096}, "mip 0 of the 2048x1024 8-byte chain does not start at 8 blocks");
+    // Console measurements of the 2304x1296 8-byte chain (no tail: firstTail = 6 levels).
+    Require(DccMipKeyOffset(2304, 1296, 8, 6, 6, 5) == std::optional<std::size_t>{0}, "mip 5 of the 2304x1296 chain does not start at key 0");
+    Require(DccMipKeyOffset(2304, 1296, 8, 6, 6, 4) == std::optional<std::size_t>{0x1000}, "mip 4 of the 2304x1296 chain does not start at key 0x1000");
+    Require(DccMipKeyOffset(2304, 1296, 8, 6, 6, 3) == std::optional<std::size_t>{0x2000}, "mip 3 of the 2304x1296 chain does not start at key 0x2000");
+    Require(DccMipKeyOffset(2304, 1296, 8, 6, 6, 2) == std::optional<std::size_t>{0x3000}, "mip 2 of the 2304x1296 chain does not start at key 0x3000");
+    Require(DccMipKeyOffset(2304, 1296, 8, 6, 6, 1) == std::optional<std::size_t>{0x7000}, "mip 1 of the 2304x1296 chain does not start at key 0x7000");
+    Require(DccMipKeyOffset(2304, 1296, 8, 6, 6, 0) == std::optional<std::size_t>{0x10000}, "mip 0 of the 2304x1296 chain does not start at key 0x10000");
 }
+
+void RunConsoleKeyLayout() {
+    using namespace AgcDriver::Graphics;
+    Require(BytesPerElement(71) == 8, "the 8-byte DCC test format is not 8 bytes per texel");
+    Require(BytesPerElement(56) == 4, "the 4-byte DCC test format is not 4 bytes per texel");
+    // A 4096-key block covers 512x512 texels at 4 bytes and 512x256 at 8 bytes, row-major,
+    // a level padded to whole blocks.
+    Require(DccKeyCount(TextureTileMode::kR64KBX, 4, 1024, 1024, 1024u * 1024u * 4) == 0x4000, "1024x1024 at 4 bytes does not span 0x4000 keys");
+    Require(DccKeyCount(TextureTileMode::kR64KBX, 8, 1024, 1024, 1024u * 1024u * 8) == 0x8000, "1024x1024 at 8 bytes does not span 0x8000 keys");
+    Require(DccKeyCount(TextureTileMode::kR64KBX, 8, 128, 128, 128u * 128u * 8) == 0x1000, "a 128x128 layer at 8 bytes does not span the console's one key block");
+    Require(DccKeyCount(TextureTileMode::kR64KBX, 4, 256, 256, 256u * 256u * 4) == 0x1000, "a 256x256 layer at 4 bytes does not span the console's one key block");
+    // 16 layers of 128x128 at 8 bytes sit 0x1000 keys apart.
+    {
+        GuestTextureResource array{};
+        array.width = 128;
+        array.height = 128;
+        array.dimension = TextureDimension::k2DArray;
+        array.depthOrLastArray = 15;
+        array.mipCount = 1;
+        array.tileMode = TextureTileMode::kR64KBX;
+        array.dccPipeAligned = true;
+        array.dccAddress = 1;
+        array.format = 71;
+        auto slices = DccSlices(array);
+        Require(slices.size() == 16, "the 16-layer DCC test surface does not have 16 slices");
+        for (const auto& slice : slices) Require(slice.keyCount == 0x1000, "a 128x128 8-byte layer's keys are not the console's one block");
+        Require(slices.front().keyOffset == 0, "layer 0 of the 16-layer surface does not start at key 0");
+        Require(slices.back().keyOffset == 15 * 0x1000, "the 16 layers of 128x128 at 8 bytes are not 0x1000 keys apart");
+    }
+    // 256x256 at 4 bytes, 6 layers, 9 levels (the console's measured SAROS cube): per layer mip 2
+    // (64x64) and the tail mips in the first block, mip 1 at +0x1000, mip 0 at +0x2000; layer n at
+    // n x 0x3000; extent 0x12000.
+    {
+        GuestTextureResource cube{};
+        cube.width = 256;
+        cube.height = 256;
+        cube.dimension = TextureDimension::k2DArray;
+        cube.depthOrLastArray = 5;
+        cube.mipCount = 9;
+        cube.tileMode = TextureTileMode::kR64KBX;
+        cube.dccPipeAligned = true;
+        cube.dccAddress = 1;
+        cube.format = 56;
+        auto slices = DccSlices(cube);
+        Require(slices.size() == 54, "the 256x256 9-level cube does not have 54 slices");
+        std::uint64_t extent = 0;
+        for (const auto& slice : slices) extent = std::max(extent, slice.keyOffset + slice.keyCount);
+        Require(extent == 0x12000, "the 256x256 9-level cube's key extent is not the console's 0x12000");
+        const auto byOffset = [&](std::uint64_t offset) {
+            std::vector<std::uint32_t> widths;
+            for (const auto& slice : slices) if (slice.keyOffset == offset) widths.push_back(slice.width);
+            return widths;
+        };
+        for (std::uint32_t layer = 0; layer < 6; ++layer) {
+            const auto base = static_cast<std::uint64_t>(layer) * 0x3000;
+            auto shared = byOffset(base);
+            Require(std::find(shared.begin(), shared.end(), 64u) != shared.end(), "mip 2 of layer " + std::to_string(layer) + " is not in the chain's first block");
+            Require(std::find(shared.begin(), shared.end(), 1u) != shared.end(), "the tail mips of layer " + std::to_string(layer) + " do not share the chain's first block");
+            auto mid = byOffset(base + 0x1000);
+            Require(mid.size() == 1 && mid[0] == 128u, "mip 1 of layer " + std::to_string(layer) + " is not alone at +0x1000");
+            auto top = byOffset(base + 0x2000);
+            Require(top.size() == 1 && top[0] == 256u, "mip 0 of layer " + std::to_string(layer) + " is not alone at +0x2000");
+        }
+    }
+}
+
 
 int main(int argc, char** argv) {
     RunMipKeyOffsets();
+    RunConsoleKeyLayout();
     try {
 #ifdef _WIN32
         _putenv_s("APS5_PROFILE_DRAW", "1");
@@ -1378,12 +1653,24 @@ int main(int argc, char** argv) {
         std::optional<GuestBlock> pendingPartial;
         pendingPartial.emplace(false, false, MipDrawBlockBytes);
         RunMipmappedClearPendingPartialFill(*device, pendingPartial->Data());
+        std::optional<GuestBlock> pendingMixed;
+        pendingMixed.emplace(false, false, 0x180000);
+        RunPendingMixedClearServable(*device, pendingMixed->Data());
+        std::optional<GuestBlock> mixedFirst;
+        mixedFirst.emplace(false, false, 0x80000);
+        RunMixedClearFirstWriteExtent(*device, mixedFirst->Data());
 #ifdef _WIN32
         shared.emplace(true, true);
         RunSharedImport(*device, shared->Data());
         Run(*device, shared->Data());
 #endif
         if (AgcDriver::GuestMemory::WriteWatched()) {
+            std::optional<GuestBlock> proofExtent;
+            proofExtent.emplace(true, false, 0x220000);
+            RunProofExtentBeyondPrefix(proofExtent->Data());
+            std::optional<GuestBlock> sampledProof;
+            sampledProof.emplace(true, false, 0x80000);
+            RunSampledProofLayoutIsolation(sampledProof->Data());
             watched.emplace(true);
             Run(*device, watched->Data());
             std::optional<GuestBlock> sampledWatched;
