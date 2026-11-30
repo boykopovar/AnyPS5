@@ -87,11 +87,20 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
         }
         flush = 3u;
         break;
+    case RdnaOpcode::VMadF32:
     case RdnaOpcode::VMacF32:
     case RdnaOpcode::VMadmkF32:
     case RdnaOpcode::VMadakF32:
     case RdnaOpcode::VFmaF32:
-        if (roundsProductSeparately(inst)) break;
+        if (roundsProductSeparately(inst)) {
+            const auto isMode1Or2 = [](const std::optional<ShaderFloatMode>& mode) {
+                if (!mode.has_value()) return false;
+                const std::uint32_t denormals = (mode->floatMode >> 4u) & 3u;
+                return denormals == 1u || denormals == 2u;
+            };
+            if (isMode1Or2(declaredFloatMode) || isMode1Or2(floatMode)) return 3u;
+            return 0u;
+        }
         if (floatMode.has_value() && (floatMode->floatMode & 3u) == 0u) {
             const std::uint32_t denormals = (floatMode->floatMode >> 4u) & 3u;
             if (denormals == 1u || denormals == 2u) {
