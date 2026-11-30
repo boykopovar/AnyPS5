@@ -60,6 +60,7 @@
 #include "prx/libc/include/General.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -205,15 +206,18 @@ LibreSsl3EcdsaSig* APS5_VABI ECDSA_do_sign_nid_postfix(const unsigned char* dige
     std::size_t sequenceLength = 0;
     if (cursor == end || *cursor++ != 0x30 || !ReadDerLength(cursor, end, sequenceLength) || sequenceLength != static_cast<std::size_t>(end - cursor))
         NotImplemented_nid_no_patch(__func__);
-    Bignum* r = ReadDerInteger(cursor, end);
-    Bignum* s = r ? ReadDerInteger(cursor, end) : nullptr;
-    LibreSsl3EcdsaSig* signature = s && cursor == end ? ECDSA_SIG_new_nid_postfix() : nullptr;
-    if (!signature) {
-        BN_free_nid_postfix(r);
-        BN_free_nid_postfix(s);
+    std::unique_ptr<Bignum, decltype(&BN_free_nid_postfix)> r(ReadDerInteger(cursor, end), &BN_free_nid_postfix);
+    if (!r) return nullptr;
+    std::unique_ptr<Bignum, decltype(&BN_free_nid_postfix)> s(ReadDerInteger(cursor, end), &BN_free_nid_postfix);
+    if (!s || cursor != end) return nullptr;
+    LibreSsl3EcdsaSig* signature = ECDSA_SIG_new_nid_postfix();
+    if (!signature) return nullptr;
+    if (ECDSA_SIG_set0_nid_postfix(signature, r.get(), s.get()) != 1) {
+        ECDSA_SIG_free_nid_postfix(signature);
         return nullptr;
     }
-    ECDSA_SIG_set0_nid_postfix(signature, r, s);
+    r.release();
+    s.release();
     return signature;
 }
 
