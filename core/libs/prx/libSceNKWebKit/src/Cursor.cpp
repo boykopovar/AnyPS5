@@ -163,7 +163,4 @@ void APS5_VABI _ZN7WebCore6CursorC2EPNS_5ImageERKNS_8IntPointE(Cursor* self, voi
     ConstructCursor(self, image, hotSpot, "WebCore::Cursor::Cursor");
 }
 
-void APS5_VABI _ZNK7WebCore6Cursor19setAsPlatformCursorEv(const Cursor*) {
-}
-
 }

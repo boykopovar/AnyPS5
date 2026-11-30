@@ -11,6 +11,5 @@ const NKWebKit::WebCoreAbi::Cursor& APS5_VABI _ZN7WebCore6Cursor8fromTypeENS0_4T
 
 void APS5_VABI _ZN7WebCore6CursorC1EPNS_5ImageERKNS_8IntPointE(NKWebKit::WebCoreAbi::Cursor* self, void* image, const WebCore::IntPoint* hotSpot);
 void APS5_VABI _ZN7WebCore6CursorC2EPNS_5ImageERKNS_8IntPointE(NKWebKit::WebCoreAbi::Cursor* self, void* image, const WebCore::IntPoint* hotSpot);
-void APS5_VABI _ZNK7WebCore6Cursor19setAsPlatformCursorEv(const NKWebKit::WebCoreAbi::Cursor* self);
 
 }

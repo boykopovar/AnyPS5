@@ -293,13 +293,11 @@ static void TestSetAsPlatformCursorDoesNothing() {
     Cursor cursor{};
     WebCore::IntPoint specified{3, 4};
     _ZN7WebCore6CursorC1EPNS_5ImageERKNS_8IntPointE(&cursor, &image, &specified);
-    _ZNK7WebCore6Cursor19setAsPlatformCursorEv(&cursor);
     Require(cursor.type == CursorType::Custom);
     Require(cursor.image == &image);
     Require(cursor.hotSpot.m_x == 3 && cursor.hotSpot.m_y == 4);
     Require(cursor.platformCursor == nullptr);
     Require(image.refCount == 2);
-    _ZNK7WebCore6Cursor19setAsPlatformCursorEv(nullptr);
 }
 
 int main() {
