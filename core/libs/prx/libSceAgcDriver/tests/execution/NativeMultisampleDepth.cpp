@@ -4142,11 +4142,16 @@ void CheckUnevenPlanesWithStencil(Context context, std::uint32_t samples) {
     }
     const std::vector<float> flat(count, 0.25f);
     const std::vector<std::uint8_t> same(count, 0xc3u);
-    const bool detiles = context.storageImageMultisample && context.storageImageWriteWithoutFormat;
-    const bool copies = detiles && context.depthRangeUnrestricted && DirectDepthCopy(context, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_R32_SFLOAT);
-    VkImageFormatProperties stencilSamples{};
-    const bool sampledStencil = context.imageFormatProperties != nullptr && context.imageFormatProperties(context.physical, VK_FORMAT_R8_UINT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0u, &stencilSamples) == VK_SUCCESS && (stencilSamples.sampleCounts & samples) != 0u && extent.width <= stencilSamples.maxExtent.width && extent.height <= stencilSamples.maxExtent.height;
-    const bool draws = detiles && context.sampleRateShading && sampledStencil && (context.limits.framebufferStencilSampleCounts & samples) != 0u;
+    const auto offers = [&](VkFormat format, VkImageUsageFlags usage, VkImageCreateFlags flags) {
+        VkImageFormatProperties properties{};
+        return context.imageFormatProperties != nullptr && context.imageFormatProperties(context.physical, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, flags, &properties) == VK_SUCCESS && (properties.sampleCounts & samples) != 0u && extent.width <= properties.maxExtent.width && extent.height <= properties.maxExtent.height;
+    };
+    constexpr VkImageCreateFlags sampleFlags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+    const bool writes = context.storageImageMultisample && context.storageImageWriteWithoutFormat;
+    const bool detiles = writes && offers(VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_STORAGE_BIT, 0u);
+    const bool copies = detiles && context.depthRangeUnrestricted && DirectDepthCopy(context, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_R32_SFLOAT) && offers(VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, sampleFlags);
+    const bool importsDepth = copies || (detiles && context.sampleRateShading && offers(VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, sampleFlags));
+    const bool draws = writes && context.sampleRateShading && offers(VK_FORMAT_R8_UINT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0u) && (context.limits.framebufferStencilSampleCounts & samples) != 0u;
     store(flat, mixed);
     if (!draws) {
         TargetRefuses([&] { lookup(); }, "does not hold one stencil value");
@@ -4162,6 +4167,12 @@ void CheckUnevenPlanesWithStencil(Context context, std::uint32_t samples) {
     requireStencil(mixed, "an uneven stencil plane without HTILE");
     clear();
     store(linear, same, 0xc3u);
+    if (!importsDepth) {
+        TargetRefuses([&] { lookup(); }, "does not hold one depth value");
+        clear();
+        std::printf("Native D32S8 without HTILE, samples=%u: uneven stencil plane imported sample by sample, uneven depth planes refused without the depth import\n", samples);
+        return;
+    }
     requireDepth(linear, "an uneven depth plane of a D32S8 target without HTILE");
     requireStencil(same, "the stencil plane of a D32S8 target without HTILE over an uneven depth plane");
     clear();
