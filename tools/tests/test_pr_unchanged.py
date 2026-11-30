@@ -176,6 +176,12 @@ class MainTests(unittest.TestCase):
         self.assertEqual(len(api.calls), 1)
         self.assertIn(pr_unchanged.MARKER, api.calls[0][-1])
 
+    def test_a_dry_run_reports_a_missing_comment_on_a_labeled_pull_request(self):
+        api = Api([node(labels=["already in main"])])
+        _, out, _ = self.run_main(api, ["--dry-run"])
+        self.assertEqual(api.calls, [])
+        self.assertIn("would comment on #7", out)
+
     def test_a_failed_comment_is_retried_on_the_next_run(self):
         api = Api([node()])
         real = api.__call__
