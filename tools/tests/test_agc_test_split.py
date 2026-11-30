@@ -97,6 +97,13 @@ class SplitTextTests(unittest.TestCase):
         self.assertLess(lists.index("agc_add_default_test(${agcTest})"), include)
         self.assertLess(include, lists.index("get_directory_property(agcRegisteredTests TESTS)"))
 
+    def test_split_keeps_comment_like_lines_inside_a_quoted_argument(self):
+        text = ("add_test_executable(agc_alpha_tests tests/Alpha.cpp)\n"
+                "set_tests_properties(agc_alpha PROPERTIES PASS_REGULAR_EXPRESSION \"ok\n#done\")\n"
+                "add_test(NAME agc_alpha COMMAND agc_alpha_tests)\n")
+        _lists, fragments = agc_test_split.split_text(text)
+        self.assertIn('"ok\n#done")', fragments["agc_alpha_tests"])
+
     def test_split_keeps_a_loop_over_several_executables(self):
         tweaks = ("    foreach(agcTest IN ITEMS agc_alpha_tests agc_gamma_tests)\n"
                   "        set_target_properties(${agcTest} PROPERTIES FOLDER tests)\n"
