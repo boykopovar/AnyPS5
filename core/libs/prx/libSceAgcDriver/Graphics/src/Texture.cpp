@@ -7666,6 +7666,7 @@ bool StorageTexture::ClearMip(const std::array<std::byte, 16>& texel, std::uint3
         refusal = "no recorder";
         return false;
     }
+    static_cast<void>(Refresh());
     const auto target = Image(level);
     const auto physicalLevel = ImageMipLevel(level);
     bool aliasedKeys = false;
