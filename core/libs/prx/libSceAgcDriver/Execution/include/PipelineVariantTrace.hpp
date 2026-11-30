@@ -95,7 +95,17 @@ public:
         } else {
             std::ifstream input(path, std::ios::binary);
             if (!input.is_open()) return name + " cannot be read" + untouched;
-            const std::string content((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            const auto header = std::string(BootFileHeader) + '\n';
+            std::string content(header.size(), '\0');
+            input.read(content.data(), static_cast<std::streamsize>(content.size()));
+            content.resize(static_cast<std::size_t>(input.gcount()));
+            if (!content.empty() && content != header) return name + " is not a list of specialization variants" + untouched;
+            std::string chunk(std::size_t{1} << 16u, '\0');
+            while (!content.empty() && input.read(chunk.data(), static_cast<std::streamsize>(chunk.size())).gcount() > 0) {
+                content.append(chunk.data(), static_cast<std::size_t>(input.gcount()));
+                if (content.size() > limit) return name + " holds more than " + std::to_string(limit) + " bytes, more than a boot writes" + untouched;
+            }
+            if (input.bad()) return name + " cannot be read" + untouched;
             input.close();
             bool unfinished = false;
             if (content.empty()) {
@@ -126,6 +136,11 @@ public:
         return message + "; this boot's modules are recorded in it";
     }
 
+    void SetBootFileFailureForTest() {
+        std::lock_guard lock(mutex);
+        bootFile.setstate(std::ios::badbit);
+    }
+
     [[nodiscard]] std::vector<std::string> NextBoot(std::uint64_t program, const Module& module, std::size_t minimumWords = 0) {
         if (module.words <= minimumWords) return {};
         std::vector<ShaderRecompiler::PipelineSpecializationConstant> sorted(module.constants.begin(), module.constants.end());
@@ -151,7 +166,12 @@ public:
             } else {
                 bootFile << record;
                 bootFile.flush();
-                bootBytes += record.size();
+                if (bootFile) {
+                    bootBytes += record.size();
+                } else {
+                    bootFile.close();
+                    lines.push_back("the boot file could not be written: this boot's later modules are not recorded");
+                }
             }
         }
         const auto found = bootModules.find(program);
