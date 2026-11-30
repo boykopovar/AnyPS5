@@ -155,6 +155,23 @@ void attachmentlessRenderAreaTests() {
     Require(offset.renderExtent.width == 400 && offset.renderExtent.height == 300, "an attachment-less render area does not end at its scissor's bottom-right corner: " + std::to_string(offset.renderExtent.width) + "x" + std::to_string(offset.renderExtent.height));
     const auto empty = attachmentless((50u << 16u) | 100u, (50u << 16u) | 100u);
     Require(empty.scissor.extent.width == 0 && empty.renderExtent.width >= 1 && empty.renderExtent.height >= 1 && empty.renderExtent.width <= 100 && empty.renderExtent.height <= 50, "an empty attachment-less scissor gave a render area of " + std::to_string(empty.renderExtent.width) + "x" + std::to_string(empty.renderExtent.height));
+    auto split = makeState();
+    split.context[0x202] = 0xcc0000;
+    split.context[0xd] = (16384u << 16u) | 16384u;
+    for (const auto offset : {0x81u, 0x90u}) {
+        split.context[offset] = offset == 0x81u ? 0x80000000u : 0u;
+        split.context[offset + 1] = (1080u << 16u) | 1920u;
+    }
+    split.context[0x94] = 0;
+    split.context[0x95] = (100u << 16u) | 100u;
+    split.context[0x96] = 500u;
+    split.context[0x97] = (100u << 16u) | 600u;
+    split.context[0x207] |= AgcDriver::Graphics::ViewportIndexExport;
+    const std::array<float, 6> secondViewport{50.0f, 550.0f, 50.0f, 50.0f, 0.5f, 0.5f};
+    for (std::uint32_t index = 0; index < secondViewport.size(); ++index) split.context[0x115 + index] = std::bit_cast<std::uint32_t>(secondViewport[index]);
+    const auto both = AgcDriver::Graphics::DecodeState(split);
+    Require(both.viewportScissors.size() >= 2 && both.viewportScissors[1].offset.x == 500 && both.viewportScissors[1].extent.width == 100 && both.viewportScissors[1].extent.height == 100, "the second viewport's scissor of an attachment-less draw was clipped to the first viewport's render area");
+    Require(both.renderExtent.width == 600 && both.renderExtent.height == 100, "an attachment-less render area does not cover the scissors of every viewport: " + std::to_string(both.renderExtent.width) + "x" + std::to_string(both.renderExtent.height));
     auto targeted = makeState();
     targeted.context[0xd] = (16384u << 16u) | 16384u;
     const auto withTarget = AgcDriver::Graphics::DecodeState(targeted);

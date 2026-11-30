@@ -2075,7 +2075,6 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     intersect(result.scissor, cx, 0x90, false);
     if ((read(cx, 0x292) & 2u) != 0) intersect(result.scissor, cx, 0x94, false);
     if (collapsed) result.scissor.extent = {0, 0};
-    if (!result.hasColorTarget && !result.depth) result.renderExtent = {std::max(static_cast<std::uint32_t>(result.scissor.offset.x) + result.scissor.extent.width, 1u), std::max(static_cast<std::uint32_t>(result.scissor.offset.y) + result.scissor.extent.height, 1u)};
     APS5_LOG_OUT_DEBUG("Scissor offset=(%d,%d) extent=%ux%u", result.scissor.offset.x, result.scissor.offset.y, result.scissor.extent.width, result.scissor.extent.height);
     if (result.viewportExports != 0u) {
         const auto clearControl = find(cx, 0x000);
@@ -2116,6 +2115,11 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             unite(bounds, scissor);
         }
         result.scissor = bounds;
+    }
+    if (!result.hasColorTarget && !result.depth) {
+        const auto right = static_cast<std::uint32_t>(result.scissor.offset.x) + result.scissor.extent.width;
+        const auto bottom = static_cast<std::uint32_t>(result.scissor.offset.y) + result.scissor.extent.height;
+        result.renderExtent = {std::max(std::min(right, result.renderExtent.width), 1u), std::max(std::min(bottom, result.renderExtent.height), 1u)};
     }
     result.blends.assign(exportCount, VkPipelineColorBlendAttachmentState{});
     std::array<float, 4> requiredBlendConstants{};
