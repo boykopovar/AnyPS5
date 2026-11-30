@@ -2471,7 +2471,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
                 source.lastPatchedUsed = nextMemoUse();
             }
         }
-        if (const auto budget = resultMemoBudget(); budget != 0 && counters.budgetedBytes() > budget) trimResultMemo(budget);
+        if (const auto budget = resultMemoBudget(); !memoOnly && budget != 0 && counters.budgetedBytes() > budget) trimResultMemo(budget);
         reportResultMemo();
         return shared;
     }
