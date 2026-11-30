@@ -8837,8 +8837,9 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
 
         rewrite(0x5e);
         StorageTexture::StoreReadbackBeforeLabel("readback before label");
+        const auto reselects = StorageTexture::FlushReselectWaitsForTest();
         std::thread flusher([&] { static_cast<void>(StorageTexture::FlushPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes), nullptr, "memory access", PublishScope::None)); });
-        while (StorageTexture::AnyPending()) std::this_thread::yield();
+        while (StorageTexture::FlushReselectWaitsForTest() == reselects) std::this_thread::yield();
         Require(PageInaccessible(memory + offset), "a trapped image taken for a store gave back its pages before the store");
         bool fresh = false;
         std::thread waiting([&] { fresh = holds(0x5e); });

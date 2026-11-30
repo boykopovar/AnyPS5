@@ -1619,6 +1619,59 @@ void FlushBeforeWaitCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane, c
     std::printf("%s: %s\n", what.c_str(), failing ? "stored by the thread that found it flushing" : "reported as stored by the thread that found it flushing");
 }
 
+void FailedFlushOutsideRangeCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
+    const std::string what = "a two-layer R32F storage image with layer 0 pending whose flush failed before a flush of layer 1 on another thread that found it flushing waited";
+    Fill(plane, VK_FORMAT_D32_SFLOAT);
+    Fill(plane + PlaneBytes, VK_FORMAT_D32_SFLOAT);
+    StoreRow(device, plane, VK_FORMAT_D32_SFLOAT, 2);
+    const auto layer = Address(plane) + PlaneBytes;
+    flushRaceSelected = false;
+    flushRaceReaderWaiting = false;
+    flushRaceFlusherDone = false;
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(&HoldFlushRaceSelection);
+    AgcDriver::Graphics::StorageTexture::SetFlushWaitHookForTest(&HoldFlushRaceWait);
+    AgcDriver::Graphics::StorageTexture::SetFlushFailureForTest(true);
+    bool flushThrew = false;
+    bool readerStarted = false;
+    bool readerStored = false;
+    bool readerThrew = false;
+    std::thread flusher([&] {
+        flushRaceRole = 1;
+        try {
+            AgcDriver::Graphics::StorageTexture::FlushPending(Address(plane), PlaneBytes, nullptr, "test");
+        } catch (const std::runtime_error&) {
+            flushThrew = true;
+        }
+        FinishFlushRaceFlusher();
+    });
+    std::thread reader([&] {
+        flushRaceRole = 2;
+        {
+            std::unique_lock lock(flushRaceMutex);
+            readerStarted = flushRaceChanged.wait_for(lock, std::chrono::seconds(10), [] { return flushRaceSelected; });
+        }
+        if (!readerStarted) return;
+        try {
+            readerStored = AgcDriver::Graphics::StorageTexture::FlushPending(layer, PlaneBytes, nullptr, "test");
+        } catch (const std::exception&) {
+            readerThrew = true;
+        }
+    });
+    flusher.join();
+    reader.join();
+    AgcDriver::Graphics::StorageTexture::SetFlushFailureForTest(false);
+    AgcDriver::Graphics::StorageTexture::SetFlushWaitHookForTest(nullptr);
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(nullptr);
+    if (!flushThrew || AgcDriver::Graphics::StorageTexture::TakeFlushFailureForTest() == 0) failures.push_back(what + ": the injected failure was not reached");
+    else if (!readerStarted) failures.push_back(what + ": the failing flush did not select the image");
+    else if (!flushRaceReaderWaiting) failures.push_back(what + ": the flush of layer 1 did not find the image flushing");
+    else if (readerThrew) failures.push_back(what + ": the flush of layer 1 threw");
+    else if (readerStored) failures.push_back(what + ": the flush of layer 1 reported a store although nothing was stored");
+    AgcDriver::Graphics::StorageTexture::FlushPending(Address(plane), 2u * PlaneBytes, nullptr, "test");
+    device.WaitIdle();
+    std::printf("%s: no store reported for layer 1\n", what.c_str());
+}
+
 void HoldFlushRaceSelectionThenFail() {
     if (flushRaceRole != 1) return;
     {
@@ -1917,7 +1970,7 @@ void LostFlushRaceCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane, con
             });
         }
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (!(blocked = AgcDriver::Graphics::StorageTexture::FlushReselectWaitsForTest() - reselectsBefore == stored.size()) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        while (!(blocked = AgcDriver::Graphics::StorageTexture::FlushReselectWaitsForTest() - reselectsBefore >= stored.size()) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     for (auto& flusher : flushers) flusher.join();
     if (!blocked) failures.push_back(what + ": the flushes did not both wait for the GPU mutex");
@@ -1930,6 +1983,17 @@ void LostFlushRaceCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane, con
 
 bool thirdCheckReached = false;
 bool thirdFlushSelected = false;
+bool thirdReaderWaiting = false;
+
+void SignalThirdReaderWaiting() {
+    if (flushRaceRole != 2) return;
+    {
+        std::lock_guard lock(flushRaceMutex);
+        flushRaceReaderWaiting = true;
+        thirdReaderWaiting = thirdCheckReached;
+    }
+    flushRaceChanged.notify_all();
+}
 
 void HoldPendingAgainCheck() {
     if (flushRaceRole != 2 || thirdCheckReached) return;
@@ -1949,7 +2013,7 @@ void HoldThirdFlushSelection() {
         std::unique_lock lock(flushRaceMutex);
         thirdFlushSelected = true;
         flushRaceChanged.notify_all();
-        AwaitFlushRace(lock, [] { return GpuMutexContended(); });
+        AwaitFlushRace(lock, [] { return thirdReaderWaiting; });
     }
     AgcDriver::Graphics::StorageTexture::SetFlushFailureForTest(true);
 }
@@ -1962,7 +2026,8 @@ void ThirdFlusherCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane, cons
     flushRaceReaderWaiting = false;
     thirdCheckReached = false;
     thirdFlushSelected = false;
-    AgcDriver::Graphics::StorageTexture::SetFlushWaitHookForTest(&SignalFlushRaceReaderWaiting);
+    thirdReaderWaiting = false;
+    AgcDriver::Graphics::StorageTexture::SetFlushWaitHookForTest(&SignalThirdReaderWaiting);
     AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(&HoldThirdFlushSelection);
     AgcDriver::Graphics::StorageTexture::SetPendingAgainCheckHookForTest(&HoldPendingAgainCheck);
     bool flushThrew = false;
@@ -2805,6 +2870,7 @@ int main(int argc, char** argv) {
                 FlushBeforeWaitCase(*device, block.Plane(91), block.Plane(3), false, true);
                 FlushBeforeWaitCase(*device, block.Plane(93), block.Plane(3), true, true);
                 FlushBeforeWaitCase(*device, block.Plane(80), block.Plane(3), false, false);
+                FailedFlushOutsideRangeCase(*device, block.Plane(48));
                 FailedFlushBesideCase(*device, block.Plane(94), block.Plane(3), false);
                 FailedFlushBesideCase(*device, block.Plane(96), block.Plane(3), true);
                 FailedFlushReselectedCase(*device, block.Plane(92), block.Plane(3));
