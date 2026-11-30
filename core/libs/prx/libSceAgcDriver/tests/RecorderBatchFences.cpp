@@ -521,6 +521,8 @@ void SubmitFailure(Mode mode) {
     {
         const auto recorder = Make(mode);
         Batch(*recorder, 0);
+        recorder->Activate();
+        Recorder::CountRecordedWork();
         mock.submitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
         bool failed = false;
         try {
@@ -529,6 +531,7 @@ void SubmitFailure(Mode mode) {
             failed = std::string_view(error.what()).find("vkQueueSubmit recorder") != std::string_view::npos;
         }
         Expect(mode, failed, "a failed submission did not report its Vulkan failure");
+        Expect(mode, Recorder::RecordedWorkSinceSubmit() == 0, "a failed submission kept the count of the work it dropped");
         Expect(mode, !recorder->Recording() && recorder->Submissions() == 1 && recorder->InFlightBatches() == 1 && mock.submits == 1, "a failed submission changed the batches in flight");
         mock.submitResult = VK_SUCCESS;
         Batch(*recorder, 2);
