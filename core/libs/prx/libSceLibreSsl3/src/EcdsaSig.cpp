@@ -170,6 +170,7 @@ int APS5_VABI ECDSA_SIG_set0_nid_postfix(LibreSsl3EcdsaSig* signature, Bignum* r
     if (!signature) throw std::invalid_argument(std::string(__func__) + ": null signature");
     if (!r || !s) return 0;
     LibreSsl3EcdsaSig host{};
+    const LibreSsl3EcdsaSig updated{r, s};
     {
         const RestoreErrno restore;
         const GuestArena::HostWrite write(signature, sizeof(*signature));
@@ -178,12 +179,10 @@ int APS5_VABI ECDSA_SIG_set0_nid_postfix(LibreSsl3EcdsaSig* signature, Bignum* r
             !GuestCopyIn_nid_no_patch(&host, signature, sizeof(host))) {
             throw std::invalid_argument(std::string(__func__) + ": unwritable signature");
         }
-    }
-    const LibreSsl3EcdsaSig updated{r, s};
-    {
-        const RestoreErrno restore;
-        if (!GuestCopyOut_nid_no_patch(signature, &updated, sizeof(updated)))
+        if (!GuestCopyOut_nid_no_patch(signature, &updated, sizeof(updated))) {
+            GuestCopyOut_nid_no_patch(signature, &host, sizeof(host));
             throw std::invalid_argument(std::string(__func__) + ": unwritable signature");
+        }
     }
     BN_free_nid_postfix(static_cast<Bignum*>(host.r));
     BN_free_nid_postfix(static_cast<Bignum*>(host.s));
