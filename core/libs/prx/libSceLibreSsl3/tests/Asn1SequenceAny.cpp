@@ -566,12 +566,30 @@ void RejectsCorruptPreviousOutputBeforeDecoding() {
     Require(allocations.empty());
 }
 
+void ThrowsDuringConstructedCollection() {
+    const std::size_t page = PageSize();
+    unsigned char* const base = ReserveGuardedPair();
+    const Bytes head{0x30, 0x4c, 0x24, 0x80, 0x04, 0x06, 'M', 'A', 'R', 'K', 'E', 'R', 0x04, 0x40};
+    unsigned char* const edge = base + page - head.size();
+    std::memcpy(edge, head.data(), head.size());
+    const unsigned char* cursor = edge;
+    ERR_clear_error_nid_postfix();
+    bool threw = false;
+    try { d2i_ASN1_SEQUENCE_ANY_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(page)); }
+    catch (const std::invalid_argument&) { threw = true; }
+    Require(threw && cursor == edge);
+    ExpectErrors({});
+    Require(allocations.empty());
+    ReleaseGuardedPair(base);
+}
+
 void GuestPointerProbing() {
     RejectsUnmappedCursorSlot();
     RejectsUnmappedOutputSlot();
     RejectsUnwritableCursorSlot();
     RejectsUnwritableOutputSlot();
     RejectsContentThatCrossesTheGuardPage();
+    ThrowsDuringConstructedCollection();
     KeepsPreviousOutputWhenDecodingThrows();
     KeepsPreviousOutputOnUnwritableSlot();
     ReplacesPreviousOutputOnSuccess();
@@ -618,6 +636,7 @@ int main(int argc, char** argv) {
         else if (mode == "unwritable-cursor") RejectsUnwritableCursorSlot();
         else if (mode == "unwritable-output") RejectsUnwritableOutputSlot();
         else if (mode == "der-overread") RejectsContentThatCrossesTheGuardPage();
+        else if (mode == "collect-throw") ThrowsDuringConstructedCollection();
         else if (mode == "prior-output-decode-throw") KeepsPreviousOutputWhenDecodingThrows();
         else if (mode == "prior-output-unwritable-slot") KeepsPreviousOutputOnUnwritableSlot();
         else if (mode == "prior-output-success") ReplacesPreviousOutputOnSuccess();

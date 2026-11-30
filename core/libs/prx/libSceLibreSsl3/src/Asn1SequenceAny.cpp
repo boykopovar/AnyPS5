@@ -538,6 +538,10 @@ bool DecodeContent(Asn1Type*& value, Reader& input, Reader& object, int type, co
     if (MustBeConstructed(type) && !header.constructed) return Fail(TypeNotConstructed);
     if (MustBePrimitive(type) && header.constructed) return Fail(TypeNotPrimitive);
     std::vector<unsigned char> collected;
+    struct CleanseOnExit {
+        std::vector<unsigned char>& bytes;
+        ~CleanseOnExit() { Cleanse(bytes.data(), bytes.size()); }
+    } cleanse{collected};
     bool decoded = false;
     if (type == SequenceType || type == SetType || type == OtherType) {
         decoded = FindEnd(object, header.length, header.indefinite) && initial.Take(content, object.Offset());
@@ -548,7 +552,6 @@ bool DecodeContent(Asn1Type*& value, Reader& input, Reader& object, int type, co
         decoded = object.Take(content, header.length);
     }
     decoded = decoded && ConvertAny(value, content, type) && input.Skip(object.Offset());
-    Cleanse(collected.data(), collected.size());
     return decoded;
 }
 
@@ -634,21 +637,33 @@ LibreSslStack* APS5_VABI d2i_ASN1_SEQUENCE_ANY_nid_postfix(LibreSslStack** outpu
     Reader reader(start, static_cast<std::size_t>(length));
     LibreSslStack* decoded = nullptr;
     bool complete = false;
+    bool published = false;
     try {
         complete = DecodeSequence(decoded, reader);
         const unsigned char* advanced = reader.data;
         if (complete) {
-            if (output) GuestStore(output, decoded);
+            if (output) {
+                GuestStore(output, decoded);
+                published = true;
+            }
             GuestStore(input, advanced);
         } else if (output) {
             GuestStore(output, static_cast<LibreSslStack*>(nullptr));
         }
     } catch (...) {
+        bool restored = true;
         if (output) {
             const int savedErrno = errno;
-            const bool restored = GuestCopyOut_nid_no_patch(output, &previous, sizeof(previous));
+            restored = GuestCopyOut_nid_no_patch(output, &previous, sizeof(previous));
             errno = savedErrno;
-            if (!restored) throw std::runtime_error("d2i_ASN1_SEQUENCE_ANY: the output slot could not be restored");
+        }
+        if (!restored) {
+            if (published) {
+                if (previous) FreeStack(previous);
+            } else if (decoded) {
+                FreeStack(decoded);
+            }
+            throw std::runtime_error("d2i_ASN1_SEQUENCE_ANY: the output slot could not be restored");
         }
         if (decoded) FreeStack(decoded);
         throw;
