@@ -3654,6 +3654,7 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
     }
     if (hostStr.empty()) return fail(NET_EINVAL);
     state->aborted.store(false);
+    initialize_sockets();
     struct addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = (state->socketType == NET_SOCK_DGRAM || state->socketType == NET_SOCK_DGRAM_P2P) ? SOCK_DGRAM : SOCK_STREAM;
