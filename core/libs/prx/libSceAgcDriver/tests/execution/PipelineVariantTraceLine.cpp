@@ -156,16 +156,38 @@ std::string Hex(std::uint64_t value) {
     return text;
 }
 
+std::string Value(std::uint32_t value) {
+    return value == 0u ? "0" : Hex(value);
+}
+
+std::string Raw(std::span<const std::uint32_t> words, bool null) {
+    std::string text;
+    char word[12];
+    for (const auto value : words) {
+        std::snprintf(word, sizeof(word), " %08x", value);
+        text += word;
+    }
+    return text + (null ? " (null)" : " (bound)");
+}
+
+std::string RawChange(const char* slot, std::span<const std::uint32_t> before, bool beforeNull, std::span<const std::uint32_t> after, bool afterNull) {
+    return std::string("; ") + slot + " raw" + Raw(before, beforeNull) + " ->" + Raw(after, afterNull);
+}
+
+std::array<std::uint32_t, 4> NullInput(std::uint32_t select) {
+    return {0u, 0u, 0u, FormatWord3 | select};
+}
+
 void Record(const ShaderRecompiler::RecompileResult& result) {
     const auto hash = result.spirv.ContentHash();
     Modules.push_back(std::to_string(result.spirv.size()) + ":" + Hex(hash.low) + ":" + Hex(hash.high));
 }
 
-void Dispatch(AgcDriver::VulkanDevice& device, std::uint32_t select) {
+void Dispatch(AgcDriver::VulkanDevice& device, std::uint32_t select, bool null = false) {
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) Input[lane] = 0x5a000000u + lane * 0x10203u;
     Output.fill(Fill);
     std::vector<std::uint32_t> userData;
-    for (const auto& descriptor : {BufferDescriptor(Input.data(), InputBytes, FormatWord3 | select), BufferDescriptor(Output.data(), sizeof(Output), 0x31016facu)}) {
+    for (const auto& descriptor : {null ? NullInput(select) : BufferDescriptor(Input.data(), InputBytes, FormatWord3 | select), BufferDescriptor(Output.data(), sizeof(Output), 0x31016facu)}) {
         userData.insert(userData.end(), descriptor.begin(), descriptor.end());
     }
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(Programs->Buffer().data()), std::as_bytes(Programs->Buffer())}}};
@@ -181,8 +203,8 @@ void Dispatch(AgcDriver::VulkanDevice& device, std::uint32_t select) {
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Programs->Buffer().data()));
     device.WaitIdle();
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
-        const auto expected = select == SelectX ? Input[lane] : select;
-        Require(Output[lane] == expected, "pipeline variant trace line: with DST_SEL_X " + std::to_string(select) + " lane " + std::to_string(lane) + " is " + Hex(Output[lane]) + ", expected " + Hex(expected));
+        const auto expected = null ? 0u : select == SelectX ? Input[lane] : select;
+        Require(Output[lane] == expected, std::string("pipeline variant trace line: ") + (null ? "a null template V# " : "") + "with DST_SEL_X " + std::to_string(select) + " lane " + std::to_string(lane) + " is " + Hex(Output[lane]) + ", expected " + Hex(expected));
     }
 }
 
@@ -250,15 +272,19 @@ std::string Word3Change(std::uint32_t before, std::uint32_t after) {
     return " buffer[0].word3 " + Hex(FormatWord3 | before) + "->" + Hex(FormatWord3 | after);
 }
 
+std::string Word3Values(std::uint32_t before, std::uint32_t after) {
+    return " buffer[0].word3 " + Value(before) + "->" + Value(after);
+}
+
 std::string ProgramPrefix(std::uint32_t pipeline, const void* code) {
     return "[specialization-variant] pipeline " + std::to_string(pipeline) + " of program " + Hex(reinterpret_cast<std::uintptr_t>(code)) + ": ";
 }
 
-void RequirePipelineLine(const std::string& line, std::uint32_t pipeline, std::uint32_t before, std::uint32_t after) {
+void RequirePipelineLine(const std::string& line, std::uint32_t pipeline, std::uint32_t before, std::uint32_t after, const std::string& raw = {}) {
     const auto start = ProgramPrefix(pipeline, Programs->Buffer().data());
     Require(line.starts_with(start), "pipeline variant trace line: pipeline " + std::to_string(pipeline) + " printed \"" + line + "\", expected it to start with \"" + start + "\"");
     Require(line.find(" unfolded), the previous one ") != std::string::npos && line.find(" unfolded); compiled variant ") != std::string::npos && line.find(", as before; differs from the previous pipeline's module in 1 of ") != std::string::npos, "pipeline variant trace line: pipeline " + std::to_string(pipeline) + " printed \"" + line + "\", expected one differing value of the same compiled variant");
-    const auto named = " values:" + Word3Change(before, after);
+    const auto named = " values:" + Word3Values(before, after) + raw;
     Require(line.ends_with(named), "pipeline variant trace line: pipeline " + std::to_string(pipeline) + " printed \"" + line + "\", expected it to end with \"" + named + "\"");
 }
 
@@ -283,7 +309,7 @@ std::string ModeText(const std::string& line, std::size_t& at) {
     return value;
 }
 
-void RequireImageLine(const std::string& line, std::uint32_t pipeline, const std::string& oldName, const std::string& newName) {
+void RequireImageLine(const std::string& line, std::uint32_t pipeline, const std::string& oldName, const std::string& newName, const std::string& raw = {}) {
     const auto what = "pipeline variant trace line: image pipeline " + std::to_string(pipeline) + " printed \"" + line + "\"";
     std::size_t at = 0;
     Expect(line, at, ProgramPrefix(pipeline, Programs->Image().data()));
@@ -309,7 +335,7 @@ void RequireImageLine(const std::string& line, std::uint32_t pipeline, const std
     Require(std::ranges::none_of(std::array{" image[0].x ", " image[0].y ", " image[0].z ", " image[0].w "}, [&](const char* name) { return line.find(name) != std::string::npos; }), what + ": a selector of image[0] is named as changed, though every T# has the same selectors");
     const auto clause = "; image[0] mode " + previousValue + " (" + oldName + ") -> " + newValue + " (" + newName + "): ";
     at = line.find(clause);
-    Require(at != std::string::npos && line.find("; image[", at + 1u) == std::string::npos, what + ": expected one image description starting \"" + clause + "\"");
+    Require(at != std::string::npos && line.find("] mode ", at + clause.size()) == std::string::npos, what + ": expected one image description starting \"" + clause + "\"");
     at += clause.size();
     const auto modes = Number(line, at, "mode count");
     Expect(line, at, " modes, ");
@@ -319,7 +345,8 @@ void RequireImageLine(const std::string& line, std::uint32_t pipeline, const std
     Expect(line, at, " mode bodies in ");
     const auto switchWords = Number(line, at, "mode switch word count");
     Expect(line, at, " unfolded words");
-    Require(at == line.size(), what + ": text follows the image description");
+    Expect(line, at, raw);
+    Require(at == line.size(), what + ": text follows the image description" + (raw.empty() ? std::string() : " and its raw descriptor words"));
     Require(modes >= 3u && sites == 2u && bodies >= sites && bodies <= modes * sites && switchWords > 0u && switchWords < unfolded, what + ": expected at least 3 modes, 2 access sites, between 2 and modes * 2 bodies and a part of the unfolded words");
     std::cout << "pipeline variant trace line: image pipeline " << pipeline << ": " << words << " words, " << unfolded << " unfolded; image[0] " << modes << " modes, " << sites << " access sites, " << bodies << " mode bodies in " << switchWords << " words\n";
 }
@@ -343,7 +370,9 @@ int main(int argc, char** argv) {
         StderrCapture capture;
         std::string log;
         try {
-            for (const auto select : {SelectX, 0u, 0u, 1u}) Dispatch(*device, select);
+            for (const auto select : {SelectX, 0u, 0u}) Dispatch(*device, select);
+            Dispatch(*device, SelectX, true);
+            Dispatch(*device, 1u);
             DispatchImage(*device, Type2D, Format32UInt, SelectXyzw);
             DispatchImage(*device, Type2D, Format32SInt, SelectXyzw);
             DispatchImage(*device, TypeNull, Format32UInt, SelectXyzw);
@@ -381,14 +410,16 @@ int main(int argc, char** argv) {
         };
         const auto pipelines = ofProgram(Programs->Buffer().data());
         const auto images = ofProgram(Programs->Image().data());
-        Require(pipelines.size() == 2u, "pipeline variant trace line: three modules of one program printed " + std::to_string(pipelines.size()) + " pipeline lines, expected 2");
-        Require(images.size() == 3u && allPipelines.size() == 5u, "pipeline variant trace line: four modules of the image program printed " + std::to_string(images.size()) + " pipeline lines, expected 3");
-        RequirePipelineLine(pipelines[0], 2u, SelectX, 0u);
-        RequirePipelineLine(pipelines[1], 3u, 0u, 1u);
+        Require(pipelines.size() == 3u, "pipeline variant trace line: four modules of one program printed " + std::to_string(pipelines.size()) + " pipeline lines, expected 3");
+        Require(images.size() == 3u && allPipelines.size() == 6u, "pipeline variant trace line: four modules of the image program printed " + std::to_string(images.size()) + " pipeline lines, expected 3");
+        const auto boundInput = [](std::uint32_t select) { return BufferDescriptor(Input.data(), InputBytes, FormatWord3 | select); };
+        RequirePipelineLine(pipelines[0], 2u, FormatWord3 | SelectX, FormatWord3);
+        RequirePipelineLine(pipelines[1], 3u, FormatWord3, 0u, RawChange("buffer[0]", boundInput(0u), false, NullInput(SelectX), true));
+        RequirePipelineLine(pipelines[2], 4u, 0u, FormatWord3 | 1u, RawChange("buffer[0]", NullInput(SelectX), true, boundInput(1u), false));
         RequireImageLine(images[0], 2u, "uint 2d", "sint 2d");
-        RequireImageLine(images[1], 3u, "sint 2d", "float 2d");
-        RequireImageLine(images[2], 4u, "float 2d", "uint 2d conversion=34");
-        std::puts("pipeline variant trace line: the second and third pipeline of a program named the V# dword 3 that changed, and the image program named the modes of a bound, a null and a rebound image");
+        RequireImageLine(images[1], 3u, "sint 2d", "float 2d", RawChange("image[0]", TextureDescriptor(Type2D, Format32SInt, SelectXyzw), false, TextureDescriptor(TypeNull, Format32UInt, SelectXyzw), true));
+        RequireImageLine(images[2], 4u, "float 2d", "uint 2d conversion=34", RawChange("image[0]", TextureDescriptor(TypeNull, Format32UInt, SelectXyzw), true, TextureDescriptor(Type2D, Format11_11_10UInt, SelectXyzw), false));
+        std::puts("pipeline variant trace line: the pipelines of a program named the V# dword 3 that changed with the raw words of a null template V# and the bound ones around it, and the image program named the modes of a bound, a null and a rebound image with the raw words of the null T# and the bound ones around it");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

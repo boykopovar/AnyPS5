@@ -213,6 +213,69 @@ void CheckImageCap() {
     Require(Count(exact, "; image[") == 16u && !exact.ends_with("; ..."), "16 changed images were not all described: " + exact);
 }
 
+void CheckRawDescriptors() {
+    using Descriptors = std::vector<ShaderRecompiler::SpecializationTraceDescriptor>;
+    const std::uint64_t program = 0x7f002000u;
+    const auto bound = Constants{{Mode(2u), 0x18u}, {S::BufferBase + 4u * S::BufferWords + 1u, 0x14204u}};
+    const auto null = Constants{{Mode(2u), 0u}, {S::BufferBase + 4u * S::BufferWords + 1u, 0u}};
+    const auto halfNull = Constants{{Mode(2u), 0x18u}, {S::BufferBase + 4u * S::BufferWords + 1u, 0u}};
+    const Images converted{{2u, 26u, "uint 2d conversion=43", 3u, 41u, 12345u}};
+    const Images plain{{2u, 26u, "float 2d", 3u, 41u, 12345u}};
+    const ShaderRecompiler::SpecializationTraceDescriptor output{false, 0u, false, 4u, {0x00ab0000u, 0x00000012u, 0x00000400u, 0x31016facu}};
+    const ShaderRecompiler::SpecializationTraceDescriptor boundBuffer{false, 4u, false, 4u, {0x12345600u, 0x00000010u, 0x00000040u, 0x00014204u}};
+    const ShaderRecompiler::SpecializationTraceDescriptor templateBuffer{false, 4u, true, 4u, {0x00000000u, 0x00080000u, 0x00000000u, 0x00014204u}};
+    const ShaderRecompiler::SpecializationTraceDescriptor zeroBuffer{false, 4u, true, 4u, {}};
+    const ShaderRecompiler::SpecializationTraceDescriptor boundImage{true, 2u, false, 8u, {0x00abcd00u, 0x01400012u, 0x00000007u, 0x90000facu, 0u, 0u, 0u, 0u}};
+    const ShaderRecompiler::SpecializationTraceDescriptor templateImage{true, 2u, true, 8u, {0x00000000u, 0x01400000u, 0x00000007u, 0x90000facu, 0u, 0u, 0u, 0u}};
+    const ShaderRecompiler::SpecializationTraceDescriptor zeroImage{true, 2u, true, 8u, {}};
+    const Descriptors boundSlots{output, boundBuffer, boundImage};
+    const Descriptors templateSlots{output, templateBuffer, templateImage};
+    const Descriptors zeroSlots{output, zeroBuffer, zeroImage};
+    const Descriptors zeroBufferSlots{output, zeroBuffer, boundImage};
+    const std::string boundBufferWords = " 12345600 00000010 00000040 00014204 (bound)";
+    const std::string templateBufferWords = " 00000000 00080000 00000000 00014204 (null)";
+    const std::string zeroBufferWords = " 00000000 00000000 00000000 00000000 (null)";
+    const std::string boundImageWords = " 00abcd00 01400012 00000007 90000fac 00000000 00000000 00000000 00000000 (bound)";
+    const std::string templateImageWords = " 00000000 01400000 00000007 90000fac 00000000 00000000 00000000 00000000 (null)";
+    const std::string zeroImageWords = " 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 (null)";
+    Tracker tracker;
+    RequireLine(tracker.Next(program, {5u, 1100000u, bound, 1900000u, converted, {}, boundSlots}), "", "the first pipeline of a program with descriptors");
+    RequireLine(tracker.Next(program, {5u, 1101000u, null, 1900000u, plain, {}, templateSlots}),
+        "pipeline 2 of program 0x7f002000: 1101000 SPIR-V words (1900000 unfolded), the previous one 1100000 (1900000 unfolded); compiled variant 0000000000000005, as before; differs from the previous pipeline's module in 2 of 2 values: "
+        "buffer[4].word3 0x14204->0 image[2].mode 0x18->0; image[2] mode 0x18 (uint 2d conversion=43) -> 0 (float 2d): 26 modes, 3 access sites, 41 mode bodies in 12345 unfolded words; "
+        "buffer[4] raw" + boundBufferWords + " ->" + templateBufferWords + "; image[2] raw" + boundImageWords + " ->" + templateImageWords,
+        "a bound V# and T# that became null templates");
+    RequireLine(tracker.Next(program, {5u, 1100000u, bound, 1900000u, converted, {}, boundSlots}),
+        "pipeline 3 of program 0x7f002000: 1100000 SPIR-V words (1900000 unfolded), the previous one 1101000 (1900000 unfolded); compiled variant 0000000000000005, as before; differs from the previous pipeline's module in 2 of 2 values: "
+        "buffer[4].word3 0->0x14204 image[2].mode 0->0x18; image[2] mode 0 (float 2d) -> 0x18 (uint 2d conversion=43): 26 modes, 3 access sites, 41 mode bodies in 12345 unfolded words; "
+        "buffer[4] raw" + templateBufferWords + " ->" + boundBufferWords + "; image[2] raw" + templateImageWords + " ->" + boundImageWords,
+        "a null template V# and T# that became bound");
+    RequireLine(tracker.Next(program, {5u, 1100500u, halfNull, 1900000u, converted, {}, zeroBufferSlots}),
+        "pipeline 4 of program 0x7f002000: 1100500 SPIR-V words (1900000 unfolded), the previous one 1100000 (1900000 unfolded); compiled variant 0000000000000005, as before; differs from the previous pipeline's module in 1 of 2 values: "
+        "buffer[4].word3 0x14204->0; buffer[4] raw" + boundBufferWords + " ->" + zeroBufferWords,
+        "a bound V# that became all zero beside a T# that stayed bound");
+    RequireLine(tracker.Next(program, {5u, 1101000u, null, 1900000u, plain, {}, zeroSlots}),
+        "pipeline 5 of program 0x7f002000: 1101000 SPIR-V words (1900000 unfolded), the previous one 1100500 (1900000 unfolded); compiled variant 0000000000000005, as before; differs from the previous pipeline's module in 1 of 2 values: "
+        "image[2].mode 0x18->0; image[2] mode 0x18 (uint 2d conversion=43) -> 0 (float 2d): 26 modes, 3 access sites, 41 mode bodies in 12345 unfolded words; image[2] raw" + boundImageWords + " ->" + zeroImageWords,
+        "a bound T# that became all zero beside a V# that stayed null");
+    const auto again = tracker.Next(program, {5u, 1101000u, null, 1900000u, plain, {}, templateSlots});
+    Require(again.starts_with("pipeline 6 of program 0x7f002000: ") && again.find(" raw ") == std::string::npos, "null slots that stayed null printed raw words: " + again);
+    const auto untraced = tracker.Next(program, {5u, 1100000u, bound, 1900000u, converted});
+    Require(untraced.starts_with("pipeline 7 of program 0x7f002000: ") && untraced.find(" raw ") == std::string::npos, "a module without descriptors printed raw words: " + untraced);
+
+    Tracker cap;
+    Descriptors present;
+    Descriptors absent;
+    for (std::uint32_t slot = 0; slot < 20u; ++slot) {
+        present.push_back({false, slot, false, 4u, {slot, 0u, 4u, 0x14204u}});
+        absent.push_back({false, slot, true, 4u, {0u, 0u, 0u, 0x14204u}});
+    }
+    static_cast<void>(cap.Next(1u, {1u, 100u, bound, 200u, {}, {}, present}));
+    const auto line = cap.Next(1u, {1u, 100u, null, 200u, {}, {}, absent});
+    Require(Count(line, " raw ") == Tracker::NamedDescriptors && Tracker::NamedDescriptors == 16u, "20 slots that became null did not print raw words 16 times: " + line);
+    Require(line.find("; buffer[15] raw 0000000f 00000000 00000004 00014204 (bound) -> 00000000 00000000 00000000 00014204 (null); ...") != std::string::npos && line.ends_with("; ...") && line.find("buffer[16] raw") == std::string::npos, "20 slots that became null did not print the first 16 and mark the rest: " + line);
+}
+
 std::filesystem::path BootFilePath(const std::string& name) {
     return std::filesystem::temp_directory_path() / ("aps5-pipeline-variant-trace-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + name + ".txt");
 }
@@ -481,6 +544,7 @@ int main() {
         CheckModeNames();
         CheckImageModes();
         CheckImageCap();
+        CheckRawDescriptors();
         CheckBootFile();
         CheckBootLineCap();
         CheckNamedValuesCap();
