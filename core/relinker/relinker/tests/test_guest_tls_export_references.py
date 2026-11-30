@@ -53,12 +53,15 @@ def consumer(info, kinds, plt=False):
 
 def main():
     relinker = Path(sys.argv[1]).resolve()
+    untyped = provider(False)
+    untyped[0x898 + 4] = 0x10
     cases = (("notype-glob-dat", provider(), consumer(0x10, (GLOB_DAT,)), REJECTED),
              ("notype-64", provider(), consumer(0x10, (1,)), REJECTED),
              ("notype-jump-slot", provider(), consumer(0x10, (JUMP_SLOT,), plt=True), REJECTED),
              ("object-glob-dat", provider(), consumer(0x11, (GLOB_DAT,)), MISMATCH),
              ("notype-unreferenced", provider(), consumer(0x10, ()), None),
              ("notype-object-export", provider(False), consumer(0x10, (GLOB_DAT,)), None),
+             ("tls-notype-export", untyped, consumer(0x16, (DTPMOD64, DTPOFF64)), MISMATCH),
              ("tls-dtpmod-dtpoff", provider(), consumer(0x16, (DTPMOD64, DTPOFF64)), None))
     with tempfile.TemporaryDirectory(prefix="anyps5-guest-tls-export-references-") as directory:
         work = Path(directory)
