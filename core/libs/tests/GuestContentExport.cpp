@@ -377,6 +377,18 @@ int main() {
     Require(sceContentExportFromDataWithThumbnail(1, &png, &restartData, "image/jpeg", &thumbnailData, nullptr, 0) == 0);
     Require(restart.finished == 0 && restart.restarted == 1);
     Require(sceContentExportGetProgress(1) == 0);
+    DataChunks plainChunks;
+    Require(sceContentExportFromData(1, &png, 11, ProvideChunks, &plainChunks, nullptr, 0) == 0);
+    Require(sceContentExportGetProgress(1) == 100);
+    setSdk(0x05000000);
+    Require(sceContentExportGetProgress(1) == InvalidState);
+    setSdk(sdkVersion);
+    Require(sceContentExportFinish(1) == 0);
+    Require(sceContentExportStart() == 1);
+    Require(sceContentExportGetProgress(1) == 0);
+    plainChunks = DataChunks{};
+    Require(sceContentExportFromData(1, &png, 10, ProvideChunks, &plainChunks, nullptr, 0) == InvalidArgument);
+    Require(sceContentExportGetProgress(1) == 100);
     Require(ExportTitleIds(9, &plain, "/x", "/y", "[\"CUSA04934\"]") == InvalidContentType);
     Require(sceContentExportGetProgress(9) == 100);
     Require(ExportTitleIds(3, &plain, "/x", longestThumbnail.c_str(), longestList.c_str()) == InvalidContentType);

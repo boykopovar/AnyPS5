@@ -52,7 +52,7 @@ constexpr int ErrorStorage = static_cast<int>(0x809D3017u);
 constexpr int ErrorExecutionMax = static_cast<int>(0x809D3018u);
 constexpr int ErrorThumbnailType = static_cast<int>(0x809D3019u);
 constexpr int ErrorDataCallback = static_cast<int>(0x809D301Bu);
-enum class SessionState { Idle, Ended, AfterFromData };
+enum class SessionState { Idle, Ended };
 std::atomic<bool> g_initialized{false};
 std::mutex g_sessionMutex;
 std::map<std::int32_t, SessionState> g_sessions;
@@ -394,7 +394,7 @@ int APS5_VABI sceContentExportFromData(std::int32_t expId, const ContentExportPa
     {
         std::lock_guard lock(g_sessionMutex);
         if (!g_sessions.contains(expId)) return ErrorInvalidArgument;
-        g_sessions[expId] = SessionState::AfterFromData;
+        g_sessions[expId] = SessionState::Ended;
     }
     if (std::memchr(localParam.content_type, '\0', sizeof(localParam.content_type)) == nullptr) return ErrorInvalidArgument;
     if (!SupportedContentType(localParam.content_type, sdkVersion)) return ErrorInvalidContentType;
@@ -537,7 +537,6 @@ int APS5_VABI sceContentExportGetProgress(std::int32_t expId) {
     std::lock_guard lock(g_sessionMutex);
     const auto session = g_sessions.find(expId);
     if (session == g_sessions.end()) return ErrorInvalidArgument;
-    if (session->second == SessionState::AfterFromData) NotImplemented_nid_no_patch(__func__);
     if (ApplicationCompiledSdkVersion() < ProgressSdkVersion) return ErrorInvalidState;
     return session->second == SessionState::Ended ? 100 : 0;
 }
