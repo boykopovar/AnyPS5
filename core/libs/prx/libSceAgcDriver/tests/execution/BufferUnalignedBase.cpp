@@ -347,7 +347,7 @@ void RunRecompiledModules(AgcDriver::VulkanDevice& device) {
     const bool written = RuntimeWrittenAlignment();
     const bool stride = RuntimeWords("APS5_NO_RUNTIME_BUFFER_STRIDE");
     const bool format = RuntimeWords("APS5_NO_RUNTIME_BUFFER_FORMAT");
-    const bool typed = format && std::getenv("APS5_NO_RUNTIME_TYPED_BUFFER_FORMAT") == nullptr;
+    const bool typed = format && std::getenv("APS5_RUNTIME_TYPED_BUFFER_FORMAT") != nullptr;
     const auto module = [&](const Binding& binding, std::uint32_t viewBytes = ViewBytes, std::uint32_t storedBytes = StoredBytes) { return MainModule(device, MainUserData(binding, viewBytes, storedBytes)); };
     const auto base = module({});
     if (readOnly) RequireModule(module({}, ViewBytes - 2u), base, true, "a view two bytes shorter");

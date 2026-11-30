@@ -226,7 +226,7 @@ void NullRawReadOnly(AgcDriver::VulkanDevice& device, Mode mode) {
 }
 
 bool RuntimeTypedField() {
-    return RuntimeRawField("APS5_NO_RUNTIME_BUFFER_FORMAT") && std::getenv("APS5_NO_RUNTIME_TYPED_BUFFER_FORMAT") == nullptr;
+    return RuntimeRawField("APS5_NO_RUNTIME_BUFFER_FORMAT") && std::getenv("APS5_RUNTIME_TYPED_BUFFER_FORMAT") != nullptr;
 }
 
 bool RuntimeFormattedField() {

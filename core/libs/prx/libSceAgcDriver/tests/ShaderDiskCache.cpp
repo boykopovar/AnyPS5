@@ -1298,7 +1298,7 @@ int runSwitchedSpecialized(const std::string& name) {
 void verifySpecializedSwitch(const char* self) {
     ShaderDiskCache::StoreSpecialized(SwitchedSpecializedKey, SwitchedSpecializedWords);
     ShaderDiskCache::Flush();
-    for (const std::string name : {"APS5_NO_NAN_PAYLOAD_ELIMINATION", "APS5_NO_RUNTIME_TYPED_BUFFER_FORMAT", "APS5_RUNTIME_FORMATTED_BUFFER_FORMAT"}) {
+    for (const std::string name : {"APS5_NO_NAN_PAYLOAD_ELIMINATION", "APS5_RUNTIME_TYPED_BUFFER_FORMAT", "APS5_RUNTIME_FORMATTED_BUFFER_FORMAT"}) {
         if (std::getenv(name.c_str()) != nullptr) continue;
         setEnvironment(name.c_str(), "1");
         const std::string command = "\"" + std::string(self) + "\" --specialized-switch " + name;
