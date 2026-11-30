@@ -3,6 +3,7 @@
 #include "SceTypes.hpp"
 
 #include <cstddef>
+#include <cstdint>
 
 extern "C" {
 
@@ -246,7 +247,7 @@ int APS5_VABI _ZN7WebCore32rejectPromiseWithGetterTypeErrorERN3JSC14JSGlobalObje
 int APS5_VABI _ZN7WebCore6JSNodeC2EPN3JSC9StructureERNS_17JSDOMGlobalObjectEON3WTF3RefINS_4NodeENS6_13DumbPtrTraitsIS8_EEEE();
 int APS5_VABI libSceNKWebKitLegacyUnknown_6G7dGMr3wtI_nid_no_patch();
 int APS5_VABI _ZN7WebCore17snapshotSelectionERNS_5FrameEj();
-int APS5_VABI _ZN7WebCore10StyleColor13isSystemColorENS_10CSSValueIDE();
+bool APS5_VABI _ZN7WebCore10StyleColor13isSystemColorENS_10CSSValueIDE(std::uint32_t value);
 int APS5_VABI _ZN7WebCore11DisplayList13StrokeEllipseC1ERKNS_9FloatRectE();
 int APS5_VABI _ZN7WebCore12ISOWebVTTCueaSERKS0_();
 int APS5_VABI _ZN7WebCore14FrameSelection16setSelectedRangeERKN3WTF8OptionalINS_11SimpleRangeEEENS_9EAffinityENS0_17ShouldCloseTypingENS_14EUserTriggeredE();
