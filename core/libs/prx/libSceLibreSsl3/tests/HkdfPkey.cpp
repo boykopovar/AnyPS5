@@ -233,6 +233,15 @@ void ControlArguments() {
     Release(context);
 }
 
+void UnreadableSaltReplacement() {
+    auto* context = DeriveContext();
+    Require(Control(context, ControlSalt, static_cast<int>(Salt.size()), Salt.data()) == 1);
+    Require(allocations.size() == 3);
+    Require(Throws([&] { Control(context, ControlSalt, 8, reinterpret_cast<void*>(std::uintptr_t {16})); }));
+    Require(allocations.size() == 2);
+    Release(context);
+}
+
 void ControlBeforeDeriveInit() {
     auto* context = EVP_PKEY_CTX_new_id_nid_postfix(HkdfType, nullptr);
     Require(context != nullptr);
@@ -283,6 +292,7 @@ int main() {
     MissingInputs();
     DeriveInitClearsState();
     ControlArguments();
+    UnreadableSaltReplacement();
     ControlBeforeDeriveInit();
     OtherOperationsUnsupported();
     StateAllocationFailure();

@@ -149,6 +149,8 @@ int APS5_VABI HkdfControl(LibreSsl3PkeyContext* context, int type, int first, vo
         if (first == 0 || !second) return 1;
         if (first < 0) return 0;
         FreeZero(state->salt, state->saltLength);
+        state->salt = nullptr;
+        state->saltLength = 0;
         state->salt = CopyFromGuest(second, first, "salt");
         if (!state->salt) return 0;
         state->saltLength = static_cast<std::size_t>(first);
