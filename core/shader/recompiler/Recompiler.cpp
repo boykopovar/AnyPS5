@@ -1274,7 +1274,7 @@ std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& a
         words = FinishSpecializedSpirv(input.words, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, input.specialize);
     }
     if (stale) ShaderDiskCache::NoteSpecializedFrontEndChange(reused);
-    ShaderDiskCache::StoreSpecialized(std::move(key), words, fingerprint);
+    if (!reused || !ShaderDiskCache::RefreshSpecialized(key, words, fingerprint)) ShaderDiskCache::StoreSpecialized(std::move(key), words, fingerprint);
     return words;
 }
 
@@ -1988,7 +1988,8 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
         }
         if (NanSpeculationApplied(request.shader.codeAddress)) source.nanSpeculated = true;
         if (disk) {
-            if (auto persisted = ShaderDiskCache::Persist(diskKey, *variant)) variant = std::move(persisted);
+            if (auto refreshed = reuse && reuse->reused ? ShaderDiskCache::Refresh(diskKey, *variant) : nullptr) variant = std::move(refreshed);
+            else if (auto persisted = ShaderDiskCache::Persist(diskKey, *variant)) variant = std::move(persisted);
             else ShaderDiskCache::Store(std::move(diskKey), variant);
         }
     }

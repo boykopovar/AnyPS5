@@ -3085,13 +3085,18 @@ std::size_t entryFixedOffset(std::size_t keyBytes) {
     return (HeaderBytes + keyBytes + 7u) / 8u * 8u;
 }
 
+void resealHeader(std::vector<std::byte>& file, std::span<const std::byte> key) {
+    std::array<std::byte, HeaderBytes> header{};
+    std::memcpy(header.data(), file.data(), HeaderBytes);
+    std::fill(header.begin() + HeaderKeyHashOffset, header.begin() + HeaderKeyHashOffset + 8, std::byte{0});
+    const auto keyHash = HashBytes(key, HashBytes(header));
+    std::memcpy(file.data() + HeaderKeyHashOffset, &keyHash, sizeof(keyHash));
+}
+
 void restampFrontVersion(std::vector<std::byte>& file, std::span<const std::byte> key, std::uint64_t frontVersion) {
     require(file.size() >= HeaderBytes + key.size(), "the entry is shorter than its header and key");
-    std::uint32_t format = 0;
-    std::memcpy(&format, file.data() + HeaderFormatOffset, sizeof(format));
-    const auto keyHash = HashBytes(key, frontVersion ^ (static_cast<std::uint64_t>(format) * 0x9e3779b97f4a7c15ull));
     std::memcpy(file.data() + HeaderFrontVersionOffset, &frontVersion, sizeof(frontVersion));
-    std::memcpy(file.data() + HeaderKeyHashOffset, &keyHash, sizeof(keyHash));
+    resealHeader(file, key);
 }
 
 void damageFixedWord(std::vector<std::byte>& file, std::span<const std::byte> key, bool refreshHash) {
@@ -3102,6 +3107,7 @@ void damageFixedWord(std::vector<std::byte>& file, std::span<const std::byte> ke
     if (!refreshHash) return;
     const auto fixedHash = HashBytes(std::span<const std::byte>(file).subspan(offset, static_cast<std::size_t>(bytes)));
     std::memcpy(file.data() + HeaderFixedHashOffset, &fixedHash, sizeof(fixedHash));
+    resealHeader(file, key);
 }
 
 void verifyFrontEndVersions() {
@@ -3373,6 +3379,131 @@ void verifySpecializedReuse(const std::filesystem::path& self) {
     run("--specialized-module-bypass", "APS5_NO_SPECIALIZED_CACHE", "1");
 }
 
+std::vector<std::byte> fixedRegion(const std::vector<std::byte>& file, std::size_t keyBytes) {
+    std::uint64_t fixedBytes = 0;
+    std::memcpy(&fixedBytes, file.data() + HeaderFixedBytesOffset, sizeof(fixedBytes));
+    const auto offset = entryFixedOffset(keyBytes);
+    return {file.begin() + static_cast<std::ptrdiff_t>(offset), file.begin() + static_cast<std::ptrdiff_t>(offset + fixedBytes)};
+}
+
+std::vector<std::byte> readEntry(const std::filesystem::path& path) {
+    std::vector<std::byte> file;
+    require(ReadWholeFile(path, file), "cannot read " + path.string());
+    return file;
+}
+
+void verifyEntryRefresh() {
+    using namespace ShaderRecompiler::ShaderDiskCache;
+    SampleRequest sample;
+    sample.code[1] ^= 0x13579bdfu;
+    const auto key = sample.Key();
+    const auto path = EntryDirectory() / EntryName(key);
+    auto variant = sampleVariant();
+    variant.finalStepInput = {0x3141u, 0x5926u};
+    const auto older = EncodeEntry(key, variant, FrontVersion() ^ 0x5au);
+    const auto oldFixed = fixedRegion(older, key.size());
+
+    require(WriteFileAtomically(path, older), "cannot write the stale entry");
+    auto before = Totals();
+    require(Refresh(key, variant) != nullptr, "an entry with unchanged metadata was not refreshed in place");
+    auto after = Totals();
+    auto file = readEntry(path);
+    CompiledVariant decoded;
+    require(file.size() == older.size() && fixedRegion(file, key.size()) == oldFixed && std::equal(file.begin() + HeaderBytes, file.end(), older.begin() + HeaderBytes), "a refresh with unchanged metadata changed more than the header");
+    require(after.bytesWritten - before.bytesWritten == HeaderBytes && after.refreshes == before.refreshes + 1 && after.writes == before.writes, "a refresh with unchanged metadata wrote more than the header");
+    require(DecodeEntry(file, key, decoded) == LoadStatus::Loaded, "a refreshed entry is not a plain hit");
+    requireSameVariant(variant, decoded, "refresh with unchanged metadata");
+
+    auto changed = variant;
+    changed.artifact.descriptorFaults += 1u;
+    const auto payloadBytes = EncodeEntry(key, changed).size() - entryFixedOffset(key.size()) - oldFixed.size();
+    require(WriteFileAtomically(path, older), "cannot write the stale entry again");
+    before = Totals();
+    require(Refresh(key, changed) != nullptr, "an entry with changed metadata was not refreshed in place");
+    after = Totals();
+    file = readEntry(path);
+    require(fixedRegion(file, key.size()) == oldFixed && after.bytesWritten - before.bytesWritten == HeaderBytes + payloadBytes, "a refresh with changed metadata rewrote the final SPIR-V");
+    require(DecodeEntry(file, key, decoded) == LoadStatus::Loaded, "an entry refreshed with changed metadata is not a plain hit");
+    requireSameVariant(changed, decoded, "refresh with changed metadata");
+
+    auto longer = variant;
+    longer.artifact.parameterExports.insert(longer.artifact.parameterExports.end(), {11u, 12u, 13u, 14u, 15u, 16u});
+    require(WriteFileAtomically(path, older), "cannot write the stale entry a third time");
+    require(Refresh(key, longer) != nullptr, "an entry with longer metadata was not refreshed in place");
+    file = readEntry(path);
+    require(file.size() > older.size() && fixedRegion(file, key.size()) == oldFixed && DecodeEntry(file, key, decoded) == LoadStatus::Loaded, "an entry refreshed with longer metadata is wrong");
+    requireSameVariant(longer, decoded, "refresh with longer metadata");
+
+    auto otherWords = variant;
+    auto words = otherWords.artifact.spirv.Copy();
+    words.at(4) ^= 1u;
+    otherWords.artifact.spirv = std::move(words);
+    const auto otherFile = EncodeEntry(key, otherWords, FrontVersion() ^ 0x5au);
+    require(WriteFileAtomically(path, otherFile), "cannot write the entry with other words");
+    require(Refresh(key, variant) == nullptr && readEntry(path) == otherFile, "a refresh patched an entry whose final SPIR-V is not the reused one");
+
+    const auto current = EncodeEntry(key, changed);
+    require(current.size() == older.size(), "the changed metadata is not the same length");
+    const auto payloadOffset = entryFixedOffset(key.size()) + oldFixed.size();
+    auto oldHeaderNewPayload = older;
+    std::copy(current.begin() + static_cast<std::ptrdiff_t>(payloadOffset), current.end(), oldHeaderNewPayload.begin() + static_cast<std::ptrdiff_t>(payloadOffset));
+    CompiledVariant stale;
+    require(DecodeEntry(oldHeaderNewPayload, key, stale) == LoadStatus::Stale && stale.artifact.spirv == variant.artifact.spirv, "an entry whose header write was lost is not the old stale entry");
+    auto newHeaderOldPayload = current;
+    std::copy(older.begin() + static_cast<std::ptrdiff_t>(payloadOffset), older.end(), newHeaderOldPayload.begin() + static_cast<std::ptrdiff_t>(payloadOffset));
+    require(DecodeEntry(newHeaderOldPayload, key, stale) == LoadStatus::Rejected, "an entry whose metadata write was lost is accepted");
+    for (std::size_t split = 4; split < HeaderBytes; split += 4) {
+        auto torn = older;
+        std::copy(current.begin(), current.begin() + static_cast<std::ptrdiff_t>(split), torn.begin());
+        auto tornNewPayload = current;
+        std::copy(older.begin() + static_cast<std::ptrdiff_t>(split), older.begin() + HeaderBytes, tornNewPayload.begin() + static_cast<std::ptrdiff_t>(split));
+        for (const auto* candidate : {&torn, &tornNewPayload}) {
+            const auto status = DecodeEntry(*candidate, key, stale);
+            require(status == LoadStatus::Rejected || (status == LoadStatus::Stale && stale.artifact.spirv == variant.artifact.spirv), "a header torn at byte " + std::to_string(split) + " is accepted as current");
+        }
+    }
+    const auto longerFile = EncodeEntry(key, longer);
+    auto oldHeaderLongerPayload = older;
+    oldHeaderLongerPayload.resize(longerFile.size());
+    std::copy(longerFile.begin() + static_cast<std::ptrdiff_t>(payloadOffset), longerFile.end(), oldHeaderLongerPayload.begin() + static_cast<std::ptrdiff_t>(payloadOffset));
+    require(DecodeEntry(oldHeaderLongerPayload, key, stale) == LoadStatus::Rejected, "an entry grown by a lost header write is accepted");
+    auto truncatedPayload = longerFile;
+    truncatedPayload.resize(longerFile.size() - 3u);
+    require(DecodeEntry(truncatedPayload, key, stale) == LoadStatus::Rejected, "an entry whose metadata write was cut short is accepted");
+
+    require(WriteFileAtomically(path, EncodeEntry(key, longer, FrontVersion() ^ 0x5au)), "cannot write the longer stale entry");
+    CompiledVariant held;
+    require(Find(key, held) == LoadStatus::Stale, "the longer stale entry is not stale");
+    const auto heldWords = held.artifact.spirv.Copy();
+    if (auto refreshed = Refresh(key, variant)) {
+        require(DecodeEntry(readEntry(path), key, decoded) == LoadStatus::Loaded, "an entry shrunk under a mapping is not a plain hit");
+        requireSameVariant(variant, *refreshed, "refresh under a mapping");
+        std::cout << "a refresh that shrinks a mapped entry was done in place\n";
+    } else {
+        const auto status = DecodeEntry(readEntry(path), key, decoded);
+        require(status == LoadStatus::Stale || status == LoadStatus::Rejected, "a refused refresh under a mapping left an entry that loads as current");
+        require(Persist(key, variant) != nullptr, "the full write after a refused refresh failed");
+        std::cout << "a refresh that shrinks a mapped entry was refused and the entry rewritten whole\n";
+    }
+    require(std::ranges::equal(held.artifact.spirv.Words(), heldWords), "a refresh changed the words of an open mapping");
+
+    const std::vector<std::byte> specializedKey{std::byte{0x73}, std::byte{0x70}, std::byte{0x65}, std::byte{0x63}, std::byte{0x52}};
+    const std::vector<std::uint32_t> specializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 5u};
+    StoreSpecialized(specializedKey, specializedWords, {0x99u, 0xaau});
+    Flush();
+    const auto specializedPath = EntryDirectory() / EntryName(specializedKey);
+    auto specializedFile = readEntry(specializedPath);
+    restampFrontVersion(specializedFile, specializedKey, FrontVersion() ^ 0x5au);
+    require(WriteFileAtomically(specializedPath, specializedFile), "cannot write the stale specialized entry");
+    before = Totals();
+    require(RefreshSpecialized(specializedKey, specializedWords, {0x99u, 0xaau}), "a reused specialized module was not refreshed in place");
+    after = Totals();
+    const auto refreshedSpecialized = readEntry(specializedPath);
+    require(after.bytesWritten - before.bytesWritten == HeaderBytes && std::equal(refreshedSpecialized.begin() + HeaderBytes, refreshedSpecialized.end(), specializedFile.begin() + HeaderBytes), "a specialized refresh wrote more than the header");
+    std::vector<std::uint32_t> loadedWords;
+    require(LoadSpecialized(specializedKey, loadedWords) && loadedWords == specializedWords, "a refreshed specialized module is not a plain hit");
+}
+
 void verifyDefaultDirectory(const std::filesystem::path& self) {
     setEnvironment("ANYPS5_SHADER_CACHE_DIR", "");
     setEnvironment("ANYPS5_NO_SHADER_CACHE", "1");
@@ -3491,6 +3622,7 @@ int main(int argc, char** argv) {
         verifyFrontEndVersions();
         verifyFrontEndReuse(ArgumentPath(argv, 0));
         verifySpecializedReuse(ArgumentPath(argv, 0));
+        verifyEntryRefresh();
         verifyPrebuiltAcrossProcesses(ArgumentPath(argv, 0), directory);
         verifyPlanAcrossProcesses(ArgumentPath(argv, 0));
         verifyEmissionFailureMemo();
