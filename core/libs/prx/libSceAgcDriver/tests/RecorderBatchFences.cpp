@@ -1,6 +1,10 @@
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#ifdef APS5_AGC_ALLOCATION_COUNT
+#include "AllocationCounter.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -515,6 +519,55 @@ void SubmitFailure(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void SubmitAllocationFailures(Mode mode) {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    const std::string what = "a submission whose allocations failed";
+    Begin(mode);
+    mock.queue.reserve(4096);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    constexpr int Batches = 140;
+    std::array<unsigned, Batches> completions{};
+    unsigned discarded = 0;
+    std::size_t failed = 0;
+    {
+        const auto recorder = Make(mode);
+        for (int index = 0; index < Batches; ++index) {
+            recorder->NotePendingWrite(Address(index), Length);
+            recorder->OnComplete([&completions, index] { ++completions[index]; });
+            recorder->OnDiscard([&discarded] { ++discarded; });
+            for (std::size_t failAfter = 0;; ++failAfter) {
+                const auto inFlight = recorder->InFlightBatches();
+                FailAllocationsAfter_nid_no_patch(failAfter);
+                bool threw = false;
+                try {
+                    recorder->Submit();
+                } catch (const std::bad_alloc&) {
+                    threw = true;
+                }
+                const bool reached = !AllocationFailurePending_nid_no_patch();
+                StopAllocationFailures_nid_no_patch();
+                if (!threw) {
+                    Expect(mode, !reached, what + ": batch " + Count(index) + " was submitted past its failed allocation " + Count(failAfter));
+                    break;
+                }
+                ++failed;
+                if (recorder->InFlightBatches() != inFlight) break;
+                Expect(mode, recorder->Recording() && discarded == 0, what + ": batch " + Count(index) + " was dropped by its failed allocation " + Count(failAfter));
+                if (!recorder->Recording()) break;
+            }
+        }
+        CompleteAll();
+        Expect(mode, recorder->Reap() && recorder->Idle(), what + ": the batches did not complete");
+    }
+    Expect(mode, failed != 0, what + ": no allocation of a submission failed");
+    Expect(mode, discarded == 0, what + ": " + Count(discarded) + " batches were discarded");
+    Expect(mode, std::all_of(completions.begin(), completions.end(), [](unsigned count) { return count == 1; }), what + ": a batch's completion did not run exactly once");
+    ExpectNoLeaks(mode);
+#else
+    static_cast<void>(mode);
+#endif
+}
+
 void FailedWait(Mode mode, VkResult result, VkResult idle = VK_SUCCESS) {
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -741,6 +794,41 @@ void TeardownAfterDeferredDrainLoss(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void TeardownAfterHelperBatchDrainLoss(Mode mode) {
+    const std::string what = "a teardown after a helper batch's deferred destruction drain lost the device";
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    std::array<unsigned, 2> completions{};
+    auto context = mockContext();
+    context.deviceProc = DeferDestructionToIdle(context.device, mockProc);
+    {
+        const auto recorder = std::make_unique<Recorder>(context, mode != Mode::NoTimeline);
+        context.recorder = recorder.get();
+        SetBatchFences(false);
+        for (int index = 0; index < 2; ++index) {
+            recorder->OnComplete([&completions, index] { ++completions[index]; });
+            Batch(*recorder, index);
+        }
+        const auto destroyBuffer = context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer");
+        for (std::uintptr_t index = 0; index < 512; ++index) destroyBuffer(context.device, reinterpret_cast<VkBuffer>(mock.next++), nullptr);
+        mock.queueIdleResult = VK_ERROR_DEVICE_LOST;
+        {
+            AgcDriver::Graphics::CommandBatch helper(context);
+            helper.Submit();
+            mock.queueIdleResult = VK_SUCCESS;
+            helper.Wait();
+        }
+        Expect(mode, DeferredObjects(context.device) == 0, what + ": the deferred objects were not drained");
+        Expect(mode, AgcDriver::Graphics::RecorderTestAccess::DeviceLost(*recorder), what + ": the recorder did not take the loss");
+        mock.idleWaits = 0;
+    }
+    context.recorder = nullptr;
+    DestroyDeferredObjects(context.device);
+    Expect(mode, mock.idleWaits == 1, what + " settled the device " + Count(mock.idleWaits) + " times");
+    Expect(mode, completions[0] == 0 && completions[1] == 0, what + " ran the completions " + Count(completions[0]) + " and " + Count(completions[1]) + " times");
+    ExpectNoLeaks(mode);
+}
+
 void TeardownLosingInCompletion(Mode mode) {
     const std::string what = "a teardown whose completion lost the device";
     Begin(mode);
@@ -901,6 +989,7 @@ int main() {
             TimelineWaits(mode);
             LockedSyncThrough(mode);
             SubmitFailure(mode);
+            SubmitAllocationFailures(mode);
             FailedWait(mode, VK_ERROR_DEVICE_LOST);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -914,6 +1003,7 @@ int main() {
             TeardownAfterWatcherLoss(mode, true);
             TeardownAfterUnlockedWaitLoss(mode);
             TeardownAfterDeferredDrainLoss(mode);
+            TeardownAfterHelperBatchDrainLoss(mode);
             TeardownWithUnsubmittedBatch(mode);
             FailedPoll(mode);
         }
