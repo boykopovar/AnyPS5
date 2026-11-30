@@ -106,12 +106,6 @@ extern "C" {
 void APS5_VABI _ZN3rtc14VideoSinkWantsC1Ev_nid_postfix(WebRtcVideoSinkWants* wants) {
     if (!wants) throw std::invalid_argument("VideoSinkWants requires an object");
     WebRtcVideoSinkWants host{};
-    {
-        ErrnoGuard guard;
-        if (!GuestWritable_nid_no_patch(wants, sizeof(*wants)) ||
-            !GuestPtr<const WebRtcVideoSinkWants>(wants).CopyIn(host))
-            throw std::invalid_argument("VideoSinkWants requires a writable object");
-    }
     host.rotationApplied = false;
     host.blackFrames = false;
     host.maxPixelCount = std::numeric_limits<std::int32_t>::max();
@@ -125,7 +119,8 @@ void APS5_VABI _ZN3rtc14VideoSinkWantsC1Ev_nid_postfix(WebRtcVideoSinkWants* wan
     host.isActive = false;
     host.hasAggregates = false;
     ErrnoGuard guard;
-    if (!GuestPtr<WebRtcVideoSinkWants>(wants).CopyOut(host))
+    if (!GuestWritable_nid_no_patch(wants, sizeof(*wants)) ||
+        !GuestPtr<WebRtcVideoSinkWants>(wants).CopyOut(host))
         throw std::invalid_argument("VideoSinkWants requires a writable object");
 }
 

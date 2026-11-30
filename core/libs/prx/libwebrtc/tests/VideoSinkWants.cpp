@@ -64,6 +64,15 @@ void TestDefault() {
     Require(wants.resolutionAlignment == 1);
     Require(!wants.resolutionsBegin && !wants.resolutionsEnd && !wants.resolutionsCapacity);
     _ZN3rtc14VideoSinkWantsD1Ev_nid_postfix(&wants);
+    alignas(WebRtcVideoSinkWants) unsigned char raw[sizeof(WebRtcVideoSinkWants)];
+    auto* uninitialized = reinterpret_cast<WebRtcVideoSinkWants*>(raw);
+    _ZN3rtc14VideoSinkWantsC1Ev_nid_postfix(uninitialized);
+    Require(!uninitialized->rotationApplied && !uninitialized->blackFrames && !uninitialized->isActive);
+    Require(uninitialized->maxPixelCount == 2147483647 && uninitialized->maxFramerateFps == 2147483647);
+    Require(!uninitialized->hasTargetPixelCount && !uninitialized->hasRequestedResolution && !uninitialized->hasAggregates);
+    Require(uninitialized->resolutionAlignment == 1);
+    Require(!uninitialized->resolutionsBegin && !uninitialized->resolutionsEnd && !uninitialized->resolutionsCapacity);
+    _ZN3rtc14VideoSinkWantsD1Ev_nid_postfix(uninitialized);
     bool threw = false;
     try { _ZN3rtc14VideoSinkWantsC1Ev_nid_postfix(nullptr); }
     catch (const std::invalid_argument&) { threw = true; }
