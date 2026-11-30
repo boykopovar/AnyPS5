@@ -354,7 +354,16 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 if (takeLabel(localDevice->PendingLabel(awaited, awaitedBytes, received, &refusal), refusal, false, false)) return;
             }
 
-            if (!overlapSubmit || localDevice->OpenWriteOverlaps(awaited, awaitedBytes)) localDevice->SubmitRecorded(false);
+            static const char* const traceWaitSubmit = std::getenv("APS5_LOG_WAIT_SUBMIT");
+            bool traceThisWait = false;
+            if (traceWaitSubmit != nullptr && *traceWaitSubmit != '\0') {
+                char awaitedText[24];
+                std::snprintf(awaitedText, sizeof(awaitedText), "%llx", static_cast<unsigned long long>(awaited));
+                traceThisWait = traceWaitSubmit[0] == '*' || std::string(traceWaitSubmit).find(awaitedText) != std::string::npos;
+            }
+            const bool openOverlap = localDevice->OpenWriteOverlaps(awaited, awaitedBytes);
+            if (traceThisWait) std::fprintf(stderr, "[wait-submit] awaited 0x%llx bytes %zu queue 0x%x overlapSubmit %d openOverlap %d submit %d\n", static_cast<unsigned long long>(awaited), awaitedBytes, queue, overlapSubmit ? 1 : 0, openOverlap ? 1 : 0, (!overlapSubmit || openOverlap) ? 1 : 0);
+            if (!overlapSubmit || openOverlap) localDevice->SubmitRecorded(false);
         }
     }
 
@@ -393,6 +402,17 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         if (!gpuLock.owns_lock()) {
             ++triesFailed[TryPoll];
             if (pollProfile) ++poll.triesFailed;
+            // APS5_LOG_WAIT_POLL_FAILS: name the addresses a stalled wait keeps polling while the GPU lock is busy,
+            // at most once a second per thread. The expected value ties it to the WAIT_REG_MEM/label traffic.
+            static const bool logPollFails = std::getenv("APS5_LOG_WAIT_POLL_FAILS") != nullptr;
+            if (logPollFails) {
+                static thread_local std::chrono::steady_clock::time_point lastPollFailLog{};
+                const auto pollFailNow = std::chrono::steady_clock::now();
+                if (lastPollFailLog == std::chrono::steady_clock::time_point{} || pollFailNow - lastPollFailLog > std::chrono::seconds(1)) {
+                    lastPollFailLog = pollFailNow;
+                    std::fprintf(stderr, "[poll-fail] thread %llu waits for 0x%llx == 0x%llx, GPU mutex busy (host caller %p)\n", static_cast<unsigned long long>(std::hash<std::thread::id>{}(std::this_thread::get_id())), static_cast<unsigned long long>(awaited), static_cast<unsigned long long>(received), __builtin_return_address(0));
+                }
+            }
             return false;
         }
 

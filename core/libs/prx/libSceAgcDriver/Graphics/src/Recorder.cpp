@@ -4706,6 +4706,18 @@ void Recorder::markBehindCompletion(const Batch& batch, std::uint64_t begin, std
 
 void Recorder::NoteLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue) {
     ensureOpen();
+    // APS5_LOG_LABEL_STORES=<hex substring>: log the label stores whose address text contains the substring (e.g.
+    // 1004278 for the WAIT_REG_MEM label region). Names the batch/queue that writes an awaited label.
+    static const char* const logLabelStores = std::getenv("APS5_LOG_LABEL_STORES");
+    if (logLabelStores != nullptr && *logLabelStores != '\0') {
+        char addressText[24];
+        std::snprintf(addressText, sizeof(addressText), "%llx", static_cast<unsigned long long>(address));
+        if (std::string(logLabelStores).find(addressText) != std::string::npos) {
+            std::uint64_t value = 0;
+            std::memcpy(&value, bytes.data(), std::min<std::size_t>(bytes.size(), sizeof(value)));
+            std::fprintf(stderr, "[label-store] addr 0x%llx value 0x%llx stamp %llu queue %u\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(value), static_cast<unsigned long long>(stamp), queue);
+        }
+    }
     // The table entry before the write note: the note bumps the write generation a poller
     // watches, and a poller that sees the bump then finds the label without the GPU mutex.
     const bool tabled = bytes.size() <= LabelTableBytes;
