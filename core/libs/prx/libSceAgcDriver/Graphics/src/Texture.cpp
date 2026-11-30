@@ -290,6 +290,7 @@ std::atomic<void (*)()> flushWaitHookForTest{nullptr};
 std::atomic<void (*)()> pendingAgainCheckHookForTest{nullptr};
 std::atomic<std::uint64_t> flushReselectWaits{0};
 std::atomic<void (*)()> flushingHookForTest{nullptr};
+std::atomic<void (*)()> flushStoredHookForTest{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> pendingHookForTest{nullptr};
 
 LiveImages& Live() {
@@ -5797,13 +5798,13 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         anyPublished = anyPublished || pass;
         if (published != nullptr) *published = anyPublished;
         if (!othersFlushing || GuestMemory::GpuMutex().HeldByThisThread()) return stored;
-        if (WaitForFlushing(address, bytes, except)) {
-            stored = true;
-        } else {
+        bool storedWaiting = false;
+        const bool blocked = WaitForFlushing(address, bytes, except, &storedWaiting);
+        {
             std::lock_guard lock(Pending().mutex);
-            stored = flushingOthers.storedSince() || stored;
+            stored = storedWaiting || flushingOthers.storedSince() || stored;
         }
-        waited = waited || stored;
+        waited = waited || blocked || stored;
     }
 }
 
@@ -5949,9 +5950,10 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
         }
         if (drawnHold.owns_lock()) drawnHold.unlock();
         if (othersFlushing && !GuestMemory::GpuMutex().HeldByThisThread()) return storedElsewhere;
-        if (WaitForFlushing(address, bytes, except)) {
+        bool storedWaiting = false;
+        if (WaitForFlushing(address, bytes, except, &storedWaiting)) {
             othersFlushing = true;
-            return true;
+            return storedElsewhere || storedWaiting;
         }
         // Units shadowed over the range (another image's results retiled into the import's unit
         // shadow, or an earlier flush's) still reach the import as the scope asks.
@@ -6081,18 +6083,19 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
     const auto previousReason = std::exchange(flushReason, reason);
     for (std::size_t index = 0; index < flush.size(); ++index) {
         const auto& texture = flush[index];
-        const bool owed = texture->pendingUnitInside(address, bytes);
+        bool storeLanded = false;
         try {
             // Only the pending layers the access overlaps are stored; the others stay pending (the
             // store re-registers the image for them).
-            texture->writeBack(address, bytes);
+            texture->writeBack(address, bytes, &storeLanded);
             landed[index] = 1;
         } catch (...) {
-            landed[index] = owed && !texture->pendingUnitInside(address, bytes);
+            landed[index] = storeLanded;
             if (!failure) failure = std::current_exception();
         }
     }
     flushReason = previousReason;
+    if (const auto hook = flushStoredHookForTest.load(std::memory_order_acquire)) hook();
     if (failure) std::rethrow_exception(failure);
     restore.stored = true;
     // The stores above went into the unit shadows where slabs took them: the consumer reads the
@@ -6116,15 +6119,29 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
     return true;
 }
 
-bool StorageTexture::WaitForFlushing(std::uint64_t address, std::size_t bytes, const StorageTexture* except) {
+bool StorageTexture::WaitForFlushing(std::uint64_t address, std::size_t bytes, const StorageTexture* except, bool* stored) {
+    if (stored != nullptr) *stored = false;
     auto& pending = Pending();
     if (pending.flushingCount.load(std::memory_order_acquire) == 0 || GuestMemory::GpuMutex().HeldByThisThread()) return false;
     if (const auto hook = flushWaitHookForTest.load(std::memory_order_acquire)) hook();
     const auto* exempt = Refreshing::Get();
+    StoreWatch flushed;
     for (bool waited = false;; waited = true) {
         {
             std::lock_guard lock(pending.mutex);
-            if (std::none_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != except && texture != exempt && texture->overlaps(address, bytes); })) return waited;
+            if (!waited) flushed.changes = pending.flushingChanges.load(std::memory_order_relaxed);
+            bool flushing = false;
+            for (const auto* texture : pending.flushing) {
+                if (texture == except || texture == exempt || !texture->overlaps(address, bytes)) continue;
+                flushing = true;
+                if (stored == nullptr) break;
+                auto watched = texture->weak_from_this();
+                if (std::none_of(flushed.images.begin(), flushed.images.end(), [&](const auto& image) { return image.first == texture && !image.second.owner_before(watched) && !watched.owner_before(image.second); })) flushed.images.emplace_back(texture, std::move(watched));
+            }
+            if (!flushing) {
+                if (stored != nullptr) *stored = flushed.storedSince();
+                return waited;
+            }
         }
         { std::lock_guard gpu(GuestMemory::GpuMutex()); }
         std::this_thread::yield();
@@ -6197,6 +6214,10 @@ bool FlushExclusion::SelectionExcludedForTest() {
 
 void StorageTexture::SetFlushingHookForTest(void (*hook)()) {
     flushingHookForTest.store(hook, std::memory_order_release);
+}
+
+void StorageTexture::SetFlushStoredHookForTest(void (*hook)()) {
+    flushStoredHookForTest.store(hook, std::memory_order_release);
 }
 
 void StorageTexture::SetPendingHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes)) {
@@ -8690,7 +8711,7 @@ void StorageTexture::storeTrappedOverlaps(const char* reason) {
 #endif
 }
 
-void StorageTexture::writeBack(std::uint64_t address, std::size_t bytes) {
+void StorageTexture::writeBack(std::uint64_t address, std::size_t bytes, bool* landed) {
     if (readTrapped.load(std::memory_order_acquire)) {
         address = descriptor.baseAddress;
         bytes = static_cast<std::size_t>(guestBytes);
@@ -8733,7 +8754,7 @@ void StorageTexture::writeBack(std::uint64_t address, std::size_t bytes) {
             coalescedWriteBacks.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    writeBackLayers(layers);
+    writeBackLayers(layers, landed);
 }
 
 bool StorageTexture::unitSettled(std::uint32_t unit) const {
@@ -8780,9 +8801,9 @@ std::optional<std::vector<bool>> StorageTexture::withoutUnmapped(const std::vect
     return kept;
 }
 
-void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
+void StorageTexture::writeBackLayers(const std::vector<bool>& layers, bool* landed) {
     if (const auto kept = withoutUnmapped(layers)) {
-        writeBackLayers(*kept);
+        writeBackLayers(*kept, landed);
         return;
     }
     std::uint64_t recorded = 0;
@@ -8797,16 +8818,16 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
         last = std::max(last, layerBegin(layer) + layerBytes(layer));
     }
     if (!ordered || last <= first) {
-        storeLayers(layers);
+        storeLayers(layers, landed);
         return;
     }
     static_cast<void>(KeepNewerDepthUnits(first, static_cast<std::size_t>(last - first), recorded, [&] {
-        storeLayers(layers);
+        storeLayers(layers, landed);
         return GuestMemory::TrackerGeneration();
     }));
 }
 
-void StorageTexture::storeLayers(const std::vector<bool>& layers) {
+void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) {
     CaptureTrace::Log("writeback image=%llx generation=%llu reason=%s units=%zu", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(generation), flushReason, static_cast<std::size_t>(std::count(layers.begin(), layers.end(), true)));
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     PhaseTimer timer;
@@ -8973,6 +8994,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (layers[layer]) layerPending[layer] = false;
         }
+        if (landed != nullptr && shadowed.empty()) *landed = true;
         bool advances = false;
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) advances = advances || (layers[layer] && !skippedLayer[layer]);
         if (!advances && adjacent.empty() && shadowed.empty()) return;
@@ -8991,6 +9013,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         refreshGeneration();
         advanceAdjacent(adjacent, now, firstBlock, lastBlock);
         if (!shadowed.empty()) markShadowed(now);
+        if (landed != nullptr) *landed = true;
     };
     if (stores.empty()) {
         // Every selected block was written by the CPU since the layer's generation: nothing to

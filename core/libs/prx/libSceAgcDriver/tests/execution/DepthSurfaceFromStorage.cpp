@@ -1494,6 +1494,16 @@ void HoldFlushRaceSelection() {
     AwaitFlushRace(lock, [] { return flushRaceReaderWaiting || GpuMutexContended(); });
 }
 
+bool flushRaceContended = false;
+
+void HoldFlushRaceSelectionUntilContended() {
+    if (flushRaceRole != 1) return;
+    std::unique_lock lock(flushRaceMutex);
+    flushRaceSelected = true;
+    flushRaceChanged.notify_all();
+    flushRaceContended = AwaitFlushRace(lock, [] { return flushRaceReaderWaiting && GpuMutexContended(); });
+}
+
 void FailedFlushWaiterCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane, const std::uint8_t* reference) {
     const std::string what = "a pending R32F storage row whose flush failed while a flush on another thread waited for it";
     Fill(plane, VK_FORMAT_D32_SFLOAT);
@@ -1619,8 +1629,8 @@ void FlushBeforeWaitCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane, c
     std::printf("%s: %s\n", what.c_str(), failing ? "stored by the thread that found it flushing" : "reported as stored by the thread that found it flushing");
 }
 
-void FailedFlushOutsideRangeCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
-    const std::string what = "a two-layer R32F storage image with layer 0 pending whose flush failed before a flush of layer 1 on another thread that found it flushing waited";
+void FailedFlushOutsideRangeCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane, bool blocked) {
+    const std::string what = std::string("a two-layer R32F storage image with layer 0 pending whose flush failed ") + (blocked ? "while" : "before") + " a flush of layer 1 on another thread that found it flushing waited" + (blocked ? " on the GPU mutex" : "");
     Fill(plane, VK_FORMAT_D32_SFLOAT);
     Fill(plane + PlaneBytes, VK_FORMAT_D32_SFLOAT);
     StoreRow(device, plane, VK_FORMAT_D32_SFLOAT, 2);
@@ -1636,8 +1646,9 @@ void FailedFlushOutsideRangeCase(AgcDriver::VulkanDevice& device, std::uint8_t* 
     flushRaceSelected = false;
     flushRaceReaderWaiting = false;
     flushRaceFlusherDone = false;
-    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(&HoldFlushRaceSelection);
-    AgcDriver::Graphics::StorageTexture::SetFlushWaitHookForTest(&HoldFlushRaceWait);
+    flushRaceContended = false;
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(blocked ? &HoldFlushRaceSelectionUntilContended : &HoldFlushRaceSelection);
+    AgcDriver::Graphics::StorageTexture::SetFlushWaitHookForTest(blocked ? &SignalFlushRaceReaderWaiting : &HoldFlushRaceWait);
     AgcDriver::Graphics::StorageTexture::SetFlushFailureForTest(true);
     bool flushThrew = false;
     bool readerStarted = false;
@@ -1673,6 +1684,7 @@ void FailedFlushOutsideRangeCase(AgcDriver::VulkanDevice& device, std::uint8_t* 
     if (!flushThrew || AgcDriver::Graphics::StorageTexture::TakeFlushFailureForTest() == 0) failures.push_back(what + ": the injected failure was not reached");
     else if (!readerStarted) failures.push_back(what + ": the failing flush did not select the image");
     else if (!flushRaceReaderWaiting) failures.push_back(what + ": the flush of layer 1 did not find the image flushing");
+    else if (blocked && !flushRaceContended) failures.push_back(what + ": the flush of layer 1 did not wait on the GPU mutex");
     else if (readerThrew) failures.push_back(what + ": the flush of layer 1 threw");
     else if (readerStored) failures.push_back(what + ": the flush of layer 1 reported a store although nothing was stored");
     AgcDriver::Graphics::StorageTexture::FlushPending(Address(plane), 2u * PlaneBytes, nullptr, "test");
@@ -1688,24 +1700,47 @@ void FailAllocationsWhileStoring() {
 #endif
 }
 
-void PartialFlushFailureWaiterCase(AgcDriver::VulkanDevice& device, std::uint8_t* first, const std::uint8_t* reference) {
-    const std::string what = "two pending R32F storage rows whose flush failed from its n-th allocation on while a flush of the first row on another thread waited for it";
+void StopAllocationFailuresAfterStores() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    if (flushRaceRole == 1) StopAllocationFailures_nid_no_patch();
+#endif
+}
+
+void PartialFlushFailureWaiterCase(AgcDriver::VulkanDevice& device, std::uint8_t* first, const std::uint8_t* reference, bool layered) {
+    const std::string what = layered ? "a pending two-layer R32F storage image whose write-back failed from its n-th allocation on while a flush of layer 0 on another thread waited for it" : "two pending R32F storage rows whose flush failed from its n-th allocation on while a flush of the first row on another thread waited for it";
 #ifdef APS5_AGC_ALLOCATION_COUNT
     auto* second = first + PlaneBytes;
     std::size_t partial = 0;
+    std::size_t lost = 0;
+    const auto retiles = AgcDriver::Graphics::StorageTexture::SlabRetiles();
+    std::vector<std::uint8_t> stored(reference, reference + PlaneBytes);
+    stored.insert(stored.end(), reference, reference + PlaneBytes);
+    if (layered) {
+        Fill(first, VK_FORMAT_D32_SFLOAT);
+        Fill(second, VK_FORMAT_D32_SFLOAT);
+        StoreRow(device, first, VK_FORMAT_D32_SFLOAT, 2);
+        AgcDriver::Graphics::StorageTexture::FlushPending(Address(first), 2u * PlaneBytes, nullptr, "test");
+        device.WaitIdle();
+        stored.assign(first, first + 2u * PlaneBytes);
+    }
     for (partialFailAfter = 0;; ++partialFailAfter) {
         Require(partialFailAfter < 4096u, what + ": the allocation sweep did not end");
         const auto at = what + ", failing from allocation " + std::to_string(partialFailAfter);
         Fill(first, VK_FORMAT_D32_SFLOAT);
-        StoreRow(device, first, VK_FORMAT_D32_SFLOAT, 1);
         Fill(second, VK_FORMAT_D32_SFLOAT);
-        StoreRow(device, second, VK_FORMAT_D32_SFLOAT, 1);
+        if (layered) {
+            StoreRow(device, first, VK_FORMAT_D32_SFLOAT, 2);
+        } else {
+            StoreRow(device, first, VK_FORMAT_D32_SFLOAT, 1);
+            StoreRow(device, second, VK_FORMAT_D32_SFLOAT, 1);
+        }
         flushRaceSelected = false;
         flushRaceReaderWaiting = false;
         flushRaceFlusherDone = false;
         AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(&HoldFlushRaceSelection);
         AgcDriver::Graphics::StorageTexture::SetFlushWaitHookForTest(&HoldFlushRaceWait);
         AgcDriver::Graphics::StorageTexture::SetFlushingHookForTest(&FailAllocationsWhileStoring);
+        AgcDriver::Graphics::StorageTexture::SetFlushStoredHookForTest(layered ? &StopAllocationFailuresAfterStores : nullptr);
         bool flushThrew = false;
         bool readerStarted = false;
         bool readerStored = false;
@@ -1737,29 +1772,38 @@ void PartialFlushFailureWaiterCase(AgcDriver::VulkanDevice& device, std::uint8_t
         });
         flusher.join();
         reader.join();
+        AgcDriver::Graphics::StorageTexture::SetFlushStoredHookForTest(nullptr);
         AgcDriver::Graphics::StorageTexture::SetFlushingHookForTest(nullptr);
         AgcDriver::Graphics::StorageTexture::SetFlushWaitHookForTest(nullptr);
         AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(nullptr);
-        const bool firstPending = AgcDriver::Graphics::StorageTexture::FindPending(Address(first), PlaneBytes) != nullptr;
+        AgcDriver::Graphics::StorageTexture::AccessClassification classified{};
+        AgcDriver::Graphics::StorageTexture::ClassifyAccess(Address(first), PlaneBytes, classified);
+        const bool firstPending = classified.images != 0;
+        AgcDriver::Graphics::StorageTexture::FlushPending(Address(first), 2u * PlaneBytes, nullptr, "test");
+        device.WaitIdle();
+        const bool firstLanded = std::memcmp(first, stored.data(), PlaneBytes) == 0;
         bool failed = true;
         if (!readerStarted) failures.push_back(at + ": the flush did not select the rows");
         else if (readerThrew) failures.push_back(at + ": the flush of the first row threw");
         else if (firstPending) failures.push_back(at + ": the flush of the first row returned with it still pending");
-        else if (!readerStored) failures.push_back(at + ": the flush of the first row reported no store although the row was stored");
+        else if (!readerStored && firstLanded) failures.push_back(at + ": the flush of the first row reported no store although the row was stored");
+        else if (readerStored && !firstLanded) failures.push_back(at + ": the flush of the first row reported a store whose row never reached guest memory");
         else failed = false;
         if (firstOnly) ++partial;
-        AgcDriver::Graphics::StorageTexture::FlushPending(Address(first), 2u * PlaneBytes, nullptr, "test");
-        device.WaitIdle();
+        if (!firstPending && !firstLanded) ++lost;
         if (failed || !flushThrew) break;
     }
-    if (partial == 0) failures.push_back(what + ": no failed allocation stored the first row and left the second pending");
-    RequireStoredRow(first, reference, what + ", first row");
-    RequireStoredRow(second, reference, what + ", second row");
-    std::printf("%s: %zu failures stored the first row alone, each reported as stored by the waiting flush\n", what.c_str(), partial);
+    const auto retiled = AgcDriver::Graphics::StorageTexture::SlabRetiles() - retiles;
+    if (!layered && partial == 0) failures.push_back(what + ": no failed allocation stored the first row and left the second pending");
+    if (layered && retiled == 0) skipped.push_back(what + ": no window was retiled into a unit-shadow slab, so no failure fell between the retile and the marking of the shadow");
+    if (std::memcmp(first, stored.data(), PlaneBytes) != 0) failures.push_back(what + ": guest memory does not hold the first row the storage image stored");
+    if (std::memcmp(second, stored.data() + PlaneBytes, PlaneBytes) != 0) failures.push_back(what + ": guest memory does not hold the second row the storage image stored");
+    std::printf("%s: %zu failures stored the first row alone, each reported as stored by the waiting flush; %zu lost the row and were not reported; %llu windows retiled into unit-shadow slabs\n", what.c_str(), partial, lost, static_cast<unsigned long long>(retiled));
 #else
     static_cast<void>(device);
     static_cast<void>(first);
     static_cast<void>(reference);
+    static_cast<void>(layered);
     skipped.push_back(what + ": the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds");
 #endif
 }
@@ -2962,8 +3006,10 @@ int main(int argc, char** argv) {
                 FlushBeforeWaitCase(*device, block.Plane(91), block.Plane(3), false, true);
                 FlushBeforeWaitCase(*device, block.Plane(93), block.Plane(3), true, true);
                 FlushBeforeWaitCase(*device, block.Plane(80), block.Plane(3), false, false);
-                FailedFlushOutsideRangeCase(*device, block.Plane(48));
-                PartialFlushFailureWaiterCase(*device, block.Plane(53), block.Plane(3));
+                FailedFlushOutsideRangeCase(*device, block.Plane(48), false);
+                FailedFlushOutsideRangeCase(*device, block.Plane(84), true);
+                PartialFlushFailureWaiterCase(*device, block.Plane(53), block.Plane(3), false);
+                PartialFlushFailureWaiterCase(*device, block.Plane(50), block.Plane(3), true);
                 FailedFlushBesideCase(*device, block.Plane(94), block.Plane(3), false);
                 FailedFlushBesideCase(*device, block.Plane(96), block.Plane(3), true);
                 FailedFlushReselectedCase(*device, block.Plane(92), block.Plane(3));

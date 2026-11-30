@@ -361,7 +361,7 @@ public:
     static bool FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except = nullptr, const char* reason = "memory access", PublishScope scope = PublishScope::Whole, bool* published = nullptr, bool waited = false, VkDevice device = VK_NULL_HANDLE);
     static void FlushAllPending(const char* reason, VkDevice device = VK_NULL_HANDLE);
     static bool FlushAllPendingUntil(const char* reason, const std::function<bool()>& stop, VkDevice device = VK_NULL_HANDLE);
-    static bool WaitForFlushing(std::uint64_t address, std::size_t bytes, const StorageTexture* except = nullptr);
+    static bool WaitForFlushing(std::uint64_t address, std::size_t bytes, const StorageTexture* except = nullptr, bool* stored = nullptr);
     static void InstallUnwatchHook();
     static void SaveBeforeUnwatch(std::uint64_t address, std::size_t bytes);
     static bool UnwatchHookLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
@@ -370,6 +370,7 @@ public:
     static void SetFlushWaitHookForTest(void (*hook)());
     static void SetPendingAgainCheckHookForTest(void (*hook)());
     static void SetFlushingHookForTest(void (*hook)());
+    static void SetFlushStoredHookForTest(void (*hook)());
     static void SetPendingHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
     static constexpr std::uint64_t SmallStoreBytes = 64 * 1024;
     static constexpr std::uint64_t OccasionalStoreBytes = 1024 * 1024;
@@ -705,13 +706,13 @@ private:
     // units asked for in pieces too often are all stored at once for a while (the hysteresis:
     // APS5_BLOCK_WRITEBACK_PIECES within APS5_BLOCK_WRITEBACK_FRAMES presents, defaults 4 and 8;
     // APS5_BLOCK_WRITEBACK_EACH=1 stores the touched units only).
-    void writeBack(std::uint64_t address, std::size_t bytes);
-    void writeBackLayers(const std::vector<bool>& layers);
+    void writeBack(std::uint64_t address, std::size_t bytes, bool* landed = nullptr);
+    void writeBackLayers(const std::vector<bool>& layers, bool* landed = nullptr);
     void noteGpuWrite(std::uint32_t first, std::uint32_t count);
     void keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer);
     void releaseReadTraps(bool sharingPages);
     void storeTrappedOverlaps(const char* reason);
-    void storeLayers(const std::vector<bool>& layers);
+    void storeLayers(const std::vector<bool>& layers, bool* landed = nullptr);
     bool unchangedSinceBaseline(std::uint64_t from, std::uint64_t to) const;
     bool cpuLeftUnchanged(std::uint32_t layer, std::uint64_t from, std::uint64_t to, bool edge) const;
     void saveBeforeUnwatch(std::uint64_t address, std::size_t bytes);
