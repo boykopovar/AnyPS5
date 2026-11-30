@@ -115,9 +115,16 @@ void APS5_VABI _ZN6webrtc10VideoFrameC1ERKNS_13scoped_refptrINS_16VideoFrameBuff
     hostFrame.packetInfos = nullptr;
     reinterpret_cast<unsigned char*>(hostFrame.processingTime)[0] = 0;
     hostFrame.hasProcessingTime = false;
-    ErrnoGuard guard;
-    if (!GuestPtr<WebRtcVideoFrame>(frame).CopyOut(hostFrame))
+    bool copied = false;
+    {
+        ErrnoGuard guard;
+        copied = GuestPtr<WebRtcVideoFrame>(frame).CopyOut(hostFrame);
+    }
+    if (!copied) {
+        if (frameBuffer)
+            CallBuffer(frameBuffer, ReleaseSlot, "VideoFrame constructor requires a buffer with Release");
         throw std::invalid_argument("VideoFrame constructor requires a writable frame");
+    }
 }
 
 void APS5_VABI _ZN6webrtc10VideoFrameD1Ev_nid_postfix(WebRtcVideoFrame* frame) {
