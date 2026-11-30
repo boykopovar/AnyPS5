@@ -1721,6 +1721,10 @@ void PartialFlushFailureWaiterCase(AgcDriver::VulkanDevice& device, std::uint8_t
     const std::string what = layered ? "a pending two-layer R32F storage image whose write-back failed from its n-th allocation on while a flush of layer 0 on another thread waited for it" : "two pending R32F storage rows whose flush failed from its n-th allocation on while a flush of the first row on another thread waited for it";
 #ifdef APS5_AGC_ALLOCATION_COUNT
     auto* second = first + PlaneBytes;
+    const std::span<const std::uint32_t> rowCode = layered ? std::span<const std::uint32_t>(StoreRowLayerCode) : std::span<const std::uint32_t>(StoreRowCode);
+    const auto firstRow = CompileStore(device, StorageView(Address(first), Format32Float, layered ? 2u : 1u), rowCode);
+    std::optional<ShaderRecompiler::RecompileResult> secondRow;
+    if (!layered) secondRow = CompileStore(device, StorageView(Address(second), Format32Float, 1), rowCode);
     std::size_t partial = 0;
     const auto retiles = AgcDriver::Graphics::StorageTexture::SlabRetiles();
     std::vector<std::uint8_t> stored(reference, reference + PlaneBytes);
@@ -1728,7 +1732,7 @@ void PartialFlushFailureWaiterCase(AgcDriver::VulkanDevice& device, std::uint8_t
     if (layered) {
         Fill(first, VK_FORMAT_D32_SFLOAT);
         Fill(second, VK_FORMAT_D32_SFLOAT);
-        StoreRow(device, first, VK_FORMAT_D32_SFLOAT, 2);
+        RunStore(device, firstRow, rowCode);
         AgcDriver::Graphics::StorageTexture::FlushPending(Address(first), 2u * PlaneBytes, nullptr, "test");
         device.WaitIdle();
         stored.assign(first, first + 2u * PlaneBytes);
@@ -1738,12 +1742,8 @@ void PartialFlushFailureWaiterCase(AgcDriver::VulkanDevice& device, std::uint8_t
         const auto at = what + ", failing from allocation " + std::to_string(partialFailAfter);
         Fill(first, VK_FORMAT_D32_SFLOAT);
         Fill(second, VK_FORMAT_D32_SFLOAT);
-        if (layered) {
-            StoreRow(device, first, VK_FORMAT_D32_SFLOAT, 2);
-        } else {
-            StoreRow(device, first, VK_FORMAT_D32_SFLOAT, 1);
-            StoreRow(device, second, VK_FORMAT_D32_SFLOAT, 1);
-        }
+        RunStore(device, firstRow, rowCode);
+        if (secondRow) RunStore(device, *secondRow, rowCode);
         flushRaceSelected = false;
         flushRaceReaderWaiting = false;
         flushRaceFlusherDone = false;
