@@ -3572,6 +3572,7 @@ struct ResolverConnectionState {
     std::int32_t socketType{};
     std::atomic<bool> aborted{false};
     std::mutex mutex;
+    std::condition_variable cv;
     std::int32_t activeSocket{-1};
 };
 
@@ -3601,6 +3602,7 @@ int APS5_VABI sceNetResolverConnectAbort(NetResolverConnection* connection, std:
         state->aborted.store(true);
         activeSock = std::exchange(state->activeSocket, -1);
     }
+    state->cv.notify_all();
     if (activeSock >= 0) sceNetSocketClose(activeSock);
     return 0;
 }
@@ -3655,12 +3657,57 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
     if (hostStr.empty()) return fail(NET_EINVAL);
     state->aborted.store(false);
     initialize_sockets();
-    struct addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = (state->socketType == NET_SOCK_DGRAM || state->socketType == NET_SOCK_DGRAM_P2P) ? SOCK_DGRAM : SOCK_STREAM;
-    struct addrinfo* resList = nullptr;
+    struct ResolveResult {
+        std::mutex mutex;
+        bool done{false};
+        int gaiRc{-1};
+        struct addrinfo* resList{nullptr};
+        bool abandoned{false};
+    };
+    auto resolveRes = std::make_shared<ResolveResult>();
+    int sockType = state->socketType;
     std::string portStr = std::to_string(port);
-    if (getaddrinfo(hostStr.c_str(), portStr.c_str(), &hints, &resList) != 0 || resList == nullptr) {
+    std::thread([resolveRes, hostStr, portStr, sockType, state]() {
+        struct addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = (sockType == NET_SOCK_DGRAM || sockType == NET_SOCK_DGRAM_P2P) ? SOCK_DGRAM : SOCK_STREAM;
+        struct addrinfo* list = nullptr;
+        int rc = getaddrinfo(hostStr.c_str(), portStr.c_str(), &hints, &list);
+        bool freeNow = false;
+        {
+            std::lock_guard lk(resolveRes->mutex);
+            if (resolveRes->abandoned) {
+                freeNow = true;
+            } else {
+                resolveRes->gaiRc = rc;
+                resolveRes->resList = list;
+                resolveRes->done = true;
+            }
+        }
+        if (freeNow && list != nullptr) freeaddrinfo(list);
+        state->cv.notify_all();
+    }).detach();
+    {
+        std::unique_lock lk(state->mutex);
+        state->cv.wait(lk, [&]() {
+            if (state->aborted.load()) return true;
+            std::lock_guard rlk(resolveRes->mutex);
+            return resolveRes->done;
+        });
+    }
+    if (state->aborted.load()) {
+        struct addrinfo* listToFree = nullptr;
+        {
+            std::lock_guard rlk(resolveRes->mutex);
+            resolveRes->abandoned = true;
+            listToFree = std::exchange(resolveRes->resList, nullptr);
+        }
+        if (listToFree != nullptr) freeaddrinfo(listToFree);
+        return fail(NET_EINTR);
+    }
+    struct addrinfo* resList = resolveRes->resList;
+    if (resolveRes->gaiRc != 0 || resList == nullptr) {
+        if (resList != nullptr) freeaddrinfo(resList);
         return fail(NET_ENOENT);
     }
     std::vector<struct addrinfo*> ordered;
