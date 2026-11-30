@@ -12,6 +12,7 @@
 #include <bit>
 #include <map>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -211,17 +212,21 @@ void APS5_VABI FcDefaultSubstitute(FcPattern* pattern) {
     double size = number("size", 12.0);
     const double scale = number("scale", 1.0);
     const double dpi = number("dpi", 75.0);
+    const auto require = [&](const char* object, double number) {
+        if (!FcPatternAddDouble(pattern, object, number))
+            throw std::runtime_error(std::string("FcDefaultSubstitute: cannot add ") + object);
+    };
     if (FcPatternGet_nid_postfix(pattern, "pixelsize", 0, &value) != FcResultMatch) {
         FcPatternDel_nid_postfix(pattern, "scale");
-        FcPatternAddDouble(pattern, "scale", scale);
+        require("scale", scale);
         FcPatternDel_nid_postfix(pattern, "dpi");
-        FcPatternAddDouble(pattern, "dpi", dpi);
-        FcPatternAddDouble(pattern, "pixelsize", size * scale * (dpi / 72.0));
+        require("dpi", dpi);
+        require("pixelsize", size * scale * (dpi / 72.0));
     } else {
         size = number("pixelsize", 0.0) / dpi * 72.0 / scale;
     }
     FcPatternDel_nid_postfix(pattern, "size");
-    FcPatternAddDouble(pattern, "size", size);
+    require("size", size);
     if (absent("fontversion")) FcPatternAddInteger_nid_postfix(pattern, "fontversion", 0x7fffffff);
     if (absent("hintstyle")) FcPatternAddInteger_nid_postfix(pattern, "hintstyle", 3);
     if (absent("namelang")) FcPatternAddString(pattern, "namelang", reinterpret_cast<const FcChar8*>("en"));
