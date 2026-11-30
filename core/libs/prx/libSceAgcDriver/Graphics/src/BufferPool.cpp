@@ -77,6 +77,26 @@ VkDeviceMemory BufferPool::AllocateMemory(const VkMemoryAllocateInfo& allocation
 VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& allocation, const char* operation, std::optional<std::uint32_t> hostType, std::uint32_t* allocatedType, bool newImage, const std::function<bool(std::uint32_t)>& reuse) {
     if (allocatedType != nullptr) *allocatedType = allocation.memoryTypeIndex;
     VkDeviceMemory memory = VK_NULL_HANDLE;
+    // APS5_DEVICE_BUDGET_MIB: keep the device heap under a configured budget by reclaiming caches *before* the driver
+    // budget is exhausted. The failure-time reclaim only runs once vkAllocateMemory has already failed; this starts
+    // eviction earlier so the working set has room to stream (modern budgeted-eviction behaviour).
+    static const std::uint64_t configuredBudgetMib = []() {
+        const char* value = std::getenv("APS5_DEVICE_BUDGET_MIB");
+        return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
+    }();
+    if (configuredBudgetMib != 0 && cacheReclaim != nullptr && memoryProperties2 != nullptr && physical != VK_NULL_HANDLE &&
+        (memoryProperties.memoryTypes[allocation.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
+        memoryProperties2(physical, &properties);
+        const auto heap = memoryProperties.memoryTypes[allocation.memoryTypeIndex].heapIndex;
+        const auto usedMib = reported.heapUsage[heap] >> 20u;
+        const auto wantMib = allocation.allocationSize >> 20u;
+        if (usedMib + wantMib + 1 > configuredBudgetMib) {
+            const auto released = cacheReclaim(ReclaimTarget(allocation.allocationSize), newImage);
+            if (released != 0) trim();
+        }
+    }
     auto result = allocateMemory(device, &allocation, nullptr, &memory);
     const auto initialResult = result;
     unsigned attempts = 1;
@@ -922,7 +942,17 @@ std::shared_ptr<BufferPool> GetBufferPool(const Context& context) {
 }
 
 VkDeviceMemory AllocateImageMemory(const Context& context, const VkMemoryAllocateInfo& allocation, std::uint32_t mask, const char* operation, std::uint32_t* allocatedType, bool newImage) {
-    return GetBufferPool(context)->TakeImageMemory(allocation, operation, context.RefusedDeviceMemoryFallback(mask, allocation.memoryTypeIndex), allocatedType, newImage);
+    // APS5_PREFER_HOST_TEXTURES: place images in host-visible memory from the start instead of filling the device
+    // heap. The guest renderer then samples them over the bus; slow, but the device heap stays below the ceiling that
+    // stops the world stream. The device type stays as the allocator's fallback.
+    static const bool preferHost = std::getenv("APS5_PREFER_HOST_TEXTURES") != nullptr;
+    const auto fallback = context.RefusedDeviceMemoryFallback(mask, allocation.memoryTypeIndex);
+    if (preferHost && fallback.has_value()) {
+        auto host = allocation;
+        host.memoryTypeIndex = *fallback;
+        return GetBufferPool(context)->TakeImageMemory(host, operation, std::optional<std::uint32_t>(allocation.memoryTypeIndex), allocatedType, newImage);
+    }
+    return GetBufferPool(context)->TakeImageMemory(allocation, operation, fallback, allocatedType, newImage);
 }
 
 void ReleaseImageMemory(const Context& context, VkDeviceMemory memory, VkDeviceSize bytes, std::uint32_t memoryType) noexcept {
