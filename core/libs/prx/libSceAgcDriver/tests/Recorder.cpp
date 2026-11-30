@@ -809,7 +809,17 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL submitReturnProc(VkDevice device, const
 
 bool asyncTimelineReturnTests() {
     Require(AgcDriver::Graphics::QueueSubmitter::Enabled(), "async timeline return test requires the queue submitter");
-    Device device(false, true);
+    std::unique_ptr<Device> created;
+    try {
+        created = std::make_unique<Device>(false, true);
+    } catch (const TestConfigurationError&) {
+        throw;
+    } catch (const std::exception& error) {
+        if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
+        std::cout << "skipped, no usable Vulkan device: " << error.what() << '\n';
+        return false;
+    }
+    Device& device = *created;
     if (!device.TimelineEnabled()) {
         std::puts("async timeline return test skipped: timeline semaphores are unavailable");
         return false;
