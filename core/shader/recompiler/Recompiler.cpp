@@ -2398,26 +2398,26 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     {
         std::unique_lock lock(source.mutex, std::defer_lock);
         if (!acquire(lock)) return nullptr;
+        std::shared_ptr<const RecompileResult> hit;
         if (source.lastPatched != nullptr && source.lastPatchedVariant == variantId && source.lastPatchedHash == hash) {
             source.lastPatchedUsed = nextMemoUse();
-            counters.hits.fetch_add(1, std::memory_order_relaxed);
-            if (memoHit != nullptr) *memoHit = true;
-            auto hit = source.lastPatched;
-            lock.unlock();
-            if (const auto budget = resultMemoBudget(); !memoOnly && budget != 0 && counters.budgetedBytes() > budget) trimResultMemo(budget);
-            reportResultMemo();
-            return hit;
-        }
-        if (auto* set = memoSet(source.memo, index)) {
+            hit = source.lastPatched;
+        } else if (auto* set = memoSet(source.memo, index)) {
             for (std::size_t way = 0; way < ResultMemoWays; ++way) {
                 auto& entry = set[way];
                 if (entry.result == nullptr || entry.variantId != variantId || entry.hash != hash) continue;
                 entry.used = nextMemoUse();
-                counters.hits.fetch_add(1, std::memory_order_relaxed);
-                if (memoHit != nullptr) *memoHit = true;
-                reportResultMemo();
-                return entry.result;
+                hit = entry.result;
+                break;
             }
+        }
+        if (hit != nullptr) {
+            counters.hits.fetch_add(1, std::memory_order_relaxed);
+            if (memoHit != nullptr) *memoHit = true;
+            lock.unlock();
+            if (const auto budget = resultMemoBudget(); !memoOnly && budget != 0 && counters.budgetedBytes() > budget) trimResultMemo(budget);
+            reportResultMemo();
+            return hit;
         }
     }
     const bool masking = MaskedResultMemo();
