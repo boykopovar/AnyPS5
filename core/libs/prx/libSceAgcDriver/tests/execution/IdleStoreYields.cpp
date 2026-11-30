@@ -36,6 +36,7 @@ alignas(4) std::atomic<std::uint32_t> flushReadHold{0};
 alignas(4) std::atomic<std::uint32_t> finderHold{0};
 alignas(4) std::atomic<std::uint32_t> evictionFinderHold{0};
 alignas(4) std::atomic<std::uint32_t> unrelatedFlushHold{0};
+alignas(4) std::atomic<std::uint32_t> exceptedFlushHold{0};
 alignas(4) std::atomic<std::uint32_t> listedReadHold{0};
 alignas(4) std::atomic<std::uint32_t> clearReadHold{0};
 alignas(4) std::atomic<std::uint32_t> pretestReadHold{0};
@@ -390,15 +391,16 @@ void FinderSeesImageBehindBlockedEviction() {
     Require(image != nullptr, "the image has no pending results");
     auto& mutex = AgcDriver::GuestMemory::GpuMutex();
     std::atomic<bool> evictorBlocked{false};
-    std::thread evictor;
+    std::jthread evictor;
     bool blocked = false;
     bool found = false;
     bool stored = false;
     {
         std::lock_guard gpuLock(mutex);
         hold.Release();
+        Require(Pending(begin, end), "the image has no pending results");
         AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteBlocked);
-        evictor = std::thread([&] {
+        evictor = std::jthread([&] {
             blockedFlag = &evictorBlocked;
             image->Flush("idle yield fixture");
         });
@@ -419,11 +421,13 @@ void FinderSeesImageBehindBlockedEviction() {
 struct UnrelatedFlush {
     std::uint64_t begin = 0;
     std::uint64_t end = 0;
+    const AgcDriver::Graphics::StorageTexture* except = nullptr;
     std::atomic<bool> started{false};
+    std::atomic<bool> rendezvousTimedOut{false};
     std::atomic<bool> blocked{false};
     std::atomic<bool> done{false};
     std::atomic<bool> stored{false};
-    std::thread thread;
+    std::jthread thread;
 };
 
 UnrelatedFlush* unrelatedFlush = nullptr;
@@ -431,12 +435,12 @@ UnrelatedFlush* unrelatedFlush = nullptr;
 void FlushUnrelatedRangeWhileFlushing(std::uint64_t, std::size_t) {
     auto& other = *unrelatedFlush;
     if (other.started.exchange(true, std::memory_order_acq_rel)) return;
-    other.thread = std::thread([&other] {
+    other.thread = std::jthread([&other] {
         blockedFlag = &other.blocked;
-        other.stored.store(AgcDriver::Graphics::StorageTexture::FlushPending(other.begin, static_cast<std::size_t>(other.end - other.begin), nullptr, "idle yield fixture"), std::memory_order_release);
+        other.stored.store(AgcDriver::Graphics::StorageTexture::FlushPending(other.begin, static_cast<std::size_t>(other.end - other.begin), other.except, "idle yield fixture"), std::memory_order_release);
         other.done.store(true, std::memory_order_release);
     });
-    static_cast<void>(WaitFor([&] { return other.blocked.load(std::memory_order_acquire) || other.done.load(std::memory_order_acquire); }, std::chrono::seconds(10)));
+    if (!WaitFor([&] { return other.blocked.load(std::memory_order_acquire) || other.done.load(std::memory_order_acquire); }, std::chrono::seconds(10))) other.rendezvousTimedOut.store(true, std::memory_order_release);
 }
 
 void UnrelatedFlushSkipsStoreInFlight() {
@@ -466,9 +470,43 @@ void UnrelatedFlushSkipsStoreInFlight() {
     other.thread.join();
     AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
     unrelatedFlush = nullptr;
+    Require(!other.rendezvousTimedOut.load(std::memory_order_acquire), "a flush of a range no image overlaps neither finished nor blocked on the GPU mutex");
     Require(!other.blocked.load(std::memory_order_acquire), "a flush of a range no image overlaps waited on the GPU mutex behind an unrelated store in flight");
     Require(other.done.load(std::memory_order_acquire) && !other.stored.load(std::memory_order_acquire), "a flush of a range no image overlaps stored something");
     Require(!Pending(begin, end) && Contains(begin, end), "the image stored beside the unrelated flush never reached guest memory");
+}
+
+void ExceptedFlushWaitsForStoreInFlight() {
+    Surface surface(256, 256);
+    Registered registered({&surface});
+    std::vector<std::uint32_t> words;
+    AppendStore(words, surface, StoreRowZeroCode);
+    QueueHold hold(exceptedFlushHold);
+    SubmitAndWaitHeld(words, hold);
+    const auto begin = surface.Address();
+    const auto end = begin + surface.bytes;
+    const auto image = AgcDriver::Graphics::StorageTexture::FindPending(begin, surface.bytes);
+    Require(image != nullptr, "the image has no pending results");
+    UnrelatedFlush other;
+    other.begin = begin;
+    other.end = end;
+    other.except = image.get();
+    unrelatedFlush = &other;
+    {
+        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        hold.Release();
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteBlocked);
+        AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(&FlushUnrelatedRangeWhileFlushing);
+        static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "idle yield fixture"));
+        AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(nullptr);
+    }
+    Require(other.started.load(std::memory_order_acquire), "the store of the image never reached its write-back");
+    other.thread.join();
+    AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
+    unrelatedFlush = nullptr;
+    Require(!other.rendezvousTimedOut.load(std::memory_order_acquire), "a flush that excepts the image being stored neither finished nor blocked on the GPU mutex");
+    Require(other.blocked.load(std::memory_order_acquire), "a flush that excepts an image did not wait for another thread's store of that image");
+    Require(!Pending(begin, end) && Contains(begin, end), "the image stored beside the excepting flush never reached guest memory");
 }
 
 struct LateReader {
@@ -764,6 +802,7 @@ int main() {
         FinderSeesImageBehindBlockedFlush();
         FinderSeesImageBehindBlockedEviction();
         UnrelatedFlushSkipsStoreInFlight();
+        ExceptedFlushWaitsForStoreInFlight();
         ReadAsPieceStoreEndsStoresRest(false, listedReadHold);
         ReadAsPieceStoreEndsStoresRest(true, clearReadHold);
         FlushAfterPretestStoresRest();
