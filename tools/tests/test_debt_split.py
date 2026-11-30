@@ -175,6 +175,17 @@ class DebtSplitTests(unittest.TestCase):
             expected,
         )
 
+    def test_relink_keeps_link_titles(self):
+        source = "docs/dev/TechnicalDebt.md"
+        destination = "docs/dev/debt/example.md"
+
+        for title in ('"t"', "'t'", "(t)"):
+            with self.subTest(title=title):
+                self.assertEqual(
+                    debt_split.relink(f"[a](../../core/x.cpp {title})", source, destination),
+                    f"[a](../../../core/x.cpp {title})",
+                )
+
 
     def test_split_preserves_root_relative_links(self):
         targets = ("/AnyPS5/guide.html#usage", "/images/example.png", "/")
