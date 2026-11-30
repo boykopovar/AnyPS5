@@ -209,8 +209,17 @@ constexpr int NotReached = 65;
 int RunColdRewatch(std::size_t failAfter) {
     std::wstring executable(32768, L'\0');
     executable.resize(GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size())));
-    const std::wstring command = L"\"\"" + executable + L"\" rewatch-cold " + std::to_wstring(failAfter) + L"\"";
-    return _wsystem(command.c_str());
+    std::wstring command = L"\"" + executable + L"\" rewatch-cold " + std::to_wstring(failAfter);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process)) return -1;
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD status = 1;
+    if (!GetExitCodeProcess(process.hProcess, &status)) status = 1;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return static_cast<int>(status);
 }
 
 int FirstPollRewatchSweep() {
