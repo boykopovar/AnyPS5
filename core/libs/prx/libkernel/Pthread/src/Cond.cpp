@@ -154,10 +154,10 @@ template <class TLock>
 std::pair<bool, CondWake> WaitRegistered(std::shared_ptr<TimedWait::Condition>& condition, TLock& lock,
                                          std::optional<std::uint64_t> deadlineNanos) {
     const auto registered = AddWaiter(condition.get());
+    lock.unlock();
     std::unique_lock waiterLock(WaiterMutex());
     if (ThreadCancel::Enabled())
         ThreadCancel::BeginWait(&registered.waiter->condition);
-    lock.unlock();
     const auto ready = [&] {
         return registered.waiter->signaled.load(std::memory_order_acquire) || ThreadCancel::Requested();
     };
