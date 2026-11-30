@@ -2244,6 +2244,13 @@ PendingWrites& Pending() {
     return pending;
 }
 
+void PublishFlushingChange(PendingWrites& pending) {
+    pending.textures.FlushingChanged();
+    ++pending.flushingChanges;
+    pending.flushingCount.store(pending.flushing.size(), std::memory_order_release);
+    StorageTexture::BumpPendingSerial();
+}
+
 DrawnPending drawnPending() {
     DrawnPending result;
     auto& pending = Pending();
@@ -5594,8 +5601,18 @@ void StorageTexture::Flush(const char* reason) {
         if (!dirty) return;
         dirty = false;
         pending.textures.remove(this);
-        BumpPendingSerial();
+        pending.flushing.push_back(this);
+        PublishFlushingChange(pending);
     }
+    struct Unregister {
+        StorageTexture* texture;
+        ~Unregister() {
+            auto& pending = Pending();
+            std::lock_guard lock(pending.mutex);
+            std::erase(pending.flushing, texture);
+            PublishFlushingChange(pending);
+        }
+    } unregister{this};
     if (const auto hook = flushingRangeHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     std::lock_guard gpu(GuestMemory::GpuMutex());
     const auto previous = std::exchange(flushReason, reason);
@@ -5801,12 +5818,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
 #endif
         // Still pending for the adjacency rule of writeBack until each one is stored.
         for (const auto& texture : flush) pending.flushing.push_back(texture.get());
-        ++pending.flushingChanges;
-        pending.flushingCount.store(pending.flushing.size(), std::memory_order_release);
-        if (!flush.empty()) {
-            pending.textures.FlushingChanged();
-            BumpPendingSerial();
-        }
+        if (!flush.empty()) PublishFlushingChange(pending);
         for (const auto& texture : flush) {
             if (texture->drawnListed) ownNotes.insert(ownNotes.end(), texture->storeNotes.begin(), texture->storeNotes.end());
             ownNotes.insert(ownNotes.end(), texture->flushNotes.begin(), texture->flushNotes.end());
@@ -5833,10 +5845,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             auto& pending = Pending();
             std::lock_guard lock(pending.mutex);
             for (const auto& texture : flush) std::erase(pending.flushing, texture.get());
-            pending.textures.FlushingChanged();
-            ++pending.flushingChanges;
-            pending.flushingCount.store(pending.flushing.size(), std::memory_order_release);
-            BumpPendingSerial();
+            PublishFlushingChange(pending);
         }
     } unregister{flush};
     if (const auto hook = flushSelectedHookForTest.load(std::memory_order_acquire)) hook();
@@ -6950,6 +6959,8 @@ void StorageTexture::ClassifyAccess(std::uint64_t address, std::size_t bytes, Ac
     if (bytes > ClassifyLimit) return;
     out.checked = true;
     GuestMemory::CollectWritesUncached(address, bytes);
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
+    std::lock_guard gpu(GuestMemory::GpuMutex());
     out.allCpuWritten = blocksKept(overlapping, address, bytes);
 }
 
