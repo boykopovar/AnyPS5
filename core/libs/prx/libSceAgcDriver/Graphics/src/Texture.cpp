@@ -8990,14 +8990,22 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
             if (!ranges.empty()) MarkShadowed(*segment.import, ranges, generation);
         }
     };
-    const auto settle = [&](bool memoizedCollect) {
+    const auto markLanded = [&] {
+        if (landed != nullptr && shadowed.empty()) *landed = true;
+    };
+    const auto finishSettle = [&] {
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (layers[layer]) layerPending[layer] = false;
         }
-        if (landed != nullptr && shadowed.empty()) *landed = true;
+        if (landed != nullptr) *landed = true;
+    };
+    const auto settle = [&](bool memoizedCollect) {
         bool advances = false;
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) advances = advances || (layers[layer] && !skippedLayer[layer]);
-        if (!advances && adjacent.empty() && shadowed.empty()) return;
+        if (!advances && adjacent.empty() && shadowed.empty()) {
+            finishSettle();
+            return;
+        }
         const auto now = memoizedCollect ? GuestMemory::CollectWrites(firstStored, static_cast<std::size_t>(lastStored - firstStored)) : GuestMemory::CollectWritesUncached(firstStored, static_cast<std::size_t>(lastStored - firstStored));
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (layers[layer] && !skippedLayer[layer]) {
@@ -9013,7 +9021,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
         refreshGeneration();
         advanceAdjacent(adjacent, now, firstBlock, lastBlock);
         if (!shadowed.empty()) markShadowed(now);
-        if (landed != nullptr) *landed = true;
+        finishSettle();
     };
     if (stores.empty()) {
         // Every selected block was written by the CPU since the layer's generation: nothing to
@@ -9035,6 +9043,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
             if (guestBytes <= SmallStoreBytes) PublishShadow(firstStored, static_cast<std::size_t>(lastStored - firstStored), PublishScope::PartialUnits, PublishReason::Upload);
             // The kept blocks alone pass through the retiler (windows of their slices).
             const auto storedBytes = writeBackWindows(segments, keep, firstStored, lastStored, shadowed, imported, saveUnits.empty() ? nullptr : savedBytes.get());
+            markLanded();
             countStorageWriteBack(storedBytes, true);
             if (profile) Profile().storageGpu += timer.lap();
             forgetStored();
@@ -9050,6 +9059,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
         if (drawn.rect) {
             PublishShadow(stampBegin, static_cast<std::size_t>(stampEnd - stampBegin), PublishScope::PartialUnits, PublishReason::Upload);
             const auto storedBytes = storeDrawnRect(drawn, segments, stores, saveUnits);
+            markLanded();
             countStorageWriteBack(storedBytes, true, true);
             if (profile) Profile().storageGpu += timer.lap();
             forgetStored();
@@ -9205,6 +9215,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
             recorder->NoteStampedWrites(stamped);
             if (drawn.drawn) noteStore(recorder->LastWriteNote(firstStored, static_cast<std::size_t>(lastStored - firstStored)));
         }
+        markLanded();
         countStorageWriteBack(storedBytes, true, drawn.drawn);
         if (profile) Profile().storageGpu += timer.lap();
         // The guest bytes now differ from `original`; other caches of the range see the write.
@@ -9355,6 +9366,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
         GuestMemory::WriteChangedCommitted(from, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length));
         std::memcpy(original.data() + offset, current.data() + offset, length);
     }
+    markLanded();
     // The texels now hold the whole image, so later reads must see them rather than a fast clear
     // (the keys may be host-imported although the texels were not: then a recorded fill, else a CPU store).
     traceKeyStore("cpu write-back", descriptor, guestBytes);

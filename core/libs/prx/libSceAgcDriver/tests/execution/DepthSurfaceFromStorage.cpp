@@ -1711,7 +1711,6 @@ void PartialFlushFailureWaiterCase(AgcDriver::VulkanDevice& device, std::uint8_t
 #ifdef APS5_AGC_ALLOCATION_COUNT
     auto* second = first + PlaneBytes;
     std::size_t partial = 0;
-    std::size_t lost = 0;
     const auto retiles = AgcDriver::Graphics::StorageTexture::SlabRetiles();
     std::vector<std::uint8_t> stored(reference, reference + PlaneBytes);
     stored.insert(stored.end(), reference, reference + PlaneBytes);
@@ -1779,18 +1778,18 @@ void PartialFlushFailureWaiterCase(AgcDriver::VulkanDevice& device, std::uint8_t
         AgcDriver::Graphics::StorageTexture::AccessClassification classified{};
         AgcDriver::Graphics::StorageTexture::ClassifyAccess(Address(first), PlaneBytes, classified);
         const bool firstPending = classified.images != 0;
-        AgcDriver::Graphics::StorageTexture::FlushPending(Address(first), 2u * PlaneBytes, nullptr, "test");
+        AgcDriver::GuestMemory::FlushGpuWrites(Address(first), 2u * PlaneBytes);
         device.WaitIdle();
         const bool firstLanded = std::memcmp(first, stored.data(), PlaneBytes) == 0;
         bool failed = true;
         if (!readerStarted) failures.push_back(at + ": the flush did not select the rows");
         else if (readerThrew) failures.push_back(at + ": the flush of the first row threw");
         else if (firstPending) failures.push_back(at + ": the flush of the first row returned with it still pending");
+        else if (!firstLanded && !readerStored) failures.push_back(at + ": the first row was lost: no longer pending, and a read of guest memory does not see it");
         else if (!readerStored && firstLanded) failures.push_back(at + ": the flush of the first row reported no store although the row was stored");
         else if (readerStored && !firstLanded) failures.push_back(at + ": the flush of the first row reported a store whose row never reached guest memory");
         else failed = false;
         if (firstOnly) ++partial;
-        if (!firstPending && !firstLanded) ++lost;
         if (failed || !flushThrew) break;
     }
     const auto retiled = AgcDriver::Graphics::StorageTexture::SlabRetiles() - retiles;
@@ -1798,7 +1797,7 @@ void PartialFlushFailureWaiterCase(AgcDriver::VulkanDevice& device, std::uint8_t
     if (layered && retiled == 0) skipped.push_back(what + ": no window was retiled into a unit-shadow slab, so no failure fell between the retile and the marking of the shadow");
     if (std::memcmp(first, stored.data(), PlaneBytes) != 0) failures.push_back(what + ": guest memory does not hold the first row the storage image stored");
     if (std::memcmp(second, stored.data() + PlaneBytes, PlaneBytes) != 0) failures.push_back(what + ": guest memory does not hold the second row the storage image stored");
-    std::printf("%s: %zu failures stored the first row alone, each reported as stored by the waiting flush; %zu lost the row and were not reported; %llu windows retiled into unit-shadow slabs\n", what.c_str(), partial, lost, static_cast<unsigned long long>(retiled));
+    std::printf("%s: %zu failures stored the first row alone, each reported as stored by the waiting flush; %llu windows retiled into unit-shadow slabs\n", what.c_str(), partial, static_cast<unsigned long long>(retiled));
 #else
     static_cast<void>(device);
     static_cast<void>(first);
