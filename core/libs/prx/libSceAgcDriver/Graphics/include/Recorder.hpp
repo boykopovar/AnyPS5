@@ -289,6 +289,7 @@ public:
     void KeepHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint64_t generation, std::uint64_t registryGeneration, std::optional<std::uint32_t> highest, std::uint32_t lowest = 0);
     void OnComplete(std::function<void()> action);
     void OnDiscard(std::function<void()> action);
+    void OnCompleteOrDiscard(std::function<void()> complete, std::function<void()> discard);
     void ChangeUndoneOnDiscard(const std::function<void()>& change, std::function<void()> undo);
     void OnWriteComplete(std::uint64_t address, std::size_t bytes, std::function<void()> action);
     void NotePendingWrite(std::uint64_t address, std::size_t bytes);
@@ -829,6 +830,19 @@ private:
         std::vector<std::uint64_t> stampedNotes;
         std::vector<std::int16_t> writeValues;
         std::vector<std::int64_t> writeWords;
+        void AddWrite(std::uint64_t begin, std::uint64_t end, std::uint64_t note, std::int16_t value, std::int64_t word) {
+            const auto room = [](auto& values) {
+                if (values.size() == values.capacity()) values.reserve(values.empty() ? std::size_t{16} : values.size() * 2);
+            };
+            room(writes);
+            room(writeNotes);
+            room(writeValues);
+            room(writeWords);
+            writes.emplace_back(begin, end);
+            writeNotes.push_back(note);
+            writeValues.push_back(value);
+            writeWords.push_back(word);
+        }
         // In-place reads (see NotePendingRead), dying with the batch: a finished batch's reads are done.
         struct Read {
             std::uint64_t begin;

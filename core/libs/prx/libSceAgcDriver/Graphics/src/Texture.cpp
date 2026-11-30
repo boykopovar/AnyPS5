@@ -4833,6 +4833,7 @@ std::uint64_t StorageTexture::writeBackWindows(std::span<const ImportSegment> se
             seedReads.insert(seedReads.end(), padding.importReads.begin(), padding.importReads.end());
             recorder->NoteAccess(Recorder::CommandClass::StorageWriteBack, Recorder::Access{seedReads, imported, std::span(&read, 1), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT});
         }
+        if (!imported.empty()) recorder->NoteStampedWrites(imported);
     } else {
         batch = std::make_unique<CommandBatch>(context);
         commands = batch->Handle();
@@ -4944,9 +4945,6 @@ std::uint64_t StorageTexture::writeBackWindows(std::span<const ImportSegment> se
     } else {
         recorder->EndGpuTiming(timing, storedBytes);
         recorder->MarkCovered(storedAccess);
-        // Only the pieces written into the import are stores a CPU reader must wait for; the
-        // shadowed ones reach it through a publish, which notes its own.
-        if (!imported.empty()) recorder->NoteStampedWrites(imported);
     }
     partialWriteBacks.fetch_add(1, std::memory_order_relaxed);
     partialWriteBackBytes.fetch_add(storedBytes, std::memory_order_relaxed);
@@ -5595,24 +5593,32 @@ std::uint64_t StorageTexture::storeDrawnRect(const DrawnArea& area, std::span<co
         return (row - area.top) * rowBytes + offset - row * mip.pitchBytes - area.left * elementBytes;
     };
     const auto copyBuffer = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
-    for (const auto& segment : segments) {
-        std::vector<VkBufferCopy> copies;
+    std::vector<std::vector<VkBufferCopy>> importCopies(segments.size());
+    for (std::size_t segment = 0; segment < segments.size(); ++segment) {
         for (const auto& [from, to] : stores) {
-            const auto begin = std::max(from, segment.begin);
-            const auto end = std::min(to, segment.end);
-            if (begin < end) copies.push_back({scratchOffset(begin), HostImportOffset(*segment.import, begin), end - begin});
+            const auto begin = std::max(from, segments[segment].begin);
+            const auto end = std::min(to, segments[segment].end);
+            if (begin < end) importCopies[segment].push_back({scratchOffset(begin), HostImportOffset(*segments[segment].import, begin), end - begin});
         }
-        if (!copies.empty()) copyBuffer(commands, scratch->Handle(), segment.import->buffer, static_cast<std::uint32_t>(copies.size()), copies.data());
     }
+    std::vector<VkBufferCopy> saves;
     if (!saveUnits.empty()) {
         if (original.size() != guestBytes) original.resize(static_cast<std::size_t>(guestBytes));
+        for (const auto& [from, to] : stores) saves.push_back({scratchOffset(from), from - descriptor.baseAddress, to - from});
+    }
+    if (recorder != nullptr) {
+        recorder->NotePendingWrite(hullBegin, hullBytes);
+        noteStore(recorder->LastWriteNote(hullBegin, hullBytes));
+    }
+    for (std::size_t segment = 0; segment < segments.size(); ++segment) {
+        if (!importCopies[segment].empty()) copyBuffer(commands, scratch->Handle(), segments[segment].import->buffer, static_cast<std::uint32_t>(importCopies[segment].size()), importCopies[segment].data());
+    }
+    if (!saveUnits.empty()) {
         const auto saved = savedBytes->Bytes();
         for (const auto unit : saveUnits) {
             const auto offset = static_cast<std::size_t>(layerBegin(unit) - descriptor.baseAddress);
             std::memcpy(saved.data() + offset, original.data() + offset, static_cast<std::size_t>(layerBytes(unit)));
         }
-        std::vector<VkBufferCopy> saves;
-        for (const auto& [from, to] : stores) saves.push_back({scratchOffset(from), from - descriptor.baseAddress, to - from});
         copyBuffer(commands, scratch->Handle(), savedBytes->Handle(), static_cast<std::uint32_t>(saves.size()), saves.data());
     }
     VkImageMemoryBarrier backToGeneral = toSource;
@@ -5628,8 +5634,6 @@ std::uint64_t StorageTexture::storeDrawnRect(const DrawnArea& area, std::span<co
     }
     recorder->EndGpuTiming(timing, storedBytes);
     recorder->MarkShaderReadsCovered();
-    recorder->NotePendingWrite(hullBegin, hullBytes);
-    noteStore(recorder->LastWriteNote(hullBegin, hullBytes));
     return storedBytes;
 }
 
@@ -6343,6 +6347,7 @@ std::vector<std::uint32_t> StorageTexture::prepareStoredSave(const std::vector<b
         if (layers[unit] && !skippedLayer[unit]) units.push_back(unit);
     }
     if (!units.empty() && !savedBytes) savedBytes = std::make_shared<Buffer>(context, static_cast<std::size_t>(guestBytes), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    if (!units.empty() && recorderFor(context) == nullptr && original.size() != guestBytes) original.resize(static_cast<std::size_t>(guestBytes));
     return units;
 }
 
@@ -6355,8 +6360,14 @@ void StorageTexture::commitStoredSave(const std::vector<std::uint32_t>& units) {
         applyStoredSave(ticket, units);
         return;
     }
-    recorder->OnComplete([texture = weak_from_this(), bytes = savedBytes, ticket, units] {
+    recorder->OnCompleteOrDiscard([texture = weak_from_this(), bytes = savedBytes, ticket, units] {
         if (auto alive = texture.lock()) alive->applyStoredSave(ticket, units);
+    }, [texture = weak_from_this(), ticket, units] {
+        auto alive = texture.lock();
+        if (alive == nullptr) return;
+        for (const auto unit : units) {
+            if (alive->savedTicket[unit] == ticket) alive->savedTicket[unit] = 0;
+        }
     });
 }
 
@@ -6408,6 +6419,9 @@ void StorageTexture::awaitStoredSave(const std::vector<bool>* layers) {
         return false;
     };
     if (outstanding()) recorder->Sync();
+    for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
+        if (savedTicket[unit] != 0 && (layers == nullptr || (*layers)[unit])) applyStoredSave(savedTicket[unit], {unit});
+    }
 }
 
 bool StorageTexture::PublishShadowsOnly(std::uint64_t address, std::size_t bytes, PublishScope scope, const char* reason, bool waited) {
@@ -8907,12 +8921,13 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
             for (auto layer = static_cast<std::uint32_t>(begin / trackedLayerBytes); layer < trackedLayers && layerBegin(layer) <= last; ++layer) compared[layer] = true;
         }
     }
-    const auto forgetStored = [&] {
+    const auto forgetStored = [&](const std::vector<std::uint32_t>& saveUnits) {
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (!layers[layer]) continue;
             layerOriginal[layer] = false;
             cancelStoredSave(layer);
         }
+        commitStoredSave(saveUnits);
         releaseUnheldOriginal();
     };
     bool unsavedOutsideWatch = false;
@@ -9028,7 +9043,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
         // store, the keys stay as they are, and the image is stale there (re-uploaded at its next
         // use, never from a matching `original`).
         emptyWriteBacks.fetch_add(1, std::memory_order_relaxed);
-        forgetStored();
+        forgetStored({});
         settle(true);
         return;
     }
@@ -9043,26 +9058,25 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
             if (guestBytes <= SmallStoreBytes) PublishShadow(firstStored, static_cast<std::size_t>(lastStored - firstStored), PublishScope::PartialUnits, PublishReason::Upload);
             // The kept blocks alone pass through the retiler (windows of their slices).
             const auto storedBytes = writeBackWindows(segments, keep, firstStored, lastStored, shadowed, imported, saveUnits.empty() ? nullptr : savedBytes.get());
+            forgetStored(saveUnits);
             markLanded();
             countStorageWriteBack(storedBytes, true);
             if (profile) Profile().storageGpu += timer.lap();
-            forgetStored();
             traceKeyStore("block write-back", descriptor, guestBytes);
             if (!IsDccClear(filledKeys) && uploadedKeys != DccKeys::Uncompressed && !keysReplacedByClear()) MarkDccUncompressed(context, descriptor.dccAddress, guestBytes, DccKeyCount(descriptor, guestBytes));
             uploadedKeys = DccKeys::Uncompressed;
             for (const auto& [from, to] : keep) GuestMemory::MarkWritten(from, static_cast<std::size_t>(to - from));
             settle(true);
-            commitStoredSave(saveUnits);
             ++Profile().storageDirectWriteBacks;
             return;
         }
         if (drawn.rect) {
             PublishShadow(stampBegin, static_cast<std::size_t>(stampEnd - stampBegin), PublishScope::PartialUnits, PublishReason::Upload);
             const auto storedBytes = storeDrawnRect(drawn, segments, stores, saveUnits);
+            forgetStored(saveUnits);
             markLanded();
             countStorageWriteBack(storedBytes, true, true);
             if (profile) Profile().storageGpu += timer.lap();
-            forgetStored();
             uploadedKeys = DccKeys::Uncompressed;
             std::vector<std::pair<std::uint64_t, std::uint64_t>> stamps;
             for (const auto& [from, to] : stores) {
@@ -9071,7 +9085,6 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
             }
             for (const auto& [from, to] : stamps) GuestMemory::MarkWritten(from, static_cast<std::size_t>(to - from));
             settle(true);
-            commitStoredSave(saveUnits);
             ++Profile().storageDirectWriteBacks;
             return;
         }
@@ -9138,6 +9151,9 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
                 const std::pair<VkImage, bool> read{image, false};
                 recorder->NoteAccess(Recorder::CommandClass::StorageWriteBack, Recorder::Access{padding.importReads, importStores, std::span(&read, 1), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT});
             }
+            const std::array stamped{std::pair{firstStored, lastStored}};
+            recorder->NoteStampedWrites(stamped);
+            if (drawn.drawn) noteStore(recorder->LastWriteNote(firstStored, static_cast<std::size_t>(lastStored - firstStored)));
         } else {
             batch = std::make_unique<CommandBatch>(context);
             commands = batch->Handle();
@@ -9166,6 +9182,18 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
             }
         }
         const auto regions = CopyRegions(storedLayers);
+        std::vector<std::vector<VkBufferCopy>> importCopies(directImport == nullptr ? segments.size() : 0);
+        for (std::size_t segment = 0; segment < importCopies.size(); ++segment) {
+            for (const auto& [from, to] : importStores) {
+                const auto begin = std::max(from, segments[segment].begin);
+                const auto end = std::min(to, segments[segment].end);
+                if (begin < end) importCopies[segment].push_back({begin - descriptor.baseAddress, HostImportOffset(*segments[segment].import, begin), end - begin});
+            }
+        }
+        std::vector<VkBufferCopy> saves;
+        if (!saveUnits.empty()) {
+            for (const auto& [from, to] : keep) saves.push_back({from - descriptor.baseAddress, from - descriptor.baseAddress, to - from});
+        }
         context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, linear->Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
         const auto linearRead = WholeBufferBarrier(linear->Handle(), VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         const VkMemoryBarrier importReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT};
@@ -9184,20 +9212,10 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
         } else {
             const auto scratchDone = WholeBufferBarrier(tiledScratch->Handle(), VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &scratchDone, 0, nullptr);
-            for (const auto& segment : segments) {
-                std::vector<VkBufferCopy> copies;
-                for (const auto& [from, to] : importStores) {
-                    const auto begin = std::max(from, segment.begin);
-                    const auto end = std::min(to, segment.end);
-                    if (begin < end) copies.push_back({begin - descriptor.baseAddress, HostImportOffset(*segment.import, begin), end - begin});
-                }
-                if (!copies.empty()) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, tiledScratch->Handle(), segment.import->buffer, static_cast<std::uint32_t>(copies.size()), copies.data());
+            for (std::size_t segment = 0; segment < segments.size(); ++segment) {
+                if (!importCopies[segment].empty()) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, tiledScratch->Handle(), segments[segment].import->buffer, static_cast<std::uint32_t>(importCopies[segment].size()), importCopies[segment].data());
             }
-            if (!saveUnits.empty()) {
-                std::vector<VkBufferCopy> saves;
-                for (const auto& [from, to] : keep) saves.push_back({from - descriptor.baseAddress, from - descriptor.baseAddress, to - from});
-                context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, tiledScratch->Handle(), savedBytes->Handle(), static_cast<std::uint32_t>(saves.size()), saves.data());
-            }
+            if (!saves.empty()) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, tiledScratch->Handle(), savedBytes->Handle(), static_cast<std::uint32_t>(saves.size()), saves.data());
         }
         VkImageMemoryBarrier backToGeneral = toSource;
         backToGeneral.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -9211,15 +9229,11 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
         } else {
             recorder->EndGpuTiming(timing, storedBytes);
             recorder->MarkShaderReadsCovered();
-            const std::array stamped{std::pair{firstStored, lastStored}};
-            recorder->NoteStampedWrites(stamped);
-            if (drawn.drawn) noteStore(recorder->LastWriteNote(firstStored, static_cast<std::size_t>(lastStored - firstStored)));
         }
+        forgetStored(saveUnits);
         markLanded();
         countStorageWriteBack(storedBytes, true, drawn.drawn);
         if (profile) Profile().storageGpu += timer.lap();
-        // The guest bytes now differ from `original`; other caches of the range see the write.
-        forgetStored();
         // The keys go the same way as the texels: a fill recorded behind the retile when the
         // metadata is host-imported (no CPU wait for the title's key-writing kernels), else a CPU
         // store (APS5_CPU_DCC_KEYS=1 keeps the CPU store; see DccMetadata.hpp).
@@ -9231,7 +9245,6 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
         // newer than this value when its own range is collected. No CPU wrote the pages here
         // (MarkWritten made the only stamps), so the memoized collect is exact.
         settle(true);
-        commitStoredSave(saveUnits);
         ++Profile().storageDirectWriteBacks;
         return;
     }
@@ -9263,7 +9276,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
         static std::atomic<int> reports{0};
         if (reports.fetch_add(1) < 4) std::fprintf(stderr, "[gpu] storage image 0x%llx+0x%llx: memory no longer registered; %zu pending ranges dropped\n", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), stores.size());
         unregisteredDropped.fetch_add(1, std::memory_order_relaxed);
-        forgetStored();
+        forgetStored({});
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (layers[layer]) layerPending[layer] = false;
         }

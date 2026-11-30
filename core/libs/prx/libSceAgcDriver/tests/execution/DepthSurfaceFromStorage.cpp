@@ -87,6 +87,10 @@ alignas(256) constexpr std::array<std::uint32_t, 10> StoreRowLayerCode{
     0x7e280d00, 0x102828ff, 0x3cf80000, 0x7e3c0300, 0x7e3e0280, 0x7e400280, 0xf0201128, 0x0001141e, 0xbf810000, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 10> StoreSteeperRowLayerCode{
+    0x7e280d00, 0x102828ff, 0x3d800000, 0x7e3c0300, 0x7e3e0280, 0x7e400280, 0xf0201128, 0x0001141e, 0xbf810000, 0xbf810000,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 10> StoreRowSecondLayerCode{
     0x7e280d00, 0x102828ff, 0x3cf80000, 0x7e3c0300, 0x7e3e0280, 0x7e400281, 0xf0201128, 0x0001141e, 0xbf810000, 0xbf810000,
 };
@@ -160,7 +164,7 @@ void Fill(std::uint8_t* plane, VkFormat format) {
     for (std::size_t offset = 0; offset < PlaneBytes; offset += sizeof(quarter)) std::memcpy(plane + offset, &quarter, sizeof(quarter));
 }
 
-void Store(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& view, std::span<const std::uint32_t> code) {
+ShaderRecompiler::RecompileResult CompileStore(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& view, std::span<const std::uint32_t> code) {
     std::vector<std::uint32_t> userData(16, 0u);
     std::copy(view.begin(), view.end(), userData.begin() + 4);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
@@ -172,9 +176,16 @@ void Store(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& 
         {0, 0, 0, 128}
     };
     request.useCache = false;
-    const auto program = ShaderRecompiler::Recompile(request);
+    return ShaderRecompiler::Recompile(request);
+}
+
+void RunStore(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& program, std::span<const std::uint32_t> code) {
     device.Dispatch(program, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
+}
+
+void Store(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& view, std::span<const std::uint32_t> code) {
+    RunStore(device, CompileStore(device, view, code), code);
 }
 
 void StoreRow(AgcDriver::VulkanDevice& device, std::uint8_t* plane, VkFormat format, std::uint32_t layers, std::uint32_t level = 0) {
@@ -1807,6 +1818,80 @@ void PartialFlushFailureWaiterCase(AgcDriver::VulkanDevice& device, std::uint8_t
 #endif
 }
 
+void WriteBackFailureSweepCase(AgcDriver::VulkanDevice& device, std::uint8_t* first, std::uint32_t layers, bool unwatched) {
+    const auto bytes = layers * PlaneBytes;
+    const std::string what = "a pending " + std::to_string(layers) + "-layer R32F storage image " + (unwatched ? "outside the write watch" : "in watched memory") + " whose write-back failed from its n-th allocation on, then took another row over the failed one";
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    const auto view = StorageView(Address(first), Format32Float, layers);
+    const auto row = CompileStore(device, view, StoreRowLayerCode);
+    const auto steeperRow = CompileStore(device, view, StoreSteeperRowLayerCode);
+    const auto fill = [&] {
+        for (std::uint32_t layer = 0; layer < layers; ++layer) Fill(first + layer * PlaneBytes, VK_FORMAT_D32_SFLOAT);
+    };
+    struct Rewatch {
+        std::uint64_t address;
+        std::uint64_t end;
+        ~Rewatch() {
+            if (end != address) AgcDriver::GuestMemory::Rewatch(std::array{std::pair{address, end}});
+        }
+    } rewatch{Address(first), Address(first) + (unwatched ? bytes : 0)};
+    if (unwatched) {
+        AgcDriver::GuestMemory::Unwatch(Address(first), bytes);
+        Require(!AgcDriver::GuestMemory::Watched(Address(first), bytes), what + ": the image's memory is still watched");
+    }
+    fill();
+    RunStore(device, row, StoreRowLayerCode);
+    RunStore(device, steeperRow, StoreSteeperRowLayerCode);
+    AgcDriver::Graphics::StorageTexture::FlushPending(Address(first), bytes, nullptr, "test");
+    device.WaitIdle();
+    const std::vector<std::uint8_t> expected(first, first + bytes);
+    const auto retiles = AgcDriver::Graphics::StorageTexture::SlabRetiles();
+    std::size_t failed = 0;
+    for (partialFailAfter = 0;; ++partialFailAfter) {
+        Require(partialFailAfter < 4096u, what + ": the allocation sweep did not end");
+        const auto at = what + ", failing from allocation " + std::to_string(partialFailAfter);
+        if (!unwatched) fill();
+        RunStore(device, row, StoreRowLayerCode);
+        flushRaceRole = 1;
+        AgcDriver::Graphics::StorageTexture::SetFlushingHookForTest(&FailAllocationsWhileStoring);
+        AgcDriver::Graphics::StorageTexture::SetFlushStoredHookForTest(&StopAllocationFailuresAfterStores);
+        bool threw = false;
+        try {
+            AgcDriver::Graphics::StorageTexture::FlushPending(Address(first), bytes, nullptr, "test");
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        StopAllocationFailures_nid_no_patch();
+        AgcDriver::Graphics::StorageTexture::SetFlushStoredHookForTest(nullptr);
+        AgcDriver::Graphics::StorageTexture::SetFlushingHookForTest(nullptr);
+        flushRaceRole = 0;
+        failed += threw ? 1u : 0u;
+        try {
+            RunStore(device, steeperRow, StoreSteeperRowLayerCode);
+            AgcDriver::GuestMemory::FlushGpuWrites(Address(first), bytes);
+            device.WaitIdle();
+        } catch (const std::exception& error) {
+            failures.push_back(at + ": the next store or flush threw: " + error.what());
+            break;
+        }
+        if (std::memcmp(first, expected.data(), bytes) != 0) {
+            failures.push_back(at + ": a read of guest memory does not see the row stored over the failed one");
+            break;
+        }
+        if (!threw) break;
+    }
+    if (failed == 0) failures.push_back(what + ": no write-back failed");
+    const auto retiled = AgcDriver::Graphics::StorageTexture::SlabRetiles() - retiles;
+    std::printf("%s: %zu failed write-backs, each followed by a row that reached guest memory; %llu windows retiled into unit-shadow slabs\n", what.c_str(), failed, static_cast<unsigned long long>(retiled));
+#else
+    static_cast<void>(device);
+    static_cast<void>(first);
+    static_cast<void>(layers);
+    static_cast<void>(unwatched);
+    skipped.push_back(what + ": the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds");
+#endif
+}
+
 void HoldFlushRaceSelectionThenFail() {
     if (flushRaceRole != 1) return;
     {
@@ -3018,6 +3103,15 @@ int main(int argc, char** argv) {
                 LostFlushRaceCase(*device, block.Plane(78), block.Plane(3));
                 ThirdFlusherCase(*device, block.Plane(82), block.Plane(3));
                 StaleOwnerFlushFailureCase(*device, shaders, block.Plane(88));
+            } else if (part == "writeback") {
+                {
+                    GuestBlock large(20 * PlaneBytes);
+                    WriteBackFailureSweepCase(*device, large.Plane(0), 20, false);
+                }
+                {
+                    GuestBlock outside(2 * PlaneBytes);
+                    WriteBackFailureSweepCase(*device, outside.Plane(0), 2, true);
+                }
             } else if (part == "sync") {
                 SyncFailureCase(*device, block.Plane(0));
                 PendingMirrorSyncFailureCase(*device, shaders, block.Plane(8));
