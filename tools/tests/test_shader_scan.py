@@ -302,6 +302,16 @@ class ScanTests(unittest.TestCase):
             sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
         self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Separator.cpp", 2)])
 
+    def test_unsupported_throws_keep_digit_separators_apart_from_character_literals(self):
+        for call in ("make_error(1'024, ';', \"unsupported\")", "make_error(0xFF'FF, u8';', L';', \"unsupported\")",
+                     "make_error(u8'a', 'b', \"unsupported;\")"):
+            with self.subTest(call=call), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "core/shader/recompiler/Ir/Separator.cpp"
+                path.parent.mkdir(parents=True)
+                path.write_text(f"void b() {{ throw {call}; }}\n", encoding="utf-8")
+                sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
+                self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Separator.cpp", 1)])
+
     def test_a_missing_opcode_table_stops_the_scan_naming_it(self):
         with tempfile.TemporaryDirectory() as directory:
             write_tree(directory, tables=[e for e in shader_scan.REQUIRED_TABLES if e != "SOP1"])
