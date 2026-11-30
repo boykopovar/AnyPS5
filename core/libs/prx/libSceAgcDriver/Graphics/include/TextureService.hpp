@@ -182,6 +182,9 @@ public:
         std::uint64_t snapshotEntries = 0;
         std::uint64_t sweptEntries = 0;
         std::uint64_t oldEntries = 0;
+        std::uint64_t oldPerUse = 0;
+        std::uint64_t oldShared = 0;
+        std::uint64_t oldOther = 0;
         std::array<std::uint64_t, static_cast<std::size_t>(HeapNotice::Count)> notices{};
         std::uint64_t noticesDirtied = 0;
         std::uint64_t noticesFollowed = 0;

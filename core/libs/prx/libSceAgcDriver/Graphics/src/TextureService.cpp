@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "BindlessImageAbi.hpp"
 #include "Recompiler.hpp"
@@ -1301,6 +1302,17 @@ void TextureService::unindex(const DeviceImageKeys::Key& key, const Entry& entry
 void TextureService::countBinding(const Entry& entry, bool add) {
     auto* counter = &totals.oldEntries;
     if (entry.resolution.owner == nullptr) return;
+    if (entry.binding == Binding::Old) {
+        const auto& resolution = entry.resolution;
+#ifdef _WIN32
+        std::uint32_t protection = 0;
+        const bool shared = GuestArena::GuestArenaProtection_nid_postfix(resolution.address, &protection);
+#else
+        const bool shared = false;
+#endif
+        auto* reason = resolution.perUse ? &totals.oldPerUse : shared ? &totals.oldShared : &totals.oldOther;
+        *reason = add ? *reason + 1u : *reason - std::min<std::uint64_t>(*reason, 1u);
+    }
     if (entry.binding == Binding::Follows) counter = &totals.followEntries;
     else if (entry.binding == Binding::Snapshot) counter = &totals.snapshotEntries;
     *counter = add ? *counter + 1u : *counter - std::min<std::uint64_t>(*counter, 1u);
@@ -1437,8 +1449,8 @@ std::optional<std::string> TextureService::TakeLateBindingLine(std::uint64_t now
     }
     const auto serves = now.serves - was.serves;
     char text[2048];
-    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, snapshot %llu (%llu swept), old path %llu; notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms), traps fired %llu (%.2f ms in the handler on the writing thread), host-opened pages %llu, armed pages %llu; sweeps %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu",
-        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.sweptEntries), static_cast<unsigned long long>(now.oldEntries), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), delta(trap[0], trapReported[0]), Milliseconds(trap[1] - std::min(trap[1], trapReported[1])), delta(trap[3], trapReported[3]), static_cast<unsigned long long>(trap[2]), delta(now.sweeps, was.sweeps), Milliseconds(now.sweepNanoseconds - was.sweepNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported));
+    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, snapshot %llu (%llu swept), old path %llu (%llu per-use, %llu in shared views, %llu other); notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms), traps fired %llu (%.2f ms in the handler on the writing thread), host-opened pages %llu, armed pages %llu; sweeps %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu",
+        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.sweptEntries), static_cast<unsigned long long>(now.oldEntries), static_cast<unsigned long long>(now.oldPerUse), static_cast<unsigned long long>(now.oldShared), static_cast<unsigned long long>(now.oldOther), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), delta(trap[0], trapReported[0]), Milliseconds(trap[1] - std::min(trap[1], trapReported[1])), delta(trap[3], trapReported[3]), static_cast<unsigned long long>(trap[2]), delta(now.sweeps, was.sweeps), Milliseconds(now.sweepNanoseconds - was.sweepNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported));
     lateReported = now;
     trapReported = trap;
     lateMissesReported = ring.lateMisses;
