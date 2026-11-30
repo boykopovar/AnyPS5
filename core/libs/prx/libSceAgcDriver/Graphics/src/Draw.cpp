@@ -1914,6 +1914,7 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
     for (const auto& viewport : state.extraViewports) ValidateViewport(context, viewport);
     ValidateDepthBounds(context, state);
     ValidateSampleMask(context, state, shaders);
+    ValidateLeadingSamples(state, shaders);
     timer.phase(PhaseValidate);
     const auto layoutStart = timer.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto& attributes = shaders.front().program->vertexAttributes;
@@ -4438,7 +4439,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     if (repeatedColors) {
         for (const auto& binding : targets) {
             binding.resident->NoteProved();
-            binding.resident->NoteUsed();
+            binding.resident->NoteUsed(Recorder::SubmittedBatches());
         }
         noteTargetMemo(TargetMemoEvent::Accept);
         if (state.depth && !repeatedDepth) noteTargetMemo(TargetMemoEvent::AcceptWithDepthMiss);
