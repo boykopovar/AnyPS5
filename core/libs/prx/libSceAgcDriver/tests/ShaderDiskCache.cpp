@@ -2629,7 +2629,9 @@ void verifyPlanRoundTrip() {
         require(ShaderDiskCache::DecodePlan(bytes, decoded), fixture.name + ": the plan does not decode");
         require(encodedPlan(decoded) == bytes, fixture.name + ": the plan changed in a round trip");
         require(samePlan(*plan, decoded), fixture.name + ": the decoded plan differs from the plan in a field or a value");
-        require(decoded.valueStorage.Size() == 0u && decoded.blockStorage.empty() && decoded.compact.values.size() == plan->compact.values.size() && decoded.compact.phiBlockIds.size() == plan->compact.phiBlockIds.size(), fixture.name + ": the decoded plan holds another graph");
+        const bool keepIr = std::getenv("APS5_VERIFY_SRT_COMPACT") != nullptr;
+        const bool storageOk = keepIr ? (decoded.valueStorage.Size() == plan->valueStorage.Size() && decoded.blockStorage.size() == plan->blockStorage.size() && (plan->compact.values.empty() || decoded.valueStorage.Size() != 0u)) : (decoded.valueStorage.Size() == 0u && decoded.blockStorage.empty());
+        require(storageOk && decoded.compact.values.size() == plan->compact.values.size() && decoded.compact.phiBlockIds.size() == plan->compact.phiBlockIds.size(), fixture.name + ": the decoded plan holds another graph");
         const auto succeeded = verifyRoundTripRuntimes(*plan, decoded, fixture, 0x5eedu + static_cast<std::uint32_t>(index), fixture.name);
         require(succeeded != 0u, fixture.name + ": no runtime materialized");
         std::vector<std::byte> key;
@@ -2733,7 +2735,9 @@ void verifyPlanBudget() {
         const auto before = ResourcePlanTotals();
         const auto plan = planOf(index);
         const auto after = ResourcePlanTotals();
-        require(after.heldPlans == before.heldPlans + 1u && plan->valueStorage.Size() == 0u && plan->blockStorage.empty() && after.heldBytes > before.heldBytes + plan->compact.values.size() * sizeof(CompactPlanValue), "plan budget: a loaded plan was not accounted with its compact values");
+        const bool keepIr = std::getenv("APS5_VERIFY_SRT_COMPACT") != nullptr;
+        const bool storageOk = keepIr ? (plan->compact.values.empty() || plan->valueStorage.Size() != 0u) : (plan->valueStorage.Size() == 0u && plan->blockStorage.empty());
+        require(after.heldPlans == before.heldPlans + 1u && storageOk && after.heldBytes > before.heldBytes + plan->compact.values.size() * sizeof(CompactPlanValue), "plan budget: a loaded plan was not accounted with its compact values");
         sizes.push_back(after.heldBytes - before.heldBytes);
         encoded.push_back(encodedPlan(*plan));
     }
