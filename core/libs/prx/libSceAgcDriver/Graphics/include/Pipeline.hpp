@@ -104,13 +104,13 @@ private:
     std::size_t attachments = 0;
     std::size_t colorAttachments = 0;
     std::vector<bool> boundAttachments;
-    std::uint32_t boundColorAttachments = 0;
     bool depthBounds = false;
     bool depthBias = false;
     bool libraries = false;
     bool narrowLibraryKeys = false;
     bool dynamicDepthBiasEnable = false;
     bool dynamicColorWriteMask = false;
+    bool staticDiscard = false;
     std::uint32_t dynamicSlots = 0;
     std::shared_ptr<OptimizedPipeline> optimized;
     bool dynamicRendering = false;
