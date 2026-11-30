@@ -5808,7 +5808,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
 }
 
 bool StorageTexture::StoreWatch::storedSince() const {
-    return std::any_of(images.begin(), images.end(), [this](const auto& image) { return image.second.lock() != nullptr && image.first->storedAt > changes; });
+    return std::any_of(images.begin(), images.end(), [this](const auto& image) { return !image.second.expired() && image.first->storedAt > changes; });
 }
 
 bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device, bool& othersFlushing, StoreWatch& flushingOthers) {
@@ -5847,6 +5847,7 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
     std::vector<std::shared_ptr<StorageTexture>> flush;
     std::vector<StorageTexture*> selected;
     std::vector<std::uint64_t> ownNotes;
+    std::vector<char> landed;
     StoreWatch firstScan;
     bool storedElsewhere = false;
     {
@@ -5911,6 +5912,7 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
         }
         othersFlushing = !flushingOthers.images.empty();
         pending.flushing.reserve(pending.flushing.size() + flush.size());
+        landed.assign(flush.size(), 0);
         for (std::size_t index = 0; index < selected.size(); ++index) {
             auto* texture = selected[index];
             texture->dirty = false;
@@ -5957,29 +5959,29 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
         if (published != nullptr) *published = units;
         return storedElsewhere;
     }
-    bool flushStored = false;
     struct Unregister {
         const std::vector<std::shared_ptr<StorageTexture>>& flush;
-        const bool& stored;
+        const std::vector<char>& landed;
         ~Unregister() {
             auto& pending = Pending();
             std::lock_guard lock(pending.mutex);
             const auto changes = ++pending.flushingChanges;
-            for (const auto& texture : flush) {
+            for (std::size_t index = 0; index < flush.size(); ++index) {
+                const auto& texture = flush[index];
                 if (const auto found = std::find(pending.flushing.begin(), pending.flushing.end(), texture.get()); found != pending.flushing.end()) pending.flushing.erase(found);
-                if (stored) texture->storedAt = changes;
+                if (landed[index] != 0) texture->storedAt = changes;
                 if (texture->dirty) texture->pendingAgain = changes;
             }
             pending.flushingCount.store(pending.flushing.size(), std::memory_order_release);
             BumpPendingSerial();
         }
-    } unregister{flush, flushStored};
+    } unregister{flush, landed};
     std::unique_lock<GuestMemory::GpuMutexType> gpu(GuestMemory::GpuMutex(), std::defer_lock);
     struct Restore {
         const std::vector<std::shared_ptr<StorageTexture>>& flush;
         const void* owner;
         std::size_t unused;
-        const bool& stored;
+        bool stored = false;
         ~Restore() {
             auto& pending = Pending();
             std::lock_guard lock(pending.mutex);
@@ -5992,7 +5994,7 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
             }
             pending.textures.Release(unused);
         }
-    } restore{flush, &selected, selected.size() - flush.size(), flushStored};
+    } restore{flush, &selected, selected.size() - flush.size()};
     if (const auto hook = flushSelectedHookForTest.load(std::memory_order_acquire)) hook();
     // Debug aid: APS5_TRACE_FLUSH names what forces pending results to guest memory.
     static const bool trace = std::getenv("APS5_TRACE_FLUSH") != nullptr;
@@ -6077,18 +6079,20 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
     const auto firstNote = noting != nullptr ? noting->WriteNoteCount() : 0;
     std::exception_ptr failure;
     const auto previousReason = std::exchange(flushReason, reason);
-    for (const auto& texture : flush) {
+    for (std::size_t index = 0; index < flush.size(); ++index) {
+        const auto& texture = flush[index];
         try {
             // Only the pending layers the access overlaps are stored; the others stay pending (the
             // store re-registers the image for them).
             texture->writeBack(address, bytes);
+            landed[index] = 1;
         } catch (...) {
             if (!failure) failure = std::current_exception();
         }
     }
     flushReason = previousReason;
     if (failure) std::rethrow_exception(failure);
-    flushStored = true;
+    restore.stored = true;
     // The stores above went into the unit shadows where slabs took them: the consumer reads the
     // import, so they are published under the same hold, after every store.
     if (scope != PublishScope::None) {
