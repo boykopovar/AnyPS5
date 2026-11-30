@@ -7,13 +7,13 @@ namespace AgcDriver::DriverDetail {
 
 std::uint64_t WorkerAffinityMask();
 
-void NameDriverThread(const char* role);
-
 void PinWorkerThread(const char* role);
 
 void ReserveCommitterCore();
 
 void ReserveFinisherCore();
+
+void NameDriverThread(const char* name);
 
 }
 
