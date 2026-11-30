@@ -102,6 +102,9 @@ void CheckSplitPrograms() {
     auto table = calls[0];
     table.userDataRegister = 0u;
     table.descriptorOffset = 0u;
+    table.constantPointer.reset();
+    table.descriptorInUserData = false;
+    table.nestedDescriptorOffset.reset();
     const std::vector<TableCallee> callees{
         {0x1000u, {0xbf068000u, 0x4a020285u, 0xbe80200eu}, 0x20u},
         {0x2000u, {0x4a0202c0u, 0xbf068001u, 0xbe80200eu}, 0x24u},
@@ -113,8 +116,12 @@ void CheckSplitPrograms() {
     const std::array<std::uint32_t, 16> userData{};
     CheckSplitModule(RecompileSplit(programs.entry, userData, 0x710000u), "entry");
     for (std::size_t callee = 0; callee < programs.callees.size(); ++callee) {
-        Check(programs.callees[callee].tableLiterals.size() == TableLiteralWords * 2u,
+        const auto& literals = programs.callees[callee].tableLiterals;
+        Check(literals.size() == TableLiteralWords * 4u,
             "callee " + std::to_string(callee) + ": runtime table literal metadata was dropped");
+        Check(literals[7u] == *callees[callee].entryOffset && literals[15u] == *callees[callee].entryOffset + 4u
+                && literals[23u] == *callees[callee].entryOffset && literals[31u] == *callees[callee].entryOffset + 4u,
+            "callee " + std::to_string(callee) + ": runtime table entry offsets were not preserved");
         CheckSplitModule(RecompileSplit(programs.callees[callee], userData, 0x720000u + callee * 0x1000u), "callee " + std::to_string(callee));
     }
     CheckSplitModule(RecompileSplit(programs.resume, userData, 0x730000u), "resume");
@@ -125,8 +132,12 @@ void CheckSplitPrograms() {
     continuation.callProgramCounter = table.programCounter;
     const auto continued = BuildTableCallContinuation(program, table, callees, continuation);
     for (std::size_t callee = 0; callee < continued.callees.size(); ++callee) {
-        Check(continued.callees[callee].tableLiterals.size() == TableLiteralWords * 2u,
+        const auto& literals = continued.callees[callee].tableLiterals;
+        Check(literals.size() == TableLiteralWords * 4u,
             "continued callee " + std::to_string(callee) + ": runtime table literal metadata was dropped");
+        Check(literals[7u] == *callees[callee].entryOffset && literals[15u] == *callees[callee].entryOffset + 4u
+                && literals[23u] == *callees[callee].entryOffset && literals[31u] == *callees[callee].entryOffset + 4u,
+            "continued callee " + std::to_string(callee) + ": runtime table entry offsets were not preserved");
         CheckSplitModule(RecompileSplit(continued.callees[callee], userData, 0x740000u + callee * 0x1000u),
             "continued callee " + std::to_string(callee));
     }
