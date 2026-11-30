@@ -31,6 +31,7 @@
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfMetaAllocatorExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfParkingLotExports.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -77,13 +78,13 @@ public:
     explicit GuestLocker(std::uint8_t* lock) : m_lock(lock) {
         std::uint8_t expected = 0;
         if (std::atomic_ref<std::uint8_t>(*m_lock).compare_exchange_strong(expected, LockIsHeldBit)) return;
-        reinterpret_cast<void (APS5_VABI*)(void*)>(&_ZN3WTF4Lock8lockSlowEv)(m_lock);
+        _ZN3WTF4Lock8lockSlowEv(reinterpret_cast<NKWebKit::WtfAbi::Lock*>(m_lock));
     }
 
     ~GuestLocker() {
         std::uint8_t expected = LockIsHeldBit;
         if (std::atomic_ref<std::uint8_t>(*m_lock).compare_exchange_strong(expected, 0)) return;
-        reinterpret_cast<void (APS5_VABI*)(void*)>(&_ZN3WTF4Lock10unlockSlowEv)(m_lock);
+        _ZN3WTF4Lock10unlockSlowEv(reinterpret_cast<NKWebKit::WtfAbi::Lock*>(m_lock));
     }
 
     GuestLocker(const GuestLocker&) = delete;
