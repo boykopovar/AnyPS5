@@ -8,12 +8,27 @@
 #include <exception>
 #include <new>
 #include <thread>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 static thread_local int allocationBudget = -1;
 static thread_local unsigned allocationAttempts = 0;
 
+static bool FromTestImage(const void* caller) {
+#ifdef _WIN32
+    (void)caller;
+    return true;
+#else
+    Dl_info callerImage{};
+    Dl_info testImage{};
+    return dladdr(caller, &callerImage) != 0 && dladdr(reinterpret_cast<const void*>(&FromTestImage), &testImage) != 0 &&
+           callerImage.dli_fbase == testImage.dli_fbase;
+#endif
+}
+
 void* operator new(std::size_t bytes) {
-    if (allocationBudget >= 0) {
+    if (allocationBudget >= 0 && FromTestImage(__builtin_extract_return_addr(__builtin_return_address(0)))) {
         ++allocationAttempts;
         if (allocationBudget == 0) {
             allocationBudget = -1;
