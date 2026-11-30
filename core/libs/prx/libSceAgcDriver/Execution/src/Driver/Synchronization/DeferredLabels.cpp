@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "ThreadOwned.hpp"
@@ -210,9 +211,11 @@ void Driver::runCaptureCheckHook() {
     if (const auto hook = captureCheckHook.load(std::memory_order_acquire)) hook();
 }
 
-bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<Graphics::GuestMemorySnapshot> compared, const PreparedShaderState::UserDataLink* linking) {
+bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<Graphics::GuestMemorySnapshot> compared, const PreparedShaderState::UserDataLink* linking, bool required) {
     if (recapturing()) return false;
-    if (pendingWaits().empty()) {
+    auto& waits = pendingWaits();
+    if (!required) std::erase_if(waits, [](const PendingWait& wait) { return Pm4::WaitSatisfiedUnchecked(std::span<const std::uint32_t>(wait.words).first(wait.count)); });
+    if (!required && waits.empty()) {
         ++captureChecksSkipped;
         return false;
     }
