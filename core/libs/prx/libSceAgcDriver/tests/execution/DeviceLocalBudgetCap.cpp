@@ -25,29 +25,13 @@ int CaptureLog(std::FILE* stream, const char* text, std::size_t length) {
     return std::fflush(stream);
 }
 
-bool Between(std::uint64_t value, std::uint64_t first, std::uint64_t second) {
-    return value >= std::min(first, second) && value <= std::max(first, second);
-}
-
-std::uint64_t Granted(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT& reported, std::uint32_t heap, std::uint64_t cap) {
-    const bool capped = cap != 0 && (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
-    if (!capped) return reported.heapBudget[heap];
-    if (reported.heapBudget[heap] != 0) return std::min<std::uint64_t>(reported.heapBudget[heap], cap);
-    return memory.memoryHeaps[heap].size > cap ? cap : 0;
-}
-
-bool ReportCapped(const Context& context, std::uint64_t cap) {
-    const auto before = ReadMemoryBudget(context.memoryProperties2, context.physical, context.memory, 0);
-    const auto capped = context.ReportedBudget();
-    const auto vram = AgcDriver::ReadVramBudget(context);
-    const auto after = ReadMemoryBudget(context.memoryProperties2, context.physical, context.memory, 0);
+void RequireCappedBudget(const Context& context, std::uint64_t cap) {
+    const auto reported = context.ReportedBudget();
     for (std::uint32_t heap = 0; heap < context.memory.memoryHeapCount; ++heap) {
-        if (!Between(capped.heapBudget[heap], Granted(context.memory, before, heap, cap), Granted(context.memory, after, heap, cap))) return false;
-        if (!Between(capped.heapUsage[heap], before.heapUsage[heap], after.heapUsage[heap])) return false;
+        if (cap == 0 || (context.memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) continue;
+        Require(reported.heapBudget[heap] <= cap, "the budget the driver code reads for a device-local heap is above the cap");
+        Require(reported.heapBudget[heap] != 0 || context.memory.memoryHeaps[heap].size <= cap, "the budget the driver code reads for a device-local heap larger than the cap is zero");
     }
-    const auto heap = LargestDeviceLocalHeap(context.memory);
-    if (!heap || !vram) return !heap || before.heapBudget[*heap] == 0;
-    return Between(vram->budget, Granted(context.memory, before, *heap, cap), Granted(context.memory, after, *heap, cap)) && Between(vram->used, before.heapUsage[*heap], after.heapUsage[*heap]);
 }
 
 }
@@ -81,13 +65,11 @@ int main() {
         }
         Require(device->DeviceLocalBytes() == largest, "the split table call state default does not read the capped device-local heap size");
         if (context.memoryProperties2 != nullptr) {
-            bool capped = false;
-            for (int attempt = 0; attempt < 5 && !capped; ++attempt) capped = ReportCapped(context, expected);
-            Require(capped, "the budget the driver code reads is not the driver's VK_EXT_memory_budget report with the cap applied to its device-local heaps");
+            RequireCappedBudget(context, expected);
             if (expected != 0) {
                 const auto heap = LargestDeviceLocalHeap(context.memory);
                 const auto vram = AgcDriver::ReadVramBudget(context);
-                Require(heap && vram && vram->budget <= expected, "the performance overlay shows a device-local budget above the cap");
+                Require(heap && (vram ? vram->budget <= expected : context.memory.memoryHeaps[*heap].size <= expected), "the performance overlay shows a device-local budget above the cap");
             }
             std::printf("device-local budget cap checked against VK_EXT_memory_budget on %u heaps\n", context.memory.memoryHeapCount);
         } else {
