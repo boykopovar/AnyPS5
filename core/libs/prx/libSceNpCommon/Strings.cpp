@@ -271,9 +271,13 @@ char PlusSign(bool positive, std::uint32_t flags) {
 template <typename Parse>
 int ParseInteger(const char* str, std::size_t* parsedLength, Parse parse, bool* saturated) {
     char* end = nullptr;
+    const int savedErrno = errno;
+    errno = 0;
     parse(str, &end);
+    const bool overflowed = errno == ERANGE;
+    errno = savedErrno;
     if (end == str) return NP_ERROR_OUT_OF_RANGE;
-    if (*saturated && errno == ERANGE) return NP_ERROR_OUT_OF_RANGE;
+    if (*saturated && overflowed) return NP_ERROR_OUT_OF_RANGE;
     const std::size_t length = static_cast<std::size_t>(end - str);
     if (parsedLength != nullptr && !GuestCopyOut_nid_no_patch(parsedLength, &length, sizeof(length))) return NP_ERROR_INVALID_ARGUMENT;
     return 0;

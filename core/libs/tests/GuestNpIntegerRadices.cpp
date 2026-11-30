@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cerrno>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -66,6 +67,24 @@ static void CheckUnwritableOutputs() {
     Require(std::string(output.data()) == "42");
 }
 
+static void CheckParseLimitsIgnoreStaleErrno() {
+    constexpr int OutOfRange = static_cast<int>(0x8055800E);
+    std::int64_t signedValue = 0;
+    std::uint64_t unsignedValue = 0;
+    std::size_t length = 0;
+    errno = ERANGE;
+    Require(sceNpStrToInt64("9223372036854775807", &signedValue, 10, &length) == 0
+        && signedValue == std::numeric_limits<std::int64_t>::max() && length == 19 && errno == ERANGE);
+    Require(sceNpStrToInt64("-9223372036854775808", &signedValue, 10, &length) == 0
+        && signedValue == std::numeric_limits<std::int64_t>::min() && length == 20 && errno == ERANGE);
+    Require(sceNpStrToUInt64("18446744073709551615", &unsignedValue, 10, &length) == 0
+        && unsignedValue == std::numeric_limits<std::uint64_t>::max() && length == 20 && errno == ERANGE);
+    errno = 71;
+    Require(sceNpStrToInt64("9223372036854775808", &signedValue, 10, &length) == OutOfRange && errno == 71);
+    Require(sceNpStrToUInt64("18446744073709551616", &unsignedValue, 10, &length) == OutOfRange && errno == 71);
+    Require(sceNpStrToInt64("42", &signedValue, 10, &length) == 0 && signedValue == 42 && errno == 71);
+}
+
 static void CheckUtilSettingGetters() {
     Require(sceNpUtilGetSandboxMode() == 0);
     Require(sceNpGetSandboxMode() == 0);
@@ -84,6 +103,7 @@ static void CheckUtilSettingGetters() {
 int main() {
     CheckUtilSettingGetters();
     CheckUnwritableOutputs();
+    CheckParseLimitsIgnoreStaleErrno();
     for (std::uint32_t radix = 2; radix <= 36; ++radix) {
         for (std::uint32_t flags = 0; flags < 8; ++flags) {
             for (std::uint64_t value : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{35}, std::numeric_limits<std::uint64_t>::max()})
