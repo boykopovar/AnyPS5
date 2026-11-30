@@ -65,6 +65,13 @@ int main() {
     Require(_ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_11Matchmaking2V120GetOfferResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28getResponseInformationOptionEv(
                 transaction) == reinterpret_cast<void*>(0x1234),
             "getResponseInformationOption reads the option field");
+    Require(_ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V154GetUsersAccountIdPlayerSessionsInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(
+                transaction, reinterpret_cast<void*>(0x5678)) == 0,
+            "setResponseInformationOption stores the option for the invitations transaction");
+    Require(Load<void*>(body, 0x78) == reinterpret_cast<void*>(0x5678), "the invitations setter stores the option field");
+    Require(_ZN3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_14SessionManager2V154GetUsersAccountIdPlayerSessionsInvitationsResponseBodyEEENS4_INS2_18ResponseHeaderBaseEEEE28setResponseInformationOptionEP37SceNpWebApi2ResponseInformationOption(
+                transaction, reinterpret_cast<void*>(0x1234)) == 0,
+            "setResponseInformationOption restores the option for the invitations transaction");
 
     std::uint64_t headers = 0;
     Require(_ZNK3sce2Np9CppWebApi6Common15TransactionBaseINS2_12IntrusivePtrINS1_10Activities2V114UserActivities26GetUsersActivitiesResponseEEENS4_INS2_18ResponseHeaderBaseEEEE18getResponseHeadersERSB_(
