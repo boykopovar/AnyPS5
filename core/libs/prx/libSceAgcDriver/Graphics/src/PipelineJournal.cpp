@@ -693,7 +693,7 @@ bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     if (file.gcount() != sizeof(header)) return false;
     if (header.magic != FileMagic || header.format != FileFormat || header.runtimeAbi != ShaderRecompiler::RuntimeAbi::Version ||
-        header.sourceVersion != ShaderRecompiler::ShaderDiskCache::SourceVersion() || header.device != device) return false;
+        header.sourceVersion != ShaderRecompiler::ShaderDiskCache::BuildVersion() || header.device != device) return false;
     scan.headerValid = true;
     auto cursor = padded(sizeof(FileHeader));
     while (cursor + sizeof(RecordHeader) <= fileSize) {
@@ -934,7 +934,7 @@ private:
         if (size >= sizeof(FileHeader)) {
             FileHeader fileHeader;
             if (!file.ReadValue(0, fileHeader)) return false;
-            header = fileHeader.magic == FileMagic && fileHeader.format == FileFormat && fileHeader.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && fileHeader.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion() && fileHeader.device == device.load(std::memory_order_relaxed);
+            header = fileHeader.magic == FileMagic && fileHeader.format == FileFormat && fileHeader.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && fileHeader.sourceVersion == ShaderRecompiler::ShaderDiskCache::BuildVersion() && fileHeader.device == device.load(std::memory_order_relaxed);
         }
         if (header) {
             valid = padded(sizeof(FileHeader));
@@ -1292,7 +1292,7 @@ private:
         }
         std::vector<std::byte> prefix;
         if (fresh) {
-            const FileHeader header{FileMagic, FileFormat, ShaderRecompiler::RuntimeAbi::Version, 0u, ShaderRecompiler::ShaderDiskCache::SourceVersion(), device.load(std::memory_order_relaxed)};
+            const FileHeader header{FileMagic, FileFormat, ShaderRecompiler::RuntimeAbi::Version, 0u, ShaderRecompiler::ShaderDiskCache::BuildVersion(), device.load(std::memory_order_relaxed)};
             Writer writer(prefix);
             writer.Raw(header);
             prefix.resize(static_cast<std::size_t>(padded(prefix.size())));

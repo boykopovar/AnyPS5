@@ -844,7 +844,47 @@ void prepareInterface(const RecompileRequest& request, IrProgram& program) {
     shaderInfoCollector.Collect(program, inputInfo);
 }
 
-CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program) {
+struct FinalStepReuse {
+    SpirvContentHash input;
+    SharedSpirv spirv;
+    bool reused = false;
+};
+
+SpirvContentHash finalStepInput(std::span<const std::uint32_t> words, const SpirvTarget& target, bool optimize) {
+    SpirvContentHash hash;
+    for (const auto& [lane, seed] : {std::pair{&hash.low, 0x5eedf1a100000001ull}, std::pair{&hash.high, 0x5eedf1a100000002ull}}) {
+        const auto content = HashSpirvWords(words, seed);
+        const std::array<std::uint32_t, 7> arguments{ANYPS5_ENABLE_SPIRV_TOOLS ? 1u : 0u, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets ? 1u : 0u, optimize ? 1u : 0u, static_cast<std::uint32_t>(content), static_cast<std::uint32_t>(content >> 32u)};
+        *lane = HashSpirvWords(arguments, seed);
+    }
+    return hash;
+}
+
+std::vector<std::uint32_t> runFinalStep(std::span<const std::uint32_t> words, const SpirvTarget& target, bool optimize) {
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    return ValidateAndOptimizeSpirv(words, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, optimize);
+#else
+    static_cast<void>(target);
+    static_cast<void>(optimize);
+    return {words.begin(), words.end()};
+#endif
+}
+
+bool checkReuse() {
+    static const std::uint64_t interval = [] {
+        const char* text = std::getenv("APS5_VERIFY_SHADER_REUSE");
+        if (text == nullptr || *text == '\0') return std::uint64_t{0};
+        char* end = nullptr;
+        const auto value = std::strtoull(text, &end, 10);
+        if (end == text || *end != '\0') throw std::runtime_error("ShaderRecompiler: APS5_VERIFY_SHADER_REUSE must be a whole number N, to run the final step again on 1 in N reused shaders");
+        return static_cast<std::uint64_t>(value);
+    }();
+    if (interval == 0u) return false;
+    static std::atomic<std::uint64_t> reuses{0};
+    return reuses.fetch_add(1, std::memory_order_relaxed) % interval == 0u;
+}
+
+CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program, FinalStepReuse* reuse = nullptr) {
     const auto inputInfo = RequestInputInfo(request);
     constexpr BindingAllocator bindingAllocator;
     bool registration = request.target.registrationModules && request.shader.stage == ShaderStage::Fragment;
@@ -998,8 +1038,27 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
 
     const bool embedded = !result.vertexInputs.empty() && inputInfo.vertex != nullptr && inputInfo.vertex->fetchEmbedded;
     if (embedded) PrepareVertexInputSpecialization(result);
+    const auto input = finalStepInput(result.spirv.Words(), request.target, !embedded);
+    if (reuse != nullptr && reuse->input == input && !reuse->spirv.empty()) {
+        reuse->reused = true;
+        if (checkReuse()) {
+            auto fresh = runFinalStep(result.spirv.Words(), request.target, !embedded);
+            const bool mismatch = !std::ranges::equal(fresh, reuse->spirv.Words());
+            ShaderDiskCache::NoteReuseCheck(mismatch);
+            if (mismatch) {
+                std::fprintf(stderr, "[shader-disk-cache] REUSE MISMATCH for 0x%llx: the cached final SPIR-V (%zu words) differs from a fresh run of the final step (%zu words) on the same input; the final step's code or inputs changed without its version, using the fresh output and replacing the entry\n", static_cast<unsigned long long>(request.shader.codeAddress), reuse->spirv.size(), fresh.size());
+                reuse->reused = false;
+                result.spirv = std::move(fresh);
+            } else {
+                result.spirv = reuse->spirv;
+            }
+        } else {
+            result.spirv = reuse->spirv;
+        }
+    } else {
+        result.spirv = runFinalStep(result.spirv.Words(), request.target, !embedded);
+    }
 #if ANYPS5_ENABLE_SPIRV_TOOLS
-    result.spirv = ValidateAndOptimizeSpirv(result.spirv, request.target.vulkanVersion, request.target.spirvVersion, request.target.nonConstantImageOffsets, !embedded);
     if (embedded) {
         std::array<std::uint32_t, ShaderVertexStageInfo::MaxResources> classes{};
         for (std::uint32_t kind = 1u; kind < 3u; ++kind) {
@@ -1010,7 +1069,9 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     }
 #endif
 
-    return {request.layout, {}, std::move(static_cast<CompiledBindingLayout&>(bindings)), std::move(result)};
+    CompiledVariant variant{request.layout, {}, std::move(static_cast<CompiledBindingLayout&>(bindings)), std::move(result)};
+    variant.finalStepInput = input;
+    return variant;
 }
 
 struct InjectedNanFailures {
@@ -1032,10 +1093,10 @@ void throwInjectedNanFailure(const RecompileRequest& request) {
     if (left != 0u) throw std::runtime_error("injected NaN speculation failure");
 }
 
-CompiledVariant compileVariant(const RecompileRequest& request, IrProgram program, std::exception_ptr* emissionFailure = nullptr) {
+CompiledVariant compileVariant(const RecompileRequest& request, IrProgram program, std::exception_ptr* emissionFailure = nullptr, FinalStepReuse* reuse = nullptr) {
     return recordEmissionFailure(emissionFailure, [&] {
         prepareInterface(request, program);
-        auto variant = emitVariant(request, program);
+        auto variant = emitVariant(request, program, reuse);
         throwInjectedNanFailure(request);
         variant.info = std::move(program).TakeCompiledInfo();
         return variant;
@@ -1815,7 +1876,7 @@ std::optional<MeshBarycentricLayout> MeshBarycentricLayoutOf(const RecompileResu
 }
 
 struct PreparedInterface {
-    static CompiledVariant Compile(SourceEntry& source, const RecompileRequest& request, ShaderPreparationContext& preparation, std::exception_ptr* emissionFailure) {
+    static CompiledVariant Compile(SourceEntry& source, const RecompileRequest& request, ShaderPreparationContext& preparation, std::exception_ptr* emissionFailure, FinalStepReuse* reuse) {
         if (preparation.interfaceSource.get() != &source || preparation.interfaceProgram->Resources().shaderHash != request.shader.codeAddress) {
             preparation.interfaceSource.reset();
             preparation.interfaceProgram.reset();
@@ -1826,7 +1887,7 @@ struct PreparedInterface {
         }
         auto& program = *preparation.interfaceProgram;
         return recordEmissionFailure(emissionFailure, [&] {
-            auto variant = emitVariant(request, program);
+            auto variant = emitVariant(request, program, reuse);
             variant.info = program.CompiledInfo();
             return variant;
         });
@@ -1897,10 +1958,13 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
     const bool disk = ShaderDiskCache::Enabled() && !DebugProbeActive();
     std::vector<std::byte> diskKey;
     std::shared_ptr<const CompiledVariant> variant;
+    std::optional<FinalStepReuse> reuse;
     if (disk) {
         ShaderDiskCache::BuildKey(request, HostSubgroupSize(request), diskKey);
         CompiledVariant loaded;
-        if (ShaderDiskCache::Load(diskKey, loaded)) {
+        const auto status = ShaderDiskCache::Find(diskKey, loaded);
+        if (status == ShaderDiskCache::LoadStatus::Stale) reuse = FinalStepReuse{loaded.finalStepInput, SharedSpirv(loaded.artifact.spirv.Copy())};
+        if (status == ShaderDiskCache::LoadStatus::Loaded) {
             loaded.layout = request.layout;
             loaded.artifact.variantId = nextVariantId();
             attachSubstitutes(loaded);
@@ -1918,11 +1982,13 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
         std::exception_ptr emissionFailure;
         try {
             auto compiled = [&] {
-                if (layoutPair && preparation != nullptr) return CountedCompile([&] { return PreparedInterface::Compile(source, request, *preparation, &emissionFailure); });
+                auto* offered = reuse ? &*reuse : nullptr;
+                if (layoutPair && preparation != nullptr) return CountedCompile([&] { return PreparedInterface::Compile(source, request, *preparation, &emissionFailure, offered); });
                 auto program = source.program != nullptr ? std::move(*source.program) : PrepareResourceProgram(request, preparation);
                 source.program.reset();
-                return CountedCompile([&] { return compileVariant(request, std::move(program), &emissionFailure); });
+                return CountedCompile([&] { return compileVariant(request, std::move(program), &emissionFailure, offered); });
             }();
+            if (reuse) ShaderDiskCache::NoteFrontEndChange(reuse->reused);
             attachSubstitutes(compiled);
             variant = std::make_shared<const CompiledVariant>(std::move(compiled));
         } catch (...) {

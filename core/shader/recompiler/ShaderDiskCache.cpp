@@ -162,21 +162,34 @@ static_assert(fieldCount<SrtRead>() == 2, "SrtRead changed: update the plan enco
 static_assert(fieldCount<UniformFill>() == 5, "UniformFill changed: update the plan encoder");
 static_assert(fieldCount<UniformFillPlan>() == 2, "UniformFillPlan changed: update the plan encoder");
 
-constexpr std::uint32_t FileMagic = 0x43535041u;
+constexpr std::uint32_t FileMagic = 0x46535041u;
 
 struct FileHeader {
     std::uint32_t magic;
+    std::uint32_t layout;
     std::uint32_t format;
+    std::uint32_t reserved;
     std::uint64_t sourceVersion;
+    std::uint64_t frontVersion;
     std::uint64_t keyBytes;
+    std::uint64_t fixedBytes;
     std::uint64_t payloadBytes;
     std::uint64_t keyHash;
+    std::uint64_t fixedHash;
     std::uint64_t payloadHash;
 };
 
-std::size_t PayloadOffset(std::size_t keyBytes) {
+std::size_t AlignEntry(std::size_t offset) {
     constexpr std::size_t alignment = 8;
-    return (sizeof(FileHeader) + keyBytes + alignment - 1) / alignment * alignment;
+    return (offset + alignment - 1) / alignment * alignment;
+}
+
+std::size_t FixedOffset(std::size_t keyBytes) {
+    return AlignEntry(sizeof(FileHeader) + keyBytes);
+}
+
+std::uint64_t entryKeySeed(std::uint64_t frontVersion, std::uint32_t format) {
+    return frontVersion ^ (static_cast<std::uint64_t>(format) * 0x9e3779b97f4a7c15ull);
 }
 
 class SharedPlanTable {
@@ -283,7 +296,7 @@ std::shared_ptr<const MappedFile> MapFile(const std::filesystem::path& path) {
     }
 #endif
 }
-static_assert(sizeof(FileHeader) == 48 && std::is_trivially_copyable_v<FileHeader>);
+static_assert(sizeof(FileHeader) == 80 && std::is_trivially_copyable_v<FileHeader>);
 
 class Writer {
 public:
@@ -559,9 +572,9 @@ void decodeBinding(Reader& reader, DescriptorBinding& binding) {
     reader.List(binding.imageOverwrites, 133, [](Reader& in, ImageOverwrite& proof) { decodeOverwrite(in, proof); });
 }
 
-void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result) {
+void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool words = true) {
     writer.Value(result.runtimeAbiVersion);
-    writer.Values(std::span<const std::uint32_t>(result.spirv.Words()));
+    if (words) writer.Values(std::span<const std::uint32_t>(result.spirv.Words()));
     writer.Value(result.bdaAbiVersion);
     writer.Value(result.windowLaneGuards);
     writer.Value(result.descriptorFaults);
@@ -628,9 +641,9 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result) {
     writer.Value(result.stencilReferenceDword);
 }
 
-void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
+void decodeArtifact(Reader& reader, CompiledShaderArtifact& result, bool words = true) {
     reader.Value(result.runtimeAbiVersion);
-    result.spirv = reader.Spirv();
+    if (words) result.spirv = reader.Spirv();
     reader.Value(result.bdaAbiVersion);
     reader.Value(result.windowLaneGuards);
     reader.Value(result.descriptorFaults);
@@ -1487,6 +1500,7 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_NO_TABLE_SNAPSHOT_REUSE",
     "APS5_RESOURCE_PLAN_MB",
     "APS5_RESULT_MEMO_MB",
+    "APS5_VERIFY_SHADER_REUSE",
 };
 
 const std::vector<std::byte>& switchKey() {
@@ -1511,33 +1525,60 @@ std::string hex(std::uint64_t value) {
     return text;
 }
 
-std::vector<std::byte> wrapEntry(std::span<const std::byte> key, std::span<const std::byte> payload) {
-    const FileHeader header{FileMagic, FormatVersion, SourceVersion(), key.size(), payload.size(), HashBytes(key), HashBytes(payload)};
-    const auto payloadOffset = PayloadOffset(key.size());
+std::vector<std::byte> wrapEntry(std::span<const std::byte> key, std::span<const std::byte> fixed, std::span<const std::byte> payload, std::uint64_t frontVersion = FrontVersion(), std::uint32_t format = FormatVersion) {
+    const FileHeader header{FileMagic, EntryLayoutVersion, format, 0u, SourceVersion(), frontVersion, key.size(), fixed.size(), payload.size(), HashBytes(key, entryKeySeed(frontVersion, format)), HashBytes(fixed), HashBytes(payload)};
+    const auto fixedOffset = FixedOffset(key.size());
+    const auto payloadOffset = AlignEntry(fixedOffset + fixed.size());
     std::vector<std::byte> file(payloadOffset + payload.size());
     std::memcpy(file.data(), &header, sizeof(header));
     std::memcpy(file.data() + sizeof(header), key.data(), key.size());
+    if (!fixed.empty()) std::memcpy(file.data() + fixedOffset, fixed.data(), fixed.size());
     if (!payload.empty()) std::memcpy(file.data() + payloadOffset, payload.data(), payload.size());
     return file;
 }
 
-LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byte> key, std::span<const std::byte>& payload) {
+std::vector<std::byte> wrapEntry(std::span<const std::byte> key, std::span<const std::byte> payload) {
+    return wrapEntry(key, {}, payload);
+}
+
+LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byte> key, std::span<const std::byte>& fixed, std::span<const std::byte>& payload) {
     if (file.size() < sizeof(FileHeader)) return LoadStatus::Rejected;
     FileHeader header;
     std::memcpy(&header, file.data(), sizeof(header));
-    if (header.magic != FileMagic || header.format != FormatVersion || header.sourceVersion != SourceVersion()) return LoadStatus::Rejected;
+    if (header.magic != FileMagic || header.layout != EntryLayoutVersion || header.reserved != 0u || header.sourceVersion != SourceVersion()) return LoadStatus::Rejected;
     const auto body = file.size() - sizeof(header);
-    if (header.keyBytes > body) return LoadStatus::Rejected;
-    const auto payloadOffset = PayloadOffset(static_cast<std::size_t>(header.keyBytes));
+    if (header.keyBytes > body || header.fixedBytes > body) return LoadStatus::Rejected;
+    const auto fixedOffset = FixedOffset(static_cast<std::size_t>(header.keyBytes));
+    if (fixedOffset > file.size() || header.fixedBytes > file.size() - fixedOffset) return LoadStatus::Rejected;
+    const auto payloadOffset = AlignEntry(fixedOffset + static_cast<std::size_t>(header.fixedBytes));
     if (payloadOffset > file.size() || header.payloadBytes != file.size() - payloadOffset) return LoadStatus::Rejected;
     const auto storedKey = file.subspan(sizeof(header), static_cast<std::size_t>(header.keyBytes));
-    const auto padding = file.subspan(sizeof(header) + storedKey.size(), payloadOffset - sizeof(header) - storedKey.size());
-    if (std::ranges::any_of(padding, [](std::byte value) { return value != std::byte{0}; })) return LoadStatus::Rejected;
+    fixed = file.subspan(fixedOffset, static_cast<std::size_t>(header.fixedBytes));
     payload = file.subspan(payloadOffset);
-    if (HashBytes(storedKey) != header.keyHash) return LoadStatus::Rejected;
+    const auto zero = [](std::span<const std::byte> bytes) { return std::ranges::all_of(bytes, [](std::byte value) { return value == std::byte{0}; }); };
+    if (!zero(file.subspan(sizeof(header) + storedKey.size(), fixedOffset - sizeof(header) - storedKey.size())) || !zero(file.subspan(fixedOffset + fixed.size(), payloadOffset - fixedOffset - fixed.size()))) return LoadStatus::Rejected;
+    if (HashBytes(storedKey, entryKeySeed(header.frontVersion, header.format)) != header.keyHash) return LoadStatus::Rejected;
     if (storedKey.size() != key.size() || !std::equal(storedKey.begin(), storedKey.end(), key.begin())) return LoadStatus::KeyMismatch;
+    if (HashBytes(fixed) != header.fixedHash) return LoadStatus::Rejected;
+    if (header.format != FormatVersion) return LoadStatus::Rejected;
+    if (header.frontVersion != FrontVersion()) return LoadStatus::Stale;
     if (HashBytes(payload) != header.payloadHash) return LoadStatus::Rejected;
     return LoadStatus::Loaded;
+}
+
+LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byte> key, std::span<const std::byte>& payload) {
+    std::span<const std::byte> fixed;
+    return unwrapEntry(file, key, fixed, payload);
+}
+
+LoadStatus missWhenStale(LoadStatus status) {
+    return status == LoadStatus::Stale ? LoadStatus::KeyMismatch : status;
+}
+
+std::uint64_t finalStepSeal(const SpirvContentHash& input, const SpirvContentHash& output) {
+    const std::array<std::uint32_t, 8> words{static_cast<std::uint32_t>(input.low), static_cast<std::uint32_t>(input.low >> 32u), static_cast<std::uint32_t>(input.high), static_cast<std::uint32_t>(input.high >> 32u),
+                                             static_cast<std::uint32_t>(output.low), static_cast<std::uint32_t>(output.low >> 32u), static_cast<std::uint32_t>(output.high), static_cast<std::uint32_t>(output.high >> 32u)};
+    return HashSpirvWords(words, 0x5eed5ea100000001ull);
 }
 
 std::atomic<unsigned> runningWriters{0};
@@ -1559,13 +1600,22 @@ public:
     [[nodiscard]] bool Enabled() const { return !directory.empty(); }
     [[nodiscard]] const std::filesystem::path& Directory() const { return directory; }
 
-    bool Load(std::span<const std::byte> key, CompiledVariant& variant) {
-        if (loadPrebuilt(key, variant)) return true;
+    LoadStatus Find(std::span<const std::byte> key, CompiledVariant& variant) {
+        if (loadPrebuilt(key, variant)) return LoadStatus::Loaded;
         return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void> owner) { return DecodeEntry(file, key, variant, std::move(owner)); }, hits, misses, loadFailures);
     }
 
     bool LoadPlan(std::span<const std::byte> key, IrResourcePlan& plan) {
-        return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void>) { return DecodePlanEntry(file, key, plan); }, planHits, planMisses, planLoadFailures);
+        return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void>) { return missWhenStale(DecodePlanEntry(file, key, plan)); }, planHits, planMisses, planLoadFailures) == LoadStatus::Loaded;
+    }
+
+    void NoteFrontEndChange(bool reused) {
+        (reused ? frontReused : frontRebuilt).fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void NoteReuseCheck(bool mismatch) {
+        reuseChecks.fetch_add(1, std::memory_order_relaxed);
+        if (mismatch) reuseMismatches.fetch_add(1, std::memory_order_relaxed);
     }
 
     std::shared_ptr<const IrResourcePlan> LoadSharedPlan(std::span<const std::byte> key, std::uint64_t shaderHash) {
@@ -1573,7 +1623,7 @@ public:
         load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void>) {
             std::span<const std::byte> payload;
             const auto status = unwrapEntry(file, key, payload);
-            if (status != LoadStatus::Loaded) return status;
+            if (status != LoadStatus::Loaded) return missWhenStale(status);
             plan = sharedPlans().Get(payload, shaderHash);
             return plan != nullptr ? LoadStatus::Loaded : LoadStatus::Rejected;
         }, planHits, planMisses, planLoadFailures);
@@ -1589,10 +1639,10 @@ public:
     }
 
     bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words) {
-        return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void>) {
+        return LoadStatus::Loaded == load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void>) {
             std::span<const std::byte> payload;
             const auto status = unwrapEntry(file, key, payload);
-            if (status != LoadStatus::Loaded) return status;
+            if (status != LoadStatus::Loaded) return missWhenStale(status);
             if (payload.size() < 5u * sizeof(std::uint32_t) || payload.size() % sizeof(std::uint32_t) != 0) return LoadStatus::Rejected;
             words.resize(payload.size() / sizeof(std::uint32_t));
             std::memcpy(words.data(), payload.data(), payload.size());
@@ -1667,6 +1717,10 @@ public:
         counters.maxLoadNanoseconds = maxLoadNanoseconds.load(std::memory_order_relaxed);
         counters.prebuiltBytesRead = prebuiltBytesRead.load(std::memory_order_relaxed);
         counters.prebuiltLoadNanoseconds = prebuiltLoadNanoseconds.load(std::memory_order_relaxed);
+        counters.frontReused = frontReused.load(std::memory_order_relaxed);
+        counters.frontRebuilt = frontRebuilt.load(std::memory_order_relaxed);
+        counters.reuseChecks = reuseChecks.load(std::memory_order_relaxed);
+        counters.reuseMismatches = reuseMismatches.load(std::memory_order_relaxed);
         return counters;
     }
 
@@ -1767,12 +1821,12 @@ private:
     }
 
     template<typename TDecode>
-    bool load(std::span<const std::byte> key, TDecode&& decode, std::atomic<std::uint64_t>& hitCount, std::atomic<std::uint64_t>& missCount, std::atomic<std::uint64_t>& failureCount) {
+    LoadStatus load(std::span<const std::byte> key, TDecode&& decode, std::atomic<std::uint64_t>& hitCount, std::atomic<std::uint64_t>& missCount, std::atomic<std::uint64_t>& failureCount) {
         const auto started = std::chrono::steady_clock::now();
         const auto name = EntryName(key);
         thread_local std::vector<std::byte>* fileSlot = nullptr;
         auto& file = ThreadOwned(fileSlot);
-        bool loaded = false;
+        auto loaded = LoadStatus::Absent;
         std::span<const std::byte> bytes;
         std::shared_ptr<const void> owner;
         if (auto mapped = MapFile(directory / name)) {
@@ -1784,11 +1838,14 @@ private:
         if (!present) {
             missCount.fetch_add(1, std::memory_order_relaxed);
         } else {
-            switch (decode(bytes, std::move(owner))) {
+            loaded = decode(bytes, std::move(owner));
+            switch (loaded) {
                 case LoadStatus::Loaded:
                     hitCount.fetch_add(1, std::memory_order_relaxed);
                     bytesRead.fetch_add(bytes.size(), std::memory_order_relaxed);
-                    loaded = true;
+                    break;
+                case LoadStatus::Stale:
+                    bytesRead.fetch_add(bytes.size(), std::memory_order_relaxed);
                     break;
                 case LoadStatus::Absent:
                 case LoadStatus::KeyMismatch:
@@ -1821,7 +1878,7 @@ private:
     }
 
     void run() {
-        std::fprintf(stderr, "[shader-disk-cache] %s (source version %s, format %u)\n", directory.string().c_str(), hex(SourceVersion()).c_str(), FormatVersion);
+        std::fprintf(stderr, "[shader-disk-cache] %s (source version %s, front end %s, format %u)\n", directory.string().c_str(), hex(SourceVersion()).c_str(), hex(FrontVersion()).c_str(), FormatVersion);
         housekeeping();
         std::unique_lock lock(mutex);
         while (true) {
@@ -1938,16 +1995,18 @@ private:
         const auto totals = Totals();
         const auto loadNs = loadNanoseconds.load(std::memory_order_relaxed);
         const auto delta = [](std::uint64_t after, std::uint64_t before) { return static_cast<unsigned long long>(after - before); };
-        const auto baseChanged = totals.hits != reported.hits || totals.misses != reported.misses || totals.writes != reported.writes || totals.loadFailures != reported.loadFailures || totals.writeFailures != reported.writeFailures || totals.planHits != reported.planHits || totals.planMisses != reported.planMisses || totals.planWrites != reported.planWrites || totals.planLoadFailures != reported.planLoadFailures || totals.specializedHits != reported.specializedHits || totals.specializedMisses != reported.specializedMisses || totals.specializedWrites != reported.specializedWrites || totals.specializedLoadFailures != reported.specializedLoadFailures;
+        const auto baseChanged = totals.hits != reported.hits || totals.misses != reported.misses || totals.writes != reported.writes || totals.loadFailures != reported.loadFailures || totals.writeFailures != reported.writeFailures || totals.planHits != reported.planHits || totals.planMisses != reported.planMisses || totals.planWrites != reported.planWrites || totals.planLoadFailures != reported.planLoadFailures || totals.specializedHits != reported.specializedHits || totals.specializedMisses != reported.specializedMisses || totals.specializedWrites != reported.specializedWrites || totals.specializedLoadFailures != reported.specializedLoadFailures || totals.frontReused != reported.frontReused || totals.frontRebuilt != reported.frontRebuilt || totals.reuseChecks != reported.reuseChecks || totals.reuseMismatches != reported.reuseMismatches;
         const auto prebuiltChanged = totals.prebuiltHits != reported.prebuiltHits || totals.prebuiltMisses != reported.prebuiltMisses || totals.prebuiltRejected != reported.prebuiltRejected;
         if (!baseChanged && !prebuiltChanged) return;
-        if (baseChanged) ShaderRecompiler::ProfileLine("[shader-disk-cache] (10 s): %llu hits, %llu misses, %llu writes (%.1f MiB), %llu load failures, %llu write failures; resource plans: %llu hits, %llu misses, %llu writes, %llu load failures; specialized modules: %llu hits, %llu misses, %llu writes, %llu load failures; %.1f MiB read in %.1f ms (totals: %llu hits, %llu misses, %llu writes; plans %llu hits, %llu misses)\n",
+        if (baseChanged) ShaderRecompiler::ProfileLine("[shader-disk-cache] (10 s): %llu hits, %llu misses, %llu writes (%.1f MiB), %llu load failures, %llu write failures; resource plans: %llu hits, %llu misses, %llu writes, %llu load failures; specialized modules: %llu hits, %llu misses, %llu writes, %llu load failures; after a front-end change: %llu reused, %llu rebuilt, %llu reuse checks, %llu reuse mismatches; %.1f MiB read in %.1f ms (totals: %llu hits, %llu misses, %llu writes; plans %llu hits, %llu misses; front end %llu reused, %llu rebuilt, %llu checked, %llu mismatched)\n",
                      delta(totals.hits, reported.hits), delta(totals.misses, reported.misses), delta(totals.writes, reported.writes), static_cast<double>(totals.bytesWritten - reported.bytesWritten) / (1024.0 * 1024.0),
                      delta(totals.loadFailures, reported.loadFailures), delta(totals.writeFailures, reported.writeFailures),
                      delta(totals.planHits, reported.planHits), delta(totals.planMisses, reported.planMisses), delta(totals.planWrites, reported.planWrites), delta(totals.planLoadFailures, reported.planLoadFailures),
                      delta(totals.specializedHits, reported.specializedHits), delta(totals.specializedMisses, reported.specializedMisses), delta(totals.specializedWrites, reported.specializedWrites), delta(totals.specializedLoadFailures, reported.specializedLoadFailures),
+                     delta(totals.frontReused, reported.frontReused), delta(totals.frontRebuilt, reported.frontRebuilt), delta(totals.reuseChecks, reported.reuseChecks), delta(totals.reuseMismatches, reported.reuseMismatches),
                      static_cast<double>(totals.bytesRead - reported.bytesRead) / (1024.0 * 1024.0), static_cast<double>(loadNs - reportedLoadNs) / 1e6,
-                     static_cast<unsigned long long>(totals.hits), static_cast<unsigned long long>(totals.misses), static_cast<unsigned long long>(totals.writes), static_cast<unsigned long long>(totals.planHits), static_cast<unsigned long long>(totals.planMisses));
+                     static_cast<unsigned long long>(totals.hits), static_cast<unsigned long long>(totals.misses), static_cast<unsigned long long>(totals.writes), static_cast<unsigned long long>(totals.planHits), static_cast<unsigned long long>(totals.planMisses),
+                     static_cast<unsigned long long>(totals.frontReused), static_cast<unsigned long long>(totals.frontRebuilt), static_cast<unsigned long long>(totals.reuseChecks), static_cast<unsigned long long>(totals.reuseMismatches));
         if (prebuiltChanged && (!packs.empty() || !looseDirectories.empty())) ShaderRecompiler::ProfileLine("[shader-prebuilt] interval: %llu hits, %llu misses, %llu rejected; lookup %.3f ms, file read %.3f ms, decode %.3f ms; total load %.3f ms, max %.3f ms (lifetime hits %llu)\n",
                      delta(totals.prebuiltHits, reported.prebuiltHits), delta(totals.prebuiltMisses, reported.prebuiltMisses), delta(totals.prebuiltRejected, reported.prebuiltRejected),
                      (totals.lookupNanoseconds - reported.lookupNanoseconds) / 1e6, (totals.readNanoseconds - reported.readNanoseconds) / 1e6, (totals.decodeNanoseconds - reported.decodeNanoseconds) / 1e6,
@@ -1970,6 +2029,7 @@ private:
     std::atomic<std::uint64_t> hits{0}, misses{0}, writes{0}, loadFailures{0}, writeFailures{0}, bytesRead{0}, bytesWritten{0}, loadNanoseconds{0};
     std::atomic<std::uint64_t> planHits{0}, planMisses{0}, planWrites{0}, planLoadFailures{0};
     std::atomic<std::uint64_t> specializedHits{0}, specializedMisses{0}, specializedWrites{0}, specializedLoadFailures{0};
+    std::atomic<std::uint64_t> frontReused{0}, frontRebuilt{0}, reuseChecks{0}, reuseMismatches{0};
     std::atomic<std::uint64_t> prebuiltHits{0}, prebuiltMisses{0}, prebuiltRejected{0}, lookupNanoseconds{0}, readNanoseconds{0}, decodeNanoseconds{0}, maxLoadNanoseconds{0}, prebuiltBytesRead{0}, prebuiltLoadNanoseconds{0};
     std::atomic<std::int64_t> lastReport{0};
     std::mutex reportMutex;
@@ -2005,12 +2065,18 @@ std::uint64_t SourceVersion() {
 }
 
 std::uint64_t SourceVersionFor(const NanSpeculationConfig& speculation, bool exactF32) {
-    auto version = exactF32 ? Generated::SourceVersion : Generated::SourceVersion ^ 0x9e3779b97f4a7c15ull;
-    if (!speculation.enabled) return version;
+    return SourceVersionFor(Generated::FinalStepVersion, speculation, exactF32);
+}
+
+std::uint64_t SourceVersionFor(std::uint64_t finalStepVersion, const NanSpeculationConfig& speculation, bool exactF32) {
+    auto version = finalStepVersion;
     const auto mix = [&](std::uint64_t value) {
         version = (version ^ value) * 0x9e3779b97f4a7c15ull;
         version ^= version >> 29u;
     };
+    mix(EntryLayoutVersion);
+    if (!exactF32) version ^= 0x9e3779b97f4a7c15ull;
+    if (!speculation.enabled) return version;
     mix(0x6a09e667f3bcc909ull);
     mix(speculation.minimumVectorInstructions);
     mix(speculation.maximumVectorInstructions);
@@ -2020,11 +2086,19 @@ std::uint64_t SourceVersionFor(const NanSpeculationConfig& speculation, bool exa
     return version;
 }
 
+std::uint64_t FrontVersion() {
+    return Generated::FrontVersion;
+}
+
+std::uint64_t BuildVersion() {
+    auto version = (SourceVersion() ^ FrontVersion()) * 0x9e3779b97f4a7c15ull;
+    return version ^ (version >> 29u) ^ FrontVersion();
+}
+
 void BuildKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, std::vector<std::byte>& key) {
     key.clear();
     Writer writer(key);
     writer.Value(FileMagic);
-    writer.Value(FormatVersion);
     writer.Value(SourceVersion());
     writer.Value(static_cast<std::uint8_t>(GcnGuestShaders()));
     thread_local std::vector<std::uint64_t>* memoryKeySlot = nullptr;
@@ -2045,7 +2119,6 @@ void BuildPlanKey(const RecompileRequest& request, std::uint32_t hostSubgroupSiz
     key.clear();
     Writer writer(key);
     writer.Value(FileMagic);
-    writer.Value(FormatVersion);
     writer.Value(SourceVersion());
     writer.Value(static_cast<std::uint8_t>(GcnGuestShaders()));
     writer.Value(PlanEntryKind);
@@ -2083,29 +2156,55 @@ bool DecodeResult(std::span<const std::byte> bytes, RecompileResult& result, std
     return reader.Done() && result.runtimeAbiVersion == RuntimeAbi::Version;
 }
 
-std::vector<std::byte> EncodeEntry(std::span<const std::byte> key, const CompiledVariant& variant) {
+std::vector<std::byte> EncodeEntry(std::span<const std::byte> key, const CompiledVariant& variant, std::uint64_t frontVersion) {
+    return EncodeEntryAt(key, variant, frontVersion, FormatVersion);
+}
+
+std::vector<std::byte> EncodeEntryAt(std::span<const std::byte> key, const CompiledVariant& variant, std::uint64_t frontVersion, std::uint32_t format) {
+    std::vector<std::byte> fixed;
+    fixed.reserve(variant.artifact.spirv.size() * sizeof(std::uint32_t) + 32);
+    Writer fixedWriter(fixed);
+    fixedWriter.Value(variant.finalStepInput.low);
+    fixedWriter.Value(variant.finalStepInput.high);
+    fixedWriter.Value(finalStepSeal(variant.finalStepInput, variant.artifact.spirv.ContentHash()));
+    fixedWriter.Values(std::span<const std::uint32_t>(variant.artifact.spirv.Words()));
     std::vector<std::byte> payload;
-    payload.reserve(variant.artifact.spirv.size() * sizeof(std::uint32_t) + 4096);
+    payload.reserve(4096);
     Writer writer(payload);
-    encodeArtifact(writer, variant.artifact);
+    encodeArtifact(writer, variant.artifact, false);
     encodeInfo(writer, variant.info);
     encodeAllocation(writer, variant.bindings);
-    return wrapEntry(key, payload);
+    return wrapEntry(key, fixed, payload, frontVersion, format);
 }
 
 LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, std::shared_ptr<const void> owner) {
+    std::span<const std::byte> fixed;
     std::span<const std::byte> payload;
-    const auto status = unwrapEntry(file, key, payload);
-    if (status != LoadStatus::Loaded) return status;
-    Reader reader(payload, std::move(owner));
+    const auto status = unwrapEntry(file, key, fixed, payload);
+    if (status != LoadStatus::Loaded && status != LoadStatus::Stale) return status;
+    Reader fixedReader(fixed, owner);
     CompiledVariant decoded;
-    decodeArtifact(reader, decoded.artifact);
+    fixedReader.Value(decoded.finalStepInput.low);
+    fixedReader.Value(decoded.finalStepInput.high);
+    const auto seal = fixedReader.Get<std::uint64_t>();
+    auto spirv = fixedReader.Spirv();
+    if (!fixedReader.Done() || spirv.empty() || (status == LoadStatus::Stale && seal != finalStepSeal(decoded.finalStepInput, spirv.ContentHash()))) return LoadStatus::Rejected;
+    if (status == LoadStatus::Stale) {
+        variant = {};
+        variant.finalStepInput = decoded.finalStepInput;
+        variant.artifact.spirv = std::move(spirv);
+        return LoadStatus::Stale;
+    }
+    Reader reader(payload, std::move(owner));
+    decodeArtifact(reader, decoded.artifact, false);
     decodeInfo(reader, decoded.info);
     decodeAllocation(reader, decoded.bindings);
     if (!reader.Done() || decoded.artifact.runtimeAbiVersion != RuntimeAbi::Version) return LoadStatus::Rejected;
+    decoded.artifact.spirv = std::move(spirv);
     variant.info = std::move(decoded.info);
     variant.bindings = std::move(decoded.bindings);
     variant.artifact = std::move(decoded.artifact);
+    variant.finalStepInput = decoded.finalStepInput;
     return LoadStatus::Loaded;
 }
 
@@ -2144,8 +2243,22 @@ std::filesystem::path EntryDirectory() {
 }
 
 bool Load(std::span<const std::byte> key, CompiledVariant& variant) {
+    return Find(key, variant) == LoadStatus::Loaded;
+}
+
+LoadStatus Find(std::span<const std::byte> key, CompiledVariant& variant) {
     auto& instance = store();
-    return instance.Enabled() && instance.Load(key, variant);
+    return instance.Enabled() ? instance.Find(key, variant) : LoadStatus::Absent;
+}
+
+void NoteFrontEndChange(bool reused) {
+    auto& instance = store();
+    if (instance.Enabled()) instance.NoteFrontEndChange(reused);
+}
+
+void NoteReuseCheck(bool mismatch) {
+    auto& instance = store();
+    if (instance.Enabled()) instance.NoteReuseCheck(mismatch);
 }
 
 void Store(std::vector<std::byte> key, std::shared_ptr<const CompiledVariant> variant) {
