@@ -128,7 +128,8 @@ bool IsDenormal32(std::uint32_t bits) {
 
 void Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::ShaderFloatMode& floatMode, const Variant& variant, std::uint32_t opcode = 0x12bu, std::span<const Row> rows = Rows) {
     Code[6] = 0xd400000au | opcode << 16u | variant.abs << 8u;
-    Code[7] = 0x042a0b04u | variant.neg << 29u;
+    const std::uint32_t encodedSrc2 = opcode == 0x12bu ? 10u : 7u;
+    Code[7] = 0x04020b04u | encodedSrc2 << 18u | variant.neg << 29u;
     Input.fill(0u);
     for (std::uint32_t tid = 0; tid < rows.size(); ++tid) {
         Input[tid * Inputs] = rows[tid].a;
@@ -198,7 +199,8 @@ int main() {
             Run(*device, ShaderRecompiler::ShaderFloatMode{0xc0u, true, false, false}, variant);
             Check("M2", variant, variant.expectedM2, false, *hostFuses);
         }
-        constexpr Row macRows[] = {Rows[0], Rows[1], Rows[2], Rows[3], Rows[4], Rows[5], Rows[6], Rows[7], Rows[13], Rows[14], Rows[15]};
+        constexpr Row macRows[] = {Rows[0], Rows[1], Rows[2], Rows[3], Rows[4], Rows[5], Rows[6], Rows[7], Rows[10], Rows[13], Rows[14], Rows[15],
+                                   {0x7f800000u, 1u, 0xff800333u}, {0x7fc00111u, 0xff800222u, 0xff800333u}};
         struct MacCase {
             std::uint32_t opcode;
             Variant variant;
@@ -206,20 +208,20 @@ int main() {
         };
         constexpr MacCase macCases[] = {
             {0x11fu, {"v_mac_f32 abs", 4u, 0u, nullptr, nullptr},
-             {0x40400000u, 0x40400000u, 0x41400000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x40000000u, 0x7f800000u, 0x00000000u}},
+             {0x40400000u, 0x40400000u, 0x41400000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x7fe00000u, 0x40000000u, 0x7f800000u, 0x00000000u, 0xffc00000u, 0x7fc00111u}},
             {0x11fu, {"v_mac_f32 neg", 0u, 4u, nullptr, nullptr},
-             {0x3f800000u, 0x40400000u, 0x41400000u, 0x00000000u, 0x80000000u, 0x00000000u, 0xff800000u, 0x7f800000u, 0x40000000u, 0x7f800000u, 0xc0800000u}},
+             {0x3f800000u, 0x40400000u, 0x41400000u, 0x00000000u, 0x80000000u, 0x00000000u, 0xff800000u, 0x7f800000u, 0x7fe00000u, 0x40000000u, 0x7f800000u, 0xc0800000u, 0xffc00000u, 0x7fc00111u}},
             {0x11fu, {"v_mac_f32 neg(abs)", 4u, 4u, nullptr, nullptr},
-             {0x3f800000u, 0x3f800000u, 0x00000000u, 0xc1400000u, 0x80000000u, 0x80000000u, 0xff800000u, 0xff800000u, 0x00000000u, 0x7f800000u, 0xc0800000u}},
+             {0x3f800000u, 0x3f800000u, 0x00000000u, 0xc1400000u, 0x80000000u, 0x80000000u, 0xff800000u, 0xff800000u, 0xffe00000u, 0x00000000u, 0x7f800000u, 0xc0800000u, 0xffc00000u, 0x7fc00111u}},
             {0x106u, {"v_mac_legacy_f32 abs", 4u, 0u, nullptr, nullptr},
-             {0x40400000u, 0x40400000u, 0x41400000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x40000000u, 0x7f800000u, 0x00000000u}},
+             {0x40400000u, 0x40400000u, 0x41400000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x7fe00000u, 0x40000000u, 0x7f800000u, 0x00000000u, 0x7fc00333u, 0x7fc00111u}},
             {0x106u, {"v_mac_legacy_f32 neg", 0u, 4u, nullptr, nullptr},
-             {0x3f800000u, 0x40400000u, 0x41400000u, 0x00000000u, 0x00000000u, 0x00000000u, 0xff800000u, 0x7f800000u, 0x40000000u, 0x7f800000u, 0xc0800000u}},
+             {0x3f800000u, 0x40400000u, 0x41400000u, 0x00000000u, 0x00000000u, 0x00000000u, 0xff800000u, 0x7f800000u, 0x7fe00000u, 0x40000000u, 0x7f800000u, 0xc0800000u, 0x7fc00333u, 0x7fc00111u}},
             {0x106u, {"v_mac_legacy_f32 neg(abs)", 4u, 4u, nullptr, nullptr},
-             {0x3f800000u, 0x3f800000u, 0x00000000u, 0xc1400000u, 0x00000000u, 0x00000000u, 0xff800000u, 0xff800000u, 0x00000000u, 0x7f800000u, 0xc0800000u}},
+             {0x3f800000u, 0x3f800000u, 0x00000000u, 0xc1400000u, 0x00000000u, 0x00000000u, 0xff800000u, 0xff800000u, 0xffe00000u, 0x00000000u, 0x7f800000u, 0xc0800000u, 0xffc00333u, 0x7fc00111u}},
         };
         for (const auto& test : macCases) {
-            Run(*device, ShaderRecompiler::ShaderFloatMode{0xf0u, true, true, false}, test.variant, test.opcode, macRows);
+            Run(*device, ShaderRecompiler::ShaderFloatMode{0xf0u, false, true, false}, test.variant, test.opcode, macRows);
             for (std::size_t lane = 0; lane < test.expected.size(); ++lane) {
                 const auto actual = Output[lane * Results];
                 Require(actual == test.expected[lane], std::string(test.variant.name) + " lane " + std::to_string(lane) +
