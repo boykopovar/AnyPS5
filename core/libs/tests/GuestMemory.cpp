@@ -3262,6 +3262,93 @@ static void CheckFixedRemapWaitsForTheTargetPinnedDuringTheAliasWait() {
 #endif
 }
 
+#ifdef _WIN32
+static bool KeepThePinOnTheRunNeighbour(std::uintptr_t, std::size_t) {
+    auto& state = *neighbourPin;
+    if (state.rounds++ == 0) state.held = LeaseRangeAt(state.neighbour);
+    return false;
+}
+#endif
+
+static void CheckFailedFixedRemapKeepsTheLeasedNeighbourVisible() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    std::int64_t targetPhys = 0;
+    std::int64_t sourcePhys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &targetPhys) == 0);
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &sourcePhys) == 0);
+    void* target = nullptr;
+    void* source = nullptr;
+    Require(sceKernelMapDirectMemory(&target, page * 2, 3, 0, targetPhys, 0) == 0);
+    Require(sceKernelMapDirectMemory(&source, page, 3, 0, sourcePhys, 0) == 0);
+    auto* neighbour = static_cast<unsigned char*>(target) + page;
+    Require(sceKernelMprotect(neighbour, page, 1) == 0);
+    NeighbourPin state;
+    state.source = reinterpret_cast<std::uintptr_t>(source);
+    state.neighbour = reinterpret_cast<std::uintptr_t>(neighbour);
+    state.held = LeaseRangeAt(state.source);
+    Require(!state.held.empty());
+    neighbourPin = &state;
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&KeepThePinOnTheRunNeighbour);
+    void* fixed = target;
+    bool failed = false;
+    try {
+        sceKernelMapDirectMemory(&fixed, page, 3, 0x10, sourcePhys, 0);
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    neighbourPin = nullptr;
+    auto current = LeaseRangeAt(state.neighbour);
+    const bool sameObject = state.held.size() == 1 && current.size() == 1 && current[0] == state.held[0];
+    state.held.clear();
+    current.clear();
+    Require(failed);
+    Require(state.rounds >= 1);
+    Require(sameObject);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), page * 2) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(source), page) == 0);
+    Require(sceKernelReleaseDirectMemory(targetPhys, page * 2) == 0);
+    Require(sceKernelReleaseDirectMemory(sourcePhys, page) == 0);
+#endif
+}
+
+static void CheckFixedMapWhoseAliasWaitFailsKeepsTheOverlap() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    std::int64_t targetPhys = 0;
+    std::int64_t sourcePhys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &targetPhys) == 0);
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &sourcePhys) == 0);
+    void* target = nullptr;
+    void* source = nullptr;
+    Require(sceKernelMapDirectMemory(&target, page * 2, 3, 0, targetPhys, 0) == 0);
+    Require(sceKernelMapDirectMemory(&source, page * 2, 3, 0, sourcePhys, 0) == 0);
+    static_cast<volatile unsigned char*>(target)[8] = 0x5a;
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target) + page, page) == 0);
+    auto held = LeaseRangeAt(reinterpret_cast<std::uintptr_t>(source));
+    Require(!held.empty());
+    void* fixed = target;
+    bool failed = false;
+    try {
+        sceKernelMapDirectMemory(&fixed, page * 2, 3, 0x10, sourcePhys, 0);
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    held.clear();
+    Require(failed);
+    MEMORY_BASIC_INFORMATION info{};
+    Require(VirtualQuery(target, &info, sizeof(info)) == sizeof(info));
+    Require(info.State == MEM_COMMIT);
+    Require(static_cast<volatile unsigned char*>(target)[8] == 0x5a);
+    Require(LeaseRangeAt(reinterpret_cast<std::uintptr_t>(target)).size() == 1);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), page) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(source), page * 2) == 0);
+    Require(sceKernelReleaseDirectMemory(targetPhys, page * 2) == 0);
+    Require(sceKernelReleaseDirectMemory(sourcePhys, page * 2) == 0);
+#endif
+}
+
 static void CheckBreakingAResidentRunKeepsConcurrentAccesses() {
 #ifdef _WIN32
     constexpr std::size_t page = 0x4000;
@@ -5526,6 +5613,8 @@ int main(int argc, char** argv) {
     CheckReleaseOfManyViewsScalesLinearly();
     CheckPinnedRangeIsLeftOutOfNewLeases();
     CheckFixedRemapWaitsForTheTargetPinnedDuringTheAliasWait();
+    CheckFailedFixedRemapKeepsTheLeasedNeighbourVisible();
+    CheckFixedMapWhoseAliasWaitFailsKeepsTheOverlap();
     CheckBreakingAResidentRunKeepsConcurrentAccesses();
     CheckRemappedDirectMemoryIsChargedOnce();
     CheckFixedRemapReprotectsHost();
