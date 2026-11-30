@@ -1562,9 +1562,12 @@ private:
         if (limits == nullptr) Fail("the target has no tessellation limits for a pass-through hull shader on chip", 0u);
         const auto input = 4u * ((localStride + 15u) / 16u);
         const auto output = 4u * ((controlStride + 15u) / 16u);
-        if (input > limits->maxControlPerVertexInputComponents || output > limits->maxControlPerVertexOutputComponents) {
-            char text[256];
-            std::snprintf(text, sizeof(text), "the pass-through hull shader's control points exceed the device limits (%u input and %u output components per control point, %u and %u allowed)", input, output, limits->maxControlPerVertexInputComponents, limits->maxControlPerVertexOutputComponents);
+        const auto shared = 4u * ((sharedStride + 15u) / 16u);
+        const auto patch = 4u * ((patchStride + 15u) / 16u);
+        const auto total = static_cast<std::uint64_t>(tessellation.outputControlPoints) * (output + shared) + patch;
+        if (input > limits->maxControlPerVertexInputComponents || output + shared > limits->maxControlPerVertexOutputComponents || patch > limits->maxControlPerPatchOutputComponents || total > limits->maxControlTotalOutputComponents) {
+            char text[320];
+            std::snprintf(text, sizeof(text), "the pass-through hull shader's control points exceed the device limits (%u input and %u output components per control point, %u and %u allowed; %u patch and %llu total output components, %u and %u allowed)", input, output + shared, limits->maxControlPerVertexInputComponents, limits->maxControlPerVertexOutputComponents, patch, static_cast<unsigned long long>(total), limits->maxControlPerPatchOutputComponents, limits->maxControlTotalOutputComponents);
             Fail(text, 0u);
         }
     }
