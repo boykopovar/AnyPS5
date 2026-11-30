@@ -136,7 +136,7 @@ inline CompileBudget::Memory BackgroundCompileMemoryFor(unsigned hardwareThreads
     memory.builds = std::max(1u, hardwareThreads / 4u);
     memory.reserve = installed / 8u;
     memory.buildBytes = std::uint64_t{128} << 20u;
-    memory.bytesPerSpirvByte = 448;
+    memory.bytesPerSpirvByte = 576;
     return memory;
 }
 
