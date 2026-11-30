@@ -682,16 +682,10 @@ int APS5_VABI sceAudioOutSetVolume(int handle, std::uint32_t flag, int* vol) {
         return -2144993277;
     }
     const bool isStd = formatIsStd(port->format);
-    for (int i = 0; i < port->channels; i++, flag >>= 1u) {
-        if ((flag & 1u) == 0) {
+    for (int i = 0; i < port->channels; i++) {
+        const std::uint32_t srcIdx = isStd ? STD_8CH_MAP[i] : static_cast<std::uint32_t>(i);
+        if ((flag >> srcIdx & 1u) == 0) {
             continue;
-        }
-        int srcIdx = i;
-        if (isStd) {
-            if (i == 4) srcIdx = 6;
-            else if (i == 5) srcIdx = 7;
-            else if (i == 6) srcIdx = 4;
-            else if (i == 7) srcIdx = 5;
         }
         port->volume[i] = vol[srcIdx];
     }
