@@ -137,15 +137,26 @@ std::int16_t APS5_VABI WebRtcOpus_EncoderCreate_nid_postfix(WebRtcOpusEncInst** 
     state->channels = channels;
     state->sampleRateHz = sampleRateHz;
     {
-        ErrnoGuard guard;
-        if (!GuestPtr<WebRtcOpusEncInst*>(inst).CopyOut(state)) {
+        std::lock_guard<std::mutex> lock(g_liveEncodersMutex);
+        try {
+            g_liveEncoders.insert(state);
+        } catch (...) {
             DestroyUnregisteredEncoder(state);
-            return -1;
+            throw;
         }
     }
+    bool copied = false;
     {
-        std::lock_guard<std::mutex> lock(g_liveEncodersMutex);
-        g_liveEncoders.insert(state);
+        ErrnoGuard guard;
+        copied = GuestPtr<WebRtcOpusEncInst*>(inst).CopyOut(state);
+    }
+    if (!copied) {
+        {
+            std::lock_guard<std::mutex> lock(g_liveEncodersMutex);
+            g_liveEncoders.erase(state);
+        }
+        DestroyUnregisteredEncoder(state);
+        return -1;
     }
     return 0;
 }
