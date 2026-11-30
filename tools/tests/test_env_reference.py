@@ -315,6 +315,21 @@ class EnvReferenceTests(unittest.TestCase):
                 name = line[line.index('"') + 1:line.index('"', line.index('"') + 1)]
                 self.assertEqual(found[name], [(source.as_posix(), index + 1, kind, default)])
 
+    def test_named_and_expression_defaults_are_read_without_a_default(self):
+        root = self.fixture()
+        source = root / "core" / "Sample.cpp"
+        lines = (('environmentCount("ANYPS5_G", Maximum, Maximum, "m")', "integer", ""),
+                 ('kibSetting("ANYPS5_A_KIB", 64 * 1024)', "integer", ""),
+                 ('EnvInt("ANYPS5_B", INT_MIN)', "integer", ""),
+                 ('EnvInt("ANYPS5_C", +3)', "integer", "+3"),
+                 ('MebibytesFromEnvironment("ANYPS5_H_MIB", Default)', "integer", ""))
+        source.write_text("".join(f"static auto value{index} = {line[0]};\n" for index, line in enumerate(lines)), encoding="utf-8")
+        found = env_reference.reads([root / "core"])
+        for index, (line, kind, default) in enumerate(lines):
+            with self.subTest(line=line):
+                name = line[line.index('"') + 1:line.index('"', line.index('"') + 1)]
+                self.assertEqual(found.get(name), [(source.as_posix(), index + 1, kind, default)])
+
     def test_long_multiline_reads_are_checked_and_keep_their_locations(self):
         root = self.fixture()
         source = root / "core" / "Sample.cpp"
