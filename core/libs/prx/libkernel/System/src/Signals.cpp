@@ -499,7 +499,6 @@ bool TakePendingUnblocked(int* guest, QueuedSignal* taken) {
 bool DeliverPendingSignal(int guest, const QueuedSignal& entry, const GuestSignalSet* returnMask = nullptr, std::optional<GuestSignalSet>* contextMask = nullptr) {
     const GuestSigaction action = Disposition(guest);
     if (action.handler == 1) return false;
-    if (action.handler > 1 && !Delivered(action)) throw std::runtime_error("signal: SA_SIGINFO handlers are not delivered");
     if (IsTimerSignal(guest) && action.handler == 0)
         TerminateByTimerSignal(guest, "a pending " + std::string(TimerSignalName(guest)) + " was unblocked");
     const int native = NativeSignal(guest);
