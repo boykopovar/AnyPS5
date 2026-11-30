@@ -1588,6 +1588,38 @@ struct CachedStorageTexture {
     std::shared_ptr<StorageTexture> texture;
     std::uint64_t accounted = 0;
     std::uint64_t lastPresent = 0;
+    std::uint64_t lastSubmission = 0;
+};
+
+struct StalledRelease {
+    std::uint64_t submissions = 0;
+    std::uint64_t keep = 1;
+};
+
+const StalledRelease& stalledRelease() {
+    static const StalledRelease rule = [] {
+        StalledRelease parsed;
+        const char* text = std::getenv("APS5_STORAGE_RELEASE_STALLED");
+        if (text == nullptr) return parsed;
+        char* end = nullptr;
+        constexpr std::uint64_t Most = std::uint64_t{1} << 32u;
+        parsed.submissions = std::min<std::uint64_t>(std::strtoull(text, &end, 10), Most);
+        if (end != nullptr && *end == ',') {
+            if (const auto keep = std::strtoull(end + 1, nullptr, 10); keep != 0u) parsed.keep = std::min<std::uint64_t>(keep, Most);
+        }
+        return parsed;
+    }();
+    return rule;
+}
+
+struct StalledStretch {
+    std::uint64_t present = 0;
+    std::uint64_t released = 0;
+    std::uint64_t remade = 0;
+    std::uint64_t printedReleased = 0;
+    std::uint64_t printedRemade = 0;
+    std::chrono::steady_clock::time_point printed{};
+    std::unordered_map<StorageKey, std::uint64_t, StorageKeyHash> releasedAt;
 };
 
 // As TextureCache: use order with a hash index by key, plus one by image for StorageImageCached.
@@ -1597,7 +1629,27 @@ struct StorageTextureCache {
     std::unordered_map<StorageKey, std::list<CachedStorageTexture>::iterator, StorageKeyHash> index;
     std::unordered_map<const StorageTexture*, std::list<CachedStorageTexture>::iterator> byImage;
     std::atomic<std::uint64_t> bytes{0};
+    StalledStretch stalled;
 };
+
+void noteStalledStretch(StorageTextureCache& cache, std::uint64_t present) {
+    auto& stretch = cache.stalled;
+    const bool ended = present != stretch.present;
+    if (stretch.released != stretch.printedReleased || stretch.remade != stretch.printedRemade) {
+        const auto now = std::chrono::steady_clock::now();
+        if (ended || now - stretch.printed >= std::chrono::seconds(10)) {
+            AgcDriver::ProfilePrint_nid_no_patch("[storage-stalled] stretch without a present after present %llu (%s): %llu storage images released by submission recency (APS5_STORAGE_RELEASE_STALLED=%llu,%llu), %llu of them made again within %llu submissions\n", static_cast<unsigned long long>(stretch.present), ended ? "ended" : "running", static_cast<unsigned long long>(stretch.released), static_cast<unsigned long long>(stalledRelease().submissions), static_cast<unsigned long long>(stalledRelease().keep), static_cast<unsigned long long>(stretch.remade), static_cast<unsigned long long>(4u * stalledRelease().keep));
+            stretch.printedReleased = stretch.released;
+            stretch.printedRemade = stretch.remade;
+            stretch.printed = now;
+        }
+    }
+    if (!ended) return;
+    stretch.present = present;
+    stretch.released = stretch.printedReleased = 0;
+    stretch.remade = stretch.printedRemade = 0;
+    stretch.releasedAt.clear();
+}
 
 StorageTextureCache& StorageTextures() {
     static StorageTextureCache cache;
@@ -1831,6 +1883,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             else it->texture->Refresh();
             cache.entries.splice(cache.entries.begin(), cache.entries, it);
             it->lastPresent = Recorder::Presents();
+            it->lastSubmission = Recorder::SubmittedBatches();
             texture = it->texture;
             if (TextureCountersReported()) counters.storageHits.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageHit, start);
@@ -1849,6 +1902,14 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             created->AdoptHandOver(std::move(handOver));
             CachedStorageTexture entry{key, mip, std::move(created)};
             entry.lastPresent = Recorder::Presents();
+            entry.lastSubmission = Recorder::SubmittedBatches();
+            if (stalledRelease().submissions != 0u) {
+                noteStalledStretch(cache, entry.lastPresent);
+                if (const auto released = cache.stalled.releasedAt.find(key); released != cache.stalled.releasedAt.end()) {
+                    if (entry.lastSubmission - released->second <= 4u * stalledRelease().keep) ++cache.stalled.remade;
+                    cache.stalled.releasedAt.erase(released);
+                }
+            }
             static const bool keepNew = std::getenv("APS5_NO_KEEP_NEW_STORAGE") == nullptr;
             if (auto* recorder = Recorder::Active(); keepNew && recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread() && recorder->Recording()) recorder->Keep(entry.texture);
             entry.accounted = heldBytes(*entry.texture);
@@ -1863,6 +1924,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                     if (back->lastPresent + StorageTexture::CapIdlePresents >= present) break;
                     if (back->texture->ProvedPresent() + StorageTexture::CapIdlePresents >= present) {
                         back->lastPresent = present;
+                        back->lastSubmission = Recorder::SubmittedBatches();
                         cache.entries.splice(cache.entries.begin(), cache.entries, back);
                         continue;
                     }
@@ -2078,6 +2140,8 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
     thread_local bool releasing = false;
     if (releasing) return 0;
     releasing = true;
+    const bool profile = LookupOutcomes::Profiled();
+    const auto releaseStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     struct Done {
         bool& flag;
         ~Done() { flag = false; }
@@ -2133,19 +2197,31 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                         storageRecent = 0;
                         bool spared = false;
                         const auto present = Recorder::Presents();
+                        const auto& stalled = stalledRelease();
+                        const auto submission = Recorder::SubmittedBatches();
+                        const bool standing = stalled.submissions != 0u && Recorder::BatchesSincePresent() >= stalled.submissions;
+                        if (stalled.submissions != 0u) noteStalledStretch(cache, present);
                         for (auto it = cache.entries.end(); it != cache.entries.begin();) {
                             --it;
                             if (it->texture->Dirty()) {
                                 ++storagePending;
                                 continue;
                             }
+                            bool byRecency = false;
                             if (present != 0u && it->lastPresent + 1u >= present) {
-                                ++storageRecent;
-                                continue;
+                                if (!standing || std::max(it->lastSubmission, it->texture->UsedAtBatch()) + stalled.keep >= submission) {
+                                    ++storageRecent;
+                                    continue;
+                                }
+                                byRecency = true;
                             }
                             if (it->texture->TakeUsed()) {
                                 spared = true;
                                 continue;
+                            }
+                            if (byRecency) {
+                                ++cache.stalled.released;
+                                if (cache.stalled.releasedAt.size() < 4096u) cache.stalled.releasedAt.insert_or_assign(it->key, submission);
                             }
                             image = evictStorage(cache, it);
                             break;
@@ -2178,6 +2254,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
     char kept[192] = "";
     if (storageScanned) std::snprintf(kept, sizeof(kept), "; of the %zu cached storage images, %zu with pending results and %zu used in this or the previous present were kept", storageCached, storagePending, storageRecent);
     std::fprintf(stderr, "[gpu] texture caches released %llu MiB of the %llu MiB asked for: %zu sampled entries%s, %zu storage images%s%s\n", static_cast<unsigned long long>(freed >> 20u), static_cast<unsigned long long>(bytes >> 20u), sampledEntries, sampledSkipped ? " (cache busy, skipped)" : "", storageEntries, storageSkipped ? " (cache or device busy, skipped)" : "", kept);
+    if (profile) LookupOutcomes::Add(LookupOutcomes::Release, releaseStart);
     return freed;
 }
 
