@@ -165,13 +165,12 @@ def line_after_diff(line_number, ranges):
 
 
 def addition_order_differences(root, old_base, old, new_base, new, expected_added, new_added, credited_order):
-    if not credited_order:
-        return []
     original, original_positions = added_hunks(root, old_base, old)
     rebased, rebased_positions = added_hunks(root, new_base, new)
     line_ranges = changed_line_ranges(root, new_base, new)
     problems = []
-    for path, credits in credited_order.items():
+    for path in original:
+        credits = credited_order.get(path, {})
         if expected_added.get(path, collections.Counter()) != new_added.get(path, collections.Counter()):
             continue
         positions_by_text = collections.defaultdict(list)
@@ -213,7 +212,7 @@ def addition_order_differences(root, old_base, old, new_base, new, expected_adde
                             for text, positions in positions_by_text.items()):
             continue
         if any(before[1] >= after[1] for before, after in zip(tokens, tokens[1:])):
-            problems.append(f"{path}: branch-added lines are out of order after upstream credit")
+            problems.append(f"{path}: branch-added lines are out of order after rebase")
     return problems
 
 
@@ -241,53 +240,19 @@ def prefix_suffix_overlaps(pattern, sequence):
     return overlaps
 
 
-def find_subsequence(sequence, pattern):
-    if not pattern:
-        return 0
-    prefix = [0] * len(pattern)
-    for index in range(1, len(pattern)):
-        matched = prefix[index - 1]
-        while matched and pattern[index] != pattern[matched]:
-            matched = prefix[matched - 1]
-        if pattern[index] == pattern[matched]:
-            matched += 1
-        prefix[index] = matched
-
-    matched = 0
-    for index, value in enumerate(sequence):
-        while matched and pattern[matched] != value:
-            matched = prefix[matched - 1]
-        if pattern[matched] == value:
-            matched += 1
-        if matched == len(pattern):
-            return index - len(pattern) + 1
-    return None
-
-
-def contiguous_block_match(first, second):
-    if not first or not second:
-        return None
-    if len(first) <= len(second):
-        offset = find_subsequence(second, first)
-        return (0, offset, len(first)) if offset is not None else None
-    offset = find_subsequence(first, second)
-    return (offset, 0, len(second)) if offset is not None else None
-
-
 def additions_satisfied_upstream(root, old_base, old, new_base):
     if old_base == new_base:
-        return {}, {}, {}
+        return {}, {}, {}, {}
     original, original_positions = added_hunks(root, old_base, old)
     upstream, upstream_positions = added_hunks(root, old_base, new_base)
     satisfied = collections.defaultdict(collections.Counter)
     credited = collections.defaultdict(set)
     credited_order = collections.defaultdict(dict)
+    ambiguous = collections.defaultdict(collections.Counter)
     for path, hunks in original.items():
         upstream_hunks = upstream.get(path, {})
         if not upstream_hunks:
             continue
-        used_upstream = set()
-        used_extents = {}
         upstream_by_start = collections.defaultdict(list)
         upstream_by_end = collections.defaultdict(list)
         for upstream_range, upstream_lines in upstream_hunks.items():
@@ -296,89 +261,33 @@ def additions_satisfied_upstream(root, old_base, old, new_base):
                 upstream_by_start[upstream_start].append((upstream_range, upstream_lines))
                 upstream_by_end[upstream_start + upstream_count - 1].append((upstream_range, upstream_lines))
 
-        def credit(branch_range, upstream_range, lines, branch_start, upstream_start, length):
-            branch_line_positions = original_positions[path][branch_range]
-            upstream_line_positions = upstream_positions[path][upstream_range]
-            for offset in range(length):
-                branch_index = branch_start + offset
-                upstream_index = upstream_start + offset
-                occurrence = (upstream_range, upstream_index)
-                if occurrence in used_upstream:
-                    continue
-                satisfied[path][lines[branch_index]] += 1
-                upstream_position = upstream_line_positions[upstream_index]
-                credited[path].add(upstream_position)
-                credited_order[path][branch_line_positions[branch_index]] = upstream_position
-                used_upstream.add(occurrence)
-                extent = used_extents.get(upstream_range)
-                if extent is None:
-                    used_extents[upstream_range] = [upstream_index, upstream_index]
-                else:
-                    extent[0] = min(extent[0], upstream_index)
-                    extent[1] = max(extent[1], upstream_index)
-
-        ordered_hunks = sorted(hunks.items())
-        for branch_range, lines in ordered_hunks:
+        for branch_range, lines in sorted(hunks.items()):
             upstream_lines = upstream_hunks.get(branch_range)
-            if upstream_lines is None:
+            if upstream_lines is not None:
+                if lines == upstream_lines:
+                    branch_line_positions = original_positions[path][branch_range]
+                    upstream_line_positions = upstream_positions[path][branch_range]
+                    for text, branch_position, upstream_position in zip(lines, branch_line_positions,
+                                                                         upstream_line_positions):
+                        satisfied[path][text] += 1
+                        credited[path].add(upstream_position)
+                        credited_order[path][branch_position] = upstream_position
+                else:
+                    ambiguous[path].update(lines)
                 continue
-            match = contiguous_block_match(lines, upstream_lines)
-            if match is not None:
-                branch_start, upstream_start, length = match
-                credit(branch_range, branch_range, lines, branch_start, upstream_start, length)
 
-        for branch_range, lines in ordered_hunks:
-            if branch_range in upstream_hunks:
-                continue
             start, count = branch_range
             if count:
                 continue
-            preceding = []
-            following = []
-            for upstream_range, upstream_lines in upstream_by_start.get(start + 1, ()):
-                for overlap in prefix_suffix_overlaps(upstream_lines, lines):
-                    following.append((upstream_range, len(lines) - overlap, 0, overlap))
-            for upstream_range, upstream_lines in upstream_by_end.get(start, ()):
-                for overlap in prefix_suffix_overlaps(lines, upstream_lines):
-                    preceding.append((upstream_range, 0, len(upstream_lines) - overlap, overlap))
-
-            def available(candidate):
-                upstream_range, _, upstream_start, length = candidate
-                extent = used_extents.get(upstream_range)
-                if extent is None:
-                    return True
-                if upstream_start == 0:
-                    return extent[0] >= length
-                return extent[1] < upstream_start
-
-            preceding = [candidate for candidate in preceding if available(candidate)]
-            following = [candidate for candidate in following if available(candidate)]
-            preceding.sort(key=lambda item: (-item[3], item[0], item[2]))
-            following.sort(key=lambda item: (-item[3], item[0], item[2]))
-            chosen = []
-            pairs = []
-            for before in preceding:
-                for after in following:
-                    if before[3] + after[3] != len(lines):
-                        continue
-                    if before[0] == after[0]:
-                        before_indices = set(range(before[2], before[2] + before[3]))
-                        after_indices = set(range(after[2], after[2] + after[3]))
-                        if before_indices & after_indices:
-                            continue
-                    pairs.append((before, after))
-            if pairs:
-                pairs.sort(key=lambda pair: (-pair[0][3], -pair[1][3], pair[0][0], pair[1][0]))
-                chosen = [pairs[0][0], pairs[0][1]]
-            else:
-                candidates = preceding + following
-                if candidates:
-                    candidates.sort(key=lambda item: (-item[3], item[0], item[2]))
-                    chosen = [candidates[0]]
-            for upstream_range, branch_start, upstream_start, length in chosen:
-                credit(branch_range, upstream_range, lines, branch_start, upstream_start, length)
-    return satisfied, credited, credited_order
-
+            for _, candidate_lines in upstream_by_start.get(start + 1, ()):
+                overlaps = prefix_suffix_overlaps(candidate_lines, lines)
+                if overlaps:
+                    ambiguous[path].update(lines[-max(overlaps):])
+            for _, candidate_lines in upstream_by_end.get(start, ()):
+                overlaps = prefix_suffix_overlaps(lines, candidate_lines)
+                if overlaps:
+                    ambiguous[path].update(lines[:max(overlaps)])
+    return satisfied, credited, credited_order, ambiguous
 
 def differences(old, new, deleted=False):
     problems = []
@@ -503,12 +412,16 @@ def verify(root, old, new, onto):
     old_added, old_deleted = changed_lines(root, old_base, old)
     new_added, new_deleted = changed_lines(root, new_base, new)
     upstream_added, upstream_deleted = changed_lines(root, old_base, new_base) if old_added or old_deleted else ({}, {})
-    satisfied_added, credited_upstream, credited_order = additions_satisfied_upstream(root, old_base, old, new_base) if old_added else ({}, {}, {})
+    satisfied_added, credited_upstream, credited_order, ambiguous_added = additions_satisfied_upstream(root, old_base, old, new_base) if old_added else ({}, {}, {}, {})
     expected_added = {
         path: lines - satisfied_added.get(path, collections.Counter())
         for path, lines in old_added.items()
     }
     problems += differences(expected_added, new_added)
+    for path, lines in ambiguous_added.items():
+        missing = expected_added.get(path, collections.Counter()) - new_added.get(path, collections.Counter())
+        if lines & missing:
+            problems.append(f"{path}: overlapping upstream additions make branch preservation ambiguous; manual review required")
     problems += addition_order_differences(root, old_base, old, new_base, new, expected_added, new_added, credited_order)
     if credited_upstream:
         removed_upstream = deleted_line_numbers(root, new_base, new)

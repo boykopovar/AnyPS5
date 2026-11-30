@@ -110,6 +110,13 @@ class RebaseVerifyTests(unittest.TestCase):
     def verify(self):
         return rebase_verify.verify(self.root, "old", "new", "main")[3]
 
+    def assert_ambiguous_upstream_requires_review(self, *lines):
+        problems = self.verify()
+        self.assertTrue(any("manual review required" in problem for problem in problems), problems)
+        for line in lines:
+            self.assertTrue(any("an added line is missing" in problem and line in problem
+                                for problem in problems), problems)
+
     def amend_mode(self, path, executable):
         self.git("update-index", "--chmod=+x" if executable else "--chmod=-x", "--", path)
         self.git("commit", "-q", "--amend", "--no-edit")
@@ -210,7 +217,7 @@ class RebaseVerifyTests(unittest.TestCase):
         self.write(path, "second\nfirst\n")
         self.git("commit", "-qa", "--amend", "--no-edit")
         self.assertEqual(self.verify(), [
-            f"{path}: rebased content differs although the base content is unchanged",
+            f"{path}: branch-added lines are out of order after rebase",
         ])
 
     def test_changed_lines_keep_repository_paths_from_a_subdirectory(self):
@@ -334,7 +341,7 @@ class RebaseVerifyTests(unittest.TestCase):
         problems = self.verify()
         self.assertTrue(any("a line is added that the branch did not add" in problem for problem in problems), problems)
 
-    def test_a_line_already_added_upstream_needs_no_second_addition(self):
+    def test_a_nonidentical_upstream_hunk_requires_review_for_a_missing_branch_line(self):
         self.git("checkout", "-q", "old")
         self.git("reset", "-q", "--hard", self.base)
         self.write("f.txt", "a\nshared\nbranch-only\nb\nc\n")
@@ -346,9 +353,9 @@ class RebaseVerifyTests(unittest.TestCase):
         self.git("reset", "-q", "--hard", "main")
         self.write("f.txt", "a\nshared\nbranch-only\nb\nc\n")
         self.git("commit", "-q", "-am", "feat(tools): add shared lines")
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("shared")
 
-    def test_an_extra_copy_of_a_line_already_added_upstream_is_reported(self):
+    def test_a_branch_copy_is_kept_when_the_upstream_hunk_is_not_identical(self):
         self.git("checkout", "-q", "old")
         self.git("reset", "-q", "--hard", self.base)
         self.write("f.txt", "a\nshared\nbranch-only\nb\nc\n")
@@ -360,9 +367,7 @@ class RebaseVerifyTests(unittest.TestCase):
         self.git("reset", "-q", "--hard", "main")
         self.write("f.txt", "a\nshared\nshared\nbranch-only\nb\nc\n")
         self.git("commit", "-q", "-am", "feat(tools): add shared lines")
-        problems = self.verify()
-        self.assertTrue(any("a line is added that the branch did not add" in problem and "shared" in problem
-                            for problem in problems), problems)
+        self.assertEqual(self.verify(), [])
 
     def test_large_duplicate_hunk_is_matched_without_recursion(self):
         base = "header\nsection B\nfooter\n"
@@ -383,7 +388,6 @@ class RebaseVerifyTests(unittest.TestCase):
         started = time.perf_counter()
         self.assertEqual(self.verify(), [])
         self.assertLess(time.perf_counter() - started, 10.0)
-
     def prepare_reordered_block_rebase(self, preserve_branch_block):
         base = "start\nend\n"
         self.git("checkout", "-q", "main")
@@ -435,14 +439,13 @@ class RebaseVerifyTests(unittest.TestCase):
                                            "feat(tools): add ordered lock block")
         self.git("update-ref", "refs/heads/new", new_commit)
 
-    def test_partially_credited_upstream_line_cannot_reorder_branch_additions(self):
+    def test_partial_same_range_overlap_cannot_hide_a_missing_branch_line(self):
         self.prepare_partially_credited_block_rebase(False)
-        problems = self.verify()
-        self.assertTrue(any("out of order after upstream credit" in problem for problem in problems), problems)
+        self.assert_ambiguous_upstream_requires_review("use();")
 
-    def test_partially_credited_upstream_line_keeps_branch_addition_order(self):
+    def test_partial_same_range_overlap_requires_review_when_branch_order_is_kept(self):
         self.prepare_partially_credited_block_rebase(True)
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("use();")
 
     def prepare_if_block_rebase(self, preserve_branch_block):
         base = "start\nend\n"
@@ -478,6 +481,72 @@ class RebaseVerifyTests(unittest.TestCase):
         self.prepare_if_block_rebase(True)
         self.assertEqual(self.verify(), [])
 
+    def prepare_same_range_partial_overlap_rebase(self, branch_line, upstream_lines):
+        base = "top\np\nq\nbottom\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add same-range overlap fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "top\n" + branch_line + "\nq\nbottom\n")
+        self.git("commit", "-q", "-am", "feat(tools): replace p")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        upstream = "top\n" + "\n".join(upstream_lines) + "\nq\nbottom\n"
+        self.write("f.txt", upstream)
+        self.git("commit", "-q", "-am", "docs(tools): wrap p upstream")
+        new_commit = self.commit_tree_file("main", "f.txt", upstream.encode("utf-8"),
+                                           "feat(tools): replace p")
+        self.git("update-ref", "refs/heads/new", new_commit)
+
+    def test_identical_same_range_upstream_hunk_can_satisfy_branch_hunk(self):
+        self.prepare_same_range_partial_overlap_rebase("shared", ["shared"])
+        self.assertEqual(self.verify(), [])
+
+    def test_nonidentical_same_range_without_shared_lines_requires_review(self):
+        self.prepare_same_range_partial_overlap_rebase(
+            "branch_only();", ["if (c) {", "}"])
+        problems = self.verify()
+        self.assertTrue(any("manual review required" in problem for problem in problems), problems)
+        self.assertTrue(any("an added line is missing" in problem and "branch_only();" in problem
+                            for problem in problems), problems)
+
+    def test_nonidentical_same_range_wrapper_does_not_hide_lost_unlock(self):
+        self.prepare_same_range_partial_overlap_rebase(
+            "unlock();", ["void other() {", "unlock();", "}"])
+        problems = self.verify()
+        self.assertTrue(any("manual review required" in problem for problem in problems), problems)
+        self.assertTrue(any("an added line is missing" in problem and "unlock();" in problem
+                            for problem in problems), problems)
+
+    def test_nonidentical_same_range_wrapper_does_not_hide_lost_assignment(self):
+        self.prepare_same_range_partial_overlap_rebase(
+            "x = 2;", ["if (c) {", "x = 2;", "}"])
+        problems = self.verify()
+        self.assertTrue(any("manual review required" in problem for problem in problems), problems)
+        self.assertTrue(any("an added line is missing" in problem and "x = 2;" in problem
+                            for problem in problems), problems)
+
+    def test_keep_both_if_block_and_upstream_closing_brace_is_accepted(self):
+        base = "top\nbottom\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add brace overlap fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "top\nif (a) {\n  f();\n}\nbottom\n")
+        self.git("commit", "-q", "-am", "feat(tools): add if block")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        upstream = "top\n}\nbottom\n"
+        self.write("f.txt", upstream)
+        self.git("commit", "-q", "-am", "docs(tools): add closing brace upstream")
+        resolved = "top\nif (a) {\n  f();\n}\n}\nbottom\n"
+        new_commit = self.commit_tree_file("main", "f.txt", resolved.encode("utf-8"),
+                                           "feat(tools): add if block")
+        self.git("update-ref", "refs/heads/new", new_commit)
+        self.assertEqual(self.verify(), [])
+
     def prepare_contained_block_rebase(self):
         base = "start\nend\n"
         self.git("checkout", "-q", "main")
@@ -496,9 +565,9 @@ class RebaseVerifyTests(unittest.TestCase):
                                            "feat(tools): add ordered lock block")
         self.git("update-ref", "refs/heads/new", new_commit)
 
-    def test_a_contiguous_upstream_block_satisfies_the_branch_block(self):
+    def test_a_nonidentical_contained_upstream_hunk_requires_review(self):
         self.prepare_contained_block_rebase()
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("lock();", "use();")
 
     def prepare_shorter_overlap_rebase(self):
         base = "a\npivot\nb\n"
@@ -517,11 +586,11 @@ class RebaseVerifyTests(unittest.TestCase):
                                            "feat(tools): add repeated boundary lines")
         self.git("update-ref", "refs/heads/new", new_commit)
 
-    def test_shorter_available_overlap_is_used_when_longest_was_consumed(self):
+    def test_shorter_boundary_overlap_requires_manual_review(self):
         self.prepare_shorter_overlap_rebase()
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("X")
 
-    def test_large_boundary_overlap_availability_is_not_quadratic(self):
+    def test_large_boundary_overlap_requires_manual_review_without_quadratic_work(self):
         count = 50_000
         base = "a\npivot\nb\n"
         self.git("checkout", "-q", "main")
@@ -539,9 +608,8 @@ class RebaseVerifyTests(unittest.TestCase):
                                            "feat(tools): add repeated boundary lines")
         self.git("update-ref", "refs/heads/new", new_commit)
         started = time.perf_counter()
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("X")
         self.assertLess(time.perf_counter() - started, 10.0)
-
     def prepare_duplicate_upstream_line_rebase(self):
         base = "a\nb\n"
         self.git("checkout", "-q", "main")
@@ -559,9 +627,9 @@ class RebaseVerifyTests(unittest.TestCase):
                                            "feat(tools): add duplicate boundary lines")
         self.git("update-ref", "refs/heads/new", new_commit)
 
-    def test_duplicate_upstream_lines_are_credited_at_ordered_rebased_positions(self):
+    def test_duplicate_upstream_overlap_requires_manual_review(self):
         self.prepare_duplicate_upstream_line_rebase()
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("X")
 
     def prepare_separated_shared_line_rebase(self):
         base = "section A\na1\na2\na3\nsection B\nb1\nb2\nb3\n"
@@ -631,16 +699,17 @@ class RebaseVerifyTests(unittest.TestCase):
                 else:
                     os.environ[key] = value
 
-    def test_moved_line_keeps_the_upstream_occurrence_that_satisfies_it(self):
+    def test_moved_line_with_nonidentical_upstream_hunk_requires_review(self):
         self.prepare_moved_shared_line_rebase(True)
-        self.assertEqual(self.verify_with_inter_hunk_context(), [])
+        problems = self.verify_with_inter_hunk_context()
+        self.assertTrue(any("manual review required" in problem for problem in problems), problems)
+        self.assertTrue(any("an added line is missing" in problem and "shared" in problem for problem in problems), problems)
 
-    def test_moved_line_cannot_keep_the_original_and_delete_its_upstream_copy(self):
+    def test_moved_line_with_removed_upstream_copy_requires_review(self):
         self.prepare_moved_shared_line_rebase(False)
         problems = self.verify_with_inter_hunk_context()
-        self.assertTrue(any("upstream-added line credited for a branch addition was removed at line 6" in problem
-                            for problem in problems), problems)
-
+        self.assertTrue(any("manual review required" in problem for problem in problems), problems)
+        self.assertTrue(any("an added line is missing" in problem and "shared" in problem for problem in problems), problems)
 
     def prepare_adjacent_shared_line_rebase(self, side, replacement, shared_at_boundary=True, branch_only_at_boundary=False,
                                             boundary_lines=("shared",)):
@@ -690,37 +759,37 @@ class RebaseVerifyTests(unittest.TestCase):
         self.git("add", "f.txt")
         self.git("-c", "core.editor=true", "rebase", "--continue")
 
-    def test_upstream_addition_at_boundary_survives_following_replacement(self):
+    def test_following_replacement_boundary_overlap_requires_review(self):
         self.prepare_adjacent_shared_line_rebase("following", True)
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("shared")
 
-    def test_upstream_addition_at_boundary_survives_following_deletion(self):
+    def test_following_deletion_boundary_overlap_requires_review(self):
         self.prepare_adjacent_shared_line_rebase("following", False)
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("shared")
 
-    def test_upstream_addition_at_boundary_survives_preceding_replacement(self):
+    def test_preceding_replacement_boundary_overlap_requires_review(self):
         self.prepare_adjacent_shared_line_rebase("preceding", True)
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("shared")
 
-    def test_upstream_addition_at_boundary_survives_preceding_deletion(self):
+    def test_preceding_deletion_boundary_overlap_requires_review(self):
         self.prepare_adjacent_shared_line_rebase("preceding", False)
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("shared")
 
-    def test_branch_only_before_following_boundary_match_is_preserved(self):
+    def test_branch_only_before_following_boundary_overlap_requires_review(self):
         self.prepare_adjacent_shared_line_rebase("following", True, branch_only_at_boundary=True)
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("shared")
 
-    def test_branch_only_after_preceding_boundary_match_is_preserved(self):
+    def test_branch_only_after_preceding_boundary_overlap_requires_review(self):
         self.prepare_adjacent_shared_line_rebase("preceding", True, branch_only_at_boundary=True)
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("shared")
 
-    def test_two_following_boundary_lines_keep_their_order(self):
+    def test_two_following_boundary_lines_require_manual_review(self):
         self.prepare_adjacent_shared_line_rebase("following", True, boundary_lines=("first", "second"))
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("first", "second")
 
-    def test_two_preceding_boundary_lines_keep_their_order(self):
+    def test_two_preceding_boundary_lines_require_manual_review(self):
         self.prepare_adjacent_shared_line_rebase("preceding", True, boundary_lines=("first", "second"))
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("first", "second")
 
     def test_two_following_boundary_lines_in_wrong_order_do_not_match(self):
         self.prepare_adjacent_shared_line_rebase("following", True, shared_at_boundary=False,
@@ -736,15 +805,15 @@ class RebaseVerifyTests(unittest.TestCase):
         self.assertTrue(any("an added line is missing" in problem and "first" in problem for problem in problems), problems)
         self.assertTrue(any("an added line is missing" in problem and "second" in problem for problem in problems), problems)
 
-    def test_branch_only_before_two_following_boundary_lines_is_preserved(self):
+    def test_branch_only_before_two_following_boundary_lines_requires_review(self):
         self.prepare_adjacent_shared_line_rebase("following", True, branch_only_at_boundary=True,
                                                  boundary_lines=("first", "second"))
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("first", "second")
 
-    def test_branch_only_after_two_preceding_boundary_lines_is_preserved(self):
+    def test_branch_only_after_two_preceding_boundary_lines_requires_review(self):
         self.prepare_adjacent_shared_line_rebase("preceding", True, branch_only_at_boundary=True,
                                                  boundary_lines=("first", "second"))
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("first", "second")
 
     def prepare_double_credit_boundary_rebase(self, keep_branch_copy):
         base = "line 1\nline 2\nline 3\nold pivot\nline 5\nsection B\nb1\nb2\n"
@@ -775,9 +844,9 @@ class RebaseVerifyTests(unittest.TestCase):
         self.assertTrue(any("an added line is missing" in problem and "matching line" in problem for problem in problems), problems)
         self.assertFalse(any("a line is added that the branch did not add" in problem and "matching line" in problem for problem in problems), problems)
 
-    def test_one_upstream_occurrence_can_satisfy_only_one_of_two_branch_additions(self):
+    def test_one_upstream_occurrence_with_partial_hunk_overlap_requires_review(self):
         self.prepare_double_credit_boundary_rebase(keep_branch_copy=True)
-        self.assertEqual(self.verify(), [])
+        self.assert_ambiguous_upstream_requires_review("matching line")
 
     def test_following_replacement_only_satisfies_its_boundary_prefix(self):
         self.prepare_adjacent_shared_line_rebase("following", True, shared_at_boundary=False)
