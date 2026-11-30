@@ -418,6 +418,9 @@ int main() {
     Require(sceAppInstUtilAppIsInUpdating(nullptr, &unchanged) == nullArgument && unchanged, "a null title id was not refused by the update query");
     Require(sceAppInstUtilAppIsInUpdating("PPSA00000", nullptr) == nullArgument, "a null update flag was not refused");
     Require(sceAppInstUtilAppIsInUpdating(reinterpret_cast<const char*>(0x10), &unchanged) == notInitialized && unchanged, "an unreadable title id was read by the update query before the initialization check");
+    Require(sceAppInstUtilAppRecoverApp("PPSA00000") == notInitialized, "an app recover query before initialization was answered");
+    Require(sceAppInstUtilAppRecoverApp(nullptr) == nullArgument, "a null title id was not refused by app recover before the initialization check");
+    Require(sceAppInstUtilAppRecoverApp(reinterpret_cast<const char*>(0x10)) == notInitialized, "an unreadable title id was read by app recover before the initialization check");
     CheckInstallByPackageBeforeInitialize(notInitialized);
 
     Require(sceAppInstUtilTerminate() == 0, "an unbalanced termination failed");
@@ -474,6 +477,15 @@ int main() {
     Require(sceAppInstUtilAppIsInUpdating("PPSA00000", &updating) == 0 && !updating, "the running title is updating");
     updating = true;
     Require(sceAppInstUtilAppIsInUpdating("PPSA00001", &updating) == 0 && !updating, "another title is updating");
+    Require(sceAppInstUtilAppRecoverApp(nullptr) == nullArgument, "a null title id was not refused by app recover");
+    errno = 71;
+    Require(sceAppInstUtilAppRecoverApp(reinterpret_cast<const char*>(0x10)) == nullArgument, "an unreadable title id was not refused by app recover");
+    Require(errno == 71, "errno was not preserved for an unreadable title id in app recover");
+    Require(sceAppInstUtilAppRecoverApp(guard) == nullArgument, "a title id in a guard page was not refused by app recover");
+    Require(errno == 71, "errno was not preserved for a title id in a guard page in app recover");
+    Require(Throws<std::runtime_error>([&] { sceAppInstUtilAppRecoverApp(EndingAt(guard, "PPSA000001", 10)); }), "app recover read past the title id window");
+    Require(Throws<std::runtime_error>([] { sceAppInstUtilAppRecoverApp("PPSA00000"); }), "app recover did not reach install service for running title");
+    Require(Throws<std::runtime_error>([] { sceAppInstUtilAppRecoverApp("PPSA00001"); }), "app recover did not reach install service for another title");
     CheckInstallByPackage(guard);
 
     Require(sceAppInstUtilTerminate() == 0, "termination failed");
@@ -481,6 +493,7 @@ int main() {
     exists = 0;
     Require(sceAppInstUtilAppExists("PPSA00000", &exists) == 0 && exists == 1, "the running title is not installed after a restart");
     Require(sceAppInstUtilTerminate() == 0, "the second termination failed");
+    Require(sceAppInstUtilAppRecoverApp("PPSA00000") == notInitialized, "app recover was answered after termination");
     std::puts("AppInstUtil tests passed");
     return 0;
 }

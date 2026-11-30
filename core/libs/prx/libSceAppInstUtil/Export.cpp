@@ -120,7 +120,15 @@ int APS5_VABI sceAppInstUtilAppPrepareOverwritePkg(const char* pkgPath) {
     return 0;
 }
 int APS5_VABI sceAppInstUtilAppRecoverApp(const char* titleId) {
-    (void)titleId;
+    const int savedErrno = errno;
+    if (titleId == nullptr) return ErrorNullArgument;
+    const std::lock_guard lock(g_serviceMutex);
+    if (g_serviceReferences <= 0) return ErrorNotInitialized;
+    std::string requested;
+    const int copyError = CopyGuestString_nid_no_patch(titleId, std::strlen(GetAppTitleId_nid_postfix().value) + 1, requested);
+    errno = savedErrno;
+    if (copyError == GuestEfault) return ErrorNullArgument;
+    if (copyError == GuestEnomem) throw std::bad_alloc();
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
