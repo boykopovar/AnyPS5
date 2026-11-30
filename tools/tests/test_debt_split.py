@@ -197,6 +197,16 @@ class DebtSplitTests(unittest.TestCase):
                     f"[a](../../../core/x.cpp {title})",
                 )
 
+    def test_relink_keeps_whitespace_after_link_titles(self):
+        source = "docs/dev/TechnicalDebt.md"
+        destination = "docs/dev/debt/example.md"
+        for link in ('../../core/x.cpp "t" ', "<../../core/x.cpp> 't'	", "../../core/x.cpp (t)  "):
+            with self.subTest(link=link):
+                self.assertEqual(
+                    debt_split.relink(f"[a]({link})", source, destination),
+                    f"[a]({link.replace('../../', '../../../')})",
+                )
+
     def test_split_preserves_root_relative_links(self):
         targets = ("/AnyPS5/guide.html#usage", "/images/example.png", "/")
         references = " ".join(f"[reference]({target})" for target in targets)
