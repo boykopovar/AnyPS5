@@ -63,10 +63,10 @@ std::optional<WrittenBuffer> WrittenBufferIndex::Newest(std::uint64_t begin, std
             }
         }
     };
-    consider(wideEntries);
     for (auto granule = begin >> GranuleBits; granule <= (end - 1) >> GranuleBits; ++granule) {
         if (const auto found = granules.find(granule); found != granules.end()) consider(found->second);
     }
+    consider(wideEntries);
     if (!newest) return std::nullopt;
     return entries[static_cast<std::size_t>(*newest - evicted)];
 }
