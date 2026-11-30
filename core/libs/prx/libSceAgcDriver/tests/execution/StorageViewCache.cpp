@@ -388,6 +388,7 @@ void Run(AgcDriver::VulkanDevice& device) {
     const std::vector<ViewKind> kinds{
         {"a view of another mip", 0, [](StorageTexture& texture) { return texture.View(1); }, always},
         {"a first-layer view of a 2D array", 1, [](StorageTexture& texture) { return texture.FirstLayerView(0); }, always},
+        {"a 2D array view of a 2D surface", 0, [](StorageTexture& texture) { return texture.StorageView(0, false, false, true); }, always},
         {"an atomic view", 0, [](StorageTexture& texture) { return texture.AtomicView(0, false); }, always},
         {"an attachment view", 0, [](StorageTexture& texture) { return texture.AttachmentView(VK_FORMAT_R32_SFLOAT); }, always},
         {"a UINT storage view", 2, [](StorageTexture& texture) { return texture.StorageView(0, false, true); }, [](const Context& context) { return StorageFeature(context, VK_FORMAT_R16G16_SFLOAT) && StorageFeature(context, VK_FORMAT_R16G16_UINT) ? nullptr : "storage images of R16G16_SFLOAT and R16G16_UINT"; }},

@@ -2719,11 +2719,7 @@ VkImageView StorageTexture::FirstLayerView(std::uint32_t mip) {
 }
 
 VkImageView StorageTexture::layeredView(std::uint32_t mip) {
-    const auto found = layeredViews.find(mip);
-    if (found != layeredViews.end()) return found->second;
-    const auto created = createView(mip, false, storageFormat, true);
-    layeredViews.emplace(mip, created);
-    return created;
+    return cachedView(layeredViews, mip, [&] { return createView(mip, false, storageFormat, true); });
 }
 
 VkImageView StorageTexture::StorageView(std::uint32_t mip, bool firstLayer, bool uintStorage, bool layered) {
