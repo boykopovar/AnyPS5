@@ -43,7 +43,8 @@ void* CreateWeakObjectMap(const void* context, void* privateData, Jsc::WeakMapDe
     return &sentinelMap;
 }
 
-const Jsc::ApiBridge bridge{&UnusedMakeString, &UnusedHasPropertyForKey, &UnusedResizeStringBuilder, &CreateWeakObjectMap};
+const Jsc::ApiBridge bridge{&UnusedMakeString, &UnusedHasPropertyForKey, &UnusedResizeStringBuilder,
+    nullptr, nullptr, nullptr, nullptr, nullptr, &CreateWeakObjectMap};
 
 void RequireMissingBridge(void (*call)(), const char* name) {
     const std::string expected = std::string(name) + " not implemented";
