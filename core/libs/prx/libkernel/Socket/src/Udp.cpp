@@ -855,8 +855,16 @@ short ClosedStreamEvents(int descriptor, short revents, short requested) {
 #ifdef __linux__
 bool NeverConnectedStream(Socket& socket) {
     if (socket.type != 1 || (socket.family != 2 && socket.family != 28)) return false;
-    std::lock_guard lock(socket.modeMutex);
-    return !socket.connectStarted;
+    {
+        std::lock_guard lock(socket.modeMutex);
+        if (socket.connectStarted) return false;
+    }
+    const int saved = errno;
+    tcp_info info{};
+    socklen_t size = sizeof(info);
+    const bool closed = ::getsockopt(socket.value, IPPROTO_TCP, TCP_INFO, &info, &size) == 0 && info.tcpi_state == TCP_CLOSE;
+    errno = saved;
+    return closed;
 }
 #endif
 [[noreturn]] void ThrowReadEndWritable(int descriptor) {
@@ -3661,7 +3669,10 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
 #if defined(_WIN32) || defined(__APPLE__)
         if (!pipe) native[i].revents = ClosedStreamEvents(entry.descriptor, native[i].revents, native[i].events);
 #elif defined(__linux__)
-        if (!pipe && guestAt[i] && NeverConnectedStream(*guestAt[i])) native[i].revents = static_cast<short>(native[i].revents & ~(POLLHUP | POLLOUT | POLLWRNORM));
+        if (!pipe && guestAt[i] && NeverConnectedStream(*guestAt[i])) {
+            native[i].revents = static_cast<short>(native[i].revents & ~(POLLHUP | POLLOUT | POLLWRNORM));
+            if (host && !native[i].revents) readinessDropped = true;
+        }
 #endif
         short revents = native[i].revents;
         if (!pipe && (entry.events & GuestPollPriority) && (revents & NativePollPriority) == 0 && UrgentPending(native[i].fd)) {
