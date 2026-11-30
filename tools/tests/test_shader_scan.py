@@ -292,6 +292,16 @@ class ScanTests(unittest.TestCase):
         self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Lower.cpp", 1), ("Ir/Lower.cpp", 6), ("Ir/Lower.cpp", 7), ("Top.cpp", 1)])
         self.assertEqual(sites[0]["message"], "Unsupported image type")
 
+    def test_unsupported_throws_match_digit_separators(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "core/shader/recompiler/Ir/Separator.cpp"
+            path.parent.mkdir(parents=True)
+            path.write_text("void a() {}\n"
+                            "void b() { throw std::runtime_error(\"unsupported \" + std::to_string(1'024)); }\n",
+                            encoding="utf-8")
+            sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
+        self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Separator.cpp", 2)])
+
     def test_a_missing_opcode_table_stops_the_scan_naming_it(self):
         with tempfile.TemporaryDirectory() as directory:
             write_tree(directory, tables=[e for e in shader_scan.REQUIRED_TABLES if e != "SOP1"])
