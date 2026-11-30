@@ -1467,6 +1467,12 @@ void ShaderStageTests() {
         gcn.shader[0x10b] = 0x90;
         gcn.context[0x2a8] = 2;
         expectFailure([&] { AgcDriver::Graphics::DecodeShaderStages(gcn); }, "GCN local shader instance step rates other than 1");
+        gcn.context[0x2a8] = 1;
+        gcn.context[0x2a9] = 2;
+        expectFailure([&] { AgcDriver::Graphics::DecodeShaderStages(gcn); }, "GCN local shader instance step rates other than 1");
+        gcn.shader[0x14a] = 0x020c0048;
+        Require(AgcDriver::Graphics::DecodeShaderStages(gcn).legacyTessellation, "a GCN local shader that loads only its step rate 0 instance VGPR was refused for VGT_INSTANCE_STEP_RATE_1");
+        gcn.context[0x2a8] = 2;
         gcn.shader[0x14a] = 0x010c0048;
         Require(AgcDriver::Graphics::DecodeShaderStages(gcn).legacyTessellation, "a GCN local shader that loads no step-rate instance VGPR was refused for its step rate");
     }
