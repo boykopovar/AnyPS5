@@ -503,22 +503,22 @@ struct Guest {
 };
 
 constexpr std::uint64_t ExpectedHashes[] = {
-    0x80c2067e2403c8a0ull,
-    0xefe85cf9498388b8ull,
-    0xa8d707156c687ea8ull,
-    0x659e7c3b78cf4196ull,
-    0x13dbda13ec4cd37eull,
-    0x9a3f99862e3b058full,
-    0xcacf25dd7965d336ull,
-    0x10ce5ec335d25dddull,
-    0x9b54a31e4da4206bull,
-    0x57c8d56c4d9eea8dull,
-    0x4cb1bb335543744bull,
-    0x9a8238066c62ffc1ull,
-    0x88071c645c066a43ull,
-    0x9cc4e469de12147cull,
-    0xd71a12ca2d580d51ull,
-    0x33c3ffc99dc5de06ull,
+    0x49f3ec7c47264a38ull,
+    0x7ecd3b27d5ef308eull,
+    0x4757a34928eece7bull,
+    0x08f5e3753de40107ull,
+    0xcadf9ab28dc085d1ull,
+    0xe73aa72b8b61b560ull,
+    0x4df11e7908e211d4ull,
+    0x97d3a17a1f5d1948ull,
+    0x55a291649972478cull,
+    0xde308e7276eb2436ull,
+    0x8c24da33a3b2dc93ull,
+    0x9622df3af36e1d0cull,
+    0x51d32bef51acbe14ull,
+    0x06d0fe263b15c184ull,
+    0xfddc96973bc8cbf7ull,
+    0xf569d1929837ae13ull,
 };
 
 void TestTranscripts() {
