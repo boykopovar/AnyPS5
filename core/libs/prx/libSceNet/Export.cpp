@@ -3680,6 +3680,7 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
         int rc = getaddrinfo(hostStr.c_str(), portStr.c_str(), &hints, &list);
         bool freeNow = false;
         {
+            std::lock_guard stateLk(state->mutex);
             std::lock_guard lk(resolveRes->mutex);
             if (resolveRes->abandoned) {
                 freeNow = true;
