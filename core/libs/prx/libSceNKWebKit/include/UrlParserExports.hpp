@@ -19,3 +19,9 @@ NKWebKit::WtfAbi::URL APS5_VABI _ZN3WTF3URL25fileURLWithFileSystemPathENS_10Stri
 NKWebKit::WtfAbi::URL APS5_VABI _ZN3WTF3URL23fakeURLWithRelativePartENS_10StringViewE(NKWebKit::WtfAbi::StringView relativePart);
 
 }
+
+namespace NKWebKit::WtfAbi {
+
+void SetUrlPassword(URL* self, StringView password);
+
+} // namespace NKWebKit::WtfAbi
