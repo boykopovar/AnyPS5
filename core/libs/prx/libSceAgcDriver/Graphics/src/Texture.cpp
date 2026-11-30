@@ -2256,7 +2256,6 @@ struct PendingWrites {
     std::vector<StorageTexture*> flushing;
     std::atomic<std::size_t> flushingCount{0};
     std::atomic<std::uint64_t> flushingChanges{0};
-    std::atomic<std::uint64_t> putBacks{0};
     std::vector<std::pair<std::uint64_t, std::uint64_t>> labelSpans;
     std::vector<std::uint64_t> labelReach;
     std::uint64_t labelVersion = ~std::uint64_t{0};
@@ -5798,6 +5797,9 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
     std::vector<std::shared_ptr<StorageTexture>> flush;
     std::vector<StorageTexture*> selected;
     std::vector<std::uint64_t> ownNotes;
+    std::vector<std::pair<const StorageTexture*, std::weak_ptr<StorageTexture>>> firstScan;
+    std::uint64_t changesBeforeWait = 0;
+    bool storedElsewhere = false;
     {
         auto& pending = Pending();
         std::unique_lock lock(pending.mutex);
@@ -5839,13 +5841,20 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
             }
 #endif
             if (flush.empty() || GuestMemory::GpuMutex().HeldByThisThread()) break;
-            selected.clear();
-            flush.clear();
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
+            drawnHold = std::unique_lock(GuestMemory::GpuMutex(), std::try_to_lock);
+            if (drawnHold.owns_lock()) break;
+            changesBeforeWait = pending.flushingChanges.load(std::memory_order_relaxed);
+            firstScan.reserve(flush.size());
             lock.unlock();
+            selected.clear();
+            for (const auto& texture : flush) firstScan.emplace_back(texture.get(), texture);
+            flush.clear();
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
             drawnHold = std::unique_lock(GuestMemory::GpuMutex());
             lock.lock();
         }
+        storedElsewhere = flush.empty() && std::any_of(firstScan.begin(), firstScan.end(), [changesBeforeWait](const auto& scanned) { return !scanned.second.expired() && scanned.first->storedAt > changesBeforeWait; });
         othersFlushing = std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != except && texture != exempt && texture->overlaps(address, bytes); });
         pending.flushing.reserve(pending.flushing.size() + flush.size());
         for (std::size_t index = 0; index < selected.size(); ++index) {
@@ -5883,7 +5892,7 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
             pending.textures.Release(selected.size());
         }
         if (drawnHold.owns_lock()) drawnHold.unlock();
-        if (othersFlushing && !GuestMemory::GpuMutex().HeldByThisThread()) return false;
+        if (othersFlushing && !GuestMemory::GpuMutex().HeldByThisThread()) return storedElsewhere;
         if (WaitForFlushing(address, bytes, except)) {
             othersFlushing = true;
             return true;
@@ -5892,17 +5901,19 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
         // shadow, or an earlier flush's) still reach the import as the scope asks.
         const bool units = PublishShadowsOnly(address, bytes, scope, reason, waited);
         if (published != nullptr) *published = units;
-        return false;
+        return storedElsewhere;
     }
     struct Unregister {
         const std::vector<std::shared_ptr<StorageTexture>>& flush;
         ~Unregister() {
             auto& pending = Pending();
             std::lock_guard lock(pending.mutex);
+            const auto changes = ++pending.flushingChanges;
             for (const auto& texture : flush) {
                 if (const auto found = std::find(pending.flushing.begin(), pending.flushing.end(), texture.get()); found != pending.flushing.end()) pending.flushing.erase(found);
+                texture->storedAt = changes;
+                if (texture->dirty) texture->pendingAgain = changes;
             }
-            ++pending.flushingChanges;
             pending.flushingCount.store(pending.flushing.size(), std::memory_order_release);
             BumpPendingSerial();
         }
@@ -5924,7 +5935,6 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
                 ++unused;
             }
             pending.textures.Release(unused);
-            if (!stored) pending.putBacks.fetch_add(1, std::memory_order_release);
         }
     } restore{flush, &selected, selected.size() - flush.size()};
     if (const auto hook = flushSelectedHookForTest.load(std::memory_order_acquire)) hook();
@@ -6852,8 +6862,19 @@ std::uint64_t StorageTexture::StampKeepingNewerResults(std::uint64_t address, st
     return generation;
 }
 
-std::uint64_t StorageTexture::FlushPutBacks() {
-    return Pending().putBacks.load(std::memory_order_acquire);
+std::uint64_t StorageTexture::FlushingChanges() {
+    return Pending().flushingChanges.load(std::memory_order_acquire);
+}
+
+bool StorageTexture::PendingAgainSince(std::uint64_t changes, std::uint64_t address, std::size_t bytes) {
+    auto& pending = Pending();
+    if (pending.flushingCount.load(std::memory_order_acquire) == 0 && pending.textures.SurelyClear(address, bytes)) return false;
+    std::lock_guard lock(pending.mutex);
+    const auto* exempt = Refreshing::Get();
+    const auto inRange = [&](const StorageTexture* texture) { return texture != exempt && texture->overlaps(address, bytes); };
+    if (std::any_of(pending.flushing.begin(), pending.flushing.end(), inRange)) return true;
+    if (!pending.textures.MayOverlap(address, bytes)) return false;
+    return std::any_of(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) { return texture->pendingAgain > changes && inRange(texture) && texture->pendingUnitInside(address, bytes); });
 }
 
 bool StorageTexture::AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {

@@ -87,6 +87,10 @@ alignas(256) constexpr std::array<std::uint32_t, 10> StoreRowLayerCode{
     0x7e280d00, 0x102828ff, 0x3cf80000, 0x7e3c0300, 0x7e3e0280, 0x7e400280, 0xf0201128, 0x0001141e, 0xbf810000, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 10> StoreRowSecondLayerCode{
+    0x7e280d00, 0x102828ff, 0x3cf80000, 0x7e3c0300, 0x7e3e0280, 0x7e400281, 0xf0201128, 0x0001141e, 0xbf810000, 0xbf810000,
+};
+
 class GuestBlock {
 public:
     explicit GuestBlock(std::size_t bytes = BlockBytes, bool touched = true) : bytes(bytes) {
@@ -1834,6 +1838,93 @@ void KeptAccessBesideFlushCase(AgcDriver::VulkanDevice& device, std::uint8_t* ke
     std::printf("%s: classified once\n", what.c_str());
 }
 
+void PartialFlushWaiterCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
+    const std::string what = "a two-layer R32F storage image whose flush of layer 0 left layer 1 pending while a memory access over layer 1 on another thread waited for it";
+    Fill(plane, VK_FORMAT_D32_SFLOAT);
+    Fill(plane + PlaneBytes, VK_FORMAT_D32_SFLOAT);
+    StoreRow(device, plane, VK_FORMAT_D32_SFLOAT, 2);
+    Store(device, StorageView(Address(plane), Format32Float, 2), StoreRowSecondLayerCode);
+    const auto layer = Address(plane) + PlaneBytes;
+    const auto layerPending = [layer] {
+        AgcDriver::Graphics::StorageTexture::AccessClassification classified{};
+        AgcDriver::Graphics::StorageTexture::ClassifyAccess(layer, PlaneBytes, classified);
+        return classified.images != 0;
+    };
+    Require(layerPending(), what + ": layer 1 is not pending before the flush");
+    flushRaceSelected = false;
+    flushRaceReaderWaiting = false;
+    AgcDriver::Graphics::StorageTexture::SetFlushWaitHookForTest(&SignalFlushRaceReaderWaiting);
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(&HoldFlushRaceSelection);
+    bool flushThrew = false;
+    bool readerStarted = false;
+    bool readerThrew = false;
+    bool leftPending = false;
+    std::thread flusher([&] {
+        flushRaceRole = 1;
+        try {
+            AgcDriver::Graphics::StorageTexture::FlushPending(Address(plane), PlaneBytes, nullptr, "test");
+        } catch (const std::exception&) {
+            flushThrew = true;
+        }
+    });
+    std::thread reader([&] {
+        flushRaceRole = 2;
+        {
+            std::unique_lock lock(flushRaceMutex);
+            readerStarted = flushRaceChanged.wait_for(lock, std::chrono::seconds(10), [] { return flushRaceSelected; });
+        }
+        if (!readerStarted) return;
+        try {
+            AgcDriver::GuestMemory::FlushGpuWrites(layer, PlaneBytes);
+            leftPending = layerPending();
+        } catch (const std::exception&) {
+            readerThrew = true;
+        }
+    });
+    flusher.join();
+    reader.join();
+    AgcDriver::Graphics::StorageTexture::SetFlushWaitHookForTest(nullptr);
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(nullptr);
+    if (!readerStarted) failures.push_back(what + ": the flush did not select the image");
+    else if (flushThrew || readerThrew) failures.push_back(what + ": the flush or the access threw");
+    else if (!flushRaceReaderWaiting) failures.push_back(what + ": the access did not wait for the flush");
+    else if (leftPending) failures.push_back(what + ": the access returned with layer 1 still pending");
+    AgcDriver::Graphics::StorageTexture::FlushPending(Address(plane), 2u * PlaneBytes, nullptr, "test");
+    device.WaitIdle();
+    std::printf("%s: layer 1 stored before the access returned\n", what.c_str());
+}
+
+void LostFlushRaceCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane, const std::uint8_t* reference) {
+    const std::string what = "a pending R32F storage row selected by flushes on two threads while a third held the GPU mutex";
+    Fill(plane, VK_FORMAT_D32_SFLOAT);
+    StoreRow(device, plane, VK_FORMAT_D32_SFLOAT, 1);
+    std::array<bool, 2> stored{};
+    std::atomic<bool> threw{false};
+    std::vector<std::thread> flushers;
+    bool blocked = false;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        for (std::size_t index = 0; index < stored.size(); ++index) {
+            flushers.emplace_back([&, index] {
+                try {
+                    stored[index] = AgcDriver::Graphics::StorageTexture::FlushPending(Address(plane), PlaneBytes, nullptr, "test");
+                } catch (const std::exception&) {
+                    threw = true;
+                }
+            });
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!(blocked = AgcDriver::GuestMemory::GpuMutex().Waiters() == stored.size()) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (auto& flusher : flushers) flusher.join();
+    if (!blocked) failures.push_back(what + ": the flushes did not both wait for the GPU mutex");
+    else if (threw) failures.push_back(what + ": a flush threw");
+    else if (!stored[0] || !stored[1]) failures.push_back(what + ": the flush that lost the row to the other returned without a store");
+    device.WaitIdle();
+    RequireStoredRow(plane, reference, what);
+    std::printf("%s: both flushes reported the store\n", what.c_str());
+}
+
 void FailedFlushReselectedCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane, const std::uint8_t* reference) {
     const std::string what = "a pending R32F storage row whose failed flush was selected again on another thread before the failed one let go of it";
     Fill(plane, VK_FORMAT_D32_SFLOAT);
@@ -2610,6 +2701,8 @@ int main(int argc, char** argv) {
                 FailedFlushReselectedCase(*device, block.Plane(92), block.Plane(3));
                 NestedAccessDuringFlushCase(*device, block.Plane(70), block.Plane(3));
                 KeptAccessBesideFlushCase(*device, block.Plane(72), block.Plane(74), block.Plane(3));
+                PartialFlushWaiterCase(*device, block.Plane(76));
+                LostFlushRaceCase(*device, block.Plane(78), block.Plane(3));
                 StaleOwnerFlushFailureCase(*device, shaders, block.Plane(88));
             } else if (part == "sync") {
                 SyncFailureCase(*device, block.Plane(0));

@@ -389,7 +389,8 @@ public:
     // Whether an image with results pending, or one a FlushPending is storing right now, overlaps
     // any of the [begin, end) ranges: one acquisition of the registry's mutex.
     static bool AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
-    static std::uint64_t FlushPutBacks();
+    static std::uint64_t FlushingChanges();
+    static bool PendingAgainSince(std::uint64_t changes, std::uint64_t address, std::size_t bytes);
     static void AppendPendingRanges(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
     static bool AnyPendingUnitsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static bool AnyLiveOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
@@ -1017,6 +1018,8 @@ private:
     VkFormat imageFormat = VK_FORMAT_UNDEFINED;
     // Results are on the GPU only (guarded by the pending-write registry lock).
     bool dirty = false;
+    std::uint64_t pendingAgain = 0;
+    std::uint64_t storedAt = 0;
     const void* flushSlotOwner = nullptr;
     bool drawnListed = false;
     mutable std::atomic<bool> readTrapped{false};
