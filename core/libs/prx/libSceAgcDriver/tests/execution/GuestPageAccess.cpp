@@ -1,7 +1,11 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -48,8 +52,15 @@ void Apply(std::byte* guest, std::array<State, Pages>& states, std::size_t page,
     const bool writable = state == State::ReadWrite;
     GuestAllocations::Mutation mutation;
     mutation.Protect(guest + page * Page, Page, readable, writable, false, [&] {
+#ifdef _WIN32
+        const DWORD protection = writable ? PAGE_READWRITE : readable ? PAGE_READONLY : PAGE_NOACCESS;
+        DWORD previous = 0;
+        Require(VirtualProtect(guest + page * Page, Page, protection, &previous) != 0, "cannot protect a test page");
+        GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(guest + page * Page), Page, protection);
+#else
         const int protection = writable ? (PROT_READ | PROT_WRITE) : readable ? PROT_READ : PROT_NONE;
         Require(mprotect(guest + page * Page, Page, protection) == 0, "cannot protect a test page");
+#endif
     });
     states[page] = state;
 }
@@ -65,7 +76,11 @@ void PageStatesAgree() {
     const std::size_t total = Pages * Page;
     auto* guest = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(total, 16 * Page));
     Require(guest != nullptr, "no arena for the page access test");
+#ifdef _WIN32
+    GuestArena::GuestArenaCommit_nid_postfix(guest, total, PAGE_READWRITE, total);
+#else
     Require(mmap(guest, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == guest, "cannot map the page access test pages");
+#endif
     {
         GuestAllocations::Mutation mutation;
         mutation.Add(guest, total, true, true, true);
