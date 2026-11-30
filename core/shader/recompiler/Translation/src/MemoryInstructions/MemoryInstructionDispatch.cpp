@@ -24,6 +24,8 @@ bool TranslationContext::emitMemory(const RdnaInstruction& inst) {
     switch (inst.op) {
     case RdnaOpcode::SGl1Inv:
     case RdnaOpcode::SDcacheInv:
+    case RdnaOpcode::SDcacheDiscard:
+    case RdnaOpcode::SDcacheDiscardX2:
     case RdnaOpcode::BufferGl0Inv:
     case RdnaOpcode::BufferGl1Inv:
         program.Metadata().invalidatesCaches = true;
@@ -32,8 +34,6 @@ bool TranslationContext::emitMemory(const RdnaInstruction& inst) {
     case RdnaOpcode::SDcacheWb:
     case RdnaOpcode::SAtcProbe:
     case RdnaOpcode::SAtcProbeBuffer:
-    case RdnaOpcode::SDcacheDiscard:
-    case RdnaOpcode::SDcacheDiscardX2:
         emitControlNop();
         return true;
     case RdnaOpcode::SMemtime:

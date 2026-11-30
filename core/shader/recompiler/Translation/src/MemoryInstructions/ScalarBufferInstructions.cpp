@@ -19,6 +19,7 @@ MemoryInfo scalarMemoryInfoFromInstruction(const RdnaInstruction& inst, bool raw
     memory.offset = inst.memoryOffset;
     memory.dataDwords = inst.dataDwordCount;
     memory.componentCount = inst.dataDwordCount;
+    memory.coherent = inst.glc || inst.dlc;
     if (!raw) {
         memory.resource = inst.source0.reg / 4u;
     }
