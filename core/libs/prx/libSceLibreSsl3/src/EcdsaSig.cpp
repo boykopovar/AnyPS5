@@ -180,7 +180,8 @@ int APS5_VABI ECDSA_SIG_set0_nid_postfix(LibreSsl3EcdsaSig* signature, Bignum* r
             throw std::invalid_argument(std::string(__func__) + ": unwritable signature");
         }
         if (!GuestCopyOut_nid_no_patch(signature, &updated, sizeof(updated))) {
-            GuestCopyOut_nid_no_patch(signature, &host, sizeof(host));
+            if (!GuestCopyOut_nid_no_patch(signature, &host, sizeof(host)))
+                throw std::runtime_error(std::string(__func__) + ": failed to restore signature");
             throw std::invalid_argument(std::string(__func__) + ": unwritable signature");
         }
     }
