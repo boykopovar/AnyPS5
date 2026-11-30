@@ -183,17 +183,17 @@ def addition_order_differences(root, old_base, old, new_base, new, expected_adde
         for old_range, lines in rebased.get(path, {}).items():
             for text, position in zip(lines, rebased_positions[path][old_range]):
                 positions_by_text[text].append(position)
+        credited_positions = {}
         valid = True
         for branch_position, upstream_position in credits.items():
-            text = branch_text_by_position.get(branch_position)
-            if text is None:
+            if branch_position not in branch_text_by_position:
                 valid = False
                 break
             position = line_after_diff(upstream_position, line_ranges.get(path, ()))
             if position is None:
                 valid = False
                 break
-            positions_by_text[text].append(position)
+            credited_positions[branch_position] = position
         if not valid:
             continue
         for positions in positions_by_text.values():
@@ -201,13 +201,17 @@ def addition_order_differences(root, old_base, old, new_base, new, expected_adde
         next_position = collections.defaultdict(int)
         tokens = []
         for branch_position, text in sorted(branch_tokens):
-            positions = positions_by_text.get(text, ())
-            index = next_position[text]
-            if index >= len(positions):
-                valid = False
-                break
-            tokens.append((branch_position, positions[index]))
-            next_position[text] += 1
+            if branch_position in credited_positions:
+                position = credited_positions[branch_position]
+            else:
+                positions = positions_by_text.get(text, ())
+                index = next_position[text]
+                if index >= len(positions):
+                    valid = False
+                    break
+                position = positions[index]
+                next_position[text] += 1
+            tokens.append((branch_position, position))
         if not valid or any(next_position[text] != len(positions)
                             for text, positions in positions_by_text.items()):
             continue

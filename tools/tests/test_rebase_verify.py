@@ -69,6 +69,7 @@ class RebaseVerifyTests(unittest.TestCase):
         git("init", "-q", "-b", "main")
         git("config", "core.autocrlf", "false")
         git("config", "core.filemode", "false")
+        git("config", "rebase.updateRefs", "false")
         write("f.txt", "a\nb\nc\n")
         git("add", "f.txt")
         git("commit", "-q", "-m", "fix(tools): base")
@@ -627,6 +628,35 @@ class RebaseVerifyTests(unittest.TestCase):
                                            "feat(tools): add duplicate boundary lines")
         self.git("update-ref", "refs/heads/new", new_commit)
 
+    def prepare_duplicate_credit_occurrence_rebase(self, preserve_order):
+        base = "a\nb\nc\nd\ne\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add duplicate credit fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "a\nX\nb\nY\nc\nX\nd\ne\n")
+        self.git("commit", "-q", "-am", "feat(tools): add duplicate lines around Y")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        self.write("f.txt", "a\nX\nb\nc\nd\ne\n")
+        self.git("commit", "-q", "-am", "docs(tools): add first X upstream")
+        resolved = ("a\nX\nb\nY\nc\nX\nd\ne\n" if preserve_order
+                    else "X\na\nY\nX\nb\nc\nd\ne\n")
+        new_commit = self.commit_tree_file("main", "f.txt", resolved.encode("utf-8"),
+                                           "feat(tools): add duplicate lines around Y")
+        self.git("update-ref", "refs/heads/new", new_commit)
+
+    def test_duplicate_credit_occurrence_cannot_be_reassigned_to_a_new_copy(self):
+        self.prepare_duplicate_credit_occurrence_rebase(False)
+        problems = self.verify()
+        self.assertTrue(any("branch-added lines are out of order after rebase" in problem
+                            for problem in problems), problems)
+
+    def test_duplicate_credit_occurrence_is_accepted_in_branch_order(self):
+        self.prepare_duplicate_credit_occurrence_rebase(True)
+        self.assertEqual(self.verify(), [])
+
     def test_duplicate_upstream_overlap_requires_manual_review(self):
         self.prepare_duplicate_upstream_line_rebase()
         self.assert_ambiguous_upstream_requires_review("X")
@@ -712,7 +742,7 @@ class RebaseVerifyTests(unittest.TestCase):
         self.assertTrue(any("an added line is missing" in problem and "shared" in problem for problem in problems), problems)
 
     def prepare_adjacent_shared_line_rebase(self, side, replacement, shared_at_boundary=True, branch_only_at_boundary=False,
-                                            boundary_lines=("shared",)):
+                                            boundary_lines=("shared",), upstream_boundary_lines=None):
         base = "line 1\nline 2\nline 3\nline 4\nline 5\nsection B\nb1\nb2\n"
         self.git("checkout", "-q", "main")
         self.git("reset", "-q", "--hard", self.base)
@@ -721,6 +751,7 @@ class RebaseVerifyTests(unittest.TestCase):
         fixture_base = self.git("rev-parse", "HEAD")
         self.git("checkout", "-q", "-B", "old", fixture_base)
         branch_additions = list(boundary_lines)
+        upstream_boundary_lines = tuple(boundary_lines if upstream_boundary_lines is None else upstream_boundary_lines)
         if branch_only_at_boundary:
             branch_additions = (["branch-only"] + list(boundary_lines) if side == "following"
                                 else list(boundary_lines) + ["branch-only"])
@@ -732,12 +763,12 @@ class RebaseVerifyTests(unittest.TestCase):
         self.git("commit", "-q", "-am", "feat(tools): add shared branch behavior")
         self.git("checkout", "-q", "-B", "main", fixture_base)
         if side == "following":
-            replacement_lines = (list(boundary_lines) + ["upstream replacement"] if shared_at_boundary
-                                 else ["upstream replacement"] + list(boundary_lines)) if replacement else list(boundary_lines)
+            replacement_lines = (list(upstream_boundary_lines) + ["upstream replacement"] if shared_at_boundary
+                                 else ["upstream replacement"] + list(upstream_boundary_lines)) if replacement else list(upstream_boundary_lines)
             upstream = ["line 1", "line 2", "line 3", *replacement_lines, "line 5", "section B", "b1", "b2"]
         else:
-            replacement_lines = (["upstream replacement"] + list(boundary_lines) if shared_at_boundary
-                                 else list(boundary_lines) + ["upstream replacement"]) if replacement else list(boundary_lines)
+            replacement_lines = (["upstream replacement"] + list(upstream_boundary_lines) if shared_at_boundary
+                                 else list(upstream_boundary_lines) + ["upstream replacement"]) if replacement else list(upstream_boundary_lines)
             upstream = ["line 1", "line 2", *replacement_lines, "line 4", "line 5", "section B", "b1", "b2"]
         upstream_text = "\n".join(upstream) + "\n"
         self.write("f.txt", upstream_text)
@@ -793,17 +824,23 @@ class RebaseVerifyTests(unittest.TestCase):
 
     def test_two_following_boundary_lines_in_wrong_order_do_not_match(self):
         self.prepare_adjacent_shared_line_rebase("following", True, shared_at_boundary=False,
-                                                 boundary_lines=("first", "second"))
+                                                 boundary_lines=("first", "second"),
+                                                 upstream_boundary_lines=("second", "first"))
         problems = self.verify()
         self.assertTrue(any("an added line is missing" in problem and "first" in problem for problem in problems), problems)
         self.assertTrue(any("an added line is missing" in problem and "second" in problem for problem in problems), problems)
+        self.assertFalse(any("overlapping upstream additions make branch preservation ambiguous" in problem
+                             for problem in problems), problems)
 
     def test_two_preceding_boundary_lines_in_wrong_order_do_not_match(self):
         self.prepare_adjacent_shared_line_rebase("preceding", True, shared_at_boundary=False,
-                                                 boundary_lines=("first", "second"))
+                                                 boundary_lines=("first", "second"),
+                                                 upstream_boundary_lines=("second", "first"))
         problems = self.verify()
         self.assertTrue(any("an added line is missing" in problem and "first" in problem for problem in problems), problems)
         self.assertTrue(any("an added line is missing" in problem and "second" in problem for problem in problems), problems)
+        self.assertFalse(any("overlapping upstream additions make branch preservation ambiguous" in problem
+                             for problem in problems), problems)
 
     def test_branch_only_before_two_following_boundary_lines_requires_review(self):
         self.prepare_adjacent_shared_line_rebase("following", True, branch_only_at_boundary=True,
