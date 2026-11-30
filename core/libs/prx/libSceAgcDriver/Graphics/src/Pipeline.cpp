@@ -2058,24 +2058,31 @@ void UnlockedPipelineBuild::Refuse() {
     unlockedPipelineBuild().allowed = false;
 }
 
-std::shared_ptr<Pipeline> ResidentPipelineOrUnlockedBuild(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint64_t* storeHash) {
+bool UnlockedPipelineBuild::Open() {
+    const auto& slot = unlockedPipelineBuild();
+    return slot.allowed && slot.pending == nullptr && GuestMemory::GpuMutex().DepthOnThisThread() == 1;
+}
+
+bool StartUnlockedPipelineBuild(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) {
     auto& slot = unlockedPipelineBuild();
-    if (slot.allowed && GuestMemory::GpuMutex().DepthOnThisThread() == 1) {
-        if (slot.pending != nullptr) {
-            if (storeHash != nullptr) *storeHash = 0;
-            return nullptr;
-        }
-        if (const auto hash = missingPipelineHash(context, state, vertexInput, resources, shaders, attachmentLayout)) {
-            if (storeHash != nullptr) *storeHash = 0;
-            auto job = pipelineBuild(context, state, vertexInput, resources, shaders, attachmentLayout, *hash);
-            auto& builds = deferredBuilds();
-            {
-                std::lock_guard lock(builds.mutex);
-                ++builds.running;
-            }
-            slot.pending = std::move(job);
-            return nullptr;
-        }
+    if (!slot.allowed || GuestMemory::GpuMutex().DepthOnThisThread() != 1) return false;
+    if (slot.pending != nullptr) return true;
+    const auto hash = missingPipelineHash(context, state, vertexInput, resources, shaders, attachmentLayout);
+    if (!hash) return false;
+    auto job = pipelineBuild(context, state, vertexInput, resources, shaders, attachmentLayout, *hash);
+    auto& builds = deferredBuilds();
+    {
+        std::lock_guard lock(builds.mutex);
+        ++builds.running;
+    }
+    slot.pending = std::move(job);
+    return true;
+}
+
+std::shared_ptr<Pipeline> ResidentPipelineOrUnlockedBuild(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint64_t* storeHash) {
+    if (StartUnlockedPipelineBuild(context, state, vertexInput, resources, shaders, attachmentLayout)) {
+        if (storeHash != nullptr) *storeHash = 0;
+        return nullptr;
     }
     return CachedPipeline(context, state, vertexInput, resources, shaders, attachmentLayout, nullptr, storeHash);
 }
