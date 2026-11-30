@@ -3,9 +3,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
 #include <array>
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -93,6 +97,9 @@ struct SamplerCapture {
     bool created = false;
     const void* next = nullptr;
     VkSamplerReductionMode reductionMode = VK_SAMPLER_REDUCTION_MODE_MAX_ENUM;
+    bool borderMapping = false;
+    VkComponentMapping borderComponents{};
+    bool borderSrgb = false;
     VkSamplerCreateFlags flags = 0;
     bool anisotropyEnable = false;
     float maxAnisotropy = 0.0f;
@@ -119,6 +126,13 @@ VKAPI_ATTR VkResult VKAPI_CALL captureCreateSampler(VkDevice, const VkSamplerCre
     samplerCapture.addressModeW = info->addressModeW;
     const auto* reduction = static_cast<const VkSamplerReductionModeCreateInfoEXT*>(info->pNext);
     if (reduction != nullptr && reduction->sType == VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO_EXT && reduction->pNext == nullptr) samplerCapture.reductionMode = reduction->reductionMode;
+    for (const auto* next = static_cast<const VkBaseInStructure*>(info->pNext); next != nullptr; next = next->pNext) {
+        if (next->sType != VK_STRUCTURE_TYPE_SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT) continue;
+        const auto* border = reinterpret_cast<const VkSamplerBorderColorComponentMappingCreateInfoEXT*>(next);
+        samplerCapture.borderMapping = true;
+        samplerCapture.borderComponents = border->components;
+        samplerCapture.borderSrgb = border->srgb == VK_TRUE;
+    }
     *sampler = fakeHandle<VkSampler>(0x5a);
     return VK_SUCCESS;
 }
@@ -131,9 +145,9 @@ PFN_vkVoidFunction VKAPI_CALL captureProc(VkDevice, const char* name) {
     return nullptr;
 }
 
-SamplerCapture createSampler(const Context& context, const GuestSamplerResource& resource) {
+SamplerCapture createSampler(const Context& context, const GuestSamplerResource& resource, const std::optional<BorderComponentMapping>& borderMapping = std::nullopt) {
     samplerCapture = {};
-    const Sampler sampler(context, resource);
+    const Sampler sampler(context, resource, borderMapping);
     Require(sampler.Handle() != VK_NULL_HANDLE, "sampler test did not create a sampler");
     return samplerCapture;
 }
@@ -180,9 +194,18 @@ void RunSamplerReductionTests(const Fields& base) {
     linearMip.xyMinFilter = 0;
     rejectFields(linearMip, "min or max reduction with a linear mip filter");
 
-    Fields badFilterMode = base;
-    badFilterMode.filterMode = 3;
-    rejectFields(badFilterMode, "unknown reduction filter mode 3");
+    for (const std::uint32_t mip : {1u, 2u}) {
+        Fields blendMode = base;
+        blendMode.filterMode = 3;
+        blendMode.xyMagFilter = 1;
+        blendMode.xyMinFilter = 1;
+        blendMode.mipFilter = mip;
+        const auto decoded = DecodeSamplerResource(pack(blendMode));
+        Require(decoded.reductionMode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE_EXT, "filter mode 3 did not decode to a weighted average");
+        const auto created = createSampler(context, decoded);
+        Require(created.created && created.next == nullptr, "a filter mode 3 sampler chained a reduction mode");
+        Require(!Sampler(context, decoded).RequiresFilterMinmax(), "a filter mode 3 sampler requires min/max filtering");
+    }
     Fields anisoReduction = base;
     anisoReduction.maxAnisoRatio = 2;
     anisoReduction.mipFilter = 1;
@@ -255,6 +278,9 @@ void RunSamplerReductionTests(const Fields& base) {
 
     const auto pointFiltered = [](const std::array<std::uint32_t, 4>& words) { return ShaderRecompiler::PointFilteredSamplerWord(words[0], words[2]); };
     Require(pointFiltered(pack(base)) == 0x05000000u, "a point-filtered weighted-average sampler kept its bilinear or linear mip filter");
+    Fields blendModeThree = base;
+    blendModeThree.filterMode = 3;
+    Require(pointFiltered(pack(blendModeThree)) == pointFiltered(pack(base)), "a point-filtered filter mode 3 sampler, which blends as a weighted average, did not point-sample like filter mode 0");
     Require(pointFiltered(pack(minPoint)) == pack(minPoint)[2], "a point-filtered min sampler that already point-samples changed");
     reject([&] { pointFiltered(capturedSampler); }, "needs point filtering");
     Fields maxLinearMip = minPoint;
@@ -316,6 +342,130 @@ void RunMirrorOnceTests(const Fields& base) {
     Require(createSampler(context, DecodeSamplerResource(pack(base))).created, "a sampler without mirror-once modes needs VK_KHR_sampler_mirror_clamp_to_edge");
 }
 
+void RunCustomBorderCacheLimitTests(const Fields& base) {
+    constexpr std::uint32_t limit = 32;
+    std::atomic<std::uint32_t> live{0};
+    Context context{};
+    context.limits.maxSamplerAnisotropy = 1.0f;
+    context.deviceProc = captureProc;
+    context.customBorderColor = true;
+    context.maxCustomBorderColorSamplers = limit;
+    context.customBorderColorSamplers = &live;
+
+    Fields custom = base;
+    custom.clampX = 6;
+    custom.borderColorType = 3;
+    const auto words = pack(custom);
+    const auto get = [&](SamplerCache& cache, std::uint32_t index) {
+        const BorderColor color{std::bit_cast<std::uint32_t>(static_cast<float>(index) / limit), 0, 0, 0};
+        return cache.Get(context, words, false, false, false, false, std::nullopt, &color);
+    };
+
+    {
+        SamplerCache cache;
+        const std::weak_ptr<Sampler> ordinary = cache.Get(context, pack(base), false);
+        const auto retained = get(cache, 0);
+        const std::weak_ptr<Sampler> oldestUnused = get(cache, 1);
+        for (std::uint32_t index = 2; index < limit; ++index) get(cache, index);
+
+        Require(live.load() == limit, "custom border sampler test did not reach the device limit");
+        get(cache, limit);
+        Require(live.load() == limit && oldestUnused.expired(), "a new color must reuse the oldest cache-only custom sampler slot");
+        Require(get(cache, 0) == retained && !ordinary.expired(), "custom border eviction removed a retained or ordinary sampler");
+    }
+    Require(live.load() == 0, "custom border cache teardown leaked samplers");
+
+    {
+        SamplerCache cache;
+        std::array<std::shared_ptr<Sampler>, limit> retained;
+        for (std::uint32_t index = 0; index < limit; ++index) retained[index] = get(cache, index);
+
+        reject([&] { get(cache, limit); }, "maxCustomBorderColorSamplers");
+        Require(live.load() == limit, "failed custom border creation changed the live sampler count");
+        retained.front().reset();
+        get(cache, limit);
+        Require(live.load() == limit, "releasing a retained sampler did not make its cache slot reusable");
+    }
+    Require(live.load() == 0, "custom border cache leaked samplers after a capacity rejection");
+}
+
+bool SameSwizzles(const VkComponentMapping& left, const VkComponentMapping& right) {
+    return left.r == right.r && left.g == right.g && left.b == right.b && left.a == right.a;
+}
+
+void RunBorderComponentMappingTests(const Fields& base) {
+    constexpr auto R = VK_COMPONENT_SWIZZLE_R;
+    constexpr auto G = VK_COMPONENT_SWIZZLE_G;
+    constexpr auto B = VK_COMPONENT_SWIZZLE_B;
+    constexpr auto A = VK_COMPONENT_SWIZZLE_A;
+    const OpaqueBlackPairing plain{{{R, G, B, A}, false}, {4, 5, 6, 7}};
+    const OpaqueBlackPairing unswizzled{{{}, false}, {7, 6, 5, 4}};
+    const OpaqueBlackPairing reversed{{{A, B, G, R}, false}, {7, 6, 5, 4}};
+    const OpaqueBlackPairing reversedSrgb{{{A, B, G, R}, true}, {7, 6, 5, 4}};
+    const OpaqueBlackPairing splat{{{R, R, R, R}, false}, {4, 4, 4, 4}};
+    const OpaqueBlackPairing bgra{{{B, G, R, A}, false}, {6, 5, 4, 7}};
+    const OpaqueBlackPairing constantAlpha{{{R, G, B, VK_COMPONENT_SWIZZLE_ONE}, false}, {4, 5, 6, 1}};
+    const OpaqueBlackPairing reorderedHost{{{A, B, G, R}, false}, {4, 5, 6, 7}};
+    const OpaqueBlackPairing reorderedHostMoving{{{B, R, G, B}, false}, {7, 6, 5, 4}};
+
+    Context context{};
+    context.limits.maxSamplerAnisotropy = 1.0f;
+    context.deviceProc = captureProc;
+    context.borderColorSwizzle = true;
+    context.borderColorSwizzleFromImage = true;
+    Require(!OpaqueBlackBorderMapping(context, std::array{reversed, plain, reorderedHostMoving}).has_value(), "a device that swizzles borders from the image view was given a border component mapping");
+    context.borderColorSwizzleFromImage = false;
+    Require(!OpaqueBlackBorderMapping(context, std::span<const OpaqueBlackPairing>{}).has_value(), "a sampler without textures was given a border component mapping");
+    Require(!OpaqueBlackBorderMapping(context, std::array{plain, unswizzled, bgra, constantAlpha, reorderedHost}).has_value(), "textures whose swizzles keep the opaque black border gave their sampler a border component mapping");
+    const OpaqueBlackPairing implicitAlpha{{{A, B, G, VK_COMPONENT_SWIZZLE_IDENTITY}, false}, {7, 6, 5, 7}};
+    const OpaqueBlackPairing explicitAlpha{{{A, B, G, A}, false}, {7, 6, 5, 7}};
+    Require(OpaqueBlackBorderMapping(context, std::array{implicitAlpha, explicitAlpha}).has_value(), "an identity component and its explicit channel were taken for different swizzles");
+    const auto mapping = OpaqueBlackBorderMapping(context, std::array{reversed, reversed});
+    Require(mapping.has_value() && SameSwizzles(mapping->components, reversed.view.components) && !mapping->srgb, "a W,Z,Y,X texture did not give its sampler the view's border component mapping");
+    const auto splatMapping = OpaqueBlackBorderMapping(context, std::array{splat});
+    Require(splatMapping.has_value() && SameSwizzles(splatMapping->components, splat.view.components), "an X,X,X,X texture did not give its sampler the view's border component mapping");
+    const auto srgbMapping = OpaqueBlackBorderMapping(context, std::array{reversedSrgb});
+    Require(srgbMapping.has_value() && srgbMapping->srgb, "an sRGB view's border component mapping was not marked sRGB");
+    Require(!OpaqueBlackBorderMapping(context, std::array{reversed, plain}).has_value(), "a sampler paired with textures of different swizzles, one of which moves the border, did not keep the host's border");
+    Require(!OpaqueBlackBorderMapping(context, std::array{bgra, reversed}).has_value(), "a sampler paired with textures of different swizzles, one of which moves the border, did not keep the host's border");
+    Require(!OpaqueBlackBorderMapping(context, std::array{reversed, reversedSrgb}).has_value(), "a sampler paired with textures of different swizzles, one of which moves the border, did not keep the host's border");
+    Require(!OpaqueBlackBorderMapping(context, std::array{splat, unswizzled}).has_value(), "a sampler paired with textures of different swizzles, one of which moves the border, did not keep the host's border");
+    Require(!OpaqueBlackBorderMapping(context, std::array{reorderedHostMoving}).has_value(), "a texture whose host channel order changes the swizzled opaque black border did not keep the host's border");
+    context.borderColorSwizzle = false;
+    Require(!OpaqueBlackBorderMapping(context, std::array{plain, bgra}).has_value(), "textures that keep the opaque black border needed VK_EXT_border_color_swizzle");
+    Require(!OpaqueBlackBorderMapping(context, std::array{reversed}).has_value(), "a texture that moves the opaque black border did not keep the host's border without VK_EXT_border_color_swizzle");
+
+    Fields black = base;
+    black.clampX = 6u;
+    black.borderColorType = 1u;
+    const auto blackResource = DecodeSamplerResource(pack(black));
+    reject([&] { createSampler(context, blackResource, mapping); }, "border color component mapping needs VK_EXT_border_color_swizzle");
+    context.borderColorSwizzle = true;
+    const auto created = createSampler(context, blackResource, mapping);
+    Require(created.borderMapping && SameSwizzles(created.borderComponents, reversed.view.components) && !created.borderSrgb, "a sampler was created without its border component mapping");
+    Require(createSampler(context, blackResource, srgbMapping).borderSrgb, "an sRGB border component mapping was created without srgb");
+    Require(!createSampler(context, blackResource).borderMapping, "a sampler without a border component mapping chained one");
+
+    Require(BorderMappingKey(std::nullopt) == 0u && BorderMappingKey(mapping) != 0u && BorderMappingKey(mapping) != BorderMappingKey(srgbMapping) && BorderMappingKey(mapping) != BorderMappingKey(splatMapping), "border component mappings share a sampler key");
+    SamplerCache cache;
+    const auto words = pack(black);
+    const auto unmapped = cache.Get(context, words, false);
+    const auto mapped = cache.Get(context, words, false, false, false, false, mapping);
+    Require(unmapped != mapped && !unmapped->BorderMapping().has_value() && mapped->BorderMapping().has_value(), "the sampler cache served one sampler with and without a border component mapping");
+    Require(cache.Get(context, words, false, false, false, false, mapping) == mapped && cache.Misses() == 2u, "a sampler with a border component mapping was not served from the cache");
+    Require(cache.Get(context, words, false, false, false, false, srgbMapping) != mapped && cache.Misses() == 3u, "the sampler cache served an sRGB border component mapping from a linear one");
+
+    Fields white = black;
+    white.borderColorType = 2u;
+    const std::array samplers{std::make_shared<Sampler>(context, blackResource), std::make_shared<Sampler>(context, blackResource, mapping), std::make_shared<Sampler>(context, DecodeSamplerResource(pack(white)))};
+    Require(CheckOpaqueBlackPairing(context, plain, 0b001u, samplers) && CheckOpaqueBlackPairing(context, bgra, 0b101u, samplers) && CheckOpaqueBlackPairing(context, reversed, 0b110u, samplers), "an image table texture whose swizzle agrees with its samplers' borders was reported as disagreeing");
+    Require(!CheckOpaqueBlackPairing(context, reversed, 0b001u, samplers), "an image table texture whose swizzle moves the border of an unmapped sampler was reported as agreeing");
+    Require(!CheckOpaqueBlackPairing(context, plain, 0b010u, samplers) && !CheckOpaqueBlackPairing(context, reversedSrgb, 0b010u, samplers), "an image table texture whose swizzle disagrees with its sampler's border mapping was reported as agreeing");
+    reject([&] { CheckOpaqueBlackPairing(context, plain, 0b1000u, samplers); }, "sampler element 3, which its shader does not bind");
+    context.borderColorSwizzleFromImage = true;
+    Require(CheckOpaqueBlackPairing(context, reversed, 0b011u, samplers), "a device that swizzles borders from the image view reported an image table texture as disagreeing");
+}
+
 void RunSamplerCacheDegammaTests(const Fields& base) {
     Context context{};
     context.limits.maxSamplerAnisotropy = 1.0f;
@@ -351,7 +501,21 @@ void RunGuestSamplerResourceTests() {
     result = DecodeSamplerResource(pack(nearest));
     Require(result.magFilter == VK_FILTER_NEAREST && result.minFilter == VK_FILTER_NEAREST, "filter 0 must decode to nearest");
     Require(result.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST, "mip filter 0 must decode to nearest mipmap mode");
-    Require(result.minLod == 0.0f && result.maxLod == 0.0f, "disabled mip filtering must clear LOD range");
+    Require(result.minLod == 0.0f && result.maxLod == 1.0f / 256.0f, "disabled mip filtering must hold the level at the base while its LOD range still reaches minification");
+    Fields nearestHeld = nearest;
+    nearestHeld.maxLodRaw = 0;
+    result = DecodeSamplerResource(pack(nearestHeld));
+    Require(result.minLod == 0.0f && result.maxLod == 0.0f, "disabled mip filtering with a zero MAX_LOD must keep a zero LOD range");
+    Fields nearestMinified = nearest;
+    nearestMinified.xyMinFilter = 1;
+    nearestMinified.minLodRaw = 0x200;
+    result = DecodeSamplerResource(pack(nearestMinified));
+    Require(result.magFilter == VK_FILTER_NEAREST && result.minFilter == VK_FILTER_LINEAR && result.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST && result.minLod == 1.0f / 256.0f && result.maxLod == 1.0f / 256.0f, "disabled mip filtering with a MIN_LOD above 0 must stay minified at the base level");
+    Fields nearestInverted = nearest;
+    nearestInverted.minLodRaw = 0x200;
+    nearestInverted.maxLodRaw = 0x100;
+    result = DecodeSamplerResource(pack(nearestInverted));
+    Require(result.minLod == 0.0f && result.maxLod == 0.0f, "disabled mip filtering with MIN_LOD past MAX_LOD must keep a zero LOD range");
 
     Fields addressModes = base;
     addressModes.clampX = 0;
@@ -512,6 +676,8 @@ void RunGuestSamplerResourceTests() {
     Require(forced.forceDegamma && !plain.forceDegamma, "FORCE_DEGAMMA must be decoded into forceDegamma");
     Require(forced.magFilter == plain.magFilter && forced.minFilter == plain.minFilter && forced.mipmapMode == plain.mipmapMode && forced.maxLod == plain.maxLod, "FORCE_DEGAMMA must not change the host sampler state");
     RunSamplerCacheDegammaTests(base);
+    RunCustomBorderCacheLimitTests(base);
+    RunBorderComponentMappingTests(base);
 
     Fields truncated = base;
     truncated.truncCoord = true;
@@ -588,14 +754,32 @@ void RunGuestSamplerResourceTests() {
         unreadMode.clampX = mode;
         DecodeSamplerResource(pack(unreadMode));
     }
+    Require(!BorderColorTableIndex(pack(unusedTable)).has_value(), "a table border colour that no axis reads must not name a table entry");
+    const BorderColor tableColor{0x3e19999au, 0x3f000000u, 0x3d4ccccdu, 0u};
     for (std::uint32_t mode : {4u, 5u, 6u, 7u}) {
         for (int axis = 0; axis < 3; ++axis) {
             Fields readTable = base;
             readTable.borderColorType = 3;
             (axis == 0 ? readTable.clampX : axis == 1 ? readTable.clampY : readTable.clampZ) = mode;
-            rejectFields(readTable, "border color table");
+            auto words = pack(readTable);
+            words[3] |= 0x5a3u;
+            Require(BorderColorTableIndex(words) == 0x5a3u, "a sampler that reads the border colour table must name BORDER_COLOR_PTR");
+            reject([&] { DecodeSamplerResource(words); }, "border color table entry 1443");
+            const auto decoded = DecodeSamplerResource(words, false, false, false, &tableColor);
+            Require(decoded.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT && decoded.customBorderColor == tableColor, "a table border colour must decode to the entry as a custom float colour");
         }
     }
+    for (std::uint32_t type = 0; type < 3u; ++type) {
+        Fields fixed = base;
+        fixed.clampX = 6;
+        fixed.borderColorType = type;
+        auto words = pack(fixed);
+        words[3] |= 0x5a3u;
+        Require(!BorderColorTableIndex(words).has_value(), "a fixed border colour must not name a table entry");
+        Require(DecodeSamplerResource(words, false, false, false, &tableColor).borderColor != VK_BORDER_COLOR_FLOAT_CUSTOM_EXT, "a fixed border colour must ignore a table colour");
+    }
+    Require(BorderColorTableEntry(0x5059a0600ull, 0) == 0x5059a0600ull && BorderColorTableEntry(0x5059a0600ull, 0xfffu) == 0x5059a0600ull + 0xfffull * 16u, "border colour table entries are 16 bytes apart");
+    reject([] { BorderColorTableEntry(0x5059a0600ull, 0x1000u); }, "BORDER_COLOR_PTR");
     const std::array<std::uint32_t, 4> capturedTable{0x00007092u, 0x00fff000u, 0x05000000u, 0xc0000000u};
     const auto capturedUnread = DecodeSamplerResource(capturedTable);
     Require(capturedUnread.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE && capturedUnread.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, "captured table-border sampler decoded incorrectly");
