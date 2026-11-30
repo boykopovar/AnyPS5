@@ -2770,8 +2770,8 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
     };
     const auto calleeLiveness = [&] {
         static std::mutex mutex;
-        static std::map<std::array<std::uint64_t, 2>, std::pair<SplitRegisters, SplitRegisters>> cache;
-        const std::array<std::uint64_t, 2> key{hashSplitWords(0xcbf29ce484222325ull, callee.code), callee.code.size()};
+        static std::map<std::array<std::uint64_t, 3>, std::pair<SplitRegisters, SplitRegisters>> cache;
+        const std::array<std::uint64_t, 3> key{hashSplitWords(0xcbf29ce484222325ull, callee.code), callee.code.size(), split.waveSize};
         {
             std::lock_guard lock(mutex);
             if (const auto found = cache.find(key); found != cache.end()) return found->second;
@@ -2874,8 +2874,8 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
 
 std::optional<SharedSplitCallee> cachedSharedSplitCallee(const RdnaProgram& program, std::uint64_t programHash, const TableCall& call, const TableCallee& callee, const TableCallSplit& split) {
     static std::mutex mutex;
-    static std::map<std::array<std::uint64_t, 8>, std::optional<SharedSplitCallee>> cache;
-    const std::array<std::uint64_t, 8> key{programHash, program.code.size(), callee.target, hashSplitWords(0xcbf29ce484222325ull, callee.code), callee.code.size(), static_cast<std::uint64_t>(split.loopProgramCounter) << 32u | split.callProgramCounter, static_cast<std::uint64_t>(split.exitProgramCounter) << 32u | call.programCounter, static_cast<std::uint64_t>(call.targetRegister) << 32u | call.linkRegister};
+    static std::map<std::array<std::uint64_t, 9>, std::optional<SharedSplitCallee>> cache;
+    const std::array<std::uint64_t, 9> key{programHash, program.code.size(), callee.target, hashSplitWords(0xcbf29ce484222325ull, callee.code), callee.code.size(), static_cast<std::uint64_t>(split.loopProgramCounter) << 32u | split.callProgramCounter, static_cast<std::uint64_t>(split.exitProgramCounter) << 32u | call.programCounter, static_cast<std::uint64_t>(call.targetRegister) << 32u | call.linkRegister, split.waveSize};
     {
         std::lock_guard lock(mutex);
         if (const auto found = cache.find(key); found != cache.end()) return found->second;
