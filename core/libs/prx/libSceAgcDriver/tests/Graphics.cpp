@@ -1256,7 +1256,13 @@ void ShaderStageTests() {
         expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "invalid geometry subgroup");
         fan.userConfig[0x25b] = 0x4020;
         fan.userConfig[0x242] = 3;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "unsupported geometry input or output assembly");
+        const auto lineStrip = AgcDriver::Graphics::DecodeState(fan);
+        Require(lineStrip.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP && lineStrip.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && lineStrip.stages.mesh, "a line-strip input did not decode as geometry");
+        const auto& lineStripMesh = *lineStrip.stages.mesh;
+        Require(lineStripMesh.inputPrimitive == 3 && lineStripMesh.primitivesPerGroup == 31 && lineStripMesh.verticesPerGroup == 32 && lineStripMesh.maxVertices == 256 && lineStripMesh.maxPrimitives == 192 && lineStripMesh.threadsPerGroup == 256 && lineStripMesh.esgsItemSize == 4, "line-strip subgroup assembly changed");
+        fan.userConfig[0x25b] = (1u << 9u) | 3u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "invalid geometry subgroup");
+        fan.userConfig[0x25b] = 0x4020;
     }
     {
         auto fast = makeState();
