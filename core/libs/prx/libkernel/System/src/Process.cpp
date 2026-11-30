@@ -818,11 +818,11 @@ int WaitProcess_nid_no_patch(int pid, int* status, int options, GuestResourceUsa
         result = ::waitid(type, id, &info, waitOptions) < 0 ? -1 : info.si_pid;
         if (result > 0) {
             switch (info.si_code) {
-            case CLD_EXITED: encoded = W_EXITCODE(info.si_status & 0xff, 0); break;
-            case CLD_KILLED: encoded = W_EXITCODE(0, info.si_status & 0x7f); break;
-            case CLD_DUMPED: encoded = W_EXITCODE(0, info.si_status & 0x7f) | WCOREFLAG; break;
+            case CLD_EXITED: encoded = (info.si_status & 0xff) << 8; break;
+            case CLD_KILLED: encoded = info.si_status & 0x7f; break;
+            case CLD_DUMPED: encoded = (info.si_status & 0x7f) | 0x80; break;
             case CLD_CONTINUED: continued = true; break;
-            default: encoded = W_STOPCODE(info.si_status & 0xff); break;
+            default: encoded = ((info.si_status & 0xff) << 8) | 0x7f; break;
             }
         }
     } else {
