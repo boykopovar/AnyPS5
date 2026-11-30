@@ -3729,9 +3729,19 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
             lastErr = sock & 0xFF;
             continue;
         }
+        bool abortedBeforePublish = false;
         {
             std::lock_guard lk(state->mutex);
-            state->activeSocket = sock;
+            if (state->aborted.load()) {
+                abortedBeforePublish = true;
+            } else {
+                state->activeSocket = sock;
+            }
+        }
+        if (abortedBeforePublish) {
+            sceNetSocketClose(sock);
+            freeaddrinfo(resList);
+            return fail(NET_EINTR);
         }
         std::array<std::uint8_t, 28> guestAddr{};
         std::uint32_t addrLen = 0;
