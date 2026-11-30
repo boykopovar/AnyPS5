@@ -161,6 +161,58 @@ int main() {
     CHECK(sceNpUniversalDataSystemEventPropertyObjectSetArray(object, "list", nullptr, reinterpret_cast<NpUniversalDataSystemEventPropertyArray**>(std::uintptr_t{0x10})) == invalidArgument);
     CHECK(errno == EBUSY && object->properties.size() == 1);
     CHECK(sceNpUniversalDataSystemDestroyEventPropertyObject(object) == 0);
+
+    constexpr int nullObject = static_cast<int>(0x80553119u);
+    constexpr int nullArray = static_cast<int>(0x8055311Au);
+    auto* forgedArray = reinterpret_cast<NpUniversalDataSystemEventPropertyArray*>(std::uintptr_t{0x10});
+    auto* forgedObject = reinterpret_cast<NpUniversalDataSystemEventPropertyObject*>(std::uintptr_t{0x10});
+    NpUniversalDataSystemEventPropertyArray* liveArray = nullptr;
+    CHECK(sceNpUniversalDataSystemCreateEventPropertyArray(&liveArray) == 0 && liveArray != nullptr);
+    NpUniversalDataSystemEventPropertyObject* liveObject = nullptr;
+    CHECK(sceNpUniversalDataSystemCreateEventPropertyObject(&liveObject) == 0 && liveObject != nullptr);
+    CHECK(sceNpUniversalDataSystemEventPropertyArraySetInt32(nullptr, 1) == nullArray);
+    CHECK(sceNpUniversalDataSystemEventPropertyObjectSetInt32(nullptr, "k", 1) == nullObject);
+    CHECK(sceNpUniversalDataSystemEventPropertyArraySetInt32(forgedArray, 1) == nullArray);
+    CHECK(sceNpUniversalDataSystemEventPropertyArraySetString(forgedArray, "x") == nullArray);
+    CHECK(sceNpUniversalDataSystemEventPropertyObjectSetInt32(forgedObject, "k", 1) == nullObject);
+    CHECK(sceNpUniversalDataSystemEventPropertyObjectSetString(forgedObject, "k", "v") == nullObject);
+    CHECK(sceNpUniversalDataSystemEventPropertyArraySetObject(liveArray, forgedObject, nullptr) == nullObject);
+    CHECK(sceNpUniversalDataSystemEventPropertyArraySetArray(liveArray, forgedArray, nullptr) == nullArray);
+    CHECK(sceNpUniversalDataSystemEventPropertyObjectSetObject(liveObject, "k", forgedObject, nullptr) == nullObject);
+    CHECK(sceNpUniversalDataSystemEventPropertyObjectSetArray(liveObject, "k", forgedArray, nullptr) == nullArray);
+    CHECK(sceNpUniversalDataSystemEventPropertyArraySetInt32(reinterpret_cast<NpUniversalDataSystemEventPropertyArray*>(liveObject), 1) == nullArray);
+    CHECK(sceNpUniversalDataSystemEventPropertyObjectSetInt32(reinterpret_cast<NpUniversalDataSystemEventPropertyObject*>(liveArray), "k", 1) == nullObject);
+    CHECK(liveArray->values.empty() && liveObject->properties.empty());
+    CHECK(sceNpUniversalDataSystemEventPropertyArraySetObject(liveArray, nullptr, nullptr) == 0);
+    CHECK(sceNpUniversalDataSystemEventPropertyObjectSetObject(liveObject, "empty", nullptr, nullptr) == 0);
+    CHECK(sceNpUniversalDataSystemEventPropertyArraySetInt32(liveArray, 7) == 0);
+    CHECK(sceNpUniversalDataSystemEventPropertyObjectSetInt32(liveObject, "k", 7) == 0);
+
+    NpUniversalDataSystemEventPropertyObject* sourceObject = nullptr;
+    CHECK(sceNpUniversalDataSystemCreateEventPropertyObject(&sourceObject) == 0 && sourceObject != nullptr);
+    CHECK(sceNpUniversalDataSystemEventPropertyObjectSetInt32(sourceObject, "c", 1) == 0);
+    NpUniversalDataSystemEventPropertyObject* childObject = nullptr;
+    CHECK(sceNpUniversalDataSystemEventPropertyArraySetObject(liveArray, sourceObject, &childObject) == 0 && childObject != nullptr);
+    CHECK(childObject != sourceObject);
+    CHECK(sceNpUniversalDataSystemEventPropertyObjectSetInt32(childObject, "c", 2) == 0);
+
+    NpUniversalDataSystemEventPropertyArray* sourceArray = nullptr;
+    CHECK(sceNpUniversalDataSystemCreateEventPropertyArray(&sourceArray) == 0 && sourceArray != nullptr);
+    NpUniversalDataSystemEventPropertyArray* childArray = nullptr;
+    CHECK(sceNpUniversalDataSystemEventPropertyObjectSetArray(liveObject, "list", sourceArray, &childArray) == 0 && childArray != nullptr);
+    CHECK(childArray != sourceArray);
+    CHECK(sceNpUniversalDataSystemEventPropertyArraySetInt32(childArray, 3) == 0);
+    CHECK(sceNpUniversalDataSystemDestroyEventPropertyArray(sourceArray) == 0);
+    CHECK(sceNpUniversalDataSystemEventPropertyArraySetInt32(childArray, 4) == 0);
+
+    CHECK(sceNpUniversalDataSystemDestroyEventPropertyArray(liveArray) == 0);
+    CHECK(sceNpUniversalDataSystemEventPropertyArraySetInt32(liveArray, 1) == nullArray);
+    CHECK(sceNpUniversalDataSystemEventPropertyObjectSetInt32(childObject, "c", 3) == nullObject);
+    CHECK(sceNpUniversalDataSystemDestroyEventPropertyObject(sourceObject) == 0);
+    CHECK(sceNpUniversalDataSystemDestroyEventPropertyObject(liveObject) == 0);
+    CHECK(sceNpUniversalDataSystemEventPropertyObjectSetInt32(liveObject, "k", 1) == nullObject);
+    CHECK(sceNpUniversalDataSystemEventPropertyArraySetInt32(childArray, 5) == nullArray);
+
     CHECK(sceNpUniversalDataSystemTerminate() == 0);
     CHECK(sceNpUniversalDataSystemInitialize(&init) == 0);
     CHECK(sceNpUniversalDataSystemInitialize(&init) == alreadyInitialized);

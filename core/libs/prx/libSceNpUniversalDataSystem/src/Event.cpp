@@ -47,6 +47,14 @@ void post(const NpUniversalDataSystemEvent& event, int context) {
 
 }
 
+namespace Uds {
+
+Owned<NpUniversalDataSystemEvent>& PublicEvents() {
+    return events();
+}
+
+}
+
 extern "C" {
 
 int APS5_VABI sceNpUniversalDataSystemCreateEvent(
