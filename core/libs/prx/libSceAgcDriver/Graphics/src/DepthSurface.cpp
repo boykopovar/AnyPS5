@@ -2120,7 +2120,7 @@ private:
     std::exception_ptr publicationFailure;
 
     void capturePublication() {
-        if ((target.format != VK_FORMAT_D32_SFLOAT_S8_UINT && !bareDepthTarget(target)) || context.detiler == nullptr) return;
+        if ((target.format != VK_FORMAT_D32_SFLOAT_S8_UINT && target.format != VK_FORMAT_D32_SFLOAT) || context.detiler == nullptr) return;
         try {
             const auto lease = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
             CheckCurrent();
@@ -3265,10 +3265,11 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
     }
     const bool bare = bareDepthTarget(target);
     const bool htile = !uniformPlaneTarget(target) && !bare;
-    const bool publishable = bare ? publication.size() == 1u : target.format == VK_FORMAT_D32_SFLOAT_S8_UINT && publication.size() == (htile ? 3u : 2u);
+    const bool stencilOwner = target.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    const bool publishable = bare ? publication.size() == 1u : (stencilOwner || target.format == VK_FORMAT_D32_SFLOAT) && publication.size() == (stencilOwner && htile ? 3u : 2u);
     Require(publishable && hostFormat == target.format, "sample-preserving guest publication of native multisample depth is not implemented for this owner");
     Require(sampling.refusal.empty(), sampling.refusal);
-    RequireStencilProven();
+    if (stencilOwner) RequireStencilProven();
     Require(!clearPending && clearGeneration == 0u && stencilClearGeneration == 0u && pendingClear == 0u, "native multisample depth publication with an unapplied clear is not implemented");
     Require(sampleable && context.detiler != nullptr, "sample-preserving guest publication of native multisample depth requires sampled readback support");
     const auto lease = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
@@ -3320,12 +3321,13 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
         for (std::size_t offset = 0u; offset < result[1].size(); offset += 4u) {
             std::uint32_t word;
             std::memcpy(&word, result[1].data() + offset, 4u);
-            word = expandedHtileWord(word, !target.htileDepthOnly, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+            word = expandedHtileWord(word, !target.htileDepthOnly, stencilOwner ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
             std::memcpy(result[1].data() + offset, &word, 4u);
         }
     }
     std::array<std::vector<std::byte>, 3> current;
     std::array<bool, 3> tookGuest{};
+    bool ambiguous = false;
     std::vector<GuestMemory::UnchangedQuery> observed;
     for (std::size_t index = 0u; index < publication.size(); ++index) {
         const auto& plane = publication[index];
@@ -3352,7 +3354,10 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
                             }
                             if (!pageUnstored) pageUnstored = GuestMemory::StoreUnchangedSinceLastCollect(address, bytes, plane.range.generation);
                             if (*pageUnstored || GuestMemory::StoreUnchangedSinceLastCollect(plane.range.address + offset, 1u, plane.range.generation)) continue;
-                            Require(cause != DepthReadCause::Access && cause != DepthReadCause::Write, "native multisample depth publication cannot distinguish an unwritten byte from a same-value guest store");
+                            if (cause == DepthReadCause::Access || cause == DepthReadCause::Write) {
+                                ambiguous = true;
+                                continue;
+                            }
                             tookGuest[index] = true;
                             result[index][offset] = current[index][offset];
                         }
@@ -3361,6 +3366,61 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
                 first += bytes;
             }
         }
+    }
+    if (ambiguous && std::ranges::find(tookGuest, true) != tookGuest.end()) {
+        const auto uniformWord = [&](std::size_t index) {
+            if (result[index].empty() || result[index].size() % sizeof(std::uint32_t) != 0u) return false;
+            std::uint32_t first = 0u;
+            std::memcpy(&first, result[index].data(), sizeof(first));
+            const auto value = std::bit_cast<float>(first);
+            if (!(value >= 0.0f && value <= 1.0f)) return false;
+            for (std::size_t offset = 0u; offset < result[index].size(); offset += sizeof(std::uint32_t)) {
+                std::uint32_t word = 0u;
+                std::memcpy(&word, result[index].data() + offset, sizeof(word));
+                if (word != first) return false;
+            }
+            return true;
+        };
+        const auto uniformByte = [&](std::size_t index) {
+            return !result[index].empty() && std::all_of(result[index].begin(), result[index].end(), [&](std::byte value) { return value == result[index].front(); });
+        };
+        const auto bareImportable = [&] {
+            const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 4u, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);
+            if (result[0].size() != static_cast<std::size_t>(layout.Bytes())) return false;
+            std::vector<std::byte> linear(static_cast<std::size_t>(layout.LinearBytes()));
+            layout.Detile(result[0], linear);
+            bool uniform = true;
+            bool exact = true;
+            std::uint32_t first = 0u;
+            std::memcpy(&first, linear.data(), sizeof(first));
+            for (std::size_t offset = 0u; offset + sizeof(std::uint32_t) <= linear.size(); offset += sizeof(std::uint32_t)) {
+                std::uint32_t word = 0u;
+                std::memcpy(&word, linear.data() + offset, sizeof(word));
+                const auto depth = std::bit_cast<float>(word);
+                uniform = uniform && word == first;
+                exact = exact && (word == 0u || (std::isnormal(depth) && depth > 0.0f && depth <= 1.0f));
+            }
+            const auto value = std::bit_cast<float>(first);
+            return (uniform && value >= 0.0f && value <= 1.0f) || (exact && context.detiler != nullptr && (importsDepthSamples(context, target) || copiesDepthSamples(context, target)));
+        };
+        const bool separateStencil = target.format == VK_FORMAT_D32_SFLOAT_S8_UINT && !target.htileStencil && target.htileDepthOnly;
+        const bool htileStencil = target.format == VK_FORMAT_D32_SFLOAT_S8_UINT && target.htileStencil;
+        const auto htileProven = [&] {
+            const float clearDepth = sampling.aliasDepth.value_or(this->clearDepth);
+            for (std::size_t offset = 0u; offset + sizeof(std::uint32_t) <= result[1].size(); offset += sizeof(std::uint32_t)) {
+                std::uint32_t word = 0u;
+                std::memcpy(&word, result[1].data() + offset, sizeof(word));
+                if (!htileProvesClear(word, target.htileDepthOnly, clearDepth)) return false;
+                if (htileStencil && !htileProvesStencilClear(word)) return false;
+            }
+            return true;
+        };
+        bool importable = true;
+        if (uniformPlaneTarget(target)) importable = uniformWord(0u) && uniformByte(1u);
+        else if (bareDepthTarget(target)) importable = bareImportable();
+        else if (target.htileAddress != 0u) importable = htileProven() && (!separateStencil || std::all_of(result[2].begin(), result[2].end(), [&](std::byte value) { return value == static_cast<std::byte>(this->clearStencil); }));
+        else importable = false;
+        Require(importable, "native multisample depth publication cannot re-import the guest's undecided byte");
     }
     if (const auto hook = depthPublicationHook.load(std::memory_order_acquire)) hook(DepthPublicationStage::GuestCopied);
     for (const auto& range : observed) GuestMemory::CollectWritesUncached(range.address, range.bytes);
