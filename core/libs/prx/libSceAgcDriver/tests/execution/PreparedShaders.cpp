@@ -2042,11 +2042,20 @@ void MemoizedAbiKeys() {
     };
     repeated();
     std::vector<std::future<void>> workers;
-    std::barrier ready(5);
-    for (unsigned index = 0; index < 5; ++index) workers.push_back(std::async(std::launch::async, [&] {
-        ready.arrive_and_wait();
-        repeated();
-    }));
+    workers.reserve(5);
+    std::atomic<int> start{0};
+    try {
+        for (unsigned index = 0; index < 5; ++index) workers.push_back(std::async(std::launch::async, [&] {
+            start.wait(0);
+            if (start.load() == 1) repeated();
+        }));
+    } catch (...) {
+        start.store(-1);
+        start.notify_all();
+        throw;
+    }
+    start.store(1);
+    start.notify_all();
     for (auto& worker : workers) worker.get();
     const auto before = AgcDriver::DriverDetail::ShaderAbiWorkCounts();
     context.front().value = 0x20;

@@ -90,7 +90,9 @@ void ReplacementBlocksNewUsers() {
         while (!writerMayLeave.load()) std::this_thread::sleep_for(1ms);
         writerDone.store(true);
     });
-    std::this_thread::sleep_for(60ms);
+    const auto waiting = std::chrono::steady_clock::now() + 5s;
+    while (!gate.ReplacementPending() && std::chrono::steady_clock::now() < waiting) std::this_thread::sleep_for(1ms);
+    Require(gate.ReplacementPending(), "the replacement did not start waiting for the current user");
     std::thread late([&] {
         std::shared_lock lock(gate);
         if (!writerDone.load()) lateUserEarly.store(true);

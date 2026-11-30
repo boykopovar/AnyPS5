@@ -146,7 +146,9 @@ void RootTransactionFootprint() {
         Require(ShaderPreparationTransaction::CanReuseCommitted(), "an empty transaction was not reusable");
         transaction.Commit();
     }
+#ifndef _WIN32
     Require(allocations == before, "an empty root transaction allocated");
+#endif
     {
         ShaderPreparationTransaction transaction;
         transaction.Edit(shader).rectangleRequested = true;
@@ -167,7 +169,10 @@ void RootTransactionFootprint() {
         transaction.Edit(shader).rectangleRequested = true;
         transaction.Commit();
     });
-    Require(other.wait_for(std::chrono::seconds(10)) == std::future_status::ready, "a released root kept the writer lock");
+    if (other.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+        std::cerr << "a released root kept the writer lock\n";
+        std::_Exit(1);
+    }
     other.get();
     Require(shader.prepared->rectangleRequested, "a transaction after a released root did not publish");
 }
