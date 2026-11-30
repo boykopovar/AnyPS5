@@ -1437,6 +1437,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     for (const auto& callee : callees) {
         key.push_back(callee.target);
         key.push_back(HashWords(0xcbf29ce484222325ull, callee.code));
+        key.push_back(callee.entryOffset ? (static_cast<std::uint64_t>(*callee.entryOffset) << 1u) | 1u : 0u);
     }
     static std::mutex mutex;
     static std::map<std::vector<std::uint64_t>, std::shared_ptr<SplitTableCallParts>> known;
@@ -1445,10 +1446,10 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
         if (const auto found = known.find(key); found != known.end()) return found->second;
         for (const auto& [built, builtParts] : known) {
             if (built.size() < key.size() || !std::equal(key.begin(), key.begin() + 4, built.begin())) continue;
-            std::set<std::pair<std::uint64_t, std::uint64_t>> held;
-            for (std::size_t index = 4; index + 1 < built.size(); index += 2) held.emplace(built[index], built[index + 1]);
+            std::set<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>> held;
+            for (std::size_t index = 4; index + 2 < built.size(); index += 3) held.emplace(built[index], built[index + 1], built[index + 2]);
             bool covered = true;
-            for (std::size_t index = 4; covered && index + 1 < key.size(); index += 2) covered = held.contains({key[index], key[index + 1]});
+            for (std::size_t index = 4; covered && index + 2 < key.size(); index += 3) covered = held.contains({key[index], key[index + 1], key[index + 2]});
             if (covered) return builtParts;
         }
     }
@@ -1519,7 +1520,7 @@ ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTab
     source.shader.code = parts.programs[part].code;
     source.context.splitState = parts.programs[part].plan;
     source.context.linkedCallFallbacks = {};
-    source.context.linkedTableLiterals = {};
+    source.context.linkedTableLiterals = parts.programs[part].tableLiterals;
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
     {
         std::lock_guard lock(parts.mutex);

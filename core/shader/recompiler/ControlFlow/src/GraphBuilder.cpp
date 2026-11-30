@@ -2415,9 +2415,11 @@ SplitTableCallPrograms BuildSplitTableCallPrograms(const RdnaProgram& program, c
         const std::vector<std::vector<TableCallee>> linkedCallees{{callee}};
         auto linked = LinkCalls(replayProgram, {}, {}, calls, linkedCallees);
         for (const auto fallback : linked.fallbacks) linked.code[fallback / 4u] = NopWord;
-        programs.callees.push_back(splitProgram(std::move(linked.code), call, vectors, callee.target, {
+        auto part = splitProgram(std::move(linked.code), call, vectors, callee.target, {
             {split.exitProgramCounter, false, Action::SaveSelected, Area::Exit},
-        }));
+        });
+        part.tableLiterals = std::move(linked.tableLiterals);
+        programs.callees.push_back(std::move(part));
     }
     auto resume = words;
     replaceInstruction(resume, program, split.callProgramCounter, NopWord);
@@ -2655,11 +2657,13 @@ SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, co
         for (const auto fallback : linked.fallbacks) linked.code[fallback / 4u] = EndProgramWord;
         replaceInstruction(linked.code, program, returnProgramCounter, EndProgramWord);
         leaveBeforeCallees(linked.code, go + 2u, go + 1u);
-        programs.callees.push_back(plan(std::move(linked.code), callee.target, {
+        auto part = plan(std::move(linked.code), callee.target, {
             {startStub * 4u, false, Action::LoadTarget, Area::Exit},
             {go * 4u, false, Action::LoadState, Area::Exit},
             {returnProgramCounter, false, Action::SaveState, Area::Exit},
-        }, continuation.assumed));
+        }, continuation.assumed);
+        part.tableLiterals = std::move(linked.tableLiterals);
+        programs.callees.push_back(std::move(part));
     }
     return programs;
 }
