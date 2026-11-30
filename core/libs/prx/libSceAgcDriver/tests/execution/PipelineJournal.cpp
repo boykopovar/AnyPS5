@@ -507,20 +507,17 @@ static_assert(sizeof(JournalRecordHeader) == 24);
 constexpr std::uint32_t JournalModuleRecord = 1u;
 constexpr std::uint32_t JournalComputeRecord = 3u;
 constexpr std::uint32_t JournalHeaderBytes = 32u;
-constexpr std::size_t JournalModuleHeaderBytes = 40u;
+constexpr std::size_t JournalModuleHeaderBytes = 32u;
 constexpr std::size_t JournalModuleFrontOffset = 24u;
-constexpr std::size_t JournalModuleFormatOffset = 32u;
 constexpr std::size_t JournalComputeBytes = 25u;
 
 std::vector<std::byte> JournalModulePayload(std::uint64_t low, std::size_t fillerBytes) {
     std::vector<std::byte> module(JournalModuleHeaderBytes + fillerBytes, std::byte{0x5a});
     const std::uint64_t high = 0u;
     const auto front = ShaderRecompiler::ShaderDiskCache::FrontVersion();
-    const auto format = ShaderRecompiler::ShaderDiskCache::FormatVersion;
     std::memcpy(module.data(), &low, sizeof(low));
     std::memcpy(module.data() + 8, &high, sizeof(high));
     std::memcpy(module.data() + JournalModuleFrontOffset, &front, sizeof(front));
-    std::memcpy(module.data() + JournalModuleFormatOffset, &format, sizeof(format));
     return module;
 }
 
@@ -635,7 +632,7 @@ void WriteJournal(const std::filesystem::path& path, std::span<const std::byte> 
     Require(out.good(), "cannot write the journal");
 }
 
-std::size_t ForgeJournal(std::vector<std::byte>& file, std::uint64_t front, std::optional<std::uint32_t> format) {
+std::size_t ForgeJournal(std::vector<std::byte>& file, std::uint64_t front) {
     std::size_t cursor = JournalHeaderBytes;
     std::size_t last = cursor;
     while (cursor + sizeof(JournalRecordHeader) <= file.size()) {
@@ -646,7 +643,6 @@ std::size_t ForgeJournal(std::vector<std::byte>& file, std::uint64_t front, std:
         const auto bytes = std::span<std::byte>(file.data() + payload, static_cast<std::size_t>(header.payloadBytes));
         if (header.kind == JournalModuleRecord) {
             std::memcpy(bytes.data() + JournalModuleFrontOffset, &front, sizeof(front));
-            if (format) std::memcpy(bytes.data() + JournalModuleFormatOffset, &*format, sizeof(*format));
         } else {
             std::memcpy(bytes.data() + bytes.size() - sizeof(front), &front, sizeof(front));
         }
@@ -701,7 +697,7 @@ void FrontEndChangeTests() {
     }
     {
         auto file = ReadJournal(path);
-        file.resize(ForgeJournal(file, otherFront, std::nullopt));
+        file.resize(ForgeJournal(file, otherFront));
         WriteJournal(path, file);
     }
     const auto forgedBytes = std::filesystem::file_size(path);
@@ -711,7 +707,7 @@ void FrontEndChangeTests() {
         Require(device != nullptr, "the device after the front-end change could not be opened");
         device->WaitForPipelineJournalReplay();
         const auto replayed = Snapshot();
-        Require(replayed.journal.loadedRecipes == 5 && replayed.journal.carriedRecipes == 5 && replayed.journal.loadedModules == 7 && replayed.journal.otherFormatModules == 0 && replayed.journal.droppedRecords == 0, "a journal written under another front end was not loaded whole: " + std::to_string(replayed.journal.loadedRecipes) + " pipelines (" + std::to_string(replayed.journal.carriedRecipes) + " carried), " + std::to_string(replayed.journal.loadedModules) + " modules");
+        Require(replayed.journal.loadedRecipes == 5 && replayed.journal.carriedRecipes == 5 && replayed.journal.loadedModules == 7 && replayed.journal.droppedRecords == 0, "a journal written under another front end was not loaded whole: " + std::to_string(replayed.journal.loadedRecipes) + " pipelines (" + std::to_string(replayed.journal.carriedRecipes) + " carried), " + std::to_string(replayed.journal.loadedModules) + " modules");
         Require(replayed.journal.replayedGraphics == before.journal.replayedGraphics + 1 && replayed.journal.replayedCompute == before.journal.replayedCompute + 4 && replayed.journal.replayRejected == before.journal.replayRejected && replayed.journal.replayFailed == before.journal.replayFailed, "a journal written under another front end was not replayed");
         DispatchCode(*device, words, 31);
         device->WaitIdle();
@@ -762,47 +758,18 @@ void FrontEndChangeTests() {
     }
     SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "");
     {
+        const std::array<std::uint32_t, 5> salts{0, 13, 16, 17, 30};
         const auto device = OpenVulkanTestDevice();
-        Require(device != nullptr, "the device recording the format test's last pipeline could not be opened");
+        Require(device != nullptr, "the device for the stage codec check could not be opened");
         device->WaitForPipelineJournalReplay();
-        DispatchCode(*device, words, 15);
-        device->WaitIdle();
-        AgcDriver::Graphics::FlushPipelineJournal();
-    }
-    {
-        auto file = ReadJournal(path);
-        file.resize(ForgeJournal(file, otherFront, ShaderRecompiler::ShaderDiskCache::FormatVersion + 1u));
-        WriteJournal(path, file);
-    }
-    {
-        const auto before = Snapshot();
-        const auto device = OpenVulkanTestDevice();
-        Require(device != nullptr, "the device after the format change could not be opened");
-        device->WaitForPipelineJournalReplay();
-        const auto replayed = Snapshot();
-        Require(replayed.journal.loadedModules == 0 && replayed.journal.otherFormatModules == 10 && replayed.journal.droppedRecords == 0, "modules of another cache format were decoded: " + std::to_string(replayed.journal.loadedModules) + " loaded, " + std::to_string(replayed.journal.otherFormatModules) + " skipped");
-        Require(replayed.journal.replayedCompute == before.journal.replayedCompute && replayed.journal.replayedGraphics == before.journal.replayedGraphics && replayed.journal.replayRejected == before.journal.replayRejected + replayed.journal.loadedRecipes, "a pipeline whose modules are of another cache format was built");
-        DispatchCode(*device, words, 32);
-        device->WaitIdle();
-        AgcDriver::Graphics::FlushPipelineJournal();
-        const auto reindexed = Snapshot();
-        const auto created = device->ComputePipelinesCreated();
-        std::memset(compute.data, Fill, compute.bytes);
-        DispatchCode(*device, words, 0);
-        device->WaitIdle();
-        ExpectConstantStore(compute, "after a format change: the dispatch");
-        Require(device->ComputePipelinesCreated() == created + 1, "the dispatch after a format change did not build its pipeline");
-        AgcDriver::Graphics::FlushPipelineJournal();
-        const auto recorded = Snapshot();
-        Require(recorded.journal.recordedModules == reindexed.journal.recordedModules + 1 && recorded.journal.writeFailures == reindexed.journal.writeFailures, "the module of another cache format was not recorded again in this format");
-    }
-    {
-        const auto before = Snapshot();
-        const auto device = OpenVulkanTestDevice();
-        Require(device != nullptr, "the device after the format re-record could not be opened");
-        device->WaitForPipelineJournalReplay();
-        const auto replayed = Snapshot();
-        Require(replayed.journal.loadedModules == 2 && replayed.journal.replayedCompute == before.journal.replayedCompute + 2, "the module recorded again in this format was not replayed");
+        for (const auto salt : salts) {
+            const auto full = CompileCompute(*device, ComputeCode(salt), words, 32);
+            ShaderRecompiler::RecompileResult stored;
+            Require(AgcDriver::Graphics::DecodePipelineJournalStage(AgcDriver::Graphics::EncodePipelineJournalStage(full), stored), "a compiled compute result's journal stage does not decode");
+            const std::array<AgcDriver::Graphics::CompiledShader, 1> fullStage{{{ShaderStage::Compute, &full, 0}}};
+            const std::array<AgcDriver::Graphics::CompiledShader, 1> storedStage{{{ShaderStage::Compute, &stored, 0}}};
+            Require(stored.Identity() == full.Identity() && AgcDriver::Graphics::DescribedPipelineIdentity(stored) == AgcDriver::Graphics::DescribedPipelineIdentity(full) && stored.spirv == full.spirv && AgcDriver::Graphics::PushConstantStages(storedStage) == AgcDriver::Graphics::PushConstantStages(fullStage), "the journal stage of a compiled compute result keys its pipeline differently from the result");
+        }
     }
     AgcDriver::Graphics::FlushPipelineJournal();
     std::filesystem::remove(path, error);
@@ -922,14 +889,13 @@ void EvictionWatermarkTests() {
         device->WaitForPipelineJournalReplay();
         for (std::uint32_t salt = 8; salt <= 10; ++salt) {
             auto result = CompileCompute(*device, ComputeCode(salt), words, 32);
-            result.shaderDataUserWords.clear();
-            std::vector<std::byte> module;
-            ShaderRecompiler::ShaderDiskCache::EncodeResult(result, module);
+            result.stencilReferences.clear();
+            const auto module = AgcDriver::Graphics::EncodePipelineJournalStage(result);
             const auto recordBytes = [&](std::uint64_t userWords) { return JournalRecordBytes(JournalModuleHeaderBytes + module.size() + userWords * sizeof(std::uint32_t)) + JournalRecordBytes(JournalComputeBytes); };
             Require(recordBytes(0) <= RecordShare, "the fixture's compute module alone takes " + std::to_string(recordBytes(0)) + " journal bytes, more than the " + std::to_string(RecordShare) + " each record may take after a rewrite");
             auto userWords = (RecordShare - recordBytes(0)) / sizeof(std::uint32_t);
             while (recordBytes(userWords) > RecordShare) --userWords;
-            result.shaderDataUserWords.assign(static_cast<std::size_t>(userWords), salt);
+            result.stencilReferences.assign(static_cast<std::size_t>(userWords), salt);
             AgcDriver::Graphics::RecordComputePipeline(result, true);
         }
         AgcDriver::Graphics::FlushPipelineJournal();
@@ -1011,9 +977,10 @@ void OversizedRecordKeepsTheJournal() {
         device->WaitForPipelineJournalReplay();
         const auto code = ComputeCode(2);
         auto result = CompileCompute(*device, code, words, 32);
-        result.shaderDataUserWords.resize(400000u);
+        std::vector<std::uint32_t> inflated(result.spirv.Words().begin(), result.spirv.Words().end());
         std::uint32_t noise = 0x9e3779b9u;
-        for (auto& word : result.shaderDataUserWords) word = noise = noise * 1664525u + 1013904223u;
+        for (std::size_t index = 0; index < 400000u; ++index) inflated.push_back(noise = noise * 1664525u + 1013904223u);
+        result.spirv = std::move(inflated);
         AgcDriver::Graphics::RecordComputePipeline(result, false);
         AgcDriver::Graphics::FlushPipelineJournal();
     }
