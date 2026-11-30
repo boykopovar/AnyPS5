@@ -1919,8 +1919,9 @@ public:
         SizeUnits(bytes);
         Require(awaitGuestSnapshot(), "depth memory cannot be compared during its write-back completion");
         if (guestSnapshot->bytes.size() != bytes) {
-            guestSnapshot->bytes.resize(bytes);
-            GuestMemory::ReadCommittedCheckedUnsynced(resource.baseAddress, guestSnapshot->bytes);
+            std::vector<std::byte> baseline(bytes);
+            GuestMemory::ReadCommittedCheckedUnsynced(resource.baseAddress, baseline);
+            guestSnapshot->bytes.swap(baseline);
         }
         const auto collected = GuestMemory::CollectWrites(resource.baseAddress, bytes);
         generation = GuestMemory::TrackerGeneration();

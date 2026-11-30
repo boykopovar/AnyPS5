@@ -292,6 +292,38 @@ void Run(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& 
     memory.CheckTracking(kind + " after its CPU updates");
 }
 
+void BaselineRetry(const Context& context, DirectMemory& memory) {
+    memory.FillUnit(0, 0.5f);
+    memory.FillUnit(1, 0.75f);
+    Require(AgcDriver::GuestMemory::ImportWatched(memory.Address(), Bytes, [] { return true; }), "cannot prepare the retry depth plane");
+    memory.Share();
+    memory.CheckTracking("baseline retry");
+    DepthTarget target{memory.Address(), 0, Extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0};
+    target.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+    {
+        struct Interrupted {};
+        struct ResetReadGuard {
+            ~ResetReadGuard() { AgcDriver::GuestMemory::SetReadGuard(nullptr); }
+        } reset;
+        static std::uint64_t planeAddress;
+        planeAddress = memory.Address();
+        AgcDriver::GuestMemory::SetReadGuards(nullptr, [](std::uint64_t address, std::size_t bytes) {
+            if (address == planeAddress && bytes == Bytes) throw Interrupted{};
+        });
+        try {
+            DepthSurfaceView(context, target, false);
+            Require(false, "the first depth baseline read was not interrupted");
+        } catch (const Interrupted&) {
+        }
+    }
+    const auto before = StorageTexture::OwnRefreshWork();
+    Require(DepthSurfaceView(context, target, false) != VK_NULL_HANDLE, "the depth bind could not be retried");
+    Require(StorageTexture::OwnRefreshWork() == before, "baseline retry mistook unchanged guest depth for a CPU write");
+    memory.FillUnit(1, 0.25f, true);
+    DepthSurfaceView(context, target, false);
+    Require(StorageTexture::OwnRefreshWork() > before, "the retry baseline missed a later CPU write");
+}
+
 void LargeUnit(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, DirectMemory& memory) {
     memory.FillUnit(0, 0.75f);
     memory.FillUnit(1, 0.75f);
@@ -488,6 +520,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
         PrepareImportWatch(context);
         SetImportWatch(context, ImportWatch::Watch);
         const std::string_view mode = argc == 2 ? argv[1] : "";
+        if (mode == "--baseline-retry") {
+            BaselineRetry(context, shared);
+            return 0;
+        }
         if (mode == "--writeback-device" || mode == "--writeback-discard" || mode == "--writeback-order") {
             WriteBackRecorder(context, resident, mode);
             return 0;
