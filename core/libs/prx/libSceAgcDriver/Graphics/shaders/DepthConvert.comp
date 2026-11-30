@@ -17,10 +17,6 @@ layout(push_constant) uniform Push {
     uint mode;
 } push;
 
-uint d16ToD24(uint value) {
-    return value * 256u + (value + 128u) / 257u;
-}
-
 uint d24ToD16(uint value) {
     value &= 0xffffffu;
     uint quotient = value / 65793u;
@@ -57,6 +53,13 @@ uint roundedShift(uint value, uint scale, uint shift) {
     return quotient;
 }
 
+uint d16ToD24(uint value) {
+    const uint bits = floatBitsToUint(float(value) * uintBitsToFloat(0x37800080u));
+    if (bits == 0u) return 0u;
+    if ((bits >> 23u) >= 127u) return 0xffffffu;
+    return roundedShift(0x800000u | (bits & 0x7fffffu), 0xffffffu, 150u - (bits >> 23u));
+}
+
 uint d32ToD16(uint bits) {
     const uint sign = bits >> 31u;
     const uint exponent = (bits >> 23u) & 0xffu;
@@ -73,7 +76,7 @@ uint d32ToD16(uint bits) {
 
 uint toDepth(uint value) {
     if (push.mode == 0u) return d16ToD24(value);
-    return floatBitsToUint(float(value) / 65535.0);
+    return floatBitsToUint(float(value) * uintBitsToFloat(0x37800080u));
 }
 
 uint toR16(uint value) {

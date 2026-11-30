@@ -37,8 +37,12 @@ constexpr std::uint32_t Width = 256;
 constexpr std::uint32_t Height = 256;
 constexpr std::uint32_t Texels = Width * Height;
 
+float D16ToD32(std::uint32_t value) {
+    return static_cast<float>(value) * std::bit_cast<float>(0x37800080u);
+}
+
 std::uint32_t D16ToD24(std::uint32_t value) {
-    return static_cast<std::uint32_t>((static_cast<std::uint64_t>(value) * 16777215u + 32767u) / 65535u);
+    return static_cast<std::uint32_t>(std::rint(static_cast<double>(D16ToD32(value)) * 16777215.0));
 }
 
 std::uint32_t D24ToD16(std::uint32_t value) {
@@ -110,8 +114,13 @@ void RequireRoundTrip(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics
     if (depthFormat == VK_FORMAT_D24_UNORM_S8_UINT) {
         for (std::uint32_t value = 0; value < 65536u; ++value) {
             const auto expected = D16ToD24(value);
-            Require((encoded[value] & 0xffffffu) == expected, "the D16 to D24 encoding of code " + std::to_string(value) + " is not the nearest value");
+            Require((encoded[value] & 0xffffffu) == expected, "the D16 to D24 encoding of code " + std::to_string(value) + " does not match the quantized float");
             Require(D24ToD16(encoded[value]) == value, "the D24 to D16 decoding of code " + std::to_string(value) + " did not return the code");
+        }
+    } else {
+        for (std::uint32_t value = 0; value < 65536u; ++value) {
+            const auto expected = FloatBits(D16ToD32(value));
+            Require(encoded[value] == expected, "the D16 to D32 encoding of code " + std::to_string(value) + " does not match the quantized float");
         }
     }
 }

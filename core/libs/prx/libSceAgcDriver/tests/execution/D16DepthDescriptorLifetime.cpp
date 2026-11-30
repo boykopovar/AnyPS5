@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -31,7 +32,7 @@ using AgcDriver::Graphics::CommandBatch;
 using AgcDriver::Graphics::Require;
 
 std::uint32_t D16ToD24(std::uint32_t value) {
-    return static_cast<std::uint32_t>((static_cast<std::uint64_t>(value) * 16777215u + 32767u) / 65535u);
+    return static_cast<std::uint32_t>(std::rint(static_cast<double>(static_cast<float>(value) * std::bit_cast<float>(0x37800080u)) * 16777215.0));
 }
 
 void Record(CommandBatch& batch, const AgcDriver::Graphics::Context& context, Buffer& input, Buffer& output, std::uint32_t width, std::uint32_t rows, bool toDepth, VkFormat format) {
