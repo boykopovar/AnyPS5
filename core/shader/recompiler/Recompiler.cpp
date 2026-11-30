@@ -6,6 +6,7 @@
 #include <limits>
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstring>
 #include <atomic>
 #include <chrono>
@@ -56,9 +57,7 @@
 #include "Optimization/include/Optimization/SsaBuilder.hpp"
 #include "Optimization/include/Optimization/TessellationLowering.hpp"
 #include "SpirvBackend/include/SpirvBackend/SpirvEmitter.hpp"
-#if ANYPS5_ENABLE_SPIRV_TOOLS
 #include "SpirvBackend/SpirvOptimizer.hpp"
-#endif
 #include "SpirvBackend/SpirvMemory/SpirvInputOutput.hpp"
 #include "Translation/include/Translation/InstructionTranslator.hpp"
 #include "Translation/include/Translation/ShaderInputInfoBuilder.hpp"
@@ -875,8 +874,9 @@ bool checkReuse() {
         const char* text = std::getenv("APS5_VERIFY_SHADER_REUSE");
         if (text == nullptr || *text == '\0') return std::uint64_t{0};
         char* end = nullptr;
+        errno = 0;
         const auto value = std::strtoull(text, &end, 10);
-        if (end == text || *end != '\0') throw std::runtime_error("ShaderRecompiler: APS5_VERIFY_SHADER_REUSE must be a whole number N, to run the final step again on 1 in N reused shaders");
+        if (*text < '0' || *text > '9' || end == text || *end != '\0' || errno == ERANGE) throw std::runtime_error("ShaderRecompiler: APS5_VERIFY_SHADER_REUSE must be a whole number N, to run the final step again on 1 in N reused shaders");
         return static_cast<std::uint64_t>(value);
     }();
     if (interval == 0u) return false;

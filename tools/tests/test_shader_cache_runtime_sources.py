@@ -241,6 +241,24 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         script.write_text(script.read_text(encoding='utf-8') + 'include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Unlisted.cmake")\n', encoding='utf-8')
         self.assertIn('is part of the final shader step but includes Unlisted.cmake', fixture.version(False))
 
+    def test_final_step_nested_script_include_resolves_its_directory(self):
+        fixture = self.fixture(True)
+        nested = fixture.recompiler / 'optimizer/Nested.cmake'
+        nested.parent.mkdir()
+        nested.write_text('set(nested_fixture ON)\n', encoding='utf-8')
+        script = fixture.recompiler / 'SpirvOptimizer.cmake'
+        script.write_text(script.read_text(encoding='utf-8') + 'include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/optimizer/Nested.cmake")\n', encoding='utf-8')
+        listing = fixture.listing.read_text(encoding='utf-8')
+        self.assertIn('is part of the final shader step but includes optimizer/Nested.cmake', fixture.version(False))
+        fixture.listing.write_text(listing + f'sources {nested.as_posix()}\nfinal {nested.as_posix()}\n', encoding='utf-8')
+        fixture.version()
+
+    def test_final_step_script_include_outside_its_directory_is_rejected(self):
+        fixture = self.fixture(True)
+        script = fixture.recompiler / 'SpirvOptimizer.cmake'
+        script.write_text(script.read_text(encoding='utf-8') + 'include("${PROJECT_SOURCE_DIR}/cmake/Elsewhere.cmake")\n', encoding='utf-8')
+        self.assertIn('which the shader disk cache check cannot resolve', fixture.version(False))
+
     def test_unhashed_final_step_entry_is_rejected(self):
         fixture = self.fixture(True)
         unhashed = fixture.recompiler / 'tests/CacheFileReadTests.cpp'

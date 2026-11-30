@@ -1285,7 +1285,12 @@ private:
         appendRecord(pending.kind, pending.payload);
         if (!fresh) {
             const auto size = std::filesystem::file_size(path, error);
-            if (!error && size < validBytes) {
+            const auto ownHeader = [&] {
+                const JournalFile current(path);
+                FileHeader onDisk{};
+                return current.Open() && current.ReadValue(0, onDisk) && onDisk.magic == FileMagic && onDisk.format == FileFormat && onDisk.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && onDisk.sourceVersion == ShaderRecompiler::ShaderDiskCache::BuildVersion() && onDisk.device == device.load(std::memory_order_relaxed);
+            };
+            if (!error && (size < validBytes || !ownHeader())) {
                 if (!indexLocked()) throw std::runtime_error("the journal could not be read");
                 return false;
             }

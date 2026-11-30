@@ -1543,7 +1543,7 @@ std::vector<std::byte> wrapEntry(std::span<const std::byte> key, std::span<const
     return wrapEntry(key, {}, payload);
 }
 
-LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byte> key, std::span<const std::byte>& fixed, std::span<const std::byte>& payload) {
+LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byte> key, std::span<const std::byte>& fixed, std::span<const std::byte>& payload, std::vector<std::byte>* stablePayload = nullptr) {
     if (file.size() < sizeof(FileHeader)) return LoadStatus::Rejected;
     FileHeader header;
     std::memcpy(&header, file.data(), sizeof(header));
@@ -1553,10 +1553,10 @@ LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byt
     const auto fixedOffset = FixedOffset(static_cast<std::size_t>(header.keyBytes));
     if (fixedOffset > file.size() || header.fixedBytes > file.size() - fixedOffset) return LoadStatus::Rejected;
     const auto payloadOffset = AlignEntry(fixedOffset + static_cast<std::size_t>(header.fixedBytes));
-    if (payloadOffset > file.size() || header.payloadBytes != file.size() - payloadOffset) return LoadStatus::Rejected;
+    if (payloadOffset > file.size() || header.payloadBytes > file.size() - payloadOffset) return LoadStatus::Rejected;
     const auto storedKey = file.subspan(sizeof(header), static_cast<std::size_t>(header.keyBytes));
     fixed = file.subspan(fixedOffset, static_cast<std::size_t>(header.fixedBytes));
-    payload = file.subspan(payloadOffset);
+    payload = file.subspan(payloadOffset, static_cast<std::size_t>(header.payloadBytes));
     const auto zero = [](std::span<const std::byte> bytes) { return std::ranges::all_of(bytes, [](std::byte value) { return value == std::byte{0}; }); };
     if (!zero(file.subspan(sizeof(header) + storedKey.size(), fixedOffset - sizeof(header) - storedKey.size())) || !zero(file.subspan(fixedOffset + fixed.size(), payloadOffset - fixedOffset - fixed.size()))) return LoadStatus::Rejected;
     if (entryKeyHash(header, storedKey) != header.keyHash) return LoadStatus::Rejected;
@@ -1564,6 +1564,10 @@ LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byt
     if (HashBytes(fixed) != header.fixedHash) return LoadStatus::Rejected;
     if (header.format != FormatVersion) return LoadStatus::Rejected;
     if (header.frontVersion != FrontVersion()) return LoadStatus::Stale;
+    if (stablePayload != nullptr) {
+        stablePayload->assign(payload.begin(), payload.end());
+        payload = *stablePayload;
+    }
     if (HashBytes(payload) != header.payloadHash) return LoadStatus::Rejected;
     return LoadStatus::Loaded;
 }
@@ -1695,16 +1699,6 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool Resize(std::uint64_t size) const {
-#ifdef _WIN32
-        FILE_END_OF_FILE_INFO end{};
-        end.EndOfFile.QuadPart = static_cast<LONGLONG>(size);
-        return SetFileInformationByHandle(handle, FileEndOfFileInfo, &end, sizeof(end)) != 0;
-#else
-        return ftruncate(descriptor, static_cast<off_t>(size)) == 0;
-#endif
-    }
-
 private:
 #ifdef _WIN32
     HANDLE handle = INVALID_HANDLE_VALUE;
@@ -1721,7 +1715,7 @@ std::optional<std::uint64_t> refreshEntry(const std::filesystem::path& path, std
     if (header.magic != FileMagic || header.layout != EntryLayoutVersion || header.reserved != 0u || header.sourceVersion != SourceVersion() || header.keyBytes != key.size() || header.fixedBytes != fixed.size() || header.fixedHash != HashBytes(fixed)) return std::nullopt;
     const auto payloadOffset = AlignEntry(FixedOffset(key.size()) + fixed.size());
     const auto size = file.Size();
-    if (!size || *size != payloadOffset + header.payloadBytes) return std::nullopt;
+    if (!size || *size < payloadOffset + header.payloadBytes) return std::nullopt;
     std::vector<std::byte> storedKey(key.size());
     if (!file.Read(sizeof(FileHeader), storedKey) || !std::ranges::equal(storedKey, key)) return std::nullopt;
     FileHeader current = header;
@@ -1737,7 +1731,7 @@ std::optional<std::uint64_t> refreshEntry(const std::filesystem::path& path, std
         samePayload = file.Read(payloadOffset, stored) && std::ranges::equal(stored, payload);
     }
     if (!samePayload) {
-        if (!file.Write(payloadOffset, payload) || !file.Resize(payloadOffset + payload.size())) return std::nullopt;
+        if (!file.Write(payloadOffset, payload)) return std::nullopt;
         written += payload.size();
     }
     if (!file.Write(0, std::as_bytes(std::span(&current, 1)))) return std::nullopt;
@@ -2365,7 +2359,8 @@ std::vector<std::byte> EncodeEntryAt(std::span<const std::byte> key, const Compi
 LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, std::shared_ptr<const void> owner) {
     std::span<const std::byte> fixed;
     std::span<const std::byte> payload;
-    const auto status = unwrapEntry(file, key, fixed, payload);
+    std::vector<std::byte> stablePayload;
+    const auto status = unwrapEntry(file, key, fixed, payload, &stablePayload);
     if (status != LoadStatus::Loaded && status != LoadStatus::Stale) return status;
     Reader fixedReader(fixed, owner);
     CompiledVariant decoded;
@@ -2380,7 +2375,7 @@ LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byt
         variant.artifact.spirv = std::move(spirv);
         return LoadStatus::Stale;
     }
-    Reader reader(payload, std::move(owner));
+    Reader reader(payload);
     decodeArtifact(reader, decoded.artifact, false);
     decodeInfo(reader, decoded.info);
     decodeAllocation(reader, decoded.bindings);
