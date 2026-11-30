@@ -64,6 +64,20 @@ void LeavesReservedMemoryAlone() {
     GuestArena::GuestArenaRelease_nid_postfix(base, bytes);
 }
 
+void LeavesMemoryOutsideTheArenaAlone() {
+    auto* host = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, Page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(host != nullptr);
+    std::uintptr_t arenaBase = 0;
+    std::size_t arenaBytes = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
+    const auto address = reinterpret_cast<std::uintptr_t>(host);
+    Require(address + Page <= arenaBase || address >= arenaBase + arenaBytes);
+    GuestArena::GuestArenaSetProtection_nid_postfix(address, Page, ReadOnly);
+    Require(HostProtection(host) == PAGE_READWRITE);
+    host[0] = 3;
+    Require(VirtualFree(host, 0, MEM_RELEASE));
+}
+
 }
 
 int main() {
@@ -74,6 +88,7 @@ int main() {
         }
         ProtectsCommittedPrivateMemory();
         LeavesReservedMemoryAlone();
+        LeavesMemoryOutsideTheArenaAlone();
         std::puts("guest arena Windows protection tests passed");
         return 0;
     } catch (const std::exception& error) {
