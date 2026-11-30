@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -220,9 +221,13 @@ void testClearState() {
     packet.dw_num = 1;
     expectFailure([&] { sceAgcDriverSubmitDcb(&packet); });
     packet.dw_num = 2;
-    for (std::uint32_t state = 0; state <= 0xf; ++state) {
+    for (const std::uint32_t state : {0u, 1u, 2u, 3u, 2u}) {
         words[1] = state;
         check(sceAgcDriverSubmitDcb(&packet) == 0, "CLEAR_STATE submit failed");
+    }
+    for (const std::uint32_t state : {4u, 0xfu}) {
+        words[1] = state;
+        expectFailure([&] { sceAgcDriverSubmitDcb(&packet); });
     }
     AgcDriverWaitIdle_nid_postfix();
 }
@@ -835,11 +840,14 @@ void testSmallCopyBehindPendingSource() {
     }
     std::fill(destination, destination + smallWords, 0u);
     const auto before = AgcDriver::DriverDetail::copiesBehindPendingSources.load();
+    const auto pipelinedBefore = AgcDriver::DriverDetail::pipelinedCopiesBehindPendingSources.load();
     submit(0, commands(memoryCopy(source, produced, bytes), memoryCopy(destination, source, smallBytes), writeData(&copied, 1)));
     waitFor(&copied, 1, "the label after a small copy behind a pending source never landed");
     AgcDriverWaitIdle_nid_postfix();
     check(std::equal(destination, destination + smallWords, produced), "a small copy did not see the GPU copy into its source before it");
     check(AgcDriver::DriverDetail::copiesBehindPendingSources.load() == before, "a small copy queued behind the pipeline write into its source was recorded inline");
+    const bool copySync = std::getenv("APS5_COPY_SYNC") != nullptr;
+    check(AgcDriver::DriverDetail::pipelinedCopiesBehindPendingSources.load() == pipelinedBefore + (copySync ? 0u : 1u), copySync ? "a small copy queued behind the pipeline write into its source went on the GPU under APS5_COPY_SYNC" : "a small copy queued behind the pipeline write into its source was not recorded on the GPU behind it");
     std::fill(destination, destination + smallWords, 0u);
     const auto settled = AgcDriver::DriverDetail::copiesBehindPendingSources.load();
     submit(0, commands(memoryCopy(destination, produced, smallBytes), writeData(&settledCopied, 1)));
