@@ -8,4 +8,12 @@ if(BUILD_TESTING)
             set_tests_properties(${agcTraceTest} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
     endforeach()
+    add_test(NAME agc_driver_pipeline_variant_trace_line_modules COMMAND ${CMAKE_COMMAND}
+            -DTEST=$<TARGET_FILE:agc_driver_pipeline_variant_trace_line_tests>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineVariantTraceModules.cmake)
+    set_tests_properties(agc_driver_pipeline_variant_trace_line_modules PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 30
+            SKIP_REGULAR_EXPRESSION "pipeline variant trace modules: skipped" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_pipeline_variant_trace_line_modules PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()
