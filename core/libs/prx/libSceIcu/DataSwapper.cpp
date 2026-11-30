@@ -304,7 +304,7 @@ std::int32_t APS5_VABI CopyEbcdic(const Icu::DataSwapper* swapper, const void* i
         std::uint8_t character = *source++;
         if (!EbcdicInvariant(character)) {
             udata_printError_nid_postfix(swapper,
-                "uprv_copyEbcdic() string[%] contains a variant character in position %d\n", length,
+                "uprv_copyEbcdic() string[%d] contains a variant character in position %d\n", length,
                 length - count);
             *status = Icu::InvalidCharacter;
             return 0;

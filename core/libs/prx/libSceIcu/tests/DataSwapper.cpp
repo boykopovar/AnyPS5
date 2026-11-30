@@ -35,7 +35,6 @@ Heap heap;
 
 struct Log {
     std::string text;
-    std::string format;
     int calls = 0;
 };
 
@@ -65,7 +64,6 @@ void APS5_VABI Capture(void* context, const char* format, void* arguments) {
     char buffer[512];
     vsnprintf_nid_postfix(buffer, sizeof(buffer), format, reinterpret_cast<VaList*>(arguments));
     log->text += buffer;
-    log->format = format;
     ++log->calls;
 }
 
@@ -180,6 +178,35 @@ void TestArrayErrors() {
     status = 0;
     Require(copy->swapArray64(copy, input.data(), 8, output.data(), &status) == 8 && status == 0, "copyArray64");
     udata_closeSwapper_nid_postfix(copy);
+}
+
+void TestZeroLengthNullArguments() {
+    const std::array<std::uint8_t, 8> input{};
+    std::array<std::uint8_t, 8> output{};
+    for (int outBig = 0; outBig <= 1; ++outBig) {
+        auto* swapper = Open(0, 0, outBig, 0);
+        for (auto function : {swapper->swapArray16, swapper->swapArray32, swapper->swapArray64}) {
+            std::int32_t status = 0;
+            Require(function(swapper, nullptr, 0, output.data(), &status) == 0 && status == IllegalArgument,
+                    "array null input with length 0");
+            status = 0;
+            Require(function(swapper, input.data(), 0, nullptr, &status) == 0 && status == IllegalArgument,
+                    "array null output with length 0");
+        }
+        udata_closeSwapper_nid_postfix(swapper);
+    }
+    for (int inCharset = 0; inCharset <= 1; ++inCharset) {
+        for (int outCharset = 0; outCharset <= 1; ++outCharset) {
+            auto* swapper = Open(0, inCharset, 0, outCharset);
+            std::int32_t status = 0;
+            Require(swapper->swapInvChars(swapper, nullptr, 0, output.data(), &status) == 0 && status == IllegalArgument,
+                    "char null input with length 0");
+            status = 0;
+            Require(swapper->swapInvChars(swapper, input.data(), 0, nullptr, &status) == 0 && status == 0,
+                    "char null output with length 0");
+            udata_closeSwapper_nid_postfix(swapper);
+        }
+    }
 }
 
 void TestOpenFailures() {
@@ -385,11 +412,12 @@ void TestInvariantChars() {
     status = 0;
     Require(copyEbcdic->swapInvChars(copyEbcdic, expected, length, back, &status) == length && status == 0, "copy ebcdic");
     Require(std::memcmp(back, expected, sizeof(expected)) == 0, "copy ebcdic bytes");
-    Require(copyEbcdic->swapInvChars(copyEbcdic, variantEbcdic, 1, back, &status) == 0 && status == InvalidCharFound,
+    const std::uint8_t lateVariantEbcdic[] = {0xc8, 0x85, 0x7c, 0x93};
+    Require(copyEbcdic->swapInvChars(copyEbcdic, lateVariantEbcdic, 4, back, &status) == 0 && status == InvalidCharFound,
             "copy ebcdic variant");
     Require(ebcdicLog.calls == 1, "copy ebcdic message count");
-    Require(ebcdicLog.format == "uprv_copyEbcdic() string[%] contains a variant character in position %d\n",
-            "copy ebcdic message format");
+    Require(ebcdicLog.text == "uprv_copyEbcdic() string[4] contains a variant character in position 2\n",
+            "copy ebcdic message");
     udata_closeSwapper_nid_postfix(copyEbcdic);
 }
 
@@ -550,6 +578,7 @@ int main() {
     Require(status == 0, "memory functions rejected");
     TestOpen();
     TestArrayErrors();
+    TestZeroLengthNullArguments();
     TestOpenFailures();
     TestReadInt();
     TestHeader();
