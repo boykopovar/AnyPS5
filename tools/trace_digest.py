@@ -130,6 +130,11 @@ def validate_transfer_bytes(record):
         return
     if not isinstance(transfers, dict) or any(not isinstance(name, str) or type(value) is not int or value < 0 for name, value in transfers.items()):
         raise ValueError("transfer_bytes must map names to non-negative integers")
+    unknown = sorted(set(transfers) - {*TRANSFER_REASONS, "total"})
+    if unknown:
+        raise ValueError(f"transfer_bytes has unknown reasons: {', '.join(unknown)}")
+    if "total" in transfers and transfers["total"] != sum(value for name, value in transfers.items() if name != "total"):
+        raise ValueError("transfer_bytes total must equal the sum of its reasons")
 
 
 def transfer_mib_per_present(record):
@@ -142,13 +147,12 @@ def transfer_mib_per_present(record):
         raise ValueError("presents must be a non-negative integer")
     scale = 1.0 / (presents * MIB) if presents else 0.0
     result = {name: value * scale for name, value in transfers.items() if name != "total"}
-    result["total"] = transfers.get("total", sum(transfers[name] for name in transfers if name != "total")) * scale
+    result["total"] = sum(value for name, value in transfers.items() if name != "total") * scale
     return result
 
 
 def transfer_reasons(rates):
-    names = [name for name in TRANSFER_REASONS if any(rate and rate.get(name) for rate in rates)]
-    return names + sorted({name for rate in rates for name, value in (rate or {}).items() if value and name != "total" and name not in TRANSFER_REASONS})
+    return [name for name in TRANSFER_REASONS if any(rate and rate.get(name) for rate in rates)]
 
 
 def transfer_text(record):

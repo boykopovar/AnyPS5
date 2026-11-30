@@ -513,7 +513,10 @@ class TraceDigestTests(unittest.TestCase):
     def test_cli_rejects_invalid_summary_transfer_bytes(self):
         summary = self.trace.with_name("aps5-summary.jsonl")
         invalid = [(dict(SUMMARY, transfer_bytes=value), "transfer_bytes must map") for value in ("x", [], {"total": "1"}, {"staging_copy_in": -1})]
-        invalid.append((dict(SUMMARY, presents="4", transfer_bytes={"total": 1}), "presents must be"))
+        invalid.append((dict(SUMMARY, transfer_bytes={"bus_copy": 1}), "unknown reasons: bus_copy"))
+        invalid.append((dict(SUMMARY, transfer_bytes={"staging_copy_in": 1, "total": 2}), "total must equal"))
+        invalid.append((dict(SUMMARY, transfer_bytes={"total": 1}), "total must equal"))
+        invalid.append((dict(SUMMARY, presents="4", transfer_bytes={"total": 0}), "presents must be"))
         for record, message in invalid:
             with self.subTest(record=record):
                 summary.write_text(json.dumps(record) + "\n", encoding="utf-8")
