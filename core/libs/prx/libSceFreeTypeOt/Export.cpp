@@ -214,6 +214,11 @@ APS5_EXPORT("qAPXM5DN62Q", sceFreeTypeOtUnknown_qAPXM5DN62Q_nid_no_patch);
 
 int APS5_VABI FT_Render_Glyph_Internal_nid_postfix(FreeType::GuestLibrary* library, FreeType::GuestGlyphSlotRec* slot, std::int32_t renderMode) {
     if (!library || !slot) NotImplemented_nid_no_patch(__func__);
+    const auto libraryAddress = reinterpret_cast<std::uintptr_t>(library);
+    if (libraryAddress % alignof(FreeType::GuestLibrary) != 0 ||
+        sizeof(FreeType::GuestLibrary) > std::numeric_limits<std::uintptr_t>::max() - libraryAddress) {
+        NotImplemented_nid_no_patch(__func__);
+    }
     FreeType::GuestGlyphSlotRec guestSlot{};
     FT_Library hostLibrary = nullptr;
     {
