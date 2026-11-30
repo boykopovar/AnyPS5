@@ -21,7 +21,8 @@
 #include <codegen/IAmd64OnlyConverter.hpp>
 #include <codegen/x86/RedZoneFramer.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
-#include <relinker/analysis/RelativeJumpTables.hpp>
+#include <relinker/analysis/SceCodeExtent.hpp>
+#include <elfpatcher/general/ElfConstants.hpp>
 #include <map>
 #include <codegen/CodegenException.hpp>
 #include <algorithm>
@@ -30,13 +31,32 @@
 #include <string>
 #include <vector>
 #include <relinker/pipeline/Conversion.hpp>
-#include <span>
 #include <sstream>
 #include <bit>
 #include <domain/InputProgress.hpp>
 #include <relinker/patching/GamePatch.hpp>
 
 namespace Relinker {
+
+namespace {
+
+std::vector<Domain::CodeRange> ReadDataTables(const ElfReader& reader, const std::vector<Domain::ProgramHeader>& segments) {
+    std::vector<UnusedNidFilter::StrictCodeRegion> functions;
+    Domain::VirtualAddress pltGot = 0;
+    Domain::ByteCount pltRelocationsSize = 0;
+    if (std::any_of(segments.begin(), segments.end(), [](const Domain::ProgramHeader& header) { return header.Type == Elfpatcher::PT_SCE_DYNLIBDATA || header.Type == Elfpatcher::PT_GNU_EH_FRAME; })) {
+        for (const auto& header : segments)
+            if (header.Type == Elfpatcher::PT_DYNAMIC)
+                for (const auto& tag : reader.ReadDynamicTags(header)) {
+                    if (tag.Tag == Elfpatcher::DT_PLTGOT || tag.Tag == Elfpatcher::DT_OS_PLTGOT) pltGot = tag.Value;
+                    if (tag.Tag == Elfpatcher::DT_PLTRELSZ || tag.Tag == Elfpatcher::DT_OS_PLTRELSZ) pltRelocationsSize = tag.Value;
+                }
+        functions = UnusedNidFilter::ReadExceptionFunctions(reader.GetRawBytes(), segments, {}, {});
+    }
+    return DataTableRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize);
+}
+
+}
 
 Conversion::Conversion(Domain::IProgress& progress) : progress(progress) {}
 
@@ -72,9 +92,12 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
         }
     }
     std::vector<Codegen::TrampolineSite> trampolines;
+    std::optional<std::vector<Domain::CodeRange>> dataTables;
     if (options.ToIntel) {
-        const auto segments = Relinker::ElfReader(sourceBytes).ReadProgramHeaders();
-        auto converted = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx), [&](auto completed, auto total) { inputProgress.Report({Domain::ProgressStage::Lowering, {}, completed, total}); }, windows || macos)->Convert(std::move(sourceBytes), segments);
+        Relinker::ElfReader reader(std::move(sourceBytes));
+        const auto segments = reader.ReadProgramHeaders();
+        dataTables = ReadDataTables(reader, segments);
+        auto converted = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx), [&](auto completed, auto total) { inputProgress.Report({Domain::ProgressStage::Lowering, {}, completed, total}); }, windows || macos)->Convert(reader.TakeBytes(), segments, *dataTables);
         sourceBytes = std::move(converted.Bytes);
         trampolines = std::move(converted.Trampolines);
         GamePatch::CheckOverlaps(options.TargetName, patchedRanges, {.Reports = converted.Reports, .Trampolines = trampolines});
@@ -103,7 +126,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
         std::make_shared<Relinker::ValidationPolicy>(),
         std::make_shared<Relinker::SysVDynamicSectionBuilder>(),
         options.UnusedFilterLevel == 2 ? Relinker::MakeStrictUnusedNidFilter(inputProgress) : Relinker::MakeUnusedNidFilter(),
-        options.UnusedFilterLevel, inputProgress, options.FunctionSymbolRoots
+        options.UnusedFilterLevel, inputProgress, options.FunctionSymbolRoots, dataTables
     );
 
     { std::ostringstream message; message << "System: " << (windows ? "Windows" : macos ? "macOS" : "Linux") << "; unused-filter=" << options.UnusedFilterLevel << "\n"; inputProgress.Message(message.str()); }
@@ -124,14 +147,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
         std::vector<Codegen::RedZoneFunction> functions;
         for (const auto& region : Relinker::UnusedNidFilter::ReadExceptionFunctions(sourceBytes, headers, {}, {})) functions.push_back({region.Begin, region.End});
         if (functions.empty()) throw Domain::RelinkerException("Red-zone framing needs function bounds from the executable's .eh_frame, and it has none");
-        std::vector<std::pair<VirtualAddress, VirtualAddress>> unwindRanges;
-        for (const auto& function : functions) unwindRanges.emplace_back(function.Begin, function.End);
-        std::sort(unwindRanges.begin(), unwindRanges.end());
-        std::vector<Domain::CodeRange> tables;
-        for (const auto& segment : codeSegments)
-            if (segment.Offset <= sourceBytes.size() && segment.FileSize <= sourceBytes.size() - segment.Offset)
-                for (const auto& table : Relinker::FindRelativeJumpTables(std::span<const std::uint8_t>(sourceBytes).subspan(segment.Offset, segment.FileSize), segment.MappedAddress, unwindRanges))
-                    tables.push_back({table.Begin, table.End});
+        const auto tables = dataTables ? *dataTables : ReadDataTables(Relinker::ElfReader(sourceBytes), headers);
         Codegen::RedZoneFrameReport report;
         auto framed = Codegen::FrameRedZoneFunctions(sourceBytes, codeSegments, functions, trampolines, report, displacements, tables);
         for (const auto& moved : displacements) {
