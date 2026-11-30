@@ -3679,7 +3679,7 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
         int domain = (p->ai_family == AF_INET6) ? NET_AF_INET6 : NET_AF_INET;
         int sock = sceNetSocket(nullptr, domain, state->socketType, 0);
         if (sock < 0) {
-            lastErr = -sock;
+            lastErr = sock & 0xFF;
             continue;
         }
         {
@@ -3711,7 +3711,7 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
             freeaddrinfo(resList);
             return sock;
         }
-        lastErr = -rc;
+        lastErr = rc & 0xFF;
         sceNetSocketClose(sock);
     }
     freeaddrinfo(resList);
