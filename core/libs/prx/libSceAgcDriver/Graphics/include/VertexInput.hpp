@@ -121,6 +121,11 @@ inline bool VertexFetchUsesZeroBuffer(const ShaderRecompiler::VertexAttribute& a
     return VertexFetchOutOfRange(attribute) || (!NullVertexDescriptor(attribute) && stride != 0 && attribute.resource.fields[2] == 0 && VertexBufferOutOfBoundsSelect(attribute) == 0u);
 }
 
+inline bool VertexFetchNeedsResolvedIndex(const ShaderRecompiler::VertexAttribute& attribute) {
+    const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
+    return !NullVertexDescriptor(attribute) && stride != 0 && attribute.resource.fields[2] == 0 && VertexBufferOutOfBoundsSelect(attribute) == 1u;
+}
+
 inline VertexFormat ZeroVertexFormat(const ShaderRecompiler::VertexAttribute& attribute) {
     const auto decoded = DecodeVertexFormat(attribute);
     const auto format = std::strcmp(decoded.scalar, "u32") == 0 ? VK_FORMAT_R32G32B32A32_UINT : std::strcmp(decoded.scalar, "i32") == 0 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -561,11 +566,17 @@ inline std::vector<std::uint32_t> MeshRestartTable(std::span<const std::byte> in
     return starts;
 }
 
-inline std::vector<std::size_t> SoloZeroPaddedFetchIndices(const std::vector<VertexFetch>& fetches, const std::vector<std::size_t>& fetchValid, bool isolateAll = false) {
-    Require(fetchValid.size() == fetches.size(), "fetch validity does not match the fetch count");
+inline std::vector<std::size_t> SoloZeroPaddedFetchIndices(const std::vector<VertexFetch>& fetches, const std::vector<std::size_t>& fetchValid, const std::vector<std::uint64_t>& fetchBindingEnd) {
+    Require(fetchValid.size() == fetches.size() && fetchBindingEnd.size() == fetches.size(), "fetch validity and binding ends must match the fetch count");
+    const auto plan = PlanVertexCopies(fetches);
     std::vector<std::size_t> solo;
     for (std::size_t i = 0; i < fetches.size(); ++i) {
-        if (isolateAll || fetchValid[i] < fetches[i].end - fetches[i].begin) solo.push_back(i);
+        const auto& fetch = fetches[i];
+        const auto bindingEnd = fetchBindingEnd[i];
+        Require(bindingEnd >= fetch.end, "a vertex binding ends before its fetch extent");
+        const auto fetchBytes = static_cast<std::size_t>(fetch.end - fetch.begin);
+        const auto mergedEnd = plan.copies[plan.copyOf[i]].second;
+        if (fetchValid[i] < fetchBytes || mergedEnd > bindingEnd) solo.push_back(i);
     }
     return solo;
 }
