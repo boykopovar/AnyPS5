@@ -37,6 +37,21 @@ class ReplayLifecycleTests(unittest.TestCase):
                     with contextlib.suppress(ProcessLookupError):
                         os.kill(int(path.read_text(encoding="ascii")), signal.SIGKILL)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX process-group inspection")
+    def test_group_probe_ignores_leader_and_zombie_descendants(self):
+        output = "123 123 Z\n124 123 Z+\n125 123 S\n"
+        completed = subprocess.CompletedProcess(["ps"], 0, output, "")
+        with patch.object(frame_capture_minimize.subprocess, "run", return_value=completed) as ps:
+            self.assertEqual(frame_capture_minimize.replay_group_live_descendants(123, 1), [125])
+        ps.assert_called_once_with(
+            ["ps", "-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            check=True, timeout=1)
+
+        completed.stdout = "123 123 Z\n124 123 Z\n"
+        with patch.object(frame_capture_minimize.subprocess, "run", return_value=completed):
+            self.assertEqual(frame_capture_minimize.replay_group_live_descendants(123, 1), [])
+
     def descendant_source(self, timeout):
         child = ("import os, sys, time; from pathlib import Path; "
                  "held = open(sys.argv[3], 'wb'); Path(sys.argv[1]).write_text(str(os.getpid()), encoding='ascii'); "
@@ -365,15 +380,20 @@ for outcome in ('exit', 'timeout', 'interrupt'):
         process.kill.assert_called_once()
         process.wait.assert_called_once()
 
+    @unittest.skipUnless(os.name == "posix", "POSIX process-group cleanup")
     def test_process_group_that_remains_after_termination_is_fatal_and_bounded(self):
         process = Mock(pid=123)
+        exited = SimpleNamespace(si_pid=123)
         with patch.object(frame_capture_minimize.signal, "SIGKILL", 9, create=True):
             with patch.object(frame_capture_minimize.os, "killpg", create=True) as killpg:
-                with patch.object(frame_capture_minimize, "REPLAY_DRAIN_SECONDS", 1), patch.object(frame_capture_minimize.time, "monotonic", side_effect=[0, 0, 2]):
-                    with self.assertRaisesRegex(frame_capture_minimize.ReplayCleanupError, "group remains"):
-                        frame_capture_minimize.drain_replay_group(process)
-        self.assertEqual(killpg.call_args_list, [call(123, 9), call(123, 0)])
-        process.wait.assert_called_once_with(timeout=1)
+                with patch.object(frame_capture_minimize.os, "waitid", return_value=exited):
+                    with patch.object(frame_capture_minimize, "replay_group_live_descendants", return_value=[456]) as descendants:
+                        with patch.object(frame_capture_minimize, "REPLAY_DRAIN_SECONDS", 1), patch.object(frame_capture_minimize.time, "monotonic", side_effect=[0, 0, 2]):
+                            with self.assertRaisesRegex(frame_capture_minimize.ReplayCleanupError, "group remains"):
+                                frame_capture_minimize.drain_replay_group(process)
+        killpg.assert_called_once_with(123, 9)
+        descendants.assert_called_once_with(123, 1)
+        process.wait.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

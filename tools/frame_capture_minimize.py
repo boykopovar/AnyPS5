@@ -136,6 +136,38 @@ def wait_replay_job(process, tracker, timeout):
             pass
 
 
+def wait_replay_exit(process, timeout):
+    deadline = time.monotonic() + timeout
+    options = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    while True:
+        result = os.waitid(os.P_PID, process.pid, options)
+        if result is not None and result.si_pid == process.pid:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        time.sleep(min(remaining, 0.02))
+
+
+def replay_group_live_descendants(group_id, timeout):
+    result = subprocess.run(
+        ["ps", "-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        check=True, timeout=max(0.001, timeout))
+    descendants = []
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        try:
+            pid, pgid = int(fields[0]), int(fields[1])
+        except ValueError:
+            continue
+        if pgid == group_id and pid != group_id and fields[2][0] not in ("Z", "X", "x"):
+            descendants.append(pid)
+    return descendants
+
+
 def drain_replay_group(process):
     deadline = time.monotonic() + REPLAY_DRAIN_SECONDS
     try:
@@ -153,15 +185,18 @@ def drain_replay_group(process):
             except BaseException:
                 pass
             raise
-        process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        options = os.WEXITED | os.WNOHANG | os.WNOWAIT
         while True:
-            try:
-                os.killpg(process.pid, 0)
-            except ProcessLookupError:
-                return
+            result = os.waitid(os.P_PID, process.pid, options)
+            root_exited = result is not None and result.si_pid == process.pid
+            if root_exited:
+                descendants = replay_group_live_descendants(process.pid, deadline - time.monotonic())
+                if not descendants:
+                    process.wait(timeout=max(0.0, deadline - time.monotonic()))
+                    return
             if time.monotonic() >= deadline:
                 raise RuntimeError("replay process group remains after termination")
-            time.sleep(0.02)
+            time.sleep(0.05)
     except BaseException as error:
         raise ReplayCleanupError(f"cannot confirm replay process group cleanup: {error}") from error
 
@@ -198,9 +233,10 @@ def run_replay(command, stdout, stderr, timeout):
     process = subprocess.Popen(command, stdout=stdout, stderr=stderr,
                                start_new_session=True)
     try:
-        return process.wait(timeout=timeout)
+        wait_replay_exit(process, timeout)
     finally:
         drain_replay_group(process)
+    return process.returncode
 
 
 class TrialLimitReached(Exception):
