@@ -1086,7 +1086,9 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
                 bool readable = (query.vma_flags & PROCMAP_QUERY_VMA_READABLE) != 0;
                 bool writable = readable && (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
                 auto next = std::min<std::uintptr_t>(end, query.vma_end);
+#if defined(__linux__)
                 if (!readable) readTrapProtection(cursor, next, readable, writable);
+#endif
                 recordRun(next, readable, writable);
                 if (!emit(PageRun{cursor, next, readable, writable})) return true;
                 cursor = next;

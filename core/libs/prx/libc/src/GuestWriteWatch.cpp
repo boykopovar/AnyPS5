@@ -740,7 +740,7 @@ public:
         auto end = page + PageBytes;
         while (end < limit && closed(end)) end += PageBytes;
         *runEnd = std::min(end, limit);
-        return PROT_READ | PROT_WRITE;
+        return protectionIs(page, end, PROT_READ | PROT_WRITE) ? PROT_READ | PROT_WRITE : -1;
     }
 
 private:
