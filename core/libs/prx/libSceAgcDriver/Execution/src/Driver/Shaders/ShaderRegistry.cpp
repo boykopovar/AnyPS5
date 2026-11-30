@@ -1095,7 +1095,11 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
     if (bytes > limitBytes) throw std::runtime_error("its call table of " + std::to_string(bytes) + " bytes is larger than the " + std::to_string(limitBytes) + " bytes that are searched for callees");
     const auto table = bytes == 0u ? std::vector<std::uint8_t>{} : ReadGuestBytes(descriptor.Base48(), bytes, "call table", dependencies, false);
     auto dependency = std::make_shared<ShaderRecompiler::SrtGuestWords>();
+    const auto maxCallees = split ? splitCallees : limitCallees;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> targets;
+    std::unordered_map<std::uint64_t, std::uint32_t> targetOffsets;
+    targetOffsets.reserve(maxCallees + 1u);
+    bool tooManyTargets = false;
     for (std::uint64_t offset = call.entryOffset; offset + 8u <= bytes; offset += call.entryStride) {
         std::uint64_t target = 0;
         std::memcpy(&target, table.data() + offset, sizeof(target));
@@ -1106,7 +1110,13 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         } else {
             dependency->runs.emplace_back(address, 2u);
         }
-        if (target != 0u && std::ranges::none_of(targets, [&](const auto& known) { return known.first == target; })) targets.emplace_back(target, static_cast<std::uint32_t>(offset));
+        if (target != 0u && !tooManyTargets) {
+            const auto [known, inserted] = targetOffsets.try_emplace(target, static_cast<std::uint32_t>(offset));
+            if (inserted) {
+                targets.emplace_back(target, known->second);
+                tooManyTargets = targets.size() > maxCallees;
+            }
+        }
         if (call.entryStride == 0u) break;
     }
     for (const auto& [address, count] : dependency->runs) {
@@ -1115,8 +1125,11 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         std::memcpy(dependency->words.data() + offset, table.data() + address - descriptor.Base48(), count * sizeof(std::uint32_t));
     }
     RecordLinkDependency(std::move(dependency), dependencies);
-    if (split && targets.size() > splitCallees) throw std::runtime_error("its call table holds " + std::to_string(targets.size()) + " distinct targets; at most " + std::to_string(splitCallees) + " are split");
-    if (!split && targets.size() > limitCallees) throw std::runtime_error("its call table holds " + std::to_string(targets.size()) + " distinct targets; at most " + std::to_string(limitCallees) + " are linked");
+    if (tooManyTargets) {
+        const auto mode = split ? "split" : "linked";
+        throw std::runtime_error("its call table has more than " + std::to_string(maxCallees)
+            + " distinct targets; at most " + std::to_string(maxCallees) + " are " + mode);
+    }
     std::vector<ShaderRecompiler::TableCallee> callees;
     for (const auto& [target, offset] : targets) callees.push_back({target, ReadUserDataCallee(target, call.linkRegister, dependencies, true), offset});
     return callees;
