@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import trace_digest
@@ -54,6 +55,16 @@ class TimelineTests(unittest.TestCase):
         page = path.with_suffix(".html").read_text(encoding="utf-8")
         self.assertIn("driver\ufffd\ufffd", page)
         self.assertIn("worker\ufffd &amp; queue", page)
+
+    def test_cli_saves_present_titles_with_invalid_svg_characters(self):
+        path = Path(self.tmp.name) / "capture.json"
+        event = {"name": "present", "ph": "i", "ts": 5, "tid": 2, "args": {"present": "a\u0000"}}
+        path.write_text(json.dumps(document(self.items + [event])), encoding="utf-8")
+        done = subprocess.run([sys.executable, trace_timeline.__file__, str(path)], capture_output=True, timeout=5)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        page = path.with_suffix(".html").read_text(encoding="utf-8")
+        self.assertIn("<title>Present a\ufffd at 0.005 ms</title>", page)
+        ElementTree.fromstring(page[page.index("<svg"):page.index("</svg>") + len("</svg>")])
 
     def test_window_keeps_only_the_selected_threads(self):
         slices = trace_timeline.window_slices(trace_of(self.items), 0, 10000, threads=["presenter"])
