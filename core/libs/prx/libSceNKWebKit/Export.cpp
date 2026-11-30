@@ -2088,6 +2088,10 @@ int APS5_VABI _ZNK7WebCore9InlineBox22canAccommodateEllipsisEbii() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZNK7WebCore4Page23remoteInspectionAllowedEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZNK7WebCore21NetworkStorageSession29cookieRequestHeaderFieldValueERKNS_29CookieRequestHeaderFieldProxyE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -3407,6 +3411,10 @@ int APS5_VABI libSceNKWebKitLegacyUnknown_Qcs_minus_Q005CTs_nid_no_patch() {
 APS5_EXPORT("Qcs-Q005CTs", libSceNKWebKitLegacyUnknown_Qcs_minus_Q005CTs_nid_no_patch);
 
 int APS5_VABI _ZN7WebCore11DisplayList23FillRectWithRoundedHoleC2ERKNS_9FloatRectERKNS_16FloatRoundedRectERKNS_5ColorE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore4PathC2Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -6055,6 +6063,10 @@ int APS5_VABI _ZNK7WebCore22CSSAnimationController17animationIntervalEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore4PathC1Ev() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore14DocumentLoader25didGetLoadDecisionForIconEbmm() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -7618,6 +7630,10 @@ int APS5_VABI libSceNKWebKitLegacyUnknown_zsbtwORWN3k_nid_no_patch() {
 APS5_EXPORT("zsbtwORWN3k", libSceNKWebKitLegacyUnknown_zsbtwORWN3k_nid_no_patch);
 
 int APS5_VABI _ZN7WebCore28InspectorFrontendClientLocal8Settings11getPropertyERKN3WTF6StringE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore28InspectorFrontendClientLocal11isUnderTestEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -9635,6 +9651,10 @@ int APS5_VABI _ZN3JSC13RuntimeMethod15createStructureERNS_2VMEPNS_14JSGlobalObje
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN3JSC13RuntimeMethod15subspaceForImplERNS_2VME() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN3JSC13RuntimeMethod4infoEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -10298,6 +10318,10 @@ int APS5_VABI _ZN3JSC20failNextNewCodeBlockEPK15OpaqueJSContext() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN3JSC20failNextNewCodeBlockEPNS_14JSGlobalObjectE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN3JSC21MarkedJSValueRefArrayC2EP15OpaqueJSContextj() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -10350,6 +10374,10 @@ int APS5_VABI _ZN3JSC22EdenGCActivityCallback11gcTimeSliceEm() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN3JSC22EdenGCActivityCallback12lastGCLengthERNS_4HeapE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN3JSC22EdenGCActivityCallback9deathRateERNS_4HeapE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -10371,6 +10399,10 @@ int APS5_VABI _ZN3JSC22FullGCActivityCallback11gcTimeSliceEm() {
 }
 
 int APS5_VABI _ZN3JSC22FullGCActivityCallback12doCollectionERNS_2VME() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN3JSC22FullGCActivityCallback12lastGCLengthERNS_4HeapE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -10923,6 +10955,10 @@ int APS5_VABI _ZN3JSC8Bindings13RuntimeObject15createStructureERNS_2VMEPNS_14JSG
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN3JSC8Bindings13RuntimeObject15subspaceForImplERNS_2VME() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN3JSC8Bindings13RuntimeObject4infoEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -10964,6 +11000,10 @@ int APS5_VABI _ZN3JSC8Bindings8InstanceD1Ev() {
 }
 
 int APS5_VABI _ZN3JSC8Bindings8InstanceD2Ev() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN3JSC8Debugger10isAttachedEPNS_14JSGlobalObjectE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -12190,6 +12230,14 @@ int APS5_VABI _ZN7WebCore10JSLocation9toWrappedERN3JSC2VMENS1_7JSValueE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore10JSLocationC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore10JSLocationC2ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore10JSLocationD1Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -12623,6 +12671,14 @@ int APS5_VABI _ZN7WebCore11JSDOMMatrix9prototypeERN3JSC2VMERNS_17JSDOMGlobalObje
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore11JSDOMMatrixC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore11JSDOMMatrixC2ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore11JSDOMMatrixD1Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -12664,6 +12720,14 @@ int APS5_VABI _ZN7WebCore11JSImageData9prototypeERN3JSC2VMERNS_17JSDOMGlobalObje
 }
 
 int APS5_VABI _ZN7WebCore11JSImageData9toWrappedERN3JSC2VMENS1_7JSValueE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore11JSImageDataC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore11JSImageDataC2ERKS0_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -13218,6 +13282,14 @@ int APS5_VABI _ZN7WebCore12JSTimeRanges9toWrappedERN3JSC2VMENS1_7JSValueE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore12JSTimeRangesC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore12JSTimeRangesC2ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore12JSTimeRangesD1Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -13514,7 +13586,15 @@ int APS5_VABI _ZN7WebCore13HitTestResultC1ERKNS_11LayoutPointE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore13HitTestResultC1ERKNS_15HitTestLocationE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore13HitTestResultC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore13HitTestResultC1Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -13526,7 +13606,15 @@ int APS5_VABI _ZN7WebCore13HitTestResultC2ERKNS_11LayoutPointE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore13HitTestResultC2ERKNS_15HitTestLocationE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore13HitTestResultC2ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore13HitTestResultC2Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -13583,6 +13671,14 @@ int APS5_VABI _ZN7WebCore13JSDOMRectList9prototypeERN3JSC2VMERNS_17JSDOMGlobalOb
 }
 
 int APS5_VABI _ZN7WebCore13JSDOMRectList9toWrappedERN3JSC2VMENS1_7JSValueE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore13JSDOMRectListC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore13JSDOMRectListC2ERKS0_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -13832,6 +13928,10 @@ int APS5_VABI _ZN7WebCore14DocumentLoader17addConsoleMessageEN3JSC13MessageSourc
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore14DocumentLoader21setCustomHeaderFieldsEON3WTF6VectorINS_18CustomHeaderFieldsELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore14DocumentLoader22cancelMainResourceLoadERKNS_13ResourceErrorE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -14054,6 +14154,10 @@ int APS5_VABI _ZN7WebCore14ProcessWarming15initializeNamesEv() {
 }
 
 int APS5_VABI _ZN7WebCore14ProcessWarming15prewarmGloballyEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore14ResourceHandle12firstRequestEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -14392,6 +14496,14 @@ int APS5_VABI _ZN7WebCore15GraphicsContext15drawLineForTextERKNS_9FloatRectEbbNS
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore15GraphicsContext20endTransparencyLayerEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore15GraphicsContext22beginTransparencyLayerEf() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore15GraphicsContext4saveEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -14452,6 +14564,22 @@ int APS5_VABI _ZN7WebCore15HTMLLinkElement7relListEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore15HitTestLocationC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore15HitTestLocationC1Ev() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore15HitTestLocationC2ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore15HitTestLocationC2Ev() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore15JSDOMWindowBase14finishCreationERN3JSC2VMEPNS_13JSWindowProxyE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -14501,6 +14629,14 @@ int APS5_VABI _ZN7WebCore15JSFetchResponse9prototypeERN3JSC2VMERNS_17JSDOMGlobal
 }
 
 int APS5_VABI _ZN7WebCore15JSFetchResponse9toWrappedERN3JSC2VMENS1_7JSValueE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore15JSFetchResponseC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore15JSFetchResponseC2ERKS0_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -15312,6 +15448,10 @@ int APS5_VABI _ZN7WebCore16ScriptController11createWorldERKN3WTF6StringENS0_9Wor
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore16ScriptController11windowProxyEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore16ScriptController13jsWindowProxyERNS_15DOMWrapperWorldE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -15716,6 +15856,14 @@ int APS5_VABI _ZN7WebCore17JSDOMRectReadOnly9prototypeERN3JSC2VMERNS_17JSDOMGlob
 }
 
 int APS5_VABI _ZN7WebCore17JSDOMRectReadOnly9toWrappedERN3JSC2VMENS1_7JSValueE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore17JSDOMRectReadOnlyC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore17JSDOMRectReadOnlyC2ERKS0_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -16249,11 +16397,19 @@ int APS5_VABI _ZN7WebCore18TextureMapperLayer13setSolidColorERKNS_5ColorE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore18TextureMapperLayer14setPreserves3DEb() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore18TextureMapperLayer14syncAnimationsEN3WTF13MonotonicTimeE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI _ZN7WebCore18TextureMapperLayer15setDebugVisualsEbRKNS_5ColorEf() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore18TextureMapperLayer15setDrawsContentEb() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -16273,7 +16429,27 @@ int APS5_VABI _ZN7WebCore18TextureMapperLayer16setBackdropLayerEPS0_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore18TextureMapperLayer16setMasksToBoundsEb() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore18TextureMapperLayer17removeAllChildrenEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore18TextureMapperLayer17setContentsOpaqueEb() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore18TextureMapperLayer17setRepaintCounterEbi() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore18TextureMapperLayer18setContentsVisibleEb() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore18TextureMapperLayer21setBackfaceVisibilityEb() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -16453,6 +16629,14 @@ int APS5_VABI _ZN7WebCore19JSAnimationTimeline9toWrappedERN3JSC2VMENS1_7JSValueE
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore19JSAnimationTimelineC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore19JSAnimationTimelineC2ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore19JSAnimationTimelineD1Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -16494,6 +16678,14 @@ int APS5_VABI _ZN7WebCore19JSDOMMatrixReadOnly9prototypeERN3JSC2VMERNS_17JSDOMGl
 }
 
 int APS5_VABI _ZN7WebCore19JSDOMMatrixReadOnly9toWrappedERN3JSC2VMENS1_7JSValueE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore19JSDOMMatrixReadOnlyC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore19JSDOMMatrixReadOnlyC2ERKS0_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -16753,11 +16945,19 @@ int APS5_VABI _ZN7WebCore20PasteboardCustomData5EntryC1ERKS1_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore20PasteboardCustomData5EntryC1Ev() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore20PasteboardCustomData5EntryC2EOS1_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI _ZN7WebCore20PasteboardCustomData5EntryC2ERKS1_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore20PasteboardCustomData5EntryC2Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -18172,7 +18372,15 @@ int APS5_VABI _ZN7WebCore27DocumentTimelinesController17suspendAnimationsEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore27PlatformMediaSessionManager12restrictionsENS_20PlatformMediaSession9MediaTypeE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore27PlatformMediaSessionManager13sharedManagerEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore27PlatformMediaSessionManager14addRestrictionENS_20PlatformMediaSession9MediaTypeEj() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -18767,6 +18975,10 @@ int APS5_VABI _ZN7WebCore4Page18setViewScaleFactorEf() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore4Page19addLayoutMilestonesEN3WTF9OptionSetINS_15LayoutMilestoneEEE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore4Page19appearanceDidChangeEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -18805,6 +19017,10 @@ int APS5_VABI _ZN7WebCore4Page21replaceRangesWithTextERKN3WTF6VectorINS_11Simple
 }
 
 int APS5_VABI _ZN7WebCore4Page21resumeAnimatingImagesEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore4Page22removeLayoutMilestonesEN3WTF9OptionSetINS_15LayoutMilestoneEEE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -18853,6 +19069,10 @@ int APS5_VABI _ZN7WebCore4Page24resumeScriptedAnimationsEv() {
 }
 
 int APS5_VABI _ZN7WebCore4Page24scrollingStateTreeAsTextEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore4Page24setCORSDisablingPatternsEON3WTF6VectorINS_21UserContentURLPatternELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -18940,6 +19160,10 @@ int APS5_VABI _ZN7WebCore4Page29setHorizontalScrollElasticityENS_16ScrollElastic
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore4Page29startTrackingRenderingUpdatesEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore4Page30accessibilitySettingsDidChangeEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -18980,6 +19204,10 @@ int APS5_VABI _ZN7WebCore4Page33synchronousScrollingReasonsAsTextEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore4Page34setInitialScaleIgnoringContentSizeEf() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore4Page35resumeActiveDOMObjectsAndAnimationsEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -19009,6 +19237,10 @@ int APS5_VABI _ZN7WebCore4Page40updateMediaElementRateChangeRestrictionsEv() {
 }
 
 int APS5_VABI _ZN7WebCore4Page41setDOMTimerAlignmentIntervalIncreaseLimitEN3WTF7SecondsE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore4Page45setOutsideViewportThrottlingEnabledForTestingEb() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -19560,6 +19792,14 @@ int APS5_VABI _ZN7WebCore6JSFile9toWrappedERN3JSC2VMENS1_7JSValueE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore6JSFileC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore6JSFileC2ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore6JSFileD1Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -19903,6 +20143,14 @@ int APS5_VABI _ZN7WebCore7JSRange9toWrappedERN3JSC2VMENS1_7JSValueE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore7JSRangeC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore7JSRangeC2ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore7JSRangeD1Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -20019,6 +20267,10 @@ int APS5_VABI _ZN7WebCore8Document16scrollingElementEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore8Document16setXMLStandaloneEb() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore8Document17addConsoleMessageEN3JSC13MessageSourceENS1_12MessageLevelERKN3WTF6StringEm() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -20100,6 +20352,10 @@ int APS5_VABI _ZN7WebCore8Document25createCSSStyleDeclarationEv() {
 }
 
 int APS5_VABI _ZN7WebCore8Document25ensureTimelinesControllerEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore8Document25startTrackingStyleRecalcsEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -20239,6 +20495,14 @@ int APS5_VABI _ZN7WebCore8JSDOMURL9prototypeERN3JSC2VMERNS_17JSDOMGlobalObjectE(
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore8JSDOMURLC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore8JSDOMURLC2ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore8JSDOMURLD1Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -20276,6 +20540,14 @@ int APS5_VABI _ZN7WebCore8JSPath2D9prototypeERN3JSC2VMERNS_17JSDOMGlobalObjectE(
 }
 
 int APS5_VABI _ZN7WebCore8JSPath2D9toWrappedERN3JSC2VMENS1_7JSValueE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore8JSPath2DC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore8JSPath2DC2ERKS0_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -20576,6 +20848,14 @@ int APS5_VABI _ZN7WebCore9JSDOMRect4infoEv() {
 }
 
 int APS5_VABI _ZN7WebCore9JSDOMRect9prototypeERN3JSC2VMERNS_17JSDOMGlobalObjectE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore9JSDOMRectC1ERKS0_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore9JSDOMRectC2ERKS0_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -22891,6 +23171,10 @@ int APS5_VABI _ZNK3WTF10StringView16GraphemeClusters8IteratordeEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZNK3WTF10StringView16GraphemeClusters8IteratoreqERKS2_() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZNK3WTF15AutomaticThread19hasUnderlyingThreadERKNS_14AbstractLockerE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -23267,6 +23551,10 @@ int APS5_VABI _ZNK7WebCore11MediaPlayer5mutedEv() {
 }
 
 
+int APS5_VABI _ZNK7WebCore11MediaPlayer6volumeEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZNK7WebCore11MediaPlayer7preloadEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -23316,6 +23604,18 @@ int APS5_VABI _ZNK7WebCore11RenderLayer19absoluteBoundingBoxEv() {
 }
 
 int APS5_VABI _ZNK7WebCore11RenderLayer35isTransparentRespectingParentFramesEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore11RenderStyle10lineHeightEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore11RenderStyle11fontCascadeEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore11RenderStyle15fontDescriptionEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -23983,6 +24283,10 @@ int APS5_VABI _ZNK7WebCore16FileReaderLoader17arrayBufferResultEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZNK7WebCore16HTMLImageElement11cachedImageEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZNK7WebCore16HTMLImageElement11crossOriginEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -23999,7 +24303,35 @@ int APS5_VABI _ZNK7WebCore16HTMLImageElement1yEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZNK7WebCore16HTMLImageElement36pendingDecodePromisesCountForTestingEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZNK7WebCore16HTMLImageElement3altEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLImageElement8completeEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLInputElement10isURLFieldEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLInputElement11isDateFieldEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLInputElement11isTextFieldEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLInputElement11isTimeFieldEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLInputElement11isWeekFieldEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -24007,7 +24339,35 @@ int APS5_VABI _ZNK7WebCore16HTMLInputElement12defaultValueEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZNK7WebCore16HTMLInputElement12isEmailFieldEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLInputElement12isFileUploadEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLInputElement12isMonthFieldEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLInputElement13isNumberFieldEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLInputElement13isSearchFieldEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLInputElement15isPasswordFieldEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZNK7WebCore16HTMLInputElement15suggestedColorsEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLInputElement16isTelephoneFieldEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -24019,11 +24379,19 @@ int APS5_VABI _ZNK7WebCore16HTMLInputElement18shouldAutocompleteEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZNK7WebCore16HTMLInputElement20isDateTimeLocalFieldEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZNK7WebCore16HTMLInputElement3altEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI _ZNK7WebCore16HTMLInputElement5valueEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLInputElement6isTextEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -24060,6 +24428,10 @@ int APS5_VABI _ZNK7WebCore16HTMLMediaElement12isFullscreenEv() {
 }
 
 
+int APS5_VABI _ZNK7WebCore16HTMLMediaElement12playbackRateEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZNK7WebCore16HTMLMediaElement15bufferingPolicyEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -24069,6 +24441,10 @@ int APS5_VABI _ZNK7WebCore16HTMLMediaElement20webkitPreservesPitchEv() {
 }
 
 int APS5_VABI _ZNK7WebCore16HTMLMediaElement23webkitHasClosedCaptionsEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLMediaElement27webkitClosedCaptionsVisibleEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -24085,11 +24461,23 @@ int APS5_VABI _ZNK7WebCore16HTMLMediaElement5mutedEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZNK7WebCore16HTMLMediaElement6pausedEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLMediaElement6volumeEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZNK7WebCore16HTMLMediaElement7canPlayEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI _ZNK7WebCore16HTMLMediaElement7preloadEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore16HTMLMediaElement7seekingEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -24135,6 +24523,10 @@ int APS5_VABI _ZNK7WebCore16HTMLVideoElement11videoHeightEv() {
 
 
 
+
+int APS5_VABI _ZNK7WebCore16JSXMLHttpRequest7wrappedEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
 
 int APS5_VABI _ZNK7WebCore16JSXMLHttpRequest8responseERN3JSC14JSGlobalObjectE() {
     NotImplemented_nid_no_patch(__func__);
@@ -24264,6 +24656,10 @@ int APS5_VABI _ZNK7WebCore17HTMLSelectElement9listItemsEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZNK7WebCore17JSDOMGlobalObject13worldIsNormalEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZNK7WebCore17JSDOMGlobalObject22scriptExecutionContextEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -24339,6 +24735,14 @@ int APS5_VABI _ZNK7WebCore18StyleSheetContents21isLoadingSubresourcesEv() {
 }
 
 int APS5_VABI _ZNK7WebCore18TextureMapperLayer11shouldBlendEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore18TextureMapperLayer12drawsContentEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore18TextureMapperLayer18contentsAreVisibleEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -24672,6 +25076,10 @@ int APS5_VABI _ZNK7WebCore26HTMLTextFormControlElement23visiblePositionForIndexE
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZNK7WebCore26HTMLTextFormControlElement26isInnerTextElementEditableEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 
 
 
@@ -24697,6 +25105,10 @@ int APS5_VABI _ZNK7WebCore28InspectorFrontendClientLocal13inspectedPageEv() {
 }
 
 int APS5_VABI _ZNK7WebCore28InspectorFrontendClientLocal15inspectionLevelEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore28InspectorFrontendClientLocal28userInterfaceLayoutDirectionEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -24844,6 +25256,10 @@ int APS5_VABI _ZNK7WebCore4Page15forEachDocumentERKN3WTF8FunctionIFvRNS_8Documen
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZNK7WebCore4Page15visibilityStateEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZNK7WebCore4Page16hasSeenAnyPluginEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -24866,6 +25282,10 @@ int APS5_VABI _ZNK7WebCore4Page22editableElementsInRectERKNS_9FloatRectE() {
 }
 
 int APS5_VABI _ZNK7WebCore4Page23diagnosticLoggingClientEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore4Page23isMonitoringWheelEventsEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -25467,6 +25887,10 @@ int APS5_VABI _ZNK7WebCore9RenderBox25horizontalScrollbarHeightEv() {
 }
 
 int APS5_VABI _ZNK7WebCore9RenderBox33canBeScrolledAndHasScrollableAreaEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore9SampleMap5emptyEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
