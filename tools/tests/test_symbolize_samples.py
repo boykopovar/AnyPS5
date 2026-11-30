@@ -948,6 +948,21 @@ class SymbolizeSamplesTests(unittest.TestCase):
         self.assertIn("libSceAgcDriver.prx+0x1011", "\n".join(lines))
         self.assertIn("timestamp", errors)
 
+    def test_matching_window_ignores_unmapped_placeholder_frames(self):
+        record = "# module AnyPS5.exe 0x1000 0x2\n"
+        captures = {
+            "collapsed": (record + "AnyPS5.exe+0x10;?+0x7ff612340000 4\n", record + "AnyPS5.exe+0x10;?+0x7ff612340000 9\n"),
+            "address": (record + "# 4 samples\nAnyPS5.exe 0x10 0 4\n? 0x7ff612340000 4 4\n", record + "# 9 samples\nAnyPS5.exe 0x10 0 9\n? 0x7ff612340000 9 9\n"),
+        }
+        for kind, (early_text, late_text) in captures.items():
+            with self.subTest(kind=kind):
+                earlier = self.root / "early.txt"
+                later = self.root / "late.txt"
+                earlier.write_text(early_text, encoding="utf-8")
+                later.write_text(late_text, encoding="utf-8")
+                lines, _ = self.run_main(later, "--since", earlier, "--libs", self.libs, "--require-matching-window")
+                self.assertEqual(lines[0], "5 samples")
+
     def test_malformed_lines_are_rejected_with_their_line_number(self):
         bad = self.root / "bad.collapsed.txt"
         bad.write_text("# header\nlibSceAgcDriver.prx+0x1011 many\n", encoding="utf-8")

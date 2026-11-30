@@ -427,6 +427,7 @@ def validate_window(later, earlier):
                 name, separator, _ = frame.partition("+0x")
                 if separator:
                     modules.add(name)
+    modules.discard("?")
     for name in sorted(modules):
         key = name.lower()
         if key not in later.headers or key not in earlier.headers:
