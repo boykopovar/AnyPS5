@@ -1,8 +1,10 @@
+#include "prx/libSceGnmDriver/include/CommandWriters.hpp"
 #include "prx/libSceGnmDriver/include/Api.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,11 +20,14 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Eq/include/Event.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceVideoOut/include/Buffer.hpp"
 #include "prx/libSceGnmDriver/include/CommandStream.hpp"
+#include "prx/libSceGnmDriverForNeoMode/include/InitSequences.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libSceGnmDriverForNeoMode/include/EmbeddedShaders.hpp"
 #include "prx/libSceGnmDriverForNeoMode/include/InitSequences.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
@@ -35,6 +40,10 @@ constexpr std::uint32_t OpContextControl = 0x28;
 constexpr std::uint32_t OpNumInstances = 0x2f;
 constexpr std::uint32_t OpWriteData = 0x37;
 constexpr std::uint32_t OpWaitRegMem = 0x3c;
+constexpr std::uint32_t OpIndirectBuffer = 0x3f;
+constexpr std::uint32_t IndirectBufferWords = 0xfffffu;
+constexpr std::uint32_t IndirectBufferChain = 1u << 20;
+constexpr std::uint32_t CalledBufferLevels = 2;
 constexpr std::uint32_t OpAcquireMem = 0x58;
 constexpr std::uint32_t OpSetContextReg = 0x69;
 constexpr std::uint32_t OpSetShReg = 0x76;
@@ -58,6 +67,8 @@ constexpr std::uint32_t OpWaitOnDeCounterDiff = 0x88;
 constexpr std::uint32_t EventControlMask = 0xf3fu;
 constexpr std::uint32_t EosStoreData = 2;
 constexpr std::uint32_t ReleaseMemData32 = 1u << 29;
+constexpr std::uint32_t ReleaseMemControlMask = 0xe7000000u;
+constexpr std::uint32_t ReleaseMemDestinationMask = 3u << 16;
 constexpr std::uint32_t GfxEndOfPipeEvent = 0x40;
 
 constexpr std::uint32_t HwInitPacketWords = 0x100;
@@ -75,6 +86,7 @@ constexpr std::uint32_t MaxCommandBufferBytes = 0x3ffffc;
 constexpr std::int16_t EvfiltGraphicsCore = -14;
 
 constexpr int GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT = static_cast<int>(0x80d11000u);
+constexpr int ComputeQueueInvalidPipe = static_cast<int>(0x80d17000u);
 constexpr int GNM_ERROR_VALIDATION_NOT_ENABLED = static_cast<int>(0x80d13fffu);
 constexpr int GNM_ERROR_CAPTURE_RAZOR_NOT_LOADED = static_cast<int>(0x80d15001u);
 constexpr int GNM_ERROR_CAPTURE_FAILED_INTERNAL = static_cast<int>(0x80d1500fu);
@@ -113,6 +125,18 @@ std::uint32_t* SetRegisters(std::uint32_t* at, std::uint32_t opcode, std::initia
     return at;
 }
 
+template <std::size_t Words>
+bool ReadShaderRegs(const std::uint32_t* regs, std::array<std::uint32_t, Words>& out) {
+    return GuestCopyIn_nid_no_patch(out.data(), regs, sizeof(out)) && out[1] == 0;
+}
+
+template <std::size_t Words, typename Fn>
+int WriteShaderPacket(std::uint32_t* cmd, Fn&& build) {
+    std::array<std::uint32_t, Words> local{};
+    build(local.data());
+    return GuestCopyOut_nid_no_patch(cmd, local.data(), sizeof(local)) ? 0 : -1;
+}
+
 std::uint32_t* DefaultState(std::uint32_t* at, std::uint32_t scModeCntl1) {
     at = SetRegisters(at, OpSetShReg, {{0x216, 0xffffffffu}, {0x217, 0xffffffffu}, {0x215, 0}});
     at = SetRegisters(at, OpSetContextReg, {{0x2f9, 0x2d}, {0x282, 8}, {0x280, 0x80008}, {0x281, 0xffff0000u}, {0x204, 0}, {0x206, 0x43f}, {0x83, 0xffff}, {0x317, 0x10},
@@ -124,6 +148,38 @@ std::uint32_t* DefaultState(std::uint32_t* at, std::uint32_t scModeCntl1) {
     at = Emit(at, OpSetContextReg, {0x295, 0x100, 0x100, 4});
     return Emit(at, OpSetUconfigReg, {0x200, 0xe0000000u});
 }
+
+constexpr std::array<std::uint32_t, 124> BaseHardwareState350 = [] {
+    constexpr auto& neo = GnmNeo::HardwareState350;
+    static_assert(neo[7] == 0x219 && neo[10] == 0x21a);
+    static_assert(neo[119] == 0xc0026900u && neo[120] == 0xebu);
+    static_assert(neo[131] == 0xc0017900u && neo[132] == 0x40000258u);
+    std::array<std::uint32_t, 124> base{};
+    std::size_t out = 0;
+    for (std::size_t i = 0; i < 7; ++i) base[out++] = neo[i];
+    for (std::size_t i = 13; i < 119; ++i) base[out++] = neo[i];
+    for (std::size_t i = 123; i < 131; ++i) base[out++] = neo[i];
+    base[out++] = Header(OpSetContextReg, 2);
+    base[out++] = 0x2aa;
+    base[out++] = 0xff;
+    return base;
+}();
+
+constexpr std::array<std::uint32_t, 98> BaseContextState400 = [] {
+    constexpr auto& neo = GnmNeo::ContextState400;
+    static_assert(neo[88] == 0xc0026900u && neo[89] == 0xebu);
+    static_assert(neo[97] == 0xc0017900u && neo[98] == 0x40000258u);
+    std::array<std::uint32_t, 98> base{};
+    std::size_t out = 0;
+    for (std::size_t i = 0; i < 88; ++i) base[out++] = neo[i];
+    for (std::size_t i = 92; i < 97; ++i) base[out++] = neo[i];
+    base[out++] = Header(OpSetContextReg, 2);
+    base[out++] = 0x2aa;
+    base[out++] = 0xff;
+    base[out++] = 0xc09e1000u;
+    base[out++] = neo[101];
+    return base;
+}();
 
 struct FrameStart {
     std::uint32_t words[HwInitPacketWords]{};
@@ -205,6 +261,11 @@ void Lower(std::vector<std::uint32_t>& out, std::span<const std::uint32_t> packe
             if ((packet[3] >> 29) != EosStoreData) NotImplemented_nid_no_patch("EVENT_WRITE_EOS GDS store");
             Append(out, {Header(OpReleaseMem, 7), packet[1] & EventControlMask, ReleaseMemData32, packet[2], packet[3] & 0xffffu, packet[4], 0, 0});
             return;
+        case OpReleaseMem:
+            if (packet.size() != 7) throw std::runtime_error("GnmDriver: invalid RELEASE_MEM size");
+            if ((packet[2] & ReleaseMemDestinationMask) != 0) NotImplemented_nid_no_patch("RELEASE_MEM to a destination other than memory");
+            Append(out, {Header(OpReleaseMem, 7), packet[1] & EventControlMask, packet[2] & ReleaseMemControlMask, packet[3], packet[4] & 0xffffu, packet[5], packet[6], 0});
+            return;
         case OpSurfaceSync:
             if (packet.size() != 5) throw std::runtime_error("GnmDriver: invalid SURFACE_SYNC size");
             Append(out, {Header(OpAcquireMem, 6), packet[1], packet[2], 0, packet[3], 0, packet[4]});
@@ -224,6 +285,26 @@ void Lower(std::vector<std::uint32_t>& out, std::span<const std::uint32_t> packe
             return;
         default:
             out.insert(out.end(), packet.begin(), packet.end());
+    }
+}
+
+void LowerCompute(std::vector<std::uint32_t>& out, std::span<const std::uint32_t> packet, std::uint32_t level) {
+    if (Opcode(packet[0]) != OpIndirectBuffer || packet.size() != 4 || (packet[0] & 1u) != 0 || (packet[3] & IndirectBufferChain) != 0) {
+        Lower(out, packet);
+        return;
+    }
+    if (level == CalledBufferLevels) NotImplemented_nid_no_patch("a compute command buffer called more than two levels below the ring");
+    const std::size_t count = packet[3] & IndirectBufferWords;
+    if (count == 0) return;
+    const auto* target = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(packet[1] & ~3u) | (static_cast<std::uintptr_t>(packet[2] & 0xffffu) << 32));
+    AgcDriverCheckGuestMemory_nid_postfix(target, count * sizeof(std::uint32_t), alignof(std::uint32_t));
+    const std::vector<std::uint32_t> words(target, target + count);
+    for (std::size_t at = 0; at < words.size();) {
+        const auto called = GnmDriver::PacketAt(words, at, "called compute command buffer");
+        at += called.size();
+        if (IsFiller(called[0])) continue;
+        if (Opcode(called[0]) == OpRewind) NotImplemented_nid_no_patch("a REWIND packet in a command buffer a compute ring calls");
+        LowerCompute(out, called, level + 1);
     }
 }
 
@@ -271,6 +352,8 @@ std::vector<std::uint32_t> MergeEngines(std::span<const std::uint32_t> dcb, std:
             case OpIncrementDeCounter:
                 ++g_drawCounter;
                 break;
+            case OpRewind:
+                NotImplemented_nid_no_patch("a REWIND packet in a submitted draw command buffer");
             default:
                 Lower(out, packet);
         }
@@ -373,78 +456,99 @@ extern "C" {
 int APS5_VABI sceGnmSetPsShader(std::uint32_t* cmd, std::uint32_t size, const std::uint32_t* regs) {
     if (!cmd || size <= 0x27) return -1;
     if (!regs) {
-        cmd = Emit(cmd, OpSetShReg, {8, 0, 0});
-        cmd = Emit(cmd, OpSetContextReg, {0x203, 0});
-        Nop(cmd, 0x20);
-        return 0;
+        return WriteShaderPacket<0x28>(cmd, [](std::uint32_t* at) {
+            at = Emit(at, OpSetShReg, {8, 0, 0});
+            at = Emit(at, OpSetContextReg, {0x203, 0});
+            Nop(at, 0x20);
+        });
     }
-    if (regs[1] != 0) return -1;
-    cmd = Emit(cmd, OpSetShReg, {8, regs[0], 0});
-    cmd = Emit(cmd, OpSetShReg, {10, regs[2], regs[3]});
-    cmd = Emit(cmd, OpSetContextReg, {0x1c4, regs[4], regs[5]});
-    cmd = Emit(cmd, OpSetContextReg, {0x1b3, regs[6], regs[7]});
-    cmd = SetRegisters(cmd, OpSetContextReg, {{0x1b6, regs[8]}, {0x1b8, regs[9]}, {0x203, regs[10]}, {0x8f, regs[11]}});
-    Nop(cmd, 11);
-    return 0;
+    std::array<std::uint32_t, 12> local{};
+    if (!ReadShaderRegs(regs, local)) return -1;
+    return WriteShaderPacket<0x28>(cmd, [&](std::uint32_t* at) {
+        at = Emit(at, OpSetShReg, {8, local[0], 0});
+        at = Emit(at, OpSetShReg, {10, local[2], local[3]});
+        at = Emit(at, OpSetContextReg, {0x1c4, local[4], local[5]});
+        at = Emit(at, OpSetContextReg, {0x1b3, local[6], local[7]});
+        at = SetRegisters(at, OpSetContextReg, {{0x1b6, local[8]}, {0x1b8, local[9]}, {0x203, local[10]}, {0x8f, local[11]}});
+        Nop(at, 11);
+    });
 }
 
 int APS5_VABI sceGnmSetVsShader(std::uint32_t* cmd, std::uint32_t size, const std::uint32_t* regs, std::uint32_t modifier) {
-    if (!cmd || size <= 0x1c || !regs || (modifier & 0xfcfffc3fu) || regs[1] != 0) return -1;
-    const std::uint32_t rsrc1 = modifier == 0 ? regs[2] : (regs[2] & 0xfcfffc3fu) | modifier;
-    cmd = Emit(cmd, OpSetShReg, {0x48, regs[0], 0});
-    cmd = Emit(cmd, OpSetShReg, {0x4a, rsrc1, regs[3]});
-    cmd = SetRegisters(cmd, OpSetContextReg, {{0x207, regs[6]}, {0x1b1, regs[4]}, {0x1c3, regs[5]}});
-    Nop(cmd, 11);
-    return 0;
+    if (!cmd || size <= 0x1c || !regs || (modifier & 0xfcfffc3fu)) return -1;
+    std::array<std::uint32_t, 7> local{};
+    if (!ReadShaderRegs(regs, local)) return -1;
+    const std::uint32_t rsrc1 = modifier == 0 ? local[2] : (local[2] & 0xfcfffc3fu) | modifier;
+    return WriteShaderPacket<0x1d>(cmd, [&](std::uint32_t* at) {
+        at = Emit(at, OpSetShReg, {0x48, local[0], 0});
+        at = Emit(at, OpSetShReg, {0x4a, rsrc1, local[3]});
+        at = SetRegisters(at, OpSetContextReg, {{0x207, local[6]}, {0x1b1, local[4]}, {0x1c3, local[5]}});
+        Nop(at, 11);
+    });
 }
 
 int APS5_VABI sceGnmSetCsShader(std::uint32_t* cmd, std::uint32_t size, const std::uint32_t* regs) {
-    if (!cmd || size <= 0x18 || !regs || regs[1] != 0) return -1;
-    cmd = Emit(cmd, OpSetShReg, {0x20c, regs[0], 0});
-    cmd = Emit(cmd, OpSetShReg, {0x212, regs[2], regs[3]});
-    cmd = Emit(cmd, OpSetShReg, {0x207, regs[4], regs[5], regs[6]});
-    Nop(cmd, 11);
-    return 0;
+    if (!cmd || size <= 0x18 || !regs) return -1;
+    std::array<std::uint32_t, 7> local{};
+    if (!ReadShaderRegs(regs, local)) return -1;
+    return WriteShaderPacket<0x19>(cmd, [&](std::uint32_t* at) {
+        at = Emit(at, OpSetShReg, {0x20c, local[0], 0});
+        at = Emit(at, OpSetShReg, {0x212, local[2], local[3]});
+        at = Emit(at, OpSetShReg, {0x207, local[4], local[5], local[6]});
+        Nop(at, 11);
+    });
 }
 
 int APS5_VABI sceGnmSetEsShader(std::uint32_t* cmd, std::uint32_t size, const std::uint32_t* regs, std::uint32_t modifier) {
-    if (!cmd || size < 0x14 || !regs || (modifier & 0xfcfffc3fu) || regs[1] != 0) return -1;
-    const std::uint32_t rsrc1 = modifier == 0 ? regs[2] : (regs[2] & 0xfcfffc3fu) | modifier;
-    cmd = Emit(cmd, OpSetShReg, {0xc8, regs[0], 0});
-    cmd = Emit(cmd, OpSetShReg, {0xca, rsrc1, regs[3]});
-    Nop(cmd, 11);
-    return 0;
+    if (!cmd || size < 0x14 || !regs || (modifier & 0xfcfffc3fu)) return -1;
+    std::array<std::uint32_t, 4> local{};
+    if (!ReadShaderRegs(regs, local)) return -1;
+    const std::uint32_t rsrc1 = modifier == 0 ? local[2] : (local[2] & 0xfcfffc3fu) | modifier;
+    return WriteShaderPacket<0x14>(cmd, [&](std::uint32_t* at) {
+        at = Emit(at, OpSetShReg, {0xc8, local[0], 0});
+        at = Emit(at, OpSetShReg, {0xca, rsrc1, local[3]});
+        Nop(at, 11);
+    });
 }
 
 int APS5_VABI sceGnmSetGsShader(std::uint32_t* cmd, std::uint32_t size, const std::uint32_t* regs) {
-    if (!cmd || size < 0x1d || !regs || regs[1] != 0) return -1;
-    cmd = Emit(cmd, OpSetShReg, {0x88, regs[0], 0});
-    cmd = Emit(cmd, OpSetShReg, {0x8a, regs[2], regs[3]});
-    cmd = SetRegisters(cmd, OpSetContextReg, {{0x2e5, regs[4]}, {0x29b, regs[5]}, {0x2e4, regs[6]}});
-    Nop(cmd, 11);
-    return 0;
+    if (!cmd || size < 0x1d || !regs) return -1;
+    std::array<std::uint32_t, 7> local{};
+    if (!ReadShaderRegs(regs, local)) return -1;
+    return WriteShaderPacket<0x1d>(cmd, [&](std::uint32_t* at) {
+        at = Emit(at, OpSetShReg, {0x88, local[0], 0});
+        at = Emit(at, OpSetShReg, {0x8a, local[2], local[3]});
+        at = SetRegisters(at, OpSetContextReg, {{0x2e5, local[4]}, {0x29b, local[5]}, {0x2e4, local[6]}});
+        Nop(at, 11);
+    });
 }
 
 int APS5_VABI sceGnmSetHsShader(std::uint32_t* cmd, std::uint32_t size, const std::uint32_t* regs, std::uint32_t lsHsConfig) {
-    if (!cmd || size < 0x1e || !regs || regs[1] != 0) return -1;
-    cmd = Emit(cmd, OpSetShReg, {0x108, regs[0], 0});
-    cmd = Emit(cmd, OpSetShReg, {0x10a, regs[2], regs[3]});
-    cmd = Emit(cmd, OpSetContextReg, {0x286, regs[5], regs[6]});
-    cmd = SetRegisters(cmd, OpSetContextReg, {{0x2db, regs[4]}, {0x2d6, lsHsConfig}});
-    Nop(cmd, 11);
-    return 0;
+    if (!cmd || size < 0x1e || !regs) return -1;
+    std::array<std::uint32_t, 7> local{};
+    if (!ReadShaderRegs(regs, local)) return -1;
+    return WriteShaderPacket<0x1e>(cmd, [&](std::uint32_t* at) {
+        at = Emit(at, OpSetShReg, {0x108, local[0], 0});
+        at = Emit(at, OpSetShReg, {0x10a, local[2], local[3]});
+        at = Emit(at, OpSetContextReg, {0x286, local[5], local[6]});
+        at = SetRegisters(at, OpSetContextReg, {{0x2db, local[4]}, {0x2d6, lsHsConfig}});
+        Nop(at, 11);
+    });
 }
 
 int APS5_VABI sceGnmSetLsShader(std::uint32_t* cmd, std::uint32_t size, const std::uint32_t* regs, std::uint32_t modifier) {
     if (!cmd || size < 0x17 || !regs) return -1;
     const std::uint32_t mask = (modifier & 0xfffffc3fu) == 0 ? 0xfffffc3fu : 0xfcfffc3fu;
-    if ((modifier & mask) || regs[1] != 0) return -1;
-    const std::uint32_t rsrc1 = modifier == 0 ? regs[2] : (regs[2] & mask) | modifier;
-    cmd = Emit(cmd, OpSetShReg, {0x148, regs[0], 0});
-    cmd = Emit(cmd, OpSetShReg, {0x14b, regs[3]});
-    cmd = Emit(cmd, OpSetShReg, {0x14a, rsrc1, regs[3]});
-    Nop(cmd, 11);
-    return 0;
+    if (modifier & mask) return -1;
+    std::array<std::uint32_t, 4> local{};
+    if (!ReadShaderRegs(regs, local)) return -1;
+    const std::uint32_t rsrc1 = modifier == 0 ? local[2] : (local[2] & mask) | modifier;
+    return WriteShaderPacket<0x17>(cmd, [&](std::uint32_t* at) {
+        at = Emit(at, OpSetShReg, {0x148, local[0], 0});
+        at = Emit(at, OpSetShReg, {0x14b, local[3]});
+        at = Emit(at, OpSetShReg, {0x14a, rsrc1, local[3]});
+        Nop(at, 11);
+    });
 }
 
 std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState175(std::uint32_t* cmd, std::uint32_t size) {
@@ -467,6 +571,24 @@ std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState200_nid_disambig1(std:
     return HwInitPacketWords;
 }
 
+std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState350_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
+    if (!cmd) return static_cast<std::uint32_t>(-1);
+    if (size < HwInitPacketWords) return 0;
+    auto* at = std::copy(GnmNeo::ClearState.begin(), GnmNeo::ClearState.end(), cmd);
+    if (sceKernelIsNeoMode()) at = std::copy(GnmNeo::HardwareState350.begin(), GnmNeo::HardwareState350.end(), at);
+    else at = std::copy(BaseHardwareState350.begin(), BaseHardwareState350.end(), at);
+    Nop(at, static_cast<std::uint32_t>(cmd + HwInitPacketWords - at) - 1);
+    return HwInitPacketWords;
+}
+
+std::uint32_t APS5_VABI sceGnmDrawInitToDefaultContextState400_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
+    if (!cmd) return static_cast<std::uint32_t>(-1);
+    if (size != HwInitPacketWords) return 0;
+    if (sceKernelIsNeoMode()) std::copy(GnmNeo::ContextState400.begin(), GnmNeo::ContextState400.end(), cmd);
+    else std::copy(BaseContextState400.begin(), BaseContextState400.end(), cmd);
+    return HwInitPacketWords;
+}
+
 std::uint32_t APS5_VABI sceGnmDispatchInitDefaultHardwareState(std::uint32_t* cmd, std::uint32_t size) {
     if (size < HwInitPacketWords) return 0;
     auto* at = Emit(cmd, OpSetShReg, {0x216, 0xffffffffu}, true);
@@ -475,6 +597,24 @@ std::uint32_t APS5_VABI sceGnmDispatchInitDefaultHardwareState(std::uint32_t* cm
     at = Emit(at, OpAcquireMem, {0x28000000u, 0, 0, 0, 0, 10});
     Nop(at, static_cast<std::uint32_t>(cmd + HwInitPacketWords - at) - 1);
     return HwInitPacketWords;
+}
+
+int APS5_VABI sceGnmSetVgtControl_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t primGroupSizeMinusOne, std::uint32_t partialVsWaveMode, std::uint32_t switchOnlyOnEop) {
+    if (!cmdbuf || size != 3u || primGroupSizeMinusOne >= 256u || (partialVsWaveMode | switchOnlyOnEop) >= 2u) return -1;
+    const bool neo = sceKernelIsNeoMode() != 0;
+    std::uint32_t value = primGroupSizeMinusOne | (partialVsWaveMode << 16u);
+    if (neo) value = switchOnlyOnEop != 0u ? value | 0x740000u : primGroupSizeMinusOne | 0x6d0000u;
+    const std::array<std::uint32_t, 3> packet{neo ? 0xc0017900u : 0xc0016900u, neo ? 0x40000258u : 0x2aau, value};
+    if (!GuestCopyOut_nid_no_patch(cmdbuf, packet.data(), sizeof(packet))) return -1;
+    return 0;
+}
+
+int APS5_VABI sceGnmResetVgtControl_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size) {
+    if (!cmdbuf || size != 3u) return -1;
+    const bool neo = sceKernelIsNeoMode() != 0;
+    const std::array<std::uint32_t, 3> packet{neo ? 0xc0017900u : 0xc0016900u, neo ? 0x40000258u : 0x2aau, neo ? 0x6d007fu : 0xffu};
+    if (!GuestCopyOut_nid_no_patch(cmdbuf, packet.data(), sizeof(packet))) return -1;
+    return 0;
 }
 
 int APS5_VABI sceGnmInsertPushMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker) {
@@ -559,7 +699,9 @@ void APS5_VABI sceGnmFlushGarlic() {
 }
 
 int APS5_VABI sceGnmAddEqEvent(KernelEqueue eq, std::uint64_t id, void* udata) {
-    if (id != GfxEndOfPipeEvent) NotImplemented_nid_no_patch("sceGnmAddEqEvent for a compute queue event");
+    if (id < ComputePipes)
+        return AgcDriverAddQueueRangeEqEvent_nid_postfix(eq, FirstComputeQueue + static_cast<std::uint32_t>(id) * QueuesPerPipe, QueuesPerPipe, static_cast<std::uintptr_t>(id), udata);
+    if (id != GfxEndOfPipeEvent) NotImplemented_nid_no_patch("sceGnmAddEqEvent for an event other than the graphics end of pipe and the releases of the seven compute pipes");
     return AgcDriverAddQueueEqEvent_nid_postfix(eq, 0, static_cast<std::uintptr_t>(id), udata);
 }
 
@@ -568,8 +710,14 @@ int APS5_VABI sceGnmDeleteEqEvent(KernelEqueue eq, std::uint64_t id) {
 }
 
 int APS5_VABI sceGnmGetEqEventType(const KernelEvent* ev) {
-    if (!ev || ev->filter != EvfiltGraphicsCore) throw std::runtime_error(std::string(__func__) + ": not a graphics event");
-    return static_cast<int>(ev->ident);
+    if (!ev) throw std::runtime_error(std::string(__func__) + ": not a graphics event");
+    KernelEvent local{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&local, ev, sizeof(local));
+    errno = savedErrno;
+    if (!copied) throw std::runtime_error(std::string(__func__) + ": unreadable event");
+    if (local.filter != EvfiltGraphicsCore) throw std::runtime_error(std::string(__func__) + ": not a graphics event");
+    return static_cast<int>(local.ident);
 }
 
 int APS5_VABI sceGnmGetOffChipTessellationBufferSize_nid_disambig1(void) {
@@ -586,6 +734,25 @@ bool APS5_VABI sceGnmIsUserPaEnabled() {
 
 bool APS5_VABI sceGnmDriverCaptureInProgress() {
     return false;
+}
+
+int APS5_VABI sceGnmCreateWorkloadStream_nid_disambig1(std::uint64_t name, std::uint32_t* stream) {
+    if (name == 0 || !stream) return 3;
+    const std::uint32_t value = 1;
+    if (!GuestCopyOut_nid_no_patch(stream, &value, sizeof(value))) return 3;
+    return 0;
+}
+
+int APS5_VABI sceGnmBeginWorkload_nid_disambig1(std::uint32_t stream, std::uint64_t* workload) {
+    if (!workload) return 3;
+    const std::uint64_t value = stream < 0x10 ? 1 : 0;
+    if (!GuestCopyOut_nid_no_patch(workload, &value, sizeof(value))) return 3;
+    return stream < 0x10 ? 0 : 1;
+}
+
+int APS5_VABI sceGnmEndWorkload_nid_disambig1(std::uint64_t workload) {
+    if (workload == 0) return 2;
+    return ((workload >> 56) & 0xff) > 0xf ? 2 : 0;
 }
 
 int APS5_VABI sceGnmDriverTriggerCapture() {
@@ -634,7 +801,7 @@ int APS5_VABI sceGnmDingDong(std::uint32_t id, std::uint32_t nextOffsetInDwords)
         const auto packet = GnmDriver::PacketAt(words, at, "compute ring");
         if (!IsFiller(packet[0]) && Opcode(packet[0]) == OpRewind) NotImplemented_nid_no_patch("sceGnmDingDong with a REWIND packet in the ring");
         at += packet.size();
-        if (!IsFiller(packet[0])) Lower(lowered, packet);
+        if (!IsFiller(packet[0])) LowerCompute(lowered, packet, 0);
     }
     if (!lowered.empty()) {
         const Packet packet{lowered.data(), static_cast<std::uint32_t>(lowered.size()), 0, {}};
@@ -744,9 +911,9 @@ int APS5_VABI sceGnmDestroyWorkloadStream_nid_disambig1(void) {
     return 0;
 }
 
-int APS5_VABI sceGnmDingDongForWorkload_nid_disambig1(std::uint32_t, std::uint32_t, std::uint64_t) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceGnmDingDongForWorkload_nid_disambig1(std::uint32_t vqueueId, std::uint32_t nextOffsetDw, std::uint64_t) {
+    if (vqueueId == 0) return 0;
+    return sceGnmDingDong(vqueueId, nextOffsetDw);
 }
 
 int APS5_VABI sceGnmDrawIndexMultiInstanced_nid_disambig1(void) {
@@ -799,9 +966,13 @@ int APS5_VABI sceGnmInsertThreadTraceMarker_nid_disambig1(void) {
     return 0;
 }
 
-int APS5_VABI sceGnmMapComputeQueueWithPriority_nid_disambig1(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceGnmMapComputeQueueWithPriority_nid_disambig1(std::uint32_t pipe, std::uint32_t queue, void* ring, std::uint32_t ringSizeInDwords, void* readOffset, std::uint32_t priority) {
+    if (pipe >= ComputePipes) return ComputeQueueInvalidPipe;
+    if (queue >= QueuesPerPipe) return ComputeQueueInvalidPipe + 1;
+    if ((ringSizeInDwords & (ringSizeInDwords - 1u)) != 0) return ComputeQueueInvalidPipe + 2;
+    if (reinterpret_cast<std::uintptr_t>(ring) % 256 != 0) return ComputeQueueInvalidPipe + 3;
+    if (reinterpret_cast<std::uintptr_t>(readOffset) % 4 != 0 || priority > 1) return ComputeQueueInvalidPipe + 4;
+    return sceGnmMapComputeQueue(pipe, queue, ring, ringSizeInDwords, readOffset);
 }
 
 int APS5_VABI sceGnmRequestFlipAndSubmitDoneForWorkload_nid_disambig1(void) {
@@ -814,14 +985,100 @@ int APS5_VABI sceGnmSetWaveLimitMultipliers_nid_disambig1(void) {
     return 0;
 }
 
-int APS5_VABI sceGnmSubmitAndFlipCommandBuffersForWorkload_nid_disambig1(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceGnmSubmitAndFlipCommandBuffersForWorkload_nid_disambig1(std::uint64_t, std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes,
+    std::uint32_t handle, std::uint32_t index, std::uint32_t flipMode, std::int64_t flipArg) {
+    return sceGnmSubmitAndFlipCommandBuffers(count, dcbs, dcbBytes, ccbs, ccbBytes, handle, index, flipMode, flipArg);
 }
 
-int APS5_VABI sceGnmSubmitCommandBuffersForWorkload_nid_disambig1(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceGnmSubmitCommandBuffersForWorkload_nid_disambig1(std::uint64_t, std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes) {
+    return sceGnmSubmitCommandBuffers(count, dcbs, dcbBytes, ccbs, ccbBytes);
+}
+
+}
+
+namespace {
+
+template <std::size_t Words, typename Fn>
+int WriteSharedCommandBuffer(std::uint32_t* cmdbuf, Fn&& write) {
+    if (!cmdbuf) return -1;
+    std::array<std::uint32_t, Words> local{};
+    if (!GuestCopyIn_nid_no_patch(local.data(), cmdbuf, sizeof(local))) return -1;
+    const int result = write(local.data());
+    if (result != 0) return result;
+    return GuestCopyOut_nid_no_patch(cmdbuf, local.data(), sizeof(local)) ? 0 : -1;
+}
+
+template <std::size_t Words>
+bool ReadSharedShaderRegs(const std::uint32_t* regs, std::array<std::uint32_t, Words>& local) {
+    return regs && GuestCopyIn_nid_no_patch(local.data(), regs, sizeof(local)) && local[1] == 0;
+}
+
+}
+
+extern "C" {
+
+int APS5_VABI sceGnmDispatchDirect_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t threadsX, std::uint32_t threadsY, std::uint32_t threadsZ, std::uint32_t flags) {
+    if (!cmdbuf || size != 9 || static_cast<std::int32_t>(threadsX | threadsY | threadsZ) < 0) return -1;
+    return WriteSharedCommandBuffer<9>(cmdbuf, [&](std::uint32_t* buffer) { return GnmCommandWriters::DispatchDirect(buffer, size, threadsX, threadsY, threadsZ, flags); });
+}
+
+int APS5_VABI sceGnmDispatchIndirect_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t dataOffset, std::uint32_t flags) {
+    if (!cmdbuf || size != 7) return -1;
+    return WriteSharedCommandBuffer<7>(cmdbuf, [&](std::uint32_t* buffer) { return GnmCommandWriters::DispatchIndirect(buffer, size, dataOffset, flags); });
+}
+
+int APS5_VABI sceGnmDispatchIndirectOnMec_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint64_t args, std::uint32_t modifier) {
+    if (!cmdbuf || size != 8 || args == 0 || (args & 3) != 0) return -1;
+    return WriteSharedCommandBuffer<8>(cmdbuf, [&](std::uint32_t* buffer) { return GnmCommandWriters::DispatchIndirectOnMec(buffer, size, args, modifier); });
+}
+
+int APS5_VABI sceGnmSetCsShaderWithModifier_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs, std::uint32_t modifier) {
+    if (!cmdbuf || size <= 0x18 || !regs || (modifier & 0xfffffc3fu) != 0) return -1;
+    std::array<std::uint32_t, 7> localRegs{};
+    if (!ReadSharedShaderRegs(regs, localRegs)) return -1;
+    return WriteSharedCommandBuffer<0x19>(cmdbuf, [&](std::uint32_t* buffer) { return GnmCommandWriters::SetCsShaderWithModifier(buffer, size, localRegs.data(), modifier); });
+}
+
+int APS5_VABI sceGnmSetPsShader350_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs) {
+    if (!cmdbuf || size <= 0x27) return -1;
+    std::array<std::uint32_t, 12> localRegs{};
+    if (regs && !ReadSharedShaderRegs(regs, localRegs)) return -1;
+    return WriteSharedCommandBuffer<0x28>(cmdbuf, [&](std::uint32_t* buffer) { return GnmCommandWriters::SetPsShader350(buffer, size, regs ? localRegs.data() : nullptr); });
+}
+
+int APS5_VABI sceGnmUpdateGsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs) {
+    if (!cmdbuf || size < 0x1d || !regs) return -1;
+    std::array<std::uint32_t, 7> localRegs{};
+    if (!ReadSharedShaderRegs(regs, localRegs)) return -1;
+    return WriteSharedCommandBuffer<0x1d>(cmdbuf, [&](std::uint32_t* buffer) { return GnmCommandWriters::UpdateGsShader(buffer, size, localRegs.data()); });
+}
+
+int APS5_VABI sceGnmUpdateHsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs, std::uint32_t lsHsConfig) {
+    if (!cmdbuf || size <= 0x1c || !regs) return -1;
+    std::array<std::uint32_t, 7> localRegs{};
+    if (!ReadSharedShaderRegs(regs, localRegs)) return -1;
+    return WriteSharedCommandBuffer<0x1d>(cmdbuf, [&](std::uint32_t* buffer) { return GnmCommandWriters::UpdateHsShader(buffer, size, localRegs.data(), lsHsConfig); });
+}
+
+int APS5_VABI sceGnmUpdatePsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs) {
+    if (!cmdbuf || size <= 0x27) return -1;
+    std::array<std::uint32_t, 12> localRegs{};
+    if (regs && !ReadSharedShaderRegs(regs, localRegs)) return -1;
+    return WriteSharedCommandBuffer<0x28>(cmdbuf, [&](std::uint32_t* buffer) { return GnmCommandWriters::UpdatePsShader(buffer, size, regs ? localRegs.data() : nullptr); });
+}
+
+int APS5_VABI sceGnmUpdatePsShader350_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs) {
+    if (!cmdbuf || size <= 0x27) return -1;
+    std::array<std::uint32_t, 12> localRegs{};
+    if (regs && !ReadSharedShaderRegs(regs, localRegs)) return -1;
+    return WriteSharedCommandBuffer<0x28>(cmdbuf, [&](std::uint32_t* buffer) { return GnmCommandWriters::UpdatePsShader350(buffer, size, regs ? localRegs.data() : nullptr); });
+}
+
+int APS5_VABI sceGnmUpdateVsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs, std::uint32_t modifier) {
+    if (!cmdbuf || size <= 0x1c || !regs || (modifier & 0xfcfffc3fu) != 0) return -1;
+    std::array<std::uint32_t, 7> localRegs{};
+    if (!ReadSharedShaderRegs(regs, localRegs)) return -1;
+    return WriteSharedCommandBuffer<0x1d>(cmdbuf, [&](std::uint32_t* buffer) { return GnmCommandWriters::UpdateVsShader(buffer, size, localRegs.data(), modifier); });
 }
 
 }

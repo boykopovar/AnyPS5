@@ -1,5 +1,7 @@
 #include <atomic>
 #include <bit>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -278,8 +280,9 @@ bool IsObject(const void* pointer) {
 bool IsValidFill(const FontGraphicsFill* fill) {
     const auto value = reinterpret_cast<std::intptr_t>(fill);
     if (value >= -1 && value < 3) return true;
-    const std::uint8_t mode = *reinterpret_cast<const std::uint8_t*>(fill);
-    return (mode & 0xf) == 0 && mode >= 0x10 && mode <= 0x50;
+    std::uint8_t mode{};
+    const bool copied = GuestCopyIn_nid_no_patch(&mode, fill, sizeof(mode));
+    return copied && (mode & 0xf) == 0 && mode >= 0x10 && mode <= 0x50;
 }
 
 bool IsValidEffect(std::uint32_t effect) {
@@ -324,7 +327,7 @@ int OutlineVertexesInterfaceInit(void* interface, const void* first, const void*
     static_assert(sizeof(OutlineInterface) == 0x30);
     const bool valid = first != nullptr && count >= 1 && count <= 3;
     const OutlineInterface value = valid ? OutlineInterface{0xf08, first, second, count, {}} : OutlineInterface{};
-    std::memcpy(interface, &value, sizeof(value));
+    if (!CopyOutGuest(static_cast<OutlineInterface*>(interface), value)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return valid ? SCE_FONT_OK : SCE_FONT_ERROR_INVALID_PARAMETER;
 }
 
@@ -379,26 +382,35 @@ int GraphicsFillMethodInit(FontGraphicsFillMethod* method, std::int32_t mode, st
 
 int GraphicsFillPlotInit(FontGraphicsFillPlot* plot, const FontGraphicsRegion* region) {
     if (!IsObject(plot)) return Fail(FONT_GRAPHICS_ERROR_INVALID_FILL_PLOT);
-    if (IsObject(region) && !IsUsableRegion(*region)) {
-        plot->tag = 0;
-        return Fail(FONT_GRAPHICS_ERROR_INVALID_REGION);
+    FontGraphicsRegion guestRegion{};
+    if (IsObject(region)) {
+        const bool copied = GuestCopyIn_nid_no_patch(&guestRegion, region, sizeof(guestRegion));
+        if (!copied || !IsUsableRegion(guestRegion)) {
+            constexpr std::size_t tagOffset = offsetof(FontGraphicsFillPlot, tag);
+            const auto address = reinterpret_cast<std::uintptr_t>(plot);
+            if (address > UINTPTR_MAX - tagOffset ||
+                !CopyOutGuest(reinterpret_cast<std::uint16_t*>(address + tagOffset), std::uint16_t{}))
+                return Fail(FONT_GRAPHICS_ERROR_INVALID_FILL_PLOT);
+            return Fail(FONT_GRAPHICS_ERROR_INVALID_REGION);
+        }
     }
-    *plot = {};
+    FontGraphicsFillPlot value{};
     if (!region) {
-        plot->flags = 2;
+        value.flags = 2;
     } else if (!IsObject(region)) {
-        plot->flags = 6;
-        plot->layout = DefaultLayout;
+        value.flags = 6;
+        value.layout = DefaultLayout;
     } else {
-        plot->mapping[0] = region->x;
-        plot->mapping[1] = region->y;
-        plot->mapping[2] = region->x + region->width;
-        plot->mapping[3] = region->y + region->height;
-        plot->flags = 1;
-        plot->layout = DefaultLayout;
+        value.mapping[0] = guestRegion.x;
+        value.mapping[1] = guestRegion.y;
+        value.mapping[2] = guestRegion.x + guestRegion.width;
+        value.mapping[3] = guestRegion.y + guestRegion.height;
+        value.flags = 1;
+        value.layout = DefaultLayout;
     }
-    plot->region = region;
-    plot->tag = FillPlotTag;
+    value.region = region;
+    value.tag = FillPlotTag;
+    if (!CopyOutGuest(plot, value)) return Fail(FONT_GRAPHICS_ERROR_INVALID_FILL_PLOT);
     return SCE_FONT_OK;
 }
 
@@ -423,14 +435,16 @@ int GraphicsFillPlotSetMapping(FontGraphicsFillPlot* plot, float first, float se
 
 int GraphicsFillRatesInit(FontGraphicsFillRates* rates, const FontGraphicsFill* fill, std::uint32_t effect) {
     if (!IsObject(rates)) return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
-    *rates = {};
+    if (!CopyOutGuest(rates, FontGraphicsFillRates{})) return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
     if (!IsValidFill(fill)) return Fail(FONT_GRAPHICS_ERROR_INVALID_FILL);
     if (!IsValidEffect(effect)) return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
-    rates->fill = fill;
-    rates->tag = FillRatesTag;
-    rates->effect = static_cast<std::uint16_t>(effect);
-    rates->layout = DefaultLayout;
-    rates->flags = 2;
+    FontGraphicsFillRates value{};
+    value.fill = fill;
+    value.tag = FillRatesTag;
+    value.effect = static_cast<std::uint16_t>(effect);
+    value.layout = DefaultLayout;
+    value.flags = 2;
+    if (!CopyOutGuest(rates, value)) return Fail(SCE_FONT_ERROR_INVALID_PARAMETER);
     return SCE_FONT_OK;
 }
 
@@ -1220,14 +1234,21 @@ bool IsUsableMemory(const FontMemory* memory) {
 namespace Font {
 
 int CreateGraphicsService(const FontMemory* memory, const FontGraphicsServiceParam* param, FontGraphicsService** service) {
-    if (service != nullptr) *service = nullptr;
+    if (service != nullptr && !CopyOutGuest(service, static_cast<FontGraphicsService*>(nullptr))) return Fail(FONT_GRAPHICS_ERROR_INVALID_PARAMETER);
     if (!IsUsableMemory(memory) || param == nullptr || param->tag != BackendTag || service == nullptr)
         return Fail(FONT_GRAPHICS_ERROR_INVALID_PARAMETER);
     if (param->level < BackendLevel) return Fail(FONT_GRAPHICS_ERROR_UNINITIALIZED);
     auto* const data = static_cast<FontGraphicsServiceData*>(memory->iface->alloc(memory->mspace_handle, sizeof(FontGraphicsServiceData)));
     if (data == nullptr) return Fail(FONT_GRAPHICS_ERROR_ALLOCATION_FAILED);
     std::memset(data, 0, sizeof(*data));
-    if (const int error = AttachInstance(param); error != SCE_FONT_OK) {
+    int error;
+    try {
+        error = AttachInstance(param);
+    } catch (...) {
+        memory->iface->dealloc(memory->mspace_handle, data);
+        throw;
+    }
+    if (error != SCE_FONT_OK) {
         memory->iface->dealloc(memory->mspace_handle, data);
         return Fail(error);
     }
@@ -1237,7 +1258,11 @@ int CreateGraphicsService(const FontMemory* memory, const FontGraphicsServicePar
     data->iface = *memory->iface;
     data->memory.iface = &data->iface;
     data->instanceSlot = param->instanceSlot;
-    *service = reinterpret_cast<FontGraphicsService*>(data);
+    if (!CopyOutGuest(service, reinterpret_cast<FontGraphicsService*>(data))) {
+        if (data->instanceSlot != nullptr) DetachInstance(data->instanceSlot);
+        memory->iface->dealloc(memory->mspace_handle, data);
+        return Fail(FONT_GRAPHICS_ERROR_INVALID_PARAMETER);
+    }
     return SCE_FONT_OK;
 }
 
