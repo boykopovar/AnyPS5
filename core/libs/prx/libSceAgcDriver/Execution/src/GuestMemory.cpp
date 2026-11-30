@@ -167,9 +167,13 @@ bool brokenSource(WriteBumpSource source) {
     return broken[static_cast<std::size_t>(source)];
 }
 
+std::atomic<WriteNoticeListener> noticeListener{nullptr};
+
 void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source) {
+    if (bytes == 0) return;
+    if (const auto listener = noticeListener.load(std::memory_order_acquire); listener != nullptr) listener(address, bytes, source);
     auto& index = Index();
-    if (bytes == 0 || index.live.load(std::memory_order_acquire) == 0 || brokenSource(source)) return;
+    if (index.live.load(std::memory_order_acquire) == 0 || brokenSource(source)) return;
     static const bool timed = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto first = address / IndexBlockBytes;
@@ -229,6 +233,10 @@ void releaseSubscription(WriteSubscription* subscription) {
     delete subscription;
 }
 
+}
+
+void SetWriteNoticeListener(WriteNoticeListener listener) {
+    noticeListener.store(listener, std::memory_order_release);
 }
 
 bool WriteIndexEnabled() {
@@ -2002,6 +2010,7 @@ struct WriteTracker {
         }
         if (cpu) leaf.cpuBlocks[block % LeafBlocks] = stampGeneration;
         if (stored) bumpSubscriptions(blockBegin(block), WriteBlockBytes, kind == StampKind::Driver ? WriteBumpSource::Driver : WriteBumpSource::Cpu);
+        else if (const auto listener = noticeListener.load(std::memory_order_acquire); listener != nullptr) listener(blockBegin(block), WriteBlockBytes, WriteBumpSource::Cpu);
     }
 };
 

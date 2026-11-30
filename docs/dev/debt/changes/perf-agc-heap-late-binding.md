@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Opt-in draw paths
+
+- [Heap late binding](../../../core/libs/prx/libSceAgcDriver/Graphics/src/TextureService.cpp) (`APS5_BINDLESS_IMAGES=1`, off with `APS5_NO_HEAP_LATE_BINDING=1`) - entries are re-proved only on a pushed notice. Write traps exist on Windows only; an entry whose pages cannot all be write-protected is swept with one collect per serve when write-watched, and keeps the old per-serve check otherwise. Depth copies, multisample targets and DCC entries keep the per-serve refresh. A notice re-proves the whole entry, not the written pages. A host store into guest memory outside the `GuestArena::HostWrite` bracket is missed until the next notice over the range. A protected page reads as read-only to the title's protection queries. The recompiler still snapshots the whole table per dispatch. A missed key reads null one present longer. Closes when: traps exist on Linux and macOS, notices carry the written pages, and the registration stops reading the table on the CPU.

@@ -5031,6 +5031,25 @@ void VulkanDevice::BindlessPresentWait() {
     if (!state->textureService || !state->recorder) return;
     if (GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("bindless present wait under the GPU lock");
     PerformanceTimer timing("Vulkan.BindlessPresentWait");
+    const auto printLines = [&] {
+        if (!Graphics::BindlessStatsRequested()) return;
+        std::fprintf(stderr, "%s\n", state->textureService->TakeFrameLine(Graphics::BindlessOldPathNanoseconds()).c_str());
+        const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        if (const auto line = state->textureService->TakeLateBindingLine(now)) std::fprintf(stderr, "%s\n", line->c_str());
+    };
+    if (state->textureService->LateBinding()) {
+        state->textureService->PrepareRevalidation();
+        timing.Mark("early_prepare");
+        {
+            std::lock_guard lock(GuestMemory::GpuMutex());
+            timing.Mark("gpu_mutex_wait");
+            state->textureService->NotePresent(*state->recorder);
+            state->textureService->AfterPresentWait(*state->recorder, 0);
+            timing.Mark("after_present_wait");
+        }
+        printLines();
+        return;
+    }
     const auto started = std::chrono::steady_clock::now();
     std::uint64_t serial = 0;
     {
@@ -5050,7 +5069,7 @@ void VulkanDevice::BindlessPresentWait() {
     timing.Mark("finish_up_to");
     state->textureService->AfterPresentWait(*state->recorder, waited);
     timing.Mark("after_present_wait");
-    if (Graphics::BindlessStatsRequested()) std::fprintf(stderr, "%s\n", state->textureService->TakeFrameLine(Graphics::BindlessOldPathNanoseconds()).c_str());
+    printLines();
 }
 
 std::string VulkanDevice::DeviceName() const {

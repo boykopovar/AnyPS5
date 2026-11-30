@@ -56,6 +56,7 @@ public:
     std::vector<DeviceImageMiss> TakeMisses();
     std::shared_ptr<void> HoldRing();
     void ForgetReportedMisses();
+    void MarkPresented(std::uint64_t through);
     std::uint32_t RingCapacity() const { return ringCapacity; }
     std::uint32_t SeenSlots() const { return seenSlots; }
 
@@ -69,6 +70,7 @@ public:
         std::uint64_t dropped = 0;
         std::uint64_t retired = 0;
         std::uint64_t seenClears = 0;
+        std::uint64_t lateMisses = 0;
         std::uint32_t entries = 0;
         std::uint32_t buckets = 0;
     };
@@ -84,6 +86,9 @@ private:
         std::uint64_t dropped = 0;
         std::map<const Buffer*, std::uint32_t> holds;
         std::vector<std::shared_ptr<Buffer>> deferred;
+        std::map<const Buffer*, std::uint64_t> batches;
+        std::uint64_t presentedThrough = 0;
+        std::uint64_t lateMisses = 0;
         std::uint32_t capacity = 0;
         bool clearSeen = true;
     };
