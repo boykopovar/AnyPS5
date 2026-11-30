@@ -291,6 +291,14 @@ int RunUnthrottled(bool enrollment, std::unique_ptr<PipelineCache> cache, const 
         }
     }
     Check(putOff, "a save that fell back to a buffer was not checked against the reserve for the whole cache");
+    for (std::uint64_t attempt = 0; attempt < PipelineCache::PutOffsBeforeForcedSave && !HoldsLarge(file, large); ++attempt) {
+        const auto free = FreeMebibytes();
+        Check(free > 64, "the host has too little free memory for this test");
+        _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", std::to_string(free - 8).c_str());
+        cache->SaveNow();
+        Check(PipelineCache::MappedSaves() == mappedBefore, "a save whose view could not be opened a window at a time was written through the mapping");
+    }
+    Check(HoldsLarge(file, large), "a save that fell back to a buffer was still put off after enough saves in a row were put off");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
     cache->SaveNow();
     Check(PipelineCache::MappedSaves() == mappedBefore, "a save whose view could not be opened a window at a time was written through the mapping");
