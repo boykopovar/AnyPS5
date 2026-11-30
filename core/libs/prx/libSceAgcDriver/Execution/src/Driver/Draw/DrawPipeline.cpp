@@ -496,6 +496,8 @@ void DrawPipeline::enqueue(Item item) {
     struct ReclaimStorage {};
     auto& reclaim = HostThreadLocal<std::vector<Item>, ReclaimStorage>();
     const ClearOnExit<Item> clearReclaim{reclaim};
+    auto& spares = spareWriteLists();
+    spares.reserve(Depth());
     const auto lockStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::unique_lock lock(mutex);
     if (!retired.empty() && watchers == 0) {
@@ -520,12 +522,11 @@ void DrawPipeline::enqueue(Item item) {
         fullWaitNs += elapsedNs(start);
         rethrowFailure();
     }
-    depthSum += items.size();
-    ++enqueued;
-    heldReadRanges.Add(item.reads.size());
-    countWrites(item.writes, true);
-    items.push_back(std::move(item));
-    outstanding.fetch_add(1, std::memory_order_release);
+    static const bool stats = std::getenv("APS5_PIPELINE_STATS") != nullptr;
+    if (profile || stats) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastReport >= std::chrono::seconds(10)) report(now);
+    }
     if (!thread.joinable()) {
         thread = Libc::StartHostThread([this] {
             GuestMemory::MarkProofThread();
@@ -533,23 +534,25 @@ void DrawPipeline::enqueue(Item item) {
         });
         runningCommitters.fetch_add(1, std::memory_order_acq_rel);
     }
+    const auto counted = queuedWrites.size() + item.writes.size();
+    if (counted > queuedWrites.capacity()) queuedWrites.reserve(std::max(counted, queuedWrites.capacity() * 2));
+    depthSum += items.size();
+    items.push_back(std::move(item));
+    ++enqueued;
+    heldReadRanges.Add(items.back().reads.size());
+    countWrites(items.back().writes, true);
+    outstanding.fetch_add(1, std::memory_order_release);
     const bool wakeCommitter = committerWaiting;
     if (wakeCommitter) {
         ++wakes;
         committerWakes.fetch_add(1, std::memory_order_relaxed);
     }
-    static const bool stats = std::getenv("APS5_PIPELINE_STATS") != nullptr;
-    if (profile || stats) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now - lastReport >= std::chrono::seconds(10)) report(now);
-    }
     lock.unlock();
     if (wakeCommitter) wake.notify_one();
-    keepSpareWrites(reclaim);
+    keepSpareWrites(reclaim, spares);
 }
 
-void DrawPipeline::keepSpareWrites(std::vector<Item>& reclaimed) {
-    auto& spares = spareWriteLists();
+void DrawPipeline::keepSpareWrites(std::vector<Item>& reclaimed, std::vector<std::vector<Range>>& spares) noexcept {
     for (auto& item : reclaimed) {
         if (spares.size() >= Depth()) return;
         if (item.writes.capacity() == 0) continue;

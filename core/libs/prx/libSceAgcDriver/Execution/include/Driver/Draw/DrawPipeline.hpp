@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <span>
 #include <unordered_map>
 #include <string>
@@ -61,7 +62,7 @@ public:
     template<typename TCommit>
     void EnqueuePooled(CommitKind kind, TCommit commit, std::vector<Range> writes) {
         auto* slot = CommitPool<TCommit>::Take(std::move(commit));
-        Item item{[slot] { (**slot)(); }, std::move(writes)};
+        Item item{[slot] { (*slot->commit)(); }, std::move(writes)};
         item.kind = kind;
         item.pooled = {slot, &CommitPool<TCommit>::Give};
         enqueue(std::move(item));
@@ -109,28 +110,33 @@ private:
     template<typename TCommit>
     class CommitPool {
     public:
-        using Slot = std::optional<TCommit>;
+        struct Slot {
+            std::optional<TCommit> commit;
+            Slot* nextIdle = nullptr;
+        };
         static Slot* Take(TCommit&& commit) {
+            static_assert(std::is_nothrow_move_constructible_v<TCommit>);
             auto& pool = Get();
             Slot* slot = nullptr;
             {
                 std::lock_guard lock(pool.mutex);
-                if (pool.idle.empty()) {
+                if (pool.idle == nullptr) {
                     slot = &pool.slots.emplace_back();
                 } else {
-                    slot = pool.idle.back();
-                    pool.idle.pop_back();
+                    slot = pool.idle;
+                    pool.idle = slot->nextIdle;
                 }
             }
-            slot->emplace(std::move(commit));
+            slot->commit.emplace(std::move(commit));
             return slot;
         }
-        static void Give(void* released) {
+        static void Give(void* released) noexcept {
             auto* slot = static_cast<Slot*>(released);
-            slot->reset();
+            slot->commit.reset();
             auto& pool = Get();
             std::lock_guard lock(pool.mutex);
-            pool.idle.push_back(slot);
+            slot->nextIdle = pool.idle;
+            pool.idle = slot;
         }
     private:
         static CommitPool& Get() {
@@ -139,7 +145,7 @@ private:
         }
         AgcDriver::Mutex mutex;
         std::deque<Slot> slots;
-        std::vector<Slot*> idle;
+        Slot* idle = nullptr;
     };
     struct Item {
         Commit commit;
@@ -154,7 +160,7 @@ private:
     };
     DrawPipeline() = default;
     void enqueue(Item item);
-    static void keepSpareWrites(std::vector<Item>& reclaimed);
+    static void keepSpareWrites(std::vector<Item>& reclaimed, std::vector<std::vector<Range>>& spares) noexcept;
     void run();
     void rethrowFailure();
     void report(std::chrono::steady_clock::time_point now);
