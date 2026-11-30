@@ -571,6 +571,7 @@ public:
     // the entries of its dwords still without a batch (stored by the CPU, or dropped) leave the table.
     static void ForgetQueuedLabels();
     static std::uint64_t ThreadClearAccesses();
+    static std::uint64_t ThreadHookRetries();
     static bool QueuedLabelsPending();
     // The function the flush hook calls, on the accessing thread (which may hold the GPU mutex),
     // when an access overlaps one of that thread's queued labels; it records them. Set once.

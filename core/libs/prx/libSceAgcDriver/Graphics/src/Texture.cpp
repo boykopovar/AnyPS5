@@ -2256,6 +2256,7 @@ struct PendingWrites {
     std::vector<StorageTexture*> flushing;
     std::atomic<std::size_t> flushingCount{0};
     std::atomic<std::uint64_t> flushingChanges{0};
+    std::atomic<std::uint64_t> putBacks{0};
     std::vector<std::pair<std::uint64_t, std::uint64_t>> labelSpans;
     std::vector<std::uint64_t> labelReach;
     std::uint64_t labelVersion = ~std::uint64_t{0};
@@ -5800,41 +5801,51 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
     {
         auto& pending = Pending();
         std::unique_lock lock(pending.mutex);
-        while (pending.selectionExcluders != 0 && !GuestMemory::GpuMutex().HeldByThisThread()) {
+        const auto* exempt = Refreshing::Get();
+        std::size_t overlapping = 0;
+        for (;;) {
+            while (pending.selectionExcluders != 0 && !GuestMemory::GpuMutex().HeldByThisThread()) {
+                lock.unlock();
+                GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
+                drawnHold = std::unique_lock(GuestMemory::GpuMutex());
+                lock.lock();
+            }
+            if (pending.textures.MayOverlap(address, bytes)) {
+                for (auto* texture : pending.textures) {
+                    if (texture == except || texture == exempt || (device != VK_NULL_HANDLE && texture->context.device != device) || !texture->overlaps(address, bytes)) continue;
+                    if (!texture->pendingUnitInside(address, bytes)) {
+                        pretestSkipped.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    selected.push_back(texture);
+                    if (auto alive = texture->weak_from_this().lock()) flush.push_back(std::move(alive));
+                }
+            }
+            overlapping = selected.size();
+#if defined(__APPLE__) || defined(__linux__)
+            if (!flush.empty() && labelTrapsSet.load(std::memory_order_relaxed)) {
+                const auto stores = flush.size();
+                std::size_t firstSelection = 0;
+                for (auto* texture : pending.textures) {
+                    if (firstSelection < overlapping && texture == selected[firstSelection]) {
+                        ++firstSelection;
+                        continue;
+                    }
+                    const auto covered = [&](const std::shared_ptr<StorageTexture>& stored) { return stored->overlaps(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); };
+                    if (texture == except || texture == exempt || !texture->readTrapped.load(std::memory_order_acquire) || std::none_of(flush.begin(), flush.begin() + static_cast<std::ptrdiff_t>(stores), covered)) continue;
+                    selected.push_back(texture);
+                    if (auto alive = texture->weak_from_this().lock()) flush.push_back(std::move(alive));
+                }
+            }
+#endif
+            if (flush.empty() || GuestMemory::GpuMutex().HeldByThisThread()) break;
+            selected.clear();
+            flush.clear();
             lock.unlock();
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
             drawnHold = std::unique_lock(GuestMemory::GpuMutex());
             lock.lock();
         }
-        const auto* exempt = Refreshing::Get();
-        if (pending.textures.MayOverlap(address, bytes)) {
-            for (auto* texture : pending.textures) {
-                if (texture == except || texture == exempt || (device != VK_NULL_HANDLE && texture->context.device != device) || !texture->overlaps(address, bytes)) continue;
-                if (!texture->pendingUnitInside(address, bytes)) {
-                    pretestSkipped.fetch_add(1, std::memory_order_relaxed);
-                    continue;
-                }
-                selected.push_back(texture);
-                if (auto alive = texture->weak_from_this().lock()) flush.push_back(std::move(alive));
-            }
-        }
-        const auto overlapping = selected.size();
-#if defined(__APPLE__) || defined(__linux__)
-        if (!flush.empty() && labelTrapsSet.load(std::memory_order_relaxed)) {
-            const auto stores = flush.size();
-            std::size_t firstSelection = 0;
-            for (auto* texture : pending.textures) {
-                if (firstSelection < overlapping && texture == selected[firstSelection]) {
-                    ++firstSelection;
-                    continue;
-                }
-                const auto covered = [&](const std::shared_ptr<StorageTexture>& stored) { return stored->overlaps(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); };
-                if (texture == except || texture == exempt || !texture->readTrapped.load(std::memory_order_acquire) || std::none_of(flush.begin(), flush.begin() + static_cast<std::ptrdiff_t>(stores), covered)) continue;
-                selected.push_back(texture);
-                if (auto alive = texture->weak_from_this().lock()) flush.push_back(std::move(alive));
-            }
-        }
-#endif
         othersFlushing = std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != except && texture != exempt && texture->overlaps(address, bytes); });
         pending.flushing.reserve(pending.flushing.size() + flush.size());
         for (std::size_t index = 0; index < selected.size(); ++index) {
@@ -5851,9 +5862,11 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
         for (const auto& texture : flush) texture->flushSlotOwner = &selected;
         // Still pending for the adjacency rule of writeBack until each one is stored.
         for (const auto& texture : flush) pending.flushing.push_back(texture.get());
-        ++pending.flushingChanges;
         pending.flushingCount.store(pending.flushing.size(), std::memory_order_release);
-        if (!flush.empty()) BumpPendingSerial();
+        if (!flush.empty()) {
+            ++pending.flushingChanges;
+            BumpPendingSerial();
+        }
         try {
             for (const auto& texture : flush) {
                 if (texture->drawnListed) ownNotes.insert(ownNotes.end(), texture->storeNotes.begin(), texture->storeNotes.end());
@@ -5911,6 +5924,7 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
                 ++unused;
             }
             pending.textures.Release(unused);
+            if (!stored) pending.putBacks.fetch_add(1, std::memory_order_release);
         }
     } restore{flush, &selected, selected.size() - flush.size()};
     if (const auto hook = flushSelectedHookForTest.load(std::memory_order_acquire)) hook();
@@ -6838,8 +6852,8 @@ std::uint64_t StorageTexture::StampKeepingNewerResults(std::uint64_t address, st
     return generation;
 }
 
-std::uint64_t StorageTexture::FlushingChanges() {
-    return Pending().flushingChanges.load(std::memory_order_acquire);
+std::uint64_t StorageTexture::FlushPutBacks() {
+    return Pending().putBacks.load(std::memory_order_acquire);
 }
 
 bool StorageTexture::AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {

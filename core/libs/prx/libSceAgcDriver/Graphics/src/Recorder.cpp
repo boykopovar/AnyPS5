@@ -737,6 +737,8 @@ bool ThreadSnapshotOverlaps(std::uint64_t address, std::size_t bytes) {
 
 struct ClearAccessesTag {};
 using ClearAccesses = HostThreadSlot<std::uint64_t, ClearAccessesTag>;
+struct HookRetriesTag {};
+using HookRetries = HostThreadSlot<std::uint64_t, HookRetriesTag>;
 
 bool ClearAccess(std::uint64_t address, std::size_t bytes) {
     return StorageTexture::PendingClearOnThread(address, bytes) && LiveUnitsClear(address, bytes) && !ThreadSnapshotOverlaps(address, bytes);
@@ -1139,13 +1141,15 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
     bool stored = false;
     for (;;) {
         std::size_t images = 0, evicted = 0;
-        const auto flushingChanges = StorageTexture::FlushingChanges();
+        const auto putBacks = StorageTexture::FlushPutBacks();
         const bool deferred = StorageTexture::DeferToMirror(address, bytes);
         const bool kept = !deferred && !HookFlushCpuBlocks() && StorageTexture::AccessKeptByCpu(address, bytes, &images, &evicted);
         if (deferred || kept || (images == 0 && !HookFlushCpuBlocks())) {
             stored = StorageTexture::WaitForFlushing(address, bytes) || stored;
-            const std::pair<std::uint64_t, std::uint64_t> range{address, address + bytes};
-            if (StorageTexture::FlushingChanges() != flushingChanges && !GuestMemory::GpuMutex().HeldByThisThread() && StorageTexture::AnyPendingOverlaps({&range, 1})) continue;
+            if (StorageTexture::FlushPutBacks() != putBacks && !GuestMemory::GpuMutex().HeldByThisThread()) {
+                HookRetries::Set(HookRetries::Get() + 1);
+                continue;
+            }
             published = StorageTexture::PublishShadowsOnly(address, bytes, scope, "memory access", waited);
             if (kept && HookSyncProfiled()) CountRecordedStoreSkip(RecordedStoreKey(), evicted);
         } else {
@@ -1958,6 +1962,10 @@ void Recorder::ForgetQueuedLabels() {
 
 std::uint64_t Recorder::ThreadClearAccesses() {
     return ClearAccesses::Get();
+}
+
+std::uint64_t Recorder::ThreadHookRetries() {
+    return HookRetries::Get();
 }
 
 bool Recorder::QueuedLabelsPending() {
