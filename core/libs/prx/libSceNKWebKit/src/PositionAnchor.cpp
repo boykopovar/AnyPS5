@@ -38,10 +38,6 @@ void WriteGuest(T* pointer, const T& value, const char* function) {
     if (!ok) throw std::invalid_argument(std::string(function) + ": unwritable object");
 }
 
-// The module stores the fields one by one in this order: the anchor node, the node's reference word (when
-// the node is not null), the offset, then the flags byte (read, low nibble replaced, written). Each store is
-// its own guest write, so a fault at `self` leaves the node's reference count untouched, and a fault part-way
-// leaves the earlier stores in place as in the module.
 void Construct(Position* self, Node* anchorNode, std::uint32_t offset, std::uint32_t anchorType, const char* function) {
     if (!self) throw std::invalid_argument(std::string(function) + ": null object");
     WriteGuest(&self->anchorNode, anchorNode, function);
