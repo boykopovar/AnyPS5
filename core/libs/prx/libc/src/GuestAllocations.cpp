@@ -68,9 +68,10 @@ void renewBacking(std::uintptr_t address, std::size_t bytes, std::vector<std::pa
     if (it != ranges.begin()) --it;
     for (; it != ranges.end() && it->first < address + bytes; ++it) {
         if (it->first + it->second->bytes <= address) continue;
+        extents.emplace_back(it->first, it->first + it->second->bytes);
+        if (it->second.use_count() != 1) continue;
         auto renewed = *it->second;
         renewed.backingSerial = freshBacking();
-        extents.emplace_back(it->first, it->first + it->second->bytes);
         it->second = std::make_shared<const Range>(renewed);
     }
 }
@@ -240,6 +241,8 @@ void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
     auto* state = static_cast<MutationState*>(mutation);
     auto& spans = state->replaced;
     bool complete = !state->untracked;
+    registry().readableLease.reset();
+    registry().allLease.reset();
     try {
         for (const auto& [address, bytes] : state->unpinned) renewBacking(address, bytes, spans);
         for (const auto& [address, bytes] : state->changed) spans.emplace_back(address, address + bytes);

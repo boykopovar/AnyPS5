@@ -3349,6 +3349,37 @@ static void CheckFixedMapWhoseAliasWaitFailsKeepsTheOverlap() {
 #endif
 }
 
+static void CheckNoOverwriteConflictRefusesWithoutWaitingForAliases() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    std::int64_t targetPhys = 0;
+    std::int64_t sourcePhys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &targetPhys) == 0);
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &sourcePhys) == 0);
+    void* target = nullptr;
+    void* source = nullptr;
+    Require(sceKernelMapDirectMemory(&target, page, 3, 0, targetPhys, 0) == 0);
+    Require(sceKernelMapDirectMemory(&source, page, 3, 0, sourcePhys, 0) == 0);
+    auto held = LeaseRangeAt(reinterpret_cast<std::uintptr_t>(source));
+    Require(!held.empty());
+    void* fixed = target;
+    int result = 0;
+    bool threw = false;
+    try {
+        result = sceKernelMapDirectMemory(&fixed, page, 3, 0x90, sourcePhys, 0);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    held.clear();
+    Require(!threw);
+    Require(result == SCE_KERNEL_ERROR_ENOMEM);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), page) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(source), page) == 0);
+    Require(sceKernelReleaseDirectMemory(targetPhys, page) == 0);
+    Require(sceKernelReleaseDirectMemory(sourcePhys, page) == 0);
+#endif
+}
+
 static void CheckBreakingAResidentRunKeepsConcurrentAccesses() {
 #ifdef _WIN32
     constexpr std::size_t page = 0x4000;
@@ -5615,6 +5646,7 @@ int main(int argc, char** argv) {
     CheckFixedRemapWaitsForTheTargetPinnedDuringTheAliasWait();
     CheckFailedFixedRemapKeepsTheLeasedNeighbourVisible();
     CheckFixedMapWhoseAliasWaitFailsKeepsTheOverlap();
+    CheckNoOverwriteConflictRefusesWithoutWaitingForAliases();
     CheckBreakingAResidentRunKeepsConcurrentAccesses();
     CheckRemappedDirectMemoryIsChargedOnce();
     CheckFixedRemapReprotectsHost();

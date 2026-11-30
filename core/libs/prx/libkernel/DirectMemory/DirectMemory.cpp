@@ -1044,16 +1044,29 @@ bool RequireAliasesUnpinned(GuestAllocations::Mutation& mutation, std::uint64_t 
 #endif
 }
 
+bool ReplacesFixedOverlap(const GuestAllocations::Mutation& mutation, void* addr, size_t len, int flags) {
+    constexpr int GuestMapNoOverwrite = 0x80;
+    return addr != nullptr && (flags & GuestMapFixedFlag) != 0 && (flags & GuestMapNoOverwrite) == 0 && mutation.Overlaps(addr, len);
+}
+
+void RequireMapUnpinned(GuestAllocations::Mutation& mutation, void* addr, size_t len, int flags, int64_t physStart) {
+    const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
+    for (bool waited = true; waited;) {
+        waited = false;
+        if (ReplacesFixedOverlap(mutation, addr, len, flags)) {
+            waited = RequireResidentUnpinned(mutation, reinterpret_cast<std::uintptr_t>(addr), len, deadline);
+            waited |= mutation.RequireUnpinned(addr, len, deadline);
+        }
+        if (physStart >= 0) waited |= RequireAliasesUnpinned(mutation, static_cast<std::uint64_t>(physStart), len, deadline);
+    }
+}
+
 bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len, int prot, int flags, int64_t physStart = -1, bool zero = false) {
     constexpr int GuestMapFixed = 0x10;
     constexpr int GuestMapNoOverwrite = 0x80;
     if (addr == nullptr || (flags & GuestMapFixed) == 0 || (flags & GuestMapNoOverwrite) != 0 || !mutation.Covers(addr, len)) return false;
     ValidateRange(addr, len, PS5_PAGE_SIZE);
-    const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
-    for (bool waited = true; waited;) {
-        waited = RequireResidentUnpinned(mutation, reinterpret_cast<std::uintptr_t>(addr), len, deadline);
-        if (physStart >= 0) waited |= RequireAliasesUnpinned(mutation, static_cast<std::uint64_t>(physStart), len, deadline);
-    }
+    RequireMapUnpinned(mutation, addr, len, flags, physStart);
     Trace("remap fixed %p+0x%zx prot=0x%x phys=0x%llx", addr, len, prot, static_cast<long long>(physStart));
     const auto nativeProtection = LinuxProtFromSce(prot);
     const bool gpu = RegistersGpu(prot, zero);
@@ -1346,9 +1359,8 @@ void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t le
 }
 
 void ReplaceFixedOverlap(GuestAllocations::Mutation& mutation, void* addr, size_t len, int flags) {
-    constexpr int GuestMapNoOverwrite = 0x80;
     if (addr == nullptr || (flags & GuestMapFixedFlag) == 0) return;
-    if ((flags & GuestMapNoOverwrite) == 0 && mutation.Overlaps(addr, len)) UnmapRegistered(mutation, addr, len);
+    if (ReplacesFixedOverlap(mutation, addr, len, flags)) UnmapRegistered(mutation, addr, len);
     mutation.RequireAvailable(addr, len);
 }
 
@@ -1384,6 +1396,8 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     void* placed = *addr;
     flags = PlaceHintInReservation(&placed, len, flags, alignment);
     if (FixedNoOverwriteConflict(mutation, placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
+    RequireMapUnpinned(mutation, placed, len, flags, physStart);
+    if (FixedNoOverwriteConflict(mutation, placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
     if (RemapFixedIntoRegistered(mutation, placed, len, prot, flags, physStart)) {
         EraseReservations(placed, len);
         RecordProtection(placed, len, prot);
@@ -1391,7 +1405,6 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
         return 0;
     }
     ReplaceFixedOverlap(mutation, placed, len, flags);
-    RequireAliasesUnpinned(mutation, static_cast<std::uint64_t>(physStart), len, GuestAllocations::GuestAllocationsPinDeadline_nid_postfix());
     std::lock_guard lock(g_directLock);
     void* mapped = MapAligned(placed, len, PROT_NONE, flags, alignment);
     try {
