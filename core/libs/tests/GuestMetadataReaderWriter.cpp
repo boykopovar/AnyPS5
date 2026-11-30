@@ -10,6 +10,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include "prx/libc/include/GuestHeap.hpp"
 
 namespace {
 
@@ -129,6 +130,28 @@ int main() {
     Require(ThrowsInvalidArgument([] { _ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_(nullptr, nullptr); }));
     Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(reinterpret_cast<void*>(1), source.data()); }));
     Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(destination.data(), reinterpret_cast<const void*>(1)); }));
+    {
+        auto* source38 = static_cast<std::byte*>(GuestHeap::GuestHeapAllocate_nid_postfix(0x38));
+        auto* destination38 = static_cast<std::byte*>(GuestHeap::GuestHeapAllocate_nid_postfix(0x38));
+        Require(source38 != nullptr && destination38 != nullptr);
+        for (std::size_t index = 0; index < 0x38; ++index) source38[index] = static_cast<std::byte>(index + 1u);
+        std::memset(destination38, 0xA5, 0x38);
+        _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(destination38, source38);
+        Require(std::memcmp(destination38, source38, 0x38) == 0);
+        GuestHeap::GuestHeapFree_nid_postfix(source38);
+        GuestHeap::GuestHeapFree_nid_postfix(destination38);
+
+        auto* source30 = static_cast<std::byte*>(GuestHeap::GuestHeapAllocate_nid_postfix(0x30));
+        auto* destination30 = static_cast<std::byte*>(GuestHeap::GuestHeapAllocate_nid_postfix(0x38));
+        Require(source30 != nullptr && destination30 != nullptr);
+        for (std::size_t index = 0; index < 0x30; ++index) source30[index] = static_cast<std::byte>(index + 1u);
+        std::memset(destination30, 0xA5, 0x38);
+        _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(destination30, source30);
+        Require(std::memcmp(destination30, source30, 0x30) == 0);
+        Require(destination30[0x30] == std::byte{0xA5} && destination30[0x37] == std::byte{0xA5});
+        GuestHeap::GuestHeapFree_nid_postfix(source30);
+        GuestHeap::GuestHeapFree_nid_postfix(destination30);
+    }
 
     std::memcpy(metadata.data() + 0x28, &pointer, sizeof(pointer));
     errno = 1234;

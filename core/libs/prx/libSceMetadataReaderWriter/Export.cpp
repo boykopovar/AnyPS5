@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include <algorithm>
 
 namespace {
 
@@ -33,11 +35,20 @@ void WriteGuestBytes(void* destination, const void* source, const std::size_t by
     if (!copied) throw std::invalid_argument(error);
 }
 
+std::size_t ParserInterfaceObjectBytes(const void* object) {
+    try {
+        return GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(object);
+    } catch (const std::exception&) {
+        return ParserInterfaceBytes;
+    }
+}
+
 void CopyParserInterface(void* self, const void* source) {
     if (self == nullptr || source == nullptr) throw std::invalid_argument("sceMetadataReaderWriter::ParserInterface: null object");
+    const std::size_t bytes = std::min({ParserInterfaceBytes, ParserInterfaceObjectBytes(self), ParserInterfaceObjectBytes(source)});
     std::byte copy[ParserInterfaceBytes] {};
-    ReadGuestBytes(copy, source, sizeof(copy), "sceMetadataReaderWriter::ParserInterface: unreadable source");
-    WriteGuestBytes(self, copy, sizeof(copy), "sceMetadataReaderWriter::ParserInterface: unwritable destination");
+    ReadGuestBytes(copy, source, bytes, "sceMetadataReaderWriter::ParserInterface: unreadable source");
+    WriteGuestBytes(self, copy, bytes, "sceMetadataReaderWriter::ParserInterface: unwritable destination");
 }
 
 } // namespace
