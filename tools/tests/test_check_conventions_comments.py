@@ -545,7 +545,7 @@ class SilentStubBodyEditTests(unittest.TestCase):
     working = "int APS5_VABI sceExampleClose(int handle) {\n    return handle < 0 ? -1 : 0;\n}\n"
     stub = "int APS5_VABI sceExampleStub(void) {\n    return 0;\n}\n"
 
-    def check_edit(self, before, after, debt=unlisted):
+    def check_edit(self, before, after, debt=unlisted, fragment=None):
         checker = Path(__file__).resolve().parents[1] / "check_conventions.py"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -567,6 +567,9 @@ class SilentStubBodyEditTests(unittest.TestCase):
             git("add", ".")
             git("commit", "-qm", "feat: add example exports")
             source.write_text(after, encoding="utf-8")
+            if fragment is not None:
+                (root / "docs/dev/debt/changes").mkdir()
+                (root / "docs/dev/debt/changes/example.md").write_text(fragment, encoding="utf-8")
             git("add", ".")
             git("commit", "-qm", "fix: change example exports")
             env = {key: value for key, value in os.environ.items()
@@ -577,17 +580,29 @@ class SilentStubBodyEditTests(unittest.TestCase):
                 cwd=root, capture_output=True, text=True, env=env, timeout=120,
             )
 
-    def require_rejected(self, before, after, line, name="sceExampleOpen", debt=unlisted):
-        result = self.check_edit(before, after, debt)
+    def require_rejected(self, before, after, line, name="sceExampleOpen", debt=unlisted, fragment=None):
+        result = self.check_edit(before, after, debt, fragment)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(f"{self.path}:{line}: error: [silent-stub]", result.stdout)
         self.assertIn(name, result.stdout)
         self.assertEqual(result.stdout.count("[silent-stub]"), 1, result.stdout)
 
-    def require_accepted(self, before, after, debt=unlisted):
-        result = self.check_edit(before, after, debt)
+    def require_accepted(self, before, after, debt=unlisted, fragment=None):
+        result = self.check_edit(before, after, debt, fragment)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("[silent-stub]", result.stdout)
+
+    def fragment(self, section):
+        return f"# libSceExample\n\n## add {section}\n\n- [sceExampleOpen](../../../core/libs/prx/libSceExample/Export.cpp) (libSceExample) - returns 0 as the module does\n"
+
+    def test_body_edit_listed_by_a_fragment_is_accepted(self):
+        self.require_accepted(self.throwing, self.constant, fragment=self.fragment("Silent stubs"))
+
+    def test_new_stub_listed_by_a_fragment_is_accepted(self):
+        self.require_accepted(self.working, self.working + "\n" + self.constant, fragment=self.fragment("Silent stubs"))
+
+    def test_fragment_outside_silent_stubs_does_not_exempt_a_body_edit(self):
+        self.require_rejected(self.throwing, self.constant, 1, fragment=self.fragment("Functional"))
 
     def test_deleting_the_throw_reports_the_export(self):
         self.require_rejected(self.working + "\n" + self.throwing, self.working + "\n" + self.constant, 5)

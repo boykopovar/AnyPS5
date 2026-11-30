@@ -331,8 +331,21 @@ class Check:
                     self.report("silent-stub", path, start + 1, name)
 
     def stub_debt(self):
-        return [entry for debt_path in sorted(self.tree) if is_debt(debt_path)
-                for entry in silent_stub_debt(self.show(debt_path), debt_path)]
+        texts = {path: self.show(path) for path in sorted(self.tree) if is_debt(path)}
+        fragments = [path for path in sorted(self.tree) if is_debt_fragment(path)]
+        if fragments:
+            import debt_fold
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for path in list(texts) + fragments:
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_bytes(self.blob(path))
+                try:
+                    folded, _ = debt_fold.fold(root, write=False)
+                except debt_fold.FoldError:
+                    folded = {}
+            texts.update({debt_fold.debt_file(library): text for library, text in folded.items()})
+        return [entry for path, text in texts.items() for entry in silent_stub_debt(text, path)]
 
     def duplicates(self, exports):
         if not exports:
