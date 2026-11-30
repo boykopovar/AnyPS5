@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
 #include <array>
@@ -741,6 +742,41 @@ void TeardownAfterDeferredDrainLoss(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void TeardownAfterHelperBatchDrainLoss(Mode mode) {
+    const std::string what = "a teardown after a helper batch's deferred destruction drain lost the device";
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    std::array<unsigned, 2> completions{};
+    auto context = mockContext();
+    context.deviceProc = DeferDestructionToIdle(context.device, mockProc);
+    {
+        const auto recorder = std::make_unique<Recorder>(context, mode != Mode::NoTimeline);
+        context.recorder = recorder.get();
+        SetBatchFences(false);
+        for (int index = 0; index < 2; ++index) {
+            recorder->OnComplete([&completions, index] { ++completions[index]; });
+            Batch(*recorder, index);
+        }
+        const auto destroyBuffer = context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer");
+        for (std::uintptr_t index = 0; index < 512; ++index) destroyBuffer(context.device, reinterpret_cast<VkBuffer>(mock.next++), nullptr);
+        mock.queueIdleResult = VK_ERROR_DEVICE_LOST;
+        {
+            AgcDriver::Graphics::CommandBatch helper(context);
+            helper.Submit();
+            mock.queueIdleResult = VK_SUCCESS;
+            helper.Wait();
+        }
+        Expect(mode, DeferredObjects(context.device) == 0, what + ": the deferred objects were not drained");
+        Expect(mode, AgcDriver::Graphics::RecorderTestAccess::DeviceLost(*recorder), what + ": the recorder did not take the loss");
+        mock.idleWaits = 0;
+    }
+    context.recorder = nullptr;
+    DestroyDeferredObjects(context.device);
+    Expect(mode, mock.idleWaits == 1, what + " settled the device " + Count(mock.idleWaits) + " times");
+    Expect(mode, completions[0] == 0 && completions[1] == 0, what + " ran the completions " + Count(completions[0]) + " and " + Count(completions[1]) + " times");
+    ExpectNoLeaks(mode);
+}
+
 void TeardownLosingInCompletion(Mode mode) {
     const std::string what = "a teardown whose completion lost the device";
     Begin(mode);
@@ -914,6 +950,7 @@ int main() {
             TeardownAfterWatcherLoss(mode, true);
             TeardownAfterUnlockedWaitLoss(mode);
             TeardownAfterDeferredDrainLoss(mode);
+            TeardownAfterHelperBatchDrainLoss(mode);
             TeardownWithUnsubmittedBatch(mode);
             FailedPoll(mode);
         }
