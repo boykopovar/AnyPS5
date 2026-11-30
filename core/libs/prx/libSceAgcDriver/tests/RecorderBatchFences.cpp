@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -86,6 +87,8 @@ struct MockDevice {
     VkResult watcherWaitResult = VK_TIMEOUT;
     VkResult watcherCounterResult = VK_SUCCESS;
     VkResult waiterResult = VK_TIMEOUT;
+    std::map<std::pair<VkQueryPool, std::uint32_t>, unsigned> queryWrites;
+    std::uint64_t queryRewrites = 0;
     std::function<void()> beforeWaiterResult;
 };
 
@@ -257,7 +260,21 @@ VKAPI_ATTR void VKAPI_CALL mockCmdUpdateBuffer(VkCommandBuffer, VkBuffer, VkDevi
 VKAPI_ATTR void VKAPI_CALL mockCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, std::uint32_t, const VkMemoryBarrier*, std::uint32_t, const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdBeginQuery(VkCommandBuffer, VkQueryPool, std::uint32_t, VkQueryControlFlags) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdEndQuery(VkCommandBuffer, VkQueryPool, std::uint32_t) {}
-VKAPI_ATTR void VKAPI_CALL mockCmdResetQueryPool(VkCommandBuffer, VkQueryPool, std::uint32_t, std::uint32_t) {}
+VKAPI_ATTR void VKAPI_CALL mockCmdResetQueryPool(VkCommandBuffer, VkQueryPool pool, std::uint32_t first, std::uint32_t count) {
+    for (std::uint32_t query = first; query < first + count; ++query) mock.queryWrites.erase({pool, query});
+}
+VKAPI_ATTR VkResult VKAPI_CALL mockCreateQueryPool(VkDevice, const VkQueryPoolCreateInfo*, const VkAllocationCallbacks*, VkQueryPool* pool) {
+    *pool = reinterpret_cast<VkQueryPool>(mock.next++);
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL mockDestroyQueryPool(VkDevice, VkQueryPool, const VkAllocationCallbacks*) {}
+VKAPI_ATTR void VKAPI_CALL mockCmdWriteTimestamp(VkCommandBuffer, VkPipelineStageFlagBits, VkQueryPool pool, std::uint32_t query) {
+    if (++mock.queryWrites[{pool, query}] > 1) ++mock.queryRewrites;
+}
+VKAPI_ATTR VkResult VKAPI_CALL mockGetQueryPoolResults(VkDevice, VkQueryPool, std::uint32_t, std::uint32_t, std::size_t size, void* data, VkDeviceSize, VkQueryResultFlags) {
+    std::memset(data, 0, size);
+    return VK_SUCCESS;
+}
 VKAPI_ATTR void VKAPI_CALL mockCmdCopyQueryPoolResults(VkCommandBuffer, VkQueryPool, std::uint32_t, std::uint32_t, VkBuffer, VkDeviceSize, VkDeviceSize, VkQueryResultFlags) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdBindPipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, std::uint32_t, std::uint32_t, const void*) {}
@@ -288,6 +305,10 @@ PFN_vkVoidFunction VKAPI_CALL mockProc(VkDevice, const char* name) {
         {"vkCmdBeginQuery", reinterpret_cast<PFN_vkVoidFunction>(mockCmdBeginQuery)},
         {"vkCmdEndQuery", reinterpret_cast<PFN_vkVoidFunction>(mockCmdEndQuery)},
         {"vkCmdResetQueryPool", reinterpret_cast<PFN_vkVoidFunction>(mockCmdResetQueryPool)},
+        {"vkCreateQueryPool", reinterpret_cast<PFN_vkVoidFunction>(mockCreateQueryPool)},
+        {"vkDestroyQueryPool", reinterpret_cast<PFN_vkVoidFunction>(mockDestroyQueryPool)},
+        {"vkCmdWriteTimestamp", reinterpret_cast<PFN_vkVoidFunction>(mockCmdWriteTimestamp)},
+        {"vkGetQueryPoolResults", reinterpret_cast<PFN_vkVoidFunction>(mockGetQueryPoolResults)},
         {"vkCmdCopyQueryPoolResults", reinterpret_cast<PFN_vkVoidFunction>(mockCmdCopyQueryPoolResults)},
         {"vkCmdBindPipeline", reinterpret_cast<PFN_vkVoidFunction>(mockCmdBindPipeline)},
         {"vkCmdPushConstants", reinterpret_cast<PFN_vkVoidFunction>(mockCmdPushConstants)},
@@ -579,9 +600,11 @@ void SubmitDrainFailure(Mode mode) {
     {
         const auto recorder = std::make_unique<Recorder>(context, mode != Mode::NoTimeline);
         SetBatchFences(false);
+        recorder->Activate();
         const auto destroyBuffer = context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer");
         for (std::uintptr_t index = 0; index < 512; ++index) destroyBuffer(context.device, reinterpret_cast<VkBuffer>(mock.next++), nullptr);
         recorder->NotePendingWrite(Address(0), Length);
+        Recorder::CountRecordedWork();
         recorder->OnComplete([&completed] { ++completed; });
         recorder->OnDiscard([&discarded] { ++discarded; });
         mock.queueIdleResult = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -594,9 +617,13 @@ void SubmitDrainFailure(Mode mode) {
         mock.queueIdleResult = VK_SUCCESS;
         Expect(mode, threw, what + ": the submission did not report the failed drain");
         Expect(mode, recorder->Recording() && discarded == 0 && recorder->InFlightBatches() == 0, what + ": the batch did not stay open");
+        Expect(mode, Recorder::RecordedWorkSinceSubmit() == 1, what + ": the failed submission cleared the count of the work it left open");
         recorder->Submit();
+        Expect(mode, DeferredObjects(context.device) == 0, what + ": the submission after it left " + Count(DeferredObjects(context.device)) + " deferred destructions behind");
+        Expect(mode, Recorder::RecordedWorkSinceSubmit() == 0, what + ": the submission after it kept the work count");
         CompleteAll();
         Expect(mode, recorder->Reap() && recorder->Idle() && completed == 1 && discarded == 0, what + ": the batch submitted after it did not complete once");
+        Expect(mode, mock.queryRewrites == 0, what + ": the batch's end timestamp was written " + Count(mock.queryRewrites + 1) + " times without a reset");
     }
     DestroyDeferredObjects(context.device);
     ExpectNoLeaks(mode);
@@ -1044,6 +1071,8 @@ int main() {
         }
         TimelineCreationFails();
         WalksAgree();
+        Recorder::RequestBatchStamps();
+        for (const auto mode : Modes) SubmitDrainFailure(mode);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

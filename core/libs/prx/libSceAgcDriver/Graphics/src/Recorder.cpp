@@ -5002,10 +5002,21 @@ void Recorder::Submit() {
     // call returns (outside the mutex), so a submit by another thread in between leaves a stale
     // count behind, and the callers that act on it would otherwise take the mutex for nothing at
     // every packet or submission end until a real batch is next submitted.
-    if (activeRecorder == this) workSinceSubmit.store(0, std::memory_order_relaxed);
+    struct RestoreWork {
+        std::uint64_t work;
+        int exceptions = std::uncaught_exceptions();
+        ~RestoreWork() {
+            if (work != 0 && std::uncaught_exceptions() > exceptions) workSinceSubmit.fetch_add(work, std::memory_order_relaxed);
+        }
+    } restoreWork{activeRecorder == this ? workSinceSubmit.exchange(0, std::memory_order_relaxed) : 0};
     dropStaleHoldKept();
     if (open == nullptr) return;
     GuestMemory::AssertGpuLockHeld("Recorder::Submit");
+    if (timeline != VK_NULL_HANDLE && !progressWatcher) {
+        progressWatcher = std::make_unique<ProgressWatcher>(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"),
+                                                            context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR"), deviceLost);
+    }
+    noteLoss(DestroyDeferredAtIdle(context));
     flushDeferredDispatch();
     if (!open->keyStores.empty()) recordKeyStores(false);
     if (open->renderPass.open) endOpenRenderPass(PassBreak::NewBatch);
@@ -5033,11 +5044,6 @@ void Recorder::Submit() {
         // it) fails UnchangedSince at the presenter's check (VulkanDevice RetirePresents).
         for (const auto& [begin, end] : notedReads(*open)) open->readGeneration = std::max(open->readGeneration, GuestMemory::CollectWrites(begin, end - begin));
     }
-    if (timeline != VK_NULL_HANDLE && !progressWatcher) {
-        progressWatcher = std::make_unique<ProgressWatcher>(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"),
-                                                            context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR"), deviceLost);
-    }
-    noteLoss(DestroyDeferredAtIdle(context));
     const std::uint64_t completedThrough = CompletedThrough();
     inFlight.emplace_back();
     auto batch = std::move(open);
