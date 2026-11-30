@@ -3571,6 +3571,7 @@ constexpr std::size_t NET_RESOLVER_CONNECTION_SIZE = 0x1E0;
 struct ResolverConnectionState {
     std::int32_t socketType{};
     std::atomic<bool> aborted{false};
+    bool destroyed{false};
     std::mutex mutex;
     std::condition_variable cv;
     std::int32_t activeSocket{-1};
@@ -3655,7 +3656,11 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
         hostStr.push_back(ch);
     }
     if (hostStr.empty()) return fail(NET_EINVAL);
-    state->aborted.store(false);
+    {
+        std::lock_guard lk(state->mutex);
+        if (state->destroyed) return fail(NET_EBADF);
+        state->aborted.store(false);
+    }
     initialize_sockets();
     struct ResolveResult {
         std::mutex mutex;
@@ -3810,9 +3815,11 @@ int APS5_VABI sceNetResolverConnectDestroy(NetResolverConnection* connection) {
         std::int32_t activeSock = -1;
         {
             std::lock_guard lk(state->mutex);
+            state->destroyed = true;
             state->aborted.store(true);
             activeSock = std::exchange(state->activeSocket, -1);
         }
+        state->cv.notify_all();
         if (activeSock >= 0) sceNetSocketClose(activeSock);
     }
     return 0;
