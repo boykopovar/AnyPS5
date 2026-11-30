@@ -3454,6 +3454,53 @@ static void CheckFixedReservationWaitsForTheRunPinnedDuringTheRangeWait() {
 #endif
 }
 
+#ifdef _WIN32
+static bool MoveThePinToTheFirstSpanThenHoldTheSecond(std::uintptr_t, std::size_t) {
+    auto& state = *neighbourPin;
+    const int round = state.rounds++;
+    if (round < 2) state.held = LeaseRangeAt(round == 0 ? state.source : state.neighbour);
+    return false;
+}
+#endif
+
+static void CheckMprotectWhosePinWaitFailsChangesNoSpan() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    void* range = nullptr;
+    Require(sceKernelReserveVirtualRange(&range, page * 3, 0, 0) == 0);
+    auto* first = static_cast<unsigned char*>(range);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), page * 3) == 0);
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &phys) == 0);
+    void* mapped = first;
+    Require(sceKernelMapDirectMemory(&mapped, page, 3, 0x10, phys, 0) == 0 && mapped == first);
+    mapped = first + page * 2;
+    Require(sceKernelMapDirectMemory(&mapped, page, 3, 0x10, phys + page, 0) == 0 && mapped == first + page * 2);
+    NeighbourPin state;
+    state.source = reinterpret_cast<std::uintptr_t>(first);
+    state.neighbour = reinterpret_cast<std::uintptr_t>(first + page * 2);
+    state.held = LeaseRangeAt(state.neighbour);
+    Require(!state.held.empty());
+    neighbourPin = &state;
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&MoveThePinToTheFirstSpanThenHoldTheSecond);
+    bool failed = false;
+    try {
+        sceKernelMprotect(first, page * 3, 1);
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    neighbourPin = nullptr;
+    state.held.clear();
+    Require(failed);
+    Require(state.rounds > 2);
+    VirtualQueryInfo info{};
+    Require(sceKernelVirtualQuery(first, 0, &info, sizeof(info)) == 0 && info.protection == 3);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), page * 3) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
+#endif
+}
+
 static void CheckBreakingAResidentRunKeepsConcurrentAccesses() {
 #ifdef _WIN32
     constexpr std::size_t page = 0x4000;
@@ -5723,6 +5770,7 @@ int main(int argc, char** argv) {
     CheckNoOverwriteConflictRefusesWithoutWaitingForAliases();
     CheckMunmapWaitsForTheRunPinnedDuringTheRangeWait();
     CheckFixedReservationWaitsForTheRunPinnedDuringTheRangeWait();
+    CheckMprotectWhosePinWaitFailsChangesNoSpan();
     CheckBreakingAResidentRunKeepsConcurrentAccesses();
     CheckRemappedDirectMemoryIsChargedOnce();
     CheckFixedRemapReprotectsHost();
