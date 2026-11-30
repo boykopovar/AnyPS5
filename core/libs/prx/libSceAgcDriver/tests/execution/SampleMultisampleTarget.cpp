@@ -1822,7 +1822,7 @@ void UniformInitialRefusals(AgcDriver::VulkanDevice& device) {
     Require(replacement.original == replacement.current, "a uniform format replacement changed the published samples or padding");
     Require(std::equal(replacement.original.begin(), replacement.original.end(), reinterpret_cast<const std::byte*>(block.data)), "the uniform format replacement imported different guest bytes");
     Block depthMemory(4u * BlockBytes, true), htile(BlockBytes, true);
-    DepthTarget depth{depthMemory.Address(), 0u, {Side, Side}, VK_FORMAT_D32_SFLOAT, 0.0f, 0u, htile.Address(), false, Samples};
+    DepthTarget depth{depthMemory.Address(), 0u, {Side, Side}, VK_FORMAT_D16_UNORM, 0.0f, 0u, htile.Address(), false, Samples};
     depth.depthSwizzle = 24u;
     depth.iterate256 = depth.htilePipeAligned = depth.htileDepthOnly = true;
     {
