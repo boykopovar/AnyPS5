@@ -1296,6 +1296,23 @@ int RunPart(const char* self, const char* part) {
 
 }
 
+void DeviceTeardown(std::unique_ptr<AgcDriver::VulkanDevice>& device, bool lost) {
+    const std::string what = lost ? "a device teardown whose idle found the device lost" : "a device teardown";
+    unsigned completions = 0;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        auto* recorder = device->graphicsContext().recorder;
+        Require(recorder != nullptr, what + ": the device has no recorder");
+        recorder->NotePendingWrite(HeldWrite, 256);
+        recorder->OnComplete([&completions] { ++completions; });
+    }
+    if (lost) AgcDriver::VulkanDevice::LoseDeviceAtTeardownForTest();
+    device.reset();
+    const unsigned expected = lost ? 0u : 1u;
+    if (completions != expected) Fail(what + ": the open batch's completion ran " + std::to_string(completions) + " times, not " + std::to_string(expected));
+    std::printf("%s: the open batch's completion ran %u times\n", what.c_str(), completions);
+}
+
 int main(int argc, char** argv) {
     try {
         const std::string part = argc > 1 ? argv[1] : "submit";
@@ -1305,7 +1322,8 @@ int main(int argc, char** argv) {
             std::printf("skipped: the device has no timeline semaphores to hold a batch on the GPU\n");
             return VulkanTestSkipped;
         }
-        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        std::unique_lock lock(AgcDriver::GuestMemory::GpuMutex(), std::defer_lock);
+        if (part != "device_teardown" && part != "device_teardown_lost") lock.lock();
         const auto context = device->graphicsContext();
         bool ran = false;
         SetBatchFences(false);
@@ -1371,6 +1389,10 @@ int main(int argc, char** argv) {
         if (part == "teardown_waiter") {
             ran = true;
             Timed("teardown, timeline waiter", [&] { TeardownAfterFailedSync(context, probed, true, false); });
+        }
+        if (part == "device_teardown" || part == "device_teardown_lost") {
+            ran = true;
+            DeviceTeardown(device, part == "device_teardown_lost");
         }
         if (part == "teardown_fails") {
             ran = true;
