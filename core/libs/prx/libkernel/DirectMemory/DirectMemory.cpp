@@ -1049,14 +1049,20 @@ bool ReplacesFixedOverlap(const GuestAllocations::Mutation& mutation, void* addr
     return addr != nullptr && (flags & GuestMapFixedFlag) != 0 && (flags & GuestMapNoOverwrite) == 0 && mutation.Overlaps(addr, len);
 }
 
+bool WaitForTargetPins(GuestAllocations::Mutation& mutation, void* addr, size_t len, std::chrono::steady_clock::time_point deadline) {
+    const bool waited = RequireResidentUnpinned(mutation, reinterpret_cast<std::uintptr_t>(addr), len, deadline);
+    return mutation.RequireUnpinned(addr, len, deadline) || waited;
+}
+
+void RequireTargetUnpinned(GuestAllocations::Mutation& mutation, void* addr, size_t len) {
+    const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
+    for (bool waited = true; waited;) waited = WaitForTargetPins(mutation, addr, len, deadline);
+}
+
 void RequireMapUnpinned(GuestAllocations::Mutation& mutation, void* addr, size_t len, int flags, int64_t physStart) {
     const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
     for (bool waited = true; waited;) {
-        waited = false;
-        if (ReplacesFixedOverlap(mutation, addr, len, flags)) {
-            waited = RequireResidentUnpinned(mutation, reinterpret_cast<std::uintptr_t>(addr), len, deadline);
-            waited |= mutation.RequireUnpinned(addr, len, deadline);
-        }
+        waited = ReplacesFixedOverlap(mutation, addr, len, flags) && WaitForTargetPins(mutation, addr, len, deadline);
         if (physStart >= 0) waited |= RequireAliasesUnpinned(mutation, static_cast<std::uint64_t>(physStart), len, deadline);
     }
 }
@@ -1341,7 +1347,7 @@ bool Reserved(const void* addr, size_t len) {
 }
 
 void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len) {
-    RequireResidentUnpinned(mutation, reinterpret_cast<std::uintptr_t>(addr), len, GuestAllocations::GuestAllocationsPinDeadline_nid_postfix());
+    RequireTargetUnpinned(mutation, addr, len);
     mutation.Unmap(addr, len, [&](const void* piece, std::size_t pieceBytes, const void* allocation, bool last) {
         auto* pieceAddress = const_cast<void*>(piece);
         std::lock_guard lock(g_directLock);
@@ -1917,8 +1923,7 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
             }
         }
         if (!RegisteredPiecesReleasable(mutation, *addr, len)) mutation.RequireAvailable(*addr, len);
-        RequireResidentUnpinned(mutation, reinterpret_cast<std::uintptr_t>(*addr), len, GuestAllocations::GuestAllocationsPinDeadline_nid_postfix());
-        mutation.RequireUnpinned(*addr, len);
+        RequireTargetUnpinned(mutation, *addr, len);
         if (ArenaUsedOutsideRegistered(mutation, *addr, len)) return SCE_KERNEL_ERROR_ENOMEM;
         try {
             ValidateRange(*addr, len, ValidateAlignment(alignment));
