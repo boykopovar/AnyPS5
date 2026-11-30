@@ -2251,6 +2251,10 @@ PendingWrites& Pending() {
     return pending;
 }
 
+void LeaveFlushing(PendingWrites& pending, const StorageTexture* texture) {
+    if (const auto it = std::find(pending.flushing.begin(), pending.flushing.end(), texture); it != pending.flushing.end()) pending.flushing.erase(it);
+}
+
 void PublishFlushingChange(PendingWrites& pending) {
     pending.textures.FlushingChanged();
     ++pending.flushingChanges;
@@ -5626,8 +5630,14 @@ void StorageTexture::Flush(const char* reason) {
         std::lock_guard lock(live.mutex);
         released = true;
     }
+    auto& pending = Pending();
     {
-        auto& pending = Pending();
+        std::lock_guard lock(pending.mutex);
+        if (!dirty) return;
+    }
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    {
         std::lock_guard lock(pending.mutex);
         if (!dirty) return;
         Grow(pending.flushing, pending.flushing.size() + 1);
@@ -5644,12 +5654,11 @@ void StorageTexture::Flush(const char* reason) {
             auto& pending = Pending();
             std::lock_guard lock(pending.mutex);
             texture->returnSlot();
-            std::erase(pending.flushing, texture);
+            LeaveFlushing(pending, texture);
             PublishFlushingChange(pending);
         }
     } unregister{this};
     if (const auto hook = flushingRangeHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    std::lock_guard gpu(GuestMemory::GpuMutex());
     const auto previous = std::exchange(flushReason, reason);
     writeBack(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     flushReason = previous;
@@ -5814,7 +5823,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             std::lock_guard lock(pending.mutex);
             for (const auto& texture : flush) {
                 texture->returnSlot();
-                std::erase(pending.flushing, texture.get());
+                LeaveFlushing(pending, texture.get());
             }
             PublishFlushingChange(pending);
         }
@@ -5830,8 +5839,9 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         }
         const auto* exempt = Refreshing::Get();
         // Still pending for the adjacency rule of writeBack until each one is stored.
-        Grow(pending.flushing, pending.flushing.size() + pending.textures.size());
         const auto take = [&](StorageTexture* texture) {
+            if (flush.size() == flush.capacity()) flush.reserve(std::max<std::size_t>(8, 2 * flush.capacity()));
+            Grow(pending.flushing, pending.flushing.size() + 1);
             if (auto alive = texture->weak_from_this().lock()) {
                 flush.push_back(std::move(alive));
                 pending.flushing.push_back(texture);
