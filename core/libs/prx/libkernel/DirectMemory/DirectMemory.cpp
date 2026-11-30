@@ -1386,7 +1386,7 @@ std::optional<Placement> PlaceMap(GuestAllocations::Mutation& mutation, void* hi
         placement.address = hint;
         placement.flags = PlaceHintInReservation(&placement.address, len, flags, alignment);
         if (FixedNoOverwriteConflict(mutation, placement.address, len, placement.flags)) return std::nullopt;
-    } while (mutation.RequireUnpinned(FixedMapSpans(mutation, placement.address, len, placement.flags, physStart), deadline));
+    } while (mutation.WaitedForPins(FixedMapSpans(mutation, placement.address, len, placement.flags, physStart), deadline));
     return placement;
 }
 
@@ -1840,7 +1840,7 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
 #endif
         mutation.ForRegistered(pointer, bytes, [&](const void* span, std::size_t spanBytes) { spans.emplace_back(reinterpret_cast<std::uintptr_t>(span), spanBytes); });
         if (requireMappedStart && (spans.empty() || spans.front().first != reinterpret_cast<std::uintptr_t>(pointer))) return SCE_KERNEL_ERROR_EINVAL;
-    } while (mutation.RequireUnpinned(spans, deadline));
+    } while (mutation.WaitedForPins(spans, deadline));
     for (const auto& [spanAddress, spanBytes] : spans) {
         const auto* span = reinterpret_cast<const void*>(spanAddress);
         mutation.Protect(span, spanBytes, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0, [&] {
@@ -1887,7 +1887,7 @@ int DoMunmap(void* addr, size_t len) {
     const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
     do {
         if (!mutation.Overlaps(addr, len)) return 0;
-    } while (mutation.RequireUnpinned(TargetSpans(addr, len), deadline));
+    } while (mutation.WaitedForPins(TargetSpans(addr, len), deadline));
     UnmapRegistered(mutation, addr, len);
     return 0;
 }
@@ -1926,7 +1926,7 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
         const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
         do {
             if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
-        } while (mutation.RequireUnpinned(TargetSpans(*addr, len), deadline));
+        } while (mutation.WaitedForPins(TargetSpans(*addr, len), deadline));
         if (mutation.Covers(*addr, len)) {
             if ((flags & GuestMapNoOverwrite) == 0 && RemapFixedIntoRegistered(mutation, *addr, len, 0, GuestMapFixedFlag)) {
                 RecordProtection(*addr, len, -1);
@@ -2101,29 +2101,6 @@ bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes) {
     return false;
 }
 
-std::optional<DirectMemoryView> FirstPhysicalView(std::uint64_t first, std::uint64_t last) {
-    std::lock_guard lock(g_directLock);
-    auto span = g_physicalSpans.lower_bound(first);
-    if (span != g_physicalSpans.begin() && std::prev(span)->second.end > first) --span;
-    if (span == g_physicalSpans.end() || span->first >= last) return std::nullopt;
-    auto mapping = g_directMappings.find(span->second.bases.front());
-    if (mapping == g_directMappings.end()) throw std::logic_error("a physical span lists a direct mapping that does not exist");
-    const auto clip = [&](const auto& entry, std::uintptr_t& viewStart, std::uintptr_t& viewEnd) {
-        const auto entryLast = entry.second.phys + (entry.second.end - entry.first);
-        viewStart = entry.first + (std::max(first, entry.second.phys) - entry.second.phys);
-        viewEnd = entry.first + (std::min(last, entryLast) - entry.second.phys);
-    };
-    std::uintptr_t viewStart = 0;
-    std::uintptr_t viewEnd = 0;
-    clip(*mapping, viewStart, viewEnd);
-    for (auto next = std::next(mapping); viewEnd == mapping->second.end && next != g_directMappings.end() && next->first == viewEnd; mapping = next++) {
-        if (next->second.phys < first || next->second.phys >= last) break;
-        std::uintptr_t nextStart = 0;
-        clip(*next, nextStart, viewEnd);
-    }
-    return DirectMemoryView{viewStart, viewEnd - viewStart};
-}
-
 void UnmapDirectMemoryRange(int64_t start, size_t len) {
     const auto first = static_cast<std::uint64_t>(start);
     GuestAllocations::Mutation mutation;
@@ -2137,12 +2114,12 @@ void UnmapDirectMemoryRange(int64_t start, size_t len) {
             const auto target = TargetSpans(reinterpret_cast<const void*>(address), bytes);
             spans.insert(spans.end(), target.begin(), target.end());
         }
-    } while (mutation.RequireUnpinned(spans, deadline));
+    } while (mutation.WaitedForPins(spans, deadline));
     for (const auto& [address, bytes] : views) {
         Trace("unmap released view %p+0x%zx", reinterpret_cast<void*>(address), bytes);
         UnmapRegistered(mutation, reinterpret_cast<void*>(address), bytes);
     }
-    if (FirstPhysicalView(first, first + len)) throw std::runtime_error("released direct memory view survived its unmap");
+    if (!PhysicalViews(first, len).empty()) throw std::runtime_error("released direct memory view survived its unmap");
 }
 
 void DirectMemoryPauseBeforeRetypeForTest(void (*pause)()) {

@@ -31,11 +31,6 @@ bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uint
 bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes);
 void ForgetDirectMemory(int64_t start, size_t len);
 
-struct DirectMemoryView {
-    std::uintptr_t address;
-    std::size_t bytes;
-};
-
 void UnmapDirectMemoryRange(int64_t start, size_t len);
 bool DirectMemoryReleaseClaimed(std::uint64_t first, std::uint64_t last, std::uint64_t* claimEnd);
 bool DirectMemoryTryAddReleaseClaim(std::uint64_t first, std::uint64_t last);

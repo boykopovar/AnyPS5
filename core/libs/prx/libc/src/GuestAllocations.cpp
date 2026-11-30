@@ -168,7 +168,7 @@ struct MutationState {
     std::vector<std::pair<std::uintptr_t, std::size_t>> changed;
     std::vector<std::pair<std::uintptr_t, std::size_t>> gpuMapped;
     std::vector<std::pair<std::uintptr_t, std::size_t>> unpinned;
-    std::size_t verifiedFrom = 0;
+    int syncedRounds = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> replaced;
     bool untracked = false;
 };
@@ -544,11 +544,11 @@ std::chrono::steady_clock::time_point GuestAllocationsPinDeadline_nid_postfix() 
 void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* pointer, std::size_t bytes) {
     const std::pair<std::uintptr_t, std::size_t> span{reinterpret_cast<std::uintptr_t>(pointer), bytes};
     const auto deadline = GuestAllocationsPinDeadline_nid_postfix();
-    while (GuestAllocationsRequireUnpinnedSpans_nid_postfix(mutation, &span, 1, deadline)) {
+    while (GuestAllocationsWaitedForPins_nid_postfix(mutation, &span, 1, deadline)) {
     }
 }
 
-bool GuestAllocationsRequireUnpinnedSpans_nid_postfix(void* mutation, const std::pair<std::uintptr_t, std::size_t>* requested, std::size_t requestedCount, std::chrono::steady_clock::time_point deadline) {
+bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<std::uintptr_t, std::size_t>* requested, std::size_t requestedCount, std::chrono::steady_clock::time_point deadline) {
     std::vector<std::pair<std::uintptr_t, std::size_t>> spans(requested, requested + requestedCount);
     for (const auto& [address, bytes] : spans) require(bytes <= std::numeric_limits<std::uint64_t>::max() - address, "guest allocation range overflow");
     std::sort(spans.begin(), spans.end());
@@ -570,94 +570,66 @@ bool GuestAllocationsRequireUnpinnedSpans_nid_postfix(void* mutation, const std:
     // GPU work leases allocations (a lease copies the shared_ptr) until the work completed, so wait
     // for it rather than failing the guest. The wait releases the registry lock: the driver's waiter
     // finishes that work under the device lock, under which the driver's workers acquire leases from
-    // this registry, so waiting with the lock held would deadlock them. The scan restarts after the
-    // lock is retaken, since another mutation may have run meanwhile. Without a waiter the lease is
+    // this registry, so waiting with the lock held would deadlock them. After the lock is retaken the
+    // caller plans again, since another mutation may have run meanwhile. Without a waiter the lease is
     // dropped by another thread (a synchronous draw or dispatch), so yielding suffices. A waiter
     auto* state = static_cast<MutationState*>(mutation);
-    const auto verified = [&](std::uintptr_t address, std::size_t bytes) {
-        if (state == nullptr || !state->lock.owns_lock() || bytes == 0) return false;
-        return std::any_of(state->unpinned.begin() + static_cast<std::ptrdiff_t>(state->verifiedFrom), state->unpinned.end(), [&](const auto& clean) { return clean.first <= address && address + bytes <= clean.first + clean.second; });
-    };
-    if (std::all_of(spans.begin(), spans.end(), [&](const auto& span) { return verified(span.first, span.second); })) return false;
-    const auto pinnedSpan = [&]() -> const std::pair<std::uintptr_t, std::size_t>* {
-        for (const auto& span : spans) {
-            const auto [address, bytes] = span;
-            const auto end = address + bytes;
-            auto it = ranges.upper_bound(address);
-            if (it != ranges.begin()) --it;
-            for (; it != ranges.end(); ++it) {
-                const auto& [base, range] = *it;
-                if (base >= end && base != address) break;
-                if (((address < base + range->bytes && base < end) || base == address) && range.use_count() != 1) return &span;
+    registry().readableLease.reset();
+    registry().allLease.reset();
+    const auto pinned = std::find_if(spans.begin(), spans.end(), [&](const auto& span) {
+        const auto [address, bytes] = span;
+        const auto end = address + bytes;
+        auto it = ranges.upper_bound(address);
+        if (it != ranges.begin()) --it;
+        for (; it != ranges.end(); ++it) {
+            const auto& [base, range] = *it;
+            if (base >= end && base != address) break;
+            if (((address < base + range->bytes && base < end) || base == address) && range.use_count() != 1) return true;
+        }
+        return false;
+    });
+    if (pinned == spans.end()) {
+        if (state != nullptr) {
+            for (const auto& span : spans) {
+                if (span.second != 0) state->unpinned.push_back(span);
             }
         }
-        return nullptr;
-    };
-    bool waited = false;
-    int syncedRounds = 0;
-    bool marked = false;
+        return false;
+    }
+    const auto [address, bytes] = *pinned;
+    if (std::chrono::steady_clock::now() >= deadline) PinnedFailure(address, bytes, ("waited " + std::to_string(pinWait().count()) + " ms for the lease (APS5_PIN_WAIT_MS)").c_str());
+    if (state == nullptr || !state->lock.owns_lock()) {
+        std::this_thread::yield();
+        return true;
+    }
+    auto& retiring = registry().retiring;
+    retiring.reserve(retiring.size() + spans.size());
+    for (const auto& [spanAddress, spanBytes] : spans) retiring.emplace_back(spanAddress, spanAddress + spanBytes);
+    retiringRanges.fetch_add(spans.size(), std::memory_order_release);
     const auto unmark = [&] {
-        if (!marked) return;
-        if (!state->lock.owns_lock()) state->lock.lock();
-        auto& retiring = registry().retiring;
-        for (const auto& [address, bytes] : spans) retiring.erase(std::find(retiring.begin(), retiring.end(), std::pair<std::uintptr_t, std::uintptr_t>{address, address + bytes}));
+        for (const auto& [spanAddress, spanBytes] : spans) retiring.erase(std::find(retiring.begin(), retiring.end(), std::pair<std::uintptr_t, std::uintptr_t>{spanAddress, spanAddress + spanBytes}));
         retiringRanges.fetch_sub(spans.size(), std::memory_order_release);
         registry().readableLease.reset();
         registry().allLease.reset();
-        marked = false;
     };
-    struct Unmark {
-        const decltype(unmark)& release;
-        ~Unmark() { release(); }
-    } unmarkOnExit{unmark};
-    for (;;) {
-        registry().readableLease.reset();
-        registry().allLease.reset();
-        const auto* pinned = pinnedSpan();
-        if (pinned == nullptr) {
-            unmark();
-            if (waited) return true;
-            if (state != nullptr) {
-                for (const auto& span : spans) {
-                    if (span.second != 0) state->unpinned.push_back(span);
-                }
-            }
-            return false;
-        }
-        waited = true;
-        if (!marked && state != nullptr && state->lock.owns_lock()) {
-            auto& retiring = registry().retiring;
-            retiring.reserve(retiring.size() + spans.size());
-            for (const auto& [address, bytes] : spans) retiring.emplace_back(address, address + bytes);
-            retiringRanges.fetch_add(spans.size(), std::memory_order_release);
-            marked = true;
-        }
-        const auto [address, bytes] = *pinned;
-        if (std::chrono::steady_clock::now() >= deadline) PinnedFailure(address, bytes, ("waited " + std::to_string(pinWait().count()) + " ms for the lease (APS5_PIN_WAIT_MS)").c_str());
-        const auto waiter = pinWaiter.load(std::memory_order_acquire);
-        bool progressed = false;
-        if (state != nullptr && state->lock.owns_lock()) {
-            state->lock.unlock();
-            state->verifiedFrom = state->unpinned.size();
-            try {
-                if (waiter != nullptr) progressed = waiter(address, bytes);
-                else std::this_thread::yield();
-            } catch (...) {
-                state->lock.lock();
-                throw;
-            }
-            state->lock.lock();
-        } else {
-            std::this_thread::yield();
-        }
-        if (progressed) {
-            // The lease's work finished, yet the range is pinned again: between the waiter's return
-            // and the re-lock a driver worker took a new lease (every address-based build pins every
-            // registered range). Rare per round, but each round is a GPU wait, so a repeat is reported.
-            if (++syncedRounds == 8) std::fprintf(stderr, "[gpu] leased allocation 0x%llx+0x%llx still pinned after %d recorder syncs\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), syncedRounds);
-            continue;
-        }
+    const auto waiter = pinWaiter.load(std::memory_order_acquire);
+    bool progressed = false;
+    state->lock.unlock();
+    try {
+        if (waiter != nullptr) progressed = waiter(address, bytes);
+        else std::this_thread::yield();
+    } catch (...) {
+        state->lock.lock();
+        unmark();
+        throw;
     }
+    state->lock.lock();
+    unmark();
+    // The lease's work finished, yet the range is pinned again: between the waiter's return
+    // and the re-lock a driver worker took a new lease (every address-based build pins every
+    // registered range). Rare per round, but each round is a GPU wait, so a repeat is reported.
+    if (progressed && ++state->syncedRounds == 8) std::fprintf(stderr, "[gpu] leased allocation 0x%llx+0x%llx still pinned after %d recorder syncs\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), state->syncedRounds);
+    return true;
 }
 
 decltype(registry().ranges)::iterator firstRangeTouching(std::uintptr_t address) {
