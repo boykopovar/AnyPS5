@@ -62,6 +62,24 @@ std::uint64_t freshBacking() {
     return ++registry().backingSerials;
 }
 
+void mergeSpans(std::vector<std::pair<std::uintptr_t, std::size_t>>& spans) {
+    std::sort(spans.begin(), spans.end());
+    std::size_t count = 0;
+    for (std::size_t index = 0; index < spans.size(); ++index) {
+        const auto [address, bytes] = spans[index];
+        if (count != 0) {
+            auto& last = spans[count - 1];
+            const auto lastEnd = last.first + last.second;
+            if (address < lastEnd || (address == lastEnd && bytes != 0)) {
+                last.second = std::max(lastEnd, address + bytes) - last.first;
+                continue;
+            }
+        }
+        spans[count++] = {address, bytes};
+    }
+    spans.resize(count);
+}
+
 void renewBacking(std::uintptr_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& extents) {
     auto& ranges = registry().ranges;
     auto it = ranges.upper_bound(address);
@@ -245,14 +263,8 @@ void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
     registry().readableLease.reset();
     registry().allLease.reset();
     try {
-        auto& unpinned = state->unpinned;
-        std::sort(unpinned.begin(), unpinned.end());
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> merged;
-        for (const auto& [address, bytes] : unpinned) {
-            if (!merged.empty() && address <= merged.back().second) merged.back().second = std::max(merged.back().second, address + bytes);
-            else merged.emplace_back(address, address + bytes);
-        }
-        for (const auto& [begin, end] : merged) renewBacking(begin, end - begin, spans);
+        mergeSpans(state->unpinned);
+        for (const auto& [address, bytes] : state->unpinned) renewBacking(address, bytes, spans);
         for (const auto& [address, bytes] : state->changed) spans.emplace_back(address, address + bytes);
     } catch (...) {
         complete = false;
@@ -544,34 +556,24 @@ std::chrono::steady_clock::time_point GuestAllocationsPinDeadline_nid_postfix() 
 void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* pointer, std::size_t bytes) {
     const std::pair<std::uintptr_t, std::size_t> span{reinterpret_cast<std::uintptr_t>(pointer), bytes};
     const auto deadline = GuestAllocationsPinDeadline_nid_postfix();
-    while (GuestAllocationsWaitedForPins_nid_postfix(mutation, &span, 1, deadline)) {
-    }
+    while (GuestAllocationsWaitedForPins_nid_postfix(mutation, &span, 1, deadline)) continue;
 }
 
 bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<std::uintptr_t, std::size_t>* requested, std::size_t requestedCount, std::chrono::steady_clock::time_point deadline) {
-    std::vector<std::pair<std::uintptr_t, std::size_t>> spans(requested, requested + requestedCount);
-    for (const auto& [address, bytes] : spans) require(bytes <= std::numeric_limits<std::uint64_t>::max() - address, "guest allocation range overflow");
-    std::sort(spans.begin(), spans.end());
-    std::size_t count = 0;
-    for (std::size_t index = 0; index < spans.size(); ++index) {
-        const auto [address, bytes] = spans[index];
-        if (count != 0) {
-            auto& last = spans[count - 1];
-            const auto lastEnd = last.first + last.second;
-            if (address < lastEnd || (address == lastEnd && bytes != 0)) {
-                last.second = std::max(lastEnd, address + bytes) - last.first;
-                continue;
-            }
-        }
-        spans[count++] = {address, bytes};
+    for (std::size_t index = 0; index < requestedCount; ++index) require(requested[index].second <= std::numeric_limits<std::uint64_t>::max() - requested[index].first, "guest allocation range overflow");
+    std::vector<std::pair<std::uintptr_t, std::size_t>> merged;
+    std::span<const std::pair<std::uintptr_t, std::size_t>> spans{requested, requestedCount};
+    if (requestedCount > 1) {
+        merged.assign(requested, requested + requestedCount);
+        mergeSpans(merged);
+        spans = merged;
     }
-    spans.resize(count);
     auto& ranges = registry().ranges;
     // GPU work leases allocations (a lease copies the shared_ptr) until the work completed, so wait
     // for it rather than failing the guest. The wait releases the registry lock: the driver's waiter
     // finishes that work under the device lock, under which the driver's workers acquire leases from
-    // this registry, so waiting with the lock held would deadlock them. After the lock is retaken the
-    // caller plans again, since another mutation may have run meanwhile. Without a waiter the lease is
+    // this registry, so waiting with the lock held would deadlock them. The scan restarts after the
+    // lock is retaken, since another mutation may have run meanwhile. Without a waiter the lease is
     // dropped by another thread (a synchronous draw or dispatch), so yielding suffices. A waiter
     auto* state = static_cast<MutationState*>(mutation);
     registry().readableLease.reset();
@@ -625,9 +627,6 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
     }
     state->lock.lock();
     unmark();
-    // The lease's work finished, yet the range is pinned again: between the waiter's return
-    // and the re-lock a driver worker took a new lease (every address-based build pins every
-    // registered range). Rare per round, but each round is a GPU wait, so a repeat is reported.
     if (progressed && ++state->syncedRounds == 8) std::fprintf(stderr, "[gpu] leased allocation 0x%llx+0x%llx still pinned after %d recorder syncs\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), state->syncedRounds);
     return true;
 }
