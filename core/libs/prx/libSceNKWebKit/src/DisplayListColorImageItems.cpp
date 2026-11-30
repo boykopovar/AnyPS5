@@ -26,7 +26,7 @@
 
 #include "prx/libSceNKWebKit/include/DisplayListColorImageItemExports.hpp"
 #include "prx/libSceNKWebKit/include/DisplayListItemExports.hpp"
-#include "prx/libc/include/Api.hpp"
+#include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
@@ -83,7 +83,7 @@ void ReleaseColor(Color& color) {
     if (!IsExtended(color)) return;
     ExtendedColor* extended = Extended(color);
     if (extended->refCount == 1) {
-        _ZdlPv_nid_postfix(extended);
+        _ZN3WTF8fastFreeEPv(extended);
         return;
     }
     --extended->refCount;

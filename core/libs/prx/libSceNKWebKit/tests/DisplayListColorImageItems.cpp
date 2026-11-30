@@ -327,12 +327,12 @@ struct Adapter {
     ExtendedColor* extended = nullptr;
     Image image{ImageVtable, 1};
     Adapter() {
-        extended = static_cast<ExtendedColor*>(_Znwm_nid_postfix(sizeof(ExtendedColor)));
+        extended = static_cast<ExtendedColor*>(_ZN3WTF10fastMallocEm(sizeof(ExtendedColor)));
         std::memset(extended, 0, sizeof(ExtendedColor));
         extended->refCount = 1;
     }
     ~Adapter() {
-        _ZdlPv_nid_postfix(extended);
+        _ZN3WTF8fastFreeEPv(extended);
     }
     Color MakeColor(const DisplayListDriver::ColorArg& arg) {
         if (arg.kind == 2) return {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(extended))};
@@ -551,7 +551,8 @@ void TestEveryKind() {
         DisplayListDriver::Random random{static_cast<std::uint32_t>(info.kind + 1)};
         DisplayListDriver::Reader reader{random};
         const int before = guestAllocations;
-        void* storage = _Znwm_nid_postfix(static_cast<std::size_t>(info.size));
+        void* storage = _ZN3WTF10fastMallocEm(static_cast<std::size_t>(info.size));
+        Require(_ZN3WTF14fastMallocSizeEPKv(storage) == static_cast<std::size_t>(info.size));
         adapter.Construct(info.kind, reader, storage, true);
         const Item& item = *static_cast<Item*>(storage);
         Require(item.refCount == 1);
@@ -562,7 +563,7 @@ void TestEveryKind() {
         } else {
             VtableOf(storage).completeDestructor(storage);
             Require(item.vptr == itemTable);
-            _ZdlPv_nid_postfix(storage);
+            _ZN3WTF8fastFreeEPv(storage);
         }
         Require(guestAllocations == before);
     }
@@ -572,7 +573,7 @@ void TestLastReferences() {
     const int before = guestAllocations;
     alignas(16) unsigned char storage[sizeof(DrawImage)];
     auto* colorItem = reinterpret_cast<FillRectWithColor*>(storage);
-    auto* extended = static_cast<ExtendedColor*>(_Znwm_nid_postfix(sizeof(ExtendedColor)));
+    auto* extended = static_cast<ExtendedColor*>(_ZN3WTF10fastMallocEm(sizeof(ExtendedColor)));
     std::memset(extended, 0, sizeof(ExtendedColor));
     extended->refCount = 1;
     Color color{static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(extended))};
