@@ -590,11 +590,12 @@ void verifyEntryRoundTrip() {
     otherKey.back() ^= std::byte{1};
     require(ShaderDiskCache::DecodeEntry(file, otherKey, decoded) == ShaderDiskCache::LoadStatus::KeyMismatch, "an entry for another key loads");
     const auto previousVersion = ShaderDiskCache::EncodeEntryAt(key, variant, ShaderDiskCache::FrontVersion(), ShaderDiskCache::FormatVersion - 1u);
-    require(ShaderDiskCache::DecodeEntry(previousVersion, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an entry with the previous format version loads");
+    CompiledVariant offered;
+    require(ShaderDiskCache::DecodeEntry(previousVersion, key, offered) == ShaderDiskCache::LoadStatus::Stale && offered.artifact.spirv == variant.artifact.spirv, "an entry with the previous format version does not offer its final SPIR-V");
     const auto priorStencilVersion = ShaderDiskCache::EncodeEntryAt(key, variant, ShaderDiskCache::FrontVersion(), 32u);
-    require(ShaderDiskCache::DecodeEntry(priorStencilVersion, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an artifact with the prior stencil format loads");
+    require(ShaderDiskCache::DecodeEntry(priorStencilVersion, key, offered) == ShaderDiskCache::LoadStatus::Stale && offered.artifact.spirv == variant.artifact.spirv, "an artifact with the prior stencil format does not offer its final SPIR-V");
     const auto upstreamVersion = ShaderDiskCache::EncodeEntryAt(key, variant, ShaderDiskCache::FrontVersion(), 33u);
-    require(ShaderDiskCache::DecodeEntry(upstreamVersion, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "a stencil artifact with the upstream resource plan format loads");
+    require(ShaderDiskCache::DecodeEntry(upstreamVersion, key, offered) == ShaderDiskCache::LoadStatus::Stale && offered.artifact.spirv == variant.artifact.spirv, "a stencil artifact with the upstream resource plan format does not offer its final SPIR-V");
     auto incompatible = variant;
     incompatible.artifact.runtimeAbiVersion = RuntimeAbi::Version + 1u;
     const auto incompatibleFile = ShaderDiskCache::EncodeEntry(key, incompatible);
@@ -2466,7 +2467,7 @@ void verifyPlanEntryDamage(const std::vector<std::byte>& key, const IrResourcePl
     require(ShaderDiskCache::DecodePlanEntry(file, otherKey, decoded) == ShaderDiskCache::LoadStatus::KeyMismatch, what + ": a plan entry for another key loads");
     auto previousFormat = file;
     restampHeaderField(previousFormat, key, HeaderFormatOffset, static_cast<std::uint32_t>(ShaderDiskCache::FormatVersion - 1u));
-    require(ShaderDiskCache::DecodePlanEntry(previousFormat, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, what + ": a plan entry of the previous format loads");
+    require(ShaderDiskCache::DecodePlanEntry(previousFormat, key, decoded) == ShaderDiskCache::LoadStatus::Stale, what + ": a plan entry of the previous format is not a miss");
     auto otherSource = file;
     restampHeaderField(otherSource, key, HeaderSourceVersionOffset, ShaderDiskCache::SourceVersion() ^ 1u);
     require(ShaderDiskCache::DecodePlanEntry(otherSource, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, what + ": a plan entry of another source version loads");
@@ -3103,6 +3104,18 @@ void verifyPlanAcrossProcesses(const std::filesystem::path& self) {
     run("--load-plan-switch");
 }
 
+void restampFormat(std::vector<std::byte>& file, std::span<const std::byte> key, std::uint32_t format) {
+    std::memcpy(file.data() + HeaderFormatOffset, &format, sizeof(format));
+    resealHeader(file, key);
+}
+
+void scramblePayload(std::vector<std::byte>& file, std::span<const std::byte> key) {
+    std::uint64_t fixedBytes = 0;
+    std::memcpy(&fixedBytes, file.data() + HeaderFixedBytesOffset, sizeof(fixedBytes));
+    const auto payload = (entryFixedOffset(key.size()) + static_cast<std::size_t>(fixedBytes) + 7u) / 8u * 8u;
+    for (auto index = payload; index < file.size(); ++index) file[index] = static_cast<std::byte>(index * 37u + 11u);
+}
+
 void restampFrontVersion(std::vector<std::byte>& file, std::span<const std::byte> key, std::uint64_t frontVersion) {
     require(file.size() >= HeaderBytes + key.size(), "the entry is shorter than its header and key");
     std::memcpy(file.data() + HeaderFrontVersionOffset, &frontVersion, sizeof(frontVersion));
@@ -3161,7 +3174,20 @@ void verifyFrontEndVersions() {
     restampHeaderField(beforeSplit, key, HeaderMagicOffset, static_cast<std::uint32_t>(0x43535041u));
     require(DecodeEntry(beforeSplit, key, stale) == LoadStatus::Rejected, "an entry with the magic of the format before the split is read");
     const auto otherFormat = EncodeEntryAt(key, variant, FrontVersion(), FormatVersion - 1u);
-    require(DecodeEntry(otherFormat, key, stale) == LoadStatus::Rejected, "an entry of another metadata format is read");
+    require(DecodeEntry(otherFormat, key, stale) == LoadStatus::Stale && stale.finalStepInput == variant.finalStepInput && stale.artifact.spirv == variant.artifact.spirv, "an entry of another metadata format does not offer its final SPIR-V and input");
+    auto unreadable = otherFormat;
+    scramblePayload(unreadable, key);
+    require(DecodeEntry(unreadable, key, stale) == LoadStatus::Stale && stale.artifact.spirv == variant.artifact.spirv, "an entry of another metadata format is read past its fixed part");
+    auto otherFormatDamaged = otherFormat;
+    damageFixedWord(otherFormatDamaged, key, false);
+    require(DecodeEntry(otherFormatDamaged, key, stale) == LoadStatus::Rejected, "an entry of another metadata format with a damaged fixed part is offered for reuse");
+    auto otherFormatResealed = otherFormat;
+    damageFixedWord(otherFormatResealed, key, true);
+    require(DecodeEntry(otherFormatResealed, key, stale) == LoadStatus::Rejected, "an entry of another metadata format whose words do not match its seal is offered for reuse");
+    auto formatForged = current;
+    const auto previousFormat = FormatVersion - 1u;
+    std::memcpy(formatForged.data() + HeaderFormatOffset, &previousFormat, sizeof(previousFormat));
+    require(DecodeEntry(formatForged, key, stale) == LoadStatus::Rejected, "an entry whose metadata format was damaged is not rejected");
 
     auto fixture = planFixtures().front();
     fixture.code.insert(fixture.code.begin(), 0xbf800001u);
@@ -3181,6 +3207,11 @@ void verifyFrontEndVersions() {
     const auto beforePlan = Totals();
     require(!LoadPlan(planKey, loadedPlan), "a plan entry from another front end loads");
     require(Totals().planMisses == beforePlan.planMisses + 1 && Totals().planLoadFailures == beforePlan.planLoadFailures, "a plan entry from another front end was not a miss");
+    auto formatPlan = planEntry;
+    restampFormat(formatPlan, planKey, FormatVersion - 1u);
+    require(DecodePlanEntry(formatPlan, planKey, loadedPlan) == LoadStatus::Stale, "a plan entry of another metadata format is not stale");
+    require(WriteFileAtomically(planPath, formatPlan), "cannot write the plan entry of another format");
+    require(!LoadPlan(planKey, loadedPlan) && Totals().planMisses == beforePlan.planMisses + 2 && Totals().planLoadFailures == beforePlan.planLoadFailures, "a plan entry of another metadata format was not a miss");
 
     const std::vector<std::byte> specializedKey{std::byte{0x73}, std::byte{0x70}, std::byte{0x65}, std::byte{0x63}, std::byte{0x7e}};
     const std::vector<std::uint32_t> specializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 3u};
@@ -3205,6 +3236,11 @@ void verifyFrontEndVersions() {
     restampFrontVersion(specializedFile, fullKey, FrontVersion() ^ 0x5au);
     require(WriteFileAtomically(specializedPath, specializedFile), "cannot write the specialized entry with an input hash");
     require(FindSpecialized(specializedKey, loadedWords, storedInput) == LoadStatus::Stale && storedInput == SpirvContentHash{0x77u, 0x88u} && loadedWords == specializedWords, "a stale specialized module does not offer its input hash");
+    auto formatSpecialized = specializedFile;
+    restampFrontVersion(formatSpecialized, fullKey, FrontVersion());
+    restampFormat(formatSpecialized, fullKey, FormatVersion - 1u);
+    require(WriteFileAtomically(specializedPath, formatSpecialized), "cannot write the specialized entry of another format");
+    require(FindSpecialized(specializedKey, loadedWords, storedInput) == LoadStatus::Stale && storedInput == SpirvContentHash{0x77u, 0x88u} && loadedWords == specializedWords, "a specialized module of another metadata format is not offered for reuse");
     damageFixedWord(specializedFile, fullKey, true);
     require(WriteFileAtomically(specializedPath, specializedFile), "cannot write the damaged specialized entry");
     require(FindSpecialized(specializedKey, loadedWords, storedInput) == LoadStatus::Rejected, "a stale specialized module whose words do not match its seal is offered");
@@ -3248,9 +3284,11 @@ CompiledVariant currentComputeEntry() {
     return variant;
 }
 
-void writeOlderComputeEntry(const CompiledVariant& variant) {
+void writeOlderComputeEntry(const CompiledVariant& variant, bool olderFormat = false) {
     const auto key = computeDiskKey();
-    require(WriteFileAtomically(ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key), ShaderDiskCache::EncodeEntry(key, variant, ShaderDiskCache::FrontVersion() ^ 0x5au)), "cannot write the compute entry of an older front end");
+    auto file = olderFormat ? ShaderDiskCache::EncodeEntryAt(key, variant, ShaderDiskCache::FrontVersion(), ShaderDiskCache::FormatVersion - 1u) : ShaderDiskCache::EncodeEntry(key, variant, ShaderDiskCache::FrontVersion() ^ 0x5au);
+    if (olderFormat) scramblePayload(file, key);
+    require(WriteFileAtomically(ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key), file), "cannot write the compute entry of an older front end or format");
 }
 
 SharedSpirv staleComputeWords() {
@@ -3292,8 +3330,8 @@ int runFrontEndProcess(std::string_view mode) {
 
 void verifyFrontEndReuse(const std::filesystem::path& self) {
     const auto original = currentComputeEntry();
-    const auto run = [&](const char* mode, const CompiledVariant& entry, const char* verify) {
-        writeOlderComputeEntry(entry);
+    const auto run = [&](const char* mode, const CompiledVariant& entry, const char* verify, bool olderFormat = false) {
+        writeOlderComputeEntry(entry, olderFormat);
         ScopedEnvironment checks("APS5_VERIFY_SHADER_REUSE", verify != nullptr ? verify : "0");
         require(RunSelf(self, mode) == 0, std::string("the process ") + mode + " failed");
     };
@@ -3306,6 +3344,8 @@ void verifyFrontEndReuse(const std::filesystem::path& self) {
     auto input = original;
     input.finalStepInput.low ^= 1u;
     run("--front-end-rebuild", input, nullptr);
+    run("--front-end-reuse", original, nullptr, true);
+    run("--front-end-rebuild", input, nullptr, true);
     auto corrupt = original;
     auto words = corrupt.artifact.spirv.Copy();
     words.at(2) ^= 0x5a5au;
@@ -3489,6 +3529,17 @@ void verifyEntryRefresh() {
     const auto otherFile = EncodeEntry(key, otherWords, FrontVersion() ^ 0x5au);
     require(WriteFileAtomically(path, otherFile), "cannot write the entry with other words");
     require(Refresh(key, variant) == nullptr && readEntry(path) == otherFile, "a refresh patched an entry whose final SPIR-V is not the reused one");
+
+    auto olderFormat = EncodeEntryAt(key, variant, FrontVersion(), FormatVersion - 1u);
+    scramblePayload(olderFormat, key);
+    require(WriteFileAtomically(path, olderFormat), "cannot write the entry of another metadata format");
+    before = Totals();
+    require(Refresh(key, variant) != nullptr, "an entry of another metadata format was not refreshed in place");
+    after = Totals();
+    file = readEntry(path);
+    require(fixedRegion(file, key.size()) == oldFixed && after.bytesWritten - before.bytesWritten == HeaderBytes + (file.size() - entryFixedOffset(key.size()) - oldFixed.size()), "a refresh across a format change rewrote the final SPIR-V");
+    require(DecodeEntry(file, key, decoded) == LoadStatus::Loaded, "an entry refreshed across a format change is not a plain hit");
+    requireSameVariant(variant, decoded, "refresh across a format change");
 
     const auto current = EncodeEntry(key, changed);
     require(current.size() == older.size(), "the changed metadata is not the same length");
