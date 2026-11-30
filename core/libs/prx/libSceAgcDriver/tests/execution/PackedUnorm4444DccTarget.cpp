@@ -165,8 +165,8 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, const Block& k
 }
 
 void Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTarget color, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, const std::function<void()>& beforeDraw = {}) {
-    const bool merged = color.mergeBlend != 0u;
-    if (merged) color.partialWriteMask = AgcDriver::Graphics::PackedWriteMask(color.componentMapping, 0xfu);
+    if (color.mergeBlend != 0u) color.partialWriteMask = AgcDriver::Graphics::PackedWriteMask(color.componentMapping, 0xfu);
+    const bool merged = color.partialWriteMask != 0u;
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -218,7 +218,7 @@ void Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTarget colo
     fragment.context.pixel = AgcDriver::Graphics::DecodePixelStageInfo(context, AgcDriver::Graphics::ExportMappings(state));
     fragment.context.pixel->targetExportPacking = AgcDriver::Graphics::ExportPackings(state);
     fragment.context.pixel->targetMerges = AgcDriver::Graphics::ExportTargetMerges(state);
-    Require(fragment.context.pixel->targetMerges.size() == (merged ? 1u : 0u) && (!merged || (fragment.context.pixel->targetMerges.front().mask == 0xffffu && fragment.context.pixel->targetMerges.front().blendControl == color.mergeBlend && AgcDriver::Graphics::DecodeTextureResource(fragment.context.pixel->targetMerges.front().descriptor).dccAddress == color.dccAddress)), "the draw's target merge disagrees with its blend or lost the target's DCC keys");
+    Require(fragment.context.pixel->targetMerges.size() == (merged ? 1u : 0u) && (!merged || (fragment.context.pixel->targetMerges.front().mask == color.partialWriteMask && fragment.context.pixel->targetMerges.front().blendControl == color.mergeBlend && AgcDriver::Graphics::DecodeTextureResource(fragment.context.pixel->targetMerges.front().descriptor).dccAddress == color.dccAddress)), "the draw's target merge disagrees with its blend or lost the target's DCC keys");
     const ShaderRecompiler::SrtRuntime runtime{};
     const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
     const auto pixelResult = invocation.Materialize(*invocation.Capture(runtime));
@@ -462,6 +462,37 @@ void NonResidentBlendRefusal(AgcDriver::VulkanDevice& device, Block& block, Bloc
     throw std::runtime_error("a blend into a non-resident DCC 4_4_4_4 unorm target, which merges only into a resident image, was drawn");
 }
 
+std::uint32_t PartialWriteTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::span<const std::pair<std::uint32_t, std::uint32_t>> swaps, std::span<const std::uint32_t> distinctChannels) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
+    std::uint32_t seed = 0x300;
+    std::uint32_t draws = 0;
+    for (const auto& [swap, drawn] : swaps) {
+        for (const auto& item : KeyCases) {
+            const auto before = FillUnderKeys(block, keys, item, swap, ++seed);
+            auto color = DecodeTarget(block, keys, swap);
+            color.partialWriteMask = AgcDriver::Graphics::PackedWriteMask(color.componentMapping, 0x5u);
+            const auto mask = color.partialWriteMask;
+            Draw(device, color, Float32Export, distinctChannels);
+            const std::string what = std::string("a partial write of red and blue into a 4_4_4_4 unorm target with component swap ") + std::to_string(swap) + " under " + item.code + " DCC keys";
+            const auto stored = ReadBack(device, block);
+            for (std::uint32_t y = 0; y < Height; ++y) {
+                for (std::uint32_t x = 0; x < Width; ++x) {
+                    const auto index = layout.Offset(x, y) / 2u;
+                    const bool inside = x < ScissorWidth;
+                    const std::uint32_t expected = inside ? (before[index] & ~mask) | (drawn & mask) : before[index];
+                    if (stored[index] == expected) continue;
+                    char detail[192];
+                    std::snprintf(detail, sizeof(detail), ": pixel (%u, %u) %s the scissor holds 0x%04x, expected 0x%04x (stored before 0x%04x)", x, y, inside ? "inside" : "outside", stored[index], expected, before[index]);
+                    throw std::runtime_error(what + detail);
+                }
+            }
+            RequireUncompressedKeys(keys, what);
+            ++draws;
+        }
+    }
+    return draws;
+}
+
 void RefusalTests(const Block& block, const Block& keys) {
     auto cx = TargetRegisters(block, keys, 2u);
     cx[0x31d] = (1u << 12u) | (1u << 15u);
@@ -517,7 +548,8 @@ int main(int argc, char** argv) {
         constexpr std::array<std::uint32_t, 2> alphaHighBlendSwaps{0u, 1u};
         constexpr std::array<std::uint32_t, 2> alphaLowBlendSwaps{2u, 3u};
         const auto blended = BlendTests(*device, alphaHigh, alphaHighKeys, alphaHighBlendSwaps, blendedChannels, blendedProgram) + BlendTests(*device, alphaLow, alphaLowKeys, alphaLowBlendSwaps, blendedChannels, blendedProgram);
-        std::printf("DCC 4_4_4_4 unorm color target tests passed, with %u blended draws through the pixel-interlock merge (the pending key fill cases are the --pending-key-fill entry)\n", blended);
+        const auto partial = PartialWriteTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels) + PartialWriteTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
+        std::printf("DCC 4_4_4_4 unorm color target tests passed, with %u blended draws and %u partial writes through the pixel-interlock merge (the pending key fill cases are the --pending-key-fill entry)\n", blended, partial);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

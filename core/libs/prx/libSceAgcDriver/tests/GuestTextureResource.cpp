@@ -993,6 +993,30 @@ void RunGuestTextureResourceTests() {
     keyed.dimension = TextureDimension::k2DMsaa;
     keyed.samples = 2u;
     reject([&] { static_cast<void>(EncodeTextureResource(keyed)); }, "single-level multisampled surfaces without metadata");
+    keyed.samples = 1u;
+    keyed.dimension = TextureDimension::k2DArray;
+    keyed.depthOrLastArray = 5u;
+    keyed.baseArray = 2u;
+    keyed.dccAddress = 0xfb6d005600ull;
+    keyed.dccAlphaOnMsb = false;
+    keyed.dccPipeAligned = true;
+    const auto keyedArray = DecodeTextureResource(EncodeTextureResource(keyed));
+    Require(keyedArray.dimension == TextureDimension::k2DArray && keyedArray.depthOrLastArray == 5u && keyedArray.baseArray == 2u && keyedArray.dccAddress == keyed.dccAddress && !keyedArray.dccAlphaOnMsb && keyedArray.dccPipeAligned && keyedArray.baseAddress == keyed.baseAddress, "an encoded 2D array texture descriptor with DCC keys did not decode to the same slices and keys");
+    keyed.dimension = TextureDimension::k2D;
+    keyed.depthOrLastArray = 0u;
+    keyed.baseArray = 0u;
+    keyed.mipCount = 4u;
+    keyed.baseLevel = 2u;
+    keyed.lastLevel = 2u;
+    const auto keyedMip = DecodeTextureResource(EncodeTextureResource(keyed));
+    Require(keyedMip.mipCount == 4u && keyedMip.baseLevel == 2u && keyedMip.lastLevel == 2u && keyedMip.dccAddress == keyed.dccAddress && keyedMip.width == keyed.width && keyedMip.height == keyed.height && keyedMip.baseAddress == keyed.baseAddress, "an encoded texture descriptor of one mip of a chain with DCC keys did not decode to the same levels and keys");
+    keyed.mipCount = 1u;
+    keyed.baseLevel = 0u;
+    keyed.lastLevel = 0u;
+    keyed.dccAddress = 0xfedcba987600ull;
+    Require(DecodeTextureResource(EncodeTextureResource(keyed)).dccAddress == keyed.dccAddress, "an encoded texture descriptor with DCC keys above 2^40 did not decode to the same key address");
+    keyed.dccAddress = 0x1000000000000ull;
+    reject([&] { static_cast<void>(EncodeTextureResource(keyed)); }, "DCC key address has no texture descriptor encoding");
 
     RunRememberedRejectionTests();
 }
