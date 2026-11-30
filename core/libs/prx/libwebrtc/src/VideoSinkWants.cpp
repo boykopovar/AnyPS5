@@ -84,6 +84,21 @@ bool ReadableResolutions(const WebRtcVideoSinkFrameSize* begin, std::size_t coun
     return true;
 }
 
+std::size_t ValidateResolutions(const WebRtcVideoSinkWants& host, bool probeNonNullBegin) {
+    const auto begin = reinterpret_cast<std::uintptr_t>(host.resolutionsBegin);
+    const auto end = reinterpret_cast<std::uintptr_t>(host.resolutionsEnd);
+    const auto capacity = reinterpret_cast<std::uintptr_t>(host.resolutionsCapacity);
+    if (end < begin || capacity < end || (!begin && capacity) ||
+        begin % alignof(WebRtcVideoSinkFrameSize) || (end - begin) % sizeof(WebRtcVideoSinkFrameSize) ||
+        (capacity - begin) % sizeof(WebRtcVideoSinkFrameSize))
+        throw std::invalid_argument("VideoSinkWants requires a valid resolutions vector");
+    const auto count = (end - begin) / sizeof(WebRtcVideoSinkFrameSize);
+    const auto probeCount = count ? count : (probeNonNullBegin && begin ? 1 : 0);
+    if (!ReadableResolutions(host.resolutionsBegin, probeCount))
+        throw std::invalid_argument("VideoSinkWants requires a readable resolutions vector");
+    return count;
+}
+
 }
 
 extern "C" {
@@ -125,17 +140,8 @@ void APS5_VABI _ZN3rtc14VideoSinkWantsC1ERKS0__nid_postfix(WebRtcVideoSinkWants*
             !GuestPtr<const WebRtcVideoSinkWants>(other).CopyIn(hostOther))
             throw std::invalid_argument("VideoSinkWants copy requires valid objects");
     }
-    const auto begin = reinterpret_cast<std::uintptr_t>(hostOther.resolutionsBegin);
-    const auto end = reinterpret_cast<std::uintptr_t>(hostOther.resolutionsEnd);
-    const auto capacity = reinterpret_cast<std::uintptr_t>(hostOther.resolutionsCapacity);
-    if (end < begin || capacity < end || (!begin && capacity) ||
-        begin % alignof(WebRtcVideoSinkFrameSize) || (end - begin) % sizeof(WebRtcVideoSinkFrameSize) ||
-        (capacity - begin) % sizeof(WebRtcVideoSinkFrameSize))
-        throw std::invalid_argument("VideoSinkWants requires a valid resolutions vector");
-    const auto count = (end - begin) / sizeof(WebRtcVideoSinkFrameSize);
-    if (!ReadableResolutions(hostOther.resolutionsBegin, count))
-        throw std::invalid_argument("VideoSinkWants requires a readable resolutions vector");
-    auto* resolutions = count ? static_cast<WebRtcVideoSinkFrameSize*>(_Znwm_nid_postfix(end - begin)) : nullptr;
+    const auto count = ValidateResolutions(hostOther, false);
+    auto* resolutions = count ? static_cast<WebRtcVideoSinkFrameSize*>(_Znwm_nid_postfix(count * sizeof(WebRtcVideoSinkFrameSize))) : nullptr;
     if (count > 0) {
         std::vector<WebRtcVideoSinkFrameSize> scratch(count);
         bool copied = false;
@@ -181,6 +187,7 @@ void APS5_VABI _ZN3rtc14VideoSinkWantsD1Ev_nid_postfix(WebRtcVideoSinkWants* wan
             !GuestPtr<const WebRtcVideoSinkWants>(wants).CopyIn(hostWants))
             throw std::invalid_argument("VideoSinkWants destructor requires a valid object");
     }
+    ValidateResolutions(hostWants, true);
     _ZdlPv_nid_postfix(hostWants.resolutionsBegin);
 }
 
