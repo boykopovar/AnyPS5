@@ -568,6 +568,40 @@ void SubmitAllocationFailures(Mode mode) {
 #endif
 }
 
+void SubmitDrainFailure(Mode mode) {
+    const std::string what = "a submission whose deferred destruction drain failed";
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    unsigned completed = 0;
+    unsigned discarded = 0;
+    auto context = mockContext();
+    context.deviceProc = DeferDestructionToIdle(context.device, mockProc);
+    {
+        const auto recorder = std::make_unique<Recorder>(context, mode != Mode::NoTimeline);
+        SetBatchFences(false);
+        const auto destroyBuffer = context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer");
+        for (std::uintptr_t index = 0; index < 512; ++index) destroyBuffer(context.device, reinterpret_cast<VkBuffer>(mock.next++), nullptr);
+        recorder->NotePendingWrite(Address(0), Length);
+        recorder->OnComplete([&completed] { ++completed; });
+        recorder->OnDiscard([&discarded] { ++discarded; });
+        mock.queueIdleResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+        bool threw = false;
+        try {
+            recorder->Submit();
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        mock.queueIdleResult = VK_SUCCESS;
+        Expect(mode, threw, what + ": the submission did not report the failed drain");
+        Expect(mode, recorder->Recording() && discarded == 0 && recorder->InFlightBatches() == 0, what + ": the batch did not stay open");
+        recorder->Submit();
+        CompleteAll();
+        Expect(mode, recorder->Reap() && recorder->Idle() && completed == 1 && discarded == 0, what + ": the batch submitted after it did not complete once");
+    }
+    DestroyDeferredObjects(context.device);
+    ExpectNoLeaks(mode);
+}
+
 void FailedWait(Mode mode, VkResult result, VkResult idle = VK_SUCCESS) {
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -990,6 +1024,7 @@ int main() {
             LockedSyncThrough(mode);
             SubmitFailure(mode);
             SubmitAllocationFailures(mode);
+            SubmitDrainFailure(mode);
             FailedWait(mode, VK_ERROR_DEVICE_LOST);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY);

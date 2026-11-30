@@ -5027,6 +5027,7 @@ void Recorder::Submit() {
         progressWatcher = std::make_unique<ProgressWatcher>(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"),
                                                             context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR"), deviceLost);
     }
+    noteLoss(DestroyDeferredAtIdle(context));
     const std::uint64_t completedThrough = CompletedThrough();
     inFlight.emplace_back();
     auto batch = std::move(open);
@@ -5082,7 +5083,6 @@ void Recorder::Submit() {
         submission.pSignalSemaphores = &timeline;
     }
     if (hold != VK_NULL_HANDLE || timeline != VK_NULL_HANDLE) submission.pNext = &timelineInfo;
-    noteLoss(DestroyDeferredAtIdle(context));
     const auto submitStart = std::chrono::steady_clock::now();
     batch->submitStarted.store(true, std::memory_order_release);
     const auto result = function(queueSubmit, "vkQueueSubmit")(context.queue, 1, &submission, batch->fence);

@@ -638,6 +638,7 @@ public:
     // and for helpers that must not recycle resources the recorded work still uses.
     static Recorder* Active();
     void NoteDeviceLost() const noexcept { deviceLost.store(true, std::memory_order_relaxed); }
+    bool DeviceLost() const noexcept { return deviceLost.load(std::memory_order_relaxed); }
     bool RenderPassOpen() const;
     std::uint64_t RenderPassGeneration() const { return passGeneration; }
     VkDevice Device() const { return context.device; }
