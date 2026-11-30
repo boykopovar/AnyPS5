@@ -196,6 +196,7 @@ public:
         if (m_foldedWeb) {
             DeadCodeEliminator{}.Eliminate(m_program);
         }
+        SplitSamplerAdjustHandles();
         PlanTableColumns();
         std::unordered_map<const IrBlock*, std::uint32_t> blockIndices;
         for (const IrBlock* block : m_program.BlockOrder()) {
@@ -2267,6 +2268,41 @@ private:
         }
         for (IrValue* inst : candidates) {
             SplitDescriptorPhi(*inst);
+        }
+    }
+
+    void SplitSamplerAdjustHandles() {
+        std::unordered_map<IrValue*, IrValue*> plainHandles;
+        std::vector<IrValue*> adjustedUses;
+        for (const auto& block : m_program.Blocks()) {
+            for (IrValue* inst : block->Instructions()) {
+                if (!ImageOpcodeInfoOf(inst->Opcode()).needsSampler || inst->ArgumentCount() < 2u) continue;
+                const auto index = inst->Flags<MemoryFlags>().index;
+                if (index >= m_program.Resources().memoryInfo.size()) continue;
+                const auto& memory = m_program.Resources().memoryInfo[index];
+                if (memory.kind != ResourceKind::Image || memory.planningOnly) continue;
+                IrValue* handle = inst->Argument(1)->Resolve();
+                if (handle->Opcode() != IrOpcode::GetSamplerResource || handle->ArgumentCount() != 4u) continue;
+                if ((memory.imageSampleFlags & RdnaImageSampleFlagAdjust) != 0u) {
+                    adjustedUses.push_back(inst);
+                } else {
+                    plainHandles.try_emplace(handle, nullptr);
+                }
+            }
+        }
+        for (IrValue* inst : adjustedUses) {
+            IrValue* handle = inst->Argument(1)->Resolve();
+            const auto plain = plainHandles.find(handle);
+            if (plain == plainHandles.end()) continue;
+            if (plain->second == nullptr) {
+                IrValue* dword3 = handle->Argument(3)->Resolve();
+                plain->second = handle;
+                if (canonicalizeSampleAdjustDword3(dword3) != dword3) {
+                    const auto& arguments = handle->Arguments();
+                    plain->second = EmitBefore(*handle, handle->Opcode(), handle->Type(), {arguments.begin(), arguments.size()}, handle->Flags<std::uint64_t>());
+                }
+            }
+            if (plain->second != handle) inst->ReplaceArgument(1, plain->second);
         }
     }
 
