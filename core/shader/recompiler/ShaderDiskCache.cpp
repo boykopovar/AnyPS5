@@ -110,7 +110,7 @@ static_assert(sizeof(IrDescriptorBinding) == 32, "IrDescriptorBinding changed: u
 static_assert(sizeof(BindingAllocationResult) == 184, "BindingAllocationResult changed: update the allocation encoder");
 static_assert(sizeof(CompiledBindingLayout) == 88, "CompiledBindingLayout changed: update the allocation encoder");
 static_assert(sizeof(BindingLayout) == 16, "BindingLayout changed: update BuildKey");
-static_assert(sizeof(IrResourcePlan) == 728, "IrResourcePlan changed: update EncodePlan and DecodePlan");
+static_assert(sizeof(IrResourcePlan) == 792, "IrResourcePlan changed: update EncodePlan and DecodePlan");
 static_assert(sizeof(IrValue) == 144, "IrValue changed: update the plan value encoder");
 static_assert(sizeof(GuestRegister) == 8, "GuestRegister changed: update the plan value encoder");
 static_assert(sizeof(MemoryInfo) == 80, "MemoryInfo changed: update the plan encoder");
@@ -1567,15 +1567,17 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
     }
     if (!blocksValid) return false;
     const bool keepIr = std::getenv("APS5_VERIFY_SRT_COMPACT") != nullptr;
-    bool directCompact = !keepIr && plan.denseValueIds && !records.empty() && records.size() < CompactResourcePlan::NoValue;
+    bool recordsDense = true;
+    bool hasIdentity = false;
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        if (records[index].id != index) recordsDense = false;
+        if (records[index].opcode == IrOpcode::Identity) hasIdentity = true;
+    }
+    if (plan.denseValueIds && !recordsDense) plan.denseValueIds = false;
+    bool directCompact = !keepIr && plan.denseValueIds && !hasIdentity && !records.empty() && records.size() < CompactResourcePlan::NoValue;
     if (directCompact) {
-        for (std::size_t index = 0; index < records.size(); ++index) {
-            const auto& record = records[index];
-            if (record.id != index || record.arguments.size() > 0xffu) {
-                directCompact = false;
-                break;
-            }
-            if (std::ranges::any_of(record.arguments, [](std::uint32_t arg) { return arg == NoPlanIndex; })) {
+        for (const auto& record : records) {
+            if (record.arguments.size() > 0xffu || std::ranges::any_of(record.arguments, [](std::uint32_t arg) { return arg == NoPlanIndex; })) {
                 directCompact = false;
                 break;
             }

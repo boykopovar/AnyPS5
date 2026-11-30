@@ -2532,7 +2532,61 @@ void verifySharedPlans() {
     require(again != nullptr && samePlan(*again, expected), "a released shared plan did not load again");
 }
 
+void verifyLegacyIdentityAndNonDensePlans() {
+    {
+        IrResourcePlan plan;
+        plan.denseValueIds = true;
+        plan.srtPlanComplete = true;
+        plan.resourceTrackingComplete = true;
+        plan.valueStorage.Reserve(2u);
+        auto* constant = plan.valueStorage.Create(IrOpcode::Void, IrType::U32, 0u);
+        constant->SetImmediateU32(42u);
+        auto* alias = plan.valueStorage.Create(IrOpcode::Identity, IrType::U32, 1u);
+        alias->SetDetachedOperands({constant}, {});
+        DescriptorSource source{};
+        source.dwordCount = 1u;
+        source.dwords[0] = alias;
+        plan.descriptorSources.push_back(source);
+        const auto bytes = encodedPlan(plan);
+        ResourceMaterializer::CompactPlan(plan);
+        ResourceMaterializer::DropIrStorage(plan);
+        require(plan.compact.values.empty() && plan.valueStorage.Size() == 2u, "an identity-aliased plan dropped IR storage instead of preserving expanded storage");
+        require(encodedPlan(plan) == bytes, "an identity-aliased plan changed bytes after CompactPlan");
+        IrResourcePlan decoded;
+        require(ShaderDiskCache::DecodePlan(bytes, decoded), "an identity-aliased legacy plan failed to decode");
+        require(decoded.compact.values.empty() && decoded.valueStorage.Size() == 2u, "an identity-aliased legacy plan did not fall back to expanded IR storage");
+        require(encodedPlan(decoded) == bytes, "an identity-aliased legacy plan changed bytes in a round trip");
+        DescriptorValue value;
+        SrtWalker{}.EvaluateDescriptorSource(decoded, 0u, SrtRuntime{}, value);
+        require(value.dwordCount == 1u && value.dwords[0] == 42u, "an identity-aliased legacy plan did not evaluate to its constant");
+    }
+    {
+        IrResourcePlan plan;
+        plan.denseValueIds = true;
+        plan.srtPlanComplete = true;
+        plan.resourceTrackingComplete = true;
+        plan.valueStorage.Reserve(2u);
+        auto* first = plan.valueStorage.Create(IrOpcode::Void, IrType::U32, 5u);
+        first->SetImmediateU32(0x1111u);
+        auto* second = plan.valueStorage.Create(IrOpcode::Void, IrType::U32, 9u);
+        second->SetImmediateU32(0x2222u);
+        DescriptorSource source{};
+        source.dwordCount = 2u;
+        source.dwords[0] = first;
+        source.dwords[1] = second;
+        plan.descriptorSources.push_back(source);
+        const auto bytes = encodedPlan(plan);
+        IrResourcePlan decoded;
+        require(ShaderDiskCache::DecodePlan(bytes, decoded), "a non-dense plan with denseValueIds set failed to decode");
+        require(!decoded.denseValueIds && decoded.compact.values.empty() && decoded.valueStorage.Size() == 2u, "a non-dense plan kept denseValueIds or built compact storage");
+        DescriptorValue value;
+        SrtWalker{}.EvaluateDescriptorSource(decoded, 0u, SrtRuntime{}, value);
+        require(value.dwordCount == 2u && value.dwords[0] == 0x1111u && value.dwords[1] == 0x2222u, "a non-dense plan did not evaluate safely through the fallback cache");
+    }
+}
+
 void verifyPlanRoundTrip() {
+    verifyLegacyIdentityAndNonDensePlans();
     const auto handBuilt = handBuiltPlan();
     const auto handBytes = encodedPlan(handBuilt);
     IrResourcePlan handDecoded;

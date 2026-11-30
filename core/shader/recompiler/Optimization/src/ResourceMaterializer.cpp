@@ -3002,22 +3002,23 @@ void buildCompactPlan(IrResourcePlan& plan) {
     const auto idOf = [&](const IrValue* value, std::uint32_t& id) {
         if (value == nullptr) return false;
         const auto* resolved = value->Resolve();
+        if (resolved != value) return false;
         id = resolved->Id();
         return id < plan.valueStorage.Size() && &plan.valueStorage[id] == resolved;
     };
-    std::unordered_map<const IrBlock*, std::uint32_t> blockIndices;
-    blockIndices.reserve(plan.blockStorage.size());
-    compact.phiBlockIds.reserve(plan.blockStorage.size());
-    for (std::size_t index = 0; index < plan.blockStorage.size(); ++index) {
-        if (plan.blockStorage[index] == nullptr) return;
-        blockIndices.emplace(plan.blockStorage[index].get(), static_cast<std::uint32_t>(index));
-        compact.phiBlockIds.push_back(plan.blockStorage[index]->Id());
-    }
     try {
+        std::unordered_map<const IrBlock*, std::uint32_t> blockIndices;
+        blockIndices.reserve(plan.blockStorage.size());
+        compact.phiBlockIds.reserve(plan.blockStorage.size());
+        for (std::size_t index = 0; index < plan.blockStorage.size(); ++index) {
+            if (plan.blockStorage[index] == nullptr) return;
+            blockIndices.emplace(plan.blockStorage[index].get(), static_cast<std::uint32_t>(index));
+            compact.phiBlockIds.push_back(plan.blockStorage[index]->Id());
+        }
         compact.values.reserve(plan.valueStorage.Size());
-        for (const auto& stored : plan.valueStorage) {
-            const auto* value = &stored;
-            if (value->ArgumentCount() > 0xffu) return;
+        for (std::size_t valueIndex = 0; valueIndex < plan.valueStorage.Size(); ++valueIndex) {
+            const auto* value = &plan.valueStorage[valueIndex];
+            if (value->Id() != valueIndex || value->IsIdentity() || value->ArgumentCount() > 0xffu) return;
             const auto bank = static_cast<std::uint32_t>(value->Register().bank);
             if (bank > 0xfu) return;
             CompactPlanValue entry;
