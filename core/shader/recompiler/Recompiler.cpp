@@ -2399,7 +2399,8 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         std::unique_lock lock(source.mutex, std::defer_lock);
         if (!acquire(lock)) return nullptr;
         std::shared_ptr<const RecompileResult> hit;
-        if (source.lastPatched != nullptr && source.lastPatchedVariant == variantId && source.lastPatchedHash == hash) {
+        const auto poisonedSrtReads = static_cast<std::uint32_t>(snapshot.srtPoison.size()) + snapshot.nullRootReads;
+        if (source.lastPatched != nullptr && source.lastPatchedVariant == variantId && source.lastPatchedHash == hash && source.lastPatched->poisonedSrtReads == poisonedSrtReads) {
             source.lastPatchedUsed = nextMemoUse();
             hit = source.lastPatched;
         } else if (auto* set = memoSet(source.memo, index)) {
