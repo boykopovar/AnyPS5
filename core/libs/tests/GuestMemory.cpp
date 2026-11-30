@@ -3561,11 +3561,8 @@ static void CheckMprotectFinishesWhileWorkersLeaseEverySpan() {
     Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
 }
 
-static bool HoldTheSecondSpanAndLeaseTheFirst(std::uintptr_t, std::size_t) {
-    auto& state = *neighbourPin;
-    ++state.rounds;
-    const auto lease = LeaseRangeAt(state.source);
-    state.held.insert(state.held.end(), lease.begin(), lease.end());
+static bool KeepTheSecondSpanLeased(std::uintptr_t, std::size_t) {
+    ++neighbourPin->rounds;
     return false;
 }
 
@@ -3575,7 +3572,7 @@ static void CheckMprotectWhosePinWaitFailsChangesNoSpan() {
     auto* first = MapTwoDirectPagesAroundAGap(phys);
     int result = -1;
     bool threw = false;
-    auto state = PinTheSecondSpanAndProtect(first, &HoldTheSecondSpanAndLeaseTheFirst, result, threw);
+    auto state = PinTheSecondSpanAndProtect(first, &KeepTheSecondSpanLeased, result, threw);
     state.held.clear();
     Require(threw);
     Require(state.rounds >= 1);
@@ -3606,6 +3603,41 @@ static void CheckMprotectRebuildsItsSpansAfterTheWait() {
     Require(ProtectionAt(first + page * 2) == 1);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first + page * 2), page) == 0);
     Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
+}
+
+static void CheckReleaseFinishesWhileWorkersLeaseEveryView() {
+    constexpr std::size_t page = 0x4000;
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &phys) == 0);
+    void* range = nullptr;
+    Require(sceKernelReserveVirtualRange(&range, page * 3, 0, 0) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(range), page * 3) == 0);
+    void* first = range;
+    void* second = static_cast<unsigned char*>(range) + page * 2;
+    Require(sceKernelMapDirectMemory(&first, page, 3, 0x10, phys, 0) == 0 && first == range);
+    Require(sceKernelMapDirectMemory(&second, page, 3, 0x10, phys, 0) == 0);
+    NeighbourPin state;
+    state.source = reinterpret_cast<std::uintptr_t>(first);
+    state.neighbour = reinterpret_cast<std::uintptr_t>(second);
+    state.held = LeaseRangeAt(state.source);
+    Require(!state.held.empty());
+    neighbourPin = &state;
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&LeaseBothSidesEveryRound);
+    int result = -1;
+    bool threw = false;
+    try {
+        result = sceKernelReleaseDirectMemory(phys, page);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    const bool pinnedAfterCall = !state.held.empty();
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    neighbourPin = nullptr;
+    state.held.clear();
+    Require(!threw && result == 0);
+    Require(!pinnedAfterCall);
+    Require(state.rounds == 1);
+    Require(LeaseRangeAt(state.source).empty() && LeaseRangeAt(state.neighbour).empty());
 }
 
 static bool UnmapTheTargetTailWhileTheMapWaits(std::uintptr_t, std::size_t) {
@@ -5978,6 +6010,7 @@ int main(int argc, char** argv) {
     CheckMprotectFinishesWhileWorkersLeaseEverySpan();
     CheckMprotectWhosePinWaitFailsChangesNoSpan();
     CheckMprotectRebuildsItsSpansAfterTheWait();
+    CheckReleaseFinishesWhileWorkersLeaseEveryView();
     CheckFixedSystemFlexibleMapOverAnAllocationShrunkDuringTheWait();
     CheckDirectMapHintLeavesAMappingMadeDuringTheAliasWait();
     CheckBreakingAResidentRunKeepsConcurrentAccesses();
