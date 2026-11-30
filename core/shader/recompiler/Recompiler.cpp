@@ -2239,10 +2239,11 @@ std::function<void()>& resultMemoTrimHook() {
 
 void trimResultMemo() {
     std::lock_guard trim(resultMemoTrimMutex());
-    const auto budget = resultMemoBudget();
-    if (budget == 0) return;
     auto& counters = resultMemoCounters();
-    for (auto held = counters.heldBytes.load(std::memory_order_relaxed); held > budget; held = counters.heldBytes.load(std::memory_order_relaxed)) {
+    for (;;) {
+        const auto budget = resultMemoBudget();
+        const auto held = counters.heldBytes.load(std::memory_order_relaxed);
+        if (budget == 0 || held <= budget) return;
         if (auto hook = std::exchange(resultMemoTrimHook(), nullptr)) hook();
         std::vector<std::shared_ptr<SourceEntry>> sources;
         {
