@@ -991,10 +991,19 @@ struct SpecializationTraceImage {
     std::size_t switchWords = 0;
 };
 
+struct SpecializationTraceDescriptor {
+    bool image = false;
+    std::uint32_t slot = 0;
+    bool null = false;
+    std::uint32_t dwordCount = 0;
+    std::array<std::uint32_t, 8> dwords{};
+};
+
 struct SpecializationTrace {
     std::vector<PipelineSpecializationConstant> constants;
     std::size_t unfoldedWords = 0;
     std::vector<SpecializationTraceImage> images;
+    std::vector<SpecializationTraceDescriptor> descriptors;
 };
 
 // What a Vulkan pipeline built from a result depends on besides the fixed-function state and the

@@ -1350,6 +1350,24 @@ std::shared_ptr<const SpecializationTrace> specializationTrace(const CompiledSha
     return trace;
 }
 
+std::shared_ptr<const SpecializationTrace> tracedDescriptors(const SpecializationTrace& module, const ShaderInfo& info, const ResourceSnapshot& snapshot) {
+    auto trace = std::make_shared<SpecializationTrace>(module);
+    trace->descriptors.clear();
+    const auto keep = [&](bool image, std::uint32_t slot, bool null, const DescriptorValue& descriptor) {
+        auto& entry = trace->descriptors.emplace_back();
+        entry.image = image;
+        entry.slot = slot;
+        entry.null = null;
+        entry.dwordCount = std::min<std::uint32_t>(descriptor.dwordCount, static_cast<std::uint32_t>(entry.dwords.size()));
+        std::copy_n(descriptor.dwords.begin(), entry.dwordCount, entry.dwords.begin());
+    };
+    for (std::uint32_t buffer = 0; buffer < info.buffers.size() && buffer < snapshot.buffers.size(); ++buffer) keep(false, buffer, !BufferDescriptorPresent(snapshot.buffers[buffer]), snapshot.buffers[buffer]);
+    for (std::uint32_t image = 0; image < info.images.size() && image < snapshot.images.size(); ++image) {
+        if (info.images[image].table == NoTable) keep(true, image, ResourceMaterializer::NullImageDescriptor(info.images[image], snapshot.images[image]), snapshot.images[image]);
+    }
+    return trace;
+}
+
 SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, const ShaderInfo& info) {
     auto materialized = cachedSpecializeWords(artifact, classes, constants, target);
     auto module = std::make_shared<SpecializedModule>();
@@ -1864,7 +1882,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         result.specializationId = module->specializationId;
         result.spirv = std::move(built);
         result.specialization = module->specialization;
-        result.specializationTrace = module->trace;
+        result.specializationTrace = module->trace != nullptr ? tracedDescriptors(*module->trace, variant.info.info, snapshot) : nullptr;
         bindingPlan = &entry->bindings;
     } else {
         result.spirv = artifact.spirv;
@@ -2571,6 +2589,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     if (donor != nullptr) {
         result = std::make_shared<RecompileResult>(*donor);
         applyMemoPatch(*result, *donorPatch, snapshot);
+        if (result->specializationTrace != nullptr) result->specializationTrace = tracedDescriptors(*result->specializationTrace, variant->info.info, snapshot);
         if (VerifyMaskedResultMemo()) verifyPatchedResult(*result, materializeResult(*variant, request, snapshot, false, nullptr), variantId);
         if (profile) counters.patchNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
         counters.patched.fetch_add(1, std::memory_order_relaxed);

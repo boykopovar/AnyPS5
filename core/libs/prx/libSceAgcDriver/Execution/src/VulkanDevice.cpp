@@ -6862,7 +6862,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
             return true;
         }();
         const auto& kept = *shader.specializationTrace;
-        const PipelineVariantTrace::Module traced{shader.variantId, shader.spirv.size(), kept.constants, kept.unfoldedWords, kept.images, shader.spirv.ContentHash()};
+        const PipelineVariantTrace::Module traced{shader.variantId, shader.spirv.size(), kept.constants, kept.unfoldedWords, kept.images, shader.spirv.ContentHash(), kept.descriptors};
         if (const auto line = trace.Next(programAddress, traced, minimumWords); !line.empty()) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
         if (boots) {
             for (const auto& line : trace.NextBoot(programAddress, traced, minimumWords)) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
