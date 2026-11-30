@@ -164,34 +164,6 @@ int APS5_VABI _sceNpIpcReallocImpl(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
-int APS5_VABI _sceNpManagerCreateMemoryFromKernel(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpManagerCreateMemoryFromPool(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpManagerDestroyMemory(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpManagerFreeImpl(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpManagerGetNpMemAllocator(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpManagerMallocImpl(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpManagerReallocImpl(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
 
 int APS5_VABI sceNpManagerIntLoginGetAccessTokenViaImplicitFlow(void) {
     NotImplemented_nid_no_patch(__func__);

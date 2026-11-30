@@ -5,6 +5,7 @@
 #include "prx/libSceUserService/UserService.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "SceTypes.hpp"
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +19,8 @@
 
 namespace {
 
+constexpr int MemoryAlreadyInitialized = static_cast<int>(0x80550001u);
+constexpr int MemoryNotInitialized = static_cast<int>(0x80550002u);
 constexpr int InvalidArgument = static_cast<int>(0x80550003u);
 constexpr int SignedOut = static_cast<int>(0x80550006u);
 constexpr int InvalidSize = static_cast<int>(0x80550011u);
@@ -1314,6 +1317,44 @@ void CheckSilentStubs() {
     Require(sceNpNotifyPremiumFeature(unreadablePremiumParam) == 0, "sceNpNotifyPremiumFeature must not read its silent-stub parameter");
 }
 
+void CheckMemoryAllocator() {
+    Require(_sceNpManagerDestroyMemory() == MemoryNotInitialized, "destroy memory before create");
+    Require(_sceNpManagerGetNpMemAllocator() == nullptr, "allocator before create");
+    Require(_sceNpManagerMallocImpl(16, nullptr) == nullptr, "malloc before create");
+
+    alignas(0x1000) std::array<std::byte, 0x10000> arena;
+    Require(_sceNpManagerCreateMemoryFromPool(arena.size(), nullptr, "np-manager-memory") == InvalidArgument, "pool create accepted a null base");
+    Require(_sceNpManagerCreateMemoryFromPool(arena.size(), arena.data(), nullptr) == InvalidArgument, "pool create accepted a null name");
+    Require(_sceNpManagerCreateMemoryFromPool(arena.size(), arena.data(), "np-manager-memory") == 0, "pool create failed");
+    Require(_sceNpManagerCreateMemoryFromPool(arena.size(), arena.data(), "np-manager-memory") == MemoryAlreadyInitialized, "second pool create");
+
+    NpAllocator* allocator = _sceNpManagerGetNpMemAllocator();
+    Require(allocator != nullptr, "allocator after pool create");
+    Require(allocator->allocate != nullptr && allocator->reallocate != nullptr && allocator->release != nullptr, "allocator functions");
+    auto* block = static_cast<std::byte*>(allocator->allocate(0x40, allocator->context));
+    Require(block != nullptr, "allocator allocate");
+    for (std::size_t index = 0; index < 0x40; ++index) block[index] = static_cast<std::byte>(index);
+    auto* grown = static_cast<std::byte*>(allocator->reallocate(block, 0x100, allocator->context));
+    Require(grown != nullptr, "allocator reallocate");
+    for (std::size_t index = 0; index < 0x40; ++index) Require(grown[index] == static_cast<std::byte>(index), "allocator reallocate kept the contents");
+    allocator->release(grown, allocator->context);
+    block = static_cast<std::byte*>(allocator->allocate(0x20, allocator->context));
+    Require(block != nullptr, "allocator allocate after release");
+    allocator->release(block, allocator->context);
+
+    Require(_sceNpManagerDestroyMemory() == 0, "destroy pool memory");
+    Require(_sceNpManagerGetNpMemAllocator() == nullptr, "allocator after destroy");
+    Require(_sceNpManagerDestroyMemory() == MemoryNotInitialized, "second destroy");
+
+    Require(_sceNpManagerCreateMemoryFromKernel(0x10000, "np-manager-kernel-memory") == 0, "kernel create failed");
+    allocator = _sceNpManagerGetNpMemAllocator();
+    Require(allocator != nullptr, "allocator after kernel create");
+    block = static_cast<std::byte*>(allocator->allocate(0x40, allocator->context));
+    Require(block != nullptr, "kernel allocator allocate");
+    allocator->release(block, allocator->context);
+    Require(_sceNpManagerDestroyMemory() == 0, "destroy kernel memory");
+}
+
 int main() {
     CheckNpOfflineGetters();
     CheckRequestIds();
@@ -1325,6 +1366,7 @@ int main() {
     CheckPushLifecycle();
     CheckValueClasses();
     CheckUnregisteredClientError();
+    CheckMemoryAllocator();
     CheckAccountQueriesAndPremiumCallback();
     CheckOnlineIdQueries();
     CheckUserIdQueries();
