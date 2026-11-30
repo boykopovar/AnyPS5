@@ -6,6 +6,7 @@
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvDescriptors.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvFormatConvert.hpp"
+#include "SpirvBackend/SpirvOutline.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/RdnaImageOpDecoder.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -3116,6 +3117,7 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         }
         words.insert(words.end(), {index, labels[index]});
     }
+    SpirvOutline outline(state);
     std::vector<std::uint32_t> incoming;
     if (undefined != 0u) {
         state.module.AddFunction(spv::OpUndef, TypeId(state, inst.Type()), undefined);
@@ -3154,12 +3156,14 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         phi.insert(phi.end(), incoming.begin(), incoming.end());
         state.module.AddFunction(phi);
     }
+    outline.End(returnsValue ? TypeId(state, inst.Type()) : TypeVoid(state), returnsValue ? resultId : 0u);
+    const auto resultLabel = state.currentLabel;
     if (samplerGuard != 0u) {
         state.module.AddFunction(spv::OpBranch, guardMerge);
         EmitLabel(state, guardSkip);
         state.module.AddFunction(spv::OpBranch, guardMerge);
         EmitLabel(state, guardMerge);
-        if (returnsValue) state.module.AddFunction(spv::OpPhi, TypeId(state, inst.Type()), guardedId, resultId, merge, ZeroResult(ctx, inst), guardSkip);
+        if (returnsValue) state.module.AddFunction(spv::OpPhi, TypeId(state, inst.Type()), guardedId, resultId, resultLabel, ZeroResult(ctx, inst), guardSkip);
     }
     if (returnsValue) ctx.definitions.Emplace(&inst, guardedId);
 }
