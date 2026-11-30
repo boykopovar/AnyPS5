@@ -120,6 +120,30 @@ static void TestTwelveHourAmPm() {
     rem = strptime_nid_postfix(in8, "%p %I", &tm);
     Require(rem != nullptr && *rem == '\0');
     Require(tm.tm_hour == 12);
+
+    const char inK1[] = " 7:15";
+    rem = strptime_nid_postfix(inK1, "%k:%M", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 7);
+    Require(tm.tm_min == 15);
+
+    const char inK2[] = "18:45";
+    rem = strptime_nid_postfix(inK2, "%k:%M", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 18);
+    Require(tm.tm_min == 45);
+
+    const char inL1[] = " 9:30 PM";
+    rem = strptime_nid_postfix(inL1, "%l:%M %p", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 21);
+    Require(tm.tm_min == 30);
+
+    const char inL2[] = "12:00 AM";
+    rem = strptime_nid_postfix(inL2, "%l:%M %p", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 0);
+    Require(tm.tm_min == 0);
 }
 
 static void TestTwoDigitYearAndCentury() {
@@ -262,6 +286,9 @@ static void TestInvalidAndNullInputs() {
     Require(strptime_nid_postfix("+20261124", "%Y%m%d", &tm) == nullptr);
     Require(strptime_nid_postfix("-20261124", "%Y%m%d", &tm) == nullptr);
     Require(strptime_nid_postfix("123", "%q", &tm) == nullptr);
+    Require(strptime_nid_postfix("24:00", "%k:%M", &tm) == nullptr);
+    Require(strptime_nid_postfix(" 0:00 AM", "%l:%M %p", &tm) == nullptr);
+    Require(strptime_nid_postfix("13:00 PM", "%l:%M %p", &tm) == nullptr);
 }
 
 static void TestCompactDate() {
@@ -276,7 +303,7 @@ static void TestCompactDate() {
 
 static void TestUnimplementedSpecifiers() {
     GuestTm tm{};
-    const char* const formats[] = {"%U", "%W", "%s", "%G", "%g", "%V", "%k", "%l"};
+    const char* const formats[] = {"%U", "%W", "%s", "%G", "%g", "%V"};
     for (const char* fmt : formats) {
         bool threw = false;
         try {

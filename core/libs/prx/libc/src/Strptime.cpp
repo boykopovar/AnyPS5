@@ -231,6 +231,20 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
                 state.hasYday = true;
                 break;
             }
+            case 'k': {
+                while (*b == ' ') ++b;
+                int val = 0;
+                if (!ParseDigits(b, 1, 2, 0, 23, val)) return nullptr;
+                state.hour24 = val;
+                break;
+            }
+            case 'l': {
+                while (*b == ' ') ++b;
+                int val = 0;
+                if (!ParseDigits(b, 1, 2, 1, 12, val)) return nullptr;
+                state.hour12 = val;
+                break;
+            }
             case 'm': {
                 int val = 0;
                 if (!ParseDigits(b, 1, 2, 1, 12, val)) return nullptr;
@@ -350,9 +364,7 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
             case 's':
             case 'G':
             case 'g':
-            case 'V':
-            case 'k':
-            case 'l': {
+            case 'V': {
                 NotImplemented_nid_no_patch(__func__);
             }
             default: {
