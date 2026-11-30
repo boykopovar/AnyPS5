@@ -792,6 +792,7 @@ constexpr short GuestPollInvalid = 0x20;
 constexpr int SocketCloseCheckMilliseconds = 10;
 constexpr short GuestPollAccepted = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100;
 constexpr short GuestPollIgnoreEof = 0x2000;
+constexpr short GuestPollReadBand = 0x80;
 #ifdef _WIN32
 constexpr short NativePollIn = POLLRDNORM;
 constexpr short NativePollPriority = POLLRDBAND;
@@ -800,7 +801,7 @@ constexpr short NativePollIn = POLLIN;
 constexpr short NativePollPriority = POLLPRI;
 #endif
 constexpr PollFlag RequestFlags[] = {
-    {0x1, NativePollIn}, {GuestPollPriority, NativePollPriority}, {0x4, POLLOUT}, {0x40, POLLRDNORM}, {0x80, POLLRDBAND}};
+    {0x1, NativePollIn}, {GuestPollPriority, NativePollPriority}, {0x4, POLLOUT}, {0x40, POLLRDNORM}, {GuestPollReadBand, POLLRDBAND}};
 constexpr PollFlag StatusFlags[] = {{0x8, POLLERR}, {0x10, POLLHUP}, {GuestPollInvalid, POLLNVAL}};
 template <typename Descriptor>
 bool UrgentPending(Descriptor descriptor) {
@@ -3575,6 +3576,9 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
         request.fd = static_cast<decltype(request.fd)>(value);
         for (const auto& flag : RequestFlags)
             if (entry.events & flag.guest) request.events = static_cast<short>(request.events | flag.native);
+#ifdef __linux__
+        if (entry.events & GuestPollReadBand) request.events = static_cast<short>(request.events | POLLPRI);
+#endif
         native.push_back(request);
         owners.push_back(i);
         held.push_back(std::move(owner));
@@ -3663,6 +3667,9 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
                 entry.revents = static_cast<short>(entry.revents | flag.guest);
         for (const auto& flag : StatusFlags)
             if (revents & flag.native) entry.revents = static_cast<short>(entry.revents | flag.guest);
+#ifdef __linux__
+        if (!pipe && (entry.events & GuestPollReadBand) && (revents & POLLPRI)) entry.revents = static_cast<short>(entry.revents | GuestPollReadBand);
+#endif
         Socket* const socket = pipe ? nullptr : guestAt[i];
         const bool stream = socket && socket->type == 1;
         if ((pipe || stream) && (entry.revents & GuestPollError)) entry.revents = static_cast<short>((entry.revents & ~GuestPollError) | GuestPollHangUp);

@@ -329,9 +329,11 @@ static void PollsUrgentData() {
     Require(poll_nid_postfix(&waiting, 1, 1000) == 1 && waiting.revents == Priority);
     GuestPollDescriptor bands{urgent, In | Priority | Out, -1};
     Require(poll_nid_postfix(&bands, 1, 0) == 1 && bands.revents == (Priority | Out));
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     GuestPollDescriptor band{urgent, ReadBand, -1};
     Require(poll_nid_postfix(&band, 1, 0) == 1 && band.revents == ReadBand);
+    band.events = Priority | ReadBand;
+    Require(poll_nid_postfix(&band, 1, 0) == 1 && band.revents == (Priority | ReadBand));
 #endif
     CloseNative(peer);
     Require(close_nid_postfix(urgent) == 0);
