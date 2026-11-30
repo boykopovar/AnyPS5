@@ -3639,9 +3639,11 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
         if (it != g_resolverConnections.end()) state = it->second;
     }
     if (!state) return fail(NET_EBADF);
+    NetResolverConnectOption opt{};
+    bool hasOption = false;
     if (option != nullptr) {
-        NetResolverConnectOption opt{};
         if (!GuestCopyIn_nid_no_patch(&opt, option, sizeof(opt))) return fail(NET_EFAULT);
+        hasOption = true;
     }
     std::string hostStr;
     for (std::size_t i = 0; i < 256; ++i) {
@@ -3695,6 +3697,9 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
             guestAddr[0] = 28;
             guestAddr[1] = NET_AF_INET6;
             std::memcpy(guestAddr.data() + 2, reinterpret_cast<const std::uint8_t*>(p->ai_addr) + 2, 26);
+        }
+        if (hasOption && opt.connectionTimeout > 0) {
+            sceNetSetsockopt(sock, NET_SOL_SOCKET, NET_SO_SCE_CONNECTTIMEO, &opt.connectionTimeout, sizeof(opt.connectionTimeout));
         }
         int rc = (addrLen > 0) ? sceNetConnect(sock, guestAddr.data(), addrLen) : fail(NET_EAFNOSUPPORT);
         {
