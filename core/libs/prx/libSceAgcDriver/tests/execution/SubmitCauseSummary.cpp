@@ -512,11 +512,15 @@ int RunRewind() {
     StoreDispatch(rewound, Slot(block, 1));
     rewound.insert(rewound.end(), {0xc0005900u, AgcDriver::Pm4::RewindValid});
     WriteData(rewound, Slot(block, 2), 7);
+    // The tail records its own dispatch: a label alone may set read traps instead of recording work, leaving nothing to submit at the end.
+    StoreDispatch(rewound, Slot(block, 3));
     const auto before = PerformanceTrace::SubmitWaits();
     SubmitGraphics(rewound, Slot(block, 1));
     const auto counts = Since(before);
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Slot(block, 3)), 4);
     Require(*Slot(block, 1) == 1, "submit causes: the dispatch before the REWIND did not store");
     Require(*Slot(block, 2) == 7, "submit causes: the rewound submission's tail did not run");
+    Require(*Slot(block, 3) == 1, "submit causes: the dispatch in the rewound submission's tail did not store");
     const auto openWork = counts.submits[static_cast<std::size_t>(SubmitCause::OpenWork)];
     const auto ends = counts.submits[static_cast<std::size_t>(SubmitCause::EndOfSubmission)];
     Require(openWork == 1 && ends == 1 && Total(counts) == 2, "submit causes: a rewound queue-0 submission did not count one open_work submit before its tail and one end_of_submission submit after it:" + Describe(counts));
