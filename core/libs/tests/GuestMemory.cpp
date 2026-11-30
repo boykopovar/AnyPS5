@@ -3380,6 +3380,80 @@ static void CheckNoOverwriteConflictRefusesWithoutWaitingForAliases() {
 #endif
 }
 
+#ifdef _WIN32
+static unsigned char* MapFlexiblePageGapAndSplitRun(std::int64_t& phys) {
+    constexpr std::size_t page = 0x4000;
+    void* range = nullptr;
+    Require(sceKernelReserveVirtualRange(&range, page * 4, 0, 0) == 0);
+    auto* base = static_cast<unsigned char*>(range);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 4) == 0);
+    void* flexible = base;
+    Require(sceKernelMapFlexibleMemory(&flexible, page, 3, 0x10) == 0 && flexible == base);
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &phys) == 0);
+    void* run = base + page * 2;
+    Require(sceKernelMapDirectMemory(&run, page * 2, 3, 0x10, phys, 0) == 0 && run == base + page * 2);
+    Require(sceKernelMprotect(base + page * 3, page, 1) == 0);
+    std::uintptr_t begin = 0;
+    std::uintptr_t end = 0;
+    Require(GuestArena::GuestArenaResidentSpan_nid_postfix(reinterpret_cast<std::uintptr_t>(base), page * 3, &begin, &end));
+    Require(begin == reinterpret_cast<std::uintptr_t>(base + page * 2) && end == begin + page * 2);
+    return base;
+}
+
+static bool AlternateThePinAcrossTheRunEdge(std::uintptr_t, std::size_t) {
+    auto& state = *neighbourPin;
+    const int round = state.rounds++;
+    state.held = round < 3 ? LeaseRangeAt(round % 2 == 0 ? state.neighbour : state.source) : std::vector<std::shared_ptr<const GuestAllocations::Range>>{};
+    return true;
+}
+
+template <typename Call>
+static void RequireTheCallOutwaitsAPinAlternatingAcrossTheRunEdge(unsigned char* base, const Call& call) {
+    constexpr std::size_t page = 0x4000;
+    NeighbourPin state;
+    state.source = reinterpret_cast<std::uintptr_t>(base);
+    state.neighbour = reinterpret_cast<std::uintptr_t>(base + page * 3);
+    state.held = LeaseRangeAt(state.source);
+    Require(!state.held.empty());
+    neighbourPin = &state;
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&AlternateThePinAcrossTheRunEdge);
+    call();
+    const bool pinnedAfterCall = !state.held.empty();
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    neighbourPin = nullptr;
+    state.held.clear();
+    Require(!pinnedAfterCall);
+    Require(state.rounds == 4);
+}
+#endif
+
+static void CheckMunmapWaitsForTheRunPinnedDuringTheRangeWait() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    std::int64_t phys = 0;
+    auto* base = MapFlexiblePageGapAndSplitRun(phys);
+    int result = -1;
+    RequireTheCallOutwaitsAPinAlternatingAcrossTheRunEdge(base, [&] { result = sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 3); });
+    Require(result == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base + page * 3), page) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
+#endif
+}
+
+static void CheckFixedReservationWaitsForTheRunPinnedDuringTheRangeWait() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    std::int64_t phys = 0;
+    auto* base = MapFlexiblePageGapAndSplitRun(phys);
+    void* fixed = base;
+    int result = -1;
+    RequireTheCallOutwaitsAPinAlternatingAcrossTheRunEdge(base, [&] { result = sceKernelReserveVirtualRange(&fixed, page * 3, 0x10, 0); });
+    Require(result == 0 && fixed == base);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 4) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
+#endif
+}
+
 static void CheckBreakingAResidentRunKeepsConcurrentAccesses() {
 #ifdef _WIN32
     constexpr std::size_t page = 0x4000;
@@ -5647,6 +5721,8 @@ int main(int argc, char** argv) {
     CheckFailedFixedRemapKeepsTheLeasedNeighbourVisible();
     CheckFixedMapWhoseAliasWaitFailsKeepsTheOverlap();
     CheckNoOverwriteConflictRefusesWithoutWaitingForAliases();
+    CheckMunmapWaitsForTheRunPinnedDuringTheRangeWait();
+    CheckFixedReservationWaitsForTheRunPinnedDuringTheRangeWait();
     CheckBreakingAResidentRunKeepsConcurrentAccesses();
     CheckRemappedDirectMemoryIsChargedOnce();
     CheckFixedRemapReprotectsHost();
