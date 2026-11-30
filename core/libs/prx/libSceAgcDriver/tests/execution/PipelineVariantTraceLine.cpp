@@ -6,8 +6,13 @@
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <io.h>
 #else
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 #include <algorithm>
@@ -45,6 +50,7 @@ alignas(256) std::array<std::uint32_t, Lanes> Output{};
 alignas(256) std::array<std::uint8_t, TexelBytes> Texels{};
 alignas(256) std::array<std::uint32_t, Lanes * 2u> ImageOutput{};
 std::vector<std::string> Modules;
+const class ProgramPage* Programs = nullptr;
 
 alignas(256) constexpr std::array<std::uint32_t, 7> Code{
     0x34020082, 0xe0001000, 0x80000201, 0xbf8c3f70, 0xe0701000, 0x80010201, 0xbf810000,
@@ -53,6 +59,47 @@ alignas(256) constexpr std::array<std::uint32_t, 7> Code{
 alignas(256) constexpr std::array<std::uint32_t, 14> ImageCode{
     0x7e020280, 0x3a080081, 0x7e0a0280, 0x34060082, 0xf0000108, 0x00010200, 0xf0000108, 0x00010604,
     0xbf8c3f70, 0xe0701000, 0x80000203, 0xe0701080, 0x80000603, 0xbf810000,
+};
+
+constexpr std::uintptr_t ProgramPageAddress = 0x3a5000000000ull;
+constexpr std::size_t ProgramPageBytes = 0x10000;
+constexpr std::size_t ImageCodeWord = 64;
+
+class ProgramPage {
+public:
+    ProgramPage() {
+#ifdef _WIN32
+        words = static_cast<std::uint32_t*>(VirtualAlloc(reinterpret_cast<void*>(ProgramPageAddress), ProgramPageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+#ifdef MAP_FIXED_NOREPLACE
+        constexpr int fixed = MAP_FIXED_NOREPLACE;
+#else
+        constexpr int fixed = 0;
+#endif
+        void* mapped = mmap(reinterpret_cast<void*>(ProgramPageAddress), ProgramPageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | fixed, -1, 0);
+        words = mapped == MAP_FAILED ? nullptr : static_cast<std::uint32_t*>(mapped);
+#endif
+        Require(words != nullptr && reinterpret_cast<std::uintptr_t>(words) == ProgramPageAddress, "pipeline variant trace line: cannot map the programs at a fixed address, so their program addresses would differ between runs");
+        std::ranges::copy(Code, words);
+        std::ranges::copy(ImageCode, words + ImageCodeWord);
+    }
+
+    ProgramPage(const ProgramPage&) = delete;
+    ProgramPage& operator=(const ProgramPage&) = delete;
+
+    ~ProgramPage() {
+#ifdef _WIN32
+        VirtualFree(words, 0, MEM_RELEASE);
+#else
+        munmap(words, ProgramPageBytes);
+#endif
+    }
+
+    [[nodiscard]] std::span<const std::uint32_t> Buffer() const { return {words, Code.size()}; }
+    [[nodiscard]] std::span<const std::uint32_t> Image() const { return {words + ImageCodeWord, ImageCode.size()}; }
+
+private:
+    std::uint32_t* words = nullptr;
 };
 
 class StderrCapture {
@@ -121,17 +168,17 @@ void Dispatch(AgcDriver::VulkanDevice& device, std::uint32_t select) {
     for (const auto& descriptor : {BufferDescriptor(Input.data(), InputBytes, FormatWord3 | select), BufferDescriptor(Output.data(), sizeof(Output), 0x31016facu)}) {
         userData.insert(userData.end(), descriptor.begin(), descriptor.end());
     }
-    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(Code.data()), std::as_bytes(std::span(Code))}}};
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(Programs->Buffer().data()), std::as_bytes(Programs->Buffer())}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1, 1}, 0u, {false, false, false}, false, 1};
     const ShaderRecompiler::RecompileRequest request{
-        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(Code.data()), Code, 0, {}},
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(Programs->Buffer().data()), Programs->Buffer(), 0, {}},
         {Lanes, 0, userData, compute, std::nullopt, std::nullopt, memory},
         device.ComputeTarget(Lanes),
         {0, 0, 0, 128}
     };
     const auto result = ShaderRecompiler::Recompile(request);
     Record(result);
-    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Programs->Buffer().data()));
     device.WaitIdle();
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
         const auto expected = select == SelectX ? Input[lane] : select;
@@ -162,17 +209,17 @@ void DispatchImage(AgcDriver::VulkanDevice& device, std::uint32_t type, std::uin
     const auto texture = TextureDescriptor(type, format, selectors);
     userData.insert(userData.end(), output.begin(), output.end());
     userData.insert(userData.end(), texture.begin(), texture.end());
-    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(ImageCode.data()), std::as_bytes(std::span(ImageCode))}}};
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(Programs->Image().data()), std::as_bytes(Programs->Image())}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1, 1}, 0u, {false, false, false}, false, 1};
     const ShaderRecompiler::RecompileRequest request{
-        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(ImageCode.data()), ImageCode, 0, {}},
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(Programs->Image().data()), Programs->Image(), 0, {}},
         {Lanes, 0, userData, compute, std::nullopt, std::nullopt, memory},
         device.ComputeTarget(Lanes),
         {0, 0, 0, 128}
     };
     const auto result = ShaderRecompiler::Recompile(request);
     Record(result);
-    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(ImageCode.data()));
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Programs->Image().data()));
     device.WaitIdle();
     const auto run = std::string(type == TypeNull ? "null" : "bound") + " T# of format " + std::to_string(format) + " and selectors " + Hex(selectors);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
@@ -208,7 +255,7 @@ std::string ProgramPrefix(std::uint32_t pipeline, const void* code) {
 }
 
 void RequirePipelineLine(const std::string& line, std::uint32_t pipeline, std::uint32_t before, std::uint32_t after) {
-    const auto start = ProgramPrefix(pipeline, Code.data());
+    const auto start = ProgramPrefix(pipeline, Programs->Buffer().data());
     Require(line.starts_with(start), "pipeline variant trace line: pipeline " + std::to_string(pipeline) + " printed \"" + line + "\", expected it to start with \"" + start + "\"");
     Require(line.find(" unfolded), the previous one ") != std::string::npos && line.find(" unfolded); compiled variant ") != std::string::npos && line.find(", as before; differs from the previous pipeline's module in 1 of ") != std::string::npos, "pipeline variant trace line: pipeline " + std::to_string(pipeline) + " printed \"" + line + "\", expected one differing value of the same compiled variant");
     const auto named = " values:" + Word3Change(before, after);
@@ -239,7 +286,7 @@ std::string ModeText(const std::string& line, std::size_t& at) {
 void RequireImageLine(const std::string& line, std::uint32_t pipeline, const std::string& oldName, const std::string& newName) {
     const auto what = "pipeline variant trace line: image pipeline " + std::to_string(pipeline) + " printed \"" + line + "\"";
     std::size_t at = 0;
-    Expect(line, at, ProgramPrefix(pipeline, ImageCode.data()));
+    Expect(line, at, ProgramPrefix(pipeline, Programs->Image().data()));
     const auto words = Number(line, at, "SPIR-V word count");
     Expect(line, at, " SPIR-V words (");
     const auto unfolded = Number(line, at, "unfolded word count");
@@ -287,6 +334,8 @@ int main(int argc, char** argv) {
         else setenv("APS5_TRACE_SPECIALIZATION_VARIANTS", "1", 1);
         if (mode == "default-size") unsetenv("APS5_TRACE_SPECIALIZATION_VARIANTS_WORDS");
         else setenv("APS5_TRACE_SPECIALIZATION_VARIANTS_WORDS", "0", 1);
+        const ProgramPage page;
+        Programs = &page;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         FillTexels();
@@ -330,8 +379,8 @@ int main(int argc, char** argv) {
             }
             return lines;
         };
-        const auto pipelines = ofProgram(Code.data());
-        const auto images = ofProgram(ImageCode.data());
+        const auto pipelines = ofProgram(Programs->Buffer().data());
+        const auto images = ofProgram(Programs->Image().data());
         Require(pipelines.size() == 2u, "pipeline variant trace line: three modules of one program printed " + std::to_string(pipelines.size()) + " pipeline lines, expected 2");
         Require(images.size() == 3u && allPipelines.size() == 5u, "pipeline variant trace line: four modules of the image program printed " + std::to_string(images.size()) + " pipeline lines, expected 3");
         RequirePipelineLine(pipelines[0], 2u, SelectX, 0u);
