@@ -261,10 +261,15 @@ void CheckDoubleMapOffset() {
 }
 
 std::atomic<std::uintptr_t> failingBegin{0};
+std::atomic<bool> writeBeforeFailing{false};
+constexpr std::uint8_t Partial = 0x22;
 
 void ResolveOrFail(std::uintptr_t begin, std::uintptr_t end) {
     const auto failing = failingBegin.load(std::memory_order_acquire);
-    if (failing != 0 && begin < failing + Block && failing < end) throw std::runtime_error("the resolver failed");
+    if (failing != 0 && begin < failing + Block && failing < end) {
+        if (writeBeforeFailing.load(std::memory_order_acquire)) *reinterpret_cast<volatile std::uint8_t*>(begin) = Partial;
+        throw std::runtime_error("the resolver failed");
+    }
     Resolve(begin, end);
 }
 
@@ -296,6 +301,7 @@ void CheckFenceFailure() {
     Require(resolved.load() == 2 && second[Page] == Stored, "a host write on the thread of a failed resolution did not run the resolver again");
     Require(GuestWriteWatchTrapReads_nid_postfix(secondAddress + Page, Page), "a page could not be trapped again after a retried resolution");
     failingBegin.store(secondAddress, std::memory_order_release);
+    writeBeforeFailing.store(true, std::memory_order_release);
     threw = false;
     try {
         static_cast<void>(split.Map(2 * Block, 0));
@@ -303,11 +309,13 @@ void CheckFenceFailure() {
         threw = true;
     }
     failingBegin.store(0, std::memory_order_release);
+    writeBeforeFailing.store(false, std::memory_order_release);
     Require(threw, "a failing resolver under a section fence did not fail the mapping again");
+    Require(TrappedBytes(second) == Page && Protection(second + Page) == PAGE_NOACCESS, "a failed resolution left open a page its resolver had opened");
     std::uint8_t value = 0;
     std::thread reader([&] { value = static_cast<volatile std::uint8_t*>(second)[Page]; });
     reader.join();
-    Require(value == Stored && resolved.load() == 3, "a read on another thread after a failed resolution did not run the resolver again");
+    Require(value == Stored && second[Page + 1] == Stored && resolved.load() == 3, "a read on another thread after a failed resolution did not run the resolver again");
 }
 
 void CheckImportRefused() {
