@@ -10679,6 +10679,58 @@ void SubtractFlushSelectedHook() {
     AwaitGate([] { return subtractFlushStage.load(std::memory_order_acquire) >= 2; }, 5);
 }
 
+class ParkedFlushWorker {
+public:
+    ParkedFlushWorker(std::uint64_t address, std::size_t bytes, PublishScope scope) {
+        subtractFlushStage.store(0, std::memory_order_release);
+        StorageTexture::SetFlushSelectedHookForTest(&SubtractFlushSelectedHook);
+        try {
+            worker = std::thread([this, address, bytes, scope] {
+                try {
+                    StorageTexture::FlushPending(address, bytes, nullptr, "memory access", scope);
+                } catch (...) {
+                    failure = std::current_exception();
+                }
+            });
+        } catch (...) {
+            StorageTexture::SetFlushSelectedHookForTest(nullptr);
+            throw;
+        }
+    }
+
+    ParkedFlushWorker(const ParkedFlushWorker&) = delete;
+    ParkedFlushWorker& operator=(const ParkedFlushWorker&) = delete;
+
+    void ReleaseAndJoin() {
+        if (joined) return;
+        subtractFlushStage.store(2, std::memory_order_release);
+        if (worker.joinable()) {
+            GpuMutex().unlock();
+            try {
+                worker.join();
+            } catch (...) {
+                GpuMutex().lock();
+                throw;
+            }
+            GpuMutex().lock();
+        }
+        StorageTexture::SetFlushSelectedHookForTest(nullptr);
+        joined = true;
+    }
+
+    void ReleaseJoinAndRethrow() {
+        ReleaseAndJoin();
+        if (failure) std::rethrow_exception(failure);
+    }
+
+    ~ParkedFlushWorker() { ReleaseAndJoin(); }
+
+private:
+    std::thread worker;
+    std::exception_ptr failure;
+    bool joined = false;
+};
+
 bool subtractFlushingUnitsTests(const Device& device, Recorder& recorder) {
     const auto& base = device.GetContext();
     TextureDetiler detiler(base);
@@ -10723,43 +10775,14 @@ bool subtractFlushingUnitsTests(const Device& device, Recorder& recorder) {
         StorageTexture::SubtractPendingUnits(ranges);
         Require(ranges.size() == 1 && ranges[0] == std::pair<std::uint64_t, std::uint64_t>{end, end + 65536}, "pending image unit was not subtracted before flush");
         Require(GpuMutex().DepthOnThisThread() == 1, "the test thread holds the GPU mutex more than once");
-        struct ParkedFlusher {
-            std::thread worker;
-            std::exception_ptr failure;
-            bool joined = false;
-            ParkedFlusher(std::uint64_t flushAddress, std::size_t flushBytes, PublishScope scope) {
-                subtractFlushStage.store(0, std::memory_order_release);
-                StorageTexture::SetFlushSelectedHookForTest(&SubtractFlushSelectedHook);
-                worker = std::thread([this, flushAddress, flushBytes, scope] {
-                    try {
-                        StorageTexture::FlushPending(flushAddress, flushBytes, nullptr, "memory access", scope);
-                    } catch (...) {
-                        failure = std::current_exception();
-                    }
-                });
-            }
-            void ReleaseAndJoin() {
-                if (joined) return;
-                joined = true;
-                subtractFlushStage.store(2, std::memory_order_release);
-                if (worker.joinable()) {
-                    GpuMutex().unlock();
-                    worker.join();
-                    GpuMutex().lock();
-                }
-                StorageTexture::SetFlushSelectedHookForTest(nullptr);
-            }
-            ~ParkedFlusher() { ReleaseAndJoin(); }
-        };
         {
             GateWatchdog watchdog("subtract pending units during flushing", 20);
-            ParkedFlusher flusher(begin, imageBytes, PublishScope::None);
+            ParkedFlushWorker flusher(begin, imageBytes, PublishScope::None);
             Require(AwaitGate([] { return subtractFlushStage.load(std::memory_order_acquire) >= 1; }), "flush did not reach the registered-flushing hook");
             ranges = {{begin, end + 65536}};
             StorageTexture::SubtractPendingUnits(ranges);
             const bool subtractedWhileFlushing = ranges.size() == 1 && ranges[0] == std::pair<std::uint64_t, std::uint64_t>{end, end + 65536};
-            flusher.ReleaseAndJoin();
-            if (flusher.failure) std::rethrow_exception(flusher.failure);
+            flusher.ReleaseJoinAndRethrow();
             Require(subtractedWhileFlushing, "a texture parked in pending.flushing before GpuMutex was not subtracted from address heap ranges");
         }
         ranges = {{begin, end + 65536}};
@@ -10769,7 +10792,6 @@ bool subtractFlushingUnitsTests(const Device& device, Recorder& recorder) {
         device.WaitQueue();
         recorder.Sync();
     }
-    bool shadowedUploadChecked = false;
     const auto decided = PrepareImportWatch(base);
     struct RestoreWatch {
         const Context& context;
@@ -10779,124 +10801,121 @@ bool subtractFlushingUnitsTests(const Device& device, Recorder& recorder) {
     constexpr std::uint32_t width = 1024;
     constexpr std::uint32_t height = 512;
     constexpr std::size_t bytes = width * height * 4;
-    constexpr std::size_t allocated = bytes + 65536;
+    constexpr std::size_t heapBytes = bytes * 2;
+    constexpr std::size_t allocated = heapBytes + 65536;
     void* block = AllocateWatched(allocated, 65536);
-    if (block != nullptr) {
-        struct Release {
-            void* block;
-            ~Release() { ReleaseWatched(block, allocated); }
-        } release{block};
-        std::memset(block, 0x55, bytes);
-        const auto address = reinterpret_cast<std::uint64_t>(block);
-        {
-            GuestAllocations::Mutation mutation;
-            mutation.Add(block, bytes, true, true, true);
-        }
-        struct Unregister {
-            const Context& context;
-            void* block;
-            std::uint64_t address;
-            ~Unregister() {
-                {
-                    GuestAllocations::Mutation mutation;
-                    mutation.Remove(block);
-                }
-                HostImportFor(context, address, bytes);
-            }
-        } unregister{base, block, address};
-        if (HostImportFor(base, address, bytes) != nullptr && AgcDriver::GuestMemory::Watched(address, bytes)) {
-            GuestTextureResource resource{};
-            resource.baseAddress = address;
-            resource.width = width;
-            resource.height = height;
-            resource.mipCount = 1;
-            resource.tileMode = TextureTileMode::kR64KBX;
-            resource.dimension = TextureDimension::k2D;
-            resource.format = 56;
-            resource.dstSelX = 4;
-            resource.dstSelY = 5;
-            resource.dstSelZ = 6;
-            resource.dstSelW = 7;
-            auto image = StorageTexture::Create(context, detiler, resource, 0);
-            const VkImageSubresourceRange subrange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            const auto draw = [&](VkClearColorValue value) {
-                const auto commands = recorder.Commands();
-                recorder.Keep(image);
-                RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-                context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &subrange);
-                RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-                image->MarkDirty();
-            };
-            const auto settle = [&] {
-                recorder.Submit();
-                device.WaitQueue();
-                recorder.Sync();
-            };
-            const auto* words = static_cast<const std::uint8_t*>(block);
-            const auto holds = [&](std::array<std::uint8_t, 4> texel) {
-                for (std::size_t i = 0; i < bytes; ++i) {
-                    if (words[i] != texel[i % 4]) return false;
-                }
-                return true;
-            };
-            draw({{1.0f, 0.0f, 0.0f, 1.0f}});
-            StorageTexture::FlushPending(address, bytes, nullptr, "storage refresh", PublishScope::None);
-            settle();
-            const auto shadowedBefore = LiveShadowedRanges(address, bytes, PublishScope::Whole);
-            if (!shadowedBefore.empty()) {
-                Require(holds({0x55, 0x55, 0x55, 0x55}), "red shadow write-back unexpectedly wrote guest RAM");
-                draw({{0.0f, 1.0f, 0.0f, 1.0f}});
-                struct ParkedShadowFlusher {
-                    std::thread worker;
-                    std::exception_ptr failure;
-                    bool joined = false;
-                    ParkedShadowFlusher(std::uint64_t flushAddress, std::size_t flushBytes) {
-                        subtractFlushStage.store(0, std::memory_order_release);
-                        StorageTexture::SetFlushSelectedHookForTest(&SubtractFlushSelectedHook);
-                        worker = std::thread([this, flushAddress, flushBytes] {
-                            try {
-                                StorageTexture::FlushPending(flushAddress, flushBytes, nullptr, "memory access", PublishScope::Whole);
-                            } catch (...) {
-                                failure = std::current_exception();
-                            }
-                        });
-                    }
-                    void ReleaseAndJoin() {
-                        if (joined) return;
-                        joined = true;
-                        subtractFlushStage.store(2, std::memory_order_release);
-                        if (worker.joinable()) {
-                            GpuMutex().unlock();
-                            worker.join();
-                            GpuMutex().lock();
-                        }
-                        StorageTexture::SetFlushSelectedHookForTest(nullptr);
-                    }
-                    ~ParkedShadowFlusher() { ReleaseAndJoin(); }
-                };
-                GateWatchdog watchdog("address upload during flushing", 20);
-                ParkedShadowFlusher flusher(address, bytes);
-                Require(AwaitGate([] { return subtractFlushStage.load(std::memory_order_acquire) >= 1; }), "shadow flush did not reach the registered-flushing hook");
-                GuestBufferMemory leased(context);
-                leased.AcquireRegistered();
-                leased.Upload(true);
-                const auto shadowedAfter = LiveShadowedRanges(address, bytes, PublishScope::Whole);
-                const bool noPublishRecorded = !recorder.PendingWriteOverlaps(address, bytes);
-                const bool stillUntouched = holds({0x55, 0x55, 0x55, 0x55});
-                leased.WriteBack();
-                flusher.ReleaseAndJoin();
-                if (flusher.failure) std::rethrow_exception(flusher.failure);
-                settle();
-                Require(shadowedAfter == shadowedBefore && noPublishRecorded && stillUntouched, "address-based UploadFinish published an older unit shadow while FlushPending was parked in pending.flushing");
-                Require(!AnyShadowedOverlaps(address, bytes) && holds({0, 255, 0, 255}), "flushed green result did not publish cleanly after release");
-                shadowedUploadChecked = true;
-            }
-        }
+    if (block == nullptr) {
+        std::cout << "skipped, watched host allocation unavailable: the address-upload scenario was not run\n";
+        return false;
     }
-    std::cout << "subtract flushing units tests passed (" << (shadowedUploadChecked ? "shadowed upload checked" : "direct subtraction only") << ")\n";
+    struct Release {
+        void* block;
+        ~Release() { ReleaseWatched(block, allocated); }
+    } release{block};
+    std::memset(block, 0x55, heapBytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    const auto uncoveredAddress = address + bytes;
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, heapBytes, true, true, true);
+    }
+    struct Unregister {
+        const Context& context;
+        void* block;
+        std::uint64_t address;
+        ~Unregister() {
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            HostImportFor(context, address, heapBytes);
+        }
+    } unregister{base, block, address};
+    if (HostImportFor(base, address, heapBytes) == nullptr || !AgcDriver::GuestMemory::Watched(address, heapBytes)) {
+        std::cout << "skipped, watched host import unavailable: the address-upload scenario was not run\n";
+        return false;
+    }
+
+    GuestTextureResource resource{};
+    resource.baseAddress = address;
+    resource.width = width;
+    resource.height = height;
+    resource.mipCount = 1;
+    resource.tileMode = TextureTileMode::kR64KBX;
+    resource.dimension = TextureDimension::k2D;
+    resource.format = 56;
+    resource.dstSelX = 4;
+    resource.dstSelY = 5;
+    resource.dstSelZ = 6;
+    resource.dstSelW = 7;
+    auto image = StorageTexture::Create(context, detiler, resource, 0);
+    auto uncoveredResource = resource;
+    uncoveredResource.baseAddress = uncoveredAddress;
+    auto uncoveredImage = StorageTexture::Create(context, detiler, uncoveredResource, 0);
+    const VkImageSubresourceRange subrange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const auto draw = [&](const std::shared_ptr<StorageTexture>& target, VkClearColorValue value) {
+        const auto commands = recorder.Commands();
+        recorder.Keep(target);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, target->Image(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &subrange);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        target->MarkDirty();
+    };
+    const auto settle = [&] {
+        recorder.Submit();
+        device.WaitQueue();
+        recorder.Sync();
+    };
+    const auto* words = static_cast<const std::uint8_t*>(block);
+    const auto holds = [&](std::size_t offset, std::size_t count, std::array<std::uint8_t, 4> texel) {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (words[offset + i] != texel[i % 4]) return false;
+        }
+        return true;
+    };
+
+    draw(image, {{1.0f, 0.0f, 0.0f, 1.0f}});
+    StorageTexture::FlushPending(address, bytes, nullptr, "storage refresh", PublishScope::None);
+    settle();
+    draw(uncoveredImage, {{0.0f, 0.0f, 1.0f, 1.0f}});
+    StorageTexture::FlushPending(uncoveredAddress, bytes, nullptr, "storage refresh", PublishScope::None);
+    settle();
+    const auto shadowedBefore = LiveShadowedRanges(address, heapBytes, PublishScope::Whole);
+    if (shadowedBefore.empty()) {
+        std::cout << "skipped, unit shadowing did not retain live shadows: the address-upload scenario was not run\n";
+        return false;
+    }
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> expectedBefore{{address, address + heapBytes}};
+    Require(shadowedBefore == expectedBefore, "the two adjacent fixture images did not produce the expected live shadow range");
+    Require(holds(0, heapBytes, {0x55, 0x55, 0x55, 0x55}), "shadow write-back unexpectedly wrote guest RAM before upload");
+
+    draw(image, {{0.0f, 1.0f, 0.0f, 1.0f}});
+    {
+        GateWatchdog watchdog("address upload during flushing", 20);
+        ParkedFlushWorker flusher(address, bytes, PublishScope::Whole);
+        Require(AwaitGate([] { return subtractFlushStage.load(std::memory_order_acquire) >= 1; }), "shadow flush did not reach the registered-flushing hook");
+        GuestBufferMemory leased(context);
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        const auto shadowedAfter = LiveShadowedRanges(address, heapBytes, PublishScope::Whole);
+        const std::vector<std::pair<std::uint64_t, std::uint64_t>> expectedAfter{{address, address + bytes}};
+        const bool coveredNotPublished = !recorder.PendingWriteOverlaps(address, bytes);
+        const bool uncoveredPublished = recorder.PendingWriteOverlaps(uncoveredAddress, bytes);
+        const bool stillUntouched = holds(0, heapBytes, {0x55, 0x55, 0x55, 0x55});
+        leased.WriteBack();
+        flusher.ReleaseJoinAndRethrow();
+        settle();
+        Require(shadowedAfter == expectedAfter && coveredNotPublished && uncoveredPublished && stillUntouched,
+                "address-based UploadFinish did not publish exactly the uncovered live unit while preserving the parked flush unit");
+        Require(!AnyShadowedOverlaps(address, heapBytes) &&
+                    holds(0, bytes, {0, 255, 0, 255}) &&
+                    holds(bytes, bytes, {0, 0, 255, 255}),
+                "the covered green flush and uncovered blue publication did not both reach guest memory after submission");
+    }
+
+    std::cout << "subtract flushing units tests passed (covered and uncovered live units checked)\n";
     return true;
 }
-
 bool flushExclusionTests(const Device& device, Recorder& recorder) {
     const auto& base = device.GetContext();
     if (GateUnavailable(base, "flush exclusion")) return false;
