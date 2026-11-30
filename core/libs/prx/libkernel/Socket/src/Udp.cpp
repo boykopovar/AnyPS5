@@ -2322,9 +2322,9 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
             std::lock_guard ended(socket->modeMutex);
             --socket->connectsInHost;
             socket->connectPending = host == EINPROGRESS || host == EALREADY || host == EINTR || socket->connectsInHost > 0 || HostConnecting(socket->value);
-            if (retried && (host == ECONNREFUSED || host == ECONNABORTED || host == ETIMEDOUT || host == ECONNRESET)) {
+            if (host == ECONNREFUSED || host == ECONNABORTED || host == ETIMEDOUT || host == ECONNRESET) {
                 socket->connectFailure = GuestSockets::GuestErrorFromHost(ECONNREFUSED);
-                error = socket->connectFailure;
+                if (retried) error = socket->connectFailure;
             }
         }
         return Fail(error);
