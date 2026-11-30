@@ -1570,10 +1570,6 @@ int APS5_VABI sceKernelGetModuleInfoForUnwind_nid_no_patch(uint64_t addr, int fl
     return sceKernelGetModuleInfoForUnwind(addr, flags, info);
 }
 
-int APS5_VABI sceKernelGetModuleInfoFromAddr_nid_no_patch(std::uint64_t address, int flags, ModuleInfoEx* info) {
-    return sceKernelGetModuleInfoFromAddr(address, flags, info);
-}
-
 int APS5_VABI sceKernelGetModuleList_nid_no_patch(KernelModule* handles, std::size_t count, std::size_t* actual) {
     return sceKernelGetModuleList(handles, count, actual);
 }
@@ -3391,7 +3387,6 @@ __asm__(".protected sceKernelGetMainSocId");
 __asm__(".protected sceKernelGetModuleInfo");
 __asm__(".protected sceKernelGetModuleInfo2");
 __asm__(".protected sceKernelGetModuleInfoForUnwind");
-__asm__(".protected sceKernelGetModuleInfoFromAddr");
 __asm__(".protected sceKernelGetModuleList");
 __asm__(".protected sceKernelGetModuleList2");
 __asm__(".protected sceKernelGetOpenPsId");
