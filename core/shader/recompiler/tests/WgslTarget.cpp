@@ -26,9 +26,9 @@ struct Reference {
 };
 
 constexpr std::array<Reference, 3> MainReference{{
-    {75, 0x9fea55c0452219a2ull, 702, 0x0d9e70744269ea92ull, 3278, 0xe3956cd10afa4926ull},
-    {75, 0xe4851824d77c27c8ull, 817, 0xda04dcf34c2d93afull, 3738, 0x23e43840403ca6bbull},
-    {75, 0xafab5bbd6cd10abaull, 1035, 0x086f3d7e38823eb0ull, 4610, 0xf9dee511e9bdc72bull},
+    {83, 0xa6e147d496e0c2e2ull, 702, 0x755e8a7b8126e908ull, 3299, 0x3f547d2ae99159f8ull},
+    {83, 0x0038c0712f3f4488ull, 891, 0x82406d35452c7231ull, 4055, 0xa2856fa4190021f5ull},
+    {83, 0x164ee4d1faffa9faull, 1125, 0x56b3efb2c367137eull, 4991, 0x8d56a3da60f5cdadull},
 }};
 
 void CheckKeys(const CompatibilityProgram& program, const std::string& what) {
