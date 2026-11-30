@@ -1816,6 +1816,42 @@ static void CheckFixedReservationChecksAfterTheLeaseWait() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page) == 0);
 }
 
+static bool MapIntoTheReservationWhileItWaits(std::uintptr_t, std::size_t) {
+    if (!reservationGapClaimed) {
+        reservationPin.clear();
+        void* flexible = reservationGap;
+        Require(sceKernelMapFlexibleMemory(&flexible, 0x4000, 3, 0x10) == 0 && flexible == reservationGap);
+        reservationGap[0] = 0x47;
+        reservationGapClaimed = true;
+    }
+    return true;
+}
+
+static void CheckNoOverwriteReservationRefusesAMappingMadeDuringTheLeaseWait() {
+    constexpr std::size_t page = 0x4000;
+    void* range = nullptr;
+    Require(sceKernelReserveVirtualRange(&range, page * 2, 0, 0) == 0);
+    auto* base = static_cast<unsigned char*>(range);
+    reservationGap = base + page;
+    reservationGapClaimed = false;
+    reservationPin = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&MapIntoTheReservationWhileItWaits);
+    int result = 0;
+    bool threw = false;
+    void* fixed = base;
+    try {
+        result = sceKernelReserveVirtualRange(&fixed, page * 2, 0x90, 0);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    reservationPin.clear();
+    Require(reservationGapClaimed && !threw && result == SCE_KERNEL_ERROR_ENOMEM);
+    VirtualQueryInfo kept{};
+    Require(sceKernelVirtualQuery(reservationGap, 0, &kept, sizeof(kept)) == 0 && kept.is_flexible && reservationGap[0] == 0x47);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 2) == 0);
+}
+
 static void CheckHintInsideReservation() {
     constexpr std::size_t page = 0x4000;
     void* reserved = nullptr;
@@ -5711,6 +5747,7 @@ int main(int argc, char** argv) {
     CheckFixedVirtualReservation();
     CheckFixedReservationOverPartlyMappedRange();
     CheckFixedReservationChecksAfterTheLeaseWait();
+    CheckNoOverwriteReservationRefusesAMappingMadeDuringTheLeaseWait();
     CheckReservedRangeIsNotCommitted();
     CheckHintInsideReservation();
     CheckAlignedHintInsideReservation();
