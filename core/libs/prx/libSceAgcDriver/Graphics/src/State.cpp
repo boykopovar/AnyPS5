@@ -1492,7 +1492,7 @@ ShaderStages DecodeShaderStages(const QueueState& queue, bool vertexWorkgroup) {
                 return rate == queue.context.end() || rate->second == 1u;
             };
             const auto components = (read(queue.shader, 0x14a, RegisterBank::Shader) >> 24u) & 3u;
-            validate(components < 2u || unitStepRate(0x2a8), "GCN local shader instance step rates other than 1 are not implemented");
+            validate(components < 2u || (unitStepRate(0x2a8) && (components < 3u || unitStepRate(0x2a9))), "GCN local shader instance step rates other than 1 are not implemented");
             tess.onChip = (hull & 0x80u) == 0;
             result.legacyTessellation = true;
         }
