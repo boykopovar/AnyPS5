@@ -551,7 +551,7 @@ void TestEveryKind() {
         DisplayListDriver::Random random{static_cast<std::uint32_t>(info.kind + 1)};
         DisplayListDriver::Reader reader{random};
         const int before = guestAllocations;
-        void* storage = _Znwm_nid_postfix(static_cast<std::size_t>(info.size));
+        void* storage = _ZN3WTF10fastMallocEm(static_cast<std::size_t>(info.size));
         adapter.Construct(info.kind, reader, storage, true);
         const Item& item = *static_cast<Item*>(storage);
         Require(item.refCount == 1);
@@ -562,7 +562,7 @@ void TestEveryKind() {
         } else {
             VtableOf(storage).completeDestructor(storage);
             Require(item.vptr == itemTable);
-            _ZdlPv_nid_postfix(storage);
+            _ZN3WTF8fastFreeEPv(storage);
         }
         Require(guestAllocations == before);
     }
