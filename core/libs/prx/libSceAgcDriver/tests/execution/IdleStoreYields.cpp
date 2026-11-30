@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <new>
 #include <iostream>
 #include <mutex>
 #include <thread>
@@ -38,6 +39,8 @@ alignas(4) std::atomic<std::uint32_t> clearReadHold{0};
 alignas(4) std::atomic<std::uint32_t> pretestReadHold{0};
 alignas(4) std::atomic<std::uint32_t> evictListedReadHold{0};
 alignas(4) std::atomic<std::uint32_t> evictClearReadHold{0};
+alignas(4) std::atomic<std::uint32_t> failedStoreHold{0};
+alignas(4) std::atomic<std::uint32_t> failedEvictionHold{0};
 
 alignas(256) constexpr std::array<std::uint32_t, 8> StoreRowZeroCode{
     0x7e040300, 0x7e060280, 0x7e0202ff, Stored, 0xf0200108, 0x00020102, 0xbf810000, 0xbf810000,
@@ -250,6 +253,18 @@ void StopsForMutexWaiter() {
     Require(Contains(first.Address(), first.Address() + first.bytes) && Contains(second.Address(), second.Address() + second.bytes), "the idle stores did not bring both results to guest memory");
 }
 
+thread_local std::atomic<bool>* blockedFlag = nullptr;
+
+void NoteBlocked() {
+    if (blockedFlag != nullptr) blockedFlag->store(true, std::memory_order_release);
+}
+
+bool WaitFor(const std::function<bool()>& reached, std::chrono::seconds limit) {
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (!reached() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::microseconds(200));
+    return reached();
+}
+
 struct PieceReader {
     bool throughHook = false;
     std::uint64_t begin = 0;
@@ -259,6 +274,8 @@ struct PieceReader {
     std::atomic<bool> done{false};
     std::atomic<bool> sawStored{false};
     std::atomic<bool> restPending{true};
+    std::atomic<bool> blocked{false};
+    std::atomic<bool> rendezvousTimedOut{false};
     std::thread thread;
 };
 
@@ -276,6 +293,7 @@ void StartReaderInsidePiece(std::uint64_t, std::size_t) {
     auto& reader = *pieceReader;
     if (reader.started.exchange(true, std::memory_order_acq_rel)) return;
     reader.thread = std::thread([&reader] {
+        blockedFlag = &reader.blocked;
         const auto bytes = static_cast<std::size_t>(reader.end - reader.begin);
         if (reader.throughHook) AgcDriver::GuestMemory::FlushGpuWrites(reader.begin, bytes);
         else static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(reader.begin, bytes, nullptr, "idle yield fixture"));
@@ -283,9 +301,7 @@ void StartReaderInsidePiece(std::uint64_t, std::size_t) {
         reader.sawStored.store(RawContains(reader.split, reader.end), std::memory_order_release);
         reader.done.store(true, std::memory_order_release);
     });
-    auto& mutex = AgcDriver::GuestMemory::GpuMutex();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (mutex.Waiters() == 0 && !reader.done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::microseconds(200));
+    if (!WaitFor([&] { return reader.blocked.load(std::memory_order_acquire) || reader.done.load(std::memory_order_acquire); }, std::chrono::seconds(10))) reader.rendezvousTimedOut.store(true, std::memory_order_release);
 }
 
 void ReadDuringIdlePieceStoresRest(bool throughHook, std::atomic<std::uint32_t>& label) {
@@ -308,13 +324,16 @@ void ReadDuringIdlePieceStoresRest(bool throughHook, std::atomic<std::uint32_t>&
         std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
         hold.Release();
         Require(Pending(reader.begin, reader.end), "the large image has no pending results");
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteBlocked);
         AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(&StartReaderInsidePiece);
         finished = AgcDriver::Graphics::StorageTexture::FlushAllPendingUntil("idle", AgcDriver::GuestMemory::YieldToGpuMutexWaiters([] { return false; }));
         AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(nullptr);
     }
     Require(reader.started.load(std::memory_order_acquire), "the idle store of the large image never flushed a piece");
     reader.thread.join();
+    AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
     pieceReader = nullptr;
+    Require(!reader.rendezvousTimedOut.load(std::memory_order_acquire), "the read made inside the idle store's first piece never blocked on the GPU mutex");
     Require(!finished, "the idle store did not yield to the read blocked behind its first piece");
     Require(!reader.restPending.load(std::memory_order_acquire), throughHook ? "a guest memory read that waited for the idle store's first piece left the rest of the image pending" : "a store that waited for the idle store's first piece left the rest of the image pending");
     Require(!throughHook || reader.sawStored.load(std::memory_order_acquire), "a guest memory read that waited for the idle store's first piece read the rest of the image without its results");
@@ -332,19 +351,25 @@ void FinderSeesImageBehindBlockedFlush() {
     const auto end = begin + surface.bytes;
     auto& mutex = AgcDriver::GuestMemory::GpuMutex();
     std::atomic<bool> stored{false};
+    std::atomic<bool> flusherBlocked{false};
     std::thread flusher;
+    bool blocked = false;
     bool found = false;
     {
         std::lock_guard gpuLock(mutex);
         hold.Release();
         Require(Pending(begin, end), "the image has no pending results");
-        flusher = std::thread([&] { stored.store(AgcDriver::Graphics::StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "idle yield fixture"), std::memory_order_release); });
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (mutex.Waiters() == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::microseconds(200));
-        Require(mutex.Waiters() != 0, "the flushing thread never blocked on the GPU mutex");
-        found = AgcDriver::Graphics::StorageTexture::FindPending(begin, surface.bytes) != nullptr;
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteBlocked);
+        flusher = std::thread([&] {
+            blockedFlag = &flusherBlocked;
+            stored.store(AgcDriver::Graphics::StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "idle yield fixture"), std::memory_order_release);
+        });
+        blocked = WaitFor([&] { return flusherBlocked.load(std::memory_order_acquire); }, std::chrono::seconds(10));
+        if (blocked) found = AgcDriver::Graphics::StorageTexture::FindPending(begin, surface.bytes) != nullptr;
     }
     flusher.join();
+    AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
+    Require(blocked, "the flushing thread never blocked on the GPU mutex");
     Require(found, "an image a flush had selected but not yet stored was invisible to a lookup made under the GPU mutex");
     Require(stored.load(std::memory_order_acquire) && !Pending(begin, end), "the flush behind the GPU mutex did not store the image");
 }
@@ -378,12 +403,6 @@ struct LateReader {
 LateReader* lateReader = nullptr;
 thread_local bool onLateReader = false;
 
-bool WaitFor(const std::function<bool()>& reached, std::chrono::seconds limit) {
-    const auto deadline = std::chrono::steady_clock::now() + limit;
-    while (!reached() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::microseconds(200));
-    return reached();
-}
-
 void HoldCheckWhileFlushing(std::uint64_t, std::size_t) {
     if (!onLateReader) return;
     auto& reader = *lateReader;
@@ -392,10 +411,6 @@ void HoldCheckWhileFlushing(std::uint64_t, std::size_t) {
     reader.checkedInFlight.store(inFlight, std::memory_order_release);
     reader.checking.store(true, std::memory_order_release);
     if (inFlight && !WaitFor([&] { return reader.release->load(std::memory_order_acquire); }, std::chrono::seconds(10))) reader.holdTimedOut.store(true, std::memory_order_release);
-}
-
-void NoteReaderBlocked() {
-    if (onLateReader) lateReader->blocked.store(true, std::memory_order_release);
 }
 
 bool ReaderBlockedOrDone(const LateReader& reader) {
@@ -412,6 +427,7 @@ void StartReaderWhileFlushing(std::uint64_t, std::size_t) {
     if (reader.indexWithoutImage) static_cast<void>(Pending(reader.begin, reader.end));
     reader.thread = std::thread([&reader] {
         onLateReader = true;
+        blockedFlag = &reader.blocked;
         AgcDriver::GuestMemory::FlushGpuWrites(reader.begin, static_cast<std::size_t>(reader.end - reader.begin));
         reader.restPending.store(Pending(reader.begin, reader.end), std::memory_order_release);
         reader.sawStored.store(RawContains(reader.begin, reader.end), std::memory_order_release);
@@ -451,7 +467,7 @@ void ReadAsPieceStoreEndsStoresRest(bool indexWithoutImage, std::atomic<std::uin
         Require(Pending(reader.begin, reader.end), "the large image has no pending results past its first piece");
         AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(&StartReaderWhileFlushing);
         AgcDriver::Graphics::StorageTexture::SetFlushingCheckHookForTest(&HoldCheckWhileFlushing);
-        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteReaderBlocked);
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteBlocked);
         static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(surface.Address(), static_cast<std::size_t>(Piece), nullptr, "idle yield fixture"));
         AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(nullptr);
         reader.flushDone.store(true, std::memory_order_release);
@@ -483,9 +499,10 @@ void FlushAfterPretestStoresRest() {
         std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
         Require(Pending(reader.begin, reader.end), "the large image has no pending results past its first piece");
         AgcDriver::Graphics::StorageTexture::SetFlushingCheckHookForTest(&HoldCheckWhileFlushing);
-        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteReaderBlocked);
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteBlocked);
         reader.thread = std::thread([&reader] {
             onLateReader = true;
+            blockedFlag = &reader.blocked;
             static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(reader.begin, static_cast<std::size_t>(reader.end - reader.begin), nullptr, "idle yield fixture"));
             reader.restPending.store(Pending(reader.begin, reader.end), std::memory_order_release);
             reader.done.store(true, std::memory_order_release);
@@ -525,7 +542,7 @@ void ReadDuringEvictionStoreSeesResults(bool indexWithoutImage, std::atomic<std:
         Require(image != nullptr, "the large image has no pending results");
         AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(&StartReaderWhileFlushing);
         AgcDriver::Graphics::StorageTexture::SetFlushingCheckHookForTest(&HoldCheckWhileFlushing);
-        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteReaderBlocked);
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteBlocked);
         image->Flush("idle yield fixture");
         AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(nullptr);
         reader.flushDone.store(true, std::memory_order_release);
@@ -540,6 +557,45 @@ void ReadDuringEvictionStoreSeesResults(bool indexWithoutImage, std::atomic<std:
     Require(!reader.checkedInFlight.load(std::memory_order_acquire), indexWithoutImage ? "a read found the registry clear while an evicted image was being stored" : "a read listed no image while an evicted image was being stored");
     Require(reader.sawStored.load(std::memory_order_acquire), "a read made while an evicted image was stored read the image without its results");
     Require(Contains(reader.begin, reader.end), "the evicted image never reached guest memory");
+}
+
+void FailAllocation() {
+    throw std::bad_alloc();
+}
+
+void FailAllocationAt(std::uint64_t, std::size_t) {
+    throw std::bad_alloc();
+}
+
+void FailedStoreKeepsResultsPending(bool eviction, std::atomic<std::uint32_t>& label) {
+    Surface surface(256, 256);
+    Registered registered({&surface});
+    std::vector<std::uint32_t> words;
+    AppendStore(words, surface, StoreRowZeroCode);
+    QueueHold hold(label);
+    SubmitAndWaitHeld(words, hold);
+    const auto begin = surface.Address();
+    const auto end = begin + surface.bytes;
+    const auto image = AgcDriver::Graphics::StorageTexture::FindPending(begin, surface.bytes);
+    Require(image != nullptr && Pending(begin, end), "the image has no pending results");
+    bool failed = false;
+    try {
+        if (eviction) {
+            AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(&FailAllocationAt);
+            image->Flush("idle yield fixture");
+        } else {
+            AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(&FailAllocation);
+            static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "idle yield fixture"));
+        }
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(nullptr);
+    AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(nullptr);
+    Require(failed, "the injected allocation failure never reached the store");
+    Require(Pending(begin, end), eviction ? "an eviction store that failed before its write-back dropped the image's pending results" : "a store that failed after taking the image dropped its pending results");
+    Require(AgcDriver::Graphics::StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "idle yield fixture") && !Pending(begin, end), "the image whose store failed was not stored by the next flush");
+    Require(Contains(begin, end), "the results of the image whose store failed never reached guest memory");
 }
 
 void CountsMutexWaiters() {
@@ -587,6 +643,8 @@ int main() {
         FlushAfterPretestStoresRest();
         ReadDuringEvictionStoreSeesResults(false, evictListedReadHold);
         ReadDuringEvictionStoreSeesResults(true, evictClearReadHold);
+        FailedStoreKeepsResultsPending(false, failedStoreHold);
+        FailedStoreKeepsResultsPending(true, failedEvictionHold);
         AgcDriverShutdown_nid_postfix();
         std::puts("idle store yields tests passed");
         return 0;
