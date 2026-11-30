@@ -36,6 +36,18 @@ class EntryTests(unittest.TestCase):
         self.assertEqual([(e.file, e.line, e.section) for e in found], [(DEBT, 5, "Silent stubs"), (DEBT, 9, "Functional")])
         self.assertIn("a sub-item", found[1].text)
 
+    def test_report_applies_pending_fragments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, {
+                "docs/dev/TechnicalDebt.md": "# Project technical debt\n",
+                "docs/dev/debt/libc.md": "# libc technical debt\n\n### Silent stubs\n\n- [sceOld](../../../core/libs/prx/libc/Export.cpp) (libc) - old\n",
+                "docs/dev/debt/changes/my-branch.md": "# libc\n\n## add Silent stubs\n\n- [sceNew](../../../core/libs/prx/libc/Export.cpp) (libc) - new\n\n## remove [sceOld]\n",
+            })
+            names = [name for row in debt_report.report(root) for name in row["names"]]
+        self.assertIn("sceNew", names)
+        self.assertNotIn("sceOld", names)
+
     def test_names_come_from_link_subjects_and_lowercase_ticked_identifiers(self):
         text = f"- [sceA, sceB and `sceC`]({LINK}) - `fchmodat` returns `ENOSPC` on `std::string`"
         self.assertEqual(debt_report.subjects(text), ["sceA", "sceB", "sceC"])
