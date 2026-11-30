@@ -90,10 +90,18 @@ void SetShaderRegister(std::vector<std::uint32_t>& words, std::uint32_t offset, 
     words.insert(words.end(), {0xc0017600u, offset, value});
 }
 
-void Dispatch(std::vector<std::uint32_t>& words, const void* code, std::initializer_list<std::uint32_t> userData) {
+alignas(256) std::array<std::uint32_t, 4> ProgramRegisters{};
+
+void Dispatch(std::vector<std::uint32_t>& words, const void* code, std::initializer_list<std::uint32_t> userData, bool programFromList) {
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(code));
-    SetShaderRegister(words, 0x20c, static_cast<std::uint32_t>(address >> 8u));
-    SetShaderRegister(words, 0x20d, static_cast<std::uint32_t>(address >> 40u) & 0xffu);
+    const std::array<std::uint32_t, 4> program{0x20cu, static_cast<std::uint32_t>(address >> 8u), 0x20du, static_cast<std::uint32_t>(address >> 40u) & 0xffu};
+    if (programFromList) {
+        ProgramRegisters = program;
+        words.insert(words.end(), {0xc0036300u, Low(ProgramRegisters.data()), High(ProgramRegisters.data()), 0x80000000u, 2u});
+    } else {
+        SetShaderRegister(words, program[0], program[1]);
+        SetShaderRegister(words, program[2], program[3]);
+    }
     for (const std::uint32_t offset : {0x207u, 0x208u, 0x209u}) SetShaderRegister(words, offset, 1);
     SetShaderRegister(words, 0x212, 0);
     SetShaderRegister(words, 0x213, static_cast<std::uint32_t>(userData.size()) << 1u);
@@ -114,8 +122,8 @@ void Prepare(Slot& slot, std::uint32_t value) {
     slot.outputDescriptor = {Low(slot.output.data()), High(slot.output.data()) & 0xffffu, static_cast<std::uint32_t>(sizeof(slot.output)), 0x31016facu};
 }
 
-void DispatchSlot(std::vector<std::uint32_t>& words, Slot& slot, const void* code) {
-    Dispatch(words, code, {Low(slot.table.data()), High(slot.table.data()), Low(slot.outputDescriptor.data()), High(slot.outputDescriptor.data())});
+void DispatchSlot(std::vector<std::uint32_t>& words, Slot& slot, const void* code, bool programFromList = false) {
+    Dispatch(words, code, {Low(slot.table.data()), High(slot.table.data()), Low(slot.outputDescriptor.data()), High(slot.outputDescriptor.data())}, programFromList);
     WriteData(words, &slot.done, 1);
 }
 
@@ -138,7 +146,8 @@ int main(int argc, char** argv) {
         const bool renderingWait = argc == 2 && std::string_view(argv[1]) == "rendering-wait";
         const bool eopFlip = argc == 2 && std::string_view(argv[1]) == "eop-flip";
         const bool refused = argc == 2 && std::string_view(argv[1]) == "refused";
-        Require(argc == 1 || renderingWait || eopFlip || refused, "unknown prebuild fixture mode");
+        const bool registerList = argc == 2 && std::string_view(argv[1]) == "register-list";
+        Require(argc == 1 || renderingWait || eopFlip || refused || registerList, "unknown prebuild fixture mode");
         constexpr std::uint32_t Handle = 7;
         std::shared_ptr<ReadyOutput> output;
         if (renderingWait || eopFlip) {
@@ -169,7 +178,7 @@ int main(int argc, char** argv) {
         }
         DispatchSlot(words, Slots[0], ReaderCode.data());
         words.insert(words.end(), {0xc0053c00u, 0x13u, Low(&Gate), High(&Gate), 1u, 0xffffffffu, 0x19u});
-        DispatchSlot(words, Slots[1], NewReaderCode.data());
+        DispatchSlot(words, Slots[1], NewReaderCode.data(), registerList);
         if (refused) Slots[1].outputDescriptor[3] = 0xffffffffu;
         const auto before = VulkanDevice::ComputePipelineCounts();
         const auto adopted = AgcDriverDispatchesAdoptedAhead_nid_postfix();
