@@ -269,22 +269,21 @@ void MovFedOpcodeDecode() {
 
 void Sop2DecodesItsOpcodes() {
     const auto sop2 = [](std::uint32_t op, std::uint32_t source1) {
-        return (2u << 30u) | (op << 23u) | (1u << 16u) | (source1 << 8u) | 2u;
+        return (2u << 30u) | (op << 23u) | (2u << 16u) | (source1 << 8u) | 4u;
     };
     const std::array<std::pair<std::uint32_t, RdnaOpcode>, 6> named{{
         {0x0bu, RdnaOpcode::SCselectB64}, {0x0eu, RdnaOpcode::SAndB32}, {0x1eu, RdnaOpcode::SLshlB32},
         {0x26u, RdnaOpcode::SMulI32}, {0x27u, RdnaOpcode::SBfeU32}, {0x2cu, RdnaOpcode::SAbsdiffI32},
     }};
     for (const auto& [op, expected] : named) {
-        if (Decode(std::array<std::uint32_t, 2>{sop2(op, 3u), 0xbf810000u}).op != expected) {
-            const auto what = "SOP2 opcode " + std::to_string(op) + " did not decode as its RDNA opcode";
+        const auto instruction = Decode(std::array<std::uint32_t, 2>{sop2(op, 6u), 0xbf810000u});
+        if (instruction.op != expected || instruction.wordCount != 1u) {
+            const auto what = "SOP2 opcode " + std::to_string(op) + " did not decode as its one-word RDNA opcode";
             Check(false, what.c_str());
         }
+        Check(instruction.destination.kind == RdnaOperandKind::ScalarRegister && instruction.destination.reg == 2u, "a SOP2 instruction lost its scalar destination");
+        Check(instruction.source0.kind == RdnaOperandKind::ScalarRegister && instruction.source0.reg == 4u && instruction.source1.kind == RdnaOperandKind::ScalarRegister && instruction.source1.reg == 6u, "a SOP2 instruction lost a scalar source");
     }
-    const auto shift = Decode(std::array<std::uint32_t, 2>{sop2(0x1eu, 3u), 0xbf810000u});
-    Check(shift.wordCount == 1u, "s_lshl_b32 with register sources is not one word");
-    Check(shift.destination.kind == RdnaOperandKind::ScalarRegister && shift.destination.reg == 1u, "s_lshl_b32 lost its scalar destination");
-    Check(shift.source0.kind == RdnaOperandKind::ScalarRegister && shift.source0.reg == 2u && shift.source1.kind == RdnaOperandKind::ScalarRegister && shift.source1.reg == 3u, "s_lshl_b32 lost a scalar source");
     const auto masked = Decode(std::array<std::uint32_t, 3>{sop2(0x0eu, 255u), 0x12345678u, 0xbf810000u});
     Check(masked.op == RdnaOpcode::SAndB32 && masked.wordCount == 2u, "s_and_b32 with a literal is not two words");
     Check(masked.source1.kind == RdnaOperandKind::LiteralConstant && masked.source1.value == 0x12345678u, "s_and_b32 lost its literal");
