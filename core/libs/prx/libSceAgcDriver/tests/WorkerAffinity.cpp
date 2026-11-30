@@ -5,7 +5,9 @@
 #include <future>
 #include <thread>
 #include <vector>
-#ifdef __linux__
+#ifdef _WIN32
+#include <windows.h>
+#elif defined(__linux__)
 #include <sched.h>
 #endif
 
@@ -17,7 +19,64 @@ void Require(bool value, const char* message) {
     std::exit(1);
 }
 
-#ifdef __linux__
+#ifdef _WIN32
+template <typename Function>
+Function Kernel32(const char* name) {
+    return reinterpret_cast<Function>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), name)));
+}
+
+std::vector<CpuTopology::CpuSet> Sets() {
+    using GetInformation = BOOL(WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+    static const auto getInformation = Kernel32<GetInformation>("GetSystemCpuSetInformation");
+    std::vector<CpuTopology::CpuSet> sets;
+    if (getInformation == nullptr) return sets;
+    ULONG bytes = 0;
+    getInformation(nullptr, 0, &bytes, GetCurrentProcess(), 0);
+    std::vector<unsigned char> buffer(bytes);
+    Require(bytes != 0 && getInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()), bytes, &bytes, GetCurrentProcess(), 0), "GetSystemCpuSetInformation failed");
+    const auto process = CpuTopology::Get().process;
+    for (ULONG offset = 0; offset + sizeof(SYSTEM_CPU_SET_INFORMATION) <= bytes;) {
+        const auto* entry = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
+        if (entry->Size == 0 || offset + entry->Size > bytes) break;
+        offset += entry->Size;
+        if (entry->Type != CpuSetInformation) continue;
+        const auto& set = entry->CpuSet;
+        if (set.Group == 0 && process != 0 && (set.LogicalProcessorIndex >= 64 || ((process >> set.LogicalProcessorIndex) & 1u) == 0)) continue;
+        sets.push_back({set.Id, set.Group, set.LogicalProcessorIndex, set.CoreIndex, set.EfficiencyClass, set.LastLevelCacheIndex, set.Parked != 0});
+    }
+    return sets;
+}
+
+std::vector<int> Allowed() {
+    using GetSelected = BOOL(WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
+    static const auto getSelected = Kernel32<GetSelected>("GetThreadSelectedCpuSets");
+    Require(getSelected != nullptr, "GetThreadSelectedCpuSets is unavailable");
+    ULONG count = 0;
+    getSelected(GetCurrentThread(), nullptr, 0, &count);
+    std::vector<int> ids;
+    if (count == 0) {
+        for (const auto& set : Sets()) ids.push_back(static_cast<int>(set.id));
+        return ids;
+    }
+    std::vector<ULONG> selected(count);
+    Require(getSelected(GetCurrentThread(), selected.data(), count, &count) != 0, "GetThreadSelectedCpuSets failed");
+    for (ULONG i = 0; i < count; ++i) ids.push_back(static_cast<int>(selected[i]));
+    return ids;
+}
+
+void SetVariable(const char* name, const char* value) {
+    _putenv_s(name, value);
+}
+
+void ClearVariable(const char* name) {
+    _putenv_s(name, "");
+}
+#elif defined(__linux__)
+std::vector<CpuTopology::CpuSet> Sets() {
+    const auto& layout = CpuTopology::Get();
+    return CpuTopology::SysfsCpuSets("/sys/devices/system/cpu", layout.process, layout.hybrid ? layout.efficient : 0);
+}
+
 std::vector<int> Allowed() {
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -29,6 +88,16 @@ std::vector<int> Allowed() {
     return cpus;
 }
 
+void SetVariable(const char* name, const char* value) {
+    setenv(name, value, 1);
+}
+
+void ClearVariable(const char* name) {
+    unsetenv(name);
+}
+#endif
+
+#if defined(_WIN32) || defined(__linux__)
 bool Contains(const std::vector<int>& cpus, int cpu) {
     for (const auto value : cpus) {
         if (value == cpu) return true;
@@ -40,20 +109,19 @@ bool Contains(const std::vector<int>& cpus, int cpu) {
 }
 
 int main(int argc, char** argv) {
-#ifndef __linux__
+#if !defined(_WIN32) && !defined(__linux__)
     static_cast<void>(argc);
     static_cast<void>(argv);
-    std::puts("worker affinity reservation is checked on Linux");
+    std::puts("worker affinity reservation is checked on Windows and Linux");
     return 77;
 #else
-    unsetenv("APS5_NO_COMMITTER_CORE");
-    unsetenv("APS5_NO_FINISHER_CORE");
-    unsetenv("APS5_WORKER_AFFINITY_MASK");
-    setenv("APS5_NO_WORKER_AFFINITY", "1", 1);
-    if (argc > 1) setenv("APS5_COMMITTER_CPU", argv[1], 1);
-    else unsetenv("APS5_COMMITTER_CPU");
-    const auto& layout = CpuTopology::Get();
-    const auto sets = CpuTopology::SysfsCpuSets("/sys/devices/system/cpu", layout.process, layout.hybrid ? layout.efficient : 0);
+    ClearVariable("APS5_NO_COMMITTER_CORE");
+    ClearVariable("APS5_NO_FINISHER_CORE");
+    ClearVariable("APS5_WORKER_AFFINITY_MASK");
+    SetVariable("APS5_NO_WORKER_AFFINITY", "1");
+    if (argc > 1) SetVariable("APS5_COMMITTER_CPU", argv[1]);
+    else ClearVariable("APS5_COMMITTER_CPU");
+    const auto sets = Sets();
     const char* requested = argc > 1 ? argv[1] : nullptr;
     const auto expected = CpuTopology::ChooseReservedCore(sets, {}, requested != nullptr ? std::optional<unsigned>(static_cast<unsigned>(std::strtoul(requested, nullptr, 10))) : std::nullopt);
     if (!expected.has_value()) {
@@ -85,11 +153,16 @@ int main(int argc, char** argv) {
     thread.join();
     const int chosen = static_cast<int>(expected->chosen.id);
     Require(Contains(committer, chosen), "the committer is not allowed its reserved processor");
+#ifdef _WIN32
+    static_cast<void>(before);
+    Require(committer.size() == 1, "the committer does not select its reserved CPU set alone");
+#else
     if (requested != nullptr) {
         Require(committer.size() == 1, "an explicit APS5_COMMITTER_CPU did not pin the committer to that processor alone");
     } else {
         Require(committer.size() > 1 && committer.size() <= before.size(), "the committer was pinned to one processor instead of its core and the unreserved ones");
     }
+#endif
     Require(!Contains(after, chosen), "another thread of the process kept the reserved processor");
     const auto second = CpuTopology::ChooseReservedCore(sets, {expected->chosen}, std::nullopt);
     if (second.has_value()) {
