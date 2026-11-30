@@ -368,6 +368,7 @@ private:
     static std::vector<PendingWait>& pendingWaits();
     static void notePendingWait(std::span<const std::uint32_t> packet, std::uint64_t received);
     static void dropPendingWaits(std::uint64_t awaited, bool satisfiedOnly);
+    static bool unsatisfiedWaitPending();
     void landPendingWaits(std::uint32_t queue);
     struct ResolvedDispatch {
         std::uint64_t address = 0, key = 0, indirectArguments = 0, forgetAtCapture = 0;

@@ -105,6 +105,11 @@ void Driver::dropPendingWaits(std::uint64_t awaited, bool satisfiedOnly) {
     });
 }
 
+bool Driver::unsatisfiedWaitPending() {
+    const auto& waits = pendingWaits();
+    return std::any_of(waits.begin(), waits.end(), [](const PendingWait& wait) { return !Pm4::WaitSatisfiedUnchecked(std::span<const std::uint32_t>(wait.words).first(wait.count)); });
+}
+
 void Driver::NotePendingWaitForTest(std::span<const std::uint32_t> packet) {
     notePendingWait(packet, 0);
 }

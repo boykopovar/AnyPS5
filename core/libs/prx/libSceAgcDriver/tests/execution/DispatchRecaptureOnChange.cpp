@@ -80,6 +80,7 @@ const GuestBlock* Table = nullptr;
 const GuestBlock* Moved = nullptr;
 std::atomic<bool> TableChangeArmed{false};
 std::atomic<bool> WaitArmed{false};
+std::atomic<bool> SatisfyArmed{false};
 std::atomic<int> TableChanges{0};
 std::array<std::uint32_t, 7> WaitPacket{};
 
@@ -91,6 +92,7 @@ void ArmWait(const GuestBlock& block, std::uint32_t reference) {
 
 void ChangeTableBeforeCheck() {
     if (WaitArmed.exchange(false)) AgcDriver::DriverDetail::Driver::NotePendingWaitForTest(WaitPacket);
+    if (SatisfyArmed.exchange(false)) Table->Words()[LabelWord] = WaitPacket[4];
     if (!TableChangeArmed.exchange(false)) return;
     const auto descriptor = BufferDescriptor(Moved->Words());
     std::memcpy(Table->Words(), descriptor.data(), sizeof(descriptor));
@@ -237,6 +239,19 @@ int main() {
         ExpectOutput(output, 0x2000u, "the dispatch behind the wait for 2 memory has not satisfied");
         table.Words()[LabelWord] = 2;
         ExpectSkipped(table, output, "the same dispatch after memory satisfied the wait for 2");
+
+        table.Words()[LabelWord] = 0;
+        ExpectCompared(table, output, 1, "a dispatch behind a wait for 1 on a label holding 0");
+        const auto satisfiedBefore = CaptureCounts();
+        Moved = &first;
+        SatisfyArmed.store(true);
+        TableChangeArmed.store(true);
+        Dispatch(table, output);
+        const auto satisfied = Since(satisfiedBefore);
+        std::printf("a dispatch captured behind that wait, whose table's V# moved back and whose wait memory satisfied after its capture: lane 0 stored 0x%x, %llu capture check(s) run, %llu packet(s) prepared again\n", Lane(output, 0), static_cast<unsigned long long>(satisfied.checks), static_cast<unsigned long long>(satisfied.retries));
+        Expect(satisfied.checks == 1, "a dispatch captured behind an unsatisfied wait that memory satisfied before its check ran " + std::to_string(satisfied.checks) + " capture checks, not one");
+        ExpectOutput(output, 0x1000u, "the dispatch whose table changed while memory satisfied the wait it was captured behind");
+        Expect(satisfied.retries == 1, "the dispatch captured behind a wait memory satisfied before its check was prepared again " + std::to_string(satisfied.retries) + " times, not once");
 
         AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(nullptr);
         AgcDriverShutdown_nid_postfix();
