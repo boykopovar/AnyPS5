@@ -4025,10 +4025,16 @@ class PureHelperTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows extended-length paths")
     def test_write_json_accepts_an_already_extended_path(self):
         with tempfile.TemporaryDirectory() as directory:
-            output = "\\\\?\\" + str(Path(directory).resolve() / "out.json")
-            import_audit.write_json(Path(output), {"complete": True})
-            with open(output, encoding="utf-8") as report:
-                self.assertEqual(json.load(report), {"complete": True})
+            local = Path(directory).resolve()
+            share = Path("\\\\localhost\\" + local.drive[0] + "$" + str(local)[2:])
+            for base in (local, share):
+                with self.subTest(base=str(base)):
+                    if not base.is_dir():
+                        self.skipTest("administrative share unavailable")
+                    output = import_audit.windows_extended_path(base / "out.json")
+                    import_audit.write_json(Path(output), {"complete": True})
+                    with open(output, encoding="utf-8") as report:
+                        self.assertEqual(json.load(report), {"complete": True})
 
     def test_macho_uleb_decodes_a_multi_byte_value(self):
         data = bytes([0xe5, 0x8e, 0x26, 0x99])
