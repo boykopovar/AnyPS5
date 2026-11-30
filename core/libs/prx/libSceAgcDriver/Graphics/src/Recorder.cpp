@@ -6251,7 +6251,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
             }
         };
         const bool statsOn = SubmitStatsOn();
-        const WaitStats waitStats{*batch, statsOn, !statsOn || function(getFenceStatus, "vkGetFenceStatus")(context.device, batch->fence) == VK_SUCCESS, std::chrono::steady_clock::now()};
+        const WaitStats waitStats{*batch, statsOn, !statsOn || gpuDone(*batch), std::chrono::steady_clock::now()};
         // APS5_PROFILE_DRAW: how long the CPU waits for recorded GPU work, reported every 10 s.
         static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
         static double waitedMs = 0;
