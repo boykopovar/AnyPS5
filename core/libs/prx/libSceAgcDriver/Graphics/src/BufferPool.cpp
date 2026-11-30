@@ -623,7 +623,14 @@ void BufferPool::Put(const BufferAllocation& allocation) noexcept {
             evicted.push_back(allocation);
         } else {
             while (tier.slots != 0 && (tier.retainedBytes + allocation.allocationBytes > tier.budget || tier.slots >= maxSlots)) evictOldest(tier, evicted);
-            tier.slotsFor({allocation.bytes, allocation.usage, allocation.properties, 0, allocation.hostPlaced, allocation.bufferBytes}).push_back({allocation, ++clock, {}});
+            const SlotKey key{allocation.bytes, allocation.usage, allocation.properties, 0, allocation.hostPlaced, allocation.bufferBytes};
+            auto& slots = tier.slotsFor(key);
+            try {
+                slots.push_back({allocation, ++clock, {}});
+            } catch (...) {
+                if (slots.empty()) tier.erase(tier.free.find(key));
+                throw;
+            }
             ++tier.slots;
             tier.retainedBytes += allocation.allocationBytes;
             if (allocation.slab) MemoryAccounting::RetainPart(device, allocation.memory, allocation.allocationBytes, true);
