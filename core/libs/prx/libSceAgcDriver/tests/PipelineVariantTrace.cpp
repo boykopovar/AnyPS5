@@ -341,6 +341,36 @@ void CheckBootFile() {
     }
     const auto content = ReadFile(path);
     Require(content.starts_with(header) && Count(content, "\n") == 21u, "the last boot did not write its header and its 20 records, one per line");
+    std::string oversized = header;
+    while (oversized.size() < (std::size_t{3} << 16u)) oversized += record;
+    const auto bound = std::size_t{1} << 16u;
+    WriteFile(path, oversized);
+    {
+        Tracker big;
+        RequireLine(big.OpenBootFile(path, bound), name + " holds more than " + std::to_string(bound) + " bytes, more than a boot writes: it is left as it is, nothing is compared and this boot's modules are not recorded", "a file over the limit");
+        Require(big.NextBoot(sampled, {1u, 1500144u, sampledConstants(1u), 1900000u, images, one}).empty(), "a module printed a line against a file over the limit");
+        Require(ReadFile(path) == oversized, "a file over the limit was changed");
+    }
+#ifndef _WIN32
+    {
+        Tracker endless;
+        RequireLine(endless.OpenBootFile("/dev/zero"), "the boot file /dev/zero is not a list of specialization variants: it is left as it is, nothing is compared and this boot's modules are not recorded", "an endless file");
+    }
+#endif
+    WriteFile(path, header + record);
+    {
+        Tracker failing;
+        RequireLine(failing.OpenBootFile(path), name + " holds 1 module of 1 program from the previous boot; this boot's modules are recorded in it", "the file before a failed write");
+        Require(failing.NextBoot(sampled, {1u, 1500000u, Constants{{Mode(2u), 0x18u}, {Mode(2u, 4u), 7u}}, 1900000u, Images{{2u, 26u, "uint 2d", 3u, 41u, 12345u}}, seven}).empty(), "the previous boot's module printed a line");
+        failing.SetBootFileFailureForTest();
+        const auto lines = failing.NextBoot(sampled, {1u, 1500144u, Constants{{Mode(2u), 0x18u}, {Mode(2u, 4u), 1u}}, 1900000u, images, seven});
+        Require(lines.size() == 2u, std::to_string(lines.size()) + " lines for a module whose record could not be written, expected the failure and the comparison");
+        RequireLine(lines[0], "the boot file could not be written: this boot's later modules are not recorded", "a record the file could not take");
+        Require(lines[1].find("differs from the previous boot's module in 1 of 2 values: image[2].w 0x7->0x1;") != std::string::npos, "the comparison after a failed write did not name image[2].w: " + lines[1]);
+        const auto next = Only(failing.NextBoot(sampled, {1u, 1500144u, Constants{{Mode(2u), 0x18u}, {Mode(2u, 4u), 3u}}, 1900000u, images, seven}), "a module after a failed write");
+        Require(next.find("image[2].w 0x7->0x3;") != std::string::npos, "the module after a failed write was not compared: " + next);
+        Require(ReadFile(path) == header + record, "the file after a failed write does not hold the records written before it: " + ReadFile(path));
+    }
 }
 
 void CheckBootLineCap() {
