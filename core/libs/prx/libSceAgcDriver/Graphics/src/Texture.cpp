@@ -5788,7 +5788,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             const auto* exempt = Refreshing::Get();
             if (pending.textures.MayOverlap(address, bytes)) {
                 if (std::any_of(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) { return texture != except && texture != exempt && texture->overlaps(address, bytes) && texture->pendingUnitInside(address, bytes); })) return false;
-                if (std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != except && texture != exempt && texture->overlaps(address, bytes); })) return false;
+                if (!GuestMemory::GpuMutex().HeldByThisThread() && std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture->overlaps(address, bytes); })) return false;
             }
         }
         return scope == PublishScope::None || !AnyShadowedOverlaps(address, bytes);
