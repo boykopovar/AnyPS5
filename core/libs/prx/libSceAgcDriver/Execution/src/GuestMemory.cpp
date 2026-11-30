@@ -795,12 +795,14 @@ struct PageStates {
         const auto stop = (address - span.base + bytes - 1) / PageBytes + 1;
         const std::uint64_t wide = 0x0101010101010101ull * need;
         while (index < stop) {
+            const auto* at = span.entry(index, false);
+            if (at == nullptr) return false;
             if (index % 8 == 0 && index + 8 <= stop) {
-                if ((std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(span.pages + index)).load(std::memory_order_relaxed) & wide) != wide) return false;
+                if ((PageSpan::loadWide(at) & wide) != wide) return false;
                 index += 8;
                 continue;
             }
-            if ((std::atomic_ref<std::uint8_t>(span.pages[index]).load(std::memory_order_relaxed) & need) != need) return false;
+            if ((PageSpan::loadByte(at) & need) != need) return false;
             ++index;
         }
         return true;
