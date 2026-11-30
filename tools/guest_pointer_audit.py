@@ -22,7 +22,7 @@ RAW_CALLS = {
     "strspn": (0, 1), "strcspn": (0, 1), "strtoll": (0, 1),
     "snprintf": (0, 2), "sprintf": (0, 1), "copy": (0, 1, 2), "copy_n": (0, 2), "fill": (0, 1), "fill_n": (0,),
 }
-PARAMETER = re.compile(r"([A-Za-z_][\w:<>,\s]*?(?:[*&]+\s*(?:const\b\s*)?)+)\s*(\w+)\s*$")
+PARAMETER = re.compile(r"([A-Za-z_][\w:<>,\s]*?(?:[*&]+\s*(?:(?:const|volatile|__restrict__|__restrict|restrict)\b\s*)*)+)\s*(\w+)\s*$")
 ARRAY_PARAMETER = re.compile(r"[A-Za-z_][\w:<>,\s*]*[\s*](\w+)\s*\[[^\]]*\]$")
 RAW_CALL = re.compile(rf"\b(?:std::|::)?({'|'.join(RAW_CALLS)})\s*\(")
 QUIET_CALL = re.compile(rf"\b({'|'.join((*SAFE, *UNEVALUATED))})\s*\(")
