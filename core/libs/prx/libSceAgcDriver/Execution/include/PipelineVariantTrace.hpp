@@ -31,6 +31,7 @@ public:
     static constexpr std::size_t DefaultMinimumWords = 100000;
     static constexpr std::size_t NamedValues = 48;
     static constexpr std::size_t NamedImages = 16;
+    static constexpr std::size_t NamedDescriptors = 16;
     static constexpr std::uint32_t LinesPerProgram = 8;
     static constexpr std::uint64_t LinesPerRun = 1500;
     static constexpr std::size_t TrackedPrograms = 65536;
@@ -44,6 +45,7 @@ public:
         std::size_t unfoldedWords = 0;
         std::span<const ShaderRecompiler::SpecializationTraceImage> images;
         ShaderRecompiler::SpirvContentHash hash;
+        std::span<const ShaderRecompiler::SpecializationTraceDescriptor> descriptors;
     };
 
     [[nodiscard]] static std::optional<std::size_t> MinimumWords(const char* text) {
@@ -58,6 +60,7 @@ public:
     [[nodiscard]] std::string Next(std::uint64_t program, const Module& module, std::size_t minimumWords = 0) {
         std::vector<ShaderRecompiler::PipelineSpecializationConstant> constants(module.constants.begin(), module.constants.end());
         std::vector<ShaderRecompiler::SpecializationTraceImage> images(module.images.begin(), module.images.end());
+        std::vector<ShaderRecompiler::SpecializationTraceDescriptor> descriptors(module.descriptors.begin(), module.descriptors.end());
         std::lock_guard lock(mutex);
         if (programs.size() >= TrackedPrograms && !programs.contains(program)) programs.clear();
         auto& previous = programs[program];
@@ -72,6 +75,7 @@ public:
         previous.unfoldedWords = module.unfoldedWords;
         previous.constants = std::move(constants);
         previous.images = std::move(images);
+        previous.descriptors = std::move(descriptors);
         return line;
     }
 
@@ -198,6 +202,7 @@ private:
     using Values = std::map<std::uint32_t, std::pair<std::optional<std::uint32_t>, std::optional<std::uint32_t>>>;
     using Constant = ShaderRecompiler::PipelineSpecializationConstant;
     using Image = ShaderRecompiler::SpecializationTraceImage;
+    using Descriptor = ShaderRecompiler::SpecializationTraceDescriptor;
 
     struct Program {
         std::uint64_t variantId = 0;
@@ -207,6 +212,7 @@ private:
         std::uint32_t lines = 0;
         std::vector<Constant> constants;
         std::vector<Image> images;
+        std::vector<Descriptor> descriptors;
     };
 
     struct BootModule {
@@ -300,7 +306,29 @@ private:
         else std::snprintf(variants, sizeof(variants), "compiled variant %016llx -> %016llx", static_cast<unsigned long long>(previous.variantId), static_cast<unsigned long long>(module.variantId));
         char head[224];
         std::snprintf(head, sizeof(head), "pipeline %u of program 0x%llx: %zu SPIR-V words (%zu unfolded), the previous one %zu (%zu unfolded); ", previous.pipelines, static_cast<unsigned long long>(program), module.words, module.unfoldedWords, previous.words, previous.unfoldedWords);
-        return std::string(head) + variants + "; " + differences(previous.constants, previous.images, module.constants, module.images, "the previous pipeline's module");
+        return std::string(head) + variants + "; " + differences(previous.constants, previous.images, module.constants, module.images, "the previous pipeline's module") + rawDescriptors(previous.descriptors, module.descriptors);
+    }
+
+    [[nodiscard]] static std::string rawDescriptor(const Descriptor& descriptor) {
+        std::string words;
+        char word[12];
+        for (std::uint32_t index = 0; index < descriptor.dwordCount && index < descriptor.dwords.size(); ++index) {
+            std::snprintf(word, sizeof(word), " %08x", descriptor.dwords[index]);
+            words += word;
+        }
+        return words + (descriptor.null ? " (null)" : " (bound)");
+    }
+
+    [[nodiscard]] static std::string rawDescriptors(std::span<const Descriptor> before, std::span<const Descriptor> after) {
+        std::string text;
+        std::size_t count = 0;
+        for (const auto& entry : after) {
+            const auto old = std::ranges::find_if(before, [&](const Descriptor& candidate) { return candidate.image == entry.image && candidate.slot == entry.slot; });
+            if (old == before.end() || old->null == entry.null) continue;
+            if (++count > NamedDescriptors) return text + "; ...";
+            text += std::string("; ") + (entry.image ? "image[" : "buffer[") + std::to_string(entry.slot) + "] raw" + rawDescriptor(*old) + " ->" + rawDescriptor(entry);
+        }
+        return text;
     }
 
     [[nodiscard]] static std::size_t differenceCount(std::span<const Constant> before, std::span<const Constant> after) {
