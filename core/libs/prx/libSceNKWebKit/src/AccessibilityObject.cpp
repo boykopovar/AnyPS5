@@ -41,4 +41,9 @@ std::uint32_t APS5_VABI WKAXObjectRole(const void* objectRef) {
     return object->role;
 }
 
+const void* APS5_VABI WKAccessibilityFocusedObject(const void* pageRef) {
+    NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    return nullptr;
+}
+
 }

@@ -20,7 +20,6 @@ int APS5_VABI WKAXObjectPage();
 int APS5_VABI WKAccessibilityCanUseSecondaryAXThread();
 int APS5_VABI WKAccessibilityEnableEnhancedAccessibility();
 int APS5_VABI WKAccessibilityEnhancedAccessibilityEnabled();
-int APS5_VABI WKAccessibilityFocusedObject();
 int APS5_VABI WKAccessibilityRootObject();
 void APS5_VABI WKBundleBackForwardListClear();
 int APS5_VABI WKBundleBackForwardListCopyItemAtIndex();

@@ -54,5 +54,10 @@ int main() {
     RequireInvalidArgument([&] { WKAXObjectButtonState(frame.Get()); });
     RequireInvalidArgument([&] { WKAXObjectRole(frame.Get()); });
 
+    auto page = NKWebKit::Make<NKWebKit::Page>();
+    Require(WKAccessibilityFocusedObject(page.Get()) == nullptr);
+    RequireInvalidArgument([] { WKAccessibilityFocusedObject(nullptr); });
+    RequireInvalidArgument([&] { WKAccessibilityFocusedObject(frame.Get()); });
+
     return 0;
 }
