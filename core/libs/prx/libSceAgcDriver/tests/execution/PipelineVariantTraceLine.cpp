@@ -1,5 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
@@ -9,6 +12,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +20,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -28,11 +33,26 @@ constexpr std::uint32_t InputBytes = Lanes * 4u;
 constexpr std::uint32_t Fill = 0xdeadbeefu;
 constexpr std::uint32_t FormatWord3 = 0x31014fa8u;
 constexpr std::uint32_t SelectX = 4u;
+constexpr std::uint32_t Format32UInt = 20u;
+constexpr std::uint32_t Format32SInt = 21u;
+constexpr std::uint32_t Format11_11_10UInt = 34u;
+constexpr std::uint32_t Type2D = 9u;
+constexpr std::uint32_t TypeNull = 0u;
+constexpr std::uint32_t SelectXyzw = 0xfacu;
+constexpr std::size_t TexelBytes = 4096;
 alignas(256) std::array<std::uint32_t, Lanes> Input{};
 alignas(256) std::array<std::uint32_t, Lanes> Output{};
+alignas(256) std::array<std::uint8_t, TexelBytes> Texels{};
+alignas(256) std::array<std::uint32_t, Lanes * 2u> ImageOutput{};
+std::vector<std::string> Modules;
 
 alignas(256) constexpr std::array<std::uint32_t, 7> Code{
     0x34020082, 0xe0001000, 0x80000201, 0xbf8c3f70, 0xe0701000, 0x80010201, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 14> ImageCode{
+    0x7e020280, 0x3a080081, 0x7e0a0280, 0x34060082, 0xf0000108, 0x00010200, 0xf0000108, 0x00010604,
+    0xbf8c3f70, 0xe0701000, 0x80000203, 0xe0701080, 0x80000603, 0xbf810000,
 };
 
 class StderrCapture {
@@ -78,10 +98,20 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, word3};
 }
 
+std::array<std::uint32_t, 8> TextureDescriptor(std::uint32_t type, std::uint32_t format, std::uint32_t selectors) {
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
+    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((Lanes - 1u) & 3u) << 30u), (Lanes - 1u) >> 2u, selectors | (type << 28u), 0u, 0u, 0u, 0u};
+}
+
 std::string Hex(std::uint64_t value) {
     char text[24];
     std::snprintf(text, sizeof(text), "0x%llx", static_cast<unsigned long long>(value));
     return text;
+}
+
+void Record(const ShaderRecompiler::RecompileResult& result) {
+    const auto hash = result.spirv.ContentHash();
+    Modules.push_back(std::to_string(result.spirv.size()) + ":" + Hex(hash.low) + ":" + Hex(hash.high));
 }
 
 void Dispatch(AgcDriver::VulkanDevice& device, std::uint32_t select) {
@@ -100,11 +130,58 @@ void Dispatch(AgcDriver::VulkanDevice& device, std::uint32_t select) {
         {0, 0, 0, 128}
     };
     const auto result = ShaderRecompiler::Recompile(request);
+    Record(result);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
     device.WaitIdle();
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
         const auto expected = select == SelectX ? Input[lane] : select;
         Require(Output[lane] == expected, "pipeline variant trace line: with DST_SEL_X " + std::to_string(select) + " lane " + std::to_string(lane) + " is " + Hex(Output[lane]) + ", expected " + Hex(expected));
+    }
+}
+
+std::uint32_t Texel(std::uint32_t x) {
+    return 0x7e000000u + x * 0x10101u;
+}
+
+void FillTexels() {
+    Texels.fill(0xeeu);
+    const auto surface = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(Type2D, Format32UInt, SelectXyzw)));
+    Require(!surface.mips.empty(), "pipeline variant trace line: the texture has no mip");
+    for (std::uint32_t x = 0; x < Lanes; ++x) {
+        const auto offset = surface.mips[0].tiledOffset + x * 4u;
+        Require(offset + 4u <= Texels.size(), "pipeline variant trace line: the texture does not fit its texels");
+        const auto value = Texel(x);
+        std::memcpy(Texels.data() + offset, &value, 4u);
+    }
+}
+
+void DispatchImage(AgcDriver::VulkanDevice& device, std::uint32_t type, std::uint32_t format, std::uint32_t selectors) {
+    ImageOutput.fill(Fill);
+    std::vector<std::uint32_t> userData;
+    const auto output = BufferDescriptor(ImageOutput.data(), sizeof(ImageOutput), 0x31016facu);
+    const auto texture = TextureDescriptor(type, format, selectors);
+    userData.insert(userData.end(), output.begin(), output.end());
+    userData.insert(userData.end(), texture.begin(), texture.end());
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(ImageCode.data()), std::as_bytes(std::span(ImageCode))}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1, 1}, 0u, {false, false, false}, false, 1};
+    const ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(ImageCode.data()), ImageCode, 0, {}},
+        {Lanes, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.ComputeTarget(Lanes),
+        {0, 0, 0, 128}
+    };
+    const auto result = ShaderRecompiler::Recompile(request);
+    Record(result);
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(ImageCode.data()));
+    device.WaitIdle();
+    const auto run = std::string(type == TypeNull ? "null" : "bound") + " T# of format " + std::to_string(format) + " and selectors " + Hex(selectors);
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        for (std::uint32_t load = 0; load < 2u; ++load) {
+            const auto texel = Texel(load == 0u ? lane : lane ^ 1u);
+            const auto expected = type == TypeNull ? 0u : format == Format11_11_10UInt ? texel & 0x7ffu : texel;
+            const auto actual = ImageOutput[load * Lanes + lane];
+            Require(actual == expected, "pipeline variant trace line: image_load " + std::to_string(load) + " of a " + run + " read " + Hex(actual) + " in lane " + std::to_string(lane) + ", expected " + Hex(expected));
+        }
     }
 }
 
@@ -126,12 +203,78 @@ std::string Word3Change(std::uint32_t before, std::uint32_t after) {
     return " buffer[0].word3 " + Hex(FormatWord3 | before) + "->" + Hex(FormatWord3 | after);
 }
 
+std::string ProgramPrefix(std::uint32_t pipeline, const void* code) {
+    return "[specialization-variant] pipeline " + std::to_string(pipeline) + " of program " + Hex(reinterpret_cast<std::uintptr_t>(code)) + ": ";
+}
+
 void RequirePipelineLine(const std::string& line, std::uint32_t pipeline, std::uint32_t before, std::uint32_t after) {
-    const auto start = "[specialization-variant] pipeline " + std::to_string(pipeline) + " of program " + Hex(reinterpret_cast<std::uintptr_t>(Code.data())) + ": ";
+    const auto start = ProgramPrefix(pipeline, Code.data());
     Require(line.starts_with(start), "pipeline variant trace line: pipeline " + std::to_string(pipeline) + " printed \"" + line + "\", expected it to start with \"" + start + "\"");
-    Require(line.find(" SPIR-V words, the previous one ") != std::string::npos && line.find(", as before; differs from the previous pipeline's module in 1 of ") != std::string::npos, "pipeline variant trace line: pipeline " + std::to_string(pipeline) + " printed \"" + line + "\", expected one differing value of the same compiled variant");
+    Require(line.find(" unfolded), the previous one ") != std::string::npos && line.find(" unfolded); compiled variant ") != std::string::npos && line.find(", as before; differs from the previous pipeline's module in 1 of ") != std::string::npos, "pipeline variant trace line: pipeline " + std::to_string(pipeline) + " printed \"" + line + "\", expected one differing value of the same compiled variant");
     const auto named = " values:" + Word3Change(before, after);
     Require(line.ends_with(named), "pipeline variant trace line: pipeline " + std::to_string(pipeline) + " printed \"" + line + "\", expected it to end with \"" + named + "\"");
+}
+
+std::size_t Number(const std::string& line, std::size_t& at, const std::string& what) {
+    std::size_t value = 0;
+    const auto parsed = std::from_chars(line.data() + at, line.data() + line.size(), value);
+    Require(parsed.ec == std::errc{}, "pipeline variant trace line: no " + what + " at offset " + std::to_string(at) + " of \"" + line + "\"");
+    at = static_cast<std::size_t>(parsed.ptr - line.data());
+    return value;
+}
+
+void Expect(const std::string& line, std::size_t& at, const std::string& text) {
+    Require(line.compare(at, text.size(), text) == 0, "pipeline variant trace line: expected \"" + text + "\" at offset " + std::to_string(at) + " of \"" + line + "\"");
+    at += text.size();
+}
+
+std::string ModeText(const std::string& line, std::size_t& at) {
+    const auto end = line.find_first_of(" ;", at);
+    Require(end != std::string::npos && end > at, "pipeline variant trace line: no image mode value at offset " + std::to_string(at) + " of \"" + line + "\"");
+    const auto value = line.substr(at, end - at);
+    at = end;
+    return value;
+}
+
+void RequireImageLine(const std::string& line, std::uint32_t pipeline, const std::string& oldName, const std::string& newName) {
+    const auto what = "pipeline variant trace line: image pipeline " + std::to_string(pipeline) + " printed \"" + line + "\"";
+    std::size_t at = 0;
+    Expect(line, at, ProgramPrefix(pipeline, ImageCode.data()));
+    const auto words = Number(line, at, "SPIR-V word count");
+    Expect(line, at, " SPIR-V words (");
+    const auto unfolded = Number(line, at, "unfolded word count");
+    Expect(line, at, " unfolded), the previous one ");
+    static_cast<void>(Number(line, at, "previous word count"));
+    Expect(line, at, " (");
+    const auto previousUnfolded = Number(line, at, "previous unfolded word count");
+    Expect(line, at, " unfolded); compiled variant ");
+    Require(unfolded > words && previousUnfolded == unfolded, what + ": the unfolded module is not larger than the folded one, or its size changed within one compiled variant");
+    Require(line.find(", as before; ") != std::string::npos, what + ": expected the same compiled variant");
+    const auto valueAt = line.find(" image[0].mode ");
+    Require(valueAt != std::string::npos, what + ": image[0].mode is not among the values");
+    at = valueAt + std::string(" image[0].mode ").size();
+    const auto oldValue = ModeText(line, at);
+    const auto arrow = oldValue.find("->");
+    Require(arrow != std::string::npos, what + ": image[0].mode has no old and new value");
+    const auto newValue = oldValue.substr(arrow + 2u);
+    const auto previousValue = oldValue.substr(0, arrow);
+    Require((oldName == "float 2d") == (previousValue == "0") && (newName == "float 2d") == (newValue == "0"), what + ": a null image is not in mode 0 or a bound one is");
+    Require(std::ranges::none_of(std::array{" image[0].x ", " image[0].y ", " image[0].z ", " image[0].w "}, [&](const char* name) { return line.find(name) != std::string::npos; }), what + ": a selector of image[0] is named as changed, though every T# has the same selectors");
+    const auto clause = "; image[0] mode " + previousValue + " (" + oldName + ") -> " + newValue + " (" + newName + "): ";
+    at = line.find(clause);
+    Require(at != std::string::npos && line.find("; image[", at + 1u) == std::string::npos, what + ": expected one image description starting \"" + clause + "\"");
+    at += clause.size();
+    const auto modes = Number(line, at, "mode count");
+    Expect(line, at, " modes, ");
+    const auto sites = Number(line, at, "access site count");
+    Expect(line, at, " access sites, ");
+    const auto bodies = Number(line, at, "mode body count");
+    Expect(line, at, " mode bodies in ");
+    const auto switchWords = Number(line, at, "mode switch word count");
+    Expect(line, at, " unfolded words");
+    Require(at == line.size(), what + ": text follows the image description");
+    Require(modes >= 3u && sites == 2u && bodies >= sites && bodies <= modes * sites && switchWords > 0u && switchWords < unfolded, what + ": expected at least 3 modes, 2 access sites, between 2 and modes * 2 bodies and a part of the unfolded words");
+    std::cout << "pipeline variant trace line: image pipeline " << pipeline << ": " << words << " words, " << unfolded << " unfolded; image[0] " << modes << " modes, " << sites << " access sites, " << bodies << " mode bodies in " << switchWords << " words\n";
 }
 
 }
@@ -146,33 +289,57 @@ int main(int argc, char** argv) {
         else setenv("APS5_TRACE_SPECIALIZATION_VARIANTS_WORDS", "0", 1);
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        FillTexels();
+        GuestAllocations::Mutation().Add(Texels.data(), Texels.size(), true, true, true);
         StderrCapture capture;
         std::string log;
         try {
             for (const auto select : {SelectX, 0u, 0u, 1u}) Dispatch(*device, select);
+            DispatchImage(*device, Type2D, Format32UInt, SelectXyzw);
+            DispatchImage(*device, Type2D, Format32SInt, SelectXyzw);
+            DispatchImage(*device, TypeNull, Format32UInt, SelectXyzw);
+            DispatchImage(*device, Type2D, Format11_11_10UInt, SelectXyzw);
         } catch (...) {
             capture.Finish();
+            GuestAllocations::Mutation().Remove(Texels.data());
             throw;
         }
         log = capture.Finish();
-        const auto pipelines = Lines(log, "[specialization-variant] pipeline ");
+        GuestAllocations::Mutation().Remove(Texels.data());
+        std::string modules = "pipeline variant trace line: modules";
+        for (const auto& module : Modules) modules += " " + module;
+        std::puts(modules.c_str());
+        const auto allPipelines = Lines(log, "[specialization-variant] pipeline ");
         const auto variants = Lines(log, "[specialization-variant] variant ");
         if (mode == "untraced") {
-            Require(pipelines.empty() && variants.empty(), "pipeline variant trace line: the untraced run printed " + std::to_string(pipelines.size() + variants.size()) + " trace lines");
+            Require(allPipelines.empty() && variants.empty(), "pipeline variant trace line: the untraced run printed " + std::to_string(allPipelines.size() + variants.size()) + " trace lines");
             std::puts("pipeline variant trace line: nothing printed without the switch");
             return 0;
         }
         const auto named = [&](const std::string& ending) { return std::ranges::count_if(variants, [&](const std::string& line) { return line.ends_with(ending); }); };
         Require(named(Word3Change(SelectX, 0u)) == 1 && named("->" + Hex(FormatWord3 | 1u)) == 1, "pipeline variant trace line: the variant lines did not name the V# dword 3 of the second and third module once each (" + std::to_string(variants.size()) + " variant lines)");
         if (mode == "default-size") {
-            Require(pipelines.empty(), "pipeline variant trace line: " + std::to_string(pipelines.size()) + " pipeline lines were printed for modules under the default size, the first \"" + (pipelines.empty() ? std::string() : pipelines.front()) + "\"");
+            Require(allPipelines.empty(), "pipeline variant trace line: " + std::to_string(allPipelines.size()) + " pipeline lines were printed for modules under the default size, the first \"" + (allPipelines.empty() ? std::string() : allPipelines.front()) + "\"");
             std::puts("pipeline variant trace line: no pipeline line for modules under the default size");
             return 0;
         }
+        const auto ofProgram = [&](const void* code) {
+            std::vector<std::string> lines;
+            for (const auto& line : allPipelines) {
+                if (line.find(" of program " + Hex(reinterpret_cast<std::uintptr_t>(code)) + ": ") != std::string::npos) lines.push_back(line);
+            }
+            return lines;
+        };
+        const auto pipelines = ofProgram(Code.data());
+        const auto images = ofProgram(ImageCode.data());
         Require(pipelines.size() == 2u, "pipeline variant trace line: three modules of one program printed " + std::to_string(pipelines.size()) + " pipeline lines, expected 2");
+        Require(images.size() == 3u && allPipelines.size() == 5u, "pipeline variant trace line: four modules of the image program printed " + std::to_string(images.size()) + " pipeline lines, expected 3");
         RequirePipelineLine(pipelines[0], 2u, SelectX, 0u);
         RequirePipelineLine(pipelines[1], 3u, 0u, 1u);
-        std::puts("pipeline variant trace line: the second and third pipeline of a program named the V# dword 3 that changed");
+        RequireImageLine(images[0], 2u, "uint 2d", "sint 2d");
+        RequireImageLine(images[1], 3u, "sint 2d", "float 2d");
+        RequireImageLine(images[2], 4u, "float 2d", "uint 2d conversion=34");
+        std::puts("pipeline variant trace line: the second and third pipeline of a program named the V# dword 3 that changed, and the image program named the modes of a bound, a null and a rebound image");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
