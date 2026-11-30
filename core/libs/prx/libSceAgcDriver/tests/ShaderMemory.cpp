@@ -5346,6 +5346,42 @@ void verifyImageTableBulkKeyScan() {
     require(snapshot.keys == 4u && snapshot.codes[0] == snapshot.codes[3] && snapshot.codes[0] != snapshot.codes[1] && snapshot.codes[2] == outside, "image table bulk key scan: the narrowed codes are wrong");
 }
 
+void verifyImageTableKeyScanScale() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    constexpr std::uint32_t Positions = 409;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    alignas(4096) static std::array<std::array<std::uint32_t, 8>, 65536> heap{};
+    alignas(4096) static std::array<std::array<std::uint32_t, 4>, Positions> keys{};
+    heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    heap[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    heap[2] = heap[0];
+    for (auto& key : keys) key = {0u, 1u, 0u, 0u};
+    const auto outside = Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::OutsideDomain));
+    const auto capture = [&](std::uint32_t records) {
+        FillTableSrt(guest, heap.data(), 32u, records);
+        const auto keyV = TableV(keys.data(), 16u, Positions);
+        std::copy(keyV.begin(), keyV.end(), guest.srt.begin() + 8);
+        const auto userData = TableUserData(guest);
+        const auto request = TableRequest(TableMaterialCode, userData);
+        CountingMemory memory;
+        SrtRuntime runtime;
+        runtime.userData = request.context.userData;
+        runtime.shaderBase = request.shader.codeAddress;
+        runtime.userContext = &memory;
+        runtime.readMemory = &CountingRead;
+        runtime.readSpecializationMemory = &CountingRead;
+        runtime.accessible = &CountingAccessible;
+        runtime.readWords = &CountingReadWords;
+        return CaptureResources(request, runtime)->snapshot.tables.tables.at(0);
+    };
+    const auto large = capture(65536u);
+    require(large.keys == 65536u && large.codes[0] != outside && large.codes[1] != outside && large.codes[2] == outside, "image table key scan scale: a 409-position key buffer did not narrow a 65,536-record column");
+    const auto small = capture(1024u);
+    require(small.keys == 1024u && small.codes[0] != outside && small.codes[2] != outside, "image table key scan scale: a 409-position key buffer narrowed a 1,024-record column");
+}
+
 void verifyImageTables() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -13870,6 +13906,7 @@ int main(int argc, char** argv) {
             verifyImageTableBulkReads();
             verifyImageTableScratchReuse();
             verifyImageTableBulkKeyScan();
+            verifyImageTableKeyScanScale();
             verifyImageTableSrtKey();
             verifyImageTableMaskedOffset();
             verifyImageTableFirstLaneScale();
