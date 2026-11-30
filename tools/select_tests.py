@@ -51,7 +51,11 @@ class Build:
         self.ctest = ctest_program(cache)
         self.encoding = "utf-8"
         if sys.platform == "win32":
-            codepage = self.run("-t", "wincodepage").strip()
+            try:
+                codepage = self.run("-t", "wincodepage").strip()
+            except subprocess.CalledProcessError as error:
+                detail = (error.stderr or "").strip() or error
+                raise ValueError(f"{self.program} -t wincodepage failed, Ninja 1.11 or newer is required: {detail}") from error
             self.encoding = {"Build file encoding: UTF-8": "utf-8", "Build file encoding: ANSI": "mbcs"}[codepage]
 
     def run(self, *args):
