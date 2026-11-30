@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 
 namespace JumpBuffer {
 namespace {
@@ -27,30 +28,42 @@ void GuestSigprocmaskRegister_nid_no_patch(Sigprocmask sigprocmask) {
 
 bool APS5_VABI JumpBufferSaveMask_nid_no_patch(unsigned char* buffer) {
     if (!buffer) return false;
-    const auto sigprocmask = guestSigprocmask.load();
-    std::array<std::uint8_t, MaskBytes> mask{};
-    const std::int32_t saved = sigprocmask != nullptr && sigprocmask(SigBlock, nullptr, mask.data()) == 0;
-    if (saved != 0 && !GuestCopyOut_nid_no_patch(buffer + MaskOffset, mask.data(), mask.size())) return false;
-    return GuestCopyOut_nid_no_patch(buffer + MaskSavedOffset, &saved, sizeof(saved));
+    try {
+        const auto sigprocmask = guestSigprocmask.load();
+        std::array<std::uint8_t, MaskBytes> mask{};
+        const std::int32_t saved = sigprocmask != nullptr && sigprocmask(SigBlock, nullptr, mask.data()) == 0;
+        if (saved != 0 && !GuestCopyOut_nid_no_patch(buffer + MaskOffset, mask.data(), mask.size())) return false;
+        return GuestCopyOut_nid_no_patch(buffer + MaskSavedOffset, &saved, sizeof(saved));
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 bool APS5_VABI JumpBufferPrepareNoMask_nid_no_patch(unsigned char* buffer) {
     if (!buffer) return false;
-    const std::int32_t saved = 0;
-    return GuestCopyOut_nid_no_patch(buffer + MaskSavedOffset, &saved, sizeof(saved));
+    try {
+        const std::int32_t saved = 0;
+        return GuestCopyOut_nid_no_patch(buffer + MaskSavedOffset, &saved, sizeof(saved));
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 bool APS5_VABI JumpBufferRestoreMask_nid_no_patch(const unsigned char* buffer) {
     if (!buffer) return false;
-    std::int32_t saved = 0;
-    if (!GuestCopyIn_nid_no_patch(&saved, buffer + MaskSavedOffset, sizeof(saved))) return false;
-    const auto sigprocmask = guestSigprocmask.load();
-    if (saved != 0 && sigprocmask != nullptr) {
-        std::array<std::uint8_t, MaskBytes> mask{};
-        if (!GuestCopyIn_nid_no_patch(mask.data(), buffer + MaskOffset, mask.size())) return false;
-        sigprocmask(SigSetmask, mask.data(), nullptr);
+    try {
+        std::int32_t saved = 0;
+        if (!GuestCopyIn_nid_no_patch(&saved, buffer + MaskSavedOffset, sizeof(saved))) return false;
+        const auto sigprocmask = guestSigprocmask.load();
+        if (saved != 0 && sigprocmask != nullptr) {
+            std::array<std::uint8_t, MaskBytes> mask{};
+            if (!GuestCopyIn_nid_no_patch(mask.data(), buffer + MaskOffset, mask.size())) return false;
+            sigprocmask(SigSetmask, mask.data(), nullptr);
+        }
+        return true;
+    } catch (const std::exception&) {
+        return false;
     }
-    return true;
 }
 
 }
