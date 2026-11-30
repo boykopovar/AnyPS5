@@ -553,7 +553,13 @@ int main() {
 #else
 
 int main() {
-    std::cout << "skipped: the red-zone framer execution tests require x86-64 Linux or Windows\n";
+#if defined(__APPLE__) && defined(__aarch64__)
+    std::cout << "skipped, the harness has no Darwin signal-context port, and an arm64 build cannot execute x86-64 guest code\n";
+#elif defined(__APPLE__)
+    std::cout << "skipped, the harness has no Darwin signal-context port\n";
+#else
+    std::cout << "skipped, the red-zone framer execution tests require an x86-64 Linux or Windows host, and this build is neither\n";
+#endif
     return 77;
 }
 
