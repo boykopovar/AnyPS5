@@ -271,11 +271,6 @@ void Driver::run(std::uint32_t id) noexcept {
                             };
                             while (!handedOff()) poll(handedOff);
 
-                            // A remap can retire a range while its GPU lease drains. In that window
-                            // AcquireRegistered cannot reuse its shared snapshot, so every resumed
-                            // 4 MiB write-back piece rebuilds the allocation tree. Wait for a quiet
-                            // registry only after a real generation change; ordinary mutex handoffs
-                            // must keep the immediate resume behavior from #26450.
                             if (!ready() && !completionsPending()
                                 && idleEpoch.load(std::memory_order_acquire) == idleEpochAtCheck
                                 && id == 0 && allQueuesIdle()) {

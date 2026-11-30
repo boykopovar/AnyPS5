@@ -38,7 +38,6 @@ std::atomic<bool> registryChurnFirstFlush{false};
 std::atomic<bool> registryChurnWaiterQueued{false};
 std::atomic<bool> registryChurnReleaseWaiter{false};
 std::atomic<bool> registryChurnWaiterAcquired{false};
-std::atomic<std::uint32_t> registryChurnFlushesAtWaiterAcquired{0};
 
 void RegistryChurnSelected() {
     if (registryChurnFlushes.fetch_add(1, std::memory_order_relaxed) != 0) return;
@@ -194,7 +193,6 @@ int main() {
         registryChurnWaiterQueued.store(false, std::memory_order_relaxed);
         registryChurnReleaseWaiter.store(false, std::memory_order_relaxed);
         registryChurnWaiterAcquired.store(false, std::memory_order_relaxed);
-        registryChurnFlushesAtWaiterAcquired.store(0, std::memory_order_relaxed);
         AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(&RegistryChurnSelected);
         std::thread registryWaiter;
         const bool firstFlushSelected = within([&] { return registryChurnFirstFlush.load(std::memory_order_acquire); }, std::chrono::seconds(2));
@@ -204,7 +202,6 @@ int main() {
         if (firstFlushSelected) {
             registryWaiter = std::thread([&] {
                 std::lock_guard held(gpuMutex);
-                registryChurnFlushesAtWaiterAcquired.store(registryChurnFlushes.load(std::memory_order_relaxed), std::memory_order_release);
                 registryChurnWaiterAcquired.store(true, std::memory_order_release);
                 while (!registryChurnReleaseWaiter.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(100));
             });
@@ -216,12 +213,15 @@ int main() {
                     GuestAllocations::Mutation mutation;
                     mutation.Remove(churn);
                 }
-                const auto checkAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
-                while (std::chrono::steady_clock::now() < checkAt) std::this_thread::sleep_for(std::chrono::microseconds(100));
+                const auto waitersAtMutation = gpuMutex.Waiters();
+                const auto checkAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(48);
+                while (std::chrono::steady_clock::now() < checkAt) {
+                    if (gpuMutex.Waiters() > waitersAtMutation) resumedTooEarly = true;
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                }
+                if (gpuMutex.Waiters() > waitersAtMutation) resumedTooEarly = true;
                 registryChurnReleaseWaiter.store(true, std::memory_order_release);
                 registryWaiter.join();
-                resumedTooEarly = registryChurnFlushes.load(std::memory_order_relaxed)
-                    != registryChurnFlushesAtWaiterAcquired.load(std::memory_order_acquire);
             }
         }
         registryChurnWaiterQueued.store(true, std::memory_order_release);
@@ -229,7 +229,7 @@ int main() {
         if (registryWaiter.joinable()) registryWaiter.join();
         AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(nullptr);
         check(firstFlushSelected && waiterCounted && waiterAcquired, "registry-churn handoff did not reach the blocked GPU mutex waiter");
-        check(!resumedTooEarly, "queue 0 resumed an idle store before the guest allocation registry had been quiet for 50 ms");
+        check(!resumedTooEarly, "queue 0 attempted to resume the idle store before the guest allocation registry had been quiet for 50 ms");
         check(within([&] { return !pending(); }, std::chrono::seconds(2)), "the idle store did not resume after the guest allocation registry settled");
 
         for (auto& store : stores) submit(store);
