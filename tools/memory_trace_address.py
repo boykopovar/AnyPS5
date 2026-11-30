@@ -40,22 +40,22 @@ def parse_events(lines):
 
 def iter_events(lines):
     for number, line in enumerate(lines, 1):
-        text = line.rstrip("\r\n").rpartition("\r")[2]
-        match = TRACE_PREFIX.match(text)
-        if match is None:
-            continue
-        detail = text[match.end():]
-        operation = next((item for item in OPERATIONS if detail.startswith(item + " ")), None)
-        if operation is None:
-            continue
-        address = RANGE.match(detail, len(operation) + 1)
-        if address is None:
-            raise ValueError(f"line {number}: {operation} event has no address range")
-        start = 0 if address["address"] == "(nil)" else int(address["address"], 16)
-        size = int(address["size"], 16)
-        if start >= ADDRESS_LIMIT or size >= ADDRESS_LIMIT or start + size > ADDRESS_LIMIT:
-            raise ValueError(f"line {number}: {operation} event range must fit in unsigned 64-bit addresses")
-        yield MappingEvent(number, operation, start, size, detail)
+        for text in line.rstrip("\r\n").split("\r"):
+            match = TRACE_PREFIX.match(text)
+            if match is None:
+                continue
+            detail = text[match.end():]
+            operation = next((item for item in OPERATIONS if detail.startswith(item + " ")), None)
+            if operation is None:
+                continue
+            address = RANGE.match(detail, len(operation) + 1)
+            if address is None:
+                raise ValueError(f"line {number}: {operation} event has no address range")
+            start = 0 if address["address"] == "(nil)" else int(address["address"], 16)
+            size = int(address["size"], 16)
+            if start >= ADDRESS_LIMIT or size >= ADDRESS_LIMIT or start + size > ADDRESS_LIMIT:
+                raise ValueError(f"line {number}: {operation} event range must fit in unsigned 64-bit addresses")
+            yield MappingEvent(number, operation, start, size, detail)
 
 
 def parse_number(value):
