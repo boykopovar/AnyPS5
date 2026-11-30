@@ -2134,6 +2134,10 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
 
 namespace {
 
+void Grow(std::vector<StorageTexture*>& list, std::size_t entries) {
+    if (list.capacity() < entries) list.reserve(std::max(entries, 2 * list.capacity()));
+}
+
 class PendingList {
 public:
     using iterator = std::vector<StorageTexture*>::iterator;
@@ -2145,6 +2149,8 @@ public:
         textures.push_back(texture);
         changed();
     }
+    std::size_t size() const { return textures.size(); }
+    void Reserve(std::size_t entries) { Grow(textures, entries); }
     iterator erase(iterator it) {
         const auto next = textures.erase(it);
         changed();
@@ -2224,6 +2230,7 @@ struct PendingWrites {
     PendingList textures{flushing};
     std::atomic<std::size_t> flushingCount{0};
     std::uint64_t flushingChanges = 0;
+    std::size_t heldSlots = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> labelSpans;
     std::vector<std::uint64_t> labelReach;
     std::uint64_t labelVersion = ~std::uint64_t{0};
@@ -5349,8 +5356,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count)
         if (wasLent || newUnits) BumpPendingSerial();
         return;
     }
-    dirty = true;
-    pending.textures.push_back(this);
+    listPending();
     BumpPendingSerial();
 }
 
@@ -5364,10 +5370,35 @@ void StorageTexture::reconcilePending() {
         std::fill(pendingSnapshotHeld.begin(), pendingSnapshotHeld.end(), false);
     }
     if (any == dirty) return;
-    dirty = any;
-    if (any) pending.textures.push_back(this);
-    else pending.textures.remove(this);
+    if (any) {
+        listPending();
+    } else {
+        dirty = false;
+        pending.textures.remove(this);
+    }
     BumpPendingSerial();
+}
+
+void StorageTexture::returnSlot() {
+    if (!holdsSlot) return;
+    if (anyLayerPending()) {
+        listPending();
+        return;
+    }
+    holdsSlot = false;
+    --Pending().heldSlots;
+}
+
+void StorageTexture::listPending() {
+    auto& pending = Pending();
+    if (holdsSlot) {
+        holdsSlot = false;
+        --pending.heldSlots;
+    } else {
+        pending.textures.Reserve(pending.textures.size() + pending.heldSlots + 1);
+    }
+    dirty = true;
+    pending.textures.push_back(this);
 }
 
 bool StorageTexture::Dirty() const {
@@ -5599,7 +5630,10 @@ void StorageTexture::Flush(const char* reason) {
         auto& pending = Pending();
         std::lock_guard lock(pending.mutex);
         if (!dirty) return;
+        Grow(pending.flushing, pending.flushing.size() + 1);
         pending.flushing.push_back(this);
+        holdsSlot = true;
+        ++pending.heldSlots;
         dirty = false;
         pending.textures.remove(this);
         PublishFlushingChange(pending);
@@ -5609,6 +5643,7 @@ void StorageTexture::Flush(const char* reason) {
         ~Unregister() {
             auto& pending = Pending();
             std::lock_guard lock(pending.mutex);
+            texture->returnSlot();
             std::erase(pending.flushing, texture);
             PublishFlushingChange(pending);
         }
@@ -5777,7 +5812,10 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             if (flush.empty()) return;
             auto& pending = Pending();
             std::lock_guard lock(pending.mutex);
-            for (const auto& texture : flush) std::erase(pending.flushing, texture.get());
+            for (const auto& texture : flush) {
+                texture->returnSlot();
+                std::erase(pending.flushing, texture.get());
+            }
             PublishFlushingChange(pending);
         }
     } unregister{flush};
@@ -5792,10 +5830,13 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         }
         const auto* exempt = Refreshing::Get();
         // Still pending for the adjacency rule of writeBack until each one is stored.
+        Grow(pending.flushing, pending.flushing.size() + pending.textures.size());
         const auto take = [&](StorageTexture* texture) {
             if (auto alive = texture->weak_from_this().lock()) {
                 flush.push_back(std::move(alive));
                 pending.flushing.push_back(texture);
+                texture->holdsSlot = true;
+                ++pending.heldSlots;
             }
             texture->dirty = false;
         };

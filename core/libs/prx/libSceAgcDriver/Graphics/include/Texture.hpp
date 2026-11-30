@@ -840,6 +840,8 @@ private:
     std::optional<std::vector<bool>> withoutUnmapped(const std::vector<bool>& layers);
     // Registers or unregisters the image as its pending layers say (after a write-back).
     void reconcilePending();
+    void listPending();
+    void returnSlot();
     // Pending images whose surface shares one of the 64 KiB write-stamp blocks firstBlock..lastBlock
     // (the span a write-back stamps) without overlapping this one: the tracked layer of theirs
     // holding the shared block, when its memory is unchanged since its generation (see writeBack),
@@ -1012,6 +1014,7 @@ private:
     VkFormat imageFormat = VK_FORMAT_UNDEFINED;
     // Results are on the GPU only (guarded by the pending-write registry lock).
     bool dirty = false;
+    bool holdsSlot = false;
     bool drawnListed = false;
     mutable std::atomic<bool> readTrapped{false};
     mutable std::uint64_t readTrapGeneration = 0;
