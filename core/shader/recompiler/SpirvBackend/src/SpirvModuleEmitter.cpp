@@ -232,7 +232,7 @@ std::uint32_t EmitBuiltinU32(SpirvEmitterState& state, StageInputKind kind, std:
     }
     if (state.splitState && (kind == StageInputKind::WorkgroupId || kind == StageInputKind::GlobalInvocationId)) {
         const auto counts = [&](std::uint32_t axis) { return LoadSplitStateWord(state, ConstantU32(state, SplitStateGroupCountDword + axis)); };
-        const auto linear = EmitAddU32(state, LoadSplitStateWord(state, ConstantU32(state, SplitStateGroupBaseDword)), EmitInputComponentU32(state, StageInputKind::WorkgroupId, 0u));
+        const auto linear = EmitAddU32(state, LoadSplitStateWord(state, ConstantU32(state, SplitStateGroupBaseDword)), SplitSliceGroup(state));
         auto divided = linear;
         for (std::uint32_t axis = 0; axis < component; ++axis) divided = EmitBinaryU32(state, spv::OpUDiv, divided, counts(axis));
         const auto group = component == 2u ? divided : EmitBinaryU32(state, spv::OpUMod, divided, counts(component));
@@ -478,7 +478,12 @@ std::uint32_t PackExport(SpirvEmitterState& state, IrBufferFormat format, std::u
         state.module.AddFunction(spv::OpCompositeExtract, TypeF32(state), value, color, component);
         const auto bits = state.module.AllocateId();
         state.module.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
-        const auto field = EmitFormatStoreComponent(state, info, component, bits);
+        auto field = EmitFormatStoreComponent(state, info, component, bits);
+        if (format == IrBufferFormat::Format10_11_11Float) {
+            const auto mantissaBits = info.componentBits[component] - 5u;
+            const auto nan = EmitCompareU32Constant(state, spv::OpUGreaterThan, EmitAndConstant(state, bits, 0x7fffffffu), 0x7f800000u);
+            field = EmitSelectValueU32(state, nan, ConstantU32(state, (0x1fu << mantissaBits) | (1u << (mantissaBits - 1u))), field);
+        }
         packed = EmitOrU32(state, packed, info.componentBitOffset[component] == 0u ? field : EmitBinaryU32(state, spv::OpShiftLeftLogical, field, ConstantU32(state, info.componentBitOffset[component])));
     }
     return packed;
@@ -2025,7 +2030,7 @@ void EmitProgram(SpirvEmitterState& state) {
     if (state.splitState) {
         const auto count = [&](std::uint32_t axis) { return LoadSplitStateWord(state, ConstantU32(state, SplitStateGroupCountDword + axis)); };
         const auto groups = EmitBinaryU32(state, spv::OpIMul, EmitBinaryU32(state, spv::OpIMul, count(0u), count(1u)), count(2u));
-        const auto linear = EmitAddU32(state, LoadSplitStateWord(state, ConstantU32(state, SplitStateGroupBaseDword)), EmitInputComponentU32(state, StageInputKind::WorkgroupId, 0u));
+        const auto linear = EmitAddU32(state, LoadSplitStateWord(state, ConstantU32(state, SplitStateGroupBaseDword)), SplitSliceGroup(state));
         const auto outside = state.module.AllocateId();
         state.module.AddFunction(spv::OpUGreaterThanEqual, TypeBool(state), outside, linear, groups);
         const auto stop = state.module.AllocateId();
