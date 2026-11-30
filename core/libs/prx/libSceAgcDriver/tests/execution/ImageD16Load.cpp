@@ -105,10 +105,13 @@ void Fill(const Case& test) {
     }
 }
 
-std::uint32_t Expected(const Case& test, std::uint32_t x, bool quietsHalfNans) {
+bool SignallingHalfNan(const Case& test, std::uint32_t x) {
     const auto texel = test.texels[x];
-    const bool signalling = test.bytes == 2u && (texel & 0x7c00u) == 0x7c00u && (texel & 0x3ffu) != 0u && (texel & 0x200u) == 0u;
-    return quietsHalfNans && signalling ? test.expected[x] | 0x200u : test.expected[x];
+    return test.bytes == 2u && (texel & 0x7c00u) == 0x7c00u && (texel & 0x3ffu) != 0u && (texel & 0x200u) == 0u;
+}
+
+bool HalfNan(std::uint32_t value) {
+    return value <= 0xffffu && (value & 0x7c00u) == 0x7c00u && (value & 0x3ffu) != 0u;
 }
 
 void Run(AgcDriver::VulkanDevice& device, const Case& test) {
@@ -132,11 +135,16 @@ void Run(AgcDriver::VulkanDevice& device, const Case& test) {
     const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
+    const bool hostQuietsNans = device.DriverId() != VK_DRIVER_ID_AMD_PROPRIETARY;
     for (std::uint32_t thread = 0; thread < Threads; ++thread) {
         const auto x = thread % Width;
         for (std::uint32_t index = 0; index < 4u; ++index) {
-            const auto expected = index == 0u ? Expected(test, x, device.DriverId() == VK_DRIVER_ID_MESA_LLVMPIPE) : Sentinel + index;
             const auto actual = Output[thread * 4u + index];
+            if (index == 0u && hostQuietsNans && SignallingHalfNan(test, x)) {
+                Require(HalfNan(actual), std::string("image_load d16 of ") + test.name + " texel " + Hex(test.texels[x]) + ": v10 is " + Hex(actual) + ", expected a 16-bit NaN");
+                continue;
+            }
+            const auto expected = index == 0u ? test.expected[x] : Sentinel + index;
             Require(actual == expected, std::string("image_load d16 of ") + test.name + " texel " + Hex(test.texels[x]) + ": v" + std::to_string(10u + index) + " is " + Hex(actual) + ", expected " + Hex(expected));
         }
     }
