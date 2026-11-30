@@ -1358,7 +1358,9 @@ MeshArgumentRules MeshArgumentRulesFor(const Context& context, const ShaderRecom
     const auto inputSize = mesh.inputPrimitive == 1 ? 1u : mesh.inputPrimitive == 2 ? 2u : 3u;
     const auto step = mesh.inputPrimitive == 5 || mesh.inputPrimitive == 6 ? 1u : inputSize;
     Require(mesh.primitivesPerGroup != 0, "mesh pipeline groups no primitive (zero primitives per group)");
-    return {indexCount, inputSize, step, mesh.primitivesPerGroup, context.meshLimits.maxMeshWorkGroupCount[0], context.meshLimits.maxMeshWorkGroupCount[1], context.meshLimits.maxMeshWorkGroupTotalCount, 0u};
+    const auto maxGroups = context.meshLimits.maxMeshWorkGroupCount[0];
+    const auto layerStride = std::min(maxGroups, ShaderRecompiler::MeshLayerStrideLimit);
+    return {indexCount, inputSize, step, mesh.primitivesPerGroup, maxGroups, context.meshLimits.maxMeshWorkGroupCount[1], context.meshLimits.maxMeshWorkGroupTotalCount, 0u, context.meshLimits.maxMeshWorkGroupCount[2], layerStride};
 }
 
 MeshArgumentRules MeshArgumentRulesFor(const Context& context, const ShaderRecompiler::MeshConfiguration& mesh, const Pm4::DrawParameters& draw) {
@@ -1382,11 +1384,23 @@ MeshArguments ResolveMeshArguments(const Pm4::DrawArguments& record, const MeshA
     const auto first = rules.firstIgnored != 0u ? 0u : record.firstVertexOrIndex;
     const auto effective = first < rules.indexCount ? std::min(record.count, rules.indexCount - first) : 0u;
     std::uint32_t groups = 0;
-    if (effective >= rules.inputSize && record.instances != 0) {
-        groups = (effective - rules.inputSize) / rules.step / rules.primitivesPerGroup + 1u;
-        if (groups > rules.maxGroups || record.instances > rules.maxInstances || groups > rules.maxTotal / record.instances) groups = 0;
+    std::uint32_t layers = 0;
+    if (effective >= rules.inputSize && record.instances != 0 && record.instances <= rules.maxInstances) {
+        const auto totalGroups = (effective - rules.inputSize) / rules.step / rules.primitivesPerGroup + 1u;
+        if (totalGroups <= rules.maxGroups) {
+            if (totalGroups <= rules.maxTotal / record.instances) {
+                groups = totalGroups;
+                layers = 1u;
+            }
+        } else if (rules.layerStride != 0u && rules.maxLayers > 1u) {
+            const auto neededLayers = (totalGroups - 1u) / rules.layerStride + 1u;
+            if (neededLayers <= rules.maxLayers && rules.layerStride <= rules.maxTotal / record.instances / neededLayers) {
+                groups = rules.layerStride;
+                layers = neededLayers;
+            }
+        }
     }
-    return {groups, groups != 0 ? record.instances : 0u, groups != 0 ? 1u : 0u, effective, first};
+    return {groups, groups != 0 ? record.instances : 0u, layers, effective, first};
 }
 
 std::shared_ptr<std::vector<std::shared_ptr<ShaderResources>>> DrawCopiedWriters() {
@@ -1926,6 +1940,8 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
             plan.meshGroups = grid->groups;
             plan.meshLayers = grid->layers;
             plan.meshLayerStride = grid->layerStride;
+        } else if (state.tessellationCapture == nullptr) {
+            plan.meshLayerStride = std::min(context.meshLimits.maxMeshWorkGroupCount[0], ShaderRecompiler::MeshLayerStrideLimit);
         }
     }
     if (state.stages.tessellation) Require(draw.indexCount % state.stages.tessellation->inputControlPoints == 0, "incomplete tessellation patch");
@@ -2807,10 +2823,14 @@ std::shared_ptr<Buffer> directMeshArguments(const Context& context, const Pm4::D
 
 std::shared_ptr<Buffer> recordMeshArguments(const Context& context, VkCommandBuffer commands, Recorder* recorder, bool recorded, const State& state, const Pm4::DrawParameters& draw, const IndirectRecord& indirect, const std::function<void(std::uint32_t)>& countBarrier, std::span<const std::uint32_t> restartTable) {
     const auto* args = indirect.args;
-    const auto rules = MeshArgumentRulesFor(context, *state.stages.mesh, draw);
+    auto rules = MeshArgumentRulesFor(context, *state.stages.mesh, draw);
+    if (state.tessellationCapture != nullptr) {
+        rules.maxLayers = 1u;
+        rules.layerStride = 0u;
+    }
     auto arguments = meshArgumentBuffer(context, restartTable);
     if (indirect.path == IndirectDrawPath::Gpu && recorder != nullptr && indirect.argumentImport->address != 0) {
-        const std::array<std::uint32_t, 8> words{rules.indexCount, rules.inputSize, rules.step, rules.primitivesPerGroup, rules.maxGroups, rules.maxInstances, rules.maxTotal, rules.firstIgnored};
+        const std::array<std::uint32_t, 10> words{rules.indexCount, rules.inputSize, rules.step, rules.primitivesPerGroup, rules.maxGroups, rules.maxInstances, rules.maxTotal, rules.firstIgnored, rules.maxLayers, rules.layerStride};
         if (recorder->RecordMeshArguments(commands, indirect.argumentImport->address + (args->arguments - indirect.argumentImport->base), arguments->DeviceAddress(), words)) {
             countBarrier(2);
             if (recorded) recorder->NotePendingRead(args->arguments, static_cast<std::size_t>(args->RangeBytes()), Recorder::ReadKind::Indirect);

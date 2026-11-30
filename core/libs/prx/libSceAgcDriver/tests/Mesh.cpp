@@ -550,6 +550,13 @@ int main() {
             drawIndirectAuto(count, instances, 0, 0);
             for (std::uint32_t triangle = 0; triangle < Triangles; ++triangle) Require(PixelIs(CellPixel(triangle), Background), "an empty non-indexed indirect record drew triangle " + std::to_string(triangle));
         }
+        const std::array<std::uint32_t, 4> wideFastLaunchWords{WideFastLaunchSkipped + Triangles, 1u, 0u, 0u};
+        std::copy(wideFastLaunchWords.begin(), wideFastLaunchWords.end(), record);
+        AgcDriver::Pm4::DrawParameters wideFastLaunchDraw{0, 0, 0, 1, 0, false};
+        wideFastLaunchDraw.indirect = AgcDriver::Pm4::DrawParameters::IndirectDraw{reinterpret_cast<std::uintptr_t>(record), 0x24u, 16u, 16u, 1u, false, 0u, 0x280u, 0x280u, 0x280u, false, 0u};
+        ClearPixels();
+        DrawMesh(device, {FastLaunchSubgroup, wideFastLaunchDraw, VertexBufferDescriptor(WideFastLaunch.data(), static_cast<std::uint32_t>(WideFastLaunch.size())), ShaderRecompiler::MeshDrawPushOffsetBytes, false, 32u, VK_CULL_MODE_NONE, FastLaunchCode, 0x482030u});
+        CheckTriangles("indirect fast-launch draw of 65,575 one-primitive groups");
 
         ClearPixels();
         DrawMesh(device, {SmallSubgroup, {0, static_cast<std::uint32_t>(Ordered.size()), 0, 1, 0, false}, VertexBufferDescriptor(Ordered.data(), static_cast<std::uint32_t>(Ordered.size())), 0});
