@@ -1,6 +1,6 @@
 if(BUILD_TESTING)
     set_tests_properties(agc_driver_buffer_unaligned_base PROPERTIES TIMEOUT 30)
-    foreach(agcSwitch IN ITEMS APS5_NO_RUNTIME_BUFFER_WORDS APS5_NO_RUNTIME_BUFFER_STRIDE APS5_NO_RUNTIME_BUFFER_FORMAT APS5_NO_RUNTIME_BUFFER_ALIGNMENT APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT)
+    foreach(agcSwitch IN ITEMS APS5_NO_RUNTIME_BUFFER_WORDS APS5_NO_RUNTIME_BUFFER_STRIDE APS5_NO_RUNTIME_BUFFER_FORMAT APS5_NO_RUNTIME_BUFFER_ALIGNMENT APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT APS5_NO_RUNTIME_TYPED_BUFFER_FORMAT APS5_RUNTIME_FORMATTED_BUFFER_FORMAT)
         string(TOLOWER "${agcSwitch}" agcSwitchTest)
         string(REPLACE "aps5_no_runtime_" "agc_driver_buffer_unaligned_base_frozen_" agcSwitchTest "${agcSwitchTest}")
         string(REPLACE "aps5_runtime_" "agc_driver_buffer_unaligned_base_runtime_" agcSwitchTest "${agcSwitchTest}")
