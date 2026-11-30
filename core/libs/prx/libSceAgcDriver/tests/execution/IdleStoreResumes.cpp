@@ -199,6 +199,8 @@ int main() {
         bool waiterCounted = false;
         bool waiterAcquired = false;
         bool resumedTooEarly = false;
+        std::size_t quietWindowSamples = 0;
+        bool quietWindowObserved = false;
         if (firstFlushSelected) {
             registryWaiter = std::thread([&] {
                 std::lock_guard held(gpuMutex);
@@ -209,19 +211,22 @@ int main() {
             registryChurnWaiterQueued.store(true, std::memory_order_release);
             waiterAcquired = within([&] { return registryChurnWaiterAcquired.load(std::memory_order_acquire); }, std::chrono::seconds(2));
             if (waiterAcquired) {
-                const auto waitersBeforeMutation = gpuMutex.Waiters();
                 {
                     GuestAllocations::Mutation mutation;
                     mutation.Remove(churn);
                 }
                 const auto checkAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(48);
+                auto lastSampleAt = std::chrono::steady_clock::time_point{};
                 while (std::chrono::steady_clock::now() < checkAt) {
                     const auto waiters = gpuMutex.Waiters();
                     const auto observedAt = std::chrono::steady_clock::now();
-                    if (observedAt < checkAt && waiters > waitersBeforeMutation) resumedTooEarly = true;
                     if (observedAt >= checkAt) break;
-                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    ++quietWindowSamples;
+                    lastSampleAt = observedAt;
+                    if (waiters != 0) resumedTooEarly = true;
                 }
+                quietWindowObserved = quietWindowSamples != 0
+                    && checkAt - lastSampleAt <= std::chrono::microseconds(100);
                 registryChurnReleaseWaiter.store(true, std::memory_order_release);
                 registryWaiter.join();
             }
@@ -231,6 +236,7 @@ int main() {
         if (registryWaiter.joinable()) registryWaiter.join();
         AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(nullptr);
         check(firstFlushSelected && waiterCounted && waiterAcquired, "registry-churn handoff did not reach the blocked GPU mutex waiter");
+        check(quietWindowSamples != 0 && quietWindowObserved, "the registry quiet window did not have continuous timely GPU-mutex waiter observations");
         check(!resumedTooEarly, "queue 0 attempted to resume the idle store before the guest allocation registry had been quiet for 50 ms");
         check(within([&] { return !pending(); }, std::chrono::seconds(2)), "the idle store did not resume after the guest allocation registry settled");
 
