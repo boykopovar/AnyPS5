@@ -800,6 +800,14 @@ int WaitProcess_nid_no_patch(int pid, int* status, int options, GuestResourceUsa
     bool continued = false;
     int result;
     if ((static_cast<unsigned>(options) & 8u) != 0) {
+        if (usage != nullptr) {
+            NotImplemented_nid_no_patch("wait4: WNOWAIT with a resource usage pointer, which the host waitid does not report");
+            return -1;
+        }
+        if (pid == std::numeric_limits<int>::min()) {
+            *__error_nid_postfix() = errnoNoSuchProcess;
+            return -1;
+        }
         int waitOptions = WEXITED | WNOWAIT;
         if ((static_cast<unsigned>(options) & 1u) != 0) waitOptions |= WNOHANG;
         if ((static_cast<unsigned>(options) & 2u) != 0) waitOptions |= WSTOPPED;
