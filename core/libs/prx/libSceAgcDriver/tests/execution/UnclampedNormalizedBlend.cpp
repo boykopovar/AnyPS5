@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
@@ -62,6 +63,8 @@ constexpr std::uint32_t Unorm8888Info = 10u << 2u;
 constexpr std::uint32_t Snorm8888Info = (10u << 2u) | (1u << 8u);
 constexpr std::uint32_t Unorm88Info = 3u << 2u;
 constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
+constexpr std::uint32_t DccEnable = 0x10000000u;
+constexpr std::uint32_t RegisterTexel = 0x5a3c9612u;
 constexpr std::uint32_t Float32Export = 9;
 constexpr std::uint32_t PositionInputs = 0x300u;
 constexpr std::uint32_t DepthInput = 0x400u;
@@ -291,8 +294,9 @@ void Draw(AgcDriver::VulkanDevice& device, std::span<const Target> targets, std:
     const auto& merges = fragment.context.pixel->targetMerges;
     Require(merges.size() == targets.size() && std::ranges::all_of(merges, [&](const ShaderRecompiler::TargetMerge& merge) {
         const auto& entry = targets[static_cast<std::size_t>(&merge - merges.data())];
-        return merge.blend.enabled && merge.mask == AgcDriver::Graphics::UnclampedBlendMask && merge.target == entry.color.exportIndex && merge.blend.snorm == entry.blend.snorm;
-    }), "the draw's target merges do not describe one unclamped blend per target");
+        const auto surface = AgcDriver::Graphics::DecodeTextureResource(merge.descriptor);
+        return merge.blend.enabled && merge.mask == AgcDriver::Graphics::UnclampedBlendMask && merge.target == entry.color.exportIndex && merge.blend.snorm == entry.blend.snorm && surface.dccAddress == entry.color.dccAddress && (entry.color.dccAddress == 0u || (surface.dccAlphaOnMsb == entry.color.dccAlphaOnMsb && surface.dccPipeAligned == entry.color.dccPipeAligned));
+    }), "the draw's target merges do not describe one unclamped blend per target with the target's DCC keys");
     const ShaderRecompiler::SrtRuntime runtime{};
     const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
     const auto pixelResult = invocation.Materialize(*invocation.Capture(runtime));
@@ -548,6 +552,74 @@ void Overdraw(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLa
         [&](const std::array<std::uint8_t, 4>& was) { return was; });
 }
 
+std::size_t KeyedTargetTests(AgcDriver::VulkanDevice& device) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 4);
+    Block alignedBlock(layout.Bytes());
+    Block alignedKeys(BlockBytes);
+    Block unalignedBlock(layout.Bytes());
+    Block unalignedKeys(BlockBytes);
+    constexpr std::uint8_t PastKeys = 0x5a;
+    constexpr VkColorComponentFlags All = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    const Case blend{"SRC_ALPHA, ONE_MINUS_SRC_ALPHA for color and ONE, ONE_MINUS_SRC_ALPHA for alpha with an out-of-range source", {VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, All, {}, false}, {1.25f, -0.25f, 0.5f, 0.5f}, true};
+    struct KeyedCase {
+        std::uint8_t key;
+        const char* code;
+        bool cleared;
+        std::array<std::uint8_t, 4> texel;
+    };
+    constexpr std::array<KeyedCase, 6> cases{{
+        {0xff, "uncompressed", false, {}},
+        {0x00, "0000", true, {0x00, 0x00, 0x00, 0x00}},
+        {0x40, "0001", true, {0x00, 0x00, 0x00, 0xff}},
+        {0x80, "1110", true, {0xff, 0xff, 0xff, 0x00}},
+        {0xc0, "1111", true, {0xff, 0xff, 0xff, 0xff}},
+        {0x20, "register", true, {static_cast<std::uint8_t>(RegisterTexel), static_cast<std::uint8_t>(RegisterTexel >> 8u), static_cast<std::uint8_t>(RegisterTexel >> 16u), static_cast<std::uint8_t>(RegisterTexel >> 24u)}},
+    }};
+    const auto program = Float32Program(blend.rgba);
+    std::uint32_t seed = 601;
+    std::size_t draws = 0;
+    for (const bool pipeAligned : {true, false}) {
+        Block& block = pipeAligned ? alignedBlock : unalignedBlock;
+        Block& keys = pipeAligned ? alignedKeys : unalignedKeys;
+        AgcDriver::Registers cx;
+        cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
+        cx[0x31b] = 0;
+        cx[0x31c] = Unorm8888Info | DccEnable;
+        cx[0x31d] = 0;
+        cx[0x323] = RegisterTexel;
+        cx[0x324] = 0;
+        cx[0x325] = static_cast<std::uint32_t>(keys.Address() >> 8u);
+        cx[0x3a8] = static_cast<std::uint32_t>(keys.Address() >> 40u);
+        cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
+        cx[0x3b8] = pipeAligned ? TiledAttrib3 : TiledAttrib3 & ~(1u << 30u);
+        cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
+        const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+        const auto keyCount = AgcDriver::Graphics::DccKeyCount(AgcDriver::Graphics::SurfaceForTarget(color), color.bytes);
+        const std::string target = std::string("a one-mip DCC 8_8_8_8 UNORM target with ") + (pipeAligned ? "pipe-aligned" : "unaligned") + " keys";
+        Require(color.format == VK_FORMAT_R8G8B8A8_UNORM && color.packing == ShaderRecompiler::ColorExportPacking::None && color.bytes == block.bytes && color.dccAddress == keys.Address() && color.dccAlphaOnMsb && color.dccPipeAligned == pipeAligned && keyCount != 0u && keyCount < keys.bytes, target + " did not decode with its keys, their alignment and its alpha on the last channel");
+        for (const auto& item : cases) {
+            auto before = Fill(block, seed++);
+            std::memset(keys.data, item.key, keyCount);
+            std::memset(keys.data + keyCount, PastKeys, keys.bytes - keyCount);
+            if (item.cleared) {
+                for (std::size_t at = 0; at + 4u <= before.size(); at += 4u) std::copy(item.texel.begin(), item.texel.end(), before.begin() + static_cast<std::ptrdiff_t>(at));
+            }
+            Draw(device, color, blend.blend, Float32Export, program);
+            const std::string what = std::string("unclamped blend ") + blend.name + " into " + target + " under " + item.code + " DCC keys";
+            const auto outcome = Expect(device, block, layout, before, false, blend.blend.writeMask, what,
+                [&](const std::array<std::uint8_t, 4>& was) { return Blended(blend.blend, blend.rgba, was, false); },
+                [&](const std::array<std::uint8_t, 4>& was) { return Blended(blend.blend, blend.rgba, was, true); });
+            Require(outcome.distinguished, what + " does not differ from Vulkan's clamped blend, so it cannot catch a clamping approximation");
+            std::vector<std::uint8_t> after(keys.bytes);
+            AgcDriver::GuestMemory::Read(keys.Address(), std::as_writable_bytes(std::span(after)), 1);
+            Require(std::all_of(after.begin(), after.begin() + static_cast<std::ptrdiff_t>(keyCount), [](std::uint8_t key) { return key == 0xffu; }), what + " left compressed DCC keys");
+            Require(std::all_of(after.begin() + static_cast<std::ptrdiff_t>(keyCount), after.end(), [](std::uint8_t key) { return key == PastKeys; }), what + " changed the bytes after its " + std::to_string(keyCount) + " DCC keys");
+            ++draws;
+        }
+    }
+    return draws;
+}
+
 }
 
 int main() {
@@ -626,7 +698,8 @@ int main() {
                 RecoveryAtImageCreation::armed = true;
             });
         Require(RecoveryAtImageCreation::recoveries == 1u && RecoveryAtImageCreation::storageBytes != 0u, "the release at MRT1's image creation did not evict MRT0's resident image");
-        std::printf("unclamped normalized color blend tests passed: %zu UNORM draws, %zu SNORM draws, 2 same-draw overdraws of 16 layers, 3 draws blending two targets each (1 with a texture cache release at MRT1's image creation), 1 refusal without pixel interlock\n", unormCases.size(), snormCases.size());
+        const auto keyed = KeyedTargetTests(*device);
+        std::printf("unclamped normalized color blend tests passed: %zu UNORM draws, %zu SNORM draws, 2 same-draw overdraws of 16 layers, 3 draws blending two targets each (1 with a texture cache release at MRT1's image creation), %zu draws into a DCC target, 1 refusal without pixel interlock\n", unormCases.size(), snormCases.size(), keyed);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
