@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -121,6 +122,42 @@ std::chrono::milliseconds AsyncDispatchWait() {
         return std::chrono::milliseconds(text != nullptr ? std::strtoll(text, nullptr, 10) : 1000);
     }();
     return wait;
+}
+
+std::chrono::milliseconds AsyncComputeWait() {
+    static const std::chrono::milliseconds wait = [] {
+        const char* text = std::getenv("APS5_ASYNC_COMPUTE_WAIT_MS");
+        return std::chrono::milliseconds(text != nullptr ? std::max<long long>(std::strtoll(text, nullptr, 10), 0) : 500);
+    }();
+    return wait;
+}
+
+SlidingWaitBudget::SlidingWaitBudget(Clock::duration perWait, Clock::duration window, Clock::duration total) : perWait(perWait), window(window), total(total) {}
+
+SlidingWaitBudget::Grant SlidingWaitBudget::Take(Clock::time_point now) {
+    std::lock_guard lock(mutex);
+    const auto from = now - window;
+    std::erase_if(waits, [from](const auto& wait) { return wait.second.second <= from; });
+    Clock::duration used{};
+    for (const auto& [id, wait] : waits) used += wait.second - std::max(wait.first, from);
+    if (used >= total) return {};
+    const auto allowed = std::min(perWait, total - used);
+    const auto id = nextId++;
+    waits.emplace(id, std::make_pair(now, now + allowed));
+    return {id, allowed};
+}
+
+void SlidingWaitBudget::Finish(const Grant& grant, Clock::time_point end) {
+    std::lock_guard lock(mutex);
+    const auto found = waits.find(grant.id);
+    if (found == waits.end()) return;
+    if (end <= found->second.first) waits.erase(found);
+    else found->second.second = end;
+}
+
+SlidingWaitBudget& ComputePipelineWaitBudget() {
+    static auto* budget = new SlidingWaitBudget(AsyncComputeWait(), std::chrono::seconds(10), 2 * AsyncComputeWait());
+    return *budget;
 }
 
 namespace {
