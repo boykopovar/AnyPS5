@@ -42,12 +42,12 @@ _OPERAND = rf"(?<![.>:])(?:\b(?:reinterpret|static|const)_cast\s*{CAST_TYPE}\s*\
 _ACCESS_PATTERNS = (
     ("member", re.compile(rf"{_OPERAND}\s*->")),
     ("index", re.compile(rf"{_OPERAND}\s*\[")),
-    ("dereference", re.compile(rf"(?:^|[=(),;{{}}!&|?:+\-]|\breturn)\s*\*\s*{_OPERAND}(?!\s*(?:->|\[))")),
+    ("dereference", re.compile(rf"(?:^|[=(),;{{}}!&|?:+\-<>\[*/%^~]|\breturn|\belse|\bdo)\s*\*\s*{_OPERAND}(?!\s*(?:->|\[))")),
 )
 _SIMPLE_ACCESS_PATTERNS = (
     ("member", "->", re.compile(r"(?<![.>:])\b(?P<direct>\w+)\b\s*->")),
     ("index", "[", re.compile(r"(?<![.>:])\b(?P<direct>\w+)\b\s*\[")),
-    ("dereference", "*", re.compile(r"(?:^|[=(),;{}!&|?:+\-]|\breturn)\s*\*\s*(?<![.>:])\b(?P<direct>\w+)\b(?!\s*(?:->|\[))")),
+    ("dereference", "*", re.compile(r"(?:^|[=(),;{}!&|?:+\-<>\[*/%^~]|\breturn|\belse|\bdo)\s*\*\s*(?<![.>:])\b(?P<direct>\w+)\b(?!\s*(?:->|\[))")),
 )
 _DEREF_PATTERN = _ACCESS_PATTERNS[2][1]
 _SIMPLE_DEREF_PATTERN = _SIMPLE_ACCESS_PATTERNS[2][2]
