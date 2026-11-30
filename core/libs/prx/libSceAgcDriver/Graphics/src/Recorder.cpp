@@ -5013,12 +5013,13 @@ void Recorder::Submit() {
     // count behind, and the callers that act on it would otherwise take the mutex for nothing at
     // every packet or submission end until a real batch is next submitted.
     struct RestoreWork {
+        const std::unique_ptr<Batch>& open;
         std::uint64_t work;
         int exceptions = std::uncaught_exceptions();
         ~RestoreWork() {
-            if (work != 0 && std::uncaught_exceptions() > exceptions) workSinceSubmit.fetch_add(work, std::memory_order_relaxed);
+            if (work != 0 && open != nullptr && std::uncaught_exceptions() > exceptions) workSinceSubmit.fetch_add(work, std::memory_order_relaxed);
         }
-    } restoreWork{activeRecorder == this ? workSinceSubmit.exchange(0, std::memory_order_relaxed) : 0};
+    } restoreWork{open, activeRecorder == this ? workSinceSubmit.exchange(0, std::memory_order_relaxed) : 0};
     dropStaleHoldKept();
     if (open == nullptr) return;
     GuestMemory::AssertGpuLockHeld("Recorder::Submit");
