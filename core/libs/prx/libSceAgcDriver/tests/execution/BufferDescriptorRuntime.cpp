@@ -427,6 +427,16 @@ void DynamicDescriptorTable(AgcDriver::VulkanDevice& device) {
     dispatchAndVerify(CounterLoopCode, expectedMisaligned, "misaligned dynamic row");
     setTableDescriptors(DynamicInputC.data(), sizeof(DynamicInputC));
 
+    setTableDescriptors(DynamicInputA.data() + 1, sizeof(DynamicInputA) - 4u);
+    std::array<std::uint32_t, Lanes> expectedAdjustedCounter{};
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        const std::uint32_t bVal = (lane * 4u + 4u <= 64u) ? DynamicInputB[lane] : 0u;
+        const std::uint32_t row2Val = lane + 1u < Lanes ? DynamicInputA[lane + 1u] : 0u;
+        expectedAdjustedCounter[lane] = DynamicInputA[lane] + bVal + row2Val;
+    }
+    dispatchAndVerify(CounterLoopCode, expectedAdjustedCounter, "adjusted dynamic row counter loop");
+    setTableDescriptors(DynamicInputC.data(), sizeof(DynamicInputC));
+
     setTableDescriptors(DynamicInputC.data(), sizeof(DynamicInputC) + 64u);
     dispatchAndVerify(CounterLoopCode, expectedCounter, "partial mapping dynamic row counter loop");
     setTableDescriptors(DynamicInputC.data(), sizeof(DynamicInputC));
@@ -459,6 +469,18 @@ void DynamicDescriptorTable(AgcDriver::VulkanDevice& device) {
         }
     }
     dispatchAndVerify(WaterfallCode, expectedWaterfallMisaligned, "misaligned dynamic row waterfall");
+    setTableDescriptors(DynamicInputC.data(), sizeof(DynamicInputC));
+
+    setTableDescriptors(DynamicInputA.data() + 1, sizeof(DynamicInputA) - 4u);
+    std::array<std::uint32_t, Lanes> expectedAdjustedWaterfall{};
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        const std::uint32_t row = lane >> 3u;
+        if (row == 0u) expectedAdjustedWaterfall[lane] = DynamicInputA[lane];
+        else if (row == 1u) expectedAdjustedWaterfall[lane] = DynamicInputB[lane];
+        else if (row == 2u) expectedAdjustedWaterfall[lane] = lane + 1u < Lanes ? DynamicInputA[lane + 1u] : 0u;
+        else expectedAdjustedWaterfall[lane] = 0u;
+    }
+    dispatchAndVerify(WaterfallCode, expectedAdjustedWaterfall, "adjusted dynamic row waterfall");
     setTableDescriptors(DynamicInputC.data(), sizeof(DynamicInputC));
 
     alignas(256) auto relativeCounter = CounterLoopCode;
@@ -784,6 +806,29 @@ void RunCodegenOnly() {
         Require(resolved.bufferRecordOffsets.size() >= 3u, "codegen: misaligned row present in record offsets");
         const auto misalignedFlags = resolved.map[resolved.bufferRecordOffsets[2] + ShaderRecompiler::BufferTableAbi::BufferRecordFlags];
         Require((misalignedFlags & ShaderRecompiler::BufferTableAbi::BdaFallbackFlag) != 0u, "codegen: misaligned dynamic row has BdaFallbackFlag set");
+        setTableDescriptors(DynamicInputC.data(), sizeof(DynamicInputC));
+    }
+
+    {
+        setTableDescriptors(DynamicInputA.data() + 1, sizeof(DynamicInputA) - 4u);
+        auto req = Request(userData, SyntheticTarget(true), DynamicMemory);
+        req.useCache = false;
+        req.shader.code = WaterfallCode;
+        req.shader.codeAddress = reinterpret_cast<std::uintptr_t>(WaterfallCode.data());
+        const auto plan = ShaderRecompiler::GetResourcePlan(req);
+        Require(plan != nullptr, "codegen: adjusted plan is null");
+        const auto handle = ShaderRecompiler::PrepareShader(req);
+        ShaderRecompiler::SrtRuntime runtime{};
+        runtime.userData = userData;
+        runtime.readMemory = [](void*, std::uint64_t addr, std::uint32_t* value) {
+            std::memcpy(value, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(addr)), sizeof(*value));
+            return true;
+        };
+        const auto capture = ShaderRecompiler::CaptureResources(req, runtime, *handle);
+        const auto resolved = ShaderRecompiler::ResourceMaterializer::ResolveImageTables(plan->info, capture->snapshot);
+        Require(resolved.bufferRecordOffsets.size() >= 3u, "codegen: adjusted row present in record offsets");
+        const auto adjustedFlags = resolved.map[resolved.bufferRecordOffsets[2] + ShaderRecompiler::BufferTableAbi::BufferRecordFlags];
+        Require((adjustedFlags & (ShaderRecompiler::BufferTableAbi::BdaFallbackFlag | ShaderRecompiler::ImageTableAbi::PoisonFlag)) == 0u, "codegen: dword-aligned adjusted dynamic row stays on direct SSBO path");
         setTableDescriptors(DynamicInputC.data(), sizeof(DynamicInputC));
     }
 
