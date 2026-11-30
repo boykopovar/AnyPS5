@@ -255,6 +255,12 @@ class PreflightTests(ReplayFixture):
         self.assertIn("capture warning: unverified host memory", result.stderr)
         self.assertEqual(result.stdout, "")
 
+    def test_accepts_a_recipe_saved_with_a_utf8_bom(self):
+        self.recipe_path.write_text(json.dumps(self.recipe), encoding="utf-8-sig")
+        result = self.preflight()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Input preflight passed.", result.stdout)
+
     @unittest.skipUnless(os.name == "nt", "Windows case-insensitive path matching")
     def test_accepts_recipe_tool_paths_with_different_file_case(self):
         if not (self.root / "candidate" / "REPLAY.EXE").is_file():
