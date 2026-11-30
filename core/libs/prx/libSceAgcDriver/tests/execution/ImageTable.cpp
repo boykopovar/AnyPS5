@@ -377,14 +377,6 @@ alignas(256) constexpr std::array<std::uint32_t, 66> PointerCopiesCode{
     0x80070408u, 0xbf810000u,
 };
 
-alignas(256) constexpr std::array<std::uint32_t, 44> NestedSiblingRecordCode{
-    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
-    0x8f108302u, 0xf4200444u, 0x20000000u, 0xf4200504u, 0x20000004u, 0x8f128411u, 0x8f148514u,
-    0xf4240b02u, 0x24000008u, 0xf4080616u, 0xfa0000a0u, 0xf4080c16u, 0xfa0000b0u, 0xf42c090cu, 0x28000000u, 0xf42c0d18u, 0x28000000u,
-    0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c0f08u,
-    0x01090401u, 0xf09c0f08u, 0x010d0a01u, 0x7e0a030au, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
-};
-
 alignas(256) constexpr std::array<std::uint32_t, 74> PointerLaneAndCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
     0xf4040300u, 0xfa000040u, 0x8f108502u, 0xf42c0404u, 0x20000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u,
@@ -547,6 +539,14 @@ alignas(256) constexpr std::array<std::uint32_t, 50> PointerFixedVsharpOffsetCod
     0xf4080d16u, 0xfa0000a0u, 0xbf8cc07fu, 0xf42c091au, 0xfa000040u, 0xbf8cc07fu, 0xf09c0f08u, 0x01090401u,
     0x8afe3032u, 0xbf89ffeeu, 0xbefe042eu, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u,
     0x80070408u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 44> NestedSiblingRecordCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108302u, 0xf4200444u, 0x20000000u, 0xf4200504u, 0x20000004u, 0x8f128411u, 0x8f148514u,
+    0xf4240b02u, 0x24000008u, 0xf4080616u, 0xfa0000a0u, 0xf4080c16u, 0xfa0000b0u, 0xf42c090cu, 0x28000000u, 0xf42c0d18u, 0x28000000u,
+    0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c0f08u,
+    0x01090401u, 0xf09c0f08u, 0x010d0a01u, 0x7e0a030au, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
 constexpr std::array<std::uint32_t, 4> PointClamp{0x92u, (4u * 256u) << 12u, 0u, 0u};
@@ -1110,6 +1110,32 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     VirtualFree(reserved, 0, MEM_RELEASE);
 #else
     munmap(reserved, 65536);
+#endif
+
+    void* tail = nullptr;
+#ifdef _WIN32
+    tail = VirtualAlloc(nullptr, 131072, MEM_RESERVE, PAGE_NOACCESS);
+    Require(tail == nullptr || VirtualAlloc(static_cast<std::byte*>(tail) + 65536, 65536, MEM_COMMIT, PAGE_READWRITE) != nullptr, "cannot commit the second half of a reserved range");
+#else
+    tail = mmap(nullptr, 131072, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tail == MAP_FAILED) tail = nullptr;
+    Require(tail == nullptr || mprotect(static_cast<std::byte*>(tail) + 65536, 65536, PROT_READ | PROT_WRITE) == 0, "cannot commit the second half of a reserved range");
+#endif
+    Require(tail != nullptr, "cannot reserve a range with an inaccessible first half");
+    auto baseUnmappedImage = Image(tail, Format32Float);
+    baseUnmappedImage[2] = (baseUnmappedImage[2] & ~(0x3fffu << 14u)) | (511u << 14u);
+    SetRecord(8, PointClamp, baseUnmappedImage);
+    Keys[0] = 0;
+    const auto baseUnmappedUnused = Run(device, TableCode, 1, Lanes, 64);
+    Require(!Faulted(baseUnmappedUnused) && Group(baseUnmappedUnused, 0) == Group(classes, 0), "image table: an unreferenced entry whose base address is not mapped changed the result:\n" + baseUnmappedUnused.log);
+    Keys[0] = 8;
+    const auto baseUnmappedUsed = Run(device, TableCode, 1, Lanes, 64);
+    Require(Faulted(baseUnmappedUsed) && baseUnmappedUsed.log.find("rejected by the driver") != std::string::npos && baseUnmappedUsed.log.find("is not mapped at its base address") != std::string::npos && Zeros(baseUnmappedUsed), "image table: an entry whose base address is not mapped, with a mapped page later in its surface, was bound instead of faulting when selected:\n" + baseUnmappedUsed.log);
+    SetRecord(8, PointClamp, floatImage);
+#ifdef _WIN32
+    VirtualFree(tail, 0, MEM_RELEASE);
+#else
+    munmap(tail, 131072);
 #endif
 
     const auto srgbImage = Image(UintTexels.data(), Format8_8Srgb);
@@ -3362,10 +3388,6 @@ int main(int argc, char** argv) {
             RunPointerArmTests(*device, true);
             return 0;
         }
-        if (argc == 2 && std::strcmp(argv[1], "--nested-shared-scan") == 0) {
-            RunNestedRecordTests(*device, NestedCase::SharedScan);
-            return 0;
-        }
         if (argc == 2 && std::strcmp(argv[1], "--pointer-phi-lane-and") == 0) {
             RunPointerMaskTests(*device, PointerMask::LaneAnd);
             return 0;
@@ -3424,6 +3446,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::strcmp(argv[1], "--pointer-vsharp-fixed-offset") == 0) {
             RunPointerFixedVsharpTests(*device, 0x40u);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--nested-shared-scan") == 0) {
+            RunNestedRecordTests(*device, NestedCase::SharedScan);
             return 0;
         }
         RunTests(*device);

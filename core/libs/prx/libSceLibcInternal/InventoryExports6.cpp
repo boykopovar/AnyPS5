@@ -163,11 +163,6 @@ int APS5_VABI sceLibcInternalUnknown6_049_uiRALKOdAZk_nid_no_patch() {
 }
 APS5_EXPORT("uiRALKOdAZk", sceLibcInternalUnknown6_049_uiRALKOdAZk_nid_no_patch);
 
-int APS5_VABI _reclaim_telldir_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE9_EndwriteEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -288,12 +283,6 @@ void APS5_VABI _ZNSt8messagesIwED0Ev_nid_postfix(void* self) {
     _ZdlPv_nid_postfix(self);
 }
 
-int APS5_VABI sceLibcInternalUnknown6_089_djHbPEpTFIo_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("djHbPE+TFIo", sceLibcInternalUnknown6_089_djHbPEpTFIo_nid_no_patch);
-
 void APS5_VABI sceLibcInternalUnknown6_090_Oeo9tUbzW7s_nid_no_patch(void* self) {
     (void)self;
 }
@@ -398,11 +387,6 @@ APS5_EXPORT("xFva4yxsVW8", sceLibcInternalUnknown6_119_xFva4yxsVW8_nid_no_patch)
 
 void APS5_VABI _ZNSt7_MpunctIwED0Ev_nid_postfix(void* self) {
     _ZdlPv_nid_postfix(self);
-}
-
-int APS5_VABI _ZNSt6_MutexC1Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE5imbueERKSt6locale_nid_postfix() {
