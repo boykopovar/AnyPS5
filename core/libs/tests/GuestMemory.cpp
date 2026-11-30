@@ -3696,7 +3696,52 @@ static bool MapIntoTheHintedReservationWhileTheAliasWaits(std::uintptr_t, std::s
     }
     return true;
 }
+
+static bool ReplaceTheAliasWithALeasedMapping(std::uintptr_t, std::size_t) {
+    auto& state = *neighbourPin;
+    if (state.rounds++ == 0) {
+        state.held.clear();
+        Require(sceKernelMunmap(state.source, 0x4000) == 0);
+        void* reused = reinterpret_cast<void*>(state.source);
+        Require(sceKernelMapFlexibleMemory(&reused, 0x4000, 3, 0x10) == 0 && reused == reinterpret_cast<void*>(state.source));
+        state.held = RangesAt(GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix(), state.source);
+        Require(!state.held.empty());
+    }
+    return true;
+}
 #endif
+
+static void CheckDirectMapStopsWaitingForAnAliasUnmappedDuringTheWait() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &phys) == 0);
+    void* alias = nullptr;
+    Require(sceKernelMapDirectMemory(&alias, page, 3, 0, phys, 0) == 0);
+    NeighbourPin state;
+    state.source = reinterpret_cast<std::uintptr_t>(alias);
+    state.held = LeaseRangeAt(state.source);
+    Require(!state.held.empty());
+    neighbourPin = &state;
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&ReplaceTheAliasWithALeasedMapping);
+    void* mapped = nullptr;
+    int result = -1;
+    bool threw = false;
+    try {
+        result = sceKernelMapDirectMemory(&mapped, page, 3, 0, phys, 0);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    neighbourPin = nullptr;
+    state.held.clear();
+    Require(state.rounds == 1);
+    Require(!threw && result == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), page) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(alias), page) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page) == 0);
+#endif
+}
 
 static void CheckDirectMapHintLeavesAMappingMadeDuringTheAliasWait() {
 #ifdef _WIN32
@@ -6013,6 +6058,7 @@ int main(int argc, char** argv) {
     CheckReleaseFinishesWhileWorkersLeaseEveryView();
     CheckFixedSystemFlexibleMapOverAnAllocationShrunkDuringTheWait();
     CheckDirectMapHintLeavesAMappingMadeDuringTheAliasWait();
+    CheckDirectMapStopsWaitingForAnAliasUnmappedDuringTheWait();
     CheckBreakingAResidentRunKeepsConcurrentAccesses();
     CheckRemappedDirectMemoryIsChargedOnce();
     CheckFixedRemapReprotectsHost();
