@@ -2965,7 +2965,6 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> Rewatch(std::span<const std
     refused.reserve(ranges.size());
     const auto failWalk = importWalkFailureForTest.load(std::memory_order_acquire);
     const auto failSpan = importWalkFailureSpanForTest.load(std::memory_order_acquire);
-    bool restored = false;
     for (const auto& [begin, end] : ranges) {
         if (end <= begin || begin < tracker.base || end - tracker.base > tracker.size || (begin - tracker.base) % WritePageBytes != 0 || (end - tracker.base) % WritePageBytes != 0) continue;
         const auto bytes = static_cast<std::size_t>(end - begin);
@@ -2989,9 +2988,8 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> Rewatch(std::span<const std
             refused.emplace_back(begin, end);
             continue;
         }
-        restored = true;
+        unwatchSerial.fetch_add(1, std::memory_order_release);
     }
-    if (restored) unwatchSerial.fetch_add(1, std::memory_order_release);
 #else
     static_cast<void>(ranges);
 #endif

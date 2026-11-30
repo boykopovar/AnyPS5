@@ -8,12 +8,15 @@
 #ifdef APS5_AGC_ALLOCATION_COUNT
 #include "../AllocationCounter.hpp"
 #endif
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -149,12 +152,97 @@ bool PollImports(const Context& context, std::uint64_t address, std::size_t byte
     return true;
 }
 
+int PartialRewatchSweep() {
+#ifndef APS5_AGC_ALLOCATION_COUNT
+    return Skip("this build cannot fail the driver's allocations");
+#else
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    void* pair = AllocateWatched(2 * Unit, Unit);
+    if (pair == nullptr) return Skip("guest memory is not write-watched: nothing to rewatch");
+    struct Release {
+        void* pair;
+        ~Release() { ReleaseWatched(pair, 2 * Unit); }
+    } release{pair};
+    const auto address = reinterpret_cast<std::uint64_t>(pair);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> ranges{{{address, address + Unit}, {address + Unit, address + 2 * Unit}}};
+    std::size_t partial = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        if (failAfter == 4096) {
+            Expect(false, "the allocation sweep over a rewatch of two ranges did not end");
+            break;
+        }
+        const auto at = "failing allocation " + std::to_string(failAfter) + " of a rewatch of two ranges";
+        AgcDriver::GuestMemory::Unwatch(address, 2 * Unit);
+        if (AgcDriver::GuestMemory::Watched(address, Unit) || AgcDriver::GuestMemory::Watched(address + Unit, Unit)) {
+            Expect(false, at + ": the ranges stayed watched after they were unwatched");
+            break;
+        }
+        const auto serial = AgcDriver::GuestMemory::UnwatchSerial();
+        bool threw = false;
+        FailAllocationsAfter_nid_no_patch(failAfter);
+        try {
+            static_cast<void>(AgcDriver::GuestMemory::Rewatch(ranges));
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        const bool reached = !AllocationFailurePending_nid_no_patch();
+        StopAllocationFailures_nid_no_patch();
+        const bool first = AgcDriver::GuestMemory::Watched(address, Unit);
+        const bool second = AgcDriver::GuestMemory::Watched(address + Unit, Unit);
+        Expect(!(first || second) || AgcDriver::GuestMemory::UnwatchSerial() != serial, at + ": the rewatch restored a range without publishing the change");
+        if (threw && first && !second) ++partial;
+        if (failures != 0 || !reached) break;
+    }
+    Expect(partial != 0, "no failed allocation of a rewatch of two ranges fell after the first range was restored");
+    if (failures != 0) {
+        std::fprintf(stderr, "%d partial rewatch checks failed\n", failures);
+        return 1;
+    }
+    std::printf("a rewatch of two ranges: %zu failed allocations after the first range was restored each published it\n", partial);
+    return 0;
+#endif
+}
+
 #ifdef APS5_AGC_ALLOCATION_COUNT
-int SettledRewatchSweep(const Context& context, void* pair) {
+constexpr int NotReached = 3;
+
+int RunColdRewatch(std::size_t failAfter) {
+    std::wstring executable(32768, L'\0');
+    executable.resize(GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size())));
+    const std::wstring command = L"\"\"" + executable + L"\" rewatch-cold " + std::to_wstring(failAfter) + L"\"";
+    return _wsystem(command.c_str());
+}
+
+int FirstPollRewatchSweep() {
+    std::size_t failed = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        if (failAfter == 4096) {
+            Expect(false, "the fresh-process allocation sweep over the first poll that rewatches a settled import did not end");
+            break;
+        }
+        const int status = RunColdRewatch(failAfter);
+        if (status == NotReached) break;
+        if (status == VulkanTestSkipped && failAfter == 0) return Skip("the first poll in a fresh process has no settled import to rewatch here");
+        if (status != 0) {
+            Expect(false, "failing allocation " + std::to_string(failAfter) + " of the first poll that rewatches a settled import, in a fresh process: exit status " + std::to_string(status));
+            break;
+        }
+        ++failed;
+    }
+    Expect(failures != 0 || failed != 0, "no allocation of the first poll that rewatches a settled import failed");
+    if (failures != 0) {
+        std::fprintf(stderr, "%d first-poll rewatch checks failed\n", failures);
+        return 1;
+    }
+    std::printf("a settled import's first rewatch: %zu failed allocations, each in a fresh process, left it to be rewatched by a later poll\n", failed);
+    return 0;
+}
+
+int SettledRewatchSweep(const Context& context, void* pair, std::optional<std::size_t> cold) {
     const auto address = reinterpret_cast<std::uint64_t>(pair);
     std::size_t failed = 0;
     bool warm = false;
-    for (std::size_t failAfter = 0;;) {
+    for (std::size_t failAfter = cold.value_or(0); failures == 0;) {
         if (failAfter == 4096) {
             Expect(false, "the allocation sweep over the poll that rewatches a settled import did not end");
             break;
@@ -181,12 +269,13 @@ int SettledRewatchSweep(const Context& context, void* pair) {
         hold.holding = false;
         hold.held.clear();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        FailAllocationsAfter_nid_no_patch(failAfter);
+        const bool injecting = warm || cold;
+        if (injecting) FailAllocationsAfter_nid_no_patch(failAfter);
         try {
             static_cast<void>(HostImportFor(context, address, 16));
         } catch (const std::exception&) {
         }
-        const bool reached = !AllocationFailurePending_nid_no_patch();
+        const bool reached = injecting && !AllocationFailurePending_nid_no_patch();
         StopAllocationFailures_nid_no_patch();
         if (reached) ++failed;
         const bool rewatched = PollImports(context, address, 16, [&] {
@@ -201,16 +290,17 @@ int SettledRewatchSweep(const Context& context, void* pair) {
             mutation.Remove(pair);
         }
         if (failures != 0) break;
+        if (cold) return reached ? 0 : NotReached;
         if (!std::exchange(warm, true)) continue;
         if (!reached) break;
         ++failAfter;
     }
-    Expect(failed != 0, "no allocation of the poll that rewatches a settled import failed");
+    Expect(failures != 0 || failed != 0, "no allocation of a warm poll that rewatches a settled import failed");
     if (failures != 0) {
         std::fprintf(stderr, "%d settled rewatch checks failed\n", failures);
         return 1;
     }
-    std::printf("a settled import's rewatch: %zu failed allocations each left it to be rewatched by a later poll\n", failed);
+    std::printf("a settled import's rewatch: %zu failed allocations of a warm poll each left it to be rewatched by a later poll\n", failed);
     return 0;
 }
 #endif
@@ -222,6 +312,10 @@ int main(int argc, char** argv) {
         const std::string part = argc > 1 ? argv[1] : "retire";
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (part == "partial") return PartialRewatchSweep();
+#ifdef APS5_AGC_ALLOCATION_COUNT
+        if (part == "rewatch_first") return FirstPollRewatchSweep();
+#endif
         auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         if (context.hostImportAlignment == 0 || context.hostImportAlignment > Unit) return Skip("host imports within 64 KiB are unavailable: no settle read to retire an import under");
         if (context.settleQueue == VK_NULL_HANDLE || context.settleQueueMutex == nullptr) return Skip("the device has no second queue: host imports are compared, never settled");
@@ -251,7 +345,8 @@ int main(int argc, char** argv) {
         const auto address = reinterpret_cast<std::uint64_t>(pair);
         std::memset(pair, 0x11, 2 * Unit);
         SetHostImportRangeWindow(Unit);
-        if (part == "rewatch") return SettledRewatchSweep(context, pair);
+        if (part == "rewatch") return SettledRewatchSweep(context, pair, std::nullopt);
+        if (part == "rewatch-cold" && argc > 2) return SettledRewatchSweep(context, pair, std::stoull(argv[2]));
         std::size_t failed = 0;
         for (std::size_t failAfter = 0;; ++failAfter) {
             if (failAfter == 4096) {
