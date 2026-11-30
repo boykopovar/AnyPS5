@@ -687,6 +687,7 @@ void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, H
     state.liveBytes -= it->second.pinnedBytes;
     if (it->second.label) state.labelBytes -= std::min(state.labelBytes, it->second.pinnedBytes);
     auto holder = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, state.imports.extract(it));
+    if (state.retired.size() == state.retired.capacity()) std::erase_if(state.retired, [](const std::weak_ptr<RetiredImport>& entry) { return entry.expired(); });
     state.retired.push_back(holder);
 #ifdef _WIN32
     if (reading != nullptr) {
