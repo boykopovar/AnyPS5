@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/shaders/SplitSelect_spv.h"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libc/include/PreciseWait.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineSpecialization.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
@@ -3187,7 +3188,11 @@ bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileRe
             continue;
         }
         if (std::chrono::steady_clock::now() >= deadline) return false;
+#ifdef _WIN32
+        PreciseSleepUs(1000);
+#else
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
     }
 }
 
