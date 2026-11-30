@@ -8,6 +8,7 @@
 
 namespace {
 
+using NKWebKit::WebCoreAbi::JSCellHeader;
 using NKWebKit::WebCoreAbi::JSDocumentWrapperType;
 using NKWebKit::WebCoreAbi::JSDOMWrapper;
 using NKWebKit::WebCoreAbi::JSElementType;
@@ -20,12 +21,11 @@ bool IsCell(std::uint64_t value) {
     return (value & JSValueNotCellMask) == 0;
 }
 
-JSDOMWrapper ReadWrapper(std::uint64_t value, const char* function) {
-    const auto* wrapper = reinterpret_cast<const JSDOMWrapper*>(static_cast<std::uintptr_t>(value));
-    if (!wrapper) throw std::invalid_argument(std::string(function) + ": null cell");
-    JSDOMWrapper copy{};
+template<typename T>
+T ReadGuest(const T* source, const char* function) {
+    T copy{};
     const int savedErrno = errno;
-    const bool ok = GuestCopyIn_nid_no_patch(&copy, wrapper, sizeof(JSDOMWrapper));
+    const bool ok = GuestCopyIn_nid_no_patch(&copy, source, sizeof(T));
     errno = savedErrno;
     if (!ok) throw std::invalid_argument(std::string(function) + ": unreadable cell");
     return copy;
@@ -33,9 +33,11 @@ JSDOMWrapper ReadWrapper(std::uint64_t value, const char* function) {
 
 void* WrappedIfType(std::uint64_t value, std::uint8_t firstType, std::uint8_t lastType, const char* function) {
     if (!IsCell(value)) return nullptr;
-    const JSDOMWrapper wrapper = ReadWrapper(value, function);
-    if (wrapper.cell.type < firstType || wrapper.cell.type > lastType) return nullptr;
-    return wrapper.wrapped;
+    const auto* wrapper = reinterpret_cast<const JSDOMWrapper*>(static_cast<std::uintptr_t>(value));
+    if (!wrapper) throw std::invalid_argument(std::string(function) + ": null cell");
+    const JSCellHeader cell = ReadGuest(&wrapper->cell, function);
+    if (cell.type < firstType || cell.type > lastType) return nullptr;
+    return ReadGuest(&wrapper->wrapped, function);
 }
 
 }

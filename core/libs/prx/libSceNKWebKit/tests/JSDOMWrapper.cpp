@@ -2,14 +2,25 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
 #include <stdexcept>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
+using NKWebKit::WebCoreAbi::JSCellHeader;
 using NKWebKit::WebCoreAbi::JSDOMWrapper;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
@@ -104,6 +115,74 @@ void TestGuestPointerValidation() {
     ThrowsInvalidArgument([] { _ZN7WebCore6JSNode9toWrappedERN3JSC2VMENS1_7JSValueE(nullptr, 0x1000); }, EFAULT);
 }
 
+
+class GuardedMapping {
+public:
+    GuardedMapping() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(base + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0);
+        pageSize = static_cast<std::size_t>(size);
+        void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedMapping() {
+#ifdef _WIN32
+        Require(VirtualFree(base, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(base, pageSize * 2) == 0);
+#endif
+    }
+
+    GuardedMapping(const GuardedMapping&) = delete;
+    GuardedMapping& operator=(const GuardedMapping&) = delete;
+
+    unsigned char* GuardPage() const { return base + pageSize; }
+
+private:
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 0;
+};
+
+std::uint64_t CellBeforeGuard(const GuardedMapping& mapping, std::uint8_t type) {
+    unsigned char* cell = mapping.GuardPage() - 16;
+    JSCellHeader header{};
+    header.type = type;
+    std::memset(cell, 0, 16);
+    std::memcpy(cell, &header, sizeof(header));
+    return reinterpret_cast<std::uintptr_t>(cell);
+}
+
+void TestShortCellBeforeGuardPage() {
+    GuardedMapping mapping;
+    for (const std::uint8_t type : {std::uint8_t{0x00}, std::uint8_t{0x17}, std::uint8_t{0xee}}) {
+        const std::uint64_t value = CellBeforeGuard(mapping, type);
+        errno = ERANGE;
+        Require(_ZN7WebCore10JSDocument9toWrappedERN3JSC2VMENS1_7JSValueE(nullptr, value) == nullptr);
+        Require(_ZN7WebCore9JSElement9toWrappedERN3JSC2VMENS1_7JSValueE(nullptr, value) == nullptr);
+        Require(_ZN7WebCore7JSEvent9toWrappedERN3JSC2VMENS1_7JSValueE(nullptr, value) == nullptr);
+        Require(_ZN7WebCore6JSNode9toWrappedERN3JSC2VMENS1_7JSValueE(nullptr, value) == nullptr);
+        Require(errno == ERANGE);
+    }
+    const std::uint64_t document = CellBeforeGuard(mapping, 0xf9);
+    Require(_ZN7WebCore9JSElement9toWrappedERN3JSC2VMENS1_7JSValueE(nullptr, document) == nullptr);
+    Require(_ZN7WebCore7JSEvent9toWrappedERN3JSC2VMENS1_7JSValueE(nullptr, document) == nullptr);
+    ThrowsInvalidArgument([document] { _ZN7WebCore10JSDocument9toWrappedERN3JSC2VMENS1_7JSValueE(nullptr, document); }, EINTR);
+    ThrowsInvalidArgument([document] { _ZN7WebCore6JSNode9toWrappedERN3JSC2VMENS1_7JSValueE(nullptr, document); }, EIO);
+}
+
 }
 
 int main() {
@@ -111,5 +190,6 @@ int main() {
     TestReturnedPointers();
     TestNonCellValues();
     TestGuestPointerValidation();
+    TestShortCellBeforeGuardPage();
     return 0;
 }
