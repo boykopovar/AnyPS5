@@ -28,20 +28,8 @@
 
 extern "C" {
 
-void APS5_VABI _ZN3PAL8KillRing6appendERKN3WTF6StringE(NKWebKit::PalAbi::KillRing*, const NKWebKit::WtfAbi::String*) {
-}
-
-void APS5_VABI _ZN3PAL8KillRing7prependERKN3WTF6StringE(NKWebKit::PalAbi::KillRing*, const NKWebKit::WtfAbi::String*) {
-}
-
 NKWebKit::WtfAbi::String APS5_VABI _ZN3PAL8KillRing4yankEv(NKWebKit::PalAbi::KillRing*) {
     return NKWebKit::WtfAbi::String();
-}
-
-void APS5_VABI _ZN3PAL8KillRing16startNewSequenceEv(NKWebKit::PalAbi::KillRing*) {
-}
-
-void APS5_VABI _ZN3PAL8KillRing16setToYankedStateEv(NKWebKit::PalAbi::KillRing*) {
 }
 
 }
