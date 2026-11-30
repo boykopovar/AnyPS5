@@ -195,6 +195,24 @@ void BatchCap(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     device.WaitIdle();
 }
 
+void LabelDeadlineAtBatchCap(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    const auto cap = DriverTestAccess::BatchCap();
+    OpenBatch(device, block);
+    const std::array<std::byte, 4> value{std::byte{3}, std::byte{0}, std::byte{0}, std::byte{0}};
+    {
+        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        const int reason = device.WriteLabelOnGpu(block.Address() + LabelOffset, value, 3, 0);
+        Require(reason == 0, "submit causes: the label was not recorded on the GPU (reason " + std::to_string(reason) + ")");
+    }
+    while (Recorder::RecordedWorkSinceSubmit() < cap) Recorder::CountRecordedWork();
+    Require(Recorder::PendingLabelSince().has_value(), "submit causes: the recorded label is not pending");
+    const auto before = PerformanceTrace::SubmitWaits();
+    CommitDue(device);
+    Require(!Recorder::PendingLabelSince().has_value() && Recorder::RecordedWorkSinceSubmit() == 0, "submit causes: the commit did not submit the open batch with an overdue label at the cap");
+    RequireOne(Since(before), SubmitCause::LabelDeadline, "a pending label past its deadline at the batch cap at a commit");
+    device.WaitIdle();
+}
+
 void OpenWorkTakesItsCallersCause(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     OpenBatch(device, block);
     Recorder::CountRecordedWork();
@@ -290,6 +308,7 @@ int RunDirect() {
         Empty(*device);
         LabelDeadline(*device, block);
         BatchCap(*device, block);
+        LabelDeadlineAtBatchCap(*device, block);
         FlushAtBatchCap(*device, block);
         FlushPastLabelDeadline(*device, block);
         OpenWorkTakesItsCallersCause(*device, block);
