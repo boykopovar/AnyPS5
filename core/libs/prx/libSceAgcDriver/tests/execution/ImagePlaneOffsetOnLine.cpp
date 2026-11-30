@@ -41,6 +41,12 @@ alignas(256) constexpr std::array<std::uint32_t, 48> Code{
     0x80001401, 0xe0701044, 0x80001501, 0xe0701048, 0x80001601, 0xe070104c, 0x80001701, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 22> VolumeMipLoadCode{
+    0x34020087, 0xe0301000, 0x80000201, 0xe0301004, 0x80000301, 0xe0301008, 0x80000401, 0xe030100c,
+    0x80000501, 0xbf8c3f70, 0xf0041f10, 0x00011402, 0xbf8c3f70, 0xe0701040, 0x80001401, 0xe0701044,
+    0x80001501, 0xe0701048, 0x80001601, 0xe070104c, 0x80001701, 0xbf810000,
+};
+
 constexpr std::array<float, 8> PlaneV{0.0f, 0.5f, 1.0f, 3.0f, -0.25f, 7.0f, 0.75f, 0.25f};
 
 std::int32_t OffsetX(std::uint32_t tid) {
@@ -125,7 +131,7 @@ std::array<std::uint32_t, 4> SamplerDescriptor() {
     return {ClampEdge | (ClampEdge << 3u) | (ClampEdge << 6u), 0xfffu << 12u, 1u << 26u, 0u};
 }
 
-void Run(AgcDriver::VulkanDevice& device) {
+void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code) {
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
     const auto texture = LineDescriptor();
@@ -133,7 +139,6 @@ void Run(AgcDriver::VulkanDevice& device) {
     std::copy(buffer.begin(), buffer.end(), userData.begin());
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
     std::copy(sampler.begin(), sampler.end(), userData.begin() + 12);
-    const std::span<const std::uint32_t> code(Code);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -158,14 +163,27 @@ void Expect(std::uint32_t tid, std::uint32_t result, std::uint32_t level, const 
     }
 }
 
-void ExpectMipLoad(std::uint32_t tid) {
-    const auto mip = LoadMip(tid);
-    const auto x = LoadX(tid);
-    const bool inside = mip < Levels && x < (Width >> mip);
+void ExpectMipLoad(std::uint32_t tid, std::uint32_t x, std::uint32_t mip, bool validSlice, const std::string& address) {
+    const bool inside = validSlice && mip < Levels && x < (Width >> mip);
     const std::array<std::uint32_t, 4> expected = inside ? std::array<std::uint32_t, 4>{LevelMarker(mip), x * 16u, 0u, 255u} : std::array<std::uint32_t, 4>{};
     for (std::uint32_t component = 0; component < 4u; ++component) {
         const float value = std::bit_cast<float>(Buffer[tid * Words + MipLoadResult + component]) * 255.0f;
-        Require(std::lround(value) == static_cast<long>(expected[component]), "image_load_mip 2d on a 1D texture: thread " + std::to_string(tid) + " (x " + std::to_string(x) + ", y " + std::to_string(static_cast<std::int32_t>(LoadY(tid))) + ", mip " + std::to_string(mip) + ") component " + std::to_string(component) + " is " + std::to_string(value) + ", expected " + std::to_string(expected[component]));
+        Require(std::lround(value) == static_cast<long>(expected[component]), address + " (x " + std::to_string(x) + ", mip " + std::to_string(mip) + ") component " + std::to_string(component) + " is " + std::to_string(value) + ", expected " + std::to_string(expected[component]));
+    }
+}
+
+void CheckVolumeMipLoad(AgcDriver::VulkanDevice& device) {
+    constexpr std::array<std::uint32_t, 8> xs{0u, 1u, 7u, 8u, 9u, 15u, 16u, 0xffffffffu};
+    for (std::uint32_t mip = 0; mip <= Levels; ++mip) {
+        Buffer.fill(0xdeadbeefu);
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            const std::array<std::uint32_t, 4> coords{xs[tid % xs.size()], (tid & 8u) ? 0xffffffffu : 0u, (tid & 16u) ? 1u : 0u, mip};
+            std::copy(coords.begin(), coords.end(), &Buffer[tid * Words]);
+        }
+        Run(device, VolumeMipLoadCode);
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            ExpectMipLoad(tid, xs[tid % xs.size()], mip, (tid & 16u) == 0u, "image_load_mip 3d on a 1D texture: thread " + std::to_string(tid));
+        }
     }
 }
 
@@ -177,12 +195,13 @@ int main() {
         if (!device) return VulkanTestSkipped;
         FillTexels();
         FillInput();
-        Run(*device);
+        Run(*device, Code);
         for (std::uint32_t tid = 0; tid < Threads; ++tid) {
             Expect(tid, LevelZeroResult, 0u, "image_sample_lz_o 2d on a 1D texture");
             Expect(tid, ExplicitLodResult, Level(tid), "image_sample_l_o 2d on a 1D texture at LOD " + std::to_string(Level(tid)));
-            ExpectMipLoad(tid);
+            ExpectMipLoad(tid, LoadX(tid), LoadMip(tid), true, "image_load_mip 2d on a 1D texture with y " + std::to_string(LoadY(tid)));
         }
+        CheckVolumeMipLoad(*device);
         std::puts("image plane offset on line tests passed");
         return 0;
     } catch (const std::exception& error) {
