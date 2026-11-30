@@ -52,6 +52,8 @@ struct PipelineJournalCounters {
     std::uint64_t loadedModules = 0;
     std::uint64_t loadedBytes = 0;
     std::uint64_t droppedRecords = 0;
+    std::uint64_t carriedRecipes = 0;
+    std::uint64_t otherFormatModules = 0;
     double loadMs = 0;
     std::uint64_t replayedGraphics = 0;
     std::uint64_t replayedCompute = 0;

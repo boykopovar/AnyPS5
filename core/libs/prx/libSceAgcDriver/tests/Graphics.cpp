@@ -15343,6 +15343,17 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         Require(totals.replayedGraphics == 1 && totals.replayedCompute == 1 && totals.replayRejected == 0 && totals.replayFailed == 0, "the replay did not build one graphics and one compute pipeline");
         Require(computeCalls == 1 && receivedPush && received.Identity() == compute.Identity() && received.spirv == compute.spirv && received.bindings.size() == 1 && received.bindings[0].count == 2 && received.pushConstants.size() == 16 && received.hostSubgroupSize == 32, "the compute hook did not receive the recorded result");
         replayedComputeIdentityLow = received.Identity().low;
+        {
+            auto scratch = compute;
+            scratch.scratchPoolSlotDwords = 16;
+            auto split = compute;
+            split.splitStateLanes = 64;
+            auto roled = compute;
+            roled.bindings[0].role = Role::GuestImages;
+            for (const auto* current : {&scratch, &split, &roled}) {
+                Require(current->spirv == received.spirv && !(DescribedPipelineIdentity(*current) == DescribedPipelineIdentity(received)), "a replayed compute module with the same words as the current result but another pipeline layout shares its pipeline key");
+            }
+        }
         const auto storeReplayed = PipelineStoreTotals();
         Require(storeReplayed.misses == storeBefore.misses + 1 && storeReplayed.cached == storeBefore.cached + 1, "the replayed graphics pipeline did not enter the store");
         const auto created = mock.pipelineCreateCount;
@@ -15429,7 +15440,21 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         {
             std::vector<std::byte> currentJournal;
             Require(ShaderRecompiler::ReadWholeFile(journalFile, currentJournal), "cannot read the current journal for version rejection");
-            for (const std::uint32_t previousFormat : {14u, 13u, 12u, 10u, 2u}) {
+            {
+                const auto foreignVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion() ^ 1u;
+                std::fstream file(journalFile, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
+                file.write(reinterpret_cast<const char*>(currentJournal.data()), static_cast<std::streamsize>(currentJournal.size()));
+                file.seekp(16);
+                file.write(reinterpret_cast<const char*>(&foreignVersion), sizeof(foreignVersion));
+                file.close();
+                Require(file.good(), "the journal header could not be rewritten");
+                auto foreign = StartPipelineJournalReplay(context, fingerprint, hooks);
+                Require(foreign != nullptr, "the replay of a journal of another final step did not start");
+                foreign->Wait();
+                const auto discarded = PipelineJournalTotals();
+                Require(discarded.loadedRecipes == 0 && discarded.loadedModules == 0, "a journal written under another final-step version was loaded");
+            }
+            for (const std::uint32_t previousFormat : {19u, 14u, 13u, 12u, 10u, 2u}) {
                 std::fstream file(journalFile, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
                 file.write(reinterpret_cast<const char*>(currentJournal.data()), static_cast<std::streamsize>(currentJournal.size()));
                 file.seekp(4);

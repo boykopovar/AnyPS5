@@ -331,6 +331,8 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::EntryDirectory
             ShaderDiskCache::SourceVersion
             ShaderDiskCache::BuildVersion
+            ShaderDiskCache::FrontVersion
+            ShaderDiskCache::FormatVersion
             SrgbDecodeBit
             SrgbUnormFormat
             FindUserDataTail
