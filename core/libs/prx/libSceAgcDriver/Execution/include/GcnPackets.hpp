@@ -34,6 +34,10 @@ inline void Append(std::vector<std::uint32_t>& out, std::initializer_list<std::u
     out.insert(out.end(), words);
 }
 
+constexpr bool Lowers(std::uint32_t opcode) {
+    return opcode == OpEventWriteEop || opcode == OpEventWriteEos || opcode == OpReleaseMem || opcode == OpSurfaceSync || opcode == OpDmaData;
+}
+
 inline bool Lower(std::vector<std::uint32_t>& out, std::span<const std::uint32_t> packet) {
     switch ((packet[0] >> 8) & 0xffu) {
         case OpEventWriteEop:

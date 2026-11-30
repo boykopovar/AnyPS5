@@ -278,6 +278,8 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
         if (submission.scanCursors.empty()) submission.scanCursors.reserve(8);
         submission.scanCursors.push_back(index);
     };
+    const bool gcnGuest = ShaderRecompiler::GcnGuestShaders();
+    const auto gcnLowered = [gcnGuest](std::uint32_t opcode) { return gcnGuest && GcnPackets::Lowers(opcode); };
     const auto reach = [&](std::size_t cursor, std::size_t next) {
         std::erase_if(guarded, [&](const auto& range) {
             if (range.first != cursor) return false;
@@ -363,7 +365,7 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
             cursor += count;
             continue;
         }
-        if (opcode != 0x22u && opcode != 0x59u && guarded.empty()) {
+        if (opcode != 0x22u && opcode != 0x59u && guarded.empty() && !gcnLowered(opcode)) {
             const auto first = submission.commands.size();
             auto end = cursor + count;
             noteScanned(first, header, opcode);
@@ -376,7 +378,7 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
                 if ((next & 0xc0000000u) != 0xc0000000u) break;
                 const auto nextCount = Pm4::PacketWords(next);
                 const auto nextOpcode = (next >> 8u) & 0xffu;
-                if (nextCount > words - end || nextOpcode == 0x3fu || nextOpcode == 0x22u || nextOpcode == 0x59u) break;
+                if (nextCount > words - end || nextOpcode == 0x3fu || nextOpcode == 0x22u || nextOpcode == 0x59u || gcnLowered(nextOpcode)) break;
                 noteScanned(first + (end - cursor), next, nextOpcode);
                 end += nextCount;
             }
