@@ -3595,11 +3595,11 @@ int APS5_VABI sceNetResolverConnectAbort(NetResolverConnection* connection, std:
         if (it != g_resolverConnections.end()) state = it->second;
     }
     if (!state) return fail(NET_EBADF);
-    state->aborted.store(true);
     std::int32_t activeSock = -1;
     {
         std::lock_guard lk(state->mutex);
-        activeSock = state->activeSocket;
+        state->aborted.store(true);
+        activeSock = std::exchange(state->activeSocket, -1);
     }
     if (activeSock >= 0) sceNetSocketClose(activeSock);
     return 0;
@@ -3703,16 +3703,25 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
             sceNetSetsockopt(sock, NET_SOL_SOCKET, NET_SO_SCE_CONNECTTIMEO, &opt.connectionTimeout, sizeof(opt.connectionTimeout));
         }
         int rc = (addrLen > 0) ? sceNetConnect(sock, guestAddr.data(), addrLen) : fail(NET_EAFNOSUPPORT);
+        bool stillOwned = false;
+        bool wasAborted = false;
         {
             std::lock_guard lk(state->mutex);
-            state->activeSocket = -1;
+            wasAborted = state->aborted.load();
+            stillOwned = (state->activeSocket == sock) && !wasAborted;
+            if (state->activeSocket == sock) state->activeSocket = -1;
         }
-        if (rc == 0) {
+        if (rc == 0 && stillOwned) {
             freeaddrinfo(resList);
             return sock;
         }
+        if (rc == 0) {
+            if (stillOwned) sceNetSocketClose(sock);
+            freeaddrinfo(resList);
+            return fail(NET_EINTR);
+        }
         lastErr = rc & 0xFF;
-        sceNetSocketClose(sock);
+        if (stillOwned || !wasAborted) sceNetSocketClose(sock);
     }
     freeaddrinfo(resList);
     if (state->aborted.load()) return fail(NET_EINTR);
@@ -3741,11 +3750,11 @@ int APS5_VABI sceNetResolverConnectDestroy(NetResolverConnection* connection) {
         }
     }
     if (state) {
-        state->aborted.store(true);
         std::int32_t activeSock = -1;
         {
             std::lock_guard lk(state->mutex);
-            activeSock = state->activeSocket;
+            state->aborted.store(true);
+            activeSock = std::exchange(state->activeSocket, -1);
         }
         if (activeSock >= 0) sceNetSocketClose(activeSock);
     }
