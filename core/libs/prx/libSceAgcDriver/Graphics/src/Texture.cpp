@@ -6081,12 +6081,14 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
     const auto previousReason = std::exchange(flushReason, reason);
     for (std::size_t index = 0; index < flush.size(); ++index) {
         const auto& texture = flush[index];
+        const bool owed = texture->pendingUnitInside(address, bytes);
         try {
             // Only the pending layers the access overlaps are stored; the others stay pending (the
             // store re-registers the image for them).
             texture->writeBack(address, bytes);
             landed[index] = 1;
         } catch (...) {
+            landed[index] = owed && !texture->pendingUnitInside(address, bytes);
             if (!failure) failure = std::current_exception();
         }
     }

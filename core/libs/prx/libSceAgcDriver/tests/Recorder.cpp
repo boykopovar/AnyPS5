@@ -8841,7 +8841,13 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
         std::thread flusher([&] { static_cast<void>(StorageTexture::FlushPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes), nullptr, "memory access", PublishScope::None)); });
         const auto contended = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (StorageTexture::FlushReselectWaitsForTest() == reselects && std::chrono::steady_clock::now() < contended) std::this_thread::yield();
-        Require(StorageTexture::FlushReselectWaitsForTest() != reselects, "the store of a trapped image did not wait for the GPU mutex");
+        const bool contendedStore = StorageTexture::FlushReselectWaitsForTest() != reselects;
+        if (!contendedStore) {
+            GpuMutex().unlock();
+            flusher.join();
+            GpuMutex().lock();
+        }
+        Require(contendedStore, "the store of a trapped image did not wait for the GPU mutex");
         Require(PageInaccessible(memory + offset), "a trapped image whose store waits for the GPU mutex gave back its pages before the store");
         bool fresh = false;
         std::thread waiting([&] { fresh = holds(0x5e); });

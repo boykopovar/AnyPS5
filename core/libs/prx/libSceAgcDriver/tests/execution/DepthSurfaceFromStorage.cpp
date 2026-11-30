@@ -1710,6 +1710,7 @@ void PartialFlushFailureWaiterCase(AgcDriver::VulkanDevice& device, std::uint8_t
         bool readerStarted = false;
         bool readerStored = false;
         bool readerThrew = false;
+        bool firstOnly = false;
         std::thread flusher([&] {
             flushRaceRole = 1;
             try {
@@ -1718,6 +1719,7 @@ void PartialFlushFailureWaiterCase(AgcDriver::VulkanDevice& device, std::uint8_t
                 flushThrew = true;
             }
             StopAllocationFailures_nid_no_patch();
+            firstOnly = flushThrew && AgcDriver::Graphics::StorageTexture::FindPending(Address(first), PlaneBytes) == nullptr && AgcDriver::Graphics::StorageTexture::FindPending(Address(second), PlaneBytes) != nullptr;
             FinishFlushRaceFlusher();
         });
         std::thread reader([&] {
@@ -1739,22 +1741,21 @@ void PartialFlushFailureWaiterCase(AgcDriver::VulkanDevice& device, std::uint8_t
         AgcDriver::Graphics::StorageTexture::SetFlushWaitHookForTest(nullptr);
         AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(nullptr);
         const bool firstPending = AgcDriver::Graphics::StorageTexture::FindPending(Address(first), PlaneBytes) != nullptr;
-        const bool secondPending = AgcDriver::Graphics::StorageTexture::FindPending(Address(second), PlaneBytes) != nullptr;
         bool failed = true;
         if (!readerStarted) failures.push_back(at + ": the flush did not select the rows");
         else if (readerThrew) failures.push_back(at + ": the flush of the first row threw");
         else if (firstPending) failures.push_back(at + ": the flush of the first row returned with it still pending");
         else if (!readerStored) failures.push_back(at + ": the flush of the first row reported no store although the row was stored");
         else failed = false;
-        if (flushThrew && secondPending) ++partial;
+        if (firstOnly) ++partial;
         AgcDriver::Graphics::StorageTexture::FlushPending(Address(first), 2u * PlaneBytes, nullptr, "test");
         device.WaitIdle();
         if (failed || !flushThrew) break;
     }
-    if (partial == 0) failures.push_back(what + ": no failed allocation left the second row pending");
+    if (partial == 0) failures.push_back(what + ": no failed allocation stored the first row and left the second pending");
     RequireStoredRow(first, reference, what + ", first row");
     RequireStoredRow(second, reference, what + ", second row");
-    std::printf("%s: %zu failures left the second row pending, each reported for the first\n", what.c_str(), partial);
+    std::printf("%s: %zu failures stored the first row alone, each reported as stored by the waiting flush\n", what.c_str(), partial);
 #else
     static_cast<void>(device);
     static_cast<void>(first);
