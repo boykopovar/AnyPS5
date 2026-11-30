@@ -2402,8 +2402,11 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
             source.lastPatchedUsed = nextMemoUse();
             counters.hits.fetch_add(1, std::memory_order_relaxed);
             if (memoHit != nullptr) *memoHit = true;
+            auto hit = source.lastPatched;
+            lock.unlock();
+            if (const auto budget = resultMemoBudget(); !memoOnly && budget != 0 && counters.budgetedBytes() > budget) trimResultMemo(budget);
             reportResultMemo();
-            return source.lastPatched;
+            return hit;
         }
         if (auto* set = memoSet(source.memo, index)) {
             for (std::size_t way = 0; way < ResultMemoWays; ++way) {
