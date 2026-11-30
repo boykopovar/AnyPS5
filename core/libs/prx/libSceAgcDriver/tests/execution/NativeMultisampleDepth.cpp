@@ -1475,12 +1475,8 @@ void CheckDepthPublication(Context context, std::uint32_t samples, PublicationWr
         TargetRefuses([&] { AgcDriver::GuestMemory::Read(target.address, probe); }, "aliases a multisampled colour target whose samples are only on the host");
         Require(held == guestBytes() && MultisampleColorTargetOver(alias.address, aliasBytes).has_value() && DepthSurfaceAt(target.address), "a refused publication over a colour target drawn after the depth import changed guest bytes or retired a target");
     } else if (write >= PublicationWrite::SameDepth) {
-        std::vector<std::pair<std::size_t, std::size_t>> stored;
-        if (write == PublicationWrite::SameDepth || write == PublicationWrite::ImportThenSameDepth) stored.emplace_back(0u, sampleOffset);
-        if (write == PublicationWrite::SameStencil) stored.emplace_back(2u, stencilLayout.Offset(0u, 0u, 0u, 0u));
-        if (write == PublicationWrite::SameHtile) stored.emplace_back(1u, 0u);
         std::array<std::byte, 1> probe;
-        keepsGuest([&] { AgcDriver::GuestMemory::Read(target.address, probe); }, stored);
+        keepsGuest([&] { AgcDriver::GuestMemory::Read(target.address, probe); });
         if (write == PublicationWrite::ImportSameValue) {
             const auto* guest = reinterpret_cast<const std::byte*>(target.address);
             Require(expected[0][sampleOffset] != std::byte{0xa5} && std::equal(expected[0].begin(), expected[0].end(), guest), "a page an import window resolved without changing its bytes was not published with the host's depth");
@@ -4069,7 +4065,7 @@ void CheckUnevenPlaneWithoutHtile(Context context, std::uint32_t samples) {
     std::printf("Native D32 without stencil or HTILE, samples=%u: uniform plane cleared, plane outside [0, 1] %s, uneven plane imported sample by sample, later guest writes refused\n", samples, outsideResult.c_str());
 }
 
-enum class UniformPublication { Read, Pages, StencilRace, PlaneStore };
+enum class UniformPublication { Read, Pages, SameValue, StencilRace, PlaneStore };
 
 void CheckUniformPlanePublication(Context context, std::uint32_t samples, UniformPublication mode) {
     constexpr VkExtent2D extent{129u, 3u};
@@ -4135,6 +4131,11 @@ void CheckUniformPlanePublication(Context context, std::uint32_t samples, Unifor
         AgcDriver::GuestMemory::Read(target.address, probe);
         published();
         Require(DepthSurfaceAt(target.address), "a D32S8 owner without HTILE that took guest bytes was retired");
+    } else if (mode == UniformPublication::SameValue) {
+        *reinterpret_cast<volatile std::byte*>(target.stencilAddress + stencilSample) = std::byte{0x5a};
+        AgcDriver::GuestMemory::Read(target.stencilAddress, probe);
+        published();
+        Require(DepthSurfaceAt(target.address), "a D32S8 owner without HTILE that published over a same-value store was retired");
     } else {
         const bool betweenPlanes = mode == UniformPublication::PlaneStore;
         bool stored = false;
@@ -5571,7 +5572,7 @@ void CheckElidedFillOverArmedClear(Context context, std::uint32_t samples) {
     std::printf("Native D32 with HTILE, samples=%u: a recorded fill superseded an armed clear dispatch while an elided fill kept its pending-write refusal\n", samples);
 }
 
-enum class ReuseCase { VertexRead, IndexRead, StorageTexture, NewDepthTarget, CpuRead, DmaCopy, Rebind, ShaderBufferRead, ShaderBufferWrite, GuestWriteAfterRead, UndecidedShaderBufferWrite, TextureRead, DecidedVertexRead, DecidedNewDepthTarget };
+enum class ReuseCase { VertexRead, IndexRead, StorageTexture, NewDepthTarget, CpuRead, DmaCopy, Rebind, ShaderBufferRead, ShaderBufferWrite, GuestWriteAfterRead, UndecidedShaderBufferWrite, SameValueShaderBufferWrite, TextureRead, DecidedVertexRead, DecidedNewDepthTarget };
 void CheckReusePublication(Context context, ReuseCase use) {
     constexpr std::uint32_t samples = 4u;
     constexpr VkExtent2D extent{256u, 64u};
@@ -5663,11 +5664,12 @@ void CheckReusePublication(Context context, ReuseCase use) {
         if (use == ReuseCase::DecidedVertexRead) Require(CachedSampledTexture(context, DepthSampleWords(target)) != nullptr, "a native depth owner kept by a reuse that took no guest byte could not be sampled");
         return;
     }
-    *reinterpret_cast<volatile std::byte*>(target.stencilAddress + stored) = std::byte{0x77};
+    const bool sameValue = use == ReuseCase::SameValueShaderBufferWrite;
+    *reinterpret_cast<volatile std::byte*>(target.stencilAddress + stored) = sameValue ? std::byte{0x5a} : std::byte{0x77};
     const auto held = guestStencil();
-    constexpr std::string_view refusal = "native multisample depth publication cannot distinguish an unwritten byte from a same-value guest store";
     std::vector<std::byte> page(4096u);
     if (use == ReuseCase::CpuRead || use == ReuseCase::DmaCopy || use == ReuseCase::Rebind || use == ReuseCase::UndecidedShaderBufferWrite) {
+        constexpr std::string_view refusal = "native multisample depth publication cannot re-import the guest's undecided byte";
         if (use == ReuseCase::DmaCopy) TargetRefuses([&] { RequireNoMultisampleTarget(target.stencilAddress, page.size(), "a DMA copy"); }, refusal);
         else if (use == ReuseCase::UndecidedShaderBufferWrite) TargetRefuses([&] { RequireNoResidentDepthRead_nid_no_patch(target.stencilAddress, page.size(), std::nullopt, true, DepthReadCause::Write); }, refusal);
         else TargetRefuses([&] { AgcDriver::GuestMemory::Read(target.stencilAddress, page); }, refusal);
@@ -5675,6 +5677,7 @@ void CheckReusePublication(Context context, ReuseCase use) {
         Require(DepthSurfaceAt(target.address), "a refused native depth publication retired its owner");
         return;
     }
+    if (use == ReuseCase::SameValueShaderBufferWrite) RequireNoResidentDepthRead_nid_no_patch(target.stencilAddress, page.size(), std::nullopt, true, DepthReadCause::Write);
     if (use == ReuseCase::VertexRead) RequireNoMultisampleTarget(target.stencilAddress, page.size(), "a vertex buffer read", DepthReadCause::Reuse);
     if (use == ReuseCase::IndexRead) RequireNoMultisampleTarget(target.stencilAddress, page.size(), "an index buffer read", DepthReadCause::Reuse);
     if (use == ReuseCase::StorageTexture) {
@@ -5698,9 +5701,13 @@ void CheckReusePublication(Context context, ReuseCase use) {
         Require(otherView != VK_NULL_HANDLE && otherView != view && DepthSurfacesSerial() == serial + 1u, "a new native depth attachment over a reused owner's planes did not import");
         Require(DepthSurfaceAt(other.address), "a new native depth attachment over a reused owner's planes is not resident");
     }
+    const bool accessCause = use == ReuseCase::CpuRead || use == ReuseCase::DmaCopy || use == ReuseCase::Rebind || use == ReuseCase::UndecidedShaderBufferWrite || use == ReuseCase::SameValueShaderBufferWrite;
     const auto published = guestStencil();
     for (std::size_t offset = 0u; offset < stencilBytes; ++offset) {
-        Require(published[offset] == (offset < 4096u ? held[offset] : host[offset]), "a reuse publication did not keep the guest's undecided stencil bytes and the host's decided ones");
+        std::byte expectedByte = host[offset];
+        if (offset < 4096u && !accessCause) expectedByte = held[offset];
+        if (offset < 4096u && accessCause && !sameValue && offset == stored) expectedByte = held[offset];
+        Require(published[offset] == expectedByte, "a reuse publication did not keep the guest's undecided stencil bytes and the host's decided ones");
     }
     for (std::uint32_t y = 0u; y < extent.height; ++y) {
         for (std::uint32_t x = 0u; x < extent.width; ++x) {
@@ -5813,7 +5820,7 @@ int main(int argc, char** argv) {
                 if (!supported(samples) || (context.limits.framebufferColorSampleCounts & samples) == 0u) continue;
                 for (const auto write : {PublicationWrite::AliasImported, PublicationWrite::AliasDrawnAfterImport, PublicationWrite::StencilAliasImported, PublicationWrite::StencilAliasRefilled, PublicationWrite::StencilAliasDrawnAfterImport}) CheckDepthPublication(publishing, samples, write, true);
             }
-            for (const auto use : {ReuseCase::VertexRead, ReuseCase::IndexRead, ReuseCase::StorageTexture, ReuseCase::NewDepthTarget, ReuseCase::CpuRead, ReuseCase::DmaCopy, ReuseCase::Rebind, ReuseCase::ShaderBufferRead, ReuseCase::ShaderBufferWrite, ReuseCase::GuestWriteAfterRead, ReuseCase::UndecidedShaderBufferWrite, ReuseCase::TextureRead, ReuseCase::DecidedVertexRead, ReuseCase::DecidedNewDepthTarget}) CheckReusePublication(publishing, use);
+            for (const auto use : {ReuseCase::VertexRead, ReuseCase::IndexRead, ReuseCase::StorageTexture, ReuseCase::NewDepthTarget, ReuseCase::CpuRead, ReuseCase::DmaCopy, ReuseCase::Rebind, ReuseCase::ShaderBufferRead, ReuseCase::ShaderBufferWrite, ReuseCase::GuestWriteAfterRead, ReuseCase::UndecidedShaderBufferWrite, ReuseCase::SameValueShaderBufferWrite, ReuseCase::TextureRead, ReuseCase::DecidedVertexRead, ReuseCase::DecidedNewDepthTarget}) CheckReusePublication(publishing, use);
             return 0;
         }
         CheckDrawFeedback();
@@ -5855,7 +5862,7 @@ int main(int argc, char** argv) {
             for (const auto samples : {2u, 4u, 8u}) {
                 if (supported(samples)) CheckUniformPlanePublication(publishing, samples, UniformPublication::Read);
             }
-            for (const auto mode : {UniformPublication::Pages, UniformPublication::StencilRace, UniformPublication::PlaneStore}) CheckUniformPlanePublication(publishing, 4u, mode);
+            for (const auto mode : {UniformPublication::Pages, UniformPublication::SameValue, UniformPublication::StencilRace, UniformPublication::PlaneStore}) CheckUniformPlanePublication(publishing, 4u, mode);
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--bare-depth-publication") {
