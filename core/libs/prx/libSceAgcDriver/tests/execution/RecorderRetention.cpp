@@ -142,6 +142,7 @@ struct Outcome {
     bool failed = false;
     bool waited = false;
     bool tracked = false;
+    bool keptOpen = false;
     unsigned completions = 0;
     std::size_t labels = 0;
     std::size_t keptBytes = 0;
@@ -196,6 +197,7 @@ Outcome HeldSubmit(const Graphics::Context& context, std::size_t failAfter) {
         }
         outcome.failed = DisarmAllocationFailure();
         outcome.tracked = recorder.InFlightBatches() == 1;
+        outcome.keptOpen = recorder.Recording();
         outcome.lostWhileHeld = watch.expired();
         hold.Release();
         if (context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device) != VK_SUCCESS) Fail("a held submit, failing allocation " + std::to_string(failAfter) + ": the device idle before the marker read failed");
@@ -213,7 +215,9 @@ bool CaptureTracing() {
 void CheckSubmitOutcome(const std::string& at, const Outcome& outcome, std::size_t& failedAfterSubmit) {
     if (!outcome.executed && !outcome.threw) Fail(at + ": the submit neither ran the batch nor reported the failure");
     if (!outcome.executed) {
-        if (outcome.completions != 0) Fail(at + ": the completion of a batch that never ran ran " + std::to_string(outcome.completions) + " times");
+        if (outcome.keptOpen && outcome.lostWhileHeld) Fail(at + ": the batch kept open by the failed submit lost its kept object");
+        const unsigned expected = outcome.keptOpen ? 1u : 0u;
+        if (outcome.completions != expected) Fail(at + ": the completion of a batch " + (outcome.keptOpen ? "kept open by the failed submit" : "that never ran") + " ran " + std::to_string(outcome.completions) + " times");
         return;
     }
     if (outcome.lostWhileHeld) Fail(at + ": the kept object was destroyed while the batch was still held on the GPU");
@@ -304,6 +308,7 @@ Outcome GrowingSubmit(const Graphics::Context& context, std::size_t submits, std
         }
         outcome.failed = DisarmAllocationFailure();
         outcome.tracked = recorder.InFlightBatches() == submits;
+        outcome.keptOpen = recorder.Recording();
         outcome.lostWhileHeld = watch.expired();
         earlierLost = static_cast<std::size_t>(std::count_if(earlier.begin(), earlier.end(), [](const auto& object) { return object.expired(); }));
         hold.Release();
