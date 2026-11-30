@@ -1,3 +1,4 @@
+#include "SceTypes.hpp"
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
@@ -97,6 +98,25 @@ const GuestLocale::FacetVtable* NumpunctVtable() {
     return reinterpret_cast<const GuestLocale::FacetVtable*>(&_ZTVSt8numpunctIcE_nid_postfix[2]);
 }
 
+struct ScopedNumericConventions {
+    SonyLconv* conventions = localeconv_nid_postfix();
+    SonyLconv saved = *conventions;
+    char decimalPoint[2]{',', '\0'};
+    char thousandsSep[2]{'.', '\0'};
+    char grouping[3]{'\3', '\2', '\0'};
+
+    ScopedNumericConventions() {
+        conventions->decimal_point = decimalPoint;
+        conventions->thousands_sep = thousandsSep;
+        conventions->grouping = grouping;
+    }
+    ~ScopedNumericConventions() {
+        *conventions = saved;
+    }
+    ScopedNumericConventions(const ScopedNumericConventions&) = delete;
+    ScopedNumericConventions& operator=(const ScopedNumericConventions&) = delete;
+};
+
 void CheckConstructorsAndDeletingDestructor() {
     for (const bool isDefault : {false, true}) {
         auto* named = static_cast<GuestLocale::NumpunctFacet*>(_Znwm_nid_postfix(sizeof(GuestLocale::NumpunctFacet)));
@@ -123,10 +143,30 @@ void CheckConstructorsAndDeletingDestructor() {
         _ZNSt8numpunctIcED0Ev_nid_postfix(fromLocinfo);
     }
 
+    {
+        const ScopedNumericConventions customConventions;
+        auto* custom = static_cast<GuestLocale::NumpunctFacet*>(_Znwm_nid_postfix(sizeof(GuestLocale::NumpunctFacet)));
+        _ZNSt8numpunctIcEC2ERKSt8_Locinfomb_nid_postfix(custom, &locinfo, 3, false);
+        Require(sceLibcInternalNumpunctDecimalPoint_nid_no_patch(custom) == ',', "_Locinfo constructor reads non-C decimal point");
+        Require(sceLibcInternalNumpunctThousandsSep_nid_no_patch(custom) == '.', "_Locinfo constructor reads non-C thousands separator");
+        Require(Call(sceLibcInternalNumpunctGrouping_nid_no_patch, custom) == "\3\2", "_Locinfo constructor copies non-C grouping");
+        _ZNSt8numpunctIcED0Ev_nid_postfix(custom);
+
+        auto* defaulted = static_cast<GuestLocale::NumpunctFacet*>(_Znwm_nid_postfix(sizeof(GuestLocale::NumpunctFacet)));
+        _ZNSt8numpunctIcEC2ERKSt8_Locinfomb_nid_postfix(defaulted, &locinfo, 4, true);
+        Require(sceLibcInternalNumpunctDecimalPoint_nid_no_patch(defaulted) == '.', "default _Locinfo constructor keeps C decimal point");
+        Require(sceLibcInternalNumpunctThousandsSep_nid_no_patch(defaulted) == ',', "default _Locinfo constructor keeps C thousands separator");
+        Require(Call(sceLibcInternalNumpunctGrouping_nid_no_patch, defaulted).empty(), "default _Locinfo constructor keeps empty grouping");
+        _ZNSt8numpunctIcED0Ev_nid_postfix(defaulted);
+    }
+
     GuestLocale::NumpunctFacet invalid{};
     RequireThrows<std::invalid_argument>([&] { _ZNSt8numpunctIcEC1EPKcmb_nid_postfix(&invalid, "fr_FR", 0, false); }, "named constructor rejects unsupported locale");
     RequireThrows<std::invalid_argument>([] { _ZNSt8numpunctIcEC1EPKcmb_nid_postfix(nullptr, "C", 0, false); }, "named constructor rejects null facet");
     RequireThrows<std::invalid_argument>([&] { _ZNSt8numpunctIcEC2ERKSt8_Locinfomb_nid_postfix(nullptr, &locinfo, 0, false); }, "_Locinfo constructor rejects null facet");
+    GuestLocale::NumpunctFacet untouched{};
+    RequireThrows<std::invalid_argument>([&] { _ZNSt8numpunctIcEC2ERKSt8_Locinfomb_nid_postfix(&untouched, nullptr, 1, false); }, "_Locinfo constructor rejects null _Locinfo");
+    Require(untouched.base.vtable == nullptr && untouched.base.references == 0, "failed _Locinfo constructor leaves facet untouched");
     RequireThrows<std::invalid_argument>([] { _ZNSt8numpunctIcED0Ev_nid_postfix(nullptr); }, "deleting destructor rejects null facet");
     _ZNSt8_LocinfoD1Ev_nid_postfix(&locinfo);
 }

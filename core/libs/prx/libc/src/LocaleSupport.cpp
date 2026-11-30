@@ -2413,8 +2413,8 @@ void APS5_VABI NumpunctTidy_nid_no_patch(GuestLocale::NumpunctFacet* self) {
     _ZdaPv_nid_postfix(const_cast<char*>(self->truename));
 }
 
-void APS5_VABI NumpunctInit_nid_no_patch(GuestLocale::NumpunctFacet* self, const GuestLocale::LocinfoStorage*, bool isDefault) {
-    if (self == nullptr) APS5_INVALID_ARG_EX;
+void APS5_VABI NumpunctInit_nid_no_patch(GuestLocale::NumpunctFacet* self, const GuestLocale::LocinfoStorage* locinfo, bool isDefault) {
+    if (self == nullptr || locinfo == nullptr) APS5_INVALID_ARG_EX;
     const SonyLconv* conventions = localeconv_nid_postfix();
     self->grouping = nullptr;
     self->falsename = nullptr;
@@ -2445,7 +2445,7 @@ void APS5_VABI NumpunctConstruct_nid_no_patch(GuestLocale::NumpunctFacet* self, 
 }
 
 void APS5_VABI NumpunctConstructFromLocinfo_nid_no_patch(GuestLocale::NumpunctFacet* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t references, bool isDefault) {
-    if (self == nullptr) APS5_INVALID_ARG_EX;
+    if (self == nullptr || locinfo == nullptr) APS5_INVALID_ARG_EX;
     ConstructNumpunctBase(self, references);
     NumpunctInit_nid_no_patch(self, locinfo, isDefault);
 }
