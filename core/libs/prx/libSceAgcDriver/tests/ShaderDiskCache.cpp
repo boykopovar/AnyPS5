@@ -167,6 +167,37 @@ bool sameBindings(const std::vector<DescriptorBinding>& left, const std::vector<
     return true;
 }
 
+constexpr std::size_t HeaderMagicOffset = 0;
+constexpr std::size_t HeaderLayoutOffset = 4;
+constexpr std::size_t HeaderFormatOffset = 8;
+constexpr std::size_t HeaderSourceVersionOffset = 16;
+
+constexpr std::size_t HeaderFrontVersionOffset = 24;
+constexpr std::size_t HeaderKeyBytesOffset = 32;
+constexpr std::size_t HeaderFixedBytesOffset = 40;
+constexpr std::size_t HeaderKeyHashOffset = 56;
+constexpr std::size_t HeaderFixedHashOffset = 64;
+constexpr std::size_t HeaderBytes = 80;
+
+std::size_t entryFixedOffset(std::size_t keyBytes) {
+    return (HeaderBytes + keyBytes + 7u) / 8u * 8u;
+}
+
+void resealHeader(std::vector<std::byte>& file, std::span<const std::byte> key) {
+    std::array<std::byte, HeaderBytes> header{};
+    std::memcpy(header.data(), file.data(), HeaderBytes);
+    std::fill(header.begin() + HeaderKeyHashOffset, header.begin() + HeaderKeyHashOffset + 8, std::byte{0});
+    const auto keyHash = HashBytes(key, HashBytes(header));
+    std::memcpy(file.data() + HeaderKeyHashOffset, &keyHash, sizeof(keyHash));
+}
+
+template <typename Field>
+void restampHeaderField(std::vector<std::byte>& file, std::span<const std::byte> key, std::size_t offset, Field value) {
+    require(file.size() >= HeaderBytes + key.size(), "the entry is shorter than its header and key");
+    std::memcpy(file.data() + offset, &value, sizeof(value));
+    resealHeader(file, key);
+}
+
 void requireSameArtifact(const CompiledShaderArtifact& left, const CompiledShaderArtifact& right, const char* what) {
     const std::string prefix = std::string(what) + ": ";
     require(left.spirv == right.spirv, prefix + "SPIR-V differs");
@@ -558,14 +589,11 @@ void verifyEntryRoundTrip() {
     auto otherKey = key;
     otherKey.back() ^= std::byte{1};
     require(ShaderDiskCache::DecodeEntry(file, otherKey, decoded) == ShaderDiskCache::LoadStatus::KeyMismatch, "an entry for another key loads");
-    auto previousVersion = file;
-    previousVersion[4] = static_cast<std::byte>(ShaderDiskCache::FormatVersion - 1u);
+    const auto previousVersion = ShaderDiskCache::EncodeEntryAt(key, variant, ShaderDiskCache::FrontVersion(), ShaderDiskCache::FormatVersion - 1u);
     require(ShaderDiskCache::DecodeEntry(previousVersion, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an entry with the previous format version loads");
-    auto priorStencilVersion = file;
-    priorStencilVersion[4] = std::byte{32};
+    const auto priorStencilVersion = ShaderDiskCache::EncodeEntryAt(key, variant, ShaderDiskCache::FrontVersion(), 32u);
     require(ShaderDiskCache::DecodeEntry(priorStencilVersion, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an artifact with the prior stencil format loads");
-    auto upstreamVersion = file;
-    upstreamVersion[4] = std::byte{33};
+    const auto upstreamVersion = ShaderDiskCache::EncodeEntryAt(key, variant, ShaderDiskCache::FrontVersion(), 33u);
     require(ShaderDiskCache::DecodeEntry(upstreamVersion, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "a stencil artifact with the upstream resource plan format loads");
     auto incompatible = variant;
     incompatible.artifact.runtimeAbiVersion = RuntimeAbi::Version + 1u;
@@ -2437,10 +2465,10 @@ void verifyPlanEntryDamage(const std::vector<std::byte>& key, const IrResourcePl
     otherKey.back() ^= std::byte{1};
     require(ShaderDiskCache::DecodePlanEntry(file, otherKey, decoded) == ShaderDiskCache::LoadStatus::KeyMismatch, what + ": a plan entry for another key loads");
     auto previousFormat = file;
-    previousFormat[4] = static_cast<std::byte>(ShaderDiskCache::FormatVersion - 1u);
+    restampHeaderField(previousFormat, key, HeaderFormatOffset, static_cast<std::uint32_t>(ShaderDiskCache::FormatVersion - 1u));
     require(ShaderDiskCache::DecodePlanEntry(previousFormat, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, what + ": a plan entry of the previous format loads");
     auto otherSource = file;
-    otherSource[8] ^= std::byte{1};
+    restampHeaderField(otherSource, key, HeaderSourceVersionOffset, ShaderDiskCache::SourceVersion() ^ 1u);
     require(ShaderDiskCache::DecodePlanEntry(otherSource, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, what + ": a plan entry of another source version loads");
     CompiledVariant variant;
     require(ShaderDiskCache::DecodeEntry(file, key, variant) == ShaderDiskCache::LoadStatus::Rejected, what + ": a plan entry decodes as a compiled variant");
@@ -3075,25 +3103,6 @@ void verifyPlanAcrossProcesses(const std::filesystem::path& self) {
     run("--load-plan-switch");
 }
 
-constexpr std::size_t HeaderFormatOffset = 8;
-constexpr std::size_t HeaderFrontVersionOffset = 24;
-constexpr std::size_t HeaderFixedBytesOffset = 40;
-constexpr std::size_t HeaderKeyHashOffset = 56;
-constexpr std::size_t HeaderFixedHashOffset = 64;
-constexpr std::size_t HeaderBytes = 80;
-
-std::size_t entryFixedOffset(std::size_t keyBytes) {
-    return (HeaderBytes + keyBytes + 7u) / 8u * 8u;
-}
-
-void resealHeader(std::vector<std::byte>& file, std::span<const std::byte> key) {
-    std::array<std::byte, HeaderBytes> header{};
-    std::memcpy(header.data(), file.data(), HeaderBytes);
-    std::fill(header.begin() + HeaderKeyHashOffset, header.begin() + HeaderKeyHashOffset + 8, std::byte{0});
-    const auto keyHash = HashBytes(key, HashBytes(header));
-    std::memcpy(file.data() + HeaderKeyHashOffset, &keyHash, sizeof(keyHash));
-}
-
 void restampFrontVersion(std::vector<std::byte>& file, std::span<const std::byte> key, std::uint64_t frontVersion) {
     require(file.size() >= HeaderBytes + key.size(), "the entry is shorter than its header and key");
     std::memcpy(file.data() + HeaderFrontVersionOffset, &frontVersion, sizeof(frontVersion));
@@ -3146,11 +3155,10 @@ void verifyFrontEndVersions() {
     truncatedFixed.resize(entryFixedOffset(key.size()) + 20u);
     require(DecodeEntry(truncatedFixed, key, stale) == LoadStatus::Rejected, "a stale entry cut inside its fixed part is offered for reuse");
     auto otherLayout = older;
-    otherLayout[4] ^= std::byte{1};
+    restampHeaderField(otherLayout, key, HeaderLayoutOffset, static_cast<std::uint32_t>(EntryLayoutVersion + 1u));
     require(DecodeEntry(otherLayout, key, stale) == LoadStatus::Rejected, "an entry of another fixed layout is read");
     auto beforeSplit = current;
-    beforeSplit[0] = std::byte{0x41};
-    beforeSplit[3] = std::byte{0x43};
+    restampHeaderField(beforeSplit, key, HeaderMagicOffset, static_cast<std::uint32_t>(0x43535041u));
     require(DecodeEntry(beforeSplit, key, stale) == LoadStatus::Rejected, "an entry with the magic of the format before the split is read");
     const auto otherFormat = EncodeEntryAt(key, variant, FrontVersion(), FormatVersion - 1u);
     require(DecodeEntry(otherFormat, key, stale) == LoadStatus::Rejected, "an entry of another metadata format is read");
@@ -3319,7 +3327,7 @@ std::vector<std::vector<std::byte>> specializedEntryKeys() {
         std::vector<std::byte> file;
         if (!ReadWholeFile(entry.path(), file) || file.size() < HeaderBytes) continue;
         std::uint64_t keyBytes = 0;
-        std::memcpy(&keyBytes, file.data() + 32, sizeof(keyBytes));
+        std::memcpy(&keyBytes, file.data() + HeaderKeyBytesOffset, sizeof(keyBytes));
         if (keyBytes < tag.size() || keyBytes > file.size() - HeaderBytes) continue;
         if (std::memcmp(file.data() + HeaderBytes, tag.data(), tag.size()) != 0) continue;
         keys.emplace_back(file.begin() + HeaderBytes, file.begin() + HeaderBytes + static_cast<std::ptrdiff_t>(keyBytes));
