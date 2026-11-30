@@ -40,8 +40,7 @@ namespace Relinker {
 
 namespace {
 
-std::vector<Domain::CodeRange> ReadDataTables(const ElfReader& reader, const std::vector<Domain::ProgramHeader>& segments) {
-    std::vector<UnusedNidFilter::StrictCodeRegion> functions;
+std::pair<Domain::VirtualAddress, Domain::ByteCount> ReadPltBounds(const ElfReader& reader, const std::vector<Domain::ProgramHeader>& segments) {
     Domain::VirtualAddress pltGot = 0;
     Domain::ByteCount pltRelocationsSize = 0;
     if (std::any_of(segments.begin(), segments.end(), [](const Domain::ProgramHeader& header) { return header.Type == Elfpatcher::PT_SCE_DYNLIBDATA || header.Type == Elfpatcher::PT_GNU_EH_FRAME; })) {
@@ -51,9 +50,8 @@ std::vector<Domain::CodeRange> ReadDataTables(const ElfReader& reader, const std
                     if (tag.Tag == Elfpatcher::DT_PLTGOT || tag.Tag == Elfpatcher::DT_OS_PLTGOT) pltGot = tag.Value;
                     if (tag.Tag == Elfpatcher::DT_PLTRELSZ || tag.Tag == Elfpatcher::DT_OS_PLTRELSZ) pltRelocationsSize = tag.Value;
                 }
-        functions = UnusedNidFilter::ReadExceptionFunctions(reader.GetRawBytes(), segments, {}, {});
     }
-    return DataTableRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize);
+    return {pltGot, pltRelocationsSize};
 }
 
 }
@@ -96,7 +94,8 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     if (options.ToIntel) {
         Relinker::ElfReader reader(std::move(sourceBytes));
         const auto segments = reader.ReadProgramHeaders();
-        dataTables = ReadDataTables(reader, segments);
+        const auto [pltGot, pltRelocationsSize] = ReadPltBounds(reader, segments);
+        dataTables = Relinker::DataTableRanges(reader.GetRawBytes(), segments, Relinker::UnusedNidFilter::ReadExceptionFunctions(reader.GetRawBytes(), segments, {}, {}), pltGot, pltRelocationsSize);
         auto converted = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx), [&](auto completed, auto total) { inputProgress.Report({Domain::ProgressStage::Lowering, {}, completed, total}); }, windows || macos)->Convert(reader.TakeBytes(), segments, *dataTables);
         sourceBytes = std::move(converted.Bytes);
         trampolines = std::move(converted.Trampolines);
@@ -141,13 +140,16 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     const auto intelSites = trampolines.size();
     std::vector<Codegen::RedZoneDisplacement> displacements;
     if (options.FrameRedZone) {
-        const auto headers = Relinker::ElfReader(sourceBytes).ReadProgramHeaders();
+        const Relinker::ElfReader reader(sourceBytes);
+        const auto headers = reader.ReadProgramHeaders();
         std::vector<Domain::ProgramHeader> codeSegments;
         for (const auto& header : headers) if (header.Type == 1 && (header.Flags & 1) != 0) codeSegments.push_back(header);
+        const auto regions = Relinker::UnusedNidFilter::ReadExceptionFunctions(reader.GetRawBytes(), headers, {}, {});
         std::vector<Codegen::RedZoneFunction> functions;
-        for (const auto& region : Relinker::UnusedNidFilter::ReadExceptionFunctions(sourceBytes, headers, {}, {})) functions.push_back({region.Begin, region.End});
+        for (const auto& region : regions) functions.push_back({region.Begin, region.End});
         if (functions.empty()) throw Domain::RelinkerException("Red-zone framing needs function bounds from the executable's .eh_frame, and it has none");
-        const auto tables = dataTables ? *dataTables : ReadDataTables(Relinker::ElfReader(sourceBytes), headers);
+        const auto [pltGot, pltRelocationsSize] = ReadPltBounds(reader, headers);
+        const auto tables = dataTables ? *dataTables : Relinker::DataTableRanges(reader.GetRawBytes(), headers, regions, pltGot, pltRelocationsSize);
         Codegen::RedZoneFrameReport report;
         auto framed = Codegen::FrameRedZoneFunctions(sourceBytes, codeSegments, functions, trampolines, report, displacements, tables);
         for (const auto& moved : displacements) {

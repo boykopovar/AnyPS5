@@ -207,7 +207,7 @@ def lea_fixture(target, gap_bytes):
     return image, plt
 
 
-def red_zone_fixture(switch=False, gap_data=False):
+def red_zone_fixture(switch=False, gap_data=False, decodable_tail=False):
     leaf = FUNCTION + 0x40 if switch else FUNCTION
     functions = ([(FUNCTION, len(SWITCH))] if switch else []) + ([(EARLY_FUNCTION, FUNCTION_SIZE)] if gap_data else []) + [(leaf, 0x20)]
     image, plt = fixture(gap=0x80, functions=functions)
@@ -216,6 +216,9 @@ def red_zone_fixture(switch=False, gap_data=False):
     image[leaf:leaf + len(RED_ZONE_LEAF)] = RED_ZONE_LEAF
     if gap_data:
         image[EARLY_FUNCTION + 0x20:EARLY_FUNCTION + 0x20 + len(OVERLONG)] = OVERLONG
+    if decodable_tail:
+        tail = image.index(bytes.fromhex("0f 79 c0") * 0x10)
+        image[tail:tail + 0x30] = b"\x90" * 0x30
     return image, plt
 
 
@@ -327,6 +330,9 @@ def main():
         for name, switch, gap_data in (("data-after-plt", False, False), ("gap-data", False, True), ("jump-table", True, False)):
             run(relinker, work, "sce-red-zone-" + name, red_zone_fixture(switch, gap_data), flags=["--windows", "--frame-red-zone"],
                 expected_output=red_zone_framed(2 if switch or gap_data else 1))
+        run(relinker, work, "sce-red-zone-jump-table-to-intel", red_zone_fixture(switch=True, decodable_tail=True),
+            flags=["--windows", "--to-intel", "--frame-red-zone"],
+            expected_output=red_zone_framed(2))
         run(relinker, work, "sce-tls-rewrite-over-lea-target", entry_overlap_fixture(),
             "TLS rewrite would overwrite an executable entry point (offset 0x304)")
     print("SCE code extent tests passed")
