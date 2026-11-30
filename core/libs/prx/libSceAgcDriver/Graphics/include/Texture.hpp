@@ -368,6 +368,7 @@ public:
     static void SetPublishHookForTest(void (*hook)());
     static void SetFlushSelectedHookForTest(void (*hook)());
     static void SetFlushWaitHookForTest(void (*hook)());
+    static void SetPendingAgainCheckHookForTest(void (*hook)());
     static void SetFlushingHookForTest(void (*hook)());
     static void SetPendingHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
     static constexpr std::uint64_t SmallStoreBytes = 64 * 1024;
@@ -505,6 +506,7 @@ public:
     static OrderedSkipCounts TakeOrderedSkipCounts();
     static void SetFlushFailureForTest(bool fail);
     static int TakeFlushFailureForTest();
+    static std::uint64_t FlushReselectWaitsForTest();
     static bool OrderedFlushArmedForTest();
     // A consumer found the image current and used it (Refresh, the fast revalidation).
     void NoteProved() const;
@@ -876,7 +878,12 @@ private:
     // The pending images FlushPending(address, bytes) would store (not the one a Refresh validates,
     // a pending unit inside the range), kept alive across the caller's use.
     static std::vector<std::shared_ptr<StorageTexture>> overlappingPending(std::uint64_t address, std::size_t bytes);
-    static bool flushPendingOnce(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device, bool& othersFlushing);
+    struct StoreWatch {
+        std::vector<std::pair<const StorageTexture*, std::weak_ptr<const StorageTexture>>> images;
+        std::uint64_t changes = 0;
+        bool storedSince() const;
+    };
+    static bool flushPendingOnce(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device, bool& othersFlushing, StoreWatch& flushingOthers);
     // Whether every 64 KiB block of [address, address + bytes) inside a pending layer of the images
     // is stamped since that layer's generation (the caller collected the range first): the keep
     // rule of writeBackLayers over the access. A generation-0 layer is stored whole: false.
