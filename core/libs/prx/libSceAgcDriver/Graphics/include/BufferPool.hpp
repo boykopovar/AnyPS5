@@ -145,12 +145,36 @@ private:
     // from Take).
     struct Tier {
         std::unordered_map<SlotKey, std::deque<Slot>, SlotKeyHash> free;
+        std::unordered_map<SlotKey, std::vector<std::size_t>, SlotKeyHash> bufferSizes;
         std::size_t slots = 0;
         VkDeviceSize retainedBytes = 0;
         VkDeviceSize budget = 0;
         std::uint64_t hits = 0;
         std::uint64_t misses = 0;
         std::uint64_t evictions = 0;
+        std::deque<Slot>& slotsFor(const SlotKey& key) {
+            const auto [found, created] = free.try_emplace(key);
+            if (created) {
+                auto bucket = key;
+                bucket.bufferBytes = 0;
+                try {
+                    bufferSizes[bucket].push_back(key.bufferBytes);
+                } catch (...) {
+                    free.erase(found);
+                    throw;
+                }
+            }
+            return found->second;
+        }
+        void erase(std::unordered_map<SlotKey, std::deque<Slot>, SlotKeyHash>::iterator found) noexcept {
+            auto bucket = found->first;
+            bucket.bufferBytes = 0;
+            if (const auto sizes = bufferSizes.find(bucket); sizes != bufferSizes.end()) {
+                std::erase(sizes->second, found->first.bufferBytes);
+                if (sizes->second.empty()) bufferSizes.erase(sizes);
+            }
+            free.erase(found);
+        }
     };
     Tier& tierFor(std::size_t capacity, VkMemoryPropertyFlags properties);
     static bool DeviceTierEnabled();
