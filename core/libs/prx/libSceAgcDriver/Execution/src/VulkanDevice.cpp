@@ -1252,7 +1252,8 @@ struct VulkanDevice::State {
             }
             // Results still in the unit shadows reach guest memory before the device goes; the
             // slabs (kept by the publishing batch) are freed by the recorder's teardown.
-            if (recorder) {
+            if (recorder && idle == VK_ERROR_DEVICE_LOST) recorder->NoteDeviceLost();
+            if (recorder && !recorder->DeviceLost()) {
                 try {
                     Graphics::PublishAllShadows(context, Graphics::PublishReason::Teardown);
                     recorder->Sync();
