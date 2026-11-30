@@ -432,6 +432,17 @@ struct UnrelatedFlush {
 
 UnrelatedFlush* unrelatedFlush = nullptr;
 
+struct UnrelatedFlushHooks {
+    UnrelatedFlushHooks() = default;
+    UnrelatedFlushHooks(const UnrelatedFlushHooks&) = delete;
+    UnrelatedFlushHooks& operator=(const UnrelatedFlushHooks&) = delete;
+    ~UnrelatedFlushHooks() {
+        AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(nullptr);
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
+        unrelatedFlush = nullptr;
+    }
+};
+
 void FlushUnrelatedRangeWhileFlushing(std::uint64_t, std::size_t) {
     auto& other = *unrelatedFlush;
     if (other.started.exchange(true, std::memory_order_acq_rel)) return;
@@ -455,6 +466,7 @@ void UnrelatedFlushSkipsStoreInFlight() {
     other.begin = unrelated.Address();
     other.end = other.begin + unrelated.bytes;
     unrelatedFlush = &other;
+    const UnrelatedFlushHooks hooks;
     const auto begin = surface.Address();
     const auto end = begin + surface.bytes;
     {
@@ -468,8 +480,6 @@ void UnrelatedFlushSkipsStoreInFlight() {
     }
     Require(other.started.load(std::memory_order_acquire), "the store of the image never reached its write-back");
     other.thread.join();
-    AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
-    unrelatedFlush = nullptr;
     Require(!other.rendezvousTimedOut.load(std::memory_order_acquire), "a flush of a range no image overlaps neither finished nor blocked on the GPU mutex");
     Require(!other.blocked.load(std::memory_order_acquire), "a flush of a range no image overlaps waited on the GPU mutex behind an unrelated store in flight");
     Require(other.done.load(std::memory_order_acquire) && !other.stored.load(std::memory_order_acquire), "a flush of a range no image overlaps stored something");
@@ -492,6 +502,7 @@ void ExceptedFlushWaitsForStoreInFlight() {
     other.end = end;
     other.except = image.get();
     unrelatedFlush = &other;
+    const UnrelatedFlushHooks hooks;
     {
         std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
         hold.Release();
@@ -502,8 +513,6 @@ void ExceptedFlushWaitsForStoreInFlight() {
     }
     Require(other.started.load(std::memory_order_acquire), "the store of the image never reached its write-back");
     other.thread.join();
-    AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
-    unrelatedFlush = nullptr;
     Require(!other.rendezvousTimedOut.load(std::memory_order_acquire), "a flush that excepts the image being stored neither finished nor blocked on the GPU mutex");
     Require(other.blocked.load(std::memory_order_acquire), "a flush that excepts an image did not wait for another thread's store of that image");
     Require(!Pending(begin, end) && Contains(begin, end), "the image stored beside the excepting flush never reached guest memory");
