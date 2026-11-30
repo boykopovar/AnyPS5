@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/DriverMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/TableCalleeTargets.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -55,7 +56,6 @@
 #include <stdexcept>
 #include <thread>
 #include <tuple>
-#include <unordered_map>
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/RegistrationPreparationBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
@@ -1096,10 +1096,7 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
     const auto table = bytes == 0u ? std::vector<std::uint8_t>{} : ReadGuestBytes(descriptor.Base48(), bytes, "call table", dependencies, false);
     auto dependency = std::make_shared<ShaderRecompiler::SrtGuestWords>();
     const auto maxCallees = split ? splitCallees : limitCallees;
-    std::vector<std::pair<std::uint64_t, std::uint32_t>> targets;
-    std::unordered_map<std::uint64_t, std::uint32_t> targetOffsets;
-    targetOffsets.reserve(maxCallees + 1u);
-    bool tooManyTargets = false;
+    TableCalleeTargets targets(maxCallees);
     for (std::uint64_t offset = call.entryOffset; offset + 8u <= bytes; offset += call.entryStride) {
         std::uint64_t target = 0;
         std::memcpy(&target, table.data() + offset, sizeof(target));
@@ -1110,13 +1107,7 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         } else {
             dependency->runs.emplace_back(address, 2u);
         }
-        if (target != 0u && !tooManyTargets) {
-            const auto [known, inserted] = targetOffsets.try_emplace(target, static_cast<std::uint32_t>(offset));
-            if (inserted) {
-                targets.emplace_back(target, known->second);
-                tooManyTargets = targets.size() > maxCallees;
-            }
-        }
+        targets.Add(target, static_cast<std::uint32_t>(offset));
         if (call.entryStride == 0u) break;
     }
     for (const auto& [address, count] : dependency->runs) {
@@ -1125,13 +1116,13 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         std::memcpy(dependency->words.data() + offset, table.data() + address - descriptor.Base48(), count * sizeof(std::uint32_t));
     }
     RecordLinkDependency(std::move(dependency), dependencies);
-    if (tooManyTargets) {
+    if (targets.TooManyTargets()) {
         const auto mode = split ? "split" : "linked";
         throw std::runtime_error("its call table has more than " + std::to_string(maxCallees)
             + " distinct targets; at most " + std::to_string(maxCallees) + " are " + mode);
     }
     std::vector<ShaderRecompiler::TableCallee> callees;
-    for (const auto& [target, offset] : targets) callees.push_back({target, ReadUserDataCallee(target, call.linkRegister, dependencies, true), offset});
+    for (const auto& [target, offset] : targets.Targets()) callees.push_back({target, ReadUserDataCallee(target, call.linkRegister, dependencies, true), offset});
     return callees;
 }
 
