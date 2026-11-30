@@ -1,9 +1,5 @@
 #include "prx/libSceXml/include/Api.hpp"
-
-extern "C" {
-std::uint32_t APS5_VABI _ZNK3sce3Xml3Dom8NodeList9getLengthEv(const XmlHandle* self);
-XmlNodeId APS5_VABI _ZNK3sce3Xml3Dom8NodeList4itemEj(const XmlHandle* self, std::uint32_t index);
-}
+#include "prx/libSceXml/include/InventoryExports.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -362,6 +358,23 @@ void TestWritableNodeMutations() {
     Require(_ZN3sce3Xml3Dom8Document9serializeEPKNS0_18SerializeParameterEPNS0_6StringE(&doc, &param, &xml) == 0, "serialize after insertBefore");
     Require(AsString(xml) == "<items><a/><b>42</b><c/></items>", "serialized order matches a, b, c");
 
+    _ZN3sce3Xml3Dom4Node12insertBeforeENS1_6NodeIdES3_(&res, &root, bId, bId);
+    Require(res.second == bId.second, "insertBefore self preserves node and succeeds");
+    Require(_ZN3sce3Xml3Dom8Document9serializeEPKNS0_18SerializeParameterEPNS0_6StringE(&doc, &param, &xml) == 0, "serialize after self insertBefore");
+    Require(AsString(xml) == "<items><a/><b>42</b><c/></items>", "serialized order unchanged after self insertBefore");
+
+    const XmlString attrName = MakeStr("k");
+    const XmlString attrVal = MakeStr("v");
+    Require(_ZN3sce3Xml3Dom8Document12setAttributeENS1_6NodeIdEPKNS0_6StringES6_(&doc, rootId, &attrName, &attrVal) == 0, "set attribute on root");
+    XmlNodeId attrId{};
+    _ZNK3sce3Xml3Dom8Document12getFirstAttrENS1_6NodeIdE(&attrId, &doc, rootId);
+    XmlNodeId attrRefRes{};
+    _ZN3sce3Xml3Dom4Node12insertBeforeENS1_6NodeIdES3_(&attrRefRes, &root, bId, attrId);
+    Require(IdIsNull(attrRefRes), "insertBefore attribute refChild fails");
+    Require(_ZNK3sce3Xml3Dom8Document9getStatusEv(&doc) == static_cast<int>(0x80850201), "attribute refChild sets DomNodeNotFound");
+    Require(_ZN3sce3Xml3Dom8Document9serializeEPKNS0_18SerializeParameterEPNS0_6StringE(&doc, &param, &xml) == 0, "serialize after failed attribute refChild");
+    Require(AsString(xml) == "<items k=\"v\"><a/><b>42</b><c/></items>", "failed attribute refChild leaves child attached");
+
     XmlNodeId cycleRes{};
     _ZN3sce3Xml3Dom4Node11appendChildENS1_6NodeIdE(&cycleRes, &bNode, rootId);
     Require(IdIsNull(cycleRes), "cannot append ancestor as child");
@@ -371,7 +384,7 @@ void TestWritableNodeMutations() {
     _ZN3sce3Xml3Dom4Node11removeChildENS1_6NodeIdE(&removed, &root, bId);
     Require(removed.second == bId.second, "removeChild returns removed node");
     Require(_ZN3sce3Xml3Dom8Document9serializeEPKNS0_18SerializeParameterEPNS0_6StringE(&doc, &param, &xml) == 0, "serialize after removeChild");
-    Require(AsString(xml) == "<items><a/><c/></items>", "serialized order after removing b");
+    Require(AsString(xml) == "<items k=\"v\"><a/><c/></items>", "serialized order after removing b");
 
     XmlNodeId missingRemove{};
     _ZN3sce3Xml3Dom4Node11removeChildENS1_6NodeIdE(&missingRemove, &root, bId);

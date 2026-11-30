@@ -221,7 +221,7 @@ bool WritableTree::InsertBefore(DomNode* parent, DomNode* refChild, DomNode* chi
     if (refChild == nullptr) {
         return AppendChild(parent, child, status);
     }
-    if (refChild->parent != parent) {
+    if (refChild->parent != parent || std::find(parent->children.begin(), parent->children.end(), refChild) == parent->children.end()) {
         status = StatusNodeNotFound;
         return false;
     }
@@ -231,10 +231,6 @@ bool WritableTree::InsertBefore(DomNode* parent, DomNode* refChild, DomNode* chi
     }
     if (child->parent != nullptr) Detach(child);
     const auto it = std::find(parent->children.begin(), parent->children.end(), refChild);
-    if (it == parent->children.end()) {
-        status = StatusNodeNotFound;
-        return false;
-    }
     parent->children.insert(it, child);
     child->parent = parent;
     status = 0;
