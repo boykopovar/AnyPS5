@@ -1354,10 +1354,13 @@ private:
             flush();
             begin = page;
             end = page + size;
+            pageSize = size;
             protection = wanted;
         }
         void flush() {
-            if (protection >= 0) ::mprotect(reinterpret_cast<void*>(begin), end - begin, protection);
+            if (protection >= 0 && ::mprotect(reinterpret_cast<void*>(begin), end - begin, protection) != 0) {
+                for (auto page = begin; page < end; page += pageSize) ::mprotect(reinterpret_cast<void*>(page), pageSize, protection);
+            }
             protection = -1;
         }
         ~ProtectRun() {
@@ -1365,6 +1368,7 @@ private:
         }
         std::uintptr_t begin = 0;
         std::uintptr_t end = 0;
+        std::uintptr_t pageSize = 0;
         int protection = -1;
     };
 
