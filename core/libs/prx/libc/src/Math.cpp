@@ -311,6 +311,7 @@ float GuestTgammaf(float x) {
     errno = std::isfinite(x) && x < 0.0f && std::trunc(x) == x ? EDOM : savedErrno;
     if (std::isnan(result) && !std::isnan(x)) return std::bit_cast<float>(0xffc00000u);
     if (result != 0.0f || !std::isfinite(x) || x >= 0.0f || std::trunc(x) == x) return result;
+    std::feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
     const double interval = std::floor(-static_cast<double>(x));
     const bool negative = std::fmod(interval, 2.0) == 0.0;
     return std::copysign(0.0f, negative ? -1.0f : 1.0f);

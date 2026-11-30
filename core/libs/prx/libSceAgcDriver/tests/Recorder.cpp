@@ -6600,6 +6600,17 @@ void growingVertexCopyTests(const Device& device) {
     copyOf(65536, bytes, index);
     const auto longerIndex = copyOf(70000, bytes, index);
     Require(!longerIndex.reused && longerIndex.buffer->Bytes().size() == 70000 && matches(longerIndex), "an index copy took headroom");
+    Recorder paddedCache(device.GetContext());
+    auto paddedContext = device.GetContext();
+    paddedContext.recorder = &paddedCache;
+    const auto padded = CopyDrawInput(paddedContext, &paddedCache, address, 80, 1, vertex, 0, false, 0, 96);
+    Require(!padded.reused && padded.guestBytes == 80 && padded.buffer->Bytes().size() == 96 && std::memcmp(padded.buffer->Bytes().data(), guest, 80) == 0 && std::all_of(padded.buffer->Bytes().begin() + 80, padded.buffer->Bytes().end(), [](std::byte value) { return value == std::byte{0}; }), "a strided vertex copy did not zero-pad its final record");
+    KeepDrawInput(&paddedCache, address, padded, vertex, 0);
+    Require(paddedCache.ReusableDrawSnapshot(address, 96, vertex) == nullptr, "vertex binding padding was kept as guest snapshot bytes");
+    const auto paddedAgain = CopyDrawInput(paddedContext, &paddedCache, address, 80, 1, vertex, 0, false, 0, 96);
+    Require(paddedAgain.reused && paddedAgain.buffer->Size() == 96, "a padded vertex copy was not reused with its binding range");
+    const auto widerPadding = CopyDrawInput(paddedContext, &paddedCache, address, 80, 1, vertex, 0, false, 0, 112);
+    Require(!widerPadding.reused && widerPadding.guestBytes == 80 && widerPadding.buffer->Bytes().size() == 112 && std::all_of(widerPadding.buffer->Bytes().begin() + 80, widerPadding.buffer->Bytes().end(), [](std::byte value) { return value == std::byte{0}; }), "a cached vertex copy with a short binding range was reused");
 }
 
 void grownVertexCopyShadowTests(const Device& device) {
@@ -7018,6 +7029,20 @@ void ownedDrawInputTests(const Device& device, Recorder& recorder) {
     const auto below = CopyDrawInput(context, &recorder, address + windowAt, windowBytes, 1, Use::Vertex);
     Require(!below.reused && std::memcmp(below.buffer->Bytes().data(), windowGuest, windowBytes) == 0, "an owned vertex window served a draw that starts below it");
 #endif
+    const auto paddedAddress = address + 32768u;
+    const auto padded = CopyDrawInput(context, &recorder, paddedAddress, 80u, 1u, Use::Vertex, 0, false, 0, 96u);
+    Require(!padded.reused && padded.guestBytes == 80u && padded.buffer->Bytes().size() == 96u &&
+        std::memcmp(padded.buffer->Bytes().data(), static_cast<const std::byte*>(block) + 32768u, 80u) == 0 &&
+        std::all_of(padded.buffer->Bytes().begin() + 80, padded.buffer->Bytes().end(), [](std::byte value) { return value == std::byte{0}; }),
+        "a padded owned vertex input did not preserve its guest span");
+    const bool paddedOwned = !padded.owned.words.empty();
+    Require(paddedOwned == reusable, "a padded vertex input did not arm the expected owned proof");
+    const auto ownedBeforePaddedKeep = recorder.OwnedDrawInputEntries();
+    KeepDrawInput(&recorder, paddedAddress, padded, Use::Vertex, 0);
+    Require(recorder.OwnedDrawInputEntries() == ownedBeforePaddedKeep + (reusable ? 1u : 0u), "a padded owned vertex input was not kept with its guest byte count");
+    const auto paddedAgain = CopyDrawInput(context, &recorder, paddedAddress, 80u, 1u, Use::Vertex, 0, false, 0, 96u);
+    Require(paddedAgain.reused == reusable && paddedAgain.buffer->Bytes().size() == 96u && (!reusable || paddedAgain.buffer == padded.buffer),
+        "a padded owned vertex input was not reused within its guest span");
     recorder.Sync();
 }
 
@@ -7150,6 +7175,8 @@ void drawInputMirrorTests(const Device& device) {
         return;
     }
     Require(firstMirror != nullptr && firstMirror != firstHost && !firstMirror->Mapped(), "a reused draw input came back without its device-local mirror");
+    const auto firstSized = CopyDrawInput(context, &cache, first, held, 1, Use::Vertex, 0, false, 0, held);
+    Require(firstSized.reused && firstSized.buffer == firstMirror, "a draw input mirror could not be reused for its binding range");
     Require(drawInputHolds(context, cache, firstMirror, first, held), "a draw input mirror does not hold the bytes of its snapshot");
     Require(reuse(first) == firstMirror, "a draw input mirror was made again");
     Require(use(3 * half + 8192, half + 4096), "a draw input mirror is not counted in the draw input budget");
@@ -7438,6 +7465,9 @@ void drawInputInPlaceTests(const Device& device, Recorder& recorder, bool copied
     }
     const auto* import = InPlaceDrawInput(context, vertices, 256, 4);
     Require(import != nullptr && import->base <= vertices && vertices + 256 <= import->base + import->bytes, "an imported draw input was not bound in place");
+    const auto importTail = address + bytes - 128;
+    Require(InPlaceDrawInput(context, importTail, 64, 4, nullptr, 64, 1, 128) != nullptr, "an in-place vertex input was refused when its import covered the whole binding record");
+    Require(InPlaceDrawInput(context, importTail, 64, 4, nullptr, 64, 1, 256) == nullptr, "an in-place vertex input used an import shorter than its binding record");
     const auto read = recorder.DescribePendingRead(vertices, 256);
     Require(read.has_value() && read->kind == Recorder::ReadKind::DrawInput && read->open, "an in-place draw input's read was not noted on the open batch");
     Require(InPlaceDrawInput(context, vertices + 2, 256, 4) == nullptr, "a draw input misaligned for its format was bound in place");
@@ -8657,6 +8687,12 @@ bool PageInaccessible(const void* page) {
     Require(false, "cannot read the protection of a page");
     return false;
 }
+#elif defined(_WIN32)
+bool PageInaccessible(const void* page) {
+    MEMORY_BASIC_INFORMATION memory{};
+    Require(VirtualQuery(page, &memory, sizeof(memory)) == sizeof(memory), "cannot read the protection of a page");
+    return memory.State == MEM_COMMIT && (memory.Protect & 0xff) == PAGE_NOACCESS;
+}
 #endif
 
 bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
@@ -8782,8 +8818,13 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
     settle();
     const auto held = static_cast<std::size_t>(std::count(memory + offset, memory + offset + layout.guestBytes, std::uint8_t{0x3c}));
     Require(held == 32u * 32u * 4u, "the label readback did not publish the small tiled image");
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+#ifdef _WIN32
+    if (!base.readTrapsOverHostPointerImports) std::cout << "small tiled label read traps skipped, this driver keeps label read traps off host pointer imports\n";
+    if (std::getenv("APS5_NO_LABEL_READ_TRAP") == nullptr && base.readTrapsOverHostPointerImports) {
+#else
     if (std::getenv("APS5_NO_LABEL_READ_TRAP") == nullptr) {
+#endif
         const auto rewriteImage = [&](const std::shared_ptr<StorageTexture>& target, std::uint32_t extent, std::uint8_t value) {
             auto source = std::make_shared<Buffer>(context, extent * extent * 4u, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
             std::fill(source->Bytes().begin(), source->Bytes().end(), std::byte{value});
@@ -8838,7 +8879,11 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
         GpuMutex().lock();
         Require(fresh, "a read while a trapped image waited for its store did not see the stored results");
 
+#ifdef _WIN32
+        const std::uint64_t page = 4096;
+#else
         const auto page = static_cast<std::uint64_t>(::getpagesize());
+#endif
         auto linearA = resource;
         linearA.baseAddress = address + 0xd0000;
         linearA.width = 8;
@@ -8899,6 +8944,15 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
         rewriteImage(outerImage, 256u, 0x70);
         StorageTexture::StoreReadbackBeforeLabel("readback before label");
         settle();
+#ifdef _WIN32
+        rewriteImage(outerImage, 256u, 0x71);
+        rewriteImage(innerImage, 8u, 0x72);
+        StorageTexture::StoreReadbackBeforeLabel("readback before label");
+        Require(!PageInaccessible(innerBytes) && StorageTexture::FindPending(inner.baseAddress, static_cast<std::size_t>(innerLayout.guestBytes)) == nullptr, "a label trapped a small image that shares a write-back block with a pending large tiled one");
+        settle();
+        outerImage->Flush();
+        settle();
+#else
         rewriteImage(outerImage, 256u, 0x71);
         rewriteImage(innerImage, 8u, 0x72);
         StorageTexture::StoreReadbackBeforeLabel("readback before label");
@@ -8920,10 +8974,16 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
         outerImage->Flush();
         settle();
         Require(!PageInaccessible(innerBytes) && innerHolds(0x77), "evicting a large image did not store the trapped image inside it first");
+#endif
         rewriteImage(innerImage, 8u, 0x78);
         StorageTexture::StoreReadbackBeforeLabel("readback before label");
         Require(PageInaccessible(innerBytes), "a label did not trap the small image after the large one was evicted");
+#ifdef _WIN32
+        static_cast<void>(readUnlocked([&] { return innerHolds(0x78); }));
+        Require(!PageInaccessible(innerBytes) && StorageTexture::FindPending(inner.baseAddress, static_cast<std::size_t>(innerLayout.guestBytes)) == nullptr, "a read of a trapped image inside an evicted large one did not resolve its trap");
+#else
         Require(readUnlocked([&] { return innerHolds(0x78); }), "a read of a trapped image inside an evicted large one did not see its results");
+#endif
     }
 #endif
     auto large = resource;
@@ -18445,6 +18505,37 @@ int pipelineCacheFileTests(const Device& device) {
         saving.wait();
         Require(saveReturned, "a periodic pipeline cache save waited for a pipeline creation to finish");
         Require(otherCreationProceeded, "a pipeline creation waited behind a periodic pipeline cache save");
+    }
+    {
+        std::filesystem::remove_all(directory);
+        PipelineCache retry(context, properties);
+        build(retry.Handle(), 0);
+        retry.SaveNow();
+        const auto file = cacheFile();
+        const auto savedBytes = contents(file).size();
+        std::promise<void> built;
+        std::promise<void> finish;
+        std::thread creation([&] {
+            auto use = retry.Synchronization().LockForPipelineUse();
+            build(retry.Handle(), 1);
+            built.set_value();
+            finish.get_future().wait();
+        });
+        built.get_future().wait();
+        retry.SaveUnlessBusy();
+        const auto skippedBytes = contents(file).size();
+        finish.set_value();
+        creation.join();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(PipelineCache::SaveIntervalSeconds * 300);
+        auto retriedBytes = skippedBytes;
+        while (retriedBytes <= skippedBytes && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            retriedBytes = contents(file).size();
+        }
+        Require(skippedBytes == savedBytes, "a periodic pipeline cache save wrote while a pipeline creation held the cache");
+        Require(retriedBytes > skippedBytes, "a periodic pipeline cache save skipped for a pipeline creation was not repeated after the creation finished");
+        PipelineCache reloaded(context, properties);
+        Require(holds(reloaded.Handle(), 1), "the repeated pipeline cache save did not keep the pipeline built while the save was skipped");
     }
     std::cout << "Pipeline cache file merge tests passed\n";
     return 0;
