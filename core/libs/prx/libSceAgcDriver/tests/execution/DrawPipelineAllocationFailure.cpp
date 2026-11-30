@@ -33,7 +33,6 @@ void ReturningAPooledSlotAllocatesNothing() {
     Expect(ran, "the pooled commit did not run");
 }
 
-#ifndef _WIN32
 std::uint32_t reclaimedTarget = 0;
 std::uint32_t enqueuedTarget = 0;
 
@@ -87,15 +86,9 @@ bool SweepEnqueueFailures(const char* phase, bool reclaim) {
     Expect(completed, "no enqueue completed within 64 allocations");
     return true;
 }
-#endif
 
 void AFailedEnqueueLeavesNothingQueued() {
-#ifdef _WIN32
-    std::puts("enqueue allocation sweep: skipped, the driver allocates through its own operator new in a DLL that this test cannot interpose");
-    std::exit(77);
-#else
     if (SweepEnqueueFailures("first enqueue", false)) SweepEnqueueFailures("enqueue reclaiming a retired item", true);
-#endif
 }
 
 }
