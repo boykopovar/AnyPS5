@@ -112,22 +112,20 @@ extern "C" {
 
 void APS5_VABI _ZN6webrtc17CodecSpecificInfoC1Ev_nid_postfix(WebRtcCodecSpecificInfo* info) {
     if (!info) throw std::invalid_argument("CodecSpecificInfo requires an object");
-    WebRtcCodecSpecificInfo host{};
-    {
-        ErrnoGuard guard;
-        if (!GuestWritable_nid_no_patch(info, sizeof(*info)) ||
-            !GuestPtr<const WebRtcCodecSpecificInfo>(info).CopyIn(host))
-            throw std::invalid_argument("CodecSpecificInfo requires a writable object");
-    }
-    host.codecType = 0;
-    std::memset(host.codecSpecific, 0, sizeof(host.codecSpecific));
-    host.endOfPicture = true;
-    host.hasGenericFrameInfo = false;
-    host.hasTemplateStructure = false;
-    host.hasScalabilityMode = false;
-    host.hasFrameInstrumentationData = false;
     ErrnoGuard guard;
-    if (!GuestPtr<WebRtcCodecSpecificInfo>(info).CopyOut(host))
+    if (!GuestWritable_nid_no_patch(info, sizeof(*info)))
+        throw std::invalid_argument("CodecSpecificInfo requires a writable object");
+    constexpr std::remove_reference_t<decltype(info->codecType)> codecType{};
+    constexpr std::uint8_t zeros[sizeof(info->codecSpecific)]{};
+    constexpr bool endOfPicture = true;
+    constexpr bool cleared = false;
+    if (!GuestPtr<std::remove_reference_t<decltype(info->codecType)>>(&info->codecType).CopyOut(codecType) ||
+        !GuestBytes(info->codecSpecific).CopyOut(zeros, sizeof(zeros)) ||
+        !GuestPtr<bool>(&info->endOfPicture).CopyOut(endOfPicture) ||
+        !GuestPtr<bool>(&info->hasGenericFrameInfo).CopyOut(cleared) ||
+        !GuestPtr<bool>(&info->hasTemplateStructure).CopyOut(cleared) ||
+        !GuestPtr<bool>(&info->hasScalabilityMode).CopyOut(cleared) ||
+        !GuestPtr<bool>(&info->hasFrameInstrumentationData).CopyOut(cleared))
         throw std::invalid_argument("CodecSpecificInfo requires a writable object");
 }
 
