@@ -149,16 +149,20 @@ void ReconnectAfterARefusalFails() {
     int closed = -1;
     auto refused = Listen(&closed);
     Require(close_nid_postfix(closed) == 0, "close failed");
-    const int failing = socket_nid_postfix(2, Stream, 0);
-    Require(failing >= 0 && fcntl_nid_postfix(failing, 4, 4) == 0, "nonblocking socket setup failed");
-    const int attempt = connect_nid_postfix(failing, refused.data(), refused.size());
-    Require(attempt == -1, "a connect to a closed port must not succeed");
-    if (*__error_nid_postfix() == 36) {
-        WaitUntilSettled(failing);
-        Require(connect_nid_postfix(failing, refused.data(), refused.size()) == -1 && *__error_nid_postfix() == ErrorConnectionRefused,
-            "a connect after a refused nonblocking one must fail with ECONNREFUSED (61), not start another attempt");
+    for (const bool readError : {false, true}) {
+        const int failing = socket_nid_postfix(2, Stream, 0);
+        Require(failing >= 0 && fcntl_nid_postfix(failing, 4, 4) == 0, "nonblocking socket setup failed");
+        const int attempt = connect_nid_postfix(failing, refused.data(), refused.size());
+        Require(attempt == -1, "a connect to a closed port must not succeed");
+        if (*__error_nid_postfix() == 36) {
+            WaitUntilSettled(failing);
+            if (readError) Require(GetInt(failing, SoError) == ErrorConnectionRefused, "SO_ERROR after a refused connect must be ECONNREFUSED (61)");
+            for (int retry = 0; retry < 3; ++retry)
+                Require(connect_nid_postfix(failing, refused.data(), refused.size()) == -1 && *__error_nid_postfix() == ErrorConnectionRefused,
+                    "a connect after a refused nonblocking one must fail with ECONNREFUSED (61), not start another attempt");
+        }
+        Require(close_nid_postfix(failing) == 0, "close failed");
     }
-    Require(close_nid_postfix(failing) == 0, "close failed");
 }
 
 void BooleanOptionsReportTheirBit() {
