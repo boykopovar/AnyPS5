@@ -322,7 +322,13 @@ class EnvReferenceTests(unittest.TestCase):
                  ('kibSetting("ANYPS5_A_KIB", 64 * 1024)', "integer", ""),
                  ('EnvInt("ANYPS5_B", INT_MIN)', "integer", ""),
                  ('EnvInt("ANYPS5_C", +3)', "integer", "+3"),
-                 ('MebibytesFromEnvironment("ANYPS5_H_MIB", Default)', "integer", ""))
+                 ('MebibytesFromEnvironment("ANYPS5_H_MIB", Default)', "integer", ""),
+                 ('EnvInt("ANYPS5_CONDITIONAL", enabled ? 1 : 2)', "integer", ""),
+                 ('kibSetting("ANYPS5_I_KIB", enabled ? 1 : 2)', "integer", ""),
+                 ('environmentCount("ANYPS5_J", enabled ? 1 : 2, Maximum, "m")', "integer", ""),
+                 ('MebibytesFromEnvironment("ANYPS5_K_MIB", enabled ? 1 : 2)', "integer", ""),
+                 ('configured("ANYPS5_L", enabled ? 1 : 2)', "integer", "2"),
+                 ('PipelineSwitch("ANYPS5_M", enabled ? 1 : 2)', "integer", "2"))
         source.write_text("".join(f"static auto value{index} = {line[0]};\n" for index, line in enumerate(lines)), encoding="utf-8")
         found = env_reference.reads([root / "core"])
         for index, (line, kind, default) in enumerate(lines):

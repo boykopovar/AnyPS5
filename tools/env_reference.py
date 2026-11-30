@@ -50,6 +50,7 @@ SKIP = {"build", "build-linux", "build-relinker", "3rdparty", ".git"}
 
 INTEGER_READERS = {"kibSetting", "MaskFromEnvironment", "EnvInt", "configured", "environmentCount", "EnvironmentNumber",
                    "MebibytesFromEnvironment"}
+LITERAL_DEFAULT_READERS = {"kibSetting", "EnvInt", "environmentCount", "MebibytesFromEnvironment"}
 IDENTIFIER_READERS = ("getenv", "IsEnvironmentSet", "MaskFromEnvironment", "kibSetting", "EnvInt", "configured",
                       "PipelineSwitch", "environmentCount", "EnvironmentNumber", "MebibytesFromEnvironment")
 STRING_READERS = {"GetEnvironmentVariableA", "GetEnvironmentVariableW", "addWideString"}
@@ -173,10 +174,10 @@ def kind_of(reader, window):
     return "string"
 
 
-def default_of(match, window):
+def default_of(match, window, reader=None):
     default = match.groupdict().get("default")
-    if default:
-        return default
+    if default or reader in LITERAL_DEFAULT_READERS:
+        return default or ""
     found = re.search(r"\?[\s\S]*?:\s*([+-]?)\s*(" + INTEGER + ")", window)
     return "".join(found.groups()) if found else ""
 
@@ -673,7 +674,7 @@ def reads(roots, prefixes=PREFIXES):
             end = end + 1 if end >= 0 else len(text)
             window = expression_window(text, code, matches, match, start, end)
             found.setdefault(match.group("name"), []).append(
-                (path.as_posix(), number, kind_of(reader, window), default_of(match, window)))
+                (path.as_posix(), number, kind_of(reader, window), default_of(match, window, reader)))
     for sites in found.values():
         sites.sort()
     return found
