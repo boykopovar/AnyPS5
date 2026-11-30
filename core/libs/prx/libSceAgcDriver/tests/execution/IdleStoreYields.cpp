@@ -356,6 +356,7 @@ struct LateReader {
     std::atomic<bool> started{false};
     std::atomic<bool> entered{false};
     std::atomic<bool> checking{false};
+    std::atomic<bool> blocked{false};
     std::atomic<bool> holdTimedOut{false};
     std::atomic<bool> checkedInFlight{false};
     std::atomic<bool> rendezvousTimedOut{false};
@@ -393,8 +394,16 @@ void HoldCheckWhileFlushing(std::uint64_t, std::size_t) {
     if (inFlight && !WaitFor([&] { return reader.release->load(std::memory_order_acquire); }, std::chrono::seconds(10))) reader.holdTimedOut.store(true, std::memory_order_release);
 }
 
+void NoteReaderBlocked() {
+    if (onLateReader) lateReader->blocked.store(true, std::memory_order_release);
+}
+
+bool ReaderBlockedOrDone(const LateReader& reader) {
+    return reader.blocked.load(std::memory_order_acquire) || reader.done.load(std::memory_order_acquire);
+}
+
 bool ReaderCheckingOrBlocked(const LateReader& reader) {
-    return reader.checking.load(std::memory_order_acquire) || reader.done.load(std::memory_order_acquire) || AgcDriver::GuestMemory::GpuMutex().Waiters() != 0;
+    return reader.checking.load(std::memory_order_acquire) || ReaderBlockedOrDone(reader);
 }
 
 void StartReaderWhileFlushing(std::uint64_t, std::size_t) {
@@ -416,7 +425,7 @@ void SelectBehindPretest(std::uint64_t, std::size_t) {
     if (reader.started.exchange(true, std::memory_order_acq_rel)) return;
     static_cast<void>(Pending(reader.begin, reader.end));
     reader.selected.store(true, std::memory_order_release);
-    if (!WaitFor([&] { return reader.done.load(std::memory_order_acquire) || AgcDriver::GuestMemory::GpuMutex().Waiters() != 0; }, std::chrono::seconds(5))) reader.rendezvousTimedOut.store(true, std::memory_order_release);
+    if (!WaitFor([&] { return ReaderBlockedOrDone(reader); }, std::chrono::seconds(5))) reader.rendezvousTimedOut.store(true, std::memory_order_release);
 }
 
 void SubmitLargeImage(const Surface& surface, QueueHold& hold) {
@@ -442,6 +451,7 @@ void ReadAsPieceStoreEndsStoresRest(bool indexWithoutImage, std::atomic<std::uin
         Require(Pending(reader.begin, reader.end), "the large image has no pending results past its first piece");
         AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(&StartReaderWhileFlushing);
         AgcDriver::Graphics::StorageTexture::SetFlushingCheckHookForTest(&HoldCheckWhileFlushing);
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteReaderBlocked);
         static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(surface.Address(), static_cast<std::size_t>(Piece), nullptr, "idle yield fixture"));
         AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(nullptr);
         reader.flushDone.store(true, std::memory_order_release);
@@ -449,6 +459,7 @@ void ReadAsPieceStoreEndsStoresRest(bool indexWithoutImage, std::atomic<std::uin
     Require(reader.started.load(std::memory_order_acquire), "the store of the first piece never selected the large image");
     reader.thread.join();
     AgcDriver::Graphics::StorageTexture::SetFlushingCheckHookForTest(nullptr);
+    AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
     lateReader = nullptr;
     hold.Release();
     Require(!reader.rendezvousTimedOut.load(std::memory_order_acquire), "the read made while the first piece was stored never reached its check");
@@ -472,6 +483,7 @@ void FlushAfterPretestStoresRest() {
         std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
         Require(Pending(reader.begin, reader.end), "the large image has no pending results past its first piece");
         AgcDriver::Graphics::StorageTexture::SetFlushingCheckHookForTest(&HoldCheckWhileFlushing);
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteReaderBlocked);
         reader.thread = std::thread([&reader] {
             onLateReader = true;
             static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(reader.begin, static_cast<std::size_t>(reader.end - reader.begin), nullptr, "idle yield fixture"));
@@ -487,6 +499,7 @@ void FlushAfterPretestStoresRest() {
     Require(reader.started.load(std::memory_order_acquire), "the store of the first piece never selected the large image");
     reader.thread.join();
     AgcDriver::Graphics::StorageTexture::SetFlushingCheckHookForTest(nullptr);
+    AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
     lateReader = nullptr;
     hold.Release();
     Require(!reader.rendezvousTimedOut.load(std::memory_order_acquire), "the store of the first piece never ran behind the held flush of the rest");
@@ -512,6 +525,7 @@ void ReadDuringEvictionStoreSeesResults(bool indexWithoutImage, std::atomic<std:
         Require(image != nullptr, "the large image has no pending results");
         AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(&StartReaderWhileFlushing);
         AgcDriver::Graphics::StorageTexture::SetFlushingCheckHookForTest(&HoldCheckWhileFlushing);
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteReaderBlocked);
         image->Flush("idle yield fixture");
         AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(nullptr);
         reader.flushDone.store(true, std::memory_order_release);
@@ -519,6 +533,7 @@ void ReadDuringEvictionStoreSeesResults(bool indexWithoutImage, std::atomic<std:
     Require(reader.started.load(std::memory_order_acquire), "the eviction store never reached its write-back");
     reader.thread.join();
     AgcDriver::Graphics::StorageTexture::SetFlushingCheckHookForTest(nullptr);
+    AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
     lateReader = nullptr;
     hold.Release();
     Require(!reader.rendezvousTimedOut.load(std::memory_order_acquire), "the read made while the evicted image was stored never reached its check");
