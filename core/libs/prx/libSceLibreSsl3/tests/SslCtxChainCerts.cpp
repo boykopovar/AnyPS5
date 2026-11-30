@@ -420,9 +420,13 @@ void TestArmedWatchedPages() {
     GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(certPage, pageSize);
     Require(GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(ctxPage, pageSize, 0x3) == 0);
     Require(GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(certPage, pageSize, 0x3) == 0);
+    auto collect = [](void*, std::uintptr_t, std::uintptr_t) {};
+    Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(ctxPage), pageSize, collect, nullptr));
+    Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(certPage), pageSize, collect, nullptr));
     errno = 71;
     Require(SSL_CTX_add0_chain_cert_nid_postfix(ctxPage, certPage) == 1 && errno == 71);
     Require(ctxPage->extraCerts != nullptr);
+    Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(ctxPage), pageSize, collect, nullptr));
     Require(SSL_CTX_clear_chain_certs_nid_postfix(ctxPage) == 1 && errno == 71);
     Require(ctxPage->extraCerts == nullptr && certPage->references == 1);
     Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(ctxPage, pageSize));

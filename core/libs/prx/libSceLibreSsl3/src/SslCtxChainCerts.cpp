@@ -50,9 +50,9 @@ int APS5_VABI SSL_CTX_add0_chain_cert_nid_postfix(LibreSslCtx* context, LibreSsl
     if (!context || !certificate) return 0;
     LibreSslCtx guestCtx{};
     LibreSsl3X509 guestCert{};
+    const GuestArena::HostWrite write(&context->extraCerts, sizeof(context->extraCerts));
     {
         const RestoreErrno restore;
-        const GuestArena::HostWrite write(&context->extraCerts, sizeof(context->extraCerts));
         if (!write.Open() ||
             !GuestCopyIn_nid_no_patch(&guestCtx, context, sizeof(guestCtx)) ||
             !GuestWritable_nid_no_patch(&context->extraCerts, sizeof(context->extraCerts)) ||
@@ -95,9 +95,9 @@ int APS5_VABI SSL_CTX_add0_chain_cert_nid_postfix(LibreSslCtx* context, LibreSsl
 int APS5_VABI SSL_CTX_clear_chain_certs_nid_postfix(LibreSslCtx* context) {
     if (!context) return 0;
     LibreSslCtx guestCtx{};
+    const GuestArena::HostWrite write(&context->extraCerts, sizeof(context->extraCerts));
     {
         const RestoreErrno restore;
-        const GuestArena::HostWrite write(&context->extraCerts, sizeof(context->extraCerts));
         if (!write.Open() ||
             !GuestCopyIn_nid_no_patch(&guestCtx, context, sizeof(guestCtx)) ||
             !GuestWritable_nid_no_patch(&context->extraCerts, sizeof(context->extraCerts))) {
