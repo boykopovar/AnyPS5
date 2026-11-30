@@ -9,6 +9,16 @@
         "cnvalias": "include",
         "coll_ucadata": "include",
         "coll_tree": "include",
+        "curr_tree": {
+            "filterType": "locale",
+            "includelist": ["root"],
+            "includeChildren": false
+        },
+        "lang_tree": {
+            "filterType": "locale",
+            "includelist": ["root"],
+            "includeChildren": false
+        },
         "ulayout": "include",
         "uemoji": "include",
         "normalization": "include",
@@ -16,7 +26,7 @@
     },
     "resourceFilters": [
         {
-            "categories": ["locales_tree"],
+            "categories": ["curr_tree", "lang_tree", "locales_tree"],
             "rules": ["-/*", "+/%%Parent", "+/%%ALIAS"]
         }
     ]
