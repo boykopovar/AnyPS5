@@ -1,5 +1,6 @@
 import argparse
 from collections import Counter, defaultdict
+from heapq import nlargest
 import json
 import os
 from pathlib import Path
@@ -59,7 +60,9 @@ def report_ninja_steps(build_dir, previous, phase):
     if current is None:
         return
     steps = {}
-    for line in current - previous:
+    for line, count in current.items():
+        if count <= previous.get(line, 0):
+            continue
         match = re.fullmatch(rb"(\d{1,10})\t(\d{1,10})\t-?\d+\t([^\t\r\n]+)\t([0-9a-fA-F]+)\r?\n", line)
         if not match:
             continue
@@ -67,7 +70,7 @@ def report_ninja_steps(build_dir, previous, phase):
         elapsed = int(end) - int(start)
         if elapsed >= 0:
             steps.setdefault((start, end, command_hash), (elapsed, output))
-    for elapsed, output in sorted(steps.values(), reverse=True)[:10]:
+    for elapsed, output in nlargest(10, steps.values()):
         name = output.decode("utf-8", errors="backslashreplace")
         print(f"[ci-timing] {phase} Ninja step: {elapsed} ms {name!a}", flush=True)
 
