@@ -5,6 +5,7 @@
 #include "SpirvBackend/SpirvBufferFormat.hpp"
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvDescriptors.hpp"
+#include "SpirvBackend/SpirvMemory/SpirvFormatConvert.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/RdnaImageOpDecoder.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -689,6 +690,133 @@ void RequireConvertedUnormAccess(SpirvValueEmitContext& ctx, const ImageEmitAcce
     }
 }
 
+enum class ConversionKind : std::uint32_t {
+    Raw,
+    Unorm,
+    UFloat,
+    UFloat6E4,
+};
+
+struct ConversionComponent {
+    ConversionKind kind = ConversionKind::Raw;
+    std::uint32_t offset = 0;
+    std::uint32_t bits = 0;
+};
+
+std::optional<std::array<ConversionComponent, 4>> DataDrivenConversion(const ImageResource& mode) {
+    if (mode.conversionFormat == IrBufferFormat::Invalid || mode.conversionFormat == FmaskExpansion || mode.srgbDecode || mode.depthBits || mode.depthUnorm16 || mode.packedFormat != IrBufferFormat::Invalid || mode.numericClass != IrTextureNumericClass::Uint) return std::nullopt;
+    const auto info = ImageConversionFormat(mode);
+    std::array<ConversionComponent, 4> components{};
+    for (std::uint32_t component = 0u; component < components.size(); ++component) {
+        const auto physical = component % info.componentCount;
+        auto& entry = components[component];
+        entry.offset = info.componentBitOffset[physical];
+        entry.bits = info.componentBits[physical];
+        if (info.format == IrBufferFormat::Format6E4Float) {
+            entry.kind = physical < 3u ? ConversionKind::UFloat6E4 : ConversionKind::Unorm;
+        } else if (info.type == SpirvFormatComponentType::Uint) {
+            entry.kind = ConversionKind::Raw;
+        } else if (info.type == SpirvFormatComponentType::Unorm) {
+            entry.kind = ConversionKind::Unorm;
+        } else if (info.type == SpirvFormatComponentType::Float && (entry.bits == 10u || entry.bits == 11u)) {
+            entry.kind = ConversionKind::UFloat;
+        } else {
+            return std::nullopt;
+        }
+        if (entry.bits == 0u || entry.bits >= 32u) return std::nullopt;
+    }
+    return components;
+}
+
+bool MergedConversionModes(const IrValue& inst, const MemoryInfo& memory, const ImageResource& a, const ImageResource& b) {
+    if (inst.Opcode() != IrOpcode::ImageRead || memory.dataBits != 32u || memory.imagePacked || memory.imageByElements != 0u || a.table == NoTable || a.conversionFormat == b.conversionFormat) return false;
+    if (!DataDrivenConversion(a).has_value() || !DataDrivenConversion(b).has_value()) return false;
+    auto left = a;
+    auto right = b;
+    left.conversionFormat = IrBufferFormat::Invalid;
+    right.conversionFormat = IrBufferFormat::Invalid;
+    right.shaderSwizzle = left.shaderSwizzle;
+    return left == right;
+}
+
+std::uint32_t UnpackConversionModes(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t texel) {
+    auto& state = ctx.state;
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto& modes = state.tableAccess.conversionModes;
+    std::vector<std::uint32_t> chosen;
+    std::vector<std::array<ConversionComponent, 4>> layouts;
+    std::vector<std::uint32_t> ones;
+    for (const auto& [index, mode] : modes) {
+        const auto info = ImageConversionFormat(*mode);
+        if (info.type == SpirvFormatComponentType::Unorm || info.type == SpirvFormatComponentType::Float) RequireConvertedUnormAccess(ctx, ImageEmitAccess{access.inst, access.mem, *mode, access.address}, info);
+        const auto layout = DataDrivenConversion(*mode);
+        if (!layout.has_value()) ctx.Fail(access.inst, "merges an image mode whose conversion is not data-driven");
+        layouts.push_back(*layout);
+        ones.push_back(ConstantU32(state, FormattedConstantBits(info, SpirvFormattedSourceKind::One)));
+        chosen.push_back(Binary(state, spv::OpIEqual, boolean, state.tableAccess.modeSelector, ConstantU32(state, index)));
+    }
+    const auto choose = [&](const std::vector<std::uint32_t>& values) {
+        auto result = values.back();
+        for (std::size_t member = values.size() - 1u; member-- > 0u;) {
+            if (values[member] != values.back()) result = Select(state, u32, chosen[member], values[member], result);
+        }
+        return result;
+    };
+    const auto chooseF32 = [&](const std::vector<std::uint32_t>& values) {
+        auto result = values.back();
+        for (std::size_t member = values.size() - 1u; member-- > 0u;) {
+            if (values[member] != values.back()) result = Select(state, TypeF32(state), chosen[member], values[member], result);
+        }
+        return result;
+    };
+    const auto packed = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeExtract, u32, packed, texel, 0u);
+    std::array<std::uint32_t, 4> components{};
+    for (std::uint32_t component = 0u; component < components.size(); ++component) {
+        std::vector<std::uint32_t> offsets, widths, mantissas, scales;
+        for (const auto& layout : layouts) {
+            const auto& entry = layout[component];
+            offsets.push_back(ConstantU32(state, entry.offset));
+            widths.push_back(ConstantU32(state, entry.bits));
+            mantissas.push_back(ConstantU32(state, entry.bits == 11u ? 6u : 5u));
+            scales.push_back(ConstantF32Value(state, UFloatSubnormalScale(entry.bits)));
+        }
+        const auto width = choose(widths);
+        const auto raw = state.module.AllocateId();
+        state.module.AddFunction(spv::OpBitFieldUExtract, u32, raw, packed, choose(offsets), width);
+        std::vector<std::pair<ConversionKind, std::uint32_t>> kinds;
+        for (const auto kind : {ConversionKind::Raw, ConversionKind::Unorm, ConversionKind::UFloat, ConversionKind::UFloat6E4}) {
+            std::uint32_t any = 0u;
+            for (std::size_t member = 0; member < layouts.size(); ++member) {
+                if (layouts[member][component].kind != kind) continue;
+                any = any == 0u ? chosen[member] : Binary(state, spv::OpLogicalOr, boolean, any, chosen[member]);
+            }
+            if (any != 0u) kinds.emplace_back(kind, any);
+        }
+        const auto convert = [&](ConversionKind kind) {
+            switch (kind) {
+                case ConversionKind::Raw: return raw;
+                case ConversionKind::Unorm: return NormalizeFormatComponentWidth(state, SpirvFormatComponentType::Unorm, width, raw);
+                case ConversionKind::UFloat: return EmitUFloatWidthToF32Bits(state, raw, choose(mantissas), chooseF32(scales));
+                case ConversionKind::UFloat6E4: return EmitUFloat6E4ToF32Bits(state, raw);
+            }
+            FailEmit("unknown image conversion kind");
+        };
+        auto value = convert(kinds.back().first);
+        for (std::size_t kind = kinds.size() - 1u; kind-- > 0u;) value = Select(state, u32, kinds[kind].second, convert(kinds[kind].first), value);
+        components[component] = value;
+    }
+    const auto one = choose(ones);
+    std::uint32_t selected[4] = {};
+    for (std::uint32_t component = 0; component < 4u; component++) {
+        selected[component] = RuntimeSwizzledComponent(state, SwizzleSelectorOf(state, access.mem.resource, component), components, one);
+    }
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, selected[0], selected[1], selected[2], selected[3]);
+    return result;
+}
+
 std::uint32_t ExpandFmaskTexel(SpirvEmitterState& state, const ImageEmitAccess& access, std::uint32_t texel) {
     const auto resource = access.mem.resource;
     const auto u32 = TypeU32(state);
@@ -751,6 +879,7 @@ std::uint32_t UnpackImageTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess
     if (access.image.conversionFormat == FmaskExpansion) {
         return ExpandFmaskTexel(state, access, texel);
     }
+    if (!state.tableAccess.conversionModes.empty() && access.image.conversionFormat != IrBufferFormat::Invalid) return UnpackConversionModes(ctx, access, texel);
     const auto info = ImageConversionFormat(access.image);
     if (info.format == IrBufferFormat::Invalid) {
         return texel;
@@ -2963,13 +3092,18 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
     const auto undefined = returnsValue && !tables && !exits ? state.module.AllocateId() : 0u;
     std::vector<std::uint32_t> labels(modes.size());
     std::vector<bool> emitLabel(modes.size(), false);
+    std::vector<std::vector<std::uint32_t>> members(modes.size());
     std::vector<std::uint32_t> words{spv::OpSwitch, selector, invalid};
     for (std::uint32_t index = 0u; index < modes.size(); ++index) {
         if (base.table != NoTable && !TableModeEmitted(modes[index])) continue;
         std::uint32_t reused = 0u;
+        const auto oneCase = [&](std::uint32_t prev) {
+            return SameImageModeForInstruction(inst, memory, modes[prev], modes[index]) || (tables && MergedConversionModes(inst, memory, modes[prev], modes[index]));
+        };
         for (std::uint32_t prev = 0u; prev < index; ++prev) {
-            if (emitLabel[prev] && (SameImageModeForInstruction(inst, memory, modes[prev], modes[index]))) {
+            if (emitLabel[prev] && oneCase(prev)) {
                 reused = labels[prev];
+                members[prev].push_back(index);
                 break;
             }
         }
@@ -2978,6 +3112,7 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         } else {
             labels[index] = state.module.AllocateId();
             emitLabel[index] = true;
+            members[index].push_back(index);
         }
         words.insert(words.end(), {index, labels[index]});
     }
@@ -2991,7 +3126,14 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
     for (std::uint32_t index = 0u; index < modes.size(); ++index) {
         if (!emitLabel[index]) continue;
         EmitLabel(state, labels[index]);
+        state.tableAccess.conversionModes.clear();
+        const bool converted = std::ranges::any_of(members[index], [&](std::uint32_t member) { return modes[member].conversionFormat != modes[index].conversionFormat; });
+        if (converted) {
+            state.tableAccess.modeSelector = selector;
+            for (const auto member : members[index]) state.tableAccess.conversionModes.emplace_back(member, &modes[member]);
+        }
         emitMode(modes[index]);
+        state.tableAccess.conversionModes.clear();
         if (returnsValue) incoming.insert(incoming.end(), {ctx.Def(&inst), state.currentLabel});
         ctx.definitions.Erase(&inst);
         state.module.AddFunction(spv::OpBranch, merge);
