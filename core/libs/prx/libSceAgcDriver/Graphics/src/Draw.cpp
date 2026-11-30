@@ -4439,7 +4439,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     if (repeatedColors) {
         for (const auto& binding : targets) {
             binding.resident->NoteProved();
-            binding.resident->NoteUsed();
+            binding.resident->NoteUsed(Recorder::SubmittedBatches());
         }
         noteTargetMemo(TargetMemoEvent::Accept);
         if (state.depth && !repeatedDepth) noteTargetMemo(TargetMemoEvent::AcceptWithDepthMiss);
