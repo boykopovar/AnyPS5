@@ -1,12 +1,16 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <new>
 #include <source_location>
 #include <stdexcept>
 #include <string_view>
@@ -20,6 +24,107 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+
+#ifndef _WIN32
+
+namespace {
+
+constexpr std::size_t HeapRecordCapacity = 64;
+constexpr std::size_t MarkerBytes = 6;
+constexpr std::size_t CollectedBytes = MarkerBytes + 64;
+constexpr char CollectedMarker[MarkerBytes + 1] = "MARKER";
+
+struct LiveHeapBlock {
+    void* pointer;
+    std::size_t size;
+};
+
+struct FreedHeapBlock {
+    std::size_t size;
+    bool marker;
+};
+
+LiveHeapBlock liveHeapBlocks[HeapRecordCapacity];
+FreedHeapBlock freedHeapBlocks[HeapRecordCapacity];
+std::size_t liveHeapBlockCount = 0;
+std::size_t freedHeapBlockCount = 0;
+bool heapRecording = false;
+bool heapOverflow = false;
+bool heapFreedMarker = false;
+bool heapFreedCollected = false;
+
+void RecordLiveBlock(void* pointer, std::size_t size) {
+    if (!heapRecording) return;
+    if (liveHeapBlockCount == HeapRecordCapacity) {
+        heapOverflow = true;
+        return;
+    }
+    liveHeapBlocks[liveHeapBlockCount].pointer = pointer;
+    liveHeapBlocks[liveHeapBlockCount].size = size;
+    ++liveHeapBlockCount;
+}
+
+void RecordFreedBlock(void* pointer) {
+    if (!heapRecording) return;
+    std::size_t size = 0;
+    for (std::size_t index = 0; index < liveHeapBlockCount; ++index) {
+        if (liveHeapBlocks[index].pointer != pointer) continue;
+        size = liveHeapBlocks[index].size;
+        liveHeapBlocks[index] = liveHeapBlocks[liveHeapBlockCount - 1];
+        --liveHeapBlockCount;
+        break;
+    }
+    bool marker = false;
+    if (size >= MarkerBytes) {
+        const auto* bytes = static_cast<const unsigned char*>(pointer);
+        for (std::size_t index = 0; index + MarkerBytes <= size; ++index) {
+            if (std::memcmp(bytes + index, CollectedMarker, MarkerBytes) != 0) continue;
+            marker = true;
+            break;
+        }
+    }
+    if (freedHeapBlockCount == HeapRecordCapacity) {
+        heapOverflow = true;
+        return;
+    }
+    freedHeapBlocks[freedHeapBlockCount].size = size;
+    freedHeapBlocks[freedHeapBlockCount].marker = marker;
+    ++freedHeapBlockCount;
+    if (marker) heapFreedMarker = true;
+    if (size == CollectedBytes) heapFreedCollected = true;
+}
+
+} // namespace
+
+void* operator new(std::size_t size) {
+    if (void* memory = std::malloc(size == 0 ? 1 : size)) {
+        RecordLiveBlock(memory, size);
+        return memory;
+    }
+    throw std::bad_alloc();
+}
+
+void* operator new[](std::size_t size) { return ::operator new(size); }
+
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(size);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void operator delete(void* memory) noexcept {
+    RecordFreedBlock(memory);
+    std::free(memory);
+}
+
+void operator delete[](void* memory) noexcept { ::operator delete(memory); }
+void operator delete(void* memory, std::size_t) noexcept { ::operator delete(memory); }
+void operator delete[](void* memory, std::size_t) noexcept { ::operator delete(memory); }
+void operator delete(void* memory, const std::nothrow_t&) noexcept { ::operator delete(memory); }
+
 #endif
 
 namespace {
@@ -527,6 +632,61 @@ void KeepsPreviousOutputOnUnwritableSlot() {
     Require(allocations.empty());
 }
 
+struct SlotWritePlan {
+    std::uintptr_t output = 0;
+    unsigned char* outputBase = nullptr;
+    unsigned char* cursorBase = nullptr;
+    int outputWrites = 0;
+};
+
+SlotWritePlan slotWritePlan;
+
+void PlanSlotWrites(std::uintptr_t address, std::size_t) {
+    if (address != slotWritePlan.output) return;
+    ++slotWritePlan.outputWrites;
+    if (slotWritePlan.outputWrites == 2) ProtectPage(slotWritePlan.cursorBase, true, false);
+    if (slotWritePlan.outputWrites == 3) ProtectPage(slotWritePlan.outputBase, true, false);
+}
+
+void FreesDisplacedOutputWhenSlotCannotBeRestored() {
+    const Bytes encoding = Sequence({0x02, 0x01, 0x05});
+    LibreSslStack* const previous = Decode(encoding, encoding.size());
+    const auto held = allocations.size();
+    unsigned char* const outputBase = ReserveWritablePage();
+    unsigned char* const cursorBase = ReserveWritablePage();
+    LibreSslStack** const slot = reinterpret_cast<LibreSslStack**>(outputBase);
+    *slot = previous;
+    const unsigned char** const cursorSlot = reinterpret_cast<const unsigned char**>(cursorBase);
+    *cursorSlot = encoding.data();
+    slotWritePlan.output = reinterpret_cast<std::uintptr_t>(slot);
+    slotWritePlan.outputBase = outputBase;
+    slotWritePlan.cursorBase = cursorBase;
+    slotWritePlan.outputWrites = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(PlanSlotWrites);
+    ERR_clear_error_nid_postfix();
+    bool unrestored = false;
+    bool rejected = false;
+    try { d2i_ASN1_SEQUENCE_ANY_nid_postfix(slot, cursorSlot, static_cast<std::int64_t>(encoding.size())); }
+    catch (const std::runtime_error&) { unrestored = true; }
+    catch (const std::invalid_argument&) { rejected = true; }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(unrestored && !rejected);
+    Require(slotWritePlan.outputWrites == 3);
+    Require(allocations.count(previous) == 0);
+    Require(*cursorSlot == encoding.data());
+    LibreSslStack* const decoded = *slot;
+    Require(decoded != nullptr && decoded != previous);
+    Require(allocations.count(decoded) == 1 && allocations.size() == held);
+    Require(decoded->num == 1 && reinterpret_cast<const Asn1Type*>(decoded->data[0])->type == 2);
+    const auto* element = reinterpret_cast<const Asn1Type*>(decoded->data[0]);
+    Require(reinterpret_cast<const Asn1String*>(element->value.pointer)->length == 1);
+    ExpectErrors({});
+    Release(decoded);
+    Require(allocations.empty());
+    ReleasePage(outputBase);
+    ReleasePage(cursorBase);
+}
+
 void ReplacesPreviousOutputOnSuccess() {
     const Bytes firstEncoding = Sequence({0x02, 0x01, 0x05});
     const Bytes secondEncoding = Sequence({0x05, 0x00, 0x01, 0x01, 0xff});
@@ -574,10 +734,26 @@ void ThrowsDuringConstructedCollection() {
     std::memcpy(edge, head.data(), head.size());
     const unsigned char* cursor = edge;
     ERR_clear_error_nid_postfix();
+#ifndef _WIN32
+    heapRecording = true;
+    heapOverflow = false;
+    heapFreedMarker = false;
+    heapFreedCollected = false;
+    liveHeapBlockCount = 0;
+    freedHeapBlockCount = 0;
+#endif
     bool threw = false;
     try { d2i_ASN1_SEQUENCE_ANY_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(page)); }
     catch (const std::invalid_argument&) { threw = true; }
+#ifndef _WIN32
+    heapRecording = false;
+#endif
     Require(threw && cursor == edge);
+#ifndef _WIN32
+    Require(!heapOverflow);
+    Require(heapFreedCollected);
+    Require(!heapFreedMarker);
+#endif
     ExpectErrors({});
     Require(allocations.empty());
     ReleaseGuardedPair(base);
@@ -592,6 +768,7 @@ void GuestPointerProbing() {
     ThrowsDuringConstructedCollection();
     KeepsPreviousOutputWhenDecodingThrows();
     KeepsPreviousOutputOnUnwritableSlot();
+    FreesDisplacedOutputWhenSlotCannotBeRestored();
     ReplacesPreviousOutputOnSuccess();
     RejectsCorruptPreviousOutputBeforeDecoding();
 }
@@ -639,6 +816,7 @@ int main(int argc, char** argv) {
         else if (mode == "collect-throw") ThrowsDuringConstructedCollection();
         else if (mode == "prior-output-decode-throw") KeepsPreviousOutputWhenDecodingThrows();
         else if (mode == "prior-output-unwritable-slot") KeepsPreviousOutputOnUnwritableSlot();
+        else if (mode == "prior-output-restore-failure") FreesDisplacedOutputWhenSlotCannotBeRestored();
         else if (mode == "prior-output-success") ReplacesPreviousOutputOnSuccess();
         else if (mode == "prior-output-corrupt") RejectsCorruptPreviousOutputBeforeDecoding();
         else return 2;
