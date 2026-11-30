@@ -982,6 +982,21 @@ struct ShaderInvocation {
     std::uint32_t imageTableFaults = 0;
 };
 
+struct SpecializationTraceImage {
+    std::uint32_t image = 0;
+    std::uint32_t modes = 0;
+    std::string modeName;
+    std::uint32_t sites = 0;
+    std::uint32_t bodies = 0;
+    std::size_t switchWords = 0;
+};
+
+struct SpecializationTrace {
+    std::vector<PipelineSpecializationConstant> constants;
+    std::size_t unfoldedWords = 0;
+    std::vector<SpecializationTraceImage> images;
+};
+
 // What a Vulkan pipeline built from a result depends on besides the fixed-function state and the
 // descriptor set layouts: the module words, the specialization constants handed to the driver, the
 // subgroup width the module was laid out for, the workgroup memory slice and the bindings' shape.
@@ -1013,7 +1028,7 @@ struct RecompileResult : CompiledShaderArtifact, ShaderInvocation {
     bool cacheHit = false;
     std::uint32_t workgroupMemoryDwords = 0;
     std::vector<std::uint32_t> shaderDataUserWords;
-    std::shared_ptr<const std::vector<PipelineSpecializationConstant>> preparedConstants;
+    std::shared_ptr<const SpecializationTrace> specializationTrace;
     [[nodiscard]] std::uint64_t PipelineVariantId() const { return specializationId != 0 ? specializationId : variantId; }
     [[nodiscard]] PipelineIdentity Identity() const {
         const auto hash = spirv.ContentHash();

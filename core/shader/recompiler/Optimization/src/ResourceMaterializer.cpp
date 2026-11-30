@@ -2660,6 +2660,29 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
     return modes;
 }
 
+std::string ResourceMaterializer::RuntimeImageModeName(const ImageResource& mode) {
+    const auto numeric = [](IrTextureNumericClass value) -> const char* {
+        switch (value) {
+            case IrTextureNumericClass::Unsupported: return "unsupported";
+            case IrTextureNumericClass::Float: return "float";
+            case IrTextureNumericClass::Uint: return "uint";
+            case IrTextureNumericClass::Sint: return "sint";
+        }
+        throw std::invalid_argument("unsupported image numeric class for string conversion");
+    };
+    std::string name = std::string(numeric(mode.numericClass)) + " " + RdnaImageDimensionToString(mode.dimension);
+    if (mode.conversionFormat != IrBufferFormat::Invalid) name += " conversion=" + std::to_string(static_cast<std::uint32_t>(mode.conversionFormat));
+    if (mode.packedFormat != IrBufferFormat::Invalid) name += " packed=" + std::to_string(static_cast<std::uint32_t>(mode.packedFormat));
+    if (mode.cube) name += " cube";
+    if (mode.depthBits) name += " depth-bits";
+    if (mode.depthUnorm16) name += " d16";
+    if (mode.srgbDecode) name += " srgb";
+    if (mode.layerRows) name += " layer-rows";
+    if ((mode.emulatedCompare & EmulatedCompare::Enabled) != 0u) name += " emulated-compare";
+    if (mode.constantSwizzle) name += " constant-swizzle";
+    return name;
+}
+
 bool ResourceMaterializer::NullImageDescriptor(const ImageResource& image, const DescriptorValue& descriptor) {
     return nullImageDescriptor(image, descriptor);
 }

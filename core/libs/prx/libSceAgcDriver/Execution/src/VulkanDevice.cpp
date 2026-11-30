@@ -6847,7 +6847,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         if (!path.empty()) std::fprintf(stderr, "[compute-capture] %s\n", path.string().c_str());
     }
     if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline for %zu SPIR-V words (program 0x%llx)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress));
-    if (shader.preparedConstants != nullptr && programAddress != 0 && !state->probingFloatControls) {
+    if (shader.specializationTrace != nullptr && programAddress != 0 && !state->probingFloatControls) {
         static const std::size_t minimumWords = [] {
             const char* text = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS_WORDS");
             const auto words = PipelineVariantTrace::MinimumWords(text);
@@ -6855,7 +6855,8 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
             return words.value_or(PipelineVariantTrace::DefaultMinimumWords);
         }();
         static PipelineVariantTrace trace;
-        if (const auto line = trace.Next(programAddress, {shader.variantId, shader.spirv.size(), *shader.preparedConstants}, minimumWords); !line.empty()) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
+        const auto& kept = *shader.specializationTrace;
+        if (const auto line = trace.Next(programAddress, {shader.variantId, shader.spirv.size(), kept.constants, kept.unfoldedWords, kept.images}, minimumWords); !line.empty()) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
     }
     if (Graphics::PipelineBuildStartLogging()) Graphics::LogComputePipelineBuildStart(shader);
     CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, objects->layout, pipelineFlags, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization);

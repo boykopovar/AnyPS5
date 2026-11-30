@@ -1075,7 +1075,7 @@ CompiledVariant compileVariant(const RecompileRequest& request, IrProgram progra
 struct SpecializedModule {
     std::uint64_t specializationId = 0;
     std::vector<PipelineSpecializationConstant> specialization;
-    std::shared_ptr<const std::vector<PipelineSpecializationConstant>> preparedConstants;
+    std::shared_ptr<const SpecializationTrace> trace;
     std::vector<std::uint32_t> bindings;
     bool pushData = false;
     SpirvContentHash hash;
@@ -1284,10 +1284,75 @@ bool traceSpecializationVariants() {
     return trace;
 }
 
-SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+struct ImageModeSwitches {
+    std::uint32_t sites = 0;
+    std::uint32_t bodies = 0;
+    std::size_t words = 0;
+};
+
+std::unordered_map<std::uint32_t, ImageModeSwitches> imageModeSwitches(std::span<const std::uint32_t> words) {
+    std::unordered_map<std::uint32_t, std::uint32_t> selectors;
+    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::size_t>> open;
+    std::unordered_map<std::uint32_t, ImageModeSwitches> switches;
+    std::uint32_t merge = 0;
+    std::size_t mergeAt = 0;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        if (count == 0u || count > words.size() - cursor) break;
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId) {
+            const auto id = words[cursor + 3u];
+            if (id >= PipelineSpecialization::ImageBase && id < PipelineSpecialization::VertexBase && (id - PipelineSpecialization::ImageBase) % PipelineSpecialization::ImageWords == 0u) selectors.emplace(words[cursor + 1u], (id - PipelineSpecialization::ImageBase) / PipelineSpecialization::ImageWords);
+        } else if (op == spv::OpSwitch && count >= 3u) {
+            if (const auto found = selectors.find(words[cursor + 1u]); found != selectors.end()) {
+                auto& entry = switches[found->second];
+                ++entry.sites;
+                std::set<std::uint32_t> targets;
+                for (std::size_t operand = cursor + 4u; operand < cursor + count; operand += 2u) targets.insert(words[operand]);
+                entry.bodies += static_cast<std::uint32_t>(targets.size());
+                if (merge != 0u && mergeAt + 3u == cursor) open.emplace(merge, std::pair{found->second, mergeAt});
+            }
+        } else if (op == spv::OpLabel && count == 2u) {
+            if (const auto found = open.find(words[cursor + 1u]); found != open.end()) {
+                switches[found->second.first].words += cursor - found->second.second;
+                open.erase(found);
+            }
+        }
+        if (op == spv::OpSelectionMerge && count == 3u) {
+            merge = words[cursor + 1u];
+            mergeAt = cursor;
+        }
+        cursor += count;
+    }
+    return switches;
+}
+
+std::shared_ptr<const SpecializationTrace> specializationTrace(const CompiledShaderArtifact& artifact, const ShaderInfo& info, std::span<const PipelineSpecializationConstant> constants) {
+    auto trace = std::make_shared<SpecializationTrace>();
+    trace->constants.assign(constants.begin(), constants.end());
+    trace->unfoldedWords = artifact.spirv.size();
+    const auto switches = imageModeSwitches(artifact.spirv.Words());
+    for (std::uint32_t image = 0; image < info.images.size() && image < info.runtimeImageModes.size(); ++image) {
+        if (info.images[image].table != NoTable) continue;
+        const auto& modes = info.runtimeImageModes[image];
+        const auto supplied = std::ranges::find(constants, PipelineSpecialization::ImageBase + image * PipelineSpecialization::ImageWords, &PipelineSpecializationConstant::id);
+        const auto mode = supplied != constants.end() ? supplied->value : 0u;
+        auto& entry = trace->images.emplace_back();
+        entry.image = image;
+        entry.modes = static_cast<std::uint32_t>(modes.size());
+        entry.modeName = mode < modes.size() ? ResourceMaterializer::RuntimeImageModeName(modes[mode]) : "past the mode list";
+        if (const auto found = switches.find(image); found != switches.end()) {
+            entry.sites = found->second.sites;
+            entry.bodies = found->second.bodies;
+            entry.switchWords = found->second.words;
+        }
+    }
+    return trace;
+}
+
+SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, const ShaderInfo& info) {
     auto materialized = cachedSpecializeWords(artifact, classes, constants, target);
     auto module = std::make_shared<SpecializedModule>();
-    if (traceSpecializationVariants()) module->preparedConstants = std::make_shared<const std::vector<PipelineSpecializationConstant>>(constants.begin(), constants.end());
     std::map<std::uint32_t, std::uint32_t> supplied;
     for (const auto& constant : constants) supplied.emplace(constant.id, constant.value);
     std::map<std::uint32_t, std::uint32_t> bindingNumbers;
@@ -1309,6 +1374,7 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
         }
         cursor += count;
     }
+    if (compute && traceSpecializationVariants()) module->trace = specializationTrace(artifact, info, constants);
     auto spirv = InternSpirv(std::move(materialized));
     module->hash = spirv.ContentHash();
     module->spirv = spirv.Weaken();
@@ -1514,7 +1580,7 @@ void traceSpecializationVariant(std::span<const std::uint64_t> key, std::span<co
     std::fprintf(stderr, "[specialization-variant] variant %016llx: a new module (%s SPIR-V as its nearest variant) differs in %zu of %zu values:%s\n", static_cast<unsigned long long>(key[0]), sameSpirv, count, values.size(), changes.c_str());
 }
 
-SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, const ShaderInfo& info) {
     const bool trace = traceSpecializationVariants();
     struct ModuleKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, ModuleKeyStorage>();
@@ -1550,7 +1616,7 @@ SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::s
     SharedSpirv built;
     runOnce(*entry, [&] {
         try {
-            auto specialized = buildSpecializedModule(artifact, classes, constants, target);
+            auto specialized = buildSpecializedModule(artifact, classes, constants, target, info);
             entry->module = std::move(specialized.module);
             built = std::move(specialized.spirv);
         } catch (...) {
@@ -1772,7 +1838,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
                     constants.push_back({first + 5u, kind});
                 }
             }
-            return artifact.registrationModule && plan->bindings.specialization.empty() ? registrationModule(artifact.variantId, moduleKey, [&] { return specializeModule(variant.artifact, vertexClasses, constants, request.target); }) : specializeModule(variant.artifact, vertexClasses, constants, request.target);
+            return artifact.registrationModule && plan->bindings.specialization.empty() ? registrationModule(artifact.variantId, moduleKey, [&] { return specializeModule(variant.artifact, vertexClasses, constants, request.target, variant.info.info); }) : specializeModule(variant.artifact, vertexClasses, constants, request.target, variant.info.info);
         };
         SharedSpirv built;
         const auto prepare = [&] {
@@ -1798,7 +1864,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         result.specializationId = module->specializationId;
         result.spirv = std::move(built);
         result.specialization = module->specialization;
-        result.preparedConstants = module->preparedConstants;
+        result.specializationTrace = module->trace;
         bindingPlan = &entry->bindings;
     } else {
         result.spirv = artifact.spirv;
