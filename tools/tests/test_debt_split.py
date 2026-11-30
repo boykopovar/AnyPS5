@@ -187,6 +187,16 @@ class DebtSplitTests(unittest.TestCase):
                 )
 
 
+    def test_relink_keeps_link_titles_with_escaped_delimiters(self):
+        source = "docs/dev/TechnicalDebt.md"
+        destination = "docs/dev/debt/example.md"
+        for title in (r'"a \"quote\""', r"'it\'s'", r"(a \(b\))"):
+            with self.subTest(title=title):
+                self.assertEqual(
+                    debt_split.relink(f"[a](../../core/x.cpp {title})", source, destination),
+                    f"[a](../../../core/x.cpp {title})",
+                )
+
     def test_split_preserves_root_relative_links(self):
         targets = ("/AnyPS5/guide.html#usage", "/images/example.png", "/")
         references = " ".join(f"[reference]({target})" for target in targets)
