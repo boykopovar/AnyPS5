@@ -2855,8 +2855,14 @@ public:
             entries.erase(order.front());
             order.pop_front();
         }
-        order.push_back(input);
-        return entries.emplace(input, std::move(key)).first->second;
+        const auto inserted = entries.emplace(input, std::move(key)).first;
+        try {
+            order.push_back(input);
+        } catch (...) {
+            entries.erase(inserted);
+            throw;
+        }
+        return inserted->second;
     }
 
 private:
@@ -2935,8 +2941,13 @@ public:
             entries.erase(order.front());
             order.pop_front();
         }
-        order.push_back(input);
-        entries.insert(input);
+        const auto inserted = entries.insert(input).first;
+        try {
+            order.push_back(input);
+        } catch (...) {
+            entries.erase(inserted);
+            throw;
+        }
     }
 
 private:
