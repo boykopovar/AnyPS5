@@ -399,6 +399,7 @@ struct SpirvTarget {
     bool meshWindowBuffer = false;
     bool hostInterpolationFirst = false;
     bool shaderImageMinLod = false;
+    bool nullDescriptor = false;
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
     bool float16HostNans = false;
