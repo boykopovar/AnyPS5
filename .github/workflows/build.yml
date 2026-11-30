@@ -357,6 +357,18 @@ jobs:
           repeat=()
           if [ "$RUNNER_OS" = Windows ]; then repeat=(--repeat after-timeout:2); fi
           ctest --test-dir build-relinker --output-on-failure --timeout 120 --parallel 4 --no-tests=error "${repeat[@]}" --output-log ctest.log
+      - name: List failed tests
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          [ -f ctest.log ] || exit 0
+          awk '{ sub(/\r$/, "") }
+            /^The following tests FAILED:/ { listing = 1; next }
+            listing && /^[ \t]+[0-9]+ - / { why = $0; sub(/^[ \t]+[0-9]+ - [^ ]+ \(/, "", why); sub(/\)[^)]*$/, "", why)
+              if (!count++) printf "### Failed tests on %s\n\n", ENVIRON["RUNNER_OS"] >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "- `%s` (%s)\n", $3, why >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "::error title=Failed test::%s (%s) on %s\n", $3, why, ENVIRON["RUNNER_OS"]; next }
+            { listing = 0 }' ctest.log
       - name: Report tests slower than 30 s
         if: ${{ !cancelled() }}
         run: |
@@ -733,6 +745,18 @@ jobs:
       - name: Report compiler cache statistics
         if: ${{ !cancelled() }}
         run: ccache --show-stats
+      - name: List failed tests
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          [ -f ctest.log ] || exit 0
+          awk '{ sub(/\r$/, "") }
+            /^The following tests FAILED:/ { listing = 1; next }
+            listing && /^[ \t]+[0-9]+ - / { why = $0; sub(/^[ \t]+[0-9]+ - [^ ]+ \(/, "", why); sub(/\)[^)]*$/, "", why)
+              if (!count++) printf "### Failed tests on %s\n\n", ENVIRON["RUNNER_OS"] >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "- `%s` (%s)\n", $3, why >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "::error title=Failed test::%s (%s) on %s\n", $3, why, ENVIRON["RUNNER_OS"]; next }
+            { listing = 0 }' ctest.log
       - name: Report tests slower than 30 s
         if: ${{ !cancelled() }}
         shell: bash
@@ -992,6 +1016,18 @@ jobs:
       - name: Report compiler cache statistics
         if: ${{ !cancelled() }}
         run: ccache --show-stats
+      - name: List failed tests
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          [ -f ctest.log ] || exit 0
+          awk '{ sub(/\r$/, "") }
+            /^The following tests FAILED:/ { listing = 1; next }
+            listing && /^[ \t]+[0-9]+ - / { why = $0; sub(/^[ \t]+[0-9]+ - [^ ]+ \(/, "", why); sub(/\)[^)]*$/, "", why)
+              if (!count++) printf "### Failed tests on %s\n\n", ENVIRON["RUNNER_OS"] >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "- `%s` (%s)\n", $3, why >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "::error title=Failed test::%s (%s) on %s\n", $3, why, ENVIRON["RUNNER_OS"]; next }
+            { listing = 0 }' ctest.log
       - name: Report tests slower than 30 s
         if: ${{ !cancelled() }}
         shell: bash
