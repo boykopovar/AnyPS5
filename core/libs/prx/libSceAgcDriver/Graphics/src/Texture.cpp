@@ -2255,7 +2255,7 @@ struct PendingWrites {
     // Images taken out of `textures` by a FlushPending still storing them (see adjacentPendingUnchanged).
     std::vector<StorageTexture*> flushing;
     std::atomic<std::size_t> flushingCount{0};
-    std::uint64_t flushingChanges = 0;
+    std::atomic<std::uint64_t> flushingChanges{0};
     std::vector<std::pair<std::uint64_t, std::uint64_t>> labelSpans;
     std::vector<std::uint64_t> labelReach;
     std::uint64_t labelVersion = ~std::uint64_t{0};
@@ -6838,12 +6838,8 @@ std::uint64_t StorageTexture::StampKeepingNewerResults(std::uint64_t address, st
     return generation;
 }
 
-bool StorageTexture::FlushingOverlaps(std::uint64_t address, std::size_t bytes) {
-    auto& pending = Pending();
-    if (pending.flushingCount.load(std::memory_order_acquire) == 0) return false;
-    std::lock_guard lock(pending.mutex);
-    const auto* exempt = Refreshing::Get();
-    return std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != exempt && texture->overlaps(address, bytes); });
+std::uint64_t StorageTexture::FlushingChanges() {
+    return Pending().flushingChanges.load(std::memory_order_acquire);
 }
 
 bool StorageTexture::AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
