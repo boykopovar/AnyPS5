@@ -234,6 +234,7 @@ int main() {
             const auto drained = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             while ((DrawPipeline::QueuedItems() != 0 || AgcDriver::Graphics::Recorder::RecordedWorkSinceSubmit() != 0) && std::chrono::steady_clock::now() < drained) std::this_thread::sleep_for(std::chrono::milliseconds(1));
             Require(AgcDriver::Graphics::Recorder::RecordedWorkSinceSubmit() == 0, "draws recorded before a submission end that left the batch open for queued committer items stayed unsubmitted after the queue drained");
+            Require(DrawPipeline::QueuedItems() == 0, "the committer queue did not drain behind the last submission end");
         }
         AgcDriverShutdown_nid_postfix();
         return 0;

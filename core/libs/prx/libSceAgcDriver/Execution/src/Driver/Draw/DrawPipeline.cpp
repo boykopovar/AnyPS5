@@ -618,7 +618,24 @@ void DrawPipeline::run() {
     for (;;) {
         Commit* commit = nullptr;
         bool isDraw = false;
-        if (outstanding.load(std::memory_order_acquire) == 0 && endSubmitOwed.exchange(false, std::memory_order_acq_rel)) Driver::Get().SubmitOwedEnd();
+        if (outstanding.load(std::memory_order_acquire) == 0 && endSubmitOwed.exchange(false, std::memory_order_acq_rel) && !stopped) {
+            std::exception_ptr fatal;
+            bool shutdown = false;
+            try {
+                Driver::Get().SubmitOwedEnd();
+            } catch (const ProcessShutdown&) {
+                shutdown = true;
+                fatal = std::current_exception();
+            } catch (...) {
+                fatal = std::current_exception();
+            }
+            if (fatal != nullptr) {
+                stopped = true;
+                if (!shutdown) Driver::Get().ReportFailure(fatal);
+                std::lock_guard lock(mutex);
+                if (failure == nullptr) failure = fatal;
+            }
+        }
         SpinUntil(HandoffSpinWindow(), [&] { return outstanding.load(std::memory_order_acquire) != 0; });
         {
             std::unique_lock lock(mutex);
