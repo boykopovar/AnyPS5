@@ -55,7 +55,7 @@ class Build:
                 codepage = self.run("-t", "wincodepage", errors="replace").strip()
             except subprocess.CalledProcessError as error:
                 detail = (error.stderr or "").strip() or error
-                raise ValueError(f"{self.program} -t wincodepage failed, Ninja 1.11 or newer is required: {detail}") from error
+                raise ValueError(f"{self.program} -t wincodepage failed; select_tests needs a build directory generated for Ninja 1.11 or newer: {detail}") from error
             self.encoding = {"Build file encoding: UTF-8": "utf-8", "Build file encoding: ANSI": "mbcs"}[codepage]
 
     def run(self, *args, errors="strict"):
