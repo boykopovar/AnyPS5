@@ -168,6 +168,7 @@ struct MutationState {
     std::vector<std::pair<std::uintptr_t, std::size_t>> changed;
     std::vector<std::pair<std::uintptr_t, std::size_t>> gpuMapped;
     std::vector<std::pair<std::uintptr_t, std::size_t>> unpinned;
+    std::size_t verifiedFrom = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> replaced;
     bool untracked = false;
 };
@@ -244,7 +245,14 @@ void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
     registry().readableLease.reset();
     registry().allLease.reset();
     try {
-        for (const auto& [address, bytes] : state->unpinned) renewBacking(address, bytes, spans);
+        auto& unpinned = state->unpinned;
+        std::sort(unpinned.begin(), unpinned.end());
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> merged;
+        for (const auto& [address, bytes] : unpinned) {
+            if (!merged.empty() && address <= merged.back().second) merged.back().second = std::max(merged.back().second, address + bytes);
+            else merged.emplace_back(address, address + bytes);
+        }
+        for (const auto& [begin, end] : merged) renewBacking(begin, end - begin, spans);
         for (const auto& [address, bytes] : state->changed) spans.emplace_back(address, address + bytes);
     } catch (...) {
         complete = false;
@@ -538,9 +546,12 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
 }
 
 bool GuestAllocationsRequireUnpinnedBy_nid_postfix(void* mutation, const void* pointer, std::size_t bytes, std::chrono::steady_clock::time_point deadline) {
-    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
-    require(bytes <= std::numeric_limits<std::uint64_t>::max() - address, "guest allocation range overflow");
-    const auto end = address + bytes;
+    const std::pair<std::uintptr_t, std::size_t> span{reinterpret_cast<std::uintptr_t>(pointer), bytes};
+    return GuestAllocationsRequireUnpinnedSpans_nid_postfix(mutation, &span, 1, deadline);
+}
+
+bool GuestAllocationsRequireUnpinnedSpans_nid_postfix(void* mutation, const std::pair<std::uintptr_t, std::size_t>* spans, std::size_t count, std::chrono::steady_clock::time_point deadline) {
+    for (std::size_t index = 0; index < count; ++index) require(spans[index].second <= std::numeric_limits<std::uint64_t>::max() - spans[index].first, "guest allocation range overflow");
     auto& ranges = registry().ranges;
     // GPU work leases allocations (a lease copies the shared_ptr) until the work completed, so wait
     // for it rather than failing the guest. The wait releases the registry lock: the driver's waiter
@@ -549,6 +560,25 @@ bool GuestAllocationsRequireUnpinnedBy_nid_postfix(void* mutation, const void* p
     // lock is retaken, since another mutation may have run meanwhile. Without a waiter the lease is
     // dropped by another thread (a synchronous draw or dispatch), so yielding suffices. A waiter
     auto* state = static_cast<MutationState*>(mutation);
+    const auto verified = [&](std::uintptr_t address, std::size_t bytes) {
+        if (state == nullptr || !state->lock.owns_lock() || bytes == 0) return false;
+        return std::any_of(state->unpinned.begin() + static_cast<std::ptrdiff_t>(state->verifiedFrom), state->unpinned.end(), [&](const auto& clean) { return clean.first <= address && address + bytes <= clean.first + clean.second; });
+    };
+    if (std::all_of(spans, spans + count, [&](const auto& span) { return verified(span.first, span.second); })) return false;
+    const auto pinnedSpan = [&]() -> const std::pair<std::uintptr_t, std::size_t>* {
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto [address, bytes] = spans[index];
+            const auto end = address + bytes;
+            auto it = ranges.upper_bound(address);
+            if (it != ranges.begin()) --it;
+            for (; it != ranges.end(); ++it) {
+                const auto& [base, range] = *it;
+                if (base >= end && base != address) break;
+                if (((address < base + range->bytes && base < end) || base == address) && range.use_count() != 1) return &spans[index];
+            }
+        }
+        return nullptr;
+    };
     bool waited = false;
     int syncedRounds = 0;
     bool marked = false;
@@ -556,8 +586,8 @@ bool GuestAllocationsRequireUnpinnedBy_nid_postfix(void* mutation, const void* p
         if (!marked) return;
         if (!state->lock.owns_lock()) state->lock.lock();
         auto& retiring = registry().retiring;
-        retiring.erase(std::find(retiring.begin(), retiring.end(), std::pair<std::uintptr_t, std::uintptr_t>{address, end}));
-        retiringRanges.fetch_sub(1, std::memory_order_release);
+        for (std::size_t index = 0; index < count; ++index) retiring.erase(std::find(retiring.begin(), retiring.end(), std::pair<std::uintptr_t, std::uintptr_t>{spans[index].first, spans[index].first + spans[index].second}));
+        retiringRanges.fetch_sub(count, std::memory_order_release);
         registry().readableLease.reset();
         registry().allLease.reset();
         marked = false;
@@ -569,33 +599,29 @@ bool GuestAllocationsRequireUnpinnedBy_nid_postfix(void* mutation, const void* p
     for (;;) {
         registry().readableLease.reset();
         registry().allLease.reset();
-        bool pinned = false;
-        auto it = ranges.upper_bound(address);
-        if (it != ranges.begin()) --it;
-        for (; it != ranges.end(); ++it) {
-            const auto& [base, range] = *it;
-            if (base >= end && base != address) break;
-            if (((address < base + range->bytes && base < end) || base == address) && range.use_count() != 1) {
-                pinned = true;
-                break;
-            }
-        }
-        if (!pinned) {
+        const auto* pinned = pinnedSpan();
+        if (pinned == nullptr) {
             unmark();
-            if (state != nullptr && bytes != 0) state->unpinned.emplace_back(address, bytes);
+            if (state != nullptr) {
+                for (std::size_t index = 0; index < count; ++index) {
+                    if (spans[index].second != 0) state->unpinned.push_back(spans[index]);
+                }
+            }
             return waited;
         }
         waited = true;
         if (!marked && state != nullptr && state->lock.owns_lock()) {
-            registry().retiring.emplace_back(address, end);
-            retiringRanges.fetch_add(1, std::memory_order_release);
+            for (std::size_t index = 0; index < count; ++index) registry().retiring.emplace_back(spans[index].first, spans[index].first + spans[index].second);
+            retiringRanges.fetch_add(count, std::memory_order_release);
             marked = true;
         }
+        const auto [address, bytes] = *pinned;
         if (std::chrono::steady_clock::now() >= deadline) PinnedFailure(address, bytes, ("waited " + std::to_string(pinWait().count()) + " ms for the lease (APS5_PIN_WAIT_MS)").c_str());
         const auto waiter = pinWaiter.load(std::memory_order_acquire);
         bool progressed = false;
         if (state != nullptr && state->lock.owns_lock()) {
             state->lock.unlock();
+            state->verifiedFrom = state->unpinned.size();
             try {
                 if (waiter != nullptr) progressed = waiter(address, bytes);
                 else std::this_thread::yield();
