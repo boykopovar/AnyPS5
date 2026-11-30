@@ -6855,8 +6855,18 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
             return words.value_or(PipelineVariantTrace::DefaultMinimumWords);
         }();
         static PipelineVariantTrace trace;
+        static const bool boots = [] {
+            const char* path = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS_FILE");
+            if (path == nullptr || *path == '\0') return false;
+            std::fprintf(stderr, "[specialization-variant] %s\n", trace.OpenBootFile(path).c_str());
+            return true;
+        }();
         const auto& kept = *shader.specializationTrace;
-        if (const auto line = trace.Next(programAddress, {shader.variantId, shader.spirv.size(), kept.constants, kept.unfoldedWords, kept.images}, minimumWords); !line.empty()) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
+        const PipelineVariantTrace::Module traced{shader.variantId, shader.spirv.size(), kept.constants, kept.unfoldedWords, kept.images, shader.spirv.ContentHash()};
+        if (const auto line = trace.Next(programAddress, traced, minimumWords); !line.empty()) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
+        if (boots) {
+            for (const auto& line : trace.NextBoot(programAddress, traced, minimumWords)) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
+        }
     }
     if (Graphics::PipelineBuildStartLogging()) Graphics::LogComputePipelineBuildStart(shader);
     CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, objects->layout, pipelineFlags, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization);

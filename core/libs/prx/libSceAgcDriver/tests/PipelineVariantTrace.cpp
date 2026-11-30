@@ -1,9 +1,13 @@
 #include "prx/libSceAgcDriver/Execution/include/PipelineVariantTrace.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -209,6 +213,152 @@ void CheckImageCap() {
     Require(Count(exact, "; image[") == 16u && !exact.ends_with("; ..."), "16 changed images were not all described: " + exact);
 }
 
+std::filesystem::path BootFilePath(const std::string& name) {
+    return std::filesystem::temp_directory_path() / ("aps5-pipeline-variant-trace-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + name + ".txt");
+}
+
+class TemporaryFile {
+public:
+    explicit TemporaryFile(std::filesystem::path file) : path(std::move(file)) {}
+    TemporaryFile(const TemporaryFile&) = delete;
+    TemporaryFile& operator=(const TemporaryFile&) = delete;
+    ~TemporaryFile() {
+        std::error_code error;
+        std::filesystem::remove(path, error);
+    }
+
+    const std::filesystem::path path;
+};
+
+void WriteFile(const std::filesystem::path& path, const std::string& content) {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output << content;
+    Require(output.good(), "cannot write " + path.string());
+}
+
+std::string ReadFile(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+std::string Only(const std::vector<std::string>& lines, const std::string& what) {
+    Require(lines.size() == 1u, what + " printed " + std::to_string(lines.size()) + " lines, expected 1");
+    return lines.front();
+}
+
+void CheckBootFile() {
+    const TemporaryFile file(BootFilePath("boots"));
+    const auto& path = file.path;
+    const auto name = "the boot file " + path.string();
+    const std::uint64_t sampled = 0x5000a000u;
+    const std::uint64_t same = 0x2000u;
+    const auto sampledConstants = [](std::uint32_t w, std::uint32_t mode = 0x18u) { return Constants{{Mode(2u, 4u), w}, {Mode(2u), mode}, {Mode(2u, 1u), 4u}, {Mode(2u, 2u), 5u}, {Mode(2u, 3u), 6u}, {S::BufferBase + 1u, 0x14204u}}; };
+    const Images images{{2u, 26u, "uint 2d conversion=43", 3u, 41u, 12345u}};
+    const Constants other{{S::BufferBase + 4u * S::BufferWords + 1u, 0x5204u}, {S::StorePages, 7u}};
+    const ShaderRecompiler::SpirvContentHash seven{0x7au, 0x7bu};
+    const ShaderRecompiler::SpirvContentHash one{0x1au, 0x1bu};
+    const ShaderRecompiler::SpirvContentHash otherSpirv{0x2au, 0x2bu};
+    {
+        Tracker first;
+        RequireLine(first.OpenBootFile(path), name + " does not exist: nothing to compare this boot with; this boot's modules are recorded in it", "a missing boot file");
+        Require(first.NextBoot(sampled, {1u, 1500000u, sampledConstants(7u), 1900000u, images, seven}).empty(), "the first boot printed a line for a program");
+        Require(first.NextBoot(same, {2u, 120000u, other, 130000u, {}, otherSpirv}).empty() && first.NextBoot(same, {2u, 120000u, other, 130000u, {}, otherSpirv}).empty(), "the first boot printed a line for a repeated module");
+        Require(first.NextBoot(0x3000u, {3u, 50u, other, 60u, {}, otherSpirv}, 100u).empty(), "a module under the size printed a line");
+    }
+    {
+        Tracker second;
+        RequireLine(second.OpenBootFile(path), name + " holds 2 modules of 2 programs from the previous boot; this boot's modules are recorded in it", "a boot file of two modules");
+        RequireLine(Only(second.NextBoot(sampled, {1u, 1500144u, sampledConstants(1u), 1900000u, images, one}), "a module whose image W selector differs from the previous boot's"),
+            "program 0x5000a000 against the previous boot: 1500144 SPIR-V words (1900000 unfolded), the nearest module of 1 in the previous boot 1500000 (1900000 unfolded, other SPIR-V); differs from the previous boot's module in 1 of 6 values: "
+            "image[2].w 0x7->0x1; image[2] mode 0x18 (uint 2d conversion=43) -> 0x18 (uint 2d conversion=43): 26 modes, 3 access sites, 41 mode bodies in 12345 unfolded words",
+            "a module whose image W selector differs from the previous boot's");
+        Require(second.NextBoot(same, {2u, 120000u, other, 130000u, {}, otherSpirv}).empty(), "a module the previous boot also built printed a line");
+        RequireLine(Only(second.NextBoot(same, {2u, 120000u, other, 130000u, {}, one}), "a module with the previous boot's values and other SPIR-V"),
+            "program 0x2000 against the previous boot: 120000 SPIR-V words (130000 unfolded), the nearest module of 1 in the previous boot 120000 (130000 unfolded, other SPIR-V); differs from the previous boot's module in 0 of 2 values:",
+            "a module with the previous boot's values and other SPIR-V");
+        Require(second.NextBoot(sampled, {1u, 1500144u, sampledConstants(1u), 1900000u, images, one}).empty(), "the same module twice in one boot printed a second line");
+        Require(second.NextBoot(0x4000u, {4u, 150000u, other, 160000u, {}, otherSpirv}).empty(), "a program the previous boot did not build printed a line");
+        Require(second.NextBoot(sampled, {1u, 1500000u, sampledConstants(7u), 1900000u, images, seven}).empty(), "the previous boot's module printed a line");
+    }
+    {
+        Tracker third;
+        RequireLine(third.OpenBootFile(path), name + " holds 5 modules of 3 programs from the previous boot; this boot's modules are recorded in it", "the second boot's file");
+        const auto line = Only(third.NextBoot(sampled, {1u, 1500000u, sampledConstants(7u, 0x2cu), 1900000u, images, seven}), "a module nearer to the second of two modules");
+        Require(line.find(", the nearest module of 2 in the previous boot 1500000 (1900000 unfolded, the same SPIR-V); differs from the previous boot's module in 1 of 6 values: image[2].mode 0x18->0x2c; image[2] mode 0x18 (uint 2d conversion=43) -> 0x2c (uint 2d conversion=43): ") != std::string::npos, "the nearest of two modules was not the one with fewer differing values: " + line);
+    }
+    const std::string header = std::string(Tracker::BootFileHeader) + "\n";
+    const std::string record = "5000a000 1500000 1900000 7a,7b 2 40a=18 40e=7 1 2,26,3,41,12345,uint+2d\n";
+    const auto openUntouched = [&](const std::string& content, const std::string& expected, const std::string& what) {
+        WriteFile(path, content);
+        Tracker tracker;
+        RequireLine(tracker.OpenBootFile(path), name + expected, what);
+        Require(tracker.NextBoot(sampled, {1u, 1500144u, sampledConstants(1u), 1900000u, images, one}).empty(), what + ": a module printed a line");
+        Require(ReadFile(path) == content, what + ": the file was changed");
+    };
+    openUntouched("not a list\n", " is not a list of specialization variants: it is left as it is, nothing is compared and this boot's modules are not recorded", "a file of another kind");
+    openUntouched(std::string(Tracker::BootFileHeader) + "\r\n" + record, " is not a list of specialization variants: it is left as it is, nothing is compared and this boot's modules are not recorded", "a list with Windows line ends");
+    WriteFile(path, header + record + "5000a000 1500000 x 7a,7b 0 0\n" + record);
+    {
+        Tracker corrupt;
+        RequireLine(corrupt.OpenBootFile(path), name + " has a record it cannot read (line 3): nothing to compare this boot with; this boot's modules are recorded in it", "a file with a bad record");
+        Require(corrupt.NextBoot(sampled, {1u, 1500144u, sampledConstants(1u), 1900000u, images, one}).empty(), "a module was compared with a file that has a bad record");
+        Require(ReadFile(path) == header + "5000a000 1500144 1900000 1a,1b 6 1=14204 40a=18 40b=4 40c=5 40d=6 40e=1 1 2,26,3,41,12345,uint+2d+conversion=43\n", "the boot after a bad record did not start the file again with its module: " + ReadFile(path));
+    }
+    WriteFile(path, "");
+    {
+        Tracker empty;
+        RequireLine(empty.OpenBootFile(path), name + " is empty: nothing to compare this boot with; this boot's modules are recorded in it", "an empty file");
+    }
+    for (const auto& [cut, what] : {std::pair{std::string("5000a000 17"), "a file whose last record was cut off"}, std::pair{record.substr(0, record.size() - 1u), "a file whose last record lost its line end"}}) {
+        WriteFile(path, header + record + cut);
+        Tracker unfinished;
+        RequireLine(unfinished.OpenBootFile(path), name + " holds 1 module of 1 program from the previous boot and an unfinished last record, which is left out; this boot's modules are recorded in it", what);
+        const auto line = Only(unfinished.NextBoot(sampled, {1u, 1500144u, Constants{{Mode(2u), 0x18u}, {Mode(2u, 4u), 1u}}, 1900000u, images, seven}), what);
+        Require(line.ends_with("(1900000 unfolded, the same SPIR-V); differs from the previous boot's module in 1 of 2 values: image[2].w 0x7->0x1; image[2] mode 0x18 (uint 2d) -> 0x18 (uint 2d conversion=43): 26 modes, 3 access sites, 41 mode bodies in 12345 unfolded words"), std::string(what) + ": a module against the written record printed: " + line);
+    }
+    const auto unwritable = std::filesystem::temp_directory_path() / ("aps5-pipeline-variant-trace-missing-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())) / "boots.txt";
+    {
+        Tracker readOnly;
+        RequireLine(readOnly.OpenBootFile(unwritable), "the boot file " + unwritable.string() + " does not exist: nothing to compare this boot with; it cannot be written, so this boot's modules are not recorded", "a boot file in a missing folder");
+        Require(readOnly.NextBoot(sampled, {1u, 1500144u, sampledConstants(1u), 1900000u, images, one}).empty(), "a module printed a line without a file");
+    }
+    std::filesystem::remove(path);
+    const auto limit = header.size() + record.size() + 10u;
+    {
+        Tracker limited;
+        static_cast<void>(limited.OpenBootFile(path, limit));
+        Require(limited.NextBoot(sampled, {1u, 1500000u, Constants{{Mode(2u), 0x18u}, {Mode(2u, 4u), 7u}}, 1900000u, Images{{2u, 26u, "uint 2d", 3u, 41u, 12345u}}, seven}).empty(), "a record under the limit printed a line");
+        Require(ReadFile(path) == header + record, "the record under the limit was not written as expected: " + ReadFile(path));
+        RequireLine(Only(limited.NextBoot(sampled, {1u, 1500144u, sampledConstants(1u), 1900000u, images, one}), "a record over the limit"), "the boot file reached its limit of " + std::to_string(limit) + " bytes: this boot's later modules are not recorded", "a record over the limit");
+        Require(limited.NextBoot(same, {2u, 120000u, other, 130000u, {}, otherSpirv}).empty(), "a record after the limit printed a line");
+    }
+    {
+        Tracker reread;
+        RequireLine(reread.OpenBootFile(path), name + " holds 1 module of 1 program from the previous boot; this boot's modules are recorded in it", "a file that reached its limit");
+        std::uint32_t lines = 0;
+        for (std::uint32_t w = 10; w < 30u; ++w) lines += static_cast<std::uint32_t>(reread.NextBoot(sampled, {1u, 1500144u, sampledConstants(w), 1900000u, images, one}).size());
+        Require(lines == Tracker::LinesPerProgram, std::to_string(lines) + " lines were printed for one program against the previous boot, expected 8");
+    }
+    const auto content = ReadFile(path);
+    Require(content.starts_with(header) && Count(content, "\n") == 21u, "the last boot did not write its header and its 20 records, one per line");
+}
+
+void CheckBootLineCap() {
+    const TemporaryFile file(BootFilePath("cap"));
+    const Constants before{{S::BufferBase, 1u}};
+    const Constants after{{S::BufferBase, 2u}};
+    {
+        Tracker first;
+        static_cast<void>(first.OpenBootFile(file.path));
+        for (std::uint64_t program = 1; program <= 1600u; ++program) Require(first.NextBoot(program, {1u, 100u, before, 200u, {}, {program, 0u}}).empty(), "the first boot printed a line");
+    }
+    Tracker second;
+    Require(second.OpenBootFile(file.path).find(" holds 1600 modules of 1600 programs ") != std::string::npos, "the first boot did not record its 1600 modules");
+    std::uint64_t printed = 0;
+    for (std::uint64_t program = 1; program <= 1600u; ++program) printed += second.NextBoot(program, {1u, 100u, after, 200u, {}, {program, 0u}}).size();
+    Require(printed == Tracker::LinesPerRun, std::to_string(printed) + " lines were printed against the previous boot in one run, expected 1500");
+}
+
 void CheckNamedValuesCap() {
     Tracker tracker;
     Constants first;
@@ -301,6 +451,8 @@ int main() {
         CheckModeNames();
         CheckImageModes();
         CheckImageCap();
+        CheckBootFile();
+        CheckBootLineCap();
         CheckNamedValuesCap();
         CheckLineCaps();
         CheckSmallModules();
