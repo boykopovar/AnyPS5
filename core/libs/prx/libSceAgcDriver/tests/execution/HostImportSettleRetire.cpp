@@ -204,7 +204,7 @@ int PartialRewatchSweep() {
 }
 
 #ifdef APS5_AGC_ALLOCATION_COUNT
-constexpr int NotReached = 3;
+constexpr int NotReached = 65;
 
 int RunColdRewatch(std::size_t failAfter) {
     std::wstring executable(32768, L'\0');
