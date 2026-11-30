@@ -59,6 +59,14 @@ std::int32_t IntegerSqrt(std::uint64_t value) {
     return static_cast<std::int32_t>(low);
 }
 
+std::int64_t CheckedMetricDifference(std::int64_t left, std::int64_t right, const char* function) {
+    if ((right > 0 && left < std::numeric_limits<std::int64_t>::min() + right) ||
+        (right < 0 && left > std::numeric_limits<std::int64_t>::max() + right)) {
+        NotImplemented_nid_no_patch(function);
+    }
+    return left - right;
+}
+
 template <typename T>
 void ReadGuestValue(T& destination, const T* source) {
     const int savedErrno = errno;
@@ -402,13 +410,18 @@ void APS5_VABI ft_synthesize_vertical_metrics_nid_postfix(FreeType::GuestGlyphMe
             height = guestMetrics.horiBearingY;
         }
     } else if (guestMetrics.horiBearingY > 0) {
-        height -= guestMetrics.horiBearingY;
+        height = CheckedMetricDifference(height, guestMetrics.horiBearingY, __func__);
     }
     if (!advance) {
+        if (height < std::numeric_limits<std::int64_t>::min() / 12 || height > std::numeric_limits<std::int64_t>::max() / 12) {
+            NotImplemented_nid_no_patch(__func__);
+        }
         advance = height * 12 / 10;
     }
-    guestMetrics.vertBearingX = guestMetrics.horiBearingX - guestMetrics.horiAdvance / 2;
-    guestMetrics.vertBearingY = (advance - height) / 2;
+    const auto bearingX = CheckedMetricDifference(guestMetrics.horiBearingX, guestMetrics.horiAdvance / 2, __func__);
+    const auto bearingY = CheckedMetricDifference(advance, height, __func__) / 2;
+    guestMetrics.vertBearingX = bearingX;
+    guestMetrics.vertBearingY = bearingY;
     guestMetrics.vertAdvance = advance;
     const int writeErrno = errno;
     GuestCopyOut_nid_no_patch(metrics, &guestMetrics, sizeof(guestMetrics));

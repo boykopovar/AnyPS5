@@ -1,11 +1,13 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeTypeOt/include/Calc.hpp"
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
@@ -197,6 +199,74 @@ void CheckHighPow2() {
     Require(ft_highpow2_nid_postfix(3) == 2 && ft_highpow2_nid_postfix(6) == 4, "ft_highpow2 clears the lower bits");
     Require(ft_highpow2_nid_postfix(0x12345678) == 0x10000000, "ft_highpow2 keeps the highest set bit");
     Require(ft_highpow2_nid_postfix(0x80000001u) == 0x80000000u && ft_highpow2_nid_postfix(0xFFFFFFFFu) == 0x80000000u, "ft_highpow2 keeps bit 31");
+}
+
+void CheckAcceptedVerticalMetrics(FreeType::GuestGlyphMetrics metrics, std::int64_t advance, std::int64_t bearingX, std::int64_t bearingY, std::int64_t verticalAdvance) {
+    auto expected = metrics;
+    expected.vertBearingX = bearingX;
+    expected.vertBearingY = bearingY;
+    expected.vertAdvance = verticalAdvance;
+    ft_synthesize_vertical_metrics_nid_postfix(&metrics, advance);
+    Require(std::memcmp(&metrics, &expected, sizeof(metrics)) == 0, "defined calculations match FreeType 2.4.12");
+}
+
+void CheckRejectedVerticalMetrics(FreeType::GuestGlyphMetrics metrics, std::int64_t advance) {
+    const auto before = metrics;
+    Require(Throws([&] { ft_synthesize_vertical_metrics_nid_postfix(&metrics, advance); }), "overflowing calculation throws");
+    Require(std::memcmp(&metrics, &before, sizeof(metrics)) == 0, "rejected calculation leaves all metrics unchanged");
+}
+
+void CheckSynthesizeVerticalMetricsBoundaries() {
+    constexpr auto Minimum = std::numeric_limits<std::int64_t>::min();
+    constexpr auto Maximum = std::numeric_limits<std::int64_t>::max();
+
+    ft_synthesize_vertical_metrics_nid_postfix(nullptr, Maximum);
+    FreeType::GuestGlyphMetrics metrics{17, Minimum, Maximum, 1, 0, 29, 31, 37};
+    CheckRejectedVerticalMetrics(metrics, 1);
+    metrics = {17, Maximum / 12 + 1, 0, 0, 0, 29, 31, 37};
+    CheckRejectedVerticalMetrics(metrics, 0);
+    metrics.height = Minimum / 12 - 1;
+    CheckRejectedVerticalMetrics(metrics, 0);
+    metrics = {17, 0, Maximum, 0, -2, 29, 31, 37};
+    CheckRejectedVerticalMetrics(metrics, 1);
+    metrics.horiBearingX = Minimum;
+    metrics.horiAdvance = 2;
+    CheckRejectedVerticalMetrics(metrics, 1);
+    metrics = {17, -1, 0, 0, 0, 29, 31, 37};
+    CheckRejectedVerticalMetrics(metrics, Maximum);
+    metrics.height = 1;
+    CheckRejectedVerticalMetrics(metrics, Minimum);
+
+    for (const auto height : {Minimum / 12, Maximum / 12}) {
+        const auto advance = height * 12 / 10;
+        CheckAcceptedVerticalMetrics({17, height, 0, 0, 0, 29, 31, 37}, 0, 0, (advance - height) / 2, advance);
+    }
+    CheckAcceptedVerticalMetrics({17, Minimum + 1, 0, 1, 0, 29, 31, 37}, Minimum, 0, 0, Minimum);
+    CheckAcceptedVerticalMetrics({17, Maximum, Maximum, 0, 0, 29, 31, 37}, Maximum, Maximum, 0, Maximum);
+    CheckAcceptedVerticalMetrics({17, Minimum, Minimum, 0, 0, 29, 31, 37}, Minimum, Minimum, 0, Minimum);
+    CheckAcceptedVerticalMetrics({17, 0, Maximum - 1, 0, -2, 29, 31, 37}, 1, Maximum, 0, 1);
+    CheckAcceptedVerticalMetrics({17, 0, Minimum + 1, 0, 2, 29, 31, 37}, 1, Minimum, 0, 1);
+
+    struct Case {
+        FreeType::GuestGlyphMetrics metrics;
+        std::int64_t advance;
+        std::int64_t bearingX;
+        std::int64_t bearingY;
+        std::int64_t verticalAdvance;
+    };
+    const std::array<Case, 8> cases{{
+        {{17, 100, 13, 20, 40, 29, 31, 37}, 0, -7, 8, 96},
+        {{17, 100, 13, 20, 40, 29, 31, 37}, 200, -7, 60, 200},
+        {{17, 100, 13, -20, 40, 29, 31, 37}, 0, -7, 10, 120},
+        {{17, -100, 13, -20, 40, 29, 31, 37}, 0, -7, -2, -24},
+        {{17, 5, -7, 0, -5, 29, 31, 37}, 0, -5, 0, 6},
+        {{17, -5, -7, 0, -5, 29, 31, 37}, 0, -5, 0, -6},
+        {{17, 5, 13, 8, 40, 29, 31, 37}, 0, -7, 0, -3},
+        {{17, 4, 13, 0, 40, 29, 31, 37}, 1, -7, -1, 1},
+    }};
+    for (const auto& sample : cases) {
+        CheckAcceptedVerticalMetrics(sample.metrics, sample.advance, sample.bearingX, sample.bearingY, sample.verticalAdvance);
+    }
 }
 
 void CheckSynthesizeVerticalMetrics() {
@@ -411,6 +481,7 @@ int main() {
     CheckSqrt32();
     CheckHighPow2();
     CheckSynthesizeVerticalMetrics();
+    CheckSynthesizeVerticalMetricsBoundaries();
     CheckServiceListLookup();
     CheckExportGuestPointers();
 
