@@ -431,6 +431,13 @@ int main() {
         auto narrowTotal = target;
         narrowTotal.tessellation->maxControlTotalOutputComponents = 15u;
         ExpectRefusal(narrowTotal, ShaderStage::TessellationControl, GcnHullOnChipPassthrough, "the pass-through hull shader's control points exceed the device limits (4 input and 4 output components per control point", hullUsers, PassthroughConstants);
+        auto narrowLocations = target;
+        narrowLocations.tessellation->maxControlPerVertexOutputComponents = 4u;
+        ExpectRefusal(narrowLocations, ShaderStage::TessellationControl, GcnHullOnChipPassthrough, "the pass-through hull shader's outputs need 2 locations, 1 allowed", hullUsers, PassthroughConstants);
+        const auto outputHullUsers = HullUserData(OutputConstants);
+        auto narrowOnChip = target;
+        narrowOnChip.tessellation->maxControlPerVertexOutputComponents = 0u;
+        ExpectRefusal(narrowOnChip, ShaderStage::TessellationControl, GcnHullOnChipOutputs, "the on-chip hull shader's outputs exceed the device limits", outputHullUsers, OutputConstants);
         ShaderRecompiler::SetGcnGuestShaders(false);
         device.reset();
         std::puts("GCN tessellation tests passed");
