@@ -1630,6 +1630,17 @@ void CommandState::Invalidate() noexcept {
     dynamicSlots = 0;
     pipeline = VK_NULL_HANDLE;
     pipelineKnown = false;
+    boundLayouts = {};
+    boundSets = {};
+}
+
+void CommandState::BindDescriptorSet(const Context& context, VkPipelineBindPoint bindPoint, VkPipelineLayout layout, std::uint32_t firstSet, VkDescriptorSet set) {
+    if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS && firstSet < boundSets.size()) {
+        if (boundLayouts[firstSet] == layout && boundSets[firstSet] == set) return;
+        boundLayouts[firstSet] = layout;
+        boundSets[firstSet] = set;
+    }
+    context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, bindPoint, layout, firstSet, 1, &set, 0, nullptr);
 }
 
 template<typename TValue, typename TEqual, typename TEmit>
@@ -2124,6 +2135,7 @@ Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, 
         const auto commands = Commands();
         open->passHazards.Clear();
         open->passHazards.BeginPass();
+        open->graphicsState.InvalidateDescriptors();
         return {commands, false, true, reason};
     }
     const auto hazard = open->passHazards.Check(access, pass.key == key);
@@ -2138,6 +2150,7 @@ Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, 
     const auto commands = Commands();
     if (!elide) open->passHazards.Clear();
     open->passHazards.BeginPass();
+    open->graphicsState.InvalidateDescriptors();
     return {commands, false, !elide, reason};
 }
 

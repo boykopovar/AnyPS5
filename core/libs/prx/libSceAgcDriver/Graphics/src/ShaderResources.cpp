@@ -8086,6 +8086,21 @@ void ShaderResources::BindDrawUse(VkCommandBuffer commands, VkPipelineLayout lay
     if (fragmentSet != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &fragmentSet, 0, nullptr);
 }
 
+void ShaderResources::BindDrawUse(CommandState& state, VkPipelineLayout layout, const DrawUse* use) const {
+    if (use == nullptr || use->bindings == nullptr) {
+        requireGuestBuffers();
+        prepareFaultSlot();
+        if (_set != VK_NULL_HANDLE) state.BindDescriptorSet(context, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, _set);
+        if (fragment.set != VK_NULL_HANDLE) state.BindDescriptorSet(context, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, fragment.set);
+        return;
+    }
+    requireGuestBuffers();
+    const auto set = use->bindings->allocation.set;
+    const auto fragmentSet = use->bindings->fragmentAllocation.set;
+    if (set != VK_NULL_HANDLE) state.BindDescriptorSet(context, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, set);
+    if (fragmentSet != VK_NULL_HANDLE) state.BindDescriptorSet(context, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, fragmentSet);
+}
+
 void ShaderResources::prepareFaultSlot() const {
     if (bda == nullptr) return;
     const auto* recorder = Recorder::Active();
