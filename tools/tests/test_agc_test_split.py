@@ -160,6 +160,10 @@ class ArgumentTests(unittest.TestCase):
         self.assertEqual(arguments, ["A", "x"])
         self.assertEqual(end, len(text) - 1)
 
+    def test_commands_skip_the_lines_of_a_multiline_bracket_comment(self):
+        found = agc_test_split.commands("#[[ disabled\nadd_test(NAME ghost COMMAND x)\n#]]\nadd_test(NAME real COMMAND y)\n")
+        self.assertEqual([command.arguments for command in found], [["NAME", "real", "COMMAND", "y"]])
+
     def test_unterminated_quoted_and_bracket_arguments_are_split_errors(self):
         for text in ('set(A "unfinished', 'set(A [=[unfinished', 'set(A #[=[unfinished'):
             with self.subTest(text=text), self.assertRaisesRegex(agc_test_split.SplitError, "line 1: unterminated"):
