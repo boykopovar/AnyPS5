@@ -542,16 +542,30 @@ std::chrono::steady_clock::time_point GuestAllocationsPinDeadline_nid_postfix() 
 }
 
 void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* pointer, std::size_t bytes) {
-    GuestAllocationsRequireUnpinnedBy_nid_postfix(mutation, pointer, bytes, GuestAllocationsPinDeadline_nid_postfix());
-}
-
-bool GuestAllocationsRequireUnpinnedBy_nid_postfix(void* mutation, const void* pointer, std::size_t bytes, std::chrono::steady_clock::time_point deadline) {
     const std::pair<std::uintptr_t, std::size_t> span{reinterpret_cast<std::uintptr_t>(pointer), bytes};
-    return GuestAllocationsRequireUnpinnedSpans_nid_postfix(mutation, &span, 1, deadline);
+    const auto deadline = GuestAllocationsPinDeadline_nid_postfix();
+    while (GuestAllocationsRequireUnpinnedSpans_nid_postfix(mutation, &span, 1, deadline)) {
+    }
 }
 
-bool GuestAllocationsRequireUnpinnedSpans_nid_postfix(void* mutation, const std::pair<std::uintptr_t, std::size_t>* spans, std::size_t count, std::chrono::steady_clock::time_point deadline) {
-    for (std::size_t index = 0; index < count; ++index) require(spans[index].second <= std::numeric_limits<std::uint64_t>::max() - spans[index].first, "guest allocation range overflow");
+bool GuestAllocationsRequireUnpinnedSpans_nid_postfix(void* mutation, const std::pair<std::uintptr_t, std::size_t>* requested, std::size_t requestedCount, std::chrono::steady_clock::time_point deadline) {
+    std::vector<std::pair<std::uintptr_t, std::size_t>> spans(requested, requested + requestedCount);
+    for (const auto& [address, bytes] : spans) require(bytes <= std::numeric_limits<std::uint64_t>::max() - address, "guest allocation range overflow");
+    std::sort(spans.begin(), spans.end());
+    std::size_t count = 0;
+    for (std::size_t index = 0; index < spans.size(); ++index) {
+        const auto [address, bytes] = spans[index];
+        if (count != 0) {
+            auto& last = spans[count - 1];
+            const auto lastEnd = last.first + last.second;
+            if (address < lastEnd || (address == lastEnd && bytes != 0)) {
+                last.second = std::max(lastEnd, address + bytes) - last.first;
+                continue;
+            }
+        }
+        spans[count++] = {address, bytes};
+    }
+    spans.resize(count);
     auto& ranges = registry().ranges;
     // GPU work leases allocations (a lease copies the shared_ptr) until the work completed, so wait
     // for it rather than failing the guest. The wait releases the registry lock: the driver's waiter
@@ -564,17 +578,17 @@ bool GuestAllocationsRequireUnpinnedSpans_nid_postfix(void* mutation, const std:
         if (state == nullptr || !state->lock.owns_lock() || bytes == 0) return false;
         return std::any_of(state->unpinned.begin() + static_cast<std::ptrdiff_t>(state->verifiedFrom), state->unpinned.end(), [&](const auto& clean) { return clean.first <= address && address + bytes <= clean.first + clean.second; });
     };
-    if (std::all_of(spans, spans + count, [&](const auto& span) { return verified(span.first, span.second); })) return false;
+    if (std::all_of(spans.begin(), spans.end(), [&](const auto& span) { return verified(span.first, span.second); })) return false;
     const auto pinnedSpan = [&]() -> const std::pair<std::uintptr_t, std::size_t>* {
-        for (std::size_t index = 0; index < count; ++index) {
-            const auto [address, bytes] = spans[index];
+        for (const auto& span : spans) {
+            const auto [address, bytes] = span;
             const auto end = address + bytes;
             auto it = ranges.upper_bound(address);
             if (it != ranges.begin()) --it;
             for (; it != ranges.end(); ++it) {
                 const auto& [base, range] = *it;
                 if (base >= end && base != address) break;
-                if (((address < base + range->bytes && base < end) || base == address) && range.use_count() != 1) return &spans[index];
+                if (((address < base + range->bytes && base < end) || base == address) && range.use_count() != 1) return &span;
             }
         }
         return nullptr;
@@ -586,8 +600,8 @@ bool GuestAllocationsRequireUnpinnedSpans_nid_postfix(void* mutation, const std:
         if (!marked) return;
         if (!state->lock.owns_lock()) state->lock.lock();
         auto& retiring = registry().retiring;
-        for (std::size_t index = 0; index < count; ++index) retiring.erase(std::find(retiring.begin(), retiring.end(), std::pair<std::uintptr_t, std::uintptr_t>{spans[index].first, spans[index].first + spans[index].second}));
-        retiringRanges.fetch_sub(count, std::memory_order_release);
+        for (const auto& [address, bytes] : spans) retiring.erase(std::find(retiring.begin(), retiring.end(), std::pair<std::uintptr_t, std::uintptr_t>{address, address + bytes}));
+        retiringRanges.fetch_sub(spans.size(), std::memory_order_release);
         registry().readableLease.reset();
         registry().allLease.reset();
         marked = false;
@@ -602,17 +616,20 @@ bool GuestAllocationsRequireUnpinnedSpans_nid_postfix(void* mutation, const std:
         const auto* pinned = pinnedSpan();
         if (pinned == nullptr) {
             unmark();
+            if (waited) return true;
             if (state != nullptr) {
-                for (std::size_t index = 0; index < count; ++index) {
-                    if (spans[index].second != 0) state->unpinned.push_back(spans[index]);
+                for (const auto& span : spans) {
+                    if (span.second != 0) state->unpinned.push_back(span);
                 }
             }
-            return waited;
+            return false;
         }
         waited = true;
         if (!marked && state != nullptr && state->lock.owns_lock()) {
-            for (std::size_t index = 0; index < count; ++index) registry().retiring.emplace_back(spans[index].first, spans[index].first + spans[index].second);
-            retiringRanges.fetch_add(count, std::memory_order_release);
+            auto& retiring = registry().retiring;
+            retiring.reserve(retiring.size() + spans.size());
+            for (const auto& [address, bytes] : spans) retiring.emplace_back(address, address + bytes);
+            retiringRanges.fetch_add(spans.size(), std::memory_order_release);
             marked = true;
         }
         const auto [address, bytes] = *pinned;

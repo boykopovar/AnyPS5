@@ -69,7 +69,6 @@ void GuestAllocationsAdd_nid_postfix(void* mutation, void* pointer, std::size_t 
 void GuestAllocationsAddGpu_nid_no_patch(void* mutation, void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable);
 void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* pointer, std::size_t bytes);
 std::chrono::steady_clock::time_point GuestAllocationsPinDeadline_nid_postfix();
-bool GuestAllocationsRequireUnpinnedBy_nid_postfix(void* mutation, const void* pointer, std::size_t bytes, std::chrono::steady_clock::time_point deadline);
 bool GuestAllocationsRequireUnpinnedSpans_nid_postfix(void* mutation, const std::pair<std::uintptr_t, std::size_t>* spans, std::size_t count, std::chrono::steady_clock::time_point deadline);
 void GuestAllocationsRequireAvailable_nid_postfix(void* mutation, const void* pointer, std::size_t bytes);
 bool GuestAllocationsCovers_nid_postfix(void* mutation, const void* pointer, std::size_t bytes);
@@ -120,7 +119,6 @@ public:
     void Add(void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu) { GuestAllocationsAdd_nid_postfix(handle, pointer, bytes, readable, writable, gpu); }
     void Add(void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable) { GuestAllocationsAddGpu_nid_no_patch(handle, pointer, bytes, readable, writable, gpu, gpuWritable); }
     void RequireUnpinned(const void* pointer, std::size_t bytes) const { GuestAllocationsRequireUnpinned_nid_postfix(handle, pointer, bytes); }
-    bool RequireUnpinned(const void* pointer, std::size_t bytes, std::chrono::steady_clock::time_point deadline) const { return GuestAllocationsRequireUnpinnedBy_nid_postfix(handle, pointer, bytes, deadline); }
     bool RequireUnpinned(const Spans& spans, std::chrono::steady_clock::time_point deadline) const { return GuestAllocationsRequireUnpinnedSpans_nid_postfix(handle, spans.data(), spans.size(), deadline); }
     void RequireAvailable(const void* pointer, std::size_t bytes) const { GuestAllocationsRequireAvailable_nid_postfix(handle, pointer, bytes); }
     bool Covers(const void* pointer, std::size_t bytes) const { return GuestAllocationsCovers_nid_postfix(handle, pointer, bytes); }
