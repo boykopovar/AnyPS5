@@ -249,6 +249,29 @@ void ScalarReads(AgcDriver::VulkanDevice& device) {
     GuestAllocations::Mutation().Remove(Input.data());
 }
 
+void DiscardedFormattedLoad(AgcDriver::VulkanDevice& device) {
+    constexpr std::array<std::uint32_t, 8> formattedCode{0x7e0202ffu, 0x12345678u, 0x34040082u, 0xe0000000u, 0x80000100u, 0xe0701000u, 0x80010102u, 0xbf810000u};
+    std::array<std::uint32_t, 8> userData{};
+    const auto output = BufferDescriptor(Output.data(), sizeof(Output));
+    std::copy(output.begin(), output.end(), userData.begin() + 4);
+    auto request = Request(userData, device.ComputeTarget(Lanes), {});
+    request.shader.code = formattedCode;
+    request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(formattedCode.data());
+    request.useCache = false;
+    for (const std::uint32_t type : {2u, 3u}) {
+        auto input = BufferDescriptor(Input.data(), InputBytes);
+        input[3] = (type << 30u) | 0x02u;
+        std::copy(input.begin(), input.end(), userData.begin());
+        Output.fill(Fill);
+        const auto result = ShaderRecompiler::Recompile(request);
+        device.Dispatch(result, 1, 1, 1);
+        device.WaitIdle();
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            Require(Output[lane] == 0x12345678u, "a formatted load through a type-" + std::to_string(type) + " V# with a reserved selector returned " + Hex(Output[lane]) + " at lane " + std::to_string(lane) + ", expected the destination value 0x12345678");
+        }
+    }
+}
+
 void DisabledDescriptors(AgcDriver::VulkanDevice& device) {
     constexpr std::uint32_t Value = 0x12345678u;
     alignas(256) static constexpr std::array<std::uint32_t, 5> formattedStore{0x7e0202ffu, Value, 0xe0102000u, 0x80000100u, 0xbf810000u};
@@ -348,6 +371,7 @@ int main() {
         Run(*device, false, true);
         Run(*device, true, true);
         ScalarReads(*device);
+        DiscardedFormattedLoad(*device);
         DisabledDescriptors(*device);
         std::puts("buffer descriptor runtime tests passed");
         return 0;

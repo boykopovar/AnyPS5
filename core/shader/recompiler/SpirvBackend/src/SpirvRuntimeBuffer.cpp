@@ -1125,13 +1125,22 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
     const auto zero = components == 1u ? ConstantU32(state, 0u) : ConstantU32CompositeZero(state, components);
     const std::uint32_t previous = instruction.ArgumentCount() > 4u ? context.Arg(instruction, 4u) : 0u;
     const auto preserve = [&](const RuntimeDescriptor& resource, std::uint32_t value) {
-                if (previous == 0u || GcnGuestShaders()) return value;
+        if (previous == 0u || GcnGuestShaders()) return value;
         const auto discarded = Binary(state, spv::OpINotEqual, TypeBool(state), field(state, resource.word3, 30u, 2u), ConstantU32(state, 0u));
         return Select(state, type, discarded, previous, value);
     };
+    const auto formattedRead = [&](const RuntimeDescriptor& resource) {
+        return EmitValueOrDefaultIfCondition(state, resource.valid, type, zero, [&] { return formattedDispatch(context, instruction, resource, components, false, 0u); });
+    };
     return EmitValueOrDefaultIfCondition(state, context.Arg(instruction, instruction.ArgumentCount() - 1u), type, zero, [&] {
         const auto resource = descriptor(context, instruction, context.Arg(instruction, instruction.ArgumentCount() - 1u));
-        if (memory.formatted) return preserve(resource, EmitValueOrDefaultIfCondition(state, resource.valid, type, zero, [&] { return formattedDispatch(context, instruction, resource, components, false, 0u); }));
+        if (memory.formatted) {
+            if (previous != 0u && !GcnGuestShaders()) {
+                const auto discarded = Binary(state, spv::OpINotEqual, TypeBool(state), field(state, resource.word3, 30u, 2u), ConstantU32(state, 0u));
+                return EmitValueIfElse(state, discarded, type, [&] { return previous; }, [&] { return formattedRead(resource); });
+            }
+            return formattedRead(resource);
+        }
         const bool spanRead = memory.gpuDescriptor && memory.dataBits == 32u && components > 1u && !BdaByteReadsForced();
         std::array<RuntimeAddress, 4> spanAddresses{};
         if (spanRead) {
