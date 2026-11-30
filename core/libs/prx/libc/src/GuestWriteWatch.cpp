@@ -737,10 +737,11 @@ public:
             }
             return -1;
         }
+        const bool known = protectionIs(page, page + PageBytes, PROT_READ | PROT_WRITE);
         auto end = page + PageBytes;
-        while (end < limit && closed(end)) end += PageBytes;
+        while (end < limit && closed(end) && protectionIs(end, end + PageBytes, PROT_READ | PROT_WRITE) == known) end += PageBytes;
         *runEnd = std::min(end, limit);
-        return protectionIs(page, end, PROT_READ | PROT_WRITE) ? PROT_READ | PROT_WRITE : -1;
+        return known ? PROT_READ | PROT_WRITE : -1;
     }
 
 private:
