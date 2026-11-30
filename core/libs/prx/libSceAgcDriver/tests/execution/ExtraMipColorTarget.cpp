@@ -324,13 +324,17 @@ void CheckPartialMipClears(AgcDriver::VulkanDevice& device) {
         for (std::uint32_t level = 0; level < descriptor.mipCount; ++level) {
             const auto& mip = geometry.mips[level];
             Require(!mip.tail, "linear mip clear fixture unexpectedly has a packed tail");
+            const auto sibling = (level + 1u) % descriptor.mipCount;
+            const auto siblingOffset = geometry.GuestOffset(0u, geometry.mips[sibling]);
+            const std::uint32_t cpuValue = 0x87654000u + level;
+            AgcDriver::GuestMemory::Write(descriptor.baseAddress + siblingOffset, std::as_bytes(std::span(&cpuValue, 1)));
+            std::memcpy(expected.data() + 65536u + siblingOffset, &cpuValue, sizeof(cpuValue));
+            static_cast<void>(AgcDriver::GuestMemory::CollectWritesUncached(descriptor.baseAddress, static_cast<std::size_t>(geometry.guestBytes)));
             const std::uint32_t value = 0x71352000u + level;
             std::array<std::byte, 16> texel{};
             std::memcpy(texel.data(), &value, sizeof(value));
             const char* refusal = nullptr;
             Require(texture->ClearMip(texel, level, false, refusal), "a backed mip clear was refused");
-            recorder.Sync();
-            texture->WriteBack();
             recorder.Sync();
             for (std::uint32_t y = 0; y < mip.height; ++y) {
                 for (std::uint32_t x = 0; x < mip.width; ++x) {
@@ -338,6 +342,17 @@ void CheckPartialMipClears(AgcDriver::VulkanDevice& device) {
                     std::memcpy(expected.data() + offset, &value, sizeof(value));
                 }
             }
+            auto mirror = std::make_shared<Buffer>(context, block.bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            std::copy_n(block.registered, block.bytes, mirror->Bytes().begin());
+            const StorageTexture::MirrorTarget target{mirror->Handle(), reinterpret_cast<std::uintptr_t>(block.registered), 1u, 0u, mirror};
+            const std::array ranges{std::pair{descriptor.baseAddress, descriptor.baseAddress + geometry.guestBytes}};
+            Require(texture->PublishIntoMirror(target, ranges, ranges[0].first, ranges[0].second) == geometry.guestBytes, "partial mip clear mirror omitted requested bytes");
+            RecordMemoryBarrier(context, recorder.Commands(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+            recorder.Sync();
+            mirror->Invalidate();
+            Require(std::equal(expected.begin(), expected.end(), mirror->Bytes().begin()), "partial mip clear left a pre-collected CPU-written sibling stale in the image");
+            texture->WriteBack();
+            recorder.Sync();
             Require(std::equal(expected.begin(), expected.end(), block.registered), "partial mip clear changed a sibling, padding or allocation boundary");
         }
         texture.reset();
