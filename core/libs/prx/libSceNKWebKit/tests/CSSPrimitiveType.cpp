@@ -50,7 +50,7 @@ int main() {
     };
     if (!convert(5) || result.value != 240 || !convert(18) || result.value != 2.5f)
         return 3;
-    if (convert(14) || result.error.code != 12 || result.error.message)
+    if (convert(14) || result.error.code != 15 || result.error.message)
         return 4;
     length.flags = 2;
     if (convert(1) || !convert(2) || result.value != 2.5f)
@@ -84,7 +84,7 @@ int main() {
     familyName.impl = nullptr;
     stringValue.flags = 1;
     _ZNK7WebCore17CSSPrimitiveValue14getStringValueEv(&stringResult, &stringValue);
-    if (stringResult.hasValue || stringResult.error.code != 12 || stringResult.error.message || text.refCount != 2)
+    if (stringResult.hasValue || stringResult.error.code != 15 || stringResult.error.message || text.refCount != 2)
         return 10;
     stringValue.flags = 19;
     stringValue.field = nullptr;

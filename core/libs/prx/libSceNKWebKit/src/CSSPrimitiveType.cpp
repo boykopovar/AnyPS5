@@ -35,6 +35,8 @@
 
 namespace {
 
+constexpr std::uint32_t InvalidAccessError = 15;
+
 enum Unit : std::uint8_t {
     Unknown = 0, Number = 1, Percentage = 2,
     Em = 3, Ex = 4, Px = 5, Cm = 6, Mm = 7, Inch = 8, Pt = 9, Pica = 10, Deg = 11, Rad = 12,
@@ -178,7 +180,7 @@ extern "C" NKWebKit::CSSAbi::FloatResult* APS5_VABI _ZNK7WebCore17CSSPrimitiveVa
         throw std::invalid_argument("CSSPrimitiveValue::getFloatValue requires a receiver and result");
     const auto& value = *static_cast<const Primitive*>(self);
     const auto unit = static_cast<std::uint8_t>(value.flags & 127);
-    result->error = {12, nullptr};
+    result->error = {InvalidAccessError, nullptr};
     result->hasValue = false;
     if (!IsNumeric(unit) || !IsNumeric(requested))
         return result;
@@ -231,7 +233,7 @@ extern "C" NKWebKit::CSSAbi::StringResult* APS5_VABI _ZNK7WebCore17CSSPrimitiveV
             : NameForId(NKWebKit::CSSAbi::KeywordNames, primitive.keywordId, 1);
         break;
     default:
-        result->error = {12, nullptr};
+        result->error = {InvalidAccessError, nullptr};
         result->hasValue = false;
         return result;
     }
