@@ -2564,6 +2564,8 @@ std::atomic<std::int64_t> traceBarriersLeft{[] {
 }()};
 std::atomic<std::uint64_t> timingPresents{0};
 std::atomic<std::uint64_t> presentSerial{0};
+std::atomic<std::uint64_t> submissionSerial{0};
+std::atomic<std::uint64_t> submissionsAtPresent{0};
 std::atomic<std::uint64_t> settledFrames{0};
 std::atomic<std::uint64_t> settledFrameBusyNs{0};
 std::atomic<bool> batchStampsRequested{false};
@@ -2714,11 +2716,22 @@ void Recorder::NoteAccess(CommandClass which, const Access& access) {
 void Recorder::CountPresent() {
     timingPresents.fetch_add(1, std::memory_order_relaxed);
     presentSerial.fetch_add(1, std::memory_order_relaxed);
+    submissionsAtPresent.store(submissionSerial.load(std::memory_order_relaxed), std::memory_order_relaxed);
     ReferenceStorage::Shared().ReleaseIdle();
 }
 
 std::uint64_t Recorder::Presents() {
     return presentSerial.load(std::memory_order_relaxed);
+}
+
+std::uint64_t Recorder::SubmittedBatches() {
+    return submissionSerial.load(std::memory_order_relaxed);
+}
+
+std::uint64_t Recorder::BatchesSincePresent() {
+    const auto submitted = submissionSerial.load(std::memory_order_relaxed);
+    const auto atPresent = submissionsAtPresent.load(std::memory_order_relaxed);
+    return submitted > atPresent ? submitted - atPresent : 0u;
 }
 
 void Recorder::NoteFrameGpuBusy(double milliseconds) {
@@ -5062,6 +5075,7 @@ void Recorder::Submit() {
         newestSubmitted = batch->serial;
         newestSubmittedAt = batch->submittedAt;
     }
+    submissionSerial.fetch_add(1, std::memory_order_relaxed);
     if (timeline != VK_NULL_HANDLE) {
         if (!progressWatcher) {
             progressWatcher = std::make_unique<ProgressWatcher>(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"),

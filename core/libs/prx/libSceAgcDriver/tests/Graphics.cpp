@@ -807,6 +807,23 @@ void srgb8TargetTests() {
     setProxyVariable("");
 }
 
+void BorderColorTableBaseTests() {
+    auto queue = makeState();
+    const auto graphicsBase = [&] { return AgcDriver::Graphics::BorderColorTableBase(queue.context, AgcDriver::Graphics::GraphicsBorderColorBase); };
+    Require(!graphicsBase().has_value(), "a draw with no TA_BC_BASE_ADDR has a border colour table");
+    queue.context[AgcDriver::Graphics::GraphicsBorderColorBase] = 0x05059a06u;
+    Require(graphicsBase() == 0x5059a0600ull, "TA_BC_BASE_ADDR is the table address shifted right by 8");
+    queue.context[AgcDriver::Graphics::GraphicsBorderColorBase + 1u] = 0xffffff12u;
+    Require(graphicsBase() == (0x12ull << 40u | 0x5059a0600ull), "TA_BC_BASE_ADDR_HI holds address bits 40 to 47");
+    queue.ClearContext();
+    Require(!graphicsBase().has_value(), "a context clear must drop the border colour table");
+    AgcDriver::QueueState compute;
+    Require(!AgcDriver::Graphics::BorderColorTableBase(compute.userConfig, AgcDriver::Graphics::ComputeBorderColorBase).has_value(), "a dispatch with no TA_CS_BC_BASE_ADDR has a border colour table");
+    compute.userConfig[AgcDriver::Graphics::ComputeBorderColorBase] = 0x05059a04u;
+    Require(AgcDriver::Graphics::BorderColorTableBase(compute.userConfig, AgcDriver::Graphics::ComputeBorderColorBase) == 0x5059a0400ull, "TA_CS_BC_BASE_ADDR decoded incorrectly");
+    Require(!AgcDriver::Graphics::BorderColorTableBase(compute.context, AgcDriver::Graphics::GraphicsBorderColorBase).has_value(), "a dispatch must not take the graphics border colour table");
+}
+
 void hardwareScreenOffsetTests() {
     auto queue = makeState();
     queue.context[0x90] = 0x80010003;
@@ -9764,7 +9781,7 @@ void sampleLocationGridFallbackTests() {
         }
         ClearPipelineLibraries(context.device);
         Require(mock.live == 0, "sample location grid fallback tests leaked Vulkan objects");
-        Require(pipelineSampleLocations.size() == 1u && passSampleLocations.size() == (libraries ? 0u : depth ? 2u : 1u), "the pipeline, its output library or its render pass did not take its sample locations once per pipeline, output library or attachment");
+        Require(pipelineSampleLocations.size() == 1u && passSampleLocations.empty(), "the pipeline or its output library did not take its sample locations once, or the render pass begin carried sample locations");
         auto uses = pipelineSampleLocations;
         uses.insert(uses.end(), passSampleLocations.begin(), passSampleLocations.end());
         return uses;
@@ -16447,6 +16464,7 @@ int main(int argc, char** argv) {
         hdrComponentSwapTests();
         depthMaintenanceTests();
         depthExpandPassTests();
+        BorderColorTableBaseTests();
         hardwareScreenOffsetTests();
         srgb8TargetTests();
         DepthClipTests();
