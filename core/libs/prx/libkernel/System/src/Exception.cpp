@@ -1314,7 +1314,11 @@ void InstallFaultDelivery() {
     (void)installed;
 }
 
-void RebindFaultDelivery(int hostSignal) {
+void RebindFaultDelivery(int hostSignal, void (*superseded)(int)) {
+    for (std::size_t i = 0; i < FaultSignals.size(); ++i) {
+        auto& previous = previousFaultActions[i];
+        if (FaultSignals[i] == hostSignal && (previous.sa_flags & SA_SIGINFO) == 0 && previous.sa_handler == superseded) previous.sa_handler = SIG_DFL;
+    }
     struct sigaction current{};
     if (sigaction(hostSignal, nullptr, &current) != 0)
         throw std::system_error(errno, std::generic_category(), "sigaction: cannot read the host fault handler");
@@ -1475,14 +1479,15 @@ asm(".text\n"
     "    jmp *%r8\n");
 #endif
 
-void InstallSiginfoFaultDelivery(int guest) {
+void InstallSiginfoFaultDelivery(int guest, void (*dispatcher)(int)) {
 #if defined(_WIN32) || defined(__linux__)
     InstallFaultDelivery();
 #endif
 #ifdef __linux__
-    if (guest == SignalFloatingPoint) RebindFaultDelivery(SIGFPE);
+    if (guest == SignalFloatingPoint) RebindFaultDelivery(SIGFPE, dispatcher);
 #else
     static_cast<void>(guest);
+    static_cast<void>(dispatcher);
 #endif
 }
 

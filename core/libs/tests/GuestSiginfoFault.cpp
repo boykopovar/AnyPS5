@@ -13,6 +13,14 @@
 #else
 #include <sys/mman.h>
 #endif
+#ifdef __linux__
+#include <chrono>
+#include <csignal>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#endif
 
 extern "C" {
 std::uint64_t APS5_VABI SiginfoTestRead(std::uintptr_t address);
@@ -273,7 +281,65 @@ static void TestIntegerDivide() {
     Require(sigaction_nid_postfix(GuestSigfpe, &reset, nullptr) == 0);
 }
 
+#ifdef __linux__
+static constexpr int ChildTimeoutSeconds = 10;
+static constexpr std::uint16_t X87InvalidMask = 0x1;
+static constexpr std::uint32_t MxcsrFlags = 0x3f;
+static constexpr std::uint32_t MxcsrInvalidMask = 0x80;
+
+static void RaiseX87Fault() {
+    std::uint16_t control = 0;
+    asm volatile("fnstcw %0" : "=m"(control));
+    control = static_cast<std::uint16_t>(control & ~X87InvalidMask);
+    asm volatile("fnclex\n\tfldcw %0\n\tfldz\n\tfldz\n\tfdivp\n\tfwait" : : "m"(control));
+}
+
+static void RaiseSimdFault() {
+    std::uint32_t mxcsr = 0;
+    asm volatile("stmxcsr %0" : "=m"(mxcsr));
+    mxcsr &= ~(MxcsrFlags | MxcsrInvalidMask);
+    asm volatile("ldmxcsr %0\n\txorpd %%xmm0, %%xmm0\n\tdivsd %%xmm0, %%xmm0" : : "m"(mxcsr) : "xmm0");
+}
+
+static void RequireDefaultFloatingPointTermination(bool segvFirst, void (*raise)()) {
+    const pid_t child = fork();
+    Require(child >= 0);
+    if (child == 0) {
+        struct rlimit limit{};
+        setrlimit(RLIMIT_CORE, &limit);
+        GuestSigaction plain{};
+        plain.handler = reinterpret_cast<std::uintptr_t>(&PlainFpeHandler);
+        Require(sigaction_nid_postfix(GuestSigfpe, &plain, nullptr) == 0);
+        if (segvFirst) Install(GuestSigsegv, reinterpret_cast<std::uintptr_t>(&SiginfoHandler));
+        Install(GuestSigfpe, reinterpret_cast<std::uintptr_t>(&FpeHandler));
+        TestDivide(1, 0);
+        raise();
+        _exit(0);
+    }
+    int status = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(ChildTimeoutSeconds);
+    pid_t waited = 0;
+    while ((waited = waitpid(child, &status, WNOHANG)) == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (waited == 0) {
+        kill(child, SIGKILL);
+        waitpid(child, &status, 0);
+    }
+    Require(waited == child);
+    Require(WIFSIGNALED(status) && WTERMSIG(status) == SIGFPE);
+}
+
+static void TestFloatingPointFaultsTerminate() {
+    for (const bool segvFirst : {true, false}) {
+        RequireDefaultFloatingPointTermination(segvFirst, RaiseX87Fault);
+        RequireDefaultFloatingPointTermination(segvFirst, RaiseSimdFault);
+    }
+}
+#endif
+
 int main() {
+#ifdef __linux__
+    TestFloatingPointFaultsTerminate();
+#endif
     Install(GuestSigsegv, reinterpret_cast<std::uintptr_t>(&SiginfoHandler));
     TestUnmappedRead();
     TestWriteToReadOnly();
