@@ -41,6 +41,7 @@ alignas(4) std::atomic<std::uint32_t> evictListedReadHold{0};
 alignas(4) std::atomic<std::uint32_t> evictClearReadHold{0};
 alignas(4) std::atomic<std::uint32_t> failedStoreHold{0};
 alignas(4) std::atomic<std::uint32_t> failedEvictionHold{0};
+alignas(4) std::atomic<std::uint32_t> failedPairHold{0};
 
 alignas(256) constexpr std::array<std::uint32_t, 8> StoreRowZeroCode{
     0x7e040300, 0x7e060280, 0x7e0202ff, Stored, 0xf0200108, 0x00020102, 0xbf810000, 0xbf810000,
@@ -370,7 +371,7 @@ void FinderSeesImageBehindBlockedFlush() {
     flusher.join();
     AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
     Require(blocked, "the flushing thread never blocked on the GPU mutex");
-    Require(found, "an image a flush had selected but not yet stored was invisible to a lookup made under the GPU mutex");
+    Require(found, "a flush waiting for the GPU mutex took the image out of the pending list before it held the mutex");
     Require(stored.load(std::memory_order_acquire) && !Pending(begin, end), "the flush behind the GPU mutex did not store the image");
 }
 
@@ -598,6 +599,33 @@ void FailedStoreKeepsResultsPending(bool eviction, std::atomic<std::uint32_t>& l
     Require(Contains(begin, end), "the results of the image whose store failed never reached guest memory");
 }
 
+void FailedStoreOfTwoKeepsBothPending() {
+    Surface first(256, 256);
+    Surface second(256, 256);
+    Registered registered({&first, &second});
+    std::vector<std::uint32_t> words;
+    AppendStore(words, first, StoreRowZeroCode);
+    AppendStore(words, second, StoreRowZeroCode);
+    QueueHold hold(failedPairHold);
+    SubmitAndWaitHeld(words, hold);
+    const auto pending = [](const Surface& surface) { return Pending(surface.Address(), surface.Address() + surface.bytes); };
+    Require(pending(first) && pending(second), "the two images have no pending results");
+    const auto begin = std::min(first.Address(), second.Address());
+    const auto end = std::max(first.Address() + first.bytes, second.Address() + second.bytes);
+    bool failed = false;
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(&FailAllocation);
+    try {
+        static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "idle yield fixture"));
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(nullptr);
+    Require(failed, "the injected allocation failure never reached the store of the two images");
+    Require(pending(first) && pending(second), "a store that failed after taking two images dropped the pending results of one of them");
+    Require(AgcDriver::Graphics::StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "idle yield fixture") && !pending(first) && !pending(second), "the two images whose store failed were not stored by the next flush");
+    Require(Contains(first.Address(), first.Address() + first.bytes) && Contains(second.Address(), second.Address() + second.bytes), "the results of the two images whose store failed never reached guest memory");
+}
+
 void CountsMutexWaiters() {
     auto& mutex = AgcDriver::GuestMemory::GpuMutex();
     Require(mutex.Waiters() == 0, "the GPU mutex reported a waiter while nobody was blocked on it");
@@ -645,6 +673,7 @@ int main() {
         ReadDuringEvictionStoreSeesResults(true, evictClearReadHold);
         FailedStoreKeepsResultsPending(false, failedStoreHold);
         FailedStoreKeepsResultsPending(true, failedEvictionHold);
+        FailedStoreOfTwoKeepsBothPending();
         AgcDriverShutdown_nid_postfix();
         std::puts("idle store yields tests passed");
         return 0;
