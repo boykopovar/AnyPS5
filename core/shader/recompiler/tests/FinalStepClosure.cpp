@@ -34,6 +34,11 @@ OpFunctionEnd
         }
         const auto first = ShaderRecompiler::ValidateAndOptimizeSpirv(words, 0x00401000u, 0x00010300u);
         const auto second = ShaderRecompiler::ValidateAndOptimizeSpirv(words, 0x00401000u, 0x00010300u);
+        const auto finished = ShaderRecompiler::FinishSpecializedSpirv(words, 0x00401000u, 0x00010300u, false, true);
+        if (finished.empty() || finished != ShaderRecompiler::FinishSpecializedSpirv(words, 0x00401000u, 0x00010300u, false, true)) {
+            std::fprintf(stderr, "the specialized module finish linked from the final step's sources alone is not deterministic\n");
+            return EXIT_FAILURE;
+        }
         if (first.empty() || first != second || first == words) {
             std::fprintf(stderr, "the final step linked from its own sources alone is not a deterministic optimisation (%zu words in, %zu and %zu out)\n", words.size(), first.size(), second.size());
             return EXIT_FAILURE;

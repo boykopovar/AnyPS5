@@ -1571,6 +1571,9 @@ LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byt
     return unwrapEntry(file, key, fixed, payload);
 }
 
+std::vector<std::byte> encodeFixedPart(const SpirvContentHash& input, std::span<const std::uint32_t> words);
+bool decodeFixedPart(std::span<const std::byte> fixed, SpirvContentHash& input, std::vector<std::uint32_t>& words, bool checkSeal);
+
 LoadStatus missWhenStale(LoadStatus status) {
     return status == LoadStatus::Stale ? LoadStatus::KeyMismatch : status;
 }
@@ -1579,6 +1582,27 @@ std::uint64_t finalStepSeal(const SpirvContentHash& input, const SpirvContentHas
     const std::array<std::uint32_t, 8> words{static_cast<std::uint32_t>(input.low), static_cast<std::uint32_t>(input.low >> 32u), static_cast<std::uint32_t>(input.high), static_cast<std::uint32_t>(input.high >> 32u),
                                              static_cast<std::uint32_t>(output.low), static_cast<std::uint32_t>(output.low >> 32u), static_cast<std::uint32_t>(output.high), static_cast<std::uint32_t>(output.high >> 32u)};
     return HashSpirvWords(words, 0x5eed5ea100000001ull);
+}
+
+std::vector<std::byte> encodeFixedPart(const SpirvContentHash& input, std::span<const std::uint32_t> words) {
+    std::vector<std::byte> fixed;
+    fixed.reserve(words.size() * sizeof(std::uint32_t) + 32);
+    Writer writer(fixed);
+    writer.Value(input.low);
+    writer.Value(input.high);
+    writer.Value(finalStepSeal(input, {HashSpirvWords(words, 0x5eed5a1d00000001ull), HashSpirvWords(words, 0x5eed5a1d00000002ull)}));
+    writer.Values(words);
+    return fixed;
+}
+
+bool decodeFixedPart(std::span<const std::byte> fixed, SpirvContentHash& input, std::vector<std::uint32_t>& words, bool checkSeal) {
+    Reader reader(fixed);
+    reader.Value(input.low);
+    reader.Value(input.high);
+    const auto seal = reader.Get<std::uint64_t>();
+    reader.Values(words);
+    if (!reader.Done()) return false;
+    return !checkSeal || seal == finalStepSeal(input, {HashSpirvWords(words, 0x5eed5a1d00000001ull), HashSpirvWords(words, 0x5eed5a1d00000002ull)});
 }
 
 std::atomic<unsigned> runningWriters{0};
@@ -1638,20 +1662,23 @@ public:
         enqueue({std::move(key), nullptr, std::move(plan)});
     }
 
-    bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words) {
-        return LoadStatus::Loaded == load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void>) {
+    LoadStatus FindSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, SpirvContentHash& input) {
+        return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void>) {
+            std::span<const std::byte> fixed;
             std::span<const std::byte> payload;
-            const auto status = unwrapEntry(file, key, payload);
-            if (status != LoadStatus::Loaded) return missWhenStale(status);
-            if (payload.size() < 5u * sizeof(std::uint32_t) || payload.size() % sizeof(std::uint32_t) != 0) return LoadStatus::Rejected;
-            words.resize(payload.size() / sizeof(std::uint32_t));
-            std::memcpy(words.data(), payload.data(), payload.size());
-            return LoadStatus::Loaded;
+            const auto status = unwrapEntry(file, key, fixed, payload);
+            if (status != LoadStatus::Loaded && status != LoadStatus::Stale) return status;
+            if (!payload.empty() || !decodeFixedPart(fixed, input, words, status == LoadStatus::Stale) || words.size() < 5u) return LoadStatus::Rejected;
+            return status;
         }, specializedHits, specializedMisses, specializedLoadFailures);
     }
 
-    void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words) {
-        enqueue({std::move(key), nullptr, nullptr, std::move(words)});
+    void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words, SpirvContentHash input) {
+        enqueue({std::move(key), nullptr, nullptr, std::move(words), input});
+    }
+
+    void NoteSpecializedFrontEndChange(bool reused) {
+        (reused ? specializedReused : specializedRebuilt).fetch_add(1, std::memory_order_relaxed);
     }
 
     std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, const CompiledVariant& variant) {
@@ -1721,6 +1748,8 @@ public:
         counters.frontRebuilt = frontRebuilt.load(std::memory_order_relaxed);
         counters.reuseChecks = reuseChecks.load(std::memory_order_relaxed);
         counters.reuseMismatches = reuseMismatches.load(std::memory_order_relaxed);
+        counters.specializedReused = specializedReused.load(std::memory_order_relaxed);
+        counters.specializedRebuilt = specializedRebuilt.load(std::memory_order_relaxed);
         return counters;
     }
 
@@ -1769,6 +1798,7 @@ private:
         std::shared_ptr<const CompiledVariant> variant;
         std::shared_ptr<const IrResourcePlan> plan;
         std::vector<std::uint32_t> words;
+        SpirvContentHash input;
     };
 
     bool loadPrebuilt(std::span<const std::byte> key, CompiledVariant& variant) {
@@ -1903,7 +1933,7 @@ private:
     }
 
     void write(const Job& job) {
-        const auto file = job.plan != nullptr ? EncodePlanEntry(job.key, *job.plan) : !job.words.empty() ? wrapEntry(job.key, std::as_bytes(std::span(job.words))) : EncodeEntry(job.key, *job.variant);
+        const auto file = job.plan != nullptr ? EncodePlanEntry(job.key, *job.plan) : !job.words.empty() ? wrapEntry(job.key, encodeFixedPart(job.input, job.words), {}) : EncodeEntry(job.key, *job.variant);
         if (!file.empty() && WriteFileAtomically(directory / EntryName(job.key), file)) {
             (job.plan != nullptr ? planWrites : !job.words.empty() ? specializedWrites : writes).fetch_add(1, std::memory_order_relaxed);
             bytesWritten.fetch_add(file.size(), std::memory_order_relaxed);
@@ -1995,18 +2025,18 @@ private:
         const auto totals = Totals();
         const auto loadNs = loadNanoseconds.load(std::memory_order_relaxed);
         const auto delta = [](std::uint64_t after, std::uint64_t before) { return static_cast<unsigned long long>(after - before); };
-        const auto baseChanged = totals.hits != reported.hits || totals.misses != reported.misses || totals.writes != reported.writes || totals.loadFailures != reported.loadFailures || totals.writeFailures != reported.writeFailures || totals.planHits != reported.planHits || totals.planMisses != reported.planMisses || totals.planWrites != reported.planWrites || totals.planLoadFailures != reported.planLoadFailures || totals.specializedHits != reported.specializedHits || totals.specializedMisses != reported.specializedMisses || totals.specializedWrites != reported.specializedWrites || totals.specializedLoadFailures != reported.specializedLoadFailures || totals.frontReused != reported.frontReused || totals.frontRebuilt != reported.frontRebuilt || totals.reuseChecks != reported.reuseChecks || totals.reuseMismatches != reported.reuseMismatches;
+        const auto baseChanged = totals.hits != reported.hits || totals.misses != reported.misses || totals.writes != reported.writes || totals.loadFailures != reported.loadFailures || totals.writeFailures != reported.writeFailures || totals.planHits != reported.planHits || totals.planMisses != reported.planMisses || totals.planWrites != reported.planWrites || totals.planLoadFailures != reported.planLoadFailures || totals.specializedHits != reported.specializedHits || totals.specializedMisses != reported.specializedMisses || totals.specializedWrites != reported.specializedWrites || totals.specializedLoadFailures != reported.specializedLoadFailures || totals.frontReused != reported.frontReused || totals.frontRebuilt != reported.frontRebuilt || totals.reuseChecks != reported.reuseChecks || totals.reuseMismatches != reported.reuseMismatches || totals.specializedReused != reported.specializedReused || totals.specializedRebuilt != reported.specializedRebuilt;
         const auto prebuiltChanged = totals.prebuiltHits != reported.prebuiltHits || totals.prebuiltMisses != reported.prebuiltMisses || totals.prebuiltRejected != reported.prebuiltRejected;
         if (!baseChanged && !prebuiltChanged) return;
-        if (baseChanged) ShaderRecompiler::ProfileLine("[shader-disk-cache] (10 s): %llu hits, %llu misses, %llu writes (%.1f MiB), %llu load failures, %llu write failures; resource plans: %llu hits, %llu misses, %llu writes, %llu load failures; specialized modules: %llu hits, %llu misses, %llu writes, %llu load failures; after a front-end change: %llu reused, %llu rebuilt, %llu reuse checks, %llu reuse mismatches; %.1f MiB read in %.1f ms (totals: %llu hits, %llu misses, %llu writes; plans %llu hits, %llu misses; front end %llu reused, %llu rebuilt, %llu checked, %llu mismatched)\n",
+        if (baseChanged) ShaderRecompiler::ProfileLine("[shader-disk-cache] (10 s): %llu hits, %llu misses, %llu writes (%.1f MiB), %llu load failures, %llu write failures; resource plans: %llu hits, %llu misses, %llu writes, %llu load failures; specialized modules: %llu hits, %llu misses, %llu writes, %llu load failures; after a front-end change: %llu reused, %llu rebuilt, specialized %llu reused, %llu rebuilt, %llu reuse checks, %llu reuse mismatches; %.1f MiB read in %.1f ms (totals: %llu hits, %llu misses, %llu writes; plans %llu hits, %llu misses; front end %llu reused, %llu rebuilt; specialized %llu reused, %llu rebuilt; %llu checked, %llu mismatched)\n",
                      delta(totals.hits, reported.hits), delta(totals.misses, reported.misses), delta(totals.writes, reported.writes), static_cast<double>(totals.bytesWritten - reported.bytesWritten) / (1024.0 * 1024.0),
                      delta(totals.loadFailures, reported.loadFailures), delta(totals.writeFailures, reported.writeFailures),
                      delta(totals.planHits, reported.planHits), delta(totals.planMisses, reported.planMisses), delta(totals.planWrites, reported.planWrites), delta(totals.planLoadFailures, reported.planLoadFailures),
                      delta(totals.specializedHits, reported.specializedHits), delta(totals.specializedMisses, reported.specializedMisses), delta(totals.specializedWrites, reported.specializedWrites), delta(totals.specializedLoadFailures, reported.specializedLoadFailures),
-                     delta(totals.frontReused, reported.frontReused), delta(totals.frontRebuilt, reported.frontRebuilt), delta(totals.reuseChecks, reported.reuseChecks), delta(totals.reuseMismatches, reported.reuseMismatches),
+                     delta(totals.frontReused, reported.frontReused), delta(totals.frontRebuilt, reported.frontRebuilt), delta(totals.specializedReused, reported.specializedReused), delta(totals.specializedRebuilt, reported.specializedRebuilt), delta(totals.reuseChecks, reported.reuseChecks), delta(totals.reuseMismatches, reported.reuseMismatches),
                      static_cast<double>(totals.bytesRead - reported.bytesRead) / (1024.0 * 1024.0), static_cast<double>(loadNs - reportedLoadNs) / 1e6,
                      static_cast<unsigned long long>(totals.hits), static_cast<unsigned long long>(totals.misses), static_cast<unsigned long long>(totals.writes), static_cast<unsigned long long>(totals.planHits), static_cast<unsigned long long>(totals.planMisses),
-                     static_cast<unsigned long long>(totals.frontReused), static_cast<unsigned long long>(totals.frontRebuilt), static_cast<unsigned long long>(totals.reuseChecks), static_cast<unsigned long long>(totals.reuseMismatches));
+                     static_cast<unsigned long long>(totals.frontReused), static_cast<unsigned long long>(totals.frontRebuilt), static_cast<unsigned long long>(totals.specializedReused), static_cast<unsigned long long>(totals.specializedRebuilt), static_cast<unsigned long long>(totals.reuseChecks), static_cast<unsigned long long>(totals.reuseMismatches));
         if (prebuiltChanged && (!packs.empty() || !looseDirectories.empty())) ShaderRecompiler::ProfileLine("[shader-prebuilt] interval: %llu hits, %llu misses, %llu rejected; lookup %.3f ms, file read %.3f ms, decode %.3f ms; total load %.3f ms, max %.3f ms (lifetime hits %llu)\n",
                      delta(totals.prebuiltHits, reported.prebuiltHits), delta(totals.prebuiltMisses, reported.prebuiltMisses), delta(totals.prebuiltRejected, reported.prebuiltRejected),
                      (totals.lookupNanoseconds - reported.lookupNanoseconds) / 1e6, (totals.readNanoseconds - reported.readNanoseconds) / 1e6, (totals.decodeNanoseconds - reported.decodeNanoseconds) / 1e6,
@@ -2029,7 +2059,7 @@ private:
     std::atomic<std::uint64_t> hits{0}, misses{0}, writes{0}, loadFailures{0}, writeFailures{0}, bytesRead{0}, bytesWritten{0}, loadNanoseconds{0};
     std::atomic<std::uint64_t> planHits{0}, planMisses{0}, planWrites{0}, planLoadFailures{0};
     std::atomic<std::uint64_t> specializedHits{0}, specializedMisses{0}, specializedWrites{0}, specializedLoadFailures{0};
-    std::atomic<std::uint64_t> frontReused{0}, frontRebuilt{0}, reuseChecks{0}, reuseMismatches{0};
+    std::atomic<std::uint64_t> frontReused{0}, frontRebuilt{0}, reuseChecks{0}, reuseMismatches{0}, specializedReused{0}, specializedRebuilt{0};
     std::atomic<std::uint64_t> prebuiltHits{0}, prebuiltMisses{0}, prebuiltRejected{0}, lookupNanoseconds{0}, readNanoseconds{0}, decodeNanoseconds{0}, maxLoadNanoseconds{0}, prebuiltBytesRead{0}, prebuiltLoadNanoseconds{0};
     std::atomic<std::int64_t> lastReport{0};
     std::mutex reportMutex;
@@ -2161,13 +2191,7 @@ std::vector<std::byte> EncodeEntry(std::span<const std::byte> key, const Compile
 }
 
 std::vector<std::byte> EncodeEntryAt(std::span<const std::byte> key, const CompiledVariant& variant, std::uint64_t frontVersion, std::uint32_t format) {
-    std::vector<std::byte> fixed;
-    fixed.reserve(variant.artifact.spirv.size() * sizeof(std::uint32_t) + 32);
-    Writer fixedWriter(fixed);
-    fixedWriter.Value(variant.finalStepInput.low);
-    fixedWriter.Value(variant.finalStepInput.high);
-    fixedWriter.Value(finalStepSeal(variant.finalStepInput, variant.artifact.spirv.ContentHash()));
-    fixedWriter.Values(std::span<const std::uint32_t>(variant.artifact.spirv.Words()));
+    const auto fixed = encodeFixedPart(variant.finalStepInput, variant.artifact.spirv.Words());
     std::vector<std::byte> payload;
     payload.reserve(4096);
     Writer writer(payload);
@@ -2281,21 +2305,31 @@ void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan>
     if (instance.Enabled() && plan != nullptr) instance.StorePlan(std::move(key), std::move(plan));
 }
 
-bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words) {
+LoadStatus FindSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, SpirvContentHash& input) {
     auto& instance = store();
-    if (!instance.Enabled()) return false;
+    if (!instance.Enabled()) return LoadStatus::Absent;
     const auto& switches = switchKey();
     std::vector<std::byte> full(key.begin(), key.end());
     full.insert(full.end(), switches.begin(), switches.end());
-    return instance.LoadSpecialized(full, words);
+    return instance.FindSpecialized(full, words, input);
 }
 
-void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words) {
+bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words) {
+    SpirvContentHash input;
+    return FindSpecialized(key, words, input) == LoadStatus::Loaded;
+}
+
+void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words, SpirvContentHash input) {
     auto& instance = store();
     if (!instance.Enabled() || words.empty()) return;
     const auto& switches = switchKey();
     key.insert(key.end(), switches.begin(), switches.end());
-    instance.StoreSpecialized(std::move(key), std::move(words));
+    instance.StoreSpecialized(std::move(key), std::move(words), input);
+}
+
+void NoteSpecializedFrontEndChange(bool reused) {
+    auto& instance = store();
+    if (instance.Enabled()) instance.NoteSpecializedFrontEndChange(reused);
 }
 
 std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, const CompiledVariant& variant) {

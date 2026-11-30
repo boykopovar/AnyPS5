@@ -3181,7 +3181,18 @@ void verifyFrontEndVersions() {
     require(WriteFileAtomically(specializedPath, specializedFile), "cannot write the stale specialized entry");
     const auto beforeSpecialized = Totals();
     require(!LoadSpecialized(specializedKey, loadedWords), "a specialized module from another front end loads");
-    require(Totals().specializedMisses == beforeSpecialized.specializedMisses + 1 && Totals().specializedLoadFailures == beforeSpecialized.specializedLoadFailures, "a specialized module from another front end was not a miss");
+    require(Totals().specializedLoadFailures == beforeSpecialized.specializedLoadFailures, "a specialized module from another front end was rejected");
+    SpirvContentHash storedInput;
+    require(FindSpecialized(specializedKey, loadedWords, storedInput) == LoadStatus::Stale && loadedWords == specializedWords, "a specialized module from another front end does not offer its words");
+    StoreSpecialized(specializedKey, specializedWords, {0x77u, 0x88u});
+    Flush();
+    require(ReadWholeFile(specializedPath, specializedFile), "cannot read the specialized entry with an input hash back");
+    restampFrontVersion(specializedFile, fullKey, FrontVersion() ^ 0x5au);
+    require(WriteFileAtomically(specializedPath, specializedFile), "cannot write the specialized entry with an input hash");
+    require(FindSpecialized(specializedKey, loadedWords, storedInput) == LoadStatus::Stale && storedInput == SpirvContentHash{0x77u, 0x88u} && loadedWords == specializedWords, "a stale specialized module does not offer its input hash");
+    damageFixedWord(specializedFile, fullKey, true);
+    require(WriteFileAtomically(specializedPath, specializedFile), "cannot write the damaged specialized entry");
+    require(FindSpecialized(specializedKey, loadedWords, storedInput) == LoadStatus::Rejected, "a stale specialized module whose words do not match its seal is offered");
 }
 
 std::vector<std::byte> computeDiskKey() {
@@ -3223,7 +3234,7 @@ int runFrontEndProcess(std::string_view mode) {
     const auto loaded = Recompile(cached.request);
     ShaderDiskCache::Flush();
     const auto totals = ShaderDiskCache::Totals();
-    const auto counts = "hits " + std::to_string(totals.hits) + ", misses " + std::to_string(totals.misses) + ", reused " + std::to_string(totals.frontReused) + ", rebuilt " + std::to_string(totals.frontRebuilt) + ", checks " + std::to_string(totals.reuseChecks) + ", mismatches " + std::to_string(totals.reuseMismatches);
+    const auto counts = "hits " + std::to_string(totals.hits) + ", misses " + std::to_string(totals.misses) + ", reused " + std::to_string(totals.frontReused) + ", rebuilt " + std::to_string(totals.frontRebuilt) + ", specialized hits " + std::to_string(totals.specializedHits) + ", misses " + std::to_string(totals.specializedMisses) + ", reused " + std::to_string(totals.specializedReused) + ", rebuilt " + std::to_string(totals.specializedRebuilt) + ", checks " + std::to_string(totals.reuseChecks) + ", mismatches " + std::to_string(totals.reuseMismatches);
     require(totals.hits == 0 && totals.misses == 0 && totals.loadFailures == 0, std::string(mode) + ": the stale entry was not looked up as stale (" + counts + ")");
     ComputeRequest fresh(false);
     const auto compiled = Recompile(fresh.request);
@@ -3275,6 +3286,91 @@ void verifyFrontEndReuse(const std::filesystem::path& self) {
     require(RunSelf(self, "--front-end-reuse") == 0, "the process --front-end-reuse after the corrupt entry failed");
     CompiledVariant loaded;
     require(ShaderDiskCache::Load(computeDiskKey(), loaded) && std::ranges::equal(loaded.artifact.spirv.Words(), original.artifact.spirv.Words()), "the reused entry was not written back as a plain hit");
+}
+
+std::vector<std::vector<std::byte>> specializedEntryKeys() {
+    constexpr std::string_view tag = "specialized-spirv";
+    std::vector<std::vector<std::byte>> keys;
+    for (const auto& entry : std::filesystem::directory_iterator(ShaderDiskCache::EntryDirectory())) {
+        if (entry.path().extension() != ".bin") continue;
+        std::vector<std::byte> file;
+        if (!ReadWholeFile(entry.path(), file) || file.size() < HeaderBytes) continue;
+        std::uint64_t keyBytes = 0;
+        std::memcpy(&keyBytes, file.data() + 32, sizeof(keyBytes));
+        if (keyBytes < tag.size() || keyBytes > file.size() - HeaderBytes) continue;
+        if (std::memcmp(file.data() + HeaderBytes, tag.data(), tag.size()) != 0) continue;
+        keys.emplace_back(file.begin() + HeaderBytes, file.begin() + HeaderBytes + static_cast<std::ptrdiff_t>(keyBytes));
+    }
+    return keys;
+}
+
+void writeOlderSpecialized(const std::vector<std::byte>& key, std::vector<std::uint32_t> words, SpirvContentHash input) {
+    ShaderDiskCache::StoreSpecialized(key, std::move(words), input);
+    ShaderDiskCache::Flush();
+    const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key);
+    std::vector<std::byte> file;
+    require(ReadWholeFile(path, file), "cannot read the specialized entry back");
+    restampFrontVersion(file, key, ShaderDiskCache::FrontVersion() ^ 0x5au);
+    require(WriteFileAtomically(path, file), "cannot write the specialized entry of an older front end");
+}
+
+int runSpecializedProcess(std::string_view mode) {
+    ComputeRequest cached(true);
+    const auto loaded = Recompile(cached.request);
+    ShaderDiskCache::Flush();
+    const auto totals = ShaderDiskCache::Totals();
+    const auto counts = "variant hits " + std::to_string(totals.hits) + ", specialized hits " + std::to_string(totals.specializedHits) + ", misses " + std::to_string(totals.specializedMisses) + ", reused " + std::to_string(totals.specializedReused) + ", rebuilt " + std::to_string(totals.specializedRebuilt) + ", checks " + std::to_string(totals.reuseChecks) + ", mismatches " + std::to_string(totals.reuseMismatches);
+    require(totals.hits == 1 && totals.misses == 0, std::string(mode) + ": the variant was not a plain hit (" + counts + ")");
+    ComputeRequest fresh(false);
+    const auto compiled = Recompile(fresh.request);
+    requireSameResult(compiled, loaded, "specialized reuse against compiled");
+    require(std::ranges::equal(loaded.spirv.Words(), compiled.spirv.Words()), std::string(mode) + ": the specialized SPIR-V is not byte-identical to a fresh build");
+    const auto lookups = totals.specializedHits + totals.specializedMisses + totals.specializedReused + totals.specializedRebuilt;
+    if (mode == "--specialized-module-reuse") require(totals.specializedReused >= 1 && totals.specializedRebuilt == 0 && totals.reuseChecks == 0, std::string(mode) + ": " + counts);
+    if (mode == "--specialized-module-rebuild") require(totals.specializedReused == 0 && totals.specializedRebuilt >= 1, std::string(mode) + ": " + counts);
+    if (mode == "--specialized-module-verify") require(totals.specializedReused == 0 && totals.specializedRebuilt >= 1 && totals.reuseMismatches >= 1 && totals.reuseChecks == totals.reuseMismatches, std::string(mode) + ": " + counts);
+    if (mode == "--specialized-module-bypass") require(lookups == 0, std::string(mode) + ": " + counts);
+    std::cout << mode << ": " << counts << "\n";
+    return 0;
+}
+
+void verifySpecializedReuse(const std::filesystem::path& self) {
+    const auto keys = specializedEntryKeys();
+    require(!keys.empty(), "the compute request left no specialized module in the cache");
+    struct Original {
+        std::vector<std::byte> key;
+        std::vector<std::uint32_t> words;
+        SpirvContentHash input;
+    };
+    std::vector<Original> originals;
+    for (const auto& key : keys) {
+        Original original{key, {}, {}};
+        require(ShaderDiskCache::FindSpecialized(key, original.words, original.input) == ShaderDiskCache::LoadStatus::Loaded && original.input != SpirvContentHash{}, "a specialized module did not record its final step input");
+        originals.push_back(std::move(original));
+    }
+    const auto run = [&](const char* mode, const char* name, const char* value) {
+        if (name != nullptr) setEnvironment(name, value);
+        const auto status = RunSelf(self, mode);
+        if (name != nullptr) clearEnvironment(name);
+        require(status == 0, std::string("the process ") + mode + " failed");
+    };
+    for (const auto& original : originals) writeOlderSpecialized(original.key, original.words, original.input);
+    run("--specialized-module-reuse", nullptr, nullptr);
+    for (const auto& original : originals) writeOlderSpecialized(original.key, original.words, {original.input.low ^ 1u, original.input.high});
+    run("--specialized-module-rebuild", nullptr, nullptr);
+    for (const auto& original : originals) {
+        auto words = original.words;
+        words.at(2) ^= 0x5a5au;
+        writeOlderSpecialized(original.key, std::move(words), original.input);
+    }
+    run("--specialized-module-verify", "APS5_VERIFY_SHADER_REUSE", "1");
+    for (const auto& original : originals) {
+        std::vector<std::uint32_t> words;
+        SpirvContentHash input;
+        const auto status = ShaderDiskCache::FindSpecialized(original.key, words, input);
+        require(status != ShaderDiskCache::LoadStatus::Loaded || (words == original.words && input == original.input), "a checked specialized mismatch did not replace the entry with the fresh module");
+    }
+    run("--specialized-module-bypass", "APS5_NO_SPECIALIZED_CACHE", "1");
 }
 
 void verifyDefaultDirectory(const std::filesystem::path& self) {
@@ -3362,6 +3458,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--large-file") return runLargeFileWrite();
         if (argc == 2 && std::string_view(argv[1]) == "--load") return runLoadingProcess();
         if (argc == 2 && std::string_view(argv[1]).starts_with("--front-end-")) return runFrontEndProcess(argv[1]);
+        if (argc == 2 && std::string_view(argv[1]).starts_with("--specialized-module-")) return runSpecializedProcess(argv[1]);
         if (argc == 2 && std::string_view(argv[1]) == "--load-prebuilt") return runPrebuiltLoadingProcess();
         if (argc == 2 && std::string_view(argv[1]) == "--no-failure-memo") return runWithoutFailureMemo();
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized();
@@ -3393,6 +3490,7 @@ int main(int argc, char** argv) {
         verifyAcrossProcesses(ArgumentPath(argv, 0));
         verifyFrontEndVersions();
         verifyFrontEndReuse(ArgumentPath(argv, 0));
+        verifySpecializedReuse(ArgumentPath(argv, 0));
         verifyPrebuiltAcrossProcesses(ArgumentPath(argv, 0), directory);
         verifyPlanAcrossProcesses(ArgumentPath(argv, 0));
         verifyEmissionFailureMemo();

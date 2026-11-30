@@ -6,7 +6,6 @@
 
 ## add Functional
 
-- [Specialized modules after a front-end change](../../../core/shader/recompiler/Recompiler.cpp) (shader recompiler) - a specialized module is keyed by the content hash of its variant's final SPIR-V, but the specialization code is front-end code, so a module written under another front-end version is specialized and optimised again even when its variant's SPIR-V was kept; that runs SPIRV-Tools twice per module. Reusing it needs a fingerprint of each optimiser input of `specializeWords`, as variants have.
 - [Prebuilt packs from another front end](../../../core/shader/recompiler/ShaderCachePack.cpp) (shader recompiler) - a pack or loose prebuilt entry written under another front-end version is skipped like an absent entry; its final SPIR-V is not offered for reuse.
 
 # libSceAgcDriver

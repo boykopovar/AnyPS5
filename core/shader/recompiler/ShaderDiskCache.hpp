@@ -58,6 +58,8 @@ struct Counters {
     std::uint64_t frontRebuilt = 0;
     std::uint64_t reuseChecks = 0;
     std::uint64_t reuseMismatches = 0;
+    std::uint64_t specializedReused = 0;
+    std::uint64_t specializedRebuilt = 0;
 };
 
 [[nodiscard]] std::uint64_t SourceVersion();
@@ -96,7 +98,9 @@ void Store(std::vector<std::byte> key, std::shared_ptr<const CompiledVariant> va
 [[nodiscard]] std::shared_ptr<const IrResourcePlan> LoadSharedPlan(std::span<const std::byte> key, std::uint64_t shaderHash);
 void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan> plan);
 [[nodiscard]] bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words);
-void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words);
+[[nodiscard]] LoadStatus FindSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, SpirvContentHash& input);
+void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words, SpirvContentHash input = {});
+void NoteSpecializedFrontEndChange(bool reused);
 void Flush();
 void ReleaseMapped(const SharedSpirv& spirv) noexcept;
 void Shutdown();

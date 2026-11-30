@@ -850,11 +850,11 @@ struct FinalStepReuse {
     bool reused = false;
 };
 
-SpirvContentHash finalStepInput(std::span<const std::uint32_t> words, const SpirvTarget& target, bool optimize) {
+SpirvContentHash finalStepInput(std::span<const std::uint32_t> words, const SpirvTarget& target, std::uint32_t step) {
     SpirvContentHash hash;
     for (const auto& [lane, seed] : {std::pair{&hash.low, 0x5eedf1a100000001ull}, std::pair{&hash.high, 0x5eedf1a100000002ull}}) {
         const auto content = HashSpirvWords(words, seed);
-        const std::array<std::uint32_t, 7> arguments{ANYPS5_ENABLE_SPIRV_TOOLS ? 1u : 0u, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets ? 1u : 0u, optimize ? 1u : 0u, static_cast<std::uint32_t>(content), static_cast<std::uint32_t>(content >> 32u)};
+        const std::array<std::uint32_t, 7> arguments{ANYPS5_ENABLE_SPIRV_TOOLS ? 1u : 0u, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets ? 1u : 0u, step, static_cast<std::uint32_t>(content), static_cast<std::uint32_t>(content >> 32u)};
         *lane = HashSpirvWords(arguments, seed);
     }
     return hash;
@@ -1038,7 +1038,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
 
     const bool embedded = !result.vertexInputs.empty() && inputInfo.vertex != nullptr && inputInfo.vertex->fetchEmbedded;
     if (embedded) PrepareVertexInputSpecialization(result);
-    const auto input = finalStepInput(result.spirv.Words(), request.target, !embedded);
+    const auto input = finalStepInput(result.spirv.Words(), request.target, embedded ? 0u : 1u);
     if (reuse != nullptr && reuse->input == input && !reuse->spirv.empty()) {
         reuse->reused = true;
         if (checkReuse()) {
@@ -1118,7 +1118,12 @@ struct SpecializedSpirv {
     SharedSpirv spirv;
 };
 
-std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+struct SpecializedInput {
+    std::vector<std::uint32_t> words;
+    bool specialize = false;
+};
+
+SpecializedInput specializedInput(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants) {
     auto source = SpecializeVertexInputTypes(artifact, classes);
     std::map<std::uint32_t, std::uint32_t> supplied;
     for (const auto& constant : constants) {
@@ -1185,44 +1190,12 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
         }
         cursor += count;
     }
-    materialized = SpecializeFragmentOutputs(SpecializeSpirv(materialized), constants, specializedIds);
-#if ANYPS5_ENABLE_SPIRV_TOOLS
-    materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, true, retained.empty());
-#endif
-    std::map<std::uint32_t, std::uint32_t> descriptorVariables;
-    std::set<std::uint32_t> usedDescriptors;
-    for (std::size_t cursor = 5; cursor < materialized.size();) {
-        const auto count = materialized[cursor] >> 16u;
-        const auto op = static_cast<spv::Op>(materialized[cursor] & 0xffffu);
-        if (op == spv::OpDecorate && count == 4u && materialized[cursor + 2u] == spv::DecorationBinding) descriptorVariables.emplace(materialized[cursor + 1u], materialized[cursor + 3u]);
-        if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain || op == spv::OpPtrAccessChain || op == spv::OpInBoundsPtrAccessChain || op == spv::OpLoad || op == spv::OpCopyObject || op == spv::OpArrayLength) && count >= 4u) usedDescriptors.insert(materialized[cursor + 3u]);
-        cursor += count;
-    }
-    const auto unused = [&](std::uint32_t id) { return descriptorVariables.contains(id) && !usedDescriptors.contains(id); };
-    std::vector<std::uint32_t> compact(materialized.begin(), materialized.begin() + 5);
-    for (std::size_t cursor = 5; cursor < materialized.size();) {
-        const auto count = materialized[cursor] >> 16u;
-        const auto op = static_cast<spv::Op>(materialized[cursor] & 0xffffu);
-        if (op == spv::OpEntryPoint) {
-            const auto start = compact.size();
-            std::size_t interfaceIndex = 3u;
-            for (; interfaceIndex < count; ++interfaceIndex) {
-                const auto word = materialized[cursor + interfaceIndex];
-                if ((word & 0xffu) == 0u || (word & 0xff00u) == 0u || (word & 0xff0000u) == 0u || (word & 0xff000000u) == 0u) { ++interfaceIndex; break; }
-            }
-            compact.insert(compact.end(), materialized.begin() + cursor, materialized.begin() + cursor + interfaceIndex);
-            for (auto index = interfaceIndex; index < count; ++index) if (!unused(materialized[cursor + index])) compact.push_back(materialized[cursor + index]);
-            compact[start] = (static_cast<std::uint32_t>(compact.size() - start) << 16u) | spv::OpEntryPoint;
-        } else if (!((op == spv::OpVariable && unused(materialized[cursor + 2u])) || ((op == spv::OpDecorate || op == spv::OpName) && unused(materialized[cursor + 1u])))) {
-            compact.insert(compact.end(), materialized.begin() + cursor, materialized.begin() + cursor + count);
-        }
-        cursor += count;
-    }
-    materialized = std::move(compact);
-#if ANYPS5_ENABLE_SPIRV_TOOLS
-    materialized = ValidateAndOptimizeSpirv(materialized, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false);
-#endif
-    return materialized;
+    return {SpecializeFragmentOutputs(SpecializeSpirv(materialized), constants, specializedIds), retained.empty()};
+}
+
+std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+    const auto input = specializedInput(artifact, classes, constants);
+    return FinishSpecializedSpirv(input.words, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, input.specialize);
 }
 
 std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
@@ -1281,9 +1254,27 @@ std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& a
     if (!enabled) return specializeWords(artifact, classes, constants, target);
     auto key = specializedCacheKey(artifact, classes, constants, target);
     std::vector<std::uint32_t> words;
-    if (ShaderDiskCache::LoadSpecialized(key, words)) return words;
-    words = specializeWords(artifact, classes, constants, target);
-    ShaderDiskCache::StoreSpecialized(std::move(key), words);
+    SpirvContentHash stored;
+    const auto status = ShaderDiskCache::FindSpecialized(key, words, stored);
+    if (status == ShaderDiskCache::LoadStatus::Loaded) return words;
+    const auto input = specializedInput(artifact, classes, constants);
+    const auto fingerprint = finalStepInput(input.words, target, input.specialize ? 3u : 2u);
+    const bool stale = status == ShaderDiskCache::LoadStatus::Stale;
+    bool reused = stale && stored == fingerprint && !words.empty();
+    if (reused && checkReuse()) {
+        auto fresh = FinishSpecializedSpirv(input.words, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, input.specialize);
+        const bool mismatch = fresh != words;
+        ShaderDiskCache::NoteReuseCheck(mismatch);
+        if (mismatch) {
+            std::fprintf(stderr, "[shader-disk-cache] REUSE MISMATCH for a specialized module: the cached SPIR-V (%zu words) differs from a fresh run of the final step (%zu words) on the same input; the final step's code or inputs changed without its version, using the fresh output and replacing the entry\n", words.size(), fresh.size());
+            reused = false;
+            words = std::move(fresh);
+        }
+    } else if (!reused) {
+        words = FinishSpecializedSpirv(input.words, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, input.specialize);
+    }
+    if (stale) ShaderDiskCache::NoteSpecializedFrontEndChange(reused);
+    ShaderDiskCache::StoreSpecialized(std::move(key), words, fingerprint);
     return words;
 }
 

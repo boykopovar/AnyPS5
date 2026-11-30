@@ -483,6 +483,7 @@ function(add_shader_recompiler target runtimeTarget)
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/include"
             ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR})
         target_link_libraries(shader_cache_final_step_closure_tests PRIVATE SPIRV-Tools-opt SPIRV-Tools-static)
+        target_compile_definitions(shader_cache_final_step_closure_tests PRIVATE ANYPS5_ENABLE_SPIRV_TOOLS=1)
         if(WIN32)
             set_source_files_properties(${shaderCacheFinalStepCompiled} TARGET_DIRECTORY shader_cache_final_step_closure_tests PROPERTIES COMPILE_DEFINITIONS _WIN32_WINNT=0x0602)
         endif()
