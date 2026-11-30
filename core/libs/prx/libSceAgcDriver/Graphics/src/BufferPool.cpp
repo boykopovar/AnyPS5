@@ -120,6 +120,29 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
             return memory;
         }
     }
+    // APS5_SPILL_ALL_HOST: last-resort spill for allocations whose caller gave no host-visible fallback (the buffer
+    // path died with a 1 MiB buffer when the device heap was full). When the device heap is exhausted, try the host
+    // visible memory types directly and bind the resource there; the driver pages it over the bus. Slow, but the title
+    // keeps running instead of aborting. Opt-in because the type is not checked against the resource's requirements.
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && std::getenv("APS5_SPILL_ALL_HOST") != nullptr && (!hostType.has_value() || *hostType == allocation.memoryTypeIndex)) {
+        const auto typeCount = std::min<std::uint32_t>(memoryProperties.memoryTypeCount, VK_MAX_MEMORY_TYPES);
+        for (std::uint32_t type = 0; type < typeCount; ++type) {
+            if (type == allocation.memoryTypeIndex) continue;
+            if ((memoryProperties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) continue;
+            auto spill = allocation;
+            spill.memoryTypeIndex = type;
+            memory = VK_NULL_HANDLE;
+            result = allocateMemory(device, &spill, nullptr, &memory);
+            ++attempts;
+            if (result == VK_SUCCESS) {
+                if (allocatedType != nullptr) *allocatedType = type;
+                MemoryAccounting::Record(device, memory, spill, memoryProperties, operation);
+                static std::atomic<std::uint64_t> spills{0};
+                if (spills.fetch_add(1, std::memory_order_relaxed) < 8) std::fprintf(stderr, "[bufferpool] %s: spilled %llu bytes from memory type %u to host memory type %u\n", operation, static_cast<unsigned long long>(allocation.allocationSize), allocation.memoryTypeIndex, type);
+                return memory;
+            }
+        }
+    }
     if (result == VK_SUCCESS) {
         MemoryAccounting::Record(device, memory, allocation, memoryProperties, operation);
         if (attempts > 1) std::fprintf(stderr, "[bufferpool] %s recovered: allocation=%llu reclaimed=%llu released=%llu initialResult=%d attempts=%u\n", operation, static_cast<unsigned long long>(allocation.allocationSize), static_cast<unsigned long long>(reclaimed), static_cast<unsigned long long>(released), static_cast<int>(initialResult), attempts);
