@@ -122,6 +122,8 @@ int BuilderParse(XmlHandle* self, const XmlString* text, bool last) {
         state->stalledInsideTag = false;
         if (state->generation) state->generation->alive = false;
         state->generation = std::make_shared<Generation>();
+        state->generation->allocator = state->allocator;
+        state->generation->userData = state->userData;
     } else {
         if (state->stalledInsideTag) {
             state->failed = true;
