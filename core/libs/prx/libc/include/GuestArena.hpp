@@ -85,6 +85,8 @@ void GuestArenaForgetSection_nid_postfix(void* section);
 bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes);
 void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes);
 bool GuestArenaForgetReusableSection_nid_no_patch(void* section);
+bool GuestArenaSharedWritesArmed_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+void GuestArenaSetSharedWriteNotice_nid_no_patch(void (*notice)(std::uintptr_t begin, std::uintptr_t end));
 #else
 void GuestArenaSetSharedBacking_nid_postfix(SharedBackingResolver resolver);
 void GuestArenaSetSharedBackingWriter_nid_no_patch(SharedBackingWriter writer);
