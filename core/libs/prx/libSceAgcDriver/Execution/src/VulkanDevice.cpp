@@ -241,6 +241,8 @@ APS5_RUN_REPORT_COMPONENT("libSceAgcDriver")
 
 namespace {
 
+std::atomic<bool> teardownLossForTest{false};
+
 class RdnaProbeShaders {
 public:
     RdnaProbeShaders() : gcn(ShaderRecompiler::GcnGuestShaders()) { ShaderRecompiler::SetGcnGuestShaders(false); }
@@ -1101,7 +1103,7 @@ struct VulkanDevice::State {
 
     // A presentation slot whose fence signaled: its frame dump is written, its kept image released
     // and its statistics taken (under presentMutex).
-    void RetireSlot(PresentSlot& slot) {
+    void RetireSlot(PresentSlot& slot, bool lost = false) {
         slot.inFlight = false;
         if (presentation) presentation->Release(static_cast<std::size_t>(&slot - presentSlots.data()));
         if (upscaler) upscaler->Release(static_cast<std::size_t>(&slot - presentSlots.data()));
@@ -1110,9 +1112,9 @@ struct VulkanDevice::State {
         slot.keptPlane.reset();
         if (slot.dumpRecorded) {
             slot.dumpRecorded = false;
-            WriteFrameDump(slot);
+            if (!lost) WriteFrameDump(slot);
         }
-        if (slot.queries != VK_NULL_HANDLE) {
+        if (slot.queries != VK_NULL_HANDLE && !lost) {
             std::uint64_t stamps[2] = {};
             if (DeviceFunction<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(device, slot.queries, 0, 2, sizeof(stamps), stamps, sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && stamps[1] > stamps[0]) {
                 Graphics::Recorder::AddGpuTiming(Graphics::Recorder::CommandClass::PresentBlit, static_cast<double>(stamps[1] - stamps[0]) * properties.limits.timestampPeriod, slot.blitBytes);
@@ -1236,13 +1238,16 @@ struct VulkanDevice::State {
             device = VK_NULL_HANDLE;
         }
         if (device != VK_NULL_HANDLE) {
-            const auto idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(deviceProc(device, "vkDeviceWaitIdle"))(device);
+            auto idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(deviceProc(device, "vkDeviceWaitIdle"))(device);
+            if (teardownLossForTest.exchange(false, std::memory_order_acq_rel)) idle = VK_ERROR_DEVICE_LOST;
             if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
+            if (recorder && idle == VK_ERROR_DEVICE_LOST) recorder->NoteDeviceLost();
+            const bool lost = recorder ? recorder->DeviceLost() : idle == VK_ERROR_DEVICE_LOST;
             // Resident images kept for unfinished presentations go before the caches they came from.
             {
                 std::lock_guard lock(presentMutex);
                 for (auto& slot : presentSlots) {
-                    if (slot.inFlight) RetireSlot(slot);
+                    if (slot.inFlight) RetireSlot(slot, lost);
                 }
                 if (recorder) SettleRetired(true);
             }
@@ -1252,8 +1257,7 @@ struct VulkanDevice::State {
             }
             // Results still in the unit shadows reach guest memory before the device goes; the
             // slabs (kept by the publishing batch) are freed by the recorder's teardown.
-            if (recorder && idle == VK_ERROR_DEVICE_LOST) recorder->NoteDeviceLost();
-            if (recorder && !recorder->DeviceLost()) {
+            if (recorder && !lost) {
                 try {
                     Graphics::PublishAllShadows(context, Graphics::PublishReason::Teardown);
                     recorder->Sync();
@@ -4806,6 +4810,10 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
         }
     }
     return true;
+}
+
+void VulkanDevice::LoseDeviceAtTeardownForTest() {
+    teardownLossForTest.store(true, std::memory_order_release);
 }
 
 std::size_t VulkanDevice::FlipInFlight() {
