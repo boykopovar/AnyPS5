@@ -8826,9 +8826,26 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
 
         rewrite(0x5e);
         StorageTexture::StoreReadbackBeforeLabel("readback before label");
-        std::thread flusher([&] { static_cast<void>(StorageTexture::FlushPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes), nullptr, "memory access", PublishScope::None)); });
-        while (StorageTexture::AnyPending()) std::this_thread::yield();
-        Require(PageInaccessible(memory + offset), "a trapped image taken for a store gave back its pages before the store");
+        static std::atomic<bool> flusherBlocked{false};
+        static thread_local bool onFlusher = false;
+        flusherBlocked.store(false, std::memory_order_relaxed);
+        SetGpuMutexBlockHookForTest(+[] {
+            if (onFlusher) flusherBlocked.store(true, std::memory_order_release);
+        });
+        std::thread flusher([&] {
+            onFlusher = true;
+            static_cast<void>(StorageTexture::FlushPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes), nullptr, "memory access", PublishScope::None));
+        });
+        const auto blockedBy = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!flusherBlocked.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < blockedBy) std::this_thread::yield();
+        SetGpuMutexBlockHookForTest(nullptr);
+        if (!flusherBlocked.load(std::memory_order_acquire)) {
+            GpuMutex().unlock();
+            flusher.join();
+            GpuMutex().lock();
+            Require(false, "the store of a trapped image never waited for the GPU mutex the test holds");
+        }
+        Require(PageInaccessible(memory + offset), "a trapped image waiting for its store gave back its pages before the store");
         bool fresh = false;
         std::thread waiting([&] { fresh = holds(0x5e); });
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
