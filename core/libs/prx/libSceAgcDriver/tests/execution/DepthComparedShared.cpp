@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "DepthFastClearHarness.hpp"
@@ -14,6 +15,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -383,6 +386,85 @@ void CompletionUnmap(AgcDriver::VulkanDevice& device, const DepthFastClearHarnes
     std::puts("completion-deferred depth retains its unmap notification");
 }
 
+void WriteBackRecorder(const Context& context, DirectMemory& memory, std::string_view mode) {
+    const bool switchDevice = mode == "--writeback-device";
+    auto other = switchDevice ? OpenVulkanTestDevice() : nullptr;
+    Require(!switchDevice || other != nullptr, "the second logical device could not be opened");
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    auto* owner = context.recorder;
+    owner->Activate();
+    memory.FillUnit(0, 0.5f);
+    memory.FillUnit(1, 0.75f);
+    GuestTextureResource resource{};
+    resource.baseAddress = memory.Address();
+    resource.width = Width;
+    resource.height = Height;
+    resource.mipCount = resource.allocatedMipCount = 1;
+    resource.tileMode = TextureTileMode::kZ64KBX;
+    resource.dimension = TextureDimension::k2D;
+    resource.format = 22;
+    resource.dstSelX = 4;
+    resource.dstSelY = 5;
+    resource.dstSelZ = 6;
+    resource.dstSelW = 7;
+    Require(HostImportFor(context, memory.Address(), Bytes) != nullptr, "the write-back test needs a direct host import");
+    auto mirror = StorageTexture::Create(context, *context.detiler, resource, 0);
+    owner->Sync();
+    struct Observation {
+        std::array<std::byte, Bytes> bytes{};
+        bool nestedStore = false;
+    };
+    const auto observed = std::make_shared<Observation>();
+    mirror->SetWriteBackObserver([observed, base = memory.Address()](std::uint64_t address, std::span<const std::byte> bytes) {
+        Require(address >= base && address - base <= Bytes && bytes.size() <= Bytes - (address - base), "unexpected write-back snapshot range");
+        std::ranges::copy(bytes, observed->bytes.begin() + static_cast<std::ptrdiff_t>(address - base));
+    });
+    const auto store = [&] {
+        mirror->MarkWholeWritten();
+        mirror->WriteBack();
+        Require(owner->Recording() && std::ranges::all_of(observed->bytes, [](std::byte byte) { return byte == std::byte{}; }), "the fixture needs a deferred GPU write-back");
+    };
+    if (mode == "--writeback-order") {
+        owner->OnComplete([mirror, observed, address = memory.Address()] {
+            Require(!mirror->AwaitWriteBackSnapshot(), "a reentrant snapshot wait did not defer");
+            const std::array<std::uint32_t, 4> pattern{0x3e800000u, 0x3e800000u, 0x3e800000u, 0x3e800000u};
+            const char* refusal = nullptr;
+            Require(mirror->FillClear(pattern, StorageTexture::WholeImage, refusal), "the newer depth value could not be cleared");
+            observed->nestedStore = StorageTexture::FlushPending(address, Block, nullptr, "idle");
+        });
+    }
+    store();
+    if (mode == "--writeback-discard") {
+        Recorder::FailNextSubmitsForTest(1);
+        bool rejected = false;
+        try {
+            owner->Submit();
+        } catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()).find("injected failure") != std::string_view::npos;
+        }
+        Require(rejected, "the test submission was not rejected");
+        Require(mirror->AwaitWriteBackSnapshot(), "discard left a pending write-back snapshot");
+        store();
+    } else if (switchDevice) {
+        auto* alternate = AgcDriver::VulkanDeviceTestAccess::ContextOf(*other).recorder;
+        Require(alternate->Device() != owner->Device(), "write-back devices are identical");
+        alternate->Activate();
+    }
+    Require(mirror->AwaitWriteBackSnapshot(), "write-back snapshot did not finish");
+    owner->Activate();
+    const auto expected = std::span(reinterpret_cast<const std::byte*>(memory.Address()), Bytes);
+    const bool matches = std::ranges::equal(observed->bytes, expected);
+    if (mode == "--writeback-order") {
+        Require(observed->nestedStore, "the newer store did not run during the older write-back completion");
+        memory.RequireUnit(0, 0.25f, "the newer CPU-backed store did not reach the left unit");
+        memory.RequireUnit(1, 0.75f, "the partial store changed the untouched right unit");
+        Require(StorageTexture::FlushPending(memory.Address() + Block, Block, nullptr, "idle"), "the remaining depth unit did not flush");
+        owner->Sync();
+        memory.RequireUnit(1, 0.25f, "the final store lost the remaining depth unit");
+    }
+    Require(matches, "write-back snapshot did not contain both depth units");
+}
+
 }
 #endif
 
@@ -405,16 +487,21 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char* argv[]) {
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         PrepareImportWatch(context);
         SetImportWatch(context, ImportWatch::Watch);
+        const std::string_view mode = argc == 2 ? argv[1] : "";
+        if (mode == "--writeback-device" || mode == "--writeback-discard" || mode == "--writeback-order") {
+            WriteBackRecorder(context, resident, mode);
+            return 0;
+        }
         const auto shaders = DepthFastClearHarness::Compile(*device);
-        if (argc == 2 && std::string_view(argv[1]) == "--completion-unmap") {
+        if (mode == "--completion-unmap") {
             CompletionUnmap(*device, shaders, shared);
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--late-cpu-write") {
+        if (mode == "--late-cpu-write") {
             Run(*device, shaders, shared, true, true);
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--large-unit") {
+        if (mode == "--large-unit") {
             LargeUnit(*device, shaders, shared);
             return 0;
         }

@@ -2267,26 +2267,24 @@ private:
     };
     struct GuestSnapshot {
         std::vector<std::byte> bytes;
-        std::vector<std::weak_ptr<StorageTexture>> mirrors;
+        std::shared_ptr<TextureWriteBackObserver> writeBacks;
     };
     std::shared_ptr<GuestSnapshot> guestSnapshot;
 
     void observeMirror(const std::shared_ptr<StorageTexture>& mirror) {
-        guestSnapshot->mirrors.push_back(mirror);
-        mirror->SetWriteBackObserver([snapshot = std::weak_ptr(guestSnapshot), address = target.address](std::uint64_t begin, std::span<const std::byte> bytes) {
-            const auto alive = snapshot.lock();
-            if (alive == nullptr || begin < address || begin - address > alive->bytes.size() || bytes.size() > alive->bytes.size() - (begin - address)) return;
-            std::memcpy(alive->bytes.data() + (begin - address), bytes.data(), bytes.size());
-        });
+        if (!guestSnapshot->writeBacks) {
+            guestSnapshot->writeBacks = std::make_shared<TextureWriteBackObserver>([snapshot = std::weak_ptr(guestSnapshot), address = target.address](std::uint64_t begin, std::span<const std::byte> bytes) {
+                const auto alive = snapshot.lock();
+                if (alive == nullptr || begin < address || begin - address > alive->bytes.size() || bytes.size() > alive->bytes.size() - (begin - address)) return;
+                std::memcpy(alive->bytes.data() + (begin - address), bytes.data(), bytes.size());
+            });
+        }
+        mirror->ShareWriteBackObserver(guestSnapshot->writeBacks);
     }
 
     bool awaitGuestSnapshot() {
-        const auto snapshot = guestSnapshot;
-        std::erase_if(snapshot->mirrors, [](const auto& mirror) { return mirror.expired(); });
-        for (std::size_t index = 0; index < snapshot->mirrors.size(); ++index) {
-            if (auto alive = snapshot->mirrors[index].lock(); alive != nullptr && !alive->AwaitWriteBackSnapshot()) return false;
-        }
-        return true;
+        const auto writes = guestSnapshot->writeBacks;
+        return !writes || writes->Await();
     }
 
     void commitGuestSnapshot(const std::vector<bool>& units, std::span<const std::byte> bytes) {

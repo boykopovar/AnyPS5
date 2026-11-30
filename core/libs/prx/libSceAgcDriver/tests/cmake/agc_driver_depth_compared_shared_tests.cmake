@@ -7,7 +7,7 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_depth_compared_shared_completion_unmap PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
-    foreach(mode IN ITEMS late-cpu-write large-unit)
+    foreach(mode IN ITEMS late-cpu-write large-unit writeback-device writeback-discard writeback-order)
         string(REPLACE "-" "_" name "${mode}")
         add_test(NAME agc_driver_depth_compared_shared_${name} COMMAND agc_driver_depth_compared_shared_tests --${mode})
         set_tests_properties(agc_driver_depth_compared_shared_${name} PROPERTIES TIMEOUT 30
