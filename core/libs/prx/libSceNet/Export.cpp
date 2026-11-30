@@ -3572,6 +3572,7 @@ struct ResolverConnectionState {
     std::int32_t socketType{};
     std::atomic<bool> aborted{false};
     bool destroyed{false};
+    bool connecting{false};
     std::mutex mutex;
     std::condition_variable cv;
     std::int32_t activeSocket{-1};
@@ -3659,8 +3660,17 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
     {
         std::lock_guard lk(state->mutex);
         if (state->destroyed) return fail(NET_EBADF);
+        if (state->connecting) return fail(NET_EBUSY);
+        state->connecting = true;
         state->aborted.store(false);
     }
+    struct ConnectingGuard {
+        std::shared_ptr<ResolverConnectionState> state;
+        ~ConnectingGuard() {
+            std::lock_guard lk(state->mutex);
+            state->connecting = false;
+        }
+    } connectingGuard{state};
     initialize_sockets();
     struct ResolveResult {
         std::mutex mutex;
