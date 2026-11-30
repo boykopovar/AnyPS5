@@ -22,7 +22,7 @@ std::size_t GetDefaultStackSize_nid_no_patch() {
 }
 
 bool SetDefaultStackSize_nid_no_patch(std::size_t size) {
-    if (size <= MIN_STACK_SIZE) return false;
+    if (size < MIN_STACK_SIZE) return false;
     defaultStackSize.store(size, std::memory_order_relaxed);
     return true;
 }
@@ -109,27 +109,29 @@ int APS5_VABI scePthreadAttrSetstacksize(PthreadAttr* attr, std::size_t stacksiz
 }
 
 int APS5_VABI scePthreadAttrGetstack(const PthreadAttr* attr, void** stackaddr, std::size_t* stacksize) {
-    if (!attr || !*attr || !stackaddr || !stacksize) return SCE_KERNEL_ERROR_EINVAL;
-    *stackaddr = (*attr)->stackAddress;
-    *stacksize = (*attr)->_stacksize;
-    return SCE_OK;
+    PthreadAttr handle = nullptr;
+    if (const int error = LoadAttribute(attr, handle)) return error;
+    if (!stackaddr || !stacksize) return SCE_KERNEL_ERROR_EINVAL;
+    if (const int error = StoreOutput<void*>(stackaddr, handle->stackAddress)) return error;
+    return StoreOutput<std::size_t>(stacksize, handle->_stacksize);
 }
 
 int APS5_VABI scePthreadAttrGet(Pthread thread, PthreadAttr* attr) {
-    if (!thread || !attr || !*attr)
-        return SCE_KERNEL_ERROR_EINVAL;
+    PthreadAttr handle = nullptr;
+    if (const int error = LoadAttribute(attr, handle)) return error;
+    if (!thread) return SCE_KERNEL_ERROR_EINVAL;
     const auto live = LockLiveGuestThread(thread);
     if (!live) return SCE_KERNEL_ERROR_ESRCH;
-    (*attr)->_stacksize = thread->stackSize;
-    (*attr)->stackAddress = thread->stackAddress;
-    (*attr)->_detachstate = thread->_detached ? DETACH_DETACHED : DETACH_JOINABLE;
-    (*attr)->_schedpriority = thread->priority.load(std::memory_order_relaxed);
-    (*attr)->_schedpolicy = thread->schedPolicy.load(std::memory_order_relaxed);
-    (*attr)->_inheritsched = thread->inheritSched;
-    (*attr)->_createSuspended = thread->createdSuspended;
-    (*attr)->_affinity = thread->affinity.load(std::memory_order_relaxed);
-    (*attr)->_affinityExplicit = true;
-    (*attr)->_scope = thread->scope;
+    handle->_stacksize = thread->stackSize;
+    handle->stackAddress = thread->stackAddress;
+    handle->_detachstate = thread->_detached ? DETACH_DETACHED : DETACH_JOINABLE;
+    handle->_schedpriority = thread->priority.load(std::memory_order_relaxed);
+    handle->_schedpolicy = thread->schedPolicy.load(std::memory_order_relaxed);
+    handle->_inheritsched = thread->inheritSched;
+    handle->_createSuspended = thread->createdSuspended;
+    handle->_affinity = thread->affinity.load(std::memory_order_relaxed);
+    handle->_affinityExplicit = true;
+    handle->_scope = thread->scope;
     return SCE_OK;
 }
 
@@ -162,7 +164,7 @@ int APS5_VABI scePthreadAttrGetschedparam(const PthreadAttr* attr, KernelSchedPa
     if (const int error = LoadAttribute(attr, handle)) return error;
     if (!param) return SCE_KERNEL_ERROR_EINVAL;
     const int priority = handle->_schedpriority;
-    return StoreOutput<int>(&param->sched_priority, priority);
+    return StoreOutput<int>(reinterpret_cast<int*>(reinterpret_cast<std::uintptr_t>(param) + offsetof(KernelSchedParam, sched_priority)), priority);
 }
 
 int APS5_VABI scePthreadAttrGetschedpolicy(const PthreadAttr* attr, int* policy) {
@@ -234,15 +236,19 @@ int APS5_VABI scePthreadAttrSetsolosched(PthreadAttr* attr, int solosched) {
 }
 
 int APS5_VABI scePthreadAttrSetstack(PthreadAttr* attr, void* addr, size_t size) {
-    if (!attr || !*attr || !addr || size < MIN_STACK_SIZE) return SCE_KERNEL_ERROR_EINVAL;
-    (*attr)->stackAddress = addr;
-    (*attr)->_stacksize = size;
+    PthreadAttr handle = nullptr;
+    if (const int error = LoadAttribute(attr, handle)) return error;
+    if (!addr || size < MIN_STACK_SIZE) return SCE_KERNEL_ERROR_EINVAL;
+    handle->stackAddress = addr;
+    handle->_stacksize = size;
     return SCE_OK;
 }
 
 int APS5_VABI scePthreadAttrSetstackaddr(PthreadAttr* attr, void* addr) {
-    if (!attr || !*attr || !addr) return SCE_KERNEL_ERROR_EINVAL;
-    (*attr)->stackAddress = addr;
+    PthreadAttr handle = nullptr;
+    if (const int error = LoadAttribute(attr, handle)) return error;
+    if (!addr) return SCE_KERNEL_ERROR_EINVAL;
+    handle->stackAddress = addr;
     return SCE_OK;
 }
 

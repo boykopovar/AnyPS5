@@ -11,7 +11,7 @@
 extern "C" {
 
 std::uint32_t* APS5_VABI sceAgcAcbAcquireMem(CommandBuffer* buf, std::uint32_t gcrControl, const volatile void* base, std::uint64_t sizeBytes, std::uint32_t pollCycles) {
-    return sceAgcDcbAcquireMem(buf, 1, 0, gcrControl, base, sizeBytes, pollCycles);
+    return Agc::Command::WriteAcquireMem(buf, 0, 0, gcrControl, base, sizeBytes, pollCycles, __func__);
 }
 
 uint32_t APS5_VABI sceAgcAcbAcquireMemGetSize(void) {
@@ -46,8 +46,8 @@ std::uint32_t APS5_VABI sceAgcAcbAtomicGdsGetSize() {
     return 44;
 }
 
-std::uint32_t* APS5_VABI sceAgcAcbPrimeUtcl2(CommandBuffer* buf, const volatile void* address, std::uint32_t sizeInBytes) {
-    return Agc::Command::WritePrimeUtcl2(buf, address, sizeInBytes, __func__);
+std::uint32_t* APS5_VABI sceAgcAcbPrimeUtcl2(CommandBuffer* buf, std::uint32_t cachePermission, std::uint32_t primeMode, const volatile void* address, std::uint32_t pageCount) {
+    return Agc::Command::WritePrimeUtcl2(buf, true, cachePermission, primeMode, address, pageCount, __func__);
 }
 
 std::uint32_t APS5_VABI sceAgcAcbPrimeUtcl2GetSize() {
