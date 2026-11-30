@@ -4144,11 +4144,18 @@ void CheckUnevenPlanesWithStencil(Context context, std::uint32_t samples) {
     const std::vector<std::uint8_t> same(count, 0xc3u);
     const bool detiles = context.storageImageMultisample && context.storageImageWriteWithoutFormat;
     const bool copies = detiles && context.depthRangeUnrestricted && DirectDepthCopy(context, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_R32_SFLOAT);
-    const bool draws = detiles && context.sampleRateShading;
+    VkImageFormatProperties stencilSamples{};
+    const bool sampledStencil = context.imageFormatProperties != nullptr && context.imageFormatProperties(context.physical, VK_FORMAT_R8_UINT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0u, &stencilSamples) == VK_SUCCESS && (stencilSamples.sampleCounts & samples) != 0u && extent.width <= stencilSamples.maxExtent.width && extent.height <= stencilSamples.maxExtent.height;
+    const bool draws = detiles && context.sampleRateShading && sampledStencil;
     store(flat, mixed);
     if (!draws) {
         TargetRefuses([&] { lookup(); }, "does not hold one stencil value");
-        std::printf("Native D32S8 without HTILE, samples=%u: uneven planes refused without the import features\n", samples);
+        clear();
+        store(flat, same);
+        requireDepth(flat, "the depth plane of a D32S8 target without HTILE over a stencil plane with one value in its samples");
+        requireStencil(same, "a stencil plane without HTILE whose samples hold one value over other padding");
+        clear();
+        std::printf("Native D32S8 without HTILE, samples=%u: uneven planes refused without the import features, one stencil value over other padding accepted\n", samples);
         return;
     }
     requireDepth(flat, "the depth plane of a D32S8 target without HTILE over an uneven stencil plane");
@@ -6145,6 +6152,9 @@ int main(int argc, char** argv) {
             for (const auto samples : {2u, 4u, 8u}) {
                 if (!DepthSupported(importing, HostDepthFormat(importing, VK_FORMAT_D32_SFLOAT_S8_UINT), samples)) { ++unavailable; continue; }
                 CheckUnevenPlanesWithStencil(importing, samples);
+                auto unshaded = importing;
+                unshaded.sampleRateShading = false;
+                CheckUnevenPlanesWithStencil(unshaded, samples);
                 ++checked;
             }
             std::printf("Native depth uneven-planes cases checked=%u unavailable=%u\n", checked, unavailable);

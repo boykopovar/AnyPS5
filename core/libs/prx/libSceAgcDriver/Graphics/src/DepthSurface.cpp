@@ -410,10 +410,11 @@ const char* readDepthPlane(const Context& context, const DepthTarget& target, co
 const char* readStencilPlane(const Context& context, const DepthTarget& target, const MultisampleTextureLayout& layout, DepthSamplingState& state);
 
 DepthSamplingState prepareUniformPlaneSampling(const Context& context, const DepthTarget& target, DepthSamplingState state) {
+    bool stencilRead = false;
     const auto refuse = [&](const char* reason) {
         state.refusal = reason;
         state.importedSamples.reset();
-        if (state.importedStencil != nullptr) state.initialStencil.reset();
+        if (stencilRead) state.initialStencil.reset();
         state.importedStencil.reset();
         state.importedPerSample = false;
         state.importedByCopy = false;
@@ -467,7 +468,10 @@ DepthSamplingState prepareUniformPlaneSampling(const Context& context, const Dep
         else if (!imports(depth, 4u, readDepthPlane)) return refuse("native multisample depth plane without HTILE does not hold one depth value in [0, 1]");
     }
     const auto stencilByte = uniformPlaneValue<std::uint8_t>(stencil.address, stencil.bytes);
-    if (!stencilByte && !imports(stencil, 1u, readStencilPlane)) return refuse("native multisample stencil plane without HTILE does not hold one stencil value");
+    if (!stencilByte) {
+        if (!imports(stencil, 1u, readStencilPlane)) return refuse("native multisample stencil plane without HTILE does not hold one stencil value");
+        stencilRead = true;
+    }
     state.unevenPlanes = false;
     for (const auto& range : state.initial) GuestMemory::CollectWritesUncached(range.address, range.bytes);
     if (!GuestMemory::UnchangedSinceAll(state.initial)) return refuse("guest writes raced native multisample depth import");
@@ -507,13 +511,18 @@ bool importsStencilSamples(const Context& context, const DepthTarget& target) {
 }
 
 const char* readStencilPlane(const Context& context, const DepthTarget& target, const MultisampleTextureLayout& layout, DepthSamplingState& state) {
-    if (!importsStencilSamples(context, target)) return "importing an uneven native multisample stencil plane requires multisampled storage image writes without format, sample-rate shading and a sampled multisampled R8 unsigned integer image";
     const auto& plane = state.initial[1];
     std::vector<std::byte> tiled(plane.bytes);
     GuestMemory::Read(plane.address, std::span(tiled));
     const auto linearBytes = static_cast<std::size_t>(layout.LinearBytes());
     auto samples = std::make_shared<Buffer>(context, (linearBytes + 3u) & ~std::size_t{3}, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    layout.Detile(tiled, samples->Bytes().first(linearBytes));
+    const auto linear = samples->Bytes().first(linearBytes);
+    layout.Detile(tiled, linear);
+    if (std::ranges::all_of(linear, [&](std::byte value) { return value == linear.front(); })) {
+        state.initialStencil = std::to_integer<std::uint8_t>(linear.front());
+        return nullptr;
+    }
+    if (!importsStencilSamples(context, target)) return "importing an uneven native multisample stencil plane requires multisampled storage image writes without format, sample-rate shading and a sampled multisampled R8 unsigned integer image";
     state.importedStencil = std::move(samples);
     state.initialStencil = std::uint8_t{0};
     return nullptr;
