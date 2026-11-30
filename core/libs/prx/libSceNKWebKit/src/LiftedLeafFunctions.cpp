@@ -1187,12 +1187,6 @@ std::uint64_t APS5_VABI _ZN9Inspector24RemoteControllableTargetaSERKS0_(std::uin
     return a0;
 }
 
-std::uint32_t APS5_VABI _ZNK3JSC4Yarr17RegularExpression13matchedLengthEv(std::uint64_t a0) {
-    const std::uint64_t v1 = Read<std::uint64_t>(a0);
-    const std::uint32_t v2 = Read<std::uint32_t>(v1 + 0x10);
-    return v2;
-}
-
 std::uint8_t APS5_VABI _ZNK3WTF10StringView16GraphemeClusters8IteratoreqERKS2_(std::uint64_t a0, std::uint64_t a1) {
     const std::uint64_t v1 = Read<std::uint64_t>(a0);
     const std::uint64_t v2 = Read<std::uint64_t>(a1);

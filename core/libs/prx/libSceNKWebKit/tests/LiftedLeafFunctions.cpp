@@ -704,10 +704,6 @@ static std::uint64_t Call127(const Inputs& in) {
     return _ZN9Inspector24RemoteControllableTargetaSERKS0_(in.gpr[0], in.gpr[1]);
 }
 
-static std::uint64_t Call128(const Inputs& in) {
-    return _ZNK3JSC4Yarr17RegularExpression13matchedLengthEv(in.gpr[0]);
-}
-
 static std::uint64_t Call129(const Inputs& in) {
     return _ZNK3WTF10StringView16GraphemeClusters8IteratoreqERKS2_(in.gpr[0], in.gpr[1]);
 }
@@ -1104,7 +1100,6 @@ static const Case Cases[] = {
     {&Call125, 4, {0x1ull, 0x2ull, 0x4ull, 0x6ull, 0x7ull, 0x8ull, 0x10ull, 0x20ull, 0x40ull, 0x100ull, 0x200ull, 0x400ull, 0x800ull, 0x1000ull, 0x2000ull, 0x4000ull, 0x8000ull, 0x10000ull, 0x20000ull, 0x40000ull, 0x80000ull, 0x100000ull, 0x200000ull, 0x400000ull, 0x800000ull, 0x1000000ull, 0x2000000ull, 0x4000000ull, 0x8000000ull, 0x10000000ull, 0x20000000ull, 0x40000000ull, 0x80000000ull, 0xffffff7eull, 0xffffff7full, 0xffffff80ull, 0xffffffff00000080ull, 0xfffffffffffffff8ull}, {{1, 0x55c7985ba1713364ull}, {2, 0x109c4fa3aaab53dcull}, {3, 0x06973e242786213cull}, {8, 0xe788e685fd4d1c23ull}, {10, 0xc0142008da53aca6ull}, {14, 0xb036006787ae260dull}, {15, 0x10198434d8b3b82eull}, {19, 0xafa54768effb5754ull}, {20, 0xfb15708da396a91cull}, {21, 0x0dee6c408aac8ba5ull}, {29, 0x2cdf2793afdc3d46ull}, {32, 0x9680b30deef90fc9ull}}},
     {&Call126, 4, {}, {{1, 0x8c5bb5f07f622155ull}, {2, 0x3de5ca28a2b46204ull}, {3, 0x7e8ea58d53423072ull}, {4, 0x657d87c229117ec5ull}, {5, 0xfc99e8560b35f746ull}, {6, 0xa20a15598563e399ull}, {7, 0x297762918654f7eeull}, {8, 0x4081a68e55e56e90ull}, {9, 0x8c50c9df07df1c27ull}, {10, 0xcd3ea2ab756a1d9aull}, {13, 0x7fa5f9d7f5019221ull}, {15, 0xddb08caa2f72881bull}}},
     {&Call127, 4, {}, {{1, 0x8c5bb5f07f622155ull}, {2, 0x3de5ca28a2b46204ull}, {3, 0x3b2db157c59fb739ull}, {4, 0x657d87c229117ec5ull}, {5, 0xfc99e8560b35f746ull}, {6, 0xa20a15598563e399ull}, {7, 0x297762918654f7eeull}, {8, 0x4081a68e55e56e90ull}, {9, 0xc240d450605cf460ull}, {10, 0xcd3ea2ab756a1d9aull}, {13, 0x7fa5f9d7f5019221ull}, {15, 0x62822382aa06cfddull}}},
-    {&Call128, 3, {}, {{2, 0x3347278c34486f22ull}, {9, 0xa32c7dd824fa5439ull}, {15, 0x7d21f6bde31d0d49ull}, {25, 0xd04223756439c852ull}, {26, 0xe3cde125456cc943ull}, {32, 0x4a3fd7801cc0847cull}, {37, 0x6e3fb112aca7acd3ull}, {38, 0x361b348ea0dc61bfull}, {40, 0x05ab94c4c3b96707ull}, {42, 0x0216300095541cb4ull}, {48, 0x426bd33214f177d5ull}, {53, 0x777f49c0d1e985fcull}}},
     {&Call129, 1, {}, {{2, 0x3347268c344865f1ull}, {32, 0x4a3fd7801cc0847cull}, {38, 0x37089b8ea9ddf7b4ull}, {48, 0x426bd33214f177d5ull}, {85, 0x1c1f3183577ba0daull}, {101, 0x22f6901d6cd3f4eeull}, {119, 0x6b2d972c5cf12ddbull}, {120, 0xf05f33576783773eull}, {128, 0xdf2eebcb554bc078ull}, {146, 0xd0abc43feb5a208eull}, {150, 0x1a3bd9d5f3fb2b33ull}, {156, 0x446acd658400d52full}}},
     {&Call130, 4, {0x0ull, 0x1ull, 0xffffffffffffffffull}, {{0, 0x376a96353c02624cull}, {1, 0xd529ba30a3c2780aull}, {2, 0x8859bf5d74a4ddabull}, {3, 0x0d81d9fc73e4c9c3ull}, {5, 0xb5e7eb52bbd54dc2ull}, {6, 0x1c19c876025f1a33ull}, {7, 0x81809bc550505274ull}, {8, 0xaa49b8a19ac1dc41ull}, {10, 0xb0075978d7d67dffull}, {11, 0x8ef45a73b1df9f86ull}, {12, 0x344bef86e5dd3682ull}, {13, 0x27424c2cdd61a97bull}}},
     {&Call131, 6, {}, {{1, 0x44423a285186a9eaull}, {2, 0x3347278c34486f22ull}, {3, 0xf134e276e062ec0aull}, {4, 0x3626dfc0b021225dull}, {5, 0xb8590e542d5112feull}, {6, 0x2b3c61157a45d934ull}, {7, 0x474431f28adc0bceull}, {8, 0x14d1b68cf59c6740ull}, {9, 0x0c81b9050d1c98d7ull}, {10, 0x12569f478c6f51caull}, {11, 0xef33d3d0a6b96013ull}, {12, 0x94608a307166215aull}}},
@@ -1171,7 +1166,7 @@ static const Case Cases[] = {
     {&Call192, 1, {0x3ull, 0x4ull, 0x5ull, 0xfull, 0x10ull, 0x11ull, 0xffffffffffffffefull, 0xfffffffffffffffbull}, {{1, 0x5799f61703ba8659ull}, {2, 0x0bb000adc0622e49ull}, {3, 0xc44830fa3ca71918ull}, {8, 0x995a694dc4bddfe3ull}, {10, 0x1ea710174fc9ddc8ull}, {14, 0xfcfa216d2b1a9096ull}, {15, 0xc19d1d325a76e025ull}, {19, 0x3d108da61f296df0ull}, {20, 0x12ac3dd9688eac73ull}, {21, 0x4e91ef0c4c7d5f18ull}, {29, 0x523c538da634d26full}, {32, 0x1d9499905c4eb250ull}}},
 };
 
-static const int NullFirst[] = {1, 2, 4, 5, 8, 10, 14, 15, 16, 31, 32, 34, 36, 39, 40, 41, 42, 43, 45, 47, 50, 51, 52, 57, 61, 64, 65, 66, 67, 68, 72, 79, 80, 83, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 112, 116, 123, 124, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191};
+static const int NullFirst[] = {1, 2, 4, 5, 8, 10, 14, 15, 16, 31, 32, 34, 36, 39, 40, 41, 42, 43, 45, 47, 50, 51, 52, 57, 61, 64, 65, 66, 67, 68, 72, 79, 80, 83, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 112, 116, 123, 124, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190};
 
 int main() {
     std::uint64_t* const arena = MapArena();
@@ -1202,6 +1197,6 @@ int main() {
         }
         Require(threw);
     }
-    Require(checked == 2304);
+    Require(checked == 2292);
     return 0;
 }

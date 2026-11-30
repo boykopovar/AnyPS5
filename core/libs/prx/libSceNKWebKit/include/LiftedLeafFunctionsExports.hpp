@@ -133,7 +133,6 @@ void APS5_VABI _ZN9Inspector14ConsoleMessage14incrementCountEv(std::uint64_t a0)
 std::uint64_t APS5_VABI _ZN9Inspector22InspectorDebuggerAgent20setSuppressAllPausesEb(std::uint64_t a0, std::uint64_t a1);
 std::uint64_t APS5_VABI _ZN9Inspector22RemoteInspectionTargetaSERKS0_(std::uint64_t a0, std::uint64_t a1);
 std::uint64_t APS5_VABI _ZN9Inspector24RemoteControllableTargetaSERKS0_(std::uint64_t a0, std::uint64_t a1);
-std::uint32_t APS5_VABI _ZNK3JSC4Yarr17RegularExpression13matchedLengthEv(std::uint64_t a0);
 std::uint8_t APS5_VABI _ZNK3WTF10StringView16GraphemeClusters8IteratoreqERKS2_(std::uint64_t a0, std::uint64_t a1);
 std::uint64_t APS5_VABI _ZNK7WebCore11FrameLoader20activeDocumentLoaderEv(std::uint64_t a0);
 double APS5_VABI _ZNK7WebCore11MediaPlayer6volumeEv(std::uint64_t a0);
