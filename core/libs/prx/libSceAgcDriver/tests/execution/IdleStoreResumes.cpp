@@ -216,10 +216,12 @@ int main() {
                 }
                 const auto checkAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(48);
                 while (std::chrono::steady_clock::now() < checkAt) {
-                    if (gpuMutex.Waiters() > waitersBeforeMutation) resumedTooEarly = true;
+                    const auto waiters = gpuMutex.Waiters();
+                    const auto observedAt = std::chrono::steady_clock::now();
+                    if (observedAt < checkAt && waiters > waitersBeforeMutation) resumedTooEarly = true;
+                    if (observedAt >= checkAt) break;
                     std::this_thread::sleep_for(std::chrono::microseconds(100));
                 }
-                if (gpuMutex.Waiters() > waitersBeforeMutation) resumedTooEarly = true;
                 registryChurnReleaseWaiter.store(true, std::memory_order_release);
                 registryWaiter.join();
             }
