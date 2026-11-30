@@ -1021,6 +1021,19 @@ asm(".text\n"
 )" APS5_ASM_FUNCTION_END("Aps5CallGuestEntry_nid_no_patch"));
 
 static void RunThread(std::unique_ptr<ThreadArgs> args) {
+#ifdef __linux__
+    static const auto guestCpus = CpuTopology::MaskFromEnvironment("APS5_GUEST_PTHREAD_CPU_MASK");
+    if (guestCpus != 0) {
+        cpu_set_t inherited;
+        if (sched_getaffinity(0, sizeof(inherited), &inherited) == 0) {
+            auto allowed = guestCpus;
+            for (unsigned cpu = 0; cpu < 64; ++cpu) {
+                if (!CPU_ISSET(cpu, &inherited)) allowed &= ~(std::uint64_t{1} << cpu);
+            }
+            if (allowed != 0) CpuTopology::PinTraced("guest pthread", nullptr, allowed);
+        }
+    }
+#endif
     APS5_LOG_OUT("RunThread entry=0x%llx arg=%p self=%p", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(args->entry)), args->arg, static_cast<void*>(args->self));
     const auto entry = args->entry;
     void* arg = args->arg;
