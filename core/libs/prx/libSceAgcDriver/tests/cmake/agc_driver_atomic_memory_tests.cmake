@@ -1,5 +1,5 @@
 add_test_executable(agc_driver_atomic_memory_tests EXCLUDE_FROM_ALL tests/AtomicMemory.cpp)
-target_include_directories(agc_driver_atomic_memory_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(agc_driver_atomic_memory_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
 target_link_libraries(agc_driver_atomic_memory_tests PRIVATE libSceAgcDriver libc)
 configure_windows_unwind(agc_driver_atomic_memory_tests)
 if(BUILD_TESTING)
