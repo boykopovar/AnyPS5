@@ -1171,8 +1171,17 @@ int Request::Send(const void* data, std::size_t size) {
     Require(disconnected || state->version != 1 || !state->settings.noContentLength || size == 0, "sceHttp2: HTTP1.0 upload without a length is unsupported");
     std::vector<std::uint8_t> nativeBody;
     if (size) {
-        nativeBody.resize(size);
-        if (!Http2Guest::CopyIn(nativeBody.data(), data, size)) return InvalidValue;
+        std::array<std::uint8_t, 16384> staging;
+        try {
+            for (std::size_t done = 0; done < size;) {
+                const std::size_t step = std::min<std::size_t>(size - done, staging.size());
+                if (!Http2Guest::CopyIn(staging.data(), static_cast<const std::uint8_t*>(data) + done, step)) return InvalidValue;
+                nativeBody.insert(nativeBody.end(), staging.begin(), staging.begin() + step);
+                done += step;
+            }
+        } catch (const std::bad_alloc&) {
+            return InvalidValue;
+        }
     }
     state->started = true;
     state->totalDeadline = Clock::now() + std::chrono::microseconds(state->settings.timeout);
@@ -1300,8 +1309,12 @@ int Request::Read(void* data, std::size_t size) {
                     break;
                 }
                 if (count <= 0) break;
-                if (!Http2Guest::CopyOut(static_cast<std::uint8_t*>(data) + total, staging.data(), static_cast<std::size_t>(count)))
-                    throw RequestFailure{InvalidValue};
+                if (!Http2Guest::CopyOut(static_cast<std::uint8_t*>(data) + total, staging.data(), static_cast<std::size_t>(count))) {
+                    if (!total) throw RequestFailure{InvalidValue};
+                    state->readResult = InvalidValue;
+                    state->Close();
+                    break;
+                }
                 total += static_cast<std::size_t>(count);
                 if (static_cast<std::size_t>(count) < chunk) break;
             }

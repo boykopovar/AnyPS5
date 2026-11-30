@@ -1,7 +1,9 @@
 #ifdef _WIN32
 #include <winsock2.h>
+#include <windows.h>
 #else
 #include <netinet/in.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -15,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <future>
+#include <limits>
 #include <string>
 #include <thread>
 
@@ -320,6 +323,162 @@ void UnmappedSendRequest(int tmpl) {
     Require(sceHttp2DeleteRequest(request) == 0);
 }
 
+struct SynchronizedBodyServer {
+    std::string url;
+    std::shared_future<void> bodySent;
+    std::promise<void> sendBody;
+};
+
+SynchronizedBodyServer ServeSynchronizedBodyOnce(const std::string& headers, const std::string& body) {
+#ifdef _WIN32
+    const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    Require(listener != INVALID_SOCKET);
+#else
+    const int listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    Require(listener >= 0);
+#endif
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    Require(bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+    Require(listen(listener, 8) == 0);
+#ifdef _WIN32
+    int size = sizeof(address);
+#else
+    socklen_t size = sizeof(address);
+#endif
+    Require(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+    const std::string url = "http://127.0.0.1:" + std::to_string(ntohs(address.sin_port)) + "/path";
+    std::promise<void> bodyPromise;
+    auto bodySent = bodyPromise.get_future().share();
+    std::promise<void> sendBodyPromise;
+    auto sendBody = sendBodyPromise.get_future().share();
+    std::thread([listener, headers, body, sendBody, bodyPromise = std::move(bodyPromise)]() mutable {
+#ifdef _WIN32
+        const SOCKET client = accept(listener, nullptr, nullptr);
+        if (client == INVALID_SOCKET) {
+            CloseSocket(listener);
+            bodyPromise.set_value();
+            return;
+        }
+#else
+        const int client = accept(listener, nullptr, nullptr);
+        if (client < 0) {
+            CloseSocket(listener);
+            bodyPromise.set_value();
+            return;
+        }
+#endif
+        std::array<char, 4096> input;
+        std::string seen;
+        while (seen.find("\r\n\r\n") == std::string::npos) {
+            const auto got = recv(client, input.data(), static_cast<int>(input.size()), 0);
+            if (got <= 0) break;
+            seen.append(input.data(), static_cast<std::size_t>(got));
+        }
+        const auto sendAll = [&](const std::string& bytes) {
+            std::size_t sent = 0;
+            while (sent < bytes.size()) {
+                const auto wrote = send(client, bytes.data() + sent, static_cast<int>(bytes.size() - sent), 0);
+                if (wrote <= 0) return false;
+                sent += static_cast<std::size_t>(wrote);
+            }
+            return true;
+        };
+        sendAll(headers);
+        if (sendBody.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+            CloseSocket(client);
+            CloseSocket(listener);
+            bodyPromise.set_value();
+            return;
+        }
+        sendAll(body);
+        bodyPromise.set_value();
+        std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+        for (;;) {
+            const auto drained = recv(client, input.data(), static_cast<int>(input.size()), 0);
+            if (drained <= 0) break;
+        }
+        CloseSocket(client);
+        CloseSocket(listener);
+    }).detach();
+    return {url, std::move(bodySent), std::move(sendBodyPromise)};
+}
+
+struct GuestBuffer {
+    std::uint8_t* base = nullptr;
+    std::size_t size = 0;
+};
+
+GuestBuffer ReadOnlyTailBuffer(std::size_t writable, std::size_t total) {
+#ifdef _WIN32
+    auto* const base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, total, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(base != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(base + writable, total - writable, PAGE_READONLY, &previous) != 0);
+#else
+    auto* const base = static_cast<std::uint8_t*>(mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(base != MAP_FAILED);
+    Require(mprotect(base + writable, total - writable, PROT_READ) == 0);
+#endif
+    return {base, total};
+}
+
+void ReleaseGuestBuffer(const GuestBuffer& buffer) {
+#ifdef _WIN32
+    Require(VirtualFree(buffer.base, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(buffer.base, buffer.size) == 0);
+#endif
+}
+
+void OversizedSendRequest(int tmpl) {
+    constexpr std::size_t oversized = std::numeric_limits<std::size_t>::max();
+    const int request = sceHttp2CreateRequestWithURL(tmpl, "POST", "http://127.0.0.1:1/oversized", oversized);
+    Require(request > 0);
+    auto* const unmapped = reinterpret_cast<const void*>(0x20);
+    RequireErrno(sceHttp2SendRequest(request, unmapped, oversized), invalidValue);
+    Require(sceHttp2DeleteRequest(request) == 0);
+}
+
+void PartialCopyOutReturnsCopiedPrefix(int tmpl) {
+    const std::string headers = "HTTP/1.1 200 OK\r\nContent-Length: 32768\r\nConnection: close\r\n\r\n";
+    const std::string body(32768, 'C');
+    auto server = ServeSynchronizedBodyOnce(headers, body);
+    const int request = sceHttp2CreateRequestWithURL(tmpl, "GET", server.url.c_str(), 0);
+    Require(request > 0);
+    Require(sceHttp2SetRecvTimeOut(request, 400000) == 0);
+    Require(sceHttp2SendRequest(request, nullptr, 0) == 0);
+    server.sendBody.set_value();
+    Require(server.bodySent.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    const auto buffer = ReadOnlyTailBuffer(16384, 32768);
+    const int first = sceHttp2ReadData(request, buffer.base, buffer.size);
+    Require(first == 16384);
+    for (int index = 0; index < first; ++index) Require(buffer.base[index] == static_cast<std::uint8_t>('C'));
+    Require(sceHttp2ReadData(request, buffer.base, buffer.size) == invalidValue);
+    ReleaseGuestBuffer(buffer);
+    Require(sceHttp2DeleteRequest(request) == 0);
+}
+
+void StalledReadReturnsCopiedPrefixInOneCall(int tmpl) {
+    const std::string headers = "HTTP/1.1 200 OK\r\nContent-Length: 32768\r\nConnection: close\r\n\r\n";
+    const std::string prefix(16384, 'C');
+    auto server = ServeSynchronizedBodyOnce(headers, prefix);
+    const int request = sceHttp2CreateRequestWithURL(tmpl, "GET", server.url.c_str(), 0);
+    Require(request > 0);
+    Require(sceHttp2SetRecvTimeOut(request, 400000) == 0);
+    Require(sceHttp2SendRequest(request, nullptr, 0) == 0);
+    server.sendBody.set_value();
+    Require(server.bodySent.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    std::array<std::uint8_t, 32768> buffer{};
+    const int first = sceHttp2ReadData(request, buffer.data(), buffer.size());
+    Require(first == 16384);
+    for (int index = 0; index < first; ++index) Require(buffer[static_cast<std::size_t>(index)] == static_cast<std::uint8_t>('C'));
+    Require(sceHttp2ReadData(request, buffer.data(), buffer.size()) == receiveTimedOut);
+    Require(sceHttp2DeleteRequest(request) == 0);
+}
+
 void UnmappedGzipReadData(int context) {
     const int tmpl = sceHttp2CreateTemplate(context, "gzip-agent", 3, 0);
     Require(tmpl > 0);
@@ -395,9 +554,12 @@ int main() {
 #endif
     UnmappedReadData(tmpl);
     UnmappedSendRequest(tmpl);
+    OversizedSendRequest(tmpl);
     UnmappedGzipReadData(context);
     StalledReadReturnsCopiedPrefix(tmpl);
     ChunkedReadKeepsTimeoutAfterServerResumes(tmpl);
+    StalledReadReturnsCopiedPrefixInOneCall(tmpl);
+    PartialCopyOutReturnsCopiedPrefix(tmpl);
 
     std::puts("guest_http2_guest_pointers ok");
     return 0;
