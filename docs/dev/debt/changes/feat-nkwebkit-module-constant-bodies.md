@@ -2,7 +2,7 @@
 
 ## add Functional
 
-- [Constant-body exports](../../../core/libs/prx/libSceNKWebKit/src/ModuleConstantBodies.cpp) (libSceNKWebKit) - 37 exports whose body in the `libSceNKWebKit.sprx` with SHA-256 `3af992253665387feeb5df90ff27dff683e3aa270cc4d92a0535b46ab18fa20d` (the module the Constant-return exports entry reads as 11.00) only produces a constant: `xor eax,eax; ret` or `mov al,1; ret` (declared here as `bool`, and `void*` for `ResourceResponse::cfURLResponse`), `mov qword [rdi],0; ret` for the two `CachedResourceHandleBase` and `PerGlobalObjectWrapperWorld` default constructors, and `mov rax,rdi` then zeroing 8, 16 or 32 bytes at `rdi` for functions returning a null `String`/`RefPtr`/`AtomString`, an empty `Vector` or a zero `WKRect` through the return slot. A null object or return-slot pointer throws, where the module would fault. The two `FrameLoaderClient` placement `operator new` exports, `mov rax,rsi; ret`, are in [ArgumentReturn.cpp](../../../core/libs/prx/libSceNKWebKit/src/ArgumentReturn.cpp).
+- [Constant-body exports](../../../core/libs/prx/libSceNKWebKit/src/ModuleConstantBodies.cpp) (libSceNKWebKit) - 36 exports whose body in [WebKit e12a212a](https://github.com/WebKit/WebKit/tree/e12a212a531aeddc11259e8515671cf5188e038d) only returns a constant in the PlayStation build (libwpe `Pasteboard`, curl `ResourceResponse`, non-Cocoa `CredentialStorage`): `FrameLoaderClient` and `EmptyFrameLoaderClient` defaults, `notImplemented()` or `ASSERT_NOT_REACHED()` bodies returning `{ }`, and the `CachedResourceHandleBase` and `PerGlobalObjectWrapperWorld` default constructors, which store a null pointer. Return-slot values (null `String`/`RefPtr`, empty `Vector`/`HashSet`, zero `WKRect`) are zero bytes; a null object or return-slot pointer throws. The two `FrameLoaderClient` placement `operator new` exports return their pointer argument, as `WTF_MAKE_FAST_ALLOCATED` does, in [ArgumentReturn.cpp](../../../core/libs/prx/libSceNKWebKit/src/ArgumentReturn.cpp).
 
 ## remove | `WKBundleNodeHandleGetHTMLInputElementAutoFillButtonBounds` | `hjt6ZGKuEfo` |
 
@@ -13,8 +13,6 @@
 ## remove | `_ZN7WebCore10Pasteboard20typesSafeForBindingsERKN3WTF6StringE` | `LyRrwIE5yMA` |
 
 ## remove | `_ZN7WebCore10Pasteboard22readStringInCustomDataERKN3WTF6StringE` | `gygzdpUOeyI` |
-
-## remove | `_ZN7WebCore21NetworkStorageSession17domCookiesForHostERKN3WTF6StringE` | `6ajQEiaMYXw` |
 
 ## remove | `_ZN7WebCore24CachedResourceHandleBaseC1Ev` | `2pkq+agYpkc` |
 

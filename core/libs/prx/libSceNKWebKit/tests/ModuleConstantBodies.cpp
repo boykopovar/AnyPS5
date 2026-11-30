@@ -52,8 +52,6 @@ int main() {
     Require(Throws([] { _ZN7WebCore17CredentialStorage29originsWithSessionCredentialsEv(nullptr); }));
     Require(!_ZN7WebCore17FrameLoaderClient29hasFrameSpecificStorageAccessEv());
     Require(!_ZN7WebCore17FrameLoaderClient38shouldForceUniversalAccessFromLocalURLERKN3WTF3URLE());
-    CheckCleared(&_ZN7WebCore21NetworkStorageSession17domCookiesForHostERKN3WTF6StringE, 16);
-    Require(Throws([] { _ZN7WebCore21NetworkStorageSession17domCookiesForHostERKN3WTF6StringE(nullptr); }));
     CheckCleared(&_ZN7WebCore22EmptyFrameLoaderClient11createFrameERKN3WTF6StringERNS_21HTMLFrameOwnerElementE, 8);
     Require(Throws([] { _ZN7WebCore22EmptyFrameLoaderClient11createFrameERKN3WTF6StringERNS_21HTMLFrameOwnerElementE(nullptr); }));
     CheckCleared(&_ZN7WebCore22EmptyFrameLoaderClient12createPluginERKNS_7IntSizeERNS_17HTMLPlugInElementERKN3WTF3URLERKNS6_6VectorINS6_6StringELm0ENS6_15CrashOnOverflowELm16ENS6_10FastMallocEEESG_RKSB_b, 8);
