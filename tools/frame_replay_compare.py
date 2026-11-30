@@ -124,6 +124,8 @@ def _write_json(path, value):
 def _read_json(path, strip_bom=False):
     with path.open("rb") as stream:
         data = stream.read(evidence.MAX_JSON_BYTES + 1)
+    if len(data) > evidence.MAX_JSON_BYTES:
+        raise ValueError(f"JSON exceeds {evidence.MAX_JSON_BYTES} bytes")
     return evidence.load_replay_json(data.removeprefix(b"\xef\xbb\xbf") if strip_bom else data)
 
 
