@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "BdaAbi.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include <spirv/unified1/spirv.hpp>
@@ -300,7 +301,7 @@ std::vector<std::uint32_t> Spirv(std::uint32_t floatMode, std::span<const std::u
     target.vulkanVersion = 0x00403000u;
     target.spirvVersion = 0x00010600u;
     target.subgroupSize = 32;
-    target.bdaAbiVersion = 1;
+    target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     target.supportedCapabilities = capabilities;
     target.supportedExtensions = extensions;
     target.maxWorkgroupSize = {1024, 1024, 64};
