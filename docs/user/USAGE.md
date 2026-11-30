@@ -217,7 +217,7 @@ Specify `unused-filter=0|1|2` without `--`, at most once. Unknown options and ex
 
 The `--skip-sce-module`, `--exclude-sce-module <file>`, `--skip-syscall-check`, `--lazy-binding` and `--trap-sdk-syscall-stubs` flags are deprecated. If the application runs with these flags enabled, it will be extremely unstable and unsuitable for general use. These flags are only for debugging.
 
-`--trap-sdk-syscall-stubs` is also for debugging. It preserves a runtime failure if a syscall wrapper is called; it does not implement FreeBSD syscalls or make these applications generally safe to run. The ps5-payload-dev numbered syscalls 9 (`link`), 57 (`symlink`), 58 (`readlink`) and 191 (`pathconf`) are routed to the libkernel exports at relink time, through the image's import of the function or a `libkernel_sys` import the relinker adds; a stub is refused, or trapped with this flag, only when the image has no usable import and no room for an 8-byte import slot after a writable segment.
+`--trap-sdk-syscall-stubs` is also for debugging. It preserves a runtime failure if a syscall wrapper is called; it does not implement FreeBSD syscalls or make these applications generally safe to run. The ps5-payload-dev numbered syscalls 9 (`link`), 57 (`symlink`), 58 (`readlink`) and 191 (`pathconf`) are routed to the libkernel exports at relink time, through the image's import of the function or a `libkernel_sys` import the relinker adds; a stub is refused, or trapped with this flag, only when the image has no usable import and either has no room for an 8-byte import slot after a writable segment or is a bundled module while `libkernel_sys` is bundled too, since no import of a bundled module is added.
 
 ## Game patches
 
