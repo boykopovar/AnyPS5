@@ -40,10 +40,11 @@ def parse_events(lines):
 
 def iter_events(lines):
     for number, line in enumerate(lines, 1):
-        match = TRACE_PREFIX.match(line)
+        text = line.rstrip("\r\n").rpartition("\r")[2]
+        match = TRACE_PREFIX.match(text)
         if match is None:
             continue
-        detail = line[match.end():].rstrip("\r\n")
+        detail = text[match.end():]
         operation = next((item for item in OPERATIONS if detail.startswith(item + " ")), None)
         if operation is None:
             continue
@@ -111,7 +112,7 @@ def decode_trace(source):
         encoding = "utf-16"
     else:
         encoding = "utf-8-sig"
-    return TextIOWrapper(source, encoding=encoding, errors="replace")
+    return TextIOWrapper(source, encoding=encoding, errors="replace", newline="\n")
 
 
 def main(argv=None):
