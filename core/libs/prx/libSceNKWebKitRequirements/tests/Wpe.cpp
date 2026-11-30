@@ -181,9 +181,10 @@ int CheckPasteboard() {
     wpe_pasteboard_get_types(pasteboard, &types);
     const bool listed = types.length == 3 && types.strings && HasText(types.strings[0], "text/html")
         && HasText(types.strings[1], "text/plain") && HasText(types.strings[2], "text/uri-list");
-    for (std::uint64_t index = 0; index < types.length; ++index) wpe_pasteboard_string_free(&types.strings[index]);
-    std::free(types.strings);
-    types = {};
+    wpe_pasteboard_string_vector_free(&types);
+    const bool vectorFreed = !types.strings && types.length == 0;
+    wpe_pasteboard_string_vector_free(&types);
+    const bool emptyVectorFreed = !types.strings && types.length == 0;
 
     wpe_pasteboard_get_string(pasteboard, "text/plain", &string);
     const bool firstKept = HasText(string, "hello");
@@ -216,10 +217,15 @@ int CheckPasteboard() {
     } catch (const std::invalid_argument&) {
         ++rejected;
     }
+    try {
+        wpe_pasteboard_string_vector_free(nullptr);
+    } catch (const std::invalid_argument&) {
+        ++rejected;
+    }
 
-    if (!singleton || !emptyUntouched || !listed || !firstKept || !embeddedZero || !missingUntouched || !cleared || rejected != 3) {
-        std::fprintf(stderr, "WPE generic pasteboard failed: %d %d %d %d %d %d %d %d\n", singleton, emptyUntouched, listed, firstKept,
-            embeddedZero, missingUntouched, cleared, rejected);
+    if (!singleton || !emptyUntouched || !listed || !firstKept || !embeddedZero || !missingUntouched || !cleared || !vectorFreed || !emptyVectorFreed || rejected != 4) {
+        std::fprintf(stderr, "WPE generic pasteboard failed: %d %d %d %d %d %d %d %d %d %d\n", singleton, emptyUntouched, listed, firstKept,
+            embeddedZero, missingUntouched, cleared, vectorFreed, emptyVectorFreed, rejected);
         return 1;
     }
     return 0;

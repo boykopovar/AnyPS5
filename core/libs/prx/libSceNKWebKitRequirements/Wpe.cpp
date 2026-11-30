@@ -63,6 +63,11 @@ PasteboardState& State() {
     return state;
 }
 
+void FreeStrings(NKWebKit::WpePasteboardString* strings, std::uint64_t count) {
+    for (std::uint64_t index = 0; index < count; ++index) wpe_pasteboard_string_free(&strings[index]);
+    free_nid_postfix(strings);
+}
+
 void RequireSingleton(const PasteboardState& state, const NKWebKit::WpePasteboard* pasteboard, const char* caller) {
     if (!pasteboard || pasteboard != state.handle) throw std::invalid_argument(std::string(caller) + ": unknown pasteboard");
 }
@@ -156,15 +161,26 @@ void APS5_VABI wpe_pasteboard_get_types(NKWebKit::WpePasteboard* pasteboard, NKW
     }
     if (names.empty()) return;
 
-    std::unique_ptr<void, decltype(&free_nid_postfix)> allocation(
-        calloc_nid_postfix(names.size(), sizeof(NKWebKit::WpePasteboardString)), free_nid_postfix);
-    if (!allocation) throw std::bad_alloc();
-    auto* strings = static_cast<NKWebKit::WpePasteboardString*>(allocation.get());
-    const NKWebKit::WpePasteboardStringVector result{strings, names.size()};
-    if (!CopyOut(types, &result, sizeof(result))) throw std::invalid_argument("wpe_pasteboard_get_types: unwritable vector");
-    allocation.release();
-    for (std::size_t index = 0; index < names.size(); ++index)
-        wpe_pasteboard_string_initialize(&strings[index], names[index].data(), names[index].size());
+    auto* strings = static_cast<NKWebKit::WpePasteboardString*>(calloc_nid_postfix(names.size(), sizeof(NKWebKit::WpePasteboardString)));
+    if (!strings) throw std::bad_alloc();
+    std::size_t initialized = 0;
+    try {
+        for (; initialized < names.size(); ++initialized)
+            wpe_pasteboard_string_initialize(&strings[initialized], names[initialized].data(), names[initialized].size());
+        const NKWebKit::WpePasteboardStringVector result{strings, names.size()};
+        if (!CopyOut(types, &result, sizeof(result))) throw std::invalid_argument("wpe_pasteboard_get_types: unwritable vector");
+    } catch (...) {
+        FreeStrings(strings, initialized);
+        throw;
+    }
+}
+
+void APS5_VABI wpe_pasteboard_string_vector_free(NKWebKit::WpePasteboardStringVector* vector) {
+    NKWebKit::WpePasteboardStringVector current{};
+    if (!CopyIn(&current, vector, sizeof(current))) throw std::invalid_argument("wpe_pasteboard_string_vector_free: unreadable vector");
+    const NKWebKit::WpePasteboardStringVector empty{};
+    if (!CopyOut(vector, &empty, sizeof(empty))) throw std::invalid_argument("wpe_pasteboard_string_vector_free: unwritable vector");
+    if (current.strings) FreeStrings(current.strings, current.length);
 }
 
 void APS5_VABI wpe_pasteboard_get_string(NKWebKit::WpePasteboard* pasteboard, const char* type, NKWebKit::WpePasteboardString* string) {

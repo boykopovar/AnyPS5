@@ -62,10 +62,6 @@ int APS5_VABI wpe_loader_init() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI wpe_pasteboard_string_vector_free() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 
 
 
