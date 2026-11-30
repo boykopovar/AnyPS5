@@ -1235,6 +1235,24 @@ static std::uint32_t RuntimeBufferAtomic(SpirvValueEmitContext& context, const I
     const auto type = wide ? TypeU64(state) : TypeU32(state);
     const auto scalar = wide ? TypeScalarU64(state) : TypeU32(state);
     const auto zero = wide ? ConstantU64(state, 0u) : ConstantU32(state, 0u);
+    if (!context.Memory(instruction).gpuDescriptor && bits == 32u) {
+        const auto resource = descriptor(context, instruction, active);
+        const auto access = address(context, instruction, resource, 0u, 4u);
+        const auto storage = directAccess(context, instruction);
+        const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), EmitAddU32(state, access.guest, storage.byteOffset), ConstantU32(state, 2u));
+        const auto guard = both(state, active, both(state, access.inBounds, EmitMemoryElementInBounds(state, storage, index)));
+        const auto apply = [&] {
+            const auto pointer = EmitStorageBufferElementPointer(state, storage, index, TypeStorageBufferElementPointer(state));
+            if (state.requirements.bufferAtomicLocks) {
+                const auto guest = Binary(state, spv::OpIAdd, TypeScalarU64(state), resource.base, Unary(state, spv::OpUConvert, TypeScalarU64(state), access.guest));
+                return lockedAtQword(state, guest, type, zero, [&] { return operation(pointer, 0u); });
+            }
+            return operation(pointer, 0u);
+        };
+        if (instruction.HasUses()) return EmitValueOrDefaultIfCondition(state, guard, type, zero, apply);
+        EmitIfCondition(state, guard, [&] { static_cast<void>(apply()); });
+        return zero;
+    }
     return EmitValueOrDefaultIfCondition(state, active, type, zero, [&] {
         const auto resource = descriptor(context, instruction, active);
         const auto access = address(context, instruction, resource, 0u, bits / 8u);
