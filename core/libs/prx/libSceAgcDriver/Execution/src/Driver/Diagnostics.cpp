@@ -294,6 +294,17 @@ void ReportRefusedDraw(const RefusedDraw& refused) {
     std::fprintf(stderr, "[gpu] APS5_SKIP_REFUSED_DRAWS: skipping the draws that use shader 0x%llx: %.*s\n", static_cast<unsigned long long>(refused.address), static_cast<int>(line.size()), line.data());
 }
 
+void ReportRejectedDraw(std::string_view reason) {
+    static std::mutex mutex;
+    static std::set<std::string, std::less<>> reported;
+    const auto line = reason.substr(0, reason.find('\n'));
+    {
+        std::lock_guard lock(mutex);
+        if (!reported.emplace(line).second) return;
+    }
+    std::fprintf(stderr, "[gpu] APS5_SKIP_REFUSED_DRAWS: skipping the draws rejected with: %.*s\n", static_cast<int>(line.size()), line.data());
+}
+
 bool SkipRefusedDispatches() {
     static const bool skip = std::getenv("APS5_SKIP_REFUSED_DISPATCHES") != nullptr;
     return skip;

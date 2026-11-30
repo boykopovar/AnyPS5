@@ -863,7 +863,10 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             bool finished = false;
             try {
                 const auto verdict = finishDraw(job, finishTiming);
-                if (verdict == DrawVerdict::Rejected) throw std::runtime_error(job.ownRejected);
+                if (verdict == DrawVerdict::Rejected) {
+                    if (!SkipRefusedDraws()) throw std::runtime_error(job.ownRejected);
+                    ReportRejectedDraw(job.ownRejected);
+                }
                 finished = verdict == DrawVerdict::Drawn;
             } catch (const DrawCompilePending&) {
                 CaptureTrace::Log("draw-pending submission=%llu offset=%zu finisher=1", static_cast<unsigned long long>(job.submissionSerial), job.packetOffset);
