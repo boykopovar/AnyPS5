@@ -54,6 +54,7 @@ bool LabelTrapResolveWaits(std::uint64_t address, std::size_t bytes);
 VkFormat StorageFormatForGuest(const Context& context, std::uint32_t guestFormat);
 // Whether StorageFormatForGuest would succeed, without throwing (unknown guest formats included).
 bool StorageFormatAvailable(const Context& context, std::uint32_t guestFormat);
+std::array<std::uint64_t, 2> StorageReadFormats(PFN_vkGetPhysicalDeviceFormatProperties2 formatProperties, VkPhysicalDevice physical);
 bool StorageSegmentsServe(const Context& context, const GuestTextureResource& descriptor, std::uint64_t guestBytes);
 bool StorageSegmentsServe(const Context& context, const StorageTexture& image);
 VkFormat HostStorageFormat(const Context& context, VkFormat format);
@@ -1075,6 +1076,9 @@ struct LookupOutcomes {
     std::array<double, Count> ms{};
 };
 LookupOutcomes& ThreadLookupOutcomes();
+
+bool FlushTableKeys(std::span<const std::pair<std::uint64_t, std::uint64_t>> keyRanges);
+bool TableKeyFlushEnabled();
 
 }
 

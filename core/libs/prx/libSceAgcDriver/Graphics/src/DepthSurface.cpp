@@ -2120,7 +2120,7 @@ private:
     std::exception_ptr publicationFailure;
 
     void capturePublication() {
-        if ((target.format != VK_FORMAT_D32_SFLOAT_S8_UINT && !bareDepthTarget(target)) || context.detiler == nullptr) return;
+        if ((target.format != VK_FORMAT_D32_SFLOAT_S8_UINT && target.format != VK_FORMAT_D32_SFLOAT) || context.detiler == nullptr) return;
         try {
             const auto lease = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
             CheckCurrent();
@@ -3265,10 +3265,11 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
     }
     const bool bare = bareDepthTarget(target);
     const bool htile = !uniformPlaneTarget(target) && !bare;
-    const bool publishable = bare ? publication.size() == 1u : target.format == VK_FORMAT_D32_SFLOAT_S8_UINT && publication.size() == (htile ? 3u : 2u);
+    const bool stencilOwner = target.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    const bool publishable = bare ? publication.size() == 1u : (stencilOwner || target.format == VK_FORMAT_D32_SFLOAT) && publication.size() == (stencilOwner && htile ? 3u : 2u);
     Require(publishable && hostFormat == target.format, "sample-preserving guest publication of native multisample depth is not implemented for this owner");
     Require(sampling.refusal.empty(), sampling.refusal);
-    RequireStencilProven();
+    if (stencilOwner) RequireStencilProven();
     Require(!clearPending && clearGeneration == 0u && stencilClearGeneration == 0u && pendingClear == 0u, "native multisample depth publication with an unapplied clear is not implemented");
     Require(sampleable && context.detiler != nullptr, "sample-preserving guest publication of native multisample depth requires sampled readback support");
     const auto lease = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
@@ -3320,7 +3321,7 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
         for (std::size_t offset = 0u; offset < result[1].size(); offset += 4u) {
             std::uint32_t word;
             std::memcpy(&word, result[1].data() + offset, 4u);
-            word = expandedHtileWord(word, !target.htileDepthOnly, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+            word = expandedHtileWord(word, !target.htileDepthOnly, stencilOwner ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
             std::memcpy(result[1].data() + offset, &word, 4u);
         }
     }
@@ -5425,13 +5426,22 @@ void RunDepthExpandPass(const Context& context, const DepthExpandPass& pass) {
         std::snprintf(text, sizeof(text), "AGC graphics: an out-of-place DB expand from 0x%llx (%ux%u) to 0x%llx %s is not implemented", static_cast<unsigned long long>(source.address), source.extent.width, source.extent.height, static_cast<unsigned long long>(destination), what);
         return std::runtime_error(text);
     };
-    {
-        std::lock_guard lock(surfacesMutex());
-        for (const auto address : {pass.destination, pass.stencilDestination}) {
-            if (address != 0 && planeSurface(context.device, address) != nullptr) throw failure(address, "into a live depth surface");
-        }
-    }
     const bool d16 = sixteenBitDepth(source.format);
+    for (const bool stencil : {false, true}) {
+        const auto address = stencil ? pass.stencilDestination : pass.destination;
+        if (address == 0) continue;
+        const std::uint32_t bytesPerTexel = stencil ? 1u : d16 ? 2u : 4u;
+        const auto [blockWidth, blockHeight] = DepthBlockExtent(bytesPerTexel);
+        const std::array<WrittenStorageExtent, 1> extents{{{address, source.extent.width, source.extent.height, bytesPerTexel, {65536u, blockWidth, blockHeight}, (source.extent.width + blockWidth - 1u) / blockWidth}}};
+        {
+            std::lock_guard lock(surfacesMutex());
+            if (planeSurface(context.device, address) == nullptr) continue;
+            if (stencil && std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return surface->context.device == context.device && !surface->retired && surface->target.stencilAddress == address && (surface->AnyStale() || !mirrorable(surface->target)); })) throw failure(address, "into the stencil plane of a live depth surface whose host-only depth it does not write");
+        }
+        RetireCoveredDepthSurfaces(context.device, {}, extents);
+        std::lock_guard lock(surfacesMutex());
+        if (planeSurface(context.device, address) != nullptr) throw failure(address, "into a live depth surface it does not cover");
+    }
     expandsRun.fetch_add(1, std::memory_order_relaxed);
     bool copied = false;
     for (const bool stencil : {false, true}) {
