@@ -6566,7 +6566,7 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
         }
         storageMips.push_back(mip);
         storageKeys.push_back(resource.dccAddress);
-        storageFirstLayer.push_back(binding.imageShape == ShaderRecompiler::DescriptorImageShape::Image2D && storageTextures.back()->Descriptor().dimension == TextureDimension::k2DArray);
+        storageFirstLayer.push_back(firstLayer && storageTextures.back()->Descriptor().dimension != TextureDimension::k2D);
         storageLayered.push_back(binding.imageShape == ShaderRecompiler::DescriptorImageShape::Image2DArray && storageTextures.back()->Descriptor().dimension == TextureDimension::k2D);
         storageWritten.push_back(written);
         storageAtomic.push_back(element < binding.imageAtomic.size() && binding.imageAtomic[element]);
@@ -7233,7 +7233,7 @@ void ShaderResources::resolveImageTables() {
                 const bool uintStorage = element < binding.imageUintStorage.size() && binding.imageUintStorage[element];
                 try {
                     auto texture = cachedStorageTexture(context, words, resource, mip, guestBytes, true);
-                    if (uintStorage && texture != nullptr) texture->StorageView(mip, firstLayer, true);
+                    if (uintStorage && texture != nullptr) texture->StorageView(mip, firstLayer && texture->Descriptor().dimension != TextureDimension::k2D, true, shape == ShaderRecompiler::DescriptorImageShape::Image2DArray && texture->Descriptor().dimension == TextureDimension::k2D);
                     storageTextures.push_back(std::move(texture));
                 } catch (const std::runtime_error& error) {
                     table.map[faults + element] = rejectTableElement(table, words, error.what());
@@ -7241,7 +7241,7 @@ void ShaderResources::resolveImageTables() {
                 }
                 storageMips.push_back(mip);
                 storageKeys.push_back(resource.dccAddress);
-                storageFirstLayer.push_back(shape == ShaderRecompiler::DescriptorImageShape::Image2D && storageTextures.back()->Descriptor().dimension == TextureDimension::k2DArray);
+                storageFirstLayer.push_back(firstLayer && storageTextures.back()->Descriptor().dimension != TextureDimension::k2D);
                 storageLayered.push_back(shape == ShaderRecompiler::DescriptorImageShape::Image2DArray && storageTextures.back()->Descriptor().dimension == TextureDimension::k2D);
                 storageWritten.push_back(true);
                 storageAtomic.push_back(element < binding.imageAtomic.size() && binding.imageAtomic[element]);
