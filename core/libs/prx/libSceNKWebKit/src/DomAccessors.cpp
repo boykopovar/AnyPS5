@@ -363,6 +363,9 @@
 #include "prx/libSceNKWebKit/src/WebKitFieldAccess.hpp"
 #include "prx/libSceNKWebKit/include/DomAccessorsExports.hpp"
 
+#include <atomic>
+#include <cstdint>
+
 using namespace NKWebKit::FieldAccess;
 
 namespace {
@@ -449,7 +452,7 @@ void* APS5_VABI _ZNK7WebCore21FormAssociatedElement4formEv(const void* self) {
 }
 
 void APS5_VABI _ZNK7WebCore11MessagePort3refEv(const void* self) {
-    Store(const_cast<void*>(self), MessagePortMember::refCount, Load<std::uint32_t>(self, MessagePortMember::refCount) + 1);
+    std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(Address(self, MessagePortMember::refCount))).fetch_add(1);
 }
 
 void* APS5_VABI _ZNK7WebCore4Node9renderBoxEv(const void* self) {
