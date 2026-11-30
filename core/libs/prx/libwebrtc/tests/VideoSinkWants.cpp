@@ -178,6 +178,14 @@ void TestDestructor() {
     validSource.resolutionsEnd = validSource.resolutionsBegin + 1;
     validSource.resolutionsCapacity = validSource.resolutionsEnd;
     expectInvalid([&] { _ZN3rtc14VideoSinkWantsC1ERKS0__nid_postfix(&dst, &validSource); });
+    expectInvalid([&] { _ZN3rtc14VideoSinkWantsD1Ev_nid_postfix(&validSource); });
+    validSource.resolutionsEnd = validSource.resolutionsBegin;
+    expectInvalid([&] { _ZN3rtc14VideoSinkWantsD1Ev_nid_postfix(&validSource); });
+    WebRtcVideoSinkWants malformed{};
+    malformed.resolutionsBegin = reinterpret_cast<WebRtcVideoSinkFrameSize*>(0x1000);
+    malformed.resolutionsEnd = reinterpret_cast<WebRtcVideoSinkFrameSize*>(0x0ff0);
+    malformed.resolutionsCapacity = malformed.resolutionsBegin;
+    expectInvalid([&] { _ZN3rtc14VideoSinkWantsD1Ev_nid_postfix(&malformed); });
     Require(allocations.empty());
 #ifdef _WIN32
     VirtualFree(page, 0, MEM_RELEASE);
