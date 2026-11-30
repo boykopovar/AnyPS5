@@ -2,6 +2,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#ifdef APS5_AGC_ALLOCATION_COUNT
+#include "AllocationCounter.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -516,6 +519,55 @@ void SubmitFailure(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void SubmitAllocationFailures(Mode mode) {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    const std::string what = "a submission whose allocations failed";
+    Begin(mode);
+    mock.queue.reserve(4096);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    constexpr int Batches = 140;
+    std::array<unsigned, Batches> completions{};
+    unsigned discarded = 0;
+    std::size_t failed = 0;
+    {
+        const auto recorder = Make(mode);
+        for (int index = 0; index < Batches; ++index) {
+            recorder->NotePendingWrite(Address(index), Length);
+            recorder->OnComplete([&completions, index] { ++completions[index]; });
+            recorder->OnDiscard([&discarded] { ++discarded; });
+            for (std::size_t failAfter = 0;; ++failAfter) {
+                const auto inFlight = recorder->InFlightBatches();
+                FailAllocationsAfter_nid_no_patch(failAfter);
+                bool threw = false;
+                try {
+                    recorder->Submit();
+                } catch (const std::bad_alloc&) {
+                    threw = true;
+                }
+                const bool reached = !AllocationFailurePending_nid_no_patch();
+                StopAllocationFailures_nid_no_patch();
+                if (!threw) {
+                    Expect(mode, !reached, what + ": batch " + Count(index) + " was submitted past its failed allocation " + Count(failAfter));
+                    break;
+                }
+                ++failed;
+                if (recorder->InFlightBatches() != inFlight) break;
+                Expect(mode, recorder->Recording() && discarded == 0, what + ": batch " + Count(index) + " was dropped by its failed allocation " + Count(failAfter));
+                if (!recorder->Recording()) break;
+            }
+        }
+        CompleteAll();
+        Expect(mode, recorder->Reap() && recorder->Idle(), what + ": the batches did not complete");
+    }
+    Expect(mode, failed != 0, what + ": no allocation of a submission failed");
+    Expect(mode, discarded == 0, what + ": " + Count(discarded) + " batches were discarded");
+    Expect(mode, std::all_of(completions.begin(), completions.end(), [](unsigned count) { return count == 1; }), what + ": a batch's completion did not run exactly once");
+    ExpectNoLeaks(mode);
+#else
+    static_cast<void>(mode);
+#endif
+}
+
 void FailedWait(Mode mode, VkResult result, VkResult idle = VK_SUCCESS) {
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -937,6 +989,7 @@ int main() {
             TimelineWaits(mode);
             LockedSyncThrough(mode);
             SubmitFailure(mode);
+            SubmitAllocationFailures(mode);
             FailedWait(mode, VK_ERROR_DEVICE_LOST);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY);
