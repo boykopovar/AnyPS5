@@ -209,17 +209,17 @@ int main() {
             registryChurnWaiterQueued.store(true, std::memory_order_release);
             waiterAcquired = within([&] { return registryChurnWaiterAcquired.load(std::memory_order_acquire); }, std::chrono::seconds(2));
             if (waiterAcquired) {
+                const auto waitersBeforeMutation = gpuMutex.Waiters();
                 {
                     GuestAllocations::Mutation mutation;
                     mutation.Remove(churn);
                 }
-                const auto waitersAtMutation = gpuMutex.Waiters();
                 const auto checkAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(48);
                 while (std::chrono::steady_clock::now() < checkAt) {
-                    if (gpuMutex.Waiters() > waitersAtMutation) resumedTooEarly = true;
+                    if (gpuMutex.Waiters() > waitersBeforeMutation) resumedTooEarly = true;
                     std::this_thread::sleep_for(std::chrono::microseconds(100));
                 }
-                if (gpuMutex.Waiters() > waitersAtMutation) resumedTooEarly = true;
+                if (gpuMutex.Waiters() > waitersBeforeMutation) resumedTooEarly = true;
                 registryChurnReleaseWaiter.store(true, std::memory_order_release);
                 registryWaiter.join();
             }
