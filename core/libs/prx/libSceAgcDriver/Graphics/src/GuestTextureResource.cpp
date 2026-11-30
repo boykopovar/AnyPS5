@@ -367,6 +367,37 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
         Require(result.gcnPitch >= width, "PS4 texture descriptor has a pitch below its width" + describe());
     }
     result.linearPitch = linearPitch;
+    // APS5_SAMPLED_MIP_LIMIT: cap the mip chain of guest textures to bound device memory. Sampling a level above the
+    // created chain clamps to the smallest level (sampler maxLod), so far surfaces get a blurrier texture instead of a
+    // missing one. Base/last level are kept inside the clipped chain so views stay valid.
+    static const std::uint32_t mipLimit = [] {
+        const char* value = std::getenv("APS5_SAMPLED_MIP_LIMIT");
+        return value != nullptr ? static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
+    }();
+    if (mipLimit != 0 && result.mipCount > mipLimit && result.baseLevel < mipLimit) {
+        result.mipCount = mipLimit;
+        if (result.lastLevel >= mipLimit) result.lastLevel = mipLimit - 1u;
+    }
+    // APS5_SAMPLED_DROP_LEVELS: skip the top N mip levels and view the image from that level (dimensions halve per
+    // level), cutting sampled device memory 4x per dropped level at the cost of resolution. The upload path derives
+    // every level from baseAddress + baseLevel, so shifting the base level keeps the layout consistent.
+    static const std::uint32_t dropLevels = [] {
+        const char* value = std::getenv("APS5_SAMPLED_DROP_LEVELS");
+        return value != nullptr ? static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
+    }();
+    static const std::uint64_t dropAboveBytes = [] {
+        const char* value = std::getenv("APS5_SAMPLED_DROP_ABOVE_MIB");
+        return value != nullptr ? static_cast<std::uint64_t>(std::strtoull(value, nullptr, 10)) << 20u : 0ull;
+    }();
+    const bool dropLarge = dropAboveBytes == 0ull || static_cast<std::uint64_t>(result.width) * result.height * 4u * result.mipCount >= dropAboveBytes;
+    if (dropLevels != 0 && result.mipCount > 1u && dropLarge) {
+        const auto drop = std::min<std::uint32_t>(dropLevels, result.mipCount - 1u);
+        result.baseLevel += drop;
+        result.width = std::max<std::uint32_t>(result.width >> drop, 1u);
+        result.height = std::max<std::uint32_t>(result.height >> drop, 1u);
+        result.mipCount -= drop;
+        if (result.lastLevel >= result.mipCount) result.lastLevel = result.mipCount - 1u;
+    }
     if (baseLevel > maxMip) {
         const bool fits = LevelsFitAllocation(result, lastLevel + 1u);
         if (!fits && ZeroTail(words)) {
