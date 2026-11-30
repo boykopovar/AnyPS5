@@ -3,9 +3,11 @@
 #include "FontFixture.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <utility>
 
 namespace {
@@ -243,6 +245,18 @@ int main() {
     REQUIRE(FT_Get_CMap_Format_nid_postfix(&map->charmap) == -1);
     REQUIRE(FT_Get_Char_Index_nid_postfix(face, 'Z') == 1);
     sceFreeTypeOlCMapDone_nid_no_patch(map);
+
+    {
+        bool threw = false;
+        errno = 71;
+        try {
+            sceFreeTypeOlCMapNew_nid_no_patch(&basic, &state, &description, reinterpret_cast<GuestCMap**>(0x10));
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw && errno == 71);
+    }
+
     REQUIRE(!FT_Done_Face_nid_postfix(face));
     REQUIRE(!FT_Done_FreeType_nid_postfix(library));
 }
