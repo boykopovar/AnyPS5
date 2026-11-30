@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HandoffSpin.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WriteWatchCoverage.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
@@ -1676,6 +1677,7 @@ struct WriteTracker {
     std::unordered_map<std::uint64_t, CpuPages> cpuStoredPages;
     std::unordered_map<std::uint64_t, CpuPages> walkPages;
     std::unordered_map<std::uint64_t, CpuPages> windowPages;
+    std::unordered_map<std::uint64_t, CpuPages> rewatchPages;
     std::map<std::uint64_t, std::uint64_t> refused;
 
     void noteCpuStore(std::uint64_t begin, std::uint64_t end, std::uint64_t stampGeneration) {
@@ -1702,6 +1704,15 @@ struct WriteTracker {
                 stamp = std::max(stamp, stampGeneration);
             }
         }
+    }
+
+    void forgetRewatchedPages(std::uint64_t block, std::uint64_t begin, std::uint64_t end) {
+        const auto found = rewatchPages.find(block);
+        if (found == rewatchPages.end()) return;
+        auto& pages = found->second.pages;
+        const auto blockStart = blockBegin(block);
+        for (auto page = (std::max(begin, blockStart) - blockStart) / WritePageBytes; page < pages.size() && blockStart + page * WritePageBytes < end; ++page) pages[page] = 0;
+        if (std::ranges::all_of(pages, [](std::uint64_t stamp) { return stamp == 0; })) rewatchPages.erase(found);
     }
 
     bool blockPartWatched(std::uint64_t first, std::uint64_t stop) const {
@@ -2540,7 +2551,7 @@ std::uint64_t ChangedSince(std::uint64_t address, std::size_t bytes, std::uint64
     return tracker.generation.load(std::memory_order_relaxed);
 }
 
-std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written) {
+std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, bool skipRewatch) {
     written.clear();
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return 0;
     auto& tracker = Tracker();
@@ -2595,15 +2606,17 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
         const auto blockStart = tracker.blockBegin(block);
         const auto noted = tracker.cpuPages.find(block);
         const auto window = tracker.windowPages.find(block);
+        const auto rewatch = skipRewatch ? tracker.rewatchPages.find(block) : tracker.rewatchPages.end();
+        const bool rewatched = rewatch != tracker.rewatchPages.end();
         std::array<bool, WritePagesPerBlock> listed{};
         bool any = false;
         for (std::size_t page = 0; page < WritePagesPerBlock; ++page) {
             if (std::max<std::uint64_t>(begin, blockStart + page * WritePageBytes) >= std::min<std::uint64_t>(stop, blockStart + (page + 1) * WritePageBytes)) continue;
             const bool stored = noted != tracker.cpuPages.end() && noted->second.pages[page] > since;
             any = any || stored;
-            listed[page] = stored || (window != tracker.windowPages.end() && window->second.pages[page] > since);
+            listed[page] = (stored && !(rewatched && noted->second.pages[page] == rewatch->second.pages[page])) || (window != tracker.windowPages.end() && window->second.pages[page] > since);
         }
-        if (cpu && !any) {
+        if (cpu && !any && !(rewatched && tracker.cpuStampOf(block) == std::ranges::max(rewatch->second.pages))) {
             append(begin, stop);
             continue;
         }
@@ -2817,8 +2830,11 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);
     }
-    if (bytes != 0 && !tracker.rewatchStamps.empty()) {
-        for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) tracker.rewatchStamps.erase(block);
+    if (bytes != 0 && (!tracker.rewatchStamps.empty() || !tracker.rewatchPages.empty())) {
+        for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
+            tracker.rewatchStamps.erase(block);
+            tracker.forgetRewatchedPages(block, address, address + bytes);
+        }
     }
 #else
     if (GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(address), bytes)) {
@@ -2954,6 +2970,7 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
         if (!walkWrites(tracker, begin, end, StampKind::Cpu) || !tracker.coverage.Restore(begin, bytes)) continue;
         ++tracker.generation;
         tracker.noteCpuStore(begin, end, tracker.generation);
+        tracker.notePages(tracker.rewatchPages, begin, end, tracker.generation);
         for (auto block = tracker.blockOf(begin); block <= tracker.blockOf(end - 1); ++block) {
             if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
             tracker.stamp(block, tracker.generation, StampKind::Cpu);
@@ -4234,6 +4251,44 @@ bool equalsCommittedBytes(std::uint64_t address, const std::byte* expected, std:
 #endif
 }
 
+static_assert(PageBytes % DigestPageBytes == 0, "a guest page holds whole digest pages");
+
+bool equalsCommittedDigestBytes(std::uint64_t address, std::size_t bytes, std::uint64_t base, std::span<const std::uint64_t> digests) {
+    const auto firstPage = base / DigestPageBytes;
+    const auto differs = [&](const std::byte* data, std::uint64_t from, std::size_t length) {
+        for (std::size_t at = 0; at < length;) {
+            const auto cursor = from + at;
+            const auto count = std::min<std::size_t>(length - at, DigestPageBytes - static_cast<std::size_t>(cursor % DigestPageBytes));
+            if (PageDigest(data + at, count) != digests[static_cast<std::size_t>(cursor / DigestPageBytes - firstPage)]) return true;
+            at += count;
+        }
+        return false;
+    };
+#ifdef _WIN32
+    constexpr std::size_t ChunkBytes = 64 * PageBytes;
+    struct DigestChunkStorage {};
+    auto& current = HostThreadLocal<std::vector<std::byte>, DigestChunkStorage>();
+    if (current.size() < ChunkBytes) current.resize(ChunkBytes);
+    for (std::size_t done = 0; done < bytes;) {
+        const auto cursor = address + done;
+        const auto count = std::min<std::size_t>(bytes - done, ChunkBytes - static_cast<std::size_t>(cursor % PageBytes));
+        bool equal = true;
+        if (GuestArena::GuestArenaCopyOwned_nid_no_patch(static_cast<std::uintptr_t>(cursor), current.data(), count)) {
+            equal = !differs(current.data(), cursor, count);
+        } else {
+            visitReadablePages(current.data(), cursor, count, [&](std::size_t offset, std::size_t length, bool read) {
+                if (read && equal && differs(current.data() + offset, cursor + offset, length)) equal = false;
+            });
+        }
+        if (!equal) return false;
+        done += count;
+    }
+    return true;
+#else
+    return !differs(reinterpret_cast<const std::byte*>(address), address, bytes);
+#endif
+}
+
 void copyCommitted(std::uint64_t address, std::span<std::byte> destination) {
     if (Accessible(reinterpret_cast<const void*>(address), destination.size())) {
         copyCommittedBytes(destination.data(), address, destination.size());
@@ -4274,6 +4329,35 @@ bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> b
     if (Accessible(reinterpret_cast<const void*>(address), bytes.size())) return equalsCommittedBytes(address, bytes.data(), bytes.size());
     for (const auto& [begin, end] : CommittedRanges(address, bytes.size())) {
         if (!equalsCommittedBytes(begin, bytes.data() + (begin - address), static_cast<std::size_t>(end - begin))) return false;
+    }
+    return true;
+}
+
+void PageDigests(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::uint64_t>& digests) {
+    digests.clear();
+    digests.reserve(DigestPages(address, bytes.size()));
+    for (std::size_t at = 0; at < bytes.size();) {
+        const auto count = std::min<std::size_t>(bytes.size() - at, DigestPageBytes - static_cast<std::size_t>((address + at) % DigestPageBytes));
+        digests.push_back(PageDigest(bytes.data() + at, count));
+        at += count;
+    }
+}
+
+bool EqualsCommittedDigests(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests) {
+    if (bytes == 0) return true;
+    FlushGpuWrites(address, bytes);
+    return EqualsCommittedDigestsUnsynced(address, bytes, digests);
+}
+
+bool EqualsCommittedDigestsUnsynced(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests) {
+    if (bytes == 0) return true;
+    require(digests.size() == DigestPages(address, bytes), "page digests do not cover the compared guest memory");
+    const TimedAccess timed(CounterCompare, bytes);
+    if (Accessible(reinterpret_cast<const void*>(address), bytes)) return equalsCommittedDigestBytes(address, bytes, address, digests);
+    const auto end = address + bytes;
+    for (const auto& [first, last] : CommittedRanges(address, bytes)) {
+        require((first == address || first % DigestPageBytes == 0) && (last == end || last % DigestPageBytes == 0), "a committed run of compared guest memory does not start and end on page boundaries");
+        if (!equalsCommittedDigestBytes(first, static_cast<std::size_t>(last - first), address, digests)) return false;
     }
     return true;
 }
