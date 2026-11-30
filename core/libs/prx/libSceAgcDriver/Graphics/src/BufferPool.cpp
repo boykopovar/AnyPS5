@@ -577,6 +577,7 @@ VkDeviceSize BufferPool::trim() {
         std::lock_guard lock(mutex);
         for (const auto& [tier, retired] : {std::pair{&smallTier, &retiredSmall}, std::pair{&largeTier, &retiredLarge}, std::pair{&deviceTier, &retiredDevice}, std::pair{&smallDeviceTier, &retiredSmallDevice}}) {
             tier->free.swap(retired->free);
+            tier->bufferSizes.swap(retired->bufferSizes);
             tier->evictions += tier->slots;
             tier->retainedBytes = 0;
             tier->slots = 0;

@@ -169,10 +169,7 @@ private:
         void erase(std::unordered_map<SlotKey, std::deque<Slot>, SlotKeyHash>::iterator found) noexcept {
             auto bucket = found->first;
             bucket.bufferBytes = 0;
-            if (const auto sizes = bufferSizes.find(bucket); sizes != bufferSizes.end()) {
-                std::erase(sizes->second, found->first.bufferBytes);
-                if (sizes->second.empty()) bufferSizes.erase(sizes);
-            }
+            if (const auto sizes = bufferSizes.find(bucket); sizes != bufferSizes.end()) std::erase(sizes->second, found->first.bufferBytes);
             free.erase(found);
         }
     };
