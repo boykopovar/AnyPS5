@@ -1,6 +1,7 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <cerrno>
@@ -131,6 +132,8 @@ public:
 #endif
     }
 
+    std::size_t Size() const { return bytes; }
+
 private:
     void* data = nullptr;
     std::size_t bytes = 0;
@@ -174,6 +177,17 @@ void TestGuestPointers() {
     Rejects<std::runtime_error>([&] { ASN1_TIME_diff_nid_postfix(&days, readOnlySeconds, &epoch, &epoch); });
     Require(days == 789 && seconds == 987);
     Require(*readOnlyDays == 123 && *readOnlySeconds == 456);
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        ReadOnlyPage watchedPage;
+        int* watchedDays = watchedPage.Set(123);
+        int watchedSeconds = 456;
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(watchedDays, watchedPage.Size());
+        Require(GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(watchedDays, watchedPage.Size(), 0x3) == 0);
+        Asn1String later {15, 24, reinterpret_cast<unsigned char*>(const_cast<char*>("19700102000001Z")), 0};
+        Require(ASN1_TIME_diff_nid_postfix(watchedDays, &watchedSeconds, &epoch, &later) == 1);
+        Require(*watchedDays == 1 && watchedSeconds == 1);
+        Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(watchedDays, watchedPage.Size()));
+    }
     Require(ERR_get_error_nid_postfix() == 0);
 }
 

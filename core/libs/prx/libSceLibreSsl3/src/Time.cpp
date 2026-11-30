@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -12,25 +13,24 @@ namespace {
 static_assert(sizeof(Asn1String) == 24);
 static_assert(offsetof(Asn1String, data) == 8);
 
+struct RestoreErrno {
+    int saved = errno;
+    ~RestoreErrno() { errno = saved; }
+};
+
 bool CopyGuestInPreservingErrno(void* destination, const void* source, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    return ok;
+    const RestoreErrno restore;
+    return GuestCopyIn_nid_no_patch(destination, source, bytes);
 }
 
 bool CopyGuestOutPreservingErrno(void* destination, const void* source, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    return ok;
+    const RestoreErrno restore;
+    return GuestCopyOut_nid_no_patch(destination, source, bytes);
 }
 
 bool GuestWritablePreservingErrno(void* destination, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool ok = GuestWritable_nid_no_patch(destination, bytes);
-    errno = savedErrno;
-    return ok;
+    const RestoreErrno restore;
+    return GuestWritable_nid_no_patch(destination, bytes);
 }
 
 bool ReadTime(const Asn1String* value, std::int64_t& seconds, const char* caller) {
@@ -76,16 +76,21 @@ extern "C" int APS5_VABI ASN1_TIME_diff_nid_postfix(int* days, int* seconds,
     const auto difference = end - start;
     const int outSeconds = static_cast<int>(difference % 86400);
     const int outDays = static_cast<int>(difference / 86400);
-    if (!GuestWritablePreservingErrno(days, sizeof(outDays)) || !GuestWritablePreservingErrno(seconds, sizeof(outSeconds))) {
+    const RestoreErrno restoreErrno;
+    const GuestArena::HostWrite secondsWrite(seconds, sizeof(outSeconds));
+    const GuestArena::HostWrite daysWrite(days, sizeof(outDays));
+    if (!secondsWrite.Open() || !daysWrite.Open() ||
+        !GuestWritablePreservingErrno(seconds, sizeof(outSeconds)) ||
+        !GuestWritablePreservingErrno(days, sizeof(outDays))) {
         NotImplemented_nid_no_patch(__func__);
     }
-    int previousDays = 0;
-    const bool hadDays = CopyGuestInPreservingErrno(&previousDays, days, sizeof(previousDays));
-    if (!CopyGuestOutPreservingErrno(days, &outDays, sizeof(outDays)))
+    int previousSeconds = 0;
+    const bool hadSeconds = CopyGuestInPreservingErrno(&previousSeconds, seconds, sizeof(previousSeconds));
+    if (!CopyGuestOutPreservingErrno(seconds, &outSeconds, sizeof(outSeconds)))
         NotImplemented_nid_no_patch(__func__);
-    if (!CopyGuestOutPreservingErrno(seconds, &outSeconds, sizeof(outSeconds))) {
-        if (hadDays)
-            CopyGuestOutPreservingErrno(days, &previousDays, sizeof(previousDays));
+    if (!CopyGuestOutPreservingErrno(days, &outDays, sizeof(outDays))) {
+        if (hadSeconds)
+            CopyGuestOutPreservingErrno(seconds, &previousSeconds, sizeof(previousSeconds));
         NotImplemented_nid_no_patch(__func__);
     }
     return 1;
