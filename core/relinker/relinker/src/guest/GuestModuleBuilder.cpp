@@ -63,6 +63,7 @@ std::optional<Domain::VirtualAddress> FindGuestPathconfImportAddress(const Guest
 struct GuestExport {
     std::size_t Provider;
     std::uint8_t Type;
+    bool HostInvisible;
 };
 
 std::vector<std::string> ReadNeededNames(const Domain::SysVDynamicSection& dynamic) {
@@ -193,12 +194,17 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             if (symbol.Section == 0 || symbol.Section == AbsoluteSection || (symbol.Info >> 4) == 0 || symbol.Visibility == 1 || symbol.Visibility == 2) continue;
             auto& providers = exports[symbol.Name];
             const bool repeated = !providers.empty() && providers.back().Provider == images.size();
-            if (!repeated) providers.push_back({images.size(), static_cast<std::uint8_t>(symbol.Info & 15)});
+            const auto type = static_cast<std::uint8_t>(symbol.Info & 15);
+            const bool hostInvisible = !windows && !macos && symbol.Value == 0 && type != 6 && (type != 2 || symbol.Section >= 0xff00);
+            if (!repeated) providers.push_back({images.size(), type, hostInvisible});
             if (!windows && providers.size() > 1)
                 for (const auto& provider : providers) sharedExports[symbol.Name].insert(provider.Provider);
         }
         images.push_back(std::move(image));
     }
+    for (const auto& image : images)
+        if (image.IgnoredGlobDatAddends != 0)
+            progress.Message("Note: " + Io::Utf8Path(image.SourcePath) + ": GLOB_DAT addends ignored per the x86-64 psABI: " + std::to_string(image.IgnoredGlobDatAddends));
     std::map<std::string, std::size_t> guestNames;
     std::map<std::string, std::size_t> windowsGuestFiles;
     for (std::size_t index = 0; index < images.size(); ++index) {
@@ -253,6 +259,11 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
     const auto bindingName = [&](const std::string& name, const std::size_t provider) {
         if (windows || !sharedExports.contains(name)) return name;
         return name + "#module" + std::to_string(provider);
+    };
+    const auto rejectHostInvisible = [&](const GuestExport& provider, const std::string& name, const std::string& importer) {
+        if (!provider.HostInvisible) return;
+        throw Domain::RelinkerException("Guest import " + name + " in " + importer + " binds to an export at address 0 in " +
+                                        Io::Utf8Path(images[provider.Provider].SourcePath) + " that the Linux loader skips");
     };
     const auto declaresHost = [&](const std::string& library) { return !windows && !library.empty() && findGuest(library) == guestNames.end(); };
     if (dynamic.DynSymData.size() % 24 != 0) throw Domain::RelinkerException("Invalid executable symbol table");
@@ -309,6 +320,8 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             }
             rename(dynamic.DynSymData, dynamic.DynStrData, offset / 24, declaredProvider != nullptr ? bindingName(name, declared->second) : name);
             if (executableReferences[offset / 24]) {
+                if (declaredProvider != nullptr) rejectHostInvisible(*declaredProvider, name, Io::Utf8Path(inputPath));
+                else if (found->second.size() == 1) rejectHostInvisible(found->second.front(), name, Io::Utf8Path(inputPath));
                 if (declaredProvider != nullptr) executableProviders.insert(declared->second);
                 else if (found->second.size() == 1) executableProviders.insert(found->second.front().Provider);
             }
@@ -357,6 +370,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             if (provider != nullptr) {
                 if ((symbol.Info & 15) != 0 && (symbol.Info & 15) != provider->Type) throw Domain::RelinkerException("Guest import/export type mismatch: " + symbol.Name);
                 if (provider->Type == 6 && (symbol.Info & 15) == 0 && referencedSymbols.contains(symbolIndex)) throw Domain::RelinkerException("Non-TLS relocation against guest TLS export: " + symbol.Name);
+                if (referencedSymbols.contains(symbolIndex)) rejectHostInvisible(*provider, symbol.Name, Io::Utf8Path(images[index].SourcePath));
                 if (provider->Provider != index && referencedSymbols.contains(symbolIndex)) dependencies[index].insert(provider->Provider);
                 if (!windows && declared != guestNames.end() && sharedExports.contains(symbol.Name))
                     importBindings[index].emplace(symbolIndex, bindingName(symbol.Name, provider->Provider));
@@ -519,7 +533,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         std::vector<Domain::ProgramHeader> codeHeaders;
         for (const auto& header : image.Headers) if (header.Type == 1 && (header.Flags & 1) != 0) codeHeaders.push_back(header);
         if (toIntel) {
-            auto converted = Codegen::MakeAmd64OnlyConverter(target, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Lowering, Io::Utf8Path(image.SourcePath), completed, total}); }, macos)->Convert(std::move(image.Bytes), image.Headers);
+            auto converted = Codegen::MakeAmd64OnlyConverter(target, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Lowering, Io::Utf8Path(image.SourcePath), completed, total}); }, windows || macos)->Convert(std::move(image.Bytes), image.Headers);
             image.Trampolines = std::move(converted.Trampolines);
             image.Bytes = std::move(converted.Bytes);
             if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.Reports = converted.Reports, .Trampolines = image.Trampolines});
@@ -559,6 +573,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             try {
                 syscallTraps = syscallScanner.ScanCodeSectionForSyscalls(scanCode, header.MappedAddress, scanCode.size(), Io::Utf8Path(image.SourcePath), scanUnwindRanges, &routedStubs);
             } catch (const Domain::RelinkerException& error) {
+                if (!error.HasFailureOffset) throw;
                 const auto cause = DescribeReplacedPltStubReaching(replacedStubs, code, header.MappedAddress, error.FailureOffset);
                 if (cause.empty()) throw;
                 Domain::RelinkerException explained(error.what() + cause, error.FailureOffset);
