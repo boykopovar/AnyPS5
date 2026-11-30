@@ -150,6 +150,81 @@ int CheckPasteboardString() {
     return 0;
 }
 
+bool HasText(const NKWebKit::WpePasteboardString& string, const char* expected) {
+    const std::size_t length = std::strlen(expected);
+    return string.data && string.length == length && std::memcmp(string.data, expected, length) == 0 && string.data[length] == '\0';
+}
+
+NKWebKit::WpePasteboardString View(const char* text, std::uint64_t length) {
+    return {const_cast<char*>(text), length};
+}
+
+int CheckPasteboard() {
+    NKWebKit::WpePasteboard* pasteboard = wpe_pasteboard_get_singleton();
+    const bool singleton = pasteboard && wpe_pasteboard_get_singleton() == pasteboard;
+
+    NKWebKit::WpePasteboardStringVector types{};
+    wpe_pasteboard_get_types(pasteboard, &types);
+    NKWebKit::WpePasteboardString string{};
+    wpe_pasteboard_get_string(pasteboard, "text/plain", &string);
+    const bool emptyUntouched = !types.strings && types.length == 0 && !string.data && string.length == 0;
+
+    NKWebKit::WpePasteboardStringPair pairs[] = {
+        {View("text/plain", 10), View("hello", 5)},
+        {View("text/html", 9), View("<b>x</b>", 8)},
+        {View("text/plain", 10), View("second", 6)},
+        {View("text/uri-listXX", 13), View("a\0b", 3)},
+    };
+    NKWebKit::WpePasteboardStringMap map{pairs, 4};
+    wpe_pasteboard_write(pasteboard, &map);
+
+    wpe_pasteboard_get_types(pasteboard, &types);
+    const bool listed = types.length == 3 && types.strings && HasText(types.strings[0], "text/html")
+        && HasText(types.strings[1], "text/plain") && HasText(types.strings[2], "text/uri-list");
+    for (std::uint64_t index = 0; index < types.length; ++index) wpe_pasteboard_string_free(&types.strings[index]);
+    std::free(types.strings);
+    types = {};
+
+    wpe_pasteboard_get_string(pasteboard, "text/plain", &string);
+    const bool firstKept = HasText(string, "hello");
+    wpe_pasteboard_string_free(&string);
+    wpe_pasteboard_get_string(pasteboard, "text/uri-list", &string);
+    const bool embeddedZero = string.data && string.length == 3 && std::memcmp(string.data, "a\0b", 3) == 0;
+    wpe_pasteboard_string_free(&string);
+    wpe_pasteboard_get_string(pasteboard, "text/missing", &string);
+    const bool missingUntouched = !string.data && string.length == 0;
+
+    NKWebKit::WpePasteboardStringMap empty{nullptr, 0};
+    wpe_pasteboard_write(pasteboard, &empty);
+    wpe_pasteboard_get_types(pasteboard, &types);
+    const bool cleared = !types.strings && types.length == 0;
+
+    NKWebKit::WpePasteboard* foreign = reinterpret_cast<NKWebKit::WpePasteboard*>(&types);
+    int rejected = 0;
+    try {
+        wpe_pasteboard_get_types(foreign, &types);
+    } catch (const std::invalid_argument&) {
+        ++rejected;
+    }
+    try {
+        wpe_pasteboard_write(nullptr, &empty);
+    } catch (const std::invalid_argument&) {
+        ++rejected;
+    }
+    try {
+        wpe_pasteboard_get_string(pasteboard, nullptr, &string);
+    } catch (const std::invalid_argument&) {
+        ++rejected;
+    }
+
+    if (!singleton || !emptyUntouched || !listed || !firstKept || !embeddedZero || !missingUntouched || !cleared || rejected != 3) {
+        std::fprintf(stderr, "WPE generic pasteboard failed: %d %d %d %d %d %d %d %d\n", singleton, emptyUntouched, listed, firstKept,
+            embeddedZero, missingUntouched, cleared, rejected);
+        return 1;
+    }
+    return 0;
+}
+
 } // namespace
 
 namespace {
@@ -182,6 +257,7 @@ int main() {
     failures += Check("wpe_unicode_to_key_code", wpe_unicode_to_key_code_nid_postfix, UnicodeToKeyCode,
         sizeof(UnicodeToKeyCode) / sizeof(UnicodeToKeyCode[0]));
     failures += CheckPasteboardString();
+    failures += CheckPasteboard();
     if (failures != 0) {
         std::fprintf(stderr, "%d WPE key code cases failed\n", failures);
         return EXIT_FAILURE;
