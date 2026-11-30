@@ -286,12 +286,14 @@ void ChunkedReadKeepsTimeoutAfterServerResumes(int tmpl) {
     Require(sceHttp2SendRequest(request, nullptr, 0) == 0);
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     std::array<std::uint8_t, 32768> buffer{};
-    const int first = sceHttp2ReadData(request, buffer.data(), buffer.size());
-    Require(first == 16384);
-    for (int index = 0; index < first; ++index) Require(buffer[static_cast<std::size_t>(index)] == static_cast<std::uint8_t>('C'));
+    std::size_t seen = 0;
+    int result = 0;
+    while (seen < buffer.size() && (result = sceHttp2ReadData(request, buffer.data() + seen, buffer.size() - seen)) > 0)
+        seen += static_cast<std::size_t>(result);
+    Require(result == receiveTimedOut);
+    Require(seen == 16384);
+    for (std::size_t index = 0; index < seen; ++index) Require(buffer[index] == static_cast<std::uint8_t>('C'));
     Require(server.tailSent.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
-    const int second = sceHttp2ReadData(request, buffer.data() + first, buffer.size() - static_cast<std::size_t>(first));
-    Require(second == receiveTimedOut);
     Require(sceHttp2ReadData(request, buffer.data(), buffer.size()) == receiveTimedOut);
     Require(sceHttp2DeleteRequest(request) == 0);
 }
