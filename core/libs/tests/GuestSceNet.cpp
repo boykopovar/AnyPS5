@@ -1595,7 +1595,7 @@ static void CheckRecvmsgNameFaults() {
 #ifdef _WIN32
     Require(Failed(sceNetRecvmsg(receiver, &message, 0), 35));
 #else
-    Require(Failed(sceNetRecvmsg(receiver, &message, 0), 14));
+    Require(Failed(sceNetRecvmsg(receiver, &message, 0), 35));
 #endif
     Require(message.name_length == 16 && message.flags == -1);
 #ifdef _WIN32
@@ -1603,10 +1603,12 @@ static void CheckRecvmsgNameFaults() {
     Require(sceNetSetsockopt(receiver, 0xffff, 0x1200, &blocking, sizeof(blocking)) == 0);
     std::atomic<bool> blockingReceiveStarted{false};
     std::atomic<bool> blockingReceiveFinished{false};
+    std::atomic<int> blockingReceiveErrno{-1};
     std::int64_t blockingReceiveResult = -1;
     std::thread blockingReceive([&] {
         blockingReceiveStarted.store(true);
         blockingReceiveResult = sceNetRecvmsg(receiver, &message, 0);
+        blockingReceiveErrno.store(*sceNetErrnoLoc());
         blockingReceiveFinished.store(true);
     });
     const auto startedDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -1617,7 +1619,7 @@ static void CheckRecvmsgNameFaults() {
     Require(!blockingReceiveFinished.load());
     send();
     blockingReceive.join();
-    Require(Failed(blockingReceiveResult, 14));
+    Require(blockingReceiveResult == static_cast<int>(0x80410100u | 14u) && blockingReceiveErrno.load() == 14);
     Require(message.name_length == 16 && message.flags == -1);
     Require(std::all_of(name, name + 16, [](std::uint8_t byte) { return byte == 0xa5; }));
     Require(std::all_of(buffer, buffer + sizeof(buffer), [](char value) { return value == 0; }));
