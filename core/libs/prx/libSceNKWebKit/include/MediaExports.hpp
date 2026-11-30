@@ -7,7 +7,24 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace WebCore {
+
+struct MediaSample;
+
+enum class MediaSampleVideoRotation {
+    None = 0,
+    UpsideDown = 180,
+    Right = 90,
+    Left = 270,
+};
+
+} // namespace WebCore
+
 extern "C" {
+
+uint32_t APS5_VABI _ZNK7WebCore11MediaSample16videoPixelFormatEv(const WebCore::MediaSample* self);
+WebCore::MediaSampleVideoRotation APS5_VABI _ZNK7WebCore11MediaSample13videoRotationEv(const WebCore::MediaSample* self);
+bool APS5_VABI _ZNK7WebCore11MediaSample13videoMirroredEv(const WebCore::MediaSample* self);
 
 WTF::MediaTime APS5_VABI _ZN3WTF3absERKNS_9MediaTimeE(const WTF::MediaTime& rhs);
 const WTF::MediaTime& APS5_VABI _ZN3WTF9MediaTime11invalidTimeEv();
