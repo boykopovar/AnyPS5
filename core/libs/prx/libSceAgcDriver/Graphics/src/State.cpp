@@ -2114,7 +2114,6 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             const auto equation = [&](std::uint32_t control, bool writes, auto opaqueFactor) {
                 if (!writes) return 1u;
                 const auto operation = blendOp((control >> 5u) & 7u);
-                if (operation == VK_BLEND_OP_MIN || operation == VK_BLEND_OP_MAX) return static_cast<std::uint32_t>(operation) << 8u;
                 auto source = blendFactor(control & 0x1fu);
                 auto destination = blendFactor((control >> 8u) & 0x1fu);
                 if (opaqueDestination) {

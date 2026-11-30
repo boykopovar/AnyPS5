@@ -719,7 +719,14 @@ std::uint32_t Blend4444Color(SpirvEmitterState& state, const TargetMerge& merge,
         const auto equation = (merge.blendControl >> (alpha ? Packing::AlphaShift : 0u)) & Packing::EquationMask;
         const auto sourceFactor = BlendFactor(state, blend, equation & 0xfu, component, alpha, source, destination);
         const auto destinationFactor = BlendFactor(state, blend, (equation >> 4u) & 0xfu, component, alpha, source, destination);
-        result[field] = BlendEquation(state, equation >> 8u, sourceFactor, destinationFactor, source[component], destination[component]);
+        const auto operation = equation >> 8u;
+        if (operation == 3u || operation == 4u) {
+            const auto sourceTerm = BlendArithmetic(state, spv::OpFMul, source[component], sourceFactor);
+            const auto destinationTerm = BlendArithmetic(state, spv::OpFMul, destination[component], destinationFactor);
+            result[field] = BlendGlsl(state, operation == 3u ? GLSLstd450FMin : GLSLstd450FMax, sourceTerm, destinationTerm);
+        } else {
+            result[field] = BlendEquation(state, operation, sourceFactor, destinationFactor, source[component], destination[component]);
+        }
     }
     const auto merged = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 4u), merged, result[0], result[1], result[2], result[3]);

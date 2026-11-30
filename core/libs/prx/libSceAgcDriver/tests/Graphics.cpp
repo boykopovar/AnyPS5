@@ -12637,6 +12637,19 @@ void unorm4_4_4_4TargetTests() {
         Require(!rgbOnly.blend.blendEnable && rgbOnly.color.partialWriteMask == 0x0fffu, "a 4_4_4_4 write that excludes alpha must replace RGB and preserve the alpha nibble");
 
         blending.context[0x8e] = 0xfu;
+        const auto rgbMax = 4u | (3u << 5u) | (1u << 8u);
+        const auto alphaMin = 1u | (2u << 5u) | (7u << 8u);
+        blending.context[0x1e0] = (1u << 30u) | (1u << 29u) | (alphaMin << 16u) | rgbMax;
+        const auto scaled = AgcDriver::Graphics::ExportTargetMerges(AgcDriver::Graphics::DecodeState(blending)).at(0);
+        Require(scaled.blendControl == Packing::Encode(0xc6u,
+            Packing::EncodeEquation(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MAX),
+            Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA, VK_BLEND_OP_MIN)),
+            "scaled MIN/MAX lost its RGB or alpha factors in the packed target");
+
+        for (const auto control : {13u | (2u << 5u) | (1u << 8u), 1u | (3u << 5u) | (15u << 8u)}) {
+            blending.context[0x1e0] = (1u << 30u) | control;
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(blending); }, "with a constant or dual-source factor");
+        }
         blending.context[0x1e0] = 0x60010001u;
         Require(!AgcDriver::Graphics::DecodeState(blending).blend.blendEnable, "a 4_4_4_4 replacement equation must disable blending");
 

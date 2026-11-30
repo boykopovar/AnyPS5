@@ -343,6 +343,13 @@ void BlendedWrites(AgcDriver::VulkanDevice& device, Block& block, const ColorTar
     Require(Draw(device, color, 0xfu, Float32Export, pixelCode) == 0xffffu, "a fully blended target must merge its entire packed word");
     ExpectSurface(device, block, layout, before, 0xf885u, 0xffffu, "source-over RGB and additive alpha in the alternate component order");
 
+    const auto rgbMax = Packing::EncodeEquation(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MAX);
+    const auto alphaMin = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA, VK_BLEND_OP_MIN);
+    color.mergeBlend = Packing::Encode(color.componentMapping, rgbMax, alphaMin);
+    std::memcpy(block.data, before.data(), block.bytes);
+    Draw(device, color, 0xfu, Float32Export, pixelCode);
+    ExpectSurface(device, block, layout, before, 0x2669u, 0xffffu, "scaled MIN/MAX with independent RGB and alpha factors");
+
     color = DecodeTarget(block, 3u);
     color.mergeBlend = Packing::Encode(color.componentMapping, rgb, alphaSubtract);
     std::fill(before.begin(), before.end(), 0x963cu);
