@@ -347,17 +347,19 @@ class CheckMainSyncPathTests(CheckMainSyncFixture):
         self.repo.git("tag", "long-base")
         self.repo.write("short.txt", "changed")
         self.repo.commit("change the short file (#70005)")
-        paths = [f"missing/{index:03}/" + "x" * 300 for index in range(150)] + ["short.txt"]
         run = subprocess.run
 
         def limited_run(command, *args, **kwargs):
-            if sum(len(part) + 3 for part in command) > 32767:
+            if len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2 + 1 > 32767:
                 raise OSError(206, "The filename or extension is too long")
             return run(command, *args, **kwargs)
 
-        with unittest.mock.patch.object(check_main_sync.subprocess, "run", limited_run):
-            found = check_main_sync.merged_pull_requests(self.repo.path, "long-base", "HEAD", paths)
-        self.assertEqual(list(found), [70005])
+        for filler in ("x" * 300, "😀" * 150):
+            with self.subTest(filler=filler[:1]):
+                paths = [f"missing/{index:03}/" + filler for index in range(190)] + ["short.txt"]
+                with unittest.mock.patch.object(check_main_sync.subprocess, "run", limited_run):
+                    found = check_main_sync.merged_pull_requests(self.repo.path, "long-base", "HEAD", paths)
+                self.assertEqual(list(found), [70005])
 
 
 

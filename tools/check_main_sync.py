@@ -14,14 +14,20 @@ PATHSPEC_CHUNK = 200
 PATHSPEC_CHARS = 24000
 
 
-def pathspec_chunks(paths):
-    chunk, size = [], 0
+def command_units(command):
+    return len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2
+
+
+def pathspec_chunks(paths, fixed=()):
+    base = command_units(fixed) + 1
+    chunk, size = [], base
     for path in paths:
-        if chunk and (len(chunk) >= PATHSPEC_CHUNK or size + len(path) + 3 > PATHSPEC_CHARS):
+        units = command_units([path]) + 1
+        if chunk and (len(chunk) >= PATHSPEC_CHUNK or size + units > PATHSPEC_CHARS):
             yield chunk
-            chunk, size = [], 0
+            chunk, size = [], base
         chunk.append(path)
-        size += len(path) + 3
+        size += units
     if chunk:
         yield chunk
 
@@ -74,7 +80,7 @@ def merged_pull_requests(repo, mergebase, base, paths):
         return found
     log = ("--literal-pathspecs", "-c", "core.quotepath=off", "log", "--first-parent", "--no-renames", "--format=%h %s", f"{mergebase}..{base}", "--")
     touched = set()
-    for chunk in pathspec_chunks(paths):
+    for chunk in pathspec_chunks(paths, ["git", "-C", str(repo), *log]):
         touched.update(lines(repo, *log, *chunk))
     for line in lines(repo, *log):
         match = PULL_REQUEST.search(line)
