@@ -413,6 +413,7 @@ struct HostImports {
     // Registry generation the imports were last reconciled with.
     std::uint64_t refreshedGeneration = 0;
     std::vector<RefreshedRange> refreshedRanges;
+    bool refreshedRangesValid = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> loggedChanges;
     std::vector<const HostImport*> loggedImports;
     GuestAllocations::Mapped loggedMapped;
@@ -2894,6 +2895,16 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> changedSpans(std::vector<Re
     return spans;
 }
 
+void mergeSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans) {
+    std::sort(spans.begin(), spans.end());
+    std::size_t merged = 0;
+    for (const auto& span : spans) {
+        if (merged != 0 && span.first <= spans[merged - 1].second) spans[merged - 1].second = std::max(spans[merged - 1].second, span.second);
+        else spans[merged++] = span;
+    }
+    spans.resize(merged);
+}
+
 std::vector<std::pair<std::uint64_t, std::uint64_t>> expandUnwindowedSpans(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& changed, const GuestAllocations::Lease& lease) {
     if (changed.empty() || lease.empty()) return changed;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> expanded;
@@ -2959,6 +2970,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.destroyBuffer = context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer");
         state.freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
         state.refreshedRanges.clear();
+        state.refreshedRangesValid = false;
         state.refreshedWindow = 0;
         state.hasRefreshed = false;
         state.pendingImports.clear();
@@ -2972,15 +2984,39 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     }
     if (state.destroyBuffer == nullptr) state.destroyBuffer = context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer");
     if (state.freeMemory == nullptr) state.freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
+    const auto previousGeneration = state.refreshedGeneration;
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-    if (generation == state.refreshedGeneration) return;
+    if (generation == previousGeneration) return;
     state.refreshedGeneration = generation;
     state.gateRefusals.clear();
     const auto budget = effectiveBudget(context, state);
     const auto window = importWindow.load(std::memory_order_relaxed);
-    const bool whole = !state.hasRefreshed || window != state.refreshedWindow;
-    const auto changed = changedSpans(state.refreshedRanges, lease);
-    const auto spans = !whole && window == 0 ? expandUnwindowedSpans(changed, lease) : changed;
+    bool whole = !state.hasRefreshed || window != state.refreshedWindow;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> expanded;
+    bool useLogged = false;
+    if (!whole) {
+        auto& logged = state.loggedChanges;
+        logged.clear();
+        std::uint64_t current = 0;
+        if (GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(previousGeneration, logged, current) && current == generation) {
+            mergeSpans(logged);
+            if (window == 0) expanded = expandUnwindowedSpans(logged, lease);
+            else useLogged = true;
+            if (state.refreshedRangesValid) {
+                state.refreshedRanges.clear();
+                state.refreshedRangesValid = false;
+            }
+        } else {
+            if (!state.refreshedRangesValid) whole = true;
+            const auto changed = changedSpans(state.refreshedRanges, lease);
+            state.refreshedRangesValid = true;
+            if (!whole) expanded = window == 0 ? expandUnwindowedSpans(changed, lease) : changed;
+        }
+    } else if (state.refreshedRangesValid) {
+        state.refreshedRanges.clear();
+        state.refreshedRangesValid = false;
+    }
+    const auto& spans = useLogged ? state.loggedChanges : expanded;
     state.refreshedWindow = window;
     state.hasRefreshed = true;
     auto pending = std::exchange(state.pendingImports, {});
@@ -3130,13 +3166,7 @@ bool refreshedFromLoggedChanges(const Context& context, HostImports& state) {
     spans.clear();
     std::uint64_t current = 0;
     if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(state.refreshedGeneration, spans, current)) return false;
-    std::sort(spans.begin(), spans.end());
-    std::size_t merged = 0;
-    for (const auto& span : spans) {
-        if (merged != 0 && span.first <= spans[merged - 1].second) spans[merged - 1].second = std::max(spans[merged - 1].second, span.second);
-        else spans[merged++] = span;
-    }
-    spans.resize(merged);
+    mergeSpans(spans);
     const auto touched = [&](std::uint64_t base, std::uint64_t bytes) {
         const auto low = base / window * window;
         const auto high = std::max(low + window, base + bytes);
@@ -3203,6 +3233,10 @@ bool refreshedFromLoggedChanges(const Context& context, HostImports& state) {
     }
     resetGrowthFloor(state);
     state.refreshedGeneration = current;
+    if (state.refreshedRangesValid) {
+        state.refreshedRanges.clear();
+        state.refreshedRangesValid = false;
+    }
     state.gateRefusals.clear();
     state.pendingImports.clear();
     return true;
@@ -4920,6 +4954,8 @@ void ClearHostImports(VkDevice device) {
     state.reportNoted = 0;
     state.device = VK_NULL_HANDLE;
     state.refreshedGeneration = 0;
+    state.refreshedRanges.clear();
+    state.refreshedRangesValid = false;
     state.hasRefreshed = false;
     bumpEpoch(state);
 }
