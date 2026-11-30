@@ -234,6 +234,19 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(failure.exception.code, 2)
             self.assertIn(str(source), errors.getvalue())
 
+    def test_invalid_utf8_debt_document_targeted_by_a_fragment_gets_a_path_qualified_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, {**self.FILES, "docs/dev/debt/changes/my-branch.md": "# libc\n\n## add Silent stubs\n\n- [sceNew](../../../core/libs/prx/libc/Export.cpp) (libc) - new\n"})
+            source = root / "docs/dev/debt/libc.md"
+            source.write_bytes(b"# libc technical debt \xff\n")
+            with mock.patch.object(debt_report, "ROOT", root), contextlib.redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit) as failure:
+                    debt_report.main(["--json"])
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn(str(source), errors.getvalue())
+            self.assertNotIn("Traceback", errors.getvalue())
+
     def test_unknown_debt_file_is_a_usage_error(self):
         with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
             self.run_main(["libSceMissing"])

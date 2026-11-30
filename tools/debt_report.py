@@ -85,6 +85,11 @@ def entries(root, libraries=None):
         folded, _ = fold(root, write=False)
     except FoldError as error:
         raise ValueError(str(error)) from error
+    except UnicodeError as error:
+        path = next((path for path in debt_files(root) if path.read_bytes() == error.object), None)
+        if path is None:
+            raise
+        raise ValueError(f"{path}: {error}") from error
     found = []
     for path in debt_files(root, libraries):
         text = folded.get(path.stem)
