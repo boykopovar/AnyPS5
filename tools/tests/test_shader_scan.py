@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -311,6 +312,13 @@ class ScanTests(unittest.TestCase):
                 path.write_text(f"void b() {{ throw {call}; }}\n", encoding="utf-8")
                 sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
                 self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Separator.cpp", 1)])
+
+    def test_throw_scan_of_unterminated_digit_runs_finishes_quickly(self):
+        for text in ("throw " + " ".join("0" * 40), "throw " + " ".join(["12'34"] * 40), "throw " + " ".join(["0x1F"] * 40)):
+            with self.subTest(text=text[:16]):
+                start = time.perf_counter()
+                self.assertIsNone(shader_scan.THROW.search(text))
+                self.assertLess(time.perf_counter() - start, 1)
 
     def test_a_missing_opcode_table_stops_the_scan_naming_it(self):
         with tempfile.TemporaryDirectory() as directory:
