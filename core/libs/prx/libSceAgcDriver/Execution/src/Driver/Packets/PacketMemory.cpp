@@ -612,7 +612,9 @@ void Driver::submitDueAfterCommit(VulkanDevice* localDevice) {
     const bool due = pending.has_value() && age >= labelFlushDeadline() && (age >= labelFlushBusyDeadline() || !localDevice->SubmittedWorkRunning());
     const bool capped = batchCap() != 0 && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchCap();
     if (!due && !capped) return;
-    const PerformanceTrace::SubmitCauseScope cause(due ? SubmitCause::LabelDeadline : SubmitCause::BatchCap);
+    // An overdue label outranks the cap: a commit that is both counts as label_deadline.
+    const SubmitCause reason = due ? SubmitCause::LabelDeadline : SubmitCause::BatchCap;
+    const PerformanceTrace::SubmitCauseScope cause(reason);
     localDevice->SubmitRecorded(true);
 }
 
