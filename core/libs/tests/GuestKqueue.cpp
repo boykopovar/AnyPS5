@@ -42,6 +42,8 @@ static constexpr int GuestEnobufs = 55;
 static constexpr int SetStatusFlags = 4;
 static constexpr int NonBlocking = 0x0004;
 static constexpr std::int64_t PipeAtomic = 512;
+static constexpr int FillRefusals = 5;
+static constexpr int FillPauseMilliseconds = 60;
 static constexpr int Unix = 1;
 static constexpr int Inet = 2;
 static constexpr int Stream = 1;
@@ -1017,6 +1019,21 @@ static void LowWaterMarks() {
     Require(close_nid_postfix(kq) == 0);
 }
 
+static int FillUntilRefused(int descriptor, const std::string& chunk, int error) {
+    int filled = 0;
+    for (int refused = 0; refused < FillRefusals;) {
+        if (send_nid_postfix(descriptor, chunk.data(), chunk.size(), 0) > 0) {
+            ++filled;
+            refused = 0;
+            continue;
+        }
+        Require(*__error_nid_postfix() == error);
+        ++refused;
+        std::this_thread::sleep_for(std::chrono::milliseconds(FillPauseMilliseconds));
+    }
+    return filled;
+}
+
 static void SocketWriteLowWaterBelowOne() {
     const int kq = kqueue_nid_postfix();
     KernelEvent events[4]{};
@@ -1027,10 +1044,7 @@ static void SocketWriteLowWaterBelowOne() {
     Require(Poll(kq, events, 4) == 1 && events[0].ident == writer && events[0].filter == EvfiltWrite && events[0].data > 0);
     Require(fcntl_nid_postfix(pair[1], SetStatusFlags, NonBlocking) == 0);
     const std::string chunk(4096, 'x');
-    int filled = 0;
-    while (send_nid_postfix(pair[1], chunk.data(), chunk.size(), 0) > 0)
-        ++filled;
-    Require(filled > 0 && *__error_nid_postfix() == GuestEagain);
+    Require(FillUntilRefused(pair[1], chunk, GuestEagain) > 0);
     Require(Poll(kq, events, 4) == 1 && events[0].ident == writer && events[0].data == 0 && (events[0].flags & EvEof) == 0);
     Require(Apply(kq, Change(writer, EvfiltWrite, EvAdd, NoteLowat, -5)) == 0);
     Require(Poll(kq, events, 4) == 1 && events[0].ident == writer && events[0].data == 0 && (events[0].flags & EvEof) == 0);
@@ -1049,10 +1063,7 @@ static void SocketWriteLowWaterBelowOne() {
     Require(socketpair_nid_postfix(Unix, 2, 0, datagrams) == 0);
     const auto sender = static_cast<std::uintptr_t>(datagrams[1]);
     const std::string record(1024, 'x');
-    int sent = 0;
-    while (send_nid_postfix(datagrams[1], record.data(), record.size(), 0) > 0)
-        ++sent;
-    Require(sent > 0 && *__error_nid_postfix() == GuestEnobufs);
+    Require(FillUntilRefused(datagrams[1], record, GuestEnobufs) > 0);
     Require(Apply(kq, Change(sender, EvfiltWrite, EvAdd, NoteLowat, 1)) == 0);
     Require(Poll(kq, events, 4) == 0);
     Require(Apply(kq, Change(sender, EvfiltWrite, EvAdd, NoteLowat, 0)) == 0);
