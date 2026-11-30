@@ -5,6 +5,7 @@ import io
 import os
 import re
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -37,14 +38,13 @@ class ReplayLifecycleTests(unittest.TestCase):
                     with contextlib.suppress(ProcessLookupError):
                         os.kill(int(path.read_text(encoding="ascii")), signal.SIGKILL)
 
-    @unittest.skipUnless(os.name == "posix", "POSIX process-group inspection")
     def test_group_probe_ignores_leader_and_zombie_descendants(self):
         output = "123 123 Z\n124 123 Z+\n125 123 S\n"
         completed = subprocess.CompletedProcess(["ps"], 0, output, "")
         with patch.object(frame_capture_minimize.subprocess, "run", return_value=completed) as ps:
             self.assertEqual(frame_capture_minimize.replay_group_live_descendants(123, 1), [125])
         ps.assert_called_once_with(
-            ["ps", "-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="],
+            [frame_capture_minimize.POSIX_PS, "-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             check=True, timeout=1)
 
@@ -52,7 +52,26 @@ class ReplayLifecycleTests(unittest.TestCase):
         with patch.object(frame_capture_minimize.subprocess, "run", return_value=completed):
             self.assertEqual(frame_capture_minimize.replay_group_live_descendants(123, 1), [])
 
-    def descendant_source(self, timeout):
+        completed.stdout = "incomplete process row\n"
+        with patch.object(frame_capture_minimize.subprocess, "run", return_value=completed):
+            with self.assertRaisesRegex(RuntimeError, "cannot parse process-group row"):
+                frame_capture_minimize.replay_group_live_descendants(123, 1)
+
+    def test_wait_replay_exit_uses_ps_when_waitid_is_unavailable(self):
+        process = SimpleNamespace(pid=123, args=["replay"])
+        outputs = [
+            subprocess.CompletedProcess([frame_capture_minimize.POSIX_PS], 0, "R\n", ""),
+            subprocess.CompletedProcess([frame_capture_minimize.POSIX_PS], 0, "Z+\n", ""),
+        ]
+        with patch.object(frame_capture_minimize, "replay_waitid_available", return_value=False), \
+                patch.object(frame_capture_minimize.subprocess, "run", side_effect=outputs) as ps, \
+                patch.object(frame_capture_minimize.time, "sleep"):
+            frame_capture_minimize.wait_replay_exit(process, 1)
+        self.assertEqual(ps.call_count, 2)
+        self.assertEqual(ps.call_args_list[0].args[0],
+                         [frame_capture_minimize.POSIX_PS, "-o", "stat=", "-p", "123"])
+
+    def descendant_source(self, timeout, force_ps_wait=False):
         child = ("import os, sys, time; from pathlib import Path; "
                  "held = open(sys.argv[3], 'wb'); Path(sys.argv[1]).write_text(str(os.getpid()), encoding='ascii'); "
                  "time.sleep(1); Path(sys.argv[2]).touch(); time.sleep(10)")
@@ -64,19 +83,38 @@ class ReplayLifecycleTests(unittest.TestCase):
                   "    if time.monotonic() >= deadline: raise RuntimeError('descendant did not start')\n"
                   "    time.sleep(.01)\n"
                   + ("time.sleep(10)\n" if timeout else "raise SystemExit(7)\n"))
+        run_replay = (
+            "        with patch.object(target, 'replay_waitid_available', return_value=False):\n"
+            f"            code = target.run_replay(command, stdout, stderr, {0.6 if timeout else 5})\n"
+            if force_ps_wait else
+            f"        code = target.run_replay(command, stdout, stderr, {0.6 if timeout else 5})\n"
+        )
+        descendant_check = (
+            "child_pid = int(ready.read_text(encoding='ascii'))\n"
+            "deadline = time.monotonic() + 2\n"
+            "while True:\n"
+            "    state = subprocess.run([target.POSIX_PS, '-o', 'stat=', '-p', str(child_pid)], capture_output=True, text=True, check=True).stdout.split()\n"
+            "    if not state or state[0][0] in ('Z', 'X', 'x'):\n"
+            "        break\n"
+            "    if time.monotonic() >= deadline:\n"
+            "        raise AssertionError(f'descendant {child_pid} is still live: {state!r}')\n"
+            "    time.sleep(.02)\n"
+            if os.name == "posix" else
+            "time.sleep(1.1)\n"
+        )
         return (
             "ready, marker, held = (root / name for name in ('child.pid', 'late.marker', 'held.file'))\n"
             f"command = [sys.executable, '-c', {parent!r}, str(ready), str(marker), str(held), str(root / 'parent.pid')]\n"
             "with (root / 'replay.stdout').open('wb') as stdout, (root / 'replay.stderr').open('wb') as stderr:\n"
             "    try:\n"
-            f"        code = target.run_replay(command, stdout, stderr, {0.6 if timeout else 5})\n"
+            + run_replay +
             "    except subprocess.TimeoutExpired:\n"
             f"        assert {timeout!r}, 'normal replay timed out'\n"
             "    else:\n"
             f"        assert not {timeout!r} and code == 7, code\n"
             "assert ready.exists(), 'descendant never reached the protected region'\n"
+            + descendant_check +
             "held.unlink()\n"
-            "time.sleep(1.1)\n"
             "assert not marker.exists(), 'descendant kept running after replay returned'\n"
         )
 
@@ -87,6 +125,32 @@ class ReplayLifecycleTests(unittest.TestCase):
     def test_owned_descendant_is_drained_after_timeout(self):
         with tempfile.TemporaryDirectory() as directory:
             self.probe(Path(directory), self.descendant_source(True))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX pre-3.13 wait fallback")
+    def test_owned_descendant_is_drained_without_waitid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.probe(Path(directory), self.descendant_source(False, force_ps_wait=True))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process-group cleanup")
+    def test_descendant_probe_failure_still_reaps_replay_leader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.probe(Path(directory), """spawned = []
+real_popen = target.subprocess.Popen
+def record_popen(*args, **kwargs):
+    process = real_popen(*args, **kwargs)
+    spawned.append(process)
+    return process
+with (root / 'out').open('wb') as stdout, (root / 'err').open('wb') as stderr:
+    with patch.object(target.subprocess, 'Popen', record_popen), patch.object(
+            target, 'replay_group_live_descendants', side_effect=RuntimeError('ps probe failed')):
+        try:
+            target.run_replay([sys.executable, '-c', 'raise SystemExit(7)'], stdout, stderr, 5)
+        except target.ReplayCleanupError as error:
+            assert 'ps probe failed' in str(error), error
+        else:
+            raise AssertionError('failed descendant probe was accepted')
+assert len(spawned) == 1 and spawned[0].returncode is not None, 'replay leader was not reaped'
+""")
 
     def test_completed_descendant_preserves_the_replay_exit_code(self):
         with tempfile.TemporaryDirectory() as directory:

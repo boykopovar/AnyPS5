@@ -1,4 +1,5 @@
 import argparse
+import errno
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import vulkan_validation_gate as command_lifecycle
 
 
 REPLAY_DRAIN_SECONDS = 10
+POSIX_PS = "/bin/ps"
 
 
 class ReplayCleanupError(RuntimeError):
@@ -136,12 +138,51 @@ def wait_replay_job(process, tracker, timeout):
             pass
 
 
+def replay_waitid_available():
+    return (callable(getattr(os, "waitid", None))
+            and all(hasattr(os, name) for name in ("P_PID", "WEXITED", "WNOHANG", "WNOWAIT")))
+
+
+def replay_waitid_result(pid, options):
+    try:
+        return os.waitid(os.P_PID, pid, options), True
+    except (AttributeError, NotImplementedError):
+        return None, False
+    except OSError as error:
+        unsupported = {
+            errno.ENOSYS,
+            getattr(errno, "ENOTSUP", errno.ENOSYS),
+            getattr(errno, "EOPNOTSUPP", errno.ENOSYS),
+        }
+        if error.errno in unsupported:
+            return None, False
+        raise
+
+
+def replay_process_exited(pid, timeout):
+    result = subprocess.run(
+        [POSIX_PS, "-o", "stat=", "-p", str(pid)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        check=True, timeout=max(0.001, timeout))
+    states = result.stdout.split()
+    if not states:
+        return True
+    if len(states) != 1 or not states[0]:
+        raise RuntimeError(f"cannot parse process state for pid {pid}: {result.stdout!r}")
+    return states[0][0] in ("Z", "X", "x")
+
+
 def wait_replay_exit(process, timeout):
     deadline = time.monotonic() + timeout
-    options = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    use_waitid = replay_waitid_available()
+    options = (os.WEXITED | os.WNOHANG | os.WNOWAIT) if use_waitid else None
     while True:
-        result = os.waitid(os.P_PID, process.pid, options)
-        if result is not None and result.si_pid == process.pid:
+        if use_waitid:
+            result, use_waitid = replay_waitid_result(process.pid, options)
+            if use_waitid and result is not None and result.si_pid == process.pid:
+                return
+        if not use_waitid and replay_process_exited(
+                process.pid, min(0.25, deadline - time.monotonic())):
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -151,18 +192,20 @@ def wait_replay_exit(process, timeout):
 
 def replay_group_live_descendants(group_id, timeout):
     result = subprocess.run(
-        ["ps", "-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="],
+        [POSIX_PS, "-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
         check=True, timeout=max(0.001, timeout))
     descendants = []
     for line in result.stdout.splitlines():
-        fields = line.split()
-        if len(fields) < 3:
+        if not line.strip():
             continue
+        fields = line.split()
+        if len(fields) != 3 or not fields[2]:
+            raise RuntimeError(f"cannot parse process-group row: {line!r}")
         try:
             pid, pgid = int(fields[0]), int(fields[1])
-        except ValueError:
-            continue
+        except ValueError as error:
+            raise RuntimeError(f"cannot parse process-group row: {line!r}") from error
         if pgid == group_id and pid != group_id and fields[2][0] not in ("Z", "X", "x"):
             descendants.append(pid)
     return descendants
@@ -185,10 +228,20 @@ def drain_replay_group(process):
             except BaseException:
                 pass
             raise
-        options = os.WEXITED | os.WNOHANG | os.WNOWAIT
+        use_waitid = replay_waitid_available()
+        options = (os.WEXITED | os.WNOHANG | os.WNOWAIT) if use_waitid else None
         while True:
-            result = os.waitid(os.P_PID, process.pid, options)
-            root_exited = result is not None and result.si_pid == process.pid
+            if use_waitid:
+                result, supported = replay_waitid_result(process.pid, options)
+                if supported:
+                    root_exited = result is not None and result.si_pid == process.pid
+                else:
+                    use_waitid = False
+                    root_exited = replay_process_exited(
+                        process.pid, min(0.25, deadline - time.monotonic()))
+            else:
+                root_exited = replay_process_exited(
+                    process.pid, min(0.25, deadline - time.monotonic()))
             if root_exited:
                 descendants = replay_group_live_descendants(process.pid, deadline - time.monotonic())
                 if not descendants:
@@ -198,6 +251,11 @@ def drain_replay_group(process):
                 raise RuntimeError("replay process group remains after termination")
             time.sleep(0.05)
     except BaseException as error:
+        try:
+            if process.returncode is None:
+                process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except BaseException as reap_error:
+            error = RuntimeError(f"{error}; replay leader could not be reaped: {reap_error}")
         raise ReplayCleanupError(f"cannot confirm replay process group cleanup: {error}") from error
 
 
