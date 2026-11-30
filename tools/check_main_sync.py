@@ -10,6 +10,7 @@ import base_ref
 
 PULL_REQUEST = re.compile(r"Merge pull request #(\d+)|\(#(\d+)\)$")
 BASES = base_ref.CANDIDATES
+PATHSPEC_CHUNK = 200
 
 
 def git(repo, *args, check=True):
@@ -58,9 +59,13 @@ def merged_pull_requests(repo, mergebase, base, paths):
     found = {}
     if not paths:
         return found
-    for line in lines(repo, "--literal-pathspecs", "-c", "core.quotepath=off", "log", "--first-parent", "--no-renames", "--format=%h %s", f"{mergebase}..{base}", "--", *paths):
+    log = ("--literal-pathspecs", "-c", "core.quotepath=off", "log", "--first-parent", "--no-renames", "--format=%h %s", f"{mergebase}..{base}", "--")
+    touched = set()
+    for start in range(0, len(paths), PATHSPEC_CHUNK):
+        touched.update(lines(repo, *log, *paths[start:start + PATHSPEC_CHUNK]))
+    for line in lines(repo, *log):
         match = PULL_REQUEST.search(line)
-        if match:
+        if match and line in touched:
             found[int(match.group(1) or match.group(2))] = line.split(" ", 1)[0]
     return found
 
