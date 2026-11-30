@@ -852,6 +852,13 @@ short ClosedStreamEvents(int descriptor, short revents, short requested) {
     return (sent.revents & (POLLOUT | POLLHUP)) ? static_cast<short>(revents | (requested & POLLOUT)) : revents;
 }
 #endif
+#ifdef __linux__
+bool NeverConnectedStream(Socket& socket) {
+    if (socket.type != 1 || (socket.family != 2 && socket.family != 28)) return false;
+    std::lock_guard lock(socket.modeMutex);
+    return !socket.connectStarted;
+}
+#endif
 [[noreturn]] void ThrowReadEndWritable(int descriptor) {
     throw std::runtime_error("poll: POLLOUT on the read end of pipe descriptor " + std::to_string(descriptor) + " is not supported");
 }
@@ -3653,6 +3660,8 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
         const short host = native[i].revents;
 #if defined(_WIN32) || defined(__APPLE__)
         if (!pipe) native[i].revents = ClosedStreamEvents(entry.descriptor, native[i].revents, native[i].events);
+#elif defined(__linux__)
+        if (!pipe && guestAt[i] && NeverConnectedStream(*guestAt[i])) native[i].revents = static_cast<short>(native[i].revents & ~(POLLHUP | POLLOUT | POLLWRNORM));
 #endif
         short revents = native[i].revents;
         if (!pipe && (entry.events & GuestPollPriority) && (revents & NativePollPriority) == 0 && UrgentPending(native[i].fd)) {

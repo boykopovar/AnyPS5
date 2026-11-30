@@ -417,6 +417,21 @@ static void PollsAResetStream() {
     for (const int descriptor : {server, listener}) Require(close_nid_postfix(descriptor) == 0);
 }
 
+#ifdef __linux__
+static void PollsANeverConnectedStream() {
+    constexpr short IgnoreEof = 0x2000;
+    for (const int family : {2, 28}) {
+        const int stream = socket_nid_postfix(family, 1, 0);
+        Require(stream >= 0);
+        for (const short events : {In, Out, static_cast<short>(In | Out), static_cast<short>(In | Out | IgnoreEof), short{0}}) {
+            GuestPollDescriptor wait{stream, events, 0};
+            Require(poll_nid_postfix(&wait, 1, 0) == 0 && wait.revents == 0);
+        }
+        Require(close_nid_postfix(stream) == 0);
+    }
+}
+#endif
+
 static void PollsAHungUpSocketWithoutPollout() {
     const int listener = socket_nid_postfix(2, 1, 0);
     Require(listener >= 0);
@@ -744,6 +759,7 @@ int main() {
     PollsAPipeClosedDuringTheWait();
 #ifdef __linux__
     PollsAPipeClosedBeforeItsStatusQuery();
+    PollsANeverConnectedStream();
 #endif
     PollsAHungUpSocketWithoutPollout();
     IgnoresEventBitsSocketsPipesAndKqueuesDoNotKnow();
