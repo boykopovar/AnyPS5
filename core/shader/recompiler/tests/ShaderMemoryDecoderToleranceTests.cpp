@@ -218,6 +218,105 @@ void Test64BitScalarDescriptorVccLoAndRefusals() {
     ExpectThrows({0xDC308000u, 0x00690001u}, "FLAT scalar address register range overflow");
 }
 
+void TestDsSrc2AddressOffsetDecodeAndTranslate() {
+    struct Src2Case {
+        std::uint32_t encoding;
+        RdnaOpcode rdnaOpcode;
+        IrOpcode irOpcode;
+    };
+    constexpr std::array<Src2Case, 16> cases{{
+        {0x80u, RdnaOpcode::DsAddSrc2U32, IrOpcode::SharedAtomicIAdd32},
+        {0x81u, RdnaOpcode::DsSubSrc2U32, IrOpcode::SharedAtomicISub32},
+        {0x82u, RdnaOpcode::DsRsubSrc2U32, IrOpcode::SharedAtomicRsub32},
+        {0x83u, RdnaOpcode::DsIncSrc2U32, IrOpcode::SharedAtomicInc32},
+        {0x84u, RdnaOpcode::DsDecSrc2U32, IrOpcode::SharedAtomicDec32},
+        {0x85u, RdnaOpcode::DsMinSrc2I32, IrOpcode::SharedAtomicSMin32},
+        {0x86u, RdnaOpcode::DsMaxSrc2I32, IrOpcode::SharedAtomicSMax32},
+        {0x87u, RdnaOpcode::DsMinSrc2U32, IrOpcode::SharedAtomicUMin32},
+        {0x88u, RdnaOpcode::DsMaxSrc2U32, IrOpcode::SharedAtomicUMax32},
+        {0x89u, RdnaOpcode::DsAndSrc2B32, IrOpcode::SharedAtomicAnd32},
+        {0x8au, RdnaOpcode::DsOrSrc2B32, IrOpcode::SharedAtomicOr32},
+        {0x8bu, RdnaOpcode::DsXorSrc2B32, IrOpcode::SharedAtomicXor32},
+        {0x8du, RdnaOpcode::DsWriteSrc2B32, IrOpcode::WriteSharedU32},
+        {0x92u, RdnaOpcode::DsMinSrc2F32, IrOpcode::SharedAtomicFMin32},
+        {0x93u, RdnaOpcode::DsMaxSrc2F32, IrOpcode::SharedAtomicFMax32},
+        {0x95u, RdnaOpcode::DsAddSrc2F32, IrOpcode::SharedAtomicFAdd32},
+    }};
+    for (const auto& entry : cases) {
+        for (const std::uint32_t offset : {0x8000u, 0x8001u, 0x80ffu, 0x8100u, 0xff00u, 0xffffu}) {
+            const std::array<std::uint32_t, 2> words = {0xd8000000u | (entry.encoding << 18u) | offset, 7u};
+            const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(words), 0u);
+            EXPECT_EQ(inst.family, RdnaInstructionFamily::DS);
+            EXPECT_EQ(inst.op, entry.rdnaOpcode);
+            EXPECT_EQ(inst.offsetFromAddress, true);
+            EXPECT_EQ(inst.memoryOffset, 0u);
+            EXPECT_EQ(inst.secondaryOffset, 0u);
+            EXPECT_EQ(inst.sourceCount, 1u);
+            EXPECT_EQ(inst.dataDwordCount, 1u);
+            EXPECT_EQ(inst.gds, false);
+            EXPECT_EQ(inst.source0.kind, RdnaOperandKind::VectorRegister);
+            EXPECT_EQ(inst.source0.reg, 7u);
+        }
+        for (const auto& plain : std::array<std::pair<std::uint32_t, std::uint32_t>, 4>{
+                 {{0x0000u, 0u}, {0x0001u, 4u}, {0x3fffu, 0xfffcu}, {0x7fffu, 0xfffffffcu}}}) {
+            const std::array<std::uint32_t, 2> words = {0xd8000000u | (entry.encoding << 18u) | plain.first, 7u};
+            const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(words), 0u);
+            EXPECT_EQ(inst.offsetFromAddress, false);
+            EXPECT_EQ(inst.memoryOffset, 0u);
+            EXPECT_EQ(inst.secondaryOffset, plain.second);
+        }
+    }
+    const auto checkTranslate = [](std::uint32_t encoding, std::uint32_t offset, IrOpcode expectedOp, bool addressMode) {
+        const std::array<std::uint32_t, 2> words = {0xd8000000u | (encoding << 18u) | offset, 7u};
+        const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(words), 0u);
+        IrProgram program;
+        auto& block = program.CreateBlock();
+        program.SetEntryBlock(block);
+        TranslationContext context(program, block, 256);
+        context.TranslateInstruction(inst);
+        bool foundMaskLow = false;
+        bool foundValidMask = false;
+        bool foundHighMask = false;
+        bool foundCmp = false;
+        bool foundSelect = false;
+        bool foundLoad = false;
+        bool foundTarget = false;
+        for (const auto* val : block.Instructions()) {
+            if (val->Opcode() == IrOpcode::BitwiseAnd32 && val->Argument(1u)->Resolve()->HasImmediate()) {
+                const auto imm = val->Argument(1u)->Resolve()->ImmediateU32();
+                if (imm == 0xffffu) foundMaskLow = true;
+                if (imm == (addressMode ? 0x30003u : 3u)) foundValidMask = true;
+                if (imm == 0xfff00000u) foundHighMask = true;
+            }
+            if (val->Opcode() == IrOpcode::UGreaterThan32) foundCmp = true;
+            if (val->Opcode() == IrOpcode::SelectU32) foundSelect = true;
+            if (val->Opcode() == IrOpcode::LoadSharedU32) {
+                foundLoad = true;
+                const auto& mem = program.Resources().memoryInfo.at(val->Flags<MemoryFlags>().index);
+                EXPECT_EQ(mem.offset, addressMode ? 0u : (offset & 0x7fffu) * 4u);
+                EXPECT_EQ(mem.secondaryOffset, 0u);
+            }
+            if (val->Opcode() == expectedOp) {
+                foundTarget = true;
+                const auto& mem = program.Resources().memoryInfo.at(val->Flags<MemoryFlags>().index);
+                EXPECT_EQ(mem.offset, 0u);
+                EXPECT_EQ(mem.secondaryOffset, 0u);
+            }
+        }
+        EXPECT_EQ(foundValidMask, true);
+        EXPECT_EQ(foundLoad, true);
+        EXPECT_EQ(foundTarget, true);
+        EXPECT_EQ(foundMaskLow, addressMode);
+        EXPECT_EQ(foundHighMask, addressMode);
+        EXPECT_EQ(foundCmp, addressMode);
+        EXPECT_EQ(foundSelect, addressMode);
+    };
+    checkTranslate(0x80u, 0x8000u, IrOpcode::SharedAtomicIAdd32, true);
+    checkTranslate(0x8du, 0xffffu, IrOpcode::WriteSharedU32, true);
+    checkTranslate(0x95u, 0x8100u, IrOpcode::SharedAtomicFAdd32, true);
+    checkTranslate(0x80u, 0x0001u, IrOpcode::SharedAtomicIAdd32, false);
+}
+
 }
 
 int main() {
@@ -225,5 +324,6 @@ int main() {
     TestDsWriteAddtidTolerance();
     TestDsReadAddtidTolerance();
     Test64BitScalarDescriptorVccLoAndRefusals();
+    TestDsSrc2AddressOffsetDecodeAndTranslate();
     return 0;
 }
