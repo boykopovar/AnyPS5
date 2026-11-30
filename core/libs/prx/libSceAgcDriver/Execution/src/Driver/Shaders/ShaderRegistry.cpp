@@ -568,8 +568,8 @@ struct ShaderPreparationTransaction::State {
     bool failed = false;
 
     static State& Storage() {
-        static thread_local State storage;
-        return storage;
+        struct StateStorage {};
+        return HostThreadLocal<State, StateStorage>();
     }
 
     void Reset() {

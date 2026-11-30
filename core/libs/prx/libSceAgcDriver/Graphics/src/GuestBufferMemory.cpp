@@ -7395,7 +7395,8 @@ void GuestBufferMemory::completeSpaceWrites() const {
         std::vector<std::size_t> candidates;
         bool busy = false;
     };
-    static thread_local Scratch shared;
+    struct ScratchStorage {};
+    auto& shared = HostThreadLocal<Scratch, ScratchStorage>();
     Scratch own;
     const bool reuse = !shared.busy;
     auto& scratch = reuse ? shared : own;
@@ -8714,8 +8715,10 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
         return true;
     });
     if (inWritable) return CachedTable{space->serial, &space->ranges};
-    static thread_local std::vector<ShaderRecompiler::BdaAbi::Range> own;
-    static thread_local std::vector<std::uint64_t> key;
+    struct OwnRangesStorage {};
+    struct KeyStorage {};
+    auto& own = HostThreadLocal<std::vector<ShaderRecompiler::BdaAbi::Range>, OwnRangesStorage>();
+    auto& key = HostThreadLocal<std::vector<std::uint64_t>, KeyStorage>();
     own.clear();
     own.reserve(regions.size());
     for (const auto& region : regions) own.push_back(addressRange(region));
