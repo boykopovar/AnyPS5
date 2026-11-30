@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
 #include <ctime>
 
@@ -42,18 +43,36 @@ int main() {
     const int self = getpid_nid_postfix();
     KernelTimespec interval{};
     *__error_nid_postfix() = 13;
-    Require(sched_rr_get_interval_nid_postfix(0, &interval) == 0 && interval.tv_sec == 0 && interval.tv_nsec == 94000000 && *__error_nid_postfix() == 13);
+    Require(sched_rr_get_interval_nid_postfix(0, &interval) == 0 && interval.tv_sec == 0 && interval.tv_nsec == 4000000 && *__error_nid_postfix() == 13);
     interval.tv_sec = -1;
     interval.tv_nsec = -1;
-    Require(sched_rr_get_interval_nid_postfix(0, &interval) == 0 && interval.tv_sec == 0 && interval.tv_nsec == 94000000);
+    Require(sched_rr_get_interval_nid_postfix(0, &interval) == 0 && interval.tv_sec == 0 && interval.tv_nsec == 4000000);
     interval = {};
-    Require(sched_rr_get_interval_nid_postfix(self, &interval) == 0 && interval.tv_sec == 0 && interval.tv_nsec == 94000000);
+    Require(sched_rr_get_interval_nid_postfix(self, &interval) == 0 && interval.tv_sec == 0 && interval.tv_nsec == 4000000);
+    interval = {};
+    Require(sched_rr_get_interval_nid_postfix(1, &interval) == 0 && interval.tv_sec == 0 && interval.tv_nsec == 4000000);
     *__error_nid_postfix() = 0;
     Require(sched_rr_get_interval_nid_postfix(-1, &interval) == -1 && *__error_nid_postfix() == 3);
+    for (int pid : {-999, 999999, std::numeric_limits<int>::max()}) {
+        *__error_nid_postfix() = 0;
+        Require(sched_rr_get_interval_nid_postfix(pid, &interval) == -1 && *__error_nid_postfix() == 3);
+    }
     *__error_nid_postfix() = 0;
     Require(sched_rr_get_interval_nid_postfix(self + 1, &interval) == -1 && *__error_nid_postfix() == 3);
     *__error_nid_postfix() = 0;
     Require(sched_rr_get_interval_nid_postfix(0, nullptr) == -1 && *__error_nid_postfix() == 14);
+    *__error_nid_postfix() = 0;
+    Require(sched_rr_get_interval_nid_postfix(-1, nullptr) == -1 && *__error_nid_postfix() == 3);
+    *__error_nid_postfix() = 0;
+    Require(sched_rr_get_interval_nid_postfix(0, reinterpret_cast<KernelTimespec*>(std::uintptr_t{0x10})) == -1 && *__error_nid_postfix() == 14);
+    *__error_nid_postfix() = 0;
+    Require(sched_rr_get_interval_nid_postfix(-1, reinterpret_cast<KernelTimespec*>(std::uintptr_t{0x10})) == -1 && *__error_nid_postfix() == 3);
+    void* page = nullptr;
+    Require(sceKernelMapFlexibleMemory(&page, 0x4000, 3, 0) == 0 && page != nullptr);
+    Require(sceKernelMprotect(page, 0x4000, 1) == 0);
+    *__error_nid_postfix() = 0;
+    Require(sched_rr_get_interval_nid_postfix(0, static_cast<KernelTimespec*>(page)) == -1 && *__error_nid_postfix() == 14);
+    Require(static_cast<KernelTimespec*>(page)->tv_nsec == 0);
     for (int policy : {1, 3}) {
         Require(sched_get_priority_max_nid_postfix(policy) == 767);
         Require(sched_get_priority_min_nid_postfix(policy) == 256);
@@ -67,12 +86,22 @@ int main() {
     RequireError(PrioProcess, self + 1, 3);
     RequireError(PrioProcess, -1, 3);
     RequireError(PrioGroup, self + 1, 3);
+    RequireError(PrioGroup, -1, 3);
+    RequireError(PrioGroup, -100, 3);
     RequireError(PrioUser, 1000, 3);
     RequireError(3, 0, 22);
     RequireError(-1, self, 22);
     RequireSet(PrioProcess, 0, 0);
     RequireSet(PrioProcess, self, 5);
-    RequireSet(PrioProcess, self, -20);
+    RequireSetError(PrioProcess, self, -20, 13);
+    RequireSetError(PrioProcess, 0, -1, 13);
+    RequireSetError(PrioGroup, 0, -1, 13);
+    RequireSetError(PrioGroup, self, -20, 13);
+    RequireSetError(PrioUser, 0, -5, 13);
+    RequireSetError(PrioUser, 0, -99, 13);
+    RequireSetError(PrioProcess, self + 1, -5, 3);
+    RequireSetError(3, 0, -5, 22);
+    RequireSet(PrioProcess, self, 0);
     RequireSetError(PrioProcess, self + 1, 0, 3);
     RequireSetError(PrioProcess, -1, 0, 3);
     RequireSetError(PrioGroup, self + 1, 0, 3);
@@ -80,14 +109,25 @@ int main() {
     RequireSetError(3, 0, 0, 22);
     RequireSetError(-1, self, 0, 22);
     for (const int nice : {-25, -5, 5, 10, 25, 99, -99}) {
-        Require(setpriority_nid_postfix(PrioProcess, 0, nice) == 0 && getpriority_nid_postfix(PrioProcess, 0) == 0);
+        *__error_nid_postfix() = 0;
+        Require(nice < 0 ? setpriority_nid_postfix(PrioProcess, 0, nice) == -1 && *__error_nid_postfix() == 13 : setpriority_nid_postfix(PrioProcess, 0, nice) == 0);
+        Require(getpriority_nid_postfix(PrioProcess, 0) == 0);
         Require(getpriority_nid_postfix(PrioProcess, self) == 0 && getpriority_nid_postfix(PrioGroup, 0) == 0 && getpriority_nid_postfix(PrioUser, 0) == 0);
     }
+    for (const int nice : {0, 5, 20, 25, 99}) {
+        RequireSet(PrioGroup, 0, nice);
+        RequireSet(PrioGroup, self, nice);
+        RequireNice(PrioProcess, 0);
+        RequireNice(PrioGroup, self);
+        RequireNice(PrioUser, 0);
+    }
+    RequireSetError(PrioGroup, self + 1, 5, 3);
+    RequireSetError(PrioUser, 1000, 5, 3);
     GuestRtPrio rtprio{7, 7};
     Require(rtprio_thread_nid_postfix(0, 0, &rtprio) == 0 && rtprio.type == 10 && rtprio.prio == 700);
-    bool rtprioThrew = false;
-    try { rtprio_thread_nid_postfix(1, 0, &rtprio); } catch (const std::exception&) { rtprioThrew = true; }
-    Require(rtprioThrew);
+    *__error_nid_postfix() = 0;
+    GuestRtPrio lowRealtime{2, 0};
+    Require(rtprio_thread_nid_postfix(1, 0, &lowRealtime) == -1 && *__error_nid_postfix() == 22);
     *__error_nid_postfix() = 0;
     Require(rtprio_thread_nid_postfix(2, 0, &rtprio) == -1 && *__error_nid_postfix() == 3);
     *__error_nid_postfix() = 0;

@@ -1,19 +1,28 @@
 #ifndef CORE_LIBS_PRX_LIBC_INCLUDE_FILESTREAM_HPP
 #define CORE_LIBS_PRX_LIBC_INCLUDE_FILESTREAM_HPP
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <cstdint>
 #include <cstddef>
 #include <type_traits>
 #ifdef _WIN32
 #include <io.h>
+#include <sys/stat.h>
 #include "prx/libc/include/FileLock.hpp"
 extern "C" void* HostStandardHandle_nid_no_patch(int descriptor);
 extern "C" void KeepStandardHandle_nid_no_patch(int descriptor, void* handle);
@@ -23,10 +32,15 @@ struct UcrtStreamState {
     char* base;
     int count;
     long flags;
+    long descriptor;
+    int characterBuffer;
+    int bufferSize;
 };
-extern "C" void LibcRegisterDirectoryStreams_nid_no_patch(int (*open)(const wchar_t* path), void (*forget)(int descriptor));
+extern "C" void LibcRegisterDirectoryStreams_nid_no_patch(int (*open)(const wchar_t* path), void (*forget)(int descriptor), void (*duplicate)(int from, int to));
 extern "C" void ForgetDirectoryStream_nid_no_patch(int descriptor);
+extern "C" void DuplicateDirectoryStream_nid_no_patch(int from, int to);
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 #if defined(__GLIBC__)
@@ -34,6 +48,34 @@ extern "C" void ForgetDirectoryStream_nid_no_patch(int descriptor);
 extern "C" int _IO_switch_to_get_mode(std::FILE* stream);
 #endif
 extern "C" int DuplicateHostDescriptor_nid_no_patch(int descriptor);
+extern "C" void LibcRegisterClosedDescriptors_nid_no_patch(void* (*begin)(int descriptor), void (*end)(void* closing));
+extern "C" void* BeginClosingDescriptor_nid_no_patch(int descriptor);
+extern "C" void EndClosingDescriptor_nid_no_patch(void* closing);
+
+class ClosingDescriptor {
+public:
+    ClosingDescriptor([[maybe_unused]] std::FILE* stream, int descriptor)
+#ifdef _WIN32
+        : _stream(stream), _closing(BeginClosingDescriptor_nid_no_patch(descriptor)) {}
+#else
+        : _closing(BeginClosingDescriptor_nid_no_patch(descriptor)) {}
+#endif
+    ~ClosingDescriptor() { EndClosingDescriptor_nid_no_patch(_closing); }
+    ClosingDescriptor(const ClosingDescriptor&) = delete;
+    ClosingDescriptor& operator=(const ClosingDescriptor&) = delete;
+
+private:
+#ifdef _WIN32
+    struct LockedStream {
+        explicit LockedStream(std::FILE* value) : stream(value) { ::_lock_file(stream); }
+        ~LockedStream() { ::_unlock_file(stream); }
+        LockedStream(const LockedStream&) = delete;
+        LockedStream& operator=(const LockedStream&) = delete;
+        std::FILE* stream;
+    } _stream;
+#endif
+    void* _closing;
+};
 
 struct GuestFilePrefix {
     unsigned char* position = nullptr;
@@ -51,18 +93,54 @@ static_assert(offsetof(GuestFilePrefix, descriptor) == 18);
 static_assert(offsetof(GuestFilePrefix, buffer) == 24);
 static_assert(offsetof(GuestFilePrefix, lineBufferSize) == 40);
 
+// FileStream is not standard-layout; mirror only its fixed host-handle prefix so
+// the probe offset is computed from a standard-layout type without starting a FileStream lifetime.
+struct FileStreamHostProbeLayout {
+    GuestFilePrefix guest;
+    std::byte reserved[256 - sizeof(GuestFilePrefix)];
+    std::FILE* handle;
+};
+static_assert(std::is_standard_layout_v<FileStreamHostProbeLayout>);
+static_assert(offsetof(FileStreamHostProbeLayout, handle) == 256);
+
 static constexpr const char* FOPEN_EXT_VERT = ".vert";
 static constexpr const char* FOPEN_MSG_NULL_ARG = "null argument";
 static constexpr const char* FOPEN_MSG_NOT_FOUND = "file not found";
 static constexpr const char* FOPEN_MSG_OPEN_FAILED = "open failed";
 
-#ifndef _WIN32
 extern "C" int KeepHostStandardError_nid_no_patch();
+extern "C" int KeepHostStandardOutput_nid_no_patch();
+
+class FileStream;
+extern "C" std::recursive_mutex& FileStreamRegistryMutex_nid_no_patch();
+extern "C" FileStream*& FileStreamRegistryHead_nid_no_patch();
+void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<std::recursive_mutex> preallocatedGate = {});
+void UnlinkFileStream_nid_no_patch(FileStream* stream);
+std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream* stream, bool allowRetiredStatic = false);
+void UnpinFileStream_nid_no_patch(FileStream* stream);
+void RetireFileStream_nid_no_patch(FileStream* stream);
+std::optional<std::uint64_t> ReserveFileStreamReopen_nid_no_patch(FileStream* stream);
+void PublishFileStreamReopen_nid_no_patch(FileStream* stream, std::uint64_t reservation);
+void CancelFileStreamReopenReservation_nid_no_patch(std::uint64_t reservation);
+bool IsFileStreamInSnapshot_nid_no_patch(FileStream* stream, std::uint64_t snapshot);
+std::uint64_t FileStreamRegistrySnapshot_nid_no_patch();
+std::pair<FileStream*, std::shared_ptr<std::recursive_mutex>>
+    PinNextFileStream_nid_no_patch(std::uint64_t& cursor);
+void DetachFileStreamAliasesForNative_nid_no_patch(FileStream* source, std::FILE* native);
+void SynchronizeFileStreamAliases_nid_no_patch(FileStream* source, std::FILE* members,
+    std::uint64_t snapshot = std::numeric_limits<std::uint64_t>::max());
+#ifdef _WIN32
+void ReleaseFileStreamAliasPushbackBuffers_nid_no_patch(FileStream* source, std::FILE* native);
 #endif
+extern "C" void NoteExplicitNativeLock_nid_no_patch(std::FILE* native);
+extern "C" bool ForgetExplicitNativeLock_nid_no_patch(std::FILE* native);
+extern "C" void ReleaseExplicitNativeLocks_nid_no_patch(std::FILE* native);
+extern "C" std::uint32_t SuspendExplicitNativeLocks_nid_no_patch(std::FILE* native);
+extern "C" void ResumeExplicitNativeLocks_nid_no_patch(std::FILE* native, std::uint32_t held);
+extern "C" void DropIdleExplicitNativeLocks_nid_no_patch(std::FILE* native);
+extern "C" int CloseNativeReleasingExplicitLocks_nid_no_patch(std::FILE* native);
 
 class FileStream {
-    // Only the macro-accessed FreeBSD prefix is exposed. The remaining guest
-    // FILE area is reserved; host state lives beyond it and is never a guest FILE*.
     GuestFilePrefix _guest{};
     std::byte _reserved[256 - sizeof(GuestFilePrefix)]{};
     std::FILE* _handle;
@@ -70,9 +148,119 @@ class FileStream {
     bool guestError = false;
     bool randomDevice = false;
     bool directory = false;
+    std::atomic<int> _orientation{0};
+    char16_t lowSurrogate = 0;
+    unsigned pushedBack = 0;
+    FileStream* _nextStream_nid_no_patch = nullptr;
+    std::shared_ptr<std::recursive_mutex> _gate_nid_no_patch;
+    std::uint64_t _registryId_nid_no_patch = 0;
+    std::uint32_t _pinCount_nid_no_patch = 0;
+    bool _registered_nid_no_patch = false;
+    bool _retired_nid_no_patch = false;
+
+    friend void RegisterFileStream_nid_no_patch(FileStream*, std::shared_ptr<std::recursive_mutex>);
+    friend void UnlinkFileStream_nid_no_patch(FileStream*);
+    friend std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream*, bool);
+    friend void UnpinFileStream_nid_no_patch(FileStream*);
+    friend void RetireFileStream_nid_no_patch(FileStream*);
+    friend std::optional<std::uint64_t> ReserveFileStreamReopen_nid_no_patch(FileStream*);
+    friend void PublishFileStreamReopen_nid_no_patch(FileStream*, std::uint64_t);
+    friend bool IsFileStreamInSnapshot_nid_no_patch(FileStream*, std::uint64_t);
+    friend std::pair<FileStream*, std::shared_ptr<std::recursive_mutex>>
+        PinNextFileStream_nid_no_patch(std::uint64_t&);
+    friend void DetachFileStreamAliasesForNative_nid_no_patch(FileStream*, std::FILE*);
+    friend void SynchronizeFileStreamAliases_nid_no_patch(FileStream*, std::FILE*, std::uint64_t);
+#ifdef _WIN32
+    friend void ReleaseFileStreamAliasPushbackBuffers_nid_no_patch(FileStream*, std::FILE*);
+#endif
+
+    std::FILE* LoadHandleAtomic_nid_no_patch() const {
+        return __atomic_load_n(const_cast<std::FILE* const*>(&_handle), __ATOMIC_ACQUIRE);
+    }
+
+    void StoreHandleAtomic_nid_no_patch(std::FILE* value) {
+        __atomic_store_n(&_handle, value, __ATOMIC_RELEASE);
+    }
+    std::string bytesPushedBack;
+    bool pushbackLive = false;
+    signed char seekableCache = -1;
+#ifdef _WIN32
+    char* pushbackBuffer = nullptr;
+
+    void ReleasePushbackBuffer(std::FILE* native) {
+        if (!pushbackBuffer) return;
+        if (native) {
+            auto* state = reinterpret_cast<UcrtStreamState*>(native);
+            if (state->base == pushbackBuffer) {
+                state->base = reinterpret_cast<char*>(&state->characterBuffer);
+                state->pointer = state->base;
+                state->count = 0;
+            }
+        }
+        std::free(std::exchange(pushbackBuffer, nullptr));
+    }
+
+    void MakePushbackRoomUnlocked() {
+        constexpr long UcrtCrtBuffer = 0x0040;
+        constexpr long UcrtNoBuffer = 0x0400;
+        auto* state = reinterpret_cast<UcrtStreamState*>(GetHandle());
+        if (state->base == nullptr || state->pointer != state->base || state->count <= 0) return;
+        const long flags = std::atomic_ref<long>(state->flags).load();
+        const bool ownedHere = state->base == pushbackBuffer;
+        if (!ownedHere && (flags & (UcrtCrtBuffer | UcrtNoBuffer)) == 0) return;
+        const std::size_t count = static_cast<std::size_t>(state->count);
+        const std::size_t size = std::max({count * 2, count + 16, static_cast<std::size_t>(state->bufferSize > 0 ? state->bufferSize : 0)});
+        auto* const grown = static_cast<char*>(std::malloc(size));
+        if (!grown) return;
+        std::memcpy(grown + size - count, state->pointer, count);
+        if (ownedHere || (flags & UcrtCrtBuffer) == 0) std::free(std::exchange(pushbackBuffer, grown));
+        else std::free(state->base);
+        state->base = grown;
+        state->pointer = grown + size - count;
+    }
+#endif
 
 public:
-    explicit FileStream(std::FILE* handle, bool dynamic = false) : _handle(handle), _dynamic(dynamic) {
+    std::string& PushedBackBytes() { return bytesPushedBack; }
+    bool PushbackLive() const { return pushbackLive; }
+    void ClearPushback() {
+        bytesPushedBack.clear();
+        pushbackLive = false;
+    }
+
+    bool IsRegularFile() {
+        if (seekableCache < 0) {
+#ifdef _WIN32
+            struct _stat64 status{};
+            seekableCache = ::_fstat64(::_fileno(GetHandle()), &status) == 0 && (status.st_mode & _S_IFMT) == _S_IFREG ? 1 : 0;
+#else
+            struct stat status{};
+            seekableCache = ::fstat(::fileno(GetHandle()), &status) == 0 && S_ISREG(status.st_mode) ? 1 : 0;
+#endif
+        }
+        return seekableCache == 1;
+    }
+
+    std::int64_t TellSeekable() {
+        if (!IsRegularFile()) return -1;
+#ifdef _WIN32
+        return ::_ftelli64(GetHandle());
+#else
+        return ::ftello(GetHandle());
+#endif
+    }
+
+    void NotePushedBackByte(char byte, bool wasLive) {
+        if (!wasLive) bytesPushedBack.clear();
+        bytesPushedBack.push_back(byte);
+        pushbackLive = true;
+    }
+
+
+    enum class Registration { Immediate, Deferred };
+
+    explicit FileStream(std::FILE* handle, bool dynamic = false, Registration registration = Registration::Immediate)
+        : _handle(handle), _dynamic(dynamic) {
         if (!_handle) throw std::runtime_error("FileStream: null handle");
 #ifdef _WIN32
         PrepareStandardStreams_nid_no_patch();
@@ -84,18 +272,53 @@ public:
         const int descriptor = ::fileno(handle);
 #endif
         _guest.descriptor = descriptor >= 0 && descriptor <= 32767 ? static_cast<std::int16_t>(descriptor) : -1;
+        if (registration == Registration::Immediate) RegisterFileStream_nid_no_patch(this);
     }
+
+    ~FileStream() {
+#ifdef _WIN32
+        ReleasePushbackBuffer(LoadHandleAtomic_nid_no_patch());
+#endif
+        if (_registered_nid_no_patch) UnlinkFileStream_nid_no_patch(this);
+    }
+
+    void Register_nid_no_patch(std::shared_ptr<std::recursive_mutex> preallocatedGate = {}) {
+        RegisterFileStream_nid_no_patch(this, std::move(preallocatedGate));
+    }
+
+    static std::recursive_mutex& RegistryMutex_nid_no_patch() { return FileStreamRegistryMutex_nid_no_patch(); }
+    static FileStream* RegistryHead_nid_no_patch() { return FileStreamRegistryHead_nid_no_patch(); }
+    FileStream* NextStream_nid_no_patch() const { return _nextStream_nid_no_patch; }
+    std::FILE* RawHandle_nid_no_patch() const { return LoadHandleAtomic_nid_no_patch(); }
+    std::shared_ptr<std::recursive_mutex> GatePtr_nid_no_patch() const { return _gate_nid_no_patch; }
+    bool IsRetired_nid_no_patch() const { return _retired_nid_no_patch; }
 
     FileStream(const FileStream&) = delete;
     FileStream& operator=(const FileStream&) = delete;
 
     std::FILE* GetHandle() const {
-        if (!_handle) throw std::runtime_error("FileStream: closed stream");
-        return _handle;
+        auto* h = LoadHandleAtomic_nid_no_patch();
+        if (!h) throw std::runtime_error("FileStream: closed stream");
+        return h;
     }
 
     bool IsOpen() const {
-        return _handle != nullptr;
+        return LoadHandleAtomic_nid_no_patch() != nullptr;
+    }
+
+    template <std::size_t N>
+    static bool IsOpenInBytes(const std::byte (&raw)[N]) {
+        static_assert(N == sizeof(FileStream), "raw must hold a complete FileStream");
+        std::FILE* handle = nullptr;
+        std::memcpy(&handle, raw + offsetof(FileStreamHostProbeLayout, handle), sizeof(handle));
+        return handle != nullptr;
+    }
+
+    int Orientation(int mode) {
+        if (mode == 0) return _orientation.load(std::memory_order_relaxed);
+        int expected = 0;
+        _orientation.compare_exchange_strong(expected, mode > 0 ? 1 : -1, std::memory_order_relaxed);
+        return _orientation.load(std::memory_order_relaxed);
     }
 
     bool IsDynamic() const {
@@ -104,13 +327,29 @@ public:
 
     GuestFilePrefix& GuestState() { return _guest; }
     bool IsHostStandard() const {
-        return _handle == stdin || _handle == stdout || _handle == stderr;
+        auto* h = LoadHandleAtomic_nid_no_patch();
+#ifdef _WIN32
+        return h == __acrt_iob_func(0) || h == __acrt_iob_func(1) || h == __acrt_iob_func(2);
+#else
+        return h == stdin || h == stdout || h == stderr;
+#endif
     }
 
     void Detach() {
-        _handle = nullptr;
+#ifdef _WIN32
+        if (auto* native = LoadHandleAtomic_nid_no_patch()) {
+            ::_lock_file(native);
+            ReleasePushbackBuffer(native);
+            ::_unlock_file(native);
+        }
+#endif
+        _orientation.store(0, std::memory_order_relaxed);
+        StoreHandleAtomic_nid_no_patch(nullptr);
         _guest.flags = 0;
         _guest.descriptor = -1;
+        lowSurrogate = 0;
+        pushedBack = 0;
+        seekableCache = -1;
     }
 
     void RestoreHostStandard(std::FILE* stream, int kept) {
@@ -131,6 +370,9 @@ public:
     void MarkRandomDevice() {
         randomDevice = true;
         _guest.descriptor = -1;
+        lowSurrogate = 0;
+        pushedBack = 0;
+        seekableCache = -1;
     }
 
     bool IsRandomDevice() const {
@@ -146,34 +388,90 @@ public:
     }
 
     bool Adopt(std::FILE* handle) {
-        _handle = handle;
+#ifdef _WIN32
+        ReleasePushbackBuffer(nullptr);
+#endif
         _guest = {};
         guestError = false;
         randomDevice = false;
-        if (!_handle) return false;
+        lowSurrogate = 0;
+        pushedBack = 0;
+        directory = false;
+        seekableCache = -1;
+        if (!handle) {
+            StoreHandleAtomic_nid_no_patch(nullptr);
+            return false;
+        }
         _guest.flags = 0x10;
 #ifdef _WIN32
-        const int descriptor = _fileno(_handle);
+        const int descriptor = _fileno(handle);
 #else
-        const int descriptor = ::fileno(_handle);
+        const int descriptor = ::fileno(handle);
 #endif
         _guest.descriptor = descriptor >= 0 && descriptor <= 32767 ? static_cast<std::int16_t>(descriptor) : -1;
+        StoreHandleAtomic_nid_no_patch(handle);
         return true;
     }
 
-    bool Reopen(const std::filesystem::path& filename, const char* mode,
-        [[maybe_unused]] std::FILE* (*open)(const std::filesystem::path&, const std::string&) = nullptr) {
-        if (!_handle) {
+#ifdef _WIN32
+    using NativeOpener = int (*)(const std::filesystem::path&, const std::string&);
+
+    static std::FILE* StreamFromDescriptor(int descriptor, const char* mode, bool directoryStream) {
+        if (descriptor < 0) return nullptr;
+        std::wstring streamMode;
+        for (const char character : std::string_view(mode))
+            if (character != 'x') streamMode.push_back(static_cast<unsigned char>(character));
+        std::FILE* const stream = ::_wfdopen(descriptor, streamMode.c_str());
+        if (!stream) {
+            const int error = errno;
+            if (directoryStream) ForgetDirectoryStream_nid_no_patch(descriptor);
+            ::_close(descriptor);
+            errno = error;
+        }
+        return stream;
+    }
+#else
+    using NativeOpener = std::FILE* (*)(const std::filesystem::path&, const std::string&);
+#endif
+
+    bool Reopen(const std::filesystem::path& filename, const char* mode, [[maybe_unused]] NativeOpener open = nullptr,
+        [[maybe_unused]] bool directoryStream = false) {
+        auto* previous = LoadHandleAtomic_nid_no_patch();
+        struct SynchronizeAliases {
+            FileStream* source;
+            std::FILE* members;
+            std::uint64_t snapshot;
+            ~SynchronizeAliases() { SynchronizeFileStreamAliases_nid_no_patch(source, members, snapshot); }
+        } synchronizeAliases{this, previous, FileStreamRegistrySnapshot_nid_no_patch()};
+        if (!previous) {
             if (!open || filename.empty()) {
                 errno = ENOENT;
                 return false;
             }
-            return Adopt(open(filename, mode));
+#ifdef _WIN32
+            std::unique_ptr<std::FILE, int (*)(std::FILE*)> replacement(
+                StreamFromDescriptor(open(filename, mode), mode, directoryStream), std::fclose);
+#else
+            std::unique_ptr<std::FILE, int (*)(std::FILE*)> replacement(open(filename, mode), std::fclose);
+#endif
+            if (!Adopt(replacement.get())) return false;
+            replacement.release();
+            _orientation.store(0, std::memory_order_relaxed);
+            return true;
         }
-        auto* previous = GetHandle();
+#ifdef _WIN32
+        ::_lock_file(previous);
+        ReleasePushbackBuffer(previous);
+        ::_unlock_file(previous);
+        ReleaseFileStreamAliasPushbackBuffers_nid_no_patch(this, previous);
+#endif
         _guest = {};
         guestError = false;
         randomDevice = false;
+        _orientation.store(0, std::memory_order_relaxed);
+        lowSurrogate = 0;
+        pushedBack = 0;
+        seekableCache = -1;
 #ifdef _WIN32
         std::wstring wideMode;
         for (const char character : std::string_view(mode)) wideMode.push_back(static_cast<unsigned char>(character));
@@ -181,32 +479,72 @@ public:
         if (std::exchange(directory, false)) ForgetDirectoryStream_nid_no_patch(replaced);
         auto* const standard = HostStandardHandle_nid_no_patch(replaced);
         GuestFileLockForget_nid_no_patch(replaced);
+        const int error = errno;
+        if (IsHostStandard() && replaced == 1 && KeepHostStandardOutput_nid_no_patch() < 0) errno = error;
+        if (IsHostStandard() && replaced == 2 && KeepHostStandardError_nid_no_patch() < 0) errno = error;
+        std::optional<ClosingDescriptor> closing(std::in_place, previous, replaced);
+        errno = error;
         if (open && !filename.empty()) {
             if (!IsHostStandard()) {
-                _handle = nullptr;
-                std::fclose(previous);
-                _handle = open(filename, mode);
+                StoreHandleAtomic_nid_no_patch(nullptr);
+                std::erase(wideMode, L'x');
+                std::unique_ptr<std::FILE, int (*)(std::FILE*)> original(
+                    ::_wfreopen(L"NUL", wideMode.c_str(), previous), CloseNativeReleasingExplicitLocks_nid_no_patch);
+                closing.reset();
+                if (original) {
+                    const int source = open(filename, mode);
+                    if (source >= 0) {
+                        const int destination = ::_fileno(original.get());
+                        const int moved = ::_dup2(source, destination);
+                        const int error = errno;
+                        if (directoryStream) {
+                            try {
+                                if (moved == 0) DuplicateDirectoryStream_nid_no_patch(source, destination);
+                            } catch (...) {
+                                ForgetDirectoryStream_nid_no_patch(source);
+                                ::_close(source);
+                                errno = error;
+                                throw;
+                            }
+                            ForgetDirectoryStream_nid_no_patch(source);
+                        }
+                        ::_close(source);
+                        if (moved == 0) StoreHandleAtomic_nid_no_patch(original.release());
+                        errno = error;
+                    }
+                    const int error = errno;
+                    original.reset();
+                    errno = error;
+                }
             } else {
                 std::wstring resetMode;
                 for (const char character : std::string_view(mode))
                     if (character != 'x') resetMode.push_back(static_cast<unsigned char>(character));
                 const int kept = DuplicateHostDescriptor_nid_no_patch(replaced);
                 if (kept >= 0) ::_lock_file(previous);
-                _handle = nullptr;
+                StoreHandleAtomic_nid_no_patch(nullptr);
                 try {
-                    std::FILE* const replacement = open(filename, mode);
-                    if (replacement) {
-                        if (::_wfreopen(L"NUL", resetMode.c_str(), previous) == previous) {
-                            const int moved = ::_dup2(_fileno(replacement), replaced);
+                    const int source = open(filename, mode);
+                    if (source >= 0) {
+                        const auto release = [&] {
                             const int error = errno;
-                            std::fclose(replacement);
-                            if (moved == 0) _handle = previous;
-                            else errno = error;
-                        } else {
-                            const int error = errno;
-                            std::fclose(replacement);
+                            if (directoryStream) ForgetDirectoryStream_nid_no_patch(source);
+                            ::_close(source);
                             errno = error;
+                        };
+                        try {
+                            if (::_wfreopen(L"NUL", resetMode.c_str(), previous) == previous) {
+                                const int moved = ::_dup2(source, replaced);
+                                const int error = errno;
+                                if (moved == 0 && directoryStream) DuplicateDirectoryStream_nid_no_patch(source, replaced);
+                                if (moved == 0) StoreHandleAtomic_nid_no_patch(previous);
+                                else errno = error;
+                            }
+                        } catch (...) {
+                            release();
+                            throw;
                         }
+                        release();
                     }
                 } catch (...) {
                     if (kept >= 0) RestoreHostStandard(previous, kept);
@@ -218,18 +556,34 @@ public:
         } else {
             const int kept = IsHostStandard() ? DuplicateHostDescriptor_nid_no_patch(replaced) : -1;
             if (kept >= 0) ::_lock_file(previous);
-            _handle = ::_wfreopen(filename.c_str(), wideMode.c_str(), previous);
+            const auto reopened = ::_wfreopen(filename.c_str(), wideMode.c_str(), previous);
+            StoreHandleAtomic_nid_no_patch(reopened);
             if (kept >= 0) RestoreHostStandard(previous, kept);
         }
         KeepStandardHandle_nid_no_patch(replaced, standard);
 #else
-        if (::fileno(previous) == 2) KeepHostStandardError_nid_no_patch();
+        const int error = errno;
+        try {
+#ifndef __EMSCRIPTEN__
+            if (::fileno(previous) == 1 && KeepHostStandardOutput_nid_no_patch() < 0) errno = error;
+#endif
+            if (::fileno(previous) == 2 && KeepHostStandardError_nid_no_patch() < 0) errno = error;
+        } catch (const std::system_error&) {
+            errno = error;
+        }
+        const ClosingDescriptor closing(previous, ::fileno(previous));
         const int kept = IsHostStandard() ? DuplicateHostDescriptor_nid_no_patch(::fileno(previous)) : -1;
+        errno = error;
         if (kept >= 0) ::flockfile(previous);
-        _handle = std::freopen(filename.c_str(), mode, previous);
+        const bool standardNative = previous == stdin || previous == stdout || previous == stderr;
+        const std::uint32_t explicitLocks = standardNative ? 0 : SuspendExplicitNativeLocks_nid_no_patch(previous);
+        StoreHandleAtomic_nid_no_patch(std::freopen(filename.c_str(), mode, previous));
+        if (auto* const reopened = LoadHandleAtomic_nid_no_patch()) ResumeExplicitNativeLocks_nid_no_patch(reopened, explicitLocks);
+        else if (standardNative) ReleaseExplicitNativeLocks_nid_no_patch(previous);
+        else DropIdleExplicitNativeLocks_nid_no_patch(previous);
         if (kept >= 0) RestoreHostStandard(previous, kept);
 #endif
-        return Adopt(_handle);
+        return Adopt(LoadHandleAtomic_nid_no_patch());
     }
     void PublishStatus(bool endOfFile, bool error) {
         __atomic_store_n(&_guest.readRemaining, 0, __ATOMIC_RELAXED);
@@ -239,22 +593,33 @@ public:
         do next = static_cast<std::int16_t>((old & ~0x60) | (endOfFile ? 0x20 : 0) | (error ? 0x40 : 0));
         while (!__atomic_compare_exchange_n(&_guest.flags, &old, next, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
     }
+    void DropFailedUnbufferedWrite() {
+#ifdef __APPLE__
+        auto* h = LoadHandleAtomic_nid_no_patch();
+        if (h && (h->_flags & __SNBF) != 0) ::fpurge(h);
+#endif
+    }
+
     void SyncStatus() {
-        if (!_handle) return;
-        PublishStatus(std::feof(GetHandle()) != 0, std::ferror(GetHandle()) != 0 || guestError);
+        pushbackLive = false;
+        auto* h = LoadHandleAtomic_nid_no_patch();
+        if (!h) return;
+        PublishStatus(std::feof(h) != 0, std::ferror(h) != 0 || guestError);
     }
 
     void SyncUnlockedStatus() {
-        if (!_handle) return;
+        pushbackLive = false;
+        auto* h = LoadHandleAtomic_nid_no_patch();
+        if (!h) return;
 #ifdef _WIN32
-        const bool endOfFile = std::feof(GetHandle()) != 0;
-        const bool error = std::ferror(GetHandle()) != 0;
+        const bool endOfFile = std::feof(h) != 0;
+        const bool error = std::ferror(h) != 0;
 #elif defined(__APPLE__)
-        const bool endOfFile = feof_unlocked(GetHandle()) != 0;
-        const bool error = ferror_unlocked(GetHandle()) != 0;
+        const bool endOfFile = feof_unlocked(h) != 0;
+        const bool error = ferror_unlocked(h) != 0;
 #else
-        const bool endOfFile = feof_unlocked(GetHandle()) != 0;
-        const bool error = ferror_unlocked(GetHandle()) != 0;
+        const bool endOfFile = feof_unlocked(h) != 0;
+        const bool error = ferror_unlocked(h) != 0;
 #endif
         PublishStatus(endOfFile, error || guestError);
     }
@@ -273,6 +638,19 @@ public:
 #endif
     }
 
+    bool OpenForReading() {
+#ifdef _WIN32
+        constexpr long UcrtReading = 0x0001;
+        constexpr long UcrtUpdate = 0x0004;
+        std::atomic_ref<long> state(reinterpret_cast<UcrtStreamState*>(GetHandle())->flags);
+        return (state.load() & (UcrtReading | UcrtUpdate)) != 0;
+#elif defined(__GLIBC__)
+        return ::__freadable(GetHandle()) != 0;
+#else
+        return true;
+#endif
+    }
+
     bool SwitchToReadingUnlocked() {
 #ifdef _WIN32
         constexpr long UcrtReading = 0x0001;
@@ -280,14 +658,29 @@ public:
         constexpr long UcrtUpdate = 0x0004;
         auto* native = GetHandle();
         std::atomic_ref<long> state(reinterpret_cast<UcrtStreamState*>(native)->flags);
+        if ((state.load() & (UcrtReading | UcrtUpdate)) == 0) {
+            errno = 9;
+            guestError = true;
+            SyncUnlockedStatus();
+            return false;
+        }
         if ((state.load() & (UcrtReading | UcrtUpdate)) != UcrtUpdate) return true;
         const bool switched = (state.load() & UcrtWriting) == 0 || ::_fflush_nolock(native) == 0;
-        if (switched) state.fetch_or(UcrtReading);
+        if (switched) {
+            state.fetch_and(~UcrtWriting);
+            state.fetch_or(UcrtReading);
+        }
         SyncUnlockedStatus();
         return switched;
 #elif defined(__GLIBC__)
         auto* native = GetHandle();
-        if (!::__freadable(native) || !::__fwriting(native)) return true;
+        if (!::__freadable(native)) {
+            errno = 9;
+            guestError = true;
+            SyncUnlockedStatus();
+            return false;
+        }
+        if (!::__fwriting(native)) return true;
         const bool switched = ::_IO_switch_to_get_mode(native) == 0;
         SyncUnlockedStatus();
         return switched;
@@ -333,6 +726,19 @@ public:
 #endif
     }
 
+    int PushBack(int value) {
+#ifdef _WIN32
+        auto* native = GetHandle();
+        ::_lock_file(native);
+        if (value != EOF) MakePushbackRoomUnlocked();
+        const int result = ::_ungetc_nolock(value, native);
+        ::_unlock_file(native);
+        return result;
+#else
+        return std::ungetc(value, GetHandle());
+#endif
+    }
+
     void KeepDirectoryReadError(bool failed) {
         if (failed && directory && (__atomic_load_n(&_guest.flags, __ATOMIC_RELAXED) & 0x40) != 0) errno = 21;
     }
@@ -343,22 +749,69 @@ public:
     }
 
     void ClearError() {
-        if (!_handle) return;
-        std::clearerr(GetHandle());
+        auto* h = LoadHandleAtomic_nid_no_patch();
+        if (!h) return;
+        std::clearerr(h);
         guestError = false;
         SyncStatus();
     }
 
-    int Close() {
-        GetHandle();
+    char16_t TakeLowSurrogate() {
+        if (pushedBack != 0) return 0;
+        return std::exchange(lowSurrogate, char16_t{0});
+    }
+
+    void SetLowSurrogate(char16_t unit) {
+        lowSurrogate = unit;
+        pushedBack = 0;
+        seekableCache = -1;
+    }
+
+    void NotePushback() {
+        if (lowSurrogate != 0) ++pushedBack;
+    }
+
+    void NoteWideRead() {
+        if (pushedBack != 0) --pushedBack;
+    }
+
+    int CloseNativeUnderGate_nid_no_patch() {
+        auto* native = LoadHandleAtomic_nid_no_patch();
+        if (!native) { errno = 9; return -1; }
 #ifdef _WIN32
-        GuestFileLockForget_nid_no_patch(::_fileno(_handle));
-        if (std::exchange(directory, false)) ForgetDirectoryStream_nid_no_patch(::_fileno(_handle));
+        const int descriptor = ::_fileno(native);
+        GuestFileLockForget_nid_no_patch(descriptor);
+        if (std::exchange(directory, false)) ForgetDirectoryStream_nid_no_patch(descriptor);
+        const ClosingDescriptor closing(native, descriptor);
+#else
+        const ClosingDescriptor closing(native, ::fileno(native));
 #endif
-        const int result = std::fclose(std::exchange(_handle, nullptr));
+#ifdef _WIN32
+        ::_lock_file(native);
+        ReleasePushbackBuffer(native);
+        ::_unlock_file(native);
+#endif
+        StoreHandleAtomic_nid_no_patch(nullptr);
         _guest.flags = 0;
         _guest.descriptor = -1;
-        return result;
+        _orientation.store(0, std::memory_order_relaxed);
+        lowSurrogate = 0;
+        pushedBack = 0;
+        seekableCache = -1;
+        DetachFileStreamAliasesForNative_nid_no_patch(this, native);
+        return CloseNativeReleasingExplicitLocks_nid_no_patch(native);
+    }
+
+    int Close() {
+        auto gate = PinFileStreamIfValid_nid_no_patch(this);
+        if (!gate) { errno = 9; return -1; }
+        struct PinGuard {
+            FileStream* stream;
+            ~PinGuard() { UnpinFileStream_nid_no_patch(stream); }
+        } pinGuard{this};
+        std::lock_guard<std::recursive_mutex> gateLock(*gate);
+        if (!LoadHandleAtomic_nid_no_patch()) { errno = 9; return -1; }
+        return CloseNativeUnderGate_nid_no_patch();
     }
 };
 static_assert(std::is_standard_layout_v<FileStream>);
@@ -374,7 +827,50 @@ inline std::FILE* GetNativeStream(FileStream* stream) {
     return handle;
 }
 
+class FileStreamLease_nid_no_patch {
+    FileStream* _stream;
+    std::shared_ptr<std::recursive_mutex> _gate;
+public:
+    FileStreamLease_nid_no_patch(FileStream* stream, std::shared_ptr<std::recursive_mutex> gate)
+        : _stream(stream), _gate(std::move(gate)) {}
+    FileStreamLease_nid_no_patch(const FileStreamLease_nid_no_patch&) = delete;
+    FileStreamLease_nid_no_patch& operator=(const FileStreamLease_nid_no_patch&) = delete;
+    FileStreamLease_nid_no_patch(FileStreamLease_nid_no_patch&& other) noexcept
+        : _stream(other._stream), _gate(std::move(other._gate)) { other._stream = nullptr; }
+    FileStreamLease_nid_no_patch& operator=(FileStreamLease_nid_no_patch&&) = delete;
+    ~FileStreamLease_nid_no_patch() {
+        if (_stream) UnpinFileStream_nid_no_patch(_stream);
+    }
+    FileStream* Stream() const { return _stream; }
+    const std::shared_ptr<std::recursive_mutex>& Gate() const { return _gate; }
+    bool Valid() const { return _stream != nullptr && _gate != nullptr; }
+};
+
+inline FileStreamLease_nid_no_patch AcquireFileStreamLease_nid_no_patch(FileStream* stream, bool allowRetiredStatic = false) {
+    auto gate = PinFileStreamIfValid_nid_no_patch(stream, allowRetiredStatic);
+    FileStream* const pinned = gate ? stream : nullptr;
+    return FileStreamLease_nid_no_patch(pinned, std::move(gate));
+}
+
+class FileStreamOperation_nid_no_patch {
+    FileStreamLease_nid_no_patch _lease;
+    std::unique_lock<std::recursive_mutex> _lock;
+public:
+    explicit FileStreamOperation_nid_no_patch(FileStream* stream)
+        : _lease(AcquireFileStreamLease_nid_no_patch(stream, true)) {
+        if (_lease.Valid()) _lock = std::unique_lock<std::recursive_mutex>(*_lease.Gate());
+    }
+    FileStreamOperation_nid_no_patch(const FileStreamOperation_nid_no_patch&) = delete;
+    FileStreamOperation_nid_no_patch& operator=(const FileStreamOperation_nid_no_patch&) = delete;
+    bool Valid() const { return _lease.Valid(); }
+    bool Open() const { return Valid() && _lease.Stream()->IsOpen(); }
+    void Require(const char* function) const {
+        if (!Valid()) throw std::runtime_error(std::string(function) + ": null or closed stream");
+    }
+};
+
 extern "C" {
+extern FileStream* __stdinp_nid_postfix;
 extern FileStream _Stdout_nid_postfix;
 extern FileStream _Stderr_nid_postfix;
 }

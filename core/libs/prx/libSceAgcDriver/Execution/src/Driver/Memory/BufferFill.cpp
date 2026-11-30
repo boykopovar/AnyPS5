@@ -9,6 +9,7 @@
 #include <algorithm>
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include <bit>
 #include <cstdlib>
 #include <initializer_list>
@@ -18,11 +19,6 @@
 namespace AgcDriver::DriverDetail {
 
 namespace {
-
-bool matchesBufferPatternFillKernel(std::span<const std::uint32_t> code) {
-    static constexpr std::array<std::uint32_t, 12> kernel{0xd7460004u, 0x04010c08u, 0xf4280302u, 0xfa000000u, 0xbf8cc07fu, 0x7e00020cu, 0x7e02020du, 0x7e04020eu, 0x7e06020fu, 0xe01c2000u, 0x80000004u, 0xbf810000u};
-    return code.size() >= kernel.size() && std::equal(kernel.begin(), kernel.end(), code.begin());
-}
 
 bool matchesDwordPatternFillKernel(std::span<const std::uint32_t> code) {
     static constexpr std::array<std::uint32_t, 69> kernel{
@@ -47,13 +43,26 @@ bool matchesDwordPatternFillKernel(std::span<const std::uint32_t> code) {
 
 }
 
+bool MatchesBufferPatternFillKernel(std::span<const std::uint32_t> code) {
+    static constexpr std::array<std::uint32_t, 12> kernel{0xd7460004u, 0x04010c08u, 0xf4280002u, 0xfa000000u, 0xbf8cc07fu, 0x7e000200u, 0x7e020200u, 0x7e040200u, 0x7e060200u, 0xe01c2000u, 0x80000004u, 0xbf810000u};
+    if (code.size() < kernel.size()) return false;
+    const auto pattern = (code[2] >> 6u) & 0x7fu;
+    if (pattern < 4u || pattern % 4u != 0 || pattern + 3u >= 106u || code[2] != (kernel[2] | (pattern << 6u))) return false;
+    for (std::size_t word = 0; word < kernel.size(); ++word) {
+        if (word == 2) continue;
+        const auto move = word >= 5 && word <= 8 ? pattern + static_cast<std::uint32_t>(word - 5) : 0u;
+        if (code[word] != (kernel[word] | move)) return false;
+    }
+    return true;
+}
+
 bool Driver::matchesFillKernel(std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute) {
     static const bool enabled = std::getenv("APS5_NO_FILL_HLE") == nullptr;
     static const bool patternEnabled = std::getenv("APS5_NO_PATTERN_FILL_HLE") == nullptr;
     if (!enabled || userData.size() < 8 || compute.numThreads[0] != 64 || compute.numThreads[1] != 1 || compute.numThreads[2] != 1) return false;
     if (patternEnabled && (MatchesPatternFillKernel(code, userData, compute) || MatchesGcnPatternFillKernel(code, userData, compute))) return true;
     static constexpr std::array<std::uint32_t, 9> fillKernel{0xd7460004u, 0x04010c08u, 0x7e000204u, 0x7e020205u, 0x7e040206u, 0x7e060207u, 0xe01c2000u, 0x80000004u, 0xbf810000u};
-    if (!matchesBufferPatternFillKernel(code) && (code.size() < fillKernel.size() || !std::equal(fillKernel.begin(), fillKernel.end(), code.begin()))) return false;
+    if (!MatchesBufferPatternFillKernel(code) && (code.size() < fillKernel.size() || !std::equal(fillKernel.begin(), fillKernel.end(), code.begin()))) return false;
 
     const auto stride = (userData[1] >> 16u) & 0x3fffu;
     const bool swizzled = ((userData[1] >> 31u) & 1u) != 0;
@@ -230,10 +239,10 @@ void Driver::fillClearCount(const Graphics::StorageTexture::FillCoverage& covera
         std::snprintf(text, sizeof(text), " 0x%02x:%llu", code, static_cast<unsigned long long>(count));
         line += text;
     }
-    std::fprintf(stderr, "%s\n", line.c_str());
+    AgcDriver::ProfilePrint_nid_no_patch("%s\n", line.c_str());
     line = "[fill-clear] " + std::to_string(clears) + " fills cleared on resident images (" + std::to_string(clearedBytes >> 20u) + " MiB not stored, " + std::to_string(layerClears) + " one array layer); covers refused:";
     for (const auto& [reason, count] : refusals) line += " " + reason + " " + std::to_string(count);
-    std::fprintf(stderr, "%s\n", line.c_str());
+    AgcDriver::ProfilePrint_nid_no_patch("%s\n", line.c_str());
 }
 
 namespace {
@@ -243,7 +252,7 @@ void drainPendingInputWrites(std::uint32_t queueId, std::initializer_list<std::p
     auto& pipeline = DrawPipeline::Queue0();
     for (const auto& [address, bytes] : inputs) {
         if (!pipeline.Overlaps(address, bytes)) continue;
-        pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x15);
+        pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x15, "fill_inputs");
         return;
     }
 }
@@ -307,7 +316,7 @@ bool Driver::fillBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
         const auto records = std::min<std::uint64_t>(static_cast<std::uint64_t>(groups[0]) * 64u, numRecords);
         base = userData[0] | (static_cast<std::uint64_t>(userData[1] & 0xffffu) << 32u);
         bytes = static_cast<std::size_t>(records * 16u);
-        if (matchesBufferPatternFillKernel(code)) {
+        if (MatchesBufferPatternFillKernel(code)) {
             const auto source = userData[4] | (static_cast<std::uint64_t>(userData[5] & 0xffffu) << 32u);
             drainPendingInputWrites(queueId, {{source, sizeof(pattern)}});
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Fill);
@@ -368,6 +377,9 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
         Graphics::StorageTexture::ClearByKeysFill(base, bytes, static_cast<std::uint8_t>(pattern[0]));
     }
 
+    const bool uniform = pattern[0] == pattern[1] && pattern[1] == pattern[2] && pattern[2] == pattern[3];
+    const bool absorbable = uniform && coverage.cover == Graphics::StorageTexture::FillCover::None && Graphics::MultisampledColorFillAbsorbs(base, bytes, pattern[0]);
+    if (uniform && !absorbable) static_cast<void>(Graphics::DiscardFilledDepthPlanes(base, bytes, pattern[0]));
     const auto discarded = fillClearEnabled() ? Graphics::StorageTexture::DiscardPendingInside(base, bytes) : 0u;
     phase(FillDiscard);
     const char* refusal = nullptr;
@@ -387,8 +399,7 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
     fillClearCount(coverage, bytes, pattern, discarded, cleared, refusal);
     noteForeignWriter(base, base + bytes, queueId);
 
-    const bool uniform = pattern[0] == pattern[1] && pattern[1] == pattern[2] && pattern[2] == pattern[3];
-    const bool absorbed = !cleared && uniform && coverage.cover == Graphics::StorageTexture::FillCover::None && Graphics::MultisampledColorFillAbsorbs(base, bytes, pattern[0]);
+    const bool absorbed = !cleared && absorbable;
     if (absorbed) {
         ++absorbedFills;
         absorbedBytes += bytes;
@@ -446,13 +457,13 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
                 std::snprintf(text, sizeof(text), " %s %llu/%.0f", coverNames[i], static_cast<unsigned long long>(holdByCover[i]), holdByCoverMs[i]);
                 line += text;
             }
-            std::fprintf(stderr, "[fill] %llu buffer fills (%.0f MiB), %llu stored by the CPU; hold phases ms (cumulative):%s; pre-store flushes %llu (%llu stored an image); stored on the GPU: uniform %llu (%.0f MiB), pattern %llu (%.0f MiB), chain copies %llu\n", static_cast<unsigned long long>(fills.load()), filledBytes.load() / 1048576.0, static_cast<unsigned long long>(cpuFills.load()), line.c_str(), static_cast<unsigned long long>(flushes), static_cast<unsigned long long>(flushed), static_cast<unsigned long long>(uniformFills), uniformBytes / 1048576.0, static_cast<unsigned long long>(patternFills), patternBytes / 1048576.0, static_cast<unsigned long long>(chainCopies));
+            AgcDriver::ProfilePrint_nid_no_patch("[fill] %llu buffer fills (%.0f MiB), %llu stored by the CPU; hold phases ms (cumulative):%s; pre-store flushes %llu (%llu stored an image); stored on the GPU: uniform %llu (%.0f MiB), pattern %llu (%.0f MiB), chain copies %llu\n", static_cast<unsigned long long>(fills.load()), filledBytes.load() / 1048576.0, static_cast<unsigned long long>(cpuFills.load()), line.c_str(), static_cast<unsigned long long>(flushes), static_cast<unsigned long long>(flushed), static_cast<unsigned long long>(uniformFills), uniformBytes / 1048576.0, static_cast<unsigned long long>(patternFills), patternBytes / 1048576.0, static_cast<unsigned long long>(chainCopies));
         }
     }
     };
     static const bool orderedFills = std::getenv("APS5_PIPELINE_DRAIN_FILLS") == nullptr;
     if (orderedFills && queueId == 0 && DrawPipeline::Active()) {
-        DrawPipeline::Queue0().Enqueue([store, queueId] {
+        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::BufferFill, [store, queueId] {
             GuestMemory::SetCurrentPacket(0x15, queueId);
             store();
         }, {{base, base + bytes}});

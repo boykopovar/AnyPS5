@@ -2,6 +2,7 @@
 #include "FreeTypeFontFixture.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -11,6 +12,8 @@
 #include FT_CID_H
 #include FT_SIZES_H
 #include FT_SYSTEM_H
+#include FT_MODULE_H
+#include FT_DRIVER_H
 
 #include <algorithm>
 #include <array>
@@ -27,6 +30,13 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace FreeType;
 
@@ -134,6 +144,7 @@ static void FaceMatches(const GuestFaceRec* face, FT_Face host, const FreeType::
 }
 
 static unsigned orientationCases = 0;
+static constexpr bool wideNativeOrientation = FREETYPE_MAJOR > 2 || (FREETYPE_MAJOR == 2 && FREETYPE_MINOR >= 15);
 
 static void CheckOrientationCase(std::vector<GuestVector> points, std::vector<std::uint16_t> contours,
                                  int expected, bool compareNative = true) {
@@ -156,7 +167,23 @@ static void CheckOrientationCase(std::vector<GuestVector> points, std::vector<st
         std::vector<FT_Vector> nativePoints;
         for (const auto& point : points) nativePoints.push_back({static_cast<FT_Pos>(point.x), static_cast<FT_Pos>(point.y)});
         FT_Outline native{outline.n_contours, outline.n_points, nativePoints.data(), tags.data(), contours.data(), outline.flags};
-        Require(FT_Outline_Get_Orientation(&native) == expected);
+        int nativeExpected = expected;
+        if constexpr (wideNativeOrientation) {
+            std::int64_t area = 0;
+            std::size_t first = 0;
+            for (const auto last : contours) {
+                auto previous = points[last];
+                for (std::size_t index = first; index <= last; ++index) {
+                    const auto current = points[index];
+                    area += previous.x * current.y - current.x * previous.y;
+                    previous = current;
+                }
+                first = last + 1;
+            }
+            nativeExpected = points.empty() ? FT_ORIENTATION_TRUETYPE : area > 0 ? FT_ORIENTATION_POSTSCRIPT :
+                             area < 0 ? FT_ORIENTATION_TRUETYPE : FT_ORIENTATION_NONE;
+        }
+        Require(FT_Outline_Get_Orientation(&native) == nativeExpected);
     }
 }
 
@@ -181,6 +208,19 @@ static void CheckOutlineOrientation() {
     CheckOrientationCase({{0, 0}, {0x1000001, 100}, {100, 0}}, {2}, FT_ORIENTATION_NONE);
     CheckOrientationCase({{0, 0}, {100, 0x1000001}, {0, 100}}, {2}, FT_ORIENTATION_NONE);
     CheckOrientationCase({{INT64_MIN, INT64_MIN}, {INT64_MAX, INT64_MAX}, {0, 1}}, {2}, FT_ORIENTATION_NONE, false);
+    {
+        GuestVector square[]{{0, 0}, {40, 0}, {40, 40}, {0, 40}};
+        std::uint16_t contour[]{3};
+        unsigned char tags[]{FT_CURVE_TAG_ON, FT_CURVE_TAG_ON, FT_CURVE_TAG_ON, FT_CURVE_TAG_ON};
+        const auto throwsOrientation = [](GuestOutline outline) {
+            return ThrowsWith([&] { FT_Outline_Get_Orientation_nid_postfix(&outline); }, "FT_Outline_Get_Orientation_nid_postfix");
+        };
+        Require(throwsOrientation({1, 4, nullptr, tags, contour, 0}));
+        Require(throwsOrientation({0, 4, nullptr, tags, nullptr, 0}));
+        Require(throwsOrientation({1, 4, square, tags, nullptr, 0}));
+        std::uint16_t contourPastEnd[]{4};
+        Require(throwsOrientation({1, 4, square, tags, contourPastEnd, 0}));
+    }
     std::vector<GuestVector> repeated{{0, 0}, {32767, 0}, {32767, 32767}, {0, 32767},
                                       {0, 0}, {32767, 0}, {32767, 32767}, {0, 32767}};
     CheckOrientationCase(repeated, {3, 7}, FT_ORIENTATION_POSTSCRIPT, sizeof(FT_Pos) == 8);
@@ -189,7 +229,7 @@ static void CheckOutlineOrientation() {
                                   {0, 0}, {32767, 0}, {32767, 32767}, {0, 32767}};
         unsigned short contours[]{3, 7};
         FT_Outline native{2, 8, nativePoints, nullptr, contours, 0};
-        Require(FT_Outline_Get_Orientation(&native) == FT_ORIENTATION_TRUETYPE);
+        Require(FT_Outline_Get_Orientation(&native) == (wideNativeOrientation ? FT_ORIENTATION_POSTSCRIPT : FT_ORIENTATION_TRUETYPE));
     }
     std::vector<GuestVector> maximum(65535);
     const GuestVector square[]{{0, 0}, {32767, 0}, {32767, 32767}, {0, 32767}};
@@ -422,6 +462,7 @@ static void Trigonometry() {
         ++vectorCases;
     }
     FT_Vector_Unit_nid_postfix(nullptr, INT64_MIN);
+    FT_Vector_Unit_nid_postfix(reinterpret_cast<GuestVector*>(std::uintptr_t{1}), INT64_MIN);
     Require(FT_Angle_Diff_nid_postfix(INT64_MIN, INT64_MIN + 1) == 1);
     Require(FT_Angle_Diff_nid_postfix(INT64_MAX, INT64_MAX - 1) == -1);
     Require(FT_Angle_Diff_nid_postfix(INT64_MIN, INT64_MIN) == 0);
@@ -504,6 +545,15 @@ static int APS5_VABI NullUserMove(const GuestVector*, void* user) {
     return -17;
 }
 
+static std::uint64_t decompositionDigest = 14695981039346656037ull;
+
+static void RecordDecomposition(const DecomposeEvents& events, int result) {
+    const auto add = [](std::uint64_t value) { decompositionDigest = (decompositionDigest ^ value) * 1099511628211ull; };
+    add(static_cast<std::uint32_t>(result));
+    add(events.calls.size());
+    for (const auto& call : events.calls) for (const auto value : call) add(static_cast<std::uint64_t>(value));
+}
+
 static std::size_t CompareDecomposition(std::vector<GuestVector> points, std::vector<unsigned char> tags,
                                         std::vector<unsigned short> contours, int shift, std::int64_t delta,
                                         std::size_t stopAt = static_cast<std::size_t>(-1), int stopResult = 0) {
@@ -512,18 +562,23 @@ static std::size_t CompareDecomposition(std::vector<GuestVector> points, std::ve
     GuestOutline outline{static_cast<std::uint16_t>(contours.size()), static_cast<std::uint16_t>(points.size()), points.data(), tags.data(), contours.data(), 0};
     FT_Outline native{outline.n_contours, outline.n_points, nativePoints.data(), tags.data(), contours.data(), 0};
     DecomposeEvents actual;
-    DecomposeEvents expected;
-    actual.stopAt = expected.stopAt = stopAt;
-    actual.result = expected.result = stopResult;
+    actual.stopAt = stopAt;
+    actual.result = stopResult;
     const GuestOutlineFuncs functions{GuestMove, GuestLine, GuestConic, GuestCubic, shift, delta};
-    const FT_Outline_Funcs nativeFunctions{NativeMove, NativeLine, NativeConic, NativeCubic, shift, static_cast<FT_Pos>(delta)};
     const int result = FT_Outline_Decompose_nid_postfix(&outline, &functions, &actual);
-    Require(result == FT_Outline_Decompose(&native, &nativeFunctions, &expected));
-    Require(actual.calls == expected.calls);
+    if (std::all_of(tags.begin(), tags.end(), [](unsigned char tag) { return (tag & 3) <= 1; })) {
+        DecomposeEvents expected;
+        expected.stopAt = stopAt;
+        expected.result = stopResult;
+        const FT_Outline_Funcs nativeFunctions{NativeMove, NativeLine, NativeConic, NativeCubic, shift, static_cast<FT_Pos>(delta)};
+        Require(result == FT_Outline_Decompose(&native, &nativeFunctions, &expected));
+        Require(actual.calls == expected.calls);
+    }
+    RecordDecomposition(actual, result);
     for (std::size_t index = 0; index < points.size(); ++index) {
         Require(points[index].x == nativePoints[index].x && points[index].y == nativePoints[index].y);
     }
-    if (stopAt < expected.calls.size()) Require(result == stopResult && actual.calls.size() == stopAt + 1);
+    if (stopAt < actual.calls.size()) Require(result == stopResult && actual.calls.size() == stopAt + 1);
     return actual.calls.size();
 }
 
@@ -572,6 +627,9 @@ static void OutlineDecomposition() {
     Require(FT_Outline_Decompose_nid_postfix(&empty, nullptr, nullptr) == FT_Err_Invalid_Argument);
     const GuestOutlineFuncs unused{nullptr, nullptr, nullptr, nullptr, -1, INT64_MIN};
     Require(FT_Outline_Decompose_nid_postfix(&empty, &unused, nullptr) == 0);
+    constexpr std::array<std::uint64_t, 6> referenceDigests{
+        9337771517416358513ull, 2659011010632787664ull, 15537612554675745923ull,
+        8353793238930575903ull, 13429685399718963483ull, 5403894036230531287ull};
     int scenarios = 0;
     std::size_t calls = 0;
     for (unsigned count = 1; count <= 6; ++count) {
@@ -588,6 +646,7 @@ static void OutlineDecomposition() {
                 }
             }
         }
+        Require(decompositionDigest == referenceDigests[count - 1]);
     }
     const std::vector<GuestVector> curve{{-17, 3}, {7, -5}, {29, 31}, {43, -11}, {59, 37}, {73, -13}, {89, 41}, {101, -17}};
     for (const auto& tags : std::vector<std::vector<unsigned char>>{{1, 0, 0, 1, 2, 2, 1, 0}, {1, 2, 2, 1, 0, 1, 2, 2}, {0, 0, 0, 0, 0, 0, 0, 0}}) {
@@ -602,6 +661,7 @@ static void OutlineDecomposition() {
             }
         }
     }
+    Require(decompositionDigest == 9491977043923692988ull);
     {
         GuestVector points[]{{7, -5}, {11, 13}, {17, -19}, {23, 29}};
         FT_Vector nativePoints[]{{7, -5}, {11, 13}, {17, -19}, {23, 29}};
@@ -702,7 +762,7 @@ static void OutlineDecomposition() {
         }
     }
     Require(FT_Done_FreeType_nid_postfix(library) == 0 && FT_Done_FreeType(oracle) == 0);
-    std::printf("FreeType outline decomposition: %d native comparisons, %zu callbacks, %d rendered glyphs, wide coordinates and callback mutation\n", scenarios, calls, rendered);
+    std::printf("FreeType outline decomposition: %d FreeType 2.13.3 reference scenarios, %zu callbacks, %d rendered glyphs, wide coordinates and callback mutation\n", scenarios, calls, rendered);
 }
 
 struct Finalizers {
@@ -823,6 +883,58 @@ static void CheckCidQueries(GuestFaceRec* face, FT_Face native, int kind, unsign
             ++cidQueries;
         }
     }
+}
+
+static std::vector<unsigned char> CidSubroutineFont(unsigned dictionaries, bool shared) {
+    constexpr std::uint32_t subroutineSize = 16384;
+    const unsigned maps = shared ? 1 : dictionaries;
+    const std::uint32_t glyphStart = 10 + maps * (8 + subroutineSize);
+    std::string header = "%!PS-Adobe-3.0 Resource-CIDFont\n/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincidfont\n"
+        "/CIDFontName /BoundedCID def\n/CIDFontType 0 def\n/CIDFontVersion 1 def\n"
+        "/CIDSystemInfo 3 dict dup begin /Registry (Adobe) def /Ordering (Identity) def /Supplement 0 def end def\n"
+        "/FontBBox [0 0 1000 1000] def\n/FontMatrix [0.001 0 0 0.001 0 0] def\n"
+        "/CIDCount 1 def\n/FDBytes 1 def\n/GDBytes 4 def\n/CIDMapOffset 0 def\n/FDArray " + std::to_string(dictionaries) + " array\n";
+    for (unsigned index = 0; index < dictionaries; ++index) {
+        const auto offset = 10 + (shared ? 0 : index) * (8 + subroutineSize);
+        header += "%ADOBeginFontDict\ndup " + std::to_string(index) + " 10 dict dup begin\n/FontType 1 def\n"
+            "/FontMatrix [0.001 0 0 0.001 0 0] def\n/Private 8 dict dup begin\n/lenIV -1 def\n"
+            "/SubrMapOffset " + std::to_string(offset) + " def\n/SDBytes 4 def\n/SubrCount 1 def\nend def\nend put\n%ADOEndFontDict\n";
+    }
+    header += "def\n(Binary) " + std::to_string(glyphStart + 1) + " StartData\n";
+    std::vector<unsigned char> font(header.begin(), header.end());
+    font.push_back(0);
+    Put32(font, glyphStart);
+    font.push_back(0);
+    Put32(font, glyphStart + 1);
+    for (unsigned index = 0; index < maps; ++index) {
+        const auto start = 18 + index * (8 + subroutineSize);
+        Put32(font, start);
+        Put32(font, start + subroutineSize);
+        font.push_back(11);
+        font.insert(font.end(), subroutineSize - 1, 0);
+    }
+    font.push_back(14);
+    return font;
+}
+
+static void CheckCidSubroutineBudget() {
+    GuestLibrary* library = nullptr;
+    Require(FT_Init_FreeType_nid_postfix(&library) == 0);
+    for (const auto [dictionaries, shared] : {std::pair{1u, true}, {4u, true}, {8u, true}, {8u, false}}) {
+        const auto font = CidSubroutineFont(dictionaries, shared);
+        Require(font.size() < 150000);
+        GuestFaceRec* face = nullptr;
+        const auto error = FT_New_Memory_Face_nid_postfix(library, font.data(), font.size(), 0, &face);
+        if (shared && dictionaries == 8) {
+            Require(error == FT_Err_Invalid_File_Format && face == nullptr);
+        } else {
+            Require(error == 0 && face != nullptr);
+            Require(FT_Load_Glyph_nid_postfix(face, 0, FT_LOAD_NO_SCALE) == 0);
+            Require(FT_Done_Face_nid_postfix(face) == 0);
+        }
+    }
+    Require(FT_Done_FreeType_nid_postfix(library) == 0);
+    std::puts("FreeType CID subroutines: excessive overlap refused; bounded overlap and disjoint dictionaries passed");
 }
 
 static void CheckCidMetadata() {
@@ -1252,6 +1364,34 @@ static void CheckTransforms(const std::vector<unsigned char>& font) {
     }
     rejected.xx = std::numeric_limits<std::int64_t>::max();
     rejectedDelta.x = std::numeric_limits<std::int64_t>::min();
+    const GuestMatrix baseline{65536, 16384, -8192, 65536};
+    const GuestVector baselineDelta{64, -128};
+    FT_Matrix baselineNative{static_cast<FT_Fixed>(baseline.xx), static_cast<FT_Fixed>(baseline.xy),
+                                    static_cast<FT_Fixed>(baseline.yx), static_cast<FT_Fixed>(baseline.yy)};
+    FT_Vector baselineTranslation{static_cast<FT_Pos>(baselineDelta.x), static_cast<FT_Pos>(baselineDelta.y)};
+    const auto setBaseline = [&] {
+        FT_Set_Transform_nid_postfix(face, &baseline, &baselineDelta);
+        FT_Set_Transform(host, &baselineNative, &baselineTranslation);
+    };
+    setBaseline();
+    errno = 111;
+    FT_Set_Transform_nid_postfix(face, reinterpret_cast<FreeType::GuestMatrix*>(0x10), nullptr);
+    Require(errno == 111);
+    loadUnchanged();
+
+    setBaseline();
+    errno = 111;
+    FT_Set_Transform_nid_postfix(face, nullptr, reinterpret_cast<FreeType::GuestVector*>(0x10));
+    Require(errno == 111);
+    loadUnchanged();
+
+    const GuestMatrix different{0, -65536, 65536, 0};
+    setBaseline();
+    errno = 111;
+    FT_Set_Transform_nid_postfix(face, &different, reinterpret_cast<FreeType::GuestVector*>(0x10));
+    Require(errno == 111);
+    loadUnchanged();
+
     FT_Set_Transform_nid_postfix(nullptr, &rejected, &rejectedDelta);
     FT_Set_Transform_nid_postfix(nullptr, nullptr, nullptr);
 
@@ -1321,6 +1461,96 @@ static void APS5_VABI GuestMultipleSizeFaceFinalizer(void* object) {
 static FT_Alloc_Func SizeOriginalAlloc = nullptr;
 static int SizeAllocationsBeforeFailure = 0;
 
+static std::uintptr_t SizeOutputFailurePage = 0;
+static std::size_t SizeOutputFailurePageBytes = 0;
+static unsigned SizeOutputFailureCalls = 0;
+
+static std::size_t SizeOutputPageBytes() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long bytes = sysconf(_SC_PAGESIZE);
+    Require(bytes > 0);
+    return static_cast<std::size_t>(bytes);
+#endif
+}
+
+static void ProtectSizeOutputPage(void* page, std::size_t bytes, bool writable) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(page, bytes, writable ? PAGE_READWRITE : PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(page, bytes, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0);
+#endif
+}
+
+static void* AllocateSizeOutputPage(std::size_t bytes) {
+#ifdef _WIN32
+    return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* page = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return page == MAP_FAILED ? nullptr : page;
+#endif
+}
+
+static void ReleaseSizeOutputPage(void* page, std::size_t bytes) {
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, bytes) == 0);
+#endif
+}
+
+static void FailSecondSizeOutputCopy(std::uintptr_t address, std::size_t bytes) {
+    if (address != SizeOutputFailurePage || bytes != sizeof(GuestSizeRec*)) return;
+    ++SizeOutputFailureCalls;
+    if (SizeOutputFailureCalls == 2) ProtectSizeOutputPage(reinterpret_cast<void*>(SizeOutputFailurePage), SizeOutputFailurePageBytes, false);
+}
+
+static void CheckSizeOutputCopyRollback(GuestFaceRec* face) {
+    GuestFace* owner = FaceOf(face);
+    Require(owner != nullptr && owner->host != nullptr);
+    Require(FT_Set_Pixel_Sizes_nid_postfix(face, 0, 14) == 0);
+    GuestSizeRec* const activeGuestSize = face->size;
+    FT_Size const activeHostSize = owner->host->size;
+    const std::size_t sizeCount = owner->sizes.size();
+    Require(activeGuestSize != nullptr && activeHostSize != nullptr);
+    Require(OwnsSize(*owner, activeGuestSize));
+
+    const std::size_t pageBytes = SizeOutputPageBytes();
+    void* page = AllocateSizeOutputPage(pageBytes);
+    Require(page != nullptr);
+    auto** output = static_cast<GuestSizeRec**>(page);
+    *output = reinterpret_cast<GuestSizeRec*>(std::uintptr_t{0x1234});
+    SizeOutputFailurePage = reinterpret_cast<std::uintptr_t>(page);
+    SizeOutputFailurePageBytes = pageBytes;
+    SizeOutputFailureCalls = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(FailSecondSizeOutputCopy);
+    const FT_Error error = FT_New_Size_nid_postfix(face, output);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    ProtectSizeOutputPage(page, pageBytes, true);
+    SizeOutputFailurePage = 0;
+    SizeOutputFailurePageBytes = 0;
+
+    Require(error == FT_Err_Invalid_Argument);
+    Require(SizeOutputFailureCalls == 2);
+    Require(*output == nullptr);
+    Require(owner->sizes.size() == sizeCount);
+    Require(face->size == activeGuestSize && owner->host->size == activeHostSize);
+    Require(OwnsSize(*owner, face->size));
+
+    GuestSizeRec* subsequent = nullptr;
+    Require(FT_New_Size_nid_postfix(face, &subsequent) == 0);
+    Require(subsequent != nullptr && owner->sizes.size() == sizeCount + 1);
+    Require(face->size == activeGuestSize && owner->host->size == activeHostSize);
+    Require(FT_Done_Size_nid_postfix(subsequent) == 0);
+    Require(owner->sizes.size() == sizeCount);
+    Require(face->size == activeGuestSize && owner->host->size == activeHostSize);
+    ReleaseSizeOutputPage(page, pageBytes);
+}
+
 static void* SizeFailingAlloc(FT_Memory memory, long bytes) {
     if (SizeAllocationsBeforeFailure-- == 0) return nullptr;
     return SizeOriginalAlloc(memory, bytes);
@@ -1330,6 +1560,9 @@ static void SizeObjects(const std::vector<unsigned char>& font) {
     Require(FT_New_Size_nid_postfix(nullptr, nullptr) == FT_New_Size(nullptr, nullptr));
     Require(FT_Done_Size_nid_postfix(nullptr) == FT_Done_Size(nullptr));
     Require(FT_Activate_Size_nid_postfix(nullptr) == FT_Activate_Size(nullptr));
+    errno = 222;
+    Require(FT_Activate_Size_nid_postfix(reinterpret_cast<GuestSizeRec*>(0x10)) == FT_Err_Invalid_Size_Handle);
+    Require(errno == 222);
     GuestSizeRec sentinel{};
     GuestSizeRec* untouched = &sentinel;
     Require(FT_New_Size_nid_postfix(nullptr, &untouched) == FT_Err_Invalid_Face_Handle && untouched == &sentinel);
@@ -1382,7 +1615,11 @@ static void SizeObjects(const std::vector<unsigned char>& font) {
                     SizeMatches(size, original);
                 };
                 if (native->size) remember(face->size, native->size);
+                if (faceIndex == 0 && count == 0 && cleanup == 0) CheckSizeOutputCopyRollback(face);
                 Require(FT_New_Size_nid_postfix(face, nullptr) == FT_New_Size(native, nullptr));
+                errno = 333;
+                Require(FT_New_Size_nid_postfix(face, reinterpret_cast<GuestSizeRec**>(0x10)) == FT_Err_Invalid_Argument);
+                Require(errno == 333);
                 for (int index = 0; index < count; ++index) {
                     GuestSizeRec* before = face->size;
                     FT_Size previous = native->size;
@@ -1483,7 +1720,41 @@ static void SizeObjects(const std::vector<unsigned char>& font) {
     std::printf("FreeType size objects: %d lifecycles, %d rendered glyphs, %d allocation failures compared with native\n", scenarios, rendered, failures);
 }
 
+static void CheckGlyphToScriptMap() {
+    const auto font = SquareGlyphFont('A', 700);
+    GuestLibrary* library = nullptr;
+    GuestFaceRec* face = nullptr;
+    FT_Library nativeLibrary = nullptr;
+    FT_Face nativeFace = nullptr;
+    Require(FT_Init_FreeType_nid_postfix(&library) == 0 && FT_Init_FreeType(&nativeLibrary) == 0);
+    Require(FT_New_Memory_Face_nid_postfix(library, font.data(), font.size(), 0, &face) == 0);
+    Require(FT_New_Memory_Face(nativeLibrary, font.data(), static_cast<FT_Long>(font.size()), 0, &nativeFace) == 0);
+    struct GuestMap { GuestFaceRec* face; std::uint16_t* map; };
+    GuestMap guest{face, nullptr};
+    FT_Prop_GlyphToScriptMap expected{nativeFace, nullptr};
+    const int nativeResult = FT_Property_Get(nativeLibrary, "autofitter", "glyph-to-script-map", &expected);
+    Require(FT_Property_Get_nid_postfix(library, "autofitter", "glyph-to-script-map", &guest) == nativeResult);
+    Require(nativeResult == 0 && guest.face == face && guest.map && expected.map);
+    Require(std::equal(guest.map, guest.map + face->num_glyphs, expected.map));
+    std::array<unsigned char, sizeof(GuestMap) + 1> storage{};
+    GuestMap unaligned{face, nullptr};
+    std::memcpy(storage.data() + 1, &unaligned, sizeof(unaligned));
+    Require(FT_Property_Get_nid_postfix(library, "autofitter", "glyph-to-script-map", storage.data() + 1) == 0);
+    std::memcpy(&unaligned, storage.data() + 1, sizeof(unaligned));
+    Require(unaligned.face == face && unaligned.map == guest.map);
+    Require(FT_Property_Set_nid_postfix(library, "autofitter", "glyph-to-script-map", &guest) ==
+        FT_Property_Set(nativeLibrary, "autofitter", "glyph-to-script-map", &expected));
+    GuestMap invalid{nullptr, reinterpret_cast<std::uint16_t*>(1)};
+    FT_Prop_GlyphToScriptMap nativeInvalid{nullptr, reinterpret_cast<FT_UShort*>(1)};
+    Require(FT_Property_Get_nid_postfix(library, "autofitter", "glyph-to-script-map", &invalid) ==
+        FT_Property_Get(nativeLibrary, "autofitter", "glyph-to-script-map", &nativeInvalid));
+    Require(invalid.map == reinterpret_cast<std::uint16_t*>(1));
+    Require(FT_Done_Face_nid_postfix(face) == 0 && FT_Done_Face(nativeFace) == 0);
+    Require(FT_Done_FreeType_nid_postfix(library) == 0 && FT_Done_FreeType(nativeLibrary) == 0);
+}
+
 int main() {
+    CheckGlyphToScriptMap();
     SizeObjects(SquareGlyphFont('A', 700));
     {
         const auto referenceFont = SquareGlyphFont('A', 700);
@@ -1591,6 +1862,7 @@ int main() {
     }
     const auto previous = std::filesystem::current_path();
     CheckCidMetadata();
+    CheckCidSubroutineBudget();
     std::filesystem::current_path(root);
     CheckOutlineOrientation();
 
@@ -1698,6 +1970,9 @@ int main() {
     Require(kerning.x == 123 && kerning.y == 456);
     Require(FT_Get_Kerning_nid_postfix(nullptr, 1, 1, FT_KERNING_DEFAULT, nullptr) == FT_Err_Invalid_Face_Handle);
     Require(FT_Get_Kerning_nid_postfix(face, 1, 1, FT_KERNING_DEFAULT, nullptr) == FT_Err_Invalid_Argument);
+    errno = 71;
+    Require(FT_Get_Kerning_nid_postfix(face, 1, 1, FT_KERNING_DEFAULT, reinterpret_cast<GuestVector*>(0x10)) == FT_Err_Invalid_Argument);
+    Require(errno == 71);
     Require(FT_Get_Kerning_nid_postfix(face, 1, 1, FT_KERNING_DEFAULT, &kerning) == 0);
     Require(kerning.x == 0 && kerning.y == 0);
 

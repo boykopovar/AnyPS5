@@ -8,6 +8,8 @@
 #include <functional>
 #include <regex>
 #include <mutex>
+#include <limits>
+#include <unordered_map>
 #include <vector>
 #include <utility>
 #include <string>
@@ -147,26 +149,146 @@ unsigned int APS5_VABI _ZSt14_Random_devicev_nid_postfix() {
     return value;
 }
 
-[[noreturn]] void APS5_VABI _ZSt14_Throw_C_errori_nid_postfix(int code) {
-    throw std::runtime_error("_Throw_C_error: C11 thread error " + std::to_string(code));
+static constexpr int ThrdNomem = 1;
+static constexpr int ThrdTimedout = 2;
+static constexpr int ThrdBusy = 3;
+static constexpr int ThrdError = 4;
+static constexpr int ThrdPermission = 5;
+
+static constexpr int CppDeviceOrResourceBusy = 0;
+static constexpr int CppInvalidArgument = 1;
+static constexpr int CppOperationNotPermitted = 4;
+static constexpr int CppResourceUnavailableTryAgain = 6;
+
+[[noreturn]] void ThrowCppError_nid_no_patch(int code);
+
+void APS5_VABI _ZSt14_Throw_C_errori_nid_postfix(int code) {
+    switch (code) {
+    case ThrdNomem:
+    case ThrdTimedout:
+        ThrowCppError_nid_no_patch(CppResourceUnavailableTryAgain);
+    case ThrdBusy:
+        ThrowCppError_nid_no_patch(CppDeviceOrResourceBusy);
+    case ThrdError:
+        ThrowCppError_nid_no_patch(CppInvalidArgument);
+    case ThrdPermission:
+        ThrowCppError_nid_no_patch(CppOperationNotPermitted);
+    default:
+        return;
+    }
+}
+
+namespace {
+
+std::mutex& ExplicitNativeLocksMutex_nid_no_patch() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<std::FILE*, std::uint32_t>& ExplicitNativeLocks_nid_no_patch() {
+    static std::unordered_map<std::FILE*, std::uint32_t> locks;
+    return locks;
+}
+
+void LockNative_nid_no_patch(std::FILE* native) {
+#ifdef _WIN32
+    _lock_file(native);
+#else
+    flockfile(native);
+#endif
+}
+
+void UnlockNative_nid_no_patch(std::FILE* native) {
+#ifdef _WIN32
+    _unlock_file(native);
+#else
+    funlockfile(native);
+#endif
+}
+
+}
+
+void NoteExplicitNativeLock_nid_no_patch(std::FILE* native) {
+    std::lock_guard<std::mutex> lock(ExplicitNativeLocksMutex_nid_no_patch());
+    auto& count = ExplicitNativeLocks_nid_no_patch()[native];
+    if (count == std::numeric_limits<std::uint32_t>::max()) throw std::overflow_error("FileStream: explicit lock count overflow");
+    ++count;
+}
+
+bool ForgetExplicitNativeLock_nid_no_patch(std::FILE* native) {
+    std::lock_guard<std::mutex> lock(ExplicitNativeLocksMutex_nid_no_patch());
+    auto& locks = ExplicitNativeLocks_nid_no_patch();
+    const auto found = locks.find(native);
+    if (found == locks.end() || found->second == 0) return false;
+    if (--found->second == 0) locks.erase(found);
+    return true;
+}
+
+void ReleaseExplicitNativeLocks_nid_no_patch(std::FILE* native) {
+    std::uint32_t held = 0;
+    {
+        std::lock_guard<std::mutex> lock(ExplicitNativeLocksMutex_nid_no_patch());
+        auto& locks = ExplicitNativeLocks_nid_no_patch();
+        const auto found = locks.find(native);
+        if (found == locks.end()) return;
+        held = found->second;
+        locks.erase(found);
+    }
+    for (; held > 0; --held) UnlockNative_nid_no_patch(native);
+}
+
+std::uint32_t SuspendExplicitNativeLocks_nid_no_patch(std::FILE* native) {
+    std::lock_guard<std::mutex> lock(ExplicitNativeLocksMutex_nid_no_patch());
+    auto& locks = ExplicitNativeLocks_nid_no_patch();
+    const auto found = locks.find(native);
+    return found == locks.end() ? 0 : std::exchange(found->second, 0);
+}
+
+void ResumeExplicitNativeLocks_nid_no_patch(std::FILE* native, std::uint32_t held) {
+    if (held == 0) return;
+    std::lock_guard<std::mutex> lock(ExplicitNativeLocksMutex_nid_no_patch());
+    auto& count = ExplicitNativeLocks_nid_no_patch()[native];
+    if (count > std::numeric_limits<std::uint32_t>::max() - held) throw std::overflow_error("FileStream: explicit lock count overflow");
+    count += held;
+}
+
+void DropIdleExplicitNativeLocks_nid_no_patch(std::FILE* native) {
+    std::lock_guard<std::mutex> lock(ExplicitNativeLocksMutex_nid_no_patch());
+    auto& locks = ExplicitNativeLocks_nid_no_patch();
+    const auto found = locks.find(native);
+    if (found != locks.end() && found->second == 0) locks.erase(found);
+}
+
+int CloseNativeReleasingExplicitLocks_nid_no_patch(std::FILE* native) {
+    ReleaseExplicitNativeLocks_nid_no_patch(native);
+    return std::fclose(native);
 }
 
 void APS5_VABI _Lockfilelock_nid_postfix(FileStream* stream) {
     if (stream == nullptr) throw std::invalid_argument("_Lockfilelock: null stream");
-#ifdef _WIN32
-    _lock_file(GetStreamHandle(stream));
-#else
-    flockfile(GetStreamHandle(stream));
-#endif
+    auto gate = PinFileStreamIfValid_nid_no_patch(stream);
+    if (!gate) { errno = 9; throw std::runtime_error("_Lockfilelock: closed stream"); }
+    gate->lock();
+    try {
+        std::FILE* const native = stream->RawHandle_nid_no_patch();
+        if (!native) throw std::runtime_error("_Lockfilelock: closed stream");
+        NoteExplicitNativeLock_nid_no_patch(native);
+        LockNative_nid_no_patch(native);
+    } catch (...) {
+        gate->unlock();
+        UnpinFileStream_nid_no_patch(stream);
+        throw;
+    }
 }
 
 void APS5_VABI _Unlockfilelock_nid_postfix(FileStream* stream) {
     if (stream == nullptr) throw std::invalid_argument("_Unlockfilelock: null stream");
-#ifdef _WIN32
-    _unlock_file(GetStreamHandle(stream));
-#else
-    funlockfile(GetStreamHandle(stream));
-#endif
+    auto gate = stream->GatePtr_nid_no_patch();
+    if (!gate) throw std::runtime_error("_Unlockfilelock: stream has no gate");
+    std::FILE* const native = stream->RawHandle_nid_no_patch();
+    if (native && ForgetExplicitNativeLock_nid_no_patch(native)) UnlockNative_nid_no_patch(native);
+    gate->unlock();
+    UnpinFileStream_nid_no_patch(stream);
 }
 
 void APS5_VABI flockfile_nid_postfix(FileStream* stream) {
@@ -181,11 +303,42 @@ void APS5_VABI funlockfile_nid_postfix(FileStream* stream) {
 
 int APS5_VABI ftrylockfile_nid_postfix(FileStream* stream) {
     if (stream == nullptr) throw std::invalid_argument("ftrylockfile: null stream");
+    auto gate = PinFileStreamIfValid_nid_no_patch(stream);
+    if (!gate) { errno = 9; throw std::runtime_error("ftrylockfile: closed stream"); }
+    if (!gate->try_lock()) {
+        UnpinFileStream_nid_no_patch(stream);
+        return -1;
+    }
+    std::FILE* const native = stream->RawHandle_nid_no_patch();
+    bool nativeOk;
+    try {
+        if (!native) throw std::runtime_error("ftrylockfile: closed stream");
+        else {
 #ifdef _WIN32
-    return TryEnterCriticalSection(&reinterpret_cast<UcrtStream*>(GetStreamHandle(stream))->lock) ? 0 : -1;
+            nativeOk = TryEnterCriticalSection(&reinterpret_cast<UcrtStream*>(native)->lock);
 #else
-    return ftrylockfile(GetStreamHandle(stream)) == 0 ? 0 : -1;
+            nativeOk = ftrylockfile(native) == 0;
 #endif
+        }
+    } catch (...) {
+        gate->unlock();
+        UnpinFileStream_nid_no_patch(stream);
+        throw;
+    }
+    if (!nativeOk) {
+        gate->unlock();
+        UnpinFileStream_nid_no_patch(stream);
+        return -1;
+    }
+    try {
+        NoteExplicitNativeLock_nid_no_patch(native);
+    } catch (...) {
+        UnlockNative_nid_no_patch(native);
+        gate->unlock();
+        UnpinFileStream_nid_no_patch(stream);
+        throw;
+    }
+    return 0;
 }
 
 std::uint64_t APS5_VABI _Stoul_nid_postfix(const char* str, char** endptr, int base) {
@@ -215,6 +368,58 @@ unsigned __int128 APS5_VABI __umodti3_nid_postfix(unsigned __int128 dividend, un
 
 __int128 APS5_VABI __modti3_nid_postfix(__int128 dividend, __int128 divisor) {
     return SonyModti3(dividend, divisor);
+}
+
+namespace {
+
+struct CrtSetupTable {
+    std::uint64_t size;
+    std::uintptr_t unknown;
+    std::uintptr_t primary[8];
+    std::uintptr_t extended[4];
+    std::uintptr_t trailing[10];
+};
+
+std::uintptr_t g_crtPrimarySlots[8] {};
+std::uintptr_t g_crtExtendedSlots[4] {};
+std::uintptr_t g_crtTrailingSlots[10] {};
+
+bool SlotGroupIsUniform(const std::uintptr_t* slots, std::size_t count) {
+    std::size_t filled = 0;
+    for (std::size_t index = 0; index < count; ++index) filled += slots[index] == 0 ? 0 : 1;
+    return filled == 0 || filled == count;
+}
+
+void CopySlots(const std::uintptr_t* source, std::uintptr_t* destination, std::size_t count) {
+    for (std::size_t index = 0; index < count; ++index) destination[index] = source[index];
+}
+
+}
+
+int CrtNewSetup_nid_no_patch(const void* table) {
+    constexpr std::uint64_t primaryTableBytes = 0x50;
+    constexpr std::uint64_t extendedTableBytes = 0x70;
+    constexpr std::uint64_t trailingTableBytes = 0xc0;
+    if (table == nullptr) return 0;
+    const auto* setup = static_cast<const CrtSetupTable*>(table);
+    if (setup->size < primaryTableBytes) return 1;
+    if (!SlotGroupIsUniform(setup->primary, 8)) return 1;
+    const bool primaryPresent = setup->primary[0] != 0;
+    if (primaryPresent) CopySlots(setup->primary, g_crtPrimarySlots, 8);
+    if (setup->size < extendedTableBytes) return 0;
+    if (primaryPresent) {
+        for (std::size_t index = 0; index < 4; ++index) {
+            if (setup->extended[index] != 0) g_crtExtendedSlots[index] = setup->extended[index];
+        }
+    }
+    if (setup->size < trailingTableBytes) return 0;
+    if (!SlotGroupIsUniform(setup->trailing, 10)) return 1;
+    if (setup->trailing[0] != 0) CopySlots(setup->trailing, g_crtTrailingSlots, 10);
+    return 0;
+}
+
+int APS5_VABI _new_setup_nid_postfix(const void* table) {
+    return CrtNewSetup_nid_no_patch(table);
 }
 
 }
