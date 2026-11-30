@@ -129,7 +129,7 @@ int SendError(int type) {
     if (type == 2 && error == WSAENOTCONN) return 39;
     if (type == 1 && (error == WSAECONNABORTED || error == WSAECONNRESET)) return 32;
 #else
-    static_cast<void>(type);
+    if (type == 1 && (errno == ECONNRESET || errno == ECONNABORTED)) return 32;
 #endif
     return NativeError();
 }
