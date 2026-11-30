@@ -592,6 +592,7 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
     });
     if (pinned == spans.end()) {
         if (state != nullptr) {
+            state->syncedRounds = 0;
             for (const auto& span : spans) {
                 if (span.second != 0) state->unpinned.push_back(span);
             }
