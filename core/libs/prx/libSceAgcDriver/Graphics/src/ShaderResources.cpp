@@ -1602,9 +1602,10 @@ const StalledRelease& stalledRelease() {
         const char* text = std::getenv("APS5_STORAGE_RELEASE_STALLED");
         if (text == nullptr) return parsed;
         char* end = nullptr;
-        parsed.submissions = std::strtoull(text, &end, 10);
+        constexpr std::uint64_t Most = std::uint64_t{1} << 32u;
+        parsed.submissions = std::min<std::uint64_t>(std::strtoull(text, &end, 10), Most);
         if (end != nullptr && *end == ',') {
-            if (const auto keep = std::strtoull(end + 1, nullptr, 10); keep != 0u) parsed.keep = keep;
+            if (const auto keep = std::strtoull(end + 1, nullptr, 10); keep != 0u) parsed.keep = std::min<std::uint64_t>(keep, Most);
         }
         return parsed;
     }();
@@ -2206,7 +2207,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                             }
                             bool byRecency = false;
                             if (present != 0u && it->lastPresent + 1u >= present) {
-                                if (!standing || it->lastSubmission + stalled.keep >= submission) {
+                                if (!standing || std::max(it->lastSubmission, it->texture->UsedAtBatch()) + stalled.keep >= submission) {
                                     ++storageRecent;
                                     continue;
                                 }
