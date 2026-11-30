@@ -15014,6 +15014,19 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         auto subgroup = module(1);
         subgroup.hostSubgroupSize = 64;
         Require(!(subgroup.Identity() == constFirst.Identity()), "the host subgroup size did not enter the identity");
+        {
+            auto base = module(1);
+            base.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, std::vector<std::uint32_t>(4)));
+            auto scratch = base;
+            scratch.scratchPoolSlotDwords = 16;
+            auto split = base;
+            split.splitStateLanes = 64;
+            auto roled = base;
+            roled.bindings[0].role = Role::GuestImages;
+            for (const auto* changed : {&scratch, &split, &roled}) {
+                Require(!(changed->Identity() == base.Identity()) && !(DescribedPipelineIdentity(*changed) == DescribedPipelineIdentity(base)), "a scratch pool, split state or binding role that changes the pipeline layout left the pipeline identity unchanged");
+            }
+        }
         Require(ShaderRecompiler::RecompileResult{}.Identity().Empty(), "a result without a module has an identity");
         Require(DescribedPipelineIdentity(ShaderRecompiler::RecompileResult{}).Empty(), "a result without a module has a described identity");
         const auto withTable = [&](Role role, std::uint32_t elements, std::uint32_t buffers) {
