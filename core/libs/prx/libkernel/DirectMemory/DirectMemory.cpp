@@ -1918,6 +1918,8 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
     if (fixed) {
         if (GuestArena::GuestArenaAvailable_nid_postfix() && !GuestArena::GuestArenaContains_nid_postfix(*addr, len)) return SCE_KERNEL_ERROR_EINVAL;
         if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
+        RequireTargetUnpinned(mutation, *addr, len);
+        if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
         if (mutation.Covers(*addr, len)) {
             constexpr int GuestMapNoOverwrite = 0x80;
             if ((flags & GuestMapNoOverwrite) == 0 && RemapFixedIntoRegistered(mutation, *addr, len, 0, GuestMapFixedFlag)) {
@@ -1927,7 +1929,6 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
             }
         }
         if (!RegisteredPiecesReleasable(mutation, *addr, len)) mutation.RequireAvailable(*addr, len);
-        RequireTargetUnpinned(mutation, *addr, len);
         if (ArenaUsedOutsideRegistered(mutation, *addr, len)) return SCE_KERNEL_ERROR_ENOMEM;
         try {
             ValidateRange(*addr, len, ValidateAlignment(alignment));
