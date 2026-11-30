@@ -418,6 +418,10 @@ bool DrawPipeline::OnCommitterThread() {
     return committerPipeline != nullptr;
 }
 
+void DrawPipeline::OweEndSubmit() {
+    if (committerPipeline != nullptr) committerPipeline->endSubmitOwed.store(true, std::memory_order_release);
+}
+
 bool& DrawPipeline::Active() {
     static thread_local bool active = false;
     return active;
@@ -614,6 +618,7 @@ void DrawPipeline::run() {
     for (;;) {
         Commit* commit = nullptr;
         bool isDraw = false;
+        if (outstanding.load(std::memory_order_acquire) == 0 && endSubmitOwed.exchange(false, std::memory_order_acq_rel)) Driver::Get().SubmitOwedEnd();
         SpinUntil(HandoffSpinWindow(), [&] { return outstanding.load(std::memory_order_acquire) != 0; });
         {
             std::unique_lock lock(mutex);

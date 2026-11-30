@@ -48,6 +48,7 @@ public:
     static std::size_t ResumeDepth();
     static std::size_t QueuedItems();
     static bool OnCommitterThread();
+    static void OweEndSubmit();
     static bool& Active();
     static std::atomic<std::uint64_t>& EpochToken();
     static void FollowEpoch(std::uint64_t token);
@@ -120,6 +121,7 @@ private:
     std::atomic<std::uint64_t> countedLookups{0};
     std::exception_ptr failure;
     std::atomic<std::size_t> outstanding{0};
+    std::atomic<bool> endSubmitOwed{false};
     std::atomic<std::uint64_t> committerThread{0};
     std::atomic<std::uint64_t> retiredItems{0};
     std::atomic<std::uint64_t> producerWaits{0};

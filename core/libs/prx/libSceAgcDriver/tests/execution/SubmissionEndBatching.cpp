@@ -219,6 +219,22 @@ int main() {
         const bool committed = DrawPipeline::Committers() != 0;
         std::cout << "submission ends " << Submissions << ", recorder submits " << submits << ", committer queue peak " << queued << ", last label visible " << visibleUs << " us after release" << (committed ? "" : " (no draw committer)") << '\n';
         if (committed && queued > Submissions) Require(submits <= 3, "the committer submitted " + std::to_string(submits) + " batches for " + std::to_string(Submissions) + " queued submissions without labels in between");
+        if (committed) {
+            {
+                std::unique_lock gpuLock(AgcDriver::GuestMemory::GpuMutex());
+                for (std::uint32_t index = 0; index < 3; ++index) {
+                    auto commands = Setup(block.Color(), TiledAttrib3);
+                    Append(commands, 0x2d, {3, 2});
+                    Submit(commands);
+                }
+                const auto settle = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+                while (std::chrono::steady_clock::now() < settle) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Other, [] { std::this_thread::sleep_for(std::chrono::milliseconds(20)); }, {});
+            }
+            const auto drained = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while ((DrawPipeline::QueuedItems() != 0 || AgcDriver::Graphics::Recorder::RecordedWorkSinceSubmit() != 0) && std::chrono::steady_clock::now() < drained) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Require(AgcDriver::Graphics::Recorder::RecordedWorkSinceSubmit() == 0, "draws recorded before a submission end that left the batch open for queued committer items stayed unsubmitted after the queue drained");
+        }
         AgcDriverShutdown_nid_postfix();
         return 0;
     } catch (const std::exception& error) {
