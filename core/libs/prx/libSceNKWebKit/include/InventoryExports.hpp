@@ -1255,14 +1255,6 @@ int APS5_VABI _ZN7WebCore10ScrollView36scrollOffsetChangedViaPlatformWidgetERKNS
 int APS5_VABI _ZN7WebCore10ScrollView4hideEv();
 int APS5_VABI _ZN7WebCore10ScrollView4showEv();
 int APS5_VABI _ZN7WebCore10ScrollView8addChildERNS_6WidgetE();
-int APS5_VABI _ZN7WebCore10TreeWalker10firstChildEv();
-int APS5_VABI _ZN7WebCore10TreeWalker10parentNodeEv();
-int APS5_VABI _ZN7WebCore10TreeWalker11nextSiblingEv();
-int APS5_VABI _ZN7WebCore10TreeWalker12previousNodeEv();
-int APS5_VABI _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE();
-int APS5_VABI _ZN7WebCore10TreeWalker15previousSiblingEv();
-int APS5_VABI _ZN7WebCore10TreeWalker8nextNodeEv();
-int APS5_VABI _ZN7WebCore10TreeWalker9lastChildEv();
 int APS5_VABI _ZN7WebCore10XLinkNames4initEv();
 int APS5_VABI _ZN7WebCore10XMLNSNames4initEv();
 int APS5_VABI _ZN7WebCore10inSameLineERKNS_15VisiblePositionES2_();
