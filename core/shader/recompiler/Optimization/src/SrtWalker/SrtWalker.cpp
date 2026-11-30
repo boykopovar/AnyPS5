@@ -38,6 +38,15 @@ void SrtWalker::EvaluateUniformValues(const IrResourcePlan& program, std::span<I
     }
     auto clean = runtime;
     clean.readMemory = runtime.readSpecializationMemory != nullptr ? runtime.readSpecializationMemory : +[](void*, std::uint64_t, std::uint32_t*) { return false; };
+    if (!program.compact.values.empty() && values.data() == program.uniformFill.values.data() && values.size() <= program.compact.uniformFillValues.size()) {
+        Detail::CompactEvaluator evaluator(program, clean);
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            if (!evaluator.Evaluate(Detail::CompactNode(program, program.compact.uniformFillValues[i]), results[i])) {
+                throw std::runtime_error("SrtWalker::EvaluateUniformValues failed to evaluate a uniform value");
+            }
+        }
+        return;
+    }
     Detail::Evaluator evaluator(program, clean);
     for (std::size_t i = 0; i < values.size(); ++i) {
         if (!evaluator.Evaluate(Detail::IrNode(values[i]), results[i])) {

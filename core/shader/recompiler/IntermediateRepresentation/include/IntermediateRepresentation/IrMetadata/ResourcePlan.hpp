@@ -236,9 +236,11 @@ struct CompactPlanValue {
     std::uint64_t flags = 0;
     std::uint32_t firstArgument = 0;
     std::uint32_t registerIndex = 0;
+    std::uint32_t firstPhiBlock = 0xffffffffu;
     IrType type = IrType::Void;
     IrOpcode opcode = IrOpcode::Void;
     std::uint8_t argumentCount = 0;
+    std::uint8_t registerBank = 0;
     bool hasImmediate = false;
 };
 
@@ -246,9 +248,12 @@ struct CompactResourcePlan {
     static constexpr std::uint32_t NoValue = 0xffffffffu;
     std::vector<CompactPlanValue> values;
     std::vector<std::uint32_t> arguments;
+    std::vector<std::uint32_t> phiBlockIds;
+    std::vector<std::uint32_t> phiBlocks;
     std::vector<std::uint32_t> sourceDwords;
     std::vector<std::uint32_t> srtReads;
     std::vector<std::uint32_t> conditions;
+    std::array<std::uint32_t, 4> uniformFillValues{NoValue, NoValue, NoValue, NoValue};
 };
 
 struct SrtTapeSlot {
