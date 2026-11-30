@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
@@ -93,7 +94,12 @@ std::size_t GuestBindlessMemory::Arm(std::uint64_t address, std::size_t bytes) {
 }
 
 bool GuestBindlessMemory::Armed(std::uint64_t address, std::size_t bytes) {
-    return GuestWriteWatch::GuestWriteWatchWritesArmed_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+    if (GuestWriteWatch::GuestWriteWatchWritesArmed_nid_postfix(static_cast<std::uintptr_t>(address), bytes)) return true;
+#ifdef _WIN32
+    return GuestArena::GuestArenaSharedWritesArmed_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
+#else
+    return false;
+#endif
 }
 
 bool GuestBindlessMemory::Watched(std::uint64_t address, std::size_t bytes) {

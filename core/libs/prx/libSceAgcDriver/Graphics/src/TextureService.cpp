@@ -151,6 +151,11 @@ void TrapSink(std::uintptr_t begin, std::uintptr_t end, unsigned reason) {
     if (MarkDirty(begin, end)) noticeCounts[static_cast<std::size_t>(kind)].fetch_add(1u, std::memory_order_relaxed);
 }
 
+void SharedSink(std::uintptr_t begin, std::uintptr_t end) {
+    if (!noticesRegistered.load(std::memory_order_acquire)) return;
+    if (MarkDirty(begin, end)) noticeCounts[static_cast<std::size_t>(HeapNotice::Shared)].fetch_add(1u, std::memory_order_relaxed);
+}
+
 void StampSink(std::uint64_t address, std::uint64_t bytes, GuestMemory::WriteBumpSource source) {
     using Source = GuestMemory::WriteBumpSource;
     switch (source) {
@@ -194,7 +199,7 @@ double Milliseconds(std::uint64_t nanoseconds) {
     return static_cast<double>(nanoseconds) / 1.0e6;
 }
 
-constexpr std::array<const char*, static_cast<std::size_t>(HeapNotice::Count)> NoticeKindNames{"title", "host", "cpu", "driver", "device", "release", "mapping"};
+constexpr std::array<const char*, static_cast<std::size_t>(HeapNotice::Count)> NoticeKindNames{"title", "host", "cpu", "driver", "device", "release", "mapping", "shared"};
 
 constexpr std::array<const char*, static_cast<std::size_t>(BindlessRefusalKind::Count)> RefusalKindNames{"storage", "msaa", "compare", "unmapped", "no-mode", "sampler", "interface", "other"};
 
@@ -333,6 +338,9 @@ TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessRes
     if (this->options.lateBinding) {
         GuestMemory::SetWriteNoticeListener(&StampSink);
         GuestWriteWatch::GuestWriteWatchSetWriteTrapSink_nid_postfix(&TrapSink);
+#ifdef _WIN32
+        GuestArena::GuestArenaSetSharedWriteNotice_nid_no_patch(&SharedSink);
+#endif
         const TextureService* expected = nullptr;
         Require(noticeOwner.compare_exchange_strong(expected, this, std::memory_order_acq_rel), "only one late-binding texture service may run at a time: write notices go to one owner");
         noticesRegistered.store(true, std::memory_order_release);

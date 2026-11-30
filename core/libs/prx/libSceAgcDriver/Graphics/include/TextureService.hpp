@@ -107,7 +107,7 @@ public:
     }
 };
 
-enum class HeapNotice : std::uint32_t { Title, Host, Cpu, Driver, Device, Release, Mapping, Count };
+enum class HeapNotice : std::uint32_t { Title, Host, Cpu, Driver, Device, Release, Mapping, Shared, Count };
 
 class TextureService {
 public:
