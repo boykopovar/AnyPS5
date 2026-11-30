@@ -212,12 +212,18 @@ void FaultedPointers() {
     *page = Success;
     Require(mprotect(page, pageSize, PROT_READ) == 0, "protects page");
 #endif
-    errno = 71;
-    Require(Rejects([&] { uenum_count_nid_postfix(&enumeration, page); }) && errno == 71, "read-only status count throws");
-    errno = 71;
-    Require(Rejects([&] { uenum_unext_nid_postfix(&enumeration, &length, page); }) && errno == 71, "read-only status unext throws");
-    errno = 71;
-    Require(Rejects([&] { uenum_next_nid_postfix(&enumeration, &length, page); }) && errno == 71, "read-only status next throws");
+    UEnumeration populated = Enumeration(words);
+    for (auto call : {
+        std::function<void()>{[&] { uenum_count_nid_postfix(&enumeration, page); }},
+        std::function<void()>{[&] { uenum_unext_nid_postfix(&enumeration, &length, page); }},
+        std::function<void()>{[&] { uenum_next_nid_postfix(&enumeration, &length, page); }},
+        std::function<void()>{[&] { uenum_count_nid_postfix(&populated, page); }},
+        std::function<void()>{[&] { uenum_unext_nid_postfix(&populated, &length, page); }},
+        std::function<void()>{[&] { uenum_next_nid_postfix(&populated, &length, page); }},
+    }) {
+        errno = 71;
+        Require(Rejects(call) && errno == 71, "read-only status throws");
+    }
 #ifdef _WIN32
     VirtualFree(page, 0, MEM_RELEASE);
 #else
