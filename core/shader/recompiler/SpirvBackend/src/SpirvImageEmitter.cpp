@@ -53,14 +53,35 @@ std::uint32_t RuntimeImageSwizzle(SpirvEmitterState& state, std::uint32_t resour
     const bool table = state.program.Info().images.at(resource).table != NoTable;
     if (!table && !state.registrationModules) return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + resource * PipelineSpecialization::ImageWords + 1u + component, component + 4u);
     if (table && !state.tableAccess.active) FailEmit("image table swizzle requested outside a table access");
+    if (table && state.tableAccess.swizzle.at(component).selector != 0u) return state.tableAccess.swizzle.at(component).selector;
     const auto descriptor = table ? state.tableAccess.dword3 : RuntimeImageDword(state, resource, offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t) + 3u);
     return Binary(state, spv::OpBitwiseAnd, TypeU32(state), Binary(state, spv::OpShiftRightLogical, TypeU32(state), descriptor, ConstantU32(state, component * 3u)), ConstantU32(state, 7u));
 }
 
-std::uint32_t RuntimeSwizzledComponent(SpirvEmitterState& state, std::uint32_t selector, const std::array<std::uint32_t, 4>& components) {
-    auto result = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 1u)), ConstantU32(state, 1u), ConstantU32(state, 0u));
-    for (std::uint32_t index = 0u; index < components.size(); ++index) result = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, index + 4u)), components[index], result);
-    return result;
+SpirvSwizzleSelector DecodeSwizzleSelector(SpirvEmitterState& state, std::uint32_t selector) {
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    SpirvSwizzleSelector decoded;
+    decoded.selector = selector;
+    decoded.index = Binary(state, spv::OpBitwiseAnd, u32, selector, ConstantU32(state, 3u));
+    decoded.channel = Binary(state, spv::OpULessThan, boolean, Binary(state, spv::OpISub, u32, selector, ConstantU32(state, 4u)), ConstantU32(state, 4u));
+    decoded.one = Binary(state, spv::OpIEqual, boolean, selector, ConstantU32(state, 1u));
+    return decoded;
+}
+
+SpirvSwizzleSelector SwizzleSelectorOf(SpirvEmitterState& state, std::uint32_t resource, std::uint32_t component) {
+    const bool table = state.program.Info().images.at(resource).table != NoTable;
+    if (table && state.tableAccess.active && state.tableAccess.swizzle.at(component).selector != 0u) return state.tableAccess.swizzle.at(component);
+    return DecodeSwizzleSelector(state, RuntimeImageSwizzle(state, resource, component));
+}
+
+std::uint32_t RuntimeSwizzledComponent(SpirvEmitterState& state, const SpirvSwizzleSelector& selector, const std::array<std::uint32_t, 4>& components, std::uint32_t one) {
+    const auto u32 = TypeU32(state);
+    const auto vector = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), vector, components[0], components[1], components[2], components[3]);
+    const auto picked = state.module.AllocateId();
+    state.module.AddFunction(spv::OpVectorExtractDynamic, u32, picked, vector, selector.index);
+    return Select(state, u32, selector.channel, picked, Select(state, u32, selector.one, one, ConstantU32(state, 0u)));
 }
 
 std::uint32_t EffectiveDmask(const MemoryInfo& mem) {
@@ -716,7 +737,7 @@ std::uint32_t ExpandFmaskTexel(SpirvEmitterState& state, const ImageEmitAccess& 
     const auto wide = Binary(state, spv::OpUGreaterThan, TypeBool(state), samples, ConstantU32(state, 8u));
     const std::array<std::uint32_t, 4> components{replicatedLow, expandedHigh, Select(state, u32, wide, replicatedLow, ConstantU32(state, 0u)), Select(state, u32, wide, expandedHigh, ConstantU32(state, 0u))};
     std::uint32_t selected[4] = {};
-    for (std::uint32_t component = 0; component < 4u; component++) selected[component] = RuntimeSwizzledComponent(state, RuntimeImageSwizzle(state, resource, component), components);
+    for (std::uint32_t component = 0; component < 4u; component++) selected[component] = RuntimeSwizzledComponent(state, SwizzleSelectorOf(state, resource, component), components, ConstantU32(state, 1u));
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, selected[0], selected[1], selected[2], selected[3]);
     return result;
@@ -753,9 +774,7 @@ std::uint32_t UnpackImageTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess
     }
     std::uint32_t selected[4] = {};
     for (std::uint32_t component = 0; component < 4u; component++) {
-        const auto selector = RuntimeImageSwizzle(state, access.mem.resource, component);
-        const auto value = RuntimeSwizzledComponent(state, selector, components);
-        selected[component] = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 1u)), ConstantU32(state, FormattedConstantBits(info, SpirvFormattedSourceKind::One)), value);
+        selected[component] = RuntimeSwizzledComponent(state, SwizzleSelectorOf(state, access.mem.resource, component), components, ConstantU32(state, FormattedConstantBits(info, SpirvFormattedSourceKind::One)));
     }
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, selected[0], selected[1], selected[2], selected[3]);
@@ -839,7 +858,7 @@ std::uint32_t UnpackImageGather(SpirvValueEmitContext& ctx, const ImageEmitAcces
         return gathered;
     }
     const auto component = ImageGatherComponent(EffectiveDmask(access.mem));
-    const auto selector = RuntimeImageSwizzle(state, access.mem.resource, component);
+    const auto selector = SwizzleSelectorOf(state, access.mem.resource, component);
     std::uint32_t values[4] = {};
     for (std::uint32_t lane = 0; lane < 4u; lane++) {
         const auto packed = state.module.AllocateId();
@@ -850,7 +869,7 @@ std::uint32_t UnpackImageGather(SpirvValueEmitContext& ctx, const ImageEmitAcces
             components[index] = state.module.AllocateId();
             state.module.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), components[index], packed, ConstantU32(state, info.componentBitOffset[physical]), ConstantU32(state, info.componentBits[physical]));
         }
-        values[lane] = RuntimeSwizzledComponent(state, selector, components);
+        values[lane] = RuntimeSwizzledComponent(state, selector, components, ConstantU32(state, 1u));
     }
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, values[0], values[1], values[2], values[3]);
@@ -2755,6 +2774,10 @@ TableAccessResult EmitTableAccess(SpirvValueEmitContext& ctx, const IrValue& ins
         state.tableAccess.uniform = base.source < sources.size() && sources[base.source].tableColumn.has_value() && sources[base.source].tableColumn->selected;
         if (!state.tableAccess.uniform) DecorateTableNonUniform(state, state.tableAccess.element);
         state.tableAccess.dword3 = dword3;
+        for (std::uint32_t component = 0u; component < state.tableAccess.swizzle.size(); ++component) {
+            const auto selector = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, dword3, ConstantU32(state, component * 3u)), ConstantU32(state, 7u));
+            state.tableAccess.swizzle[component] = DecodeSwizzleSelector(state, selector);
+        }
     }
     if (tableSampler) {
         const auto& sampler = state.program.Info().samplers.at(memory.sampler);
@@ -2945,7 +2968,7 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         if (base.table != NoTable && !TableModeEmitted(modes[index])) continue;
         std::uint32_t reused = 0u;
         for (std::uint32_t prev = 0u; prev < index; ++prev) {
-            if (emitLabel[prev] && SameImageModeForInstruction(inst, memory, modes[prev], modes[index])) {
+            if (emitLabel[prev] && (SameImageModeForInstruction(inst, memory, modes[prev], modes[index]))) {
                 reused = labels[prev];
                 break;
             }

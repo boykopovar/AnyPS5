@@ -79,9 +79,17 @@ struct SpirvTableImageVariable {
     std::uint32_t variable = 0;
 };
 
+struct SpirvSwizzleSelector {
+    std::uint32_t selector = 0;
+    std::uint32_t index = 0;
+    std::uint32_t channel = 0;
+    std::uint32_t one = 0;
+};
+
 struct SpirvTableAccess {
     std::uint32_t element = 0;
     std::uint32_t dword3 = 0;
+    std::array<SpirvSwizzleSelector, 4> swizzle{};
     std::uint32_t samplerElement = 0;
     bool active = false;
     bool uniform = false;
