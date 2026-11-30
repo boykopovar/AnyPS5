@@ -18,11 +18,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -186,6 +188,8 @@ void testRegisters() {
     expectFailure([&] { execute(state, makePacket(0x7a, {0x20000242, 1})); }, "bank selection");
     execute(state, makePacket(0x28, {0x80000000, 0x80000000}));
     execute(state, makePacket(0x28, {0, 0}));
+    execute(state, makePacket(0x28, {0, 0x80018001u}));
+    expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x28, {0, 0x80018003u}), 0); }, "shadowing");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x28, {0x80000001, 0x80000000}), 0); }, "shadowing");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x28, {0x80000000, 0x80000002}), 0); }, "shadowing");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x28, {0x80000000, 0x80000000}), 0x20); }, "compute queue");
@@ -281,6 +285,19 @@ void testContextAndBases() {
     check(state.context.at(0x280) == 0x00080008u && state.context.at(0x281) == 0xffff0000u, "context pop did not restore saved point size and limits");
     check(state.context.at(0x10) == 17, "pop did not restore context");
     expectFailure([&] { execute(state, makePacket(0x10, {2, 0}, 0x68)); }, "not been pushed");
+    execute(state, makePacket(0x69, {0x10, 23}));
+    execute(state, makePacket(0x12, {1}));
+    check(state.savedContext.has_value() && state.context.at(0x10) == 23, "CLEAR_STATE push changed the context or did not save it");
+    expectFailure([&] { execute(state, makePacket(0x12, {1})); }, "already pushed");
+    execute(state, makePacket(0x69, {0x10, 29}));
+    execute(state, makePacket(0x12, {2}));
+    check(!state.savedContext.has_value() && state.context.at(0x10) == 23, "CLEAR_STATE pop did not restore the pushed context");
+    expectFailure([&] { execute(state, makePacket(0x12, {2})); }, "not been pushed");
+    execute(state, makePacket(0x12, {3}));
+    check(state.savedContext.has_value() && state.context == AgcDriver::ClearStateContextRegisters(), "CLEAR_STATE push-clear did not save and clear the context");
+    execute(state, makePacket(0x12, {2}));
+    check(state.context.at(0x10) == 23, "pop after CLEAR_STATE push-clear did not restore the context");
+    for (const auto command : {4u, 0xfu}) expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x12, {command}), 0); }, "commands above 3");
     alignas(8) std::array<std::uint32_t, 4> arguments{7, 8, 9, 0};
     execute(state, makePacket(0x11, {1, low(arguments.data()), high(arguments.data())}, 2));
     auto packet = makePacket(0x16, {0, 0x8041});
@@ -2100,6 +2117,123 @@ void testSubmissionRing() {
     check(recordedWrites(lines) == expected, "the ring dump does not hold exactly the last submissions of each queue in order");
 }
 
+class BlockedStderr {
+public:
+    BlockedStderr() {
+#ifdef _WIN32
+        check(CreatePipe(&reader, &writer, nullptr, 0) != 0, "cannot create the stderr pipe");
+        previous = GetStdHandle(STD_ERROR_HANDLE);
+        check(SetStdHandle(STD_ERROR_HANDLE, writer) != 0, "cannot redirect stderr to the pipe");
+#else
+        int ends[2]{-1, -1};
+        check(::pipe(ends) == 0, "cannot create the stderr pipe");
+        reader = ends[0];
+        std::fflush(stderr);
+        previous = ::dup(2);
+        check(previous >= 0 && ::dup2(ends[1], 2) >= 0, "cannot redirect stderr to the pipe");
+        ::close(ends[1]);
+#endif
+    }
+
+    ~BlockedStderr() {
+        Release();
+#ifdef _WIN32
+        CloseHandle(reader);
+#else
+        ::close(reader);
+#endif
+    }
+
+    BlockedStderr(const BlockedStderr&) = delete;
+    BlockedStderr& operator=(const BlockedStderr&) = delete;
+
+    std::size_t Read(char* text, std::size_t size) {
+#ifdef _WIN32
+        DWORD count = 0;
+        return ReadFile(reader, text, static_cast<DWORD>(size), &count, nullptr) != 0 ? count : 0;
+#else
+        for (;;) {
+            const auto count = ::read(reader, text, size);
+            if (count < 0 && errno == EINTR) continue;
+            return count > 0 ? static_cast<std::size_t>(count) : 0;
+        }
+#endif
+    }
+
+    void Release() {
+        if (released) return;
+        released = true;
+#ifdef _WIN32
+        SetStdHandle(STD_ERROR_HANDLE, previous);
+        CloseHandle(writer);
+#else
+        ::dup2(previous, 2);
+        ::close(previous);
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE reader = nullptr;
+    HANDLE writer = nullptr;
+    HANDLE previous = nullptr;
+#else
+    int reader = -1;
+    int previous = -1;
+#endif
+    bool released = false;
+};
+
+void testSubmissionRingDumpLeavesRecordingOpen() {
+    alignas(8) static std::uint32_t target = 0;
+    constexpr std::uint32_t submissions = 64;
+    constexpr std::uint32_t writesEach = 96;
+    for (std::uint32_t submission = 0; submission < submissions; ++submission) {
+        std::vector<std::uint32_t> words;
+        for (std::uint32_t write = 0; write < writesEach; ++write) {
+            const auto packet = writeWord(target, 0x5d000000u + submission);
+            words.insert(words.end(), packet.begin(), packet.end());
+        }
+        submitWords(words);
+    }
+    AgcDriverWaitIdle_nid_postfix();
+    std::string text;
+    bool accepted = false;
+    std::exception_ptr dumpError;
+    {
+        BlockedStderr blocked;
+        std::thread dumper([&] {
+            try {
+                AgcDriver::DriverDetail::DumpSubmissionRings("ring test");
+            } catch (...) {
+                dumpError = std::current_exception();
+            }
+        });
+        char first = 0;
+        const bool started = blocked.Read(&first, 1) == 1;
+        if (started) text.push_back(first);
+        auto later = writeWord(target, 0x5e000001u);
+        auto submitted = std::async(std::launch::async, [&] { submitWords(later); });
+        accepted = started && submitted.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        std::thread drain([&] {
+            char part[4096];
+            for (auto count = blocked.Read(part, sizeof(part)); count != 0; count = blocked.Read(part, sizeof(part))) text.append(part, count);
+        });
+        dumper.join();
+        blocked.Release();
+        drain.join();
+        submitted.get();
+    }
+    AgcDriverWaitIdle_nid_postfix();
+    if (dumpError) std::rethrow_exception(dumpError);
+    check(accepted, "a submission was not accepted while a ring dump was blocked writing to stderr");
+    check(text.find("[pm4 ring] ring test: 1 queue(s), up to 64 submissions each, oldest first") != std::string::npos, "the blocked ring dump has no header");
+    std::size_t entries = 0;
+    for (std::size_t at = text.find("[pm4 ring] queue 0x0 #"); at != std::string::npos; at = text.find("[pm4 ring] queue 0x0 #", at + 1)) ++entries;
+    check(entries == submissions, "the blocked ring dump does not hold every kept submission");
+    check(target == 0x5e000001u, "the submission accepted during the ring dump was not executed");
+}
+
 void testEmptySubmissionRing() {
     CapturedStderr capture;
     AgcDriver::DriverDetail::DumpSubmissionRings("ring test");
@@ -3152,7 +3286,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         const std::pair<const char*, void (*)()> ringModes[]{
-            {"ring", testSubmissionRing}, {"ring-empty", testEmptySubmissionRing}, {"ring-disabled", testDisabledSubmissionRing},
+            {"ring", testSubmissionRing}, {"ring-dump-record", testSubmissionRingDumpLeavesRecordingOpen}, {"ring-empty", testEmptySubmissionRing}, {"ring-disabled", testDisabledSubmissionRing},
             {"ring-invalid", testInvalidSubmissionRing}, {"ring-report", testSubmissionRingFailureReport}, {"stall-watchdog", testStallWatchdog},
             {"stall-watchdog-invalid", testInvalidStallWatchdog}, {"stall-watchdog-rewind", testStallWatchdogRewind}, {"stall-watchdog-order", testStallWatchdogOrder}, {"order-signal", testOrderHoldWake}, {"order-hold-wait-invalid", testInvalidOrderHoldWait}, {"order-hold-wait-zero", testInvalidOrderHoldWait}, {"stall-clock", testStallClock}, {"stall-prompt-invalid", testInvalidStallPrompt}, {"stall-prompt-off", testStallPromptOff}, {"stall-prompt-zero", testStallPromptOff}, {"stall-prompt-rearm", testStallPromptRearm}, {"stall-prompt-real", testStallPromptRealPath}, {"stall-prompt-reentry", testStallPromptOneAtATime}, {"stall-prompt-quit", testStallPromptQuit}, {"stall-prompt-lock", testStallPromptLock}, {"stall-prompt-lock-unavailable", testStallPromptLockUnavailable}, {"rewind-trace", testRewindTailTrace}, {"rewind-copy", testRewindControlCopy}, {"rewind-size", testRewindSize}};
         if (argc == 2 && std::string(argv[1]) == "ring-report-heap") {

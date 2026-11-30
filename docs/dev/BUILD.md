@@ -539,6 +539,7 @@ With `APS5_PROFILE_DRAW` set, the queue worker hands no draw to the draw finishe
 | `[flip]` | from the start |
 | `[fill-sync]` | from the start |
 | `[buffers] descriptor elements bound` | from the start |
+| `[textures] page digests` | from the start |
 
 `[gputime]` is described above and needs `APS5_PROFILE_GPU`. Other profile lines state their window in their text or are not listed here because their counters were not checked.
 
