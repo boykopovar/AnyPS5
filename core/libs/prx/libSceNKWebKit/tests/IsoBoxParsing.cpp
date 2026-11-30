@@ -467,22 +467,22 @@ struct Guest {
 };
 
 constexpr std::uint64_t ExpectedHashes[] = {
-    0x11c6dfe28d1f937bull,
-    0x96a0db1978c9546dull,
-    0xa1a71668ce98deacull,
-    0x3332c2e67d78372bull,
-    0xbb8c7998d0ad8e00ull,
-    0x079fd502c9301bf5ull,
-    0xf00e4854583de2fcull,
-    0xb86592736a2324d5ull,
-    0xe755cc29cf45a440ull,
-    0xd74b56d1dfc27622ull,
-    0x070f29ae583f7666ull,
-    0x02adb131406bf045ull,
-    0x856125525e19f0abull,
-    0xa8c68f0bdef5ac21ull,
-    0x4be73f7e1673aa5full,
-    0xf1fa7e3cf1676077ull,
+    0x2f5330f9f1e983a4ull,
+    0xbcb4151731a5d9b0ull,
+    0x7d51698f0d478f70ull,
+    0xfd33c68e5b6d61d4ull,
+    0xd7be8fa1263ced2eull,
+    0xe0e66cad9d1a6c3full,
+    0x53caaaa310df6770ull,
+    0xb771d1d855e1f560ull,
+    0xc8df147affd510b7ull,
+    0x30700165541dc62cull,
+    0x4f5ce59135181234ull,
+    0xdc66680b5257bc31ull,
+    0xd5d1f533127bd68dull,
+    0x90a3527f30bd98c6ull,
+    0xd9bec613a7c56409ull,
+    0xa1afd4adc52d6180ull,
 };
 
 void TestTranscripts() {
@@ -563,13 +563,17 @@ void TestDetachedAndSharedViews() {
     void* sharedPointer = shared;
     Store(guest.buffer.object, 32, &sharedPointer, sizeof(sharedPointer));
     guest.view.flags = 2;
-    Require(guest.ViewByteLength() == 12);
-    guest.view.flags = 2 | 4;
     Require(guest.ViewByteLength() == 0);
+    guest.view.flags = 2 | 4;
+    Require(guest.ViewByteLength() == 4);
     sharedSize = 64;
     Store(shared, 32, &sharedSize, sizeof(sharedSize));
+    Require(guest.ViewByteLength() == 64);
+    guest.view.flags = 2;
+    Require(guest.ViewByteLength() == 12);
+    guest.view.flags = 2 | 4;
     guest.view.byteOffset = 70;
-    Require(guest.ViewByteLength() == static_cast<std::uint64_t>(-6));
+    Require(guest.ViewByteLength() == 0);
 }
 
 void TestPlacementAndNulls() {

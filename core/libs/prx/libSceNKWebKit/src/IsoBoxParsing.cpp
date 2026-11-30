@@ -1,6 +1,7 @@
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/platform/graphics/iso/ISOBox.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/platform/graphics/iso/ISOBox.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/JavaScriptCore/runtime/ArrayBufferView.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from Source/JavaScriptCore/runtime/ArrayBufferView.h@13f59ba0da926706d3da79a2e23c1f0db36c6f2b
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/JavaScriptCore/runtime/DataView.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/JavaScriptCore/runtime/ArrayBuffer.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WTF/wtf/Vector.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
@@ -228,7 +229,7 @@ std::size_t ViewByteLength(const DataView& view) {
         byteOffsetEnd = bufferByteLength;
     else
         byteOffsetEnd = byteOffsetStart + view.byteLength;
-    if (!(byteOffsetStart > bufferByteLength || byteOffsetEnd > bufferByteLength))
+    if (byteOffsetStart > bufferByteLength || byteOffsetEnd > bufferByteLength)
         return 0;
     if (!(view.flags & ViewAutoLength))
         return view.byteLength;
