@@ -14173,20 +14173,20 @@ void meshLimitTests() {
     layered.colors.resize(1);
     Require(MeshDrawRunsAsCompute(false, false, layered), "a mesh-path draw on a device without mesh shaders did not run as compute");
     Require(MeshDrawRunsAsCompute(false, true, layered), "a forced mesh-path draw on a device without mesh shaders did not run as compute");
-    Require(!MeshDrawRunsAsCompute(true, false, layered), "a one-layer mesh-path draw stayed on the native path on a mesh device");
+    Require(!MeshDrawRunsAsCompute(true, false, layered), "a one-layer mesh-path draw ran as compute on a mesh device");
     layered.colors.front().layers = 8;
-    Require(!MeshDrawRunsAsCompute(true, false, layered), "a mesh-path draw stayed on the native path on a mesh device");
+    Require(!MeshDrawRunsAsCompute(true, false, layered), "an eight-layer mesh-path draw ran as compute on a mesh device");
     layered.colors.front().layers = 1;
     layered.colors.front().depth = 32;
-    Require(!MeshDrawRunsAsCompute(true, false, layered), "a mesh-path draw into a 32-slice volume stayed on the native layer-window path on a mesh device");
+    Require(!MeshDrawRunsAsCompute(true, false, layered), "a mesh-path draw into a 32-slice volume ran as compute instead of the native layer-window path on a mesh device");
     Require(MeshDrawRunsAsCompute(true, true, layered), "a forced mesh-path draw on a mesh device did not run as compute");
     layered.colors.front().depth = 34;
-    Require(!MeshDrawRunsAsCompute(true, false, layered), "a mesh-path draw into a 34-slice volume stayed on the native layer-window path on a mesh device");
+    Require(!MeshDrawRunsAsCompute(true, false, layered), "a mesh-path draw into a 34-slice volume ran as compute instead of the native layer-window path on a mesh device");
     layered.colors.front().depth = 1;
     layered.depth = AgcDriver::Graphics::DepthTarget{};
     layered.depth->firstSlice = 2;
     layered.depth->lastSlice = 17;
-    Require(!MeshDrawRunsAsCompute(true, false, layered), "a mesh-path draw into 16 depth slices stayed on the native layer-window path on a mesh device");
+    Require(!MeshDrawRunsAsCompute(true, false, layered), "a mesh-path draw into 16 depth slices ran as compute instead of the native layer-window path on a mesh device");
     AgcDriver::Graphics::Context narrow{};
     narrow.subgroup.subgroupSize = 8;
     ShaderRecompiler::RecompileResult program{};
@@ -14205,6 +14205,8 @@ void meshLimitTests() {
         refusal = error.what();
     }
     Require(refusal.find("compute subgroups at least as wide as its wave") != std::string::npos, "a wave-32 mesh program ran as compute on 8-lane subgroups: " + refusal);
+    const auto known = AgcDriver::Graphics::KnownValidationFailure(narrow, shaders, waved);
+    Require(known.has_value() && known->find("compute subgroups at least as wide as its wave") != std::string::npos, "a mesh program refused as compute was not reported as a known validation failure");
     ShaderRecompiler::RecompileResult baryProgram{};
     baryProgram.variantId = 2;
     baryProgram.meshRecordLayout = 1u << 11u;

@@ -1415,10 +1415,7 @@ std::vector<CompiledShader> MeshComputeStages(const Context& context, const Stat
     static std::mutex mutex;
     static std::map<std::uint64_t, std::unique_ptr<const ShaderRecompiler::RecompileResult>> readbacks;
     const auto& mesh = *shaders.front().program;
-    if (mesh.meshRecordLayout == 0u) {
-        Require(context.meshShader, "a mesh-path draw run as compute needs its mesh program compiled with the compute record layout");
-        return {};
-    }
+    Require(mesh.meshRecordLayout != 0u, "a mesh-path draw run as compute needs its mesh program compiled with the compute record layout");
     Require(!mesh.meshBarycentrics.has_value(), "a mesh-path draw run as compute with barycentric fragment inputs needs the tessellation barycentrics path");
     const auto host = mesh.hostSubgroupSize;
     const auto lanes = context.computeWave32 && (host == 32u || host > context.maxComputeSubgroupSize) ? std::min(host, context.maxComputeSubgroupSize) : context.subgroup.subgroupSize;
@@ -3145,7 +3142,7 @@ struct MeshComputeOutput {
     std::size_t bytes = 0;
 };
 
-MeshComputeOutput recordMeshCompute(const Context& context, VkCommandBuffer commands, const Pipeline& pipeline, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const ShaderResources& resources, const DrawInputs& inputs, bool indirect, Buffer& arguments, const std::function<void(VkPipelineBindPoint, VkPipelineLayout)>& bind, const std::array<std::byte, PipelinePushConstantBytes>* pushBytes, VkShaderStageFlags pushStages) {
+MeshComputeOutput recordMeshCompute(const Context& context, VkCommandBuffer commands, const Pipeline& pipeline, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const ShaderResources& resources, const DrawInputs& inputs, bool indirect, Buffer& arguments, const std::function<void(VkPipelineBindPoint, VkPipelineLayout)>& bind, const std::array<std::byte, PipelinePushConstantBytes>* pushBytes, VkShaderStageFlags pushStages, Recorder* keeper) {
     Require(pipeline.MeshCompute() != VK_NULL_HANDLE && !shaders.empty() && shaders.front().stage == ShaderRecompiler::ShaderStage::Compute, "the pipeline has no compute stage for its mesh program");
     const auto& mesh = *state.stages.mesh;
     const auto& program = *shaders.front().program;
@@ -3167,6 +3164,7 @@ MeshComputeOutput recordMeshCompute(const Context& context, VkCommandBuffer comm
         throw std::runtime_error(text);
     }
     auto output = std::make_shared<Buffer>(context, static_cast<std::size_t>(outputBytes), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (keeper != nullptr) keeper->Keep(output, static_cast<std::size_t>(outputBytes));
     const auto address = output->DeviceAddress();
     std::memcpy(arguments.Bytes().data() + ShaderRecompiler::MeshOutputAddressDword * 4u, &address, sizeof(address));
     context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, output->Handle(), 0, ShaderRecompiler::MeshOutputHeaderBytes, 0u);
@@ -3359,7 +3357,8 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     GuestRangeList passWrites = resources.GpuWrites();
     GuestRangeList passWriteOnly{};
     thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>>* hazardWritesSlot = nullptr;
-    if (const auto& writeOnly = resources.WriteOnlyRanges(); !writeOnly.empty() && !unknownMemory && WriteOnlyPasses()) {
+    const bool prologueDraw = meshCompute && !meshIndirect && !gpuIndirect && !captured && record.staged.empty() && !resources.HasGpuCopies() && PixelFunctionLdsSubgroup(shaders) == 0u;
+    if (const auto& writeOnly = resources.WriteOnlyRanges(); !writeOnly.empty() && !unknownMemory && WriteOnlyPasses() && !prologueDraw) {
         const auto listed = [&](const std::pair<std::uint64_t, std::uint64_t>& range, bool aligned) {
             return std::any_of(writeOnly.begin(), writeOnly.end(), [&](const auto& only) {
                 if (!aligned) return only == range;
@@ -3380,7 +3379,6 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     }
     const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
     const bool fenced = state.depth.has_value() || !record.proxies.empty();
-    const bool prologueDraw = meshCompute && !meshIndirect && !gpuIndirect && !captured && record.staged.empty() && !resources.HasGpuCopies() && PixelFunctionLdsSubgroup(shaders) == 0u;
     resources.RequireGuestBuffers();
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
     const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && record.pipeline->DynamicRendering() && !record.pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured && !meshCompute;
@@ -3457,7 +3455,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
                 resources.BindDrawUse(prologue, point, layout, drawUse.get());
             }
         };
-        meshOutput = recordMeshCompute(context, prologue, *record.pipeline, state, draw, shaders, resources, inputs, meshIndirect, *meshArguments, bindPrologue, pushBytes, pushStages);
+        meshOutput = recordMeshCompute(context, prologue, *record.pipeline, state, draw, shaders, resources, inputs, meshIndirect, *meshArguments, bindPrologue, pushBytes, pushStages, recorder);
         argumentBuffer = meshOutput.buffer->Handle();
         argumentOffset = 0;
         countBarrier(2);
@@ -3495,7 +3493,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             rewritten = recordIndirectArguments(context, cb, recorder, true, *record.indirect, scratch, argumentSnapshot, argumentBuffer, argumentOffset, countBarrier);
         }
         if (meshCompute && !prologueDraw) {
-            meshOutput = recordMeshCompute(context, cb, *record.pipeline, state, draw, shaders, resources, inputs, meshIndirect, *meshArguments, bindResources, pushBytes, pushStages);
+            meshOutput = recordMeshCompute(context, cb, *record.pipeline, state, draw, shaders, resources, inputs, meshIndirect, *meshArguments, bindResources, pushBytes, pushStages, recorder);
             argumentBuffer = meshOutput.buffer->Handle();
             argumentOffset = 0;
             countBarrier(2);
@@ -3587,7 +3585,6 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         recorder->Keep(state.tessellationCapture->header);
         recorder->Keep(state.tessellationCapture->items);
     }
-    if (meshOutput.buffer != nullptr) recorder->Keep(meshOutput.buffer, meshOutput.bytes);
     if (args != nullptr) CountIndirectDraw(record.indirect->path, record.indirect->readMs, rewritten);
     auto checkRecords = indirectRecordCheck(record.indirect);
     APS5_LOG_CHARS_OUT_DEBUG("Draw recorded");
@@ -3675,7 +3672,12 @@ bool RecordDraws() {
 }
 
 std::optional<std::string> KnownValidationFailure(const Context& context, std::span<const CompiledShader> shaders, const State& state) {
-    const auto meshStages = MeshComputeStages(context, state, shaders);
+    std::vector<CompiledShader> meshStages;
+    try {
+        meshStages = MeshComputeStages(context, state, shaders);
+    } catch (const std::exception& error) {
+        return std::string(error.what());
+    }
     if (!meshStages.empty()) shaders = meshStages;
     auto& key = validationKeyScratch();
     if (!ValidationKey(context, shaders, state, key)) return std::nullopt;
@@ -5126,7 +5128,7 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
     }
     const auto drawUse = recorded ? resources->BeginDrawUse(*recorder) : nullptr;
     if (meshCompute) {
-        meshOutput = recordMeshCompute(context, commands, *pipeline, state, draw, shaders, *resources, inputs, args != nullptr, *meshArguments, [&](VkPipelineBindPoint point, VkPipelineLayout layout) { resources->BindDrawUse(commands, point, layout, drawUse.get()); }, nullptr, 0);
+        meshOutput = recordMeshCompute(context, commands, *pipeline, state, draw, shaders, *resources, inputs, args != nullptr, *meshArguments, [&](VkPipelineBindPoint point, VkPipelineLayout layout) { resources->BindDrawUse(commands, point, layout, drawUse.get()); }, nullptr, 0, recorded ? recorder : nullptr);
         argumentBuffer = meshOutput.buffer->Handle();
         argumentOffset = 0;
         countBarrier(2);
@@ -5196,7 +5198,6 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
         recorder->Keep(state.tessellationCapture->header);
         recorder->Keep(state.tessellationCapture->items);
     }
-    if (meshOutput.buffer != nullptr && recorded) recorder->Keep(meshOutput.buffer, meshOutput.bytes);
     if (args != nullptr) CountIndirectDraw(indirect.path, indirect.readMs, rewritten);
     auto checkRecords = indirectRecordCheck(args != nullptr ? &indirect : nullptr);
     APS5_LOG_CHARS_OUT_DEBUG("Draw recorded");

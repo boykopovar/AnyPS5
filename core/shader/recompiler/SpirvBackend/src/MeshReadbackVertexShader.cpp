@@ -175,7 +175,7 @@ private:
 
 RecompileResult BuildMeshReadbackVertexShader(const RecompileResult& mesh, std::uint32_t vulkanVersion) {
     const auto& words = mesh.spirv.Words();
-    require(words.size() >= 5u && words[1] >= 0x00010300u && words[1] <= 0x00010500u, "unsupported SPIR-V version of the mesh program");
+    require(words.size() >= 5u && words[1] >= 0x00010300u && words[1] <= 0x00010400u, "unsupported SPIR-V version of the mesh program");
     MeshReadbackEmitter emitter(words[1]);
     RecompileResult result;
     result.variantId = mesh.variantId;

@@ -491,6 +491,7 @@ int main(int argc, char** argv) {
             Run(*device, windowColor, true, LayerFieldPixelCode, true, Vertices, true, 8u);
             Check(windowVolume.Data(), windowColor, "mesh fragment layer input in eight-layer windows", LayerFieldBands);
         }
+        else if (target.meshAsCompute && target.subgroupSize != 32u && target.subgroupSize != 64u) std::puts("mesh draw run as compute skipped, it requires a 32- or 64-lane host subgroup layout");
         else if (target.meshAsCompute) {
             const GuestVolume meshVolume((VolumeTarget(nullptr).bytes + 65535u) & ~std::size_t{65535u});
             const auto meshColor = VolumeTarget(meshVolume.Data());

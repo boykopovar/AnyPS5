@@ -359,6 +359,10 @@ int main() {
             std::puts("skipped, the device has no VK_EXT_mesh_shader");
             return VulkanTestSkipped;
         }
+        if (target.meshAsCompute && target.subgroupSize != 32u && target.subgroupSize != 64u) {
+            std::puts("skipped, a mesh draw run as compute requires a 32- or 64-lane host subgroup layout");
+            return VulkanTestSkipped;
+        }
         if (device.DeviceName().starts_with("llvmpipe")) {
             std::puts("skipped, the device has no mesh shader compiler that handles these programs (llvmpipe)");
             return VulkanTestSkipped;

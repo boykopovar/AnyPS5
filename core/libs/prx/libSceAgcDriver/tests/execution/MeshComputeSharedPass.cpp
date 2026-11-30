@@ -92,7 +92,12 @@ public:
     }
 
     ~GuestTarget() {
-        AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(data), BlockBytes, nullptr, "test release");
+        try {
+            AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(data), BlockBytes, nullptr, "test release");
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "color target writeback failed, the target is left mapped: %s\n", error.what());
+            return;
+        }
         {
             GuestAllocations::Mutation mutation;
             mutation.Remove(data);

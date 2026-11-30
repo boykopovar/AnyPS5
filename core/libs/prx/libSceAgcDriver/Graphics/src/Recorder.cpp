@@ -2162,7 +2162,7 @@ VkCommandBuffer Recorder::beginChainBuffer() {
 }
 
 void Recorder::splitForPrologue() {
-    open->chain.reserve(open->chain.size() + 2);
+    if (open->chain.capacity() - open->chain.size() < 2) open->chain.reserve(std::max<std::size_t>(open->chain.size() * 2, open->chain.size() + 2));
     const auto prologue = beginChainBuffer();
     VkCommandBuffer pass = VK_NULL_HANDLE;
     try {
@@ -5050,11 +5050,15 @@ void Recorder::Submit() {
     Check(function(endCommandBuffer, "vkEndCommandBuffer")(batch->commands), "vkEndCommandBuffer recorder");
     if (injectedSubmitFailures.load(std::memory_order_relaxed) != 0 && injectedSubmitFailures.fetch_sub(1, std::memory_order_relaxed) != 0) throw std::runtime_error("vkQueueSubmit recorder: injected failure");
     batch->prologue = VK_NULL_HANDLE;
-    std::vector<VkCommandBuffer> submitted(batch->chain);
-    submitted.push_back(batch->commands);
+    std::vector<VkCommandBuffer> submitted;
+    if (!batch->chain.empty()) {
+        submitted.reserve(batch->chain.size() + 1);
+        submitted.assign(batch->chain.begin(), batch->chain.end());
+        submitted.push_back(batch->commands);
+    }
     VkSubmitInfo submission{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submission.commandBufferCount = static_cast<std::uint32_t>(submitted.size());
-    submission.pCommandBuffers = submitted.data();
+    submission.commandBufferCount = submitted.empty() ? 1u : static_cast<std::uint32_t>(submitted.size());
+    submission.pCommandBuffers = submitted.empty() ? &batch->commands : submitted.data();
     // The timeline reaches this batch's serial when it completes (see WaitSerial).
     const std::uint64_t serial = submissions + 1;
     if (CheckpointMarkersEnabled() && batch->queue == 0 && batch->predictedSerial != 0) {

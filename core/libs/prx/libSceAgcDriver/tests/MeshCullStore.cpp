@@ -2,9 +2,12 @@
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -148,15 +151,38 @@ std::map<std::uint32_t, Instruction> definitionsOf(std::span<const std::uint32_t
     for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
         const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
         const auto instruction = words.subspan(at, words[at] >> 16u);
-        if (op == spv::OpConstant || op == spv::OpSelect || op == spv::OpIEqual || op == spv::OpCompositeConstruct) definitions[instruction[2]] = {op, instruction};
+        if (op == spv::OpConstant || op == spv::OpConstantComposite || op == spv::OpLoad || op == spv::OpSelect || op == spv::OpIEqual || op == spv::OpCompositeConstruct) definitions[instruction[2]] = {op, instruction};
     }
     return definitions;
 }
 
-bool selectsInactiveCorner(const std::map<std::uint32_t, Instruction>& definitions) {
+std::vector<std::uint32_t> storedValues(std::span<const std::uint32_t> words) {
+    std::vector<std::uint32_t> values;
+    for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
+        if (static_cast<spv::Op>(words[at] & 0xffffu) == spv::OpStore && (words[at] >> 16u) >= 3u) values.push_back(words[at + 2]);
+    }
+    return values;
+}
+
+bool storesInactiveCorner(const std::map<std::uint32_t, Instruction>& definitions, const std::vector<std::uint32_t>& stored) {
     return std::any_of(definitions.begin(), definitions.end(), [&](const auto& entry) {
-        return entry.second.op == spv::OpSelect && isConstant(definitions, entry.second.words[4], ShaderRecompiler::MeshInactiveCorner);
+        const auto& select = entry.second;
+        return select.op == spv::OpSelect && isConstant(definitions, select.words[4], ShaderRecompiler::MeshInactiveCorner) && !isConstant(definitions, select.words[5], ShaderRecompiler::MeshInactiveCorner) && std::find(stored.begin(), stored.end(), entry.first) != stored.end();
     });
+}
+
+std::optional<float> constantFloat(const std::map<std::uint32_t, Instruction>& definitions, std::uint32_t id) {
+    const auto it = definitions.find(id);
+    if (it == definitions.end() || it->second.op != spv::OpConstant || it->second.words.size() != 4) return std::nullopt;
+    return std::bit_cast<float>(it->second.words[3]);
+}
+
+bool outsideClip(const std::map<std::uint32_t, Instruction>& definitions, std::uint32_t id) {
+    const auto it = definitions.find(id);
+    if (it == definitions.end() || it->second.op != spv::OpConstantComposite || it->second.words.size() != 7) return false;
+    const auto x = constantFloat(definitions, it->second.words[3]);
+    const auto w = constantFloat(definitions, it->second.words[6]);
+    return x.has_value() && w.has_value() && *w > 0.0f && std::fabs(*x) > *w;
 }
 
 bool testsInactiveCorner(const std::map<std::uint32_t, Instruction>& definitions, std::uint32_t condition) {
@@ -171,7 +197,7 @@ void checkInactiveCorners() {
     request.target.meshAsCompute = true;
     const auto mesh = ShaderRecompiler::Recompile(request);
     if (mesh.meshRecordLayout == 0u) throw std::runtime_error("mesh run as compute: no record layout");
-    if (!selectsInactiveCorner(definitionsOf(mesh.spirv.Words()))) throw std::runtime_error("mesh run as compute: culled corners are not written as the inactive marker");
+    if (!storesInactiveCorner(definitionsOf(mesh.spirv.Words()), storedValues(mesh.spirv.Words()))) throw std::runtime_error("mesh run as compute: culled corners are not stored as the inactive marker");
     const auto readback = ShaderRecompiler::BuildMeshReadbackVertexShader(mesh, request.target.vulkanVersion);
     const auto words = readback.spirv.Words();
     const auto definitions = definitionsOf(words);
@@ -183,7 +209,10 @@ void checkInactiveCorners() {
         if (op == spv::OpStore && position != 0 && words[at + 1] == position) stored = words[at + 2];
     }
     const auto select = definitions.find(stored);
-    if (select == definitions.end() || select->second.op != spv::OpSelect || !testsInactiveCorner(definitions, select->second.words[3])) throw std::runtime_error("mesh readback: the position of an inactive corner is not moved outside the clip volume");
+    if (select == definitions.end() || select->second.op != spv::OpSelect || !testsInactiveCorner(definitions, select->second.words[3])) throw std::runtime_error("mesh readback: the position does not depend on the inactive-corner test");
+    if (!outsideClip(definitions, select->second.words[4])) throw std::runtime_error("mesh readback: the position of an inactive corner is not outside the clip volume");
+    const auto kept = definitions.find(select->second.words[5]);
+    if (kept == definitions.end() || kept->second.op != spv::OpLoad) throw std::runtime_error("mesh readback: an active corner does not keep the position loaded from its record");
 }
 
 } // namespace

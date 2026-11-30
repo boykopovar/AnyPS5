@@ -8648,6 +8648,11 @@ void verifySingleLaneDomainWave() {
     request.target.tessellationEvaluationSubgroups = true;
     RecompileCacheKey::Build(request, withKey);
     require(withoutKey != withKey, "single-lane domain wave: tessellation evaluation subgroup support did not change the cache key");
+    request.target.meshAsCompute = false;
+    RecompileCacheKey::Build(request, withoutKey);
+    request.target.meshAsCompute = true;
+    RecompileCacheKey::Build(request, withKey);
+    require(withoutKey != withKey, "a mesh program compiled as compute shares the cache key of the native mesh program");
 }
 
 void verifyMeshConfiguration() {
