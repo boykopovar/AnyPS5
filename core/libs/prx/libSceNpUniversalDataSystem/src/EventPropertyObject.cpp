@@ -58,6 +58,7 @@ bool ValueHoldsObject(const Uds::Value& value, const void* target) {
 namespace Uds {
 
 bool PublicObjectIsLive(const void* target) {
+    NotifyEventPropertyCheckpoint(EventPropertyCheckpoint::TraversalBegin);
     bool found = false;
     PublicEventPropertyObjects().ForEach([&](const auto* root) {
         if (!found && ObjectHoldsObject(root, target)) found = true;
@@ -72,6 +73,7 @@ bool PublicObjectIsLive(const void* target) {
             if (!found && ObjectHoldsObject(&root->properties, target)) found = true;
         });
     }
+    NotifyEventPropertyCheckpoint(EventPropertyCheckpoint::TraversalEnd);
     return found;
 }
 

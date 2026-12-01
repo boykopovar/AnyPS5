@@ -21,6 +21,16 @@ std::recursive_mutex& PublicEventPropertyMutex() {
     return mutex;
 }
 
+std::atomic<EventPropertyCheckpointHook>& EventPropertyCheckpointSlot() {
+    static std::atomic<EventPropertyCheckpointHook> slot{nullptr};
+    return slot;
+}
+
+void NotifyEventPropertyCheckpoint(EventPropertyCheckpoint checkpoint) {
+    const auto hook = EventPropertyCheckpointSlot().load(std::memory_order_acquire);
+    if (hook != nullptr) hook(checkpoint);
+}
+
 Owned<NpUniversalDataSystemEventPropertyObject>& PublicEventPropertyObjects();
 
 bool PublicObjectIsLive(const void* target);
@@ -63,6 +73,7 @@ bool ValueHoldsArray(const Uds::Value& value, const void* target) {
 namespace Uds {
 
 bool PublicArrayIsLive(const void* target) {
+    NotifyEventPropertyCheckpoint(EventPropertyCheckpoint::TraversalBegin);
     bool found = false;
     PublicEventPropertyArrays().ForEach([&](const auto* root) {
         if (!found && ArrayHoldsArray(root, target)) found = true;
@@ -77,6 +88,7 @@ bool PublicArrayIsLive(const void* target) {
             if (!found && ObjectHoldsArray(&root->properties, target)) found = true;
         });
     }
+    NotifyEventPropertyCheckpoint(EventPropertyCheckpoint::TraversalEnd);
     return found;
 }
 
@@ -222,4 +234,8 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetArray(
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
+}
+
+extern "C" void UdsSetEventPropertyCheckpointHook_nid_no_patch(Uds::EventPropertyCheckpointHook hook) {
+    Uds::EventPropertyCheckpointSlot().store(hook, std::memory_order_release);
 }

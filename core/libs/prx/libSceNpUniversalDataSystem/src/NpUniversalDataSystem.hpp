@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCENPUNIVERSALDATASYSTEM_NPUNIVERSALDATASYSTEM_HPP
 #define CORE_LIBS_PRX_LIBSCENPUNIVERSALDATASYSTEM_NPUNIVERSALDATASYSTEM_HPP
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -77,6 +78,14 @@ std::optional<ContextOwner> FindContext(int context);
 
 std::recursive_mutex& PublicEventPropertyMutex();
 
+enum class EventPropertyCheckpoint { TraversalBegin, TraversalEnd, MutationBegin };
+using EventPropertyCheckpointHook = void (*)(EventPropertyCheckpoint);
+
+std::atomic<EventPropertyCheckpointHook>& EventPropertyCheckpointSlot();
+void NotifyEventPropertyCheckpoint(EventPropertyCheckpoint checkpoint);
+
 }
+
+extern "C" void UdsSetEventPropertyCheckpointHook_nid_no_patch(Uds::EventPropertyCheckpointHook hook);
 
 #endif

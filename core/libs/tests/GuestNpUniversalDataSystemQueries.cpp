@@ -1,11 +1,15 @@
 #include "prx/libSceNpUniversalDataSystem/include/Api.hpp"
+#include "prx/libSceNpUniversalDataSystem/src/NpUniversalDataSystem.hpp"
 #include "SceTypes.hpp"
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <atomic>
 #include <thread>
@@ -26,6 +30,61 @@ static bool RejectsArgument(Call&& call) {
         return true;
     }
     return false;
+}
+
+namespace {
+
+struct EventPropertyCheckpointState {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::thread::id validator;
+    std::thread::id appender;
+    bool traversalActive = false;
+    bool appenderRegistered = false;
+    bool mutationAttempted = false;
+    bool awaitMutation = false;
+    bool overlap = false;
+    bool stop = false;
+    int traversals = 0;
+};
+
+EventPropertyCheckpointState checkpointState;
+
+void ObserveEventPropertyCheckpoint(Uds::EventPropertyCheckpoint checkpoint) {
+    std::unique_lock lock(checkpointState.mutex);
+    switch (checkpoint) {
+    case Uds::EventPropertyCheckpoint::TraversalBegin:
+        if (std::this_thread::get_id() != checkpointState.validator) return;
+        checkpointState.traversalActive = true;
+        ++checkpointState.traversals;
+        checkpointState.changed.notify_all();
+        if (checkpointState.awaitMutation) {
+            checkpointState.awaitMutation = false;
+            checkpointState.changed.wait_for(lock, std::chrono::milliseconds(500), [] {
+                return (checkpointState.appenderRegistered && checkpointState.mutationAttempted) || checkpointState.stop;
+            });
+        }
+        return;
+    case Uds::EventPropertyCheckpoint::TraversalEnd:
+        if (std::this_thread::get_id() != checkpointState.validator) return;
+        checkpointState.traversalActive = false;
+        checkpointState.changed.notify_all();
+        return;
+    case Uds::EventPropertyCheckpoint::MutationBegin:
+        if (std::this_thread::get_id() != checkpointState.appender) return;
+        if (checkpointState.traversalActive) {
+            checkpointState.overlap = true;
+            checkpointState.stop = true;
+        }
+        checkpointState.mutationAttempted = true;
+        checkpointState.changed.notify_all();
+        checkpointState.changed.wait_for(lock, std::chrono::milliseconds(500), [] {
+            return !checkpointState.traversalActive;
+        });
+        return;
+    }
+}
+
 }
 
 template <typename Stat>
@@ -229,6 +288,7 @@ int main() {
     CHECK(sceNpUniversalDataSystemDestroyEventPropertyArray(concurrentSource) == 0);
     auto* concurrentForged = reinterpret_cast<NpUniversalDataSystemEventPropertyArray*>(std::uintptr_t{0x10});
     const std::vector<std::uint8_t> concurrentPayload(1u << 22, 0x5a);
+    UdsSetEventPropertyCheckpointHook_nid_no_patch(ObserveEventPropertyCheckpoint);
     for (int round = 0; round < concurrentRounds; ++round) {
         concurrentNested->values.clear();
         concurrentNested->values.shrink_to_fit();
@@ -236,25 +296,54 @@ int main() {
         for (std::size_t index = 0; index < concurrentPrefill; ++index) {
             concurrentNested->values.emplace_back(static_cast<std::int32_t>(index));
         }
-        std::atomic<int> concurrentScans{0};
+        {
+            std::lock_guard lock(checkpointState.mutex);
+            checkpointState.validator = std::thread::id{};
+            checkpointState.appender = std::thread::id{};
+            checkpointState.traversalActive = false;
+            checkpointState.appenderRegistered = false;
+            checkpointState.mutationAttempted = false;
+            checkpointState.awaitMutation = true;
+            checkpointState.overlap = false;
+            checkpointState.stop = false;
+            checkpointState.traversals = 0;
+        }
         std::thread validator([&] {
+            {
+                std::lock_guard lock(checkpointState.mutex);
+                checkpointState.validator = std::this_thread::get_id();
+            }
             for (int index = 0; index < concurrentValidations; ++index) {
                 CHECK(sceNpUniversalDataSystemEventPropertyArraySetInt32(concurrentForged, index) == nullArray);
-                concurrentScans.fetch_add(1, std::memory_order_release);
-                std::this_thread::yield();
+                std::lock_guard lock(checkpointState.mutex);
+                if (checkpointState.stop) break;
             }
         });
-        while (concurrentScans.load(std::memory_order_acquire) < 10) std::this_thread::yield();
         std::thread appender([&] {
+            {
+                std::unique_lock lock(checkpointState.mutex);
+                checkpointState.appender = std::this_thread::get_id();
+                checkpointState.appenderRegistered = true;
+                checkpointState.changed.notify_all();
+                checkpointState.changed.wait_for(lock, std::chrono::milliseconds(5000), [] {
+                    return checkpointState.traversalActive || checkpointState.stop;
+                });
+            }
             CHECK(sceNpUniversalDataSystemEventPropertyArraySetBinary(concurrentNested, concurrentPayload.data(), concurrentPayload.size()) == 0);
             for (int index = 1; index < concurrentAppends; ++index) {
                 sceNpUniversalDataSystemEventPropertyArraySetInt32(concurrentNested, index);
+                std::lock_guard lock(checkpointState.mutex);
+                if (checkpointState.stop) break;
             }
         });
-        appender.join();
         validator.join();
+        appender.join();
+        CHECK(checkpointState.traversals > 0);
+        CHECK(checkpointState.mutationAttempted);
+        CHECK(!checkpointState.overlap);
         CHECK(concurrentNested->values.size() == concurrentPrefill + concurrentAppends);
     }
+    UdsSetEventPropertyCheckpointHook_nid_no_patch(nullptr);
     CHECK(sceNpUniversalDataSystemDestroyEventPropertyObject(concurrentRoot) == 0);
 
     CHECK(sceNpUniversalDataSystemTerminate() == 0);
