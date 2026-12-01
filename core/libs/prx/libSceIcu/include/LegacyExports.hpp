@@ -29,7 +29,6 @@ int APS5_VABI _ZN6icu_6824ICUResourceBundleFactoryC2Ev_nid_postfix();
 int APS5_VABI _ZN6icu_6813BreakIteratorC2ERKNS_6LocaleES3__nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown__plus_RRw8HqDZeM_nid_no_patch();
 int APS5_VABI _ZN6icu_6819FilteredNormalizer2D0Ev_nid_postfix();
-int APS5_VABI _ZNK6icu_6814ResourceBundle7getTypeEv_nid_postfix();
 int APS5_VABI _ZN6icu_687UVectorC1EPFvPvEPFa8UElementS4_ER10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_6818UnicodeSetIteratorD2Ev_nid_postfix();
 int APS5_VABI udata_printError_nid_postfix();

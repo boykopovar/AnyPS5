@@ -9,6 +9,7 @@
 // https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/uresbund.cpp
 
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
+#include "prx/libSceIcu/Identified.hpp"
 #include "prx/libc/include/General.hpp"
 #include <cerrno>
 #include <cstddef>
@@ -78,6 +79,24 @@ const char* APS5_VABI ures_getLocaleInternal_nid_postfix(const UResourceBundle* 
 
 const char* APS5_VABI ures_getLocale_nid_postfix(const UResourceBundle* bundle, std::int32_t* status) {
     return ures_getLocaleInternal_nid_postfix(bundle, status);
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6814ResourceBundle7getTypeEv_nid_postfix(const void* object) {
+    constexpr std::size_t CppTypeResourceOffset = 8;
+    if (!object) APS5_INVALID_ARG_EX;
+    const int savedErrno = errno;
+    const auto objectAddress = reinterpret_cast<std::uintptr_t>(object);
+    if (objectAddress > UINTPTR_MAX - CppTypeResourceOffset) NotImplemented_nid_no_patch(__func__);
+    const UResourceBundle* bundle = nullptr;
+    CopyIn(&bundle, reinterpret_cast<const void*>(objectAddress + CppTypeResourceOffset),
+           sizeof(bundle), savedErrno, __func__);
+    if (!bundle) return -1;
+    const auto bundleAddress = reinterpret_cast<std::uintptr_t>(bundle);
+    if (bundleAddress > UINTPTR_MAX - Icu68ResourceOffset) NotImplemented_nid_no_patch(__func__);
+    std::uint32_t resource = 0;
+    CopyIn(&resource, reinterpret_cast<const void*>(bundleAddress + Icu68ResourceOffset),
+           sizeof(resource), savedErrno, __func__);
+    return res_getPublicType_nid_postfix(resource);
 }
 
 std::uint32_t APS5_VABI ures_getUInt_nid_postfix(const UResourceBundle* resB, std::int32_t* status) {
