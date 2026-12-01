@@ -182,7 +182,7 @@ static void AllocationAndClearing() {
     context = EVP_MD_CTX_new_nid_postfix();
     failAllocation = true;
     Require(EVP_MD_CTX_new_nid_postfix() == nullptr);
-    Throws([&] { EVP_DigestInit_nid_postfix(context, EVP_sha1_nid_postfix()); });
+    Require(EVP_DigestInit_nid_postfix(context, EVP_sha1_nid_postfix()) == 0);
     Require(context->digest == EVP_sha1_nid_postfix() && !context->data && !context->keyContext);
     Require(context->update == context->digest->update && context->flags == 0);
     failAllocation = false;

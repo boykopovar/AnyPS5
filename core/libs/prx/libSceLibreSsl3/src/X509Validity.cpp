@@ -76,7 +76,7 @@ void APS5_VABI X509_get0_signature_nid_postfix(const void** signature, const voi
     }
     if (algorithm && !GuestCopyOut_nid_no_patch(algorithm, &guestAlgorithm, sizeof(guestAlgorithm))) {
         if (hasPreviousSignature) GuestCopyOut_nid_no_patch(signature, &previousSignature, sizeof(previousSignature));
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::runtime_error(__func__);
     }
 }
 

@@ -277,14 +277,14 @@ extern "C" int APS5_VABI OCSP_resp_find_status_nid_postfix(LibreSslOcspBasicResp
         const bool hadReason = writeRevoked && reason && CopyGuestInPreservingErrno(previousReason, reason);
         if (writeRevoked && reason && !CopyGuestOutPreservingErrno(reason, localReason)) {
             if (hadRevtime) CopyGuestOutPreservingErrno(revtime, previousRevtime);
-            NotImplemented_nid_no_patch(__func__);
+            throw std::runtime_error(__func__);
         }
         Asn1String* previousThisupd = nullptr;
         const bool hadThisupd = thisupd && CopyGuestInPreservingErrno(previousThisupd, thisupd);
         if (thisupd && !CopyGuestOutPreservingErrno(thisupd, localThisupd)) {
             if (hadReason) CopyGuestOutPreservingErrno(reason, previousReason);
             if (hadRevtime) CopyGuestOutPreservingErrno(revtime, previousRevtime);
-            NotImplemented_nid_no_patch(__func__);
+            throw std::runtime_error(__func__);
         }
         Asn1String* previousNextupd = nullptr;
         const bool hadNextupd = nextupd && CopyGuestInPreservingErrno(previousNextupd, nextupd);
@@ -292,14 +292,14 @@ extern "C" int APS5_VABI OCSP_resp_find_status_nid_postfix(LibreSslOcspBasicResp
             if (hadThisupd) CopyGuestOutPreservingErrno(thisupd, previousThisupd);
             if (hadReason) CopyGuestOutPreservingErrno(reason, previousReason);
             if (hadRevtime) CopyGuestOutPreservingErrno(revtime, previousRevtime);
-            NotImplemented_nid_no_patch(__func__);
+            throw std::runtime_error(__func__);
         }
         if (status && !CopyGuestOutPreservingErrno(status, result)) {
             if (hadNextupd) CopyGuestOutPreservingErrno(nextupd, previousNextupd);
             if (hadThisupd) CopyGuestOutPreservingErrno(thisupd, previousThisupd);
             if (hadReason) CopyGuestOutPreservingErrno(reason, previousReason);
             if (hadRevtime) CopyGuestOutPreservingErrno(revtime, previousRevtime);
-            NotImplemented_nid_no_patch(__func__);
+            throw std::runtime_error(__func__);
         }
         return 1;
     }

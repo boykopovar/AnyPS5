@@ -122,20 +122,20 @@ int APS5_VABI OCSP_single_get0_status_nid_postfix(const LibreSslOcspSingleRespon
     const bool hadReason = writeRevoked && reason && CopyGuestInPreservingErrno(previousReason, reason);
     if (writeRevoked && reason && !CopyGuestOutPreservingErrno(reason, reasonValue)) {
         if (hadRevocationTime) CopyGuestOutPreservingErrno(revocationTime, previousRevocationTime);
-        NotImplemented_nid_no_patch(__func__);
+        throw std::runtime_error(__func__);
     }
     Asn1String* previousThisUpdate = nullptr;
     const bool hadThisUpdate = thisUpdate && CopyGuestInPreservingErrno(previousThisUpdate, thisUpdate);
     if (thisUpdate && !CopyGuestOutPreservingErrno(thisUpdate, thisUpdateValue)) {
         if (hadReason) CopyGuestOutPreservingErrno(reason, previousReason);
         if (hadRevocationTime) CopyGuestOutPreservingErrno(revocationTime, previousRevocationTime);
-        NotImplemented_nid_no_patch(__func__);
+        throw std::runtime_error(__func__);
     }
     if (nextUpdate && !CopyGuestOutPreservingErrno(nextUpdate, nextUpdateValue)) {
         if (hadThisUpdate) CopyGuestOutPreservingErrno(thisUpdate, previousThisUpdate);
         if (hadReason) CopyGuestOutPreservingErrno(reason, previousReason);
         if (hadRevocationTime) CopyGuestOutPreservingErrno(revocationTime, previousRevocationTime);
-        NotImplemented_nid_no_patch(__func__);
+        throw std::runtime_error(__func__);
     }
     return statusType;
 }

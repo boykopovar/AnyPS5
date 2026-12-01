@@ -37,19 +37,19 @@ void APS5_VABI ENGINE_cleanup_nid_postfix(void) {
 }
 
 int APS5_VABI ENGINE_ctrl_nid_postfix(void* engine, int, std::int64_t, void*, void*) {
-    return RequireNoEngine(engine, "ENGINE_ctrl of an ENGINE, which this library cannot create");
+    return RequireNoEngine(engine, "ENGINE_ctrl");
 }
 
 int APS5_VABI ENGINE_ctrl_cmd_nid_postfix(void* engine, const char* command, std::int64_t, void*, void*, int) {
-    return RequireNoEngine(command == nullptr ? nullptr : engine, "ENGINE_ctrl_cmd of an ENGINE, which this library cannot create");
+    return RequireNoEngine(command == nullptr ? nullptr : engine, "ENGINE_ctrl_cmd");
 }
 
 int APS5_VABI ENGINE_finish_nid_postfix(void* engine) {
-    return RequireNoEngine(engine, "ENGINE_finish of an ENGINE, which this library cannot create");
+    return RequireNoEngine(engine, "ENGINE_finish");
 }
 
 int APS5_VABI ENGINE_free_nid_postfix(void* engine) {
-    return RequireNoEngine(engine, "ENGINE_free of an ENGINE, which this library cannot create");
+    return RequireNoEngine(engine, "ENGINE_free");
 }
 
 void* APS5_VABI ENGINE_get_first_nid_postfix(void) {
@@ -65,19 +65,19 @@ const char* APS5_VABI ENGINE_get_id_nid_postfix(const void* engine) {
 }
 
 void* APS5_VABI ENGINE_get_next_nid_postfix(void* engine) {
-    RequireNoEngine(engine, "ENGINE_get_next of an ENGINE, which this library cannot create");
+    RequireNoEngine(engine, "ENGINE_get_next");
     return nullptr;
 }
 
 int APS5_VABI ENGINE_init_nid_postfix(void* engine) {
-    return RequireNoEngine(engine, "ENGINE_init of an ENGINE, which this library cannot create");
+    return RequireNoEngine(engine, "ENGINE_init");
 }
 
 void APS5_VABI ENGINE_load_builtin_engines_nid_postfix(void) {
 }
 
 void* APS5_VABI ENGINE_load_private_key_nid_postfix(void* engine, const char*, void*, void*) {
-    RequireNoEngine(engine, "ENGINE_load_private_key of an ENGINE, which this library cannot create");
+    RequireNoEngine(engine, "ENGINE_load_private_key");
     return nullptr;
 }
 

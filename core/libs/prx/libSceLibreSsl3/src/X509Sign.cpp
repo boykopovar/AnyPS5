@@ -74,7 +74,7 @@ std::vector<unsigned char> CertificateInfoEncoding(const Encoding& encoding) {
     std::vector<unsigned char> tbs(static_cast<std::size_t>(encoding.length));
     PreservedErrno guard;
     if (!GuestCopyIn_nid_no_patch(tbs.data(), encoding.bytes, tbs.size()))
-        throw std::runtime_error("X509_sign: certificate info without a current cached encoding");
+        throw std::runtime_error("X509_sign: unreadable cached encoding");
     return tbs;
 }
 

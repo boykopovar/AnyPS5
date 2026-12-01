@@ -139,17 +139,17 @@ LibreSslCtxInternal& Internal(LibreSslCtx* ctx, const char* function) {
 
 void CopyGuestBytesInPreservingErrno(void* hostAddress, const void* guestAddress, std::size_t size, const char* caller) {
     const bool ok = GuestCopyIn_nid_no_patch(hostAddress, guestAddress, size);
-    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!ok) throw std::runtime_error(caller);
 }
 
 void CopyGuestBytesOutPreservingErrno(void* guestAddress, const void* hostAddress, std::size_t size, const char* caller) {
     const bool ok = GuestCopyOut_nid_no_patch(guestAddress, hostAddress, size);
-    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!ok) throw std::runtime_error(caller);
 }
 
 void RequireGuestWritablePreservingErrno(void* guestAddress, std::size_t size, const char* caller) {
     const bool ok = GuestWritable_nid_no_patch(guestAddress, size);
-    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!ok) throw std::runtime_error(caller);
 }
 
 template <typename TObject, typename TField>

@@ -100,8 +100,10 @@ void APS5_VABI EVP_MD_CTX_free_nid_postfix(DigestContext* context) {
 
 int APS5_VABI EVP_DigestInit_nid_postfix(DigestContext* context, const DigestMethod* digest) {
     if (!context) throw std::invalid_argument("EVP_DigestInit: null context");
+    if (!digest) throw std::invalid_argument("EVP_DigestInit: null digest");
+    if (digest->contextSize < 0) throw std::invalid_argument("EVP_DigestInit: negative digest context size");
+    if (!digest->init) throw std::invalid_argument("EVP_DigestInit: digest has no init function");
     std::memset(context, 0, sizeof(*context));
-    if (!digest || !digest->init) throw std::invalid_argument("EVP_DigestInit: digest has no init function");
     context->digest = digest;
     if (digest->contextSize) {
         context->update = digest->update;

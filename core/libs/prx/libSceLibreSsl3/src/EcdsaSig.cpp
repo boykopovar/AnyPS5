@@ -88,7 +88,7 @@ void ClearAndFree(void* data, std::size_t size) {
 void FreeString(Asn1String* value) {
     if (!value) return;
     if (value->data && !(value->flags & NoFreeFlag)) {
-        if (value->length < 0) NotImplemented_nid_no_patch(__func__);
+        if (value->length < 0) throw std::invalid_argument("ASN1_STRING_free: negative length passed to freezero");
         ClearAndFree(value->data, static_cast<std::size_t>(value->length));
     }
     value->data = nullptr;

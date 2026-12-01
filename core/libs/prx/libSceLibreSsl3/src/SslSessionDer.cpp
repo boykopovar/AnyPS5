@@ -354,7 +354,7 @@ int APS5_VABI i2d_SSL_SESSION_nid_postfix(LibreSsl3SslSession* session, unsigned
     }
     if (!GuestCopyOut_nid_no_patch(output, &next, sizeof(next))) {
         if (!target) free_nid_postfix(next);
-        NotImplemented_nid_no_patch(__func__);
+        throw std::runtime_error(__func__);
     }
     return length;
 }
@@ -403,11 +403,11 @@ LibreSsl3SslSession* APS5_VABI d2i_SSL_SESSION_nid_postfix(
     const auto* end = start + (static_cast<std::size_t>(length) - rest.size());
     if (!GuestCopyOut_nid_no_patch(input, &end, sizeof(end))) {
         if (!existing) free_nid_postfix(decoded);
-        NotImplemented_nid_no_patch(__func__);
+        throw std::runtime_error(__func__);
     }
     if (output && !GuestCopyOut_nid_no_patch(output, &decoded, sizeof(decoded))) {
         if (!existing) free_nid_postfix(decoded);
-        NotImplemented_nid_no_patch(__func__);
+        throw std::runtime_error(__func__);
     }
     return decoded;
 }

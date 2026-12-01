@@ -815,13 +815,23 @@ LibreSslOcspResponse* APS5_VABI d2i_OCSP_RESPONSE_nid_postfix(LibreSslOcspRespon
     if (!cursor && length) throw std::invalid_argument(std::string(__func__) + ": null input");
     LibreSslOcspResponse* target = nullptr;
     if (response && !GuestCopyIn_nid_no_patch(&target, response, sizeof(target))) throw std::runtime_error(__func__);
+    LibreSslOcspResponse* const existing = target;
+    if (response && !GuestWritable_nid_no_patch(response, sizeof(*response))) throw std::runtime_error(__func__);
+    if (!GuestWritable_nid_no_patch(input, sizeof(*input))) throw std::runtime_error(__func__);
     const bool decodedOk = DecodeResponseFields(target, cursor, length);
     if (!decodedOk) {
         OCSP_RESPONSE_free_nid_postfix(target);
         target = nullptr;
     }
-    if (response && !GuestCopyOut_nid_no_patch(response, &target, sizeof(target))) throw std::runtime_error(__func__);
-    if (decodedOk && !GuestCopyOut_nid_no_patch(input, &cursor, sizeof(cursor))) throw std::runtime_error(__func__);
+    if (response && !GuestCopyOut_nid_no_patch(response, &target, sizeof(target))) {
+        if (target && target != existing) OCSP_RESPONSE_free_nid_postfix(target);
+        throw std::runtime_error(__func__);
+    }
+    if (decodedOk && !GuestCopyOut_nid_no_patch(input, &cursor, sizeof(cursor))) {
+        if (response) GuestCopyOut_nid_no_patch(response, &existing, sizeof(existing));
+        if (target && target != existing) OCSP_RESPONSE_free_nid_postfix(target);
+        throw std::runtime_error(__func__);
+    }
     return target;
 }
 

@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 #include <stdexcept>
@@ -116,23 +117,19 @@ LibreSsl3EvpPkey* DecodeEncodedKey(LibreSsl3X509Pubkey* guestKey, const LibreSsl
     const unsigned char* cursor = bytes.data();
     auto* decoded = d2i_PUBKEY_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(bytes.size()));
     if (!decoded) return nullptr;
+    std::unique_ptr<LibreSsl3EvpPkey, decltype(&EVP_PKEY_free_nid_disambig1_nid_postfix)> owned(
+        decoded, &EVP_PKEY_free_nid_disambig1_nid_postfix);
 
     auto* slot = reinterpret_cast<LibreSsl3EvpPkey**>(
         reinterpret_cast<unsigned char*>(guestKey) + offsetof(LibreSsl3X509Pubkey, pkey));
     const auto previous = CopyInPreservingErrno<LibreSsl3EvpPkey*>(slot, caller);
-    if (previous) {
-        EVP_PKEY_free_nid_disambig1_nid_postfix(decoded);
-        return previous;
-    }
+    if (previous) return previous;
     {
         PreservedErrno guard;
-        if (!GuestWritable_nid_no_patch(slot, sizeof(*slot))) {
-            EVP_PKEY_free_nid_disambig1_nid_postfix(decoded);
-            NotImplemented_nid_no_patch(caller);
-        }
+        if (!GuestWritable_nid_no_patch(slot, sizeof(*slot))) throw std::runtime_error(caller);
     }
     CopyOutPreservingErrno(slot, decoded, caller);
-    return decoded;
+    return owned.release();
 }
 
 }

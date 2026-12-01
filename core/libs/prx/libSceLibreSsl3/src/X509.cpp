@@ -106,7 +106,7 @@ int APS5_VABI X509_set_version_nid_postfix(LibreSsl3X509* certificate, std::int6
         integer->type = IntegerType;
         if (!CopyGuestOutPreservingErrno(&info->version, integer)) {
             free_nid_postfix(integer);
-            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            throw std::runtime_error(__func__);
         }
     }
     if (!CopyGuestOutPreservingErrno(&info->encModified, std::int32_t{1}))

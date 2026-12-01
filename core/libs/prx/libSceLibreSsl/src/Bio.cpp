@@ -201,7 +201,7 @@ int APS5_VABI createMemory(Bio* bio) {
     guestBio.number = -1;
     if (!GuestCopyOut_nid_no_patch(bio, &guestBio, sizeof(guestBio))) {
         free_nid_postfix(buffer);
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::runtime_error(__func__);
     }
     return 1;
 }
@@ -277,7 +277,7 @@ int APS5_VABI createSsl(Bio* bio) {
     guestBio.flags = 0;
     if (!GuestCopyOut_nid_no_patch(bio, &guestBio, sizeof(guestBio))) {
         free_nid_postfix(state);
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::runtime_error(__func__);
     }
     return 1;
 }
@@ -414,13 +414,13 @@ int APS5_VABI writeMemory(Bio* bio, const char* source, int size) {
             (previous.length != 0 && !GuestCopyIn_nid_no_patch(prefix.data(), previous.data, previous.length)) ||
             (previous.data && previous.capacity != 0 && !GuestWritable_nid_no_patch(previous.data, previous.capacity))) {
             free_nid_postfix(data);
-            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            throw std::runtime_error(__func__);
         }
         if ((prefix.size() != 0 && !GuestCopyOut_nid_no_patch(data, prefix.data(), prefix.size())) ||
             (incoming.size() != 0 && !GuestCopyOut_nid_no_patch(data + previous.length, incoming.data(), incoming.size()))) {
             ZeroGuestBytes(data, capacity, __func__);
             free_nid_postfix(data);
-            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            throw std::runtime_error(__func__);
         }
         try {
             clearBuffer(previous, __func__);
@@ -557,7 +557,7 @@ Bio* NewBio(const BioMethod* method, const char* caller) {
     initial.references = 1;
     if (!GuestCopyOut_nid_no_patch(bio, &initial, sizeof(initial))) {
         free_nid_postfix(bio);
-        NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+        throw std::runtime_error(caller);
     }
     try {
         if (!guestMethod.create || guestMethod.create(bio)) return bio;
