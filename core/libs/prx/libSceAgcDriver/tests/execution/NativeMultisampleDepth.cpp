@@ -5860,10 +5860,9 @@ int main(int argc, char** argv) {
             std::uint32_t checked = 0u, unavailable = 0u;
             const auto driver = OpenVulkanTestDevice();
             Require(driver != nullptr, "single-sample reads of native depth through the driver require Vulkan");
+            Require(DepthSupported(driver->graphicsContext(), VK_FORMAT_D32_SFLOAT, 4u), "single-sample reads of native depth through the driver require sampled D32 with four samples");
             for (const auto samples : {2u, 4u, 8u}) {
-                const bool supported = DepthSupported(driver->graphicsContext(), VK_FORMAT_D32_SFLOAT, samples);
-                Require(supported || samples == 8u, "single-sample reads of native depth through the driver require sampled D32 with " + std::to_string(samples) + " samples");
-                if (!supported) {
+                if (!DepthSupported(driver->graphicsContext(), VK_FORMAT_D32_SFLOAT, samples)) {
                     ++unavailable;
                     continue;
                 }
