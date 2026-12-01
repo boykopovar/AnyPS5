@@ -64,6 +64,16 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
     return error;
 #else
     fs::rename(source, destination, error);
+#ifdef __APPLE__
+    if (error == std::errc::permission_denied && replacesExisting) {
+        std::error_code check;
+        const auto sourceStatus = fs::symlink_status(source, check);
+        if (!check && fs::is_directory(sourceStatus) && fs::is_directory(fs::symlink_status(destination, check)) && !check && fs::remove(destination, check)) {
+            error.clear();
+            fs::rename(source, destination, error);
+        }
+    }
+#endif
     if (error == std::errc::file_exists) return std::make_error_code(std::errc::directory_not_empty);
     return error;
 #endif

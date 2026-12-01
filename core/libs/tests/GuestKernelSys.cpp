@@ -1211,6 +1211,7 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
     Require(std::filesystem::remove(original) && std::filesystem::remove(moved) && std::filesystem::remove(fixture));
 #ifndef _WIN32
     if (::geteuid() != 0) {
+#ifndef __APPLE__
         const auto nativeSource = parent / "native-rename-source";
         const auto nativeTarget = parent / "native-rename-target";
         Require(std::filesystem::create_directory(nativeSource));
@@ -1218,6 +1219,7 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
         std::filesystem::permissions(nativeTarget, std::filesystem::perms::none);
         Require(::rename(nativeSource.c_str(), nativeTarget.c_str()) == 0);
         Require(!std::filesystem::exists(nativeSource) && std::filesystem::is_directory(nativeTarget));
+#endif
         const auto guestSource = parent / "guest-rename-source";
         const auto guestTarget = parent / "guest-rename-target";
         Require(std::filesystem::create_directory(guestSource));
