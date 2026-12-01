@@ -210,6 +210,8 @@ public:
     static void PushNotice(std::uint64_t begin, std::uint64_t end, HeapNotice kind, const void* image = nullptr);
     static void NoteDeviceWrite(std::uint64_t begin, std::uint64_t end, const void* image);
     static std::uint64_t ReprovedTotal();
+    static const TextureService* NoticeOwner();
+    void ReleaseNotices();
     bool LateBinding() const { return options.lateBinding; }
     class StoreBack {
     public:

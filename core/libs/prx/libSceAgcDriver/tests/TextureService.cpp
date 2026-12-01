@@ -1460,13 +1460,16 @@ void lateBindingTests(const Device& device) {
     const auto evicted = fixture.Key(100u);
     Require(service.Find(evicted).has_value(), "a rewritten record's new key was not resolved");
 
+    std::uint32_t burstImage = 120u;
+    while (fixture.resolver->Surface(burstImage) / TextureService::NoticeBlockBytes != fixture.resolver->Surface(burstImage + 1u) / TextureService::NoticeBlockBytes) ++burstImage;
     const auto beforeBurst = service.Totals();
-    fixture.memory->Touch(fixture.resolver->Surface(0u), 16u);
-    for (std::size_t notice = 0; notice < 200000u; ++notice) TextureService::PushNotice(fixture.resolver->Surface(0u), fixture.resolver->Surface(0u) + 16u, AgcDriver::Graphics::HeapNotice::Cpu);
+    fixture.memory->Touch(fixture.resolver->Surface(burstImage), 16u);
+    for (std::size_t notice = 0; notice < 200000u; ++notice) TextureService::PushNotice(fixture.resolver->Surface(burstImage), fixture.resolver->Surface(burstImage) + 16u, AgcDriver::Graphics::HeapNotice::Cpu);
     service.Serve(served, recorder);
     const auto afterBurst = service.Totals();
     Require(afterBurst.dirtyBlocks - beforeBurst.dirtyBlocks == 1u, "a burst of notices over one block was not coalesced into one dirty block");
-    Require(afterBurst.reproved - beforeBurst.reproved == perImage && afterBurst.noticesFiltered - beforeBurst.noticesFiltered != 0u, "a burst of notices over one block did not re-prove exactly the written surface's entries once, sparing the unchanged ones in the block: " + std::to_string(afterBurst.reproved - beforeBurst.reproved));
+    Require(afterBurst.reproved - beforeBurst.reproved == perImage, "a burst of notices over one block did not re-prove exactly the written surface's entries once: " + std::to_string(afterBurst.reproved - beforeBurst.reproved));
+    Require(afterBurst.noticesFiltered - beforeBurst.noticesFiltered >= perImage, "a burst of notices over one block re-proved or skipped the unchanged entries of the neighbouring surface: " + std::to_string(afterBurst.noticesFiltered - beforeBurst.noticesFiltered));
 
     const auto beforeStore = service.Totals();
     {
@@ -1540,6 +1543,64 @@ void lateBindingSweptTests(const Device& device) {
     std::cout << "late binding: write-watched entries that could not be armed are swept once per serve and re-proved on a stamp notice\n";
 }
 
+void lateBindingHandOverTests(const Device& device) {
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    auto retiredFixture = std::make_unique<Fixture>(device);
+    auto retiredRecorder = std::make_unique<Recorder>(retiredFixture->context, device.Timeline());
+    retiredRecorder->Activate();
+    auto retired = std::make_unique<TextureService>(*retiredFixture->table, retiredFixture->resolver, retiredFixture->memory, options);
+    const std::array<std::uint64_t, 1> retiredServed{retired->Register(retiredFixture->Registration(0u, 256u))};
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        retired->Serve(retiredServed, *retiredRecorder);
+    }
+    Require(TextureService::NoticeOwner() == retired.get(), "a late-binding service that served entries does not own the write notices");
+    bool refused = false;
+    try {
+        TextureService second(*retiredFixture->table, retiredFixture->resolver, retiredFixture->memory, options);
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    Require(refused, "a second live late-binding service was accepted while the first still owns the notices");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        retired->ReleaseNotices();
+    }
+    Require(TextureService::NoticeOwner() == nullptr, "releasing the notices left an owner");
+    std::array<std::uint32_t, 4> texels{5u, 6u, 7u, 8u};
+    static_cast<void>(retiredFixture->memory->TitleWrite(retiredFixture->resolver->Surface(3u), texels));
+
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService current(*fixture.table, fixture.resolver, fixture.memory, options);
+    Require(TextureService::NoticeOwner() == &current, "the replacement service did not take the write notices over");
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{current.Register(fixture.Registration(0u, 256u))};
+    current.Serve(served, recorder);
+    const auto quiet = current.Totals();
+    current.Serve(served, recorder);
+    Require(current.Totals().reproved == quiet.reproved, "a notice from before the hand-over re-proved an entry of the replacement service");
+    const auto beforeWrite = current.Totals();
+    Require(fixture.memory->TitleWrite(fixture.resolver->Surface(7u), texels), "a title write to an entry armed by the replacement service did not fire");
+    current.Serve(served, recorder);
+    Require(current.Totals().reproved - beforeWrite.reproved == 1u, "the replacement service did not re-prove the one entry over the written surface: " + std::to_string(current.Totals().reproved - beforeWrite.reproved));
+    gpu.unlock();
+    retired.reset();
+    Require(TextureService::NoticeOwner() == &current, "tearing down the retired service took the notices from the replacement");
+    gpu.lock();
+    const auto afterTeardown = current.Totals();
+    Require(fixture.memory->TitleWrite(fixture.resolver->Surface(9u), texels), "a title write after the retired service's teardown did not fire");
+    current.Serve(served, recorder);
+    Require(current.Totals().reproved - afterTeardown.reproved == 1u, "the replacement service stopped taking notices after the retired service's teardown");
+    gpu.unlock();
+    retiredRecorder.reset();
+    retiredFixture.reset();
+    std::cout << "late binding: a retired service hands the write notices to its replacement, and its teardown leaves the replacement's notices on\n";
+}
+
 int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc >= 2 ? argv[1] : "";
@@ -1562,6 +1623,7 @@ int main(int argc, char** argv) {
             lateBindingTests(*device);
             lateBindingOldTests(*device);
             lateBindingSweptTests(*device);
+            lateBindingHandOverTests(*device);
             return 0;
         }
         serviceTests(*device);
