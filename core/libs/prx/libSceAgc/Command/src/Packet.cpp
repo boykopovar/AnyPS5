@@ -148,6 +148,43 @@ private:
     const CommandBuffer* buffer;
 };
 
+void waitForGrowth(AllocationStripe& stripe, std::unique_lock<std::mutex>& lock, const CommandBuffer* buffer) {
+    stripe.grown.wait(lock, [&] {
+        const auto entry = stripe.find(buffer);
+        return entry == stripe.growing.end() || entry->thread == std::this_thread::get_id();
+    });
+}
+
+const char* reserveWords(CommandBuffer* buffer, std::uint32_t count, const char* function,
+                         AllocationStripe& stripe, std::unique_lock<std::mutex>& lock) {
+    if (AvailableWords(*buffer, function) >= count) return nullptr;
+    if (buffer->callback == nullptr) return "command buffer exhausted";
+    if (count > std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw) return "command buffer allocation overflow";
+    bool grew;
+    {
+        const GrowScope growing(stripe, lock, buffer);
+        grew = buffer->callback(buffer, count + buffer->reserved_dw, buffer->user_data);
+    }
+    if (!grew) return "command buffer allocation callback failed";
+    if (AvailableWords(*buffer, function) < count) return "command buffer allocation callback returned insufficient space";
+    return nullptr;
+}
+
+std::uint32_t* allocatePacket(CommandBuffer* buffer, std::uint32_t count, const char* function, bool allowFailure) {
+    Require(buffer != nullptr && count != 0, function, "null command buffer or empty allocation");
+    auto& stripe = allocationStripe(buffer);
+    std::unique_lock serialized(stripe.mutex);
+    waitForGrowth(stripe, serialized, buffer);
+    if (const auto* failure = reserveWords(buffer, count, function, stripe, serialized)) {
+        Require(allowFailure, function, failure);
+        return nullptr;
+    }
+    auto* result = buffer->cursor_up;
+    AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(result), static_cast<std::size_t>(count) * sizeof(std::uint32_t));
+    buffer->cursor_up += count;
+    return result;
+}
+
 }
 
 std::uint32_t AvailableWords(const CommandBuffer& buffer, const char* function) {
@@ -168,46 +205,17 @@ void Reserve(CommandBuffer* buffer, std::uint32_t count, const char* function) {
     Require(buffer != nullptr && count != 0, function, "null command buffer or empty allocation");
     auto& stripe = allocationStripe(buffer);
     std::unique_lock serialized(stripe.mutex);
-    stripe.grown.wait(serialized, [&] {
-        const auto entry = stripe.find(buffer);
-        return entry == stripe.growing.end() || entry->thread == std::this_thread::get_id();
-    });
-    if (AvailableWords(*buffer, function) < count) {
-        Require(buffer->callback != nullptr, function, "command buffer exhausted");
-        Require(count <= std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw, function, "command buffer allocation overflow");
-        bool grew = false;
-        {
-            const GrowScope growing(stripe, serialized, buffer);
-            grew = buffer->callback(buffer, count + buffer->reserved_dw, buffer->user_data);
-        }
-        Require(grew, function, "command buffer allocation callback failed");
-        Require(AvailableWords(*buffer, function) >= count, function, "command buffer allocation callback returned insufficient space");
-    }
+    waitForGrowth(stripe, serialized, buffer);
+    const auto* failure = reserveWords(buffer, count, function, stripe, serialized);
+    Require(failure == nullptr, function, failure);
 }
 
 std::uint32_t* Allocate(CommandBuffer* buffer, std::uint32_t count, const char* function) {
-    Require(buffer != nullptr && count != 0, function, "null command buffer or empty allocation");
-    auto& stripe = allocationStripe(buffer);
-    std::unique_lock serialized(stripe.mutex);
-    stripe.grown.wait(serialized, [&] {
-        const auto entry = stripe.find(buffer);
-        return entry == stripe.growing.end() || entry->thread == std::this_thread::get_id();
-    });
-    if (AvailableWords(*buffer, function) < count) {
-        Require(buffer->callback != nullptr, function, "command buffer exhausted");
-        Require(count <= std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw, function, "command buffer allocation overflow");
-        bool grew = false;
-        {
-            const GrowScope growing(stripe, serialized, buffer);
-            grew = buffer->callback(buffer, count + buffer->reserved_dw, buffer->user_data);
-        }
-        Require(grew, function, "command buffer allocation callback failed");
-        Require(AvailableWords(*buffer, function) >= count, function, "command buffer allocation callback returned insufficient space");
-    }
-    auto* result = buffer->cursor_up;
-    AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(result), static_cast<std::size_t>(count) * sizeof(std::uint32_t));
-    buffer->cursor_up += count;
-    return result;
+    return allocatePacket(buffer, count, function, false);
+}
+
+std::uint32_t* TryAllocate(CommandBuffer* buffer, std::uint32_t count, const char* function) {
+    return allocatePacket(buffer, count, function, true);
 }
 
 std::uint32_t* Emit(CommandBuffer* buffer, std::uint32_t opcode, std::initializer_list<std::uint32_t> payload, const char* function) {

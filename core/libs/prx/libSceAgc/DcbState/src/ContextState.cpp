@@ -2,22 +2,8 @@
 
 #include "prx/libSceAgc/Command/include/Packet.hpp"
 #include "prx/libSceAgc/Command/include/RegisterDefaults.hpp"
-#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include <cstdint>
-#include <cstddef>
 #include "SceTypes.hpp"
-#include "prx/libc/include/General.hpp"
-#include <limits>
-
-namespace {
-
-bool ReserveContextRestore(CommandBuffer* buffer) {
-    if (Agc::Command::AvailableWords(*buffer, __func__) >= 5) return true;
-    if (buffer->callback == nullptr || buffer->reserved_dw > std::numeric_limits<std::uint32_t>::max() - 5u) return false;
-    return buffer->callback(buffer, buffer->reserved_dw + 5u, buffer->user_data) && Agc::Command::AvailableWords(*buffer, __func__) >= 5;
-}
-
-}
 
 extern "C" {
 
@@ -59,16 +45,14 @@ uint32_t* APS5_VABI sceAgcDcbContextStateOp_0100(CommandBuffer* buf, uint32_t op
     };
     if (operation == 0) {
         const auto registers = Agc::Command::GetCurrentDefaultCxRegisters();
-        if (!ReserveContextRestore(buf)) return nullptr;
-        auto* packet = buf->cursor_up;
-        AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(packet), 5 * sizeof(*packet));
+        auto* packet = Agc::Command::TryAllocate(buf, 5, function);
+        if (packet == nullptr) return nullptr;
         const auto pointer = reinterpret_cast<std::uintptr_t>(registers.data());
         packet[0] = Agc::Command::Header(0x9fu, 5);
         packet[1] = static_cast<std::uint32_t>(pointer) & ~3u;
         packet[2] = static_cast<std::uint32_t>(pointer >> 32u);
         packet[3] = 0x80000000u;
         packet[4] = static_cast<std::uint32_t>(registers.size()) & 0x3fffu;
-        buf->cursor_up += 5;
         return packet;
     }
     if (operation == 2) {
