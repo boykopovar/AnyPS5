@@ -200,7 +200,7 @@ double submitUs = 0, submitMaxUs = 0;
 constexpr std::size_t WaiterSlots = 16;
 std::atomic<int> unlockedWaiters[WaiterSlots]{};
 std::atomic<int>& WaitersOf(std::uint64_t id) { return unlockedWaiters[id % WaiterSlots]; }
-std::atomic<std::uint64_t> lostTeardowns{0};
+std::atomic<std::uint64_t> skippedCompletions{0};
 // Recorders alive, by id (own mutex, taken under the GpuMutex or with nothing held): a thread that
 // released the GpuMutex around a wait learns whether its recorder still exists before touching it.
 AgcDriver::Mutex liveRecordersMutex;
@@ -1469,10 +1469,7 @@ Recorder::~Recorder() {
             std::fprintf(stderr, "[gpu] recorder teardown: %zu batches are still in flight and the device idle failed (Vulkan result %d)\n", inFlight.size(), static_cast<int>(idle));
             std::terminate();
         }
-        if (deviceLost && !std::exchange(lossReported, true)) {
-            lostTeardowns.fetch_add(1, std::memory_order_acq_rel);
-            std::fprintf(stderr, "[gpu] recorder teardown: the device is lost, %zu batches in flight are released without their completions\n", inFlight.size());
-        }
+        if (deviceLost && !std::exchange(lossReported, true)) std::fprintf(stderr, "[gpu] recorder teardown: the device is lost, %zu batches in flight are released without their completions\n", inFlight.size());
         while (!inFlight.empty() && inFlight.front()->serial <= provedThrough) finish(false, 4);
     }
     ForgetHtileMasks_nid_no_patch(id);
@@ -5404,7 +5401,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
     // teardown running under the GpuMutex (the driver's drain and failure paths reset the device
     // under it; a worker dropping its last device reference outside its lock would not).
     const auto myId = id;
-    const auto lostBefore = lostTeardowns.load(std::memory_order_acquire);
+    const auto skippedBefore = skippedCompletions.load(std::memory_order_acquire);
     const auto device = context.device;
     const auto semaphore = timeline;
     const auto waitSemaphores = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR");
@@ -5488,7 +5485,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         // Torn down meanwhile: its destructor's Sync() ran every completion, nothing is pending.
         ++holdCounters.hookUnlockedTornDown;
         Check(result, "vkWaitSemaphoresKHR recorder");
-        if (lostTeardowns.load(std::memory_order_acquire) != lostBefore) Check(VK_ERROR_DEVICE_LOST, "recorder torn down after a device loss before its completions ran");
+        if (skippedCompletions.load(std::memory_order_acquire) != skippedBefore) Check(VK_ERROR_DEVICE_LOST, "recorder completions skipped after a device loss");
         return true;
     }
     Check(result, "vkWaitSemaphoresKHR recorder");
@@ -5500,6 +5497,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         finish(true, source);
     }
     batchesLeftInFlight.fetch_add(inFlight.size(), std::memory_order_relaxed);
+    if (skippedCompletions.load(std::memory_order_acquire) != skippedBefore) Check(VK_ERROR_DEVICE_LOST, "recorder completions skipped after a device loss");
     return true;
 }
 
@@ -5631,7 +5629,10 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
     } finishingScope{*this, batch.get()};
     batch->nextFinishing = finishing;
     finishing = batch.get();
-    if (result != VK_SUCCESS) Check(result, fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder");
+    if (result != VK_SUCCESS) {
+        skipCompletions(*batch);
+        Check(result, fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder");
+    }
     if (!deviceLost) readSamples(*batch);
     if (!deviceLost) {
         try {
@@ -5684,7 +5685,7 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
             }
         }
     }
-    if (lost) runDiscards(*batch);
+    if (lost) skipCompletions(*batch);
     if (!batch->completions.empty()) KernelWakeSleepers_nid_no_patch();
     if (profile) holdCounters.completions += batch->completions.size();
     const auto keptStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -5749,6 +5750,11 @@ void Recorder::runDiscards(Batch& batch) noexcept {
         }
     }
     batch.discards.clear();
+}
+
+void Recorder::skipCompletions(Batch& batch) noexcept {
+    if (!batch.completions.empty()) skippedCompletions.fetch_add(1, std::memory_order_acq_rel);
+    runDiscards(batch);
 }
 
 void Recorder::park(std::unique_ptr<Batch> batch) noexcept {
