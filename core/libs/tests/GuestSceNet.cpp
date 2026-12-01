@@ -3140,10 +3140,12 @@ static void CheckConnectPortZero() {
         std::array<std::uint8_t, 28> peer{};
         for (const int type : {1, 2}) {
             const int unconnected = sceNetSocket("port-zero", family, type, type == 1 ? 6 : 17);
-            Require(unconnected >= 0 && Failed(sceNetConnect(unconnected, portZero.data(), addressSize), 49));
+            Require(unconnected >= 0);
+            const bool refused = Failed(sceNetConnect(unconnected, portZero.data(), addressSize), 49);
             size = peer.size();
-            Require(Failed(sceNetGetpeername(unconnected, peer.data(), &size), 57));
+            const bool stayedUnconnected = Failed(sceNetGetpeername(unconnected, peer.data(), &size), 57);
             Require(sceNetSocketClose(unconnected) == 0);
+            Require(refused && stayedUnconnected);
         }
         const int udp = sceNetSocket("port-zero-udp", family, 2, 17);
         Require(udp >= 0 && sceNetConnect(udp, datagram.data(), addressSize) == 0);
@@ -3157,6 +3159,28 @@ static void CheckConnectPortZero() {
         Require(sceNetGetpeername(tcp, peer.data(), &size) == 0 && size == addressSize);
         for (const int descriptor : {tcp, udp, receiver, listener}) Require(sceNetSocketClose(descriptor) == 0);
     }
+#ifdef _WIN32
+    std::array<std::uint8_t, 16> closedAddress{16, 2, 0, 0, 127, 0, 0, 1};
+    const int closed = sceNetSocket("port-zero-closed", 2, 1, 6);
+    Require(closed >= 0 && sceNetBind_nid_postfix(closed, closedAddress.data(), closedAddress.size()) == 0);
+    std::uint32_t size = closedAddress.size();
+    Require(sceNetGetsockname(closed, closedAddress.data(), &size) == 0);
+    const int refused = sceNetSocket("port-zero-refused", 2, 1, 6);
+    const int on = 1;
+    Require(refused >= 0 && sceNetSetsockopt(refused, 0xffff, 0x1200, &on, sizeof(on)) == 0);
+    Require(Failed(sceNetConnect(refused, closedAddress.data(), closedAddress.size()), 36));
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    int result = 0;
+    do {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        result = sceNetConnect(refused, closedAddress.data(), closedAddress.size());
+    } while (Failed(result, 37) && std::chrono::steady_clock::now() < limit);
+    const bool refusalSeen = Failed(result, 61);
+    std::array<std::uint8_t, 16> portZero{16, 2, 0, 0, 127, 0, 0, 1};
+    const bool refusalFirst = Failed(sceNetConnect(refused, portZero.data(), portZero.size()), 61);
+    for (const int descriptor : {refused, closed}) Require(sceNetSocketClose(descriptor) == 0);
+    Require(refusalSeen && refusalFirst);
+#endif
 }
 
 static void CheckDatagramDisconnect() {
