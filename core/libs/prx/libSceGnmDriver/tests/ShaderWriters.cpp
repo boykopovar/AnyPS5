@@ -121,7 +121,47 @@ void TestLs() {
     Require(sceGnmSetLsShader(words.data(), 0x100, Regs, 0x40) == 0 && words[9] == (Regs[2] | 0x40), "the local shader modifier was not merged");
 }
 
+bool Refused(std::uint32_t esgs, std::uint32_t gsvs) {
+    try {
+        sceGnmSetGsRingSizes(esgs, gsvs);
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void TestGsRingSizes() {
+    Require(sceGnmSetGsRingSizes(0x400000, 0x800000) == 0, "the 4 MB and 8 MB GS rings were refused");
+    Require(sceGnmSetGsRingSizes(0x600000, 0x500000) == 0, "the 6 MB and 5 MB GS rings were refused");
+    Require(Refused(0x300000, 0x400000), "a 3 MB ES-GS ring was accepted");
+    Require(Refused(0x400000, 0x900000), "a 9 MB GS-VS ring was accepted");
+    Require(Refused(0x480000, 0x400000), "an ES-GS ring that is not 1 MB aligned was accepted");
+    Require(Refused(0x400000, 0x7fffff), "a GS-VS ring that is not 1 MB aligned was accepted");
+    Require(Refused(0, 0), "empty GS rings were accepted");
+}
+
 }  // namespace
+
+void TestUnmapped() {
+    auto* const unwritable = reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10});
+    const auto* const unreadable = reinterpret_cast<const std::uint32_t*>(std::uintptr_t{0x10});
+    auto words = Fresh();
+    Require(sceGnmSetPsShader(words.data(), 0x100, unreadable) == -1 && words[0] == Untouched, "an unreadable pixel shader register block was accepted");
+    Require(sceGnmSetVsShader(words.data(), 0x100, unreadable, 0) == -1 && words[0] == Untouched, "an unreadable vertex shader register block was accepted");
+    Require(sceGnmSetCsShader(words.data(), 0x100, unreadable) == -1 && words[0] == Untouched, "an unreadable compute shader register block was accepted");
+    Require(sceGnmSetEsShader(words.data(), 0x100, unreadable, 0) == -1 && words[0] == Untouched, "an unreadable export shader register block was accepted");
+    Require(sceGnmSetGsShader(words.data(), 0x100, unreadable) == -1 && words[0] == Untouched, "an unreadable geometry shader register block was accepted");
+    Require(sceGnmSetHsShader(words.data(), 0x100, unreadable, 0) == -1 && words[0] == Untouched, "an unreadable hull shader register block was accepted");
+    Require(sceGnmSetLsShader(words.data(), 0x100, unreadable, 0) == -1 && words[0] == Untouched, "an unreadable local shader register block was accepted");
+    Require(sceGnmSetPsShader(unwritable, 0x100, Regs) == -1, "an unwritable pixel shader buffer was accepted");
+    Require(sceGnmSetPsShader(unwritable, 0x100, nullptr) == -1, "an unwritable null-register pixel shader buffer was accepted");
+    Require(sceGnmSetVsShader(unwritable, 0x100, Regs, 0) == -1, "an unwritable vertex shader buffer was accepted");
+    Require(sceGnmSetCsShader(unwritable, 0x100, Regs) == -1, "an unwritable compute shader buffer was accepted");
+    Require(sceGnmSetEsShader(unwritable, 0x100, Regs, 0) == -1, "an unwritable export shader buffer was accepted");
+    Require(sceGnmSetGsShader(unwritable, 0x100, Regs) == -1, "an unwritable geometry shader buffer was accepted");
+    Require(sceGnmSetHsShader(unwritable, 0x100, Regs, 0) == -1, "an unwritable hull shader buffer was accepted");
+    Require(sceGnmSetLsShader(unwritable, 0x100, Regs, 0) == -1, "an unwritable local shader buffer was accepted");
+}
 
 int main() {
     try {
@@ -132,6 +172,8 @@ int main() {
         TestGs();
         TestHs();
         TestLs();
+        TestGsRingSizes();
+        TestUnmapped();
         std::puts("gnm shader writer tests passed");
         return 0;
     } catch (const std::exception& error) {
