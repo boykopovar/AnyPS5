@@ -319,9 +319,9 @@ int SettledRewatchSweep(const Context& context, void* pair, std::optional<std::s
 int main(int argc, char** argv) {
     try {
         const std::string part = argc > 1 ? argv[1] : "retire";
+        if (part == "partial") return PartialRewatchSweep();
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        if (part == "partial") return PartialRewatchSweep();
 #ifdef APS5_AGC_ALLOCATION_COUNT
         if (part == "rewatch_first") return FirstPollRewatchSweep();
 #endif
