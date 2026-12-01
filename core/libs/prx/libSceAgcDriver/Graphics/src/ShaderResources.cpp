@@ -5494,6 +5494,16 @@ bool chargeShaderKey(ChurnCounts& profile, const ResourceCache::Key& key, std::s
             }
             at += words;
         }
+        if (at >= end) {
+            ++profile.layout;
+            return true;
+        }
+        const auto extentCount = static_cast<std::size_t>(key[at]);
+        if (extentCount >= end - at || diff <= at + extentCount) {
+            ++profile.layout;
+            return true;
+        }
+        at += 1u + extentCount;
     }
     return false;
 }
