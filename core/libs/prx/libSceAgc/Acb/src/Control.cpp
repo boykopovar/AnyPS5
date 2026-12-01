@@ -9,6 +9,7 @@
 #include "prx/libSceAgc/Command/include/Memory.hpp"
 #include "prx/libSceAgc/Command/include/Packet.hpp"
 #include "prx/libSceAgc/DcbState/include/Marker.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Resource/include/Registration.hpp"
 #include <array>
@@ -28,17 +29,10 @@ constexpr std::uint32_t MaxWorkloadId = 63;
 constexpr std::uint32_t MaxActiveCount = 63;
 
 bool ReserveReset(CommandBuffer* buffer, std::uint32_t words, bool checkCallback) {
-    const auto available = [&] {
-        const auto up = reinterpret_cast<std::uintptr_t>(buffer->cursor_up);
-        const auto down = reinterpret_cast<std::uintptr_t>(buffer->cursor_down);
-        Agc::Command::Require(((up | down) & 3u) == 0 && up <= down, __func__, "invalid command buffer cursors");
-        const auto count = (down - up) / sizeof(std::uint32_t);
-        return count >= buffer->reserved_dw ? count - buffer->reserved_dw : 0;
-    };
-    if (available() >= words) return true;
+    if (Agc::Command::AvailableWords(*buffer, __func__) >= words) return true;
     if (buffer->callback == nullptr || words > std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw) return false;
     const auto grown = buffer->callback(buffer, words + buffer->reserved_dw, buffer->user_data);
-    return (!checkCallback || grown) && available() >= words;
+    return (!checkCallback || grown) && Agc::Command::AvailableWords(*buffer, __func__) >= words;
 }
 
 std::uint32_t* NewWorkloadPacket(CommandBuffer* buf, std::uint32_t words, const char* function) {
@@ -86,6 +80,7 @@ std::uint32_t* APS5_VABI sceAgcAcbResetQueue(CommandBuffer* buf, std::uint32_t f
     if ((flags & 0x80u) != 0) {
         if (!ReserveReset(buf, 2, true)) return nullptr;
         auto* event = buf->cursor_up;
+        AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(event), 2 * sizeof(*event));
         buf->cursor_up += 2;
         event[0] = Agc::Command::Header(0x46u, 2);
         event[1] = 0x407u;
@@ -95,12 +90,15 @@ std::uint32_t* APS5_VABI sceAgcAcbResetQueue(CommandBuffer* buf, std::uint32_t f
         if (commands.empty()) return nullptr;
         if (!ReserveReset(buf, static_cast<std::uint32_t>(commands.size()), true)) return nullptr;
         auto* restore = buf->cursor_up;
+        AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(restore), commands.size_bytes());
         buf->cursor_up += commands.size();
         std::memcpy(restore, commands.data(), commands.size() * sizeof(std::uint32_t));
     }
     if ((flags & 0x140u) != 0) {
         const auto cache = (flags & 0x100u) != 0 ? 0xc3a1u : 0xc1u;
-        if (sceAgcAcbAcquireMem(buf, cache, nullptr, 0, 0) == nullptr) return nullptr;
+        const auto words = static_cast<std::uint32_t>(sceAgcAcbAcquireMemGetSize() / sizeof(std::uint32_t));
+        if (!ReserveReset(buf, words, true)) return nullptr;
+        sceAgcAcbAcquireMem(buf, cache, nullptr, 0, 0);
     }
     const auto suffixWords = sceAgcDriverUserDataGetPacketSize(0);
     if (!ReserveReset(buf, suffixWords, false)) return nullptr;
