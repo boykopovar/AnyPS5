@@ -20,6 +20,8 @@ namespace {
 constexpr std::size_t Icu68ResourceBundleSize = 200;
 constexpr std::size_t Icu68ResourceDataEntryOffset = 8;
 constexpr std::size_t Icu68ResourceOffset = 172;
+constexpr std::size_t Icu68CppHasNextResourceOffset = 8;
+constexpr std::size_t Icu68HasNextIndexOffset = 192;
 constexpr std::uint32_t IntegerType = 7;
 constexpr std::uint32_t TypeShift = 28;
 constexpr std::uint32_t ValueMask = 0x0fffffff;
@@ -42,6 +44,24 @@ void CopyOut(void* destination, const void* source, std::size_t bytes, int saved
 }
 
 extern "C" {
+
+std::int8_t APS5_VABI _ZNK6icu_6814ResourceBundle7hasNextEv_nid_postfix(const void* object) {
+    if (!object) APS5_INVALID_ARG_EX;
+    const int savedErrno = errno;
+    const auto objectAddress = reinterpret_cast<std::uintptr_t>(object);
+    if (objectAddress > UINTPTR_MAX - Icu68CppHasNextResourceOffset) NotImplemented_nid_no_patch(__func__);
+    const UResourceBundle* resource = nullptr;
+    CopyIn(&resource, reinterpret_cast<const void*>(objectAddress + Icu68CppHasNextResourceOffset),
+           sizeof(resource), savedErrno, __func__);
+    if (!resource) return 0;
+    const auto resourceAddress = reinterpret_cast<std::uintptr_t>(resource);
+    if (resourceAddress > UINTPTR_MAX - Icu68HasNextIndexOffset) NotImplemented_nid_no_patch(__func__);
+    std::int32_t iteration[2]{};
+    CopyIn(iteration, reinterpret_cast<const void*>(resourceAddress + Icu68HasNextIndexOffset),
+           sizeof(iteration), savedErrno, __func__);
+    if (iteration[1] == INT32_MIN) NotImplemented_nid_no_patch(__func__);
+    return static_cast<std::int64_t>(iteration[0]) < static_cast<std::int64_t>(iteration[1]) - 1;
+}
 
 void APS5_VABI ures_close(UResourceBundle* resB) {
     if (!resB) {

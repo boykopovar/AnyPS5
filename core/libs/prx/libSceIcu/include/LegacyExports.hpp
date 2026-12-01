@@ -1759,7 +1759,6 @@ int APS5_VABI sceIcuLegacyUnknown_nTjK8xIr_plus_sI_nid_no_patch();
 int APS5_VABI _ZN6icu_6813UnicodeString11padTrailingEiDs_nid_postfix();
 int APS5_VABI _ZN6icu_6816ICULocaleService16registerInstanceEPNS_7UObjectERKNS_6LocaleER10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_6813LocaleBuilderC1Ev_nid_postfix();
-int APS5_VABI _ZNK6icu_6814ResourceBundle7hasNextEv_nid_postfix();
 int APS5_VABI _ZN6icu_6822BytesDictionaryMatcherD2Ev_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeStringC2ERKS0__nid_postfix();
 int APS5_VABI _ZN6icu_686Locale12initBaseNameER10UErrorCode_nid_postfix();
