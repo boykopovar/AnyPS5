@@ -82,7 +82,6 @@ int APS5_VABI _ZNK6icu_6822RuleBasedBreakIterator8getRulesEv_nid_postfix();
 int APS5_VABI _ZN6icu_689LocaleKeyD2Ev_nid_postfix();
 std::int32_t APS5_VABI ustr_hashCharsN_nid_postfix(const char* s, std::int32_t length);
 int APS5_VABI _ZNK6icu_686UStack17getDynamicClassIDEv_nid_postfix();
-int APS5_VABI _ZN6icu_6814ResourceBundle13resetIteratorEv_nid_postfix();
 int APS5_VABI _ZN6icu_6817CanonicalIterator7extractEPNS_9HashtableEiPKDsiiR10UErrorCode_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_0_plus_EP910KiRY_nid_no_patch();
 int APS5_VABI _ZNK6icu_6810StringPair7isBogusEv_nid_postfix();
