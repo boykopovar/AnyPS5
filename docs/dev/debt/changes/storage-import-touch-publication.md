@@ -1,0 +1,9 @@
+# libSceAgcDriver
+
+## change [Native D32S8 guest publication]
+
+- [Native D32S8 guest publication](../../../core/libs/prx/libSceAgcDriver/Graphics/src/DepthSurface.cpp) cannot resolve an undecided byte on a CPU-stored page when host bytes differ and no driver store covers it. Reuse takes guest bytes, CPU/DMA/texture/buffer reads and writable buffers keep the host's byte (same-value store lost) and throw before commit when they apply a guest byte the target cannot import again. An import-window same-value store is lost. During commit a late store into a host-changed byte is overwritten; the rest are kept and the read throws. HTILE is expanded; stencil uses depth XOR. A D32 owner without stencil publishes depth and HTILE the same way, expanded for depth. Reuse taking a guest byte, a new depth target or a guest write retires the owner. Host-byte planes rebase; a guest byte or unmapped hole throws at next use. D16/HTILE D32 owners, unproven clears, other colour aliases, colour acquisition, pending storage units and in-completion publication throw.
+
+## change [Guest writes over native multisample depth owners]
+
+- [Guest writes over native multisample depth owners](../../../core/libs/prx/libSceAgcDriver/Graphics/src/DepthSurface.cpp) retire them. A shader buffer the shader may store to publishes a host-written owner under it as strictly as a read (an undecided byte keeps the host's byte) and retires it (`DepthReadCause::Write`). An owner with no host write or clear since its publication, whose planes the guest wrote since, is retired when it is next bound as an attachment, unless its import took a value from a colour target over its planes. Either way the next use imports the planes from guest memory; sampling such an owner as a texture still throws. Whether the console keeps the samples resident across these writes is unmeasured.
