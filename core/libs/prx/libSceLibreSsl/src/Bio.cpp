@@ -394,6 +394,7 @@ int RunSslIo(Bio* bio, const void* buffer, bool handleAccept, TOperation operati
     const auto state = ReadSslData(bio, guestBio, caller);
     LibreSslSsl guestSsl{};
     auto* const ssl = ReadAttachedSsl(state.value, guestSsl, caller);
+    if (!ssl) throw std::invalid_argument("SSL BIO: null SSL");
     guestBio.flags &= ~RetryFlags;
     WriteGuestField(bio, offsetof(Bio, flags), guestBio.flags, caller);
     return applySslRetryFlags(bio, state.value, ssl, operation(ssl), handleAccept, caller);

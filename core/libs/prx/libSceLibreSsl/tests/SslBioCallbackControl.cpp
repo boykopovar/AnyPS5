@@ -128,11 +128,11 @@ std::int64_t Control(Bio* bio, int command, BioInfoCallback callback) {
 }
 
 template <class TFunction>
-bool ThrowsInvalidArgument(TFunction function) {
+bool ThrowsInvalidArgument(TFunction function, const char* expectedMessage = nullptr) {
     try {
         function();
-    } catch (const std::invalid_argument&) {
-        return true;
+    } catch (const std::invalid_argument& error) {
+        return !expectedMessage || std::strstr(error.what(), expectedMessage) != nullptr;
     }
     return false;
 }
@@ -217,11 +217,49 @@ void TestReadBioCallback(Bio* sslBio, LibreSslSsl* ssl, Bio* forward) {
 }
 
 void TestUnattached() {
-    Bio* bio = BIO_new_nid_postfix(BIO_f_ssl_nid_postfix());
+    constexpr std::uint64_t UninitializedBio = 0x20fff078;
+    const BioMethod* method = BIO_f_ssl_nid_postfix();
+    Bio* bio = BIO_new_nid_postfix(method);
     Require(bio != nullptr, "SSL BIO");
-    Require(ThrowsInvalidArgument([&] { Control(bio, SetCallback, FirstInfo); }), "setting the info callback on an unattached SSL BIO throws");
-    Require(ThrowsInvalidArgument([&] { Control(bio, GetCallback, FirstInfo); }), "forwarding from an unattached SSL BIO throws");
-    Require(ThrowsInvalidArgument([&] { Control(bio, 99, nullptr); }), "any other command on an unattached SSL BIO throws");
+    ERR_clear_error_nid_postfix();
+    Require(ThrowsInvalidArgument([&] { Control(bio, SetCallback, FirstInfo); }, "SSL BIO callback control: null SSL"),
+        "setting the info callback on an unattached SSL BIO throws");
+    Require(ThrowsInvalidArgument([&] { Control(bio, GetCallback, FirstInfo); }, "SSL BIO callback control: null SSL"),
+        "forwarding from an unattached SSL BIO throws");
+    Require(ThrowsInvalidArgument([&] { Control(bio, 99, nullptr); }, "SSL BIO callback control: null SSL"),
+        "any other command on an unattached SSL BIO throws");
+    Require(BIO_ctrl_nid_postfix(bio, 10, 0, nullptr) == 0 && BIO_ctrl_nid_postfix(bio, 13, 0, nullptr) == 0 &&
+        BIO_ctrl_nid_postfix(bio, 11, 0, nullptr) == 0 && BIO_ctrl_nid_postfix(bio, 101, 0, nullptr) == 0,
+        "unattached pending, write-pending, flush and state-machine controls return 0");
+    Require(ERR_get_error_nid_postfix() == 0, "unattached controls queue no error");
+    Require(BIO_write_nid_postfix(bio, "abc", 3) == -2 && bio->bytesWritten == 0,
+        "BIO_write on an unattached SSL BIO returns -2");
+    Require(ERR_get_error_nid_postfix() == UninitializedBio && ERR_get_error_nid_postfix() == 0,
+        "BIO_write on an unattached SSL BIO queues BIO_R_UNINITIALIZED");
+    Require(BIO_puts_nid_postfix(bio, "abc") == -2 && bio->bytesWritten == 0,
+        "BIO_puts on an unattached SSL BIO returns -2");
+    Require(ERR_get_error_nid_postfix() == UninitializedBio && ERR_get_error_nid_postfix() == 0,
+        "BIO_puts on an unattached SSL BIO queues BIO_R_UNINITIALIZED");
+    Require(method->puts(bio, "abc") == -2 && bio->bytesWritten == 0,
+        "direct SSL puts on an unattached SSL BIO returns -2");
+    Require(ERR_get_error_nid_postfix() == UninitializedBio && ERR_get_error_nid_postfix() == 0,
+        "direct SSL puts on an unattached SSL BIO queues BIO_R_UNINITIALIZED");
+    Require(method->read(bio, nullptr, 1) == 0 && method->write(bio, nullptr, 1) == 0,
+        "direct SSL read and write with null buffer on an unattached SSL BIO return 0");
+    char output[4]{};
+    bio->flags = 0xf;
+    bio->retryReason = 3;
+    Require(ThrowsInvalidArgument([&] { method->read(bio, output, sizeof(output)); }, "SSL BIO: null SSL"),
+        "direct SSL read on an unattached SSL BIO throws before invoking SSL_read");
+    Require(bio->flags == 0xf && bio->retryReason == 3,
+        "direct SSL read on an unattached SSL BIO preserves retry state on throw");
+    Require(ThrowsInvalidArgument([&] { method->write(bio, "abc", 3); }, "SSL BIO: null SSL"),
+        "direct SSL write on an unattached SSL BIO throws before invoking SSL_write");
+    Require(bio->flags == 0xf && bio->retryReason == 3,
+        "direct SSL write on an unattached SSL BIO preserves retry state on throw");
+    Require(ERR_get_error_nid_postfix() == 0, "direct SSL read and write throws queue no error");
+    bio->flags = 0;
+    bio->retryReason = 0;
     Require(BIO_free_nid_postfix(bio) == 1, "free unattached SSL BIO");
 }
 
