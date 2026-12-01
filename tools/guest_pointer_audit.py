@@ -222,18 +222,26 @@ def _strip_leading_casts(argument):
 
 
 def _addressed_access(argument, name, index, kind):
-    prefix = _strip_leading_casts(argument[:index + 1])
-    if not prefix.startswith("&"):
-        return False
     word = re.escape(name)
     operand = rf"(?:{word}|(?:reinterpret|static|const)_cast\s*{CAST_TYPE}\s*\(\s*{word}\s*\)|\(\s*[\w\s:*<>]+\)\s*{word})"
-    prefix = prefix[1:].lstrip()
     endings = {
         "member": rf"\(*\s*{operand}\s*\)*\s*->",
         "index": rf"\(*\s*{operand}\s*\)*\s*\[",
         "dereference": rf"\(*\s*\*\s*{operand}",
     }
-    return re.fullmatch(endings.get(kind, r"(?!)") + r"\s*", prefix) is not None
+    before = argument[:index + 1]
+    starts = [0]
+    starts.extend(position + 1 for position, character in enumerate(before)
+                  if character == "?" or (character == ":" and
+                                            (position == 0 or before[position - 1] != ":") and
+                                            (position + 1 == len(before) or before[position + 1] != ":")))
+    for start in reversed(starts):
+        prefix = _strip_leading_casts(before[start:])
+        if not prefix.startswith("&"):
+            continue
+        if re.fullmatch(endings.get(kind, r"(?!)") + r"\s*", prefix[1:].lstrip()) is not None:
+            return True
+    return False
 
 
 def _whole_member_operand(call, position, argument, name):

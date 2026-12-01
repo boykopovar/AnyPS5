@@ -145,6 +145,13 @@ class AccessTests(unittest.TestCase):
         )
         self.assertEqual(findings(source), [])
 
+    def test_addressed_members_in_conditional_branches_are_not_reported(self):
+        source = (
+            "int APS5_VABI sceExampleBranches(Info* out, bool flag) { const int v = 1;\n"
+            "  return GuestCopyOut_nid_no_patch(flag ? &out->a : &out->b, &v, sizeof(v)); }\n"
+        )
+        self.assertEqual(findings(source), [])
+
     def test_a_dereference_used_to_compute_a_safe_wrapper_argument_is_reported(self):
         source = (
             "int APS5_VABI sceExampleWrite(int** table) { const int v = 1; return WriteGuest(*table, v); }\n"
@@ -155,6 +162,8 @@ class AccessTests(unittest.TestCase):
             "int APS5_VABI sceExampleMemberValue(Info* info) { int local = 0; return WriteGuest(&local, info->size + 1); }\n"
             "int APS5_VABI sceExampleDirectMemberValue(Info* info) { int local = 0; return WriteGuest(&local, info->size); }\n"
             "int APS5_VABI sceExampleStringLength(const char* path) { std::size_t local = 0; return WriteGuest(&local, std::strlen(path)); }\n"
+            "int APS5_VABI sceExampleConditionalMember(Info* info) { const int v = 1; return GuestCopyOut_nid_no_patch(info->flag ? &info->a : &info->b, &v, sizeof(v)); }\n"
+            "int APS5_VABI sceExampleConditionalIndex(int** table, bool flag) { const int v = 1; return GuestCopyOut_nid_no_patch(flag ? &table[table[0][0]] : &table[1], &v, sizeof(v)); }\n"
         )
         self.assertEqual(findings(source), [
             ("sceExampleWrite", "table", ["dereference"]),
@@ -165,6 +174,8 @@ class AccessTests(unittest.TestCase):
             ("sceExampleMemberValue", "info", ["member"]),
             ("sceExampleDirectMemberValue", "info", ["member"]),
             ("sceExampleStringLength", "path", ["library call"]),
+            ("sceExampleConditionalMember", "info", ["member"]),
+            ("sceExampleConditionalIndex", "table", ["index"]),
         ])
 
     def test_qualified_members_named_like_the_parameter_are_not_reported(self):
