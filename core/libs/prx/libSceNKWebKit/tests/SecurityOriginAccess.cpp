@@ -14,6 +14,10 @@
 #include <string>
 #include <string_view>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 using NKWebKit::WebCoreAbi::SecurityOrigin;
 using NKWebKit::WebCoreAbi::SecurityOriginData;
 using NKWebKit::WebCoreAbi::SecurityOriginTuple;
@@ -368,6 +372,25 @@ static void TestCanDisplay() {
     Require(CanDisplay(lowerFile, sameVolumeFile));
     Require(!CanDisplay(lowerFile, missingFile));
     std::error_code removeError;
+#ifndef _WIN32
+    struct stat rootStatus {};
+    struct stat shmStatus {};
+    if (::stat(hostRoot.c_str(), &rootStatus) == 0 && ::stat("/dev/shm", &shmStatus) == 0 && shmStatus.st_dev != rootStatus.st_dev) {
+        const auto otherRoot = std::filesystem::path("/dev/shm") / root.filename();
+        Require(std::filesystem::create_directory(otherRoot));
+        std::ofstream(otherRoot / "c").put('c');
+        std::ofstream(otherRoot / "d").put('d');
+        const auto hostOtherRoot = otherRoot.string();
+        AddPathAlias_nid_no_patch("/nkwebkit-shm-display", hostOtherRoot.c_str());
+        auto otherVolumeFile = MakeURL("file", "", "", "/nkwebkit-shm-display/c");
+        auto otherFile = Create("file", "", "", "/nkwebkit-shm-display/d");
+        Require(CanDisplay(otherFile, otherVolumeFile));
+        Require(!CanDisplay(otherFile, sameVolumeFile));
+        Require(!CanDisplay(lowerFile, otherVolumeFile));
+        Require(!CanDisplay(upperFile, otherVolumeFile));
+        std::filesystem::remove_all(otherRoot, removeError);
+    }
+#endif
     std::filesystem::remove_all(root, removeError);
 
     RegisterLocal("feed");
