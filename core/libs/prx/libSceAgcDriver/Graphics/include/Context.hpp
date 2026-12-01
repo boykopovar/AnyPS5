@@ -54,6 +54,51 @@ private:
     mutable PrimedSharedMutex mutex;
 };
 
+struct OverBudgetReclaimScope {
+    struct State {
+        bool active = false;
+        bool exhausted = false;
+        bool skipped = false;
+        VkPhysicalDevice physical = VK_NULL_HANDLE;
+        std::uint32_t heap = 0;
+        VkDeviceSize budget = 0;
+        VkDeviceSize usage = 0;
+        std::uint64_t generation = 0;
+    };
+
+    static std::atomic<std::uint64_t>& Generation() noexcept {
+        static std::atomic<std::uint64_t> value{0};
+        return value;
+    }
+
+    static State& Current() noexcept {
+        static thread_local State state;
+        return state;
+    }
+
+    static void Invalidate() noexcept {
+        Generation().fetch_add(1, std::memory_order_release);
+        Current().exhausted = false;
+    }
+
+    static void MarkSkipped() noexcept {
+        auto& state = Current();
+        if (state.active) state.skipped = true;
+    }
+
+    State previous;
+
+    OverBudgetReclaimScope() noexcept : previous(Current()) {
+        auto& state = Current();
+        state = {};
+        state.active = true;
+    }
+
+    ~OverBudgetReclaimScope() noexcept {
+        Current() = previous;
+    }
+};
+
 inline void Require(bool condition, const std::string& reason) {
     if (!condition) throw std::runtime_error("AGC graphics: " + reason);
 }
@@ -454,24 +499,41 @@ struct Context {
     std::uint32_t DeviceMemoryType(std::uint32_t mask, VkDeviceSize bytes, const char* what) const {
         const auto type = MemoryType(mask, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         const auto heap = memory.memoryTypes[type].heapIndex;
+        static std::atomic<std::uint64_t> placements{0}, placedBytes{0};
+        const auto recordHostPlacement = [&](std::uint32_t hostType, VkDeviceSize heapUsage, VkDeviceSize heapBudget) {
+            const auto count = placements.fetch_add(1) + 1;
+            const auto total = placedBytes.fetch_add(bytes) + bytes;
+            if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s: device-local heap %u uses %llu of its %llu MiB budget, %llu bytes placed in host memory type %u; %llu such allocations, %llu MiB\n", what, heap, static_cast<unsigned long long>(heapUsage >> 20u), static_cast<unsigned long long>(heapBudget >> 20u), static_cast<unsigned long long>(bytes), hostType, static_cast<unsigned long long>(count), static_cast<unsigned long long>(total >> 20u));
+            return hostType;
+        };
+        auto& scope = OverBudgetReclaimScope::Current();
+        const auto generation = OverBudgetReclaimScope::Generation().load(std::memory_order_acquire);
+        if (scope.active && scope.exhausted && scope.physical == physical && scope.heap == heap && scope.generation == generation && !HeapReport{scope.budget, scope.usage}.Fits(bytes)) {
+            if (const auto host = HostMemoryType(mask)) return recordHostPlacement(*host, scope.usage, scope.budget);
+        }
         const auto report = ReportedHeap(heap);
         if (report.Fits(bytes)) return type;
         const auto host = HostMemoryType(mask);
         if (!host) return type;
         if (cacheReclaim != nullptr) {
+            const auto generationBefore = OverBudgetReclaimScope::Generation().load(std::memory_order_acquire);
+            scope.skipped = false;
             const auto wanted = bytes + (report.usage > report.budget ? report.usage - report.budget : 0u);
             const auto released = cacheReclaim(wanted, true);
             if (released >= wanted) return type;
             if (released != 0) {
                 const auto after = ReportedHeap(heap);
                 if (after.Fits(bytes)) return type;
+            } else if (scope.active && !scope.skipped && OverBudgetReclaimScope::Generation().load(std::memory_order_acquire) == generationBefore) {
+                scope.physical = physical;
+                scope.heap = heap;
+                scope.budget = report.budget;
+                scope.usage = report.usage;
+                scope.generation = generationBefore;
+                scope.exhausted = true;
             }
         }
-        static std::atomic<std::uint64_t> placements{0}, placedBytes{0};
-        const auto count = placements.fetch_add(1) + 1;
-        const auto total = placedBytes.fetch_add(bytes) + bytes;
-        if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s: device-local heap %u uses %llu of its %llu MiB budget, %llu bytes placed in host memory type %u; %llu such allocations, %llu MiB\n", what, heap, static_cast<unsigned long long>(report.usage >> 20u), static_cast<unsigned long long>(report.budget >> 20u), static_cast<unsigned long long>(bytes), *host, static_cast<unsigned long long>(count), static_cast<unsigned long long>(total >> 20u));
-        return *host;
+        return recordHostPlacement(*host, report.usage, report.budget);
     }
 
     bool DeviceLocalHeadroom(std::uint32_t type, VkDeviceSize bytes) const {
