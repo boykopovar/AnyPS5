@@ -71,6 +71,27 @@ void Button(std::uint32_t button, bool pressed) {
     MousePublishInput_nid_no_patch(event);
 }
 
+void Scroll(std::int32_t wheel, std::int32_t tilt) {
+    MouseInputEvent event{};
+    event.wheel = wheel;
+    event.tilt = tilt;
+    MousePublishInput_nid_no_patch(event);
+}
+
+void CheckCoalescedScroll(ReadAbsoluteFn readAbsolute) {
+    AbsoluteRecord record{};
+    Scroll(INT32_MAX, INT32_MIN);
+    Scroll(1, -1);
+    Require(readAbsolute(MOUSE_HANDLE, &record, 1) == 1, "scroll events did not share a record");
+    Require(record.wheel == INT32_MAX && record.tilt == INT32_MIN, "merged scroll deltas overflowed");
+
+    Scroll(INT32_MAX, INT32_MIN);
+    Scroll(10, -10);
+    Scroll(-11, 11);
+    Require(readAbsolute(MOUSE_HANDLE, &record, 1) == 1, "cancelling scroll events did not share a record");
+    Require(record.wheel == INT32_MAX - 1 && record.tilt == INT32_MIN + 1, "scroll deltas were clamped before they could cancel");
+}
+
 struct GuardedPages {
     std::uint8_t* base = nullptr;
     std::size_t pageSize = 0;
@@ -244,6 +265,7 @@ int main() {
     wheel.tilt = -1;
     MousePublishInput_nid_no_patch(wheel);
     Require(readAbsolute(MOUSE_HANDLE, records, 1) == 1 && records[0].wheel == 2 && records[0].tilt == -1, "the wheel and tilt were not copied");
+    CheckCoalescedScroll(readAbsolute);
     Require(sceMouseResetAbsolutePosition(MOUSE_HANDLE, 100, 100) == MOUSE_OK, "the reset before the merge checks failed");
     Motion(1, 0);
     Motion(2, 0);

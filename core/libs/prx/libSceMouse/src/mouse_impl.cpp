@@ -396,8 +396,8 @@ int ReadAbsolutePosition(std::int32_t handle, MouseAbsoluteData* data, std::int3
     }
     std::array<MouseAbsoluteData, MOUSE_MAX_DATA_NUM> records{};
     int written = 0;
-    std::int32_t wheel = 0;
-    std::int32_t tilt = 0;
+    std::int64_t wheel = 0;
+    std::int64_t tilt = 0;
     for (int i = first; i < pending; ++i) {
         const AbsoluteSample& sample = samples[i];
         if (!sample.connected) continue;
@@ -411,8 +411,8 @@ int ReadAbsolutePosition(std::int32_t handle, MouseAbsoluteData* data, std::int3
         record.buttons = sample.buttons;
         record.x = static_cast<std::uint16_t>(cursor.x);
         record.y = static_cast<std::uint16_t>(cursor.y);
-        record.wheel = wheel;
-        record.tilt = tilt;
+        record.wheel = static_cast<std::int32_t>(std::clamp<std::int64_t>(wheel, INT32_MIN, INT32_MAX));
+        record.tilt = static_cast<std::int32_t>(std::clamp<std::int64_t>(tilt, INT32_MIN, INT32_MAX));
         wheel = 0;
         tilt = 0;
     }
