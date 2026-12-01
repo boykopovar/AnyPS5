@@ -487,13 +487,55 @@ void CheckStreamHeaderValidation(const std::vector<std::uint8_t>& rgbPng, const 
     const std::vector<std::uint8_t> truncatedPalette(palette.begin(), palette.begin() + 45);
     Require(parseWith(2, truncatedPalette, 7, info, source) == invalidData);
 
+    const std::vector<std::uint8_t> truncatedTrns(palette.begin(), palette.begin() + 68);
+    Require(parseWith(2, truncatedTrns, 7, info, source) == invalidData);
+
     const std::vector<std::uint8_t> shortSignature = {0x89, 0x50, 0x4E, 0x47};
     Require(parseWith(2, shortSignature, 7, info, source) == invalidData);
 
     std::vector<std::uint8_t> badTrnsCrc = palette;
     badTrnsCrc[72] ^= 1u;
-    Require(parseWith(2, badTrnsCrc, 5, info, source) == 0);
-    Require(info.color_space == 4 && info.image_flag == 0);
+    {
+        TestDecoder paletteDecoder(2);
+        Source trnsSource{&badTrnsCrc, 0, 5};
+        PngDecInputControlParam trnsParam{};
+        trnsParam.input = &ReadChunk;
+        trnsParam.input_argument = &trnsSource;
+        trnsParam.operation = 0x10;
+        PngDecImageInfo trnsInfo{};
+        Require(scePngDecDecodeWithInputControl(paletteDecoder.handle, &trnsParam, &trnsInfo) == 0);
+        Require(trnsInfo.color_space == 4 && trnsInfo.image_flag == 0);
+        std::vector<std::uint8_t> trnsImage(16, 0);
+        trnsParam.operation = 0x20;
+        trnsParam.image_mem_addr = trnsImage.data();
+        trnsParam.image_mem_size = static_cast<std::uint32_t>(trnsImage.size());
+        trnsParam.alpha_value = 0xFF;
+        Require(scePngDecDecodeWithInputControl(paletteDecoder.handle, &trnsParam, &trnsInfo) == (2 << 16 | 2));
+        const std::vector<std::uint8_t> expectedOpaque = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255};
+        Require(trnsImage == expectedOpaque);
+    }
+
+    std::vector<std::uint8_t> badThenGoodTrns(badTrnsCrc.begin(), badTrnsCrc.begin() + 73);
+    badThenGoodTrns.insert(badThenGoodTrns.end(), palette.begin() + 57, palette.end());
+    {
+        TestDecoder paletteDecoder(2);
+        Source trnsSource{&badThenGoodTrns, 0, 5};
+        PngDecInputControlParam trnsParam{};
+        trnsParam.input = &ReadChunk;
+        trnsParam.input_argument = &trnsSource;
+        trnsParam.operation = 0x10;
+        PngDecImageInfo trnsInfo{};
+        Require(scePngDecDecodeWithInputControl(paletteDecoder.handle, &trnsParam, &trnsInfo) == 0);
+        Require(trnsInfo.color_space == 4 && trnsInfo.image_flag == 2);
+        std::vector<std::uint8_t> trnsImage(16, 0);
+        trnsParam.operation = 0x20;
+        trnsParam.image_mem_addr = trnsImage.data();
+        trnsParam.image_mem_size = static_cast<std::uint32_t>(trnsImage.size());
+        trnsParam.alpha_value = 0xFF;
+        Require(scePngDecDecodeWithInputControl(paletteDecoder.handle, &trnsParam, &trnsInfo) == (2 << 16 | 2));
+        const std::vector<std::uint8_t> expectedTransparent = {255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 128};
+        Require(trnsImage == expectedTransparent);
+    }
 
     std::vector<std::uint8_t> trnsBeforePlte(palette.begin(), palette.begin() + 33);
     trnsBeforePlte.insert(trnsBeforePlte.end(), palette.begin() + 57, palette.begin() + 73);
