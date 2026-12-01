@@ -90,6 +90,7 @@ struct ShadowedRange {
     std::uint64_t begin;
     std::uint64_t end;
     std::shared_ptr<ShadowSlab> slab;
+    bool seeded = false;
 };
 
 // Records vkCmdCopyBuffer(slab -> import) for every fresh unpublished unit the scope selects over
@@ -143,10 +144,19 @@ void NoteShadowSeed(std::uint64_t begin, std::uint64_t end);
 std::uint64_t SlabBoundary(const HostImport& import, std::uint64_t address);
 // The slab offset of a guest address for a slab returned by ShadowDestinationFor or ShadowSources.
 VkDeviceSize SlabOffset(const HostImport& import, const ShadowSlab& slab, std::uint64_t address);
+struct ShadowMarks {
+    struct Shadow {
+        std::weak_ptr<void> shadow;
+        std::uint64_t generation;
+        std::vector<std::uint64_t> units;
+    };
+    std::vector<Shadow> shadows;
+};
 // After a retile's copies were recorded: the units of `ranges` (guest) hold the newest bytes at
 // `generation`, unpublished. A unit whose slab is no longer the one the copies went into is not
 // marked (counted `slab lost`). Bumps StorageTexture's pending serial.
-void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> ranges, std::uint64_t generation);
+void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> ranges, std::uint64_t generation, ShadowMarks* marks = nullptr);
+void UnmarkShadowed(const ShadowMarks& marks) noexcept;
 // retireImport: publishes the fresh units whose memory `registered` still names as a readable
 // registered range into the (old) import buffer, hands the slabs to the batch and drops the shadow.
 // The import retires because its registration vanished or changed size, so the rest of its memory

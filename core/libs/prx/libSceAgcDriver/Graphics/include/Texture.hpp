@@ -826,6 +826,22 @@ private:
     std::uint64_t storeDrawnRect(const DrawnArea& area, std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> stores, const std::vector<std::uint32_t>& saveUnits);
     void addDrawnRect(DrawnRect rect);
     void forgetDrawn();
+    struct WriteBackUndo {
+        std::vector<std::uint32_t> stored;
+        std::vector<std::uint32_t> saveUnits;
+        std::vector<bool> held;
+        ShadowMarks shadowed;
+        const Recorder* recorder = nullptr;
+        std::uint64_t serial = 0;
+        std::uint64_t ticket = 0;
+        DccKeys keys = DccKeys::Uncompressed;
+        bool armed = false;
+        bool holds = false;
+    };
+    std::shared_ptr<WriteBackUndo> registerWriteBack(const std::vector<bool>& layers, const std::vector<std::uint32_t>& saveUnits);
+    void armWriteBack(const std::shared_ptr<WriteBackUndo>& writeBack) noexcept;
+    void completeWriteBack(WriteBackUndo& writeBack);
+    void undoWriteBack(WriteBackUndo& writeBack);
     void noteStore(std::uint64_t note);
     // Per-layer validity (thin array surfaces whose layers are 64 KiB-aligned guest slices; every
     // other surface is one tracked layer): a layer's generation is the write generation its guest
@@ -1059,7 +1075,9 @@ private:
     std::map<std::uint64_t, std::uint64_t> keptAtUnwatch;
     std::shared_ptr<Buffer> savedBytes;
     std::vector<std::uint64_t> savedTicket;
+    std::vector<std::weak_ptr<WriteBackUndo>> armedSaves;
     std::uint64_t lastSaveTicket = 0;
+    std::uint32_t undoHolds = 0;
     std::vector<bool> baselineDue;
     std::atomic<bool> anyBaselineDue{false};
     std::vector<std::uint64_t> rebaseTicket;

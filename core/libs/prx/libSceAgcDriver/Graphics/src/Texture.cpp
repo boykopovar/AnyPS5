@@ -2140,6 +2140,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         layerOriginal.assign(trackedLayers, true);
         layerUnmapped.assign(trackedLayers, false);
         savedTicket.assign(trackedLayers, 0);
+        armedSaves.assign(trackedLayers, {});
         baselineDue.assign(trackedLayers, false);
         rebaseTicket.assign(trackedLayers, 0);
         sliceLinearBytes = geometry.sliceLinearBytes;
@@ -4656,8 +4657,12 @@ std::uint64_t StorageTexture::writeBackWindows(std::span<const ImportSegment> se
                     if (std::none_of(seeds.begin(), seeds.end(), [&](const SeedUnit& seed) { return seed.begin == seedBegin; })) seeds.push_back({seedBegin, seedEnd, destination->slab, &import});
                 }
                 added.push_back({slabPieces.size() - 1, slabPieces.back().copies.size() - 1, guestBegin - descriptor.baseAddress, pieceEnd - descriptor.baseAddress, true, !destination->seedUnits.empty()});
-                if (!shadowed.empty() && shadowed.back().end == guestBegin && shadowed.back().slab == destination->slab) shadowed.back().end = pieceEnd;
-                else shadowed.push_back({guestBegin, pieceEnd, destination->slab});
+                if (!shadowed.empty() && shadowed.back().end == guestBegin && shadowed.back().slab == destination->slab) {
+                    shadowed.back().end = pieceEnd;
+                    shadowed.back().seeded = shadowed.back().seeded || !destination->seedUnits.empty();
+                } else {
+                    shadowed.push_back({guestBegin, pieceEnd, destination->slab, !destination->seedUnits.empty()});
+                }
             } else {
                 added.push_back({0, 0, guestBegin - descriptor.baseAddress, pieceEnd - descriptor.baseAddress, false, false});
                 importCopies[segment].push_back({scratchOffset, HostImportOffset(import, guestBegin), pieceEnd - guestBegin});
@@ -6355,20 +6360,66 @@ void StorageTexture::commitStoredSave(const std::vector<std::uint32_t>& units) {
     if (units.empty()) return;
     const auto ticket = ++lastSaveTicket;
     for (const auto unit : units) savedTicket[unit] = ticket;
+    applyStoredSave(ticket, units);
+}
+
+std::shared_ptr<StorageTexture::WriteBackUndo> StorageTexture::registerWriteBack(const std::vector<bool>& layers, const std::vector<std::uint32_t>& saveUnits) {
     auto* recorder = recorderFor(context);
-    if (recorder == nullptr) {
-        applyStoredSave(ticket, units);
-        return;
+    if (recorder == nullptr) return nullptr;
+    auto writeBack = std::make_shared<WriteBackUndo>();
+    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+        if (layers[layer]) writeBack->stored.push_back(layer);
     }
-    recorder->OnCompleteOrDiscard([texture = weak_from_this(), bytes = savedBytes, ticket, units] {
-        if (auto alive = texture.lock()) alive->applyStoredSave(ticket, units);
-    }, [texture = weak_from_this(), ticket, units] {
-        auto alive = texture.lock();
-        if (alive == nullptr) return;
-        for (const auto unit : units) {
-            if (alive->savedTicket[unit] == ticket) alive->savedTicket[unit] = 0;
+    writeBack->saveUnits = saveUnits;
+    writeBack->held.assign(trackedLayers, false);
+    writeBack->recorder = recorder;
+    writeBack->keys = uploadedKeys;
+    auto undo = [texture = weak_from_this(), writeBack] {
+        UnmarkShadowed(writeBack->shadowed);
+        if (auto alive = texture.lock()) alive->undoWriteBack(*writeBack);
+    };
+    if (saveUnits.empty()) recorder->OnDiscard(std::move(undo));
+    else {
+        recorder->OnCompleteOrDiscard([texture = weak_from_this(), bytes = savedBytes, writeBack] {
+            if (auto alive = texture.lock()) alive->completeWriteBack(*writeBack);
+        }, std::move(undo));
+    }
+    writeBack->serial = recorder->OpenSerial();
+    return writeBack;
+}
+
+void StorageTexture::armWriteBack(const std::shared_ptr<WriteBackUndo>& writeBack) noexcept {
+    if (!writeBack->saveUnits.empty()) {
+        writeBack->ticket = ++lastSaveTicket;
+        for (const auto unit : writeBack->saveUnits) {
+            savedTicket[unit] = writeBack->ticket;
+            armedSaves[unit] = writeBack;
         }
-    });
+        writeBack->holds = std::find(writeBack->held.begin(), writeBack->held.end(), true) != writeBack->held.end();
+        undoHolds += writeBack->holds ? 1u : 0u;
+    }
+    writeBack->armed = true;
+}
+
+void StorageTexture::completeWriteBack(WriteBackUndo& writeBack) {
+    if (!std::exchange(writeBack.armed, false)) return;
+    undoHolds -= writeBack.holds ? 1u : 0u;
+    applyStoredSave(writeBack.ticket, writeBack.saveUnits);
+    releaseUnheldOriginal();
+}
+
+void StorageTexture::undoWriteBack(WriteBackUndo& writeBack) {
+    if (!std::exchange(writeBack.armed, false)) return;
+    undoHolds -= writeBack.holds ? 1u : 0u;
+    const bool kept = original.size() == guestBytes;
+    for (const auto layer : writeBack.stored) {
+        layerPending[layer] = true;
+        if (writeBack.held[layer] && kept) layerOriginal[layer] = true;
+        if (writeBack.ticket != 0 && savedTicket[layer] == writeBack.ticket) savedTicket[layer] = 0;
+    }
+    if (uploadedKeys == DccKeys::Uncompressed) uploadedKeys = writeBack.keys;
+    releaseUnheldOriginal();
+    reconcilePending();
 }
 
 void StorageTexture::applyStoredSave(std::uint64_t ticket, const std::vector<std::uint32_t>& units) {
@@ -6394,7 +6445,7 @@ void StorageTexture::cancelStoredSaves() {
 }
 
 void StorageTexture::releaseUnheldOriginal() {
-    if (original.capacity() == 0 || std::any_of(layerOriginal.begin(), layerOriginal.end(), [](bool held) { return held; })) return;
+    if (original.capacity() == 0 || undoHolds != 0 || std::any_of(layerOriginal.begin(), layerOriginal.end(), [](bool held) { return held; })) return;
     std::vector<std::byte>().swap(original);
     comparedRanges = {};
 }
@@ -6420,7 +6471,9 @@ void StorageTexture::awaitStoredSave(const std::vector<bool>* layers) {
     };
     if (outstanding()) recorder->Sync();
     for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
-        if (savedTicket[unit] != 0 && (layers == nullptr || (*layers)[unit])) applyStoredSave(savedTicket[unit], {unit});
+        if (savedTicket[unit] == 0 || (layers != nullptr && !(*layers)[unit])) continue;
+        const auto writeBack = armedSaves[unit].lock();
+        if (writeBack != nullptr && writeBack->ticket == savedTicket[unit] && writeBack->serial <= writeBack->recorder->CompletedThrough()) completeWriteBack(*writeBack);
     }
 }
 
@@ -8921,13 +8974,15 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
             for (auto layer = static_cast<std::uint32_t>(begin / trackedLayerBytes); layer < trackedLayers && layerBegin(layer) <= last; ++layer) compared[layer] = true;
         }
     }
-    const auto forgetStored = [&](const std::vector<std::uint32_t>& saveUnits) {
+    const auto forgetStored = [&](const std::vector<std::uint32_t>& saveUnits, const std::shared_ptr<WriteBackUndo>& writeBack) {
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (!layers[layer]) continue;
+            if (writeBack != nullptr) writeBack->held[layer] = layerOriginal[layer];
             layerOriginal[layer] = false;
             cancelStoredSave(layer);
         }
-        commitStoredSave(saveUnits);
+        if (writeBack != nullptr) armWriteBack(writeBack);
+        else commitStoredSave(saveUnits);
         releaseUnheldOriginal();
     };
     bool unsavedOutsideWatch = false;
@@ -8994,6 +9049,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
     std::vector<ShadowedRange> shadowed;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imported;
     std::vector<ImportSegment> segments;
+    WriteBackUndo* undoing = nullptr;
     const auto markShadowed = [&](std::uint64_t generation) {
         for (const auto& segment : segments) {
             std::vector<ShadowedRange> ranges;
@@ -9002,7 +9058,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
                 Require(range.end <= segment.end, "a shadowed storage write-back range crosses the end of its import segment");
                 ranges.push_back(range);
             }
-            if (!ranges.empty()) MarkShadowed(*segment.import, ranges, generation);
+            if (!ranges.empty()) MarkShadowed(*segment.import, ranges, generation, undoing != nullptr ? &undoing->shadowed : nullptr);
         }
     };
     const auto markLanded = [&] {
@@ -9043,7 +9099,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
         // store, the keys stay as they are, and the image is stale there (re-uploaded at its next
         // use, never from a matching `original`).
         emptyWriteBacks.fetch_add(1, std::memory_order_relaxed);
-        forgetStored({});
+        forgetStored({}, nullptr);
         settle(true);
         return;
     }
@@ -9056,10 +9112,12 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
         const auto saveUnits = GuestMemory::Watched(firstStored, static_cast<std::size_t>(lastStored - firstStored)) ? std::vector<std::uint32_t>{} : prepareStoredSave(layers, skippedLayer);
         if (blockUnits) {
             if (guestBytes <= SmallStoreBytes) PublishShadow(firstStored, static_cast<std::size_t>(lastStored - firstStored), PublishScope::PartialUnits, PublishReason::Upload);
+            const auto writeBack = registerWriteBack(layers, saveUnits);
+            undoing = writeBack.get();
             // The kept blocks alone pass through the retiler (windows of their slices).
             const auto storedBytes = writeBackWindows(segments, keep, firstStored, lastStored, shadowed, imported, saveUnits.empty() ? nullptr : savedBytes.get());
-            forgetStored(saveUnits);
             markLanded();
+            forgetStored(saveUnits, writeBack);
             countStorageWriteBack(storedBytes, true);
             if (profile) Profile().storageGpu += timer.lap();
             traceKeyStore("block write-back", descriptor, guestBytes);
@@ -9072,9 +9130,11 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
         }
         if (drawn.rect) {
             PublishShadow(stampBegin, static_cast<std::size_t>(stampEnd - stampBegin), PublishScope::PartialUnits, PublishReason::Upload);
+            const auto writeBack = registerWriteBack(layers, saveUnits);
+            undoing = writeBack.get();
             const auto storedBytes = storeDrawnRect(drawn, segments, stores, saveUnits);
-            forgetStored(saveUnits);
             markLanded();
+            forgetStored(saveUnits, writeBack);
             countStorageWriteBack(storedBytes, true, true);
             if (profile) Profile().storageGpu += timer.lap();
             uploadedKeys = DccKeys::Uncompressed;
@@ -9092,6 +9152,8 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
         // keep a neighbour's shadowed results in the rest of their bytes, which reach the import
         // first (this write-back's stamps then make those units stale).
         PublishShadow(firstStored, static_cast<std::size_t>(lastStored - firstStored), PublishScope::PartialUnits, PublishReason::Upload);
+        const auto writeBack = registerWriteBack(layers, saveUnits);
+        undoing = writeBack.get();
         // The surface lives in host-imported memory: the retiler writes into device scratch and the
         // untouched blocks are copied into the imported bytes in place, recorded behind the work that
         // produced the image; nothing crosses to the CPU.
@@ -9230,8 +9292,8 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
             recorder->EndGpuTiming(timing, storedBytes);
             recorder->MarkShaderReadsCovered();
         }
-        forgetStored(saveUnits);
         markLanded();
+        forgetStored(saveUnits, writeBack);
         countStorageWriteBack(storedBytes, true, drawn.drawn);
         if (profile) Profile().storageGpu += timer.lap();
         // The keys go the same way as the texels: a fill recorded behind the retile when the
@@ -9276,7 +9338,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, bool* landed) 
         static std::atomic<int> reports{0};
         if (reports.fetch_add(1) < 4) std::fprintf(stderr, "[gpu] storage image 0x%llx+0x%llx: memory no longer registered; %zu pending ranges dropped\n", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), stores.size());
         unregisteredDropped.fetch_add(1, std::memory_order_relaxed);
-        forgetStored({});
+        forgetStored({}, nullptr);
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (layers[layer]) layerPending[layer] = false;
         }
