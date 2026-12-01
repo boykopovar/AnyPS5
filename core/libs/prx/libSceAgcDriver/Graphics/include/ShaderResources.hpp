@@ -597,9 +597,6 @@ private:
         GuestTextureResource resource{};
         std::uint64_t guestBytes = 0;
         VkComponentMapping components{};
-        // Sampled elements: the keys read in stage A and the collect made BEFORE stage B's checks
-        // (the generation the entry moves to when they pass).
-        DccKeys keys = DccKeys::Uncompressed;
         std::uint64_t generation = 0;
         // The cache entry's object, storage source, keys and generation as of stage A (texture null:
         // no entry, the full lookup makes one).
