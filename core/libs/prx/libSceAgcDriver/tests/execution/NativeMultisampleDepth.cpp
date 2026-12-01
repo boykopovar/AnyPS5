@@ -3714,6 +3714,15 @@ public:
         }
     }
     std::size_t HtileBytes() const { return htileBytes; }
+    void NoteExpand() const { NoteRenderControl(target, 0x60u); }
+    void WriteHtile() const { for (std::size_t offset = 0u; offset < htileBytes; offset += 4u) std::memcpy(metadata.Data() + offset, &clearWord, 4u); }
+    std::shared_ptr<Texture> SampledBare() const {
+        auto bare = words;
+        bare[6] &= ~((0xffu << 24u) | (1u << 21u) | (1u << 19u));
+        bare[7] = 0u;
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        return CachedSampledTexture(context, bare);
+    }
 
 private:
     std::uint32_t Count() const { return extent.width * extent.height * fragments; }
@@ -3759,6 +3768,23 @@ void CheckDriverPathTarget(const Context& context, Recorder& recorder, std::uint
     target.Sample(std::nullopt, std::nullopt, "a whole-HTILE DMA_DATA fill through the driver");
     target.Sample(0.125f, 0.125f, "native depth drawn after a DMA_DATA clear through the driver");
     std::printf("Native depth on the driver's device samples=%u clear=%u %ux%u: drawn, cleared by a DMA_DATA fill of its HTILE through the driver and sampled\n", fragments, one, size.width, size.height);
+}
+
+void CheckHtileClearRevokesBareSampling(const Context& context, Recorder& recorder, std::uint32_t fragments, bool one) {
+    const DriverDepthTarget target(context, recorder, fragments, one, {5u, 3u});
+    target.Sample(0.25f, 0.25f, "native depth drawn before an in-place expand");
+    target.NoteExpand();
+    Require(target.SampledBare() != nullptr, "native depth expanded in place was not sampled through a descriptor without HTILE");
+    target.StoreHtile();
+    target.Sample(std::nullopt, std::nullopt, "native depth after a GPU store of HTILE words that prove its clear value");
+    TargetRefuses([&] { target.SampledBare(); }, "native multisample depth sampled metadata or XOR mismatch");
+    target.Sample(0.25f, 0.25f, "native depth drawn again before a second in-place expand");
+    target.NoteExpand();
+    Require(target.SampledBare() != nullptr, "native depth expanded in place again was not sampled through a descriptor without HTILE");
+    target.WriteHtile();
+    target.Sample(std::nullopt, std::nullopt, "native depth after a CPU write of HTILE words that prove its clear value");
+    TargetRefuses([&] { target.SampledBare(); }, "native multisample depth sampled metadata or XOR mismatch");
+    std::printf("Native depth samples=%u clear=%u: accepted clear HTILE words revoked sampling the expanded depth without HTILE\n", fragments, one);
 }
 
 void CheckGpuHtileClearStore(const Context& context, Recorder& recorder, std::uint32_t fragments, bool one) {
@@ -3816,7 +3842,10 @@ int CheckDriverPath(bool queued) {
         for (const auto samples : {2u, 4u, 8u}) {
             if (!supported(samples)) { unavailable += queued ? 2u : 3u; continue; }
             for (const bool one : {false, true}) { CheckDriverPathTarget(context, *recorder, samples, one, queued ? DriverFill::Queued : DriverFill::Whole); ++checked; }
-            if (!queued) for (const bool one : {false, true}) CheckGpuHtileClearStore(context, *recorder, samples, one);
+            if (!queued) for (const bool one : {false, true}) {
+                CheckGpuHtileClearStore(context, *recorder, samples, one);
+                CheckHtileClearRevokesBareSampling(context, *recorder, samples, one);
+            }
             if (!queued) for (const bool one : {false, true}) CheckGpuHtileClearStoreSynced(context, *recorder, samples, one);
             if (!queued) { CheckDriverPathTarget(context, *recorder, samples, false, DriverFill::Whole, {64u, 32u}); ++checked; }
         }

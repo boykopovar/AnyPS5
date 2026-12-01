@@ -1116,7 +1116,12 @@ public:
                 if (recorder->PendingStoreOverlaps(range.address, range.bytes)) {
                     Require(index == 1u, "external GPU writes over native multisample depth are not implemented");
                     RecorderFor(context)->SyncThrough(range.address, range.bytes);
-                    if (clearedHtilePlane(range)) RecordClearValue(VK_IMAGE_ASPECT_DEPTH_BIT, target.clearDepth, 0u);
+                    const auto htileLease = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
+                    Require(GuestMemory::Accessible(reinterpret_cast<const void*>(range.address), range.bytes), "native multisample depth HTILE was unmapped under a pending GPU store");
+                    if (clearedHtilePlane(range)) {
+                        RecordClearValue(VK_IMAGE_ASPECT_DEPTH_BIT, target.clearDepth, 0u);
+                        expanded = false;
+                    }
                     else if (!expandedHtilePlane(range)) sampling.refusal = "external GPU writes over native multisample depth are not implemented";
                     Require(sampling.refusal.empty(), sampling.refusal);
                     sampling.initial[index].generation = GuestMemory::CollectWritesUncached(range.address, range.bytes);
@@ -1206,13 +1211,18 @@ public:
                 if (index != 1u && plane.bytes != 0u && !GuestMemory::UnchangedSince(plane.address, plane.bytes, plane.generation)) planesUnchanged = false;
             }
             if (planesUnchanged) {
+                const auto htileLease = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
+                Require(GuestMemory::Accessible(reinterpret_cast<const void*>(sampling.initial[1].address), sampling.initial[1].bytes), "native multisample depth HTILE was unmapped under a guest write");
                 auto current = sampling.initial;
                 current[1].generation = GuestMemory::CollectWritesUncached(current[1].address, current[1].bytes);
                 const bool cleared = clearedHtilePlane(current[1]);
                 Require(cleared || expandedHtilePlane(current[1]), "guest writes over native multisample depth are not implemented");
                 for (const auto& range : current) GuestMemory::CollectWritesUncached(range.address, range.bytes);
                 Require(GuestMemory::UnchangedSinceAll(current), "CPU writes raced native multisample depth HTILE expansion");
-                if (cleared) RecordClearValue(VK_IMAGE_ASPECT_DEPTH_BIT, target.clearDepth, 0u);
+                if (cleared) {
+                    RecordClearValue(VK_IMAGE_ASPECT_DEPTH_BIT, target.clearDepth, 0u);
+                    expanded = false;
+                }
                 sampling.initial = current;
                 RebasePublication(1u);
             }
