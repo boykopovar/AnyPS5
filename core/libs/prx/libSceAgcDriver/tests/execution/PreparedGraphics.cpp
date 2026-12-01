@@ -225,6 +225,25 @@ void Check(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ShaderPath path
         const auto drawRectangle = DrawRectangle(*front.snapshot, unlinked, drawVertexId, drawPixelId, target);
         Require(!drawRectangle.control.spirv.empty() && !drawRectangle.evaluation.spirv.empty(), "a rect-list draw did not prepare the rectangle of a fragment variant prepared at draw");
         static_cast<void>(PreparedRectangle(*front.snapshot, drawVertexId, drawPixelId));
+        ShaderSnapshot overridden{};
+        overridden.type = 2;
+        auto geometryState = std::make_shared<RegisteredShaderState>();
+        geometryState->context.emplace(0x2d5u, 0x2030u);
+        overridden.registeredState = geometryState;
+        overridden.prepared->entries.push_back(stages.front().entry);
+        ResolvePreparedGraphics(overridden, unlinked, 17, target);
+        Require(!overridden.prepared->rectangleRequested && overridden.prepared->rectangles.empty(), "default rect-list resolution requested vertex rectangles for a geometry-registered stage");
+        const auto overriddenDraw = DrawRectangle(overridden, unlinked, drawVertexId, drawPixelId, target);
+        Require(!overriddenDraw.control.spirv.empty() && !overriddenDraw.evaluation.spirv.empty(), "a rect-list draw did not prepare rectangles for a geometry-registered stage overridden to vertex routing");
+        static_cast<void>(PreparedRectangle(overridden, drawVertexId, drawPixelId));
+        ShaderSnapshot overriddenAbi{};
+        overriddenAbi.type = 2;
+        overriddenAbi.registeredState = geometryState;
+        overriddenAbi.prepared->entries.push_back(stages.front().entry);
+        ResolvePreparedGraphics(overriddenAbi, unlinked, 0, target);
+        ResolvePreparedGraphics(overriddenAbi, {}, 17, target, true, true);
+        const auto abiRectangle = PreparedRectangle(overriddenAbi, drawVertexId, drawPixelId);
+        Require(overriddenAbi.prepared->rectangleRequested && !abiRectangle.control.spirv.empty() && !abiRectangle.evaluation.spirv.empty(), "overridden vertex rect-list ABI resolution did not prepare rectangle shaders");
     }
     if (!dump.empty()) {
         for (std::size_t index = 0; index < stages.size(); ++index) {

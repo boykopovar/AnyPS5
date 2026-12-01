@@ -437,6 +437,8 @@ void CommittedLinks() {
         ResolvePreparedGraphics(geometry, pixel, primitive, {});
         Require(!geometry.prepared->rectangleRequested && geometry.prepared->rectangles.empty(), "rect-list geometry stage requested synthetic vertex rectangle shaders");
     }
+    ResolvePreparedGraphics(geometry, pixel, 17u, {}, true, true);
+    Require(geometry.prepared->rectangleRequested, "overridden vertex rect-list stage did not request rectangle shaders");
 }
 
 void PreparationPriority(bool beforeSubmit) {
