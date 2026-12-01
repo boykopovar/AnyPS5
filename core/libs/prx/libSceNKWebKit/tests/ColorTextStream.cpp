@@ -66,6 +66,17 @@ std::string Dump(const WebCore::Color& color, bool multiLine = false, int indent
     return Release(stream);
 }
 
+std::string Text(const String& value) {
+    Require(value.impl != nullptr);
+    Require((value.impl->hashAndFlags & 4) != 0);
+    return std::string(static_cast<const char*>(value.impl->data), value.impl->length);
+}
+
+bool SerializesAs(const WebCore::Color& color, const std::string& expected) {
+    return Text(_ZN7WebCore19serializationForCSSERKNS_5ColorE(color)) == expected
+        && Text(_ZN7WebCore32serializationForRenderTreeAsTextERKNS_5ColorE(color)) == expected;
+}
+
 bool ThrowsNotImplemented(const WebCore::Color& color, std::string& left) {
     TextStream stream = NewStream();
     _ZN3WTF10TextStreamlsEPKc(&stream, "before ");
@@ -122,6 +133,14 @@ void TestColorFunctionSerialization() {
     Require(Dump(Inline(0xFF, 0x00, 0x01, 0x80, kUseColorFunctionSerialization)) == "color(srgb 1 0 0.003921569 / 0.5019608)");
     Require(Dump(Inline(0xFE, 0xFF, 0xFF, 0x00, kUseColorFunctionSerialization | kSemantic)) == "color(srgb 0.99607843 1 1 / 0)");
     Require(Dump(WebCore::Color{static_cast<std::uint64_t>(kUseColorFunctionSerialization) << 48}) == "color(srgb 0 0 0 / 0)");
+
+    Require(SerializesAs(Inline(0x12, 0xAB, 0x34, 0xFF, kUseColorFunctionSerialization), "color(srgb 0.07058824 0.67058825 0.20392157)"));
+    Require(SerializesAs(Inline(0xFF, 0x00, 0x80, 0xFF, kUseColorFunctionSerialization | kSemantic), "color(srgb 1 0 0.5019608)"));
+    Require(SerializesAs(Inline(0x0A, 0x14, 0x1E, 0x80, kUseColorFunctionSerialization), "color(srgb 0.039215688 0.078431375 0.11764706 / 0.5019608)"));
+    Require(SerializesAs(Inline(0x33, 0x66, 0x99, 0xFE, kUseColorFunctionSerialization), "color(srgb 0.2 0.4 0.6 / 0.99607843)"));
+    Require(SerializesAs(Inline(0x7F, 0xC0, 0xFF, 0x01, kUseColorFunctionSerialization), "color(srgb 0.49803922 0.7529412 1 / 0.003921569)"));
+    Require(SerializesAs(Inline(0x01, 0x02, 0x03, 0x00, kUseColorFunctionSerialization | kSemantic), "color(srgb 0.003921569 0.007843138 0.011764706 / 0)"));
+    Require(SerializesAs(WebCore::Color{static_cast<std::uint64_t>(kUseColorFunctionSerialization) << 48}, "color(srgb 0 0 0 / 0)"));
 }
 
 }

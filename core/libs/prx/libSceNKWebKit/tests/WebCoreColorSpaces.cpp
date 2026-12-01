@@ -176,9 +176,9 @@ void TestColorSerialization() {
     Require(Text(_ZN7WebCore32serializationForRenderTreeAsTextERKNS_5ColorE(half)) == "#0A141E80");
     Require(Text(_ZN7WebCore32serializationForRenderTreeAsTextERKNS_5ColorE(invalid)) == "#00000000");
 
-    const WebCore::Color colorFunction{0x0A141E80ULL | valid | srgb | (1ULL << 49)};
     const WebCore::Color outOfLine{0x123450ULL | valid | (1ULL << 51)};
-    for (const WebCore::Color& color : {colorFunction, outOfLine}) {
+    const WebCore::Color outOfLineColorFunction{0x123450ULL | valid | (1ULL << 51) | (1ULL << 49)};
+    for (const WebCore::Color& color : {outOfLine, outOfLineColorFunction}) {
         bool cssThrew = false;
         bool textThrew = false;
         try {

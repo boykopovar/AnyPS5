@@ -71,10 +71,60 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 /*
+ * Copyright (C) 2020-2021 Apple Inc. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
+ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+ * THE POSSIBILITY OF SUCH DAMAGE.
+ */
+/*
+ * Copyright (C) 2017-2022 Apple Inc. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1.  Redistributions of source code must retain the above copyright
+ *     notice, this list of conditions and the following disclaimer.
+ * 2.  Redistributions in binary form must reproduce the above copyright
+ *     notice, this list of conditions and the following disclaimer in the
+ *     documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE AND ITS CONTRIBUTORS "AS IS" AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL APPLE OR ITS CONTRIBUTORS BE LIABLE FOR ANY
+ * DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+/*
  * Derived from Source/WebCore/platform/graphics/ColorConversion.cpp@c55364d53f971f63a709976f168d932d558b8909
  * Derived from Source/WebCore/platform/graphics/ColorSerialization.cpp@c55364d53f971f63a709976f168d932d558b8909
  * Derived from Source/WebCore/platform/graphics/ColorTypes.h@c55364d53f971f63a709976f168d932d558b8909
  * Derived from Source/WebCore/platform/graphics/ColorMatrix.h@c55364d53f971f63a709976f168d932d558b8909
+ * Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/platform/graphics/ColorSerialization.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+ * Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/platform/graphics/ColorConversion.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
  */
 
 #include "prx/libc/include/General.hpp"
@@ -214,11 +264,15 @@ String SerializeCss(WebCore::SRGBA<std::uint8_t> color) {
 }
 
 WebCore::SRGBA<std::uint8_t> InlineColor(const WebCore::Color& color, const char* function) {
-    constexpr std::uint64_t useColorFunctionSerialization = 1ULL << 49;
     constexpr std::uint64_t outOfLine = 1ULL << 51;
     const std::uint64_t bits = color.m_colorAndFlags;
-    if (bits & (outOfLine | useColorFunctionSerialization)) NotImplemented_nid_no_patch(function);
+    if (bits & outOfLine) NotImplemented_nid_no_patch(function);
     return {static_cast<std::uint8_t>(bits >> 24), static_cast<std::uint8_t>(bits >> 16), static_cast<std::uint8_t>(bits >> 8), static_cast<std::uint8_t>(bits)};
+}
+
+bool UsesColorFunctionSerialization(const WebCore::Color& color) {
+    constexpr std::uint64_t useColorFunctionSerialization = 1ULL << 49;
+    return (color.m_colorAndFlags & useColorFunctionSerialization) != 0;
 }
 
 bool AreEssentiallyEqual(float u, float v) {
@@ -239,6 +293,11 @@ template<typename TColor> String SerializeColorFunction(const TColor& color, con
     if (!AreEssentiallyEqual(color.alpha, 1.0f)) text += " / " + NumberToString(color.alpha);
     text += ')';
     return MakeString(text);
+}
+
+String SerializeUsingColorFunction(WebCore::SRGBA<std::uint8_t> color) {
+    const WebCore::SRGBA<float> components{color.red / 255.0f, color.green / 255.0f, color.blue / 255.0f, color.alpha / 255.0f};
+    return SerializeColorFunction(components, "srgb");
 }
 
 }  // namespace
@@ -334,11 +393,15 @@ NKWebKit::WtfAbi::String APS5_VABI _ZN7WebCore32serializationForRenderTreeAsText
 }
 
 NKWebKit::WtfAbi::String APS5_VABI _ZN7WebCore19serializationForCSSERKNS_5ColorE(const WebCore::Color& color) {
-    return _ZN7WebCore19serializationForCSSENS_5SRGBAIhEE(InlineColor(color, __func__));
+    const WebCore::SRGBA<std::uint8_t> inlineColor = InlineColor(color, __func__);
+    if (UsesColorFunctionSerialization(color)) return SerializeUsingColorFunction(inlineColor);
+    return _ZN7WebCore19serializationForCSSENS_5SRGBAIhEE(inlineColor);
 }
 
 NKWebKit::WtfAbi::String APS5_VABI _ZN7WebCore32serializationForRenderTreeAsTextERKNS_5ColorE(const WebCore::Color& color) {
-    return _ZN7WebCore32serializationForRenderTreeAsTextENS_5SRGBAIhEE(InlineColor(color, __func__));
+    const WebCore::SRGBA<std::uint8_t> inlineColor = InlineColor(color, __func__);
+    if (UsesColorFunctionSerialization(color)) return SerializeUsingColorFunction(inlineColor);
+    return _ZN7WebCore32serializationForRenderTreeAsTextENS_5SRGBAIhEE(inlineColor);
 }
 
 NKWebKit::WtfAbi::String APS5_VABI _ZN7WebCore19serializationForCSSERKNS_5SRGBAIfEE(const WebCore::SRGBA<float>& color) {
