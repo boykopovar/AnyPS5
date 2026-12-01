@@ -1,8 +1,10 @@
+#include "prx/libSceIcu/ExtraHost.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/General.hpp"
 #include <cerrno>
 #include <cstdint>
+#include <stdexcept>
 
 namespace {
 
@@ -10,13 +12,13 @@ bool Failure(const std::int32_t* status, const char* caller) {
     Icu::RequireStatus(status);
     std::int32_t value = 0;
     const bool ok = GuestCopyIn_nid_no_patch(&value, status, sizeof(value));
-    if (!ok) NotImplemented_nid_no_patch(caller);
+    if (!ok) throw std::invalid_argument(std::string(caller) + ": unreadable status");
     return value > 0;
 }
 
 void WriteStatus(std::int32_t* status, std::int32_t value, const char* caller) {
     const bool ok = GuestCopyOut_nid_no_patch(status, &value, sizeof(value));
-    if (!ok) NotImplemented_nid_no_patch(caller);
+    if (!ok) throw std::invalid_argument(std::string(caller) + ": unwritable status");
 }
 
 }
@@ -29,7 +31,7 @@ const char16_t* APS5_VABI ufmtval_getString_nid_postfix(const UFormattedValue* u
         WriteStatus(ec, Icu::IllegalArgument, __func__);
         return nullptr;
     }
-    NotImplemented_nid_no_patch(__func__);
+    return Icu::FormattedValueGetString(ufmtval, pLength, ec);
 }
 
 std::int8_t APS5_VABI ufmtval_nextPosition_nid_postfix(const UFormattedValue* ufmtval, UConstrainedFieldPosition* ucfpos, std::int32_t* ec) {
@@ -42,7 +44,7 @@ std::int8_t APS5_VABI ufmtval_nextPosition_nid_postfix(const UFormattedValue* uf
         WriteStatus(ec, Icu::IllegalArgument, __func__);
         return 0;
     }
-    NotImplemented_nid_no_patch(__func__);
+    return Icu::FormattedValueNextPosition(ufmtval, ucfpos, ec);
 }
 
 }

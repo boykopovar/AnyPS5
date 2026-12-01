@@ -1,3 +1,4 @@
+#include "prx/libSceIcu/ExtraHost.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/General.hpp"
@@ -7,49 +8,49 @@ extern "C" {
 
 void APS5_VABI ulistfmt_close_nid_postfix(UListFormatter* listfmt) {
     if (!listfmt) return;
-    NotImplemented_nid_no_patch(__func__);
+    Icu::ListFormatterClose(listfmt);
 }
 
 void APS5_VABI ulistfmt_closeResult_nid_postfix(UFormattedList* result) {
     if (!result) return;
-    NotImplemented_nid_no_patch(__func__);
+    Icu::ListFormatterCloseResult(result);
 }
 
-std::int32_t APS5_VABI ulistfmt_format_nid_postfix(const UListFormatter*, const char16_t* const strings[],
-                                                   const std::int32_t*, std::int32_t stringCount, char16_t* result,
+std::int32_t APS5_VABI ulistfmt_format_nid_postfix(const UListFormatter* listfmt, const char16_t* const strings[],
+                                                   const std::int32_t* stringLengths, std::int32_t stringCount, char16_t* result,
                                                    std::int32_t resultCapacity, std::int32_t* status) {
     if (Icu::Failure(status)) return -1;
     if ((result == nullptr) ? resultCapacity != 0 : resultCapacity < 0) {
         *status = Icu::IllegalArgument;
         return -1;
     }
-    if (stringCount < 0 || (strings == nullptr && stringCount > 0)) {
+    if (!listfmt || stringCount < 0 || (strings == nullptr && stringCount > 0)) {
         *status = Icu::IllegalArgument;
         return -1;
     }
-    NotImplemented_nid_no_patch(__func__);
+    return Icu::ListFormatterFormat(listfmt, strings, stringLengths, stringCount, result, resultCapacity, status);
 }
 
-void APS5_VABI ulistfmt_formatStringsToResult_nid_postfix(const UListFormatter*, const char16_t* const[],
-                                                          const std::int32_t*, std::int32_t, UFormattedList* uresult,
+void APS5_VABI ulistfmt_formatStringsToResult_nid_postfix(const UListFormatter* listfmt, const char16_t* const strings[],
+                                                          const std::int32_t* stringLengths, std::int32_t stringCount, UFormattedList* uresult,
                                                           std::int32_t* status) {
     if (Icu::Failure(status)) return;
-    if (!uresult) {
+    if (!listfmt || !uresult || stringCount < 0 || (strings == nullptr && stringCount > 0)) {
         *status = Icu::IllegalArgument;
         return;
     }
-    NotImplemented_nid_no_patch(__func__);
+    Icu::ListFormatterFormatStringsToResult(listfmt, strings, stringLengths, stringCount, uresult, status);
 }
 
-UListFormatter* APS5_VABI ulistfmt_openForType_nid_postfix(const char*, UListFormatterType, UListFormatterWidth,
+UListFormatter* APS5_VABI ulistfmt_openForType_nid_postfix(const char* locale, UListFormatterType type, UListFormatterWidth width,
                                                            std::int32_t* status) {
     if (Icu::Failure(status)) return nullptr;
-    NotImplemented_nid_no_patch(__func__);
+    return static_cast<UListFormatter*>(Icu::ListFormatterOpenForType(locale, type, width, status));
 }
 
 UFormattedList* APS5_VABI ulistfmt_openResult_nid_postfix(std::int32_t* status) {
     if (Icu::Failure(status)) return nullptr;
-    NotImplemented_nid_no_patch(__func__);
+    return static_cast<UFormattedList*>(Icu::ListFormatterOpenResult(status));
 }
 
 const UFormattedValue* APS5_VABI ulistfmt_resultAsValue_nid_postfix(const UFormattedList* result, std::int32_t* status) {
@@ -58,7 +59,7 @@ const UFormattedValue* APS5_VABI ulistfmt_resultAsValue_nid_postfix(const UForma
         *status = Icu::IllegalArgument;
         return nullptr;
     }
-    NotImplemented_nid_no_patch(__func__);
+    return static_cast<const UFormattedValue*>(Icu::ListFormatterResultAsValue(result, status));
 }
 
 }
