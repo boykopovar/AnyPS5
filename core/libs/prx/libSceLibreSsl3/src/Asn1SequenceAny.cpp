@@ -637,15 +637,11 @@ LibreSslStack* APS5_VABI d2i_ASN1_SEQUENCE_ANY_nid_postfix(LibreSslStack** outpu
     Reader reader(start, static_cast<std::size_t>(length));
     LibreSslStack* decoded = nullptr;
     bool complete = false;
-    bool published = false;
     try {
         complete = DecodeSequence(decoded, reader);
         const unsigned char* advanced = reader.data;
         if (complete) {
-            if (output) {
-                GuestStore(output, decoded);
-                published = true;
-            }
+            if (output) GuestStore(output, decoded);
             GuestStore(input, advanced);
         } else if (output) {
             GuestStore(output, static_cast<LibreSslStack*>(nullptr));
@@ -657,14 +653,7 @@ LibreSslStack* APS5_VABI d2i_ASN1_SEQUENCE_ANY_nid_postfix(LibreSslStack** outpu
             restored = GuestCopyOut_nid_no_patch(output, &previous, sizeof(previous));
             errno = savedErrno;
         }
-        if (!restored) {
-            if (published) {
-                if (previous) FreeStack(previous);
-            } else if (decoded) {
-                FreeStack(decoded);
-            }
-            throw std::runtime_error("d2i_ASN1_SEQUENCE_ANY: the output slot could not be restored");
-        }
+        if (!restored) throw std::runtime_error("d2i_ASN1_SEQUENCE_ANY: the output slot could not be restored");
         if (decoded) FreeStack(decoded);
         throw;
     }
