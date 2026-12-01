@@ -18,6 +18,11 @@ Gate::Stripes Stripe(std::uint64_t index) {
     return Gate::StripesOf(index * StripeBytes, (index + 1u) * StripeBytes);
 }
 
+struct ReleaseOnExit {
+    std::atomic<bool>& release;
+    ~ReleaseOnExit() { release.store(true, std::memory_order_release); }
+};
+
 bool ImportCompletes(std::uint64_t stripe) {
     const auto done = std::make_shared<std::atomic<bool>>(false);
     std::thread([done, stripe] {
@@ -46,11 +51,12 @@ void NestedInFastPublication() {
 void NestedInStripedPublication() {
     std::atomic<bool> holding{false};
     std::atomic<bool> release{false};
-    std::thread importer([&] {
+    const std::jthread importer([&] {
         Gate::ImportHold hold(Stripe(200u));
         holding.store(true, std::memory_order_release);
         while (!release.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     });
+    const ReleaseOnExit releaseOnExit{release};
     while (!holding.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const auto before = Gate::CountersForTest();
     {
@@ -63,8 +69,6 @@ void NestedInStripedPublication() {
     }
     Require(ImportCompletes(10u), "an import of the outer publication's stripe did not go ahead once it ended");
     const auto after = Gate::CountersForTest();
-    release.store(true, std::memory_order_release);
-    importer.join();
     Require(after.stripedPublications == before.stripedPublications + 1u && after.fastPublications == before.fastPublications, "publications nested in a striped one were not counted with the outer one");
 }
 
