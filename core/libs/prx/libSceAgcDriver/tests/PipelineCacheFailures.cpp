@@ -104,12 +104,17 @@ void SignalWriter(const char* marker) {
     Check(static_cast<bool>(file), "could not signal the other pipeline cache writer");
 }
 
-void WaitForWriter(const char* marker) {
-    const auto deadline = std::chrono::steady_clock::now() + 10s;
+bool WriterSignaledBefore(const char* marker, std::chrono::steady_clock::duration allowance) {
+    const auto deadline = std::chrono::steady_clock::now() + allowance;
     while (!std::filesystem::exists(marker)) {
-        Check(std::chrono::steady_clock::now() < deadline, "timed out waiting for the other pipeline cache writer");
+        if (std::chrono::steady_clock::now() >= deadline) return false;
         std::this_thread::sleep_for(5ms);
     }
+    return true;
+}
+
+void WaitForWriter(const char* marker) {
+    Check(WriterSignaledBefore(marker, 10s), "timed out waiting for the other pipeline cache writer");
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL Data(VkDevice, VkPipelineCache cache, std::size_t* size, void* output) {
@@ -164,7 +169,8 @@ std::filesystem::path SavedCacheFile(const std::filesystem::path& root) {
 VKAPI_ATTR VkResult VKAPI_CALL ConcurrentData(VkDevice device, VkPipelineCache cache, std::size_t* size, void* output) {
     if (output != nullptr && pauseSnapshot.exchange(false)) {
         SignalWriter("first-snapshot");
-        WaitForWriter("second-attempted");
+        WaitForWriter("second-started");
+        static_cast<void>(WriterSignaledBefore("second-attempted", 4s));
     }
     return Data(device, cache, size, output);
 }
@@ -196,6 +202,11 @@ int RunConcurrentSave(bool first, const std::filesystem::path& root, Context con
         const auto written = Read(concurrentFile);
         Check(written.size() == fileHeader + 128 && static_cast<std::byte>(written[fileHeader + secondEntry]) == secondValue,
             "the concurrent writer did not save its own entry");
+    }
+    SignalWriter("second-started");
+    if (concurrentFile.empty()) {
+        cache.SaveNow();
+        Check(SavedCacheFile(root).empty(), "an explicit save waited past the busy cache lock deadline");
     }
     SignalWriter("second-attempted");
     WaitForWriter("first-saved");

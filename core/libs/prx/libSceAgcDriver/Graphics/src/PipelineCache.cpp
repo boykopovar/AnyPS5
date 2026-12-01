@@ -20,6 +20,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -293,10 +294,20 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         std::fputs("[pipeline-cache] cannot prepare the cache lock directory; deferring save\n", stderr);
         return;
     }
-    const CacheFileLock fileLock(lockPath, waitForPipelines);
-    if (!fileLock.Held()) {
-        if (fileLock.Busy()) skipped();
-        else std::fputs("[pipeline-cache] cannot lock the cache file; deferring save\n", stderr);
+    std::optional<CacheFileLock> fileLock(std::in_place, lockPath, false);
+    if (waitForPipelines && fileLock->Busy()) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (fileLock->Busy()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+            std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(SkippedSaveRetryMilliseconds)));
+            fileLock.emplace(lockPath, false);
+        }
+    }
+    if (!fileLock->Held()) {
+        if (!fileLock->Busy()) std::fputs("[pipeline-cache] cannot lock the cache file; deferring save\n", stderr);
+        else if (waitForPipelines) std::fputs("[pipeline-cache] cache file is busy; skipping this save\n", stderr);
+        else skipped();
         return;
     }
     const auto onDisk = readHeader();
