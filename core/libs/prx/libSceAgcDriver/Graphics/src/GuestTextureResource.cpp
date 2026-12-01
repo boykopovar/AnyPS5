@@ -485,7 +485,7 @@ bool DescriptorSingleLevel(std::span<const std::uint32_t> words) {
 bool FirstLayerDescriptor(std::span<const std::uint32_t> words, std::array<std::uint32_t, 8>& narrowed) {
     if (words.size() != narrowed.size()) return false;
     const auto resource = DecodeTextureResource(words);
-    if (resource.dimension != TextureDimension::k2DArray || resource.depthOrLastArray <= resource.baseArray) return false;
+    if ((resource.dimension != TextureDimension::k2DArray && resource.dimension != TextureDimension::k1DArray) || resource.depthOrLastArray <= resource.baseArray) return false;
     std::copy(words.begin(), words.end(), narrowed.begin());
     narrowed[4] = (narrowed[4] & ~0x1fffu) | resource.baseArray;
     return true;
@@ -507,9 +507,14 @@ bool MatchesGuestDimension(ShaderRecompiler::DescriptorImageShape shape, Texture
 
 bool ArrayLayersServeView(const GuestTextureResource& surface, const GuestTextureResource& view) {
     if (view.dimension == surface.dimension && view.depthOrLastArray == surface.depthOrLastArray) return true;
+    if (surface.dimension == TextureDimension::k2D) return view.dimension == TextureDimension::k2DArray && view.baseArray == 0 && view.depthOrLastArray == 0;
     if (surface.dimension != TextureDimension::k2DArray) return false;
     if (view.dimension == TextureDimension::k2D) return view.baseArray == 0;
     return view.dimension == TextureDimension::k2DArray && view.depthOrLastArray <= surface.depthOrLastArray;
+}
+
+TextureDimension StorageDimension(const GuestTextureResource& resource) {
+    return resource.dimension == TextureDimension::k2DArray && resource.baseArray == 0 && resource.depthOrLastArray == 0 ? TextureDimension::k2D : resource.dimension;
 }
 
 }
