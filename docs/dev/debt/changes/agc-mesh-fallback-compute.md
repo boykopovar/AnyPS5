@@ -13,3 +13,4 @@
 ## add Functional
 
 - [Mesh-path points run as compute](../../../core/shader/recompiler/Recompiler.cpp) (shader recompiler) - a mesh-path draw with point output (`outputPrimitiveSize` 1) that runs through the compute fallback (a device without `VK_EXT_mesh_shader`) throws: the vertex record carries no point size and the readback draws triangle or line lists only. The native mesh stage draws such points natively.
+- [Layered mesh draws run as compute](../../../core/shader/recompiler/SpirvBackend/src/MeshReadbackVertexShader.cpp) (shader recompiler) - the readback vertex shader of a mesh program with a layer output writes `Layer` through `ShaderViewportIndexLayerEXT`, so on a device without `VK_EXT_shader_viewport_index_layer` shader validation refuses the draw. The readback targets Vulkan 1.1, so the core `ShaderLayer` capability of Vulkan 1.2 is not used.
