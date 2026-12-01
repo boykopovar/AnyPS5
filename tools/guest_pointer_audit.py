@@ -236,7 +236,9 @@ def _addressed_access(argument, name, index, kind):
     return re.fullmatch(endings.get(kind, r"(?!)") + r"\s*", prefix) is not None
 
 
-def _whole_member_operand(argument, name):
+def _whole_member_operand(call, position, argument, name):
+    if call in {"WriteGuest", "WriteGuestBytes"} and position != 0:
+        return False
     argument = argument.strip()
     word = re.escape(name)
     operand = rf"(?:{word}|(?:reinterpret|static|const)_cast\s*{CAST_TYPE}\s*\(\s*{word}\s*\)|\(\s*[\w\s:*<>]+\)\s*{word})"
@@ -258,10 +260,11 @@ def _all_checked_argument_accesses(body, names):
                 cleaned = quiet(argument)
                 per_arg = _all_accesses(cleaned, active)
                 base = open_paren + 1 + offset
+                call = match.group(1)
                 for name, hits in per_arg.items():
                     found_by_name[name].extend((base + index, kind) for index, kind in hits
                                                if not _addressed_access(cleaned, name, index, kind)
-                                               and not (kind == "member" and _whole_member_operand(cleaned, name)))
+                                               and not (kind == "member" and _whole_member_operand(call, position, cleaned, name)))
     return found_by_name
 
 

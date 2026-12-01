@@ -153,6 +153,7 @@ class AccessTests(unittest.TestCase):
             "int APS5_VABI sceExampleReadElement(int** table) { int v = 0; return ReadGuest(v, table[0]); }\n"
             "int APS5_VABI sceExampleNestedElement(int** table) { const int v = 1; return WriteGuest(&table[table[0][0]], v); }\n"
             "int APS5_VABI sceExampleMemberValue(Info* info) { int local = 0; return WriteGuest(&local, info->size + 1); }\n"
+            "int APS5_VABI sceExampleDirectMemberValue(Info* info) { int local = 0; return WriteGuest(&local, info->size); }\n"
             "int APS5_VABI sceExampleStringLength(const char* path) { std::size_t local = 0; return WriteGuest(&local, std::strlen(path)); }\n"
         )
         self.assertEqual(findings(source), [
@@ -162,6 +163,7 @@ class AccessTests(unittest.TestCase):
             ("sceExampleReadElement", "table", ["index"]),
             ("sceExampleNestedElement", "table", ["index"]),
             ("sceExampleMemberValue", "info", ["member"]),
+            ("sceExampleDirectMemberValue", "info", ["member"]),
             ("sceExampleStringLength", "path", ["library call"]),
         ])
 
