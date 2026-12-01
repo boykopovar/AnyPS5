@@ -18,10 +18,6 @@ layout(push_constant) uniform Push {
 void main() {
     const uint index = gl_GlobalInvocationID.y * push.rowWords + gl_GlobalInvocationID.x;
     if (gl_GlobalInvocationID.x >= push.rowWords || index >= push.words) return;
-    if (push.mode == 2u) {
-        destination[push.destinationBase / 4u + index] = source[push.sourceBase / 4u + index * 2u];
-        return;
-    }
     if (push.mode == 3u) {
         destination[push.destinationBase / 4u + index] = source[push.sourceBase / 4u + index * 2u];
         return;
