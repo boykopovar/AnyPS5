@@ -42,8 +42,11 @@ constexpr std::size_t ReturnStride = 16;
 constexpr std::size_t CalleeOffset = 0x1f000;
 constexpr std::uint32_t WideTargets = 1100;
 constexpr std::uint32_t LinkedTargets = 64;
+constexpr std::size_t LongCodeBytes = 2u << 20u;
+constexpr std::uint32_t LongCalleeWords = (1u << 18u) - 64u;
+constexpr std::uint32_t LongCallees = 65;
 
-enum class Mode { Loop, Wide, StraightOver, StraightAt, MisalignedCallee };
+enum class Mode { Loop, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees };
 
 struct Callee {
     std::vector<std::uint32_t> code;
@@ -86,16 +89,24 @@ std::uint32_t Expected(std::uint32_t input, std::uint32_t index, bool loops) {
 
 std::uint64_t Address(const void* data) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data)); }
 
-std::uint8_t* NewBlock() {
+std::uint8_t* NewBlock(std::size_t bytes = BlockBytes) {
 #ifdef _WIN32
-    auto* block = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, BlockBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* block = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
 #else
-    auto* block = static_cast<std::uint8_t*>(std::aligned_alloc(BlockBytes, BlockBytes));
+    auto* block = static_cast<std::uint8_t*>(std::aligned_alloc(BlockBytes, bytes));
 #endif
     Require(block != nullptr, "split table call driver: cannot allocate a guest block");
-    std::memset(block, 0, BlockBytes);
-    GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
+    std::memset(block, 0, bytes);
+    GuestAllocations::Mutation().Add(block, bytes, true, true, true);
     return block;
+}
+
+std::uint64_t LongCode() {
+    auto* block = NewBlock(LongCodeBytes);
+    std::vector<std::uint32_t> code(LongCalleeWords, 0xbf800000u);
+    code.push_back(0xbe80200eu);
+    std::memcpy(block, code.data(), code.size() * sizeof(std::uint32_t));
+    return Address(block);
 }
 
 std::array<std::uint32_t, 4> BufferDescriptor(std::uint64_t address, std::uint32_t bytes) {
@@ -154,6 +165,12 @@ std::vector<std::uint64_t> TableEntries(Mode mode, const std::array<std::uint64_
             for (std::uint32_t entry = 0; entry < Lanes; ++entry) entries.push_back(targets[entry % 3u]);
             entries.push_back(targets[0] + 2u);
             break;
+        case Mode::LongCallees: {
+            for (std::uint32_t entry = 0; entry < MaxCalls; ++entry) entries.push_back(targets[entry % 3u]);
+            const auto code = LongCode();
+            for (std::uint32_t index = 0; index < LongCallees; ++index) entries.push_back(code + index * sizeof(std::uint32_t));
+            break;
+        }
     }
     return entries;
 }
@@ -171,7 +188,8 @@ int main(int argc, char** argv) {
             else if (argument == "--straight-over") mode = Mode::StraightOver;
             else if (argument == "--straight-at") mode = Mode::StraightAt;
             else if (argument == "--misaligned-callee") mode = Mode::MisalignedCallee;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--wide-table | --straight-over | --straight-at | --misaligned-callee]");
+            else if (argument == "--long-callees") mode = Mode::LongCallees;
+            else throw std::runtime_error("usage: [--cpu-rounds] [--wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);

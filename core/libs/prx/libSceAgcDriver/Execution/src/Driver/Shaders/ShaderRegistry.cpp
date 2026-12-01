@@ -1070,9 +1070,11 @@ std::vector<std::uint8_t> ReadGuestBytes(std::uint64_t address, std::uint64_t by
     return data;
 }
 
+constexpr std::size_t LinkedTableCallees = 64u;
+
 std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::TableCall& call, std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>>& dependencies, bool split = false) {
     constexpr std::uint64_t limitBytes = 64u << 20u;
-    constexpr std::size_t limitCallees = 64u;
+    constexpr std::size_t limitCallees = LinkedTableCallees;
     const auto slot = call.userDataRegister - request.context.userDataBaseRegister;
     ShaderRecompiler::ShaderBufferResource descriptor{};
     if (call.descriptorInUserData) {
@@ -1479,9 +1481,9 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
                 }
             }
         }
-        if (!continuation && callees.size() > 64u) {
+        if (!continuation && callees.size() > LinkedTableCallees) {
             throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " calls a target loaded from a table at program counter " + hexText(call.programCounter) + ", but its call table holds " + std::to_string(callees.size()) +
-                " distinct targets, more than the 64 that are linked, and the call neither splits (" + refusal + ") nor continues (" + continuationRefusal + ")");
+                " distinct targets, more than the " + std::to_string(LinkedTableCallees) + " that are linked, and the call neither splits (" + refusal + ") nor continues (" + continuationRefusal + ")");
         }
         if (!continuation) return nullptr;
         built = ShaderRecompiler::BuildTableCallContinuation(program, call, callees, *continuation);
