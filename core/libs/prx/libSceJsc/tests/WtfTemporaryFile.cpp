@@ -3,6 +3,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <new>
 #include <filesystem>
 #include <set>
 #include <stdexcept>
@@ -43,6 +45,12 @@ void TestDeallocate(void* pointer) {
 }
 
 const PersistenceAllocator allocator{&TestAllocate, &TestDeallocate};
+
+void* FailingAllocate(std::size_t) {
+    return nullptr;
+}
+
+const PersistenceAllocator failingAllocator{&FailingAllocate, &TestDeallocate};
 
 constexpr std::size_t TemplateLength = 6;
 
@@ -199,6 +207,23 @@ void TestFailures(const std::filesystem::path& root) {
     Require(EntryCount(root) == entries);
 }
 
+void TestPathAllocationFailure(const std::filesystem::path& root) {
+    const std::size_t entries = EntryCount(root);
+    const char characters[] = "jsc";
+    StringImpl impl{2, 3, characters, StringImplFlag8Bit};
+    const String prefix{&impl};
+    String result{};
+    int handle = 12345;
+    RegisterPersistenceAllocator_nid_no_patch(&failingAllocator);
+    errno = 77;
+    Require(Throws<std::bad_alloc>([&] { _ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6StringERiS3_(&result, &prefix, &handle, &prefix); }));
+    Require(errno == 77);
+    RegisterPersistenceAllocator_nid_no_patch(&allocator);
+    Require(handle == 12345);
+    Require(result.impl == nullptr);
+    Require(EntryCount(root) == entries);
+}
+
 } // namespace
 
 int main() {
@@ -228,6 +253,7 @@ int main() {
     TestNonAsciiPrefix(root);
 #endif
     TestFailures(root);
+    TestPathAllocationFailure(root);
 
     RegisterPersistenceAllocator_nid_no_patch(nullptr);
     const String prefix{&impl};

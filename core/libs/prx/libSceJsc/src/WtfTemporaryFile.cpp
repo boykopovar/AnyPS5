@@ -83,6 +83,7 @@
 #include "prx/libScePosixForWebKit/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
@@ -110,6 +111,11 @@ constexpr unsigned RefCountIncrement = 2;
 void Require(bool copied, int savedErrno, const char* message) {
     errno = savedErrno;
     if (!copied) throw std::invalid_argument(message);
+}
+
+bool Writable(void* pointer, std::size_t bytes) {
+    const GuestArena::HostWrite guard(pointer, bytes);
+    return guard.Open() && GuestWritable_nid_no_patch(pointer, bytes);
 }
 
 void AppendUtf8Triple(std::string& output, char16_t character) {
@@ -211,8 +217,8 @@ Jsc::WtfAbi::String* APS5_VABI _ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6
     if (!handle) throw std::invalid_argument("WTF::FileSystemImpl::openTemporaryFile: null handle reference");
     FastMalloc();
     const int savedErrno = errno;
-    Require(GuestWritable_nid_no_patch(result, sizeof(*result)), savedErrno, "WTF::FileSystemImpl::openTemporaryFile: unwritable return storage");
-    Require(GuestWritable_nid_no_patch(handle, sizeof(*handle)), savedErrno, "WTF::FileSystemImpl::openTemporaryFile: unwritable handle");
+    Require(Writable(result, sizeof(*result)), savedErrno, "WTF::FileSystemImpl::openTemporaryFile: unwritable return storage");
+    Require(Writable(handle, sizeof(*handle)), savedErrno, "WTF::FileSystemImpl::openTemporaryFile: unwritable handle");
     const std::string prefixUtf8 = StringUtf8(prefix, savedErrno);
     const char* tmpDir = __wrap_getenv("TMPDIR");
     if (!tmpDir) tmpDir = "/tmp";
@@ -226,6 +232,7 @@ Jsc::WtfAbi::String* APS5_VABI _ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6
                 path = StringFromUtf8(buffer.data());
             } catch (...) {
                 close_nid_postfix(created);
+                unlink_nid_postfix(buffer.data());
                 errno = savedErrno;
                 throw;
             }
@@ -237,7 +244,10 @@ Jsc::WtfAbi::String* APS5_VABI _ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6
     const bool copied = GuestPtr<int>(handle).CopyOut(created) && GuestPtr<String>(result).CopyOut(string);
     if (!copied) {
         ReleaseStringImpl(path);
-        if (created >= 0) close_nid_postfix(created);
+        if (created >= 0) {
+            close_nid_postfix(created);
+            unlink_nid_postfix(buffer.data());
+        }
     }
     Require(copied, resultErrno, "WTF::FileSystemImpl::openTemporaryFile: unwritable result");
     return result;
