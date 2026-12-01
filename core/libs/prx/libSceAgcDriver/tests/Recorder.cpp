@@ -648,8 +648,9 @@ public:
             VkPhysicalDevicePipelineBinaryFeaturesKHR binaryFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
             VkDevicePipelineBinaryInternalCacheControlKHR internalCache{VK_STRUCTURE_TYPE_DEVICE_PIPELINE_BINARY_INTERNAL_CACHE_CONTROL_KHR};
             const std::array binaryDependencies{VK_KHR_MAINTENANCE_5_EXTENSION_NAME, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME};
-            const bool wantPipelineBinaries = pipelineBinaries && binaryPolicy == PipelineBinaryPolicy::Enabled && binaryAvailable && std::ranges::all_of(binaryDependencies, hasExtension) &&
-                PipelineBinaryStore::LayersCompatible(context.physical, function<PFN_vkEnumerateDeviceLayerProperties>("vkEnumerateDeviceLayerProperties"));
+            const bool binaryCandidate = pipelineBinaries && binaryPolicy == PipelineBinaryPolicy::Enabled && binaryAvailable && std::ranges::all_of(binaryDependencies, hasExtension);
+            binaryLayerRejected = binaryCandidate && !PipelineBinaryStore::LayersCompatible(context.physical, function<PFN_vkEnumerateDeviceLayerProperties>("vkEnumerateDeviceLayerProperties"));
+            const bool wantPipelineBinaries = binaryCandidate && !binaryLayerRejected;
             if (wantPipelineBinaries) {
                 maintenance.pNext = &binaryFeatures;
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &maintenance};
@@ -717,6 +718,7 @@ public:
     ~Device() { release(); }
     bool NullDescriptors() const { return nullDescriptors; }
     bool PipelineBinaries() const { return binaryEnabled; }
+    bool PipelineBinaryLayerRejected() const { return binaryLayerRejected; }
     bool PipelineBinaryExtension() const { return binaryAvailable; }
     PipelineBinaryPolicy BinaryPolicy() const { return binaryPolicy; }
     VkDriverId DriverId() const { return driverId; }
@@ -781,6 +783,7 @@ private:
     Context context{};
     bool graphics = false;
     bool binaryEnabled = false;
+    bool binaryLayerRejected = false;
     bool binaryAvailable = false;
     VkDriverId driverId = VK_DRIVER_ID_MAX_ENUM;
     PipelineBinaryPolicy binaryPolicy = PipelineBinaryPolicy::Disabled;
@@ -18321,6 +18324,10 @@ void pipelineCacheHeaderTests(const Device& device) {
 int pipelineBinaryTests(const Device& device) {
     if (!device.PipelineBinaryExtension()) {
         std::cout << "skipped, the device lacks VK_KHR_pipeline_binary\n";
+        return 77;
+    }
+    if (device.PipelineBinaryLayerRejected()) {
+        std::cout << "skipped, the device does not enable VK_KHR_pipeline_binary with the active layers\n";
         return 77;
     }
     const bool gated = device.BinaryPolicy() == PipelineBinaryPolicy::DisabledByDriver;
