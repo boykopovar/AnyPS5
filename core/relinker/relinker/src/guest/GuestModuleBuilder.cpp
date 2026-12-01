@@ -329,11 +329,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
     std::vector<std::set<std::size_t>> dependencies(images.size());
     std::vector<std::set<std::size_t>> systemImports(images.size());
     std::vector<std::map<std::size_t, std::string>> importBindings(images.size());
-    for (auto& image : images) {
-        image.UsePlatformTlsResolver = !windows ? !exports.contains("vNe1w4diLCs") : std::none_of(image.Symbols.begin(), image.Symbols.end(), [](const auto& symbol) {
-            return symbol.Name == "vNe1w4diLCs" && symbol.Section != 0 && symbol.Section != AbsoluteSection && (symbol.Info >> 4) != 0 && symbol.Visibility != 1 && symbol.Visibility != 2;
-        });
-    }
+    const bool hasGuestTlsResolver = exports.contains("vNe1w4diLCs");
     for (std::size_t index = 0; index < images.size(); ++index) {
         for (const auto& name : images[index].Dependencies) {
             const auto found = findGuest(name);
@@ -406,6 +402,15 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                     importBindings[index].emplace(symbolIndex, bindingName(symbol.Name, provider->Provider));
             } else if (windows && (symbol.Info & 15) == 6) throw Domain::RelinkerException("Windows guest TLS import requires a guest TLS export: " + symbol.Name);
             if (provider == nullptr) systemImports[index].insert(symbolIndex);
+        }
+        if (!windows) {
+            auto& image = images[index];
+            for (const auto symbolIndex : systemImports[index]) {
+                const auto& symbol = image.Symbols[symbolIndex];
+                const bool scoped = symbol.Library.empty() && symbol.QualifiedName == symbol.Name;
+                if (symbol.Name == "vNe1w4diLCs" && (scoped || !hasGuestTlsResolver))
+                    image.PlatformTlsResolverImports.insert(symbolIndex);
+            }
         }
     }
     std::vector<bool> required(images.size());
@@ -652,11 +657,16 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         const auto target = destination / image.OutputName;
         if (target.lexically_normal() == outputPath.lexically_normal()) throw Domain::RelinkerException("Guest output collides with the executable output");
         Domain::GuestRuntime runtime;
-        runtime.UsePlatformTlsResolver = image.UsePlatformTlsResolver;
         runtime.Path = relativeDirectory + "/" + image.OutputName;
         runtime.Names = {Io::Utf8Path(image.SourcePath.filename()), image.Soname};
-        if (windows) for (const auto dependency : importScopes[index])
-            runtime.ImportScope.push_back(appDirectory(images[dependency]) + "/" + images[dependency].OutputName);
+        if (windows) {
+            runtime.UsePlatformTlsResolver = std::none_of(image.Symbols.begin(), image.Symbols.end(), [](const auto& symbol) {
+                return symbol.Name == "vNe1w4diLCs" && symbol.Section != 0 && symbol.Section != AbsoluteSection &&
+                    (symbol.Info >> 4) != 0 && symbol.Visibility != 1 && symbol.Visibility != 2;
+            });
+            for (const auto dependency : importScopes[index])
+                runtime.ImportScope.push_back(appDirectory(images[dependency]) + "/" + images[dependency].OutputName);
+        }
         runtime.DeferInitialization = deferred(index);
         if (runtime.DeferInitialization) runtime.DeferredSweep = deferredSweep;
         if (runtime.DeferInitialization) for (const auto dependency : dependencies[index]) if (deferred(dependency)) runtime.DeferredDependencies.push_back(images[dependency].OutputName);

@@ -8,14 +8,16 @@ import sys
 
 from guest_import_fixtures import dynamic, fixture_directory
 from test_guest_intel_trampolines import main_fixture
+from test_guest_module_directories import needed_libraries
 from test_guest_needed_modules import executable_with_needed, module_with_needed
 from test_guest_symbol_names import imported_symbols, module_symbols
+from test_macos_guest_qualified_imports import binds
 from test_windows_import_modules import consumer, provider
 
 
-def export(value, main_stack_entry=False):
+def export(value, main_stack_entry=False, name="getaddrinfo"):
     image = provider(value, main_stack_entry=main_stack_entry)
-    strings = b"\0getaddrinfo\0"
+    strings = b"\0" + name.encode() + b"\0"
     if main_stack_entry:
         struct.pack_into("<I", image, 0x8b0, len(strings))
         strings += b"EnterGuestMainStack_nid_no_patch\0"
@@ -57,7 +59,7 @@ def convert(relinker, case, target, modules, source=None, global_modules=None):
     return result, output
 
 
-def run_windows(output, host, kernel=False):
+def run_windows(output, host, kernel=False, expected=42):
     if os.name != "nt":
         return
     (output.parent / "libs").mkdir()
@@ -65,7 +67,46 @@ def run_windows(output, host, kernel=False):
     if kernel:
         shutil.copyfile(host, output.parent / "libs/libkernel.prx")
     result = subprocess.run([str(output)], capture_output=True, text=True, timeout=10)
-    assert result.returncode == 42, (result.returncode, result.stdout, result.stderr)
+    assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
+    return result
+
+
+def check_windows_nid_fallback(relinker, work, legacy):
+    result, output = convert(relinker, work / "stack-host", "windows",
+                             {"host.prx": export(0, main_stack_entry=True, name="unused")})
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    host = output.parent / "app0/cores/host.prx.guest.prx"
+    modules = {"a.prx": export(13, name="+GYqID5YVVg"), "consumer.prx": legacy}
+    source = executable_with_needed(b"consumer.prx")
+    result, output = convert(relinker, work / "legacy-nid-fallback", "windows", modules, source)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    run_windows(output, host)
+
+    modules["consumer.prx"] = consumer("libkernel.prx", "getaddrinfo", expected=13)
+    result, output = convert(relinker, work / "plain-nid-fallback", "windows", modules, source)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    result = run_windows(output, host, kernel=True, expected=0xc0000139)
+    assert "FAIL: unresolved ELF import getaddrinfo" in result.stdout + result.stderr
+
+
+def check_tls_scope(relinker, work, target):
+    resolver = "vNe1w4diLCs"
+    for declared in (False, True):
+        owner = "a.prx" if declared else "libkernel.prx"
+        modules = {"a.prx": export(22, name=resolver), "consumer.prx": consumer(owner, resolver)}
+        result, output = convert(relinker, work / f"tls-{declared}", target, modules,
+                                 executable_with_needed(b"consumer.prx"))
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        image = (output.parent / "app0/cores/consumer.prx.guest.prx").read_bytes()
+        if target == "linux":
+            imports = imported_symbols(image)
+            guest_name, platform_name = resolver + "#guest", "__tls_get_addr"
+            assert ("ld-linux-x86-64.so.2" in needed_libraries(image)) == (not declared)
+        else:
+            imports = binds(image)
+            guest_name, platform_name = "_" + resolver + "#guest", "_Aps5GuestTlsGetAddr_nid_no_patch"
+        expected, unexpected = (guest_name, platform_name) if declared else (platform_name, guest_name)
+        assert expected in imports and unexpected not in imports, (target, declared, imports)
 
 
 def main():
@@ -112,6 +153,10 @@ def main():
         assert not any(record["nid"] == "getaddrinfo" for record in records), records
         if target == "windows":
             run_windows(output, host)
+            if os.name == "nt":
+                check_windows_nid_fallback(relinker, work, legacy)
+        else:
+            check_tls_scope(relinker, work, target)
         for transitive in (False, True):
             modules = {"a.prx": export(22), "b.prx": export(11)}
             modules["consumer.prx"] = consumer("bridge.prx" if transitive else "a.prx", "getaddrinfo")

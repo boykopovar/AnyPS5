@@ -16,6 +16,7 @@ struct GuestImport {
     std::string Library;
     bool Function = false;
     bool Weak = false;
+    bool LegacyQualified = false;
 };
 
 struct GuestRuntime {
