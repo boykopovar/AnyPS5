@@ -6,6 +6,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/HostFault.hpp"
 #include "prx/libc/include/LogFile.hpp"
+#include "prx/libc/include/RuntimeThrowHandoff.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/CrashText.hpp"
 #include "prx/libc/include/HostThread.hpp"
@@ -21,6 +22,7 @@
 #include <iterator>
 #include <utility>
 #include <mutex>
+#include "ClzeroEmulation.hpp"
 #include "Sse4aEmulation.hpp"
 #include "prx/libc/include/GuestGs.hpp"
 
@@ -362,6 +364,19 @@ bool HandleSse4a(EXCEPTION_POINTERS* info) {
     return true;
 }
 
+bool HandleClzero(EXCEPTION_POINTERS* info) {
+    const auto* record = info->ExceptionRecord;
+    if (record->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return false;
+    auto* context = info->ContextRecord;
+    std::uint8_t bytes[clzero::kMaxInstructionSize];
+    const auto copied = ReadCode(context->Rip, bytes, sizeof(bytes));
+    if (clzero::Emulate(bytes, copied, *context)) return true;
+    const auto line = clzero::Line(bytes, copied, *context);
+    if (line == 0 || clzero::LineWritable(line)) return false;
+    if (!GuestArena::GuestArenaHandleWrite_nid_postfix(line)) return false;
+    return clzero::Emulate(bytes, copied, *context);
+}
+
 LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
     static std::atomic<bool> reported{false};
     if (GuestArena::GuestArenaRecoverRead_nid_no_patch(info)) return EXCEPTION_CONTINUE_EXECUTION;
@@ -372,6 +387,7 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
     if (HandleWatch(info)) return EXCEPTION_CONTINUE_EXECUTION;
     if (GuestArena::GuestArenaRecoverWrite_nid_no_patch(info)) return EXCEPTION_CONTINUE_EXECUTION;
     if (HandleSse4a(info)) return EXCEPTION_CONTINUE_EXECUTION;
+    if (HandleClzero(info)) return EXCEPTION_CONTINUE_EXECUTION;
     CONTEXT guestContext;
     EXCEPTION_RECORD guestRecord;
     EXCEPTION_POINTERS guest{&guestRecord, &guestContext};
@@ -394,6 +410,9 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
     if (HandleHostFault(info)) return EXCEPTION_CONTINUE_EXECUTION;
     const auto* record = info->ExceptionRecord;
     if ((record->ExceptionCode & GccExceptionMask) == GccException) {
+        const auto handoff = LibcRuntimeThrowHandoff_nid_no_patch(info);
+        if (handoff == RuntimeThrowHandoff::Redirected) return EXCEPTION_CONTINUE_EXECUTION;
+        if (handoff == RuntimeThrowHandoff::InProgress) return EXCEPTION_CONTINUE_SEARCH;
         if (const auto frame = FrameWithoutUnwindData(*info->ContextRecord)) ReportUndeliverableException(info, frame);
         return EXCEPTION_CONTINUE_SEARCH;
     }
