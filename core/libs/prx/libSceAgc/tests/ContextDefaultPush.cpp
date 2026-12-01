@@ -82,6 +82,13 @@ void run(std::uint32_t version) {
     const std::array<std::uint32_t, 2> pop{0xc0001200u, 2};
     AgcDriver::Pm4::Execute(pop, queue);
     check(queue.context == original, "default push did not preserve the prior context for pop");
+    Storage upwardOnly;
+    upwardOnly.buffer.top = upwardOnly.words.data() + 12;
+    upwardOnly.buffer.cursor_down = nullptr;
+    upwardOnly.buffer.reserved_dw = 2;
+    check(sceAgcDcbContextStateOp(&upwardOnly.buffer, 3) == upwardOnly.words.data(), "default push rejected an upward-only buffer");
+    check(std::equal(complete.words.begin(), complete.words.begin() + 10, upwardOnly.words.begin()), "upward-only default push changed the packets");
+    check(upwardOnly.buffer.cursor_up == upwardOnly.words.data() + 10 && upwardOnly.words[10] == 0xa5a5a5a5u, "upward-only default push changed its size or tail guard");
     for (std::uint32_t capacity = 0; capacity <= 10; ++capacity) {
         Storage storage;
         storage.buffer.reserved_dw = 2;

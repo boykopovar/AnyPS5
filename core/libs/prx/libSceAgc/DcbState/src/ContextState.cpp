@@ -11,18 +11,9 @@
 namespace {
 
 bool ReserveContextPacket(CommandBuffer* buffer, std::uint32_t words) {
-    const auto available = [&] {
-        const auto up = reinterpret_cast<std::uintptr_t>(buffer->cursor_up);
-        const auto down = reinterpret_cast<std::uintptr_t>(buffer->cursor_down);
-        const auto bottom = reinterpret_cast<std::uintptr_t>(buffer->bottom);
-        const auto top = reinterpret_cast<std::uintptr_t>(buffer->top);
-        Agc::Command::Require(((bottom | top | up | down) & 3u) == 0 && bottom <= up && up <= down && down <= top, __func__, "invalid command buffer cursors");
-        const auto count = (down - up) / sizeof(std::uint32_t);
-        return count >= buffer->reserved_dw ? count - buffer->reserved_dw : 0;
-    };
-    if (available() >= words) return true;
+    if (Agc::Command::AvailableWords(*buffer, __func__) >= words) return true;
     if (buffer->callback == nullptr || buffer->reserved_dw > std::numeric_limits<std::uint32_t>::max() - words) return false;
-    return buffer->callback(buffer, buffer->reserved_dw + words, buffer->user_data) && available() >= words;
+    return buffer->callback(buffer, buffer->reserved_dw + words, buffer->user_data) && Agc::Command::AvailableWords(*buffer, __func__) >= words;
 }
 
 }
