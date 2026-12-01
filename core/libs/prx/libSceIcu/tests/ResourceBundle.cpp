@@ -160,11 +160,12 @@ void CheckCppBundleSize() {
     using Getter = std::int32_t (APS5_VABI*)(const void*);
     static_assert(std::is_same_v<decltype(&_ZNK6icu_6814ResourceBundle7getSizeEv_nid_postfix), Getter>);
     struct alignas(8) GuestBundle {
-        std::array<std::byte, 196> prefix;
+        std::array<std::byte, 192> prefix;
         std::int32_t size;
+        std::array<std::byte, 4> tailPadding;
     };
     static_assert(sizeof(GuestBundle) == 200);
-    static_assert(offsetof(GuestBundle, size) == 196);
+    static_assert(offsetof(GuestBundle, size) == 192);
     struct Object {
         std::uintptr_t vtable;
         const UResourceBundle* resource;
@@ -176,6 +177,7 @@ void CheckCppBundleSize() {
     NativeInit(&resource);
     GuestBundle guestResource{};
     guestResource.prefix.fill(std::byte{0x5a});
+    guestResource.tailPadding.fill(std::byte{0x6b});
     const auto* guest = reinterpret_cast<const UResourceBundle*>(&guestResource);
     Object object{1, guest, 1};
     for (const auto size : {INT32_MIN, -1, 0, 1, 2, 73, 4096, INT32_MAX}) {
@@ -187,7 +189,8 @@ void CheckCppBundleSize() {
         errno = 73;
         Require(getSize(&object) == NativeSize(&resource));
         Require(errno == 73);
-        Require(guestResource.prefix == before.prefix && guestResource.size == before.size);
+        Require(guestResource.prefix == before.prefix && guestResource.size == before.size &&
+                guestResource.tailPadding == before.tailPadding);
         Require(object.vtable == 1 && object.resource == guest && object.locale == 1);
     }
     object.resource = nullptr;
@@ -196,7 +199,8 @@ void CheckCppBundleSize() {
     const auto partialObject = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(&field) - 8);
     Require(getSize(partialObject) == NativeSize(&resource));
     const std::int32_t isolatedSize = 57;
-    object.resource = reinterpret_cast<const UResourceBundle*>(reinterpret_cast<std::uintptr_t>(&isolatedSize) - 196);
+    object.resource = reinterpret_cast<const UResourceBundle*>(
+        reinterpret_cast<std::uintptr_t>(&isolatedSize) - offsetof(GuestBundle, size));
     Require(getSize(&object) == isolatedSize);
     RequireThrows([&] { getSize(nullptr); });
     RequireThrows([&] { getSize(reinterpret_cast<const void*>(std::uintptr_t{1})); });
