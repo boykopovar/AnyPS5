@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderRequestJournal.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <charconv>
@@ -71,6 +73,9 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnosti
     }
     try {
         auto handle = ShaderRecompiler::PrepareShader(request, preparation);
+        if (handle != nullptr && Graphics::ShaderRequestJournalEnabled() && !ShaderRecompiler::DebugProbeActive() && !DriverOwnedProgram(request.shader.codeAddress)) {
+            Graphics::RecordShaderRequest(request);
+        }
         if (!inputDump.empty()) std::fprintf(stderr, "[prepare-input] end %s\n", inputDump.c_str());
         return handle;
     } catch (...) {
