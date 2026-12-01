@@ -15,7 +15,7 @@ void Require(bool condition, std::source_location location = std::source_locatio
     std::abort();
 }
 
-constexpr std::size_t kStorageSize = 256;
+constexpr std::size_t kStorageSize = 384;
 
 struct alignas(8) Storage {
     unsigned char bytes[kStorageSize];
