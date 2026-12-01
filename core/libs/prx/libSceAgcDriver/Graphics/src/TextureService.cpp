@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -298,6 +299,7 @@ TextureService::Options TextureService::OptionsFromEnvironment(std::uint64_t def
     options.budgetBytes = EnvironmentNumber("APS5_BINDLESS_BUDGET_MIB", defaultBudgetBytes >> 20u) << 20u;
     options.idleSubmits = EnvironmentNumber("APS5_BINDLESS_IDLE_SUBMITS", options.idleSubmits);
     options.lateBinding = LateBindingRequested();
+    options.lateLines = BindlessStatsRequested();
     options.sweepWatched = options.lateBinding && SweepWatchedRequested();
     return options;
 }
@@ -1118,10 +1120,17 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
         ++totals.serves;
     }
     table.Publish(recorder);
-    std::lock_guard lock(mutex);
-    const auto elapsed = Elapsed(started);
-    totals.serveNanoseconds += elapsed;
-    totals.maxServeNanoseconds = std::max(totals.maxServeNanoseconds, elapsed);
+    const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    bool lineDue = false;
+    {
+        std::lock_guard lock(mutex);
+        const auto elapsed = Elapsed(started);
+        totals.serveNanoseconds += elapsed;
+        totals.maxServeNanoseconds = std::max(totals.maxServeNanoseconds, elapsed);
+        lineDue = options.lateBinding && options.lateLines && now >= lateLineAt && now - lateLineAt >= options.lateLinePeriodNanoseconds;
+    }
+    if (!lineDue) return;
+    if (const auto line = TakeLateBindingLine(now)) AgcDriver::ProfilePrint_nid_no_patch("%s\n", line->c_str());
 }
 
 std::uint64_t TextureService::PresentSerial(Recorder& recorder) {
@@ -1449,7 +1458,7 @@ std::optional<std::string> TextureService::TakeLateBindingLine(std::uint64_t now
     GuestWriteWatch::GuestWriteWatchWriteTrapCounts_nid_postfix(&trap[0], &trap[1], &trap[2], &trap[3], &trap[4]);
     const auto ring = table.Totals();
     std::lock_guard lock(mutex);
-    if (nowNanoseconds - lateLineAt < 10'000'000'000ull) return std::nullopt;
+    if (nowNanoseconds < lateLineAt || nowNanoseconds - lateLineAt < options.lateLinePeriodNanoseconds) return std::nullopt;
     const auto seconds = static_cast<double>(nowNanoseconds - lateLineAt) / 1.0e9;
     lateLineAt = nowNanoseconds;
     auto now = totals;
@@ -1471,6 +1480,7 @@ std::optional<std::string> TextureService::TakeLateBindingLine(std::uint64_t now
     trapReported = trap;
     lateMissesReported = ring.lateMisses;
     totals.maxServeNanoseconds = 0;
+    ++totals.lateLines;
     return std::string(text);
 }
 

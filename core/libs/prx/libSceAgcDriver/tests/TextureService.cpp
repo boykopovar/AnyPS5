@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1601,6 +1602,45 @@ void lateBindingHandOverTests(const Device& device) {
     std::cout << "late binding: a retired service hands the write notices to its replacement, and its teardown leaves the replacement's notices on\n";
 }
 
+void lateBindingLineTests(const Device& device) {
+    const auto clock = [] { return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); };
+    const auto serveTwice = [&](TextureService::Options options) {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 256u))};
+        service.Serve(served, recorder);
+        service.Serve(served, recorder);
+        const auto serves = service.Totals().lateLines;
+        const auto start = clock();
+        const auto presentLine = service.TakeLateBindingLine(start + options.lateLinePeriodNanoseconds);
+        const auto afterPresent = service.Totals().lateLines;
+        service.Serve(served, recorder);
+        const auto afterServe = service.Totals().lateLines;
+        const auto early = service.TakeLateBindingLine(start + options.lateLinePeriodNanoseconds + 1u);
+        return std::array<std::uint64_t, 5>{serves, presentLine.has_value() ? 1u : 0u, afterPresent, afterServe, early.has_value() ? 1u : 0u};
+    };
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    options.lateLines = true;
+    options.lateLinePeriodNanoseconds = 0u;
+    const auto unthrottled = serveTwice(options);
+    Require(unthrottled[0] == 2u, "serves without a present did not print the late-binding line: " + std::to_string(unthrottled[0]));
+    Require(unthrottled[1] == 1u && unthrottled[2] == 3u && unthrottled[3] == 4u, "the present path or a later serve stopped printing the late-binding line");
+    options.lateLinePeriodNanoseconds = 10'000'000'000ull;
+    const auto throttled = serveTwice(options);
+    Require(throttled[0] == 0u, "serves printed the late-binding line before its period");
+    Require(throttled[1] == 1u && throttled[2] == 1u, "the present path did not print the late-binding line once its period passed");
+    Require(throttled[3] == 1u && throttled[4] == 0u, "the serve and present paths did not share the late-binding line's period");
+    options.lateLines = false;
+    options.lateLinePeriodNanoseconds = 0u;
+    Require(serveTwice(options)[0] == 0u, "serves printed the late-binding line without the stats switch");
+    std::cout << "late binding: the late-binding line prints from serves when no present comes, from the present path, and once per period across both\n";
+}
+
 int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc >= 2 ? argv[1] : "";
@@ -1624,6 +1664,7 @@ int main(int argc, char** argv) {
             lateBindingOldTests(*device);
             lateBindingSweptTests(*device);
             lateBindingHandOverTests(*device);
+            lateBindingLineTests(*device);
             return 0;
         }
         serviceTests(*device);
