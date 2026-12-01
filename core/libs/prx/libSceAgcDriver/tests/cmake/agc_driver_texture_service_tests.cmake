@@ -13,14 +13,15 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_texture_service_interface_ids COMMAND agc_driver_texture_service_tests --interface-ids)
     add_test(NAME agc_driver_texture_service_resident_rewrite COMMAND agc_driver_texture_service_tests --resident-rewrite)
     add_test(NAME agc_driver_texture_service_replace_failure COMMAND agc_driver_texture_service_tests --replace-failure)
-    set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_interface_ids agc_driver_texture_service_resident_rewrite agc_driver_texture_service_replace_failure PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    add_test(NAME agc_driver_texture_service_unmapped_table COMMAND agc_driver_texture_service_tests --unmapped-table)
+    set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_interface_ids agc_driver_texture_service_resident_rewrite agc_driver_texture_service_replace_failure agc_driver_texture_service_unmapped_table PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     set_tests_properties(agc_driver_texture_service_flag_on PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_BINDLESS_IMAGES=1;APS5_BINDLESS_STATS=1" SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     if(WIN32)
-        set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_interface_ids agc_driver_texture_service_resident_rewrite agc_driver_texture_service_replace_failure PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_interface_ids agc_driver_texture_service_resident_rewrite agc_driver_texture_service_replace_failure agc_driver_texture_service_unmapped_table PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;APS5_BINDLESS_IMAGES=unset:")
         set_tests_properties(agc_driver_texture_service_flag_on PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     else()
-        set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_interface_ids agc_driver_texture_service_resident_rewrite agc_driver_texture_service_replace_failure PROPERTIES ENVIRONMENT_MODIFICATION "APS5_BINDLESS_IMAGES=unset:")
+        set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_interface_ids agc_driver_texture_service_resident_rewrite agc_driver_texture_service_replace_failure agc_driver_texture_service_unmapped_table PROPERTIES ENVIRONMENT_MODIFICATION "APS5_BINDLESS_IMAGES=unset:")
     endif()
 endif()

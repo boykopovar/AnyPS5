@@ -859,7 +859,7 @@ void TextureService::checkMapping(Recorder& recorder) {
     mappingSerial = serial;
     for (auto it = tables.begin(); it != tables.end();) {
         auto& tracked = it->second;
-        if (tracked.state == TableState::Done && !memory->Mapped(tracked.registration.base, static_cast<std::size_t>(tracked.span))) {
+        if (tracked.state == TableState::Done && (tracked.unmapped || !memory->Mapped(tracked.registration.base, static_cast<std::size_t>(tracked.span)))) {
             ids.erase(tracked.registration);
             it = tables.erase(it);
             ++totals.unmapped;

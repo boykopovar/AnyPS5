@@ -1456,6 +1456,29 @@ void replaceFailureTests(const Device& device) {
     std::cout << "replace failure: a replacement that cannot be placed keeps the old entry, slot, texture and published key\n";
 }
 
+void unmappedTableTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    const auto registration = fixture.Registration(0u, 4u);
+    const auto span = static_cast<std::size_t>(registration.records - 1u) * registration.stride + registration.dwords * 4u;
+    fixture.memory->Unmap(registration.base, span);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> first{service.Register(registration)};
+    service.Serve(first, recorder);
+    Require(!service.Find(fixture.Key(0u)).has_value(), "a table over unmapped memory resolved an entry");
+    fixture.memory->Remap();
+    service.Revalidate(recorder);
+    const std::array<std::uint64_t, 1> again{service.Register(registration)};
+    service.Serve(again, recorder);
+    recorder.Sync();
+    Require(service.Find(fixture.Key(0u)).has_value(), "a table that was unmapped when it was primed was not read again once its memory was mapped");
+    std::cout << "unmapped table: a table unmapped at priming is read again after its memory is mapped\n";
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1486,6 +1509,10 @@ int main(int argc, char** argv) {
         }
         if (mode == "--replace-failure") {
             replaceFailureTests(*device);
+            return 0;
+        }
+        if (mode == "--unmapped-table") {
+            unmappedTableTests(*device);
             return 0;
         }
         serviceTests(*device);
