@@ -359,7 +359,14 @@ static void TestCanDisplay() {
     Require(!CanDisplay(file, sameVolumeFile));
     auto upperFile = CreateFromData("FILE", "");
     Require(upperFile->canLoadLocalResources && upperFile->filePath.impl);
-    Require(CanDisplay(upperFile, missingFile));
+    Require(!CanDisplay(upperFile, missingFile));
+    upperFile->filePath = Make("/nkwebkit-display/a");
+    Require(CanDisplay(upperFile, sameVolumeFile));
+    Require(!CanDisplay(upperFile, missingFile));
+    auto lowerFile = CreateFromData("file", "");
+    lowerFile->filePath = Make("/nkwebkit-display/a");
+    Require(CanDisplay(lowerFile, sameVolumeFile));
+    Require(!CanDisplay(lowerFile, missingFile));
     std::error_code removeError;
     std::filesystem::remove_all(root, removeError);
 

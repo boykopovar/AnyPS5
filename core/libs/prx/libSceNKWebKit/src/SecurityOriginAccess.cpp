@@ -60,6 +60,7 @@
 #include "prx/libSceNKWebKit/include/SecurityPolicyExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
 
 #include <cstring>
 #include <stdexcept>
@@ -102,15 +103,8 @@ bool EqualPorts(OptionalPort a, OptionalPort b) {
     return a.hasValue == b.hasValue && (!a.hasValue || a.value == b.value);
 }
 
-bool EqualsLiteral(const String& string, const char* literal) {
-    if (!string.impl) return false;
-    const auto view = NKWebKit::WtfAbi::ViewOf(string.impl);
-    const auto length = std::strlen(literal);
-    if (view.length != length) return false;
-    for (unsigned i = 0; i < view.length; ++i) {
-        if (NKWebKit::WtfAbi::CodeUnitAt(view, i) != static_cast<unsigned char>(literal[i])) return false;
-    }
-    return true;
+bool HasFileProtocol(const SecurityOrigin& origin) {
+    return NKWebKit::WtfAbi::EqualLettersIgnoringASCIICase(NKWebKit::WtfAbi::ViewOf(Protocol(origin).impl), "file");
 }
 
 bool HasASCIICaseInsensitivePrefix(const StringView& view, const char* lowercaseLetters) {
@@ -211,7 +205,7 @@ bool APS5_VABI _ZNK7WebCore14SecurityOrigin10canDisplayERKN3WTF3URLE(const Secur
     const auto& url = Checked(target);
     if (origin.universalAccess) return true;
     if (url.pathEnd > MaximumURLSize) return false;
-    if (EqualsLiteral(Protocol(origin), "file") && IsLocalFile(url)
+    if (HasFileProtocol(origin) && IsLocalFile(url)
         && !_ZN3WTF14FileSystemImpl19filesHaveSameVolumeERKNS_6StringES3_(origin.filePath, _ZNK3WTF3URL14fileSystemPathEv(&url)))
         return false;
     if (IsFeedWithNestedProtocolInHTTPFamily(url)) return true;
