@@ -19,7 +19,7 @@ HEADERS = (".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tpp")
 DROP = ("-c", "-MD", "-MMD", "--write-dependencies", "--write-user-dependencies",
         "-MP", "-fsyntax-only", "-fno-syntax-only", "-save-temps", "--save-temps",
         "-save-temps=cwd", "-save-temps=obj", "--save-temps=cwd", "--save-temps=obj")
-DROP_WITH_VALUE = ("-o", "-MT", "-MF", "-MQ", "-MJ")
+DROP_WITH_VALUE = ("-o", "--output", "-MT", "-MF", "-MQ", "-MJ")
 PREPROCESSING = ("-E", "--preprocess", "-M", "--dependencies", "-MM", "--user-dependencies",
                  "-MG", "--print-missing-file-dependencies", "-P", "--no-line-commands",
                  "-C", "-CC", "-dM", "-dD", "-dI")
@@ -40,7 +40,7 @@ WITH_VALUE = ("-I", "-L", "-F", "-B", "-D", "-U", "-x", "-include", "--include",
               "-fpass-plugin", "-fplugin", "-load", "-fprofile-use", "-fprofile-sample-use", "-fprofile-instr-use",
               "-object-file-name")
 WITHOUT_VALUE = (*DROP, *PREPROCESSING, "-S", "-fsyntax-only", "-Werror", "-Wall", "-Wextra",
-                 "-pedantic", "-pedantic-errors", "-pthread", "-pipe", "-v")
+                 "-pedantic", "-pedantic-errors", "-pthread", "-pipe", "-v", "-object")
 JOINED_OPTIONS = ("-I", "-L", "-F", "-B", "-D", "-U", "-O", "-g", "-W")
 FORWARDED_SAFE = ("-fno-spell-checking", "-fno-caret-diagnostics", "-fno-color-diagnostics",
                   "-fno-diagnostics-show-option")
@@ -417,7 +417,8 @@ def launcher_prefix(arguments):
 
 def is_joined_output_option(argument):
     return (argument.startswith("-o") and len(argument) > 2
-            and argument != "-object-file-name" and not argument.startswith("-object-file-name="))
+            and argument not in ("-object", "-object-file-name")
+            and not argument.startswith("-object-file-name="))
 
 
 def expand_compiler_arguments(arguments, directory):
@@ -467,7 +468,7 @@ def syntax_arguments(arguments, directory, source):
             trimmed.extend([argument, forwarded] if not separator else [argument])
             index += step
             continue
-        if not positional and argument in (*DROP_WITH_VALUE, "--output", *WITH_VALUE):
+        if not positional and argument in (*DROP_WITH_VALUE, *WITH_VALUE):
             if index + 1 == len(arguments):
                 raise ValueError(f"missing operand for {argument}")
             if argument in WITH_VALUE:
