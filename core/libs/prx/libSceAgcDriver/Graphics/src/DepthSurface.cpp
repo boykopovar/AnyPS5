@@ -5166,6 +5166,26 @@ bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
     return completionCandidate;
 }
 
+HtileSample SampledHtileClear(const GuestTextureResource& resource) {
+    const auto depthFormat = ResolveTextureFormat(resource.format);
+    if (resource.dccAddress == 0u || (depthFormat != VK_FORMAT_R32_SFLOAT && depthFormat != VK_FORMAT_R16_UNORM)) return HtileSample::Unknown;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes({resource.width, resource.height}));
+    {
+        std::lock_guard lock(surfacesMutex());
+        const auto& cleared = clearedHtiles();
+        if (std::none_of(cleared.begin(), cleared.end(), [&](const auto& entry) { return HtileFillCovers(resource.dccAddress, {resource.width, resource.height}, entry.first, entry.second); })) return HtileSample::Unknown;
+    }
+    if (GuestMemory::GpuMutex().HeldByThisThread()) {
+        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(resource.dccAddress, bytes)) recorder->SyncThrough(resource.dccAddress, bytes);
+    }
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(resource.dccAddress), bytes)) return HtileSample::Stored;
+    const std::span words(reinterpret_cast<const std::uint32_t*>(resource.dccAddress), bytes / sizeof(std::uint32_t));
+    const auto proves = [&](float depth) { return std::ranges::all_of(words, [&](std::uint32_t word) { return htileProvesClear(word, true, depth) || htileProvesClear(word, false, depth); }); };
+    if (proves(0.0f)) return HtileSample::ClearZero;
+    if (proves(1.0f)) return HtileSample::ClearOne;
+    return HtileSample::Stored;
+}
+
 void ArmHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes) {
     std::lock_guard lock(surfacesMutex());
     armedHtileClears.fetch_add(1, std::memory_order_relaxed);
