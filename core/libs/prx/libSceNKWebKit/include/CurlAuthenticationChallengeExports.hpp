@@ -36,6 +36,6 @@ static_assert(sizeof(CurlProtectionSpaceAuthenticationScheme) == 4);
 extern "C" {
 
 NKWebKit::WebCoreAbi::CurlProtectionSpaceServerType APS5_VABI _ZN7WebCore23AuthenticationChallenge32protectionSpaceServerTypeFromURIERKN3WTF3URLEb(NKWebKit::WebCoreAbi::CurlAuthenticationChallenge* self, const NKWebKit::WtfAbi::URL* url, bool isForProxy);
-NKWebKit::WebCoreAbi::CurlProtectionSpaceAuthenticationScheme APS5_VABI _ZN7WebCore23AuthenticationChallenge32authenticationSchemeFromCurlAuthEl(NKWebKit::WebCoreAbi::CurlAuthenticationChallenge* self, long curlAuth);
+NKWebKit::WebCoreAbi::CurlProtectionSpaceAuthenticationScheme APS5_VABI _ZN7WebCore23AuthenticationChallenge32authenticationSchemeFromCurlAuthEl(NKWebKit::WebCoreAbi::CurlAuthenticationChallenge* self, std::int64_t curlAuth);
 
 }

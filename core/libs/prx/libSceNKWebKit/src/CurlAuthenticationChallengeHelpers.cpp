@@ -1,5 +1,5 @@
-// Derived from Source/WebCore/platform/network/curl/AuthenticationChallengeCurl.cpp@c55364d53f971f63a709976f168d932d558b8909
-// Derived from Source/WTF/wtf/URL.cpp@c55364d53f971f63a709976f168d932d558b8909
+// Derived from https://github.com/WebKit/WebKit/blob/c55364d53f971f63a709976f168d932d558b8909/Source/WebCore/platform/network/curl/AuthenticationChallengeCurl.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/c55364d53f971f63a709976f168d932d558b8909/Source/WTF/wtf/URL.cpp
 /*
  * Copyright (C) 2018 Sony Interactive Entertainment Inc.
  *
@@ -52,6 +52,7 @@
 
 #include "prx/libSceNKWebKit/include/CurlAuthenticationChallengeExports.hpp"
 
+#include <cstdint>
 #include <stdexcept>
 
 namespace {
@@ -59,10 +60,10 @@ namespace {
 using namespace NKWebKit::WebCoreAbi;
 using NKWebKit::WtfAbi::URL;
 
-constexpr long CurlAuthBasic = 1L << 0;
-constexpr long CurlAuthDigest = 1L << 1;
-constexpr long CurlAuthNegotiate = 1L << 2;
-constexpr long CurlAuthNtlm = 1L << 3;
+constexpr std::int64_t CurlAuthBasic = std::int64_t{1} << 0;
+constexpr std::int64_t CurlAuthDigest = std::int64_t{1} << 1;
+constexpr std::int64_t CurlAuthNegotiate = std::int64_t{1} << 2;
+constexpr std::int64_t CurlAuthNtlm = std::int64_t{1} << 3;
 
 char16_t CharacterAt(const NKWebKit::WtfAbi::StringView& view, unsigned index) {
     if (index >= view.length) return 0;
@@ -91,7 +92,7 @@ CurlProtectionSpaceServerType APS5_VABI _ZN7WebCore23AuthenticationChallenge32pr
     return isForProxy ? CurlProtectionSpaceProxyHTTP : CurlProtectionSpaceServerHTTP;
 }
 
-CurlProtectionSpaceAuthenticationScheme APS5_VABI _ZN7WebCore23AuthenticationChallenge32authenticationSchemeFromCurlAuthEl(CurlAuthenticationChallenge*, long curlAuth) {
+CurlProtectionSpaceAuthenticationScheme APS5_VABI _ZN7WebCore23AuthenticationChallenge32authenticationSchemeFromCurlAuthEl(CurlAuthenticationChallenge*, std::int64_t curlAuth) {
     if (curlAuth & CurlAuthNtlm) return CurlProtectionSpaceAuthenticationSchemeNTLM;
     if (curlAuth & CurlAuthNegotiate) return CurlProtectionSpaceAuthenticationSchemeNegotiate;
     if (curlAuth & CurlAuthDigest) return CurlProtectionSpaceAuthenticationSchemeHTTPDigest;

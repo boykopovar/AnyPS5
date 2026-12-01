@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 
 namespace {
@@ -30,6 +31,14 @@ void Constructors() {
         construct(&range);
         Require(IsDefault(range.start));
         Require(IsDefault(range.end));
+        void* storage = _ZN3WTF14MediaTimeRangenwEm(sizeof(MediaTimeRange));
+        Require(storage != nullptr);
+        std::memset(storage, 0x5a, sizeof(MediaTimeRange));
+        construct(static_cast<MediaTimeRange*>(storage));
+        const auto* raw = std::launder(static_cast<MediaTimeRange*>(storage));
+        Require(IsDefault(raw->start));
+        Require(IsDefault(raw->end));
+        _ZN3WTF14MediaTimeRangedlEPv(storage);
         bool threw = false;
         try {
             construct(nullptr);

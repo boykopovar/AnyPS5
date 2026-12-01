@@ -1,4 +1,4 @@
-// Derived from Source/WTF/wtf/MediaTime.h@c55364d53f971f63a709976f168d932d558b8909
+// Derived from https://github.com/WebKit/WebKit/blob/c55364d53f971f63a709976f168d932d558b8909/Source/WTF/wtf/MediaTime.h
 /*
  * Copyright (C) 2012 Apple Inc. All rights reserved.
  *
@@ -32,6 +32,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <stdexcept>
 
 namespace {
@@ -40,16 +41,13 @@ using NKWebKit::MediaAbi::MediaTime;
 using NKWebKit::MediaAbi::MediaTimeRange;
 using NKWebKit::MediaAbi::NotNullTag;
 
-void ConstructDefault(MediaTime& time) {
-    time.m_timeValue = 0;
-    time.m_timeScale = MediaTime::DefaultTimeScale;
-    time.m_timeFlags = MediaTime::Valid;
+constexpr MediaTime DefaultTime() {
+    return MediaTime(0, MediaTime::DefaultTimeScale, MediaTime::Valid);
 }
 
 void ConstructRange(MediaTimeRange* self) {
     if (!self) throw std::invalid_argument("null WTF::MediaTimeRange");
-    ConstructDefault(self->start);
-    ConstructDefault(self->end);
+    ::new (static_cast<void*>(self)) MediaTimeRange{DefaultTime(), DefaultTime()};
 }
 
 }

@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKit/include/CurlAuthenticationChallengeExports.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -61,6 +62,13 @@ void ServerTypes() {
     Require(Server(invalid.url, false) == CurlProtectionSpaceServerHTTP);
     URL empty{};
     Require(Server(empty, true) == CurlProtectionSpaceProxyHTTP);
+    auto truncated = Make8("http", 5, true);
+    truncated.url.impl = &truncated.impl;
+    Require(Server(truncated.url, false) == CurlProtectionSpaceServerHTTP);
+    Require(Server(truncated.url, true) == CurlProtectionSpaceProxyHTTP);
+    auto shortFtp = Make8("ft", 3, true);
+    shortFtp.url.impl = &shortFtp.impl;
+    Require(Server(shortFtp.url, false) == CurlProtectionSpaceServerHTTP);
     const char16_t wide[] = u"https:x";
     StringImpl wideImpl{2, 7, wide, 0};
     URL wideUrl{};
@@ -76,7 +84,7 @@ void ServerTypes() {
     Require(threw);
 }
 
-CurlProtectionSpaceAuthenticationScheme Scheme(long value) {
+CurlProtectionSpaceAuthenticationScheme Scheme(std::int64_t value) {
     return _ZN7WebCore23AuthenticationChallenge32authenticationSchemeFromCurlAuthEl(nullptr, value);
 }
 
@@ -90,6 +98,10 @@ void Schemes() {
     Require(Scheme((1L << 1) | (1L << 2)) == CurlProtectionSpaceAuthenticationSchemeNegotiate);
     Require(Scheme(-1L) == CurlProtectionSpaceAuthenticationSchemeNTLM);
     Require(Scheme(1L << 4) == CurlProtectionSpaceAuthenticationSchemeUnknown);
+    Require(Scheme(std::int64_t{1} << 31) == CurlProtectionSpaceAuthenticationSchemeUnknown);
+    Require(Scheme(std::int64_t{1} << 32) == CurlProtectionSpaceAuthenticationSchemeUnknown);
+    Require(Scheme((std::int64_t{1} << 40) | (1L << 1)) == CurlProtectionSpaceAuthenticationSchemeHTTPDigest);
+    Require(Scheme(INT64_MIN | (1L << 0)) == CurlProtectionSpaceAuthenticationSchemeHTTPBasic);
 }
 
 }
