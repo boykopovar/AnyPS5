@@ -1,10 +1,18 @@
 #include "prx/libSceAudiodec.native/include/Api.hpp"
+#include "prx/libSceAudiodec/include/Api.hpp"
+#include "prx/libSceAudiodec/src/Codecs.hpp"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceAjm.native/include/Api.hpp"
@@ -30,13 +38,55 @@ constexpr int AudiodecErrorInvalidPcmPointer = static_cast<int>(0x807F000Eu);
 constexpr int AudiodecErrorInvalidHandle = static_cast<int>(0x807F000Fu);
 constexpr int AudiodecErrorInvalidAuSize = static_cast<int>(0x807F0011u);
 constexpr int AudiodecErrorInvalidPcmSize = static_cast<int>(0x807F0012u);
+constexpr int AudiodecErrorInvalidWordLength = static_cast<int>(0x807F0013u);
+constexpr int AudiodecErrorApiFail = static_cast<int>(0x807F00FFu);
+constexpr int AudiodecErrorAt9InvalidConfigData = static_cast<int>(0x807F2000u);
+constexpr int AudiodecErrorM4aacInvalidConfigNumber = static_cast<int>(0x807F4000u);
+constexpr int AudiodecErrorM4aacInvalidSamplingFreq = static_cast<int>(0x807F4001u);
+constexpr int AudiodecErrorM4aacInvalidMaxChannels = static_cast<int>(0x807F4002u);
+constexpr int AudiodecErrorM4aacInvalidEnableHeaac = static_cast<int>(0x807F4003u);
+constexpr int AudiodecErrorM4aacInvalidEnableNondelayOutput = static_cast<int>(0x807F4004u);
+constexpr int AudiodecErrorM4aacInvalidSurroundChannelInterleaveOrder = static_cast<int>(0x807F4005u);
 constexpr int AudiodecErrorInvalidPriority = static_cast<int>(0x807FF000u);
 constexpr int AudiodecErrorAlreadyRegistered = static_cast<int>(0x80930009u);
 constexpr int AudiodecErrorNotRegistered = static_cast<int>(0x8093000Au);
 constexpr int AjmRetry = static_cast<int>(0x80931007u);
 constexpr int AjmInvalidParameter = static_cast<int>(0x80930008u);
 constexpr int AjmInvalidInstance = static_cast<int>(0x80930003u);
+constexpr std::uint32_t TypeAt9 = 1;
+constexpr std::uint32_t TypeMp3 = 2;
+constexpr std::uint32_t TypeM4aac = 3;
+constexpr std::uint32_t M4aacConfigAdts = 0;
+constexpr std::uint32_t M4aacConfigRaw = 1;
+constexpr std::int32_t M4aacResultDecodeError = static_cast<std::int32_t>(0x80000001u);
+constexpr std::int32_t M4aacResultInsufficientData = static_cast<std::int32_t>(0x80000004u);
 using ContextIds = std::array<std::uint32_t, 2>;
+
+union ParamBuffer {
+    AudiodecParamAt9 at9;
+    AudiodecParamMp3 mp3;
+    AudiodecParamM4aac m4aac;
+    std::byte bytes[32];
+};
+
+union InfoBuffer {
+    AudiodecAt9Info at9;
+    AudiodecMp3Info mp3;
+    AudiodecM4aacInfo m4aac;
+};
+
+struct NativeInstance {
+    std::uint32_t ownerAjmContext = 0;
+    std::uint32_t codecType = 0;
+    std::uint32_t channels = 0;
+    std::uint32_t sampleRate = 0;
+    std::uint32_t surroundChannelInterleaveOrder = 0;
+    Audiodec::At9Format at9{};
+    std::unique_ptr<Audiodec::Decoder> decoder;
+};
+
+std::mutex g_instancesMutex;
+std::unordered_map<std::uint32_t, NativeInstance> g_instances;
 
 constexpr int MaxRetries = 1000;
 
@@ -117,6 +167,99 @@ bool WritableGuest(void* destination, std::size_t size) {
     return writable;
 }
 
+bool CopyInBytes(void* dst, const void* src, std::size_t size) {
+    if (!src) return false;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(dst, src, size);
+    errno = savedErrno;
+    return copied;
+}
+
+bool CopyOutBytes(void* dst, const void* src, std::size_t size) {
+    if (!dst) return false;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(dst, src, size);
+    errno = savedErrno;
+    return copied;
+}
+
+bool ReadAjmContextId(const void* context, std::uint32_t& ajmContext) {
+    const auto address = reinterpret_cast<std::uintptr_t>(context);
+    if (address > UINTPTR_MAX - 4u) return false;
+    return ReadGuest(ajmContext, reinterpret_cast<const std::uint32_t*>(address + 4u));
+}
+
+int ValidateWordSize(std::int32_t wordSize, std::uint32_t codecType) {
+    if (wordSize == Audiodec::WORD_SIZE_16BIT) return 0;
+    if (wordSize == Audiodec::WORD_SIZE_FLOAT && codecType != TypeMp3) return 0;
+    return AudiodecErrorInvalidWordLength;
+}
+
+void FillAt9Info(AudiodecAt9Info* info, const Audiodec::At9Format& format) {
+    const std::uint32_t superframeSamples = format.frameSamples * format.framesInSuperframe;
+    info->ui_channel = format.channels;
+    info->ui_bitrate = static_cast<std::uint32_t>(static_cast<std::uint64_t>(format.superframeSize) * 8 * format.sampleRate / superframeSamples);
+    info->ui_sampling_rate = format.sampleRate;
+    info->ui_super_frame_size = format.superframeSize;
+    info->ui_frames_in_super_frame = format.framesInSuperframe;
+    info->ui_next_frame_size = format.superframeSize;
+    info->ui_frame_samples = format.frameSamples;
+    info->i_result = 0;
+}
+
+void FillMp3Info(AudiodecMp3Info* info, const Audiodec::Mp3Header& header) {
+    info->ui_header = header.word;
+    info->uc_crc = header.crc;
+    info->uc_mode = header.mode;
+    info->uc_mode_extension = header.modeExtension;
+    info->uc_copyright = header.copyright;
+    info->uc_original = header.original;
+    info->uc_emphasis = header.emphasis;
+    info->uc_reserved[0] = 0;
+    info->uc_reserved[1] = 0;
+    info->i_result = 0;
+}
+
+int CreateAacInstance(const AudiodecParamM4aac* param, AudiodecM4aacInfo* info, NativeInstance& instance) {
+    std::uint32_t enableNondelayOutput = 0;
+    std::uint32_t surroundChannelInterleaveOrder = 0;
+    const auto* bytes = reinterpret_cast<const std::byte*>(param);
+    if (param->ui_size >= 28) std::memcpy(&enableNondelayOutput, bytes + 24, sizeof(enableNondelayOutput));
+    if (enableNondelayOutput > 1) return AudiodecErrorM4aacInvalidEnableNondelayOutput;
+    if (param->ui_size == 32) std::memcpy(&surroundChannelInterleaveOrder, bytes + 28, sizeof(surroundChannelInterleaveOrder));
+    if (surroundChannelInterleaveOrder > 2) return AudiodecErrorM4aacInvalidSurroundChannelInterleaveOrder;
+    if (param->ui_config_number != M4aacConfigAdts && param->ui_config_number != M4aacConfigRaw) return AudiodecErrorM4aacInvalidConfigNumber;
+    const std::uint32_t sampleRate = Audiodec::AacSampleRate(param->ui_sampling_freq_index);
+    if (param->ui_config_number == M4aacConfigRaw && sampleRate == 0) return AudiodecErrorM4aacInvalidSamplingFreq;
+    if (param->ui_max_channels != 1 && param->ui_max_channels != 2 && param->ui_max_channels != 6 && param->ui_max_channels != 8) return AudiodecErrorM4aacInvalidMaxChannels;
+    if (param->ui_enable_heaac > 1 || (param->ui_enable_heaac == 1 && param->ui_max_channels > 2)) return AudiodecErrorM4aacInvalidEnableHeaac;
+    const std::uint32_t channels = param->ui_max_channels;
+    instance.decoder = Audiodec::CreateAac(param->i_bw_pcm, param->ui_config_number == M4aacConfigAdts, param->ui_sampling_freq_index, channels, param->ui_enable_heaac == 1);
+    instance.channels = channels;
+    instance.sampleRate = sampleRate;
+    instance.surroundChannelInterleaveOrder = surroundChannelInterleaveOrder;
+    info->ui_sampling_freq = sampleRate;
+    info->ui_number_of_channels = channels;
+    info->ui_heaac = 0;
+    info->i_result = 0;
+    return 0;
+}
+
+int LoadDecodeInfo(const AudiodecCtrl& localCtrl, std::uint32_t codecType, InfoBuffer& info) {
+    std::uint32_t infoSize = 0;
+    if (!CopyInBytes(&infoSize, localCtrl.pBsiInfo, sizeof(infoSize))) return AudiodecErrorInvalidBsiInfoPointer;
+    if (codecType == TypeAt9) {
+        std::uint32_t paramSize = 0;
+        if (!CopyInBytes(&paramSize, localCtrl.pParam, sizeof(paramSize))) return AudiodecErrorInvalidParamPointer;
+        if (paramSize != sizeof(AudiodecParamAt9)) return AudiodecErrorInvalidParamSize;
+        if (infoSize != sizeof(AudiodecAt9Info)) return AudiodecErrorInvalidBsiInfoSize;
+        return CopyInBytes(&info.at9, localCtrl.pBsiInfo, sizeof(info.at9)) ? 0 : AudiodecErrorInvalidBsiInfoPointer;
+    }
+    const std::size_t expected = codecType == TypeMp3 ? sizeof(AudiodecMp3Info) : sizeof(AudiodecM4aacInfo);
+    if (infoSize != expected) return AudiodecErrorInvalidBsiInfoSize;
+    return CopyInBytes(&info, localCtrl.pBsiInfo, expected) ? 0 : AudiodecErrorInvalidBsiInfoPointer;
+}
+
 int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl, std::int32_t priority, std::uint32_t decode2) {
     if (context == nullptr) return AudiodecErrorArgument;
     if (ctrl == nullptr) return AudiodecErrorInvalidCtrlPointer;
@@ -137,9 +280,93 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
     if (auInfo.ui_size != 0x18) return AudiodecErrorInvalidAuInfoSize;
     if (pcmItem.ui_size != 0x18) return AudiodecErrorInvalidPcmItemSize;
     if (static_cast<std::uint32_t>(priority - 20) > 80u) return AudiodecErrorInvalidPriority;
-    static_cast<void>(handle);
-    static_cast<void>(decode2);
-    NotImplemented_nid_no_patch(__func__);
+
+    std::uint32_t ajmContext = 0;
+    if (!ReadAjmContextId(context, ajmContext)) return AudiodecErrorArgument;
+
+    std::lock_guard lock(g_instancesMutex);
+    const auto instIter = g_instances.find(handle);
+    if (instIter == g_instances.end() || instIter->second.ownerAjmContext != ajmContext || !instIter->second.decoder) {
+        return AudiodecErrorInvalidHandle;
+    }
+    NativeInstance& instance = instIter->second;
+
+    InfoBuffer info{};
+    if (const int status = LoadDecodeInfo(localCtrl, instance.codecType, info); status != 0) return status;
+
+    constexpr std::size_t MaxCopyStep = 64 * 1024;
+    const auto* au = static_cast<const std::uint8_t*>(auInfo.p_au_addr);
+    std::vector<std::uint8_t> auData;
+    if (decode2 != 0) {
+        auData.resize(auInfo.ui_au_size);
+        if (!CopyInBytes(auData.data(), au, auData.size())) return AudiodecErrorInvalidAuPointer;
+    } else {
+        for (std::size_t wanted; (wanted = instance.decoder->InputBytes(auData.data(), auData.size(), auInfo.ui_au_size)) > auData.size();) {
+            const std::size_t old = auData.size();
+            auData.resize(old + std::min(wanted - old, MaxCopyStep));
+            if (!CopyInBytes(auData.data() + old, au + old, auData.size() - old)) return AudiodecErrorInvalidAuPointer;
+        }
+    }
+
+    std::size_t totalConsumed = 0;
+    std::vector<std::uint8_t> totalPcm;
+    Audiodec::DecodeResult lastDecoded{};
+    bool producedAny = false;
+    do {
+        const std::size_t remainingIn = auData.size() - totalConsumed;
+        const std::size_t remainingOut = pcmItem.ui_pcm_size - totalPcm.size();
+        std::vector<std::uint8_t> chunkPcm;
+        const Audiodec::DecodeResult decoded = instance.decoder->Decode(auData.data() + totalConsumed, remainingIn, chunkPcm, remainingOut);
+        lastDecoded = decoded;
+        if (decoded.status == Audiodec::DecodeStatus::Ok) {
+            totalConsumed += decoded.consumed;
+            if (decoded.produced > 0) {
+                totalPcm.insert(totalPcm.end(), chunkPcm.begin(), chunkPcm.begin() + static_cast<std::ptrdiff_t>(decoded.produced));
+            }
+            producedAny = true;
+            if (decode2 == 0 || decoded.consumed == 0 || totalConsumed >= auData.size() || totalPcm.size() >= pcmItem.ui_pcm_size) break;
+        } else {
+            break;
+        }
+    } while (decode2 != 0);
+
+    if (instance.codecType == TypeM4aac) {
+        if (instance.surroundChannelInterleaveOrder != 0 && lastDecoded.channels > 2) {
+            throw std::runtime_error("M4AAC surround channel interleave order " + std::to_string(instance.surroundChannelInterleaveOrder) + " is not implemented for " + std::to_string(lastDecoded.channels) + " decoded channels");
+        }
+        info.m4aac.i_result = producedAny ? 0
+            : lastDecoded.status == Audiodec::DecodeStatus::InvalidData ? M4aacResultDecodeError
+            : lastDecoded.status == Audiodec::DecodeStatus::PartialInput ? M4aacResultInsufficientData : 0;
+        if (lastDecoded.channels != 0) {
+            info.m4aac.ui_sampling_freq = lastDecoded.sampleRate;
+            info.m4aac.ui_number_of_channels = lastDecoded.channels;
+            info.m4aac.ui_heaac = lastDecoded.highEfficiency;
+        }
+        if (!CopyOutBytes(localCtrl.pBsiInfo, &info.m4aac, sizeof(info.m4aac))) return AudiodecErrorInvalidBsiInfoPointer;
+    }
+
+    if (!producedAny) {
+        if (lastDecoded.status == Audiodec::DecodeStatus::NotEnoughRoom) return AudiodecErrorInvalidPcmSize;
+        auInfo.ui_au_size = 0;
+        pcmItem.ui_pcm_size = 0;
+        if (!CopyOutBytes(localCtrl.pAuInfo, &auInfo, sizeof(auInfo))) return AudiodecErrorInvalidAuInfoPointer;
+        if (!CopyOutBytes(localCtrl.pPcmItem, &pcmItem, sizeof(pcmItem))) return AudiodecErrorInvalidPcmItemPointer;
+        return AudiodecErrorApiFail;
+    }
+
+    if (!totalPcm.empty() && !CopyOutBytes(pcmItem.p_pcm_addr, totalPcm.data(), totalPcm.size())) return AudiodecErrorInvalidPcmPointer;
+    if (instance.codecType == TypeMp3) {
+        FillMp3Info(&info.mp3, lastDecoded.mp3);
+        if (!CopyOutBytes(localCtrl.pBsiInfo, &info.mp3, sizeof(info.mp3))) return AudiodecErrorInvalidBsiInfoPointer;
+    }
+    if (instance.codecType == TypeAt9) {
+        FillAt9Info(&info.at9, instance.at9);
+        if (!CopyOutBytes(localCtrl.pBsiInfo, &info.at9, sizeof(info.at9))) return AudiodecErrorInvalidBsiInfoPointer;
+    }
+    auInfo.ui_au_size = static_cast<std::uint32_t>(totalConsumed);
+    pcmItem.ui_pcm_size = static_cast<std::uint32_t>(totalPcm.size());
+    if (!CopyOutBytes(localCtrl.pAuInfo, &auInfo, sizeof(auInfo))) return AudiodecErrorInvalidAuInfoPointer;
+    if (!CopyOutBytes(localCtrl.pPcmItem, &pcmItem, sizeof(pcmItem))) return AudiodecErrorInvalidPcmItemPointer;
     return 0;
 }
 
@@ -206,8 +433,14 @@ extern "C" {
 
 int APS5_VABI sceAudiodecClearContextEx(void* context, std::uint32_t handle) {
     if (context == nullptr) return AudiodecErrorArgument;
-    static_cast<void>(handle);
-    NotImplemented_nid_no_patch(__func__);
+    std::uint32_t ajmContext = 0;
+    if (!ReadAjmContextId(context, ajmContext)) return AudiodecErrorArgument;
+    std::lock_guard lock(g_instancesMutex);
+    const auto found = g_instances.find(handle);
+    if (found == g_instances.end() || found->second.ownerAjmContext != ajmContext || !found->second.decoder) {
+        return AudiodecErrorInvalidHandle;
+    }
+    found->second.decoder->Reset();
     return 0;
 }
 
@@ -221,24 +454,77 @@ int APS5_VABI sceAudiodecCreateDecoderEx(void* context, AudiodecCtrl* ctrl, std:
     if (codecType == 0 || codecType == 5 || codecType == 7 || codecType == 8 || codecType == 9 || codecType > 12) {
         return AudiodecErrorInvalidType;
     }
-    if (codecType == 1) {
-        std::uint32_t paramSize = 0;
-        if (!ReadGuest(paramSize, static_cast<const std::uint32_t*>(localCtrl.pParam))) {
-            return AudiodecErrorInvalidParamPointer;
+    if (codecType != TypeAt9 && codecType != TypeMp3 && codecType != TypeM4aac) {
+        NotImplemented_nid_no_patch(__func__);
+    }
+    std::uint32_t paramSize = 0;
+    if (!ReadGuest(paramSize, static_cast<const std::uint32_t*>(localCtrl.pParam))) {
+        return AudiodecErrorInvalidParamPointer;
+    }
+    if (codecType == TypeAt9) {
+        if (paramSize != sizeof(AudiodecParamAt9)) return AudiodecErrorInvalidParamSize;
+    } else if (codecType == TypeMp3) {
+        if (paramSize != sizeof(AudiodecParamMp3)) return AudiodecErrorInvalidParamSize;
+    } else {
+        if (paramSize != sizeof(AudiodecParamM4aac) && paramSize != 28 && paramSize != 32) return AudiodecErrorInvalidParamSize;
+    }
+    std::uint32_t bsiInfoSize = 0;
+    if (!ReadGuest(bsiInfoSize, static_cast<const std::uint32_t*>(localCtrl.pBsiInfo))) {
+        return AudiodecErrorInvalidBsiInfoPointer;
+    }
+    if (codecType == TypeAt9) {
+        if (bsiInfoSize != sizeof(AudiodecAt9Info)) return AudiodecErrorInvalidBsiInfoSize;
+    } else if (codecType == TypeMp3) {
+        if (bsiInfoSize != sizeof(AudiodecMp3Info)) return AudiodecErrorInvalidBsiInfoSize;
+    } else {
+        if (bsiInfoSize != sizeof(AudiodecM4aacInfo)) return AudiodecErrorInvalidBsiInfoSize;
+    }
+
+    ParamBuffer param{};
+    InfoBuffer info{};
+    if (!CopyInBytes(&param, localCtrl.pParam, paramSize)) return AudiodecErrorInvalidParamPointer;
+    if (!CopyInBytes(&info, localCtrl.pBsiInfo, bsiInfoSize)) return AudiodecErrorInvalidBsiInfoPointer;
+    if (const int wordStatus = ValidateWordSize(param.mp3.i_bw_pcm, codecType); wordStatus != 0) return wordStatus;
+
+    std::uint32_t ajmContext = 0;
+    if (!ReadAjmContextId(context, ajmContext)) return AudiodecErrorArgument;
+    const std::uint32_t ajmCodec = codecType == TypeAt9 ? 1u : (codecType == TypeMp3 ? 0u : 2u);
+    std::uint32_t handle = 0;
+    const int createStatus = RetryService([&] {
+        return sceAjmInstanceCreate(ajmContext, ajmCodec, 0, &handle);
+    });
+    if (createStatus < 0) return createStatus;
+
+    NativeInstance instance{};
+    instance.ownerAjmContext = ajmContext;
+    instance.codecType = codecType;
+    if (codecType == TypeAt9) {
+        instance.decoder = Audiodec::CreateAt9(param.at9.i_bw_pcm, param.at9.ui_config_data, instance.at9);
+        if (!instance.decoder) {
+            RetryService([&] { return sceAjmInstanceDestroy(ajmContext, handle); });
+            return AudiodecErrorAt9InvalidConfigData;
         }
-        if (paramSize != 0xCu) {
-            return AudiodecErrorInvalidParamSize;
-        }
-        std::uint32_t bsiInfoSize = 0;
-        if (!ReadGuest(bsiInfoSize, static_cast<const std::uint32_t*>(localCtrl.pBsiInfo))) {
+        FillAt9Info(&info.at9, instance.at9);
+        if (!CopyOutBytes(localCtrl.pBsiInfo, &info.at9, bsiInfoSize)) {
+            RetryService([&] { return sceAjmInstanceDestroy(ajmContext, handle); });
             return AudiodecErrorInvalidBsiInfoPointer;
         }
-        if (bsiInfoSize != 0x24u) {
-            return AudiodecErrorInvalidBsiInfoSize;
+    } else if (codecType == TypeMp3) {
+        instance.decoder = Audiodec::CreateMp3(param.mp3.i_bw_pcm);
+    } else {
+        if (const int aacStatus = CreateAacInstance(&param.m4aac, &info.m4aac, instance); aacStatus != 0) {
+            RetryService([&] { return sceAjmInstanceDestroy(ajmContext, handle); });
+            return aacStatus;
+        }
+        if (!CopyOutBytes(localCtrl.pBsiInfo, &info.m4aac, bsiInfoSize)) {
+            RetryService([&] { return sceAjmInstanceDestroy(ajmContext, handle); });
+            return AudiodecErrorInvalidBsiInfoPointer;
         }
     }
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+
+    std::lock_guard lock(g_instancesMutex);
+    g_instances.emplace(handle, std::move(instance));
+    return static_cast<int>(handle);
 }
 
 int APS5_VABI sceAudiodecDecode2(std::uint32_t handle, AudiodecCtrl* ctrl) {
@@ -281,6 +567,10 @@ int APS5_VABI sceAudiodecDeleteDecoderEx(void* context, std::uint32_t handle) {
     const int status = RetryService([&] {
         return native ? sceAjmInstanceDestroy(owner, handle) : sceAjmiInstanceDestroy(owner, handle);
     });
+    if (status == 0) {
+        std::lock_guard lock(g_instancesMutex);
+        g_instances.erase(handle);
+    }
     return status == AjmInvalidInstance ? AudiodecErrorInvalidHandle : status;
 }
 
@@ -364,8 +654,35 @@ int APS5_VABI sceAudiodecRegisterCodec(void* context, std::uint32_t codecType) {
 
 int APS5_VABI sceAudiodecTerminate(void* context) {
     if (context == nullptr) return 0;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    const auto address = reinterpret_cast<std::uintptr_t>(context);
+    if (address > UINTPTR_MAX - 0x1Fu) return AudiodecErrorArgument;
+    std::uint32_t ids[2]{};
+    if (!CopyInBytes(ids, context, sizeof(ids))) return AudiodecErrorArgument;
+    auto* const lockPtr = reinterpret_cast<PthreadRwlock*>((address + 0xFu) & ~static_cast<std::uintptr_t>(7u));
+    PthreadRwlock lockVal = nullptr;
+    if (ReadGuest(lockVal, lockPtr) && lockVal != nullptr && WritableGuest(lockPtr, sizeof(*lockPtr))) {
+        scePthreadRwlockDestroy(lockPtr);
+    }
+    {
+        std::lock_guard lock(g_instancesMutex);
+        for (auto it = g_instances.begin(); it != g_instances.end();) {
+            if (it->second.ownerAjmContext == ids[1]) {
+                it = g_instances.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    int status = 0;
+    if (ids[0] != 0) {
+        const int ajmiStatus = RetryService([&] { return sceAjmiFinalize(ids[0]); });
+        if (ajmiStatus < 0) status = ajmiStatus;
+    }
+    if (ids[1] != 0) {
+        const int ajmStatus = RetryService([&] { return sceAjmFinalize(ids[1]); });
+        if (ajmStatus < 0 && status == 0) status = ajmStatus;
+    }
+    return status;
 }
 
 int APS5_VABI sceAudiodecUnregisterCodec(const void* context, std::uint32_t codecType) {
