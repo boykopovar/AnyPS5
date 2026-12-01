@@ -2,7 +2,7 @@
 
 ## add Functional
 
-- [`d2i_X509_bio`](../../../core/libs/prx/libSceLibreSsl3/src/X509Bio.cpp) has unverified PS5 signature, BIO and X509 layouts and console behavior. Buffering and callbacks adapt OpenBSD [`a_d2i_fp.c`](https://github.com/libressl/openbsd/blob/078b3d1df8ca2011c1605cd40418c58fa0f5b143/src/lib/libcrypto/asn1/a_d2i_fp.c) at `078b3d1` and can read ahead by a header. Unlike that revision, constructed children cannot cross a definite parent, and only primitive universal tag zero ends an indefinite level. Null BIO queues BIO unsupported-method and ASN.1 not-enough-data; the console errors are unverified. Inaccessible BIO state or output storage throws instead of faulting. Closes when: compared with the console.
+- [`d2i_X509_bio`](../../../core/libs/prx/libSceLibreSsl3/src/X509Bio.cpp) has unverified PS5 signature, BIO and X509 layouts and console behavior. Buffering and callbacks adapt OpenBSD [`a_d2i_fp.c`](https://github.com/libressl/openbsd/blob/078b3d1df8ca2011c1605cd40418c58fa0f5b143/src/lib/libcrypto/asn1/a_d2i_fp.c) at `078b3d1` and can read ahead by a header. Unlike that revision, constructed children cannot cross a definite parent, and only primitive universal tag zero ends an indefinite level. Null or unreadable initial BIO state queues BIO unsupported-method and ASN.1 not-enough-data; console errors are unverified. Inaccessible output storage or callback-invalidated BIO state throws instead of faulting. Closes when: compared with the console.
 
 # libSceLibreSsl
 
