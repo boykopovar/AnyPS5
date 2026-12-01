@@ -481,6 +481,42 @@ void FetchOffsetIsFoldedOnceOnRecapture(const GuestBlock& fetch, const GuestBloc
     Expect(redone == 1, "the draw was prepared again " + std::to_string(redone) + " times, not once");
 }
 
+std::atomic<bool> EntryWaitArmed{false};
+std::atomic<bool> SatisfyArmed{false};
+
+void NoteWaitOnDrawEntry() {
+    if (EntryWaitArmed.exchange(false)) AgcDriver::DriverDetail::Driver::NotePendingWaitForTest(WaitPacket);
+}
+
+void SatisfyWaitAndChangeFetchBufferBeforeCheck() {
+    if (SatisfyArmed.exchange(false)) SetLabel(*FetchBlock, LabelOffset, WaitPacket[4]);
+    ChangeFetchBufferBeforeCheck();
+}
+
+void WorkerWaitSatisfiedBeforeCheckIsCompared(const GuestBlock& fetch, const GuestBlock& output, const GuestBlock& data, const GuestBlock& target) {
+    FetchBlock = &fetch;
+    SetLabel(fetch, LabelOffset, 0);
+    ArmWait(fetch, LabelOffset, 1);
+    WaitArmed.store(false);
+    EntryWaitArmed.store(true);
+    SatisfyArmed.store(true);
+    AgcDriver::DriverDetail::Driver::SetDrawEntryHook(&NoteWaitOnDrawEntry);
+    AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(&SatisfyWaitAndChangeFetchBufferBeforeCheck);
+    WriteFetchDescriptor(fetch, 0, SlotDescriptor(fetch.At(StaleSlotsOffset)));
+    ClearFetchOutput(output);
+    const auto changes = FetchChanges.load();
+    const auto retries = AgcDriver::DriverDetail::captureChangeRetries.load();
+    FetchChangeArmed.store(true);
+    SubmitFetchDraw(fetch, output, data, target);
+    AgcDriver::DriverDetail::Driver::SetDrawEntryHook(nullptr);
+    const auto changed = ReadFetchOutput(output);
+    const auto redone = AgcDriver::DriverDetail::captureChangeRetries.load() - retries;
+    std::printf("a draw that starts behind a wait its queue worker remembers, with the wait satisfied and its vertex V# moved before the check (checked on the %s): wrote%s, %llu packet(s) prepared again\n", FetchCheckedOnFinisher.load() ? "draw finisher" : "queue worker", WrittenSlots(changed).c_str(), static_cast<unsigned long long>(redone));
+    Expect(FetchChanges.load() == changes + 1, "the check seam did not run before the fetching draw was recorded");
+    Expect(changed == FoldedOnce(), "the draw bound the V# captured before the change: the wait its queue worker held when it started did not keep the compare on once memory satisfied it");
+    Expect(redone == 1, "the draw was prepared again " + std::to_string(redone) + " times, not once");
+}
+
 }
 
 int main() {
@@ -515,6 +551,7 @@ int main() {
         AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(&ChangeCodeBeforeCheck);
         ChangedRawCodeIsRecompiled(vertices, data, target, code);
         FetchOffsetIsFoldedOnceOnRecapture(fetch, output, data, target);
+        WorkerWaitSatisfiedBeforeCheckIsCompared(fetch, output, data, target);
         AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(nullptr);
         AgcDriverShutdown_nid_postfix();
         std::puts("draw recapture: a draw whose captured descriptor table or unregistered program code changed before it was recorded uses the memory in place when it is recorded, folding its vertex offset once");

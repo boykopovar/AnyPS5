@@ -203,6 +203,7 @@ bool Driver::recordQueuedLabelsAfterCapture(std::uint32_t queue, std::span<const
 namespace {
 
 std::atomic<void (*)()> captureCheckHook{nullptr};
+std::atomic<void (*)()> drawEntryHook{nullptr};
 
 bool& recapturing() {
     static thread_local bool active = false;
@@ -217,6 +218,14 @@ void Driver::SetCaptureCheckHook(void (*hook)()) {
 
 void Driver::runCaptureCheckHook() {
     if (const auto hook = captureCheckHook.load(std::memory_order_acquire)) hook();
+}
+
+void Driver::SetDrawEntryHook(void (*hook)()) {
+    drawEntryHook.store(hook, std::memory_order_release);
+}
+
+void Driver::runDrawEntryHook() {
+    if (const auto hook = drawEntryHook.load(std::memory_order_acquire)) hook();
 }
 
 bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<Graphics::GuestMemorySnapshot> compared, const PreparedShaderState::UserDataLink* linking, bool required) {
