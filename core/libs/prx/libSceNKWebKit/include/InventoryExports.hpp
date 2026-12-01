@@ -3260,8 +3260,6 @@ int APS5_VABI _ZN7WebCore5Style5Scope30didChangeStyleSheetEnvironmentEv();
 int APS5_VABI _ZN7WebCore5Style5Scope8resolverEv();
 int APS5_VABI _ZN7WebCore6Chrome23enableSuddenTerminationEv();
 int APS5_VABI _ZN7WebCore6Chrome24disableSuddenTerminationEv();
-int APS5_VABI _ZN7WebCore6CursorC1EPNS_5ImageERKNS_8IntPointE();
-int APS5_VABI _ZN7WebCore6CursorC2EPNS_5ImageERKNS_8IntPointE();
 int APS5_VABI _ZN7WebCore6Editor10applyStyleEPNS_15StylePropertiesENS_10EditActionE();
 int APS5_VABI _ZN7WebCore6Editor10findStringERKN3WTF6StringENS1_9OptionSetINS_14FindOptionFlagEEE();
 int APS5_VABI _ZN7WebCore6Editor10insertTextERKN3WTF6StringEPNS_5EventENS_18TextEventInputTypeE();
