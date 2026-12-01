@@ -1916,14 +1916,25 @@ private:
             }
         });
         const auto temporaryMarker = std::filesystem::path(".tmp.").native();
-        File::ForEachDirectoryEntry(active, error, [&](const auto& entry) {
+        const auto sweep = [&](const std::filesystem::path& entry) {
             if (entry.filename().native().find(temporaryMarker) == std::filesystem::path::string_type::npos) return;
             const auto written = lastWriteTime(entry);
             if (written && now - *written > std::chrono::hours(1)) {
                 std::error_code removeError;
                 std::filesystem::remove(entry, removeError);
             }
-        });
+        };
+        File::ForEachDirectoryEntry(active, error, sweep);
+        for (const auto& folder : {cacheRoot / "driver", cacheRoot / "driver" / "binaries"}) {
+#ifdef _WIN32
+            const auto folderAttributes = GetFileAttributesW(folder.c_str());
+            if (folderAttributes == INVALID_FILE_ATTRIBUTES || (folderAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) break;
+#endif
+            File::ForEachDirectoryEntry(folder, error, [&](const std::filesystem::path& entry) {
+                std::error_code typeError;
+                if (std::filesystem::is_regular_file(entry, typeError)) sweep(entry);
+            });
+        }
     }
 
     void report(bool force) {
