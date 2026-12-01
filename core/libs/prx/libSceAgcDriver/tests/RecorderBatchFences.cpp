@@ -686,6 +686,31 @@ void TimestampPoolsOutliveLateHandlers() {
     ExpectNoLeaks(mode);
 }
 
+void FailedFenceWaitAfterTimeline() {
+    const auto mode = Mode::Fenceless;
+    Begin(mode);
+    mock.lateHandlers = true;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        CompleteAll();
+        recorder->Reap();
+        mock.waitResult = VK_ERROR_DEVICE_LOST;
+        bool failed = false;
+        try {
+            recorder->Sync();
+        } catch (const std::exception& error) {
+            failed = std::string_view(error.what()).find("vkWaitForFences recorder") != std::string_view::npos;
+        }
+        Expect(mode, failed, "a failed fence wait after the timeline reached a batch with timestamps was not reported as vkWaitForFences");
+        mock.waitResult = VK_SUCCESS;
+        recorder->Sync();
+        Expect(mode, recorder->Idle(), "a sync after a failed fence wait left batches in flight");
+    }
+    ExpectNoLeaks(mode);
+}
+
 }
 
 int main() {
@@ -705,6 +730,7 @@ int main() {
         TimelineCreationFails();
         WalksAgree();
         TimestampPoolsOutliveLateHandlers();
+        FailedFenceWaitAfterTimeline();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
