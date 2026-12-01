@@ -122,6 +122,7 @@
 #include <iterator>
 #include <string>
 #include "PemReadBio.hpp"
+#include <stdexcept>
 
 namespace {
 
@@ -182,12 +183,12 @@ void* Pkcs8ToKey(const LibreSsl::Pkcs8Key& info, const char* function) {
 
 void* ReadGuestKeySlot(void** slot, const char* function) {
     void* value = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&value, slot, sizeof(value))) NotImplemented_nid_no_patch(function);
+    if (!GuestCopyIn_nid_no_patch(&value, slot, sizeof(value))) throw std::runtime_error(function);
     return value;
 }
 
 void WriteGuestKeySlot(void** slot, void* value, const char* function) {
-    if (!GuestCopyOut_nid_no_patch(slot, &value, sizeof(value))) NotImplemented_nid_no_patch(function);
+    if (!GuestCopyOut_nid_no_patch(slot, &value, sizeof(value))) throw std::runtime_error(function);
 }
 
 void* DecodeRsaPrivateKey(void** reuse, const unsigned char** input, long length, const char* function) {

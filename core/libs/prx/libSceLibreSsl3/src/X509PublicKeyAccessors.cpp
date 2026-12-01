@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <stdexcept>
 
 namespace {
 
@@ -22,7 +23,7 @@ T CopyInPreservingErrno(const void* guest, const char* caller) {
     PreservedErrno guard;
     T value{};
     if (!GuestCopyIn_nid_no_patch(&value, guest, sizeof(value)))
-        NotImplemented_nid_no_patch(caller);
+        throw std::runtime_error(caller);
     return value;
 }
 
@@ -30,7 +31,7 @@ template <typename T>
 void CopyOutPreservingErrno(T* guest, const T& value, const char* caller) {
     PreservedErrno guard;
     if (!GuestCopyOut_nid_no_patch(guest, &value, sizeof(value)))
-        NotImplemented_nid_no_patch(caller);
+        throw std::runtime_error(caller);
 }
 
 void AppendGuestBytes(std::vector<unsigned char>& output, const unsigned char* data, int length, const char* caller) {
@@ -39,7 +40,7 @@ void AppendGuestBytes(std::vector<unsigned char>& output, const unsigned char* d
     output.resize(offset + static_cast<std::size_t>(length));
     PreservedErrno guard;
     if (!GuestCopyIn_nid_no_patch(output.data() + offset, data, static_cast<std::size_t>(length)))
-        NotImplemented_nid_no_patch(caller);
+        throw std::runtime_error(caller);
 }
 
 void AppendElement(std::vector<unsigned char>& output, int tag, const std::vector<unsigned char>& content) {

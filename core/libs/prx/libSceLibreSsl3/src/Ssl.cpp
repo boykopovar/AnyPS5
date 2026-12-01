@@ -77,7 +77,7 @@ int RetainGuest(T* object, const char* function) {
     std::int32_t* const references = &object->references;
     std::int32_t current{};
     if (!CopyGuestInPreservingErrno(current, references) || !GuestWritable_nid_no_patch(references, sizeof(current)))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        throw std::runtime_error(function);
     return Retain_nid_no_patch(*references);
 }
 

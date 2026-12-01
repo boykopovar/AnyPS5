@@ -295,7 +295,7 @@ template <typename T>
 T CopyIn(const T* source, const char* function) {
     T value{};
     if (!CopyGuestInPreservingErrno(value, source))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        throw std::runtime_error(function);
     return value;
 }
 
@@ -303,7 +303,7 @@ std::int32_t* StoreReferences(LibreSslX509Store* store, const char* function) {
     std::int32_t* const references = &store->references;
     std::int32_t current{};
     if (!CopyGuestInPreservingErrno(current, references) || !GuestWritable_nid_no_patch(references, sizeof(current)))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        throw std::runtime_error(function);
     return references;
 }
 
@@ -318,7 +318,7 @@ LibreSslX509StoreContext* APS5_VABI X509_STORE_CTX_new_nid_postfix(void) {
 int APS5_VABI X509_STORE_CTX_init_nid_postfix(LibreSslX509StoreContext* context, LibreSslX509Store* store, LibreSsl3X509* leaf, LibreSslStack* untrusted) {
     if (!context) throw std::invalid_argument("X509_STORE_CTX_init: null context");
     if (!GuestWritable_nid_no_patch(context, sizeof(LibreSslX509StoreContext)))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::runtime_error(__func__);
     const LibreSslX509Store guestStore = store ? CopyIn(store, __func__) : LibreSslX509Store{};
     LibreSslX509StoreContext initialised{};
     initialised.error = InvalidCall;
@@ -339,7 +339,7 @@ int APS5_VABI X509_STORE_CTX_init_nid_postfix(LibreSslX509StoreContext* context,
     initialised.param = param;
     if (!CopyGuestOutPreservingErrno(context, initialised)) {
         if (param) FreeVerifyParam(param);
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::runtime_error(__func__);
     }
     if (!param) return Fail();
     bool inherited = true;

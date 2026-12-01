@@ -12,6 +12,7 @@
 #include <limits>
 #include <span>
 #include <vector>
+#include <stdexcept>
 
 namespace {
 
@@ -328,7 +329,7 @@ extern "C" {
 int APS5_VABI i2d_SSL_SESSION_nid_postfix(LibreSsl3SslSession* session, unsigned char** output) {
     if (!session) return 0;
     LibreSsl3SslSession fields{};
-    if (!GuestCopyIn_nid_no_patch(&fields, session, sizeof(fields))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyIn_nid_no_patch(&fields, session, sizeof(fields))) throw std::runtime_error(__func__);
     if (fields.cipherValue == 0) return 0;
 
     std::vector<unsigned char> encoded;
@@ -339,11 +340,11 @@ int APS5_VABI i2d_SSL_SESSION_nid_postfix(LibreSsl3SslSession* session, unsigned
     if (!output) return length;
 
     unsigned char* target = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&target, output, sizeof(target))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyIn_nid_no_patch(&target, output, sizeof(target))) throw std::runtime_error(__func__);
 
     unsigned char* next = target;
     if (target) {
-        if (!GuestCopyOut_nid_no_patch(target, encoded.data(), encoded.size())) NotImplemented_nid_no_patch(__func__);
+        if (!GuestCopyOut_nid_no_patch(target, encoded.data(), encoded.size())) throw std::runtime_error(__func__);
         next = target + encoded.size();
     } else {
         auto* allocated = static_cast<unsigned char*>(calloc_nid_postfix(1, encoded.size()));
@@ -378,7 +379,7 @@ LibreSsl3SslSession* APS5_VABI d2i_SSL_SESSION_nid_postfix(
 
     LibreSsl3SslSession session{};
     if (existing) {
-        if (!GuestCopyIn_nid_no_patch(&session, existing, sizeof(session))) NotImplemented_nid_no_patch(__func__);
+        if (!GuestCopyIn_nid_no_patch(&session, existing, sizeof(session))) throw std::runtime_error(__func__);
     } else {
         session.references = 1;
     }
@@ -389,7 +390,7 @@ LibreSsl3SslSession* APS5_VABI d2i_SSL_SESSION_nid_postfix(
 
     LibreSsl3SslSession* decoded = existing;
     if (decoded) {
-        if (!GuestCopyOut_nid_no_patch(decoded, &session, sizeof(session))) NotImplemented_nid_no_patch(__func__);
+        if (!GuestCopyOut_nid_no_patch(decoded, &session, sizeof(session))) throw std::runtime_error(__func__);
     } else {
         decoded = static_cast<LibreSsl3SslSession*>(calloc_nid_postfix(1, sizeof(LibreSsl3SslSession)));
         if (!decoded) {

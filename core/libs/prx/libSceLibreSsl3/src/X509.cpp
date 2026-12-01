@@ -59,7 +59,7 @@ template <typename T>
 T CopyIn(const T* source, const char* function) {
     T value{};
     if (!CopyGuestInPreservingErrno(value, source))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        throw std::runtime_error(function);
     return value;
 }
 
@@ -68,7 +68,7 @@ int RetainGuest(T* object, const char* function) {
     std::int32_t* const references = &object->references;
     std::int32_t current{};
     if (!CopyGuestInPreservingErrno(current, references) || !GuestWritable_nid_no_patch(references, sizeof(current)))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        throw std::runtime_error(function);
     return Retain_nid_no_patch(*references);
 }
 
@@ -99,7 +99,7 @@ int APS5_VABI X509_set_version_nid_postfix(LibreSsl3X509* certificate, std::int6
         throw std::invalid_argument("X509_set_version requires certificate info");
     auto* integer = CopyIn(&info->version, __func__);
     if (!GuestWritable_nid_no_patch(&info->version, sizeof(info->version)) || !GuestWritable_nid_no_patch(&info->encModified, sizeof(info->encModified)))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::runtime_error(__func__);
     if (!integer) {
         integer = static_cast<Asn1String*>(calloc_nid_postfix(1, sizeof(Asn1String)));
         if (!integer) return 0;
@@ -110,7 +110,7 @@ int APS5_VABI X509_set_version_nid_postfix(LibreSsl3X509* certificate, std::int6
         }
     }
     if (!CopyGuestOutPreservingErrno(&info->encModified, std::int32_t{1}))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::runtime_error(__func__);
     return ASN1_INTEGER_set_nid_postfix(integer, version);
 }
 

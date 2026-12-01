@@ -42,7 +42,7 @@ void RequireContext(const LibreSslCmac* context) {
 }
 
 int Cleanup(LibreSslCipherContext& context) {
-    if (context.engine != nullptr) NotImplemented_nid_no_patch(__func__);
+    if (context.engine != nullptr) throw std::invalid_argument("CMAC: engine was not created by this library");
     if (context.cipher != nullptr) {
         if (context.cipher->cleanup != nullptr && !context.cipher->cleanup(&context)) return 0;
         if (context.cipherData != nullptr) Cleanse(context.cipherData, context.cipher->contextSize);
@@ -61,7 +61,7 @@ int Control(LibreSslCipherContext& context, int command, int argument) {
 
 int InitializeCipher(LibreSslCipherContext& context, const LibreSslCipher* cipher, const unsigned char* key, const unsigned char* iv, void* engine) {
     context.encrypt = 1;
-    if (context.engine != nullptr || (cipher != nullptr && engine != nullptr)) NotImplemented_nid_no_patch(__func__);
+    if (context.engine != nullptr || (cipher != nullptr && engine != nullptr)) throw std::invalid_argument("CMAC: engine was not created by this library");
     if (cipher != nullptr) {
         if (cipher->contextSize < 0 || cipher->ivLength < 0) throw std::invalid_argument("CMAC: invalid cipher dimensions");
         if (context.cipher != nullptr) {
@@ -100,7 +100,7 @@ int InitializeCipher(LibreSslCipherContext& context, const LibreSslCipher* ciphe
         }
     }
     if (key != nullptr || (method.flags & 0x20) != 0) {
-        if (method.init == nullptr) NotImplemented_nid_no_patch(__func__);
+        if (method.init == nullptr) throw std::invalid_argument("CMAC: cipher method has no init function");
         if (!method.init(&context, key, iv, 1)) return 0;
     }
     context.bufferLength = 0;
@@ -121,7 +121,7 @@ int SetKeyLength(LibreSslCipherContext& context, std::size_t length) {
 }
 
 int EncryptBlock(LibreSslCmac& context, unsigned char* output, const unsigned char* input) {
-    if (context.cipherContext.cipher->cipher == nullptr) NotImplemented_nid_no_patch(__func__);
+    if (context.cipherContext.cipher->cipher == nullptr) throw std::invalid_argument("CMAC: cipher method has no cipher function");
     return context.cipherContext.cipher->cipher(&context.cipherContext, output, input, context.cipherContext.cipher->blockSize);
 }
 

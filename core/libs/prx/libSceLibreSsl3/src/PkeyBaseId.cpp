@@ -60,6 +60,6 @@ extern "C" int APS5_VABI EVP_PKEY_base_id_nid_postfix(const LibreSsl3EvpPkey* ke
     if (!key) throw std::invalid_argument("EVP_PKEY_base_id requires a key");
     LibreSsl3EvpPkey guestKey{};
     if (!CopyGuestInPreservingErrno(guestKey, key))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::runtime_error(__func__);
     return BaseType(guestKey.type);
 }

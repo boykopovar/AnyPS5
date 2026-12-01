@@ -66,24 +66,24 @@ int queueError(int library, int reason, int result) {
 
 template <typename T>
 void CopyGuestIn(T& destination, const T* source, const char* caller) {
-    if (!GuestCopyIn_nid_no_patch(&destination, source, sizeof(T))) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!GuestCopyIn_nid_no_patch(&destination, source, sizeof(T))) throw std::runtime_error(caller);
 }
 
 template <typename T>
 void CopyGuestOut(T* destination, const T& source, const char* caller) {
-    if (!GuestCopyOut_nid_no_patch(destination, &source, sizeof(T))) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!GuestCopyOut_nid_no_patch(destination, &source, sizeof(T))) throw std::runtime_error(caller);
 }
 
 void CopyGuestBytesIn(void* destination, const void* source, std::size_t bytes, const char* caller) {
-    if (bytes != 0 && !GuestCopyIn_nid_no_patch(destination, source, bytes)) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (bytes != 0 && !GuestCopyIn_nid_no_patch(destination, source, bytes)) throw std::runtime_error(caller);
 }
 
 void CopyGuestBytesOut(void* destination, const void* source, std::size_t bytes, const char* caller) {
-    if (bytes != 0 && !GuestCopyOut_nid_no_patch(destination, source, bytes)) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (bytes != 0 && !GuestCopyOut_nid_no_patch(destination, source, bytes)) throw std::runtime_error(caller);
 }
 
 void RequireGuestWritableBytes(void* guest, std::size_t bytes, const char* caller) {
-    if (bytes != 0 && !GuestWritable_nid_no_patch(guest, bytes)) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (bytes != 0 && !GuestWritable_nid_no_patch(guest, bytes)) throw std::runtime_error(caller);
 }
 
 template <typename T>
@@ -235,7 +235,7 @@ int APS5_VABI writeSsl(Bio*, const char* source, int) {
 int APS5_VABI putsSsl(Bio* bio, const char* source) {
     if (!source) throw std::invalid_argument("SSL BIO puts: null string");
     std::string text;
-    if (!CopyGuestStringPreservingErrno(source, text)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!CopyGuestStringPreservingErrno(source, text)) throw std::runtime_error(__func__);
     return writeSsl(bio, text.c_str(), static_cast<int>(text.size()));
 }
 
@@ -453,7 +453,7 @@ int APS5_VABI writeMemory(Bio* bio, const char* source, int size) {
 int APS5_VABI putsMemory(Bio* bio, const char* source) {
     if (!source) throw std::invalid_argument("BIO_puts: null string");
     std::string text;
-    if (!CopyGuestStringPreservingErrno(source, text)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!CopyGuestStringPreservingErrno(source, text)) throw std::runtime_error(__func__);
     if (text.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return writeMemory(bio, text.data(), static_cast<int>(text.size()));
 }
@@ -628,7 +628,7 @@ LibreSsl::Bio* APS5_VABI BIO_new_mem_buf_nid_postfix(const void* source, int siz
     auto length = static_cast<std::size_t>(size);
     if (size < 0) {
         std::string text;
-        if (!CopyGuestStringPreservingErrno(static_cast<const char*>(source), text)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        if (!CopyGuestStringPreservingErrno(static_cast<const char*>(source), text)) throw std::runtime_error(__func__);
         length = text.size();
     }
     auto* bio = NewBio(&MemoryMethod, __func__);

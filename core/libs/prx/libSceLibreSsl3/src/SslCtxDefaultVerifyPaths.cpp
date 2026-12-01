@@ -37,7 +37,7 @@ bool ReadOverride(const char* name, std::string& value, const char* caller) {
     const int savedErrno = errno;
     const int error = CopyGuestString_nid_no_patch(text, 65536, value);
     errno = savedErrno;
-    if (error != 0) NotImplemented_nid_no_patch(caller);
+    if (error != 0) throw std::runtime_error(caller);
     return true;
 }
 
@@ -59,7 +59,7 @@ extern "C" int APS5_VABI SSL_CTX_set_default_verify_paths_nid_postfix(LibreSslCt
     if (!context) return 0;
     LibreSslCtx guestContext{};
     const bool copied = GuestCopyIn_nid_no_patch(&guestContext, context, sizeof(guestContext));
-    if (!copied) NotImplemented_nid_no_patch(__func__);
+    if (!copied) throw std::runtime_error(__func__);
     if (!guestContext.certStore) return 0;
     auto* const store = static_cast<LibreSslX509Store*>(guestContext.certStore);
     std::string file;

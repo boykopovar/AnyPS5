@@ -19,16 +19,16 @@ bool Validate_nid_no_patch(LibreSsl3Bignum* number, LibreSsl3Bignum& guestNumber
         dataBytes = 0;
         return false;
     }
-    if (!GuestCopyIn_nid_no_patch(&guestNumber, number, sizeof(guestNumber))) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyIn_nid_no_patch(&guestNumber, number, sizeof(guestNumber))) throw std::runtime_error(caller);
     if (guestNumber.data && !(guestNumber.flags & StaticData) && guestNumber.capacity < 0)
         throw std::invalid_argument("LibreSSL3 BIGNUM has a negative limb capacity");
-    if (!GuestWritable_nid_no_patch(number, sizeof(guestNumber))) NotImplemented_nid_no_patch(caller);
+    if (!GuestWritable_nid_no_patch(number, sizeof(guestNumber))) throw std::runtime_error(caller);
     dataBytes = 0;
     if (guestNumber.data && !(guestNumber.flags & StaticData)) {
         const auto count = static_cast<std::size_t>(guestNumber.capacity);
-        if (count > std::numeric_limits<std::size_t>::max() / sizeof(*guestNumber.data)) NotImplemented_nid_no_patch(caller);
+        if (count > std::numeric_limits<std::size_t>::max() / sizeof(*guestNumber.data)) throw std::invalid_argument(caller);
         dataBytes = count * sizeof(*guestNumber.data);
-        if (dataBytes != 0 && !GuestWritable_nid_no_patch(guestNumber.data, dataBytes)) NotImplemented_nid_no_patch(caller);
+        if (dataBytes != 0 && !GuestWritable_nid_no_patch(guestNumber.data, dataBytes)) throw std::runtime_error(caller);
     }
     return true;
 }
@@ -39,7 +39,7 @@ void ZeroGuest_nid_no_patch(void* pointer, std::size_t bytes, const char* caller
     std::size_t remaining = bytes;
     while (remaining != 0) {
         const std::size_t chunk = remaining < zeros.size() ? remaining : zeros.size();
-        if (!GuestCopyOut_nid_no_patch(cursor, zeros.data(), chunk)) NotImplemented_nid_no_patch(caller);
+        if (!GuestCopyOut_nid_no_patch(cursor, zeros.data(), chunk)) throw std::runtime_error(caller);
         cursor += chunk;
         remaining -= chunk;
     }
@@ -58,7 +58,7 @@ void ValidatePrivateReplacement_nid_no_patch(void* previous, LibreSsl3Bignum* re
     LibreSsl3Bignum guestNumber{};
     if (!GuestCopyIn_nid_no_patch(&guestNumber, replacement, sizeof(guestNumber)) ||
         !GuestWritable_nid_no_patch(replacement, sizeof(guestNumber)))
-        NotImplemented_nid_no_patch(caller);
+        throw std::runtime_error(caller);
 }
 
 void Replace_nid_no_patch(void*& previous, LibreSsl3Bignum* replacement) {
@@ -72,10 +72,10 @@ void ReplacePrivate_nid_no_patch(void*& previous, LibreSsl3Bignum* replacement, 
     Replace_nid_no_patch(previous, replacement);
     LibreSsl3Bignum guestNumber{};
     if (!GuestCopyIn_nid_no_patch(&guestNumber, replacement, sizeof(guestNumber)))
-        NotImplemented_nid_no_patch(caller);
+        throw std::runtime_error(caller);
     guestNumber.flags |= ConstTime;
     if (!GuestCopyOut_nid_no_patch(replacement, &guestNumber, sizeof(guestNumber)))
-        NotImplemented_nid_no_patch(caller);
+        throw std::runtime_error(caller);
 }
 
 }
@@ -92,53 +92,53 @@ void APS5_VABI BN_clear_free_nid_postfix(LibreSsl3Bignum* number) {
         free_nid_postfix(guestNumber.data);
     }
     const LibreSsl3Bignum cleared{};
-    if (!GuestCopyOut_nid_no_patch(number, &cleared, sizeof(cleared))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(number, &cleared, sizeof(cleared))) throw std::runtime_error(__func__);
     if (allocated) free_nid_postfix(number);
 }
 
 int APS5_VABI RSA_set0_key_nid_postfix(LibreSsl3Rsa* rsa, LibreSsl3Bignum* n, LibreSsl3Bignum* e, LibreSsl3Bignum* d) {
     if (!rsa) throw std::invalid_argument("RSA_set0_key requires a key");
     LibreSsl3Rsa guestRsa{};
-    if (!GuestCopyIn_nid_no_patch(&guestRsa, rsa, sizeof(guestRsa))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyIn_nid_no_patch(&guestRsa, rsa, sizeof(guestRsa))) throw std::runtime_error(__func__);
     if ((!guestRsa.n && !n) || (!guestRsa.e && !e)) return 0;
-    if (!GuestWritable_nid_no_patch(rsa, sizeof(guestRsa))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestWritable_nid_no_patch(rsa, sizeof(guestRsa))) throw std::runtime_error(__func__);
     ValidateReplacement_nid_no_patch(guestRsa.n, n, __func__);
     ValidateReplacement_nid_no_patch(guestRsa.e, e, __func__);
     ValidatePrivateReplacement_nid_no_patch(guestRsa.d, d, __func__);
     Replace_nid_no_patch(guestRsa.n, n);
     Replace_nid_no_patch(guestRsa.e, e);
     ReplacePrivate_nid_no_patch(guestRsa.d, d, __func__);
-    if (!GuestCopyOut_nid_no_patch(rsa, &guestRsa, sizeof(guestRsa))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(rsa, &guestRsa, sizeof(guestRsa))) throw std::runtime_error(__func__);
     return 1;
 }
 
 int APS5_VABI RSA_set0_factors_nid_postfix(LibreSsl3Rsa* rsa, LibreSsl3Bignum* p, LibreSsl3Bignum* q) {
     if (!rsa) throw std::invalid_argument("RSA_set0_factors requires a key");
     LibreSsl3Rsa guestRsa{};
-    if (!GuestCopyIn_nid_no_patch(&guestRsa, rsa, sizeof(guestRsa))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyIn_nid_no_patch(&guestRsa, rsa, sizeof(guestRsa))) throw std::runtime_error(__func__);
     if ((!guestRsa.p && !p) || (!guestRsa.q && !q)) return 0;
-    if (!GuestWritable_nid_no_patch(rsa, sizeof(guestRsa))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestWritable_nid_no_patch(rsa, sizeof(guestRsa))) throw std::runtime_error(__func__);
     ValidatePrivateReplacement_nid_no_patch(guestRsa.p, p, __func__);
     ValidatePrivateReplacement_nid_no_patch(guestRsa.q, q, __func__);
     ReplacePrivate_nid_no_patch(guestRsa.p, p, __func__);
     ReplacePrivate_nid_no_patch(guestRsa.q, q, __func__);
-    if (!GuestCopyOut_nid_no_patch(rsa, &guestRsa, sizeof(guestRsa))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(rsa, &guestRsa, sizeof(guestRsa))) throw std::runtime_error(__func__);
     return 1;
 }
 
 int APS5_VABI RSA_set0_crt_params_nid_postfix(LibreSsl3Rsa* rsa, LibreSsl3Bignum* dmp1, LibreSsl3Bignum* dmq1, LibreSsl3Bignum* iqmp) {
     if (!rsa) throw std::invalid_argument("RSA_set0_crt_params requires a key");
     LibreSsl3Rsa guestRsa{};
-    if (!GuestCopyIn_nid_no_patch(&guestRsa, rsa, sizeof(guestRsa))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyIn_nid_no_patch(&guestRsa, rsa, sizeof(guestRsa))) throw std::runtime_error(__func__);
     if ((!guestRsa.dmp1 && !dmp1) || (!guestRsa.dmq1 && !dmq1) || (!guestRsa.iqmp && !iqmp)) return 0;
-    if (!GuestWritable_nid_no_patch(rsa, sizeof(guestRsa))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestWritable_nid_no_patch(rsa, sizeof(guestRsa))) throw std::runtime_error(__func__);
     ValidatePrivateReplacement_nid_no_patch(guestRsa.dmp1, dmp1, __func__);
     ValidatePrivateReplacement_nid_no_patch(guestRsa.dmq1, dmq1, __func__);
     ValidatePrivateReplacement_nid_no_patch(guestRsa.iqmp, iqmp, __func__);
     ReplacePrivate_nid_no_patch(guestRsa.dmp1, dmp1, __func__);
     ReplacePrivate_nid_no_patch(guestRsa.dmq1, dmq1, __func__);
     ReplacePrivate_nid_no_patch(guestRsa.iqmp, iqmp, __func__);
-    if (!GuestCopyOut_nid_no_patch(rsa, &guestRsa, sizeof(guestRsa))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(rsa, &guestRsa, sizeof(guestRsa))) throw std::runtime_error(__func__);
     return 1;
 }
 

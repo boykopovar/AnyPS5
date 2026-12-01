@@ -170,7 +170,7 @@ LibreSslStack* NewExDataStack() {
 
 void ValidateExDataStack(const LibreSslStack* stack, const char* function) {
     if (!stack->data || stack->num < 0 || stack->numAlloc < MinimumNodes || stack->num > stack->numAlloc) {
-        NotImplemented_nid_no_patch(function);
+        throw std::invalid_argument(std::string(function) + ": corrupt ex_data stack");
     }
 }
 

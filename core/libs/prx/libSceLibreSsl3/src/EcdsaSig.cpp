@@ -106,7 +106,7 @@ void FreeObject(LibreSslAsn1Object* object) {
         object->longName = nullptr;
     }
     if (object->flags & 0x08) {
-        if (object->data && object->length < 0) NotImplemented_nid_no_patch(__func__);
+        if (object->data && object->length < 0) throw std::invalid_argument("ASN1_OBJECT_free: negative length passed to freezero");
         ClearAndFree(const_cast<unsigned char*>(object->data), static_cast<std::size_t>(object->length));
         object->data = nullptr;
         object->length = 0;

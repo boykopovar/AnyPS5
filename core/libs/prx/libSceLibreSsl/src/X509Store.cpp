@@ -184,7 +184,10 @@ using LookupCallback = int (APS5_VABI*)(LibreSslX509Lookup*);
 using LookupFree = void (APS5_VABI*)(LibreSslX509Lookup*);
 
 void FreeLookup(LibreSslX509Lookup* lookup, bool shutdown, const char* function) {
-    if (!lookup) NotImplemented_nid_no_patch(function);
+    if (!lookup) {
+        if (shutdown) throw std::invalid_argument(std::string(function) + ": null X509_LOOKUP in the store");
+        return;
+    }
     const auto* method = lookup->method;
     if (shutdown && method && method->shutdown) reinterpret_cast<LookupCallback>(method->shutdown)(lookup);
     if (method && method->free) reinterpret_cast<LookupFree>(method->free)(lookup);

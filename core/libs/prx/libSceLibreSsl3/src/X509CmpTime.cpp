@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <ctime>
 #include <optional>
+#include <stdexcept>
 
 namespace {
 
@@ -25,7 +26,7 @@ bool TwoDigits(const unsigned char* data, int& value) {
 std::optional<std::int64_t> CertificateTime(const Asn1String* time, const char* caller) {
     if (!time) return std::nullopt;
     Asn1String guestTime{};
-    if (!GuestCopyIn_nid_no_patch(&guestTime, time, sizeof(guestTime))) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyIn_nid_no_patch(&guestTime, time, sizeof(guestTime))) throw std::runtime_error(caller);
     if (!guestTime.data) return std::nullopt;
     int format;
     if (guestTime.length == UtcTimeLength) {
@@ -38,7 +39,7 @@ std::optional<std::int64_t> CertificateTime(const Asn1String* time, const char* 
     if (guestTime.type != 0 && guestTime.type != format) return std::nullopt;
     std::array<unsigned char, GeneralizedTimeLength> buffer{};
     if (!GuestCopyIn_nid_no_patch(buffer.data(), guestTime.data, static_cast<std::size_t>(guestTime.length))) {
-        NotImplemented_nid_no_patch(caller);
+        throw std::runtime_error(caller);
     }
     const unsigned char* data = buffer.data();
     int year;

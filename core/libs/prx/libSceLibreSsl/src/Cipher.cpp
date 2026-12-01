@@ -1,6 +1,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
 
@@ -9,13 +10,13 @@ namespace {
 template <typename T>
 void CopyGuestInPreservingErrno(const void* guestAddress, T& hostValue, const char* caller) {
     const bool ok = GuestCopyIn_nid_no_patch(&hostValue, guestAddress, sizeof(T));
-    if (!ok) NotImplemented_nid_no_patch(caller);
+    if (!ok) throw std::runtime_error(caller);
 }
 
 template <typename T>
 void CopyGuestOutPreservingErrno(void* guestAddress, const T& hostValue, const char* caller) {
     const bool ok = GuestCopyOut_nid_no_patch(guestAddress, &hostValue, sizeof(T));
-    if (!ok) NotImplemented_nid_no_patch(caller);
+    if (!ok) throw std::runtime_error(caller);
 }
 
 struct Cipher {

@@ -16,19 +16,19 @@ namespace {
 
 const void* ReadCertificatePointer(const LibreSsl3ValidityX509* certificate, const void* const LibreSsl3ValidityX509::*field, const char* function) {
     const void* value = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&value, &(certificate->*field), sizeof(value))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (!GuestCopyIn_nid_no_patch(&value, &(certificate->*field), sizeof(value))) throw std::runtime_error(function);
     return value;
 }
 
 bool ReadValidity(const LibreSsl3ValidityX509* certificate, LibreSsl3X509Validity& outValidity, const char* caller) {
     if (!certificate) return false;
     const LibreSsl3ValidityCertInfo* certInfo = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&certInfo, &certificate->certInfo, sizeof(certInfo))) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyIn_nid_no_patch(&certInfo, &certificate->certInfo, sizeof(certInfo))) throw std::runtime_error(caller);
     if (!certInfo) return false;
     const LibreSsl3X509Validity* validity = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&validity, &certInfo->validity, sizeof(validity))) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyIn_nid_no_patch(&validity, &certInfo->validity, sizeof(validity))) throw std::runtime_error(caller);
     if (!validity) return false;
-    if (!GuestCopyIn_nid_no_patch(&outValidity, validity, sizeof(outValidity))) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyIn_nid_no_patch(&outValidity, validity, sizeof(outValidity))) throw std::runtime_error(caller);
     return true;
 }
 
@@ -67,11 +67,11 @@ void APS5_VABI X509_get0_signature_nid_postfix(const void** signature, const voi
     bool hasPreviousSignature = false;
     if (signature) {
         if (!GuestCopyIn_nid_no_patch(&previousSignature, signature, sizeof(previousSignature))) {
-            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            throw std::runtime_error(__func__);
         }
         hasPreviousSignature = true;
         if (!GuestCopyOut_nid_no_patch(signature, &guestSignature, sizeof(guestSignature))) {
-            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            throw std::runtime_error(__func__);
         }
     }
     if (algorithm && !GuestCopyOut_nid_no_patch(algorithm, &guestAlgorithm, sizeof(guestAlgorithm))) {

@@ -216,18 +216,18 @@ constexpr int TooLarge = 164;
 template <typename T>
 void CopyGuestInPreservingErrno(const void* guestAddress, T& hostValue, const char* caller) {
     const bool ok = GuestCopyIn_nid_no_patch(&hostValue, guestAddress, sizeof(T));
-    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!ok) throw std::runtime_error(caller);
 }
 
 void RequireGuestWritablePreservingErrno(void* guestAddress, std::size_t bytes, const char* caller) {
     const bool ok = GuestWritable_nid_no_patch(guestAddress, bytes);
-    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!ok) throw std::runtime_error(caller);
 }
 
 template <typename T>
 void CopyGuestOutPreservingErrno(void* guestAddress, const T& hostValue, const char* caller) {
     const bool ok = GuestCopyOut_nid_no_patch(guestAddress, &hostValue, sizeof(T));
-    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!ok) throw std::runtime_error(caller);
 }
 
 template <typename TData>
@@ -308,7 +308,7 @@ template<class TContext> TContext& RequireContext(TContext* context, const char*
 }
 
 void RequireNoEngineOrKey(const EvpMdContext& context, const char* function) {
-    if (context.engine) NotImplemented_nid_no_patch((std::string(function) + ": ENGINE").c_str());
+    if (context.engine) throw std::invalid_argument(std::string(function) + ": engine was not created by this library");
 }
 
 void ReleaseData(EvpMdContext& context) {
@@ -329,7 +329,7 @@ int CleanupContext(EvpMdContext& context, const char* function) {
 
 int DigestInit(EvpMdContext& context, const EvpMd* type, void* engine, const char* function) {
     RequireNoEngineOrKey(context, function);
-    if (engine) NotImplemented_nid_no_patch((std::string(function) + ": ENGINE").c_str());
+    if (engine) throw std::invalid_argument(std::string(function) + ": engine was not created by this library");
     context.flags &= ~FlagCleaned;
     if (!type) {
         if (!context.digest) return Fail(NoDigestSet);

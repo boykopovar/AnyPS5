@@ -196,7 +196,7 @@ int RetainGuest(T* object, const char* function) {
     std::int32_t* const references = &object->references;
     std::int32_t current{};
     if (!CopyGuestInPreservingErrno(current, references) || !GuestWritable_nid_no_patch(references, sizeof(current)))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        throw std::runtime_error(function);
     return Retain_nid_no_patch(*references);
 }
 
@@ -216,7 +216,7 @@ void CopyRsaOutputs(const LibreSsl3Rsa* rsa, const char* function, const char* n
         return;
     LibreSsl3Rsa guestRsa{};
     if (!CopyGuestInPreservingErrno(guestRsa, rsa))
-        NotImplemented_nid_no_patch(function);
+        throw std::runtime_error(function);
     const void* previous[N]{};
     bool written[N]{};
     for (std::size_t i = 0; i < N; ++i) {
@@ -230,7 +230,7 @@ void CopyRsaOutputs(const LibreSsl3Rsa* rsa, const char* function, const char* n
                 if (written[j - 1])
                     CopyGuestOutPreservingErrno(fields[j - 1].first, previous[j - 1]);
             }
-            NotImplemented_nid_no_patch(function);
+            throw std::runtime_error(function);
         }
         written[i] = hadPrior;
     }
@@ -245,12 +245,12 @@ int APS5_VABI EVP_PKEY_bits_nid_postfix(const LibreSsl3EvpPkey* key) {
         return 0;
     LibreSsl3EvpPkey guestKey{};
     if (!CopyGuestInPreservingErrno(guestKey, key))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::runtime_error(__func__);
     if (!guestKey.method)
         return 0;
     PkeyBitsFunction bits{};
     if (!CopyGuestInPreservingErrno(bits, reinterpret_cast<const PkeyBitsFunction*>(static_cast<const unsigned char*>(guestKey.method) + PkeyBitsOffset)))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::runtime_error(__func__);
     return bits ? bits(key) : 0;
 }
 
@@ -265,7 +265,7 @@ LibreSsl3EcKey* APS5_VABI EVP_PKEY_get0_EC_KEY_nid_postfix(LibreSsl3EvpPkey* key
         throw std::invalid_argument("EVP_PKEY_get0_EC_KEY requires a key");
     LibreSsl3EvpPkey guestKey{};
     if (!CopyGuestInPreservingErrno(guestKey, key))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::runtime_error(__func__);
     if (guestKey.type != 408) {
         LibreSslPutError_nid_no_patch(EvpLibrary, AnyFunction, ExpectingAnEcKey);
         return nullptr;

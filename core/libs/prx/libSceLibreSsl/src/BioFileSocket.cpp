@@ -86,7 +86,7 @@ int APS5_VABI FileRead(Bio* bio, char* data, int size) {
 int APS5_VABI FilePuts(Bio* bio, const char* data) {
     if (!data) return -1;
     std::string text;
-    if (!CopyGuestStringPreservingErrno(data, text)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!CopyGuestStringPreservingErrno(data, text)) throw std::runtime_error(__func__);
     if (text.size() > INT_MAX) return -1;
     return FileWrite(bio, text.data(), static_cast<int>(text.size()));
 }
@@ -95,10 +95,10 @@ int APS5_VABI FileGets(Bio* bio, char* data, int size) {
     if (!data || !bio->data) throw std::invalid_argument("BIO_gets: null line buffer or file stream");
     std::vector<char> buffer(size > 1 ? static_cast<std::size_t>(size) : 1);
     if (!GuestCopyIn_nid_no_patch(buffer.data(), data, buffer.size()) || !GuestCopyOut_nid_no_patch(data, buffer.data(), buffer.size()))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        throw std::runtime_error(__func__);
     buffer[0] = 0;
     const auto line = fgets_nid_postfix(buffer.data(), size, static_cast<FileStream*>(bio->data));
-    if (!GuestCopyOut_nid_no_patch(data, buffer.data(), buffer.size())) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!GuestCopyOut_nid_no_patch(data, buffer.data(), buffer.size())) throw std::runtime_error(__func__);
     return line ? static_cast<int>(std::strlen(buffer.data())) : 0;
 }
 
@@ -162,7 +162,7 @@ std::int64_t APS5_VABI FileControl(Bio* bio, int command, std::int64_t argument,
         bio->initialized = 1;
         return 1;
     case 107:
-        if (pointer && !GuestCopyOut_nid_no_patch(pointer, &stream, sizeof(stream))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        if (pointer && !GuestCopyOut_nid_no_patch(pointer, &stream, sizeof(stream))) throw std::runtime_error(__func__);
         return 1;
     default:
         return 0;
@@ -214,7 +214,7 @@ int APS5_VABI SocketRead(Bio* bio, char* data, int size) {
 int APS5_VABI SocketPuts(Bio* bio, const char* data) {
     if (!data) return -1;
     std::string text;
-    if (!CopyGuestStringPreservingErrno(data, text)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!CopyGuestStringPreservingErrno(data, text)) throw std::runtime_error(__func__);
     if (text.size() > INT_MAX) return -1;
     return SocketWrite(bio, text.data(), static_cast<int>(text.size()));
 }
@@ -224,7 +224,7 @@ std::int64_t APS5_VABI SocketControl(Bio* bio, int command, std::int64_t argumen
     case BioControlSetDescriptor: {
         int descriptor = 0;
         if (!pointer || !GuestCopyIn_nid_no_patch(&descriptor, pointer, sizeof(descriptor)))
-            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            throw std::runtime_error(__func__);
         if (bio->shutdown) {
             if (bio->initialized && bio->number >= 0) sceNetSocketClose(bio->number);
             bio->initialized = 0;
@@ -238,7 +238,7 @@ std::int64_t APS5_VABI SocketControl(Bio* bio, int command, std::int64_t argumen
     case BioControlGetDescriptor:
         if (!bio->initialized) return -1;
         if (pointer && !GuestCopyOut_nid_no_patch(pointer, &bio->number, sizeof(bio->number)))
-            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            throw std::runtime_error(__func__);
         return bio->number;
     case 1:
         return 0;

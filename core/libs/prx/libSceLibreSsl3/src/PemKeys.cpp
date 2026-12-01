@@ -836,11 +836,11 @@ LibreSsl3Rsa* APS5_VABI PEM_read_RSAPrivateKey_nid_disambig1_nid_postfix(
     if (rsa != nullptr) {
         LibreSsl3Rsa* previous = nullptr;
         if (!CopyGuestInPreservingErrno(previous, rsa) || !GuestWritable_nid_no_patch(rsa, sizeof(previous))) {
-            NotImplemented_nid_no_patch(__func__);
+            throw std::runtime_error(__func__);
         }
         if (previous != nullptr) RSA_free_nid_disambig1_nid_postfix(previous);
         LibreSsl3Rsa* replacement = decoded.get();
-        if (!CopyGuestOutPreservingErrno(rsa, replacement)) NotImplemented_nid_no_patch(__func__);
+        if (!CopyGuestOutPreservingErrno(rsa, replacement)) throw std::runtime_error(__func__);
     }
     return decoded.release();
 }

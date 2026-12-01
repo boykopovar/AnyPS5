@@ -24,7 +24,7 @@ bool CopyGuestInPreservingErrno(T& destination, const T* source) {
 LibreSsl3EvpPkey CopyKey(const LibreSsl3EvpPkey* key, const char* function) {
     LibreSsl3EvpPkey guestKey{};
     if (!CopyGuestInPreservingErrno(guestKey, key))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        throw std::runtime_error(function);
     return guestKey;
 }
 
@@ -32,7 +32,7 @@ template<class TCallback>
 TCallback ReadCallback_nid_no_patch(const void* method, std::size_t offset, const char* function) {
     TCallback callback{};
     if (!CopyGuestInPreservingErrno(callback, reinterpret_cast<const TCallback*>(static_cast<const unsigned char*>(method) + offset)))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        throw std::runtime_error(function);
     return callback;
 }
 

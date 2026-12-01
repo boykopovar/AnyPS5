@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include <stdexcept>
 
 namespace {
 
@@ -49,14 +50,14 @@ template <typename Value>
 Value CopyIn(const void* source, const char* caller) {
     PreservedErrno guard;
     Value value {};
-    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) throw std::runtime_error(caller);
     return value;
 }
 
 template <typename Value>
 void CopyOut(void* destination, const Value& value, const char* caller) {
     PreservedErrno guard;
-    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) throw std::runtime_error(caller);
 }
 
 int SignatureNid(int digestNid, int keyType) {
@@ -73,7 +74,7 @@ std::vector<unsigned char> CertificateInfoEncoding(const Encoding& encoding) {
     std::vector<unsigned char> tbs(static_cast<std::size_t>(encoding.length));
     PreservedErrno guard;
     if (!GuestCopyIn_nid_no_patch(tbs.data(), encoding.bytes, tbs.size()))
-        NotImplemented_nid_no_patch("X509_sign: certificate info without a current cached encoding");
+        throw std::runtime_error("X509_sign: certificate info without a current cached encoding");
     return tbs;
 }
 
