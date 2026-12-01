@@ -1107,6 +1107,8 @@ public:
                     Require(index == 1u && target.htileAddress != 0u, "external GPU writes over native multisample depth are not implemented");
                     RecorderFor(context)->SyncThrough(range.address, range.bytes);
                     const auto generation = GuestMemory::CollectWritesUncached(range.address, range.bytes);
+                    const auto htileLease = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
+                    Require(GuestMemory::Accessible(reinterpret_cast<const void*>(range.address), range.bytes), "native multisample depth HTILE was unmapped under a pending GPU store");
                     if (!expandedHtilePlane(range)) sampling.refusal = "external GPU writes over native multisample depth are not implemented";
                     Require(sampling.refusal.empty(), sampling.refusal);
                     sampling.initial[index].generation = generation;
