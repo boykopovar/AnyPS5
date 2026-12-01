@@ -99,6 +99,7 @@ void VerifyRemoveTree(const std::filesystem::path& base) {
     Require(SetFileAttributesW(roDir.c_str(), FILE_ATTRIBUTE_READONLY) != 0, "failed to set readonly on directory");
     RemoveTree(std::filesystem::path(roDir.wstring() + L"/"), ec);
     Require(!ec && !std::filesystem::exists(roDir), "RemoveTree failed on readonly directory with forward slash");
+    Require(!std::filesystem::exists(roChild), "RemoveTree left readonly child behind");
 #endif
 
     RemoveTree(root, ec);
