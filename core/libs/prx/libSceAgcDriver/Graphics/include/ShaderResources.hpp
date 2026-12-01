@@ -46,6 +46,7 @@ struct WriteIndexOutcomes {
 };
 WriteIndexOutcomes WriteIndexOutcomesCounted();
 std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage = false);
+std::uint64_t StorageReclaimScans();
 struct StorageTextureBudgetSnapshot {
     std::optional<std::uint32_t> heap;
     std::uint64_t sampledBytes = 0;
@@ -71,6 +72,10 @@ struct TextureCacheUse {
     std::uint64_t sampledBytes = 0;
     std::uint64_t spareBytes = 0;
     std::uint64_t storageBytes = 0;
+    std::size_t snapshotEntries = 0;
+    std::uint64_t snapshotBytes = 0;
+    std::size_t digestEntries = 0;
+    std::uint64_t digestBytes = 0;
 };
 TextureCacheUse TextureCacheUsage();
 void OverrideCacheBudgetForTest(std::uint64_t bytes);
@@ -148,6 +153,7 @@ public:
     SetAllocation Allocate(VkDescriptorSetLayout layout, std::span<const VkDescriptorPoolSize> sizes, bool updateAfterBind = false, std::optional<std::uint32_t> variableCount = std::nullopt);
     void Free(const SetAllocation& allocation, std::shared_ptr<const TableDescriptors> table = {}) noexcept;
     SetAllocation AllocateRewritten(VkDescriptorSetLayout layout, std::span<const VkDescriptorPoolSize> sizes, bool updateAfterBind = false, std::optional<std::uint32_t> variableCount = std::nullopt);
+    bool TakeRewritten(VkDescriptorSetLayout layout, std::optional<std::uint32_t> variableCount, SetAllocation& taken);
     void Recycle(VkDescriptorSetLayout layout, const SetAllocation& allocation) noexcept;
     // APS5_PROFILE_DRAW counters: layouts served from the map / created, sets allocated, pools opened.
     struct Stats {
@@ -200,6 +206,7 @@ struct ImageTableReuseCounts {
 };
 ImageTableReuseCounts ImageTableReuses();
 std::uint64_t SampledTexturesCleared();
+std::uint64_t SampledSnapshotsDigested();
 std::uint64_t SampledTexturesImported();
 std::uint64_t SampledLookupKeyScans();
 std::uint64_t SampledLookupKeyProofs();
@@ -624,6 +631,7 @@ private:
     VkDescriptorBufferInfo descriptor(Allocation& allocation);
     VkDescriptorBufferInfo wholeDwordRange(VkDescriptorBufferInfo info) const;
     void noteReusable();
+    std::optional<BorderColor> readBorderColor(std::span<const std::uint32_t> words);
     void reportDescriptorCaches() const;
     // What a sampled texture was proved current against when the build (or the last full Revalidate)
     // looked it up, so the next Revalidate can repeat the proof from write stamps and the DCC keys
@@ -791,6 +799,7 @@ private:
     std::vector<std::uint32_t> storageMips;
     std::vector<std::uint64_t> storageKeys;
     std::vector<bool> storageFirstLayer;
+    std::vector<bool> storageLayered;
     std::vector<bool> storageWritten;
     std::vector<bool> storageAtomic;
     std::vector<bool> storageAtomic64;
@@ -807,8 +816,10 @@ private:
         std::optional<std::uint32_t> pinnedLod;
         std::vector<OpaqueBlackPairing> opaqueBlackPairings;
         std::optional<BorderComponentMapping> borderMapping;
+        std::optional<BorderColor> tableColor;
     };
     std::vector<SamplerSource> samplerSources;
+    bool readsBorderColorTable = false;
     bool reusable = false;
     bool perUseTextures = false;
     std::vector<DirectRegion> directRegions;

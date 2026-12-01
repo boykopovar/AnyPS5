@@ -13,6 +13,7 @@ struct OpaqueJSContext;
 struct OpaqueJSValue;
 using JSContextRef = const OpaqueJSContext*;
 using JSValueRef = const OpaqueJSValue*;
+struct WKGeolocationProviderBase;
 }
 
 extern "C" {
@@ -185,6 +186,7 @@ std::uint32_t APS5_VABI WKConnectionGetTypeID();
 const void* APS5_VABI WKContextCreate();
 const void* APS5_VABI WKContextCreateWithConfiguration(const void* configurationRef);
 const void* APS5_VABI WKContextCreateWithInjectedBundlePath(const void* pathRef);
+const void* APS5_VABI WKContextGetGeolocationManager(const void* contextRef);
 std::uint32_t APS5_VABI WKContextGetTypeID();
 bool APS5_VABI WKContextGetUsesSingleWebProcess(const void* contextRef);
 std::uint32_t APS5_VABI WKContextMenuItemGetTypeID();
@@ -242,6 +244,10 @@ void APS5_VABI WKFramePolicyListenerUseInNewProcess(const void* policyListenerRe
 void APS5_VABI WKFramePolicyListenerUseInNewProcessWithPolicies(const void* policyListenerRef, const void* websitePoliciesRef);
 void APS5_VABI WKFramePolicyListenerUseWithPolicies(const void* policyListenerRef, const void* websitePoliciesRef);
 std::uint32_t APS5_VABI WKGeolocationManagerGetTypeID();
+void APS5_VABI WKGeolocationManagerProviderDidChangePosition(const void* managerRef, const void* positionRef);
+void APS5_VABI WKGeolocationManagerProviderDidFailToDeterminePosition(const void* managerRef);
+void APS5_VABI WKGeolocationManagerProviderDidFailToDeterminePositionWithErrorMessage(const void* managerRef, const void* errorMessageRef);
+void APS5_VABI WKGeolocationManagerSetProvider(const void* managerRef, const NKWebKit::WKGeolocationProviderBase* provider);
 void APS5_VABI WKGeolocationPermissionRequestAllow(const void* permissionRequestRef);
 void APS5_VABI WKGeolocationPermissionRequestDeny(const void* permissionRequestRef);
 std::uint32_t APS5_VABI WKGeolocationPermissionRequestGetTypeID();
@@ -484,6 +490,17 @@ const void* APS5_VABI WKPageCopyCustomTextEncodingName(const void* pageRef);
 void APS5_VABI WKPageSetCustomTextEncodingName(const void* pageRef, const void* encodingNameRef);
 void APS5_VABI WKPageSetBackgroundExtendsBeyondPage(const void* pageRef, bool backgroundExtendsBeyondPage);
 bool APS5_VABI WKPageBackgroundExtendsBeyondPage(const void* pageRef);
+bool APS5_VABI WKPageGetIsControlledByAutomation(const void* pageRef);
+void APS5_VABI WKPageSetControlledByAutomation(const void* pageRef, bool controlled);
+bool APS5_VABI WKPageGetMediaCaptureEnabled(const void* pageRef);
+void APS5_VABI WKPageSetMediaCaptureEnabled(const void* pageRef, bool enabled);
+bool APS5_VABI WKPageIsContentEditable(const void* pageRef);
+bool APS5_VABI WKPageHasSelectedRange(const void* pageRef);
+bool APS5_VABI WKPageCanDelete(const void* pageRef);
+bool APS5_VABI WKPageIsPlayingAudio(const void* pageRef);
+bool APS5_VABI WKPageSupportsTextEncoding(const void* pageRef);
+const void* APS5_VABI WKPageGetSessionHistoryURLValueType();
+const void* APS5_VABI WKPageGetSessionBackForwardListItemValueType();
 bool APS5_VABI WKPageUseFixedLayout(const void* pageRef);
 bool APS5_VABI WKPageVerticalRubberBandingIsEnabled(const void* pageRef);
 bool APS5_VABI WKPageWillHandleHorizontalScrollEvents(const void* pageRef);
@@ -734,5 +751,18 @@ void APS5_VABI WKWebsiteDataStoreSetResourceLoadStatisticsFirstPartyHostCNAMEDom
 void APS5_VABI WKWebsiteDataStoreSetResourceLoadStatisticsThirdPartyCNAMEDomainForTesting(const void* dataStore, const void* cnameURLString, void* context, void (*callback)(void*));
 void APS5_VABI WKWebsiteDataStoreSetResourceLoadStatisticsToSameSiteStrictCookiesForTesting(const void* dataStore, const void* hostNameRef, void* context, void (*callback)(void*));
 void APS5_VABI WKWebsiteDataStoreSetResourceLoadStatisticsFirstPartyWebsiteDataRemovalModeForTesting(const void* dataStore, bool value, void* context, void (*callback)(void*));
+void APS5_VABI WKWebsiteDataStoreSetStatisticsMinimumTimeBetweenDataRecordsRemoval(const void* dataStore, double seconds);
+void APS5_VABI WKWebsiteDataStoreSetStatisticsNotifyPagesWhenDataRecordsWereScanned(const void* dataStore, bool value);
+void APS5_VABI WKWebsiteDataStoreSetStatisticsPrevalentResource(const void* dataStore, const void* hostRef, bool value, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreSetStatisticsPruneEntriesDownTo(const void* dataStore, unsigned entries);
+void APS5_VABI WKWebsiteDataStoreSetStatisticsShouldClassifyResourcesBeforeDataRecordsRemoval(const void* dataStore, bool value);
+void APS5_VABI WKWebsiteDataStoreSetStatisticsSubframeUnderTopFrameOrigin(const void* dataStore, const void* hostRef, const void* topFrameHostRef);
+void APS5_VABI WKWebsiteDataStoreSetStatisticsSubresourceUnderTopFrameOrigin(const void* dataStore, const void* hostRef, const void* topFrameHostRef);
+void APS5_VABI WKWebsiteDataStoreSetStatisticsSubresourceUniqueRedirectFrom(const void* dataStore, const void* hostRef, const void* hostRedirectedFromRef);
+void APS5_VABI WKWebsiteDataStoreSetStatisticsSubresourceUniqueRedirectTo(const void* dataStore, const void* hostRef, const void* hostRedirectedToRef);
+void APS5_VABI WKWebsiteDataStoreSetStatisticsTimeToLiveUserInteraction(const void* dataStore, double seconds, void* context, void (APS5_VABI *callback)(void*));
+void APS5_VABI WKWebsiteDataStoreSetStatisticsTopFrameUniqueRedirectFrom(const void* dataStore, const void* hostRef, const void* hostRedirectedFromRef);
+void APS5_VABI WKWebsiteDataStoreSetStatisticsTopFrameUniqueRedirectTo(const void* dataStore, const void* hostRef, const void* hostRedirectedToRef);
+void APS5_VABI WKWebsiteDataStoreSetStatisticsVeryPrevalentResource(const void* dataStore, const void* hostRef, bool value, void* context, void (APS5_VABI *callback)(void*));
 
 }
