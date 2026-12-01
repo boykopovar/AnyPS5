@@ -25,6 +25,12 @@
 
 namespace ShaderRecompiler {
 
+enum class DrawReplayMiss : std::uint8_t {
+    None, NoRecording, DrawIneligible, StageIneligible, Plan, Snapshot, BindingPatch, RecordingSize,
+    Interface, Fragment, Vertex, Branch, Read, ImageOrSampler, Buffer, ImageViews, Count
+};
+
+
 enum class ShaderStage {
     Compute,
     Vertex,
@@ -266,6 +272,8 @@ struct ShaderPixelStageInfo {
 
 struct ShaderVertexBufferResource {
     std::array<std::uint32_t, 4> fields;
+
+    bool operator==(const ShaderVertexBufferResource&) const = default;
 };
 
 struct ShaderVertexResourceDestination {
@@ -742,6 +750,8 @@ struct DescriptorBinding {
     ElementFlags bufferRead;
     std::vector<std::uint32_t> bufferExtent;
     std::vector<ImageOverwrite> imageOverwrites;
+
+    bool operator==(const DescriptorBinding&) const = default;
 };
 
 struct ImageTableEntryPoison {
@@ -757,6 +767,8 @@ struct VertexAttribute {
     ShaderVertexBufferResource resource;
     std::uint32_t fetchIndex;
     std::uint32_t formatComponents = 0;
+
+    bool operator==(const VertexAttribute&) const = default;
 };
 
 struct BarycentricEmulationLayout {

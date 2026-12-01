@@ -327,9 +327,17 @@ struct SrtTape::Frame {
     bool nullRoot = false;
     std::uint32_t addressDepth = 0;
     std::size_t descriptorBytes = 0;
+    SrtReplay* recording = nullptr;
 };
 
+constexpr std::size_t ReplayNodeLimit = 2048;
+
+
 bool SrtTape::evaluate(Frame& frame, std::uint32_t index, std::uint64_t& result) const {
+    if (frame.states == nullptr) {
+        result = frame.values[index];
+        return true;
+    }
     const auto state = frame.states[index];
     if (state == 1) {
         result = frame.values[index];
@@ -337,9 +345,14 @@ bool SrtTape::evaluate(Frame& frame, std::uint32_t index, std::uint64_t& result)
     }
     if (state == 2) return false;
     std::uint64_t value = 0;
-    if (!compute(frame, nodes[index], value)) {
+    const auto& node = nodes[index];
+    if (!compute(frame, node, value)) {
+        if (frame.recording != nullptr) frame.recording->valid = false;
         frame.states[index] = 2;
         return false;
+    }
+    if (frame.recording != nullptr && frame.recording->valid) {
+        frame.recording->steps.push_back({index, static_cast<std::uint8_t>(frame.descriptorBytes), frame.addressDepth != 0u, SrtEvaluatingBranch()});
     }
     frame.states[index] = 1;
     frame.values[index] = value;
@@ -348,11 +361,17 @@ bool SrtTape::evaluate(Frame& frame, std::uint32_t index, std::uint64_t& result)
 }
 
 bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) const {
+    const auto guardFirstOperand = [&](SrtReplay::Guard guard, bool expected) {
+        if (frame.recording != nullptr && frame.recording->valid) {
+            frame.recording->steps.push_back({node.arguments[0], 0, false, false, guard, expected});
+        }
+    };
     if (node.op == Op::LogicalAnd || node.op == Op::LogicalOr) {
         const bool decisive = node.op == Op::LogicalOr;
         std::uint64_t first = 0;
         std::uint64_t second = 0;
         const bool firstEvaluated = evaluate(frame, node.arguments[0], first);
+        if (firstEvaluated) guardFirstOperand(SrtReplay::Guard::Nonzero, first != 0u);
         if (firstEvaluated && (first != 0u) == decisive) {
             result = decisive ? 1u : 0u;
             return true;
@@ -371,7 +390,10 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
         std::uint64_t first = 0;
         std::uint64_t second = 0;
         const bool firstEvaluated = evaluate(frame, node.arguments[0], first);
-        if (firstEvaluated && static_cast<std::uint32_t>(first) == (greater ? 0u : 0xffffffffu)) {
+        const auto firstWord = static_cast<std::uint32_t>(first);
+        if (firstEvaluated) guardFirstOperand(greater ? SrtReplay::Guard::WordNonzero : SrtReplay::Guard::WordMax,
+                                             greater ? firstWord != 0u : firstWord == 0xffffffffu);
+        if (firstEvaluated && firstWord == (greater ? 0u : 0xffffffffu)) {
             result = 0u;
             return true;
         }
@@ -390,10 +412,10 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
     std::int32_t origin = -1;
     const bool addressCone = node.op == Op::Read || node.op == Op::ReadConstBuffer;
     for (std::uint8_t index = 0; index < node.argumentCount; ++index) {
-        if (index == 0 && node.baseWord >= 0 && frame.runtime.userDataUse != nullptr && static_cast<std::size_t>(node.baseWord) < frame.runtime.userData.size()) {
+        if (index == 0 && node.baseWord >= 0 && (frame.runtime.userDataUse != nullptr || frame.states == nullptr) && static_cast<std::size_t>(node.baseWord) < frame.runtime.userData.size()) {
             origin = node.baseWord;
             operand[0] = frame.runtime.userData[static_cast<std::size_t>(origin)];
-            frame.runtime.userDataUse->asBase |= std::uint64_t {1} << origin;
+            if (frame.runtime.userDataUse != nullptr) frame.runtime.userDataUse->asBase |= std::uint64_t {1} << origin;
             continue;
         }
         const bool nestedAddress = addressCone || (node.op == Op::Select && index == 0u);
@@ -558,6 +580,7 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
     const auto valueBefore = use != nullptr ? use->asValue : 0;
     const auto useReadsBefore = use != nullptr ? use->reads.size() : 0;
     const auto refuse = [&] {
+        if (runtime.replay != nullptr) runtime.replay->valid = false;
         if (trace != nullptr) {
             trace->leaves.resize(leavesBefore);
             trace->otherReads.resize(readsBefore);
@@ -586,6 +609,11 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
         std::fill_n(states, nodes.size(), std::uint8_t {0});
     }
     Frame frame {runtime, values, states};
+    if (runtime.replay != nullptr && !Verified() && nodes.size() <= ReplayNodeLimit && use != nullptr) {
+        *runtime.replay = {};
+        runtime.replay->valid = true;
+        frame.recording = runtime.replay;
+    }
 
     struct Scratch {
         std::uint32_t attempt = 0;
@@ -648,7 +676,11 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
             if (frame.nullRoot) return refuse();
             if (cleanEvaluable) {
                 if (block.successors.size() < 2) return refuse();
-                pending.push_back(block.successors[static_cast<std::uint32_t>(condition) != 0u ? 0u : 1u]);
+                const bool taken = static_cast<std::uint32_t>(condition) != 0u;
+                if (frame.recording != nullptr && frame.recording->valid) {
+                    frame.recording->steps.push_back({conditionRoots[index], 0, false, false, SrtReplay::Guard::WordNonzero, taken});
+                }
+                pending.push_back(block.successors[taken ? 0u : 1u]);
             } else {
                 pending.insert(pending.end(), block.successors.begin(), block.successors.end());
             }
@@ -658,6 +690,7 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
     auto& evaluated = scratch.evaluated;
     evaluated.clear();
     evaluated.reserve(plan.materializationSources.size());
+    if (frame.recording != nullptr && frame.recording->valid) frame.recording->sources.reserve(plan.materializationSources.size());
     for (const auto sourceIndex : plan.materializationSources) {
         if (sourceIndex >= plan.descriptorSources.size()) return refuse();
         const auto& source = plan.descriptorSources[sourceIndex];
@@ -673,10 +706,16 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
                 value.dwords[dword] = static_cast<std::uint32_t>(word);
             }
         }
+        if (frame.recording != nullptr && frame.recording->valid) {
+            auto roots = sourceDwords[sourceIndex];
+            if (!active[sourceIndex]) roots.fill(NoNode);
+            frame.recording->sources.push_back(roots);
+        }
         evaluated.push_back(value);
     }
     auto& flattened = scratch.flattened;
     flattened.assign(plan.srtReads.size(), 0u);
+    if (frame.recording != nullptr && frame.recording->valid) frame.recording->flat.assign(flattened.size(), NoNode);
     for (std::size_t slot = 0; slot < plan.srtReads.size(); ++slot) {
         const auto& read = plan.srtReads[slot];
         if (read.flatOffset >= activeFlat.size()) return refuse();
@@ -691,15 +730,65 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
         if (pure) trace->leaf = nullptr;
         if (!ok) return refuse();
         flattened[read.flatOffset] = static_cast<std::uint32_t>(word);
+        if (frame.recording != nullptr && frame.recording->valid) frame.recording->flat[read.flatOffset] = flatRoots[slot];
     }
     if (runtime.descriptorScope != nullptr && runtime.descriptorScope(runtime.userContext, 0u) != invalidationsBefore) {
         refuse();
         return attempt + 1u < 3u && Run(plan, runtime, results, flat, activeSources);
     }
+    if (frame.recording != nullptr && frame.recording->valid) frame.recording->descriptors = evaluated;
     results.swap(evaluated);
     activeSources.swap(active);
     flat.assign(flattened.begin(), flattened.end());
     return true;
+}
+
+std::shared_ptr<const SrtTape> SrtTape::DetachNodes() const {
+    auto replay = std::make_shared<SrtTape>();
+    replay->nodes = nodes;
+    for (auto& node : replay->nodes) node.source = nullptr;
+    return replay;
+}
+
+SrtTape::ReplayResult SrtTape::RunReplay(const SrtReplay& replay, const SrtRuntime& runtime, std::span<DescriptorValue> buffers, std::span<std::uint32_t> flat) const {
+    std::array<std::uint64_t, 1024> inlineValues;
+    const auto largerValues = nodes.size() > inlineValues.size() ? std::make_unique_for_overwrite<std::uint64_t[]>(nodes.size()) : nullptr;
+    auto* values = largerValues != nullptr ? largerValues.get() : inlineValues.data();
+    Frame frame{runtime, values, nullptr};
+    const auto invalidations = runtime.descriptorScope(runtime.userContext, 0u);
+    for (const auto& step : replay.steps) {
+        if (step.guard != SrtReplay::Guard::None) {
+            const auto value = values[step.node];
+            const auto word = static_cast<std::uint32_t>(value);
+            const auto actual = step.guard == SrtReplay::Guard::Nonzero ? value != 0u :
+                step.guard == SrtReplay::Guard::WordNonzero ? word != 0u : word == 0xffffffffu;
+            if (actual != step.expected) return ReplayResult::Branch;
+            continue;
+        }
+        frame.addressDepth = step.nested ? 1u : 0u;
+        frame.descriptorBytes = step.descriptorBytes;
+        if (step.branch) {
+            const SrtBranchScope branch;
+            if (!compute(frame, nodes[step.node], values[step.node])) return ReplayResult::Read;
+        } else if (!compute(frame, nodes[step.node], values[step.node])) {
+            return ReplayResult::Read;
+        }
+    }
+    if (runtime.descriptorScope(runtime.userContext, 0u) != invalidations) return ReplayResult::Read;
+    for (std::size_t index = 0; index < replay.descriptors.size(); ++index) {
+        auto desc = replay.descriptors[index];
+        for (std::size_t word = 0; word < desc.dwordCount; ++word) {
+            const auto node = replay.sources[index][word];
+            if (node != NoNode) desc.dwords[word] = static_cast<std::uint32_t>(values[node]);
+        }
+        if (index < buffers.size()) buffers[index] = desc;
+        else if (desc != replay.descriptors[index]) return ReplayResult::ImageOrSampler;
+    }
+    for (std::size_t word = 0; word < replay.flat.size(); ++word) {
+        const auto node = replay.flat[word];
+        flat[word] = node == NoNode ? 0u : static_cast<std::uint32_t>(values[node]);
+    }
+    return ReplayResult::Matched;
 }
 
 }

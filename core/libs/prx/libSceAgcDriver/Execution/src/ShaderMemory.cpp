@@ -915,14 +915,19 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::Capture(c
     return captureWaitingOnFailure(request, handle, nullptr);
 }
 
-std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::Capture(const ShaderRecompiler::PreparedShaderInvocation& invocation) {
-    return captureWaitingOnFailure(invocation.Request(), nullptr, &invocation);
+std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::Capture(const ShaderRecompiler::PreparedShaderInvocation& invocation, bool recordReplay) {
+    return captureWaitingOnFailure(invocation.Request(), nullptr, &invocation, recordReplay);
 }
 
-std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::captureWaitingOnFailure(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation) {
+std::shared_ptr<const ShaderRecompiler::RecompileResult> ShaderMemory::Replay(const ShaderRecompiler::PreparedShaderInvocation& invocation, const ShaderRecompiler::DrawStageReplay& replay, ShaderRecompiler::DrawReplayMiss& miss) {
+    const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Capture);
+    return invocation.TryReplay(replay, captureRuntime(invocation.Request()), miss);
+}
+
+std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::captureWaitingOnFailure(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation, bool recordReplay) {
     branchReadsRefused = 0;
     try {
-        return capture(request, handle, invocation);
+        return capture(request, handle, invocation, recordReplay);
     } catch (const std::exception&) {
         if (branchReadsRefused == 0u) throw;
     }
@@ -934,17 +939,10 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::captureWa
         WaitBranches(const WaitBranches&) = delete;
         WaitBranches& operator=(const WaitBranches&) = delete;
     } waiting(waitBranches);
-    return capture(request, handle, invocation);
+    return capture(request, handle, invocation, recordReplay);
 }
 
-std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation) {
-    // The capture's word and page reads (through `read`) are attributed to it ([hooksync], [guestmem]).
-    const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Capture);
-    const bool profile = CaptureProfiled();
-    auto& totals = CaptureTotals();
-    // The hook's GPU waits made anywhere inside the capture.
-    const auto waitedBefore = profile ? WaitedMs() : 0.0;
-    const auto started = std::chrono::steady_clock::now();
+ShaderRecompiler::SrtRuntime ShaderMemory::captureRuntime(const ShaderRecompiler::RecompileRequest& request) {
     ShaderRecompiler::SrtRuntime runtime;
     runtime.userData = request.context.userData;
     runtime.shaderBase = request.shader.codeAddress;
@@ -961,7 +959,17 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.normalizeImageView = &normalizeImageView;
     runtime.imageViewGeneration = &imageViewGeneration;
     runtime.snapshotCurrent = &snapshotCurrent;
-    auto capture = invocation != nullptr ? invocation->Capture(runtime) : handle != nullptr ? ShaderRecompiler::CaptureResources(request, runtime, *handle) : ShaderRecompiler::CaptureResources(request, runtime);
+    return runtime;
+}
+
+std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation, bool recordReplay) {
+    const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Capture);
+    const bool profile = CaptureProfiled();
+    auto& totals = CaptureTotals();
+    const auto waitedBefore = profile ? WaitedMs() : 0.0;
+    const auto started = std::chrono::steady_clock::now();
+    const auto runtime = captureRuntime(request);
+    auto capture = invocation != nullptr ? invocation->Capture(runtime, recordReplay) : handle != nullptr ? ShaderRecompiler::CaptureResources(request, runtime, *handle) : ShaderRecompiler::CaptureResources(request, runtime);
     if (profile) {
         totals.captureNanoseconds += NanosecondsSince(started);
         totals.resolveNanoseconds += capture->sourceNanoseconds;
@@ -1066,9 +1074,13 @@ std::vector<ShaderRecompiler::MemoryRegion> ShaderMemory::Regions() const {
 
 std::vector<ShaderRecompiler::MemoryRegion> ShaderMemory::TakeRecentRegions() {
     auto result = collect(true);
+    ClearRecentReads();
+    return result;
+}
+
+void ShaderMemory::ClearRecentReads() {
     for (auto& [base, page] : pages) page->recent.Reset();
     for (auto& entry : supplied) entry.recent = false;
-    return result;
 }
 
 void AppendSharedWords(std::vector<SharedWords>& shared, std::size_t region, std::size_t first, std::span<const std::byte> bytes, std::span<const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> blocks) {

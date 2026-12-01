@@ -99,6 +99,10 @@ struct SrtReadTrace {
     std::vector<std::uint64_t> otherReads;
 };
 
+namespace Detail {
+struct SrtReplay;
+}
+
 struct SrtRuntime {
     std::span<const std::uint32_t> userData;
     std::uint64_t shaderBase = 0;
@@ -117,6 +121,7 @@ struct SrtRuntime {
     SrtImageViewNormalizer normalizeImageView = nullptr;
     SrtImageViewGeneration imageViewGeneration = nullptr;
     SrtSnapshotCurrent snapshotCurrent = nullptr;
+    Detail::SrtReplay* replay = nullptr;
 };
 
 struct SrtForceSyncScope {

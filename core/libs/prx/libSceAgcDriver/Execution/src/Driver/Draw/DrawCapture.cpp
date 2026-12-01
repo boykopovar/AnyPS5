@@ -5,8 +5,11 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -59,6 +62,37 @@ void TraceShaderRequestFailure(std::uint64_t token, const Submission& submission
                 static_cast<unsigned>(program.binary.stage), static_cast<unsigned>(program.snapshot->type), reason.c_str());
     } catch (...) {
     }
+}
+
+struct ReplayKey {
+    const ShaderRecompiler::CompiledVariant* artifact;
+    std::uint64_t address;
+    std::uint32_t pushOffset;
+    std::uint32_t pushBudget;
+
+    bool operator==(const ReplayKey&) const = default;
+};
+
+struct ReplayRecording {
+    ReplayKey key{};
+    std::shared_ptr<const ShaderRecompiler::DrawStageReplay> replay;
+    std::shared_ptr<const std::vector<ShaderRecompiler::RegisteredImageView>> views;
+};
+
+ReplayKey StageReplayKey(const ShaderRecompiler::PreparedShaderInvocation& invocation) {
+    const auto& request = invocation.Request();
+    return {invocation.ReplayArtifact(), request.shader.codeAddress, request.layout.pushConstantOffsetBytes, request.layout.pushConstantSizeBytes};
+}
+
+using ReplayBucket = std::array<ReplayRecording, 2>;
+constexpr std::size_t MaxReplayRecordingBytes = 128u * 1024u;
+
+ReplayBucket& StageReplayBucket(const ReplayKey& key) {
+    struct ReplayCacheStorage {};
+    auto& cache = HostThreadLocal<std::array<ReplayBucket, 128>, ReplayCacheStorage>();
+    const auto artifact = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(key.artifact));
+    const auto hash = (artifact >> 4u) ^ std::rotr(key.address, 8) ^ key.pushOffset ^ (key.pushBudget << 2u);
+    return cache[(hash ^ (hash >> 17u)) % cache.size()];
 }
 
 struct PendingMaterialize {
@@ -164,7 +198,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeInBackground
     return job->result;
 }
 
-std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDrawStage(std::size_t i, std::uint32_t pushOffset, const QueueState& queue, const Submission& submission, std::size_t packetOffset, std::uint64_t traceToken, const std::vector<DrawProgram>& programs, const Graphics::State& graphics, const ShaderRecompiler::ShaderPixelStageInfo& pixel, const std::vector<std::optional<ShaderRecompiler::ShaderVertexStageInfo>>& vertexInfos, std::vector<ShaderRecompiler::MemoryRegion>& memory, const std::vector<ShaderRecompiler::LinkedProgram>& linked, const Pm4::DrawParameters& drawParameters, const std::shared_ptr<VulkanDevice>& localDevice, ShaderMemory& shaderMemory, std::vector<StageCapture>& stageCaptures, std::vector<bool>& recompiled, bool drawHit, const std::vector<std::shared_ptr<DispatchVariant>>& matched, const std::vector<std::vector<ShaderRecompiler::MemoryRegion>>& matchedRegions, bool profile, std::uint64_t dumpTarget, std::uint64_t dumpSlot1, std::uint64_t& captures, DrawPhaseTiming& phaseTiming, std::array<double, DrawDriverPhaseCount>& phaseMs, std::string& rejected, const std::optional<ShaderRecompiler::MeshBarycentricLayout>& meshBarycentrics, bool emulateBarycentrics) try {
+std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDrawStage(std::size_t i, std::uint32_t pushOffset, const QueueState& queue, const Submission& submission, std::size_t packetOffset, std::uint64_t traceToken, const std::vector<DrawProgram>& programs, const Graphics::State& graphics, const ShaderRecompiler::ShaderPixelStageInfo& pixel, const std::vector<std::optional<ShaderRecompiler::ShaderVertexStageInfo>>& vertexInfos, std::vector<ShaderRecompiler::MemoryRegion>& memory, const std::vector<ShaderRecompiler::LinkedProgram>& linked, const Pm4::DrawParameters& drawParameters, const std::shared_ptr<VulkanDevice>& localDevice, ShaderMemory& shaderMemory, std::vector<StageCapture>& stageCaptures, std::vector<bool>& recompiled, bool drawHit, const std::vector<std::shared_ptr<DispatchVariant>>& matched, const std::vector<std::vector<ShaderRecompiler::MemoryRegion>>& matchedRegions, bool profile, std::uint64_t dumpTarget, std::uint64_t dumpSlot1, std::uint64_t& captures, DrawPhaseTiming& phaseTiming, std::array<double, DrawDriverPhaseCount>& phaseMs, std::string& rejected, const std::optional<ShaderRecompiler::MeshBarycentricLayout>& meshBarycentrics, bool emulateBarycentrics, bool replayable) try {
     PerformanceTimer timing("Shader.DrawStage");
     using Stage = ShaderRecompiler::ShaderStage;
     phaseTiming.Phase(DrawRowVectors);
@@ -212,25 +246,77 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
         where << ": ";
         return std::runtime_error(where.str() + error.what());
     };
+    const auto collectStageMemory = [&] {
+        stageCapture.regions = shaderMemory.TakeRecentRegions();
+        stageCapture.supplied = shaderMemory.SuppliedBlocks();
+        recompiled[i] = true;
+        memory = shaderMemory.Regions();
+        for (std::size_t j = 0; j < programs.size(); ++j) {
+            if (matched[j] != nullptr && !recompiled[j] && (drawHit || j < i)) {
+                memory.insert(memory.end(), matchedRegions[j].begin(), matchedRegions[j].end());
+            }
+        }
+    };
+    std::shared_ptr<const ShaderRecompiler::RecompileResult> replayed;
+    std::vector<ShaderRecompiler::MemoryRegion> replayRegions;
+    std::vector<std::byte> replayBytes;
+    std::shared_ptr<const std::vector<ShaderRecompiler::RegisteredImageView>> replayViews;
+    if (replayable) {
+        const auto key = StageReplayKey(invocation);
+        auto& bucket = StageReplayBucket(key);
+        stageCapture.replayMiss = DrawReplayMiss::NoRecording;
+        for (auto& recording : bucket) {
+            if (recording.replay == nullptr || recording.key != key) continue;
+            const SampledReadScope sampling(evidenceReads);
+            DrawReplayMiss miss = DrawReplayMiss::None;
+            replayed = shaderMemory.Replay(invocation, *recording.replay, miss);
+            if (!stageCapture.replayAttempted) stageCapture.replayMiss = miss;
+            stageCapture.replayAttempted = true;
+            if (replayed != nullptr) {
+                stageCapture.replayAlternate = &recording != &bucket.front();
+                if (stageCapture.replayAlternate) std::swap(recording, bucket.front());
+                replayViews = bucket.front().views;
+                stageCapture.replayed = true;
+                stageCapture.replayMiss = DrawReplayMiss::None;
+                break;
+            }
+            shaderMemory.ClearRecentReads();
+            if (miss == DrawReplayMiss::Read || miss == DrawReplayMiss::ImageViews) break;
+        }
+        timing.Mark("replay_resources");
+        if (replayed != nullptr) {
+            if (!verifyDrawDataHits()) {
+                stageCapture.compiled = replayed;
+                stageCapture.registeredViews = std::move(replayViews);
+                stageCapture.userDataUse.asValue = ~std::uint64_t{0};
+                collectStageMemory();
+                timing.Mark("replay_regions");
+                return replayed;
+            }
+            replayRegions = shaderMemory.TakeRecentRegions();
+            std::size_t replaySize = 0;
+            for (const auto& region : replayRegions) replaySize += region.bytes.size();
+            replayBytes.reserve(replaySize);
+            for (auto& region : replayRegions) {
+                const auto offset = replayBytes.size();
+                replayBytes.insert(replayBytes.end(), region.bytes.begin(), region.bytes.end());
+                region.bytes = std::span<const std::byte>(replayBytes).subspan(offset);
+            }
+        }
+    }
+
     const auto capture = [&] {
         const SampledReadScope sampling(evidenceReads);
         try {
-            return CaptureInvocation(shaderMemory, *program.snapshot, program.codeOffset, request, invocation);
+            return CaptureInvocation(shaderMemory, *program.snapshot, program.codeOffset, request, invocation, nullptr, replayable && replayed == nullptr);
         } catch (const std::exception& error) {
             throw named(error, shaderMemory.Regions());
         }
     }();
 
-    stageCapture.regions = shaderMemory.TakeRecentRegions();
-    stageCapture.supplied = shaderMemory.SuppliedBlocks();
+    collectStageMemory();
     stageCapture.userDataUse = capture->userDataUse;
     stageCapture.registeredViews = std::make_shared<const std::vector<ShaderRecompiler::RegisteredImageView>>(capture->snapshot.registeredImages);
-    recompiled[i] = true;
-    memory = shaderMemory.Regions();
-
-    for (std::size_t j = 0; j < programs.size(); ++j) {
-        if (matched[j] != nullptr && !recompiled[j] && (drawHit || j < i)) memory.insert(memory.end(), matchedRegions[j].begin(), matchedRegions[j].end());
-    }
     request.context.memory = memory;
     static const bool dumpGraphics = std::getenv("APS5_DUMP_GRAPHICS_SHADERS") != nullptr;
     if (dumpGraphics) static_cast<void>(dumpRequest(program.binary.codeAddress, request));
@@ -266,7 +352,30 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
 
     timing.Mark("capture_resources");
     try {
-        stageCapture.compiled = MaterializeInBackground(invocation, capture, request.context.memory, program.binary.codeAddress);
+        if (replayed != nullptr) {
+            stageCapture.compiled = invocation.VerifyReplay(*capture, *replayed);
+            if (replayRegions.size() != stageCapture.regions.size() ||
+                !std::ranges::equal(replayRegions, stageCapture.regions, [](const auto& a, const auto& b) {
+                    return a.guestAddress == b.guestAddress && std::ranges::equal(a.bytes, b.bytes);
+                }) || *replayViews != *stageCapture.registeredViews) {
+                throw std::runtime_error("APS5_VERIFY_DRAW_DATA_HITS: replayed draw stage differs in its captured resources");
+            }
+        } else if (replayable) {
+            DrawReplayMiss recordMiss = DrawReplayMiss::None;
+            std::shared_ptr<const ShaderRecompiler::DrawStageReplay> recording;
+            stageCapture.compiled = invocation.RecordReplay(*capture, recording, recordMiss);
+            if (recording != nullptr && ShaderRecompiler::DrawStageReplayBytes(*recording) <= MaxReplayRecordingBytes) {
+                const auto key = StageReplayKey(invocation);
+                auto& bucket = StageReplayBucket(key);
+                bucket.back() = std::move(bucket.front());
+                bucket.front() = {key, std::move(recording), stageCapture.registeredViews};
+                stageCapture.replayInserted = true;
+            } else if (stageCapture.replayMiss == DrawReplayMiss::NoRecording) {
+                stageCapture.replayMiss = recording == nullptr ? recordMiss : DrawReplayMiss::RecordingSize;
+            }
+        } else {
+            stageCapture.compiled = MaterializeInBackground(invocation, capture, request.context.memory, program.binary.codeAddress);
+        }
         stageCapture.capture = capture;
     } catch (const DrawCompilePending&) {
         throw;

@@ -46,6 +46,7 @@
 #include "Optimization/include/Optimization/RedundantValueEliminator.hpp"
 #include "Optimization/include/Optimization/RequestMemoryView.hpp"
 #include "Optimization/include/Optimization/ResourceMaterializer.hpp"
+#include "Optimization/SrtWalker/SrtTape.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "Optimization/include/Optimization/NanFlagPruner.hpp"
 #include "Optimization/include/Optimization/ResourceTracker.hpp"
@@ -2018,20 +2019,25 @@ struct ResultMemoCounters {
     std::atomic<std::uint64_t> clock{0}, heldBytes{0}, heldEntries{0};
 };
 
-void applyMemoPatch(RecompileResult& result, const MemoPatch& patch, const ResourceSnapshot& snapshot) {
+void applyMemoPatch(RecompileResult& result, const MemoPatch& patch, const ResourceSnapshot& snapshot, std::span<const std::uint32_t> userData) {
     for (const auto& [binding, resources] : patch.buffers) {
         auto& words = result.bindings.at(binding).guestDescriptor;
         if (words.size() != resources.size() * 4u) throw std::runtime_error("a patched guest buffer binding changed its width");
         for (std::size_t element = 0; element < resources.size(); ++element) std::copy_n(snapshot.buffers.at(resources[element]).dwords.begin(), 4u, words.begin() + element * 4u);
     }
     if (!patch.userWords.empty()) {
+        const auto getUserWord = [&](std::size_t word) -> const std::uint32_t& {
+            const auto index = patch.userWords[word];
+            if (index >= userData.size()) throw std::runtime_error("patched user data index is out of range");
+            return userData[index];
+        };
         if (patch.pushData) {
             if (patch.userWords.size() * sizeof(std::uint32_t) > result.pushConstants.size()) throw std::runtime_error("patched user data lies outside the push data");
-            for (std::size_t word = 0; word < patch.userWords.size(); ++word) std::memcpy(result.pushConstants.data() + word * sizeof(std::uint32_t), &snapshot.userData.at(patch.userWords[word]), sizeof(std::uint32_t));
+            for (std::size_t word = 0; word < patch.userWords.size(); ++word) std::memcpy(result.pushConstants.data() + word * sizeof(std::uint32_t), &getUserWord(word), sizeof(std::uint32_t));
         } else {
             auto& words = result.bindings.at(patch.shaderData).guestDescriptor;
             if (patch.userWords.size() > words.size()) throw std::runtime_error("patched user data lies outside the shader data");
-            for (std::size_t word = 0; word < patch.userWords.size(); ++word) words[word] = snapshot.userData.at(patch.userWords[word]);
+            for (std::size_t word = 0; word < patch.userWords.size(); ++word) words[word] = getUserWord(word);
         }
     }
     if (patch.flattenedSrt != MemoPatch::NoBinding) result.bindings.at(patch.flattenedSrt).guestDescriptor = snapshot.flattenedSrt;
@@ -2420,7 +2426,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     std::shared_ptr<MemoPatch> patch;
     if (donor != nullptr) {
         result = std::make_shared<RecompileResult>(*donor);
-        applyMemoPatch(*result, *donorPatch, snapshot);
+        applyMemoPatch(*result, *donorPatch, snapshot, snapshot.userData);
         if (VerifyMaskedResultMemo()) verifyPatchedResult(*result, materializeResult(*variant, request, snapshot, false, nullptr, &substitutes), variantId);
         if (profile) counters.patchNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
         counters.patched.fetch_add(1, std::memory_order_relaxed);
@@ -2590,16 +2596,21 @@ namespace {
 
 // The capture's materialization; with pure flat slots in the plan the walk's read addresses are
 // traced into the capture (ResourceCapture::readTrace).
-void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime) {
+void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime, bool recordReplay = false) {
     const auto& plan = *capture.plan;
     SrtRuntime traced = runtime;
     traced.userDataUse = &capture.userDataUse;
-    if (std::none_of(plan.pureFlatSlots.begin(), plan.pureFlatSlots.end(), [](std::uint8_t pure) { return pure != 0u; })) {
-        ResourceMaterializer{}.Materialize(plan, traced, capture.snapshot);
-        return;
+    if (std::ranges::any_of(plan.pureFlatSlots, [](std::uint8_t pure) { return pure != 0u; })) traced.readTrace = &capture.readTrace;
+    std::shared_ptr<Detail::SrtReplay> replay;
+    if (recordReplay && !GcnGuestShaders() && !plan.requiresSpecializationMemory && plan.uniformFill.fill.kind == UniformFillKind::None) {
+        replay = std::make_shared<Detail::SrtReplay>();
+        traced.replay = replay.get();
     }
-    traced.readTrace = &capture.readTrace;
     ResourceMaterializer{}.Materialize(plan, traced, capture.snapshot);
+    if (replay != nullptr && replay->valid) {
+        replay->tape = Detail::SrtTape::For(plan)->DetachNodes();
+        capture.replay = std::move(replay);
+    }
     auto& other = capture.readTrace.otherReads;
     if (other.size() > 1) {
         std::sort(other.begin(), other.end());
@@ -2710,14 +2721,52 @@ std::optional<PreparedShaderInvocation> PreparedShaderInvocation::TryCreate(cons
     return PreparedShaderInvocation(request, handle);
 }
 
-std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const SrtRuntime& runtime) const {
+struct DrawStageReplay {
+    std::shared_ptr<const CompiledVariant> artifact;
+    std::shared_ptr<const Detail::SrtReplay> reads;
+    std::shared_ptr<const RecompileResult> compiled;
+    std::vector<DescriptorValue> buffers;
+    std::vector<BufferSubstitute> substitutes;
+    std::vector<RegisteredImageView> registeredImages;
+    std::optional<ShaderPixelStageInfo> pixel;
+    MemoPatch patch;
+    std::uint64_t shaderBase = 0;
+    std::optional<std::uint32_t> depthRemapMode;
+    std::uint32_t pushOffset = 0;
+    std::uint32_t pushBudget = 0;
+    std::size_t userWords = 0;
+    std::size_t guardedSlots = 0;
+    std::uint64_t bytes = 0;
+};
+
+std::uint64_t DrawStageReplayBytes(const DrawStageReplay& replay) {
+    return replay.bytes;
+}
+
+std::shared_ptr<const RecompileResult> PreparedShaderInvocation::VerifyReplay(const ResourceCapture& capture, const RecompileResult& replayed) const {
+    if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    auto rebuilt = std::make_shared<RecompileResult>(materializeResult(*handle->artifact, request, capture.snapshot));
+    rebuilt->cacheHit = true;
+    const auto& full = *rebuilt;
+    if (const auto* difference = patchedResultDifference(replayed, full); difference != nullptr) {
+        throw std::runtime_error(std::string("APS5_VERIFY_DRAW_DATA_HITS: replayed draw stage differs in ") + difference);
+    }
+    if (replayed.Identity() != full.Identity() || replayed.variantId != full.variantId || replayed.spirv != full.spirv ||
+        replayed.parameterExports != full.parameterExports || replayed.fragmentParameters != full.fragmentParameters ||
+        replayed.bindings != full.bindings || replayed.vertexAttributes != full.vertexAttributes) {
+        throw std::runtime_error("APS5_VERIFY_DRAW_DATA_HITS: replayed draw stage differs in its pipeline interface");
+    }
+    return rebuilt;
+}
+
+std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const SrtRuntime& runtime, bool recordReplay) const {
     return retryWithoutNanSpeculation(request, [&] {
         throwInjectedNanFailure(request);
         auto capture = std::make_shared<ResourceCapture>();
         capture->source = handle->source;
         capture->plan = acquirePlan(request, handle->source, true, handle.get());
         trimResourcePlansOverBudget();
-        materializeCapture(*capture, runtime);
+        materializeCapture(*capture, runtime, recordReplay);
         return capture;
     });
 }
@@ -2727,6 +2776,126 @@ std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(con
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr);
     auto result = std::make_shared<RecompileResult>(materializeResult(*handle->artifact, request, capture.snapshot));
     result->cacheHit = true;
+    return result;
+}
+
+std::shared_ptr<const RecompileResult> PreparedShaderInvocation::RecordReplay(const ResourceCapture& capture, std::shared_ptr<const DrawStageReplay>& replay, DrawReplayMiss& miss) const {
+    if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    const auto& snapshot = capture.snapshot;
+    if (!snapshot.srtPoison.empty() || snapshot.nullRootReads != 0u || !snapshot.tables.tables.empty() ||
+        !snapshot.tables.nested.empty() || (request.context.pixel && !request.context.pixel->targetMerges.empty())) {
+        miss = DrawReplayMiss::Snapshot;
+        return Materialize(capture);
+    }
+    if (capture.replay == nullptr) {
+        miss = DrawReplayMiss::Plan;
+        return Materialize(capture);
+    }
+    const bool unbound = std::ranges::any_of(snapshot.buffers, [](const auto& buffer) { return !BufferDescriptorPresent(buffer); });
+    auto substitutes = unbound && bufferSubstitutesEnabled() && handle->artifact->substitutes != nullptr ?
+        handle->artifact->substitutes->Slots() : std::vector<BufferSubstitute>{};
+    MemoPatch patch;
+    auto result = std::make_shared<RecompileResult>(materializeResult(*handle->artifact, request, snapshot, false, &patch, unbound ? &substitutes : nullptr));
+    result->cacheHit = true;
+    if (!patch.valid) {
+        miss = DrawReplayMiss::BindingPatch;
+        return result;
+    }
+    auto recorded = std::make_shared<DrawStageReplay>();
+    recorded->artifact = handle->artifact;
+    recorded->reads = capture.replay;
+    recorded->compiled = result;
+    recorded->buffers = snapshot.buffers;
+    recorded->substitutes = std::move(substitutes);
+    recorded->registeredImages = snapshot.registeredImages;
+    recorded->pixel = request.context.pixel;
+    if (request.context.vertex) recorded->depthRemapMode = request.context.vertex->depthRemapMode;
+    recorded->patch = std::move(patch);
+    recorded->shaderBase = request.shader.codeAddress;
+    recorded->pushOffset = request.layout.pushConstantOffsetBytes;
+    recorded->pushBudget = request.layout.pushConstantSizeBytes;
+    recorded->userWords = request.context.userData.size();
+    recorded->guardedSlots = capture.plan->guardedSrtSlots.size();
+    recorded->bytes = sizeof(DrawStageReplay) + sizeof(Detail::SrtReplay) + recorded->reads->tape->ReplayBytes() +
+        vectorBytes(recorded->reads->steps) + vectorBytes(recorded->reads->sources) + vectorBytes(recorded->reads->descriptors) +
+        vectorBytes(recorded->reads->flat) + vectorBytes(recorded->buffers) + 2u * vectorBytes(recorded->registeredImages) +
+        vectorBytes(recorded->substitutes) + patchBytes(recorded->patch) + resultBytes(*result);
+    replay = std::move(recorded);
+    return result;
+}
+
+std::shared_ptr<const RecompileResult> PreparedShaderInvocation::TryReplay(const DrawStageReplay& replay, const SrtRuntime& runtime, DrawReplayMiss& miss) const {
+    const auto reject = [&](DrawReplayMiss reason) {
+        miss = reason;
+        return nullptr;
+    };
+    if (handle->artifact != replay.artifact || request.shader.codeAddress != replay.shaderBase ||
+        runtime.userData.size() != replay.userWords || runtime.descriptorScope == nullptr ||
+        runtime.imageViewGeneration == nullptr || runtime.snapshotCurrent == nullptr ||
+        request.layout.pushConstantOffsetBytes != replay.pushOffset ||
+        request.layout.pushConstantSizeBytes != replay.pushBudget || injectedNanFailures().remaining.load(std::memory_order_relaxed) != 0u ||
+        request.context.pixel.has_value() != replay.pixel.has_value()) return reject(DrawReplayMiss::Interface);
+    if (request.context.pixel) {
+        const auto& now = *request.context.pixel;
+        const auto& was = *replay.pixel;
+        if (!now.targetMerges.empty() || now.targetExportMapping != was.targetExportMapping || now.targetExportPacking != was.targetExportPacking ||
+            now.dualSourceBlend != was.dualSourceBlend || now.reversedBlend != was.reversedBlend ||
+            now.rasterPrimitive != was.rasterPrimitive || now.layerExported != was.layerExported) return reject(DrawReplayMiss::Fragment);
+    }
+    const auto depthRemapMode = request.context.vertex ? std::optional{request.context.vertex->depthRemapMode} : std::nullopt;
+    if (depthRemapMode != replay.depthRemapMode) return reject(DrawReplayMiss::Vertex);
+    if (!replay.compiled->vertexAttributes.empty()) {
+        if (!request.context.vertex) return reject(DrawReplayMiss::Vertex);
+        const auto& vertex = *request.context.vertex;
+        for (std::size_t index = 0; index < replay.compiled->vertexAttributes.size(); ++index) {
+            const auto& attribute = replay.compiled->vertexAttributes[index];
+            if (attribute.location >= vertex.resourcesNum || attribute.location >= vertex.resources.size() ||
+                attribute.resource.fields[3] != vertex.resources[attribute.location].fields[3]) return reject(DrawReplayMiss::Vertex);
+            const auto fetchIndex = vertex.fetchEmbedded ? vertex.resourcesDst[attribute.location].fetchIndex : replay.compiled->vertexInputs[index].fetchIndex;
+            if (attribute.fetchIndex != fetchIndex) return reject(DrawReplayMiss::Vertex);
+        }
+    }
+    const auto viewGeneration = runtime.imageViewGeneration(runtime.userContext);
+    if (!replay.registeredImages.empty() && !runtime.snapshotCurrent(runtime.userContext, replay.registeredImages)) return reject(DrawReplayMiss::ImageViews);
+    ResourceSnapshot live;
+    live.buffers.resize(replay.buffers.size());
+    live.flattenedSrt.resize(replay.reads->flat.size() + replay.guardedSlots);
+    using Result = Detail::SrtTape::ReplayResult;
+    switch (replay.reads->tape->RunReplay(*replay.reads, runtime, live.buffers, live.flattenedSrt)) {
+    case Result::Matched: break;
+    case Result::Branch: return reject(DrawReplayMiss::Branch);
+    case Result::Read: return reject(DrawReplayMiss::Read);
+    case Result::ImageOrSampler: return reject(DrawReplayMiss::ImageOrSampler);
+    }
+    if (runtime.imageViewGeneration(runtime.userContext) != viewGeneration) return reject(DrawReplayMiss::ImageViews);
+    const auto substitutes = replay.substitutes.empty() ? std::vector<BufferSubstitute>{} : handle->artifact->substitutes->Slots();
+    for (std::size_t index = 0; index < live.buffers.size(); ++index) {
+        auto& desc = live.buffers[index];
+        const auto& raw = replay.reads->descriptors[index];
+        const auto& was = replay.buffers[index];
+        if (!BufferDescriptorPresent(was)) {
+            if (desc != raw || BufferSpecializationFields(was, substitutes, index) != BufferSpecializationFields(was, replay.substitutes, index)) {
+                return reject(DrawReplayMiss::Buffer);
+            }
+            desc = was;
+            continue;
+        }
+        if ((desc.dwords[1] & 0xffff0000u) != (raw.dwords[1] & 0xffff0000u) || desc.dwords[3] != raw.dwords[3]) return reject(DrawReplayMiss::Buffer);
+        desc.dwords[1] = (desc.dwords[1] & 0xffffu) | (was.dwords[1] & 0xffff0000u);
+        desc.dwords[3] = was.dwords[3];
+        if (!BufferDescriptorPresent(desc) || BufferSpecializationFields(desc, {}, index) != BufferSpecializationFields(was, {}, index)) return reject(DrawReplayMiss::Buffer);
+    }
+    if (replay.patch.buffers.empty() && replay.patch.userWords.empty() &&
+        replay.patch.flattenedSrt == MemoPatch::NoBinding && replay.compiled->vertexAttributes.empty()) {
+        miss = DrawReplayMiss::None;
+        return replay.compiled;
+    }
+    auto result = std::make_shared<RecompileResult>(*replay.compiled);
+    applyMemoPatch(*result, replay.patch, live, runtime.userData);
+    if (request.context.vertex) {
+        for (auto& attribute : result->vertexAttributes) attribute.resource = request.context.vertex->resources.at(attribute.location);
+    }
+    miss = DrawReplayMiss::None;
     return result;
 }
 

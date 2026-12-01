@@ -1072,6 +1072,11 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     std::vector<std::size_t> resultIndex(programs.size(), 0);
     const bool fixedSlots = localDevice->GraphicsPipelineLibraries();
     const bool hasFragment = std::ranges::any_of(programs, [](const DrawProgram& program) { return program.binary.stage == ShaderRecompiler::ShaderStage::Fragment; });
+    static const bool replayEnabled = std::getenv("APS5_DRAW_STAGE_REPLAY") != nullptr;
+    static const bool dumpShaders = std::getenv("APS5_DUMP_GRAPHICS_SHADERS") != nullptr;
+    const bool stageReplay = replayEnabled && drawEntries() && drawDataHits() && !ShaderRecompiler::DebugProbeActive() &&
+        !drawParameters.indirect && !graphics.rectList && graphics.stages.path == Graphics::ShaderPath::Vertex &&
+        !AsyncDrawCompile() && !DrawTableSnapshotEnabled() && !dumpShaders && dumpTarget == 0u && dumpSlot1 == 0u;
     for (std::size_t i = 0; i < programs.size(); ++i) {
         if (roles[i] == Role::GeometryBack) continue;
         const auto& program = programs[i];
@@ -1101,13 +1106,17 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                         break;
                     }
                 }
-                compiledStages.push_back(materializeDrawStage(i, pushCursorBytes, queue, submission, packetOffset, trace.token, programs, graphics, pixel, vertexInfos, memory, linked, drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics));
+                const bool replayable = stageReplay && !StageLinksUserDataCallees(*program.snapshot, program.codeOffset) && !program.snapshot->userDataTailRegister;
+                if (replayEnabled && !replayable) {
+                    stageCaptures[i].replayMiss = stageReplay ? DrawReplayMiss::StageIneligible : DrawReplayMiss::DrawIneligible;
+                }
+                compiledStages.push_back(materializeDrawStage(i, pushCursorBytes, queue, submission, packetOffset, trace.token, programs, graphics, pixel, vertexInfos, memory, linked, drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, false, replayable));
                 if (!rejected.empty()) return DrawVerdict::Rejected;
                 programResults[i] = compiledStages.back().get();
                 if (candidate != dataCandidates[i].end()) verifyDataStage(i, *candidate->first);
                 if (stageData[i].compiled != nullptr && verifyDrawDataHits()) verifyStageData(i);
             }
-            if (dataEntry != nullptr && reused[i]) ++dataStagesReused;
+            if (dataEntry != nullptr && (reused[i] || stageCaptures[i].replayed)) ++dataStagesReused;
             else if (dataEntry != nullptr) ++dataStagesCompiled;
         }
         const auto& result = *programResults[i];
@@ -1159,6 +1168,19 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     };
     const bool shapeNeedsEntry = shapeRefresh && registerKey && shapeKey != 0 && drawDataHits() && !drawParameters.indirect && dataEntry != nullptr && dataStagesCompiled != 0 && refreshSeenTwice();
     cacheDrawStages(stageEntries, drawHit, drawParameters, indirectCpu, programs, stageCaptures, vertexInfos, decodeReads, verifyHit, matched, stageData, fresh, drawKey, registerKey, decode, phaseTiming, reused, entry, shapeKey, shapeNeedsEntry);
+    if (replayEnabled && traceDrawCache()) {
+        std::lock_guard lock(drawCacheMutex);
+        for (const auto& capture : stageCaptures) {
+            drawEntryCounters.stageReplayAttempts += capture.replayAttempted;
+            drawEntryCounters.stageReplayHits += capture.replayed;
+            drawEntryCounters.stageReplayVerified += capture.replayed && verifyDrawDataHits();
+            drawEntryCounters.stageReplayInserts += capture.replayInserted;
+            drawEntryCounters.stageReplayAlternateHits += capture.replayAlternate;
+            if (capture.replayMiss != DrawReplayMiss::None) {
+                ++drawEntryCounters.stageReplayMisses[static_cast<std::size_t>(capture.replayMiss)];
+            }
+        }
+    }
     timing.Mark("shader_compile_and_link");
 
     for (const auto& reads : decodeReads) {

@@ -37,6 +37,18 @@ void Driver::reportDrawCache(DrawEntryCounters& counters, bool profile) {
         std::snprintf(line, sizeof(line), "[draw-cache] register-key miss component changes (10 s): stable registers %llu, user data %llu, auxiliary registers %llu, device %llu, first shader set %llu, unchanged components %llu\n", count(counters.registerKeyMissChanges[0]), count(counters.registerKeyMissChanges[1]), count(counters.registerKeyMissChanges[2]), count(counters.registerKeyMissChanges[3]), count(counters.registerKeyMissChanges[4]), count(counters.registerKeyMissChanges[5]));
         text += line;
     }
+    if (traceDrawCache() && (counters.stageReplayHits != 0 ||
+        std::ranges::any_of(counters.stageReplayMisses, [](auto value) { return value != 0; }))) {
+        const auto fallback = [&](DrawReplayMiss reason) { return count(counters.stageReplayMisses[static_cast<std::size_t>(reason)]); };
+        char line[1024];
+        std::snprintf(line, sizeof(line), "[draw-cache] stage replay (10 s): %llu/%llu reused, %llu verified, %llu recordings inserted, %llu alternate hits; full capture: no recording %llu, draw ineligible %llu, stage ineligible %llu, unsupported plan %llu, unsupported snapshot %llu, unsupported binding patch %llu, recording too large %llu, interface %llu, fragment %llu, vertex %llu, branch %llu, read %llu, image/sampler %llu, buffer %llu, image views %llu\n",
+            count(counters.stageReplayHits), count(counters.stageReplayAttempts), count(counters.stageReplayVerified), count(counters.stageReplayInserts), count(counters.stageReplayAlternateHits),
+            fallback(DrawReplayMiss::NoRecording), fallback(DrawReplayMiss::DrawIneligible), fallback(DrawReplayMiss::StageIneligible), fallback(DrawReplayMiss::Plan),
+            fallback(DrawReplayMiss::Snapshot), fallback(DrawReplayMiss::BindingPatch), fallback(DrawReplayMiss::RecordingSize), fallback(DrawReplayMiss::Interface),
+            fallback(DrawReplayMiss::Fragment), fallback(DrawReplayMiss::Vertex), fallback(DrawReplayMiss::Branch), fallback(DrawReplayMiss::Read),
+            fallback(DrawReplayMiss::ImageOrSampler), fallback(DrawReplayMiss::Buffer), fallback(DrawReplayMiss::ImageViews));
+        text += line;
+    }
     if (profile) text += profileDrawCacheLines(counters);
     AgcDriver::ProfilePrint_nid_no_patch("%s", text.c_str());
     counters = DrawEntryCounters{};

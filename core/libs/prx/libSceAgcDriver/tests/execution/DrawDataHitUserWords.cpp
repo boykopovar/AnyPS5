@@ -22,6 +22,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -260,6 +261,71 @@ void DirectBufferBaseMovesWithItsPayload() {
     Require(after.dataStagesCompiled - before.dataStagesCompiled >= 1, "a draw whose descriptor base moved reused the pixel stage built for the old base: the rebuild this test documents is gone, flip it to a reuse check (" + Counts(after) + ", before: " + Counts(before) + ")");
 }
 
+void ReplayMovedTablesAndConstants(bool verify) {
+    Registered(VertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
+    Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
+    auto* table = GuestBlock();
+    auto* payload = GuestBlock();
+    const auto stageDraw = [&](std::size_t index, float value, std::uint32_t bytes, bool setup, std::uint32_t scissor = 0x40040) {
+        auto* descriptor = table + index * 8u;
+        auto* data = payload + index * 16u;
+        data[0] = std::bit_cast<std::uint32_t>(value);
+        const auto address = reinterpret_cast<std::uintptr_t>(data);
+        descriptor[0] = static_cast<std::uint32_t>(address);
+        descriptor[1] = static_cast<std::uint32_t>(address >> 32u) & 0xffffu;
+        descriptor[2] = bytes;
+        descriptor[3] = 0x3004bfacu;
+        ColorMemory.fill(std::byte{0});
+        auto commands = setup ? Setup(true, PixelCode.data()) : std::vector<std::uint32_t>{};
+        Append(commands, 0x69, {0x82, scissor});
+        PixelUserData(commands, descriptor, 0);
+        Append(commands, 0x2d, {3, 2});
+        const auto counts = Submit(std::move(commands));
+        const auto actual = BrightestColorByte();
+        const auto expected = static_cast<unsigned>(value * 255.0f + 0.5f);
+        Require(actual + 2u >= expected && actual <= expected + 2u,
+                "a draw with a moved descriptor table produced " + std::to_string(actual) + ", expected " + std::to_string(expected));
+        return counts;
+    };
+    const auto before = stageDraw(0, 0.25f, 16, true);
+    const auto first = stageDraw(1, 0.5f, 16, false, 0x30030);
+    const auto different = stageDraw(2, 0.625f, 18, false);
+    const auto last = stageDraw(3, 0.75f, 20, false);
+    const auto learned = stageDraw(4, 0.875f, 22, false);
+    const auto bufferMiss = [](const auto& counters) {
+        return counters.stageReplayMisses[static_cast<std::size_t>(AgcDriver::DriverDetail::DrawReplayMiss::Buffer)];
+    };
+    Require(before.stageReplayInserts >= 2, "the first draw did not record its stages");
+    Require(first.stageReplayHits >= before.stageReplayHits + 2 && first.dataHits == before.dataHits,
+            "the moved table did not replay across a draw shape change");
+    Require(bufferMiss(different) == bufferMiss(first) + 1 && different.stageReplayInserts > first.stageReplayInserts,
+            "a different buffer extent did not fall back and record");
+    Require(last.stageReplayAlternateHits > different.stageReplayAlternateHits,
+            "a compatible older extent did not replay after the fallback");
+    Require(learned.stageReplayAlternateHits > last.stageReplayAlternateHits && bufferMiss(learned) == bufferMiss(different),
+            "the newly recorded extent did not replay after the fallback");
+
+    Registered(ArithmeticPixelHeader, ArithmeticPixelCode.data(), sizeof(ArithmeticPixelCode), 1);
+    const auto drawConstant = [&](std::size_t index, float stored, float word, bool setup) {
+        payload[index] = std::bit_cast<std::uint32_t>(stored);
+        ColorMemory.fill(std::byte{0});
+        auto commands = setup ? Setup(true) : std::vector<std::uint32_t>{};
+        PixelUserData(commands, payload + index, std::bit_cast<std::uint32_t>(word));
+        Append(commands, 0x2d, {3, 2});
+        const auto counts = Submit(std::move(commands));
+        const auto actual = BrightestColorByte();
+        const auto expected = static_cast<unsigned>((stored + word) * 255.0f + 0.5f);
+        Require(actual + 2u >= expected && actual <= expected + 2u,
+                "moved SRT and user words produced " + std::to_string(actual) + ", expected " + std::to_string(expected));
+        return counts;
+    };
+    drawConstant(64, 0.125f, 0.125f, true);
+    const auto unchanged = drawConstant(64, 0.125f, 0.125f, false);
+    const auto moved = drawConstant(65, 0.5f, 0.25f, false);
+    Require(moved.stageReplayHits > unchanged.stageReplayHits, "the moved SRT and user words did not replay");
+    if (verify) Require(moved.stageReplayVerified == moved.stageReplayHits, "verification did not rebuild every replayed stage");
+}
+
 void UnreadPixelWordsKeepACompleteStage(bool verify) {
     alignas(256) static constexpr std::array<std::uint32_t, 6> pixelCode{
         0x7e000202u, 0x7e020280u, 0xf800180fu, 0x00010100u, 0xbf810000u, 0xbf810000u,
@@ -314,7 +380,7 @@ void TablesAreKeptOnlyWithTheSwitch(bool expectKept) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         bool libraries = false;
         {
@@ -324,13 +390,22 @@ int main() {
         }
         if (!libraries && std::getenv("APS5_NO_GPL") == nullptr) return VulkanTestSkipped;
         const bool verify = std::getenv("APS5_VERIFY_DRAW_DATA_HITS") != nullptr;
-        UnreadUserWordsKeepTheStage(verify);
-        ReadUserWordsChangeTheOutput();
-        DirectBufferBaseMovesWithItsPayload();
-        UnreadPixelWordsKeepACompleteStage(verify);
-        if (AgcDriver::DriverDetail::DrawFinisher::Enabled() && !verify) TablesAreKeptOnlyWithTheSwitch(std::getenv("APS5_DRAW_TABLE_SNAPSHOT") != nullptr);
+        const bool replay = argc == 2 && std::string_view(argv[1]) == "--stage-replay";
+        if (replay) {
+            ReplayMovedTablesAndConstants(verify);
+        } else {
+            UnreadUserWordsKeepTheStage(verify);
+            ReadUserWordsChangeTheOutput();
+            DirectBufferBaseMovesWithItsPayload();
+            UnreadPixelWordsKeepACompleteStage(verify);
+            if (AgcDriver::DriverDetail::DrawFinisher::Enabled() && !verify) TablesAreKeptOnlyWithTheSwitch(std::getenv("APS5_DRAW_TABLE_SNAPSHOT") != nullptr);
+        }
         AgcDriverShutdown_nid_postfix();
-        std::cout << "Data-only hits " << (verify ? "verified" : "reused") << " the stages whose read user words did not change\n";
+        if (replay) {
+            std::cout << "Moved draw inputs replayed with correct pixels and specialization fallback\n";
+        } else {
+            std::cout << "Data-only hits " << (verify ? "verified" : "reused") << " the stages whose read user words did not change\n";
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

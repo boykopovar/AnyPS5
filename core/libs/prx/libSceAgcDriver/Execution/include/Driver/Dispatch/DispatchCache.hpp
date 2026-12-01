@@ -43,7 +43,6 @@ inline bool CaptureRegisteredViewsCurrent(std::span<const ShaderRecompiler::Regi
 inline constexpr std::size_t MaxDispatchVariants = 8;
 
 struct DispatchVariant {
-
     std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
     std::vector<std::uint32_t> words;
     std::vector<SharedWords> shared;
