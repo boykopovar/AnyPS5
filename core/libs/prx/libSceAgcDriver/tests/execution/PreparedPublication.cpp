@@ -428,6 +428,15 @@ void CommittedLinks() {
         transaction.Commit();
     }
     Require(front.prepared->fragments.size() == 1 && front.prepared->fragments.front().lock() == pixel, "a link resolved in a transaction that had changed the shader was checked against the published links");
+    ShaderSnapshot geometry{};
+    geometry.type = 2;
+    auto geometryState = std::make_shared<RegisteredShaderState>();
+    geometryState->context.emplace(0x2d5u, 0x2030u);
+    geometry.registeredState = geometryState;
+    for (const std::uint32_t primitive : {7u, 17u}) {
+        ResolvePreparedGraphics(geometry, pixel, primitive, {});
+        Require(!geometry.prepared->rectangleRequested && geometry.prepared->rectangles.empty(), "rect-list geometry stage requested synthetic vertex rectangle shaders");
+    }
 }
 
 void PreparationPriority(bool beforeSubmit) {
