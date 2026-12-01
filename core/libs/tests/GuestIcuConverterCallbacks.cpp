@@ -255,6 +255,15 @@ void WriteBytes() {
     errno = 91;
     ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(std::uintptr_t{1}), reinterpret_cast<const char*>(std::uintptr_t{1}), INT32_MAX, INT32_MIN, &error);
     Require(error == U_ILLEGAL_ARGUMENT_ERROR && errno == 91, "byte writer prefailed no access");
+    ucnv_cbFromUWriteBytes(nullptr, nullptr, INT32_MAX, INT32_MIN, &error);
+    Require(error == U_ILLEGAL_ARGUMENT_ERROR && errno == 91, "byte writer prefailed null arguments");
+
+    Require(Rejects([] { ucnv_cbFromUWriteBytes(nullptr, nullptr, 0, 0, nullptr); }), "byte writer rejects null status");
+    error = U_ZERO_ERROR;
+    Require(Rejects([&] { ucnv_cbFromUWriteBytes(nullptr, nullptr, 0, 0, &error); }), "byte writer rejects null arguments");
+    error = U_USING_DEFAULT_WARNING;
+    Require(Rejects([&] { ucnv_cbFromUWriteBytes(nullptr, nullptr, 0, 0, &error); }), "byte writer checks arguments on warning status");
+    Require(error == U_USING_DEFAULT_WARNING, "byte writer rejected arguments preserve warning");
 }
 
 void SetterArguments() {

@@ -220,6 +220,7 @@ extern "C" {
 
 void APS5_VABI ucnv_cbFromUWriteBytes(Icu::ConverterFromUnicodeArgs* arguments, const char* source,
                                      std::int32_t length, std::int32_t offsetIndex, std::int32_t* error) {
+    if (!error || (*error <= 0 && !arguments)) APS5_INVALID_ARG_EX;
     U_ICU_ENTRY_POINT_RENAME(ucnv_cbFromUWriteBytes)(reinterpret_cast<UConverterFromUnicodeArgs*>(arguments),
                                                    source, length, offsetIndex, reinterpret_cast<UErrorCode*>(error));
 }
