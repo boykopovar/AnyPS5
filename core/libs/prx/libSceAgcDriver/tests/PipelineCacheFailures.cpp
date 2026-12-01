@@ -116,10 +116,6 @@ VKAPI_ATTR VkResult VKAPI_CALL Data(VkDevice, VkPipelineCache cache, std::size_t
     std::lock_guard lock(mutex);
     const auto& bytes = caches.at(cache);
     if (output != nullptr) {
-        if (pauseSnapshot.exchange(false)) {
-            SignalWriter("first-snapshot");
-            WaitForWriter("second-attempted");
-        }
         Check(*size >= bytes.size(), "cache snapshot buffer is too small");
         std::memcpy(output, bytes.data(), bytes.size());
     }
@@ -165,10 +161,24 @@ std::filesystem::path SavedCacheFile(const std::filesystem::path& root) {
     return {};
 }
 
-int RunConcurrentSave(bool first, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
+VKAPI_ATTR VkResult VKAPI_CALL ConcurrentData(VkDevice device, VkPipelineCache cache, std::size_t* size, void* output) {
+    if (output != nullptr && pauseSnapshot.exchange(false)) {
+        SignalWriter("first-snapshot");
+        WaitForWriter("second-attempted");
+    }
+    return Data(device, cache, size, output);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL ResolveConcurrent(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkGetPipelineCacheData") == 0) return reinterpret_cast<PFN_vkVoidFunction>(ConcurrentData);
+    return Resolve(device, name);
+}
+
+int RunConcurrentSave(bool first, const std::filesystem::path& root, Context context, const VkPhysicalDeviceProperties& properties) {
     constexpr std::size_t fileHeader = 24, firstEntry = 64, secondEntry = 80;
     constexpr auto firstValue = std::byte{0xa1};
     constexpr auto secondValue = std::byte{0xb1};
+    context.deviceProc = ResolveConcurrent;
     PipelineCache cache(context, properties, false);
     Grow(cache.Handle(), first ? 96 : 128, std::byte{0});
     Mark(cache.Handle(), first ? firstEntry : secondEntry, first ? firstValue : secondValue);
@@ -452,10 +462,12 @@ int RunMapped(bool lowMemory, std::unique_ptr<PipelineCache> cache, const std::f
 }
 
 int main(int argc, char** argv) {
-    Check(argc == 2, "expected startup, now, busy, destructor, worker, interval-on, interval-off, read-retry, first-save, external-merge, mapped, mapped-low-memory, mapped-default, mapped-no-slot, mapped-no-protection, mapped-no-helper, mapped-working-set, mapped-stress, mapped-starved, put-off or setting");
+    const bool concurrentSave = argc == 3 && std::string_view(argv[1]) == "first-save";
+    Check(argc == 2 || concurrentSave, "expected a cache test mode, with an optional writer role for first-save");
+    const std::string_view writer = concurrentSave ? argv[2] : "";
+    if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
-    const bool concurrentSave = mode == "save-first" || mode == "save-second";
-    Check(concurrentSave || mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -520,7 +532,6 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceProperties properties{};
     properties.vendorID = 13;
     properties.deviceID = 42;
-    if (concurrentSave) return RunConcurrentSave(mode == "save-first", root, context, properties);
     if (mode == "startup") {
         failStartup = true;
         bool failed = false;
@@ -539,6 +550,7 @@ int main(int argc, char** argv) {
         std::puts("startup: propagated the allocation failure, released the cache and allowed recreation");
         return 0;
     }
+    if (concurrentSave) return RunConcurrentSave(writer == "first", root, context, properties);
     if (mode == "read-retry") initialBytes = 32768;
     if (mode == "interval-on" || mode == "interval-off") {
         const bool intervalOn = mode == "interval-on";
