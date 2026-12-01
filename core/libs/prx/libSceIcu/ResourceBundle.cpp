@@ -80,6 +80,39 @@ const char* APS5_VABI ures_getLocale_nid_postfix(const UResourceBundle* bundle, 
     return ures_getLocaleInternal_nid_postfix(bundle, status);
 }
 
+std::int32_t APS5_VABI _ZNK6icu_6814ResourceBundle6getIntER10UErrorCode_nid_postfix(
+    const void* object, std::int32_t* status) {
+    constexpr std::uintptr_t cppIntResourceOffset = 8;
+    if (!object) APS5_INVALID_ARG_EX;
+    const int savedErrno = errno;
+    const auto objectAddress = reinterpret_cast<std::uintptr_t>(object);
+    if (objectAddress > UINTPTR_MAX - cppIntResourceOffset) NotImplemented_nid_no_patch(__func__);
+    const UResourceBundle* bundle = nullptr;
+    CopyIn(&bundle, reinterpret_cast<const void*>(objectAddress + cppIntResourceOffset),
+           sizeof(bundle), savedErrno, __func__);
+    if (!status) return -1;
+    std::int32_t currentStatus = 0;
+    CopyIn(&currentStatus, status, sizeof(currentStatus), savedErrno, __func__);
+    if (currentStatus > 0) return -1;
+    if (!bundle) {
+        currentStatus = IllegalArgument;
+        CopyOut(status, &currentStatus, sizeof(currentStatus), savedErrno, __func__);
+        return -1;
+    }
+    const auto bundleAddress = reinterpret_cast<std::uintptr_t>(bundle);
+    if (bundleAddress > UINTPTR_MAX - Icu68ResourceOffset) NotImplemented_nid_no_patch(__func__);
+    std::uint32_t resource = 0;
+    CopyIn(&resource, reinterpret_cast<const void*>(bundleAddress + Icu68ResourceOffset),
+           sizeof(resource), savedErrno, __func__);
+    if ((resource >> TypeShift) != IntegerType) {
+        currentStatus = ResourceTypeMismatch;
+        CopyOut(status, &currentStatus, sizeof(currentStatus), savedErrno, __func__);
+        return -1;
+    }
+    const auto value = resource & ValueMask;
+    return static_cast<std::int32_t>(value & 0x08000000u ? static_cast<std::int64_t>(value) - 0x10000000ll : value);
+}
+
 std::uint32_t APS5_VABI ures_getUInt_nid_postfix(const UResourceBundle* resB, std::int32_t* status) {
     constexpr std::uint32_t failure = UINT32_MAX;
     if (!status) return failure;

@@ -9274,10 +9274,6 @@ int APS5_VABI sceIcuLegacyUnknown_zp6cAKKM0MI_nid_no_patch() {
 }
 APS5_EXPORT("zp6cAKKM0MI", sceIcuLegacyUnknown_zp6cAKKM0MI_nid_no_patch);
 
-int APS5_VABI _ZNK6icu_6814ResourceBundle6getIntER10UErrorCode_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI ures_openNoDefault_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }

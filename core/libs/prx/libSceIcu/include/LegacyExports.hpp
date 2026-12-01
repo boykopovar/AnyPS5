@@ -2168,7 +2168,6 @@ int APS5_VABI sceIcuLegacyUnknown_zmmG6Otbj70_nid_no_patch();
 int APS5_VABI utrie2_internalU8NextIndex_nid_postfix();
 int APS5_VABI _ZN6icu_6810Appendable21reserveAppendCapacityEi_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_zp6cAKKM0MI_nid_no_patch();
-int APS5_VABI _ZNK6icu_6814ResourceBundle6getIntER10UErrorCode_nid_postfix();
 int APS5_VABI ures_openNoDefault_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeStringC2EPKDsi_nid_postfix();
 int APS5_VABI _ZN6icu_6810StringPair6createERKNS_13UnicodeStringES3_R10UErrorCode_nid_postfix();
