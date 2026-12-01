@@ -185,6 +185,26 @@ void ZeroFileBytesStayInPlace() {
     Require(OutputOffset(output, 0x2c20) == 0x2c20, "a segment whose page already reads right was moved");
 }
 
+void FlaglessLoadOverlapsZeroFill() {
+    constexpr std::uint64_t overlap = 0x220;
+    for (const auto fileSize : {std::uint64_t{0x180}, std::uint64_t{0x700}}) {
+        auto source = Fixture(0x3000);
+        std::fill(source.begin() + 0x1000, source.begin() + 0x1400, std::uint8_t{0xAA});
+        std::fill_n(source.begin() + 0x1800, std::min(fileSize, overlap), std::uint8_t{0x55});
+        std::fill(source.begin() + 0x1800 + std::min(fileSize, overlap), source.begin() + 0x1800 + fileSize, std::uint8_t{0x77});
+        const std::vector<Domain::ProgramHeader> headers{
+            Load(0x400, 0x400, 0x10, 0x10, 5),
+            Load(0x1000, 0x1000, 0x400, 0xa20, 6),
+            Load(0x1800, 0x1800, fileSize, 0x700, 0),
+        };
+        const auto output = Patcher().Patch(source, headers, {}, 0, "$ORIGIN/libs", true, false, {});
+        auto expected = headers;
+        expected.back() = Load(0x1800 + overlap, 0x1800 + overlap, fileSize - std::min(fileSize, overlap), 0x700 - overlap, 0);
+        RequireImage(output, source, expected, "flagless load overlapping the preceding segment's zero fill");
+        OutputOffset(output, expected.back().MappedAddress);
+    }
+}
+
 void DataBelowASegmentWithoutFileBytes() {
     auto source = Fixture(0x3000);
     std::fill(source.begin() + 0x1000, source.begin() + 0x1800, std::uint8_t{0xAA});
@@ -417,6 +437,7 @@ int main() {
         ZeroFillBelowTheNextSegment();
         DataAndZeroFillBelowTheNextSegment();
         ZeroFileBytesStayInPlace();
+        FlaglessLoadOverlapsZeroFill();
         DataBelowASegmentWithoutFileBytes();
         ZeroFillBelowASegmentWithoutFileBytes();
         IncongruentSegmentWithoutFileBytes();
