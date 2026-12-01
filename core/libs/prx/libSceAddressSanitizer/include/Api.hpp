@@ -206,7 +206,7 @@ void APS5_VABI __asan_unpoison_stack_memory(std::uintptr_t addr, std::size_t siz
 void APS5_VABI __asan_unregister_elf_globals(std::uintptr_t* flag, void* start, void* stop);
 void APS5_VABI __asan_unregister_globals(void* globals, std::size_t n);
 void APS5_VABI __asan_unregister_image_globals(std::uintptr_t* flag);
-void APS5_VABI __asan_update_allocation_context(void* addr);
+int APS5_VABI __asan_update_allocation_context(void* addr);
 void APS5_VABI __asan_version_mismatch_check_v6();
 void APS5_VABI __asan_version_mismatch_check_v7();
 void APS5_VABI __asan_version_mismatch_check_v8();
@@ -255,7 +255,7 @@ int APS5_VABI __sanitizer_verify_double_ended_contiguous_container(const void* s
 const char* APS5_VABI __ubsan_current_error_report();
 std::size_t APS5_VABI __ubsan_current_error_report_size();
 const char* APS5_VABI __ubsan_default_options();
-void APS5_VABI __ubsan_get_current_report_data(const char** out_type, const char** out_filename, unsigned int* out_line, unsigned int* out_col, std::uintptr_t* out_memory_addr, const char** out_operator);
+void APS5_VABI __ubsan_get_current_report_data(const char** out_issue_kind, const char** out_message, const char** out_filename, unsigned int* out_line, unsigned int* out_col, char** out_memory_addr);
 void APS5_VABI __ubsan_handle_add_overflow(void* data, std::uintptr_t lhs, std::uintptr_t rhs);
 void APS5_VABI __ubsan_handle_add_overflow_abort(void* data, std::uintptr_t lhs, std::uintptr_t rhs);
 void APS5_VABI __ubsan_handle_alignment_assumption(void* data, std::uintptr_t ptr, std::uintptr_t align, std::uintptr_t offset);

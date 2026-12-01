@@ -5,8 +5,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <map>
 #include <mutex>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -16,7 +17,6 @@ namespace {
 struct AllocationInfo {
     std::size_t requestedSize = 0;
     std::size_t usableSize = 0;
-    bool freed = false;
 };
 
 struct PoisonRange {
@@ -29,6 +29,7 @@ struct FakeFrame {
     std::uintptr_t start = 0;
     std::uintptr_t end = 0;
     std::size_t classId = 0;
+    void* owner = nullptr;
 };
 
 struct GlobalRegion {
@@ -60,17 +61,17 @@ struct SanitizerRuntime {
     std::uintptr_t reportAddr = 0;
     int reportAccessType = 0;
     std::size_t reportAccessSize = 0;
-    std::string reportDescription;
+    const char* reportDescription = "asan-error";
     std::string reportText;
     void (APS5_VABI* errorReportCallback)(const char*) = nullptr;
     void (APS5_VABI* deathCallback)() = nullptr;
 
-    std::string ubsanType;
-    std::string ubsanFilename = "unknown";
+    const char* ubsanType = "undefined-behavior";
+    const char* ubsanMessage = "undefined-behavior";
+    const char* ubsanFilename = "unknown";
     unsigned int ubsanLine = 0;
     unsigned int ubsanCol = 0;
     std::uintptr_t ubsanMemoryAddr = 0;
-    std::string ubsanOperator = "unknown";
     std::string ubsanText;
 
     std::string reportPath = "stderr";
@@ -85,31 +86,34 @@ SanitizerRuntime& Runtime() {
     return instance;
 }
 
-void RecordAllocation(SanitizerRuntime& rt, void* ptr, std::size_t requestedSize) {
+thread_local int tlFakeStackToken = 0;
+thread_local std::string tlReportText;
+thread_local std::string tlReportPath;
+thread_local std::string tlUbsanText;
+
+bool IsPowerOfTwo(std::size_t value) {
+    return value != 0 && (value & (value - 1)) == 0;
+}
+
+std::size_t SafeUsableSize(const void* ptr, std::size_t fallback) {
+    if (!ptr) return 0;
+    try {
+        const std::size_t usable = GuestHeap::GuestHeapUsableSize_nid_postfix(ptr);
+        return usable < fallback ? fallback : usable;
+    } catch (const std::invalid_argument&) {
+        return fallback;
+    } catch (const std::runtime_error&) {
+        return fallback;
+    }
+}
+
+void RecordAllocation(SanitizerRuntime& rt, void* ptr, std::size_t requestedSize, std::size_t usable) {
     if (!ptr) return;
-    std::size_t usable = GuestHeap::GuestHeapUsableSize_nid_postfix(ptr);
-    if (usable < requestedSize) usable = requestedSize;
     const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
-    rt.allocations[addr] = AllocationInfo{requestedSize, usable, false};
+    rt.allocations[addr] = AllocationInfo{requestedSize, usable};
     rt.currentAllocatedBytes += usable;
     rt.totalAllocatedBytes += usable;
     ++rt.allocCount;
-}
-
-void RecordFree(SanitizerRuntime& rt, void* ptr) {
-    if (!ptr) return;
-    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
-    auto it = rt.allocations.find(addr);
-    if (it != rt.allocations.end() && !it->second.freed) {
-        it->second.freed = true;
-        if (rt.currentAllocatedBytes >= it->second.usableSize) {
-            rt.currentAllocatedBytes -= it->second.usableSize;
-        } else {
-            rt.currentAllocatedBytes = 0;
-        }
-        rt.totalFreedBytes += it->second.usableSize;
-        ++rt.freeCount;
-    }
 }
 
 void SetPoisonRangeLocked(SanitizerRuntime& rt, std::uintptr_t start, std::size_t size, std::uint8_t value, bool poison) {
@@ -145,6 +149,33 @@ void SetPoisonRangeLocked(SanitizerRuntime& rt, std::uintptr_t start, std::size_
         }
     }
     rt.poisonRanges.swap(merged);
+    if (!poison) {
+        for (auto it = rt.cxxCookies.begin(); it != rt.cxxCookies.end();) {
+            if (it->first >= start && it->first < end) {
+                it = rt.cxxCookies.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
+void ReleaseAllocationLocked(SanitizerRuntime& rt, void* ptr) {
+    if (!ptr) return;
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    auto it = rt.allocations.find(addr);
+    if (it != rt.allocations.end()) {
+        const std::size_t usable = it->second.usableSize;
+        if (rt.currentAllocatedBytes >= usable) {
+            rt.currentAllocatedBytes -= usable;
+        } else {
+            rt.currentAllocatedBytes = 0;
+        }
+        rt.totalFreedBytes += usable;
+        ++rt.freeCount;
+        SetPoisonRangeLocked(rt, addr, usable, 0, false);
+        rt.allocations.erase(it);
+    }
 }
 
 std::uintptr_t FindFirstPoisonedLocked(const SanitizerRuntime& rt, std::uintptr_t start, std::size_t size) {
@@ -156,6 +187,18 @@ std::uintptr_t FindFirstPoisonedLocked(const SanitizerRuntime& rt, std::uintptr_
         return std::max(start, r.start);
     }
     return 0;
+}
+
+std::uintptr_t FindFirstUnpoisonedLocked(const SanitizerRuntime& rt, std::uintptr_t start, std::uintptr_t end) {
+    if (start >= end) return 0;
+    std::uintptr_t cursor = start;
+    for (const auto& r : rt.poisonRanges) {
+        if (r.end <= cursor) continue;
+        if (r.start > cursor) return cursor;
+        cursor = r.end;
+        if (cursor >= end) return 0;
+    }
+    return cursor;
 }
 
 void RecordAsanReport(std::uintptr_t pc, std::uintptr_t bp, std::uintptr_t sp, std::uintptr_t addr,
@@ -176,7 +219,7 @@ void RecordAsanReport(std::uintptr_t pc, std::uintptr_t bp, std::uintptr_t sp, s
         rt.reportDescription = description ? description : "asan-error";
         char buf[256];
         std::snprintf(buf, sizeof(buf), "AddressSanitizer: %s on address 0x%llx (%s of size %llu)",
-                      rt.reportDescription.c_str(),
+                      rt.reportDescription,
                       static_cast<unsigned long long>(addr),
                       isWrite ? "WRITE" : "READ",
                       static_cast<unsigned long long>(accessSize));
@@ -207,11 +250,11 @@ void RecordUbsanReport(const char* type, const char* op, std::uintptr_t addr, bo
         auto& rt = Runtime();
         std::lock_guard<std::mutex> lock(rt.mutex);
         rt.ubsanType = type ? type : "undefined-behavior";
-        rt.ubsanOperator = op ? op : "unknown";
+        rt.ubsanMessage = op ? op : "undefined-behavior";
         rt.ubsanMemoryAddr = addr;
         char buf[256];
         std::snprintf(buf, sizeof(buf), "UndefinedBehaviorSanitizer: %s (%s) at 0x%llx",
-                      rt.ubsanType.c_str(), rt.ubsanOperator.c_str(),
+                      rt.ubsanType, rt.ubsanMessage,
                       static_cast<unsigned long long>(addr));
         rt.ubsanText = buf;
         deathCb = invokeDeath ? rt.deathCallback : nullptr;
@@ -219,15 +262,40 @@ void RecordUbsanReport(const char* type, const char* op, std::uintptr_t addr, bo
     if (deathCb) deathCb();
 }
 
+void SetShadowPartial(std::uintptr_t addr, std::size_t size, std::uint8_t k) {
+    if (size == 0 || size > SIZE_MAX / 8) return;
+    const std::uintptr_t offset = (size - 1) * 8 + k;
+    const std::uintptr_t poisonStart = (addr > UINTPTR_MAX - offset) ? UINTPTR_MAX : (addr + offset);
+    auto& rt = Runtime();
+    std::lock_guard<std::mutex> lock(rt.mutex);
+    SetPoisonRangeLocked(rt, poisonStart, 8 - k, k, true);
+}
+
+void SetShadowFull(std::uintptr_t addr, std::size_t size, std::uint8_t value, bool poison) {
+    if (size == 0 || size > SIZE_MAX / 8) return;
+    auto& rt = Runtime();
+    std::lock_guard<std::mutex> lock(rt.mutex);
+    SetPoisonRangeLocked(rt, addr, size * 8, value, poison);
+}
+
 std::uintptr_t StackMallocImpl(std::size_t classId, std::size_t size) {
     std::size_t allocSize = std::size_t{64} << classId;
     if (size > allocSize) allocSize = size;
-    void* ptr = GuestHeap::GuestHeapAllocate_nid_postfix(allocSize);
+    void* ptr = nullptr;
+    try {
+        ptr = GuestHeap::GuestHeapAlign_nid_postfix(64, allocSize);
+    } catch (const std::bad_alloc&) {
+        return 0;
+    } catch (const std::length_error&) {
+        return 0;
+    } catch (const std::invalid_argument&) {
+        return 0;
+    }
     if (!ptr) return 0;
     const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
     auto& rt = Runtime();
     std::lock_guard<std::mutex> lock(rt.mutex);
-    rt.fakeFrames[addr] = FakeFrame{addr, addr + allocSize, classId};
+    rt.fakeFrames[addr] = FakeFrame{addr, addr + allocSize, classId, &tlFakeStackToken};
     return addr;
 }
 
@@ -236,10 +304,17 @@ void StackFreeImpl(std::uintptr_t ptr, std::size_t) {
     {
         auto& rt = Runtime();
         std::lock_guard<std::mutex> lock(rt.mutex);
-        rt.fakeFrames.erase(ptr);
-        SetPoisonRangeLocked(rt, ptr, 0, 0, false);
+        auto it = rt.fakeFrames.find(ptr);
+        if (it != rt.fakeFrames.end()) {
+            SetPoisonRangeLocked(rt, it->second.start, it->second.end - it->second.start, 0, false);
+            rt.fakeFrames.erase(it);
+        }
     }
-    GuestHeap::GuestHeapFree_nid_postfix(reinterpret_cast<void*>(ptr));
+    try {
+        GuestHeap::GuestHeapFree_nid_postfix(reinterpret_cast<void*>(ptr));
+    } catch (const std::invalid_argument&) {
+    } catch (const std::runtime_error&) {
+    }
 }
 
 }
@@ -274,11 +349,22 @@ void APS5_VABI __asan_after_dynamic_init() {
 }
 
 void* APS5_VABI __asan_aligned_alloc(std::size_t alignment, std::size_t size) {
-    void* ptr = GuestHeap::GuestHeapAlign_nid_postfix(alignment, size);
+    if (!IsPowerOfTwo(alignment)) return nullptr;
+    void* ptr = nullptr;
+    try {
+        ptr = GuestHeap::GuestHeapAlign_nid_postfix(alignment, size);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    } catch (const std::length_error&) {
+        return nullptr;
+    } catch (const std::invalid_argument&) {
+        return nullptr;
+    }
     if (ptr) {
+        const std::size_t usable = SafeUsableSize(ptr, size);
         auto& rt = Runtime();
         std::lock_guard<std::mutex> lock(rt.mutex);
-        RecordAllocation(rt, ptr, size);
+        RecordAllocation(rt, ptr, size, usable);
     }
     return ptr;
 }
@@ -305,12 +391,20 @@ void APS5_VABI __asan_before_dynamic_init(const char*) {
 void* APS5_VABI __asan_calloc(std::size_t nmemb, std::size_t size) {
     if (nmemb != 0 && size > SIZE_MAX / nmemb) return nullptr;
     const std::size_t total = nmemb * size;
-    void* ptr = GuestHeap::GuestHeapAllocate_nid_postfix(total);
+    void* ptr = nullptr;
+    try {
+        ptr = GuestHeap::GuestHeapAllocate_nid_postfix(total);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    } catch (const std::length_error&) {
+        return nullptr;
+    }
     if (ptr) {
         std::memset(ptr, 0, total);
+        const std::size_t usable = SafeUsableSize(ptr, total);
         auto& rt = Runtime();
         std::lock_guard<std::mutex> lock(rt.mutex);
-        RecordAllocation(rt, ptr, total);
+        RecordAllocation(rt, ptr, total, usable);
     }
     return ptr;
 }
@@ -318,7 +412,8 @@ void* APS5_VABI __asan_calloc(std::size_t nmemb, std::size_t size) {
 const char* APS5_VABI __asan_current_error_report() {
     auto& rt = Runtime();
     std::lock_guard<std::mutex> lock(rt.mutex);
-    return rt.reportText.c_str();
+    tlReportText = rt.reportText;
+    return tlReportText.c_str();
 }
 
 std::size_t APS5_VABI __asan_current_error_report_size() {
@@ -334,18 +429,28 @@ void APS5_VABI __asan_describe_address(void* addr) {
     __asan_locate_address(addr, name, sizeof(name), &region, &regionSize);
 }
 
-void APS5_VABI __asan_destroy_fake_stack(void*) {
+void APS5_VABI __asan_destroy_fake_stack(void* fake_stack) {
+    if (!fake_stack) return;
     std::vector<std::uintptr_t> toFree;
     {
         auto& rt = Runtime();
         std::lock_guard<std::mutex> lock(rt.mutex);
-        for (const auto& [base, frame] : rt.fakeFrames) {
-            toFree.push_back(base);
+        for (auto it = rt.fakeFrames.begin(); it != rt.fakeFrames.end();) {
+            if (it->second.owner == fake_stack) {
+                toFree.push_back(it->first);
+                SetPoisonRangeLocked(rt, it->second.start, it->second.end - it->second.start, 0, false);
+                it = rt.fakeFrames.erase(it);
+            } else {
+                ++it;
+            }
         }
-        rt.fakeFrames.clear();
     }
     for (std::uintptr_t base : toFree) {
-        GuestHeap::GuestHeapFree_nid_postfix(reinterpret_cast<void*>(base));
+        try {
+            GuestHeap::GuestHeapFree_nid_postfix(reinterpret_cast<void*>(base));
+        } catch (const std::invalid_argument&) {
+        } catch (const std::runtime_error&) {
+        }
     }
 }
 
@@ -379,9 +484,13 @@ void APS5_VABI __asan_free(void* ptr) {
     {
         auto& rt = Runtime();
         std::lock_guard<std::mutex> lock(rt.mutex);
-        RecordFree(rt, ptr);
+        ReleaseAllocationLocked(rt, ptr);
     }
-    GuestHeap::GuestHeapFree_nid_postfix(ptr);
+    try {
+        GuestHeap::GuestHeapFree_nid_postfix(ptr);
+    } catch (const std::invalid_argument&) {
+    } catch (const std::runtime_error&) {
+    }
 }
 
 std::size_t APS5_VABI __asan_get_alloc_stack(void*, std::uintptr_t*, std::size_t, std::uint32_t* thread_id) {
@@ -390,8 +499,7 @@ std::size_t APS5_VABI __asan_get_alloc_stack(void*, std::uintptr_t*, std::size_t
 }
 
 void* APS5_VABI __asan_get_current_fake_stack() {
-    auto& rt = Runtime();
-    return &rt;
+    return &tlFakeStackToken;
 }
 
 std::size_t APS5_VABI __asan_get_free_stack(void*, std::uintptr_t*, std::size_t, std::uint32_t* thread_id) {
@@ -426,7 +534,7 @@ void* APS5_VABI __asan_get_report_bp() {
 const char* APS5_VABI __asan_get_report_description() {
     auto& rt = Runtime();
     std::lock_guard<std::mutex> lock(rt.mutex);
-    return rt.reportDescription.c_str();
+    return rt.reportDescription;
 }
 
 void* APS5_VABI __asan_get_report_pc() {
@@ -492,7 +600,7 @@ const char* APS5_VABI __asan_locate_address(void* addr, char* name, std::size_t 
         std::lock_guard<std::mutex> lock(rt.mutex);
         for (const auto& [base, info] : rt.allocations) {
             if (target >= base && target < base + info.usableSize) {
-                kind = info.freed ? "heap-freed" : "heap";
+                kind = "heap";
                 regAddr = base;
                 regSize = info.usableSize;
                 break;
@@ -518,11 +626,19 @@ const char* APS5_VABI __asan_locate_address(void* addr, char* name, std::size_t 
 }
 
 void* APS5_VABI __asan_malloc(std::size_t size) {
-    void* ptr = GuestHeap::GuestHeapAllocate_nid_postfix(size);
+    void* ptr = nullptr;
+    try {
+        ptr = GuestHeap::GuestHeapAllocate_nid_postfix(size);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    } catch (const std::length_error&) {
+        return nullptr;
+    }
     if (ptr) {
+        const std::size_t usable = SafeUsableSize(ptr, size);
         auto& rt = Runtime();
         std::lock_guard<std::mutex> lock(rt.mutex);
-        RecordAllocation(rt, ptr, size);
+        RecordAllocation(rt, ptr, size, usable);
     }
     return ptr;
 }
@@ -531,8 +647,7 @@ void APS5_VABI __asan_malloc_stats() {
 }
 
 std::size_t APS5_VABI __asan_malloc_usable_size(const void* ptr) {
-    if (!ptr) return 0;
-    return GuestHeap::GuestHeapUsableSize_nid_postfix(ptr);
+    return SafeUsableSize(ptr, 0);
 }
 
 void* APS5_VABI __asan_memalign(std::size_t boundary, std::size_t size) {
@@ -592,7 +707,7 @@ void APS5_VABI __asan_poison_stack_memory(std::uintptr_t addr, std::size_t size)
 }
 
 int APS5_VABI __asan_posix_memalign(void** memptr, std::size_t alignment, std::size_t size) {
-    if (!memptr) return 22;
+    if (!memptr || !IsPowerOfTwo(alignment) || alignment < sizeof(void*)) return 22;
     void* ptr = __asan_aligned_alloc(alignment, size);
     if (!ptr) return 12;
     *memptr = ptr;
@@ -603,23 +718,80 @@ void APS5_VABI __asan_print_accumulated_stats() {
 }
 
 void* APS5_VABI __asan_realloc(void* ptr, std::size_t size) {
-    void* next = GuestHeap::GuestHeapReallocate_nid_postfix(ptr, size);
+    void* next = nullptr;
+    try {
+        next = GuestHeap::GuestHeapReallocate_nid_postfix(ptr, size);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    } catch (const std::length_error&) {
+        return nullptr;
+    } catch (const std::invalid_argument&) {
+        return nullptr;
+    }
+    const std::size_t usable = next ? SafeUsableSize(next, size) : 0;
+    auto& rt = Runtime();
+    std::lock_guard<std::mutex> lock(rt.mutex);
+    if (next == ptr) {
+        if (ptr) {
+            auto it = rt.allocations.find(reinterpret_cast<std::uintptr_t>(ptr));
+            if (it != rt.allocations.end()) {
+                if (rt.currentAllocatedBytes >= it->second.usableSize) {
+                    rt.currentAllocatedBytes -= it->second.usableSize;
+                } else {
+                    rt.currentAllocatedBytes = 0;
+                }
+                rt.currentAllocatedBytes += usable;
+                it->second.requestedSize = size;
+                it->second.usableSize = usable;
+            } else {
+                RecordAllocation(rt, next, size, usable);
+            }
+        }
+        return next;
+    }
     if (next || size == 0) {
-        auto& rt = Runtime();
-        std::lock_guard<std::mutex> lock(rt.mutex);
-        RecordFree(rt, ptr);
-        if (next) RecordAllocation(rt, next, size);
+        ReleaseAllocationLocked(rt, ptr);
+        if (next) RecordAllocation(rt, next, size, usable);
     }
     return next;
 }
 
 void* APS5_VABI __asan_reallocalign(void* ptr, std::size_t size, std::size_t alignment) {
-    void* next = GuestHeap::GuestHeapRealign_nid_postfix(ptr, size, alignment);
+    if (!IsPowerOfTwo(alignment)) return nullptr;
+    void* next = nullptr;
+    try {
+        next = GuestHeap::GuestHeapRealign_nid_postfix(ptr, size, alignment);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    } catch (const std::length_error&) {
+        return nullptr;
+    } catch (const std::invalid_argument&) {
+        return nullptr;
+    }
+    const std::size_t usable = next ? SafeUsableSize(next, size) : 0;
+    auto& rt = Runtime();
+    std::lock_guard<std::mutex> lock(rt.mutex);
+    if (next == ptr) {
+        if (ptr) {
+            auto it = rt.allocations.find(reinterpret_cast<std::uintptr_t>(ptr));
+            if (it != rt.allocations.end()) {
+                if (rt.currentAllocatedBytes >= it->second.usableSize) {
+                    rt.currentAllocatedBytes -= it->second.usableSize;
+                } else {
+                    rt.currentAllocatedBytes = 0;
+                }
+                rt.currentAllocatedBytes += usable;
+                it->second.requestedSize = size;
+                it->second.usableSize = usable;
+            } else {
+                RecordAllocation(rt, next, size, usable);
+            }
+        }
+        return next;
+    }
     if (next || size == 0) {
-        auto& rt = Runtime();
-        std::lock_guard<std::mutex> lock(rt.mutex);
-        RecordFree(rt, ptr);
-        if (next) RecordAllocation(rt, next, size);
+        ReleaseAllocationLocked(rt, ptr);
+        if (next) RecordAllocation(rt, next, size, usable);
     }
     return next;
 }
@@ -720,71 +892,19 @@ void APS5_VABI __asan_set_error_report_callback(void (APS5_VABI* callback)(const
     rt.errorReportCallback = callback;
 }
 
-void APS5_VABI __asan_set_shadow_00(std::uintptr_t addr, std::size_t size) {
-    auto& rt = Runtime();
-    std::lock_guard<std::mutex> lock(rt.mutex);
-    SetPoisonRangeLocked(rt, addr, size * 8, 0, false);
-}
-void APS5_VABI __asan_set_shadow_01(std::uintptr_t addr, std::size_t size) {
-    auto& rt = Runtime();
-    std::lock_guard<std::mutex> lock(rt.mutex);
-    SetPoisonRangeLocked(rt, addr, size * 8, 0x01, true);
-}
-void APS5_VABI __asan_set_shadow_02(std::uintptr_t addr, std::size_t size) {
-    auto& rt = Runtime();
-    std::lock_guard<std::mutex> lock(rt.mutex);
-    SetPoisonRangeLocked(rt, addr, size * 8, 0x02, true);
-}
-void APS5_VABI __asan_set_shadow_03(std::uintptr_t addr, std::size_t size) {
-    auto& rt = Runtime();
-    std::lock_guard<std::mutex> lock(rt.mutex);
-    SetPoisonRangeLocked(rt, addr, size * 8, 0x03, true);
-}
-void APS5_VABI __asan_set_shadow_04(std::uintptr_t addr, std::size_t size) {
-    auto& rt = Runtime();
-    std::lock_guard<std::mutex> lock(rt.mutex);
-    SetPoisonRangeLocked(rt, addr, size * 8, 0x04, true);
-}
-void APS5_VABI __asan_set_shadow_05(std::uintptr_t addr, std::size_t size) {
-    auto& rt = Runtime();
-    std::lock_guard<std::mutex> lock(rt.mutex);
-    SetPoisonRangeLocked(rt, addr, size * 8, 0x05, true);
-}
-void APS5_VABI __asan_set_shadow_06(std::uintptr_t addr, std::size_t size) {
-    auto& rt = Runtime();
-    std::lock_guard<std::mutex> lock(rt.mutex);
-    SetPoisonRangeLocked(rt, addr, size * 8, 0x06, true);
-}
-void APS5_VABI __asan_set_shadow_07(std::uintptr_t addr, std::size_t size) {
-    auto& rt = Runtime();
-    std::lock_guard<std::mutex> lock(rt.mutex);
-    SetPoisonRangeLocked(rt, addr, size * 8, 0x07, true);
-}
-void APS5_VABI __asan_set_shadow_f1(std::uintptr_t addr, std::size_t size) {
-    auto& rt = Runtime();
-    std::lock_guard<std::mutex> lock(rt.mutex);
-    SetPoisonRangeLocked(rt, addr, size * 8, 0xf1, true);
-}
-void APS5_VABI __asan_set_shadow_f2(std::uintptr_t addr, std::size_t size) {
-    auto& rt = Runtime();
-    std::lock_guard<std::mutex> lock(rt.mutex);
-    SetPoisonRangeLocked(rt, addr, size * 8, 0xf2, true);
-}
-void APS5_VABI __asan_set_shadow_f3(std::uintptr_t addr, std::size_t size) {
-    auto& rt = Runtime();
-    std::lock_guard<std::mutex> lock(rt.mutex);
-    SetPoisonRangeLocked(rt, addr, size * 8, 0xf3, true);
-}
-void APS5_VABI __asan_set_shadow_f5(std::uintptr_t addr, std::size_t size) {
-    auto& rt = Runtime();
-    std::lock_guard<std::mutex> lock(rt.mutex);
-    SetPoisonRangeLocked(rt, addr, size * 8, 0xf5, true);
-}
-void APS5_VABI __asan_set_shadow_f8(std::uintptr_t addr, std::size_t size) {
-    auto& rt = Runtime();
-    std::lock_guard<std::mutex> lock(rt.mutex);
-    SetPoisonRangeLocked(rt, addr, size * 8, 0xf8, true);
-}
+void APS5_VABI __asan_set_shadow_00(std::uintptr_t addr, std::size_t size) { SetShadowFull(addr, size, 0, false); }
+void APS5_VABI __asan_set_shadow_01(std::uintptr_t addr, std::size_t size) { SetShadowPartial(addr, size, 1); }
+void APS5_VABI __asan_set_shadow_02(std::uintptr_t addr, std::size_t size) { SetShadowPartial(addr, size, 2); }
+void APS5_VABI __asan_set_shadow_03(std::uintptr_t addr, std::size_t size) { SetShadowPartial(addr, size, 3); }
+void APS5_VABI __asan_set_shadow_04(std::uintptr_t addr, std::size_t size) { SetShadowPartial(addr, size, 4); }
+void APS5_VABI __asan_set_shadow_05(std::uintptr_t addr, std::size_t size) { SetShadowPartial(addr, size, 5); }
+void APS5_VABI __asan_set_shadow_06(std::uintptr_t addr, std::size_t size) { SetShadowPartial(addr, size, 6); }
+void APS5_VABI __asan_set_shadow_07(std::uintptr_t addr, std::size_t size) { SetShadowPartial(addr, size, 7); }
+void APS5_VABI __asan_set_shadow_f1(std::uintptr_t addr, std::size_t size) { SetShadowFull(addr, size, 0xf1, true); }
+void APS5_VABI __asan_set_shadow_f2(std::uintptr_t addr, std::size_t size) { SetShadowFull(addr, size, 0xf2, true); }
+void APS5_VABI __asan_set_shadow_f3(std::uintptr_t addr, std::size_t size) { SetShadowFull(addr, size, 0xf3, true); }
+void APS5_VABI __asan_set_shadow_f5(std::uintptr_t addr, std::size_t size) { SetShadowFull(addr, size, 0xf5, true); }
+void APS5_VABI __asan_set_shadow_f8(std::uintptr_t addr, std::size_t size) { SetShadowFull(addr, size, 0xf8, true); }
 
 void APS5_VABI __asan_stack_free_0(std::uintptr_t ptr, std::size_t size) { StackFreeImpl(ptr, size); }
 void APS5_VABI __asan_stack_free_1(std::uintptr_t ptr, std::size_t size) { StackFreeImpl(ptr, size); }
@@ -878,7 +998,12 @@ void APS5_VABI __asan_unregister_image_globals(std::uintptr_t* flag) {
     if (flag) *flag = 0;
 }
 
-void APS5_VABI __asan_update_allocation_context(void*) {
+int APS5_VABI __asan_update_allocation_context(void* addr) {
+    if (!addr) return 0;
+    const auto target = reinterpret_cast<std::uintptr_t>(addr);
+    auto& rt = Runtime();
+    std::lock_guard<std::mutex> lock(rt.mutex);
+    return rt.allocations.find(target) != rt.allocations.end() ? 1 : 0;
 }
 
 void APS5_VABI __asan_version_mismatch_check_v6() {}
@@ -926,10 +1051,8 @@ const void* APS5_VABI __sanitizer_contiguous_container_find_bad_address(const vo
     if (const auto bad = FindFirstPoisonedLocked(rt, b, m - b)) {
         return reinterpret_cast<const void*>(bad);
     }
-    for (std::uintptr_t p = m; p < e; ++p) {
-        if (FindFirstPoisonedLocked(rt, p, 1) == 0) {
-            return reinterpret_cast<const void*>(p);
-        }
+    if (const auto bad = FindFirstUnpoisonedLocked(rt, m, e)) {
+        return reinterpret_cast<const void*>(bad);
     }
     return nullptr;
 }
@@ -956,14 +1079,14 @@ const void* APS5_VABI __sanitizer_double_ended_contiguous_container_find_bad_add
     if (sb > cb || cb > ce || ce > se) return storage_beg;
     auto& rt = Runtime();
     std::lock_guard<std::mutex> lock(rt.mutex);
-    for (std::uintptr_t p = sb; p < cb; ++p) {
-        if (FindFirstPoisonedLocked(rt, p, 1) == 0) return reinterpret_cast<const void*>(p);
+    if (const auto bad = FindFirstUnpoisonedLocked(rt, sb, cb)) {
+        return reinterpret_cast<const void*>(bad);
     }
     if (const auto bad = FindFirstPoisonedLocked(rt, cb, ce - cb)) {
         return reinterpret_cast<const void*>(bad);
     }
-    for (std::uintptr_t p = ce; p < se; ++p) {
-        if (FindFirstPoisonedLocked(rt, p, 1) == 0) return reinterpret_cast<const void*>(p);
+    if (const auto bad = FindFirstUnpoisonedLocked(rt, ce, se)) {
+        return reinterpret_cast<const void*>(bad);
     }
     return nullptr;
 }
@@ -984,7 +1107,7 @@ const void* APS5_VABI __sanitizer_get_allocated_begin(const void* p) {
     auto& rt = Runtime();
     std::lock_guard<std::mutex> lock(rt.mutex);
     for (const auto& [base, info] : rt.allocations) {
-        if (!info.freed && target >= base && target < base + info.usableSize) {
+        if (target >= base && target < base + info.usableSize) {
             return reinterpret_cast<const void*>(base);
         }
     }
@@ -997,7 +1120,7 @@ std::size_t APS5_VABI __sanitizer_get_allocated_size(const void* p) {
     auto& rt = Runtime();
     std::lock_guard<std::mutex> lock(rt.mutex);
     auto it = rt.allocations.find(target);
-    if (it != rt.allocations.end() && !it->second.freed) {
+    if (it != rt.allocations.end()) {
         return it->second.requestedSize;
     }
     return 0;
@@ -1034,14 +1157,14 @@ int APS5_VABI __sanitizer_get_ownership(const void* p) {
     const auto target = reinterpret_cast<std::uintptr_t>(p);
     auto& rt = Runtime();
     std::lock_guard<std::mutex> lock(rt.mutex);
-    auto it = rt.allocations.find(target);
-    return (it != rt.allocations.end() && !it->second.freed) ? 1 : 0;
+    return rt.allocations.find(target) != rt.allocations.end() ? 1 : 0;
 }
 
 const char* APS5_VABI __sanitizer_get_report_path() {
     auto& rt = Runtime();
     std::lock_guard<std::mutex> lock(rt.mutex);
-    return rt.reportPath.c_str();
+    tlReportPath = rt.reportPath;
+    return tlReportPath.c_str();
 }
 
 std::size_t APS5_VABI __sanitizer_get_unmapped_bytes() {
@@ -1141,7 +1264,8 @@ int APS5_VABI __sanitizer_verify_double_ended_contiguous_container(const void* s
 const char* APS5_VABI __ubsan_current_error_report() {
     auto& rt = Runtime();
     std::lock_guard<std::mutex> lock(rt.mutex);
-    return rt.ubsanText.c_str();
+    tlUbsanText = rt.ubsanText;
+    return tlUbsanText.c_str();
 }
 
 std::size_t APS5_VABI __ubsan_current_error_report_size() {
@@ -1154,15 +1278,15 @@ const char* APS5_VABI __ubsan_default_options() {
     return "";
 }
 
-void APS5_VABI __ubsan_get_current_report_data(const char** out_type, const char** out_filename, unsigned int* out_line, unsigned int* out_col, std::uintptr_t* out_memory_addr, const char** out_operator) {
+void APS5_VABI __ubsan_get_current_report_data(const char** out_issue_kind, const char** out_message, const char** out_filename, unsigned int* out_line, unsigned int* out_col, char** out_memory_addr) {
     auto& rt = Runtime();
     std::lock_guard<std::mutex> lock(rt.mutex);
-    if (out_type) *out_type = rt.ubsanType.c_str();
-    if (out_filename) *out_filename = rt.ubsanFilename.c_str();
+    if (out_issue_kind) *out_issue_kind = rt.ubsanType;
+    if (out_message) *out_message = rt.ubsanMessage;
+    if (out_filename) *out_filename = rt.ubsanFilename;
     if (out_line) *out_line = rt.ubsanLine;
     if (out_col) *out_col = rt.ubsanCol;
-    if (out_memory_addr) *out_memory_addr = rt.ubsanMemoryAddr;
-    if (out_operator) *out_operator = rt.ubsanOperator.c_str();
+    if (out_memory_addr) *out_memory_addr = reinterpret_cast<char*>(rt.ubsanMemoryAddr);
 }
 
 void APS5_VABI __ubsan_handle_add_overflow(void*, std::uintptr_t lhs, std::uintptr_t) { RecordUbsanReport("signed-integer-overflow", "+", lhs, false); }

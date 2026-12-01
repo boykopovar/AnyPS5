@@ -47,12 +47,17 @@ int main() {
     Require(zbytes[8] == 0x2a && zbytes[23] == 0x2a);
 
     void* aligned = nullptr;
+    Require(__asan_posix_memalign(&aligned, 3, 128) == 22);
+    Require(aligned == nullptr);
     Require(__asan_posix_memalign(&aligned, 64, 128) == 0);
     Require(aligned != nullptr);
+    Require(__asan_update_allocation_context(aligned) == 1);
+    Require(__asan_update_allocation_context(nullptr) == 0);
     Require((reinterpret_cast<std::uintptr_t>(aligned) % 64) == 0);
     aligned = __asan_realloc(aligned, 256);
     Require(aligned != nullptr);
     __asan_free(aligned);
+    Require(__sanitizer_get_ownership(aligned) == 0);
     __asan_free(zeroed);
 
     std::uint8_t unalignedBuf[16]{};
@@ -108,12 +113,12 @@ int main() {
 
     __ubsan_handle_add_overflow(nullptr, 0x1000, 1);
     const char* uType = nullptr;
-    const char* uOp = nullptr;
-    std::uintptr_t uAddr = 0;
-    __ubsan_get_current_report_data(&uType, nullptr, nullptr, nullptr, &uAddr, &uOp);
+    const char* uMsg = nullptr;
+    char* uAddr = nullptr;
+    __ubsan_get_current_report_data(&uType, &uMsg, nullptr, nullptr, nullptr, &uAddr);
     Require(uType != nullptr && std::strcmp(uType, "signed-integer-overflow") == 0);
-    Require(uOp != nullptr && std::strcmp(uOp, "+") == 0);
-    Require(uAddr == 0x1000);
+    Require(uMsg != nullptr && std::strcmp(uMsg, "+") == 0);
+    Require(uAddr == reinterpret_cast<char*>(0x1000));
     Require(__ubsan_current_error_report_size() > 0);
 
     return 0;
