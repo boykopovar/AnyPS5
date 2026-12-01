@@ -2532,6 +2532,7 @@ std::uint64_t ChangedSince(std::uint64_t address, std::size_t bytes, std::uint64
         const auto cut = first + (((stop - first) / 2) & ~std::uint64_t{WritePageBytes - 1});
         if (cut > first) walkWrites(tracker, first, cut, StampKind::Cpu);
 #ifdef _WIN32
+        else ++tracker.generation;
         noteRefusedWalk(tracker, cut, stop, true);
 #endif
         walked[index] = false;
