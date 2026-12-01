@@ -29,6 +29,11 @@ if(BUILD_TESTING)
     endforeach()
     add_test(NAME agc_pipeline_cache_first_save COMMAND agc_pipeline_cache_allocation_tests first-save)
     set_tests_properties(agc_pipeline_cache_first_save PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}")
+    add_test(NAME agc_pipeline_cache_concurrent_save
+        COMMAND "${CMAKE_COMMAND}" "-DTEST_EXE=$<TARGET_FILE:agc_pipeline_cache_allocation_tests>"
+            "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_LIST_DIR}/../PipelineCacheConcurrentSave.cmake")
+    set_tests_properties(agc_pipeline_cache_concurrent_save PROPERTIES TIMEOUT 25)
     add_test(NAME agc_pipeline_cache_external_merge COMMAND agc_pipeline_cache_allocation_tests external-merge)
     set_tests_properties(agc_pipeline_cache_external_merge PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}")
     add_test(NAME agc_pipeline_cache_setting COMMAND agc_pipeline_cache_allocation_tests setting)
@@ -36,7 +41,7 @@ if(BUILD_TESTING)
     add_test(NAME agc_pipeline_cache_put_off COMMAND agc_pipeline_cache_allocation_tests put-off)
     set_tests_properties(agc_pipeline_cache_put_off PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}")
     if(WIN32)
-        set_tests_properties(agc_pipeline_cache_first_save agc_pipeline_cache_external_merge agc_pipeline_cache_setting agc_pipeline_cache_put_off PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_pipeline_cache_first_save agc_pipeline_cache_external_merge agc_pipeline_cache_concurrent_save agc_pipeline_cache_setting agc_pipeline_cache_put_off PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         add_test(NAME agc_pipeline_cache_read_retry COMMAND agc_pipeline_cache_allocation_tests read-retry)
         set_tests_properties(agc_pipeline_cache_read_retry PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}" ENVIRONMENT_MODIFICATION
