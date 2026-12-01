@@ -26,11 +26,13 @@ uint32_t* APS5_VABI sceAgcDcbContextStateOp(CommandBuffer* buf, uint32_t operati
         Agc::Command::Require(buf != nullptr, __func__, "null command buffer");
         if (!ReserveContextPacket(buf, 3)) return nullptr;
         auto* first = buf->cursor_up;
+        AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(first), 3 * sizeof(*first));
         first[0] = Agc::Command::Header(0x28u, 3);
         first[1] = 0;
         first[2] = 0x80018001u;
         buf->cursor_up += 3;
         if (!ReserveContextPacket(buf, 2)) return nullptr;
+        AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(buf->cursor_up), 2 * sizeof(*buf->cursor_up));
         buf->cursor_up[0] = Agc::Command::Header(0x12u, 2);
         buf->cursor_up[1] = 1;
         buf->cursor_up += 2;
