@@ -98,6 +98,11 @@ void initialized(std::uint32_t version) {
     exact.buffer.cursor_down = exact.words.data() + count + 7;
     exact.buffer.reserved_dw = 7;
     check(verify(exact, version) == count, "exact-capacity initializer changed size");
+    Storage upwardOnly;
+    upwardOnly.buffer.top = upwardOnly.words.data() + count + 7;
+    upwardOnly.buffer.cursor_down = nullptr;
+    upwardOnly.buffer.reserved_dw = 7;
+    check(verify(upwardOnly, version) == count && upwardOnly.buffer.cursor_down == nullptr, "initializer rejected an upward-only buffer");
     for (auto [success, capacity] : {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
         Storage source;
         source.buffer.cursor_down = source.words.data();
