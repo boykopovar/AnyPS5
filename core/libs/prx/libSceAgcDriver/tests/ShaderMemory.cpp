@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <set>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -10903,7 +10904,13 @@ void verifyUnnormalizedSamplers() {
             require(count != 0 && count <= words.size() - cursor, "unnormalized texel offsets: truncated SPIR-V instruction");
             if ((words[cursor] & 0xffffu) == opcode) {
                 require(count >= 5u, "unnormalized texel offsets: truncated sample instruction");
-                masks.push_back(count > 5u ? words[cursor + 5] : 0u);
+                const auto mask = count > 5u ? words[cursor + 5] : 0u;
+                if (count > 5u) {
+                    const std::uint32_t singleOperands = spv::ImageOperandsBiasMask | spv::ImageOperandsLodMask | spv::ImageOperandsConstOffsetMask | spv::ImageOperandsOffsetMask | spv::ImageOperandsMinLodMask;
+                    const auto operandCount = static_cast<std::uint32_t>(std::popcount(mask & singleOperands)) + ((mask & spv::ImageOperandsGradMask) != 0u ? 2u : 0u);
+                    require((mask & ~(singleOperands | spv::ImageOperandsGradMask)) == 0u && count == 6u + operandCount, "unnormalized texel offsets: sample mask does not match its operands");
+                }
+                masks.push_back(mask);
             }
             cursor += count;
         }
@@ -10945,6 +10952,7 @@ void verifyUnnormalizedSamplers() {
         std::set<std::string> declared;
         bool implicitSample = false;
         bool linearGroup = false;
+        bool linearCapability = false;
         for (std::size_t cursor = 5u; cursor < words.size();) {
             const auto count = words[cursor] >> 16u;
             require(count != 0u && count <= words.size() - cursor, "compute derivatives: truncated SPIR-V");
@@ -10958,9 +10966,11 @@ void verifyUnnormalizedSamplers() {
             }
             implicitSample |= opcode == spv::OpImageSampleImplicitLod;
             linearGroup |= opcode == spv::OpExecutionMode && count >= 3u && words[cursor + 2u] == spv::ExecutionModeDerivativeGroupLinearKHR;
+            linearCapability |= opcode == spv::OpCapability && count == 2u && words[cursor + 1u] == spv::CapabilityComputeDerivativeGroupLinearKHR;
             cursor += count;
         }
         require(implicitSample && linearGroup, "compute derivatives: the selected extension lost implicit sampling or its linear group");
+        require(linearCapability, "compute derivatives: the linear-derivative capability was not declared");
         require(declared.contains(extension), "compute derivatives: the selected extension was not declared");
         const auto other = std::string_view(extension) == "SPV_NV_compute_shader_derivatives" ? "SPV_KHR_compute_shader_derivatives" : "SPV_NV_compute_shader_derivatives";
         require(!declared.contains(other), "compute derivatives: an unadvertised extension was declared");

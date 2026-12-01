@@ -261,7 +261,7 @@ int main(int argc, char** argv) {
         Run(*device, target, Code, LineDescriptor());
         CheckLine("image_sample_lz");
         CheckLineLoad();
-        Run(*device, LayerLoadCode, LineDescriptor());
+        Run(*device, target, LayerLoadCode, LineDescriptor());
         CheckLine("image_sample_lz");
         CheckLineLayerLoad();
         FillInput(false);

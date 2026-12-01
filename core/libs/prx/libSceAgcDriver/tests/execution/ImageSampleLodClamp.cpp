@@ -128,15 +128,15 @@ void FillInput() {
     }
 }
 
-void FillTexture() {
+void FillTexture(std::span<std::uint8_t> texels) {
     const auto mips = AgcDriver::Graphics::ComputeMipLayout(AgcDriver::Graphics::TextureTileMode::kLinear, Format8888UNorm, Size, Size, Levels);
-    Require(AgcDriver::Graphics::ComputeSurfaceSize(mips, 1) <= Texels.size(), "image sample LOD clamp: the mip chain does not fit the texel storage");
-    Texels.fill(0xeeu);
+    Require(AgcDriver::Graphics::ComputeSurfaceSize(mips, 1) <= texels.size(), "image sample LOD clamp: the mip chain does not fit the texel storage");
+    std::ranges::fill(texels, 0xeeu);
     for (std::uint32_t level = 0; level < Levels; ++level) {
         const auto& mip = mips[level];
         for (std::uint32_t y = 0; y < mip.height; ++y) {
             for (std::uint32_t x = 0; x < mip.width; ++x) {
-                auto* texel = &Texels[mip.tiledOffset + static_cast<std::uint64_t>(y) * mip.pitchBytes + x * 4u];
+                auto* texel = &texels[mip.tiledOffset + static_cast<std::uint64_t>(y) * mip.pitchBytes + x * 4u];
                 texel[0] = static_cast<std::uint8_t>(level);
                 texel[1] = static_cast<std::uint8_t>(x);
                 texel[2] = static_cast<std::uint8_t>(y);
@@ -215,7 +215,13 @@ std::string Describe(const Case& item) {
     return "T# MIN_LOD " + std::to_string(item.minLod) + " over BASE_LEVEL " + std::to_string(item.baseLevel) + " with S# MAX_LOD " + std::to_string(item.maxLod) + ", mip filter " + std::to_string(item.mipFilter) + " and LOD bias " + std::to_string(item.bias);
 }
 
-enum class SampleChecks { All, ExplicitOnly, ImplicitOnly };
+enum class SampleChecks : std::uint32_t {
+    Gradients = 0b001101u,
+    ImplicitOnly = 0b000010u,
+    ExplicitLod = 0b110000u,
+    ExplicitOnly = Gradients | ExplicitLod,
+    All = ExplicitOnly | ImplicitOnly,
+};
 
 void Check(const Case& item, std::size_t results, SampleChecks checks) {
     constexpr std::array<const char*, 6> names{"image_sample_d_cl", "image_sample_cl", "image_sample_d_cl_o (1, 2)", "image_sample_d_cl_o (-1, -2)", "image_sample_l", "image_sample_lz"};
@@ -242,8 +248,7 @@ void Check(const Case& item, std::size_t results, SampleChecks checks) {
             }
         };
         for (std::size_t index = 0; index < results; ++index) {
-            if (checks == SampleChecks::ImplicitOnly && index != 1u) continue;
-            if (checks == SampleChecks::ExplicitOnly && index == 1u) continue;
+            if ((static_cast<std::uint32_t>(checks) & (1u << index)) == 0u) continue;
             const std::uint32_t level = levelOf(index);
             const std::uint32_t size = Size >> level;
             const std::array<std::uint32_t, 4> expected{level, Wrap(sample.x >> level, offsets[index][0], size), Wrap(sample.y >> level, offsets[index][1], size), 255u};
@@ -400,7 +405,7 @@ int main(int argc, char** argv) {
         }
         const bool implicit = TargetHasCapability(device->Target(), spv::CapabilityComputeDerivativeGroupLinearKHR);
         if (samplerBias) {
-            FillTexture();
+            FillTexture(Texels);
             const Case item{0u, 0u, 0xfffu, 1u, 256};
             if (!implicit) {
                 RequireRejected(*device, item, "compute texture derivatives require enabled ComputeDerivativeGroupLinearKHR");
@@ -425,7 +430,7 @@ int main(int argc, char** argv) {
         const auto code = implicit ? std::span<const std::uint32_t>(Code) : std::span<const std::uint32_t>(ExplicitCode);
         const auto checks = implicit ? SampleChecks::All : SampleChecks::ExplicitOnly;
         CheckSpirvLanes(device->Target(), code);
-        FillTexture();
+        FillTexture(Texels);
         if (!implicit) {
             RequireRejected(*device, Case{0u, 0u}, "compute texture derivatives require enabled ComputeDerivativeGroupLinearKHR");
             std::puts("image sample LOD clamp: using explicit samples because the device lacks compute derivatives");
@@ -434,12 +439,17 @@ int main(int argc, char** argv) {
         if (!shaderClamp) RunAndCheck(*device, GradientCode, 1u, Case{0x100u, 1u, 0xfffu, 1u, -128}, false);
         if (!shaderClamp) RunAndCheck(*device, GradientCode, 1u, Case{0x200u, 0u, 0xfffu, 1u, -256}, false);
         if (!shaderClamp) RunAndCheck(*device, code, 6u, Case{0u, 0u, 0xfffu, 1u, 256}, false, checks);
+        const Case negativeBias{0x100u, 1u, 0xfffu, 1u, -192};
+        FillInput();
+        Run(*device, code, negativeBias, false);
+        Check(negativeBias, 6u, SampleChecks::ExplicitLod);
+        if (implicit) Check(negativeBias, 6u, SampleChecks::ImplicitOnly);
         try {
-            RunAndCheck(*device, code, 6u, Case{0x100u, 1u, 0xfffu, 1u, -192}, false, checks);
+            Check(negativeBias, 6u, SampleChecks::Gradients);
         } catch (const std::exception& error) {
             const auto remap = TextureLodFidelity::Find(*device, TextureLodFidelity::Path::Gradient);
             if (!remap) throw;
-            std::printf("skipped the LOD bias -192 case, which needs the fractional LOD 0.25 (%s): %s\n", error.what(), TextureLodFidelity::Reason(TextureLodFidelity::Path::Gradient, *remap).c_str());
+            std::printf("skipped the LOD bias -192 gradient checks, which need the fractional LOD 0.25 (%s): %s\n", error.what(), TextureLodFidelity::Reason(TextureLodFidelity::Path::Gradient, *remap).c_str());
         }
         for (const auto& item : {Case{0x200u, 0u}, Case{0u, 0u}, Case{0x300u, 0u}, Case{0x200u, 1u}, Case{0x100u, 0u}}) RunAndCheck(*device, code, 6u, item, true, checks);
         for (const auto& item : {Pairing{0x300u, 0u, {0u, 0u, 0u, 0u}}, Pairing{0x300u, 1u, {0u, 0u, 1u << 26u, 0u}}, Pairing{0x300u, 0u, {0u, 0u, (1u << 20u) | (1u << 22u), 0u}}, Pairing{0x300u, 0u, {0u, 0u, 0x3f00u, 0u}}, Pairing{0x300u, 0u, {0u, 0u, 0u, 0u}, 0x300u, 4u}}) {
@@ -476,12 +486,8 @@ using ShaderRecompiler::ShaderStage;
 constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t Words = 32;
 constexpr std::uint32_t ResultWord = 8;
-constexpr std::uint32_t Size = 16;
-constexpr std::uint32_t Levels = 5;
 constexpr std::uint32_t Gradients = 4;
 constexpr std::uint32_t Clamps = 4;
-constexpr std::uint32_t Format8888UNorm = 56;
-constexpr std::uint32_t Type2D = 9;
 alignas(256) std::array<std::uint32_t, Threads * Words> Buffer{};
 alignas(256) std::array<std::uint8_t, 16384> Texels{};
 
@@ -556,24 +562,6 @@ void FillInput(bool affine) {
     }
 }
 
-void FillTexture() {
-    const auto mips = AgcDriver::Graphics::ComputeMipLayout(AgcDriver::Graphics::TextureTileMode::kLinear, Format8888UNorm, Size, Size, Levels);
-    Require(AgcDriver::Graphics::ComputeSurfaceSize(mips, 1) <= Texels.size(), "image sample LOD clamp: the mip chain does not fit the texel storage");
-    Texels.fill(0xeeu);
-    for (std::uint32_t level = 0; level < Levels; ++level) {
-        const auto& mip = mips[level];
-        for (std::uint32_t y = 0; y < mip.height; ++y) {
-            for (std::uint32_t x = 0; x < mip.width; ++x) {
-                auto* texel = &Texels[mip.tiledOffset + static_cast<std::uint64_t>(y) * mip.pitchBytes + x * 4u];
-                texel[0] = static_cast<std::uint8_t>(level);
-                texel[1] = static_cast<std::uint8_t>(x);
-                texel[2] = static_cast<std::uint8_t>(y);
-                texel[3] = 255u;
-            }
-        }
-    }
-}
-
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
@@ -593,15 +581,15 @@ std::array<std::uint32_t, 8> TextureDescriptor(const void* data) {
     };
 }
 
-std::array<std::uint32_t, 4> SamplerDescriptor() {
-    return {0u, 0xfffu << 12u, 1u << 26u, 0u};
+std::array<std::uint32_t, 4> SamplerDescriptor(std::int32_t bias) {
+    return {0u, 0xfffu << 12u, (1u << 26u) | ((static_cast<std::uint32_t>(bias) << 8u) & 0x3fffu), 0u};
 }
 
-bool Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code) {
+bool Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::int32_t samplerBias = 0) {
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
     const auto texture = TextureDescriptor(Texels.data());
-    const auto sampler = SamplerDescriptor();
+    const auto sampler = SamplerDescriptor(samplerBias);
     std::copy(buffer.begin(), buffer.end(), userData.begin());
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
     std::copy(sampler.begin(), sampler.end(), userData.begin() + 12);
@@ -636,14 +624,17 @@ std::uint32_t Wrap(std::uint32_t coordinate, std::int32_t offset, std::uint32_t 
     return static_cast<std::uint32_t>(((static_cast<std::int32_t>(coordinate) + offset) % extent + extent) % extent);
 }
 
-void Check(bool implicit, bool affine, std::int32_t bias = 0) {
+void Check(bool implicit, bool affine, std::int32_t instructionBias = 0, std::int32_t samplerBias = 0) {
     constexpr std::array<const char*, 4> names{"image_sample_d_cl", "image_sample_cl", "image_sample_d_cl_o (1, 2)", "image_sample_d_cl_o (-1, -2)"};
     constexpr std::array<std::array<std::int32_t, 2>, 4> offsets{{{0, 0}, {0, 0}, {1, 2}, {-1, -2}}};
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const auto sample = SampleOf(tid, affine);
-        const std::uint32_t clamped = std::max(sample.level, sample.clamp);
-        const auto implicitLevel = static_cast<std::uint32_t>(std::clamp((affine ? 2 : 0) + bias, 0, static_cast<std::int32_t>(Levels - 1u)));
-        const std::array<std::uint32_t, 4> levels{clamped, std::max(implicitLevel, sample.clamp), clamped, clamped};
+        const auto biasedLevel = [&](std::int32_t lod) {
+            return static_cast<std::uint32_t>(std::clamp(lod + samplerBias, static_cast<std::int32_t>(sample.clamp), static_cast<std::int32_t>(Levels - 1u)));
+        };
+        const auto gradientLevel = biasedLevel(static_cast<std::int32_t>(sample.level));
+        const auto implicitLevel = biasedLevel((affine ? 2 : 0) + instructionBias);
+        const std::array<std::uint32_t, 4> levels{gradientLevel, implicitLevel, gradientLevel, gradientLevel};
         for (std::uint32_t index = 0; index < levels.size(); ++index) {
             if (index == 1u && !implicit) continue;
             const std::uint32_t level = levels[index];
@@ -672,7 +663,7 @@ int Run(int argc, char** argv) {
             return VulkanTestSkipped;
         }
         FillInput(affine);
-        FillTexture();
+        FillTexture(Texels);
         const bool implicit = Run(*device, zeroBias ? std::span<const std::uint32_t>(ZeroBiasCode) : std::span<const std::uint32_t>(Code));
         if (!implicit) {
             Require(Run(*device, ExplicitGradientCode), "image sample explicit-gradient LOD clamp unexpectedly requires compute derivatives");
@@ -681,6 +672,12 @@ int Run(int argc, char** argv) {
         if (!implicit) {
             std::puts("image sample explicit-gradient LOD clamp tests passed");
             return VulkanTestSkipped;
+        }
+        if (affine && !zeroBias) {
+            constexpr std::int32_t samplerBias = -1;
+            FillInput(true);
+            Require(Run(*device, Code, samplerBias), "image sample negative sampler bias unexpectedly requires compute derivatives");
+            Check(true, true, 0, samplerBias);
         }
         if (zeroBias && affine) {
             FillInput(true);
