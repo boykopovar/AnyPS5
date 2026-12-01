@@ -46,14 +46,26 @@ const GuestLocale::Facet* FindFacet(const GuestLocale::IosBase* stream, std::uin
     return hold.Find(index);
 }
 
+class GuestStringRelease {
+public:
+    explicit GuestStringRelease(const GuestLocale::String& value) : value(value) {}
+    GuestStringRelease(const GuestStringRelease&) = delete;
+    GuestStringRelease& operator=(const GuestStringRelease&) = delete;
+
+    ~GuestStringRelease() noexcept(false) {
+        if (value.capacity > GuestLocale::StringInlineCapacity) GuestStringStorage::Deallocate(value.pointer, value.capacity + 1);
+    }
+
+private:
+    const GuestLocale::String& value;
+};
+
 template<typename TPunct>
 std::string TakePunctString(GuestLocale::String* (APS5_VABI *method)(GuestLocale::String*, const TPunct*), const GuestLocale::Facet* facet) {
     GuestLocale::String value{};
     method(&value, reinterpret_cast<const TPunct*>(facet));
-    const bool onHeap = value.capacity > GuestLocale::StringInlineCapacity;
-    std::string text(onHeap ? value.pointer : value.buffer, value.size);
-    if (onHeap) GuestStringStorage::Deallocate(value.pointer, value.capacity + 1);
-    return text;
+    const GuestStringRelease release(value);
+    return std::string(value.capacity > GuestLocale::StringInlineCapacity ? value.pointer : value.buffer, value.size);
 }
 
 template<typename TChar>

@@ -11,6 +11,9 @@ void APS5_VABI sceLibcInternalNumpunctConstructFromLocinfo_nid_no_patch(GuestLoc
 void APS5_VABI sceLibcInternalNumpunctConstructComplete_nid_no_patch(GuestLocale::NumpunctFacet* self, std::size_t references);
 void APS5_VABI sceLibcInternalNumpunctConstructNamed_nid_no_patch(GuestLocale::NumpunctFacet* self, const char* name, std::size_t references, bool isDefault);
 void APS5_VABI sceLibcInternalNumpunctConstructBase_nid_no_patch(GuestLocale::NumpunctFacet* self, std::size_t references);
+void APS5_VABI sceLibcInternalNumpunctDestroyComplete_nid_no_patch(GuestLocale::NumpunctFacet* self);
+void APS5_VABI sceLibcInternalNumpunctDestroyBase_nid_no_patch(GuestLocale::NumpunctFacet* self);
+void APS5_VABI sceLibcInternalNumpunctDelete_nid_no_patch(GuestLocale::NumpunctFacet* self);
 void APS5_VABI _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs);
 void APS5_VABI _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs);
 int APS5_VABI _ZNSt10filesystem11_EquivalentEPKcS1__nid_postfix(const char* first, const char* second);

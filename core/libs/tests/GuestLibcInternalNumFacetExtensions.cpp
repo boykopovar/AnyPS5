@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,35 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "num facet extensions: %s\n", message);
     std::exit(1);
+}
+
+void* g_hugeGrouping = nullptr;
+bool g_hugeGroupingFreed = false;
+
+void* APS5_VABI TestHeapAllocate(std::size_t bytes) { return std::malloc(bytes); }
+void APS5_VABI TestHeapFree(void* pointer) {
+    if (pointer != nullptr && pointer == g_hugeGrouping) g_hugeGroupingFreed = true;
+    std::free(pointer);
+}
+void* APS5_VABI TestHeapCalloc(std::size_t count, std::size_t bytes) { return std::calloc(count, bytes); }
+void* APS5_VABI TestHeapReallocate(void* pointer, std::size_t bytes) { return std::realloc(pointer, bytes); }
+void* APS5_VABI TestHeapAlign(std::size_t, std::size_t bytes) { return std::malloc(bytes); }
+void* APS5_VABI TestHeapRealign(void* pointer, std::size_t bytes, std::size_t) { return std::realloc(pointer, bytes); }
+int APS5_VABI TestHeapPosixAlign(void** pointer, std::size_t, std::size_t bytes) {
+    *pointer = std::malloc(bytes);
+    return *pointer == nullptr ? 12 : 0;
+}
+
+void RegisterHeap() {
+    static std::array<void*, 10> heapApi{};
+    heapApi[0] = reinterpret_cast<void*>(&TestHeapAllocate);
+    heapApi[1] = reinterpret_cast<void*>(&TestHeapFree);
+    heapApi[2] = reinterpret_cast<void*>(&TestHeapCalloc);
+    heapApi[3] = reinterpret_cast<void*>(&TestHeapReallocate);
+    heapApi[4] = reinterpret_cast<void*>(&TestHeapAlign);
+    heapApi[5] = reinterpret_cast<void*>(&TestHeapRealign);
+    heapApi[6] = reinterpret_cast<void*>(&TestHeapPosixAlign);
+    ApplicationHeapRegister_nid_no_patch(heapApi.data());
 }
 
 struct CaptureStreambuf {
@@ -75,6 +105,16 @@ GuestLocale::String* APS5_VABI CharGrouping(GuestLocale::String* result, const G
 GuestLocale::String* APS5_VABI CharFalsename(GuestLocale::String* result, const GuestLocale::NumpunctFacet* self) { return LibcAssignCString_nid_no_patch(result, self->falsename); }
 GuestLocale::String* APS5_VABI CharTruename(GuestLocale::String* result, const GuestLocale::NumpunctFacet* self) { return LibcAssignCString_nid_no_patch(result, self->truename); }
 const GuestLocale::NumpunctVtable g_charNumpunctVtable{g_testFacetVtable, CharDecimal, CharThousands, CharGrouping, CharFalsename, CharTruename};
+
+GuestLocale::String* APS5_VABI HugeGrouping(GuestLocale::String* result, const GuestLocale::NumpunctFacet*) {
+    g_hugeGrouping = _Znwm_nid_postfix(32);
+    *result = {};
+    result->pointer = static_cast<char*>(g_hugeGrouping);
+    result->size = std::string().max_size() + 1;
+    result->capacity = 31;
+    return result;
+}
+const GuestLocale::NumpunctVtable g_hugeNumpunctVtable{g_testFacetVtable, CharDecimal, CharThousands, HugeGrouping, CharFalsename, CharTruename};
 
 std::uint16_t APS5_VABI WideDecimal(const GuestLocale::WideNumpunctFacet* self) { return self->decimalPoint; }
 std::uint16_t APS5_VABI WideThousands(const GuestLocale::WideNumpunctFacet* self) { return self->thousandsSep; }
@@ -176,12 +216,29 @@ void TestFourSizeFput() {
     Require(PutWide(wideIos, u'#', "-123.5", 1, 1, 0) == u"-1_2_30,05####", "wide grouping and decimal point");
 }
 
+void TestGroupingReleasedWhenHostCopyThrows() {
+    GuestLocale::NumpunctFacet punct{{&g_hugeNumpunctVtable.facet, 1, 0}, "", '.', ',', "false", "true"};
+    std::vector<GuestLocale::Facet*> facets(_ZNSt8numpunctIcE2idE_nid_postfix + 1);
+    facets[_ZNSt8numpunctIcE2idE_nid_postfix] = &punct.base;
+    GuestLocale::Implementation locale{{nullptr, 1, 0}, facets.data(), facets.size(), 0, false, "C"};
+    GuestLocale::Implementation* localePointer = &locale;
+    auto ios = MakeIos(IosFixed, 0, &localePointer);
+    bool threw = false;
+    try {
+        PutChar(ios, '*', "1.5", 1, 0, 0);
+    } catch (const std::length_error&) {
+        threw = true;
+    }
+    Require(threw, "a grouping too long for the host string throws");
+    Require(g_hugeGroupingFreed, "the guest grouping string is released when the host copy throws");
+}
+
 }
 
 int main() {
-    std::array<void*, 10> heapApi{};
-    ApplicationHeapRegister_nid_no_patch(heapApi.data());
+    RegisterHeap();
     TestFourSizeFput();
+    TestGroupingReleasedWhenHostCopyThrows();
     std::puts("num facet extensions tests passed");
     return 0;
 }
