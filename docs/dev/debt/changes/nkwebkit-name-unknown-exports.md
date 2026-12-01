@@ -1,8 +1,6 @@
 # libSceNKWebKit
 
-## change `19-F55ZVpzU`
-
-| `_ZN9Inspector20InspectorTargetAgentnwEm10NotNullTagPv` | `19-F55ZVpzU` |
+## remove `19-F55ZVpzU`
 
 ## change `2rJ8CmSDM5o`
 
@@ -24,9 +22,7 @@
 
 | `_ZN7WebCore11CookieJarDBC1ERKN3WTF6StringE` | `A-SF0B-Wgzk` |
 
-## change `Bxf0zoi3GY4`
-
-| `_ZN7WebCore17NowPlayingManagernwEm10NotNullTagPv` | `Bxf0zoi3GY4` |
+## remove `Bxf0zoi3GY4`
 
 ## change `C8SexpcEgQ4`
 
@@ -48,9 +44,7 @@
 
 | `_ZN7WebCore11CurlRequest26completeDidReceiveResponseEv` | `EoSAdnIx72g` |
 
-## change `FYDuVX3thgU`
-
-| `_ZN3WTF14MediaTimeRangeC1Ev` | `FYDuVX3thgU` |
+## remove `FYDuVX3thgU`
 
 ## change `GI9q6I2Qeos`
 
@@ -64,29 +58,21 @@
 
 | `_ZN7WebCore17CurlProxySettingsC1ENS0_4ModeE` | `I21gB8IitFM` |
 
-## change `I9zB3lkeKUY`
-
-| `_ZN3WTF14MediaTimeRangeC2Ev` | `I9zB3lkeKUY` |
+## remove `I9zB3lkeKUY`
 
 ## change `InD3pJjwRIg`
 
 | `_ZN7bmalloc15IsoHeapImplBasedaEPv` | `InD3pJjwRIg` |
 
-## change `JG6Capn3giE`
-
-| `_ZN3WTF14MediaTimeRangenaEm` | `JG6Capn3giE` |
+## remove `JG6Capn3giE`
 
 ## change `KfHDmVh2QZs`
 
 | `_ZN7WebCore17CurlProxySettingsC1ERKS0_` | `KfHDmVh2QZs` |
 
-## change `Lkwzsov+QQA`
+## remove `Lkwzsov+QQA`
 
-| `_ZN3WTF14MediaTimeRangenaEmPv` | `Lkwzsov+QQA` |
-
-## change `MCk9+s-Cubg`
-
-| `_ZN7WebCore18PrewarmInformationnaEmPv` | `MCk9+s-Cubg` |
+## remove `MCk9+s-Cubg`
 
 ## change `MaTAqdYSJyU`
 
@@ -112,9 +98,7 @@
 
 | `_ZN7WebCore13CurlSSLHandle18setIgnoreSSLErrorsEb` | `Rq9ndxzAB5I` |
 
-## change `T7dBbW1f580`
-
-| `_ZN3WTF14MediaTimeRangenwEm10NotNullTagPv` | `T7dBbW1f580` |
+## remove `T7dBbW1f580`
 
 ## change `VJmxbf8istY`
 
@@ -144,9 +128,7 @@
 
 | `_ZN7WebCore13CurlSSLHandle13setCACertDataEON3WTF6VectorIhLm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE` | `b3RFtTnv8Fg` |
 
-## change `blJN0lVQvZI`
-
-| `_ZN3WTF14MediaTimeRangenwEmPv` | `blJN0lVQvZI` |
+## remove `blJN0lVQvZI`
 
 ## change `cXEDVAQX3Fc`
 
@@ -168,9 +150,7 @@
 
 | `_ZNK7WebCore15CertificateInfo28verificationErrorDescriptionEv` | `gAnW2Yr6n0g` |
 
-## change `gujdrhsDcMs`
-
-| `_ZN7WebCore18PrewarmInformationnwEm10NotNullTagPv` | `gujdrhsDcMs` |
+## remove `gujdrhsDcMs`
 
 ## change `ilXDl9dNrrM`
 
@@ -180,21 +160,15 @@
 
 | `_ZN7WebCore18CurlFormDataStreamD2Ev` | `kvu7hliEMys` |
 
-## change `llM-dpRB7Mw`
-
-| `_ZN3WTF14MediaTimeRangedaEPv` | `llM-dpRB7Mw` |
+## remove `llM-dpRB7Mw`
 
 ## change `r-zAYe+5gog`
 
 | `_ZN3WTF14FileSystemImpl14MappedFileDataC2EiNS0_12FileOpenModeENS0_14MappedFileModeERb` | `r-zAYe+5gog` |
 
-## change `seSrrrKdnHw`
+## remove `seSrrrKdnHw`
 
-| `_ZN7WebCore21MediaRecorderProvidernwEm10NotNullTagPv` | `seSrrrKdnHw` |
-
-## change `t3DFHfo-p+Y`
-
-| `_ZN3WTF14MediaTimeRangedlEPv` | `t3DFHfo-p+Y` |
+## remove `t3DFHfo-p+Y`
 
 ## change `tf8dixrssQ0`
 
@@ -208,9 +182,7 @@
 
 | `_ZN7WebCore11CookieJarDBD2Ev` | `wsVwohWrtTs` |
 
-## change `yoIiwgv1oCk`
-
-| `_ZN3WTF14MediaTimeRangenwEm` | `yoIiwgv1oCk` |
+## remove `yoIiwgv1oCk`
 
 ## change `9GZlzGiHmiI`
 
