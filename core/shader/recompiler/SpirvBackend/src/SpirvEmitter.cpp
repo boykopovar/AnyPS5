@@ -56,10 +56,11 @@ const ShaderWorkgroupInputInfo* ShaderWorkgroupInputFor(const SpirvEmitterState&
 std::uint32_t WaveLdsScope(const SpirvEmitterState& state, const ShaderWorkgroupInputInfo* workgroup) {
     const auto& program = state.program;
     if (program.Resources().stage != IrShaderStage::Compute || workgroup == nullptr) return 0;
+    const bool flatWritesLds = workgroup->ldsSizeDwords != 0u;
     bool writes = false;
     for (const auto* block : program.BlockOrder()) {
         for (const auto* instruction : block->Instructions()) {
-            const auto access = workgroup->ldsSizeDwords != 0u ? WaveLdsAccessOf(state, *instruction) : SharedAccessOf(instruction->Opcode());
+            const auto access = flatWritesLds ? WaveLdsAccessOf(state, *instruction) : SharedAccessOf(instruction->Opcode());
             writes |= access != SharedAccess::None && access != SharedAccess::Read;
         }
     }

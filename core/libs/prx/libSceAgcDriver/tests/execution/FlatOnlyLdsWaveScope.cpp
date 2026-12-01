@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -54,21 +56,41 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
+struct ControlBarriers {
+    std::uint32_t all = 0;
+    std::uint32_t workgroup = 0;
+};
+
+ControlBarriers CountControlBarriers(std::span<const std::uint32_t> words) {
+    std::unordered_map<std::uint32_t, std::uint32_t> constants;
+    ControlBarriers barriers;
+    for (std::size_t at = 5; at < words.size(); at += words[at] >> 16u) {
+        const auto count = words[at] >> 16u;
+        Require(count != 0u && at + count <= words.size(), "the recompiled program is malformed SPIR-V");
+        const auto opcode = words[at] & 0xffffu;
+        if (opcode == spv::OpConstant && count == 4u) constants[words[at + 2u]] = words[at + 3u];
+        if (opcode != spv::OpControlBarrier) continue;
+        ++barriers.all;
+        const auto scope = constants.find(words[at + 1u]);
+        if (scope != constants.end() && scope->second == spv::ScopeWorkgroup) ++barriers.workgroup;
+    }
+    return barriers;
+}
+
 std::string Hex(std::uint32_t value) {
     char text[16];
     std::snprintf(text, sizeof(text), "0x%08x", value);
     return text;
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const char* write, std::uint32_t seed, std::uint32_t waveSize, const ShaderRecompiler::SpirvTarget& target, const std::string& run) {
-    Output.fill(0xdeadbeefu);
+ShaderRecompiler::RecompileResult Compile(std::span<const std::uint32_t> code, std::uint32_t seed, std::uint32_t waveSize, std::uint32_t ldsBytes, const ShaderRecompiler::SpirvTarget& target) {
     std::vector<std::uint32_t> userData(8, 0u);
     const auto output = BufferDescriptor(Output.data(), waveSize * 8u);
     std::copy(output.begin(), output.end(), userData.begin());
     userData[4] = seed;
     userData[5] = waveSize - 1u;
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-    const ShaderRecompiler::ShaderComputeStageInfo compute{{waveSize, 1, 1}, LdsBytes / 4u, {false, false, false}, false, 1};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{waveSize, 1, 1}, ldsBytes / 4u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
@@ -76,7 +98,13 @@ void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, c
         {0, 0, 0, 128}
     };
     request.useCache = false;
-    const auto result = ShaderRecompiler::Recompile(request);
+    return ShaderRecompiler::Recompile(request);
+}
+
+void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const char* write, std::uint32_t seed, std::uint32_t waveSize, const ShaderRecompiler::SpirvTarget& target, const std::string& run) {
+    Output.fill(0xdeadbeefu);
+    const auto result = Compile(code, seed, waveSize, LdsBytes, target);
+    if (CountControlBarriers(result.spirv.Words()).workgroup == 0u) Mismatches.push_back(run + " " + write + ": the recompiled program has no workgroup-scope OpControlBarrier");
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
     constexpr std::array<const char*, 2> reads{"flat_load_dword", "ds_read_b32"};
@@ -104,8 +132,10 @@ int main() {
             Run(*device, code, write, seed += 0x1000u, 64, device->Target(), "wave64");
             Run(*device, code, write, seed += 0x1000u, 64, device->ComputeTarget(32), "wave64 split");
         }
+        const auto withoutLds = CountControlBarriers(Compile(StoreCode, seed + 0x1000u, 32, 0u, device->Target()).spirv.Words()).all;
+        if (withoutLds != 0u) Mismatches.push_back("wave32 flat_store_dword without LDS: the recompiled program has " + std::to_string(withoutLds) + " OpControlBarrier, expected none");
         for (const auto& mismatch : Mismatches) std::cerr << mismatch << '\n';
-        Require(Mismatches.empty(), std::to_string(Mismatches.size()) + " cross-lane reads of LDS written only through the flat shared aperture missed the write");
+        Require(Mismatches.empty(), std::to_string(Mismatches.size()) + " mismatches in programs that write LDS only through the flat shared aperture");
         std::puts("flat-only LDS wave scope tests passed");
         return 0;
     } catch (const std::exception& error) {
