@@ -42,6 +42,7 @@ struct EventPropertyCheckpointState {
     bool traversalActive = false;
     bool appenderRegistered = false;
     bool mutationAttempted = false;
+    bool mutationBegan = false;
     bool awaitMutation = false;
     bool overlap = false;
     bool stop = false;
@@ -60,9 +61,13 @@ void ObserveEventPropertyCheckpoint(Uds::EventPropertyCheckpoint checkpoint) {
         checkpointState.changed.notify_all();
         if (checkpointState.awaitMutation) {
             checkpointState.awaitMutation = false;
-            checkpointState.changed.wait_for(lock, std::chrono::milliseconds(500), [] {
-                return (checkpointState.appenderRegistered && checkpointState.mutationAttempted) || checkpointState.stop;
+            const bool attempted = checkpointState.changed.wait_for(lock, std::chrono::milliseconds(2000), [] {
+                return checkpointState.appenderRegistered && checkpointState.mutationAttempted;
             });
+            CHECK(attempted && checkpointState.appenderRegistered && checkpointState.mutationAttempted);
+            CHECK(!checkpointState.changed.wait_for(lock, std::chrono::milliseconds(500), [] {
+                return checkpointState.overlap;
+            }));
         }
         return;
     case Uds::EventPropertyCheckpoint::TraversalEnd:
@@ -72,6 +77,7 @@ void ObserveEventPropertyCheckpoint(Uds::EventPropertyCheckpoint checkpoint) {
         return;
     case Uds::EventPropertyCheckpoint::MutationBegin:
         if (std::this_thread::get_id() != checkpointState.appender) return;
+        checkpointState.mutationBegan = true;
         if (checkpointState.traversalActive) {
             checkpointState.overlap = true;
             checkpointState.stop = true;
@@ -303,6 +309,7 @@ int main() {
             checkpointState.traversalActive = false;
             checkpointState.appenderRegistered = false;
             checkpointState.mutationAttempted = false;
+            checkpointState.mutationBegan = false;
             checkpointState.awaitMutation = true;
             checkpointState.overlap = false;
             checkpointState.stop = false;
@@ -325,9 +332,11 @@ int main() {
                 checkpointState.appender = std::this_thread::get_id();
                 checkpointState.appenderRegistered = true;
                 checkpointState.changed.notify_all();
-                checkpointState.changed.wait_for(lock, std::chrono::milliseconds(5000), [] {
+                const bool active = checkpointState.changed.wait_for(lock, std::chrono::milliseconds(5000), [] {
                     return checkpointState.traversalActive || checkpointState.stop;
                 });
+                checkpointState.mutationAttempted = active;
+                checkpointState.changed.notify_all();
             }
             CHECK(sceNpUniversalDataSystemEventPropertyArraySetBinary(concurrentNested, concurrentPayload.data(), concurrentPayload.size()) == 0);
             for (int index = 1; index < concurrentAppends; ++index) {
@@ -340,6 +349,7 @@ int main() {
         appender.join();
         CHECK(checkpointState.traversals > 0);
         CHECK(checkpointState.mutationAttempted);
+        CHECK(checkpointState.mutationBegan);
         CHECK(!checkpointState.overlap);
         CHECK(concurrentNested->values.size() == concurrentPrefill + concurrentAppends);
     }
