@@ -156,33 +156,38 @@ private:
 
 class GuestBlock {
 public:
-    explicit GuestBlock(std::size_t registered = BlockBytes) {
+    GuestBlock() {
 #ifdef _WIN32
-        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(BlockBytes, 65536));
+        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(ReservedBytes, 65536));
         if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, BlockBytes, PAGE_READWRITE, BlockBytes);
 #else
         constexpr std::uintptr_t alignment = 65536;
-        void* mapped = mmap(nullptr, BlockBytes + alignment, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mapped = mmap(nullptr, ReservedBytes + alignment, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mapped != MAP_FAILED) {
             const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
             const auto aligned = (begin + alignment - 1) & ~(alignment - 1);
+            auto* const base = reinterpret_cast<std::uint8_t*>(aligned);
             if (aligned != begin) munmap(mapped, aligned - begin);
-            if (aligned + BlockBytes != begin + BlockBytes + alignment) munmap(reinterpret_cast<void*>(aligned + BlockBytes), begin + alignment - aligned);
-            block = reinterpret_cast<std::uint8_t*>(aligned);
-            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, BlockBytes);
+            if (aligned != begin + alignment) munmap(base + ReservedBytes, begin + alignment - aligned);
+            if (mprotect(base, BlockBytes, PROT_READ | PROT_WRITE) == 0) {
+                block = base;
+                GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, BlockBytes);
+            } else {
+                munmap(base, ReservedBytes);
+            }
         }
 #endif
         Require(block != nullptr, "image table variants: cannot allocate the guest block");
-        GuestAllocations::Mutation().Add(block, registered, true, true, true);
+        GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
     }
 
     ~GuestBlock() {
         GuestAllocations::Mutation().Remove(block);
 #ifdef _WIN32
         GuestArena::GuestArenaReset_nid_postfix(block, BlockBytes);
-        GuestArena::GuestArenaRelease_nid_postfix(block, BlockBytes);
+        GuestArena::GuestArenaRelease_nid_postfix(block, ReservedBytes);
 #else
-        munmap(block, BlockBytes);
+        munmap(block, ReservedBytes);
         GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, BlockBytes);
 #endif
     }
@@ -192,6 +197,7 @@ public:
     std::uint8_t* KeyBytes() const { return block + KeysOffset; }
 
 private:
+    static constexpr std::size_t ReservedBytes = BlockBytes + 65536;
     std::uint8_t* block = nullptr;
 };
 
@@ -591,9 +597,13 @@ bool RunPendingTail(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     const auto result = Compile(device, block, FullDescriptorTableCode);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const std::vector<std::uint32_t> clear(Lanes, std::bit_cast<std::uint32_t>(1.0f));
+    const auto before = AgcDriver::Graphics::ImageTableReuses();
     Require(Dispatch(device, result, 1, FullDescriptorTableCode.data()) == clear, "image table variants: the narrow 1_5_5_5 variant under a 0001 clear of both key spans did not read the clear");
+    ExpectShared(before, 1, "a narrow variant before the copied key store");
     StoreKeys(device, block.KeyBytes() + narrowKeys + Unaligned, static_cast<std::uint32_t>(wideKeys - narrowKeys - 2u * Unaligned));
+    const auto stored = AgcDriver::Graphics::ImageTableReuses();
     Require(Dispatch(device, result, 1, FullDescriptorTableCode.data()) == clear, "image table variants: the narrow 1_5_5_5 variant under a 0001 clear borrowed the stored texels of the wide variant, whose key tail a pending copied store made uncompressed");
+    ExpectShared(stored, 0, "a narrow variant after the copied key store");
     Require(Dispatch(device, result, 0, FullDescriptorTableCode.data()) == std::vector<std::uint32_t>(Lanes, 0u), "image table variants: the wide 1_5_5_5 variant whose key tail a copied store made uncompressed did not read its stored texels");
     return true;
 }
@@ -1012,11 +1022,12 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     RunZeroKeyRepresentative(device, block);
 }
 
-void SetSwitch(const char* name) {
+void SetSwitch(const char* name, bool enabled = true) {
 #ifdef _WIN32
-    _putenv_s(name, "1");
+    _putenv_s(name, enabled ? "1" : "");
 #else
-    setenv(name, "1", 1);
+    if (enabled) setenv(name, "1", 1);
+    else unsetenv(name);
 #endif
 }
 
@@ -1024,13 +1035,18 @@ void SetSwitch(const char* name) {
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
-    if (mode != "--fast-revalidate" && mode != "--table-index") SetSwitch("APS5_NO_FAST_REVALIDATE");
+    const bool proofMode = mode == "--fast-revalidate" || mode == "--table-index";
+    SetSwitch("APS5_NO_FAST_REVALIDATE", !proofMode);
     if (mode == "--pending-copy-tail") SetSwitch("APS5_CPU_COPIES");
     if (mode == "--table-index") SetSwitch("APS5_TABLE_INDEX");
     try {
         GuestBlock block;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (proofMode && !AgcDriver::GuestMemory::WriteWatched()) {
+            std::printf("%s skipped: guest memory has no write watch\n", argv[1]);
+            return VulkanTestSkipped;
+        }
         if (mode.empty()) {
             RunTests(*device, block);
         } else if (mode == "--fast-revalidate") {
@@ -1040,10 +1056,6 @@ int main(int argc, char** argv) {
             RunCachedRegisterClear(*device, block);
         } else if (mode == "--table-index") {
             Require(AgcDriver::GuestMemory::WriteIndexEnabled(), "image table variants: the write index is not enabled");
-            if (!AgcDriver::GuestMemory::WriteWatched()) {
-                std::puts("table index cases skipped: guest memory has no write watch");
-                return VulkanTestSkipped;
-            }
             RunIndexed(*device, block, true);
             RunIndexed(*device, block, false);
             RunIndexedDraw(*device, block, NarrowStore::NewBytes);
