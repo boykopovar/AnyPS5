@@ -290,7 +290,7 @@ bool SupportedContentType(const char* contentType, std::int32_t sdkVersion) {
 
 void* SessionPointer(std::int32_t expId, std::uint64_t start) {
     return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(&g_sessionMutex) + static_cast<std::uintptr_t>(expId) +
-        static_cast<std::uintptr_t>(start) * static_cast<std::uintptr_t>(MaxExecution));
+        static_cast<std::uintptr_t>(start & 1u) * static_cast<std::uintptr_t>(MaxExecution));
 }
 
 void EndSession(std::int32_t expId, std::uint64_t start) {
