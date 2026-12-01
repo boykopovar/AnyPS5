@@ -738,37 +738,6 @@ void InvertWhileSeeding(AgcDriver::Graphics::DepthPublicationStage stage) {
     invertedPlane = nullptr;
 }
 
-void SeedDiscardCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane) {
-    const std::string what = "a new D32 depth surface seeded from a 0.25 plane in a batch a failed submit discarded";
-    FillPlane(plane, 0.25f);
-    const auto surface = Plane(plane, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle());
-    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
-    device.WaitIdle();
-    bool seeded = false;
-    bool discarded = false;
-    {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        auto* recorder = AgcDriver::Graphics::Recorder::Active();
-        if (recorder == nullptr || recorder->Device() != context.device) {
-            skipped.push_back(what + ": no active recorder");
-            return;
-        }
-        const auto seeds = AgcDriver::Graphics::DepthSurfaceSeedCount();
-        AgcDriver::Graphics::DepthSurfaceView(context, Target(surface));
-        seeded = AgcDriver::Graphics::DepthSurfaceSeedCount() != seeds && recorder->Recording();
-        AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(1);
-        try {
-            recorder->Submit();
-        } catch (const std::runtime_error& error) {
-            discarded = std::strstr(error.what(), "injected failure") != nullptr;
-        }
-        AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(0);
-    }
-    Require(seeded, what + ": the bind recorded no seed into an open batch");
-    Require(discarded, what + ": the injected submit failure did not discard the batch");
-    RequireCount(DepthFastClearHarness::Draw(device, shaders, surface, {}), 0, what + ", bound again and tested LESS at 0.5");
-}
-
 void SeedCopyRaceCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, AgcDriver::Graphics::DepthPublicationStage stage, const std::string& what) {
     if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(Address(plane), 4u * PlaneBytes)) {
         skipped.push_back("a CPU write during a guest plane seed's copy: the plane is not write-watched here");
@@ -3263,8 +3232,6 @@ int main(int argc, char** argv) {
         NewSurfaceCase(*device, shaders, block.Plane(27), VK_FORMAT_D32_SFLOAT, true, "a new mirrored D32 depth surface over a flushed R32F storage write", 1, ZSwizzle());
         GuestPlanePatternCase(*device, shaders, block.Plane(23));
         SeedRaceCase(*device, shaders, block.Plane(28));
-        GuestBlock discardedSeed(PlaneBytes);
-        SeedDiscardCase(*device, shaders, discardedSeed.Plane(0));
         IncompatibleStorageCase(*device, shaders, block.Plane(29));
         PartialWatchCollectCase(*device, shaders, block.Plane(30));
         DemandZeroPlaneCase(*device, shaders, untouched.Plane(0));

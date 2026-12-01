@@ -2075,8 +2075,31 @@ public:
                 }
             }
             if (const auto hook = depthPublicationHook.load(std::memory_order_acquire)) hook(DepthPublicationStage::UnitsCollected);
+            const auto scanned = generation;
+            generation = GuestMemory::TrackerGeneration();
             for (const auto& range : tracked) {
                 if (unitGeneration[range.unit] != 0u && GuestMemory::WrittenSince(range.address, range.length, unitGeneration[range.unit])) mark(range.unit);
+            }
+            if (generation == scanned) return changed;
+            for (std::size_t unit = 0; unit < unitGeneration.size(); ++unit) {
+                if (unitGeneration[unit] == 0u || (!changed.empty() && changed[unit])) continue;
+                const auto offset = unit * unitBytes;
+                const auto address = resource.baseAddress + offset;
+                const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, bytes - offset));
+                if (GuestMemory::Watched(address, length)) {
+                    if (GuestMemory::WrittenSince(address, length, scanned)) mark(unit);
+                    continue;
+                }
+                constexpr std::uint64_t pageBytes = 4096u;
+                for (std::size_t page = 0; page < length;) {
+                    const auto pageAddress = address + page;
+                    const auto pageLength = static_cast<std::size_t>(std::min<std::uint64_t>(length - page, pageBytes - pageAddress % pageBytes));
+                    if (GuestMemory::WrittenSince(pageAddress, pageLength, scanned)) {
+                        mark(unit);
+                        break;
+                    }
+                    page += pageLength;
+                }
             }
             return changed;
         }
