@@ -122,7 +122,9 @@ int main() {
     Require(CommonDialogAcquire_nid_no_patch());
     CommonDialogRelease_nid_no_patch();
 
-    Require(_ZN3sce16CommonDialogUtil12getSelfAppIdEv() == sceLncUtilGetAppIdOfRunningBigApp());
+    const int selfAppId = _ZN3sce16CommonDialogUtil12getSelfAppIdEv();
+    Require(selfAppId > 0);
+    Require(selfAppId == sceLncUtilGetAppIdOfRunningBigApp());
 
     CommonDialogBaseParam base{};
     base.size = sizeof(base);
