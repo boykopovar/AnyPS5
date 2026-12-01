@@ -4,6 +4,7 @@
 #include "IntermediateRepresentation/IrMetadata/ShaderStage.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/shaders/StorePageGather_spv.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -214,6 +215,19 @@ void RunWrittenRangeDecodeTests() {
     }
     Abi::ClearWrittenPageMap(words.data(), huge, std::size_t{1} << 30);
     Require(std::all_of(words.begin() + Abi::WrittenPageMapWord, words.begin() + Abi::WrittenPoolWord, [](std::uint32_t word) { return word == 0; }), "clearing a granule longer than the page map left page bits set");
+
+    constexpr std::uint64_t lastByte = ~std::uint64_t{0};
+    std::fill(words.begin(), words.end(), 0u);
+    Abi::Range last{lastByte - 7, lastByte, 0x1000, Abi::Write, Abi::EncodeWrittenBlock({Abi::WrittenPoolWord, Abi::WrittenPageShift})};
+    words[Abi::WrittenPoolWord] = 1u;
+    setPage(lastByte - 7);
+    Require(decodePages(last) && marked == Marks{{lastByte - 7, 7}}, "a store on the last addressable page was not marked as the range's last seven bytes");
+    std::fill(words.begin(), words.end(), 0u);
+    const auto lastByteGiB = lastByte - (std::uint64_t{1} << 30) + 1;
+    Abi::Range lastWide{lastByteGiB, lastByte, 0x1000, Abi::Write, Abi::EncodeWrittenBlock({Abi::WrittenPoolWord, 30})};
+    words[Abi::WrittenPoolWord] = 1u;
+    setPage(lastByte & ~(page - 1));
+    Require(decodePages(lastWide) && !marked.empty() && marked.back() == std::pair<std::uint64_t, std::size_t>{lastByte & ~(page - 1), page - 1}, "a granule longer than the page map did not end its last page at the range's end");
 }
 
 static void RunBdaDwordWriteTests(const Context& context) {
@@ -809,15 +823,115 @@ static void RunBdaStorePageTests(const Context& context) {
     std::tie(stored, loaded) = run(MakeBdaStoreLoadTestShader(guest + 8, guest + 8, 0xa1b2c3d4u, 32));
     Require(stored.state == Abi::FaultState::Ready && stored.reason == Abi::FaultReason::StorePages && stored.address == guest + 8 && stored.bytes == 4, "a store finding no free store page did not fault");
     Require(words(fault)[Abi::StorePageOverflowWord] == 1, "a store finding no free store page did not mark the overflow");
+    Require(words(fault)[Abi::WrittenDirtyWord] == 0 && std::all_of(words(fault) + Abi::WrittenPageMapWord, words(fault) + Abi::SrtGuardWord, [](std::uint32_t word) { return word == 0; }), "a store refused for want of a store page was recorded as written");
     Require(untouched(unbound, std::byte{0x77}), "a refused store reached the unbound block's memory");
     reset(false);
     std::tie(stored, loaded) = run(MakeBdaStoreLoadTestShader(guest + 8, guest + 8, 0xa1b2c3d4u, 32));
     Require(stored.state == Abi::FaultState::Ready && stored.reason == Abi::FaultReason::StorePages, "a store into an unbound block without a store page table did not fault");
     Require(untouched(unbound, std::byte{0x77}), "a store without a store page table reached the unbound block's memory");
+    Require(words(fault)[Abi::WrittenDirtyWord] == 0 && std::all_of(words(fault) + Abi::WrittenPageMapWord, words(fault) + Abi::SrtGuardWord, [](std::uint32_t word) { return word == 0; }), "a store refused without a store page table was recorded as written");
+}
+
+static void RunStorePageGatherTests(const Context& context) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    constexpr std::uint32_t slots = 64;
+    constexpr std::uint64_t page = Abi::StorePageBytes;
+    constexpr std::uint64_t guest = 0x7f4000000000ULL;
+    constexpr std::uint64_t alias = std::uint64_t{Abi::WrittenPageMapBits} << Abi::WrittenPageShift;
+    constexpr std::uint32_t shift = 21;
+    Buffer fault(context, Abi::FaultBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    Buffer pool(context, Abi::StorePagePoolBytes(slots), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    Buffer low(context, 4 * page, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    Buffer high(context, 4 * page, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    Buffer targets(context, 16 * sizeof(std::uint64_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    const auto written = Abi::EncodeWrittenBlock({Abi::WrittenPoolWord, shift});
+    const std::array<std::uint64_t, 16> pieces{guest, guest + 4 * page, low.DeviceAddress(), guest, written, 0, 0, 0, guest + alias, guest + alias + 4 * page, high.DeviceAddress(), guest, written, 0, 0, 0};
+    std::memcpy(targets.Bytes().data(), pieces.data(), sizeof(pieces));
+    struct Parameters {
+        VkDeviceAddress fault;
+        VkDeviceAddress pages;
+        VkDeviceAddress targets;
+        std::uint64_t base;
+        std::uint32_t count;
+        std::uint32_t slots;
+        std::uint32_t writtenDirtyWord;
+        std::uint32_t writtenPageMapWord;
+        std::uint32_t writtenPageMapWords;
+        std::uint32_t overflowWord;
+        std::uint32_t writtenBlockBits;
+        std::uint32_t padding;
+    } parameters{fault.DeviceAddress(), pool.DeviceAddress(), targets.DeviceAddress(), guest, 2, slots, Abi::WrittenDirtyWord, Abi::WrittenPageMapWord, Abi::WrittenPageMapWords, Abi::StorePageOverflowWord, Abi::WrittenBlockBits, 0};
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkShaderModule module = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    const auto release = [&] {
+        if (pipeline) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, pipeline, nullptr);
+        if (module) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
+        if (layout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, layout, nullptr);
+    };
+    const auto words = [](Buffer& buffer) { return reinterpret_cast<std::uint32_t*>(buffer.Bytes().data()); };
+    const auto claimed = [&] {
+        std::set<std::uint64_t> pages;
+        for (std::uint32_t slot = 0; slot < slots; ++slot) {
+            const auto key = words(pool)[slot];
+            if (key != 0) pages.insert(guest + std::uint64_t{key - 1u} * page);
+        }
+        return pages;
+    };
+    try {
+        const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Parameters)};
+        VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        layoutInfo.pushConstantRangeCount = 1;
+        layoutInfo.pPushConstantRanges = &push;
+        Check(context.Function<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(context.device, &layoutInfo, nullptr, &layout), "vkCreatePipelineLayout");
+        VkShaderModuleCreateInfo moduleInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        moduleInfo.codeSize = sizeof(STORE_PAGE_GATHER_SPV);
+        moduleInfo.pCode = reinterpret_cast<const std::uint32_t*>(STORE_PAGE_GATHER_SPV);
+        Check(context.Function<PFN_vkCreateShaderModule>("vkCreateShaderModule")(context.device, &moduleInfo, nullptr, &module), "vkCreateShaderModule");
+        VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
+        pipelineInfo.layout = layout;
+        Check(context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline), "vkCreateComputePipelines");
+        const auto run = [&](bool aliasGranule) {
+            std::memset(fault.Bytes().data(), 0, fault.Bytes().size());
+            std::memset(pool.Bytes().data(), 0, pool.Bytes().size());
+            std::memset(low.Bytes().data(), 0x11, low.Bytes().size());
+            std::memset(high.Bytes().data(), 0x22, high.Bytes().size());
+            auto* faultWords = words(fault);
+            faultWords[Abi::WrittenDirtyWord] = 1;
+            const auto stored = (guest + 2 * page) >> Abi::WrittenPageShift;
+            faultWords[Abi::WrittenPageMapWordOf(stored)] |= Abi::WrittenPageMapMaskOf(stored);
+            faultWords[Abi::WrittenPoolWord] |= 1u;
+            if (aliasGranule) {
+                const auto granule = alias >> shift;
+                faultWords[Abi::WrittenPoolWord + granule / 32u] |= 1u << (granule % 32u);
+            }
+            CommandBatch batch(context);
+            const auto commands = batch.Handle();
+            VkMemoryBarrier upload{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+            context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &upload, 0, nullptr, 0, nullptr);
+            context.BindComputePipeline(commands, pipeline);
+            context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants")(commands, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(parameters), &parameters);
+            context.Function<PFN_vkCmdDispatch>("vkCmdDispatch")(commands, 64, 1, 1);
+            VkMemoryBarrier download{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+            context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &download, 0, nullptr, 0, nullptr);
+            batch.SubmitAndWait();
+            return claimed();
+        };
+        const auto alone = run(false);
+        Require(alone == std::set<std::uint64_t>{guest + 2 * page}, "the store page gather took a page-map alias 512 MiB away whose granule was not written (" + std::to_string(alone.size()) + " pages gathered)");
+        const auto both = run(true);
+        Require(both == std::set<std::uint64_t>{guest + 2 * page, guest + alias + 2 * page}, "the store page gather skipped a page whose granule and page-map bits were both set (" + std::to_string(both.size()) + " pages gathered)");
+    } catch (...) {
+        release();
+        throw;
+    }
+    release();
 }
 
 void RunBdaStoreExecutionTests(const Context& context) {
     RunBdaStorePageTests(context);
+    RunStorePageGatherTests(context);
     namespace Abi = ShaderRecompiler::BdaAbi;
     Buffer first(context, 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
     Buffer second(context, 3, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);

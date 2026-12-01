@@ -303,7 +303,6 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
         state.module.AddFunction(spv::OpCompositeConstruct, rangeType, range, begin, bound, base);
         leave(range);
     } else if (storePages) {
-        if (tracksWrites) EmitBdaMarkWritten(state, written, begin, address, end);
         const bool writes = (permission & BdaAbi::Write) != 0u;
         const auto paged = flagged(writes ? BdaAbi::Spill | BdaAbi::Masked : BdaAbi::Spill);
         const auto enabled = state.bdaStorePageSpecialization != 0 ? binary(spv::OpINotEqual, boolean, state.bdaStorePageSpecialization, constant(0u)) : ConstantBool(state, true);
@@ -314,6 +313,7 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
         });
         const auto unpaged = binary(spv::OpLogicalAnd, boolean, paged, Unary(state, spv::OpLogicalNot, boolean, enabled));
         fail(binary(spv::OpLogicalOr, boolean, binary(spv::OpIEqual, boolean, pointer, BdaConstant(state, 0u)), unpaged), BdaAbi::FaultReason::StorePages);
+        if (tracksWrites) EmitBdaMarkWritten(state, written, begin, address, end);
         leave(pointer);
     } else {
         if (tracksWrites) EmitBdaMarkWritten(state, written, begin, address, end);

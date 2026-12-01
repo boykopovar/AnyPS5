@@ -7,6 +7,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "BdaAbi.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
@@ -64,6 +65,8 @@ alignas(256) constexpr std::array<std::uint32_t, 6> StoreByteCode{0x34020082, 0x
 alignas(256) constexpr std::array<std::uint32_t, 5> ZeroStoreCode{0x34020082, 0x7e040280, 0xdc708000, 0x00000201, 0xbf810000};
 
 alignas(256) constexpr std::array<std::uint32_t, 5> ZeroByteStoreCode{0x34020082, 0x7e040280, 0xdc608000, 0x00000201, 0xbf810000};
+
+alignas(256) constexpr std::array<std::uint32_t, 8> TwoStoreCode{0x34020082, 0x380402ff, Marker, 0xdc708000, 0x00000201, 0xdc708000, 0x00020201, 0xbf810000};
 
 alignas(256) constexpr std::array<std::uint32_t, 9> PagesCode{0x3402008c, 0x380402ff, Marker, 0xdc708000, 0x00000201, 0x34060082, 0xdc708000, 0x00020203, 0xbf810000};
 
@@ -591,6 +594,36 @@ void StorePageTests(AgcDriver::VulkanDevice& device) {
     }
 }
 
+void AliasTests(AgcDriver::VulkanDevice& device, bool resident) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    constexpr std::uint64_t Bytes = std::uint64_t{5} << 28u;
+    constexpr std::uint64_t Alias = std::uint64_t{Abi::WrittenPageMapBits} << Abi::WrittenPageShift;
+    constexpr std::uint64_t First = 64 * Block;
+    constexpr std::uint64_t Second = First + Alias + Page;
+    const std::string what = resident ? "a resident 1.25 GiB heap mirror" : "a copy-backed 1.25 GiB heap mirror";
+    const AddressSpaceLimit limit(resident ? 0 : 1);
+    GuestHeap heap(true, {}, Bytes);
+    heap.Store(First + Page, 0x61616161u);
+    heap.Store(Second - Page, 0x62626262u);
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    auto userData = AddressData(heap.Address() + First);
+    const auto other = AddressData(heap.Address() + Second);
+    userData.insert(userData.end(), other.begin(), other.end());
+    std::string log;
+    const auto counted = CountCompared([&] { log = Run(device, TwoStoreCode, userData, [&] {
+        heap.Store(First + Page + sizeof(std::uint32_t), 0x63636363u);
+        heap.Store(Second - Page + sizeof(std::uint32_t), 0x64646464u);
+    }); });
+    const auto held = AgcDriver::Graphics::HeapMirrorsWithin(heap.Address(), heap.Address() + Bytes);
+    Require(held.mirrors == 1 && (held.resident != 0) == resident, "BDA store heap mirror: " + what + " was not mirrored " + (resident ? "resident" : "copy-backed"));
+    RequireAccepted(log, "a dispatch storing into two pages of " + what + " 512 MiB and one page apart, whose page-map bits alias the unstored page next to each");
+    RequireStored(heap, First, "the first of two aliasing stores into " + what);
+    RequireStored(heap, Second, "the second of two aliasing stores into " + what);
+    Require(heap.Load(First + Page) == 0x61616161u && heap.Load(Second - Page) == 0x62626262u, "BDA store heap mirror: the write-back of two aliasing stores into " + what + " changed the unstored page that shares a page-map bit and a granule with a stored one");
+    Require(heap.Load(First + Page + sizeof(std::uint32_t)) == 0x63636363u && heap.Load(Second - Page + sizeof(std::uint32_t)) == 0x64646464u, "BDA store heap mirror: the write-back of two aliasing stores into " + what + " rolled back the CPU's stores into the aliased pages");
+    if (!resident) Require(counted.masked == 2 * Page, "BDA store heap mirror: two aliasing stores into " + what + " wrote back " + std::to_string(counted.masked) + " bytes by store masks, expected the two stored pages");
+}
+
 constexpr std::uint32_t DefaultStorePages = 1024;
 
 void DefaultStorePageTests(AgcDriver::VulkanDevice& device) {
@@ -738,6 +771,14 @@ int main(int argc, char** argv) {
             if (context.sparseBinding && context.sparseResidencyBuffer && context.sparseResidencyAliased) BudgetTests(*device, true);
             else std::puts("skipped the resident 2 GiB heap: the device has no sparse residency");
             std::puts("BDA store heap mirror budget tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "--alias") {
+            AliasTests(*device, false);
+            const auto context = device->graphicsContext();
+            if (context.sparseBinding && context.sparseResidencyBuffer && context.sparseResidencyAliased) AliasTests(*device, true);
+            else std::puts("skipped the resident 1.25 GiB heap: the device has no sparse residency");
+            std::puts("BDA store heap mirror page-map alias tests passed");
             return 0;
         }
         if (storePages) {

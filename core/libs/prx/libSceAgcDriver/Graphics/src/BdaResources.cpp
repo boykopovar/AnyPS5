@@ -413,18 +413,39 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             pages = std::make_unique<Buffer>(context, Abi::StorePagePoolBytes(pageSlots), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
             std::memset(pages->Bytes().data(), 0, Abi::StorePagePoolBytes(pageSlots));
         }
-        std::vector<std::uint64_t> words;
-        for (const auto& span : spans) {
-            if (!span.resident) continue;
-            words.insert(words.end(), {span.begin, span.end, span.device, 0});
-            ++targetCount;
-        }
-        if (targetCount != 0) {
-            targets = std::make_unique<Buffer>(context, words.size() * sizeof(std::uint64_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
-            std::memcpy(targets->Bytes().data(), words.data(), words.size() * sizeof(std::uint64_t));
-        }
         attachStorePages();
     }
+    buildTable(context, memory);
+    if (pages != nullptr) buildStoreTargets(context, spans);
+}
+
+void BdaResources::buildStoreTargets(const Context& context, const std::vector<GuestBufferMemory::StoreSpan>& spans) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    const auto bytes = TableBytes();
+    Abi::Header header{};
+    Require(bytes.size() >= sizeof(header), "BDA store page targets without a page table");
+    std::memcpy(&header, bytes.data(), sizeof(header));
+    Require(header.entryBytes == sizeof(Abi::Range) && (bytes.size() - sizeof(header)) / sizeof(Abi::Range) >= header.count, "invalid BDA page table for the store page targets");
+    std::vector<Abi::Range> ranges(header.count);
+    if (!ranges.empty()) std::memcpy(ranges.data(), bytes.data() + sizeof(header), ranges.size() * sizeof(Abi::Range));
+    std::vector<std::uint64_t> words;
+    for (const auto& span : spans) {
+        if (!span.resident) continue;
+        auto range = std::upper_bound(ranges.begin(), ranges.end(), span.begin, [](std::uint64_t address, const Abi::Range& candidate) { return address < candidate.end; });
+        for (; range != ranges.end() && range->begin < span.end; ++range) {
+            const auto begin = std::max(span.begin, range->begin);
+            const auto end = std::min(span.end, range->end);
+            if (begin >= end || (range->permissions & Abi::Write) == 0) continue;
+            words.insert(words.end(), {begin, end, span.device + (begin - span.begin), range->begin, range->written, 0, 0, 0});
+            ++targetCount;
+        }
+    }
+    if (targetCount == 0) return;
+    targets = std::make_unique<Buffer>(context, words.size() * sizeof(std::uint64_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    std::memcpy(targets->Bytes().data(), words.data(), words.size() * sizeof(std::uint64_t));
+}
+
+void BdaResources::buildTable(const Context& context, const GuestBufferMemory& memory) {
     const auto cached = memory.CachedAddressTable();
     std::vector<ShaderRecompiler::BdaAbi::Range> built;
     if (!cached.has_value()) built = memory.AddressRanges();
@@ -783,7 +804,9 @@ void BdaResources::markWrittenPages(const BdaResources& record) const {
                 if (length != 0 && begin < base + length && base < end) {
                     std::ostringstream message;
                     message << "image table at 0x" << std::hex << base << " is written by its own dispatch";
-                    Require(false, message.str());
+                    if (!coarse) Require(false, message.str());
+                    static std::atomic<bool> warned{false};
+                    if (!warned.exchange(true, std::memory_order_relaxed)) std::fprintf(stderr, "[bda] %s, or a page-map alias in a coarse written-page granule marks it; the dispatch is kept\n", message.str().c_str());
                 }
             }
             GuestMemory::MarkPossiblyWritten(begin, size);

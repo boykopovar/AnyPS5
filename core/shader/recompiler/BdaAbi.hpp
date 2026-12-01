@@ -244,7 +244,7 @@ bool ForEachWrittenPage(const std::uint32_t* words, std::size_t wordCount, const
         const auto close = [&](std::uint64_t page) {
             if (!open) return;
             const auto from = std::max(begin, runStart << WrittenPageShift);
-            const auto to = std::min(end, page << WrittenPageShift);
+            const auto to = page > (~std::uint64_t{0} >> WrittenPageShift) ? end : std::min(end, page << WrittenPageShift);
             mark(from, static_cast<std::size_t>(to - from));
             open = false;
         };
@@ -275,7 +275,7 @@ bool ForEachWrittenPage(const std::uint32_t* words, std::size_t wordCount, const
                     auto page = firstPage + ((residue + WrittenPageMapBits - firstPage % WrittenPageMapBits) % WrittenPageMapBits);
                     for (; page <= lastPage; page += WrittenPageMapBits) {
                         const auto from = std::max(begin, page << WrittenPageShift);
-                        const auto to = std::min(end, (page + 1u) << WrittenPageShift);
+                        const auto to = page + 1u > (~std::uint64_t{0} >> WrittenPageShift) ? end : std::min(end, (page + 1u) << WrittenPageShift);
                         mark(from, static_cast<std::size_t>(to - from));
                     }
                 }

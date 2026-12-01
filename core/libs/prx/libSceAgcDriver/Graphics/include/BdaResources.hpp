@@ -87,6 +87,8 @@ private:
     void markWrittenPages(const BdaResources& record) const;
     void collectStorePages() const;
     void attachStorePages() const;
+    void buildTable(const Context& context, const GuestBufferMemory& memory);
+    void buildStoreTargets(const Context& context, const std::vector<GuestBufferMemory::StoreSpan>& spans);
     void checkSrtGuard(const BdaResources& faults) const;
     std::span<std::byte> faultBytes() const;
     std::shared_ptr<Buffer> table;
