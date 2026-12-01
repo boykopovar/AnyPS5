@@ -1,6 +1,7 @@
 #pragma once
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/include/StringPiece.hpp"
+#include "prx/libSceIcu/include/Normalizer2ImplStatic.hpp"
 #include "ConstrainedFieldPosition.hpp"
 #include "TerminateBuffer.hpp"
 #include "Mutex.hpp"
@@ -40,6 +41,11 @@
 #include "ClassIds.hpp"
 #include "Normalizer2Accessors.hpp"
 #include "FilteredNormalizerQueries.hpp"
+#include "Hangul.hpp"
+#include "Normalizer2ImplQueries.hpp"
+#include "FilteredNormalizerChecks.hpp"
+#include "Normalizer2Factories.hpp"
+#include "Normalizer2ImplSpans.hpp"
 #include "CodePoints.hpp"
 #include "Identified.hpp"
 
