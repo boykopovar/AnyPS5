@@ -12,4 +12,5 @@ using ResolverReverseLookup = int (*)(const void*, std::size_t, char*, std::size
 void SetResolverReverseLookupForTests_nid_no_patch(ResolverReverseLookup lookup) noexcept;
 using ConnectStart = void (*)(int);
 void SetConnectStartForTests_nid_no_patch(ConnectStart hook) noexcept;
+void SetSendPolledForTests_nid_no_patch(ConnectStart hook) noexcept;
 }

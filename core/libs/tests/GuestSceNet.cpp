@@ -2275,6 +2275,18 @@ static void SendWhileConnectStarts(int socket) {
     connectWhileConnectStarts = sceNetConnect(socket, multicast.data(), multicast.size());
 }
 
+static std::array<std::uint8_t, 16> reconnectWhileSendPolls{};
+static std::atomic<int> refusedReconnect{0};
+static std::atomic<int> pendingReconnect{0};
+static std::atomic<int> pendingReconnectError{0};
+
+static void ConnectAgainWhileSendPolls(int socket) {
+    GuestSceNetTest::SetSendPolledForTests_nid_no_patch(nullptr);
+    refusedReconnect = sceNetConnect(socket, reconnectWhileSendPolls.data(), reconnectWhileSendPolls.size());
+    pendingReconnect = sceNetConnect(socket, reconnectWhileSendPolls.data(), reconnectWhileSendPolls.size());
+    pendingReconnectError = *sceNetErrnoLoc();
+}
+
 static void CheckSendDuringConnect() {
     const int listener = socket_nid_postfix(2, 1, 0);
     Require(listener >= 0);
@@ -2311,6 +2323,23 @@ static void CheckSendDuringConnect() {
     NetIovec out[] = {{&byte, 1}};
     NetMsghdr message{nullptr, 0, out, 1, nullptr, 0, 0};
     Require(Failed(sceNetSendmsg(pending, &message, 0), 57));
+    const int closed = socket_nid_postfix(2, 1, 0);
+    std::array<std::uint8_t, 16> closedAddress{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(closed >= 0 && bind_nid_postfix(closed, closedAddress.data(), closedAddress.size()) == 0);
+    size = closedAddress.size();
+    Require(getsockname_nid_postfix(closed, closedAddress.data(), &size) == 0);
+    const int stale = sceNetSocket("stale-send", 2, 1, 6);
+    Require(stale >= 0 && sceNetSetsockopt(stale, 0xffff, 0x1200, &on, sizeof(on)) == 0);
+    Require(Failed(sceNetConnect(stale, closedAddress.data(), closedAddress.size()), 36));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    reconnectWhileSendPolls = address;
+    GuestSceNetTest::SetSendPolledForTests_nid_no_patch(ConnectAgainWhileSendPolls);
+    const auto staleSend = sceNetSend(stale, "x", 1, 0);
+    GuestSceNetTest::SetSendPolledForTests_nid_no_patch(nullptr);
+    Require(refusedReconnect < 0 && pendingReconnect < 0 && pendingReconnectError == 36);
+    Require(Failed(staleSend, 57));
+    Require(Failed(sceNetSend(stale, "x", 1, 0), 57));
+    Require(sceNetSocketClose(stale) == 0 && close_nid_postfix(closed) == 0);
     for (const int client : clients) Require(sceNetSocketClose(client) == 0);
     Require(close_nid_postfix(listener) == 0);
 }

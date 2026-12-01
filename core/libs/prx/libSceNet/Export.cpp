@@ -483,6 +483,7 @@ bool g_net_init_param_set = false;
 std::array<std::uint8_t, 32> g_net_init_param{};
 std::atomic<GuestSceNetTest::ResolverLookup> g_resolverLookupForTests{nullptr};
 std::atomic<GuestSceNetTest::ConnectStart> g_connectStartForTests{nullptr};
+std::atomic<GuestSceNetTest::ConnectStart> g_sendPolledForTests{nullptr};
 std::atomic<GuestSceNetTest::ResolverReverseLookup> g_resolverReverseLookupForTests{nullptr};
 std::atomic<std::uint32_t> g_lo0_flags{NET_IFF_LO0_DEFAULT};
 
@@ -1071,6 +1072,10 @@ void GuestSceNetTest::SetResolverLookupForTests_nid_no_patch(ResolverLookup look
 
 void GuestSceNetTest::SetConnectStartForTests_nid_no_patch(ConnectStart hook) noexcept {
     g_connectStartForTests.store(hook);
+}
+
+void GuestSceNetTest::SetSendPolledForTests_nid_no_patch(ConnectStart hook) noexcept {
+    g_sendPolledForTests.store(hook);
 }
 
 void GuestSceNetTest::SetResolverReverseLookupForTests_nid_no_patch(ResolverReverseLookup lookup) noexcept {
@@ -1742,19 +1747,25 @@ static void end_connect(int s, const Sock& socket, bool pending) {
     errno = saved;
 }
 
-static bool send_before_connect(int s, const Sock& socket) {
-    if (!socket.connectPending) return false;
-    if (socket.connectsInHost > 0) return true;
-    pollfd entry{socket.native->value, POLLOUT, 0};
-    int ready;
-    do ready = ::poll(&entry, 1, 0); while (ready < 0 && errno == EINTR);
-    if (ready < 0) throw std::runtime_error("sceNetSend: polling a pending connect failed, errno " + std::to_string(errno));
-    if (ready == 0) return true;
-    std::lock_guard lock(g_mutex);
-    const auto current = g_socks.find(s);
-    if (current != g_socks.end() && current->second.native == socket.native && current->second.connectAttempt == socket.connectAttempt &&
-        current->second.connectsInHost == 0) current->second.connectPending = false;
-    return false;
+static bool send_before_connect(int s, Sock socket) {
+    for (;;) {
+        if (!socket.connectPending) return false;
+        if (socket.connectsInHost > 0) return true;
+        pollfd entry{socket.native->value, POLLOUT, 0};
+        int ready;
+        do ready = ::poll(&entry, 1, 0); while (ready < 0 && errno == EINTR);
+        if (ready < 0) throw std::runtime_error("sceNetSend: polling a pending connect failed, errno " + std::to_string(errno));
+        if (ready == 0) return true;
+        if (const auto hook = g_sendPolledForTests.load()) hook(s);
+        std::lock_guard lock(g_mutex);
+        const auto current = g_socks.find(s);
+        if (current == g_socks.end() || current->second.native != socket.native) return false;
+        if (current->second.connectAttempt == socket.connectAttempt && current->second.connectsInHost == 0) {
+            current->second.connectPending = false;
+            return false;
+        }
+        socket = current->second;
+    }
 }
 #endif
 
