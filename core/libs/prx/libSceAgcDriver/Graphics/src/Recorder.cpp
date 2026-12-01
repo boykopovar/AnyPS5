@@ -5657,13 +5657,15 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
     // reaped or synced the batch. Inside them the flush hook makes no pending-write wait (SyncThrough).
     const bool profile = DrawProfiled();
     const auto completionStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const bool lost = deviceLost;
-    if (!lost) {
+    std::size_t ran = 0;
+    {
         struct InCompletion {
             InCompletion() { HostThreadSlot<int, CompletionDepthSlot>::Set(completionDepth() + 1); }
             ~InCompletion() { HostThreadSlot<int, CompletionDepthSlot>::Set(completionDepth() - 1); }
         } inCompletion;
         for (auto& action : batch->completions) {
+            if (deviceLost) break;
+            ++ran;
             try {
                 try {
                     action();
@@ -5685,7 +5687,7 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
             }
         }
     }
-    if (lost) skipCompletions(*batch);
+    if (ran != batch->completions.size()) skipCompletions(*batch);
     if (!batch->completions.empty()) KernelWakeSleepers_nid_no_patch();
     if (profile) holdCounters.completions += batch->completions.size();
     const auto keptStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

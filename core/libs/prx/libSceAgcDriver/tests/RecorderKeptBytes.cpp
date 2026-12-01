@@ -420,8 +420,9 @@ void FailedSubmission(VkResult endResult, VkResult submitResult, VkResult idleRe
         mock.lostSubmissionPending = false;
         mock.endResult = mock.submitResult = VK_SUCCESS;
         recorder.Sync();
-        Expect(recorder.Idle() && !completed && earlierCompleted && earlierWrittenBack,
-            "sync ran the failed batch's completions or lost the earlier batch's completions");
+        const bool lost = submitResult == VK_ERROR_DEVICE_LOST;
+        Expect(recorder.Idle() && !completed && earlierCompleted == !lost && earlierWrittenBack == !lost,
+            lost ? "sync after the device was lost ran a batch's completions" : "sync ran the failed batch's completions or lost the earlier batch's completions");
         Expect(recorder.InFlightKeptBytes() == 0, "the failed batch's objects stayed counted in flight after the earlier batch's completion");
         Expect(Recorder::PendingCompletionLabels() == 0 && Recorder::PendingWriteBackCompletions() == 0,
             "sync left stale completion counts after submission failure");
