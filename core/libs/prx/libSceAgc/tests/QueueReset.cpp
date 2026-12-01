@@ -56,6 +56,17 @@ void uninitialized() {
     }
 }
 
+void upwardOnly() {
+    Storage storage;
+    storage.buffer.top = storage.words.data() + 8;
+    storage.buffer.cursor_down = nullptr;
+    storage.buffer.reserved_dw = 1;
+    check(sceAgcAcbResetQueue(&storage.buffer, 0, 0) == storage.words.data(), "queue reset rejected an upward-only buffer");
+    prefix(storage, 0xce200000u, 0);
+    suffix(storage, 0xcea00000u);
+    check(storage.count() == 7 && storage.buffer.cursor_down == nullptr, "queue reset changed the upward-only buffer layout");
+}
+
 void invalidSelection() {
     for (const auto flags : {0u, 0x8000u}) {
         Storage storage;
@@ -186,6 +197,12 @@ void cache() {
         check(storage.words[11] == (flags == 0x40 ? 0xc1u : 0xc3a1u), "cache reset selected wrong cache operations");
         suffix(storage, 0xcea00000u);
     }
+    Storage full;
+    full.buffer.top = full.words.data() + 11;
+    full.buffer.cursor_down = full.buffer.top;
+    check(sceAgcAcbResetQueue(&full.buffer, 0x40, 0) == nullptr, "queue reset did not report an exhausted cache packet");
+    prefix(full, 0xce200040u, 0);
+    check(full.count() == 4 && full.words[4] == 0xa5a5a5a5u, "failed cache allocation changed the written prefix");
 }
 
 }
@@ -194,7 +211,7 @@ int main(int argc, char** argv) {
     try {
         check(argc == 2, "expected one queue-reset test mode");
         const std::string mode = argv[1];
-        if (mode == "uninitialized") { uninitialized(); invalidSelection(); }
+        if (mode == "uninitialized") { uninitialized(); upwardOnly(); invalidSelection(); }
         else if (mode == "initialized") initialized();
         else if (mode == "zero") zeroVersion();
         else if (mode == "growth") growth();
