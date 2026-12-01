@@ -16,6 +16,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include <atomic>
 #include <map>
+#include <set>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -57,6 +58,7 @@ std::atomic<bool> g_initialized{false};
 std::mutex g_sessionMutex;
 std::map<std::int32_t, SessionState> g_sessions;
 std::array<std::uint64_t, MaxExecution> g_sessionStarts{};
+std::array<std::set<std::uint32_t>, MaxExecution> g_exportNames;
 
 bool NotInitializedForCaller() {
     return ApplicationCompiledSdkVersion() >= MemoryPoolSdkVersion && !g_initialized.load();
@@ -288,13 +290,22 @@ bool SupportedContentType(const char* contentType, std::int32_t sdkVersion) {
         std::strcmp(contentType, "image/png") == 0 || std::strcmp(contentType, "image/gif") == 0;
 }
 
-void* SessionPointer(std::int32_t expId, std::uint64_t start) {
+void* SessionPointer(std::int32_t expId, std::uint32_t name) {
     return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(&g_sessionMutex) + static_cast<std::uintptr_t>(expId) +
-        static_cast<std::uintptr_t>(start & 1u) * static_cast<std::uintptr_t>(MaxExecution));
+        static_cast<std::uintptr_t>(name) * static_cast<std::uintptr_t>(MaxExecution));
 }
 
-void EndSession(std::int32_t expId, std::uint64_t start) {
+std::uint32_t AcquireExportName(std::int32_t expId) {
+    auto& names = g_exportNames[static_cast<std::size_t>(expId)];
+    std::uint32_t name = 0;
+    while (names.contains(name)) ++name;
+    names.insert(name);
+    return name;
+}
+
+void EndSession(std::int32_t expId, std::uint64_t start, std::uint32_t name) {
     std::lock_guard lock(g_sessionMutex);
+    g_exportNames[static_cast<std::size_t>(expId)].erase(name);
     const auto session = g_sessions.find(expId);
     if (session != g_sessions.end() && g_sessionStarts[static_cast<std::size_t>(expId)] == start) session->second = SessionState::Ended;
 }
@@ -350,15 +361,15 @@ int CopyExportPath(char* path, std::size_t pathBufferLength, const std::array<ch
     return copied ? 0 : ErrorInvalidArgument;
 }
 
-int WriteDataWithThumbnail(std::int32_t expId, std::uint64_t start, const char* subtype, const ContentExportCallbackParam& content, const ContentExportCallbackParam& thumbnail, char* path, std::size_t pathBufferLength) {
+int WriteDataWithThumbnail(std::int32_t expId, std::uint32_t name, const char* subtype, const ContentExportCallbackParam& content, const ContentExportCallbackParam& thumbnail, char* path, std::size_t pathBufferLength) {
     const bool modernCallback = ApplicationCompiledSdkVersion() >= MemoryPoolSdkVersion;
     std::array<char, MaximumPathLength + 1> contentPath{};
-    std::snprintf(contentPath.data(), contentPath.size(), "/av_contents/content_tmp/sce_cmgcnt%p.%s", SessionPointer(expId, start), subtype);
+    std::snprintf(contentPath.data(), contentPath.size(), "/av_contents/content_tmp/sce_cmgcnt%p.%s", SessionPointer(expId, name), subtype);
     std::size_t written = 0;
     if (const int error = WriteCallbackFile(contentPath.data(), reinterpret_cast<ContentExportDataCallback>(content.func), content.user_data, modernCallback, written)) return error;
     if (written != content.content_length) return ErrorInvalidArgument;
     std::array<char, MaximumPathLength + 1> thumbnailPath{};
-    std::snprintf(thumbnailPath.data(), thumbnailPath.size(), "/av_contents/content_tmp/sce_cmgthm%p.jpg", SessionPointer(expId, start));
+    std::snprintf(thumbnailPath.data(), thumbnailPath.size(), "/av_contents/content_tmp/sce_cmgthm%p.jpg", SessionPointer(expId, name));
     written = 0;
     if (const int error = WriteCallbackFile(thumbnailPath.data(), reinterpret_cast<ContentExportDataCallback>(thumbnail.func), thumbnail.user_data, modernCallback, written)) return error;
     if (written != thumbnail.content_length) return ErrorInvalidArgument;
@@ -399,10 +410,12 @@ int APS5_VABI sceContentExportFromData(std::int32_t expId, const ContentExportPa
     errno = savedErrno;
     if (!copied) return ErrorInvalidArgument;
     std::uint64_t start = 0;
+    std::uint32_t name = 0;
     {
         std::lock_guard lock(g_sessionMutex);
         if (!g_sessions.contains(expId)) return ErrorInvalidArgument;
         start = g_sessionStarts[static_cast<std::size_t>(expId)];
+        name = AcquireExportName(expId);
     }
     const int result = [&] {
         if (std::memchr(localParam.content_type, '\0', sizeof(localParam.content_type)) == nullptr) return ErrorInvalidArgument;
@@ -410,13 +423,13 @@ int APS5_VABI sceContentExportFromData(std::int32_t expId, const ContentExportPa
         const char* subtype = std::strrchr(localParam.content_type, '/');
         if (subtype == nullptr || std::strlen(subtype + 1) < 2) return ErrorInvalidArgument;
         std::array<char, MaximumPathLength + 1> guestPath{};
-        std::snprintf(guestPath.data(), guestPath.size(), "/av_contents/content_tmp/sce_cmgcnt%p.%s", SessionPointer(expId, start), subtype + 1);
+        std::snprintf(guestPath.data(), guestPath.size(), "/av_contents/content_tmp/sce_cmgcnt%p.%s", SessionPointer(expId, name), subtype + 1);
         std::size_t written = 0;
         if (const int error = WriteCallbackFile(guestPath.data(), callback, userData, sdkVersion >= static_cast<std::int32_t>(MemoryPoolSdkVersion), written)) return error;
         if (written != contentLength) return ErrorInvalidArgument;
         return CopyExportPath(path, pathBufferLength, guestPath);
     }();
-    EndSession(expId, start);
+    EndSession(expId, start, name);
     return result;
 }
 
@@ -581,9 +594,10 @@ int APS5_VABI sceContentExportFromDataWithThumbnail(std::int32_t expId, const Co
         if (thumbnailType == nullptr || CopyGuestString_nid_no_patch(thumbnailType, ThumbnailType.size() + 2, type) != 0 || type != ThumbnailType) return endExport(ErrorThumbnailType);
     }
     const std::uint64_t start = g_sessionStarts[static_cast<std::size_t>(expId)];
+    const std::uint32_t name = AcquireExportName(expId);
     lock.unlock();
-    const int result = WriteDataWithThumbnail(expId, start, std::strrchr(localParam.content_type, '/') + 1, content, thumbnail, path, pathBufferLength);
-    EndSession(expId, start);
+    const int result = WriteDataWithThumbnail(expId, name, std::strrchr(localParam.content_type, '/') + 1, content, thumbnail, path, pathBufferLength);
+    EndSession(expId, start, name);
     return result;
 }
 
