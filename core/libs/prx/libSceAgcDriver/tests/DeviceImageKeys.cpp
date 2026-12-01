@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <set>
 #include <vector>
 
@@ -214,9 +215,40 @@ void testRetain() {
     Expect(keys.Retain([](const DeviceImageKeys::Key&) { return true; }) == 0u && keys.Entries() == 13u, "keeping every key drops none");
 }
 
+std::vector<DeviceImageKeys::Key> AtHome(std::uint32_t buckets, std::uint32_t home, std::size_t count, std::uint32_t firstSeed) {
+    std::vector<DeviceImageKeys::Key> found;
+    for (std::uint32_t seed = firstSeed; found.size() < count; ++seed) {
+        const auto key = MakeKey(seed);
+        if (Home(key, buckets) == home) found.push_back(key);
+    }
+    return found;
+}
+
+void testRetainWrappedCluster() {
+    DeviceImageKeys keys(64u, 64u);
+    const auto last = AtHome(64u, 63u, 16u, 1u);
+    const auto first = AtHome(64u, 0u, 1u, 100000u);
+    const auto dropped = AtHome(64u, 30u, 1u, 200000u);
+    for (const auto& key : last) Expect(keys.Insert(key, {1u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "a key whose home is the last bucket is inserted");
+    Expect(keys.Insert(first[0], {2u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "a key whose home is bucket 0 is inserted behind the wrapped cluster");
+    Expect(keys.Insert(dropped[0], {3u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "an unrelated key is inserted");
+    Expect(keys.Buckets() == 64u && keys.Entries() == 18u, "the 18 keys fit the 64-bucket table without growing");
+    std::uint32_t removed = 0;
+    bool threw = false;
+    try {
+        removed = keys.Retain([&](const DeviceImageKeys::Key& key) { return key != dropped[0]; });
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    Expect(!threw && removed == 1u && keys.Entries() == 17u, "Retain keeps a wrapped probe cluster in a table of the same size");
+    for (const auto& key : last) Expect(keys.Find(key).has_value(), "every key of the wrapped cluster is found after Retain");
+    Expect(keys.Find(first[0]).has_value() && !keys.Find(dropped[0]).has_value(), "the bucket-0 key is kept and the dropped key is gone after Retain");
+}
+
 int main() {
     testHash();
     testRetain();
+    testRetainWrappedCluster();
     testInsertFind();
     testLayout();
     testCollisions();

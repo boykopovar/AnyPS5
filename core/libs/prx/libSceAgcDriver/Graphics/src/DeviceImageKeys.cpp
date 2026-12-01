@@ -46,7 +46,16 @@ std::uint32_t DeviceImageKeys::Retain(const std::function<bool(const Key&)>& kee
     std::vector<std::uint32_t> kept(words.size(), 0u);
     std::uint32_t dropped = 0;
     std::uint32_t live = 0;
+    const auto mask = Buckets() - 1u;
+    std::uint32_t start = 0;
     for (std::uint32_t bucket = 0; bucket < Buckets(); ++bucket) {
+        if (words[static_cast<std::size_t>(bucket) * Abi::BucketWords + Abi::StateWord] != Abi::LiveState) {
+            start = (bucket + 1u) & mask;
+            break;
+        }
+    }
+    for (std::uint32_t step = 0; step < Buckets(); ++step) {
+        const auto bucket = (start + step) & mask;
         const auto* at = words.data() + static_cast<std::size_t>(bucket) * Abi::BucketWords;
         if (at[Abi::StateWord] != Abi::LiveState) continue;
         Key key{};
