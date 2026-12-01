@@ -5839,7 +5839,6 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             lock.lock();
         }
         const auto* exempt = Refreshing::Get();
-        // Still pending for the adjacency rule of writeBack until each one is stored.
         const auto take = [&](StorageTexture* texture) {
             if (flush.size() == flush.capacity()) flush.reserve(std::max<std::size_t>(8, 2 * flush.capacity()));
             Grow(pending.flushing, pending.flushing.size() + 1);
