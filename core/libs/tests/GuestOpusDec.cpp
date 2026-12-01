@@ -266,6 +266,13 @@ int main() {
     Require(sceOpusMultistreamDecGetAjmContext(fakeState.data(), nullptr) == 0);
     Require(untouchedValue == 0x5a5a5a5a);
     Require(sceOpusMultistreamDecInitialize(nullptr) == static_cast<int>(0x8174000d));
+    std::uint32_t multistreamContext = 0x5a5a5a5a;
+    RequireThrows([&] { sceOpusMultistreamDecInitialize(&multistreamContext); });
+    Require(multistreamContext == 0x5a5a5a5a);
+    std::uint32_t afterMultistream = 0;
+    Require(sceOpusDecInitialize(&multistreamContext) == 0 && multistreamContext != 0x5a5a5a5a);
+    Require(sceOpusDecInitialize(&afterMultistream) == 0 && afterMultistream != multistreamContext);
+    Require(sceOpusDecTerminate(&multistreamContext) == 0 && sceOpusDecTerminate(&afterMultistream) == 0);
 
     constexpr int sizeArgument = static_cast<int>(0x81740003);
     constexpr int secondArgument = static_cast<int>(0x81740016);

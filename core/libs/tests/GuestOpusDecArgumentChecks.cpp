@@ -73,13 +73,5 @@ int main() {
     for (const std::uint32_t coupled : {0u, 13u}) Require(multiDefault(p, 48000, 1, 0, coupled, 0) == Base + 0x16, "MultistreamCreate: argument 5");
     Require(multiDefault(p, 48000, 2, 0, 2, 3) == Base + 0x17, "MultistreamCreate: argument 6 above argument 5");
     Require(multiDefault(p, 48000, 2, 0, 8, 5) == Base + 3, "MultistreamCreate: arguments 5 and 6 above 12");
-
-
-    Require(sceOpusMultistreamDecInitialize(nullptr) == Base + 0xd, "MultistreamInitialize: null context");
-    std::uint32_t first = 0;
-    std::uint32_t second = 0;
-    Require(sceOpusMultistreamDecInitialize(&first) == 0 && first != 0, "MultistreamInitialize: writes a context");
-    Require(sceOpusMultistreamDecInitialize(&second) == 0 && second != 0 && second != first, "MultistreamInitialize: distinct contexts");
-    Require(sceOpusDecTerminate(&first) == 0 && sceOpusDecTerminate(&second) == 0, "MultistreamInitialize: contexts terminate");
     return 0;
 }
