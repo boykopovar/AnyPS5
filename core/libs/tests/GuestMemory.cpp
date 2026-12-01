@@ -41,6 +41,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/statvfs.h>
+#include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #include <time.h>
 #include <unistd.h>
 #elif defined(__APPLE__)
@@ -3717,6 +3718,10 @@ static void CheckFlexibleMemoryFallbacks() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(direct), page) == 0);
     Require(sceKernelReleaseDirectMemory(physical, page) == 0);
 
+    if (HostMapping::QueryFd() < 0) {
+        std::puts("flexible memory descriptor starvation: not run, PROCMAP_QUERY is unavailable and the /proc/self/maps fallback needs a free descriptor");
+        return;
+    }
     rlimit previous{};
     Require(getrlimit(RLIMIT_NOFILE, &previous) == 0);
     const int lowest = open("/dev/null", O_RDONLY | O_CLOEXEC);
