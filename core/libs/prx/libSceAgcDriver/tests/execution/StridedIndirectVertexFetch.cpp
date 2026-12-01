@@ -120,9 +120,17 @@ void Draw(const std::shared_ptr<AgcDriver::VulkanDevice>& device, std::uint32_t*
         AgcDriver::DriverDetail::DrawProgram program{};
         program.firstUserSgpr = 8;
         program.userData = userData;
-        AgcDriver::DriverDetail::Driver::ClassifyIndirectDraw(vertexResult, state, program, device, draw, false);
+        const auto route = AgcDriver::DriverDetail::Driver::ClassifyIndirectDraw(vertexResult, state, program, device, draw, false);
+        Require(route == AgcDriver::Graphics::IndirectDrawPath::VertexRange, what + ": unresolved vertex input was not classified for CPU resolution");
+        Require(device->Draw(state, draw, shaders) == AgcDriver::Graphics::DrawResult::NeedsIndividualRecords, what + ": draw preparation accepted the unresolved vertex input");
+        const auto resolved = AgcDriver::Pm4::ReadDrawArguments(*draw.indirect, 0);
+        draw.indirect.reset();
+        draw.indexCount = resolved.count;
+        draw.instanceCount = resolved.instances;
+        draw.firstVertex = resolved.firstVertexOrIndex;
+        draw.firstInstance = resolved.firstInstance;
     }
-    device->Draw(state, draw, shaders);
+    Require(device->Draw(state, draw, shaders) == AgcDriver::Graphics::DrawResult::Handled, what + ": resolved draw was not handled");
     device->WaitIdle();
     for (std::size_t i = firstVertex * 4u; i < (firstVertex + Vertices) * 4u; ++i) {
         Require(Output[i] == std::bit_cast<std::uint32_t>(Elements[i]), what + ": shader fetched the wrong stored vertex component");

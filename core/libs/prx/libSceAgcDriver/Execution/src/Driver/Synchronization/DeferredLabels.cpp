@@ -5,6 +5,7 @@
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "ThreadOwned.hpp"
+#include <algorithm>
 #include <cstdlib>
 
 namespace AgcDriver::DriverDetail {
@@ -44,7 +45,7 @@ bool NeedsRecordedLabels(std::uint32_t header) {
     if (header == FlipPacketHeader) return true;
     switch ((header >> 8u) & 0xffu) {
         case 0x10: case 0x11: case 0x12: case 0x13: case 0x26: case 0x28: case 0x2a: case 0x2f:
-        case 0x42: case 0x46: case 0x58: case 0x68: case 0x69: case 0x76: case 0x78: case 0x79: case 0x7a: case 0x81:
+        case 0x42: case 0x46: case 0x58: case 0x68: case 0x69: case 0x76: case 0x78: case 0x79: case 0x7a: case 0x81: case 0x8e:
             return false;
         default: return true;
     }
@@ -71,6 +72,14 @@ std::chrono::microseconds Driver::labelFlushDeadline() {
     return value;
 }
 
+std::chrono::microseconds Driver::labelFlushBusyDeadline() {
+    static const std::chrono::microseconds value = [] {
+        const char* text = std::getenv("APS5_LABEL_FLUSH_BUSY_US");
+        return std::max(labelFlushDeadline(), std::chrono::microseconds(text ? std::atoi(text) : 1000));
+    }();
+    return value;
+}
+
 bool Driver::labelFlushDue() {
     if (QueuedLabelTable() && !deferredLabels().labels.empty()) Get().recordQueuedLabelsByTry(GuestMemory::GpuLockThreadTag(), pollLabelRecords);
     const auto since = Graphics::Recorder::PendingLabelSince();
@@ -90,7 +99,7 @@ bool Driver::reapEachPacket() {
 std::uint64_t Driver::batchCap() {
     static const std::uint64_t value = [] {
         const char* text = std::getenv("APS5_BATCH_CAP");
-        return text ? std::strtoull(text, nullptr, 10) : 512ull;
+        return text ? std::strtoull(text, nullptr, 10) : 128ull;
     }();
     return value;
 }

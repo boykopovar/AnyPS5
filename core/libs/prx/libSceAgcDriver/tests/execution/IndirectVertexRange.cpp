@@ -35,9 +35,9 @@ int main() {
                         draw.instanceCount = 1;
                         draw.indirect = AgcDriver::Pm4::DrawParameters::IndirectDraw{0x10000u, 0x24u, 16u, 16u, 1u, false, 0u, 0x280u, 0x280u, 0x280u, false, 0u};
                         const auto route = AgcDriver::DriverDetail::Driver::ClassifyIndirectDraw(result, state, program, device, draw, false);
-                        const bool resolve = stride != 0 && ((select == 2u && records != 0) || (select == 3u && records >= 16));
+                        const bool resolve = stride != 0 && ((select == 1u && records == 0) || (select == 2u && records != 0) || (select == 3u && records >= 16));
                         if (resolve) {
-                            if (!route || *route != AgcDriver::Graphics::IndirectDrawPath::VertexFetchRange) throw std::runtime_error("an unbounded strided vertex fetch stayed on the GPU route");
+                            if (!route || *route != AgcDriver::Graphics::IndirectDrawPath::VertexRange) throw std::runtime_error("a strided vertex fetch requiring a resolved index did not take the CPU route");
                         } else if (route) {
                             throw std::runtime_error("unexpected route " + std::to_string(static_cast<unsigned>(*route)) + " for stride " + std::to_string(stride) + " select " + std::to_string(select) + " records " + std::to_string(records));
                         }
