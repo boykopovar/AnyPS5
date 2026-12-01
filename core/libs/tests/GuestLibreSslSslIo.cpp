@@ -90,6 +90,8 @@ constexpr int GuestLingerOption = 0x80;
 constexpr int GuestSendBuffer = 0x1001;
 constexpr int GuestReceiveBuffer = 0x1002;
 constexpr int WaitRounds = 5000;
+using Clock = std::chrono::steady_clock;
+constexpr auto WaitTimeout = std::chrono::seconds(8);
 constexpr std::size_t RecordLimit = 16384;
 constexpr int CtrlMode = 33;
 constexpr int CtrlSetMaxSendFragment = 52;
@@ -103,6 +105,12 @@ std::set<void*> live;
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
     std::fprintf(stderr, "LibreSSL SSL I/O check failed at line %u\n", location.line());
+    std::abort();
+}
+
+void Require(bool condition, const char* message, std::source_location location = std::source_location::current()) {
+    if (condition) return;
+    std::fprintf(stderr, "LibreSSL SSL I/O check failed at line %u: %s\n", location.line(), message);
     std::abort();
 }
 
@@ -208,13 +216,24 @@ void Settle() { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
 
 template <typename TCall>
 EngineResult Retry(TCall call) {
-    for (int round = 0; round < WaitRounds; ++round) {
+    const auto deadline = Clock::now() + WaitTimeout;
+    for (int round = 0; round < WaitRounds && Clock::now() < deadline; ++round) {
         const EngineResult result = call();
         if (result != EngineResult::WantRead && result != EngineResult::WantWrite) return result;
         Settle();
     }
-    Require(false);
+    Require(false, "TLS engine retry timed out");
     return EngineResult::Ssl;
+}
+
+template <typename TStep>
+void RetryUntil(TStep step, const char* message, std::source_location location = std::source_location::current()) {
+    const auto deadline = Clock::now() + WaitTimeout;
+    for (int round = 0; round < WaitRounds && Clock::now() < deadline; ++round) {
+        if (step()) return;
+        Settle();
+    }
+    Require(false, message, location);
 }
 
 EngineResult Handshake(Tls& tls) {
@@ -255,9 +274,11 @@ struct Listener {
     int fd = -1;
     std::uint16_t port = 0;
 
-    Listener() {
+    explicit Listener(int receiveBuffer = 0) {
         fd = socket_nid_postfix(2, 1, 6);
         Require(fd >= 0);
+        if (receiveBuffer > 0)
+            Require(setsockopt_nid_postfix(fd, GuestSocketLevel, GuestReceiveBuffer, &receiveBuffer, sizeof(receiveBuffer)) == 0);
         const auto any = Loopback(0);
         Require(bind_nid_postfix(fd, any.data(), static_cast<std::uint32_t>(any.size())) == 0);
         Require(listen_nid_postfix(fd, 4) == 0);
@@ -271,9 +292,11 @@ struct Listener {
     ~Listener() { close_nid_postfix(fd); }
 };
 
-int ConnectTo(std::uint16_t port) {
+int ConnectTo(std::uint16_t port, int sendBuffer = 0) {
     const int fd = socket_nid_postfix(2, 1, 6);
     Require(fd >= 0);
+    if (sendBuffer > 0)
+        Require(setsockopt_nid_postfix(fd, GuestSocketLevel, GuestSendBuffer, &sendBuffer, sizeof(sendBuffer)) == 0);
     const auto address = Loopback(port);
     Require(connect_nid_postfix(fd, address.data(), static_cast<std::uint32_t>(address.size())) == 0);
     return fd;
@@ -292,7 +315,6 @@ void ResetOnClose(int fd) {
     Require(setsockopt_nid_postfix(fd, GuestSocketLevel, GuestLingerOption, &linger, sizeof(linger)) == 0);
 }
 
-using Clock = std::chrono::steady_clock;
 using FakeSocketSupport::FakeDescriptor;
 using FakeSocketSupport::GuestReceiveTimeout;
 using FakeSocketSupport::GuestSendTimeout;
@@ -313,8 +335,9 @@ struct Gate {
     void Open() { open = true; }
 
     void Wait() const {
-        for (int round = 0; round < WaitRounds && !open; ++round) Settle();
-        Require(open);
+        const auto deadline = Clock::now() + WaitTimeout;
+        for (int round = 0; round < WaitRounds && !open && Clock::now() < deadline; ++round) Settle();
+        Require(open, "gate wait timed out");
     }
 };
 
@@ -324,12 +347,12 @@ struct Scenario {
     bool handshake = true;
     std::function<void(Tls&, int)> server = [](Tls&, int) {};
     int serverReceiveBuffer = 0;
+    int clientSendBuffer = 0;
 };
 
 void Serve(const Scenario& scenario, const std::function<void(int)>& client) {
-    Listener listener;
-    if (scenario.serverReceiveBuffer)
-        Require(setsockopt_nid_postfix(listener.fd, GuestSocketLevel, GuestReceiveBuffer, &scenario.serverReceiveBuffer, sizeof(int)) == 0);
+    Listener listener(scenario.serverReceiveBuffer);
+    std::atomic<bool> serverDone{false};
     std::thread serving([&] {
         try {
             const int fd = accept_nid_postfix(listener.fd, nullptr, nullptr);
@@ -346,14 +369,16 @@ void Serve(const Scenario& scenario, const std::function<void(int)>& client) {
                 scenario.server(tls, fd);
             }
             close_nid_postfix(fd);
+            serverDone = true;
         } catch (const std::exception& error) {
             std::fprintf(stderr, "LibreSSL SSL I/O server thread: %s\n", error.what());
             std::abort();
         }
     });
-    const int fd = ConnectTo(listener.port);
+    const int fd = ConnectTo(listener.port, scenario.clientSendBuffer);
     client(fd);
     close_nid_postfix(fd);
+    RetryUntil([&] { return serverDone.load(); }, "server thread timed out");
     serving.join();
 }
 
@@ -1252,12 +1277,74 @@ void TestSetFdFollowsTheNewSocket() {
     });
 }
 
+void ShutdownSsl(LibreSslSsl* ssl, std::source_location location = std::source_location::current()) {
+    RetryUntil([&] {
+        const int result = SSL_shutdown_nid_postfix(ssl);
+        if (result == 1) return true;
+        if (result == 0) return false;
+        Require(result == -1, "SSL_shutdown returned unexpected status", location);
+        const int error = SSL_get_error_nid_postfix(ssl, result);
+        Require(error == SslErrorWantRead || error == SslErrorWantWrite, "SSL_shutdown failed", location);
+        return false;
+    }, "SSL_shutdown timed out", location);
+}
+
+struct SslBioClient {
+    static constexpr int SetSsl = 109;
+    static constexpr int DoStateMachine = 101;
+    LibreSslCtx* context = nullptr;
+    LibreSslSsl* ssl = nullptr;
+    LibreSsl::Bio* sslBio = nullptr;
+
+    explicit SslBioClient(int descriptor) {
+        context = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+        Require(context != nullptr);
+        ssl = SSL_new_nid_postfix(context);
+        Require(ssl != nullptr && SSL_set_fd_nid_postfix(ssl, descriptor) == 1);
+        char name[sizeof(Host)];
+        std::memcpy(name, Host, sizeof(Host));
+        Require(SSL_ctrl_nid_postfix(ssl, CtrlSetTlsExtHostName, 0, name) == 1);
+        std::memset(name, 0, sizeof(name));
+        SSL_set_connect_state_nid_postfix(ssl);
+        sslBio = BIO_new_nid_postfix(BIO_f_ssl_nid_postfix());
+        Require(sslBio != nullptr);
+        Require(BIO_ctrl_nid_postfix(sslBio, SetSsl, 1, ssl) == 1 && sslBio->next == ssl->rbio && sslBio->shutdown == 1);
+    }
+
+    SslBioClient(const SslBioClient&) = delete;
+    SslBioClient& operator=(const SslBioClient&) = delete;
+
+    void CompleteHandshake(bool requireWantRead = false) const {
+        RetryUntil([&] {
+            const int result = static_cast<int>(BIO_ctrl_nid_postfix(sslBio, DoStateMachine, 0, nullptr));
+            if (result == 1) return true;
+            Require(result == -1, "BIO_f_ssl handshake returned unexpected status");
+            if (requireWantRead)
+                Require(sslBio->flags == (BioFlagRead | BioFlagShouldRetry), "BIO_f_ssl handshake did not request read retry");
+            else
+                Require(sslBio->flags == (BioFlagRead | BioFlagShouldRetry) || sslBio->flags == (BioFlagWrite | BioFlagShouldRetry),
+                    "BIO_f_ssl handshake did not set retry flags");
+            return false;
+        }, "BIO_f_ssl handshake timed out");
+        Require(sslBio->flags == 0 && sslBio->retryReason == 0);
+    }
+
+    void Release(bool shutdownFirst) {
+        LibreSsl::Bio* socketBio = static_cast<LibreSsl::Bio*>(ssl->rbio);
+        if (shutdownFirst) ShutdownSsl(ssl);
+        Require(BIO_free_nid_postfix(sslBio) == 1);
+        Require(socketBio->references == 1 && BIO_free_nid_postfix(socketBio) == 1);
+        SSL_CTX_free_nid_postfix(context);
+        sslBio = nullptr;
+        ssl = nullptr;
+        context = nullptr;
+    }
+};
+
 void TestSslBioLoopback() {
-    constexpr int SetSsl = 109;
     constexpr int Pending = 10;
     constexpr int Flush = 11;
     constexpr int WritePending = 13;
-    constexpr int DoStateMachine = 101;
     constexpr int WantRead = BioFlagRead | BioFlagShouldRetry;
     Gate handshakeGate;
     Gate gate;
@@ -1275,74 +1362,55 @@ void TestSslBioLoopback() {
     };
     Serve(scenario, [&](int fd) {
         MakeNonBlocking(fd);
-        LibreSslCtx* context = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
-        Require(context != nullptr);
-        LibreSslSsl* ssl = SSL_new_nid_postfix(context);
-        Require(ssl != nullptr && SSL_set_fd_nid_postfix(ssl, fd) == 1);
-        char name[sizeof(Host)];
-        std::memcpy(name, Host, sizeof(Host));
-        Require(SSL_ctrl_nid_postfix(ssl, CtrlSetTlsExtHostName, 0, name) == 1);
-        std::memset(name, 0, sizeof(name));
-        SSL_set_connect_state_nid_postfix(ssl);
-        LibreSsl::Bio* sslBio = BIO_new_nid_postfix(BIO_f_ssl_nid_postfix());
-        Require(sslBio != nullptr);
-        Require(BIO_ctrl_nid_postfix(sslBio, SetSsl, 1, ssl) == 1 && sslBio->next == ssl->rbio && sslBio->shutdown == 1);
+        SslBioClient client(fd);
 
-        Require(BIO_ctrl_nid_postfix(sslBio, DoStateMachine, 0, nullptr) == -1);
-        Require(sslBio->flags == WantRead && sslBio->retryReason == 0);
+        Require(BIO_ctrl_nid_postfix(client.sslBio, SslBioClient::DoStateMachine, 0, nullptr) == -1);
+        Require(client.sslBio->flags == WantRead && client.sslBio->retryReason == 0);
         handshakeGate.Open();
-        int result = -1;
-        for (int round = 0; round < WaitRounds && result == -1; ++round) {
-            Settle();
-            result = static_cast<int>(BIO_ctrl_nid_postfix(sslBio, DoStateMachine, 0, nullptr));
-            if (result == -1) Require(sslBio->flags == WantRead);
-        }
-        Require(result == 1 && sslBio->flags == 0 && sslBio->retryReason == 0);
-        Require(BIO_ctrl_nid_postfix(sslBio, DoStateMachine, 0, nullptr) == 1 && sslBio->flags == 0);
+        client.CompleteHandshake(true);
+        Require(BIO_ctrl_nid_postfix(client.sslBio, SslBioClient::DoStateMachine, 0, nullptr) == 1 && client.sslBio->flags == 0);
 
-        Require(BIO_write_nid_postfix(sslBio, "hello", 5) == 5);
+        Require(BIO_write_nid_postfix(client.sslBio, "hello", 5) == 5);
         char reply[16]{};
         int count = -1;
-        for (int round = 0; round < WaitRounds && count < 0; ++round) {
-            count = BIO_f_ssl_nid_postfix()->read(sslBio, reply, 2);
-            if (count < 0) {
-                Require(sslBio->flags == WantRead && sslBio->retryReason == 0);
-                Settle();
-            }
-        }
+        RetryUntil([&] {
+            count = BIO_f_ssl_nid_postfix()->read(client.sslBio, reply, 2);
+            if (count >= 0) return true;
+            Require(client.sslBio->flags == WantRead && client.sslBio->retryReason == 0);
+            return false;
+        }, "BIO_f_ssl read timed out");
         Require(count == 2 && std::memcmp(reply, "wo", 2) == 0);
-        Require(sslBio->flags == 0 && sslBio->retryReason == 0);
-        Require(BIO_ctrl_nid_postfix(sslBio, Pending, 0, nullptr) == 4);
+        Require(client.sslBio->flags == 0 && client.sslBio->retryReason == 0);
+        Require(BIO_ctrl_nid_postfix(client.sslBio, Pending, 0, nullptr) == 4);
         std::memset(reply, 0, sizeof(reply));
-        Require(BIO_f_ssl_nid_postfix()->read(sslBio, reply, static_cast<int>(sizeof(reply))) == 4);
+        Require(BIO_f_ssl_nid_postfix()->read(client.sslBio, reply, static_cast<int>(sizeof(reply))) == 4);
         Require(std::memcmp(reply, "rld!", 4) == 0);
-        Require(sslBio->flags == 0 && sslBio->retryReason == 0);
-        Require(BIO_f_ssl_nid_postfix()->read(sslBio, reply, static_cast<int>(sizeof(reply))) == -1);
-        Require(sslBio->flags == WantRead && sslBio->retryReason == 0);
-        Require(BIO_ctrl_nid_postfix(sslBio, Pending, 0, nullptr) == 0);
-        Require(BIO_ctrl_nid_postfix(sslBio, WritePending, 0, nullptr) == 0);
-        Require(BIO_ctrl_nid_postfix(sslBio, Flush, 0, nullptr) == 1 && sslBio->flags == WantRead);
-        LibreSsl::Bio* socketBio = static_cast<LibreSsl::Bio*>(ssl->rbio);
+        Require(client.sslBio->flags == 0 && client.sslBio->retryReason == 0);
+        Require(BIO_f_ssl_nid_postfix()->read(client.sslBio, reply, static_cast<int>(sizeof(reply))) == -1);
+        Require(client.sslBio->flags == WantRead && client.sslBio->retryReason == 0);
+        Require(BIO_ctrl_nid_postfix(client.sslBio, Pending, 0, nullptr) == 0);
+        Require(BIO_ctrl_nid_postfix(client.sslBio, WritePending, 0, nullptr) == 0);
+        Require(BIO_ctrl_nid_postfix(client.sslBio, Flush, 0, nullptr) == 1 && client.sslBio->flags == WantRead);
+        LibreSsl::Bio* socketBio = static_cast<LibreSsl::Bio*>(client.ssl->rbio);
         Require(BIO_ctrl_nid_postfix(socketBio, 8, 0, nullptr) == 0 && BIO_ctrl_nid_postfix(socketBio, 9, 1, nullptr) == 1);
         Require(BIO_ctrl_nid_postfix(socketBio, 8, 0, nullptr) == 1 && BIO_ctrl_nid_postfix(socketBio, 9, 0, nullptr) == 1);
         Require(BIO_ctrl_nid_postfix(socketBio, 8, 0, nullptr) == 0);
         Require(BIO_ctrl_nid_postfix(socketBio, 12, 0, nullptr) == 1 && BIO_ctrl_nid_postfix(socketBio, WritePending, 0, nullptr) == 0);
-        Require(BIO_free_nid_postfix(sslBio) == 1);
-        Require(socketBio->references == 1 && BIO_free_nid_postfix(socketBio) == 1);
-        SSL_CTX_free_nid_postfix(context);
+        client.Release(false);
         gate.Open();
     });
 }
 
 void TestSslBioWantWrite() {
-    constexpr int SetSsl = 109;
-    constexpr int DoStateMachine = 101;
     constexpr int WantWrite = BioFlagWrite | BioFlagShouldRetry;
+    constexpr std::size_t MaxFillBytes = 8 * 1024 * 1024;
     const auto chunk = Pattern(65536, 17);
     Gate gate;
     std::atomic<std::uint64_t> received{0};
     std::size_t sentTotal = 0;
     Scenario scenario;
+    scenario.serverReceiveBuffer = 4096;
+    scenario.clientSendBuffer = 4096;
     scenario.server = [&](Tls& tls, int) {
         gate.Wait();
         DrainUntilClose(tls, received);
@@ -1351,54 +1419,34 @@ void TestSslBioWantWrite() {
     };
     Serve(scenario, [&](int fd) {
         MakeNonBlocking(fd);
-        LibreSslCtx* context = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
-        Require(context != nullptr);
-        LibreSslSsl* ssl = SSL_new_nid_postfix(context);
-        Require(ssl != nullptr && SSL_set_fd_nid_postfix(ssl, fd) == 1);
-        char name[sizeof(Host)];
-        std::memcpy(name, Host, sizeof(Host));
-        Require(SSL_ctrl_nid_postfix(ssl, CtrlSetTlsExtHostName, 0, name) == 1);
-        std::memset(name, 0, sizeof(name));
-        SSL_set_connect_state_nid_postfix(ssl);
-        LibreSsl::Bio* sslBio = BIO_new_nid_postfix(BIO_f_ssl_nid_postfix());
-        Require(sslBio != nullptr && BIO_ctrl_nid_postfix(sslBio, SetSsl, 1, ssl) == 1);
+        SslBioClient client(fd);
+        client.CompleteHandshake();
 
-        int handshake = -1;
-        for (int round = 0; round < WaitRounds && handshake != 1; ++round) {
-            handshake = static_cast<int>(BIO_ctrl_nid_postfix(sslBio, DoStateMachine, 0, nullptr));
-            if (handshake != 1) Settle();
-        }
-        Require(handshake == 1);
-
+        const auto fillDeadline = Clock::now() + WaitTimeout;
         int written = 0;
-        for (int round = 0; round < 4096; ++round) {
-            written = BIO_write_nid_postfix(sslBio, chunk.data(), static_cast<int>(chunk.size()));
+        while (sentTotal < MaxFillBytes && Clock::now() < fillDeadline) {
+            written = BIO_write_nid_postfix(client.sslBio, chunk.data(), static_cast<int>(chunk.size()));
             if (written > 0) {
-                Require(written == static_cast<int>(chunk.size()) && sslBio->flags == 0 && sslBio->retryReason == 0);
+                Require(written == static_cast<int>(chunk.size()) && client.sslBio->flags == 0 && client.sslBio->retryReason == 0);
                 sentTotal += chunk.size();
                 continue;
             }
-            Require(written == -1 && sslBio->flags == WantWrite && sslBio->retryReason == 0);
+            Require(written == -1 && client.sslBio->flags == WantWrite && client.sslBio->retryReason == 0);
             break;
         }
-        Require(written == -1);
+        Require(written == -1, "BIO_write did not hit WantWrite within the byte and time budget");
         gate.Open();
         int retried = -1;
-        for (int round = 0; round < WaitRounds && retried < 0; ++round) {
-            retried = BIO_write_nid_postfix(sslBio, chunk.data(), static_cast<int>(chunk.size()));
-            if (retried < 0) {
-                Require(sslBio->flags == WantWrite && sslBio->retryReason == 0);
-                Settle();
-            }
-        }
-        Require(retried == static_cast<int>(chunk.size()) && sslBio->flags == 0 && sslBio->retryReason == 0);
+        RetryUntil([&] {
+            retried = BIO_write_nid_postfix(client.sslBio, chunk.data(), static_cast<int>(chunk.size()));
+            if (retried >= 0) return true;
+            Require(client.sslBio->flags == WantWrite && client.sslBio->retryReason == 0);
+            return false;
+        }, "BIO_write retry after WantWrite timed out");
+        Require(retried == static_cast<int>(chunk.size()) && client.sslBio->flags == 0 && client.sslBio->retryReason == 0);
         sentTotal += chunk.size();
 
-        LibreSsl::Bio* socketBio = static_cast<LibreSsl::Bio*>(ssl->rbio);
-        for (int round = 0; round < WaitRounds && SSL_shutdown_nid_postfix(ssl) != 1; ++round) Settle();
-        Require(BIO_free_nid_postfix(sslBio) == 1);
-        Require(socketBio->references == 1 && BIO_free_nid_postfix(socketBio) == 1);
-        SSL_CTX_free_nid_postfix(context);
+        client.Release(true);
     });
     Require(received == sentTotal);
 }
@@ -1410,8 +1458,6 @@ int RetryBioPutsFromDifferentFrame(LibreSsl::Bio* sslBio, const char* text) {
 }
 
 void TestSslBioPutsWantWriteRetry() {
-    constexpr int SetSsl = 109;
-    constexpr int DoStateMachine = 101;
     constexpr int WantWrite = BioFlagWrite | BioFlagShouldRetry;
     const std::string message(256, 'p');
     Scenario scenario;
@@ -1419,58 +1465,41 @@ void TestSslBioPutsWantWriteRetry() {
         std::vector<std::uint8_t> received(message.size());
         ReadExact(tls, received.data(), received.size());
         Require(std::memcmp(received.data(), message.data(), message.size()) == 0);
+        std::uint8_t byte = 0;
+        std::size_t transferred = 0;
+        Require(Retry([&] { return tls.Read(&byte, 1, transferred, false); }) == EngineResult::ZeroReturn);
         bool complete = false;
         Require(Retry([&] { return tls.Shutdown(complete); }) == EngineResult::Done);
+        Require(complete);
     };
     Serve(scenario, [&](int fd) {
         MakeNonBlocking(fd);
         const auto fake = InstallFake(fd);
-        LibreSslCtx* context = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
-        Require(context != nullptr);
-        LibreSslSsl* ssl = SSL_new_nid_postfix(context);
-        Require(ssl != nullptr && SSL_set_fd_nid_postfix(ssl, FakeDescriptor) == 1);
-        char name[sizeof(Host)];
-        std::memcpy(name, Host, sizeof(Host));
-        Require(SSL_ctrl_nid_postfix(ssl, CtrlSetTlsExtHostName, 0, name) == 1);
-        std::memset(name, 0, sizeof(name));
-        SSL_set_connect_state_nid_postfix(ssl);
-        LibreSsl::Bio* sslBio = BIO_new_nid_postfix(BIO_f_ssl_nid_postfix());
-        Require(sslBio != nullptr && BIO_ctrl_nid_postfix(sslBio, SetSsl, 1, ssl) == 1);
-
-        int handshake = -1;
-        for (int round = 0; round < WaitRounds && handshake != 1; ++round) {
-            handshake = static_cast<int>(BIO_ctrl_nid_postfix(sslBio, DoStateMachine, 0, nullptr));
-            if (handshake != 1) Settle();
-        }
-        Require(handshake == 1);
-        Require(BIO_puts_nid_postfix(sslBio, "") == 0 && sslBio->flags == 0 && sslBio->retryReason == 0);
+        SslBioClient client(FakeDescriptor);
+        client.CompleteHandshake();
+        Require(BIO_puts_nid_postfix(client.sslBio, "") == 0 && client.sslBio->flags == 0 && client.sslBio->retryReason == 0);
 
         fake->failNext = FakeSocketSupport::HostWouldBlockCode;
-        Require(BIO_puts_nid_postfix(sslBio, message.c_str()) == -1);
-        Require(sslBio->flags == WantWrite && sslBio->retryReason == 0);
+        Require(BIO_puts_nid_postfix(client.sslBio, message.c_str()) == -1);
+        Require(client.sslBio->flags == WantWrite && client.sslBio->retryReason == 0);
         Require(*__error_nid_postfix() == WouldBlockCode());
         Require(ERR_peek_error_nid_postfix() == 0);
 
         std::vector<std::string> blockers;
         for (int i = 0; i < 16; ++i) blockers.emplace_back(message.size(), 'x');
         int retried = -1;
-        for (int round = 0; round < WaitRounds && retried < 0; ++round) {
-            retried = RetryBioPutsFromDifferentFrame(sslBio, message.c_str());
-            if (retried < 0) {
-                Require(sslBio->flags == WantWrite && sslBio->retryReason == 0);
-                Require(ERR_peek_error_nid_postfix() == 0);
-                Settle();
-            }
-        }
-        Require(retried == static_cast<int>(message.size()) && sslBio->flags == 0 && sslBio->retryReason == 0);
+        RetryUntil([&] {
+            retried = RetryBioPutsFromDifferentFrame(client.sslBio, message.c_str());
+            if (retried >= 0) return true;
+            Require(client.sslBio->flags == WantWrite && client.sslBio->retryReason == 0);
+            Require(ERR_peek_error_nid_postfix() == 0);
+            return false;
+        }, "BIO_puts retry after WantWrite timed out");
+        Require(retried == static_cast<int>(message.size()) && client.sslBio->flags == 0 && client.sslBio->retryReason == 0);
         Require(ERR_peek_error_nid_postfix() == 0);
-        Require(sslBio->bytesWritten == 2 * message.size());
+        Require(client.sslBio->bytesWritten == 2 * message.size());
 
-        LibreSsl::Bio* socketBio = static_cast<LibreSsl::Bio*>(ssl->rbio);
-        for (int round = 0; round < WaitRounds && SSL_shutdown_nid_postfix(ssl) != 1; ++round) Settle();
-        Require(BIO_free_nid_postfix(sslBio) == 1);
-        Require(socketBio->references == 1 && BIO_free_nid_postfix(socketBio) == 1);
-        SSL_CTX_free_nid_postfix(context);
+        client.Release(true);
         RemoveFake();
     });
 }
