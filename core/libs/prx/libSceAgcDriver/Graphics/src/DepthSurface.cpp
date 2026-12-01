@@ -1116,7 +1116,12 @@ public:
                 if (recorder->PendingStoreOverlaps(range.address, range.bytes)) {
                     Require(index == 1u, "external GPU writes over native multisample depth are not implemented");
                     RecorderFor(context)->SyncThrough(range.address, range.bytes);
-                    if (clearedHtilePlane(range)) RecordClearValue(VK_IMAGE_ASPECT_DEPTH_BIT, target.clearDepth, 0u);
+                    const auto htileLease = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
+                    Require(GuestMemory::Accessible(reinterpret_cast<const void*>(range.address), range.bytes), "native multisample depth HTILE was unmapped under a pending GPU store");
+                    if (clearedHtilePlane(range)) {
+                        RecordClearValue(VK_IMAGE_ASPECT_DEPTH_BIT, target.clearDepth, 0u);
+                        expanded = false;
+                    }
                     else if (!expandedHtilePlane(range)) sampling.refusal = "external GPU writes over native multisample depth are not implemented";
                     Require(sampling.refusal.empty(), sampling.refusal);
                     sampling.initial[index].generation = GuestMemory::CollectWritesUncached(range.address, range.bytes);
