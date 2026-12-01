@@ -5811,9 +5811,10 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         const bool blocked = WaitForFlushing(address, bytes, except, &storedWaiting);
         {
             std::lock_guard lock(Pending().mutex);
-            stored = storedWaiting || flushingOthers.storedSince() || stored;
+            storedWaiting = storedWaiting || flushingOthers.storedSince();
         }
-        waited = waited || blocked || stored;
+        stored = storedWaiting || stored;
+        waited = waited || blocked || storedWaiting;
     }
 }
 
@@ -5855,6 +5856,7 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
     // The images stay alive across the scan: their last owner may be a batch's kept list, which
     // another thread releases outside the GPU mutex once the batch completed.
     std::vector<std::shared_ptr<StorageTexture>> flush;
+    std::vector<std::shared_ptr<StorageTexture>> keptAcrossWait;
     std::vector<StorageTexture*> selected;
     std::vector<std::uint64_t> ownNotes;
     std::vector<char> landed;
@@ -5910,6 +5912,7 @@ bool StorageTexture::flushPendingOnce(std::uint64_t address, std::size_t bytes, 
             lock.unlock();
             selected.clear();
             for (const auto& texture : flush) firstScan.images.emplace_back(texture.get(), texture);
+            keptAcrossWait = std::move(flush);
             flush.clear();
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
             drawnHold = std::unique_lock(GuestMemory::GpuMutex());

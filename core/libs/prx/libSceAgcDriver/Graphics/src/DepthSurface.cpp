@@ -1878,7 +1878,6 @@ public:
             }
             context.detiler->BeginBatch();
         }
-        unitGeneration.assign(unitGeneration.size(), baseline);
         depthSurfaceSeeds.fetch_add(1, std::memory_order_relaxed);
         if (uniform) {
             const VkClearDepthStencilValue value{*uniform, 0u};
@@ -1889,6 +1888,7 @@ public:
             if (const auto hook = depthPublicationHook.load(std::memory_order_acquire)) hook(DepthPublicationStage::SeedRecorded);
             if (batch) batch->SubmitAndWait();
             else Recorder::CountBarriers(Recorder::CommandClass::Copy, 2);
+            stampCurrent(baseline);
             return;
         }
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -1904,6 +1904,22 @@ public:
         if (const auto hook = depthPublicationHook.load(std::memory_order_acquire)) hook(DepthPublicationStage::SeedRecorded);
         if (batch) batch->SubmitAndWait();
         else Recorder::CountBarriers(Recorder::CommandClass::Copy, 3);
+        stampCurrent(baseline);
+    }
+
+    void stampCurrent(std::uint64_t generation) {
+        const auto stamp = [&] {
+            unitGeneration.assign(unitGeneration.size(), generation);
+            *resyncOwed = false;
+        };
+        auto* recorder = RecorderFor(context);
+        if (recorder == nullptr) {
+            stamp();
+            return;
+        }
+        recorder->ChangeUndoneOnDiscard(stamp, [owed = std::weak_ptr<bool>(resyncOwed)] {
+            if (const auto flag = owed.lock()) *flag = true;
+        });
     }
 
     std::shared_ptr<StorageTexture> Mirror(const GuestTextureResource& resource) {
@@ -2059,9 +2075,31 @@ public:
                 }
             }
             if (const auto hook = depthPublicationHook.load(std::memory_order_acquire)) hook(DepthPublicationStage::UnitsCollected);
+            const auto scanned = generation;
             generation = GuestMemory::TrackerGeneration();
             for (const auto& range : tracked) {
                 if (unitGeneration[range.unit] != 0u && GuestMemory::WrittenSince(range.address, range.length, unitGeneration[range.unit])) mark(range.unit);
+            }
+            if (generation == scanned) return changed;
+            for (std::size_t unit = 0; unit < unitGeneration.size(); ++unit) {
+                if (unitGeneration[unit] == 0u || (!changed.empty() && changed[unit])) continue;
+                const auto offset = unit * unitBytes;
+                const auto address = resource.baseAddress + offset;
+                const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, bytes - offset));
+                if (GuestMemory::Watched(address, length)) {
+                    if (GuestMemory::WrittenSince(address, length, scanned)) mark(unit);
+                    continue;
+                }
+                constexpr std::uint64_t pageBytes = 4096u;
+                for (std::size_t page = 0; page < length;) {
+                    const auto pageAddress = address + page;
+                    const auto pageLength = static_cast<std::size_t>(std::min<std::uint64_t>(length - page, pageBytes - pageAddress % pageBytes));
+                    if (GuestMemory::WrittenSince(pageAddress, pageLength, scanned)) {
+                        mark(unit);
+                        break;
+                    }
+                    page += pageLength;
+                }
             }
             return changed;
         }
@@ -2103,7 +2141,8 @@ public:
     void SyncFromMemory(const GuestTextureResource& resource, bool storing = false) {
         StorePendingImages(resource);
         std::uint64_t generation = 0;
-        const auto changed = WrittenUnits(resource, generation);
+        auto changed = WrittenUnits(resource, generation);
+        if (*resyncOwed) changed.assign(unitGeneration.size(), true);
         // The registry generation moves on every mapping mutation, so an unchanged value means every recorded backing is still current. Read it before the lookups: a mutation racing them leaves the stored value old and the next sync refreshes again.
         if (const auto registryGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix(); registryGeneration != backingGeneration) {
             for (std::size_t unit = 0; unit < unitBacking.size(); ++unit) unitBacking[unit] = RegisteredBacking(target.address + unit * unitBytes);
@@ -2112,6 +2151,7 @@ public:
         const bool clearing = (pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
         if ((clearing && !storing) || !anyUnit(changed)) {
             unitGeneration.assign(unitGeneration.size(), generation);
+            *resyncOwed = false;
             return;
         }
         StorageTexture::NoteRefreshWork();
@@ -2147,7 +2187,7 @@ public:
             ClearStale();
             copyPlane(mirrorPlane, mirror, false, false, true);
         }
-        unitGeneration.assign(unitGeneration.size(), generation);
+        stampCurrent(generation);
         written = ++depthWrites;
     }
 
@@ -2217,6 +2257,7 @@ public:
     std::vector<std::uint64_t> unitBacking;
     std::uint64_t backingGeneration = 0;
     std::vector<std::uint64_t> unitGeneration;
+    const std::shared_ptr<bool> resyncOwed = std::make_shared<bool>(false);
     struct TrackedRange {
         std::size_t unit;
         std::uint64_t address;
@@ -2468,7 +2509,9 @@ private:
         info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         const auto source = std::make_shared<OwnedImage>(context, VK_NULL_HANDLE, VK_NULL_HANDLE);
         kept.push_back(source);
-        Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &source->image), "vkCreateImage native depth samples");
+        VkImage created = VK_NULL_HANDLE;
+        Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &created), "vkCreateImage native depth samples");
+        source->image = created;
         source->Allocate(context, info, "vkAllocateMemory native depth samples");
         Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, source->image, source->allocation.Memory(), source->allocation.Offset()), "vkBindImageMemory native depth samples");
         const auto storage = std::make_shared<Texture>(context, source->image, TextureDetiler::ImageElementFormat(4u), VK_IMAGE_ASPECT_COLOR_BIT, VkComponentMapping{}, VK_IMAGE_VIEW_TYPE_2D_ARRAY, 0u, source, VK_IMAGE_USAGE_STORAGE_BIT);
@@ -3184,7 +3227,7 @@ std::map<std::tuple<VkDevice, std::uint64_t, std::uint32_t, std::uint32_t, std::
 }
 
 bool sameSurface(const DepthTarget& a, const DepthTarget& b) {
-    return a.address == b.address && a.stencilAddress == b.stencilAddress && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && a.samples == b.samples && (a.samples == 1u || (a.htileAddress == b.htileAddress && a.htileStencil == b.htileStencil && a.depthSwizzle == b.depthSwizzle && a.pipeBankXor == b.pipeBankXor && a.firstSlice == b.firstSlice && a.lastSlice == b.lastSlice && a.iterate256 == b.iterate256 && a.htilePipeAligned == b.htilePipeAligned && a.htileVrsEncoding == b.htileVrsEncoding && a.htileDepthOnly == b.htileDepthOnly));
+    return a.address == b.address && a.stencilAddress == b.stencilAddress && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && a.samples == b.samples && a.depthSwizzle == b.depthSwizzle && a.pipeBankXor == b.pipeBankXor && (a.samples == 1u || (a.htileAddress == b.htileAddress && a.htileStencil == b.htileStencil && a.firstSlice == b.firstSlice && a.lastSlice == b.lastSlice && a.iterate256 == b.iterate256 && a.htilePipeAligned == b.htilePipeAligned && a.htileVrsEncoding == b.htileVrsEncoding && a.htileDepthOnly == b.htileDepthOnly));
 }
 
 bool sameLayoutWithin(const DepthTarget& owner, const DepthTarget& target) {
