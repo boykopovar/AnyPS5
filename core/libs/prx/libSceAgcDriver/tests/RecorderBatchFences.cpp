@@ -673,8 +673,8 @@ void FailedWait(Mode mode, VkResult result, VkResult idle = VK_SUCCESS) {
         mock.idleResult = VK_SUCCESS;
         recorder->Sync();
         Expect(mode, recorder->Idle(), what + ": a sync after it left batches in flight");
-        const unsigned first = lost ? 0 : 1;
-        Expect(mode, completions[0] == first && completions[1] == 1, what + ": the batches' completions ran " + Count(completions[0]) + " and " + Count(completions[1]) + " times, not " + Count(first) + " and 1");
+        const unsigned ran = deviceLost ? 0 : 1;
+        Expect(mode, completions[0] == ran && completions[1] == ran, what + ": the batches' completions ran " + Count(completions[0]) + " and " + Count(completions[1]) + " times, not " + Count(ran) + " each");
         std::size_t missing = 0;
         const auto recorded = recorder->CompletedBatches(0, 2, missing).size();
         Expect(mode, recorded == (deviceLost ? 0u : 2u), what + ": " + Count(recorded) + " batches were recorded as completed");
