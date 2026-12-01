@@ -232,41 +232,44 @@ int main() {
     Require(dataStorage[2] == 0x12345678u);
     AgcDriver::Pm4::Validate({dataStorage.data(), 3}, 0);
 
-    std::array<std::uint32_t, 16> markerWords{};
+    std::array<std::uint32_t, 32> markerWords{};
     CommandBuffer markerBuffer{markerWords.data(), markerWords.data() + markerWords.size(), markerWords.data(), markerWords.data() + markerWords.size(), nullptr, nullptr, 0};
 
     auto* setFrame = sceAgcDcbSetMarker(&markerBuffer, "frame", 0xff0000u);
     Require(setFrame == markerWords.data());
-    Require(markerBuffer.cursor_up == markerWords.data() + 5);
-    Require(setFrame[0] == Agc::Command::Header(0x10u, 3u, 0x0bu << 2u));
-    Require(std::memcmp(setFrame + 1, "frame\0\0\0", 8) == 0);
-    Require(setFrame[3] == Agc::Command::Header(0x10u, 2u, 0x0cu << 2u));
-    Require(setFrame[4] == 0u);
-    AgcDriver::Pm4::Validate({setFrame, 3}, 0);
-    AgcDriver::Pm4::Validate({setFrame + 3, 2}, 0);
+    Require(markerBuffer.cursor_up == markerWords.data() + 9);
+    Require(setFrame[0] == Agc::Command::Header(0x79u, 4u, 4u));
+    Require(setFrame[1] == 0x342u);
+    Require(setFrame[2] == 0xc00103e0u);
+    Require(setFrame[3] == 0x6d617266u);
+    Require(setFrame[4] == Agc::Command::Header(0x37u, 5u, 4u));
+    Require(setFrame[5] == 0x06010000u && setFrame[6] == 0x0000c343u && setFrame[7] == 0u && setFrame[8] == 0x65u);
+    AgcDriver::Pm4::Validate({setFrame, 4}, 0);
 
     auto* setSpan = sceAgcDcbSetMarkerSpan(&markerBuffer, "framebuffer", 5u, 0x00ff00u);
-    Require(setSpan == markerWords.data() + 5);
-    Require(markerBuffer.cursor_up == markerWords.data() + 10);
-    Require(setSpan[0] == Agc::Command::Header(0x10u, 3u, 0x0bu << 2u));
-    Require(std::memcmp(setSpan + 1, "frame\0\0\0", 8) == 0);
-    Require(setSpan[3] == Agc::Command::Header(0x10u, 2u, 0x0cu << 2u));
-    Require(setSpan[4] == 0u);
+    Require(setSpan == markerWords.data() + 9);
+    Require(markerBuffer.cursor_up == markerWords.data() + 18);
+    Require(setSpan[0] == Agc::Command::Header(0x79u, 4u, 4u));
+    Require(setSpan[1] == 0x342u);
+    Require(setSpan[2] == 0xc0017c00u);
+    Require(setSpan[3] == 0x6d617266u);
+    Require(setSpan[4] == Agc::Command::Header(0x37u, 5u, 4u));
+    Require(setSpan[5] == 0x06010000u && setSpan[6] == 0x0000c343u && setSpan[7] == 0u && setSpan[8] == 0x65u);
 
     auto* setEmpty = sceAgcDcbSetMarkerSpan(&markerBuffer, nullptr, 0u, 0u);
-    Require(setEmpty == markerWords.data() + 10);
-    Require(markerBuffer.cursor_up == markerWords.data() + 14);
-    Require(setEmpty[0] == Agc::Command::Header(0x10u, 2u, 0x0bu << 2u));
-    Require(setEmpty[1] == 0u);
-    Require(setEmpty[2] == Agc::Command::Header(0x10u, 2u, 0x0cu << 2u));
-    Require(setEmpty[3] == 0u);
+    Require(setEmpty == markerWords.data() + 18);
+    Require(markerBuffer.cursor_up == markerWords.data() + 21);
+    Require(setEmpty[0] == Agc::Command::Header(0x79u, 3u, 4u));
+    Require(setEmpty[1] == 0x342u);
+    Require(setEmpty[2] == 0xc0000000u);
+    AgcDriver::Pm4::Validate({setEmpty, 3}, 0);
 
     markerWords.fill(0xA5A5A5A5u);
     markerBuffer.cursor_up = markerWords.data();
     const auto expectedMarkerWords = markerWords;
     auto* const savedMarkerCursor = markerBuffer.cursor_up;
 
-    markerBuffer.cursor_down = markerBuffer.cursor_up + 3;
+    markerBuffer.cursor_down = markerBuffer.cursor_up + 8;
     Reject([&] { sceAgcDcbSetMarker(&markerBuffer, "frame", 0u); });
     Require(markerBuffer.cursor_up == savedMarkerCursor);
     Require(markerWords == expectedMarkerWords);
