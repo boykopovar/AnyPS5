@@ -39,9 +39,11 @@ void Expect(Mode mode, bool condition, const std::string& what) {
 
 struct Entry {
     VkFence fence = VK_NULL_HANDLE;
+    VkCommandBuffer commands = VK_NULL_HANDLE;
     std::uint64_t signal = 0;
     bool held = false;
     bool done = false;
+    bool handled = false;
 };
 
 struct MockDevice {
@@ -67,6 +69,11 @@ struct MockDevice {
     VkResult waitResult = VK_SUCCESS;
     VkResult pollResult = VK_SUCCESS;
     VkResult idleResult = VK_SUCCESS;
+    bool lateHandlers = false;
+    std::map<VkQueryPool, VkCommandBuffer> poolWriters;
+    std::uint64_t poolsCreated = 0;
+    std::uint64_t poolsDestroyed = 0;
+    std::uint64_t poolsFreedEarly = 0;
 };
 
 MockDevice mock;
@@ -76,10 +83,21 @@ bool Owner() {
     return std::this_thread::get_id() == mock.owner;
 }
 
+void RunHandlers(Entry& entry) {
+    entry.handled = true;
+    if (entry.fence != VK_NULL_HANDLE) mock.signaled.at(entry.fence) = true;
+}
+
 void Finish(Entry& entry) {
     entry.done = true;
-    if (entry.fence != VK_NULL_HANDLE) mock.signaled.at(entry.fence) = true;
     if (entry.signal != 0) mock.timelineValue = std::max(mock.timelineValue, entry.signal);
+    if (!mock.lateHandlers) RunHandlers(entry);
+}
+
+bool WriterUnhandled(VkQueryPool pool) {
+    const auto writer = mock.poolWriters.find(pool);
+    if (writer == mock.poolWriters.end()) return false;
+    return std::any_of(mock.queue.begin(), mock.queue.end(), [&](const Entry& entry) { return entry.commands == writer->second && !entry.handled; });
 }
 
 void CompleteUntil(const std::function<bool(const Entry&)>& reached) {
@@ -142,6 +160,12 @@ VKAPI_ATTR VkResult VKAPI_CALL mockWaitForFences(VkDevice, std::uint32_t, const 
     if (mock.waitResult != VK_SUCCESS) return mock.waitResult;
     const auto fence = fences[0];
     if (!mock.signaled.at(fence)) CompleteUntil([&](const Entry& entry) { return entry.fence == fence; });
+    for (auto& entry : mock.queue) {
+        if (!entry.done) break;
+        if (entry.handled) continue;
+        RunHandlers(entry);
+        if (entry.fence == fence) break;
+    }
     return mock.signaled.at(fence) ? VK_SUCCESS : VK_TIMEOUT;
 }
 
@@ -202,6 +226,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t, const VkS
     if (mock.submitResult != VK_SUCCESS) return mock.submitResult;
     Entry entry;
     entry.fence = fence;
+    entry.commands = submissions[0].pCommandBuffers[0];
     entry.held = submissions[0].waitSemaphoreCount != 0;
     if (submissions[0].signalSemaphoreCount != 0) {
         const auto* timeline = static_cast<const VkTimelineSemaphoreSubmitInfoKHR*>(submissions[0].pNext);
@@ -222,7 +247,34 @@ VKAPI_ATTR void VKAPI_CALL mockCmdUpdateBuffer(VkCommandBuffer, VkBuffer, VkDevi
 VKAPI_ATTR void VKAPI_CALL mockCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, std::uint32_t, const VkMemoryBarrier*, std::uint32_t, const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdBeginQuery(VkCommandBuffer, VkQueryPool, std::uint32_t, VkQueryControlFlags) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdEndQuery(VkCommandBuffer, VkQueryPool, std::uint32_t) {}
-VKAPI_ATTR void VKAPI_CALL mockCmdResetQueryPool(VkCommandBuffer, VkQueryPool, std::uint32_t, std::uint32_t) {}
+
+VKAPI_ATTR void VKAPI_CALL mockCmdResetQueryPool(VkCommandBuffer, VkQueryPool pool, std::uint32_t, std::uint32_t) {
+    std::lock_guard lock(mockLock);
+    if (WriterUnhandled(pool)) ++mock.poolsFreedEarly;
+}
+
+VKAPI_ATTR void VKAPI_CALL mockCmdWriteTimestamp(VkCommandBuffer commands, VkPipelineStageFlagBits, VkQueryPool pool, std::uint32_t) {
+    std::lock_guard lock(mockLock);
+    mock.poolWriters[pool] = commands;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mockCreateQueryPool(VkDevice, const VkQueryPoolCreateInfo*, const VkAllocationCallbacks*, VkQueryPool* pool) {
+    std::lock_guard lock(mockLock);
+    *pool = reinterpret_cast<VkQueryPool>(mock.next++);
+    ++mock.poolsCreated;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL mockDestroyQueryPool(VkDevice, VkQueryPool pool, const VkAllocationCallbacks*) {
+    std::lock_guard lock(mockLock);
+    if (WriterUnhandled(pool)) ++mock.poolsFreedEarly;
+    ++mock.poolsDestroyed;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mockGetQueryPoolResults(VkDevice, VkQueryPool, std::uint32_t, std::uint32_t, std::size_t, void*, VkDeviceSize, VkQueryResultFlags) {
+    return VK_NOT_READY;
+}
+
 VKAPI_ATTR void VKAPI_CALL mockCmdCopyQueryPoolResults(VkCommandBuffer, VkQueryPool, std::uint32_t, std::uint32_t, VkBuffer, VkDeviceSize, VkDeviceSize, VkQueryResultFlags) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdBindPipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, std::uint32_t, std::uint32_t, const void*) {}
@@ -250,6 +302,10 @@ PFN_vkVoidFunction VKAPI_CALL mockProc(VkDevice, const char* name) {
         {"vkCmdBeginQuery", reinterpret_cast<PFN_vkVoidFunction>(mockCmdBeginQuery)},
         {"vkCmdEndQuery", reinterpret_cast<PFN_vkVoidFunction>(mockCmdEndQuery)},
         {"vkCmdResetQueryPool", reinterpret_cast<PFN_vkVoidFunction>(mockCmdResetQueryPool)},
+        {"vkCmdWriteTimestamp", reinterpret_cast<PFN_vkVoidFunction>(mockCmdWriteTimestamp)},
+        {"vkCreateQueryPool", reinterpret_cast<PFN_vkVoidFunction>(mockCreateQueryPool)},
+        {"vkDestroyQueryPool", reinterpret_cast<PFN_vkVoidFunction>(mockDestroyQueryPool)},
+        {"vkGetQueryPoolResults", reinterpret_cast<PFN_vkVoidFunction>(mockGetQueryPoolResults)},
         {"vkCmdCopyQueryPoolResults", reinterpret_cast<PFN_vkVoidFunction>(mockCmdCopyQueryPoolResults)},
         {"vkCmdBindPipeline", reinterpret_cast<PFN_vkVoidFunction>(mockCmdBindPipeline)},
         {"vkCmdPushConstants", reinterpret_cast<PFN_vkVoidFunction>(mockCmdPushConstants)},
@@ -607,6 +663,29 @@ void WalksAgree() {
     }
 }
 
+void TimestampPoolsOutliveLateHandlers() {
+    const auto mode = Mode::Fenceless;
+    Begin(mode);
+    mock.lateHandlers = true;
+    Recorder::RequestBatchStamps();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        CompleteAll();
+        recorder->Reap();
+        Expect(mode, !Settled(*recorder, 0), "a batch with timestamps retired when the timeline reached it, before the completion handlers that finish its queries ran");
+        Batch(*recorder, 1);
+        CompleteAll();
+        recorder->Sync();
+        Expect(mode, recorder->Idle() && Settled(*recorder, 0) && Settled(*recorder, 1), "the sync did not retire the batches with timestamps");
+    }
+    Expect(mode, mock.poolsCreated != 0, "the batches with timestamps made no query pool");
+    Expect(mode, mock.poolsFreedEarly == 0, Count(mock.poolsFreedEarly) + " timestamp pools were reset or destroyed before the completion handlers of the batch that wrote them ran");
+    Expect(mode, mock.poolsDestroyed == mock.poolsCreated, "a timestamp pool outlived the recorder");
+    ExpectNoLeaks(mode);
+}
+
 }
 
 int main() {
@@ -625,6 +704,7 @@ int main() {
         }
         TimelineCreationFails();
         WalksAgree();
+        TimestampPoolsOutliveLateHandlers();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
