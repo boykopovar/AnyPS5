@@ -1,4 +1,5 @@
 #include <codegen/IAmd64OnlyConverter.hpp>
+#include <codegen/IInstructionScanner.hpp>
 #include <codegen/CodegenTypes.hpp>
 #include <codegen/CodegenException.hpp>
 #include <codegen/x86/Amd64OnlySubstitutionTable.hpp>
@@ -350,7 +351,8 @@ public:
 
     [[nodiscard]] ConvertResult Convert(
         std::vector<std::uint8_t> fileBytes,
-        const std::vector<Domain::ProgramHeader>& segments
+        const std::vector<Domain::ProgramHeader>& segments,
+        const std::vector<Domain::CodeRange>& dataRanges
     ) const override;
 
 private:
@@ -368,6 +370,7 @@ private:
         std::vector<std::uint8_t>& fileBytes,
         const Domain::ProgramHeader& ph,
         const std::vector<Domain::ProgramHeader>& segments,
+        const std::vector<Domain::CodeRange>& dataRanges,
         ConvertResult& result,
         std::uint64_t completed,
         std::uint64_t total
@@ -379,6 +382,7 @@ private:
         const Domain::ProgramHeader& ph,
         const std::vector<std::uint8_t>& fileBytes,
         const std::vector<Domain::ProgramHeader>& segments,
+        const std::vector<Domain::CodeRange>& data,
         const std::vector<ByteWindow>& windows
     );
 };
@@ -389,6 +393,7 @@ SegmentAnalysis Amd64OnlyConverter::_analyzeTrampolineSegment(
     const Domain::ProgramHeader& ph,
     const std::vector<std::uint8_t>& fileBytes,
     const std::vector<Domain::ProgramHeader>& segments,
+    const std::vector<Domain::CodeRange>& data,
     const std::vector<ByteWindow>& windows
 ) {
     SegmentAnalysis analysis;
@@ -407,8 +412,23 @@ SegmentAnalysis Amd64OnlyConverter::_analyzeTrampolineSegment(
     std::size_t winIdx = 0;
     bool mayBeEntered = true;
 
+    const auto overlapsData = [&](const std::size_t offset, const std::size_t length) {
+        if (data.empty()) return false;
+        const auto range = std::upper_bound(
+            data.begin(),
+            data.end(),
+            static_cast<std::uint64_t>(offset),
+            [](const std::uint64_t offVal, const Domain::CodeRange& item) { return offVal < item.End; }
+        );
+        return range != data.end() && range->Begin < offset + length;
+    };
+
     for (std::size_t off = 0; off < decodedLimit;) {
         const auto info = decoder.DecodeInstruction(seg.data() + off, seg.size() - off);
+        if (overlapsData(off, info.Length)) {
+            off += info.Length;
+            continue;
+        }
         setStart(off);
 
         if (collectWindows) {
@@ -521,6 +541,8 @@ SegmentAnalysis Amd64OnlyConverter::_analyzeTrampolineSegment(
     }
     analysis.BranchTargets.insert(analysis.BranchTargets.end(), leaTargets.begin(), leaTargets.end());
 
+    for (const auto& range : data)
+        analysis.BranchTargets.push_back(ph.MappedAddress + range.Begin);
     std::sort(analysis.BranchTargets.begin(), analysis.BranchTargets.end());
     analysis.BranchTargets.erase(std::unique(analysis.BranchTargets.begin(), analysis.BranchTargets.end()), analysis.BranchTargets.end());
     if (collectWindows)
@@ -532,6 +554,7 @@ void Amd64OnlyConverter::_convertSegment(
     std::vector<std::uint8_t>& fileBytes,
     const Domain::ProgramHeader& ph,
     const std::vector<Domain::ProgramHeader>& segments,
+    const std::vector<Domain::CodeRange>& dataRanges,
     ConvertResult& result,
     std::uint64_t completed,
     std::uint64_t total
@@ -542,27 +565,55 @@ void Amd64OnlyConverter::_convertSegment(
     const auto segSize = static_cast<std::size_t>(ph.FileSize);
     const std::span<std::uint8_t> seg(fileBytes.data() + segOffset, segSize);
 
+    std::vector<Domain::CodeRange> data;
+    for (const auto& range : dataRanges)
+        if (range.End > ph.MappedAddress && range.Begin < ph.MappedAddress + segSize)
+            data.push_back({range.Begin > ph.MappedAddress ? range.Begin - ph.MappedAddress : 0, std::min<std::uint64_t>(range.End - ph.MappedAddress, segSize)});
+    data = MergeCodeRanges(std::move(data));
+
+    std::vector<std::uint8_t> masked;
+    std::span<const std::uint8_t> scanSeg = seg;
+    if (!data.empty()) {
+        masked.assign(seg.begin(), seg.end());
+        for (const auto& range : data)
+            std::fill(masked.begin() + static_cast<std::ptrdiff_t>(range.Begin), masked.begin() + static_cast<std::ptrdiff_t>(range.End), std::uint8_t{0x90});
+        scanSeg = masked;
+    }
+    const auto overlapsData = [&](const std::size_t offset, const std::size_t length) {
+        if (data.empty()) return false;
+        const auto range = std::upper_bound(
+            data.begin(),
+            data.end(),
+            static_cast<std::uint64_t>(offset),
+            [](const std::uint64_t offVal, const Domain::CodeRange& item) { return offVal < item.End; }
+        );
+        return range != data.end() && range->Begin < offset + length;
+    };
+
     const X64InstructionDecoder decoder;
     std::vector<Pending> pending;
     std::size_t decodedLimit = 0;
     std::size_t lastReport = 0;
     if (progress) progress(completed, total);
     while (decodedLimit < segSize) {
-        const std::uint8_t* cursor = seg.data() + decodedLimit;
+        const std::uint8_t* scanCursor = scanSeg.data() + decodedLimit;
         const std::size_t available = segSize - decodedLimit;
         std::size_t length = 0;
         try {
-            length = decoder.Decode(cursor, available);
+            length = decoder.Decode(scanCursor, available);
         } catch (const CodegenException& e) {
-            if (std::all_of(cursor, cursor + available, [](const std::uint8_t b) { return b == 0; }))
+            if (std::all_of(scanCursor, scanCursor + available, [](const std::uint8_t b) { return b == 0; }))
                 break;
             throw CodegenException(std::string("Cannot decode instruction: ") + e.what(), ph.Offset + decodedLimit);
         }
         const auto next = decodedLimit + length;
-        const std::span<const std::uint8_t> following(seg.data() + next, next < segSize ? std::min<std::size_t>(segSize - next, kFlagScanBytes) : 0);
-        auto substitution = _atFileOffset(ph.Offset + decodedLimit, [&] { return _matcher->Match(cursor, length, {}, following); });
-        if (substitution.has_value())
-            pending.push_back({kNoMatchIndex, InstructionMatch{decodedLimit, length}, std::move(*substitution)});
+        if (!overlapsData(decodedLimit, length)) {
+            const std::uint8_t* cursor = seg.data() + decodedLimit;
+            const std::span<const std::uint8_t> following(seg.data() + next, next < segSize ? std::min<std::size_t>(segSize - next, kFlagScanBytes) : 0);
+            auto substitution = _atFileOffset(ph.Offset + decodedLimit, [&] { return _matcher->Match(cursor, length, {}, following); });
+            if (substitution.has_value())
+                pending.push_back({kNoMatchIndex, InstructionMatch{decodedLimit, length}, std::move(*substitution)});
+        }
         decodedLimit = next;
         if (progress && decodedLimit - lastReport >= 65536) {
             progress(completed + std::uint64_t{2} * decodedLimit, total);
@@ -578,7 +629,6 @@ void Amd64OnlyConverter::_convertSegment(
     const bool needsBranchTargets = std::any_of(pending.begin(), pending.end(), [](const Pending& item) {
         return item.Substitution.Lowering == Amd64OnlyLowering::Trampoline;
     });
-
     std::vector<ByteWindow> windows;
     if (needsBranchTargets) {
         for (const auto& item : pending) {
@@ -595,7 +645,7 @@ void Amd64OnlyConverter::_convertSegment(
     }
 
     const auto analysis = needsBranchTargets
-        ? _analyzeTrampolineSegment(seg, decodedLimit, ph, fileBytes, segments, windows)
+        ? _analyzeTrampolineSegment(scanSeg, decodedLimit, ph, fileBytes, segments, data, windows)
         : SegmentAnalysis{};
     const auto& branchTargets = analysis.BranchTargets;
     const auto& matches = analysis.LocalMatches;
@@ -733,7 +783,8 @@ void Amd64OnlyConverter::_convertSegment(
 
 ConvertResult Amd64OnlyConverter::Convert(
     std::vector<std::uint8_t> fileBytes,
-    const std::vector<Domain::ProgramHeader>& segments
+    const std::vector<Domain::ProgramHeader>& segments,
+    const std::vector<Domain::CodeRange>& dataRanges
 ) const {
     ConvertResult result{};
     std::uint64_t total = 0;
@@ -746,7 +797,7 @@ ConvertResult Amd64OnlyConverter::Convert(
     std::uint64_t completed = 0;
     for (const auto& ph : segments) {
         if (ph.Type != kLoadSegment || (ph.Flags & kExecutableSegment) == 0) continue;
-        _convertSegment(fileBytes, ph, segments, result, completed, total);
+        _convertSegment(fileBytes, ph, segments, dataRanges, result, completed, total);
         completed += 3 * ph.FileSize;
     }
     if (progress) progress(total, total);
