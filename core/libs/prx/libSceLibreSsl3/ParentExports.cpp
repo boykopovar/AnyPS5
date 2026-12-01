@@ -114,9 +114,6 @@ APS5_EXPORT("6LrAQY0Ka4c", libreSsl3Forward_EVP_DigestUpdate_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("libreSsl3Forward_CMAC_Final_nid_no_patch") "jmp *__imp_CMAC_Final_nid_postfix(%rip)\n");
 APS5_EXPORT("6MM7ng9P+18", libreSsl3Forward_CMAC_Final_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("libreSsl3Forward_EVP_DigestVerifyFinal_nid_no_patch") "jmp *__imp_EVP_DigestVerifyFinal_nid_postfix(%rip)\n");
-APS5_EXPORT("6QfhFhAfeIo", libreSsl3Forward_EVP_DigestVerifyFinal_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("libreSsl3Forward_ECDSA_sign_nid_no_patch") "jmp *__imp_ECDSA_sign_nid_postfix(%rip)\n");
 APS5_EXPORT("6qGhMiG+4-0", libreSsl3Forward_ECDSA_sign_nid_no_patch);
 
@@ -552,9 +549,6 @@ APS5_EXPORT("XpAJ1Ckg-q4", libreSsl3Forward_CMAC_Update_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("libreSsl3Forward_OCSP_resp_count_nid_no_patch") "jmp *__imp_OCSP_resp_count_nid_postfix(%rip)\n");
 APS5_EXPORT("Y4NRPm9miAc", libreSsl3Forward_OCSP_resp_count_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("libreSsl3Forward_EVP_DigestVerifyInit_nid_no_patch") "jmp *__imp_EVP_DigestVerifyInit_nid_postfix(%rip)\n");
-APS5_EXPORT("Y5ChdsxEESU", libreSsl3Forward_EVP_DigestVerifyInit_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("libreSsl3Forward_ASN1_STRING_data_nid_no_patch") "jmp *__imp_ASN1_STRING_data_nid_postfix(%rip)\n");
 APS5_EXPORT("YcJlolMfV0k", libreSsl3Forward_ASN1_STRING_data_nid_no_patch);
 
@@ -947,9 +941,6 @@ APS5_EXPORT("ptYKwIWRtmg", libreSsl3Forward_SSL_get_wbio_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("libreSsl3Forward_X509_STORE_new_nid_no_patch") "jmp *__imp_X509_STORE_new_nid_postfix(%rip)\n");
 APS5_EXPORT("q6-H-qFeRJk", libreSsl3Forward_X509_STORE_new_nid_no_patch);
-
-__asm__(APS5_ASM_FUNCTION("libreSsl3Forward_EVP_PKEY_get1_EC_KEY_nid_no_patch") "jmp *__imp_EVP_PKEY_get1_EC_KEY_nid_postfix(%rip)\n");
-APS5_EXPORT("qB+V9Qvf9qg", libreSsl3Forward_EVP_PKEY_get1_EC_KEY_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("libreSsl3Forward_EC_KEY_free_nid_no_patch") "jmp *__imp_EC_KEY_free_nid_postfix(%rip)\n");
 APS5_EXPORT("qBVx0vmleoc", libreSsl3Forward_EC_KEY_free_nid_no_patch);
