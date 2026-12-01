@@ -159,8 +159,12 @@ void CheckLocaleGetters() {
 void CheckCppBundleSize() {
     using Getter = std::int32_t (APS5_VABI*)(const void*);
     static_assert(std::is_same_v<decltype(&_ZNK6icu_6814ResourceBundle7getSizeEv_nid_postfix), Getter>);
-    static_assert(sizeof(UResourceBundle) == 200);
-    static_assert(offsetof(UResourceBundle, fSize) == 196);
+    struct alignas(8) GuestBundle {
+        std::array<std::byte, 196> prefix;
+        std::int32_t size;
+    };
+    static_assert(sizeof(GuestBundle) == 200);
+    static_assert(offsetof(GuestBundle, size) == 196);
     struct Object {
         std::uintptr_t vtable;
         const UResourceBundle* resource;
@@ -170,21 +174,25 @@ void CheckCppBundleSize() {
     const Getter getSize = _ZNK6icu_6814ResourceBundle7getSizeEv_nid_postfix;
     UResourceBundle resource{};
     NativeInit(&resource);
-    Object object{1, &resource, 1};
+    GuestBundle guestResource{};
+    guestResource.prefix.fill(std::byte{0x5a});
+    const auto* guest = reinterpret_cast<const UResourceBundle*>(&guestResource);
+    Object object{1, guest, 1};
     for (const auto size : {INT32_MIN, -1, 0, 1, 2, 73, 4096, INT32_MAX}) {
+        guestResource.size = size;
         resource.fSize = size;
         resource.fIndex = INT32_MAX;
         resource.fRes = 0x80000001;
-        const auto before = resource;
+        const auto before = guestResource;
         errno = 73;
         Require(getSize(&object) == NativeSize(&resource));
         Require(errno == 73);
-        Require(resource.fSize == before.fSize && resource.fIndex == before.fIndex && resource.fRes == before.fRes);
-        Require(object.vtable == 1 && object.resource == &resource && object.locale == 1);
+        Require(guestResource.prefix == before.prefix && guestResource.size == before.size);
+        Require(object.vtable == 1 && object.resource == guest && object.locale == 1);
     }
     object.resource = nullptr;
     Require(getSize(&object) == NativeSize(nullptr));
-    const auto* field = &resource;
+    const auto* field = guest;
     const auto partialObject = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(&field) - 8);
     Require(getSize(partialObject) == NativeSize(&resource));
     const std::int32_t isolatedSize = 57;
