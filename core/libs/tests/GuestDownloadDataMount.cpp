@@ -1,4 +1,6 @@
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
+#include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libc/include/General.hpp"
 #include <cstdint>
 #include <cstdlib>
@@ -27,12 +29,21 @@ int main(int argc, char** argv) {
     if (mode == "blocked") {
         Require(std::filesystem::is_regular_file("download0") && std::filesystem::is_regular_file("data"));
         Require(std::strcmp(GetAppTitleId_nid_postfix().value, "PPSA00000") == 0);
+        std::filesystem::remove_all("devlog");
         return 0;
     }
     Require(std::filesystem::is_directory("download0") == (mode == "declared" || mode == "sfo-child"));
     const bool data = std::filesystem::is_directory("data");
     std::filesystem::remove_all("data");
     Require(data == (mode != "missing" && mode != "sfo"));
+    const bool devlog = std::filesystem::is_directory("devlog/app");
+    if (devlog) {
+        const int log = sceKernelOpen("/devlog/app/debug.log", SCE_KERNEL_O_RDWR | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC, 0666);
+        Require(log >= 0 && sceKernelClose(log) == 0);
+        Require(std::filesystem::is_regular_file("devlog/app/debug.log"));
+    }
+    std::filesystem::remove_all("devlog");
+    Require(devlog == data);
     if (mode == "missing") return 0;
     if (mode == "sfo") {
         std::filesystem::create_directories("app0/sce_sys");

@@ -146,6 +146,20 @@ const bool g_dataMounted = [] {
     }
 }();
 
+const bool g_devlogMounted = [] {
+    const StartupErrnoGuard restoreErrno{};
+    try {
+        std::error_code error;
+        const auto run = std::filesystem::current_path(error);
+        if (error) return false;
+        const auto metadata = run / "app0" / "sce_sys";
+        if (!fileExists(metadata / "param.json") && !fileExists(metadata / "param.sfo")) return false;
+        return mountDirectory(run / "devlog" / "app");
+    } catch (const std::exception&) {
+        return false;
+    }
+}();
+
 void ensureIconLoaded() {
     std::lock_guard lock(g_metadataMutex);
     if (g_iconAttempted) return;
