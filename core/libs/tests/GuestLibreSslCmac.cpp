@@ -431,12 +431,17 @@ void GuestPointerProbes() {
     const auto* unreadable = reinterpret_cast<const void*>(0x10);
     RequireThrows([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 16); });
     RequireThrows([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 1); });
+    RequireThrows([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 48); });
     Require(CMAC_Update_nid_postfix(context.get(), "a", 1) == 1, "context still usable after a rejected update");
+    RequireThrows([&] { CMAC_Update_nid_postfix(context.get(), unreadable, 16); });
 
     unsigned char tag[16];
     std::fill(std::begin(tag), std::end(tag), 0xa5);
+    std::size_t reported = 0;
     RequireThrows([&] { CMAC_Final_nid_postfix(context.get(), tag, reinterpret_cast<std::size_t*>(0x10)); });
     RequireThrows([&] { CMAC_Final_nid_postfix(context.get(), reinterpret_cast<unsigned char*>(0x10), nullptr); });
+    RequireThrows([&] { CMAC_Final_nid_postfix(context.get(), reinterpret_cast<unsigned char*>(0x10), &reported); });
+    Require(reported == 16, "the length is published before an unwritable tag is rejected");
     Require(std::all_of(std::begin(tag), std::end(tag), [](auto value) { return value == 0xa5; }), "rejected final leaves the tag alone");
 }
 
