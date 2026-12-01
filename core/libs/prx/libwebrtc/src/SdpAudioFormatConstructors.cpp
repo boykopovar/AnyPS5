@@ -43,6 +43,7 @@
 /* https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/api/audio_codecs/audio_format.cc */
 
 #include "prx/libwebrtc/src/SdpFormatStorage.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -55,6 +56,15 @@
 namespace {
 
 using namespace WebRtcSdpStorage;
+
+void RequireHostWritable(void* address, std::size_t bytes, const char* message) {
+    if (!address)
+        throw std::invalid_argument(message);
+    ErrnoGuard errnoGuard;
+    const GuestArena::HostWrite guard(address, bytes);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(address, bytes))
+        throw std::invalid_argument(message);
+}
 
 bool Overlaps(const void* first, std::size_t firstBytes, const void* second, std::size_t secondBytes) {
     const auto begin = reinterpret_cast<std::uintptr_t>(first);
@@ -103,7 +113,7 @@ extern "C" {
 void APS5_VABI _ZN6webrtc14SdpAudioFormatC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEim_nid_postfix(
     WebRtcSdpAudioFormat* format, WebRtcStringView name, std::int32_t clockrateHz, std::uint64_t numChannels) {
     constexpr const char* message = "SdpAudioFormat constructor requires a writable format and a readable name";
-    RequireWritable(format, sizeof(*format), message);
+    RequireHostWritable(format, sizeof(*format), message);
     StringGuard nameGuard;
     CopyView(name, nameGuard.value, message);
     nameGuard.active = true;
@@ -113,7 +123,7 @@ void APS5_VABI _ZN6webrtc14SdpAudioFormatC1ENSt8__sce_v217basic_string_viewIcNS1
 void APS5_VABI _ZN6webrtc14SdpAudioFormatC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEimRKNS1_3mapINS1_12basic_stringIcS4_NS1_9allocatorIcEEEESA_NS1_4lessISA_EENS8_INS1_4pairIKSA_SA_EEEEEE_nid_postfix(
     WebRtcSdpAudioFormat* format, WebRtcStringView name, std::int32_t clockrateHz, std::uint64_t numChannels, const WebRtcStringMap* parameters) {
     constexpr const char* message = "SdpAudioFormat constructor requires a writable format, a readable name and valid parameters";
-    RequireWritable(format, sizeof(*format), message);
+    RequireHostWritable(format, sizeof(*format), message);
     WebRtcStringMap snapshot{};
     CopyInChecked(&snapshot, parameters, sizeof(snapshot), message);
     if (Overlaps(format, sizeof(*format), parameters, sizeof(*parameters)))
@@ -129,12 +139,14 @@ void APS5_VABI _ZN6webrtc14SdpAudioFormatC1ENSt8__sce_v217basic_string_viewIcNS1
 void APS5_VABI _ZN6webrtc14SdpAudioFormatC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEimONS1_3mapINS1_12basic_stringIcS4_NS1_9allocatorIcEEEESA_NS1_4lessISA_EENS8_INS1_4pairIKSA_SA_EEEEEE_nid_postfix(
     WebRtcSdpAudioFormat* format, WebRtcStringView name, std::int32_t clockrateHz, std::uint64_t numChannels, WebRtcStringMap* parameters) {
     constexpr const char* message = "SdpAudioFormat constructor requires a writable format, a readable name and valid parameters";
-    RequireWritable(format, sizeof(*format), message);
-    RequireWritable(parameters, sizeof(*parameters), message);
+    RequireHostWritable(format, sizeof(*format), message);
+    RequireHostWritable(parameters, sizeof(*parameters), message);
     if (Overlaps(format, sizeof(*format), parameters, sizeof(*parameters)))
         throw std::invalid_argument(message);
     std::vector<WebRtcStringMapNode*> nodes;
     ValidateMapNodes(*parameters, message, nodes);
+    if (parameters->size != 0)
+        RequireHostWritable(&parameters->root->links.parent, sizeof(parameters->root->links.parent), message);
     StringGuard nameGuard;
     CopyView(name, nameGuard.value, message);
     nameGuard.active = true;

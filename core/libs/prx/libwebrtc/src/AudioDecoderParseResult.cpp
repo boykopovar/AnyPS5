@@ -44,6 +44,7 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -56,7 +57,11 @@ void RequireWritable(void* address, std::size_t bytes, const char* message) {
     if (!address)
         throw std::invalid_argument(message);
     const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(address, bytes);
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(address, bytes);
+        writable = guard.Open() && GuestWritable_nid_no_patch(address, bytes);
+    }
     errno = savedErrno;
     if (!writable)
         throw std::invalid_argument(message);

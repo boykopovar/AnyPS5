@@ -82,7 +82,7 @@ struct ReadOnlyPage {
     void* address = nullptr;
     std::size_t size = 0;
 
-    ReadOnlyPage() {
+    explicit ReadOnlyPage(const void* initial = nullptr, std::size_t bytes = 0) {
 #ifdef _WIN32
         SYSTEM_INFO info{};
         GetSystemInfo(&info);
@@ -90,6 +90,8 @@ struct ReadOnlyPage {
         address = VirtualAlloc(nullptr, 2 * size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         Require(address != nullptr);
         std::memset(address, 0, size);
+        if (initial)
+            std::memcpy(address, initial, bytes);
         DWORD oldProtect = 0;
         Require(VirtualProtect(address, size, PAGE_READONLY, &oldProtect) != 0);
         Require(VirtualProtect(static_cast<char*>(address) + size, size, PAGE_NOACCESS, &oldProtect) != 0);
@@ -97,6 +99,8 @@ struct ReadOnlyPage {
         size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
         address = mmap(nullptr, 2 * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         Require(address != MAP_FAILED);
+        if (initial)
+            std::memcpy(address, initial, bytes);
         Require(mprotect(address, size, PROT_READ) == 0);
         Require(mprotect(static_cast<char*>(address) + size, size, PROT_NONE) == 0);
 #endif
@@ -280,6 +284,7 @@ void TestMoveParameters() {
     auto* const root = source.root;
     auto* const begin = source.beginNode;
     const auto before = live;
+    const std::size_t allocationsBefore = allocationCounter;
 
     WebRtcSdpAudioFormat format;
     std::memset(&format, 0xcd, sizeof(format));
@@ -287,6 +292,7 @@ void TestMoveParameters() {
     ConstructMove(&format, View("opus"), 48000, 2, &source);
     Require(errno == 83);
     Require(live == before);
+    Require(allocationCounter == allocationsBefore);
     Require(format.parameters.root == root && format.parameters.beginNode == begin && format.parameters.size == 4);
     Require(root->links.parent == EndNode(format.parameters));
     Require(source.root == nullptr && source.size == 0 && source.beginNode == EndNode(source));
@@ -312,6 +318,32 @@ void TestFailures() {
     WebRtcStringMap source;
     InitEmptyMap(source);
     AttachSampleTree(source);
+
+    WebRtcStringMap repeated;
+    InitEmptyMap(repeated);
+    auto* const repeatedRoot = MakeNode("minptime", "10", true);
+    auto* const repeatedChild = MakeNode("cbr", "1", false);
+    repeatedRoot->links.parent = EndNode(repeated);
+    repeatedRoot->links.left = repeatedChild;
+    repeatedRoot->links.right = repeatedChild;
+    repeatedChild->links.parent = repeatedRoot;
+    repeated.root = repeatedRoot;
+    repeated.beginNode = repeatedChild;
+    repeated.size = 3;
+
+    WebRtcStringMap readOnlyRootMap;
+    InitEmptyMap(readOnlyRootMap);
+    WebRtcStringMapNode readOnlyRootValue{};
+    readOnlyRootValue.links.parent = EndNode(readOnlyRootMap);
+    readOnlyRootValue.links.isBlack = true;
+    InitGuestString(readOnlyRootValue.key, "ptime");
+    InitGuestString(readOnlyRootValue.value, "20");
+    ReadOnlyPage readOnlyRoot(&readOnlyRootValue, sizeof(readOnlyRootValue));
+    auto* const readOnlyRootNode = static_cast<WebRtcStringMapNode*>(readOnlyRoot.address);
+    readOnlyRootMap.root = readOnlyRootNode;
+    readOnlyRootMap.beginNode = readOnlyRootNode;
+    readOnlyRootMap.size = 1;
+
     const auto baseline = live;
     WebRtcSdpAudioFormat format;
     std::memset(&format, 0xcd, sizeof(format));
@@ -339,9 +371,23 @@ void TestFailures() {
     Require(ThrowsInvalid([&] { ConstructCopy(&format, name, 1, 1, &source); }));
     Require(ThrowsInvalid([&] { ConstructMove(&format, name, 1, 1, &source); }));
     source.size = 4;
+    Require(ThrowsInvalid([&] { ConstructCopy(&format, name, 1, 1, &repeated); }));
+    Require(ThrowsInvalid([&] { ConstructMove(&format, name, 1, 1, &repeated); }));
+    Require(repeated.root == repeatedRoot && repeated.size == 3 && repeatedRoot->links.parent == EndNode(repeated));
+    Require(ThrowsInvalid([&] { ConstructMove(&format, name, 1, 1, &readOnlyRootMap); }));
+    Require(readOnlyRootMap.root == readOnlyRootNode && readOnlyRootMap.size == 1);
+    Require(readOnlyRootNode->links.parent == EndNode(readOnlyRootMap));
     Require(std::memcmp(&format, &untouched, sizeof(format)) == 0);
     Require(live == baseline);
     Require(errno == 84);
+
+    WebRtcSdpAudioFormat copied;
+    std::memset(&copied, 0xcd, sizeof(copied));
+    ConstructCopy(&copied, View("opus"), 48000, 2, &readOnlyRootMap);
+    Require(copied.parameters.size == 1 && copied.parameters.root != readOnlyRootNode);
+    Require(ReadGuestString(copied.parameters.root->value) == "20");
+    Destroy(copied);
+    Require(live == baseline);
 
     bool threw = false;
     failAfterAllocations = allocationCounter + 3;
@@ -356,6 +402,8 @@ void TestFailures() {
     Require(std::memcmp(&format, &untouched, sizeof(format)) == 0);
 
     DestroyMap(source);
+    _ZdlPv_nid_postfix(repeatedChild);
+    _ZdlPv_nid_postfix(repeatedRoot);
     Require(live.empty());
 }
 
