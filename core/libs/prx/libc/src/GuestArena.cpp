@@ -208,6 +208,16 @@ public:
     }
 
 private:
+    static std::vector<std::pair<std::uintptr_t, std::uintptr_t>> MergeOverlapping(std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges) {
+        std::sort(ranges.begin(), ranges.end());
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> merged;
+        for (const auto& range : ranges) {
+            if (!merged.empty() && range.first <= merged.back().second) merged.back().second = std::max(merged.back().second, range.second);
+            else merged.push_back(range);
+        }
+        return merged;
+    }
+
     Arena() {
 #if defined(__EMSCRIPTEN__)
         void* const region = std::aligned_alloc(EmscriptenArenaAlignment, EmscriptenArenaBytes);
@@ -242,6 +252,7 @@ private:
         _hostRegions = _holes;
         if (std::getenv("APS5_NO_HOST_REGION_INDEX") == nullptr) _hostIndex.Build(_hostRegions);
         _holes.emplace_back(GuestArena::AgcDriverMemoryAddress, GuestArena::AgcDriverMemoryAddress + GuestArena::AgcDriverMemoryBytes);
+        _holes = MergeOverlapping(std::move(_holes));
         for (const auto& [holeStart, holeEnd] : _holes) _used.emplace(holeStart, holeEnd);
         _base = ArenaStart;
         _end = end;
