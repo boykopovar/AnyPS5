@@ -7101,7 +7101,7 @@ std::vector<std::uint32_t> variantRepresentatives(const Context& context, const 
             return std::find_if(members.begin(), members.end(), [&](const Member& member) { return member.resource.width == width && member.resource.height == height; });
         };
         auto chosen = members.end();
-        if (const auto record = StorageTexture::LastWrite(first.baseAddress); record && record->tileMode == first.tileMode && record->dimension == first.dimension && BytesPerElement(record->format) == BytesPerElement(first.format)) chosen = withExtent(record->width, record->height);
+        if (const auto record = StorageTexture::LastWrite(first.baseAddress); record && record->tileMode == first.tileMode && (record->dimension == first.dimension || record->dimension == StorageDimension(first)) && BytesPerElement(record->format) == BytesPerElement(first.format)) chosen = withExtent(record->width, record->height);
         if (chosen == members.end()) {
             if (const auto depth = ActiveDepthExtent(context.device, first.baseAddress)) chosen = withExtent(depth->width, depth->height);
         }

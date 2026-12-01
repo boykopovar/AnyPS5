@@ -64,6 +64,7 @@ constexpr std::uint32_t Tied = 58;
 constexpr std::uint32_t Proved = 56;
 constexpr std::uint32_t Swizzled = 55;
 constexpr std::uint32_t Flagged = 54;
+constexpr std::uint32_t OneSlice = 53;
 constexpr std::uint32_t Compressed = 64;
 constexpr std::uint32_t Format1555Unorm = 134;
 constexpr std::uint32_t Format32_32_32Float = 74;
@@ -716,6 +717,36 @@ void RunProof(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     AgcDriver::Graphics::ClearDepthSurfaces(device.Device());
 }
 
+std::array<std::uint32_t, 4> OneSliceArray(std::array<std::uint32_t, 4> words) {
+    words[3] = (words[3] & ~(0xfu << 28u)) | (Type2DArray << 28u);
+    return words;
+}
+
+void RunWrittenOneSliceArray(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    Fill(block.Texels(OneSlice), 9000.25f);
+    Store(device, OneSliceArray(Image(block.Texels(OneSlice), Narrow)));
+    std::array<std::array<std::uint32_t, 8>, 2> entries{};
+    for (std::size_t entry = 0; entry < entries.size(); ++entry) {
+        const auto words = OneSliceArray(Image(block.Texels(OneSlice), entry == 0 ? Wide : Narrow));
+        std::copy(words.begin(), words.end(), entries[entry].begin());
+    }
+    auto program = TableProgram(entries);
+    program.bindings[1].imageShapes.assign(entries.size(), ShaderRecompiler::DescriptorImageShape::Image2DArray);
+    const CompiledShader shader{ShaderStage::Compute, &program, 0};
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto before = AgcDriver::Graphics::ImageTableReuses();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        ShaderResources resources(device.graphicsContext(), shader);
+        const auto& textures = resources.SampledTextures();
+        Require(textures.size() == 1u, "image table variants: two one-slice 2D array variants of one surface hold " + std::to_string(textures.size()) + " textures");
+        const auto* source = textures.front()->StorageSource();
+        Require(source != nullptr && source->Descriptor().width == Narrow, "image table variants: the one-slice 2D array variants did not share the narrow storage image written last through a one-slice 2D array");
+    }
+    device.WaitIdle();
+    Expect(before, 1, 1, 0, "two one-slice 2D array variants, the narrow one written last");
+}
+
 using Entries = std::array<std::array<std::uint32_t, 8>, 2>;
 
 Entries SpanningEntries(const GuestBlock& block, bool narrowFirst) {
@@ -963,6 +994,7 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     RunLargest(device, block);
     RunReused(device, block);
     RunWritten(device, block);
+    RunWrittenOneSliceArray(device, block);
     RunReusedWritten(device, block);
     RunFetch(device, block);
     RunSize(device, block);
