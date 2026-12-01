@@ -5748,12 +5748,13 @@ void Recorder::release(Batch& batch) noexcept {
     batch.endedSamples.clear();
     batch.segments = VK_NULL_HANDLE;
     batch.segmentPool.reset();
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     if (!batch.chain.empty()) {
         context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, static_cast<std::uint32_t>(batch.chain.size()), batch.chain.data());
+        if (profile) commandBuffersFreed.fetch_add(batch.chain.size(), std::memory_order_relaxed);
         batch.chain.clear();
         batch.prologue = VK_NULL_HANDLE;
     }
-    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     if (batch.commands != VK_NULL_HANDLE) {
         context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &batch.commands);
         if (profile) commandBuffersFreed.fetch_add(1, std::memory_order_relaxed);
