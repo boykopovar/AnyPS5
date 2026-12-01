@@ -42,7 +42,7 @@ public:
 private:
     void Validate();
     std::span<const std::byte> file;
-    std::span<const PackRecord> records;
+    std::vector<PackRecord> records;
     std::string error;
     std::shared_ptr<const void> owner;
 };

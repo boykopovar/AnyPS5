@@ -322,6 +322,19 @@ RecompileResult sampleResult() {
 CompiledVariant sampleVariant() {
     CompiledVariant variant;
     variant.artifact = sampleResult();
+    variant.artifact.spirv = std::vector<std::uint32_t>{
+        0x07230203u, 0x00010000u, 0u, 5u, 0u,
+        0x00020011u, 1u,
+        0x0003000eu, 0u, 1u,
+        0x0005000fu, 5u, 3u, 0x6e69616du, 0u,
+        0x00060010u, 3u, 17u, 1u, 1u, 1u,
+        0x00020013u, 1u,
+        0x00030021u, 2u, 1u,
+        0x00050036u, 1u, 3u, 0u, 2u,
+        0x000200f8u, 4u,
+        0x000100fdu,
+        0x00010038u,
+    };
     variant.layout = {0, 0, 0, 128};
     auto& info = variant.info;
     info.stage = IrShaderStage::Compute;
@@ -570,6 +583,10 @@ void verifyEntryRoundTrip() {
     incompatible.artifact.runtimeAbiVersion = RuntimeAbi::Version + 1u;
     const auto incompatibleFile = ShaderDiskCache::EncodeEntry(key, incompatible);
     require(ShaderDiskCache::DecodeEntry(incompatibleFile, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an entry with an incompatible runtime ABI loads");
+    auto unknownStage = variant;
+    unknownStage.info.stage = static_cast<IrShaderStage>(static_cast<unsigned>(IrShaderStage::TessellationEvaluation) + 1u);
+    require(ShaderDiskCache::DecodeEntry(ShaderDiskCache::EncodeEntry(key, unknownStage), key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an entry with an unknown shader stage loads");
+    requireSameVariant(variant, decoded, "a rejected entry changed the decoded variant");
 }
 
 std::vector<std::byte> packBytes(const std::vector<std::pair<std::vector<std::byte>, std::vector<std::byte>>>& entries) {
@@ -613,24 +630,18 @@ void verifyPrebuiltPackOwnership(const std::filesystem::path& directory) {
         require(pack.Load(key, first, timings) == LoadStatus::Loaded, "cannot load the first packed variant");
         require(pack.Load(key, second, timings) == LoadStatus::Loaded, "cannot load the second packed variant");
         words = first.artifact.spirv.Words().data();
-        require(!first.artifact.spirv.empty() && words == second.artifact.spirv.Words().data(), "packed SPIR-V was copied instead of sharing its mapping");
+        require(!first.artifact.spirv.empty() && words != second.artifact.spirv.Words().data(), "packed SPIR-V shares storage across validated reads");
+        require(!first.artifact.spirv.Mapped() && !second.artifact.spirv.Mapped(), "validated SPIR-V still aliases the packed file");
     }
     requireSameVariant(variant, first, "packed variant outlives its pack");
-#ifdef _WIN32
-    MEMORY_BASIC_INFORMATION region{};
-    require(VirtualQuery(words, &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED, "packed SPIR-V lost its mapping after pack destruction");
-#endif
     auto edited = first.artifact.spirv;
     edited[0] ^= 1u;
-    require(edited.Words().data() != words && edited.Words()[0] != first.artifact.spirv.Words()[0], "editing packed SPIR-V modified the shared mapping");
+    require(edited.Words().data() != words && edited.Words()[0] != first.artifact.spirv.Words()[0], "editing a retained shader changed its original words");
     first = {};
-    requireSameVariant(variant, second, "last packed variant retains its mapping");
+    requireSameVariant(variant, second, "last packed variant retains its words");
     std::vector<std::byte> published;
     require(ReadWholeFile(path, published) && published == packBytes({{key, EncodeEntry(key, variant)}}), "editing packed SPIR-V modified the cache file");
     second = {};
-#ifdef _WIN32
-    require(VirtualQuery(words, &region, sizeof(region)) == sizeof(region) && region.State == MEM_FREE, "the final packed variant did not release its mapping");
-#endif
     const auto offset = sizeof(PackHeader) + sizeof(PackRecord);
     published.insert(published.begin() + offset, std::byte{});
     PackHeader header;
@@ -686,6 +697,15 @@ void verifyPrebuiltPack(const std::filesystem::path& directory) {
         auto missingKey = key;
         missingKey.front() ^= std::byte{1};
         require(pack.Load(missingKey, decoded, timings) == LoadStatus::Absent, "an absent key loads from the pack");
+    }
+    for (const auto wordCount : {0u, 5u}) {
+        auto incompleteModule = variant;
+        const auto words = variant.artifact.spirv.Words().first(wordCount);
+        incompleteModule.artifact.spirv = std::vector<std::uint32_t>(words.begin(), words.end());
+        CachePack pack(writePack("incomplete-module.pack", packBytes({{key, EncodeEntry(key, incompleteModule)}})));
+        require(pack.Valid(), "the incomplete-module test pack has an invalid index");
+        require(pack.Load(key, decoded, timings) == LoadStatus::Rejected, "a pack entry without a complete SPIR-V module loads");
+        requireSameVariant(variant, decoded, "a rejected packed entry changed the decoded variant");
     }
     {
         std::vector<std::pair<std::vector<std::byte>, std::vector<std::byte>>> mismatched;

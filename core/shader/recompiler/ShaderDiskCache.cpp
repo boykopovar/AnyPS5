@@ -26,6 +26,7 @@
 #endif
 #include "ShaderCacheSourceVersion.hpp"
 #include "prx/libc/include/RemoveTree.hpp"
+#include <spirv-tools/libspirv.hpp>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -343,6 +344,37 @@ private:
     std::vector<std::byte>& out;
 };
 
+constexpr auto lastEnum(DescriptorKind) { return DescriptorKind::Sampler; }
+constexpr auto lastEnum(DescriptorRole) { return DescriptorRole::ImageStorageTable; }
+constexpr auto lastEnum(DescriptorImageShape) { return DescriptorImageShape::Image2DMultisampleArray; }
+constexpr auto lastEnum(ImageResourceClass) { return ImageResourceClass::Storage; }
+constexpr auto lastEnum(IrTextureNumericClass) { return IrTextureNumericClass::Sint; }
+constexpr auto lastEnum(RdnaImageDimension) { return RdnaImageDimension::Dim2DMsaaArray; }
+constexpr auto lastEnum(ImageMipMode) { return ImageMipMode::DynamicStorage; }
+constexpr auto lastEnum(TableOperation) { return TableOperation::Unsupported; }
+constexpr auto lastEnum(StageInputKind) { return StageInputKind::SampleMask; }
+constexpr auto lastEnum(StageOutputKind) { return StageOutputKind::ViewportIndex; }
+constexpr auto lastEnum(RasterPrimitive) { return RasterPrimitive::Rectangle; }
+constexpr auto lastEnum(IrShaderStage) { return IrShaderStage::TessellationEvaluation; }
+constexpr auto lastEnum(ResourceKind) { return ResourceKind::Sampler; }
+constexpr auto lastEnum(UniformFillKind) { return UniformFillKind::Image; }
+
+template<typename TValue>
+constexpr bool validEnum(std::uint32_t raw, TValue value) {
+    return raw <= static_cast<std::uint32_t>(lastEnum(value));
+}
+
+constexpr bool validEnum(std::uint32_t raw, IrBufferFormat) {
+    return raw <= static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float) ||
+        (raw >= static_cast<std::uint32_t>(IrBufferFormat::Format8Srgb) && raw <= static_cast<std::uint32_t>(IrBufferFormat::Format4_4UNorm)) ||
+        raw == static_cast<std::uint32_t>(IrBufferFormat::Format8_24UNorm) ||
+        (raw >= static_cast<std::uint32_t>(IrBufferFormat::Fmask8_S2_F1) && raw <= static_cast<std::uint32_t>(IrBufferFormat::Bc7Srgb));
+}
+
+constexpr bool validEnum(std::uint32_t raw, RuntimeAbi::Binding) {
+    return raw < static_cast<std::uint32_t>(RuntimeAbi::Binding::Count) || raw == static_cast<std::uint32_t>(RuntimeAbi::Binding::ImageTable) || raw == static_cast<std::uint32_t>(RuntimeAbi::Binding::ImageStorageTable);
+}
+
 class Reader {
 public:
     explicit Reader(std::span<const std::byte> bytes, std::shared_ptr<const void> owner = nullptr) : bytes(bytes), owner(std::move(owner)) {}
@@ -373,7 +405,9 @@ public:
             if (raw > 1u) ok = false;
             value = raw == 1u;
         } else if constexpr (std::is_enum_v<TValue>) {
-            value = static_cast<TValue>(Raw<std::uint32_t>());
+            const auto raw = Raw<std::uint32_t>();
+            if (!validEnum(raw, TValue{})) ok = false;
+            if (ok) value = static_cast<TValue>(raw);
         } else {
             value = Raw<TValue>();
         }
@@ -1002,7 +1036,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
     });
     bool preparedImageModes = false;
     reader.Value(preparedImageModes);
-    if (preparedImageModes) ResourceMaterializer::PrepareImageModes(info);
+    if (reader.Ok() && preparedImageModes) ResourceMaterializer::PrepareImageModes(info);
     reader.List(info.samplers, 21, [](Reader& in, SamplerResource& sampler) {
         in.Value(sampler.source);
         in.Value(sampler.firstUsePc);
@@ -1308,7 +1342,7 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
         const auto registerValue = in.Compact();
         const auto shape = in.Compact();
         const auto arguments = shape >> 1u;
-        if (opcode >= static_cast<std::uint64_t>(IrOpcode::Count) || type > Word || id > Word || (registerValue >> 4u) > Word || arguments > in.Remaining()) {
+        if (opcode >= static_cast<std::uint64_t>(IrOpcode::Count) || type >= (static_cast<std::uint64_t>(IrType::ImageAddress) << 1u) || id > Word || (registerValue >> 4u) > Word || (registerValue & 0xfu) > static_cast<std::uint64_t>(RegisterBank::UserData) || arguments > in.Remaining()) {
             in.Fail();
             return;
         }
@@ -1741,7 +1775,7 @@ private:
                 readNanoseconds.fetch_add(elapsed(start), std::memory_order_relaxed);
                 if (!read) continue;
                 const auto decode = std::chrono::steady_clock::now();
-                const auto status = DecodeEntry(file, key, variant);
+                const auto status = DecodePrebuiltEntry(file, key, variant);
                 decodeNanoseconds.fetch_add(elapsed(decode), std::memory_order_relaxed);
                 prebuiltBytesRead.fetch_add(file.size(), std::memory_order_relaxed);
                 if (status == LoadStatus::Rejected) {
@@ -2074,13 +2108,22 @@ void EncodeResult(const RecompileResult& result, std::vector<std::byte>& out) {
 
 bool DecodeResult(std::span<const std::byte> bytes, RecompileResult& result, std::shared_ptr<const void> owner) {
     Reader reader(bytes, std::move(owner));
-    decodeArtifact(reader, result);
-    decodeInvocation(reader, result);
-    reader.Value(result.workgroupMemoryDwords);
-    reader.Values(result.shaderDataUserWords);
-    result.drawKeyMemo = {};
-    result.cacheHit = false;
-    return reader.Done() && result.runtimeAbiVersion == RuntimeAbi::Version;
+    RecompileResult decoded;
+    decodeArtifact(reader, decoded);
+    decodeInvocation(reader, decoded);
+    reader.Value(decoded.workgroupMemoryDwords);
+    reader.Values(decoded.shaderDataUserWords);
+    if (!reader.Done() || decoded.runtimeAbiVersion != RuntimeAbi::Version) return false;
+    result = std::move(decoded);
+    return true;
+}
+
+bool ValidateCachedSpirv(std::span<const std::uint32_t> words) {
+    if (words.empty()) return false;
+    spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_4);
+    spvtools::ValidatorOptions options;
+    options.SetFriendlyNames(false);
+    return tools.IsValid() && tools.Validate(words.data(), words.size(), options);
 }
 
 std::vector<std::byte> EncodeEntry(std::span<const std::byte> key, const CompiledVariant& variant) {
@@ -2103,6 +2146,17 @@ LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byt
     decodeInfo(reader, decoded.info);
     decodeAllocation(reader, decoded.bindings);
     if (!reader.Done() || decoded.artifact.runtimeAbiVersion != RuntimeAbi::Version) return LoadStatus::Rejected;
+    variant.info = std::move(decoded.info);
+    variant.bindings = std::move(decoded.bindings);
+    variant.artifact = std::move(decoded.artifact);
+    return LoadStatus::Loaded;
+}
+
+LoadStatus DecodePrebuiltEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant) {
+    CompiledVariant decoded;
+    const auto status = DecodeEntry(file, key, decoded);
+    if (status != LoadStatus::Loaded) return status;
+    if (!ValidateCachedSpirv(decoded.artifact.spirv.Words())) return LoadStatus::Rejected;
     variant.info = std::move(decoded.info);
     variant.bindings = std::move(decoded.bindings);
     variant.artifact = std::move(decoded.artifact);
