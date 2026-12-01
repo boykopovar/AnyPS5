@@ -1082,8 +1082,10 @@ private:
     bool syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int source, const void* site);
     // `source` is the CountSync source the wait is attributed to.
     VkResult awaitBatch(Batch& batch, int source);
+    VkResult idleDevice() const;
     void finish(bool wait, int source, bool releaseNow = false);
     void discard(std::unique_ptr<Batch> batch) noexcept;
+    static void runDiscards(Batch& batch) noexcept;
     void park(std::unique_ptr<Batch> batch) noexcept;
     void removeLabels(Batch& batch);
     void release(Batch& batch) noexcept;

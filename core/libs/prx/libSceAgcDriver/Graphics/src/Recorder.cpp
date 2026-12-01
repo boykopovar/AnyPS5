@@ -200,6 +200,7 @@ double submitUs = 0, submitMaxUs = 0;
 constexpr std::size_t WaiterSlots = 16;
 std::atomic<int> unlockedWaiters[WaiterSlots]{};
 std::atomic<int>& WaitersOf(std::uint64_t id) { return unlockedWaiters[id % WaiterSlots]; }
+std::atomic<std::uint64_t> lostTeardowns{0};
 // Recorders alive, by id (own mutex, taken under the GpuMutex or with nothing held): a thread that
 // released the GpuMutex around a wait learns whether its recorder still exists before touching it.
 AgcDriver::Mutex liveRecordersMutex;
@@ -1460,14 +1461,18 @@ Recorder::~Recorder() {
     }
     for (bool lossReported = false;;) {
         if (open != nullptr) discard(std::move(open));
-        if (inFlight.empty()) break;
+        if (inFlight.empty() && open == nullptr) break;
+        if (inFlight.empty()) continue;
         const auto provedThrough = submissions;
-        const auto idle = noteLoss(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device));
+        const auto idle = noteLoss(idleDevice());
         if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
             std::fprintf(stderr, "[gpu] recorder teardown: %zu batches are still in flight and the device idle failed (Vulkan result %d)\n", inFlight.size(), static_cast<int>(idle));
             std::terminate();
         }
-        if (deviceLost && !std::exchange(lossReported, true)) std::fprintf(stderr, "[gpu] recorder teardown: the device is lost, %zu batches in flight are released without their completions\n", inFlight.size());
+        if (deviceLost && !std::exchange(lossReported, true)) {
+            lostTeardowns.fetch_add(1, std::memory_order_acq_rel);
+            std::fprintf(stderr, "[gpu] recorder teardown: the device is lost, %zu batches in flight are released without their completions\n", inFlight.size());
+        }
         while (!inFlight.empty() && inFlight.front()->serial <= provedThrough) finish(false, 4);
     }
     ForgetHtileMasks_nid_no_patch(id);
@@ -5041,7 +5046,6 @@ void Recorder::Submit() {
         recordBarrier(open->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         CountBarriers(CommandClass::Draw);
     }
-    EndGpuTiming(open->batchTiming);
     if (!GpuTimingEnabled()) reportBarriers();
     if (FlipReadCheck()) {
         // A CPU write into a noted read after this collect (and so possibly before the GPU read
@@ -5050,6 +5054,7 @@ void Recorder::Submit() {
     }
     const std::uint64_t completedThrough = CompletedThrough();
     inFlight.emplace_back();
+    EndGpuTiming(open->batchTiming);
     auto batch = std::move(open);
     struct DiscardUnsubmitted {
         Recorder& recorder;
@@ -5107,7 +5112,7 @@ void Recorder::Submit() {
     batch->submitStarted.store(true, std::memory_order_release);
     const auto result = function(queueSubmit, "vkQueueSubmit")(context.queue, 1, &submission, batch->fence);
     if (noteLoss(result) == VK_ERROR_DEVICE_LOST) {
-        const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
+        const auto idle = idleDevice();
         if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
     }
     Check(result, "vkQueueSubmit recorder");
@@ -5399,6 +5404,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
     // teardown running under the GpuMutex (the driver's drain and failure paths reset the device
     // under it; a worker dropping its last device reference outside its lock would not).
     const auto myId = id;
+    const auto lostBefore = lostTeardowns.load(std::memory_order_acquire);
     const auto device = context.device;
     const auto semaphore = timeline;
     const auto waitSemaphores = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR");
@@ -5482,6 +5488,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         // Torn down meanwhile: its destructor's Sync() ran every completion, nothing is pending.
         ++holdCounters.hookUnlockedTornDown;
         Check(result, "vkWaitSemaphoresKHR recorder");
+        if (lostTeardowns.load(std::memory_order_acquire) != lostBefore) Check(VK_ERROR_DEVICE_LOST, "recorder torn down after a device loss before its completions ran");
         return true;
     }
     Check(result, "vkWaitSemaphoresKHR recorder");
@@ -5570,11 +5577,21 @@ VkResult Recorder::awaitBatch(Batch& batch, int source) {
         result = waitFences(context.device, 1, &batch.fence, VK_TRUE, 5'000'000'000ull);
     }
     if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
-        Check(noteLoss(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device)), "vkDeviceWaitIdle after recorder fence failure");
+        Check(noteLoss(idleDevice()), "vkDeviceWaitIdle after recorder fence failure");
         std::fprintf(stderr, "[gpu] recorder batch wait failed (Vulkan result %d); a device idle proved the batch complete\n", static_cast<int>(result));
         return VK_SUCCESS;
     }
     return noteLoss(result);
+}
+
+VkResult Recorder::idleDevice() const {
+    std::unique_lock<std::mutex> present;
+    std::unique_lock<std::mutex> settle;
+    std::unique_lock<std::mutex> sparse;
+    if (context.presentQueueMutex != nullptr) present = std::unique_lock(*context.presentQueueMutex);
+    if (context.settleQueueMutex != nullptr) settle = std::unique_lock(*context.settleQueueMutex);
+    if (context.sparseQueueMutex != nullptr) sparse = std::unique_lock(*context.sparseQueueMutex);
+    return context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
 }
 
 void Recorder::finish(bool wait, int source, bool releaseNow) {
@@ -5639,13 +5656,13 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
     // reaped or synced the batch. Inside them the flush hook makes no pending-write wait (SyncThrough).
     const bool profile = DrawProfiled();
     const auto completionStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    {
+    const bool lost = deviceLost;
+    if (!lost) {
         struct InCompletion {
             InCompletion() { HostThreadSlot<int, CompletionDepthSlot>::Set(completionDepth() + 1); }
             ~InCompletion() { HostThreadSlot<int, CompletionDepthSlot>::Set(completionDepth() - 1); }
         } inCompletion;
         for (auto& action : batch->completions) {
-            if (tearingDown && deviceLost) break;
             try {
                 try {
                     action();
@@ -5667,6 +5684,7 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
             }
         }
     }
+    if (lost) runDiscards(*batch);
     if (!batch->completions.empty()) KernelWakeSleepers_nid_no_patch();
     if (profile) holdCounters.completions += batch->completions.size();
     const auto keptStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -5706,16 +5724,7 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
     } else {
         std::fprintf(stderr, "[samples] %zu occlusion samples folded by a discarded batch are lost: no capacity was reserved to restore them\n", batch->foldedSamples.size());
     }
-    for (auto& action : batch->discards) {
-        try {
-            action();
-        } catch (const std::exception& error) {
-            std::fprintf(stderr, "[recorder] a discarded batch's discard action failed: %s\n", error.what());
-        } catch (...) {
-            std::fprintf(stderr, "[recorder] a discarded batch's discard action failed with a non-standard exception\n");
-        }
-    }
-    batch->discards.clear();
+    runDiscards(*batch);
     removeLabels(*batch);
     if (batch->completionLabelCount != 0) completionLabels.fetch_sub(batch->completionLabelCount, std::memory_order_acq_rel);
     if (batch->completionStoreCount != 0) completionStores.fetch_sub(batch->completionStoreCount, std::memory_order_acq_rel);
@@ -5727,6 +5736,19 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
     } catch (...) {
     }
     park(std::move(batch));
+}
+
+void Recorder::runDiscards(Batch& batch) noexcept {
+    for (auto& action : batch.discards) {
+        try {
+            action();
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[recorder] a discarded batch's discard action failed: %s\n", error.what());
+        } catch (...) {
+            std::fprintf(stderr, "[recorder] a discarded batch's discard action failed with a non-standard exception\n");
+        }
+    }
+    batch.discards.clear();
 }
 
 void Recorder::park(std::unique_ptr<Batch> batch) noexcept {
