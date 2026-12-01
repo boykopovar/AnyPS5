@@ -11,18 +11,9 @@
 namespace {
 
 bool ReserveContextRestore(CommandBuffer* buffer) {
-    const auto available = [&] {
-        const auto up = reinterpret_cast<std::uintptr_t>(buffer->cursor_up);
-        const auto down = reinterpret_cast<std::uintptr_t>(buffer->cursor_down);
-        const auto bottom = reinterpret_cast<std::uintptr_t>(buffer->bottom);
-        const auto top = reinterpret_cast<std::uintptr_t>(buffer->top);
-        Agc::Command::Require(((bottom | top | up | down) & 3u) == 0 && bottom <= up && up <= down && down <= top, __func__, "invalid command buffer cursors");
-        const auto count = (down - up) / sizeof(std::uint32_t);
-        return count >= buffer->reserved_dw ? count - buffer->reserved_dw : 0;
-    };
-    if (available() >= 5) return true;
+    if (Agc::Command::AvailableWords(*buffer, __func__) >= 5) return true;
     if (buffer->callback == nullptr || buffer->reserved_dw > std::numeric_limits<std::uint32_t>::max() - 5u) return false;
-    return buffer->callback(buffer, buffer->reserved_dw + 5u, buffer->user_data) && available() >= 5;
+    return buffer->callback(buffer, buffer->reserved_dw + 5u, buffer->user_data) && Agc::Command::AvailableWords(*buffer, __func__) >= 5;
 }
 
 }
