@@ -2437,27 +2437,104 @@ ImageResource bindlessInterfaceImage(const ImageResource& image) {
     return normalized;
 }
 
+struct AnyInterfaceField {
+    template<typename TField>
+    operator TField() const;
+};
+
+template<typename TStruct, std::size_t... Index>
+constexpr bool interfaceBracedWith(std::index_sequence<Index...>) {
+    return requires { TStruct{(static_cast<void>(Index), AnyInterfaceField{})...}; };
+}
+
+template<typename TStruct, std::size_t Count = 0>
+constexpr std::size_t interfaceFieldCount() {
+    if constexpr (interfaceBracedWith<TStruct>(std::make_index_sequence<Count + 1>{})) {
+        return interfaceFieldCount<TStruct, Count + 1>();
+    } else {
+        return Count;
+    }
+}
+
+static_assert(interfaceFieldCount<ImageResource>() == 53, "ImageResource changed: mix the new field into the bindless interface id");
+static_assert(interfaceFieldCount<ImageOverwrite>() == 4, "ImageOverwrite changed: mix the new field into the bindless interface id");
+static_assert(interfaceFieldCount<ImageOverwriteAxis>() == 6, "ImageOverwriteAxis changed: mix the new field into the bindless interface id");
+static_assert(interfaceFieldCount<ImageOverwriteRange>() == 5, "ImageOverwriteRange changed: mix the new field into the bindless interface id");
+
 std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& image) {
-    const auto mix = [&](std::uint64_t value) {
-        hash ^= value;
+    const auto mix = [&](auto value) {
+        hash ^= static_cast<std::uint64_t>(value);
         hash *= 0x100000001b3ull;
     };
-    mix(static_cast<std::uint64_t>(image.resourceClass));
-    mix(static_cast<std::uint64_t>(image.numericClass));
-    mix(static_cast<std::uint64_t>(image.dimension));
-    mix(static_cast<std::uint64_t>(image.mipMode));
+    mix(image.source);
+    mix(image.firstUsePc);
+    mix(image.resourceClass);
+    mix(image.numericClass);
+    mix(image.dimension);
+    mix(image.mipMode);
     mix(image.mipCount);
-    mix(static_cast<std::uint64_t>(image.conversionFormat));
+    mix(image.conversionFormat);
     mix(image.shaderSwizzle);
-    mix((image.read ? 1u : 0u) | (image.written ? 2u : 0u) | (image.atomic ? 4u : 0u) | (image.atomic64 ? 8u : 0u) | (image.depthCompare ? 16u : 0u) | (image.cube ? 32u : 0u) | (image.r128 ? 64u : 0u) | (image.srgbDecode ? 128u : 0u));
-    mix((image.srgbDecodeCompatible ? 1u : 0u) | (image.depthBits ? 2u : 0u) | (image.depthUnorm16 ? 4u : 0u) | (image.packed ? 8u : 0u) | (image.fmaskCompatible ? 16u : 0u) | (image.depthBitsCompatible ? 32u : 0u) | (image.constantSwizzle ? 64u : 0u) | (image.constantSwizzleCompatible ? 128u : 0u));
-    mix((image.flatVolumeCompatible ? 1u : 0u) | (image.flatLineCompatible ? 2u : 0u) | (image.foldTexelOffsetsOnly ? 4u : 0u) | (image.table != NoTable ? 8u : 0u) | (image.cubeFaceCompatible ? 16u : 0u) | (image.singleMipPlaneBiasCompatible ? 32u : 0u) | (image.flatVolumeLineCompatible ? 64u : 0u));
+    mix(image.read);
+    mix(image.written);
+    mix(image.atomic);
+    mix(image.atomic64);
+    mix(image.depthCompare);
+    mix(image.cube);
+    mix(image.r128);
+    mix(image.srgbDecode);
+    mix(image.srgbDecodeCompatible);
     mix(image.srgbDecodeFormats);
+    mix(image.depthBits);
+    mix(image.depthUnorm16);
+    mix(image.packed);
+    mix(image.fmaskCompatible);
+    mix(image.depthBitsCompatible);
+    mix(image.constantSwizzle);
+    mix(image.constantSwizzleCompatible);
+    mix(image.cubeFaceCompatible);
+    mix(image.flatVolumeCompatible);
+    mix(image.singleMipPlaneBiasCompatible);
+    mix(image.volumeArraySampleCompatible);
+    mix(image.adjustedSample);
+    mix(image.flatLineCompatible);
+    mix(image.flatVolumeLineCompatible);
+    mix(image.dimensionQueryOnly);
+    mix(image.sampledOnly);
+    mix(image.foldTexelOffsetsOnly);
+    mix(image.convertedSamples);
+    mix(image.remappedDepth1D);
+    mix(image.gathered);
+    mix(image.layerRowsCompatible);
+    mix(image.layerRows);
+    mix(image.maxArrayLayers);
+    mix(image.optionalDescriptor);
+    mix(image.volumeGather);
     mix(image.byElements);
     mix(image.byComponents);
-    mix(static_cast<std::uint64_t>(image.packedFormat));
+    mix(image.packedFormat);
     mix(image.emulatedCompare);
-    mix(static_cast<std::uint64_t>(image.tableOperation));
+    mix(image.table);
+    mix(image.tableOperation);
+    mix(image.nestedTable);
+    mix(image.targetMerge);
+    mix(image.overwrite.proved);
+    mix(image.overwrite.fullGroups);
+    for (const auto& axis : image.overwrite.axes) {
+        mix(axis.groupAxis);
+        mix(axis.tile);
+        mix(axis.offsetRegister);
+        mix(axis.boundRegister);
+        mix(axis.boundImmediate);
+        mix(axis.maxLane);
+    }
+    for (const auto& range : image.overwrite.ranges) {
+        mix(range.groupAxis);
+        mix(range.scale);
+        mix(static_cast<std::uint32_t>(range.minLane));
+        mix(static_cast<std::uint32_t>(range.maxLane));
+        mix(range.bits);
+    }
     return hash;
 }
 

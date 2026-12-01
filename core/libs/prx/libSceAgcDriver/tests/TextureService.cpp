@@ -1356,6 +1356,42 @@ void rejectionCapTests(const Device& device) {
     std::cout << "rejection cap: " << totals.refused << " refused keys stored in " << totals.rejections << " rejection strings\n";
 }
 
+void interfaceIdTests() {
+    using ShaderRecompiler::ResourceMaterializer;
+    ShaderRecompiler::ImageResource base{};
+    base.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+    base.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;
+    base.read = true;
+    base.table = 3u;
+    const std::array<std::pair<const char*, std::function<void(ShaderRecompiler::ImageResource&)>>, 6> fields{{
+        {"gathered", [](ShaderRecompiler::ImageResource& image) { image.gathered = true; }},
+        {"layerRowsCompatible", [](ShaderRecompiler::ImageResource& image) { image.layerRowsCompatible = false; }},
+        {"maxArrayLayers", [](ShaderRecompiler::ImageResource& image) { image.maxArrayLayers = 4u; }},
+        {"optionalDescriptor", [](ShaderRecompiler::ImageResource& image) { image.optionalDescriptor = true; }},
+        {"dimensionQueryOnly", [](ShaderRecompiler::ImageResource& image) { image.dimensionQueryOnly = false; }},
+        {"overwrite", [](ShaderRecompiler::ImageResource& image) { image.overwrite.proved = true; }},
+    }};
+    std::uint32_t salt = 0;
+    for (const auto& [name, change] : fields) {
+        auto first = base;
+        first.mipCount = 200u + salt++;
+        auto second = first;
+        change(second);
+        const auto firstModes = ResourceMaterializer::RuntimeImageModes(first);
+        const auto secondModes = ResourceMaterializer::RuntimeImageModes(second);
+        const auto firstId = ResourceMaterializer::RegisterBindlessInterface(first, firstModes);
+        std::uint64_t secondId = 0;
+        try {
+            secondId = ResourceMaterializer::RegisterBindlessInterface(second, secondModes);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string("two image interfaces differing only in ") + name + " could not both register: " + error.what());
+        }
+        Require(firstId != secondId, std::string("two image interfaces differing only in ") + name + " got the same interface id");
+        Require(ResourceMaterializer::RegisterBindlessInterface(first, firstModes) == firstId, std::string("registering the same interface again changed its id (") + name + ")");
+    }
+    std::cout << "interface ids: interfaces differing in any compared field get distinct ids and both register\n";
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1363,6 +1399,10 @@ int main(int argc, char** argv) {
         const std::string_view mode = argc >= 2 ? argv[1] : "";
         if (mode == "--flag-off") return flagTests(false);
         if (mode == "--flag-on") return flagTests(true);
+        if (mode == "--interface-ids") {
+            interfaceIdTests();
+            return 0;
+        }
         std::unique_ptr<Device> device;
         try {
             device = std::make_unique<Device>();
