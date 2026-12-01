@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestArenaDriverMemory.hpp"
 #include <cstddef>
@@ -54,6 +55,14 @@ int main() {
     void* below = mmap_nid_postfix(belowHint, bufferBytes, 3, 0x1002, -1, 0);
     std::fprintf(stderr, "System reserved hint: below=%p\n", below);
     Require(below != failed && !OverlapsSystemReserved(below, bufferBytes));
+
+    void* reserved = reinterpret_cast<void*>(0xA00000000ull);
+    Require(sceKernelReserveVirtualRange(&reserved, bufferBytes, 0, 0) == 0);
+    std::fprintf(stderr, "System reserved hint: reserved=%p\n", reserved);
+    Require(OverlapsSystemReserved(reserved, bufferBytes));
+    void* fixedOver = reserved;
+    Require(sceKernelReserveVirtualRange(&fixedOver, bufferBytes, 0x10, 0) == SCE_KERNEL_ERROR_ENOMEM);
+    Require(munmap_nid_postfix(reserved, bufferBytes) == 0);
 
     Require(munmap_nid_postfix(buffer, bufferBytes) == 0);
     auto* again = static_cast<unsigned char*>(mmap_nid_postfix(bufferHint, bufferBytes, 3, 0x1002, -1, 0));
