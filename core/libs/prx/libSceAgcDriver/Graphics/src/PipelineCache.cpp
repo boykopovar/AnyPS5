@@ -1,8 +1,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
-#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libSceAgcDriver/Graphics/src/MappedCacheFile.hpp"
 #include <algorithm>
 #include <atomic>
@@ -270,6 +270,18 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         wake.notify_all();
     };
     std::lock_guard pathLock(pathMutex(path));
+    const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
+    const auto snapshot = [&] { return waitForPipelines ? synchronization.LockForSnapshot() : synchronization.TryLockForSnapshot(); };
+    std::size_t liveBytes = 0;
+    {
+        auto synchronizationLock = snapshot();
+        if (!synchronizationLock.owns_lock()) {
+            skipped();
+            return;
+        }
+        if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return;
+    }
+
     auto lockPath = path;
     lockPath += ".lock";
     std::error_code lockError;
@@ -286,17 +298,6 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         if (fileLock.Busy()) skipped();
         else std::fputs("[pipeline-cache] cannot lock the cache file; deferring save\n", stderr);
         return;
-    }
-    const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
-    const auto snapshot = [&] { return waitForPipelines ? synchronization.LockForSnapshot() : synchronization.TryLockForSnapshot(); };
-    std::size_t liveBytes = 0;
-    {
-        auto synchronizationLock = snapshot();
-        if (!synchronizationLock.owns_lock()) {
-            skipped();
-            return;
-        }
-        if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return;
     }
     const auto onDisk = readHeader();
     if (liveBytes == settledBytes && onDisk == settledFile) return;
