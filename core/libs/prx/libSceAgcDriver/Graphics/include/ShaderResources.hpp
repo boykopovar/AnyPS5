@@ -50,6 +50,7 @@ struct WriteIndexOutcomes {
 };
 WriteIndexOutcomes WriteIndexOutcomesCounted();
 std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage = false);
+std::uint64_t StorageReclaimScans();
 struct StorageTextureBudgetSnapshot {
     std::optional<std::uint32_t> heap;
     std::uint64_t sampledBytes = 0;
@@ -649,6 +650,7 @@ private:
     VkDescriptorBufferInfo descriptor(Allocation& allocation);
     VkDescriptorBufferInfo wholeDwordRange(VkDescriptorBufferInfo info) const;
     void noteReusable();
+    std::optional<BorderColor> readBorderColor(std::span<const std::uint32_t> words);
     void reportDescriptorCaches() const;
     // What a sampled texture was proved current against when the build (or the last full Revalidate)
     // looked it up, so the next Revalidate can repeat the proof from write stamps and the DCC keys
@@ -816,6 +818,7 @@ private:
     std::vector<std::uint32_t> storageMips;
     std::vector<std::uint64_t> storageKeys;
     std::vector<bool> storageFirstLayer;
+    std::vector<bool> storageLayered;
     std::vector<bool> storageWritten;
     std::vector<bool> storageAtomic;
     std::vector<bool> storageAtomic64;
@@ -832,8 +835,10 @@ private:
         std::optional<std::uint32_t> pinnedLod;
         std::vector<OpaqueBlackPairing> opaqueBlackPairings;
         std::optional<BorderComponentMapping> borderMapping;
+        std::optional<BorderColor> tableColor;
     };
     std::vector<SamplerSource> samplerSources;
+    bool readsBorderColorTable = false;
     bool reusable = false;
     bool perUseTextures = false;
     std::vector<DirectRegion> directRegions;
