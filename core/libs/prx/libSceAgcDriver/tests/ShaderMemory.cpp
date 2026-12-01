@@ -10893,6 +10893,7 @@ void verifyScalarCacheAndCoherence() {
             const auto opcode = words[cursor] & 0xffffu;
             if (opcode == spv::OpFunction && count > 2u) inEntry = words[cursor + 2u] == entryId;
             if (opcode == spv::OpFunctionEnd) inEntry = false;
+            if (inEntry && opcode == spv::OpAtomicLoad && count > 3u && base(words[cursor + 3u]).starts_with("buffers")) module.loads.push_back(base(words[cursor + 3u]));
             if (inEntry && opcode == spv::OpLoad && count > 3u) {
                 const auto name = base(words[cursor + 3u]);
                 if (name.starts_with("buffers")) module.loads.push_back(name);
