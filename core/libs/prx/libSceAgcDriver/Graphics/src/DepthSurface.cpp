@@ -2075,31 +2075,8 @@ public:
                 }
             }
             if (const auto hook = depthPublicationHook.load(std::memory_order_acquire)) hook(DepthPublicationStage::UnitsCollected);
-            const auto scanned = generation;
-            generation = GuestMemory::TrackerGeneration();
             for (const auto& range : tracked) {
                 if (unitGeneration[range.unit] != 0u && GuestMemory::WrittenSince(range.address, range.length, unitGeneration[range.unit])) mark(range.unit);
-            }
-            if (generation == scanned) return changed;
-            for (std::size_t unit = 0; unit < unitGeneration.size(); ++unit) {
-                if (unitGeneration[unit] == 0u || (!changed.empty() && changed[unit])) continue;
-                const auto offset = unit * unitBytes;
-                const auto address = resource.baseAddress + offset;
-                const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, bytes - offset));
-                if (GuestMemory::Watched(address, length)) {
-                    if (GuestMemory::WrittenSince(address, length, scanned)) mark(unit);
-                    continue;
-                }
-                constexpr std::uint64_t pageBytes = 4096u;
-                for (std::size_t page = 0; page < length;) {
-                    const auto pageAddress = address + page;
-                    const auto pageLength = static_cast<std::size_t>(std::min<std::uint64_t>(length - page, pageBytes - pageAddress % pageBytes));
-                    if (GuestMemory::WrittenSince(pageAddress, pageLength, scanned)) {
-                        mark(unit);
-                        break;
-                    }
-                    page += pageLength;
-                }
             }
             return changed;
         }
@@ -4482,7 +4459,7 @@ VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& ta
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     auto* surface = drawnDepth;
-    if (surface == nullptr || target.samples != 1u || surface->retired || surface->syncing || surface->pendingClear != 0u || surface->context.device != context.device || !surface->active->load(std::memory_order_acquire) || !sameSurface(surface->target, target)) return VK_NULL_HANDLE;
+    if (surface == nullptr || target.samples != 1u || surface->retired || surface->syncing || *surface->resyncOwed || surface->pendingClear != 0u || surface->context.device != context.device || !surface->active->load(std::memory_order_acquire) || !sameSurface(surface->target, target)) return VK_NULL_HANDLE;
     surface->written = ++depthWrites;
     if (depthWritten && mirrorable(target)) {
         surface->NoteDepthWork();
@@ -4648,16 +4625,16 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     const VkImageAspectFlags clearAspects = htileCleared | (cleared ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u);
     if (created) {
         auto nodes = reservePlanes(*surface);
-        if (cleared) takeClearedHtile(target);
         const auto supplied = receivePlanes(*surface, true, clearAspects);
         if ((supplied & VK_IMAGE_ASPECT_DEPTH_BIT) == 0u && target.htileAddress == 0) surface->TakeStorage(mirrorable(target) ? std::optional(mirrorResource(target)) : std::nullopt);
+        if (cleared) takeClearedHtile(target);
         surfacesSerial.fetch_add(1, std::memory_order_release);
         surfaces().push_back(std::move(candidate.surface));
         ++mirrorEpoch;
         commitPlanes(*surface, std::move(nodes));
     } else {
-        if (cleared) takeClearedHtile(target);
         takePlanes(*surface, clearAspects);
+        if (cleared) takeClearedHtile(target);
     }
     if (cleared || htileCleared != 0u) surface->expanded = false;
     if (cleared && (!created || inherits)) {

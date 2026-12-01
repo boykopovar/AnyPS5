@@ -4253,7 +4253,7 @@ void Recorder::OnCompleteOrDiscard(std::function<void()> complete, std::function
 void Recorder::ChangeUndoneOnDiscard(const std::function<void()>& change, std::function<void()> undo) {
     ensureOpen();
     if (injectedDiscardRegistrationFailures.load(std::memory_order_relaxed) != 0 && injectedDiscardRegistrationFailures.fetch_sub(1, std::memory_order_relaxed) != 0) throw std::bad_alloc();
-    open->discards.reserve(open->discards.size() + 1u);
+    if (open->discards.size() == open->discards.capacity()) open->discards.reserve(open->discards.empty() ? std::size_t{16} : open->discards.size() * 2);
     change();
     open->discards.push_back(std::move(undo));
 }
