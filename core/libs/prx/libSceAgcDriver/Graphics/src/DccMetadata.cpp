@@ -540,13 +540,16 @@ DccKeys readDccKeys(std::uint64_t metaAddress, std::size_t count, bool& memoized
 
 DccKeys currentDccKeys(std::uint64_t metaAddress, std::size_t count, bool& memoized);
 
+// The keys a proved HTILE sample (not Unknown) stands for.
+DccKeys htileSampleKeys(HtileSample htile) {
+    if (htile == HtileSample::Stored) return DccKeys::Uncompressed;
+    return htile == HtileSample::ClearOne ? DccKeys::Clear1111 : DccKeys::Clear0000;
+}
+
 DccKeys textureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, bool& memoized) {
     memoized = false;
     if (resource.dccAddress == 0) return DccKeys::Uncompressed;
-    if (const auto htile = SampledHtileClear(resource); htile != HtileSample::Unknown) {
-        if (htile == HtileSample::Stored) return DccKeys::Uncompressed;
-        return htile == HtileSample::ClearOne ? DccKeys::Clear1111 : DccKeys::Clear0000;
-    }
+    if (const auto htile = SampledHtileClear(resource); htile != HtileSample::Unknown) return htileSampleKeys(htile);
     DccKeys keys;
     if (const auto known = WaitForKeyWriters(resource, guestBytes)) keys = *known;
     else keys = currentDccKeys(resource.dccAddress, DccKeyBytes(guestBytes), memoized);
@@ -766,9 +769,9 @@ bool KeyFastPath() {
 DccKeys ProvedClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, DccKeyProof& proof) {
     if (resource.dccAddress == 0) return DccKeys::Uncompressed;
     auto& counters = Proofs();
-    if (SampledHtileClear(resource) != HtileSample::Unknown) {
+    if (const auto htile = SampledHtileClear(resource); htile != HtileSample::Unknown) {
         counters.scanned.fetch_add(1, std::memory_order_relaxed);
-        return TextureClearKeys(resource, guestBytes);
+        return htileSampleKeys(htile);
     }
     if (!KeyFastPath()) {
         counters.scanned.fetch_add(1, std::memory_order_relaxed);

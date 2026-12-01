@@ -316,6 +316,7 @@ void htileDepthSampleKeysTests() {
     resource.height = extent.height;
     resource.format = 22;
     resource.dccAddress = address;
+    DccKeyProof proofSlot;
     const auto forget = [&] {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
@@ -336,6 +337,29 @@ void htileDepthSampleKeysTests() {
     words[words.size() / 2] = 0xfffc000fu;
     NoteHtileDepthClear(address, bytes);
     Require(TextureClearKeys(resource, extent.width * extent.height * 4u) == DccKeys::Uncompressed, "one expanded tile among cleared ones must read the texels as stored");
+    forget();
+    // Each layout must prove the whole range: two layouts split across it prove nothing.
+    std::fill(words.begin(), words.begin() + words.size() / 2, 0xfffffff0u);
+    std::fill(words.begin() + words.size() / 2, words.end(), 0xfffc0000u);
+    NoteHtileDepthClear(address, bytes);
+    Require(TextureClearKeys(resource, extent.width * extent.height * 4u) == DccKeys::Uncompressed, "HTILE words of two layouts must not prove a clear");
+    Require(ProvedClearKeys(resource, extent.width * extent.height * 4u, proofSlot) == DccKeys::Uncompressed, "a proved lookup of HTILE words of two layouts must read the texels as stored");
+    forget();
+    // A layered texture is read as stored: only layer 0's HTILE is looked at.
+    resource.dimension = TextureDimension::k2DArray;
+    resource.baseArray = 0u;
+    resource.depthOrLastArray = 0u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Clear1111, "a single-layer array texture over an HTILE fill must sample as the clear depth");
+    resource.depthOrLastArray = 3u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a layered texture over an HTILE fill must be read as stored");
+    resource.dimension = TextureDimension::kCube;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a cube texture over an HTILE fill must be read as stored");
+    resource.dimension = TextureDimension::k2D;
+    resource.depthOrLastArray = 0u;
+    // The proved lookup answers from the one scan.
+    std::fill(words.begin(), words.end(), 0xfffc0000u);
+    NoteHtileDepthClear(address, bytes);
+    Require(ProvedClearKeys(resource, extent.width * extent.height * 4u, proofSlot) == DccKeys::Clear1111, "a proved lookup over an HTILE fill must give the clear depth");
     forget();
 }
 
