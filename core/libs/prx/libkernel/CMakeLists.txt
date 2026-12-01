@@ -1893,9 +1893,19 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_umtx_op_tests)
     add_test(NAME guest_umtx_op COMMAND guest_umtx_op_tests)
     set_tests_properties(guest_umtx_op PROPERTIES TIMEOUT 20)
+    add_test(NAME guest_umtx_op_timespec COMMAND guest_umtx_op_tests)
+    set_tests_properties(guest_umtx_op_timespec PROPERTIES TIMEOUT 20
+        ENVIRONMENT "APS5_UMTX_SIZE_ZERO_TIMESPEC=1")
     if(WIN32)
-        set_tests_properties(guest_umtx_op PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_umtx_op guest_umtx_op_timespec PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME guest_umtx_op_preserved_arguments COMMAND guest_umtx_op_tests preserve-arguments)
+        set_tests_properties(guest_umtx_op_preserved_arguments PROPERTIES TIMEOUT 20
+            ENVIRONMENT "APS5_UMTX_PRESERVE_ARGUMENTS=1")
+        add_test(NAME guest_umtx_op_interruptible COMMAND guest_umtx_op_tests interruptible)
+        set_tests_properties(guest_umtx_op_interruptible PROPERTIES TIMEOUT 20
+            ENVIRONMENT "APS5_UMTX_SIZE_ZERO_TIMESPEC=1;APS5_UMTX_INTERRUPTIBLE=1;APS5_UMTX_PRESERVE_ARGUMENTS=1")
     endif()
     add_test_executable(guest_available_cpumask_tests ${LIBS_INCLUDE_DIR}/tests/GuestAvailableCpumask.cpp)
     target_include_directories(guest_available_cpumask_tests PRIVATE ${LIBS_INCLUDE_DIR})

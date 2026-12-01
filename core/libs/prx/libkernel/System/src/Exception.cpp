@@ -1176,6 +1176,9 @@ void ToHost(const GuestMcontext& m, mcontext_t& host) {
 
 void Deliver(int signum, siginfo_t*, void* context) {
     if (TimedWait::DeferDelivery(signum)) return;
+#ifdef __linux__
+    TimedWait::InterruptSingleWaiter();
+#endif
     const auto handler = Handler(RaisedSignal);
     if (handler == nullptr) {
         static constexpr char message[] = "sceKernelRaiseException: the handler was removed before the signal was delivered\n";

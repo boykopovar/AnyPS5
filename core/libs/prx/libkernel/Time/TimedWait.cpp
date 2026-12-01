@@ -594,6 +594,29 @@ bool SingleWaiterCondition::waitSignal(const std::uint64_t* deadlineNanos) {
     return dispatch_semaphore_wait(semaphore, deadline) == 0;
 }
 #else
+#ifdef __linux__
+namespace {
+
+struct InterruptibleWait {
+    sem_t& semaphore;
+    std::atomic<bool>& interrupted;
+};
+
+static_assert(std::atomic<InterruptibleWait*>::is_always_lock_free && std::atomic<bool>::is_always_lock_free);
+constinit thread_local std::atomic<InterruptibleWait*> interruptibleWait{nullptr};
+
+}
+
+void InterruptSingleWaiter() {
+    if (auto* wait = interruptibleWait.load(std::memory_order_relaxed);
+        wait != nullptr && !wait->interrupted.exchange(true, std::memory_order_relaxed)) {
+        const int savedErrno = errno;
+        sem_post(&wait->semaphore);
+        errno = savedErrno;
+    }
+}
+#endif
+
 SingleWaiterCondition::SingleWaiterCondition() {
     if (sem_init(&semaphore, 0, 0) != 0) throw std::system_error(errno, std::generic_category(), "TimedWait: cannot create a wait semaphore");
 }
@@ -605,6 +628,25 @@ SingleWaiterCondition::~SingleWaiterCondition() {
 void SingleWaiterCondition::NotifyOne() {
     sem_post(&semaphore);
 }
+
+#ifdef __linux__
+void SingleWaiterCondition::WaitInterruptibly(std::unique_lock<std::mutex>& lock, const std::uint64_t* deadlineNanos, std::atomic<bool>& interrupted) {
+    InterruptibleWait state{semaphore, interrupted};
+    const int savedErrno = errno;
+    lock.unlock();
+    auto* previous = interruptibleWait.exchange(&state, std::memory_order_relaxed);
+    try {
+        waitSignal(deadlineNanos);
+    } catch (...) {
+        interruptibleWait.store(previous, std::memory_order_relaxed);
+        lock.lock();
+        throw;
+    }
+    interruptibleWait.store(previous, std::memory_order_relaxed);
+    lock.lock();
+    errno = savedErrno;
+}
+#endif
 
 bool SingleWaiterCondition::waitSignal(const std::uint64_t* deadlineNanos) {
     DeliveryAllowance allowance;

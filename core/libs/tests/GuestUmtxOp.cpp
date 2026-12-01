@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
 #include <chrono>
@@ -11,6 +12,11 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+
+#ifdef __linux__
+#include "prx/libkernel/Time/include/TimedWait.hpp"
+#include <csignal>
+#endif
 
 static constexpr int SCE_OK = 0;
 static constexpr int UMTX_OP_WAIT = 2;
@@ -41,6 +47,7 @@ static constexpr std::uint32_t UMTX_ABSTIME = 1;
 static constexpr int CLOCK_MONOTONIC_ID = 4;
 
 static constexpr int GUEST_EPERM = 1;
+static constexpr int GUEST_EINTR = 4;
 static constexpr int GUEST_EFAULT = 14;
 static constexpr int GUEST_EBUSY = 16;
 static constexpr int GUEST_EINVAL = 22;
@@ -191,17 +198,43 @@ static void RejectsAnInvalidTimeout() {
         Require(FailsWith(Umtx(&word, operation, 1, SizeOf(sizeof(negative)), &negative), GUEST_EINVAL));
         Require(FailsWith(Umtx(&word, operation, 1, SizeOf(sizeof(tooManyNanos)), &tooManyNanos), GUEST_EINVAL));
     }
-    struct {
-        std::uint32_t usecs = 20000;
-        std::uint32_t zero32 = 0;
-        std::int64_t zero64 = 0;
-    } zeroNeighbours;
-    auto start = std::chrono::steady_clock::now();
-    Require(FailsWith(Umtx(&word, UMTX_OP_WAIT_UINT, 1, nullptr, &zeroNeighbours), GUEST_ETIMEDOUT));
+    const char* setting = std::getenv("APS5_UMTX_SIZE_ZERO_TIMESPEC");
+    const bool useTimespec = setting != nullptr && std::strcmp(setting, "1") == 0;
+    std::uint64_t wideWord = 1;
+    KernelTimespec subSecond{0, 20000000};
+    std::uint32_t usecs = 20000;
+    const auto start = std::chrono::steady_clock::now();
+    if (useTimespec) {
+        Require(FailsWith(Umtx(&wideWord, UMTX_OP_WAIT, 1, nullptr, &subSecond), GUEST_ETIMEDOUT));
+    } else {
+        Require(FailsWith(Umtx(&word, UMTX_OP_WAIT_UINT, 1, nullptr, &usecs), GUEST_ETIMEDOUT));
+    }
     Require(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(15));
     Require(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+    if (useTimespec) {
+        for (const int operation : {UMTX_OP_WAIT, UMTX_OP_WAIT_UINT, UMTX_OP_WAIT_UINT_PRIVATE}) {
+            void* address = operation == UMTX_OP_WAIT ? static_cast<void*>(&wideWord) : &word;
+            Require(FailsWith(Umtx(address, operation, 1, nullptr, &negative), GUEST_EINVAL));
+            Require(FailsWith(Umtx(address, operation, 1, nullptr, &tooManyNanos), GUEST_EINVAL));
+            Require(FailsWith(Umtx(address, operation, 1, nullptr, reinterpret_cast<void*>(1)), GUEST_EFAULT));
+        }
+    }
     UmtxTime negativeNanos{{0, -1}, 0, CLOCK_MONOTONIC_ID};
     Require(FailsWith(Umtx(&word, UMTX_OP_WAIT_UINT, 1, SizeOf(sizeof(negativeNanos)), &negativeNanos), GUEST_EINVAL));
+}
+
+static void TimeoutCopiesDoNotInvokeHostReadHooks() {
+    static int reads = 0;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch([](std::uintptr_t, std::size_t) { ++reads; });
+    std::uint32_t word = 1;
+    KernelTimespec plain{0, 0};
+    UmtxTime extended{{0, 0}, 0, CLOCK_MONOTONIC_ID};
+    Require(FailsWith(Umtx(&word, UMTX_OP_WAIT_UINT, 1, nullptr, &plain), GUEST_ETIMEDOUT));
+    Require(FailsWith(Umtx(&word, UMTX_OP_WAIT_UINT, 1, SizeOf(sizeof(plain)), &plain), GUEST_ETIMEDOUT));
+    Require(FailsWith(Umtx(&word, UMTX_OP_WAIT_UINT, 1, SizeOf(sizeof(extended)), &extended), GUEST_ETIMEDOUT));
+    Require(FailsWith(Umtx(&word, UMTX_OP_WAIT_UINT, 1, SizeOf(sizeof(extended)), SizeOf(1)), GUEST_EFAULT));
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(reads == 0);
 }
 
 static void WakeReleasesAWaiterWithoutAValueChange() {
@@ -1105,11 +1138,148 @@ static void ExitStopsAtAMisalignedRobustEntry() {
     Require(odd.owner == owner.id && odd.flags == ROBUST);
 }
 
-int main() {
+#ifdef __linux__
+extern "C" bool CheckUmtxArguments(void* object, int operation, std::uint64_t value,
+                                   void* sizeArgument, void* timeArgument, int* result);
+
+asm(".text\n"
+    ".globl CheckUmtxArguments\n"
+    ".type CheckUmtxArguments, @function\n"
+    "CheckUmtxArguments:\n"
+    ".cfi_startproc\n"
+    "    subq $24, %rsp\n"
+    "    .cfi_adjust_cfa_offset 24\n"
+    "    movq %rdi, (%rsp)\n"
+    "    movq %rsi, 8(%rsp)\n"
+    "    movq %r9, 16(%rsp)\n"
+    "    call _umtx_op_nid_postfix@PLT\n"
+    "    movq 16(%rsp), %r9\n"
+    "    movl %eax, (%r9)\n"
+    "    cmpq (%rsp), %rdi\n"
+    "    sete %al\n"
+    "    cmpl 8(%rsp), %esi\n"
+    "    sete %dl\n"
+    "    andb %dl, %al\n"
+    "    addq $24, %rsp\n"
+    "    .cfi_adjust_cfa_offset -24\n"
+    "    ret\n"
+    ".cfi_endproc\n"
+    ".size CheckUmtxArguments, .-CheckUmtxArguments\n");
+
+static volatile std::sig_atomic_t deliveredException = 0;
+
+static void APS5_VABI MarkDeliveredException(int, void*) {
+    deliveredException = 1;
+}
+
+static void PreservesArgumentsAcrossDeferredDelivery() {
+    constexpr int signal = 30;
+    Require(sceKernelInstallExceptionHandler(signal, reinterpret_cast<void*>(MarkDeliveredException)) == SCE_OK);
+    {
+        TimedWait::DeliveryDeferral deferral;
+        Require(sceKernelRaiseException(scePthreadSelf(), signal) == SCE_OK);
+        Require(deliveredException == 0);
+    }
+    std::uint64_t value = 1;
+    int result = -2;
+    Require(CheckUmtxArguments(&value, UMTX_OP_WAIT, 0, nullptr, nullptr, &result));
+    Require(result == SCE_OK && deliveredException == 1);
+    Require(sceKernelRemoveExceptionHandler(signal) == SCE_OK);
+    Require(CheckUmtxArguments(&value, -1, 0, nullptr, nullptr, &result));
+    Require(FailsWith(result, GUEST_EINVAL));
+}
+
+static constexpr int RaisedSignal = 30;
+static std::atomic<int> handlerEntered{0};
+static std::atomic<bool> releaseHandler{false};
+
+static void APS5_VABI HoldUmtxException(int signal, void*) {
+    Require(signal == RaisedSignal);
+    handlerEntered.store(1);
+    while (!releaseHandler.load()) std::this_thread::yield();
+}
+
+struct SignalWait {
+    std::uint32_t* word;
+    std::atomic<int> entered{0};
+    std::atomic<int> finished{0};
+    int result = -2;
+    int error = 0;
+};
+
+static void* APS5_VABI RunSignalWait(void* argument) {
+    auto& worker = *static_cast<SignalWait*>(argument);
+    auto timeout = FailsafeTimeout();
+    worker.entered.store(1);
+    worker.result = Umtx(worker.word, UMTX_OP_WAIT_UINT_PRIVATE, 1, nullptr, &timeout);
+    worker.error = *__error_nid_postfix();
+    worker.finished.store(1);
+    return nullptr;
+}
+
+static void InterruptsBeforeAndDuringTheWait() {
+    Require(sceKernelInstallExceptionHandler(RaisedSignal, reinterpret_cast<void*>(HoldUmtxException)) == SCE_OK);
+    releaseHandler.store(true);
+    {
+        TimedWait::DeliveryDeferral deferral;
+        Require(sceKernelRaiseException(scePthreadSelf(), RaisedSignal) == SCE_OK);
+        Require(handlerEntered.load() == 0);
+    }
+    std::uint64_t wide = 1;
+    auto timeout = FailsafeTimeout();
+    Require(FailsWith(Umtx(&wide, UMTX_OP_WAIT, 1, nullptr, &timeout), GUEST_EINTR));
+    Require(handlerEntered.load() == 1);
+    KernelTimespec zero{0, 0};
+    Require(FailsWith(Umtx(&wide, UMTX_OP_WAIT, 1, nullptr, &zero), GUEST_ETIMEDOUT));
+
+    releaseHandler.store(false);
+    handlerEntered.store(0);
+    std::uint32_t word = 1;
+    SignalWait interrupted{&word};
+    SignalWait woken{&word};
+    Pthread first = nullptr;
+    Pthread second = nullptr;
+    Require(scePthreadCreate(&first, nullptr, RunSignalWait, &interrupted, "umtx interrupted") == SCE_OK);
+    AwaitCount(interrupted.entered, 1);
+    std::this_thread::sleep_for(SETTLE);
+    Require(sceKernelRaiseException(first, RaisedSignal) == SCE_OK);
+    AwaitCount(handlerEntered, 1);
+    Require(scePthreadCreate(&second, nullptr, RunSignalWait, &woken, "umtx woken") == SCE_OK);
+    AwaitCount(woken.entered, 1);
+    std::this_thread::sleep_for(SETTLE);
+    Require(Umtx(&word, UMTX_OP_WAKE_PRIVATE, 1) == 0);
+    AwaitCount(woken.finished, 1);
+    Require(woken.result == 0);
+    Require(interrupted.finished.load() == 0);
+    releaseHandler.store(true);
+    AwaitCount(interrupted.finished, 1);
+    Require(interrupted.result == -1 && interrupted.error == GUEST_EINTR);
+    Require(scePthreadJoin(first, nullptr) == SCE_OK);
+    Require(scePthreadJoin(second, nullptr) == SCE_OK);
+    Require(sceKernelRemoveExceptionHandler(RaisedSignal) == SCE_OK);
+}
+#endif
+
+int main(int argc, char** argv) {
+#ifdef __linux__
+    if (argc > 1) {
+        if (std::strcmp(argv[1], "interruptible") == 0) {
+            InterruptsBeforeAndDuringTheWait();
+        } else {
+            PreservesArgumentsAcrossDeferredDelivery();
+        }
+        return 0;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     ReturnsWhenTheValueDiffers();
     WaitComparesALongAndWaitUintAnInt();
     TimesOutWhileTheValueMatches();
     RejectsAnInvalidTimeout();
+    const char* timespec = std::getenv("APS5_UMTX_SIZE_ZERO_TIMESPEC");
+    if (timespec != nullptr && std::strcmp(timespec, "1") == 0) TimeoutCopiesDoNotInvokeHostReadHooks();
     WakeReleasesAWaiterWithoutAValueChange();
     WakeHonoursTheCountAndTheAddress();
     WakeWithoutWaitersSucceeds();
