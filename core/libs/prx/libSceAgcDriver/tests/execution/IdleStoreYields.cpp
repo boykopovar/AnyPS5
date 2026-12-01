@@ -257,6 +257,17 @@ void StopsForMutexWaiter() {
     Require(Contains(first.Address(), first.Address() + first.bytes) && Contains(second.Address(), second.Address() + second.bytes), "the idle stores did not bring both results to guest memory");
 }
 
+struct HookGuard {
+    HookGuard() = default;
+    HookGuard(const HookGuard&) = delete;
+    HookGuard& operator=(const HookGuard&) = delete;
+    ~HookGuard() {
+        AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(nullptr);
+        AgcDriver::Graphics::StorageTexture::SetFlushingCheckHookForTest(nullptr);
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
+    }
+};
+
 thread_local std::atomic<bool>* blockedFlag = nullptr;
 
 void NoteBlocked() {
@@ -324,6 +335,7 @@ void ReadDuringIdlePieceStoresRest(bool throughHook, std::atomic<std::uint32_t>&
     reader.end = reader.begin + surface.bytes;
     pieceReader = &reader;
     bool finished = true;
+    const HookGuard hooks;
     {
         std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
         hold.Release();
@@ -338,6 +350,7 @@ void ReadDuringIdlePieceStoresRest(bool throughHook, std::atomic<std::uint32_t>&
     AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
     pieceReader = nullptr;
     Require(!reader.rendezvousTimedOut.load(std::memory_order_acquire), "the read made inside the idle store's first piece never blocked on the GPU mutex");
+    Require(reader.blocked.load(std::memory_order_acquire), "the read made inside the idle store's first piece did not block on the GPU mutex");
     Require(!finished, "the idle store did not yield to the read blocked behind its first piece");
     Require(!reader.restPending.load(std::memory_order_acquire), throughHook ? "a guest memory read that waited for the idle store's first piece left the rest of the image pending" : "a store that waited for the idle store's first piece left the rest of the image pending");
     Require(!throughHook || reader.sawStored.load(std::memory_order_acquire), "a guest memory read that waited for the idle store's first piece read the rest of the image without its results");
@@ -359,6 +372,7 @@ void FinderSeesImageBehindBlockedFlush() {
     std::thread flusher;
     bool blocked = false;
     bool found = false;
+    const HookGuard hooks;
     {
         std::lock_guard gpuLock(mutex);
         hold.Release();
@@ -395,6 +409,7 @@ void FinderSeesImageBehindBlockedEviction() {
     bool blocked = false;
     bool found = false;
     bool stored = false;
+    const HookGuard hooks;
     {
         std::lock_guard gpuLock(mutex);
         hold.Release();
@@ -605,6 +620,7 @@ void ReadAsPieceStoreEndsStoresRest(bool indexWithoutImage, std::atomic<std::uin
     reader.begin = surface.Address() + Piece;
     reader.end = surface.Address() + surface.bytes;
     lateReader = &reader;
+    const HookGuard hooks;
     {
         std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
         Require(Pending(reader.begin, reader.end), "the large image has no pending results past its first piece");
@@ -638,6 +654,7 @@ void FlushAfterPretestStoresRest() {
     reader.begin = surface.Address() + Piece;
     reader.end = surface.Address() + surface.bytes;
     lateReader = &reader;
+    const HookGuard hooks;
     {
         std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
         Require(Pending(reader.begin, reader.end), "the large image has no pending results past its first piece");
@@ -680,6 +697,7 @@ void ReadDuringEvictionStoreSeesResults(bool indexWithoutImage, std::atomic<std:
     reader.begin = surface.Address();
     reader.end = surface.Address() + surface.bytes;
     lateReader = &reader;
+    const HookGuard hooks;
     {
         std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
         const auto image = AgcDriver::Graphics::StorageTexture::FindPending(reader.begin, surface.bytes);
@@ -700,7 +718,7 @@ void ReadDuringEvictionStoreSeesResults(bool indexWithoutImage, std::atomic<std:
     Require(!reader.rendezvousTimedOut.load(std::memory_order_acquire), "the read made while the evicted image was stored never finished or blocked on the GPU mutex");
     Require(reader.blocked.load(std::memory_order_acquire), indexWithoutImage ? "a read found the registry clear while an evicted image was being stored" : "a read listed no image while an evicted image was being stored");
     Require(reader.sawStored.load(std::memory_order_acquire), "a read made while an evicted image was stored read the image without its results");
-    Require(Contains(reader.begin, reader.end), "the evicted image never reached guest memory");
+    Require(Contains(reader.begin, reader.begin + Piece) && Contains(reader.begin + Piece, reader.end), "the evicted image never reached guest memory in both of its pieces");
 }
 
 void FailAllocation() {
