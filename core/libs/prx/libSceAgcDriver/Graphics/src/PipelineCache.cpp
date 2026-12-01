@@ -2,6 +2,7 @@
 #include "prx/libc/include/HostThread.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libSceAgcDriver/Graphics/src/MappedCacheFile.hpp"
 #include <algorithm>
 #include <atomic>
@@ -269,6 +270,23 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         wake.notify_all();
     };
     std::lock_guard pathLock(pathMutex(path));
+    auto lockPath = path;
+    lockPath += ".lock";
+    std::error_code lockError;
+#ifdef _WIN32
+    lockPath = ShaderRecompiler::NativeCachePath_nid_no_patch(lockPath, lockError);
+#endif
+    if (!lockError) std::filesystem::create_directories(lockPath.parent_path(), lockError);
+    if (lockError) {
+        std::fputs("[pipeline-cache] cannot prepare the cache lock directory; deferring save\n", stderr);
+        return;
+    }
+    const CacheFileLock fileLock(lockPath, waitForPipelines);
+    if (!fileLock.Held()) {
+        if (fileLock.Busy()) skipped();
+        else std::fputs("[pipeline-cache] cannot lock the cache file; deferring save\n", stderr);
+        return;
+    }
     const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
     const auto snapshot = [&] { return waitForPipelines ? synchronization.LockForSnapshot() : synchronization.TryLockForSnapshot(); };
     std::size_t liveBytes = 0;
