@@ -132,7 +132,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     state->guestBytes = DescribeSurface(state->resource).guestBytes;
     const auto address = state->resource.baseAddress;
     const auto bytes = static_cast<std::size_t>(state->guestBytes);
-    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes) && GuestMemory::CommittedRanges(address, bytes, false).empty()) throw std::runtime_error("AGC graphics: the bindless entry's surface at " + Hex(address) + " (" + Hex(state->guestBytes) + " bytes) is not mapped");
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), 1u)) throw std::runtime_error("AGC graphics: the bindless entry's surface at " + Hex(address) + " (" + Hex(state->guestBytes) + " bytes) is not mapped at its base address");
     state->depthCompare = mode.depthCompare;
     state->mode = *match.mode;
     state->samplerClass = key[Abi::SamplerClassWord];
