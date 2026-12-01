@@ -470,15 +470,15 @@ alignas(256) constexpr std::array<std::uint32_t, 63> PointerChaseCode{
     0xf40c0916u, 0xfa000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x01090401u, 0x8afe3032u, 0xbf89ffe1u, 0xbefe042eu,
     0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
-alignas(256) constexpr std::array<std::uint32_t, 59> PointerChaseDirectCode{
+alignas(256) constexpr std::array<std::uint32_t, 63> PointerChaseDirectCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
     0x8f108402u, 0xf4280404u, 0x20000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u,
     0x060202f2u, 0x7e0402ffu, 0x3e000000u, 0xbf8cc07fu, 0x7d8800a0u, 0x7e140210u, 0x02061411u, 0xbeae047eu,
     0x7e280503u, 0xd4c20030u, 0x00020614u, 0xbeb22430u, 0x8f158414u, 0xf4240b02u, 0x2a000008u, 0xbf8cc07fu,
-    0xbf0d8012u, 0xbf840004u, 0xf4040f16u, 0xfa000060u, 0xbf8cc07fu, 0xbeac043cu, 0xbf0d8112u, 0xbf840004u,
-    0xf4041016u, 0xfa000060u, 0xbf8cc07fu, 0xbeac0440u, 0xf40c0916u, 0xfa000000u, 0xbf8cc07fu, 0xf09c0f08u,
-    0x01090401u, 0x8afe3032u, 0xbf89ffe5u, 0xbefe042eu, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u,
-    0xe0781000u, 0x80070408u, 0xbf810000u,
+    0xbf0d8012u, 0xbf840006u, 0xf4000f16u, 0xfa000060u, 0xf4000f56u, 0xfa000068u, 0xbf8cc07fu, 0xbeac043cu,
+    0xbf0d8112u, 0xbf840006u, 0xf4001016u, 0xfa000060u, 0xf4001056u, 0xfa000068u, 0xbf8cc07fu, 0xbeac0440u,
+    0xf40c0916u, 0xfa000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x01090401u, 0x8afe3032u, 0xbf89ffe1u, 0xbefe042eu,
+    0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 alignas(256) constexpr std::array<std::uint32_t, 73> PointerChaseSplitCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
@@ -2531,7 +2531,7 @@ void RunPointerChaseTests(AgcDriver::VulkanDevice& device) {
     Table = {};
     Keys = {};
     const std::array images{Image(FloatTexels.data(), Format32Float), Image(OtherFloatTexels.data(), Format32Float)};
-    const std::array<std::uint32_t, 4> imageOf{0u, 1u, 0u, 1u};
+    const std::array<std::uint32_t, 4> imageOf{0u, 1u, 0u, 0u};
     std::array<std::uint32_t, 4> next{};
     const auto address = [](const void* data) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data)); };
     const auto chase = [&](std::uint32_t from, std::uint32_t to, std::uint32_t* link) {
@@ -2654,7 +2654,7 @@ void RunPointerChaseDirectTests(AgcDriver::VulkanDevice& device) {
     const auto address = [](const void* data) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data)); };
     const auto link = [&](std::uint32_t from, const void* to) {
         nodes[from][0x60u / 4u] = static_cast<std::uint32_t>(address(to));
-        nodes[from][0x64u / 4u] = static_cast<std::uint32_t>(address(to) >> 32u);
+        nodes[from][0x68u / 4u] = static_cast<std::uint32_t>(address(to) >> 32u);
     };
     const auto chase = [&](std::uint32_t from, std::uint32_t to) {
         link(from, nodes[to].data());
@@ -2731,7 +2731,7 @@ void RunPointerChaseDirectTests(AgcDriver::VulkanDevice& device) {
     Require(Faulted(outside), name + ": a link to a node outside the snapshot did not fault:\n" + outside.log);
     Require(untouched(outside), name + ": a link to a node outside the snapshot published copied output");
     Require(outside.artifactId == taken.artifactId, name + ": a link to a node outside the snapshot recompiled the shader");
-    std::puts("pointer table with a conditional direct pointer chase: a T# at a record pointer chased up to twice through the pointer loaded at the pointer plus 0x60 checked for every taken and skipped step, a moved link and a link to a node outside the snapshot");
+    std::puts("pointer table with a conditional direct pointer chase: a T# at a record pointer chased up to twice through the pointer whose low and high words are loaded at the pointer plus 0x60 and 0x68 checked for every taken and skipped step, a moved link and a link to a node outside the snapshot");
 }
 
 void RunPointerChaseSplitTests(AgcDriver::VulkanDevice& device) {
@@ -2938,7 +2938,7 @@ void RunPointerChaseEditedTests(AgcDriver::VulkanDevice& device) {
     Table = {};
     Keys = {};
     const std::array images{Image(FloatTexels.data(), Format32Float), Image(OtherFloatTexels.data(), Format32Float)};
-    const std::array<std::uint32_t, 4> imageOf{0u, 1u, 0u, 1u};
+    const std::array<std::uint32_t, 4> imageOf{0u, 1u, 0u, 0u};
     std::array<std::uint32_t, 4> next{};
     const auto address = [](const void* data) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data)); };
     const auto chase = [&](std::uint32_t from, std::uint32_t to) {
