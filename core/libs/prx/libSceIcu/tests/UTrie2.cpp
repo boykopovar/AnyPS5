@@ -278,7 +278,7 @@ void WriteHeader(std::vector<std::uint32_t>& words, std::uint16_t valueBits, std
 void TestMalformedSerializedBounds() {
     for (const std::int32_t valueBits : {ValueBits16, ValueBits32}) {
         const std::uint16_t indexLength = 16;
-        const std::uint16_t shiftedDataLength = 40; // dataLength = 160 > 0x80
+        const std::uint16_t shiftedDataLength = 40;
         const std::size_t dataBytes = (valueBits == ValueBits16 ? 2u : 4u) * (static_cast<std::size_t>(shiftedDataLength) << 2);
         const std::size_t totalBytes = 16u + static_cast<std::size_t>(indexLength) * 2u + dataBytes;
         std::vector<std::uint32_t> badNullOffset((totalBytes + 3u) / 4u, 0);
@@ -291,7 +291,7 @@ void TestMalformedSerializedBounds() {
                    status == InvalidFormat,
                "openFromSerialized rejects out-of-bounds dataNullOffset");
 
-        const std::uint16_t shortShiftedDataLength = 32; // dataLength = 128 <= UTRIE2_BAD_UTF8_DATA_OFFSET (0x80)
+        const std::uint16_t shortShiftedDataLength = 32;
         const std::size_t shortDataBytes =
             (valueBits == ValueBits16 ? 2u : 4u) * (static_cast<std::size_t>(shortShiftedDataLength) << 2);
         const std::size_t shortTotalBytes = 16u + static_cast<std::size_t>(indexLength) * 2u + shortDataBytes;
