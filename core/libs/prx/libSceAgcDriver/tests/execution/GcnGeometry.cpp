@@ -1,9 +1,11 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "Recompiler.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "VulkanTestDevice.hpp"
+#include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -63,6 +65,14 @@ alignas(256) constexpr std::array<std::uint32_t, 20> GcnCopy{
     0xe0305000, 0x04400501, 0xe0305400, 0x80400601, 0xbf8c0000, 0x7e0e0280, 0x7e1002f2, 0xf80008cf,
     0x05040302, 0xf800020f, 0x08070706, 0xbf810000,
 };
+
+alignas(256) constexpr std::array<std::uint32_t, 22> GcnCopyLayer{
+    0x34020082, 0xe0305000, 0x80400201, 0xe0305100, 0x80400301, 0xe0305200, 0x80400401, 0xb0040300,
+    0xe0305000, 0x04400501, 0xe0305400, 0x80400601, 0xbf8c0000, 0x7e0e0280, 0x7e1002f2, 0xf80000cf,
+    0x05040302, 0xf80008d4, 0x00070000, 0xf800020f, 0x08070706, 0xbf810000,
+};
+
+constexpr std::uint32_t LayerExports = (1u << 18u) | (1u << 21u);
 
 alignas(256) constexpr std::array<std::uint32_t, 15> GcnCopyFolded{
     0x34020082, 0xb0040200, 0xb7840100, 0x8f058881, 0x92068a81, 0xe0305000, 0x04400201, 0xe0305000,
@@ -126,7 +136,7 @@ alignas(256) constexpr std::array<std::uint16_t, 2> Indices{0u, 1u};
 constexpr std::array<std::uint32_t, 4> RingUserData{0x1000u, 0u, 0u, 0u};
 constexpr std::array<std::uint32_t, 8> GeometryUserData{0x1000u, 0u, 0u, 0u, 0x2000u, 0u, 0u, 0u};
 
-GeometryConfiguration Points() {
+GeometryConfiguration Points(std::span<const std::uint32_t> copy = GcnCopy) {
     GeometryConfiguration geometry;
     geometry.inputVertices = 1u;
     geometry.outputTopology = 2u;
@@ -134,11 +144,11 @@ GeometryConfiguration Points() {
     geometry.instances = 1u;
     geometry.esgsItemDwords = 2u;
     geometry.vertexDwords = 5u;
-    geometry.exports = ShaderRecompiler::ParseGeometryCopyProgram(GcnCopy, geometry.maxVertices, geometry.vertexDwords, std::nullopt);
+    geometry.exports = ShaderRecompiler::ParseGeometryCopyProgram(copy, geometry.maxVertices, geometry.vertexDwords, std::nullopt);
     return geometry;
 }
 
-ShaderRecompiler::RecompileResult Compile(const ShaderRecompiler::SpirvTarget& target, ShaderStage stage, std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, std::uint32_t& pushCursor, const GeometryConfiguration& geometry) {
+ShaderRecompiler::RecompileResult Compile(const ShaderRecompiler::SpirvTarget& target, ShaderStage stage, std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, std::uint32_t& pushCursor, const GeometryConfiguration& geometry, std::uint32_t exports = 0u) {
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     std::optional<ShaderRecompiler::ShaderPixelStageInfo> pixel;
     std::optional<ShaderRecompiler::ShaderVertexStageInfo> vertex;
@@ -152,6 +162,7 @@ ShaderRecompiler::RecompileResult Compile(const ShaderRecompiler::SpirvTarget& t
         pixel = info;
     } else {
         vertex = ShaderRecompiler::ShaderVertexStageInfo{};
+        vertex->paClVsOutCntl = exports;
         graphics = ShaderRecompiler::GraphicsCompileContext{0u, {}, std::nullopt, std::nullopt, {reinterpret_cast<std::uintptr_t>(Indices.data()), static_cast<std::uint32_t>(Indices.size()), 2, 1}, std::nullopt, false, std::nullopt, geometry};
     }
     const auto layout = stage == ShaderStage::Fragment ? PixelPushLayout(pushCursor, target) : ShaderRecompiler::BindingLayout{0, 0, pushCursor, AgcDriver::Graphics::PipelinePushSlotBytes - pushCursor};
@@ -209,13 +220,27 @@ std::string PixelText(const std::array<std::uint8_t, 4>& pixel) {
     return text;
 }
 
-void RequireQuads(AgcDriver::VulkanDevice& device) {
+std::size_t LayerStores(const ShaderRecompiler::RecompileResult& result) {
+    const auto words = result.spirv.Words();
+    std::uint32_t layer = 0u;
+    for (std::size_t i = 5; i < words.size() && (words[i] >> 16u) != 0u; i += words[i] >> 16u) {
+        if ((words[i] & 0xffffu) == spv::OpDecorate && (words[i] >> 16u) == 4u && words[i + 2] == spv::DecorationBuiltIn && words[i + 3] == spv::BuiltInLayer) layer = words[i + 1];
+    }
+    std::size_t stores = 0;
+    for (std::size_t i = 5; layer != 0u && i < words.size() && (words[i] >> 16u) != 0u; i += words[i] >> 16u) {
+        if ((words[i] & 0xffffu) == spv::OpStore && words[i + 1] == layer) ++stores;
+    }
+    return stores;
+}
+
+void RequireQuads(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> copy = GcnCopy, std::uint32_t exports = 0u) {
     const auto target = device.Target();
-    const auto geometry = Points();
+    const auto geometry = Points(copy);
     std::uint32_t cursor = 0;
-    auto exporter = Compile(target, ShaderStage::Vertex, GcnExport, RingUserData, cursor, geometry);
-    auto program = Compile(target, ShaderStage::Geometry, GcnGeometry, GeometryUserData, cursor, geometry);
+    auto exporter = Compile(target, ShaderStage::Vertex, GcnExport, RingUserData, cursor, geometry, exports);
+    auto program = Compile(target, ShaderStage::Geometry, GcnGeometry, GeometryUserData, cursor, geometry, exports);
     auto fragment = Compile(target, ShaderStage::Fragment, PixelCode, {}, cursor, geometry);
+    Require(LayerStores(program) == (exports == 0u ? 0u : 4u), "the GCN geometry program stored gl_Layer " + std::to_string(LayerStores(program)) + " times, expected once before each of its four emitted vertices when the copy VS exports the render target index and never otherwise");
     for (std::size_t i = 0; i < Pixels.size(); i += 4) {
         for (std::size_t c = 0; c < 4; ++c) Pixels[i + c] = std::byte{Background[c]};
     }
@@ -233,6 +258,7 @@ void RequireQuads(AgcDriver::VulkanDevice& device) {
     AgcDriver::Graphics::State state{};
     state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0xb0u, 64, 64, std::nullopt, std::nullopt, 1.0f, 64.0f};
     state.stages.legacyGeometry = geometry;
+    state.paClVsOutCntl = exports;
     state.color = {reinterpret_cast<std::uintptr_t>(Pixels.data()), {Width, Height}, VK_FORMAT_R8G8B8A8_UNORM, Pixels.size(), 0xe4u};
     state.colors = {state.color};
     state.hasColorTarget = true;
@@ -253,6 +279,11 @@ void RequireQuads(AgcDriver::VulkanDevice& device) {
     state.blend.colorWriteMask = 15;
     state.blends = {state.blend};
     state.blendConstants = {0.25f, 0.25f, 0.25f, 0.25f};
+    VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    subgroup.subgroupSize = target.subgroupSize;
+    subgroup.supportedStages = device.SubgroupStages();
+    subgroup.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
+    static_cast<void>(AgcDriver::Graphics::ValidateShaders(shaders, state, subgroup, false, true, false, true, false, false, true, true, exports != 0u, true, true, true, false, true, false));
     device.Draw(state, {reinterpret_cast<std::uintptr_t>(Indices.data()), static_cast<std::uint32_t>(Indices.size()), 2, 1, 0, true, 0, 0}, shaders);
     device.WaitIdle();
     for (const auto [centre, red, name] : {std::tuple{-0.5f, 80u, "first"}, std::tuple{0.5f, 48u, "second"}}) {
@@ -467,6 +498,9 @@ int main() {
         ShaderRecompiler::SetGcnGuestShaders(true);
         RequireGeometryMessages(device->Target());
         RequireQuads(*device);
+        const auto capabilities = device->Target().supportedCapabilities;
+        if (std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityShaderViewportIndexLayerEXT)) != capabilities.end()) RequireQuads(*device, GcnCopyLayer, LayerExports);
+        else std::puts("GCN geometry: render target index export skipped, the device has no VK_EXT_shader_viewport_index_layer");
         ShaderRecompiler::SetGcnGuestShaders(false);
         device.reset();
         std::puts("GCN geometry tests passed");
