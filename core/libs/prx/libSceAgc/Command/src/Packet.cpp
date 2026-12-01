@@ -98,20 +98,6 @@ std::uint32_t* StoreRegisterRange(CommandBuffer* buffer, std::uint32_t opcode, s
     return packet;
 }
 
-std::uint32_t available(const CommandBuffer& buffer, const char* function) {
-    const auto bottom = reinterpret_cast<std::uintptr_t>(buffer.bottom);
-    const auto top = reinterpret_cast<std::uintptr_t>(buffer.top);
-    const auto up = reinterpret_cast<std::uintptr_t>(buffer.cursor_up);
-    const auto down = buffer.cursor_down != nullptr ? reinterpret_cast<std::uintptr_t>(buffer.cursor_down) : top;
-    Require(((bottom | top | up | down) & 3u) == 0, function, "misaligned command buffer");
-    Require(bottom <= up && up <= down && down <= top, function, "invalid command buffer cursors");
-    Require(bottom != 0 || top == 0, function, "null command buffer storage");
-    const auto count = (down - up) / sizeof(std::uint32_t);
-    if (count <= buffer.reserved_dw) return 0;
-    Require(count - buffer.reserved_dw <= std::numeric_limits<std::uint32_t>::max(), function, "command buffer capacity overflow");
-    return static_cast<std::uint32_t>(count - buffer.reserved_dw);
-}
-
 struct Growing {
     const CommandBuffer* buffer;
     std::thread::id thread;
@@ -164,6 +150,20 @@ private:
 
 }
 
+std::uint32_t AvailableWords(const CommandBuffer& buffer, const char* function) {
+    const auto bottom = reinterpret_cast<std::uintptr_t>(buffer.bottom);
+    const auto top = reinterpret_cast<std::uintptr_t>(buffer.top);
+    const auto up = reinterpret_cast<std::uintptr_t>(buffer.cursor_up);
+    const auto down = buffer.cursor_down != nullptr ? reinterpret_cast<std::uintptr_t>(buffer.cursor_down) : top;
+    Require(((bottom | top | up | down) & 3u) == 0, function, "misaligned command buffer");
+    Require(bottom <= up && up <= down && down <= top, function, "invalid command buffer cursors");
+    Require(bottom != 0 || top == 0, function, "null command buffer storage");
+    const auto count = (down - up) / sizeof(std::uint32_t);
+    if (count <= buffer.reserved_dw) return 0;
+    Require(count - buffer.reserved_dw <= std::numeric_limits<std::uint32_t>::max(), function, "command buffer capacity overflow");
+    return static_cast<std::uint32_t>(count - buffer.reserved_dw);
+}
+
 void Reserve(CommandBuffer* buffer, std::uint32_t count, const char* function) {
     Require(buffer != nullptr && count != 0, function, "null command buffer or empty allocation");
     auto& stripe = allocationStripe(buffer);
@@ -172,7 +172,7 @@ void Reserve(CommandBuffer* buffer, std::uint32_t count, const char* function) {
         const auto entry = stripe.find(buffer);
         return entry == stripe.growing.end() || entry->thread == std::this_thread::get_id();
     });
-    if (available(*buffer, function) < count) {
+    if (AvailableWords(*buffer, function) < count) {
         Require(buffer->callback != nullptr, function, "command buffer exhausted");
         Require(count <= std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw, function, "command buffer allocation overflow");
         bool grew = false;
@@ -181,7 +181,7 @@ void Reserve(CommandBuffer* buffer, std::uint32_t count, const char* function) {
             grew = buffer->callback(buffer, count + buffer->reserved_dw, buffer->user_data);
         }
         Require(grew, function, "command buffer allocation callback failed");
-        Require(available(*buffer, function) >= count, function, "command buffer allocation callback returned insufficient space");
+        Require(AvailableWords(*buffer, function) >= count, function, "command buffer allocation callback returned insufficient space");
     }
 }
 
@@ -193,7 +193,7 @@ std::uint32_t* Allocate(CommandBuffer* buffer, std::uint32_t count, const char* 
         const auto entry = stripe.find(buffer);
         return entry == stripe.growing.end() || entry->thread == std::this_thread::get_id();
     });
-    if (available(*buffer, function) < count) {
+    if (AvailableWords(*buffer, function) < count) {
         Require(buffer->callback != nullptr, function, "command buffer exhausted");
         Require(count <= std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw, function, "command buffer allocation overflow");
         bool grew = false;
@@ -202,7 +202,7 @@ std::uint32_t* Allocate(CommandBuffer* buffer, std::uint32_t count, const char* 
             grew = buffer->callback(buffer, count + buffer->reserved_dw, buffer->user_data);
         }
         Require(grew, function, "command buffer allocation callback failed");
-        Require(available(*buffer, function) >= count, function, "command buffer allocation callback returned insufficient space");
+        Require(AvailableWords(*buffer, function) >= count, function, "command buffer allocation callback returned insufficient space");
     }
     auto* result = buffer->cursor_up;
     AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(result), static_cast<std::size_t>(count) * sizeof(std::uint32_t));
