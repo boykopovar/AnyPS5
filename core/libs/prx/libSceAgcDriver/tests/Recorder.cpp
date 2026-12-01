@@ -19791,6 +19791,35 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
     };
     const auto chainedOff = chained(false);
     Require(chained(true) == chainedOff, what + ", A handed to B and then to C: the hand-over left other guest bytes than the old order");
+    if (watched) {
+        constexpr auto convertedFormat = static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format6E4Float);
+        const auto converted = surface(128, 128, convertedFormat, address + surfaceA);
+        const auto convertedBytes = DescribeSurface(converted).guestBytes;
+        std::memset(memory, 0x55, surfaceA);
+        std::memset(memory + surfaceA, 0xc0, keyCount);
+        auto image = StorageTexture::Create(context, detiler, resourceA, 0);
+        draw(image, {{1.0f, 0.0f, 0.0f, 1.0f}});
+        recorder.Submit();
+        device.WaitQueue();
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+        Require(image->Dirty(), "the detached storage image has no pending texels before the converted clear");
+        image->Detach();
+        bool flushed = false;
+        std::string refusal;
+        try {
+            static_cast<void>(StorageTexture::PrepareCreation(context, converted, convertedBytes, std::move(image), flushed));
+        } catch (const std::runtime_error& error) {
+            refusal = error.what();
+        }
+        recorder.Submit();
+        device.WaitQueue();
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+        Require(refusal.find("DCC clear code 1111 of converted texture format " + std::to_string(convertedFormat)) != std::string::npos, "creation did not reject the converted clear: " + refusal);
+        Require(filled(readMemory(address, surfaceA), red), "rejecting the converted clear lost the detached image's pending texels");
+        Require(flushed, "rejecting the converted clear did not report the pending store");
+    }
     std::cout << what << ": ok\n";
     return true;
 }

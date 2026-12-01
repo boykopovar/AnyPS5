@@ -8540,9 +8540,17 @@ StorageTexture::CreationHandOver StorageTexture::PrepareCreation(const Context& 
         }
     }
     DccKeyProof proof;
-    const auto keys = ProvedClearKeys(descriptor, guestBytes, proof);
-    VkClearColorValue clear{};
-    if (!IsDccClear(keys) || !ClearColorFor(StorageFormatFor(context, ResolveTextureFormat(descriptor.format)), descriptor.format, descriptor.dccAlphaOnMsb, keys, clear)) return storeFirst();
+    DccKeys keys;
+    bool encodable;
+    try {
+        keys = ProvedClearKeys(descriptor, guestBytes, proof);
+        VkClearColorValue clear{};
+        encodable = IsDccClear(keys) && ClearColorFor(StorageFormatFor(context, ResolveTextureFormat(descriptor.format)), descriptor.format, descriptor.dccAlphaOnMsb, keys, clear);
+    } catch (...) {
+        storeFirst();
+        throw;
+    }
+    if (!encodable) return storeFirst();
     handOver.keys = keys;
     handOver.sources = std::move(others);
     handOver.detached = std::move(detached);
