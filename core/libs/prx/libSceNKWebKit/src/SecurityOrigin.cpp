@@ -174,6 +174,7 @@
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
+#include "prx/libSceNKWebKit/src/SecurityOriginDataUrl.hpp"
 #include "prx/libSceNKWebKit/src/WtfObjectIdentifier.hpp"
 
 #include <cstddef>
@@ -480,14 +481,12 @@ String DataToString(const SecurityOriginData& data) {
     return Concatenate({ViewOf(protocol), Literal("://"), ViewOf(host), Literal(":"), Literal(digits.c_str())});
 }
 
-OriginRef CreateFromData(const SecurityOriginData& data, const char* caller) {
+OriginRef CreateFromData(const SecurityOriginData& data) {
     PendingOrigin origin;
     IsolatedCopyData(origin->data, data);
+    String filePath = NKWebKit::WebCoreAbi::SecurityOriginDataFileSystemPath(origin->data);
     InitializeShared(*origin);
-    if (origin->canLoadLocalResources) {
-        if (!EqualsLiteral(Protocol(origin->data), "file", false)) NotImplemented_nid_no_patch(caller);
-        origin->filePath = Concatenate({Literal("/")});
-    }
+    if (origin->canLoadLocalResources) origin->filePath = std::move(filePath);
     return origin.Release();
 }
 
@@ -638,7 +637,7 @@ String APS5_VABI _ZNK7WebCore18SecurityOriginData18databaseIdentifierEv(const Se
 }
 
 OriginRef APS5_VABI _ZNK7WebCore18SecurityOriginData14securityOriginEv(const SecurityOriginData* self) {
-    return CreateFromData(Checked(self), __func__);
+    return CreateFromData(Checked(self));
 }
 
 SecurityOriginData APS5_VABI _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(const SecurityOriginData* self) {

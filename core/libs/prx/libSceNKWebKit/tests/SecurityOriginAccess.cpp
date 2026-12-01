@@ -2,9 +2,12 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <new>
 #include <optional>
 #include <stdexcept>
@@ -335,9 +338,30 @@ static void TestCanDisplay() {
     Require(!CanDisplay(origin, localFile));
     _ZN7WebCore14SecurityPolicy18setLocalLoadPolicyENS0_15LocalLoadPolicyE(NKWebKit::WebCoreAbi::AllowLocalLoadsForLocalOnly);
 
-    auto file = Create("file", "", "", "/tmp/a");
-    Require(ThrowsNotImplemented([&] { CanDisplay(file, localFile); }));
+    auto file = Create("file", "", "", "/nkwebkit-display/a");
+    Require(!CanDisplay(file, localFile));
     Require(CanDisplay(file, remote));
+    const auto root = std::filesystem::temp_directory_path()
+        / ("nkwebkit-display-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    Require(std::filesystem::create_directory(root));
+    std::ofstream(root / "a").put('a');
+    std::ofstream(root / "b").put('b');
+    const auto hostRoot = root.string();
+    AddPathAlias_nid_no_patch("/nkwebkit-display", hostRoot.c_str());
+    auto sameVolumeFile = MakeURL("file", "", "", "/nkwebkit-display/b");
+    auto missingFile = MakeURL("file", "", "", "/nkwebkit-display/missing");
+    Require(CanDisplay(file, sameVolumeFile));
+    Require(!CanDisplay(file, missingFile));
+    file->canLoadLocalResources = false;
+    Require(!CanDisplay(file, sameVolumeFile));
+    file->canLoadLocalResources = true;
+    file->filePath = String();
+    Require(!CanDisplay(file, sameVolumeFile));
+    auto upperFile = CreateFromData("FILE", "");
+    Require(upperFile->canLoadLocalResources && upperFile->filePath.impl);
+    Require(CanDisplay(upperFile, missingFile));
+    std::error_code removeError;
+    std::filesystem::remove_all(root, removeError);
 
     RegisterLocal("feed");
     Require(!CanDisplay(origin, MakeURL("feed", "example.com", "", "/", false)));

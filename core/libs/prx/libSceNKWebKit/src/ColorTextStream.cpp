@@ -71,13 +71,22 @@ NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_5C
     const std::uint64_t bits = color.m_colorAndFlags;
     const auto flags = static_cast<std::uint8_t>(bits >> kFlagsShift);
     if (flags & kOutOfLine) NotImplemented_nid_no_patch(__func__);
-    if (flags & kUseColorFunctionSerialization) NotImplemented_nid_no_patch(__func__);
     const WebCore::SRGBA<std::uint8_t> inlineColor{
         static_cast<std::uint8_t>(bits >> 24),
         static_cast<std::uint8_t>(bits >> 16),
         static_cast<std::uint8_t>(bits >> 8),
         static_cast<std::uint8_t>(bits),
     };
+    if (flags & kUseColorFunctionSerialization) {
+        const WebCore::SRGBA<float> components{
+            inlineColor.red / 255.0f,
+            inlineColor.green / 255.0f,
+            inlineColor.blue / 255.0f,
+            inlineColor.alpha / 255.0f,
+        };
+        const NKWebKit::WtfAbi::String text = _ZN7WebCore32serializationForRenderTreeAsTextERKNS_5SRGBAIfEE(components);
+        return _ZN3WTF10TextStreamlsERKNS_6StringE(&stream, text);
+    }
     const NKWebKit::WtfAbi::String text = _ZN7WebCore32serializationForRenderTreeAsTextENS_5SRGBAIhEE(inlineColor);
     return _ZN3WTF10TextStreamlsERKNS_6StringE(&stream, text);
 }

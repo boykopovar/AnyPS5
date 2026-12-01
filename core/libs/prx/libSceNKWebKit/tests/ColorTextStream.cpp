@@ -113,8 +113,15 @@ void TestUnsupported() {
     WebCore::Color outOfLine{0x0000123456789AB0ULL | (static_cast<std::uint64_t>(kValid | kOutOfLine) << 48) | (kSRGB << 56)};
     Require(ThrowsNotImplemented(outOfLine, left));
     Require(left == "before ");
-    Require(ThrowsNotImplemented(Inline(0x12, 0xAB, 0x34, 0xFF, kUseColorFunctionSerialization), left));
+    Require(ThrowsNotImplemented(Inline(0x12, 0xAB, 0x34, 0xFF, kOutOfLine | kUseColorFunctionSerialization), left));
     Require(left == "before ");
+}
+
+void TestColorFunctionSerialization() {
+    Require(Dump(Inline(0x12, 0xAB, 0x34, 0xFF, kUseColorFunctionSerialization)) == "color(srgb 0.07058824 0.67058825 0.20392157)");
+    Require(Dump(Inline(0xFF, 0x00, 0x01, 0x80, kUseColorFunctionSerialization)) == "color(srgb 1 0 0.003921569 / 0.5019608)");
+    Require(Dump(Inline(0xFE, 0xFF, 0xFF, 0x00, kUseColorFunctionSerialization | kSemantic)) == "color(srgb 0.99607843 1 1 / 0)");
+    Require(Dump(WebCore::Color{static_cast<std::uint64_t>(kUseColorFunctionSerialization) << 48}) == "color(srgb 0 0 0 / 0)");
 }
 
 }
@@ -125,5 +132,6 @@ int main() {
     TestInvalidAndSemantic();
     TestAppends();
     TestUnsupported();
+    TestColorFunctionSerialization();
     return 0;
 }

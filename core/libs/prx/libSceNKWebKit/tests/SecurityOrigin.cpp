@@ -505,11 +505,20 @@ static void TestOriginData() {
     Data upperFile("FILE", "x", std::nullopt);
     Require(Is(_ZNK7WebCore18SecurityOriginData8toStringEv(&upperFile.data), "FILE://x"));
     Require(Is(_ZNK7WebCore18SecurityOriginData18databaseIdentifierEv(&upperFile.data), "file__0"));
-    Require(ThrowsNotImplemented([&] { _ZNK7WebCore18SecurityOriginData14securityOriginEv(&upperFile.data); }));
+    auto upperFileOrigin = _ZNK7WebCore18SecurityOriginData14securityOriginEv(&upperFile.data);
+    Require(upperFileOrigin->isLocal && upperFileOrigin->canLoadLocalResources);
+    Require(Is(upperFileOrigin->filePath, "/"));
 
     _ZN7WebCore20LegacySchemeRegistry24registerURLSchemeAsLocalERKN3WTF6StringE(Make("x-local"));
     Data customLocal("x-local", "h", std::nullopt);
-    Require(ThrowsNotImplemented([&] { _ZNK7WebCore18SecurityOriginData14securityOriginEv(&customLocal.data); }));
+    auto customLocalOrigin = _ZNK7WebCore18SecurityOriginData14securityOriginEv(&customLocal.data);
+    Require(customLocalOrigin->isLocal && customLocalOrigin->canLoadLocalResources);
+    Require(!customLocalOrigin->filePath.impl);
+    Require(Is(ToRawString(customLocalOrigin), "x-local://h"));
+    Data customLocalPort("x-local", "h", 8080);
+    auto customLocalPortOrigin = _ZNK7WebCore18SecurityOriginData14securityOriginEv(&customLocalPort.data);
+    Require(customLocalPortOrigin->canLoadLocalResources && !customLocalPortOrigin->filePath.impl);
+    Require(Is(ToRawString(customLocalPortOrigin), "x-local://h:8080"));
     auto customLocalURL = Create("x-local", "h");
     Require(IsOpaque(customLocalURL));
 
