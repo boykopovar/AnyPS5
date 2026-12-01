@@ -2226,6 +2226,10 @@ public:
         const std::lock_guard lock(_lock);
         for (const auto& [hostBegin, hostEnd] : _hostWrites)
             if (hostBegin < last && first < hostEnd) return 0;
+        if (armedLocked(first, last)) {
+            _alreadyArmed.fetch_add(1, std::memory_order_relaxed);
+            return (last - first) / PageBytes;
+        }
         static_cast<void>(open(first, last));
         for (auto cursor = first; cursor < last;) {
             MEMORY_BASIC_INFORMATION memory{};
@@ -2244,9 +2248,11 @@ public:
     }
 
     bool Armed(std::uintptr_t begin, std::uintptr_t end) {
-        const auto first = pageStart(begin);
-        const auto last = pageEnd(end);
         const std::lock_guard lock(_lock);
+        return armedLocked(pageStart(begin), pageEnd(end));
+    }
+
+    bool armedLocked(std::uintptr_t first, std::uintptr_t last) const {
         auto cursor = first;
         auto run = _armed.upper_bound(cursor);
         if (run == _armed.begin()) return false;
@@ -2406,6 +2412,7 @@ private:
     std::atomic<std::uint64_t> _nanoseconds{0};
     std::atomic<std::uint64_t> _hostOpened{0};
     std::atomic<std::uint64_t> _rearms{0};
+    std::atomic<std::uint64_t> _alreadyArmed{0};
     std::atomic<bool> _everArmed{false};
     std::once_flag _started;
     std::atomic<bool> _running{false};
