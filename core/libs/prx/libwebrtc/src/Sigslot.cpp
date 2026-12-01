@@ -15,10 +15,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <unordered_set>
+#include <vector>
 
 namespace {
-
-constexpr int MaximumSenderTreeDepth = 128;
 
 using SignalDisconnectFunction = void (APS5_VABI*)(void* slots, WebRtcSigslotSignal* signal);
 using DisconnectAllFunction = void (APS5_VABI*)(void* slots);
@@ -136,15 +136,51 @@ void* SignalDisconnectOf(void* destination) {
     return disconnect;
 }
 
-void DestroySenderTree(WebRtcSigslotSenderNode* node, int depth) {
-    if (!node)
-        return;
-    if (depth > MaximumSenderTreeDepth)
+WebRtcSigslotSenderSet* SendersOf(WebRtcSigslotHasSlots* slots) {
+    return At<WebRtcSigslotSenderSet>(slots, offsetof(WebRtcSigslotHasSlots, senders));
+}
+
+WebRtcSigslotSenderNode* SenderEndNode(WebRtcSigslotSenderSet* senders) {
+    return At<WebRtcSigslotSenderNode>(senders, offsetof(WebRtcSigslotSenderSet, root));
+}
+
+std::vector<WebRtcSigslotSenderNode*> SenderNodesInDestroyOrder(WebRtcSigslotHasSlots* slots) {
+    auto* senders = SendersOf(slots);
+    auto* endNode = SenderEndNode(senders);
+    const auto set = Read<WebRtcSigslotSenderSet>(senders, "sigslot has_slots has an unreadable sender set");
+    std::vector<WebRtcSigslotSenderNode*> nodes;
+    if (!set.root) {
+        if (set.size != 0 || set.beginNode != endNode)
+            throw std::invalid_argument("sigslot has_slots has a corrupt sender set");
+        return nodes;
+    }
+    struct Pending {
+        WebRtcSigslotSenderNode* node;
+        WebRtcSigslotSenderNode* parent;
+        bool leftSpine;
+    };
+    std::vector<Pending> pending{{set.root, endNode, true}};
+    std::unordered_set<const WebRtcSigslotSenderNode*> visited;
+    const WebRtcSigslotSenderNode* leftmost = nullptr;
+    while (!pending.empty()) {
+        const auto current = pending.back();
+        pending.pop_back();
+        if (nodes.size() >= set.size || !visited.insert(current.node).second)
+            throw std::invalid_argument("sigslot has_slots has a corrupt sender set");
+        const auto links = Read<WebRtcSigslotSenderNode>(current.node, "sigslot has_slots has an unreadable sender");
+        if (links.parent != current.parent)
+            throw std::invalid_argument("sigslot has_slots has a corrupt sender set");
+        nodes.push_back(current.node);
+        if (current.leftSpine && !links.left)
+            leftmost = current.node;
+        if (links.left)
+            pending.push_back({links.left, current.node, current.leftSpine});
+        if (links.right)
+            pending.push_back({links.right, current.node, false});
+    }
+    if (nodes.size() != set.size || leftmost != set.beginNode)
         throw std::invalid_argument("sigslot has_slots has a corrupt sender set");
-    const auto links = Read<WebRtcSigslotSenderNode>(node, "sigslot has_slots has an unreadable sender");
-    DestroySenderTree(links.left, depth + 1);
-    DestroySenderTree(links.right, depth + 1);
-    _ZdlPv_nid_postfix(node);
+    return {nodes.rbegin(), nodes.rend()};
 }
 
 }
@@ -188,6 +224,7 @@ void WebRtcSigslotCheckHasSlots(WebRtcSigslotHasSlots* slots) {
         throw std::invalid_argument("sigslot has_slots requires an object");
     if (!Read<void*>(At<void*>(slots, offsetof(WebRtcSigslotHasSlots, disconnectAll)), "sigslot has_slots is unreadable"))
         throw std::invalid_argument("sigslot has_slots has no disconnect_all");
+    SenderNodesInDestroyOrder(slots);
 }
 
 void WebRtcSigslotDestroySignal(WebRtcSigslotSignal* signal) {
@@ -215,11 +252,11 @@ void WebRtcSigslotDestroyHasSlots(WebRtcSigslotHasSlots* slots) {
     if (!disconnectAll)
         throw std::invalid_argument("sigslot has_slots has no disconnect_all");
     reinterpret_cast<DisconnectAllFunction>(disconnectAll)(slots);
-    auto* senders = At<WebRtcSigslotSenderSet>(slots, offsetof(WebRtcSigslotHasSlots, senders));
-    auto* endNode = At<WebRtcSigslotSenderNode>(senders, offsetof(WebRtcSigslotSenderSet, root));
-    const auto root = Read<WebRtcSigslotSenderNode*>(endNode, "sigslot has_slots has an unreadable sender set");
-    if (!root)
+    const auto nodes = SenderNodesInDestroyOrder(slots);
+    if (nodes.empty())
         return;
-    DestroySenderTree(root, 0);
-    Write(senders, WebRtcSigslotSenderSet{endNode, nullptr, 0}, "sigslot has_slots has an unwritable sender set");
+    for (auto* node : nodes)
+        _ZdlPv_nid_postfix(node);
+    auto* senders = SendersOf(slots);
+    Write(senders, WebRtcSigslotSenderSet{SenderEndNode(senders), nullptr, 0}, "sigslot has_slots has an unwritable sender set");
 }

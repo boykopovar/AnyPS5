@@ -58,8 +58,15 @@ WebRtcSigslotSignal* Signal(WebRtcNetwork* network, std::size_t offset) {
 }
 
 bool WellFormed(const WebRtcGuestString& string) {
-    return string.capacity >= WebRtcGuestStringInlineCapacity && string.size <= string.capacity &&
-           (string.capacity == WebRtcGuestStringInlineCapacity || string.pointer);
+    if (string.capacity < WebRtcGuestStringInlineCapacity || string.size > string.capacity)
+        return false;
+    if (string.capacity == WebRtcGuestStringInlineCapacity)
+        return true;
+    if (!string.pointer)
+        return false;
+    void* allocation = nullptr;
+    return string.capacity + 1 < GuestStringStorage::LargeAllocation ||
+           (GuestPtr<void* const>(reinterpret_cast<void* const*>(string.pointer) - 1).CopyIn(allocation) && allocation);
 }
 
 void Release(const WebRtcGuestString& string) {
