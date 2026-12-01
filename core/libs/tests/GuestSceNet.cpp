@@ -2734,6 +2734,22 @@ static void CheckCloseKernelSocket() {
     Require(Failed(sceNetSocketClose(kernel), 9));
 }
 
+static void CheckListenConnected() {
+    const int listener = sceNetSocket("listen-connected-listener", 2, 1, 6);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(listener >= 0 && sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 4) == 0);
+    std::uint32_t size = address.size();
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0);
+    const int client = sceNetSocket("listen-connected-client", 2, 1, 6);
+    Require(client >= 0 && sceNetConnect(client, address.data(), address.size()) == 0);
+    const int accepted = sceNetAccept(listener, nullptr, nullptr);
+    Require(accepted >= 0);
+    const bool clientRefused = Failed(sceNetListen(client, 4), 22);
+    const bool acceptedRefused = Failed(sceNetListen(accepted, 4), 22);
+    for (const int descriptor : {accepted, client, listener}) Require(sceNetSocketClose(descriptor) == 0);
+    Require(clientRefused && acceptedRefused);
+}
+
 static void CheckKernelSocketGetOption() {
     const int kernel = socket_nid_postfix(2, 1, 0);
     Require(kernel >= 0);
@@ -3335,6 +3351,7 @@ int main(int argc, char** argv) {
     CheckDatagramDisconnect();
     CheckCloseKernelSocket();
     CheckKernelSocketGetOption();
+    CheckListenConnected();
     CheckSockInfo();
     CheckSockInfo6();
 
