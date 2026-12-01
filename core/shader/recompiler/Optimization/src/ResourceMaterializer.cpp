@@ -1239,11 +1239,12 @@ private:
             for (const auto pointer : frontier) {
                 for (const auto& chase : column.pointerChases) {
                     const auto next = Chase(pointer, chase);
-                    if (!next.has_value() || *next == 0u || !known.insert(*next).second) continue;
+                    if (!next.has_value() || *next == 0u || known.contains(*next)) continue;
                     if (records.keys >= limit) {
                         records.outside = true;
                         continue;
                     }
+                    known.insert(*next);
                     records.states.push_back(RecordState::Read);
                     records.words.push_back(0u);
                     records.pointers.push_back(*next);
