@@ -117,7 +117,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     std::copy_n(key.begin(), Abi::DescriptorWords, state->words.begin());
     if (found->image.r128) {
         state->words = R128TextureWords(state->words);
-        static const bool stats = [] { const char* value = std::getenv("APS5_BINDLESS_STATS"); return value != nullptr && value[0] != '\0' && value[0] != '0'; }();
+        static const bool stats = std::getenv("APS5_BINDLESS_STATS") != nullptr || std::getenv("APS5_PROFILE_DRAW") != nullptr;
         static std::atomic<std::uint32_t> reports{0};
         if (stats && reports.fetch_add(1u, std::memory_order_relaxed) < 16u) {
             std::fprintf(stderr, "[bindless] 128-bit T# %08x %08x %08x %08x read as %08x %08x %08x %08x 0 %08x 0 0 (MAX_MIP from LAST_LEVEL%s)\n",
