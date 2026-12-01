@@ -289,9 +289,10 @@ std::int64_t APS5_VABI PKCreateCodecFactory_Release_nid_postfix(void** factory) 
 
 std::int64_t APS5_VABI PKCreateCodecFactory_nid_postfix(void** factory, std::uint32_t) {
     if (!factory) APS5_INVALID_ARG_EX;
-    const auto result = AllocateZeroed(factory, sizeof(Jxr::CodecFactory));
+    void* raw = nullptr;
+    const auto result = AllocateZeroed(factory, sizeof(Jxr::CodecFactory), &raw);
     if (result != WmpErrSuccess) return result;
-    auto* value = static_cast<Jxr::CodecFactory*>(*factory);
+    auto* value = static_cast<Jxr::CodecFactory*>(raw);
     value->createCodec = &PKCodecFactory_CreateCodec_nid_postfix;
     value->createDecoderFromFile = Slot<decltype(value->createDecoderFromFile)>(&PKCodecFactory_CreateDecoderFromFile_nid_postfix);
     value->createFormatConverter = &PKCodecFactory_CreateFormatConverter_nid_postfix;
