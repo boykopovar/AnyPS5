@@ -10,7 +10,7 @@
 #include "prx/libSceIcu/HashtableObject.hpp"
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libSceIcu/Status.hpp"
-#include <bit>
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -35,14 +35,17 @@ static_assert(sizeof(UHashtable) == 80);
 static_assert(offsetof(UHashtableObject, hash) == 0);
 static_assert(offsetof(UHashtableObject, hashObj) == 8);
 static_assert(sizeof(UHashtableObject) == 88);
-static_assert(sizeof(Icu::Element) == sizeof(UHashTok));
 
 namespace {
 
 UHashtableObject* Object(UHashtableObject* self, const char* function) {
     if (!self) throw std::invalid_argument(std::string(function) + ": null Hashtable");
     const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(self, sizeof(*self));
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(self, sizeof(*self));
+        writable = guard.Open() && GuestWritable_nid_no_patch(self, sizeof(*self));
+    }
     errno = savedErrno;
     if (!writable) throw std::invalid_argument(std::string(function) + ": unwritable Hashtable");
     return self;
@@ -65,11 +68,11 @@ void SetHash(UHashtableObject* self, UHashtable* hash, const char* function) {
 }
 
 UHashFunction Hasher(bool ignoreKeyCase) {
-    return std::bit_cast<UHashFunction>(ignoreKeyCase ? &uhash_hashCaselessUnicodeString_nid_postfix : &uhash_hashUnicodeString_nid_postfix);
+    return ignoreKeyCase ? &uhash_hashCaselessUnicodeString_nid_postfix : &uhash_hashUnicodeString_nid_postfix;
 }
 
 UKeyComparator Comparator(bool ignoreKeyCase) {
-    return std::bit_cast<UKeyComparator>(ignoreKeyCase ? &uhash_compareCaselessUnicodeString_nid_postfix : &uhash_compareUnicodeString_nid_postfix);
+    return ignoreKeyCase ? &uhash_compareCaselessUnicodeString_nid_postfix : &uhash_compareUnicodeString_nid_postfix;
 }
 
 void Init(UHashtableObject* self, UHashFunction keyHash, UKeyComparator keyComp, UValueComparator valueComp, std::int32_t* status, const char* function) {

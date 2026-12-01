@@ -1,8 +1,8 @@
 #include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libSceIcu/HashtableObject.hpp"
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -13,12 +13,18 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 static_assert(std::is_same_v<decltype(&_ZNK6icu_689Hashtable4getiERKNS_13UnicodeStringE_nid_postfix),
                              std::int32_t (APS5_VABI*)(const UHashtableObject*, const void*)>);
 static_assert(std::is_same_v<decltype(&_ZN6icu_689HashtableC1EaiR10UErrorCode_nid_postfix),
                              void (APS5_VABI*)(UHashtableObject*, std::int8_t, std::int32_t, std::int32_t*)>);
+static_assert(std::is_same_v<UHashTok, Icu::Element>);
+static_assert(std::is_same_v<decltype(&uhash_hashUnicodeString_nid_postfix), UHashFunction>);
+static_assert(std::is_same_v<decltype(&uhash_hashCaselessUnicodeString_nid_postfix), UHashFunction>);
+static_assert(std::is_same_v<decltype(&uhash_compareUnicodeString_nid_postfix), UKeyComparator>);
+static_assert(std::is_same_v<decltype(&uhash_compareCaselessUnicodeString_nid_postfix), UKeyComparator>);
 
 namespace {
 
@@ -120,19 +126,19 @@ void* Put(UHashtableObject& table, const GuestString* key, void* value) {
 }
 
 UHashFunction CaseHasher() {
-    return std::bit_cast<UHashFunction>(&uhash_hashUnicodeString_nid_postfix);
+    return &uhash_hashUnicodeString_nid_postfix;
 }
 
 UHashFunction CaselessHasher() {
-    return std::bit_cast<UHashFunction>(&uhash_hashCaselessUnicodeString_nid_postfix);
+    return &uhash_hashCaselessUnicodeString_nid_postfix;
 }
 
 UKeyComparator CaseComparator() {
-    return std::bit_cast<UKeyComparator>(&uhash_compareUnicodeString_nid_postfix);
+    return &uhash_compareUnicodeString_nid_postfix;
 }
 
 UKeyComparator CaselessComparator() {
-    return std::bit_cast<UKeyComparator>(&uhash_compareCaselessUnicodeString_nid_postfix);
+    return &uhash_compareCaselessUnicodeString_nid_postfix;
 }
 
 void RequireTable(const UHashtableObject& table, UHashFunction hasher, UKeyComparator comparator, UValueComparator values, std::int32_t length) {
@@ -248,6 +254,9 @@ void Failures() {
     _ZN6icu_689Hashtable4initEPFi8UElementEPFaS1_S1_ES5_R10UErrorCode_nid_postfix(&table, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, &status);
     _ZN6icu_689Hashtable8initSizeEPFi8UElementEPFaS1_S1_ES5_iR10UErrorCode_nid_postfix(&table, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, 10, &status);
     Require(status == 12 && std::memcmp(&table, &untouched, sizeof(table)) == 0);
+    _ZN6icu_689Hashtable4initEPFi8UElementEPFaS1_S1_ES5_R10UErrorCode_nid_postfix(nullptr, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, &status);
+    _ZN6icu_689Hashtable8initSizeEPFi8UElementEPFaS1_S1_ES5_iR10UErrorCode_nid_postfix(reinterpret_cast<UHashtableObject*>(std::uintptr_t{0x10}), uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, 10, &status);
+    Require(status == 12);
 
     for (auto constructor : {&_ZN6icu_689HashtableC1ER10UErrorCode_nid_postfix, &_ZN6icu_689HashtableC2ER10UErrorCode_nid_postfix}) {
         table = Garbage();
@@ -312,6 +321,52 @@ void Init() {
     Require(status == 0);
     RequireTable(table, uhash_hashIChars_nid_postfix, uhash_compareIChars_nid_postfix, nullptr, 31);
     _ZN6icu_689HashtableD2Ev_nid_postfix(&table);
+}
+
+std::vector<std::pair<std::uintptr_t, std::size_t>> hostWrites;
+
+void RecordHostWrite(std::uintptr_t address, std::size_t bytes) {
+    hostWrites.emplace_back(address, bytes);
+}
+
+bool OpenedWhole(const UHashtableObject& table) {
+    const auto whole = std::make_pair(reinterpret_cast<std::uintptr_t>(&table), sizeof(table));
+    return std::find(hostWrites.begin(), hostWrites.end(), whole) != hostWrites.end();
+}
+
+void HostWrites() {
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RecordHostWrite);
+    UHashtableObject table = Garbage();
+    std::int32_t status = 0;
+    hostWrites.clear();
+    _ZN6icu_689Hashtable4initEPFi8UElementEPFaS1_S1_ES5_R10UErrorCode_nid_postfix(&table, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, &status);
+    Require(status == 0 && OpenedWhole(table));
+    _ZN6icu_689HashtableD1Ev_nid_postfix(&table);
+
+    table = Garbage();
+    hostWrites.clear();
+    _ZN6icu_689Hashtable8initSizeEPFi8UElementEPFaS1_S1_ES5_iR10UErrorCode_nid_postfix(&table, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, 10, &status);
+    Require(status == 0 && OpenedWhole(table));
+    _ZN6icu_689HashtableD2Ev_nid_postfix(&table);
+
+    table = Garbage();
+    hostWrites.clear();
+    _ZN6icu_689HashtableC1EaiR10UErrorCode_nid_postfix(&table, 1, 10, &status);
+    Require(status == 0 && OpenedWhole(table));
+    _ZN6icu_689HashtableD1Ev_nid_postfix(&table);
+
+    table = Garbage();
+    hostWrites.clear();
+    _ZN6icu_689HashtableC2Ev_nid_postfix(&table);
+    Require(OpenedWhole(table));
+    _ZN6icu_689HashtableD2Ev_nid_postfix(&table);
+
+    table = Garbage();
+    status = 12;
+    hostWrites.clear();
+    _ZN6icu_689Hashtable4initEPFi8UElementEPFaS1_S1_ES5_R10UErrorCode_nid_postfix(&table, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, &status);
+    Require(status == 12 && hostWrites.empty());
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }
 
 void CaseSensitive() {
@@ -492,6 +547,7 @@ int main() {
     Constructors();
     Failures();
     Init();
+    HostWrites();
     CaseSensitive();
     Caseless();
     Values();
