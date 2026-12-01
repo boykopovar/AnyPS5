@@ -10833,6 +10833,34 @@ void registeredReadableCoverTests() {
     Require(unrelated.use_count() == 1, "RegisteredReadableCovers must not retain or lease unrelated allocations");
     Require(RegisteredReadableEnd(base) == base + block, "single-range end lookup failed");
     Require(unrelated.use_count() == 1, "RegisteredReadableEnd must not retain or lease unrelated allocations");
+    {
+        std::atomic<bool> stop{false};
+        std::thread mutator([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                remove(1);
+                add(1, true);
+            }
+        });
+        for (int attempt = 0; attempt < 500; ++attempt) {
+            std::vector<RegisteredPiece> snapshot;
+            const bool covered = RegisteredReadableCovers(base, 2 * block, &snapshot);
+            if (covered) {
+                std::uint64_t cursor = base;
+                for (const auto& piece : snapshot) {
+                    Require(piece.address <= cursor && piece.address + piece.bytes > cursor, "RegisteredReadableCovers returned non-contiguous pieces");
+                    cursor = piece.address + piece.bytes;
+                }
+                Require(cursor >= base + 2 * block, "RegisteredReadableCovers returned true without covering the full span");
+            } else {
+                Require(snapshot.empty(), "RegisteredReadableCovers must clear pieces when coverage fails");
+            }
+        }
+        stop.store(true, std::memory_order_release);
+        mutator.join();
+    }
+    remove(1);
+    add(1, false);
+    Require(!RegisteredReadableCovers(base, 2 * block, &pieces) && pieces.empty(), "RegisteredReadableCovers must clear partial pieces when a trailing segment is unreadable");
     remove(0);
     remove(1);
     ::operator delete(memory, std::align_val_t{block});

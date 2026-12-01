@@ -966,6 +966,47 @@ std::shared_ptr<const Range> GuestAllocationsLookup_nid_postfix(std::uintptr_t a
     return lookupLocked(address, next);
 }
 
+bool GuestAllocationsRegisteredReadableCovers_nid_no_patch(std::uint64_t address, std::size_t bytes, std::vector<Range>* pieces) {
+    if (pieces != nullptr) pieces->clear();
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    const auto end = address + bytes;
+    std::lock_guard lock(registry().mutex);
+    const auto& ranges = registry().ranges;
+    auto it = ranges.upper_bound(address);
+    while (it != ranges.begin() && std::prev(it)->second->bytes == 0) --it;
+    if (it != ranges.begin()) --it;
+    auto at = address;
+    for (; it != ranges.end() && at < end; ++it) {
+        const auto& range = *it->second;
+        if (range.bytes == 0) continue;
+        const auto finish = range.address + range.bytes;
+        if (finish <= at) continue;
+        if (range.address > at || !range.HostReadable()) {
+            if (pieces != nullptr) pieces->clear();
+            return false;
+        }
+        if (pieces != nullptr) pieces->push_back(range);
+        at = finish;
+    }
+    if (at < end) {
+        if (pieces != nullptr) pieces->clear();
+        return false;
+    }
+    return true;
+}
+
+std::uint64_t GuestAllocationsRegisteredReadableEnd_nid_no_patch(std::uint64_t address) {
+    if (address == std::numeric_limits<std::uint64_t>::max()) return 0;
+    std::lock_guard lock(registry().mutex);
+    const auto& ranges = registry().ranges;
+    auto it = ranges.upper_bound(address);
+    while (it != ranges.begin() && std::prev(it)->second->bytes == 0) --it;
+    if (it == ranges.begin()) return 0;
+    const auto& range = *std::prev(it)->second;
+    if (!range.HostReadable() || address >= range.address + range.bytes) return 0;
+    return range.address + range.bytes;
+}
+
 Lease GuestAllocationsAcquireAll_nid_postfix() {
     std::lock_guard lock(registry().mutex);
     if (auto shared = registry().allLease) return Lease(std::move(shared));
