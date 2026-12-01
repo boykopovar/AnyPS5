@@ -49,6 +49,14 @@ int main() {
 
     auto adaptor = Filled();
     auto* adaptorEncoder = reinterpret_cast<WebRtcAudioEncoder*>(adaptor.data());
-    Require(!_ZN6webrtc12AudioEncoder25EnableAudioNetworkAdaptorERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPNS_11RtcEventLogE_nid_postfix(adaptorEncoder, nullptr, nullptr));
+    WebRtcGuestString config{};
+    std::memcpy(config.buffer, "ana-config", 11);
+    config.size = 10;
+    config.capacity = WebRtcGuestStringInlineCapacity;
+    const WebRtcGuestString configBefore = config;
+    auto eventLog = Filled();
+    Require(!_ZN6webrtc12AudioEncoder25EnableAudioNetworkAdaptorERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPNS_11RtcEventLogE_nid_postfix(adaptorEncoder, &config, eventLog.data()));
     Require(Unchanged(adaptor));
+    Require(Unchanged(eventLog));
+    Require(std::memcmp(&config, &configBefore, sizeof(config)) == 0);
 }
