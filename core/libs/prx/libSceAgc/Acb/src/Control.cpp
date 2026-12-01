@@ -76,6 +76,7 @@ std::uint32_t* APS5_VABI sceAgcAcbResetQueue(CommandBuffer* buf, std::uint32_t f
     if (!ReserveReset(buf, prefixWords, false)) return nullptr;
     auto* result = buf->cursor_up;
     const auto version = Agc::Command::GetQueueResetState(instance, false).version;
+    AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(result), prefixWords * sizeof(*result));
     buf->cursor_up += sceAgcDriverUserDataWritePacket(buf->cursor_up, 1, marker, &version, sizeof(version));
     if ((flags & 0x80u) != 0) {
         if (!ReserveReset(buf, 2, true)) return nullptr;
@@ -102,6 +103,7 @@ std::uint32_t* APS5_VABI sceAgcAcbResetQueue(CommandBuffer* buf, std::uint32_t f
     }
     const auto suffixWords = sceAgcDriverUserDataGetPacketSize(0);
     if (!ReserveReset(buf, suffixWords, false)) return nullptr;
+    AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(buf->cursor_up), suffixWords * sizeof(*buf->cursor_up));
     buf->cursor_up += sceAgcDriverUserDataWritePacket(buf->cursor_up, 1, (marker & 0xcf600000u) | 0x800000u, nullptr, 0);
     return result;
 }
