@@ -16400,6 +16400,110 @@ void metadataPassOverMultisampleMemoryTests(const Device& device, Recorder& reco
     std::cout << "CB metadata pass over a multisampled target's memory tests passed\n";
 }
 
+void recipeDrawOverMultisampleMemoryTests(const Device& device, Recorder& recorder) {
+    const auto& base = device.GetContext();
+    if (!device.Graphics() || (base.limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0) {
+        std::cout << "graphics or 4x color targets unavailable: a draw recorded from its recipe over multisampled memory not tested\n";
+        return;
+    }
+    constexpr std::uint32_t side = 64;
+    constexpr std::size_t bytes = 65536u;
+    constexpr std::size_t multisampledBytes = 4u * bytes;
+#ifdef _WIN32
+    void* block = VirtualAlloc(nullptr, multisampledBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* block = std::aligned_alloc(65536, multisampledBytes);
+#endif
+    Require(block != nullptr, "cannot allocate the recipe draw reuse block");
+    std::memset(block, 0, multisampledBytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, multisampledBytes, true, true, true);
+    }
+    TextureDetiler detiler(base);
+    auto context = base;
+    context.detiler = &detiler;
+    context.recorder = &recorder;
+    struct Unregister {
+        const Context& context;
+        Recorder& recorder;
+        void* block;
+        ~Unregister() {
+            recorder.Sync();
+            WaitForOptimizedPipelines(context.device);
+            SharedResourceCache().Clear();
+            ClearMultisampleTargets(context.device);
+            ClearCachedTextures(context.device);
+            recorder.Sync();
+            ClearCachedPipelines(context.device);
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+#ifdef _WIN32
+            VirtualFree(block, 0, MEM_RELEASE);
+#else
+            std::free(block);
+#endif
+        }
+    } unregister{context, recorder, block};
+    ShaderRecompiler::RecompileResult vertex;
+    vertex.spirv = std::vector<std::uint32_t>(std::begin(COVER_VERT_SPV), std::end(COVER_VERT_SPV));
+    vertex.variantId = 101;
+    ShaderRecompiler::RecompileResult pixel;
+    pixel.spirv = std::vector<std::uint32_t>(std::begin(COVER_FRAG_SPV), std::end(COVER_FRAG_SPV));
+    pixel.variantId = 104;
+    const std::array shaders{CompiledShader{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, CompiledShader{ShaderRecompiler::ShaderStage::Fragment, &pixel, 0}};
+    State state{};
+    state.stages.path = ShaderPath::Vertex;
+    state.color = {address, {side, side}, VK_FORMAT_R8G8B8A8_UNORM, bytes, 0xe4u, ColorTileMode::RenderTarget, 4};
+    state.colors = {state.color};
+    state.hasColorTarget = true;
+    state.renderExtent = {side, side};
+    state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    state.viewport = {0, side, side, -static_cast<float>(side), 0, 1};
+    state.scissor = {{0, 0}, {side, side}};
+    state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    state.blend.colorWriteMask = 15;
+    state.blends = {state.blend};
+    ColorTarget multisampled{};
+    multisampled.address = address;
+    multisampled.surfaceAddress = address;
+    multisampled.extent = {side, side};
+    multisampled.surfaceExtent = multisampled.extent;
+    multisampled.format = VK_FORMAT_R8G8B8A8_UNORM;
+    multisampled.elementBytes = 4;
+    multisampled.bytes = bytes;
+    multisampled.samples = 4;
+    const AgcDriver::Pm4::DrawParameters triangle{0, 3, 0, 1, 0, false};
+    const auto settle = [&] {
+        WaitForOptimizedPipelines(context.device);
+        recorder.Submit();
+        device.WaitQueue();
+        recorder.Sync();
+    };
+    std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
+    Draw(context, state, triangle, shaders, {}, &recipe);
+    settle();
+    Require(recipe != nullptr, "the draw that reuses multisampled memory built no recipe");
+    {
+        std::lock_guard gpu(GpuMutex());
+        Require(MultisampleTargetView(context, multisampled) != VK_NULL_HANDLE, "the multisampled target has no view");
+    }
+    settle();
+    Require(MultisampleColorTargetOverlaps(address, bytes), "the multisampled target does not guard the memory the recipe's draw reuses");
+    const auto hit = DrawWithRecipe(context, state, triangle, shaders, {}, *recipe);
+    settle();
+    Require(hit.recorded, std::string("the draw over a multisampled target's memory did not replay its recipe: ") + DrawRecipeMissName(hit.miss));
+    RequireNoMultisampleColorTarget(address, bytes, "a sampled image access");
+    Require(!MultisampleColorTargetOverlaps(address, bytes), "a read behind a draw recorded from its recipe in a multisampled target's memory left the multisampled target guarded");
+    std::vector<std::byte> texels(side * side * 4);
+    ReadColorTarget(state.color, texels);
+    Require(std::ranges::all_of(texels, [](std::byte value) { return value == std::byte{0xff}; }), "a draw recorded from its recipe in a multisampled target's memory did not reach guest memory");
+    std::cout << "Draw recorded from its recipe over a multisampled target's memory tests passed\n";
+}
+
 void tiledResolveTests(const Device& device, Recorder& recorder) {
     namespace GuestMemory = AgcDriver::GuestMemory;
     auto context = device.GetContext();
@@ -20824,6 +20928,7 @@ int main(int argc, char** argv) {
             msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::FmaskDecompress);
             msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::EliminateFastClear);
             metadataPassOverMultisampleMemoryTests(device, recorder);
+            recipeDrawOverMultisampleMemoryTests(device, recorder);
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--draw-descriptors-only") {
@@ -20920,6 +21025,7 @@ int main(int argc, char** argv) {
         msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::FmaskDecompress);
         msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::EliminateFastClear);
         metadataPassOverMultisampleMemoryTests(device, recorder);
+        recipeDrawOverMultisampleMemoryTests(device, recorder);
         misalignedSnapshotTests(device, recorder);
         misalignedRegionTests(device, recorder);
         pendingUploadGpuCopyTests(device, recorder);

@@ -5471,6 +5471,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     } else {
         for (std::size_t index = 0; index < recipe.targets.size(); ++index) {
             timer.phase(PhaseSetup);
+            ClaimMultisampleTargetMemory(state.colors[index].MemoryAddress(), state.colors[index].bytes);
             if (state.colors[index].fmaskAddress != 0) GuardOneFragmentFmask(context, state.colors[index]);
             auto stored = recipe.targets[index].lock();
             if (stored == nullptr || !StorageImageCached(context, stored.get()) || !StorageImageServesKeys(*stored, SurfaceForTarget(state.colors[index]).dccAddress)) return miss(DrawRecipeMiss::TargetGone);
