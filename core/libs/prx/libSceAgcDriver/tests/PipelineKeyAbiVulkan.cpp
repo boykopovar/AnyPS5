@@ -185,7 +185,8 @@ int main(int argc, char** argv) try {
     std::printf("case=%s; VkResult=%d; key_size=%u; guard=%s; header=%s\n", argv[1], static_cast<int>(observation.result), output.key.keySize, guards ? "intact" : "changed", header ? "intact" : "changed");
     const auto changed = PipelineKeyAbiDifferences(observation);
     std::printf("changed_registers=%u\n", changed);
-    return changed == 0 && guards && header ? 0 : 1;
+    const bool usable = observation.result == VK_SUCCESS && output.key.keySize != 0 && output.key.keySize <= VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR;
+    return changed == 0 && guards && header && usable ? 0 : 1;
 } catch (const Unavailable& error) {
     if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) {
         std::fprintf(stderr, "%s\n", error.what());
