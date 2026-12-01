@@ -280,7 +280,11 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
     };
     const std::uint32_t* source = origin != nullptr ? origin : guest;
     const auto resumeAfter = [&](std::size_t next) {
-        if (next < words) submission.rewindReturns.push_back({std::make_shared<const std::vector<std::uint32_t>>(guest + next, guest + words), source + next});
+        if (next >= words) return;
+        auto tail = std::make_shared<std::vector<std::uint32_t>>();
+        tail->reserve(words - next);
+        GuestMemory::AppendGuestWords(*tail, guest + next, words - next);
+        submission.rewindReturns.push_back({std::move(tail), source + next});
     };
     for (std::size_t cursor = 0; cursor < words;) {
         const auto header = GuestMemory::LoadGuestWord(guest[cursor]);
