@@ -69,7 +69,7 @@ std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const
     const auto drain = [](std::uint64_t first, std::size_t bytes) {
         if (!DrawPipeline::Active()) return;
         auto& pipeline = DrawPipeline::Queue0();
-        if (pipeline.Busy() && pipeline.Overlaps(first, bytes)) pipeline.Drain(DrawPipeline::DrainReason::Capture);
+        if (pipeline.Busy() && pipeline.Overlaps(first, bytes)) pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x100, "shader_code");
     };
     static std::mutex cacheMutex;
     static std::list<std::shared_ptr<const ShaderSnapshot>> cache;
@@ -1678,9 +1678,16 @@ PendingPreparations& pendingPreparations() {
 }
 
 std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareAtUse(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source, std::span<const std::uint64_t> key, bool deferPreparation) {
+    const std::array<std::uint32_t, 4> layoutWords{
+        source.layout.descriptorSet,
+        source.layout.firstBinding,
+        source.layout.pushConstantOffsetBytes,
+        source.layout.pushConstantSizeBytes
+    };
     const auto keyWords = std::span<const std::uint32_t>(reinterpret_cast<const std::uint32_t*>(key.data()), key.size() * 2u);
     const auto flags = (source.context.convertedSamples ? 1u : 0u) | (source.context.layerRowSamples ? 2u : 0u);
-    const std::tuple id{&snapshot, codeOffset, ShaderRecompiler::HashSpirvWords(source.shader.code, ShaderRecompiler::HashSpirvWords(keyWords, flags))};
+    const auto layoutHash = ShaderRecompiler::HashSpirvWords(layoutWords, flags);
+    const std::tuple id{&snapshot, codeOffset, ShaderRecompiler::HashSpirvWords(source.shader.code, ShaderRecompiler::HashSpirvWords(keyWords, layoutHash))};
     auto& pending = pendingPreparations();
     std::shared_ptr<PendingPreparation> job;
     bool started = false;
@@ -1784,8 +1791,14 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
     std::unique_lock lock(snapshot.prepared->mutex);
     if (deferPreparation && snapshot.prepared->pending) {
         PrioritizeRegistrationPreparation(*snapshot.prepared);
+        auto& prepared = *snapshot.prepared;
         lock.unlock();
-        throw DrawCompilePending("the draw's shader is still being prepared at registration");
+        const bool settled = AwaitBackgroundJob(prepared.mutex, prepared.pending, prepared.pendingWaited, false);
+        lock.lock();
+        if (!settled || prepared.pending) {
+            lock.unlock();
+            throw DrawCompilePending("the draw's shader is still being prepared at registration");
+        }
     }
     AwaitRegisteredPreparation(*snapshot.prepared, lock);
     if (std::ranges::find(snapshot.prepared->convertedSamples, codeOffset) != snapshot.prepared->convertedSamples.end()) source.context.convertedSamples = true;
@@ -1815,7 +1828,7 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
     invocationRequest = source;
     invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*handle);
     auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(invocationRequest, handle, key);
-    if (!invocation.has_value() && deferPreparation) {
+    if (!invocation.has_value()) {
         handle = PrepareShaderWithDiagnostics(source);
         invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*handle);
         invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(invocationRequest, handle, key);
@@ -2191,18 +2204,20 @@ std::optional<std::vector<const ShaderRecompiler::SourceHandle*>> StartDeferredA
     auto& prepared = *snapshot.prepared;
     if (prepared.deferredPreparing) {
         lock.unlock();
-        throw DrawCompilePending("the draw's deferred ABI is still being prepared in the background");
+        static_cast<void>(AwaitBackgroundJob(prepared.mutex, prepared.deferredPreparing, prepared.deferredWaited, false));
+        lock.lock();
+        if (prepared.deferredPreparing) {
+            lock.unlock();
+            throw DrawCompilePending("the draw's deferred ABI is still being prepared in the background");
+        }
+        if (prepared.deferredAbis.empty()) return std::nullopt;
     }
     if (prepared.deferredAbis.empty()) return std::nullopt;
     std::vector<PreparedShaders::DeferredAbi> deferred;
     deferred.swap(prepared.deferredAbis);
     prepared.deferredPreparing = true;
+    prepared.deferredWaited = false;
     lock.unlock();
-    struct OwnedDeferredPlans {
-        ShaderSnapshot snapshot;
-        std::vector<std::unique_ptr<RegisteredPreparation>> plans;
-    };
-    auto owned = std::make_shared<OwnedDeferredPlans>(OwnedDeferredPlans{snapshot, {}});
     bool submitted = false;
     struct ResetPreparing {
         std::shared_ptr<PreparedShaders> prepared;
@@ -2214,6 +2229,11 @@ std::optional<std::vector<const ShaderRecompiler::SourceHandle*>> StartDeferredA
             prepared->settled.notify_all();
         }
     } reset{snapshot.prepared, submitted};
+    struct OwnedDeferredPlans {
+        ShaderSnapshot snapshot;
+        std::vector<std::unique_ptr<RegisteredPreparation>> plans;
+    };
+    auto owned = std::make_shared<OwnedDeferredPlans>(OwnedDeferredPlans{snapshot, {}});
     for (const auto& abi : deferred) {
         const auto device = abi.device.lock();
         if (device == nullptr || owned->snapshot.registeredState == nullptr) continue;
@@ -2271,13 +2291,14 @@ std::optional<std::vector<const ShaderRecompiler::SourceHandle*>> StartDeferredA
                     APS5_LOG_ERR("Shader 0x%llx could not be prepared at its first use for its resolved ABI (%s); preparing it for the use instead", static_cast<unsigned long long>(codeAddress), error.what());
                 }
             }
-        });
+        }, codeAddress);
     } catch (...) {
         std::lock_guard errorLock(preparedPtr->mutex);
         preparedPtr->deferredPreparing = false;
         preparedPtr->settled.notify_all();
         throw;
     }
+    static_cast<void>(AwaitBackgroundJob(preparedPtr->mutex, preparedPtr->deferredPreparing, preparedPtr->deferredWaited, false));
     lock.lock();
     if (preparedPtr->deferredPreparing) {
         lock.unlock();

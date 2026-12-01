@@ -6,13 +6,18 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "RuntimeAbi.hpp"
+#include "SceShaders.hpp"
 #include "VulkanTestDevice.hpp"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <future>
 #include <iostream>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -95,12 +100,6 @@ void CheckNonBlockingInvocationPreparation() {
         std::lock_guard lock(pendingSnapshot.prepared->mutex);
         pendingSnapshot.prepared->pending = true;
     }
-    std::jthread releasePending([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(80));
-        std::lock_guard lock(pendingSnapshot.prepared->mutex);
-        pendingSnapshot.prepared->pending = false;
-        pendingSnapshot.prepared->settled.notify_all();
-    });
     bool pendingThrewEarly = false;
     try {
         static_cast<void>(AgcDriver::DriverDetail::InvocationFor(pendingSnapshot, 0, request, true));
@@ -108,51 +107,115 @@ void CheckNonBlockingInvocationPreparation() {
         std::lock_guard lock(pendingSnapshot.prepared->mutex);
         pendingThrewEarly = pendingSnapshot.prepared->pending;
     }
+    {
+        std::lock_guard lock(pendingSnapshot.prepared->mutex);
+        pendingSnapshot.prepared->pending = false;
+        pendingSnapshot.prepared->settled.notify_all();
+    }
     Require(pendingThrewEarly, "InvocationFor with deferPreparation blocked on pending registration preparation");
 
-    AgcDriver::DriverDetail::ShaderSnapshot abiSnapshot{program, 0, 0, {Code.begin(), Code.end()}, {}};
-    request.shader.code = abiSnapshot.code;
+    AgcDriver::DriverDetail::ShaderSnapshot inFlightAbiSnapshot{program, 0, 0, {Code.begin(), Code.end()}, {}};
+    request.shader.code = inFlightAbiSnapshot.code;
     {
-        std::lock_guard lock(abiSnapshot.prepared->mutex);
-        abiSnapshot.prepared->deferredPreparing = true;
+        std::lock_guard lock(inFlightAbiSnapshot.prepared->mutex);
+        inFlightAbiSnapshot.prepared->deferredPreparing = true;
     }
-    std::jthread releaseAbi([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(80));
-        std::lock_guard lock(abiSnapshot.prepared->mutex);
-        abiSnapshot.prepared->deferredPreparing = false;
-        abiSnapshot.prepared->settled.notify_all();
-    });
     bool abiThrewEarly = false;
     try {
-        static_cast<void>(AgcDriver::DriverDetail::InvocationFor(abiSnapshot, 0, request, true));
+        static_cast<void>(AgcDriver::DriverDetail::InvocationFor(inFlightAbiSnapshot, 0, request, true));
     } catch (const AgcDriver::DriverDetail::DrawCompilePending&) {
-        std::lock_guard lock(abiSnapshot.prepared->mutex);
-        abiThrewEarly = abiSnapshot.prepared->deferredPreparing;
+        std::lock_guard lock(inFlightAbiSnapshot.prepared->mutex);
+        abiThrewEarly = inFlightAbiSnapshot.prepared->deferredPreparing;
+    }
+    {
+        std::lock_guard lock(inFlightAbiSnapshot.prepared->mutex);
+        inFlightAbiSnapshot.prepared->deferredPreparing = false;
+        inFlightAbiSnapshot.prepared->settled.notify_all();
     }
     Require(abiThrewEarly, "InvocationFor with deferPreparation blocked on in-flight deferred ABI preparation");
+
+    using ShaderSpecialsType = std::remove_pointer_t<decltype(Shader{}.specials)>;
+    std::vector<std::byte> headerBytes(sizeof(Shader) + sizeof(ShaderSpecialsType));
+    auto* specialsPtr = reinterpret_cast<ShaderSpecialsType*>(headerBytes.data() + sizeof(Shader));
+    ShaderSpecialsType specials{};
+    std::memcpy(specialsPtr, &specials, sizeof(specials));
+    Shader header{};
+    header.specials = specialsPtr;
+    std::memcpy(headerBytes.data(), &header, sizeof(header));
+    AgcDriver::DriverDetail::ShaderSnapshot deferredAbiSnapshot{
+        program,
+        reinterpret_cast<std::uintptr_t>(headerBytes.data()),
+        0,
+        {Code.begin(), Code.end()},
+        headerBytes
+    };
+    auto regState = std::make_shared<AgcDriver::DriverDetail::RegisteredShaderState>();
+    regState->shader.emplace(0x207u, 1u);
+    regState->shader.emplace(0x208u, 1u);
+    regState->shader.emplace(0x209u, 1u);
+    regState->shader.emplace(0x20cu, static_cast<std::uint32_t>(program >> 8u));
+    regState->shader.emplace(0x20du, static_cast<std::uint32_t>(program >> 40u));
+    regState->shader.emplace(0x213u, 0u);
+    deferredAbiSnapshot.registeredState = regState;
+    std::shared_ptr<AgcDriver::VulkanDevice> sharedDevice = OpenVulkanTestDevice();
+    Require(sharedDevice != nullptr, "failed to open Vulkan device for deferred ABI test");
+    {
+        std::lock_guard lock(deferredAbiSnapshot.prepared->mutex);
+        deferredAbiSnapshot.prepared->deferredAbis.push_back({{}, {}, {}, sharedDevice});
+    }
+    auto deferredRequest = request;
+    deferredRequest.shader.code = deferredAbiSnapshot.code;
+    deferredRequest.context.compute->threadIdComponentCount = 1u;
+    bool deferredSucceeded = false;
+    try {
+        static_cast<void>(AgcDriver::DriverDetail::InvocationFor(deferredAbiSnapshot, 0, deferredRequest, true));
+        deferredSucceeded = true;
+    } catch (const AgcDriver::DriverDetail::DrawCompilePending&) {
+    }
+    {
+        std::unique_lock lock(deferredAbiSnapshot.prepared->mutex);
+        deferredAbiSnapshot.prepared->settled.wait(lock, [&] { return !deferredAbiSnapshot.prepared->deferredPreparing; });
+        const bool landed = std::ranges::any_of(deferredAbiSnapshot.prepared->entries, [](const auto& entry) { return entry.fromDeferredAbi; });
+        Require(landed, "background deferred ABI preparation did not land an entry");
+    }
+    if (!deferredSucceeded) {
+        static_cast<void>(AgcDriver::DriverDetail::InvocationFor(deferredAbiSnapshot, 0, deferredRequest, true));
+    }
 
     for (int round = 0; round < 8; ++round) {
         AgcDriver::DriverDetail::ShaderSnapshot concurrentSnapshot{program, 0, 0, {Code.begin(), Code.end()}, {}};
         ShaderRecompiler::RecompileRequest concurrentRequest = request;
         concurrentRequest.shader.code = concurrentSnapshot.code;
+        ShaderRecompiler::RecompileRequest otherLayoutRequest = concurrentRequest;
+        otherLayoutRequest.layout.pushConstantSizeBytes = 0u;
         std::atomic<bool> go{false};
-        std::jthread syncThread([&] {
-            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
-            static_cast<void>(AgcDriver::DriverDetail::InvocationFor(concurrentSnapshot, 0, concurrentRequest, false));
-        });
-        std::jthread syncWaiter([&] {
-            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
-            static_cast<void>(AgcDriver::DriverDetail::InvocationFor(concurrentSnapshot, 0, concurrentRequest, false));
-        });
-        go.store(true, std::memory_order_release);
-        for (int attempt = 0; attempt < 200; ++attempt) {
-            try {
-                static_cast<void>(AgcDriver::DriverDetail::InvocationFor(concurrentSnapshot, 0, concurrentRequest, true));
-                break;
-            } catch (const AgcDriver::DriverDetail::DrawCompilePending&) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        bool syncOk = false;
+        bool waiterOk = false;
+        {
+            std::jthread syncThread([&] {
+                while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                static_cast<void>(AgcDriver::DriverDetail::InvocationFor(concurrentSnapshot, 0, concurrentRequest, false));
+                syncOk = true;
+            });
+            std::jthread syncWaiter([&] {
+                while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                static_cast<void>(AgcDriver::DriverDetail::InvocationFor(concurrentSnapshot, 0, otherLayoutRequest, false));
+                waiterOk = true;
+            });
+            go.store(true, std::memory_order_release);
+            bool asyncOk = false;
+            for (int attempt = 0; attempt < 2000; ++attempt) {
+                try {
+                    static_cast<void>(AgcDriver::DriverDetail::InvocationFor(concurrentSnapshot, 0, concurrentRequest, true));
+                    asyncOk = true;
+                    break;
+                } catch (const AgcDriver::DriverDetail::DrawCompilePending&) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
             }
+            Require(asyncOk, "concurrent InvocationFor with deferPreparation never succeeded");
         }
+        Require(syncOk && waiterOk, "concurrent synchronous InvocationFor with differing layout failed");
     }
 }
 
