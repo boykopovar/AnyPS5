@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_RESOURCES_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include <cstdint>
 #include <span>
 
 namespace AgcDriver::Graphics {
@@ -18,6 +19,7 @@ public:
     // Host-visible buffers only: a device-local one (properties without HOST_VISIBLE, the staging
     // shadows of GuestBufferMemory) has no mapping and its bytes move by GPU copies alone.
     std::span<std::byte> Bytes();
+    std::size_t Size() const { return size; }
     bool Mapped() const { return mapping != nullptr; }
     void Invalidate();
 
@@ -118,6 +120,13 @@ private:
     bool pending = false;
     bool submitted = false;
 };
+
+struct CommandBatchStalls {
+    std::uint64_t waits = 0;
+    std::uint64_t slices = 0;
+};
+
+CommandBatchStalls CommandBatchWaitStalls();
 
 }
 
