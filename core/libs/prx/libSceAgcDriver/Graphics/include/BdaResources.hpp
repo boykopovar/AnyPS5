@@ -30,6 +30,7 @@ public:
     VkDescriptorBufferInfo Fault() const;
     void CheckFault() const;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeWrittenPages() const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeCoarseWrittenPages() const;
     std::vector<GuestBufferMemory::StorePage> TakeStorePages() const;
     bool StorePages() const { return pages != nullptr; }
     void RecordStorePageGather(Recorder& recorder) const;
@@ -112,6 +113,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::vector<SrtGuardFaults> srtGuards;
     mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenPages;
+    mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> coarseWrittenPages;
 };
 
 }

@@ -777,6 +777,10 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> BdaResources::TakeWrittenPa
     return std::exchange(writtenPages, {});
 }
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>> BdaResources::TakeCoarseWrittenPages() const {
+    return std::exchange(coarseWrittenPages, {});
+}
+
 void BdaResources::markWrittenPages(const BdaResources& record) const {
     namespace Abi = ShaderRecompiler::BdaAbi;
     const auto bytes = record.faultBytes();
@@ -811,6 +815,7 @@ void BdaResources::markWrittenPages(const BdaResources& record) const {
             }
             GuestMemory::MarkPossiblyWritten(begin, size);
             writtenPages.emplace_back(begin, end);
+            if (coarse) coarseWrittenPages.emplace_back(begin, end);
             const auto marked = pagesOf(begin, size);
             counts.pages += marked;
             if (coarse) counts.coarsePages += marked;
