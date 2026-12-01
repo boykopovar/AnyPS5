@@ -78,23 +78,25 @@ public:
 
     [[nodiscard]] std::optional<Placement> Island(const std::size_t index) {
         const auto store = _address(index);
-        for (std::size_t distance = 1;; ++distance) {
-            bool inReach = false;
-            for (const bool before : {true, false}) {
-                if (before ? distance > index : index + distance >= _matches.size())
-                    continue;
-                const auto start = before ? index - distance : index + distance;
-                if (_address(start) + kIslandSearchBytes < store || _address(start) > store + kIslandSearchBytes)
-                    continue;
-                inReach = true;
-                if (auto placement = _islandAt(index, start))
-                    return placement;
-                if (auto placement = _returnPaddingAt(index, start))
-                    return placement;
+        for (const bool useReturnPadding : {false, true}) {
+            for (std::size_t distance = 1;; ++distance) {
+                bool inReach = false;
+                for (const bool before : {true, false}) {
+                    if (before ? distance > index : index + distance >= _matches.size())
+                        continue;
+                    const auto start = before ? index - distance : index + distance;
+                    if (_address(start) + kIslandSearchBytes < store || _address(start) > store + kIslandSearchBytes)
+                        continue;
+                    inReach = true;
+                    auto placement = useReturnPadding ? _returnPaddingAt(index, start) : _islandAt(index, start);
+                    if (placement)
+                        return placement;
+                }
+                if (!inReach)
+                    break;
             }
-            if (!inReach)
-                return std::nullopt;
         }
+        return std::nullopt;
     }
 
 private:

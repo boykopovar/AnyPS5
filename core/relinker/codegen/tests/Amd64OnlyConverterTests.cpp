@@ -1214,7 +1214,7 @@ void converterIslandInTrapPadding() {
 
 void converterIslandAfterTargetedReturn() {
     const auto converter = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta, {}, true);
-    const auto convert = [&](bool entryIntoPadding) {
+    const auto convert = [&](bool entryIntoPadding, bool regularIsland = false) {
         Bytes text = {
             0x75, 0x14,
             0x74, 0x09,
@@ -1226,6 +1226,8 @@ void converterIslandAfterTargetedReturn() {
             text[1] = 0x0D;
         text.insert(text.end(), 8, 0xCC);
         text.push_back(0xC3);
+        if (regularIsland)
+            text.insert(text.end(), {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0xC3});
         Bytes file(0x200 + text.size());
         std::copy(text.begin(), text.end(), file.begin() + 0x200);
         return converter->Convert(file, {segmentHeader(text.size())});
@@ -1239,6 +1241,10 @@ void converterIslandAfterTargetedReturn() {
     require(island.Offset == 0x20F && island.Length == 5, "The island was not confined to the trap padding");
     require(!island.Relocations.empty() && island.Relocations.back().SiteTarget == -2, "The island did not return to the original return instruction");
     requireFailure([&] { (void)convert(true); }, "The island replaced a branch target in the trap padding");
+
+    const auto regular = convert(false, true);
+    require(regular.KeptCount == 0 && !regular.Trampolines.empty() && regular.Trampolines.back().Offset >= 0x217, "The return padding took precedence over a regular island");
+    require(regular.Bytes[0x20F] == 0xCC, "The return padding was used when a regular island was available");
 }
 
 void converterClaimedFollower() {
