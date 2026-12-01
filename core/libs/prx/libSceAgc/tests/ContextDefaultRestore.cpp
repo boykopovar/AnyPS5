@@ -105,6 +105,13 @@ void run(std::uint32_t version) {
         check(function(&exact.buffer, 0) == exact.words.data(), "restore did not return the first packet");
         verify(exact.words.data(), version);
         check(exact.buffer.cursor_up == exact.words.data() + 5 && exact.words[5] == 0xa5a5a5a5u, "restore changed its size or tail guard");
+        Storage upwardOnly;
+        upwardOnly.buffer.top = upwardOnly.words.data() + 8;
+        upwardOnly.buffer.cursor_down = nullptr;
+        upwardOnly.buffer.reserved_dw = 3;
+        check(function(&upwardOnly.buffer, 0) == upwardOnly.words.data(), "restore rejected an upward-only buffer");
+        verify(upwardOnly.words.data(), version);
+        check(upwardOnly.buffer.cursor_up == upwardOnly.words.data() + 5 && upwardOnly.words[5] == 0xa5a5a5a5u, "upward-only restore changed its size or tail guard");
         for (auto [success, capacity] : {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
             Storage source;
             source.buffer.cursor_down = source.words.data();
