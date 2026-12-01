@@ -58,7 +58,7 @@ std::uint32_t APS5_VABI sceGnmLogicalCuMaskToPhysicalCuMask(std::uint32_t, std::
 int APS5_VABI sceGnmMapComputeQueue(std::uint32_t pipe, std::uint32_t queue, void* ring, std::uint32_t ringSizeInDwords, void* readOffset);
 int APS5_VABI sceGnmRequestFlipAndSubmitDone();
 int APS5_VABI sceGnmRequestMipStatsReportAndReset();
-int APS5_VABI sceGnmSetGsRingSizes();
+int APS5_VABI sceGnmSetGsRingSizes(std::uint32_t esgsRingSize, std::uint32_t gsvsRingSize);
 int APS5_VABI sceGnmSetupMipStatsReport();
 int APS5_VABI sceGnmUnmapComputeQueue(std::uint32_t id);
 int APS5_VABI sceGnmSetEmbeddedPsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t, std::uint32_t shaderId, std::uint32_t);
@@ -68,18 +68,35 @@ int APS5_VABI sceGnmDingDongForWorkload_nid_disambig1(std::uint32_t vqueueId, st
 int APS5_VABI sceGnmDrawIndexMultiInstanced_nid_disambig1(void);
 int APS5_VABI sceGnmDrawOpaqueAuto_nid_disambig1(void);
 int APS5_VABI sceGnmGetGpuBlockStatus_nid_disambig1(void);
+int APS5_VABI sceGnmGetGpuCoreClockFrequency_nid_disambig1(void);
 int APS5_VABI sceGnmGetGpuInfoStatus_nid_disambig1(void);
 int APS5_VABI sceGnmGetLastWaitedAddress_nid_disambig1(void);
 int APS5_VABI sceGnmGetNumTcaUnits_nid_disambig1(void);
+int APS5_VABI sceGnmGetPhysicalCounterFromVirtualized_nid_disambig1(void);
 int APS5_VABI sceGnmGetProtectionFaultTimeStamp_nid_disambig1(void);
 int APS5_VABI sceGnmGetShaderProgramBaseAddress_nid_disambig1(void);
 int APS5_VABI sceGnmGetShaderStatus_nid_disambig1(void);
 int APS5_VABI sceGnmInsertThreadTraceMarker_nid_disambig1(void);
-int APS5_VABI sceGnmMapComputeQueueWithPriority_nid_disambig1(void);
+int APS5_VABI sceGnmLogicalTcaUnitToPhysical_nid_disambig1(std::uint32_t unit);
+int APS5_VABI sceGnmMapComputeQueueWithPriority_nid_disambig1(std::uint32_t pipe, std::uint32_t queue, void* ring, std::uint32_t ringSizeInDwords, void* readOffset, std::uint32_t priority);
 int APS5_VABI sceGnmRequestFlipAndSubmitDoneForWorkload_nid_disambig1(void);
 int APS5_VABI sceGnmSetWaveLimitMultipliers_nid_disambig1(void);
 int APS5_VABI sceGnmSubmitAndFlipCommandBuffersForWorkload_nid_disambig1(std::uint64_t workload, std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes,
     std::uint32_t handle, std::uint32_t index, std::uint32_t flipMode, std::int64_t flipArg);
 int APS5_VABI sceGnmSubmitCommandBuffersForWorkload_nid_disambig1(std::uint64_t workload, std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes);
+
+
+int APS5_VABI sceGnmComputeWaitOnAddress_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint64_t address, std::uint32_t mask, std::uint32_t compare, std::uint32_t reference);
+int APS5_VABI sceGnmComputeWaitSemaphore_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint64_t semaphoreAddress, std::uint32_t flags);
+int APS5_VABI sceGnmDispatchDirect_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t threadsX, std::uint32_t threadsY, std::uint32_t threadsZ, std::uint32_t flags);
+int APS5_VABI sceGnmDispatchIndirect_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t dataOffset, std::uint32_t flags);
+int APS5_VABI sceGnmDispatchIndirectOnMec_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint64_t args, std::uint32_t modifier);
+int APS5_VABI sceGnmSetCsShaderWithModifier_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs, std::uint32_t modifier);
+int APS5_VABI sceGnmSetPsShader350_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs);
+int APS5_VABI sceGnmUpdateGsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs);
+int APS5_VABI sceGnmUpdateHsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs, std::uint32_t lsHsConfig);
+int APS5_VABI sceGnmUpdatePsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs);
+int APS5_VABI sceGnmUpdatePsShader350_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs);
+int APS5_VABI sceGnmUpdateVsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs, std::uint32_t modifier);
 
 }

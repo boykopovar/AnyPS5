@@ -62,12 +62,12 @@ public:
         for (const bool avoidSegment : {true, false}) {
             if (!avoidSegment && _keepSegmentAccesses)
                 break;
-            if (index + 1 < _matches.size() && (_pending.contains(index + 1) || _movable(index + 1, true, avoidSegment))) {
-                if (auto placement = _relocate(index, index, index + 1))
+            if (const auto last = _forwardEnd(index, avoidSegment)) {
+                if (auto placement = _relocate(index, index, *last))
                     return placement;
             }
-            if (index > 0 && _movable(index - 1, false, avoidSegment)) {
-                if (auto placement = _relocate(index, index - 1, index))
+            if (const auto first = _backwardStart(index, avoidSegment)) {
+                if (auto placement = _relocate(index, *first, index))
                     return placement;
             }
             if (!fallback && index + 1 < _matches.size() && _pending.contains(index + 1))
@@ -174,8 +174,33 @@ private:
         };
     }
 
+    [[nodiscard]] bool _spansJump(const std::size_t first, const std::size_t last) const {
+        return _end(last) - _address(first) >= Amd64OnlySubstitutionTable::kJmpRel32.Size;
+    }
+
+    [[nodiscard]] std::optional<std::size_t> _forwardEnd(const std::size_t index, const bool avoidSegment) const {
+        for (auto last = index + 1; last < _matches.size(); ++last) {
+            const bool spans = _spansJump(index, last);
+            if (!_pending.contains(last) && !_movable(last, spans, avoidSegment))
+                return std::nullopt;
+            if (spans)
+                return last;
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<std::size_t> _backwardStart(const std::size_t index, const bool avoidSegment) const {
+        for (auto first = index; first > 0; --first) {
+            if (!_movable(first - 1, false, avoidSegment))
+                return std::nullopt;
+            if (_spansJump(first - 1, index))
+                return first - 1;
+        }
+        return std::nullopt;
+    }
+
     [[nodiscard]] std::optional<Placement> _relocate(const std::size_t index, const std::size_t first, const std::size_t last, const bool allowInPlace = false) const {
-        if (_enteredWithin(first, last))
+        if (!_spansJump(first, last) || _enteredWithin(first, last))
             return std::nullopt;
         StubBodyBuilder body;
         Placement placement;
@@ -262,7 +287,8 @@ public:
 
     [[nodiscard]] ConvertResult Convert(
         std::vector<std::uint8_t> fileBytes,
-        const std::vector<Domain::ProgramHeader>& segments
+        const std::vector<Domain::ProgramHeader>& segments,
+        const std::vector<Domain::CodeRange>& dataRanges
     ) const override;
 
 private:
@@ -280,6 +306,7 @@ private:
         std::vector<std::uint8_t>& fileBytes,
         const Domain::ProgramHeader& ph,
         const std::vector<Domain::ProgramHeader>& segments,
+        const std::vector<Domain::CodeRange>& dataRanges,
         ConvertResult& result,
         std::uint64_t completed,
         std::uint64_t total
@@ -329,14 +356,17 @@ std::set<std::uint64_t> Amd64OnlyConverter::_collectBranchTargets(
         } else if (info.HasRipRelativeDisp && info.Opcode == kLea) {
             std::int32_t displacement;
             std::memcpy(&displacement, seg.data() + match.Offset + info.RipRelativeDispOffset, sizeof(displacement));
-            if (!info.AddressSize32) {
+            const auto prefixes = std::span(seg).subspan(match.Offset, info.OpcodeOffset);
+            const bool tableAddress32 = info.AddressSize32 || ((info.RexPrefix & X64OpcodeConstants::RexWBit) == 0 &&
+                std::find(prefixes.begin(), prefixes.end(), X64OpcodeConstants::PrefixOperandSize) == prefixes.end());
+            if (!tableAddress32) {
                 if (displacement < 0 && next < static_cast<std::uint64_t>(-static_cast<std::int64_t>(displacement)))
                     continue;
                 if (displacement > 0 && std::numeric_limits<std::uint64_t>::max() - next < static_cast<std::uint64_t>(displacement))
                     continue;
             }
             auto table = next + static_cast<std::uint64_t>(static_cast<std::int64_t>(displacement));
-            if (info.AddressSize32) table = static_cast<std::uint32_t>(table);
+            if (tableAddress32) table = static_cast<std::uint32_t>(table);
             for (const auto& data : segments) {
                 if (data.Type != kLoadSegment || table < data.MappedAddress || table - data.MappedAddress >= data.FileSize)
                     continue;
@@ -368,6 +398,7 @@ void Amd64OnlyConverter::_convertSegment(
     std::vector<std::uint8_t>& fileBytes,
     const Domain::ProgramHeader& ph,
     const std::vector<Domain::ProgramHeader>& segments,
+    const std::vector<Domain::CodeRange>& dataRanges,
     ConvertResult& result,
     std::uint64_t completed,
     std::uint64_t total
@@ -382,8 +413,22 @@ void Amd64OnlyConverter::_convertSegment(
         fileBytes.begin() + static_cast<std::ptrdiff_t>(segOffset + segSize)
     );
 
+    std::vector<Domain::CodeRange> data;
+    for (const auto& range : dataRanges)
+        if (range.End > ph.MappedAddress && range.Begin < ph.MappedAddress + segSize)
+            data.push_back({range.Begin > ph.MappedAddress ? range.Begin - ph.MappedAddress : 0, std::min<std::uint64_t>(range.End - ph.MappedAddress, segSize)});
+    data = MergeCodeRanges(std::move(data));
     const auto scanner = MakeInstructionScanner([&](auto offset, auto) { if (progress) progress(completed + offset, total); });
-    const auto matches = _atFileOffset(ph.Offset, [&] { return scanner->ScanCodeSection(seg, 0, seg.size()); });
+    auto matches = _atFileOffset(ph.Offset, [&] {
+        if (data.empty()) return scanner->ScanCodeSection(seg, 0, seg.size());
+        auto masked = seg;
+        for (const auto& range : data) std::fill(masked.begin() + static_cast<std::ptrdiff_t>(range.Begin), masked.begin() + static_cast<std::ptrdiff_t>(range.End), std::uint8_t{0x90});
+        return scanner->ScanCodeSection(masked, 0, masked.size());
+    });
+    std::erase_if(matches, [&](const InstructionMatch& match) {
+        const auto range = std::upper_bound(data.begin(), data.end(), match.Offset, [](const std::uint64_t offset, const Domain::CodeRange& item) { return offset < item.End; });
+        return range != data.end() && range->Begin < match.Offset + match.Length;
+    });
 
     if (progress) progress(completed + segSize, total);
     std::vector<Pending> pending;
@@ -405,7 +450,8 @@ void Amd64OnlyConverter::_convertSegment(
     const bool needsBranchTargets = std::any_of(pending.begin(), pending.end(), [](const Pending& item) {
         return item.Substitution.Lowering == Amd64OnlyLowering::Trampoline;
     });
-    const auto branchTargets = needsBranchTargets ? _collectBranchTargets(seg, matches, ph, fileBytes, segments) : std::set<std::uint64_t>{};
+    auto branchTargets = needsBranchTargets ? _collectBranchTargets(seg, matches, ph, fileBytes, segments) : std::set<std::uint64_t>{};
+    for (const auto& range : data) branchTargets.insert(ph.MappedAddress + range.Begin);
 
     std::set<std::size_t> pendingIndices;
     for (const auto& item : pending)
@@ -524,7 +570,8 @@ void Amd64OnlyConverter::_convertSegment(
 
 ConvertResult Amd64OnlyConverter::Convert(
     std::vector<std::uint8_t> fileBytes,
-    const std::vector<Domain::ProgramHeader>& segments
+    const std::vector<Domain::ProgramHeader>& segments,
+    const std::vector<Domain::CodeRange>& dataRanges
 ) const {
     ConvertResult result{};
     std::uint64_t total = 0;
@@ -537,7 +584,7 @@ ConvertResult Amd64OnlyConverter::Convert(
     std::uint64_t completed = 0;
     for (const auto& ph : segments) {
         if (ph.Type != kLoadSegment || (ph.Flags & kExecutableSegment) == 0) continue;
-        _convertSegment(fileBytes, ph, segments, result, completed, total);
+        _convertSegment(fileBytes, ph, segments, dataRanges, result, completed, total);
         completed += 3 * ph.FileSize;
     }
     if (progress) progress(total, total);
