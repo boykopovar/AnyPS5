@@ -10,8 +10,13 @@ namespace clzero {
 constexpr std::size_t kInstructionSize = 3;
 constexpr std::uintptr_t kLineMask = 0x3f;
 
-inline bool Decode(const std::uint8_t* bytes, std::size_t available) {
-    return available >= kInstructionSize && bytes[0] == 0x0f && bytes[1] == 0x01 && bytes[2] == 0xfc;
+constexpr std::size_t kMaxInstructionSize = 4;
+
+inline std::size_t Decode(const std::uint8_t* bytes, std::size_t available) {
+    const std::size_t prefix = available >= 1 && bytes[0] == 0x67 ? 1 : 0;
+    if (available < prefix + kInstructionSize) return 0;
+    if (bytes[prefix] != 0x0f || bytes[prefix + 1] != 0x01 || bytes[prefix + 2] != 0xfc) return 0;
+    return prefix + kInstructionSize;
 }
 
 inline bool LineWritable(std::uintptr_t line) {
@@ -24,11 +29,13 @@ inline bool LineWritable(std::uintptr_t line) {
 }
 
 inline bool Emulate(const std::uint8_t* bytes, std::size_t available, CONTEXT& context) {
-    if (!Decode(bytes, available)) return false;
-    const auto line = static_cast<std::uintptr_t>(context.Rax) & ~kLineMask;
+    const std::size_t length = Decode(bytes, available);
+    if (length == 0) return false;
+    const auto address = length == kMaxInstructionSize ? static_cast<std::uintptr_t>(static_cast<std::uint32_t>(context.Rax)) : static_cast<std::uintptr_t>(context.Rax);
+    const auto line = address & ~kLineMask;
     if (!LineWritable(line)) return false;
     std::memset(reinterpret_cast<void*>(line), 0, kLineMask + 1);
-    context.Rip += kInstructionSize;
+    context.Rip += length;
     return true;
 }
 

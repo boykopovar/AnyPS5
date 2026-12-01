@@ -367,9 +367,9 @@ bool HandleClzero(EXCEPTION_POINTERS* info) {
     const auto* record = info->ExceptionRecord;
     if (record->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return false;
     auto* context = info->ContextRecord;
-    std::uint8_t bytes[clzero::kInstructionSize];
-    if (ReadCode(context->Rip, bytes, sizeof(bytes)) != sizeof(bytes)) return false;
-    return clzero::Emulate(bytes, sizeof(bytes), *context);
+    std::uint8_t bytes[clzero::kMaxInstructionSize];
+    const auto copied = ReadCode(context->Rip, bytes, sizeof(bytes));
+    return clzero::Emulate(bytes, copied, *context);
 }
 
 LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
