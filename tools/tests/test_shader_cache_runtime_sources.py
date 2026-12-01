@@ -241,6 +241,18 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         script.write_text(script.read_text(encoding='utf-8') + 'include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Unlisted.cmake")\n', encoding='utf-8')
         self.assertIn('is part of the final shader step but includes Unlisted.cmake', fixture.version(False))
 
+    def test_final_step_unquoted_script_include_outside_its_list_is_rejected(self):
+        fixture = self.fixture(True)
+        script = fixture.recompiler / 'SpirvOptimizer.cmake'
+        script.write_text(script.read_text(encoding='utf-8') + 'include( ${CMAKE_CURRENT_LIST_DIR}/Unlisted.cmake )\n', encoding='utf-8')
+        self.assertIn('is part of the final shader step but includes Unlisted.cmake', fixture.version(False))
+
+    def test_final_step_unresolvable_script_include_is_rejected(self):
+        fixture = self.fixture(True)
+        script = fixture.recompiler / 'SpirvOptimizer.cmake'
+        script.write_text(script.read_text(encoding='utf-8') + 'include(CheckCXXSourceCompiles)\n', encoding='utf-8')
+        self.assertIn('which the shader disk cache check cannot resolve', fixture.version(False))
+
     def test_final_step_nested_script_include_resolves_its_directory(self):
         fixture = self.fixture(True)
         nested = fixture.recompiler / 'optimizer/Nested.cmake'
