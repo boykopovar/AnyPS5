@@ -157,6 +157,10 @@ void Codecs() {
     errno = 71;
     RequireInvalidArgument([&] { factory->createFormatConverter(reinterpret_cast<void**>(0x10)); }, "unmapped converter pointer is accepted");
     Require(errno == 71, "createFormatConverter unmapped pointer changed errno");
+    RequireInvalidArgument([] { PKCreateCodecFactory_nid_postfix(nullptr, 0); }, "null codec factory pointer is accepted");
+    errno = 71;
+    RequireInvalidArgument([] { PKCreateCodecFactory_nid_postfix(reinterpret_cast<void**>(0x10), 0); }, "unmapped codec factory pointer is accepted");
+    Require(errno == 71, "PKCreateCodecFactory unmapped pointer changed errno");
 
     failAllocation = true;
     converter = reinterpret_cast<void*>(1);
