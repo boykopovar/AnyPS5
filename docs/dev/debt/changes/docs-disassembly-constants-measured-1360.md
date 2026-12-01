@@ -45,9 +45,3 @@
 ## change [FcConfigGetCurrent and FcInitBringUptoDate]
 
 - [FcConfigGetCurrent and FcInitBringUptoDate](../../../core/libs/prx/libfontconfig/Export.cpp) (libfontconfig, NIDs `2M54M-SKV-k` and `Ck9k-L7rz-I`) - return what firmware 13.42's `system_ex/common_ex/lib/libfontconfig.sprx` returns, read from disassembly and confirmed on a console: `FcConfigGetCurrent` is `xor %eax,%eax; ret` (no current configuration, NULL) and `FcInitBringUptoDate` is `mov $0x1,%eax; ret` (FcTrue). Neither reads arguments or state in that module, and a payload process on a PS5 Pro (firmware 13.60) answered NULL and 1 respectively.
-
-# libwebrtc
-
-## change [Immediate returns and `Vf6lJz4-bEU`]
-
-- [Immediate returns and `Vf6lJz4-bEU`](../../../core/libs/prx/libwebrtc/Export.cpp) (libwebrtc) - `Vf6lJz4-bEU` (`libwebrtcUnknown37`) has no known name or signature; it returns 0 as its firmware 13.42 body (`xor %eax,%eax; ret`) does. In firmware 13.42 the `D1` destructors of `webrtc::PacketOptions` and `webrtc::rtcp::Pli` and `AudioEncoder::OnReceivedUplinkRecoverablePacketLossFraction` only return, and `VideoFrameBuffer::GetI420` returns null, as in [video_frame_buffer.cc](https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/api/video/video_frame_buffer.cc). [audio_encoder.cc](https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/api/audio_codecs/audio_encoder.cc) marks `OnReceivedUplinkRecoverablePacketLossFraction` as `RTC_DCHECK_NOTREACHED()`, which a release build leaves out. Read from disassembly; a payload process on a PS5 Pro (firmware 13.60) resolved `Vf6lJz4-bEU` by its NID text and returned 0, so that reading holds on current firmware, while the member-function bodies were not probed.

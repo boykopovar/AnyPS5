@@ -47,5 +47,8 @@ int main() {
     Require(_ZNK6webrtc16VideoFrameBuffer7GetI420Ev_nid_postfix(buffer.data()) == nullptr);
     Require(Unchanged(buffer));
 
-    Require(libwebrtcUnknown37() == 0);
+    auto adaptor = Filled();
+    auto* adaptorEncoder = reinterpret_cast<WebRtcAudioEncoder*>(adaptor.data());
+    Require(!_ZN6webrtc12AudioEncoder25EnableAudioNetworkAdaptorERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPNS_11RtcEventLogE_nid_postfix(adaptorEncoder, nullptr, nullptr));
+    Require(Unchanged(adaptor));
 }
