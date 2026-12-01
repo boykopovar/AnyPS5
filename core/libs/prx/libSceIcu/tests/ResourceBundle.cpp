@@ -2,6 +2,7 @@
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "uresimp.h"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,10 @@ std::int8_t NativeHasNext(const UResourceBundle* bundle) {
 
 void NativeInit(UResourceBundle* bundle) {
     ures_initStackObject(bundle);
+}
+
+const char* NativeCppBundleKey(const UResourceBundle* bundle) {
+    return ures_getKey(bundle);
 }
 
 }
@@ -122,6 +127,59 @@ using LocaleGetter = const char* (APS5_VABI*)(const UResourceBundle*, std::int32
 static_assert(std::is_same_v<decltype(&ures_getLocale_nid_postfix), LocaleGetter>);
 static_assert(std::is_same_v<decltype(&ures_getLocaleInternal_nid_postfix), LocaleGetter>);
 
+void CheckCppResourceKey() {
+    using Getter = const char* (APS5_VABI*)(const void*);
+    static_assert(std::is_same_v<decltype(&_ZNK6icu_6814ResourceBundle6getKeyEv_nid_postfix), Getter>);
+    struct alignas(8) GuestKeyResource {
+        const char* key;
+        std::array<std::byte, 192> rest;
+    };
+    struct CppKeyObject {
+        std::uintptr_t vtable;
+        const UResourceBundle* resource;
+        std::uintptr_t locale;
+    };
+    static_assert(sizeof(GuestKeyResource) == 200);
+    static_assert(offsetof(GuestKeyResource, key) == 0);
+    static_assert(offsetof(CppKeyObject, resource) == 8);
+    const Getter getKey = _ZNK6icu_6814ResourceBundle6getKeyEv_nid_postfix;
+    const char keyText[] = "resource-key";
+    const std::array<const char*, 6> keys{nullptr, "", keyText, keyText + 9,
+        reinterpret_cast<const char*>(std::uintptr_t{1}), reinterpret_cast<const char*>(UINTPTR_MAX)};
+    GuestKeyResource guest{};
+    guest.rest.fill(std::byte{0x5a});
+    UResourceBundle native{};
+    NativeInit(&native);
+    const auto* guestResource = reinterpret_cast<const UResourceBundle*>(&guest);
+    CppKeyObject object{1, guestResource, 1};
+    for (const auto* key : keys) {
+        guest.key = key;
+        native.fKey = key;
+        const auto before = guest;
+        errno = 73;
+        Require(getKey(&object) == NativeCppBundleKey(&native));
+        Require(errno == 73);
+        Require(guest.key == before.key && guest.rest == before.rest);
+        Require(object.vtable == 1 && object.resource == guestResource && object.locale == 1);
+    }
+    object.resource = nullptr;
+    Require(getKey(&object) == NativeCppBundleKey(nullptr));
+    guest.key = keyText;
+    const UResourceBundle* resourceField = guestResource;
+    const auto* partialObject = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(&resourceField) - 8);
+    Require(getKey(partialObject) == keyText);
+    const char* isolatedKey = keyText + 3;
+    object.resource = reinterpret_cast<const UResourceBundle*>(&isolatedKey);
+    Require(getKey(&object) == isolatedKey);
+    RequireThrows([&] { getKey(nullptr); });
+    RequireThrows([&] { getKey(reinterpret_cast<const void*>(std::uintptr_t{1})); });
+    RequireThrows([&] { getKey(reinterpret_cast<const void*>(UINTPTR_MAX - 4)); });
+    for (const auto address : {std::uintptr_t{1}, UINTPTR_MAX - 3}) {
+        object.resource = reinterpret_cast<const UResourceBundle*>(address);
+        RequireThrows([&] { getKey(&object); });
+    }
+}
+
 void CheckLocaleGetters() {
     const char name[] = "fr_FR";
     const char* entry = name;
@@ -155,6 +213,7 @@ void CheckLocaleGetters() {
 
 void CheckIcuResourceBundle() {
     UresClose::Run();
+    CheckCppResourceKey();
     UresHasNext::Run();
     CheckLocaleGetters();
 }

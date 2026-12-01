@@ -6182,10 +6182,6 @@ int APS5_VABI _ZNK6icu_6823StringCharacterIterator5cloneEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK6icu_6814ResourceBundle6getKeyEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceIcuLegacyUnknown_et_plus_mwnPvIuo_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }

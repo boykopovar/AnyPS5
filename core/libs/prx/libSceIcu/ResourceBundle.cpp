@@ -80,6 +80,20 @@ const char* APS5_VABI ures_getLocale_nid_postfix(const UResourceBundle* bundle, 
     return ures_getLocaleInternal_nid_postfix(bundle, status);
 }
 
+const char* APS5_VABI _ZNK6icu_6814ResourceBundle6getKeyEv_nid_postfix(const void* object) {
+    constexpr std::uintptr_t resourceOffset = 8;
+    if (!object) APS5_INVALID_ARG_EX;
+    const int savedErrno = errno;
+    const auto address = reinterpret_cast<std::uintptr_t>(object);
+    if (address > UINTPTR_MAX - resourceOffset) NotImplemented_nid_no_patch(__func__);
+    const UResourceBundle* resource = nullptr;
+    CopyIn(&resource, reinterpret_cast<const void*>(address + resourceOffset), sizeof(resource), savedErrno, __func__);
+    if (!resource) return nullptr;
+    const char* key = nullptr;
+    CopyIn(&key, resource, sizeof(key), savedErrno, __func__);
+    return key;
+}
+
 std::uint32_t APS5_VABI ures_getUInt_nid_postfix(const UResourceBundle* resB, std::int32_t* status) {
     constexpr std::uint32_t failure = UINT32_MAX;
     if (!status) return failure;
