@@ -90,8 +90,9 @@ void CheckDestroySw2Unwritable() {
 
     const Decoder initial{0x1111, 0x2222, 0x3333, 0x4444};
     std::byte* const splitTarget = pages + pageSize - sizeof(std::uint64_t) * 2;
+    std::byte* const readOnlyTarget = pages + pageSize + sizeof(initial);
     std::memcpy(splitTarget, &initial, sizeof(initial));
-    std::memcpy(pages + pageSize, &initial, sizeof(initial));
+    std::memcpy(readOnlyTarget, &initial, sizeof(initial));
     protectReadOnly(pages + pageSize, pageSize);
 
     for (const int expectedErrno : {7, 42}) {
@@ -111,7 +112,7 @@ void CheckDestroySw2Unwritable() {
         errno = expectedErrno;
         threw = false;
         try {
-            sceSdecDestroySw2(pages + pageSize);
+            sceSdecDestroySw2(readOnlyTarget);
         } catch (const std::runtime_error&) {
             threw = true;
         }
@@ -121,10 +122,10 @@ void CheckDestroySw2Unwritable() {
 
     protectReadWrite(pages + pageSize, pageSize);
     const Decoder alreadyZero{0x1111, 0, 0, 0x4444};
-    std::memcpy(pages + pageSize, &alreadyZero, sizeof(alreadyZero));
+    std::memcpy(readOnlyTarget, &alreadyZero, sizeof(alreadyZero));
     protectReadOnly(pages + pageSize, pageSize);
     errno = 19;
-    Require(sceSdecDestroySw2(pages + pageSize) == 0, "sceSdecDestroySw2 must return 0 on read-only zeroed decoder");
+    Require(sceSdecDestroySw2(readOnlyTarget) == 0, "sceSdecDestroySw2 must return 0 on read-only zeroed decoder");
     Require(errno == 19, "sceSdecDestroySw2 must preserve errno on read-only zeroed decoder");
 
     protectReadWrite(pages + pageSize, pageSize);
