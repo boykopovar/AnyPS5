@@ -151,12 +151,18 @@ class AccessTests(unittest.TestCase):
             "int APS5_VABI sceExampleRead(int** table) { int v = 0; return ReadGuest(v, *table); }\n"
             "int APS5_VABI sceExampleWriteElement(int** table) { const int v = 1; return WriteGuest(table[0], v); }\n"
             "int APS5_VABI sceExampleReadElement(int** table) { int v = 0; return ReadGuest(v, table[0]); }\n"
+            "int APS5_VABI sceExampleNestedElement(int** table) { const int v = 1; return WriteGuest(&table[table[0][0]], v); }\n"
+            "int APS5_VABI sceExampleMemberValue(Info* info) { int local = 0; return WriteGuest(&local, info->size + 1); }\n"
+            "int APS5_VABI sceExampleStringLength(const char* path) { std::size_t local = 0; return WriteGuest(&local, std::strlen(path)); }\n"
         )
         self.assertEqual(findings(source), [
             ("sceExampleWrite", "table", ["dereference"]),
             ("sceExampleRead", "table", ["dereference"]),
             ("sceExampleWriteElement", "table", ["index"]),
             ("sceExampleReadElement", "table", ["index"]),
+            ("sceExampleNestedElement", "table", ["index"]),
+            ("sceExampleMemberValue", "info", ["member"]),
+            ("sceExampleStringLength", "path", ["library call"]),
         ])
 
     def test_qualified_members_named_like_the_parameter_are_not_reported(self):

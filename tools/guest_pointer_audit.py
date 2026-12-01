@@ -212,13 +212,36 @@ def _all_accesses(body, names):
     return found_by_name
 
 
-def _takes_address(argument):
+def _strip_leading_casts(argument):
     argument = argument.strip()
     while True:
         stripped = CAST.sub("", argument, count=1).lstrip()
         if stripped == argument:
-            return argument.startswith("&")
+            return argument
         argument = stripped
+
+
+def _addressed_access(argument, name, index, kind):
+    prefix = _strip_leading_casts(argument[:index + 1])
+    if not prefix.startswith("&"):
+        return False
+    word = re.escape(name)
+    operand = rf"(?:{word}|(?:reinterpret|static|const)_cast\s*{CAST_TYPE}\s*\(\s*{word}\s*\)|\(\s*[\w\s:*<>]+\)\s*{word})"
+    prefix = prefix[1:].lstrip()
+    endings = {
+        "member": rf"\(*\s*{operand}\s*\)*\s*->",
+        "index": rf"\(*\s*{operand}\s*\)*\s*\[",
+        "dereference": rf"\(*\s*\*\s*{operand}",
+    }
+    return re.fullmatch(endings.get(kind, r"(?!)") + r"\s*", prefix) is not None
+
+
+def _whole_member_operand(argument, name):
+    argument = argument.strip()
+    word = re.escape(name)
+    operand = rf"(?:{word}|(?:reinterpret|static|const)_cast\s*{CAST_TYPE}\s*\(\s*{word}\s*\)|\(\s*[\w\s:*<>]+\)\s*{word})"
+    member = rf"(?:->|\.)\s*\w+"
+    return re.fullmatch(rf"{operand}\s*{member}(?:\s*{member})*\s*\)*", argument) is not None
 
 
 def _all_checked_argument_accesses(body, names):
@@ -229,18 +252,16 @@ def _all_checked_argument_accesses(body, names):
         for position in SAFE[match.group(1)]:
             if position < len(arguments):
                 offset, argument = arguments[position]
-                if "*" not in argument and "[" not in argument:
-                    continue
                 active = {name for name in names if name in argument}
                 if not active:
                     continue
                 cleaned = quiet(argument)
                 per_arg = _all_accesses(cleaned, active)
-                addressed = _takes_address(cleaned)
                 base = open_paren + 1 + offset
                 for name, hits in per_arg.items():
                     found_by_name[name].extend((base + index, kind) for index, kind in hits
-                                               if kind == "dereference" or kind == "index" and not addressed)
+                                               if not _addressed_access(cleaned, name, index, kind)
+                                               and not (kind == "member" and _whole_member_operand(cleaned, name)))
     return found_by_name
 
 
