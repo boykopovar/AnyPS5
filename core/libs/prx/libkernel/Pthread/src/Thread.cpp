@@ -1586,7 +1586,9 @@ void APS5_VABI scePthreadYield() {
         spins = 0;
     }
     lastTsc = now;
-    if (SwitchToThread()) {
+    const BOOL switched = SwitchToThread();
+    TimedWait::ReapDeliveryDrain();
+    if (switched) {
         spins = 0;
         return;
     }
@@ -1596,6 +1598,7 @@ void APS5_VABI scePthreadYield() {
     }
     spins = 0;
     Sleep(1);
+    TimedWait::ReapDeliveryDrain();
     lastTsc = __rdtsc();
 #else
 #ifdef __linux__

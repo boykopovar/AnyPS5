@@ -1007,6 +1007,48 @@ static void* APS5_VABI YieldLooping(void* arg) {
     return nullptr;
 }
 
+#ifdef _WIN32
+struct YieldDrain {
+    std::atomic<bool> entered{false};
+    std::atomic<bool> stop{false};
+    std::atomic<DWORD> id{0};
+    std::atomic<DWORD> ranOn{0};
+    std::atomic<int> ran{0};
+};
+
+static void RunYieldDrain(void* argument) {
+    auto& drain = *static_cast<YieldDrain*>(argument);
+    drain.ranOn.store(GetCurrentThreadId());
+    drain.ran.fetch_add(1);
+}
+
+static void* APS5_VABI YieldUntilStopped(void* arg) {
+    auto& drain = *static_cast<YieldDrain*>(arg);
+    drain.id.store(GetCurrentThreadId());
+    drain.entered.store(true);
+    while (!drain.stop.load()) scePthreadYield();
+    return nullptr;
+}
+
+static void YieldTakesQueuedDelivery() {
+    YieldDrain drain;
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, YieldUntilStopped, &drain, "yield drain") == 0);
+    while (!drain.entered.load()) std::this_thread::yield();
+    for (int round = 0; round < BlockedRounds; ++round) {
+        const int before = drain.ran.load();
+        TimedWait::QueueForDeliveryDrain(drain.id.load(), nullptr, &RunYieldDrain, &drain);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (drain.ran.load() == before && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        RequireInRound(drain.ran.load() == before + 1, "yield drain", round, "a delivery queued for the thread did not run within 5 s while it yielded");
+        RequireInRound(drain.ranOn.load() == drain.id.load(), "yield drain", round, "the queued delivery ran on another thread");
+    }
+    drain.stop.store(true);
+    Require(scePthreadJoin(thread, nullptr) == 0);
+    Require(TimedWait::DeliveryDrainPending() == 0);
+}
+#endif
+
 static void PassBlockedBarrier(BlockedWaiter&) {
     const int result = pthread_barrier_wait_nid_postfix(&blockedBarrier);
     Require(result == 0 || result == -1);
@@ -1079,6 +1121,9 @@ static void BlockedWaitPhases() {
     ExpectDeliveryWhileBlocked(SleepBlocked, "long sleep", LetSleepEnd, true);
     ExpectDeliveryWhileBlocked(SleepLooping, "short sleeps", StopLooping, false);
     ExpectDeliveryWhileBlocked(YieldLooping, "yield loop", StopLooping, false);
+#ifdef _WIN32
+    YieldTakesQueuedDelivery();
+#endif
     Require(sceKernelRemoveExceptionHandler(GUEST_SIGUSR1) == 0);
 
     Require(sceKernelInstallExceptionHandler(GUEST_SIGUSR1, reinterpret_cast<void*>(&NestedSemaHandler)) == 0);

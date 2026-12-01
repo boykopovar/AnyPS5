@@ -69,6 +69,7 @@ struct DeferredDrain {
 
 std::mutex drainBoxesLock;
 std::unordered_map<unsigned long, std::vector<DeferredDrain>> drainBoxes;
+std::atomic<std::size_t> drainQueued{0};
 ThreadWaitState& WaitState() {
 #ifdef _WIN32
     return WindowsThreadLocal<ThreadWaitState>::Get();
@@ -251,6 +252,7 @@ void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* target
         const std::lock_guard lock(drainBoxesLock);
         if (targetFinished == nullptr || !targetFinished->load(std::memory_order_acquire)) {
             drainBoxes[thread].push_back({run, argument});
+            drainQueued.fetch_add(1, std::memory_order_release);
             queued = true;
         }
     }
@@ -258,6 +260,7 @@ void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* target
 }
 
 void ReapDeliveryDrain() {
+    if (drainQueued.load(std::memory_order_acquire) == 0) return;
     std::vector<DeferredDrain> deferred;
     {
         const std::lock_guard lock(drainBoxesLock);
@@ -265,6 +268,7 @@ void ReapDeliveryDrain() {
         if (box != drainBoxes.end()) {
             deferred = std::move(box->second);
             drainBoxes.erase(box);
+            drainQueued.fetch_sub(deferred.size(), std::memory_order_relaxed);
         }
     }
     for (const auto& entry : deferred) entry.run(entry.argument);
