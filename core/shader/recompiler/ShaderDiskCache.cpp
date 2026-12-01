@@ -38,6 +38,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -1593,8 +1594,8 @@ public:
     [[nodiscard]] bool Enabled() const { return !directory.empty(); }
     [[nodiscard]] const std::filesystem::path& Directory() const { return directory; }
 
-    bool Load(std::span<const std::byte> key, CompiledVariant& variant) {
-        if (loadPrebuilt(key, variant)) return true;
+    bool Load(std::span<const std::byte> key, CompiledVariant& variant, bool nonConstantImageOffsets) {
+        if (loadPrebuilt(key, variant, nonConstantImageOffsets)) return true;
         return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void> owner) { return DecodeEntry(file, key, variant, std::move(owner)); }, hits, misses, loadFailures);
     }
 
@@ -1708,14 +1709,21 @@ private:
     void discoverPrebuilt() {
         const auto start = std::chrono::steady_clock::now();
         std::size_t entries = 0;
+        auto remainingIndexBytes = MaxPrebuiltIndexBytes;
         const auto addPack = [&](const std::filesystem::path& path) {
-            auto pack = std::make_unique<CachePack>(path);
-            if (!pack->Valid()) {
-                std::fprintf(stderr, "[shader-prebuilt] ignored %s: %s\n", path.string().c_str(), pack->Error().c_str());
-                return;
+            try {
+                auto pack = std::make_unique<CachePack>(path, remainingIndexBytes);
+                if (!pack->Valid()) {
+                    std::fprintf(stderr, "[shader-prebuilt] ignored %s: %s\n", path.string().c_str(), pack->Error().c_str());
+                    return;
+                }
+                const auto count = pack->Count();
+                packs.push_back(std::move(pack));
+                entries += count;
+                remainingIndexBytes -= count * sizeof(PackRecord);
+            } catch (const std::bad_alloc&) {
+                std::fprintf(stderr, "[shader-prebuilt] ignored a pack: cannot allocate its index\n");
             }
-            entries += pack->Count();
-            packs.push_back(std::move(pack));
         };
         for (const auto& candidate : PrebuiltCachePaths(root)) {
             std::error_code error;
@@ -1751,14 +1759,14 @@ private:
         std::vector<std::uint32_t> words;
     };
 
-    bool loadPrebuilt(std::span<const std::byte> key, CompiledVariant& variant) {
+    bool loadPrebuilt(std::span<const std::byte> key, CompiledVariant& variant, bool nonConstantImageOffsets) {
         if (packs.empty() && looseDirectories.empty()) return false;
         const auto started = std::chrono::steady_clock::now();
         const auto elapsed = [](auto start) { return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()); };
         bool loaded = false;
         PackLoadTimings timing;
         for (const auto& pack : packs) {
-            const auto status = pack->Load(key, variant, timing);
+            const auto status = pack->Load(key, variant, timing, nonConstantImageOffsets);
             if (status == LoadStatus::Loaded) { loaded = true; break; }
             if (status == LoadStatus::Rejected) prebuiltRejected.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1775,7 +1783,7 @@ private:
                 readNanoseconds.fetch_add(elapsed(start), std::memory_order_relaxed);
                 if (!read) continue;
                 const auto decode = std::chrono::steady_clock::now();
-                const auto status = DecodePrebuiltEntry(file, key, variant);
+                const auto status = DecodePrebuiltEntry(file, key, variant, nonConstantImageOffsets);
                 decodeNanoseconds.fetch_add(elapsed(decode), std::memory_order_relaxed);
                 prebuiltBytesRead.fetch_add(file.size(), std::memory_order_relaxed);
                 if (status == LoadStatus::Rejected) {
@@ -2118,10 +2126,11 @@ bool DecodeResult(std::span<const std::byte> bytes, RecompileResult& result, std
     return true;
 }
 
-bool ValidateCachedSpirv(std::span<const std::uint32_t> words) {
+bool ValidateCachedSpirv(std::span<const std::uint32_t> words, bool nonConstantImageOffsets) {
     if (words.empty()) return false;
     spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_4);
     spvtools::ValidatorOptions options;
+    options.SetAllowOffsetTextureOperand(nonConstantImageOffsets);
     options.SetFriendlyNames(false);
     return tools.IsValid() && tools.Validate(words.data(), words.size(), options);
 }
@@ -2152,11 +2161,11 @@ LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byt
     return LoadStatus::Loaded;
 }
 
-LoadStatus DecodePrebuiltEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant) {
+LoadStatus DecodePrebuiltEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, bool nonConstantImageOffsets) {
     CompiledVariant decoded;
     const auto status = DecodeEntry(file, key, decoded);
     if (status != LoadStatus::Loaded) return status;
-    if (!ValidateCachedSpirv(decoded.artifact.spirv.Words())) return LoadStatus::Rejected;
+    if (!ValidateCachedSpirv(decoded.artifact.spirv.Words(), nonConstantImageOffsets)) return LoadStatus::Rejected;
     variant.info = std::move(decoded.info);
     variant.bindings = std::move(decoded.bindings);
     variant.artifact = std::move(decoded.artifact);
@@ -2197,9 +2206,9 @@ std::filesystem::path EntryDirectory() {
     return store().Directory();
 }
 
-bool Load(std::span<const std::byte> key, CompiledVariant& variant) {
+bool Load(std::span<const std::byte> key, CompiledVariant& variant, bool nonConstantImageOffsets) {
     auto& instance = store();
-    return instance.Enabled() && instance.Load(key, variant);
+    return instance.Enabled() && instance.Load(key, variant, nonConstantImageOffsets);
 }
 
 void Store(std::vector<std::byte> key, std::shared_ptr<const CompiledVariant> variant) {

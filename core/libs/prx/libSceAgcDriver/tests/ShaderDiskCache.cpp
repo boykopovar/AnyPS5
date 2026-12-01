@@ -13,6 +13,7 @@
 #include "Optimization/SrtWalker.hpp"
 #include "IntermediateRepresentation/IrBlock.hpp"
 #include "tests/CommandLineArgument.hpp"
+#include <spirv-tools/libspirv.hpp>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -614,6 +615,77 @@ std::vector<std::byte> packBytes(const std::vector<std::pair<std::vector<std::by
     return bytes;
 }
 
+void verifyPrebuiltDynamicOffsets(const std::filesystem::path& directory) {
+    using namespace ShaderRecompiler::ShaderDiskCache;
+    constexpr auto assembly = R"(
+OpCapability Shader
+OpCapability ImageGatherExtended
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %texture %uv %offset %color
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %texture DescriptorSet 0
+OpDecorate %texture Binding 0
+OpDecorate %uv Location 0
+OpDecorate %offset Location 1
+OpDecorate %offset Flat
+OpDecorate %color Location 0
+%void = OpTypeVoid
+%function = OpTypeFunction %void
+%float = OpTypeFloat 32
+%int = OpTypeInt 32 1
+%coords = OpTypeVector %float 2
+%texels = OpTypeVector %int 2
+%rgba = OpTypeVector %float 4
+%image = OpTypeImage %float 2D 0 0 0 1 Unknown
+%combined = OpTypeSampledImage %image
+%texturePtr = OpTypePointer UniformConstant %combined
+%coordsPtr = OpTypePointer Input %coords
+%texelsPtr = OpTypePointer Input %texels
+%colorPtr = OpTypePointer Output %rgba
+%texture = OpVariable %texturePtr UniformConstant
+%uv = OpVariable %coordsPtr Input
+%offset = OpVariable %texelsPtr Input
+%color = OpVariable %colorPtr Output
+%lod = OpConstant %float 0
+%main = OpFunction %void None %function
+%entry = OpLabel
+%sampled = OpLoad %combined %texture
+%coordsValue = OpLoad %coords %uv
+%offsetValue = OpLoad %texels %offset
+%sample = OpImageSampleExplicitLod %rgba %sampled %coordsValue Lod|Offset %lod %offsetValue
+OpStore %color %sample
+OpReturn
+OpFunctionEnd
+)";
+    spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_4);
+    std::vector<std::uint32_t> words;
+    require(tools.Assemble(assembly, &words), "cannot assemble the dynamic-offset shader");
+    spvtools::ValidatorOptions options;
+    options.SetAllowOffsetTextureOperand(true);
+    require(tools.Validate(words.data(), words.size(), options), "the dynamic-offset shader fixture is invalid");
+
+    SampleRequest sample;
+    sample.request.shader.stage = ShaderStage::Fragment;
+    sample.request.context.compute.reset();
+    sample.request.target.nonConstantImageOffsets = true;
+    const auto key = sample.Key();
+    auto variant = sampleVariant();
+    variant.info.stage = IrShaderStage::Pixel;
+    variant.artifact.spirv = std::move(words);
+    const auto entry = EncodeEntry(key, variant);
+    const auto path = directory / "dynamic-offsets.pack";
+    require(WriteFileAtomically(path, packBytes({{key, entry}})), "cannot write the dynamic-offset pack");
+    const CachePack pack(path);
+    require(pack.Valid(), "the dynamic-offset test pack is invalid");
+    CompiledVariant decoded;
+    PackLoadTimings timings;
+    require(pack.Load(key, decoded, timings, false) == LoadStatus::Rejected, "a dynamic-offset pack entry loads without maintenance8");
+    require(pack.Load(key, decoded, timings, sample.request.target.nonConstantImageOffsets) == LoadStatus::Loaded, "valid dynamic-offset prebuilt shader was rejected");
+    requireSameVariant(variant, decoded, "packed dynamic-offset shader");
+    require(DecodePrebuiltEntry(entry, key, decoded, false) == LoadStatus::Rejected, "a loose dynamic-offset entry loads without maintenance8");
+    require(DecodePrebuiltEntry(entry, key, decoded, sample.request.target.nonConstantImageOffsets) == LoadStatus::Loaded, "valid loose dynamic-offset shader was rejected");
+}
+
 void verifyPrebuiltPackOwnership(const std::filesystem::path& directory) {
     using namespace ShaderRecompiler::ShaderDiskCache;
     SampleRequest sample;
@@ -621,11 +693,13 @@ void verifyPrebuiltPackOwnership(const std::filesystem::path& directory) {
     const auto variant = sampleVariant();
     const auto path = directory / "ownership.pack";
     require(WriteFileAtomically(path, packBytes({{key, EncodeEntry(key, variant)}})), "cannot write the ownership test pack");
+    const CachePack overBudget(path, sizeof(PackRecord) - 1u);
+    require(!overBudget.Valid() && overBudget.Count() == 0, "a pack index exceeds its remaining memory budget");
     CompiledVariant first, second;
     PackLoadTimings timings;
     const std::uint32_t* words = nullptr;
     {
-        CachePack pack(path);
+        CachePack pack(path, sizeof(PackRecord));
         require(pack.Valid(), "the ownership test pack is invalid");
         require(pack.Load(key, first, timings) == LoadStatus::Loaded, "cannot load the first packed variant");
         require(pack.Load(key, second, timings) == LoadStatus::Loaded, "cannot load the second packed variant");
@@ -3146,6 +3220,7 @@ int main(int argc, char** argv) {
             const auto directory = std::filesystem::temp_directory_path() / ("aps5-pack-ownership-" + std::to_string(std::random_device{}()));
             std::filesystem::create_directories(directory);
             verifyPrebuiltPackOwnership(directory);
+            verifyPrebuiltDynamicOffsets(directory);
             std::filesystem::remove_all(directory);
             return 0;
         }

@@ -550,7 +550,7 @@ Set `APS5_THREAD_PRIORITY=high` to raise the AGC driver's queue workers and the 
 
 ## Shader recompiler
 
-The shader recompilation logic in [core/shader/recompiler](../../core/shader/recompiler) is isolated from the rest of the project and is a pure function of its input data, designed for integration into any other project. The current CMake target also includes cache support and links a supplied runtime target, glslang, and optionally SPIRV-Tools.
+The shader recompilation logic in [core/shader/recompiler](../../core/shader/recompiler) is isolated from the rest of the project and is a pure function of its input data, designed for integration into any other project. The CMake target includes cache support and links a supplied runtime target, glslang, and the SPIRV-Tools validator. `ANYPS5_ENABLE_SPIRV_TOOLS=ON` also links the optimizer. Prebuilt cache packs share a 64 MiB budget for their in-memory indexes. Discovery skips packs whose indexes exceed the remaining budget.
 
 ## Register context tests
 
