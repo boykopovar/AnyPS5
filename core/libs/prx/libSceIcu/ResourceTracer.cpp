@@ -1,3 +1,7 @@
+// © 2019 and later: Unicode, Inc. and others.
+// License & terms of use: http://www.unicode.org/copyright.html
+// Adapted from https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/restrace.h
+
 #include "prx/libSceIcu/include/ResourceTracer.hpp"
 
 extern "C" {
