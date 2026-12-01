@@ -10,7 +10,7 @@ foreach(pass capture restore corrupt)
     execute_process(COMMAND "${TEST}" --pipeline-binary-only "${root}"
         RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE errors TIMEOUT 15)
     message("${pass}: ${output}${errors}")
-    if(result EQUAL 77)
+    if(result EQUAL 77 AND pass STREQUAL "capture")
         file(REMOVE_RECURSE "${root}")
         message("skipped, no usable Vulkan device or the device lacks VK_KHR_pipeline_binary")
         return()
