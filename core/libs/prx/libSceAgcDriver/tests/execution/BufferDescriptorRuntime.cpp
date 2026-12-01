@@ -224,6 +224,11 @@ void ScalarReads(AgcDriver::VulkanDevice& device) {
     device.Dispatch(nullResult, 1, 1, 1);
     device.WaitIdle();
     Require(std::all_of(Output.begin(), Output.end(), [](std::uint32_t word) { return word == 0u; }), "scalar read through a null V# after a store through an oversized V# returned " + Hex(Output[0]));
+    if (!device.graphicsContext().nullDescriptors) {
+        std::puts("nullDescriptor unavailable: oversized reads after an oversized store not tested");
+        GuestAllocations::Mutation().Remove(Input.data());
+        return;
+    }
     auto otherOversized = BufferDescriptor(reinterpret_cast<const void*>(std::uintptr_t{0x20000000000u}), 0xffffffffu);
     otherOversized[1] |= 2u << 16u;
     for (const auto& [descriptor, which] : {std::pair{oversized, "the same"}, std::pair{otherOversized, "another"}}) {
