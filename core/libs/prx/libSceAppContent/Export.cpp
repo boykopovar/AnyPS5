@@ -516,7 +516,7 @@ int APS5_VABI sceAppContentDownload0Shrink(size_t size) {
 
 int APS5_VABI sceAppContentDownload1Expand(size_t size) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
-    if (size == 0) return SCE_APP_CONTENT_ERROR_PARAMETER;
+    if (size == 0) NotImplemented_nid_no_patch(__func__);
     const auto directory = ResolvePath_nid_no_patch("/download1");
     if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
     std::uint64_t current = download1QuotaBytes.load();

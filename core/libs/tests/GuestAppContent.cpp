@@ -215,7 +215,7 @@ int main() {
     { std::ofstream file(download1Data / "old.bin"); file << "download1"; }
     Require(sceAppContentDownloadDataFormat(&download1Mount) == 0);
     Require(std::filesystem::is_directory(download1Data) && std::filesystem::is_empty(download1Data));
-    Require(sceAppContentDownload1Expand(0) == ErrorParameter);
+    Require(reachesService([&] { sceAppContentDownload1Expand(0); }));
     Require(sceAppContentDownload1Expand(2 * 1024 * 1024) == 0);
     Require(std::filesystem::is_directory(download1Data));
     size_t download1Space = 12345;
