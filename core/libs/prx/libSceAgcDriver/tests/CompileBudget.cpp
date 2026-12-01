@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -15,6 +16,7 @@ namespace {
 using namespace std::chrono_literals;
 using AgcDriver::BackgroundCompileLimitFor;
 using AgcDriver::BackgroundCompileMemoryFor;
+using AgcDriver::CgroupHeadroomUnder;
 using AgcDriver::CompileBudget;
 
 void Require(bool condition, const std::string& message) {
@@ -180,6 +182,37 @@ void CheckWaitingLargeBuildIsNotOvertaken() {
     Require(largeEntry == 0 && smallEntry == 1, "the waiting large build did not run before the small build that came after it");
 }
 
+std::optional<std::uint64_t> HeadroomIn(const std::map<std::string, std::string>& files, const std::string& leaf) {
+    return CgroupHeadroomUnder("/cg", leaf, [&](const std::string& path) -> std::optional<std::string> {
+        const auto found = files.find(path);
+        if (found == files.end()) return std::nullopt;
+        return found->second;
+    });
+}
+
+void CheckCgroupHeadroom() {
+    const std::map<std::string, std::string> unlimitedLeaf{
+        {"/cg/user.slice/app.scope/memory.max", "max"}, {"/cg/user.slice/app.scope/memory.high", "max"}, {"/cg/user.slice/app.scope/memory.current", "100"},
+        {"/cg/user.slice/memory.max", "1000"}, {"/cg/user.slice/memory.high", "max"}, {"/cg/user.slice/memory.current", "400"}};
+    Require(HeadroomIn(unlimitedLeaf, "/user.slice/app.scope") == 600u, "an unlimited scope under a limited slice did not take the slice's room");
+    Require(HeadroomIn(unlimitedLeaf, "/user.slice/app.scope/") == 600u, "a trailing slash in the cgroup path changed the room");
+    const std::map<std::string, std::string> tighterParent{
+        {"/cg/a/b/memory.max", "5000"}, {"/cg/a/b/memory.current", "100"},
+        {"/cg/a/memory.max", "1000"}, {"/cg/a/memory.current", "800"}};
+    Require(HeadroomIn(tighterParent, "/a/b") == 200u, "a looser leaf limit hid its parent's tighter room");
+    const std::map<std::string, std::string> unreadableLeaf{{"/cg/a/memory.max", "1000"}, {"/cg/a/memory.current", "250"}};
+    Require(HeadroomIn(unreadableLeaf, "/a/b") == 750u, "an unreadable level stopped the walk before a limited parent");
+    const std::map<std::string, std::string> highOnly{{"/cg/a/memory.max", "max"}, {"/cg/a/memory.high", "300"}, {"/cg/a/memory.current", "100"}};
+    Require(HeadroomIn(highOnly, "/a") == 200u, "memory.high was not counted as a limit");
+    const std::map<std::string, std::string> over{{"/cg/a/memory.max", "1000"}, {"/cg/a/memory.current", "1500"}};
+    Require(HeadroomIn(over, "/a") == 0u, "a cgroup over its limit did not leave zero room");
+    Require(!HeadroomIn(unlimitedLeaf, "/").has_value(), "the root cgroup without limit files gave a room");
+    const std::map<std::string, std::string> limitedRoot{{"/cg/memory.max", "4000"}, {"/cg/memory.current", "1000"}};
+    Require(HeadroomIn(limitedRoot, "/") == 3000u, "a namespace root with a limit was not read");
+    Require(HeadroomIn(limitedRoot, "/../outside/app.scope") == 3000u, "a path outside the cgroup namespace was not read from the mount root");
+    Require(!HeadroomIn({}, "/a/b").has_value(), "no readable limit gave a room instead of none");
+}
+
 void CheckSharedLimit() {
     CompileBudget budget(100);
     const auto most = MostHeldAtOnce(budget, std::vector<std::uint64_t>(8, 40));
@@ -238,6 +271,7 @@ int main() {
     try {
         CheckLimitPolicy();
         CheckMemoryPolicy();
+        CheckCgroupHeadroom();
         CheckBuildCountLimit();
         CheckLargeModuleDoesNotRunAlone();
         CheckNoHeadroomStillProgresses();

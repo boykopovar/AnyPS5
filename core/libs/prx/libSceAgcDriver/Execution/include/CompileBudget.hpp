@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_COMPILEBUDGET_HPP
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <list>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace AgcDriver {
@@ -138,6 +140,29 @@ inline CompileBudget::Memory BackgroundCompileMemoryFor(unsigned hardwareThreads
     memory.buildBytes = std::uint64_t{128} << 20u;
     memory.bytesPerSpirvByte = 576;
     return memory;
+}
+
+inline std::optional<std::uint64_t> CgroupHeadroomUnder(const std::string& mount, std::string leaf, const std::function<std::optional<std::string>(const std::string&)>& readFirstWord) {
+    if (leaf.empty() || leaf.front() != '/' || leaf.find("/..") != std::string::npos) leaf = "/";
+    while (leaf.size() > 1 && leaf.back() == '/') leaf.pop_back();
+    std::optional<std::uint64_t> lowest;
+    for (;;) {
+        const auto directory = mount + (leaf == "/" ? std::string{} : leaf);
+        if (const auto current = readFirstWord(directory + "/memory.current"); current.has_value() && !current->empty() && std::isdigit(static_cast<unsigned char>(current->front()))) {
+            const auto used = std::strtoull(current->c_str(), nullptr, 10);
+            for (const char* file : {"/memory.max", "/memory.high"}) {
+                const auto text = readFirstWord(directory + file);
+                if (!text.has_value() || text->empty() || !std::isdigit(static_cast<unsigned char>(text->front()))) continue;
+                const auto limit = std::strtoull(text->c_str(), nullptr, 10);
+                const auto room = limit > used ? limit - used : std::uint64_t{0};
+                lowest = lowest.has_value() ? std::min(*lowest, room) : room;
+            }
+        }
+        if (leaf == "/") break;
+        const auto slash = leaf.rfind('/');
+        leaf = slash == 0 ? std::string("/") : leaf.substr(0, slash);
+    }
+    return lowest;
 }
 
 CompileBudget& BackgroundCompileBudget();

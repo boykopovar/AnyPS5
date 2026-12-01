@@ -164,18 +164,16 @@ std::optional<std::uint64_t> CgroupHeadroom() {
     const auto cgroup = [] {
         std::ifstream file("/proc/self/cgroup");
         std::string line;
-        while (std::getline(file, line)) if (line.starts_with("0::")) return line.substr(3);
-        return std::string{};
+        while (std::getline(file, line)) if (line.starts_with("0::")) return std::optional<std::string>{line.substr(3)};
+        return std::optional<std::string>{};
     }();
-    if (cgroup.empty()) return std::nullopt;
-    const auto directory = "/sys/fs/cgroup" + (cgroup == "/" ? std::string{} : cgroup);
-    std::ifstream maximumFile(directory + "/memory.max");
-    std::string maximumText;
-    if (!(maximumFile >> maximumText) || maximumText == "max") return std::nullopt;
-    const auto current = ReadNumberAfter(directory + "/memory.current", "");
-    if (!current.has_value()) return std::nullopt;
-    const auto maximum = std::strtoull(maximumText.c_str(), nullptr, 10);
-    return maximum > *current ? maximum - *current : 0u;
+    if (!cgroup.has_value()) return std::nullopt;
+    return CgroupHeadroomUnder("/sys/fs/cgroup", *cgroup, [](const std::string& path) -> std::optional<std::string> {
+        std::ifstream file(path);
+        std::string text;
+        if (!(file >> text)) return std::nullopt;
+        return text;
+    });
 }
 #endif
 
