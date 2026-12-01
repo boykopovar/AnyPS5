@@ -7034,10 +7034,6 @@ int APS5_VABI _ZNK6icu_6822RuleBasedBreakIteratoreqERKNS_13BreakIteratorE_nid_po
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK6icu_6814ResourceBundle7getSizeEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN6icu_6813UnicodeString9fromUTF32EPKii_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
