@@ -557,7 +557,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         const auto vkFormat = depthCompare && !nativeDepth ? (colorFormat == VK_FORMAT_R32_SFLOAT ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_D16_UNORM) : colorFormat;
         const VkImageAspectFlags aspect = depthCompare || nativeDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
         const VkImageAspectFlags barrierAspect = nativeDepth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : aspect;
-        const std::uint32_t repackMode = descriptor.format == 146u ? 2u : (descriptor.format == 141u && colorFormat == VK_FORMAT_R32_SFLOAT ? 1u : 0u);
+        const bool depthToFloat = descriptor.format == 141u && colorFormat == VK_FORMAT_R32_SFLOAT;
         if (IsBlockCompressed(descriptor.format)) {
             Require(decodeBc1 || context.textureCompressionBC, "device does not support BC compressed textures");
         }
