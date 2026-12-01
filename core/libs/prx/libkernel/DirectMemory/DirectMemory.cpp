@@ -1809,6 +1809,11 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
     const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
     GuestAllocations::Spans spans;
     do {
+#ifdef __APPLE__
+        first = address & ~pageMask;
+        end = (address + len + pageMask) & ~pageMask;
+        GuestAllocations::GuestAllocationsGuestPages_nid_postfix(address, len, PS5_PAGE_SIZE, &first, &end);
+#endif
         pointer = reinterpret_cast<const void*>(first);
         bytes = static_cast<std::size_t>(end - first);
         spans.clear();

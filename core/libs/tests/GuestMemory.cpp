@@ -3600,6 +3600,8 @@ static void CheckMprotectRebuildsItsSpansAfterTheWait() {
     state.held.clear();
     Require(state.rounds == 1);
     Require(!threw && result == 0);
+    VirtualQueryInfo gone{};
+    Require(sceKernelVirtualQuery(first, 0, &gone, sizeof(gone)) != 0);
     Require(ProtectionAt(first + page * 2) == 1);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first + page * 2), page) == 0);
     Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
