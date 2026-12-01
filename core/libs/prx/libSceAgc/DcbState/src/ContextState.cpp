@@ -2,6 +2,7 @@
 
 #include "prx/libSceAgc/Command/include/Packet.hpp"
 #include "prx/libSceAgc/Command/include/RegisterDefaults.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include <cstdint>
 #include <cstddef>
 #include "SceTypes.hpp"
@@ -74,6 +75,7 @@ uint32_t* APS5_VABI sceAgcDcbContextStateOp_0100(CommandBuffer* buf, uint32_t op
         const auto registers = Agc::Command::GetCurrentDefaultCxRegisters();
         if (!ReserveContextPacket(buf, 5)) return nullptr;
         auto* packet = buf->cursor_up;
+        AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(packet), 5 * sizeof(*packet));
         const auto pointer = reinterpret_cast<std::uintptr_t>(registers.data());
         packet[0] = Agc::Command::Header(0x9fu, 5);
         packet[1] = static_cast<std::uint32_t>(pointer) & ~3u;
