@@ -984,6 +984,16 @@ extern "C" GuestLocale::OutputIterator LibcRepeatWideElement_nid_no_patch(GuestL
     return out;
 }
 
+extern "C" GuestLocale::OutputIterator LibcPutCharacters_nid_no_patch(GuestLocale::OutputIterator out, const char* characters, std::size_t count) {
+    for (std::size_t index = 0; index < count; ++index) PutCharacter(out, characters[index]);
+    return out;
+}
+
+extern "C" GuestLocale::OutputIterator LibcRepeatCharacter_nid_no_patch(GuestLocale::OutputIterator out, char character, std::size_t count) {
+    for (; count != 0; --count) PutCharacter(out, character);
+    return out;
+}
+
 extern "C" GuestLocale::OutputIterator LibcNumPutInteger_nid_no_patch(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const char* digits, std::size_t count) {
     return PutInteger(out, stream, fill, digits, count);
 }
@@ -1266,6 +1276,11 @@ void APS5_VABI _ZNSt6locale5facet9_RegisterEv_nid_postfix(GuestLocale::Facet* se
 
 GuestLocale::Implementation* APS5_VABI _ZNSt6locale16_GetgloballocaleEv_nid_postfix() {
     return g_globalLocale.load();
+}
+
+void APS5_VABI LocaleSetGlobal_nid_no_patch(GuestLocale::Implementation* locale) {
+    std::lock_guard<std::mutex> lock(g_localeInitMutex);
+    g_globalLocale.store(locale);
 }
 
 namespace {
