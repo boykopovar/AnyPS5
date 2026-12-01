@@ -1376,7 +1376,13 @@ private:
             counters.writeFailures.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
+        const auto ownHeader = [&] {
+            const JournalFile current(path);
+            FileHeader onDisk{};
+            return current.Open() && current.ReadValue(0, onDisk) && onDisk.magic == FileMagic && onDisk.format == FileFormat && onDisk.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && onDisk.sourceVersion == journalVersion() && onDisk.device == device.load(std::memory_order_relaxed);
+        };
         bool fresh = false;
+        bool replaced = false;
         bool overCap = false;
         {
             std::lock_guard lock(mutex);
@@ -1384,6 +1390,7 @@ private:
             if (!fresh) {
                 const auto size = std::filesystem::file_size(path, error);
                 if (error) fresh = true;
+                else if (size < validBytes || !ownHeader()) replaced = true;
                 else if (size > validBytes) {
                     const auto tail = validTail(path, validBytes, size);
                     if (tail < size) std::filesystem::resize_file(path, tail, error);
@@ -1391,7 +1398,11 @@ private:
                     else validBytes = tail;
                 }
             }
-            overCap = !fresh && validBytes + batchSize > maxBytes;
+            overCap = !fresh && !replaced && validBytes + batchSize > maxBytes;
+        }
+        if (replaced) {
+            if (!indexLocked()) throw std::runtime_error("the journal could not be read");
+            return false;
         }
         if (overCap) {
             std::uint64_t needed = batchSize;
@@ -1426,18 +1437,6 @@ private:
         };
         for (const auto& payload : missingPayloads) appendRecord(ModuleRecord, payload);
         appendRecord(pending.kind, pending.payload);
-        if (!fresh) {
-            const auto size = std::filesystem::file_size(path, error);
-            const auto ownHeader = [&] {
-                const JournalFile current(path);
-                FileHeader onDisk{};
-                return current.Open() && current.ReadValue(0, onDisk) && onDisk.magic == FileMagic && onDisk.format == FileFormat && onDisk.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && onDisk.sourceVersion == journalVersion() && onDisk.device == device.load(std::memory_order_relaxed);
-            };
-            if (!error && (size < validBytes || !ownHeader())) {
-                if (!indexLocked()) throw std::runtime_error("the journal could not be read");
-                return false;
-            }
-        }
         std::vector<std::byte> prefix;
         if (fresh) {
             const FileHeader header{FileMagic, FileFormat, ShaderRecompiler::RuntimeAbi::Version, 0u, journalVersion(), device.load(std::memory_order_relaxed)};

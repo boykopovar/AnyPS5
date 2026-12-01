@@ -3353,6 +3353,7 @@ void verifyFrontEndReuse(const std::filesystem::path& self) {
     run("--front-end-verify", corrupt, "1");
     CompiledVariant verified;
     require(ShaderDiskCache::Load(computeDiskKey(), verified) && std::ranges::equal(verified.artifact.spirv.Words(), original.artifact.spirv.Words()) && verified.finalStepInput == original.finalStepInput, "the checked mismatch did not replace the entry with the fresh final SPIR-V");
+    verified = CompiledVariant{};
     run("--front-end-unchecked", corrupt, nullptr);
     run("--front-end-reuse", original, nullptr);
     CompiledVariant loaded;
@@ -3585,6 +3586,7 @@ void verifyEntryRefresh() {
     require(DecodeEntry(slack, key, decoded) == LoadStatus::Loaded, "an entry refreshed with shorter metadata is not a plain hit");
     requireSameVariant(variant, decoded, "refresh with shorter metadata");
     require(std::ranges::equal(held.artifact.spirv.Words(), heldWords), "a refresh changed the words of an open mapping");
+    held = CompiledVariant{};
     auto garbage = slack;
     for (auto index = payloadOffset + shorterPayload; index < garbage.size(); ++index) garbage[index] = static_cast<std::byte>(index * 29u + 3u);
     require(DecodeEntry(garbage, key, decoded) == LoadStatus::Loaded, "an entry with garbage after its metadata does not load");
