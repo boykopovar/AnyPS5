@@ -37,6 +37,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "ImageTableAbi.hpp"
+#include "SpirvBackend/SpirvModule.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
 #include <limits>
@@ -14997,9 +14998,40 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
 #endif
     cleanup.journal = journalFile;
     if (longPath) Require(journalFile.native().size() > 260, "the journal fixture did not cross MAX_PATH");
-    const auto module = [](std::uint32_t salt) {
+    const auto module = [](std::uint32_t salt, spv::ExecutionModel stage = spv::ExecutionModelGLCompute) {
+        ShaderRecompiler::SpirvModule builder;
+        builder.EmitCapability(spv::CapabilityShader);
+        builder.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+        const auto entry = builder.AllocateId();
+        const auto voidType = builder.Type(spv::OpTypeVoid);
+        const auto function = builder.Type(spv::OpTypeFunction, voidType);
+        builder.AddName(entry, "journal_" + std::to_string(salt));
+        std::vector<std::uint32_t> interfaces;
+        std::uint32_t position = 0;
+        std::uint32_t coordinates = 0;
+        if (stage == spv::ExecutionModelVertex) {
+            const auto scalar = builder.Type(spv::OpTypeFloat, 32u);
+            const auto vector = builder.Type(spv::OpTypeVector, scalar, 4u);
+            const auto pointer = builder.Type(spv::OpTypePointer, spv::StorageClassOutput, vector);
+            position = builder.DefineGlobalVariable(pointer, spv::StorageClassOutput);
+            builder.AddAnnotation(spv::OpDecorate, position, spv::DecorationBuiltIn, spv::BuiltInPosition);
+            const auto zero = builder.Constant(spv::OpConstant, scalar, 0u);
+            const auto one = builder.Constant(spv::OpConstant, scalar, std::bit_cast<std::uint32_t>(1.0f));
+            coordinates = builder.Constant(spv::OpConstantComposite, vector, zero, zero, zero, one);
+            interfaces.push_back(position);
+        } else if (stage == spv::ExecutionModelFragment) {
+            builder.AddExecutionMode(entry, spv::ExecutionModeOriginUpperLeft);
+        } else {
+            builder.AddExecutionMode(entry, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+        }
+        builder.EmitEntryPoint(stage, entry, "main", interfaces);
+        builder.AddFunction(spv::OpFunction, voidType, entry, spv::FunctionControlMaskNone, function);
+        builder.AddFunction(spv::OpLabel, builder.AllocateId());
+        if (position != 0) builder.AddFunction(spv::OpStore, position, coordinates);
+        builder.AddFunction(spv::OpReturn);
+        builder.AddFunction(spv::OpFunctionEnd);
         ShaderRecompiler::RecompileResult result;
-        result.spirv = std::vector<std::uint32_t>{0x07230203u, 0x00010000u, 0u, 8u, 0u, 0x00020011u, 1u, 0x00020011u, 2u + salt};
+        result.spirv = builder.Finalize();
         result.runtimeAbiVersion = ShaderRecompiler::RuntimeAbi::Version;
         return result;
     };
@@ -15009,7 +15041,7 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         auto copy = first;
         const auto& constCopy = copy;
         Require(!constFirst.Identity().Empty() && constFirst.Identity() == constCopy.Identity() && constFirst.spirv.data() == constCopy.spirv.data(), "a copied result did not share its module and identity");
-        copy.spirv[8] = 99;
+        copy.spirv[2] ^= 1u;
         Require(!(constCopy.Identity() == constFirst.Identity()) && constCopy.spirv.data() != constFirst.spirv.data() && constFirst.Identity() == module(1).Identity(), "writing a copied module did not give it an identity of its own");
         auto specialized = module(1);
         specialized.specialization.push_back({3, 4});
@@ -15059,9 +15091,9 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
     {
         DescriptorCache cache(context);
         context.descriptorCache = &cache;
-        auto vertex = module(1);
+        auto vertex = module(1, spv::ExecutionModelVertex);
         vertex.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, std::vector<std::uint32_t>(4)));
-        auto fragment = module(2);
+        auto fragment = module(2, spv::ExecutionModelFragment);
         fragment.pushConstants.resize(8);
         fragment.bindings.push_back(makeBinding(Role::ShaderData, 0, 1, std::vector<std::uint32_t>(4)));
         fragment.bindings.back().descriptorSet = ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet;
@@ -15254,7 +15286,7 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         Require(mapped != original, "the component mapping did not enter the key");
         auto legacyState = state;
         legacyState.stages.legacyVertex = true;
-        auto legacyVertex = module(4);
+        auto legacyVertex = module(4, spv::ExecutionModelVertex);
         legacyVertex.bindings = vertex.bindings;
         const std::array<CompiledShader, 2> legacyShaders{{{Stage::Vertex, &legacyVertex, 0}, {Stage::Fragment, &fragment, PipelinePushSlotBytes}}};
         GraphicsPipelineRecipe legacyDecoded;

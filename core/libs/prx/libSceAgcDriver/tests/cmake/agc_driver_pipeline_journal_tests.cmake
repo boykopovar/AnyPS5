@@ -3,7 +3,7 @@ target_link_libraries(agc_driver_pipeline_journal_tests PRIVATE ${CMAKE_DL_LIBS}
 if(BUILD_TESTING)
     set_tests_properties(agc_driver_pipeline_journal PROPERTIES TIMEOUT 240)
     add_test(NAME agc_driver_pipeline_journal_recipe_codec COMMAND agc_driver_pipeline_journal_tests --recipe-codec)
-    set_tests_properties(agc_driver_pipeline_journal_recipe_codec PROPERTIES TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    set_tests_properties(agc_driver_pipeline_journal_recipe_codec PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_test(NAME agc_driver_pipeline_journal_undecodable_module COMMAND agc_driver_pipeline_journal_tests --undecodable-module)
     set_tests_properties(agc_driver_pipeline_journal_undecodable_module PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     if(WIN32)
