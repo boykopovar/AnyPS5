@@ -49,6 +49,7 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -121,6 +122,21 @@ std::size_t ElementCount(TElement* begin, TElement* end, TElement* capacityEnd) 
     return static_cast<std::size_t>((last - first) / sizeof(TElement));
 }
 
+void ValidateAllocation(const void* storage, std::size_t bytes) {
+    if (!storage || bytes < GuestStringStorage::LargeAllocation)
+        return;
+    void* raw = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&raw, static_cast<const void* const*>(storage) - 1, sizeof(raw)) || !raw)
+        throw std::invalid_argument(DestructorMessage);
+}
+
+template<typename TVector>
+std::size_t ValidateVector(const TVector& vector) {
+    const std::size_t count = ElementCount(vector.begin, vector.end, vector.capacityEnd);
+    ValidateAllocation(vector.begin, static_cast<std::size_t>(vector.capacityEnd - vector.begin) * sizeof(*vector.begin));
+    return count;
+}
+
 template<typename TElement>
 void ReleaseStorage(TElement* begin, TElement* capacityEnd) {
     if (begin)
@@ -131,17 +147,24 @@ void ValidateString(const WebRtcGuestString& string) {
     if (string.capacity < WebRtcGuestStringInlineCapacity || string.size > string.capacity ||
         (string.capacity > WebRtcGuestStringInlineCapacity && !string.pointer))
         throw std::invalid_argument(DestructorMessage);
+    if (string.capacity > WebRtcGuestStringInlineCapacity)
+        ValidateAllocation(string.pointer, string.capacity + 1);
+}
+
+bool CertificateWritable(WebRtcRtcCertificate* certificate) {
+    const GuestArena::HostWrite guard(certificate, sizeof(*certificate));
+    return guard.Open() && GuestWritable_nid_no_patch(certificate, sizeof(*certificate));
 }
 
 std::vector<WebRtcRtcCertificate*> ReadCertificates(const WebRtcRtcCertificateVector& certificates) {
-    const std::size_t count = ElementCount(certificates.begin, certificates.end, certificates.capacityEnd);
+    const std::size_t count = ValidateVector(certificates);
     std::vector<WebRtcRtcCertificate*> found;
     for (std::size_t index = 0; index < count; ++index) {
         WebRtcRtcCertificate* certificate = nullptr;
         if (!GuestCopyIn_nid_no_patch(&certificate, certificates.begin + index, sizeof(certificate)))
             throw std::invalid_argument(DestructorMessage);
         if (certificate && (reinterpret_cast<std::uintptr_t>(certificate) % alignof(WebRtcRtcCertificate) ||
-                            !GuestWritable_nid_no_patch(certificate, sizeof(*certificate))))
+                            !CertificateWritable(certificate)))
             throw std::invalid_argument(DestructorMessage);
         found.push_back(certificate);
     }
@@ -180,10 +203,10 @@ void APS5_VABI _ZN6webrtc23PeerConnectionInterface16RTCConfigurationD1Ev_nid_pos
         ErrnoGuard guard;
         if (!GuestCopyIn_nid_no_patch(&local, configuration, sizeof(local)))
             throw std::invalid_argument(DestructorMessage);
-        serverCount = ElementCount(local.servers.begin, local.servers.end, local.servers.capacityEnd);
+        serverCount = ValidateVector(local.servers);
         certificates = ReadCertificates(local.certificates);
         ValidateString(local.turnLoggingId);
-        ElementCount(local.vpnList.begin, local.vpnList.end, local.vpnList.capacityEnd);
+        ValidateVector(local.vpnList);
     }
     ReleaseStorage(local.vpnList.begin, local.vpnList.capacityEnd);
     if (local.turnLoggingId.capacity > WebRtcGuestStringInlineCapacity)

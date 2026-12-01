@@ -228,13 +228,13 @@ void TestConstructs(bool createDetached) {
 void TestNullQueue() {
     Storage storage;
     Fill(storage);
+    const Storage untouched = storage;
     nextQueue = nullptr;
-    Construct(Buffer(storage), &factory, false);
-    Require(At<WebRtcTaskQueueBase*>(storage, 24) == nullptr);
-    const Storage constructed = storage;
-    RequireThrows<std::invalid_argument>([&] { DestroyThroughVtable(storage); });
-    Require(std::memcmp(storage.bytes, constructed.bytes, sizeof(storage.bytes)) == 0);
-    Require(pthread_mutex_destroy_nid_postfix(&Buffer(storage)->lock) == 0);
+    const int before = creates;
+    RequireThrows<std::invalid_argument>([&] { Construct(Buffer(storage), &factory, false); });
+    Require(creates == before + 1);
+    Require(std::memcmp(storage.bytes, untouched.bytes, sizeof(storage.bytes)) == 0);
+    Require(live.empty());
 }
 
 void TestDeletingDestructorReleasesBuffers() {

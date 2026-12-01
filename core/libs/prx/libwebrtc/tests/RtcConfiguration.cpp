@@ -15,6 +15,18 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -299,6 +311,60 @@ void TestDestroyLargeVectors() {
     Require(live.empty());
 }
 
+class Pages {
+public:
+    explicit Pages(std::size_t count) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        _size = info.dwPageSize != 0 ? info.dwPageSize : 4096u;
+        _base = static_cast<unsigned char*>(VirtualAlloc(nullptr, _size * count, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        Require(_base != nullptr);
+#else
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        _size = pageSize > 0 ? static_cast<std::size_t>(pageSize) : 4096u;
+        void* mapped = mmap(nullptr, _size * count, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        _base = static_cast<unsigned char*>(mapped);
+#endif
+        _count = count;
+    }
+
+    ~Pages() {
+#ifdef _WIN32
+        VirtualFree(_base, 0, MEM_RELEASE);
+#else
+        munmap(_base, _size * _count);
+#endif
+    }
+
+    Pages(const Pages&) = delete;
+    Pages& operator=(const Pages&) = delete;
+
+    unsigned char* Page(std::size_t index) const { return _base + index * _size; }
+
+    void Protect(std::size_t index, bool readable) {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(Page(index), _size, readable ? PAGE_READONLY : PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        Require(mprotect(Page(index), _size, readable ? PROT_READ : PROT_NONE) == 0);
+#endif
+    }
+
+private:
+    unsigned char* _base = nullptr;
+    std::size_t _size = 0;
+    std::size_t _count = 0;
+};
+
+template<typename TVector, typename TElement>
+void SetLargeEmptyVector(TVector& vector, unsigned char* storage) {
+    vector.begin = reinterpret_cast<TElement*>(storage);
+    vector.end = vector.begin;
+    vector.capacityEnd = vector.begin + GuestStringStorage::LargeAllocation / sizeof(TElement) + 1;
+}
+
 void TestInvalid() {
     RequireInvalidArgument([] { _ZN6webrtc23PeerConnectionInterface16RTCConfigurationC1Ev_nid_postfix(nullptr); });
     RequireInvalidArgument([] { _ZN6webrtc23PeerConnectionInterface16RTCConfigurationD1Ev_nid_postfix(nullptr); });
@@ -349,6 +415,43 @@ void TestInvalid() {
         value.vpnList.end = nullptr;
         value.vpnList.capacityEnd = reinterpret_cast<WebRtcNetworkMask*>(std::uintptr_t{40});
     });
+
+    Pages unreadableHeader(2);
+    unreadableHeader.Protect(0, false);
+    unsigned char* const afterUnreadable = unreadableHeader.Page(1);
+    Pages nullHeader(2);
+    unsigned char* const afterNull = nullHeader.Page(1);
+    requireRejected([&](WebRtcRtcConfiguration& value) {
+        value.turnLoggingId.pointer = reinterpret_cast<char*>(afterUnreadable);
+        value.turnLoggingId.capacity = GuestStringStorage::LargeAllocation - 1;
+        value.turnLoggingId.size = 0;
+    });
+    requireRejected([&](WebRtcRtcConfiguration& value) {
+        value.turnLoggingId.pointer = reinterpret_cast<char*>(afterNull);
+        value.turnLoggingId.capacity = GuestStringStorage::LargeAllocation - 1;
+        value.turnLoggingId.size = 0;
+    });
+    requireRejected([&](WebRtcRtcConfiguration& value) {
+        SetLargeEmptyVector<WebRtcNetworkMaskVector, WebRtcNetworkMask>(value.vpnList, afterUnreadable);
+    });
+    requireRejected([&](WebRtcRtcConfiguration& value) {
+        SetLargeEmptyVector<WebRtcRtcCertificateVector, WebRtcRtcCertificate*>(value.certificates, afterNull);
+    });
+    requireRejected([&](WebRtcRtcConfiguration& value) {
+        SetLargeEmptyVector<WebRtcIceServerVector, WebRtcIceServer>(value.servers, afterUnreadable);
+    });
+
+    Pages readOnlyCertificate(1);
+    FakeIdentity readOnlyIdentity{IdentityVtable.data()};
+    WebRtcRtcCertificate readOnlyValue{};
+    readOnlyValue.refCount = 1;
+    readOnlyValue.identity = &readOnlyIdentity;
+    std::memcpy(readOnlyCertificate.Page(0), &readOnlyValue, sizeof(readOnlyValue));
+    readOnlyCertificate.Protect(0, true);
+    requireRejected([&](WebRtcRtcConfiguration& value) {
+        value.certificates.begin[0] = reinterpret_cast<WebRtcRtcCertificate*>(readOnlyCertificate.Page(0));
+    });
+
     configuration = valid;
     freed.clear();
     Destroy(storage);

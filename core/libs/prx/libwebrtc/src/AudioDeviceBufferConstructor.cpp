@@ -68,6 +68,7 @@ constexpr std::size_t DeleteSlot = 0;
 
 constexpr const char* ConstructorMessage = "AudioDeviceBuffer constructor requires a writable object";
 constexpr const char* FactoryMessage = "AudioDeviceBuffer constructor requires a TaskQueueFactory with CreateTaskQueue";
+constexpr const char* CreatedQueueMessage = "AudioDeviceBuffer constructor requires CreateTaskQueue to return a task queue";
 constexpr const char* DestructorMessage = "AudioDeviceBuffer destructor requires a writable object";
 constexpr const char* QueueMessage = "AudioDeviceBuffer destructor requires a task queue with Delete";
 
@@ -208,12 +209,15 @@ void APS5_VABI _ZN6webrtc17AudioDeviceBufferC1EPNS_16TaskQueueFactoryEb_nid_post
         pthread_mutex_destroy_nid_postfix(&staged.lock);
         throw;
     }
+    if (!staged.taskQueue) {
+        pthread_mutex_destroy_nid_postfix(&staged.lock);
+        throw std::invalid_argument(CreatedQueueMessage);
+    }
     staged.onlySilenceRecorded = true;
     staged.timestampAligner.prevTranslatedTimeUs = std::numeric_limits<std::int64_t>::min();
     if (!CopyOutConstructed(buffer, staged)) {
         pthread_mutex_destroy_nid_postfix(&staged.lock);
-        if (staged.taskQueue)
-            reinterpret_cast<DeleteFunction>(Slot(staged.taskQueue, DeleteSlot, QueueMessage))(staged.taskQueue);
+        reinterpret_cast<DeleteFunction>(Slot(staged.taskQueue, DeleteSlot, QueueMessage))(staged.taskQueue);
         throw std::invalid_argument(ConstructorMessage);
     }
 }
