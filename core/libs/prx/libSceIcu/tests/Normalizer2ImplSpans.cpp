@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -31,7 +32,9 @@ void ExpectInt(std::int64_t actual, std::int64_t expected, const char* what) {
 
 template <typename T>
 void ExpectAt(const T* actual, const T* text, std::int64_t expected, const char* what) {
-    ExpectInt(actual - text, expected, what);
+    if (actual == text + expected) return;
+    std::fprintf(stderr, "%s returned %p, expected %p\n", what, static_cast<const void*>(actual), static_cast<const void*>(text + expected));
+    std::abort();
 }
 
 template <typename Exception, typename Function>
@@ -49,6 +52,17 @@ void ExpectAnyThrow(Function function, const char* what) {
     try {
         function();
     } catch (...) {
+        return;
+    }
+    Expect(false, what);
+}
+
+template <typename Function>
+void ExpectNotImplemented(Function function, const char* name, const char* what) {
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        Expect(std::string(error.what()).rfind(name, 0) == 0, what);
         return;
     }
     Expect(false, what);
@@ -92,9 +106,20 @@ void TestFactories() {
     Expect(Instance("nfc", Fcd) == unorm2_getInstance_nid_postfix(nullptr, "nfc", Fcd, &error), "getInstance matches unorm2_getInstance");
 
     const auto getInstance = _ZN6icu_6811Normalizer211getInstanceEPKcS2_19UNormalization2ModeR10UErrorCode_nid_postfix;
+    const char* const getInstanceName = "_ZN6icu_6811Normalizer211getInstanceEPKcS2_19UNormalization2ModeR10UErrorCode_nid_postfix";
+    for (std::int32_t mode : {4, -1, INT32_MAX, INT32_MIN}) {
+        error = Success;
+        Expect(getInstance(nullptr, "nfc", mode, &error) == nullptr, "getInstance with an unknown mode");
+        ExpectInt(error, Success, "getInstance with an unknown mode status");
+        Expect(getInstance(nullptr, nullptr, mode, &error) == nullptr, "getInstance with an unknown mode and a null name");
+        ExpectInt(error, IllegalArgument, "getInstance with an unknown mode and a null name status");
+        Expect(getInstance(nullptr, "nfkc", mode, &error) == nullptr, "getInstance with an unknown mode after a failure");
+        ExpectInt(error, IllegalArgument, "getInstance with an unknown mode keeps a failure");
+        error = Success;
+        ExpectNotImplemented([&] { getInstance(nullptr, "custom", mode, &error); }, getInstanceName,
+                             "getInstance with an unknown mode and a name that needs a data file");
+    }
     error = Success;
-    Expect(getInstance(nullptr, "nfc", 4, &error) == nullptr, "getInstance with an unknown mode");
-    ExpectInt(error, Success, "getInstance with an unknown mode status");
     Expect(getInstance(nullptr, nullptr, Compose, &error) == nullptr, "getInstance with a null name");
     ExpectInt(error, IllegalArgument, "getInstance with a null name status");
     error = Success;
@@ -109,12 +134,32 @@ void TestFactories() {
     ExpectInt(error, Failure, "factories keep a failure");
 
     error = Success;
-    ExpectAnyThrow([&] { getInstance(nullptr, "custom", Compose, &error); }, "getInstance with a name that needs a data file");
-    ExpectAnyThrow([&] { getInstance("package", "nfc", Compose, &error); }, "getInstance with a package");
+    ExpectNotImplemented([&] { getInstance(nullptr, "custom", Compose, &error); }, getInstanceName, "getInstance with a name that needs a data file");
+    ExpectNotImplemented([&] { getInstance("package", "nfc", Compose, &error); }, getInstanceName, "getInstance with a package");
     ExpectThrow<std::invalid_argument>([] { _ZN6icu_6811Normalizer215getNFKDInstanceER10UErrorCode_nid_postfix(nullptr); },
                                        "getNFKDInstance with a null status");
     ExpectThrow<std::invalid_argument>([] { _ZN6icu_6818Normalizer2Factory14getFCCInstanceER10UErrorCode_nid_postfix(nullptr); },
                                        "getFCCInstance with a null status");
+
+    for (std::int32_t outside : {INT32_MAX, 0x10502, 0x40000}) {
+        error = outside;
+        Expect(getInstance(nullptr, "nfc", Compose, &error) == nullptr, "getInstance with a failure outside UErrorCode");
+        Expect(getInstance(nullptr, nullptr, Compose, &error) == nullptr, "getInstance with a null name and a failure outside UErrorCode");
+        Expect(_ZN6icu_6811Normalizer215getNFKCInstanceER10UErrorCode_nid_postfix(&error) == nullptr,
+               "getNFKCInstance with a failure outside UErrorCode");
+        Expect(_ZN6icu_6818Normalizer2Factory10getNFCImplER10UErrorCode_nid_postfix(&error) == nullptr,
+               "getNFCImpl with a failure outside UErrorCode");
+        ExpectInt(error, outside, "a failure outside UErrorCode is kept");
+    }
+    for (std::int32_t outside : {INT32_MIN, -129, -0x40000}) {
+        error = outside;
+        Expect(getInstance(nullptr, "nfkc", Decompose, &error) == nfkd, "getInstance with a warning outside UErrorCode");
+        Expect(_ZN6icu_6811Normalizer215getNFKCInstanceER10UErrorCode_nid_postfix(&error) == nfkc,
+               "getNFKCInstance with a warning outside UErrorCode");
+        ExpectInt(error, outside, "a warning outside UErrorCode is kept");
+        Expect(getInstance(nullptr, "", Compose, &error) == nullptr, "getInstance with an empty name and a warning outside UErrorCode");
+        ExpectInt(error, IllegalArgument, "a warning outside UErrorCode is replaced by an error");
+    }
 }
 
 void TestFiltered() {
@@ -150,12 +195,23 @@ void TestFiltered() {
     error = Failure;
     ExpectInt(normalized(filtered, "a", 1, &error), 0, "isNormalizedUTF8 after a failure");
     ExpectInt(error, Failure, "isNormalizedUTF8 keeps a failure");
+    error = INT32_MAX;
+    ExpectInt(normalized(filtered, "a", 1, &error), 0, "isNormalizedUTF8 after a failure outside UErrorCode");
+    ExpectInt(error, INT32_MAX, "isNormalizedUTF8 keeps a failure outside UErrorCode");
+    error = INT32_MIN;
+    ExpectInt(normalized(filtered, "A\xcc\x81", 3, &error), 0, "isNormalizedUTF8 after a warning outside UErrorCode");
+    ExpectInt(error, INT32_MIN, "isNormalizedUTF8 keeps a warning outside UErrorCode");
     error = Success;
     ExpectThrow<std::invalid_argument>([&] { normalized(filtered, nullptr, 3, &error); }, "isNormalizedUTF8 null text");
     ExpectThrow<std::invalid_argument>([&] { normalized(filtered, "a", 1, nullptr); }, "isNormalizedUTF8 null status");
     ExpectThrow<std::invalid_argument>([&] { normalized(nullptr, "a", 1, &error); }, "isNormalizedUTF8 null normalizer");
-    ExpectAnyThrow([&] { normalized(nfc, "a", 1, &error); }, "isNormalizedUTF8 on a normalizer that is not filtered");
-    ExpectAnyThrow([&] { combiningClass(nfc, 0x301); }, "getCombiningClass on a normalizer that is not filtered");
+    ExpectNotImplemented([&] { normalized(nfc, "a", 1, &error); },
+                         "_ZNK6icu_6819FilteredNormalizer216isNormalizedUTF8ENS_11StringPieceER10UErrorCode_nid_postfix",
+                         "isNormalizedUTF8 on a normalizer that is not filtered");
+    ExpectNotImplemented([&] { combiningClass(nfc, 0x301); }, "_ZNK6icu_6819FilteredNormalizer217getCombiningClassEi_nid_postfix",
+                         "getCombiningClass on a normalizer that is not filtered");
+    ExpectNotImplemented([&] { boundaryAfter(nfc, 'a'); }, "_ZNK6icu_6819FilteredNormalizer216hasBoundaryAfterEi_nid_postfix",
+                         "hasBoundaryAfter on a normalizer that is not filtered");
     ExpectThrow<std::invalid_argument>([&] { boundaryAfter(nullptr, 'a'); }, "hasBoundaryAfter null normalizer");
     unorm2_close_nid_postfix(filtered);
     uset_close_nid_postfix(set);
@@ -163,6 +219,8 @@ void TestFiltered() {
 
 void TestCompBoundaries(const Icu::Normalizer2Impl* impl) {
     const char16_t text[] = u"aéb1";
+    const char16_t mark[] = u"e\u0301";
+    const auto* unreadable = reinterpret_cast<const char16_t*>(std::uintptr_t{0x10});
     const auto next = _ZNK6icu_6815Normalizer2Impl20findNextCompBoundaryEPKDsS2_a_nid_postfix;
     const auto previous = _ZNK6icu_6815Normalizer2Impl24findPreviousCompBoundaryEPKDsS2_a_nid_postfix;
     for (std::int8_t contiguous : {std::int8_t{0}, std::int8_t{1}}) {
@@ -175,6 +233,12 @@ void TestCompBoundaries(const Icu::Normalizer2Impl* impl) {
         ExpectAt(previous(impl, text, text + 5, contiguous), text, 5, "findPreviousCompBoundary after 1");
         ExpectAt(previous(impl, text + 2, text + 3, contiguous), text, 2, "findPreviousCompBoundary at the start");
         ExpectThrow<std::invalid_argument>([&] { next(impl, text + 3, text + 1, contiguous); }, "findNextCompBoundary reversed");
+        ExpectAt(next(impl, text, nullptr, contiguous), text, 0, "findNextCompBoundary terminated at a");
+        ExpectAt(next(impl, text + 2, nullptr, contiguous), text, 3, "findNextCompBoundary terminated after U+0301");
+        ExpectAt(next(impl, text + 5, nullptr, contiguous), text, 5, "findNextCompBoundary terminated empty");
+        ExpectAt(next(impl, mark + 1, nullptr, contiguous), mark, 2, "findNextCompBoundary terminated stops at the terminator");
+        Expect(next(impl, nullptr, nullptr, contiguous) == nullptr, "findNextCompBoundary null empty");
+        ExpectThrow<std::invalid_argument>([&] { next(impl, unreadable, nullptr, contiguous); }, "findNextCompBoundary unreadable terminated text");
         ExpectThrow<std::invalid_argument>([&] { previous(impl, text + 3, text + 1, contiguous); }, "findPreviousCompBoundary reversed");
     }
 

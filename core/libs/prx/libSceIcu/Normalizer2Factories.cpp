@@ -23,6 +23,10 @@ bool BuiltIn(const std::string& name) {
     return name == "nfc" || name == "nfkc" || name == "nfkc_cf";
 }
 
+bool KnownMode(std::int32_t mode) {
+    return mode >= UNORM2_COMPOSE && mode <= UNORM2_COMPOSE_CONTIGUOUS;
+}
+
 }
 
 extern "C" {
@@ -35,9 +39,10 @@ const Icu::Normalizer2* APS5_VABI _ZN6icu_6811Normalizer211getInstanceEPKcS2_19U
         std::string text;
         const char* hostName = Icu::CopyDataName(name, text, status, caller);
         if (U_FAILURE(status)) return nullptr;
-        if (hostName && *hostName && (package || !BuiltIn(text)))
-            NotImplemented_nid_no_patch("Normalizer2::getInstance: normalization data file");
-        return Guest(icu::Normalizer2::getInstance(nullptr, hostName, static_cast<UNormalization2Mode>(mode), status));
+        if (hostName && *hostName && (package || !BuiltIn(text))) NotImplemented_nid_no_patch(caller);
+        const bool known = KnownMode(mode);
+        const auto* normalizer = icu::Normalizer2::getInstance(nullptr, hostName, known ? static_cast<UNormalization2Mode>(mode) : UNORM2_COMPOSE, status);
+        return known ? Guest(normalizer) : nullptr;
     });
 }
 

@@ -213,7 +213,8 @@ const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl20findNextCompBoundaryEPKD
                                                                                                 const char16_t* limit,
                                                                                                 std::int8_t onlyContiguous) {
     const auto& native = Native(impl, __func__);
-    const auto text = Range(position, limit, __func__);
+    if (position == limit) return position;
+    const Text<char16_t> text = limit ? Range(position, limit, __func__) : Terminated(position, __func__);
     return text.Guest((native.*Get(NextCompBoundary{}))(text.Begin(), text.End(), onlyContiguous != 0));
 }
 

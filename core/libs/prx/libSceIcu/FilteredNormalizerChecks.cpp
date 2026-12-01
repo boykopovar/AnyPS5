@@ -14,7 +14,7 @@ namespace {
 const icu::FilteredNormalizer2* Filtered(const Icu::Normalizer2* normalizer, const char* caller) {
     if (!normalizer) throw std::invalid_argument(std::string(caller) + ": null normalizer");
     const auto* filtered = dynamic_cast<const icu::FilteredNormalizer2*>(reinterpret_cast<const icu::Normalizer2*>(normalizer));
-    if (!filtered) NotImplemented_nid_no_patch("FilteredNormalizer2: normalizer that is not filtered");
+    if (!filtered) NotImplemented_nid_no_patch(caller);
     return filtered;
 }
 
