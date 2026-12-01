@@ -675,7 +675,9 @@ struct Request::State {
     }
 
     int TryRead(void* data, std::size_t size) {
-        const auto count = url.secure ? SslRead_nid_no_patch(ssl, data, size, 0) : sceNetRecv(socket, data, size, 0);
+        const auto read = ReadHookSlot().load(std::memory_order_acquire);
+        const auto count = url.secure ? SslRead_nid_no_patch(ssl, data, size, 0) :
+            read ? read(socket, data, size, 0) : sceNetRecv(socket, data, size, 0);
         if (!url.secure && count < 0 && *sceNetErrnoLoc() == 35) return WantRead;
         if (count == ConnectionReset) Raise(!url.secure ? ConnectionReset : ready ? 0 : ConnectionEnded, "sceHttp2: TLS reset after the response headers; console error mapping is unknown");
         Require((count >= 0 && count <= std::numeric_limits<int>::max()) || count == WantRead || count == WantWrite,

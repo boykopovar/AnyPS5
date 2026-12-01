@@ -8,9 +8,11 @@
 #include <unistd.h>
 #endif
 #include "SceTypes.hpp"
+#include "prx/libSceHttp2/Transport.hpp"
 #include "prx/libSceHttp2/include/Http2.hpp"
 #include "prx/libSceNet/include/Net.hpp"
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -57,6 +59,33 @@ void CloseSocket(int socket) {
     close(socket);
 }
 #endif
+
+std::atomic<int> stagedTransportFills{0};
+
+std::int64_t FillStagedTransportRead(int socket, void* data, std::size_t size, int flags) {
+    const int armed = stagedTransportFills.load(std::memory_order_relaxed);
+    if (armed <= 0) return sceNetRecv(socket, data, size, flags);
+    stagedTransportFills.store(armed - 1, std::memory_order_relaxed);
+    auto* const bytes = static_cast<std::uint8_t*>(data);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::size_t received = 0;
+    while (received < size) {
+        const auto count = sceNetRecv(socket, bytes + received, size - received, flags);
+        if (count > 0) {
+            received += static_cast<std::size_t>(count);
+            continue;
+        }
+        if (count == 0) break;
+        if (*sceNetErrnoLoc() != 35) return count;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            if (received) return static_cast<std::int64_t>(received);
+            *sceNetErrnoLoc() = 35;
+            return -1;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return static_cast<std::int64_t>(received);
+}
 
 std::string ServePlainHttpOnce(const std::string& response) {
 #ifdef _WIN32
@@ -453,9 +482,37 @@ void PartialCopyOutReturnsCopiedPrefix(int tmpl) {
     server.sendBody.set_value();
     Require(server.bodySent.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
     const auto buffer = ReadOnlyTailBuffer(16384, 32768);
+    stagedTransportFills.store(2);
+    Http2SetReadHook_nid_no_patch(FillStagedTransportRead);
     const int first = sceHttp2ReadData(request, buffer.base, buffer.size);
+    Http2SetReadHook_nid_no_patch(nullptr);
+    stagedTransportFills.store(0);
     Require(first == 16384);
     for (int index = 0; index < first; ++index) Require(buffer.base[index] == static_cast<std::uint8_t>('C'));
+    Require(sceHttp2ReadData(request, buffer.base, buffer.size) == invalidValue);
+    ReleaseGuestBuffer(buffer);
+    Require(sceHttp2DeleteRequest(request) == 0);
+}
+
+void PartialCopyOutToleratesShortReads(int tmpl) {
+    const std::string headers = "HTTP/1.1 200 OK\r\nContent-Length: 32768\r\nConnection: close\r\n\r\n";
+    const std::string body(32768, 'C');
+    auto server = ServeSynchronizedBodyOnce(headers, body);
+    const int request = sceHttp2CreateRequestWithURL(tmpl, "GET", server.url.c_str(), 0);
+    Require(request > 0);
+    Require(sceHttp2SetRecvTimeOut(request, 400000) == 0);
+    Require(sceHttp2SendRequest(request, nullptr, 0) == 0);
+    server.sendBody.set_value();
+    Require(server.bodySent.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    const auto buffer = ReadOnlyTailBuffer(16384, 32768);
+    std::size_t seen = 0;
+    while (seen < 16384) {
+        const int count = sceHttp2ReadData(request, buffer.base + seen, 16384 - seen);
+        Require(count > 0);
+        for (int index = 0; index < count; ++index) Require(buffer.base[seen + static_cast<std::size_t>(index)] == static_cast<std::uint8_t>('C'));
+        seen += static_cast<std::size_t>(count);
+    }
+    Require(sceHttp2ReadData(request, buffer.base + 16384, 16384) == invalidValue);
     Require(sceHttp2ReadData(request, buffer.base, buffer.size) == invalidValue);
     ReleaseGuestBuffer(buffer);
     Require(sceHttp2DeleteRequest(request) == 0);
@@ -472,7 +529,11 @@ void StalledReadReturnsCopiedPrefixInOneCall(int tmpl) {
     server.sendBody.set_value();
     Require(server.bodySent.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
     std::array<std::uint8_t, 32768> buffer{};
+    stagedTransportFills.store(1);
+    Http2SetReadHook_nid_no_patch(FillStagedTransportRead);
     const int first = sceHttp2ReadData(request, buffer.data(), buffer.size());
+    Http2SetReadHook_nid_no_patch(nullptr);
+    stagedTransportFills.store(0);
     Require(first == 16384);
     for (int index = 0; index < first; ++index) Require(buffer[static_cast<std::size_t>(index)] == static_cast<std::uint8_t>('C'));
     Require(sceHttp2ReadData(request, buffer.data(), buffer.size()) == receiveTimedOut);
@@ -560,6 +621,7 @@ int main() {
     ChunkedReadKeepsTimeoutAfterServerResumes(tmpl);
     StalledReadReturnsCopiedPrefixInOneCall(tmpl);
     PartialCopyOutReturnsCopiedPrefix(tmpl);
+    PartialCopyOutToleratesShortReads(tmpl);
 
     std::puts("guest_http2_guest_pointers ok");
     return 0;
