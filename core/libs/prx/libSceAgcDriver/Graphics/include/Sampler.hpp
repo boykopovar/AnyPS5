@@ -80,7 +80,7 @@ private:
         std::uint64_t lastUse;
     };
     AgcDriver::Mutex mutex;
-    std::map<std::array<std::uint32_t, 9>, Entry> entries;
+    std::map<std::array<std::uint32_t, 10>, Entry> entries;
     std::uint64_t clock = 0;
     std::size_t capacity;
     std::uint64_t hits = 0;
