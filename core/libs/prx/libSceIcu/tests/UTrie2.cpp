@@ -259,11 +259,82 @@ void TestErrorsAndNulls() {
            "openFromSerialized null data with positive length");
 }
 
+void WriteHeader(std::vector<std::uint32_t>& words, std::uint16_t valueBits, std::uint16_t indexLength,
+                 std::uint16_t shiftedDataLength, std::uint16_t dataNullOffset) {
+    std::vector<std::uint8_t> bytes(words.size() * 4, 0);
+    const std::uint32_t signature = 0x54726932u;
+    const std::uint16_t index2NullOffset = 0;
+    const std::uint16_t shiftedHighStart = 0;
+    std::memcpy(bytes.data() + 0, &signature, 4);
+    std::memcpy(bytes.data() + 4, &valueBits, 2);
+    std::memcpy(bytes.data() + 6, &indexLength, 2);
+    std::memcpy(bytes.data() + 8, &shiftedDataLength, 2);
+    std::memcpy(bytes.data() + 10, &index2NullOffset, 2);
+    std::memcpy(bytes.data() + 12, &dataNullOffset, 2);
+    std::memcpy(bytes.data() + 14, &shiftedHighStart, 2);
+    std::memcpy(words.data(), bytes.data(), bytes.size());
+}
+
+void TestMalformedSerializedBounds() {
+    for (const std::int32_t valueBits : {ValueBits16, ValueBits32}) {
+        const std::uint16_t indexLength = 16;
+        const std::uint16_t shiftedDataLength = 40; // dataLength = 160 > 0x80
+        const std::size_t dataBytes = (valueBits == ValueBits16 ? 2u : 4u) * (static_cast<std::size_t>(shiftedDataLength) << 2);
+        const std::size_t totalBytes = 16u + static_cast<std::size_t>(indexLength) * 2u + dataBytes;
+        std::vector<std::uint32_t> badNullOffset((totalBytes + 3u) / 4u, 0);
+        const std::uint16_t outOfBoundsOffset = valueBits == ValueBits16 ? static_cast<std::uint16_t>(indexLength + 160u) : 160u;
+        WriteHeader(badNullOffset, static_cast<std::uint16_t>(valueBits), indexLength, shiftedDataLength, outOfBoundsOffset);
+
+        std::int32_t status = Success;
+        Expect(utrie2_openFromSerialized_nid_postfix(valueBits, badNullOffset.data(), static_cast<std::int32_t>(totalBytes),
+                                                     nullptr, &status) == nullptr &&
+                   status == InvalidFormat,
+               "openFromSerialized rejects out-of-bounds dataNullOffset");
+
+        const std::uint16_t shortShiftedDataLength = 32; // dataLength = 128 <= UTRIE2_BAD_UTF8_DATA_OFFSET (0x80)
+        const std::size_t shortDataBytes =
+            (valueBits == ValueBits16 ? 2u : 4u) * (static_cast<std::size_t>(shortShiftedDataLength) << 2);
+        const std::size_t shortTotalBytes = 16u + static_cast<std::size_t>(indexLength) * 2u + shortDataBytes;
+        std::vector<std::uint32_t> shortData((shortTotalBytes + 3u) / 4u, 0);
+        WriteHeader(shortData, static_cast<std::uint16_t>(valueBits), indexLength, shortShiftedDataLength, 0);
+
+        status = Success;
+        Expect(utrie2_openFromSerialized_nid_postfix(valueBits, shortData.data(), static_cast<std::int32_t>(shortTotalBytes),
+                                                     nullptr, &status) == nullptr &&
+                   status == InvalidFormat,
+               "openFromSerialized rejects dataLength <= UTRIE2_BAD_UTF8_DATA_OFFSET");
+    }
+}
+
+struct ReentrantCloseContext {
+    UTrie2* trie;
+    std::int32_t calls;
+};
+
+std::int8_t APS5_VABI CloseDuringEnumRange_nid_no_patch(const void* context, std::int32_t, std::int32_t, std::uint32_t) {
+    auto* state = const_cast<ReentrantCloseContext*>(static_cast<const ReentrantCloseContext*>(context));
+    ++state->calls;
+    utrie2_close_nid_postfix(state->trie);
+    return 1;
+}
+
+void TestReentrantCloseDuringEnum() {
+    std::int32_t status = Success;
+    UTrie2* trie = utrie2_openDummy_nid_postfix(ValueBits16, 0x1111u, 0x2222u, &status);
+    Expect(trie != nullptr && status == Success, "openDummy for reentrant close");
+
+    ReentrantCloseContext ctx{trie, 0};
+    utrie2_enum_nid_postfix(trie, nullptr, CloseDuringEnumRange_nid_no_patch, &ctx);
+    Expect(ctx.calls > 0, "reentrant enum callback invoked");
+}
+
 } // namespace
 
 int main() {
     TestDummyAndRoundTrip(ValueBits16, 0x1234u, 0xBEEFu);
     TestDummyAndRoundTrip(ValueBits32, 0x12345678u, 0xDEADBEEFu);
     TestErrorsAndNulls();
+    TestMalformedSerializedBounds();
+    TestReentrantCloseDuringEnum();
     return 0;
 }
