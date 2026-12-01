@@ -2323,6 +2323,48 @@ static void CheckRejectedAddressText(const char* text) {
     Require(address[0] == 0xa5 && address[15] == 0xa5);
 }
 
+static void CheckStreamMulticast() {
+    for (const int family : {2, 28}) {
+        if (family == 28 && ipv6Unavailable) continue;
+        const std::uint32_t addressSize = family == 2 ? 16 : 28;
+        std::array<std::uint8_t, 28> multicast{};
+        multicast[0] = static_cast<std::uint8_t>(addressSize);
+        multicast[1] = static_cast<std::uint8_t>(family);
+        multicast[2] = 0x1f;
+        multicast[3] = 0x90;
+        if (family == 2) {
+            multicast[4] = 224;
+            multicast[7] = 1;
+        } else {
+            multicast[8] = 0xff;
+            multicast[9] = 0x02;
+            multicast[23] = 1;
+        }
+        const int unbound = sceNetSocket("stream-multicast", family, 1, 6);
+        Require(unbound >= 0);
+        const bool bindRefused = Failed(sceNetBind_nid_postfix(unbound, multicast.data(), addressSize), 47);
+        const bool connectRefused = Failed(sceNetConnect(unbound, multicast.data(), addressSize), 47);
+        std::array<std::uint8_t, 28> loopback{};
+        loopback[0] = static_cast<std::uint8_t>(addressSize);
+        loopback[1] = static_cast<std::uint8_t>(family);
+        if (family == 2) {
+            loopback[4] = 127;
+            loopback[7] = 1;
+        } else {
+            loopback[23] = 1;
+        }
+        const int listener = sceNetSocket("stream-multicast-listener", family, 1, 6);
+        Require(listener >= 0 && sceNetBind_nid_postfix(listener, loopback.data(), addressSize) == 0 && sceNetListen(listener, 4) == 0);
+        std::uint32_t size = loopback.size();
+        Require(sceNetGetsockname(listener, loopback.data(), &size) == 0);
+        const int client = sceNetSocket("stream-multicast-client", family, 1, 6);
+        Require(client >= 0 && sceNetConnect(client, loopback.data(), addressSize) == 0);
+        const bool connectedKeepsEisconn = Failed(sceNetConnect(client, multicast.data(), addressSize), 56);
+        for (const int descriptor : {client, listener, unbound}) Require(sceNetSocketClose(descriptor) == 0);
+        Require(bindRefused && connectRefused && connectedKeepsEisconn);
+    }
+}
+
 static void CheckLinkLocalAllNodesIpv6() {
     Require(reinterpret_cast<std::uintptr_t>(sce_net_in6addr_linklocal_allnodes) % alignof(std::uint32_t) == 0);
     std::array<std::uint8_t, 16> address{};
@@ -3363,6 +3405,7 @@ int main(int argc, char** argv) {
     CheckSocketError();
     CheckKernelStatusFlags();
     CheckIoctl();
+    CheckStreamMulticast();
 
     const int listener = sceNetSocket(nullptr, 2, 1, 6);
     Require(listener >= 0);
