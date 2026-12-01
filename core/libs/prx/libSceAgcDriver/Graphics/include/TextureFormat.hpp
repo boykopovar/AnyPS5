@@ -12,7 +12,7 @@ namespace AgcDriver::Graphics {
 
 struct Context;
 
-enum class TextureRepack : std::uint32_t { Float10_11_11, DepthToFloat, Rotate1_5_5_5 };
+enum class TextureRepack : std::uint32_t { Float10_11_11, DepthToFloat, Rotate1_5_5_5, Depth32Stride };
 
 VkFormat ResolveTextureFormat(std::uint32_t guestFormat);
 VkFormat DccClearTextureFormat(std::uint32_t guestFormat);
