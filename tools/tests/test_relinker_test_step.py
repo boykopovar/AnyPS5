@@ -1,7 +1,30 @@
+import os
+import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/build.yml"
+
+RETRIED_LOG = """1/8 Test #1: fails_then_passes .................***Failed    0.08 sec
+2/8 Test #2: segfaults_then_passes .............***Exception: SegFault  0.02 sec
+3/8 Test #3: aborts_on_linux_then_passes .......Subprocess aborted***Exception:   0.02 sec
+4/8 Test #4: aborts_on_windows_then_passes .....Exit code 0xc0000409***Exception:   0.25 sec
+5/8 Test #5: times_out_then_passes .............***Timeout   2.94 sec
+6/8 Test #6: always_fails ......................***Failed    0.01 sec
+7/8 Test #7: always_passes .....................   Passed    0.13 sec
+8/8 Test #8: aborts_twice_then_passes ..........Subprocess aborted***Exception:   0.02 sec
+    Test #1: fails_then_passes .................   Passed    0.06 sec
+    Test #2: segfaults_then_passes .............   Passed    0.10 sec
+    Test #3: aborts_on_linux_then_passes .......   Passed    0.00 sec
+    Test #4: aborts_on_windows_then_passes .....   Passed    0.02 sec
+    Test #5: times_out_then_passes .............   Passed    0.02 sec
+    Test #6: always_fails ......................***Failed    0.01 sec
+    Test #8: aborts_twice_then_passes ..........Exit code 0xc0000409***Exception:   0.25 sec
+    Test #8: aborts_twice_then_passes ..........   Passed    0.01 sec
+"""
 
 
 class RelinkerTestStepTests(unittest.TestCase):
@@ -33,6 +56,22 @@ class RelinkerTestStepTests(unittest.TestCase):
         self.assertIn("max[name] > 30", report)
         self.assertIn("title=Flaky test::", report)
         self.assertIn("' ctest.log", report)
+
+    @unittest.skipUnless(shutil.which("awk"), "needs awk")
+    def test_flaky_report_names_each_test_that_passed_on_a_retry(self):
+        reports = [line.strip() for line in WORKFLOW.read_text(encoding="utf-8").splitlines() if "title=Flaky test::" in line]
+        self.assertEqual(len(reports), 2)
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "ctest.log"
+            log.write_text(RETRIED_LOG, encoding="utf-8")
+            for report in reports:
+                self.assertTrue(report.startswith("awk '"))
+                program = report[len("awk '"):report.index("'", len("awk '"))]
+                output = subprocess.run(["awk", program, log.name], cwd=directory,
+                                        env=dict(os.environ, RUNNER_OS="Linux"), capture_output=True, text=True, check=True).stdout
+                self.assertEqual(re.findall(r"^::warning title=Flaky test::(\S+) failed and then passed on a retry on Linux;", output, re.M), [
+                    "fails_then_passes", "segfaults_then_passes", "aborts_on_linux_then_passes", "aborts_on_windows_then_passes",
+                    "times_out_then_passes", "aborts_twice_then_passes"])
 
 
 if __name__ == "__main__":
