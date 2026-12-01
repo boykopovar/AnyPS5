@@ -1422,6 +1422,40 @@ void residentRewriteTests(const Device& device) {
     std::cout << "resident rewrite: the next serve re-checks the resident key a record was rewritten to\n";
 }
 
+void replaceFailureTests(const Device& device) {
+    Fixture fixture(device);
+    const auto capacities = DescriptorHeap::DeviceCapacities(fixture.context);
+    BindlessTable small(fixture.context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), 2u, std::min(capacities.storageImages, 64u)});
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(small, fixture.resolver, fixture.memory, options);
+    const auto id = service.Register(fixture.Registration(0u, 1u));
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{id};
+    service.Serve(served, recorder);
+    const auto key = fixture.Key(0u);
+    const auto placed = service.Find(key);
+    Require(placed.has_value() && placed->fault == 0u && small.Heap().LiveSlots(DescriptorHeap::Array::SampledImages) == 1u, "the one-slot heap did not hold the record's entry");
+    fixture.resolver->reused.insert(fixture.records[0].image);
+    fixture.memory->Touch(fixture.resolver->Surface(fixture.records[0].image), TextureService::PageBytes);
+    bool threw = false;
+    try {
+        service.Revalidate(recorder);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    Require(threw, "a replacement that needs a second slot of a one-slot heap did not fail");
+    const auto counts = service.Totals();
+    const auto entry = service.Find(key);
+    const auto published = small.Find(key);
+    Require(entry.has_value() && published.has_value() && entry->slot == placed->slot && published->slot == placed->slot && counts.imageSlots == 1u, "a failed replacement did not keep the old entry, its slot and its published key together");
+    Require(service.Owner(key) != nullptr, "a failed replacement dropped the old entry's texture");
+    recorder.Sync();
+    std::cout << "replace failure: a replacement that cannot be placed keeps the old entry, slot, texture and published key\n";
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1448,6 +1482,10 @@ int main(int argc, char** argv) {
         }
         if (mode == "--resident-rewrite") {
             residentRewriteTests(*device);
+            return 0;
+        }
+        if (mode == "--replace-failure") {
+            replaceFailureTests(*device);
             return 0;
         }
         serviceTests(*device);

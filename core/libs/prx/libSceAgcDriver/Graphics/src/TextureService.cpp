@@ -554,13 +554,17 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     const auto lastUsed = found->second.lastUsed;
     const bool wasPerUse = perUseKeys.contains(key);
     const auto epoch = perUseEpoch;
-    const auto old = take(key);
+    const auto old = found->second.resolution;
+    permanentRefusals.erase(key);
     if (!refusal.empty()) {
         fresh = {};
         fresh.value.fault = refuse(key, refusal, permanent);
     }
+    const bool freshPerUse = fresh.perUse;
     place(key, std::move(fresh), recorder, lastUsed);
+    if (!freshPerUse) perUseKeys.erase(key);
     if (perUseKeys.contains(key) == wasPerUse) perUseEpoch = epoch;
+    else ++perUseEpoch;
     releaseResolution(old, recorder);
 }
 
@@ -595,7 +599,14 @@ void TextureService::commitTable(Tracked& tracked, Recorder& recorder, Lock& loc
         std::vector<BindlessPrepared> batch(std::make_move_iterator(tracked.pending.end() - static_cast<std::ptrdiff_t>(count)), std::make_move_iterator(tracked.pending.end()));
         tracked.pending.resize(tracked.pending.size() - count);
         limit -= count;
-        commitPrepared(batch, recorder, lock);
+        try {
+            commitPrepared(batch, recorder, lock);
+        } catch (...) {
+            for (auto& item : batch) {
+                if (!entries.contains(item.key)) tracked.pending.push_back(std::move(item));
+            }
+            throw;
+        }
     }
     tracked.primerNanoseconds += Elapsed(started);
     if (!tracked.pending.empty() || tracked.state != TableState::Prepared) return;
