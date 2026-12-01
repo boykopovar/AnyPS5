@@ -122,10 +122,12 @@ void BoundThenNull(AgcDriver::VulkanDevice& device, Mode mode) {
     const auto& code = Codes[marker];
     const auto bound = Run(device, code, marker, Descriptor(Input.data(), InputBytes, Format32UInt), "bound", 0xffffffffu, mode);
     const auto absent = Run(device, code, marker, GameNull, "null V#", 0xffffffffu, mode);
-    for (const auto& [descriptor, name] : {std::pair{GameNullTwin, std::string("null V# with other words")}, std::pair{FloatNull, std::string("32_FLOAT null V#")}, std::pair{ZeroNull, std::string("zero V#")}, std::pair{Descriptor(nullptr, InputBytes, Format32UInt), std::string("zero address with records")}, std::pair{Descriptor(Input.data(), 0u, Format16UInt, InputBytes), std::string("zero records with backing memory")}}) {
+    for (const auto& [descriptor, name] : {std::pair{GameNullTwin, std::string("null V# with other words")}, std::pair{FloatNull, std::string("32_FLOAT null V#")}, std::pair{ZeroNull, std::string("zero V#")}, std::pair{Descriptor(Input.data(), 0u, Format16UInt, InputBytes), std::string("zero records with backing memory")}}) {
         const auto other = Run(device, code, marker, descriptor, name, 0xffffffffu, mode);
-        Require(other.pipeline == absent.pipeline && other.spirv == absent.spirv, name + " did not specialize as the first null V#");
+        Require(other.pipeline != absent.pipeline && other.spirv != absent.spirv, name + " specialized as the first null V#, whose fields differ");
     }
+    const auto boundFields = Run(device, code, marker, Descriptor(nullptr, InputBytes, Format32UInt), "zero address with records", 0xffffffffu, mode);
+    Require(boundFields.pipeline == bound.pipeline && boundFields.spirv == bound.spirv, "a null V# with the bound V#'s fields did not specialize as the bound V#");
     const auto again = Run(device, code, marker, Descriptor(Input.data(), InputBytes, Format32UInt), "bound again", 0xffffffffu, mode);
     Require(again.pipeline == bound.pipeline, "the bound slot changed modules after a null V#");
     const auto reformatted = Run(device, code, marker, Descriptor(Input.data(), 1u, Format16UInt, InputBytes), "bound 16_UINT structured stride 128", 0xffffu, mode);
@@ -142,7 +144,7 @@ void NullThenBound(AgcDriver::VulkanDevice& device, Mode mode) {
     const auto repeated = Run(device, code, marker, GameNull, "same null V# after the slot was bound", 0xffffffffu, mode);
     Require(repeated.pipeline == first.pipeline && repeated.spirv == first.spirv, "a null V# changed modules after a dispatch bound the slot");
     const auto zero = Run(device, code, marker, ZeroNull, "zero V# after the slot was bound", 0xffffffffu, mode);
-    Require(zero.pipeline == first.pipeline && zero.spirv == first.spirv, "a zero V# did not specialize as the first null V#");
+    Require(zero.pipeline != first.pipeline && zero.spirv != first.spirv, "a zero V# specialized as the first null V#, whose fields differ");
 }
 
 void NullFormattedVector(AgcDriver::VulkanDevice& device, Mode mode) {
@@ -162,7 +164,9 @@ void NullFormattedVector(AgcDriver::VulkanDevice& device, Mode mode) {
     expect(GameNullTwin, "32_UINT null V# with DST_SEL Y,0,0,1", {0u, 0u, 0u, 0u});
     expect(FloatNull, "32_FLOAT null V# with DST_SEL X,0,0,1", {0u, 0u, 0u, 0u});
     expect(ZeroNull, "zero V#", {0u, 0u, 0u, 0u});
-    for (const auto& outcome : outcomes) Require(outcome.pipeline == outcomes.front().pipeline && outcome.spirv == outcomes.front().spirv, "null V#s with other DST_SELs or formats made different xyzw modules");
+    expect(GameNull, "8_UINT null V# with DST_SEL X,0,0,1 again", {0u, 0u, 0u, 0u});
+    Require(outcomes.back().pipeline == outcomes.front().pipeline && outcomes.back().spirv == outcomes.front().spirv, "the same null V# made two xyzw modules");
+    for (std::size_t index = 1; index + 1u < outcomes.size(); ++index) Require(outcomes[index].pipeline != outcomes.front().pipeline, "a null V# with other DST_SELs or another format shared the first null V#'s xyzw module");
 }
 
 void NullAtomic(AgcDriver::VulkanDevice& device, Mode mode) {
