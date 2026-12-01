@@ -5,14 +5,41 @@
 #include <cerrno>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 
 namespace XmlDom {
 
 namespace {
 
 constexpr std::size_t BlockSize = 72;
+
+std::mutex g_liveBlocksMutex;
+std::unordered_set<void*> g_liveBlocks;
+
+void RegisterLiveBlock(void* block) {
+    std::lock_guard<std::mutex> lock(g_liveBlocksMutex);
+    g_liveBlocks.insert(block);
+}
+
+void UnregisterLiveBlock(void* block) noexcept {
+    std::lock_guard<std::mutex> lock(g_liveBlocksMutex);
+    g_liveBlocks.erase(block);
+}
+
+bool IsLiveBlock(void* block) {
+    if (block == nullptr) return false;
+    std::lock_guard<std::mutex> lock(g_liveBlocksMutex);
+    return g_liveBlocks.contains(block);
+}
+
+void ReleaseBlock(void* block, NodeListState* state) {
+    UnregisterLiveBlock(block);
+    std::unique_ptr<NodeListState> ownedState(state);
+    state->allocator->vtable->deallocate(state->allocator, block, state->userData);
+}
 
 template <typename T>
 bool CopyInGuest(T& destination, const T* source, std::size_t bytes = sizeof(T)) {
@@ -102,6 +129,27 @@ struct BlockGuard {
     }
 };
 
+struct LiveBlockGuard {
+    void* block = nullptr;
+
+    explicit LiveBlockGuard(void* block) : block(block) {
+        RegisterLiveBlock(block);
+    }
+
+    ~LiveBlockGuard() {
+        if (block != nullptr) {
+            UnregisterLiveBlock(block);
+        }
+    }
+
+    LiveBlockGuard(const LiveBlockGuard&) = delete;
+    LiveBlockGuard& operator=(const LiveBlockGuard&) = delete;
+
+    void release() noexcept {
+        block = nullptr;
+    }
+};
+
 void Attach(XmlHandle* self, XmlMemAllocator* allocator, void* userData, const std::vector<XmlNodeId>* initialItems, const char* function) {
     if (!IsGuestWritable(self, sizeof(XmlHandle))) {
         throw std::logic_error(std::string(function) + ": writing to an unwritable object");
@@ -113,6 +161,7 @@ void Attach(XmlHandle* self, XmlMemAllocator* allocator, void* userData, const s
     void* block = allocator->vtable->allocate(allocator, BlockSize, userData);
     if (block == nullptr) throw std::logic_error("sce::Xml::Dom::NodeList: an allocation failure while initializing a node list was not measured");
     BlockGuard blockGuard(allocator, userData, block);
+    LiveBlockGuard liveGuard(block);
     NodeListState* rawState = state.get();
     if (!CopyOutGuest(static_cast<NodeListState**>(block), rawState)) {
         throw std::logic_error(std::string(function) + ": writing to an unwritable node list block");
@@ -121,6 +170,7 @@ void Attach(XmlHandle* self, XmlMemAllocator* allocator, void* userData, const s
     if (!CopyOutGuest(self, updated)) {
         throw std::logic_error(std::string(function) + ": writing to an unwritable object");
     }
+    liveGuard.release();
     blockGuard.release();
     state.release();
 }
@@ -131,8 +181,7 @@ bool DestroyNodeList(XmlHandle* self, const char* function) {
     if (localSelf.impl == nullptr) return false;
     NodeListState* state = StateOf(localSelf, function);
     WriteGuestHandle(self, XmlHandle{nullptr}, function);
-    state->allocator->vtable->deallocate(state->allocator, localSelf.impl, state->userData);
-    delete state;
+    ReleaseBlock(localSelf.impl, state);
     return true;
 }
 
@@ -169,18 +218,27 @@ void NodeListCopy(XmlHandle* self, const XmlHandle* other) {
     RequireHandle(self, fn);
     RequireHandle(other, fn);
     const XmlHandle localOther = ReadGuestHandle(other, fn);
-    if (localOther.impl == nullptr) {
-        WriteGuestHandle(self, XmlHandle{nullptr}, fn);
-        return;
-    }
-    const NodeListState* source = StateOf(localOther, fn);
     if (self == other) {
+        if (localOther.impl != nullptr) StateOf(localOther, fn);
         if (!IsGuestWritable(self, sizeof(XmlHandle))) {
             throw std::logic_error(std::string(fn) + ": writing to an unwritable object");
         }
         return;
     }
+    const XmlHandle localSelf = ReadGuestHandle(self, fn);
+    NodeListState* oldState = IsLiveBlock(localSelf.impl) ? StateOf(localSelf, fn) : nullptr;
+    if (localOther.impl == nullptr) {
+        WriteGuestHandle(self, XmlHandle{nullptr}, fn);
+        if (oldState != nullptr) {
+            ReleaseBlock(localSelf.impl, oldState);
+        }
+        return;
+    }
+    const NodeListState* source = StateOf(localOther, fn);
     Attach(self, source->allocator, source->userData, &source->items, fn);
+    if (oldState != nullptr && localSelf.impl != localOther.impl) {
+        ReleaseBlock(localSelf.impl, oldState);
+    }
 }
 
 bool NodeListIsAvailable(const XmlHandle* self) {

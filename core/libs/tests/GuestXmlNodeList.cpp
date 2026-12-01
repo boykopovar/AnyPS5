@@ -528,9 +528,16 @@ void TestGuestHandleSafety() {
     Require(liveWithGuestList == baselineLive + 1, "one new live block allocated");
     readOnlyPage.ProtectReadOnly();
 
+    const XmlHandle emptyHandle{nullptr};
     ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeListC1ERKS2_(guestList, guestList); }, "self-copy on read-only live self throws");
     Require(CountLiveBlocks(f.allocator) == liveWithGuestList, "self-copy on read-only live self leaks zero blocks");
     Require(guestList->impl == liveImpl, "self-copy on read-only live self leaves impl intact");
+    ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeListC1ERKS2_(guestList, &writableList); }, "copy live source to read-only live self throws");
+    Require(CountLiveBlocks(f.allocator) == liveWithGuestList, "copy live source to read-only live self leaks zero blocks");
+    Require(guestList->impl == liveImpl, "copy live source to read-only live self leaves impl intact");
+    ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeListC1ERKS2_(guestList, &emptyHandle); }, "copy empty source to read-only live self throws");
+    Require(CountLiveBlocks(f.allocator) == liveWithGuestList, "copy empty source to read-only live self leaks zero blocks");
+    Require(guestList->impl == liveImpl, "copy empty source to read-only live self leaves impl intact");
     ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeList9terminateEv(guestList); }, "terminate on read-only self throws");
     Require(CountLiveBlocks(f.allocator) == liveWithGuestList, "terminate on read-only self does not free live state");
     Require(guestList->impl == liveImpl, "terminate on read-only self leaves impl intact");
@@ -553,6 +560,52 @@ void TestGuestHandleSafety() {
     _ZN3sce3Xml3Dom8NodeListD1Ev(&writableList);
 }
 
+void TestCopyIntoLiveDestination() {
+    Fixture f;
+    const XmlNodeId destNodeA{reinterpret_cast<void*>(0x1010), reinterpret_cast<void*>(0x2020), 1};
+    const XmlNodeId destNodeB{reinterpret_cast<void*>(0x3030), reinterpret_cast<void*>(0x4040), 2};
+    const XmlNodeId srcNode{reinterpret_cast<void*>(0x5050), reinterpret_cast<void*>(0x6060), 3};
+
+    XmlHandle dest{nullptr};
+    XmlHandle src{nullptr};
+    Require(Start(&dest, &f.initializer) == 0, "dest list starts");
+    Require(_ZN3sce3Xml3Dom8NodeList10insertLastENS1_6NodeIdE(&dest, destNodeA) == 0, "insert first item into dest");
+    Require(_ZN3sce3Xml3Dom8NodeList10insertLastENS1_6NodeIdE(&dest, destNodeB) == 0, "insert second item into dest");
+    Require(Start(&src, &f.initializer) == 0, "src list starts");
+    Require(_ZN3sce3Xml3Dom8NodeList10insertLastENS1_6NodeIdE(&src, srcNode) == 0, "insert item into src");
+
+    void* const originalDestImpl = dest.impl;
+    const std::size_t liveWithBoth = CountLiveBlocks(f.allocator);
+
+    f.allocator.failAt = f.allocator.calls;
+    ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeListC1ERKS2_(&dest, &src); }, "copy into live destination fails transactionally on allocation failure");
+    f.allocator.failAt = SIZE_MAX;
+    Require(dest.impl == originalDestImpl, "failed copy preserves original destination impl");
+    Require(CountLiveBlocks(f.allocator) == liveWithBoth, "failed copy preserves live block count");
+    Require(_ZNK3sce3Xml3Dom8NodeList9getLengthEv(&dest) == 2, "failed copy preserves original destination length");
+    Require(Same(_ZNK3sce3Xml3Dom8NodeList4itemEj(&dest, 0), destNodeA), "failed copy preserves first destination item");
+    Require(Same(_ZNK3sce3Xml3Dom8NodeList4itemEj(&dest, 1), destNodeB), "failed copy preserves second destination item");
+
+    _ZN3sce3Xml3Dom8NodeListC1ERKS2_(&dest, &src);
+    Require(dest.impl != nullptr && dest.impl != originalDestImpl, "copy into live destination installs a new block");
+    Require(dest.impl != src.impl, "copy into live destination does not alias source block");
+    Require(CountLiveBlocks(f.allocator) == liveWithBoth, "copy into live destination frees the previous block");
+    Require(_ZNK3sce3Xml3Dom8NodeList9getLengthEv(&dest) == 1, "copy into live destination replaces length");
+    Require(Same(_ZNK3sce3Xml3Dom8NodeList4itemEj(&dest, 0), srcNode), "copy into live destination copies source item");
+    Require(_ZN3sce3Xml3Dom8NodeList5clearEv(&dest) == 0, "clearing replaced destination succeeds");
+    Require(_ZNK3sce3Xml3Dom8NodeList9getLengthEv(&src) == 1, "clearing replaced destination leaves source intact");
+    Require(Same(_ZNK3sce3Xml3Dom8NodeList4itemEj(&src, 0), srcNode), "source item remains intact");
+
+    const XmlHandle empty{nullptr};
+    _ZN3sce3Xml3Dom8NodeListC1ERKS2_(&dest, &empty);
+    Require(dest.impl == nullptr, "copying empty list into live destination clears impl");
+    Require(!_ZNK3sce3Xml3Dom8NodeList11isAvailableEv(&dest), "copied-empty destination is no longer available");
+    Require(CountLiveBlocks(f.allocator) == liveWithBoth - 1, "copying empty list into live destination frees its previous block");
+
+    _ZN3sce3Xml3Dom8NodeListD1Ev(&src);
+    Require(CountLiveBlocks(f.allocator) == liveWithBoth - 2, "destroying source frees remaining block");
+}
+
 }
 
 int main() {
@@ -562,5 +615,6 @@ int main() {
     TestFindByName();
     TestRemoveFirstDuplicate();
     TestGuestHandleSafety();
+    TestCopyIntoLiveDestination();
     return 0;
 }
