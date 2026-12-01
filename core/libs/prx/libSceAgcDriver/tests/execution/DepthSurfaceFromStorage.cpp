@@ -2476,7 +2476,7 @@ void FailedFlushReselectedCase(AgcDriver::VulkanDevice& device, std::uint8_t* pl
         flushRaceRole = 3;
         {
             std::unique_lock lock(flushRaceMutex);
-            checkerStarted = flushRaceChanged.wait_for(lock, std::chrono::seconds(30), [] { return checkerGo; });
+            checkerStarted = flushRaceChanged.wait_for(lock, std::chrono::seconds(15), [] { return checkerGo; });
         }
         if (!checkerStarted) return;
         try {

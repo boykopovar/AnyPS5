@@ -253,6 +253,7 @@ bool Exercise(const Fixture& fixture, const ViewKind& kind) {
                 if (threw) RetryAfterFailure(kind, *texture, base, at);
                 else Fail(at + ": the request did not report the failure");
             }
+            if (!failed && threw) Fail(at + ": the request threw with no allocation failure taken");
         }
         Balanced(fixture, before, at);
         if (!failed) break;
