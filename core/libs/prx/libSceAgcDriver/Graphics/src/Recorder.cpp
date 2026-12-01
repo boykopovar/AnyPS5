@@ -5630,7 +5630,7 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
     batch->nextFinishing = finishing;
     finishing = batch.get();
     if (result != VK_SUCCESS) {
-        skipCompletions(*batch);
+        skipCompletions(*batch, !batch->completions.empty());
         Check(result, fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder");
     }
     if (!deviceLost) readSamples(*batch);
@@ -5658,13 +5658,17 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
     const bool profile = DrawProfiled();
     const auto completionStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::size_t ran = 0;
+    bool stopped = batch->completions.empty() && deviceLost;
     {
         struct InCompletion {
             InCompletion() { HostThreadSlot<int, CompletionDepthSlot>::Set(completionDepth() + 1); }
             ~InCompletion() { HostThreadSlot<int, CompletionDepthSlot>::Set(completionDepth() - 1); }
         } inCompletion;
         for (auto& action : batch->completions) {
-            if (deviceLost) break;
+            if (deviceLost) {
+                stopped = true;
+                break;
+            }
             ++ran;
             try {
                 try {
@@ -5687,7 +5691,7 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
             }
         }
     }
-    if (ran != batch->completions.size()) skipCompletions(*batch);
+    if (stopped) skipCompletions(*batch, ran != batch->completions.size());
     if (!batch->completions.empty()) KernelWakeSleepers_nid_no_patch();
     if (profile) holdCounters.completions += batch->completions.size();
     const auto keptStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -5717,6 +5721,7 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
         holdCounters.keptReleaseMs += std::chrono::duration<double, std::milli>(now - keptStart).count();
         holdCounters.completionMs += std::chrono::duration<double, std::milli>(now - completionStart).count();
     }
+    if (stopped && wait) Check(VK_ERROR_DEVICE_LOST, "recorder batch finished after a device loss");
 }
 
 void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
@@ -5754,8 +5759,8 @@ void Recorder::runDiscards(Batch& batch) noexcept {
     batch.discards.clear();
 }
 
-void Recorder::skipCompletions(Batch& batch) noexcept {
-    if (!batch.completions.empty()) skippedCompletions.fetch_add(1, std::memory_order_acq_rel);
+void Recorder::skipCompletions(Batch& batch, bool skipped) noexcept {
+    if (skipped) skippedCompletions.fetch_add(1, std::memory_order_acq_rel);
     runDiscards(batch);
 }
 
