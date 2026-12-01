@@ -369,6 +369,10 @@ bool HandleClzero(EXCEPTION_POINTERS* info) {
     auto* context = info->ContextRecord;
     std::uint8_t bytes[clzero::kMaxInstructionSize];
     const auto copied = ReadCode(context->Rip, bytes, sizeof(bytes));
+    if (clzero::Emulate(bytes, copied, *context)) return true;
+    const auto line = clzero::Line(bytes, copied, *context);
+    if (line == 0 || clzero::LineWritable(line)) return false;
+    if (!GuestArena::GuestArenaHandleWrite_nid_postfix(line)) return false;
     return clzero::Emulate(bytes, copied, *context);
 }
 

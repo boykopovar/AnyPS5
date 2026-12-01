@@ -28,11 +28,17 @@ inline bool LineWritable(std::uintptr_t line) {
     return protection == PAGE_READWRITE || protection == PAGE_EXECUTE_READWRITE || protection == PAGE_WRITECOPY || protection == PAGE_EXECUTE_WRITECOPY;
 }
 
+inline std::uintptr_t Line(const std::uint8_t* bytes, std::size_t available, const CONTEXT& context) {
+    const std::size_t length = Decode(bytes, available);
+    if (length == 0) return 0;
+    const auto address = length == kMaxInstructionSize ? static_cast<std::uintptr_t>(static_cast<std::uint32_t>(context.Rax)) : static_cast<std::uintptr_t>(context.Rax);
+    return address & ~kLineMask;
+}
+
 inline bool Emulate(const std::uint8_t* bytes, std::size_t available, CONTEXT& context) {
     const std::size_t length = Decode(bytes, available);
     if (length == 0) return false;
-    const auto address = length == kMaxInstructionSize ? static_cast<std::uintptr_t>(static_cast<std::uint32_t>(context.Rax)) : static_cast<std::uintptr_t>(context.Rax);
-    const auto line = address & ~kLineMask;
+    const auto line = Line(bytes, available, context);
     if (!LineWritable(line)) return false;
     std::memset(reinterpret_cast<void*>(line), 0, kLineMask + 1);
     context.Rip += length;
