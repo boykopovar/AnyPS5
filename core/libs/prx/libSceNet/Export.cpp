@@ -1823,6 +1823,23 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
     return fail(native_error());
 }
 
+static bool datagram_queue_empty(const Sock& socket) {
+    if (socket.type != NET_SOCK_DGRAM) return false;
+#ifdef _WIN32
+    WSAPOLLFD state{};
+    state.fd = socket.native->value;
+    state.events = POLLRDNORM;
+    return WSAPoll(&state, 1, 0) == 0;
+#elif defined(__linux__)
+    pollfd state{};
+    state.fd = socket.native->value;
+    state.events = POLLIN;
+    return ::poll(&state, 1, 0) == 0;
+#else
+    return false;
+#endif
+}
+
 static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
     if (!message_flags_supported(flags, NET_MSG_PEEK | NET_MSG_DONTWAIT)) return fail(NET_EOPNOTSUPP);
     if (!buf && len) return fail(NET_EINVAL);
@@ -1839,6 +1856,7 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
 #endif
     const GuestArena::HostWrite destination(len == 0 ? nullptr : buf, len);
     if (!destination.Open()) return fail(NET_EFAULT);
+    if (len == 0 && datagram_queue_empty(socket)) return 0;
     const int native_flags = native_message_flags(flags);
     const int result = native_transfer(*socket.native, flags, false, [&](int) {
         return ::recv(socket.native->value, static_cast<char*>(buf), static_cast<int>(len), native_flags);
@@ -1889,6 +1907,11 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
     if (!addressOutput.Open()) return fail(NET_EFAULT);
     const GuestArena::HostWrite destination(len == 0 ? nullptr : buf, len);
     if (!destination.Open()) return fail(NET_EFAULT);
+    if (len == 0 && datagram_queue_empty(socket)) {
+        constexpr std::uint32_t empty = 0;
+        if (from && !GuestCopyOut_nid_no_patch(fromlen, &empty, sizeof(empty))) return fail(NET_EFAULT);
+        return 0;
+    }
     sockaddr_storage peer{};
     NativeLength peer_length = sizeof(peer);
     const int native_flags = native_message_flags(flags);
@@ -2089,6 +2112,13 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         buffer.resize(static_cast<std::size_t>(total) + (datagram ? 1u : 0u));
     } catch (const std::bad_alloc&) {
         return fail(55);
+    }
+    if (total == 0 && datagram_queue_empty(socket)) {
+        header.flags = 0;
+        if (header.name) header.name_length = 0;
+        header.control_length = 0;
+        *msg = header;
+        return 0;
     }
     sockaddr_storage peer{};
     NativeLength peer_length = sizeof(peer);
