@@ -74,7 +74,7 @@ bool keepsDrawPipeline(std::span<const std::uint32_t> packet, std::uint32_t head
     if (header == FlipPacketHeader || header == RenderingWaitPacketHeader) return false;
     if (Pm4::DrawOpcode(opcode)) return true;
     switch (opcode) {
-        case 0x11: case 0x12: case 0x13: case 0x20: case 0x26: case 0x2a: case 0x2f: case 0x3f: case 0x42: case 0x58: case 0x59: case 0x69: case 0x76: case 0x79: case 0x7a: case 0x81: return true;
+        case 0x11: case 0x12: case 0x13: case 0x20: case 0x26: case 0x2a: case 0x2f: case 0x3f: case 0x42: case 0x58: case 0x59: case 0x69: case 0x76: case 0x79: case 0x7a: case 0x81: case 0x8e: return true;
         case 0x46: return packet.size() >= 2 && (packet[1] & 0x3fu) != 0x39u;
         case 0x15: return orderedFills();
         case 0x40:
@@ -271,6 +271,10 @@ void Driver::execute(Submission& submission) {
         }
     }
     PacketHistory recent{submission.commands};
+    struct WorkerPosition {
+        std::uint32_t queue;
+        ~WorkerPosition() { NoteWorkerIdle(queue); }
+    } workerPosition{submission.queue};
 
     static const bool profilePackets = std::getenv("APS5_PROFILE_DRAW") != nullptr;
 
@@ -447,6 +451,7 @@ void Driver::execute(Submission& submission) {
         } progress{*this, !waitPacket};
         if (!waitPacket) ++packetsInFlight;
         recent.Record(cursor);
+        NoteWorkerPacket(submission.queue, submission.serial, cursor);
         if (header == RenderingWaitPacketHeader) {
             timed(&WorkerProfile::waitMs, [&] { submission.renderingWaits.at(cursor)->Wait(); });
         } else if (submission.flips.contains(cursor)) {
