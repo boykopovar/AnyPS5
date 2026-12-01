@@ -82,6 +82,7 @@ constexpr std::size_t StringCapacityMask = 15;
 constexpr std::int64_t MinusInfinity = INT64_MIN;
 constexpr int LineRefSinkSlot = 8;
 constexpr int StringSeveritySinkSlot = 3;
+constexpr int StringViewSinkSlot = 7;
 
 char* Data(WebRtcGuestString& string) {
     return string.capacity > WebRtcGuestStringInlineCapacity ? string.pointer : string.buffer;
@@ -442,6 +443,12 @@ void APS5_VABI _ZN3rtc7LogSink12OnLogMessageERKNS_10LogLineRefE_nid_postfix(WebR
         throw;
     }
     ReleaseString(text);
+}
+
+void APS5_VABI _ZN3rtc7LogSink12OnLogMessageENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEENS_15LoggingSeverityE_nid_postfix(WebRtcLogSink* sink, WebRtcStringView message, std::int32_t) {
+    if (!sink || !sink->vtable || !static_cast<void* const*>(sink->vtable)[StringViewSinkSlot])
+        throw std::invalid_argument("LogSink::OnLogMessage requires a sink with a string_view overload");
+    SinkSlot<void (APS5_VABI*)(WebRtcLogSink*, WebRtcStringView)>(sink, StringViewSinkSlot)(sink, message);
 }
 
 void APS5_VABI _ZN3rtc19webrtc_logging_impl3LogEPKNS0_10LogArgTypeEz_nid_postfix(const WebRtcLogArgType* format, ...) {
