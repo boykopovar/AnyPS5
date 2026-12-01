@@ -175,10 +175,6 @@ void APS5_VABI ures_getAllItemsWithFallback_nid_postfix(const UResourceBundle* b
     Icu::ResourceGetAllItemsWithFallback(bundle, path, sink, status);
 }
 
-std::int32_t APS5_VABI ures_swap_nid_postfix(const void* ds, const void* inData, std::int32_t length, void* outData, std::int32_t* status) {
-    return Icu::ResourceSwap(ds, inData, length, outData, status);
-}
-
 void APS5_VABI ures_initStackObject_nid_postfix(UResourceBundle* resB) {
     std::memset(resB, 0, Icu68ResourceBundleSize);
 }

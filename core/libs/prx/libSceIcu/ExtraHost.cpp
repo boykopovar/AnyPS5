@@ -17,6 +17,7 @@
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 
 namespace {
@@ -284,10 +285,12 @@ void NumberingSystemClose(void* unumsys) {
 }
 
 const char* NumberingSystemGetName(const void* unumsys) {
+    if (!unumsys) return nullptr;
     return unumsys_getName(static_cast<const UNumberingSystem*>(unumsys));
 }
 
 std::int8_t NumberingSystemIsAlgorithmic(const void* unumsys) {
+    if (!unumsys) return 0;
     return unumsys_isAlgorithmic(static_cast<const UNumberingSystem*>(unumsys));
 }
 
@@ -358,16 +361,32 @@ const char16_t* FormattedValueGetString(const void* ufmtval, std::int32_t* pLeng
     const auto* str = ufmtval_getString(static_cast<const UFormattedValue*>(ufmtval), pLength ? &len : nullptr, &local);
     WriteStatus(ec, incoming, local, __func__);
     if (pLength && local <= 0) {
-        GuestCopyOut_nid_no_patch(pLength, &len, sizeof(len));
+        const int savedErrno = errno;
+        const bool ok = GuestCopyOut_nid_no_patch(pLength, &len, sizeof(len));
+        errno = savedErrno;
+        if (!ok) throw std::invalid_argument("ufmtval_getString: unwritable pLength");
     }
     return str;
+}
+
+void FormattedValueReleasePosition(void* ucfpos) {
+    if (!ucfpos) return;
+    std::lock_guard<std::mutex> lock(RegistryMutex());
+    auto it = PosMap().find(ucfpos);
+    if (it != PosMap().end()) {
+        if (it->second.handle) ucfpos_close(it->second.handle);
+        PosMap().erase(it);
+    }
 }
 
 std::int8_t FormattedValueNextPosition(const void* ufmtval, void* ucfpos, std::int32_t* ec) {
     const auto incoming = ReadStatus(ec, __func__);
     if (incoming > 0) return 0;
     GuestPosition gp{};
-    if (!GuestCopyIn_nid_no_patch(&gp, ucfpos, sizeof(gp))) {
+    const int savedErrno = errno;
+    const bool readOk = GuestCopyIn_nid_no_patch(&gp, ucfpos, sizeof(gp));
+    errno = savedErrno;
+    if (!readOk) {
         throw std::invalid_argument("ufmtval_nextPosition: unreadable UConstrainedFieldPosition");
     }
     if (gp.magic != 0x55434600) {
@@ -375,46 +394,51 @@ std::int8_t FormattedValueNextPosition(const void* ufmtval, void* ucfpos, std::i
         return 0;
     }
 
-    UConstrainedFieldPosition* hostPos = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(RegistryMutex());
-        auto& entry = PosMap()[ucfpos];
-        if (!entry.handle || entry.lastValue != ufmtval || (gp.start == 0 && gp.limit == 0 && gp.field == 0)) {
-            if (entry.handle) {
-                ucfpos_close(entry.handle);
-                entry.handle = nullptr;
-            }
-            UErrorCode openErr = U_ZERO_ERROR;
-            entry.handle = ucfpos_open(&openErr);
-            if (!entry.handle || U_FAILURE(openErr)) {
-                WriteStatus(ec, incoming, static_cast<std::int32_t>(openErr), __func__);
-                return 0;
-            }
-            if (gp.constraint == 1) {
-                ucfpos_constrainCategory(entry.handle, gp.category, &openErr);
-            } else if (gp.constraint == 2) {
-                ucfpos_constrainField(entry.handle, gp.category, gp.field, &openErr);
-            }
-            entry.lastValue = ufmtval;
+    std::lock_guard<std::mutex> lock(RegistryMutex());
+    auto& map = PosMap();
+    auto& entry = map[ucfpos];
+    if (!entry.handle || entry.lastValue != ufmtval) {
+        if (entry.handle) {
+            ucfpos_close(entry.handle);
+            entry.handle = nullptr;
         }
-        hostPos = entry.handle;
+        UErrorCode openErr = U_ZERO_ERROR;
+        entry.handle = ucfpos_open(&openErr);
+        if (!entry.handle || U_FAILURE(openErr)) {
+            map.erase(ucfpos);
+            WriteStatus(ec, incoming, static_cast<std::int32_t>(openErr), __func__);
+            return 0;
+        }
+        if (gp.constraint == 1) {
+            ucfpos_constrainCategory(entry.handle, gp.category, &openErr);
+        } else if (gp.constraint == 2) {
+            ucfpos_constrainField(entry.handle, gp.category, gp.field, &openErr);
+        }
+        if (U_FAILURE(openErr)) {
+            ucfpos_close(entry.handle);
+            map.erase(ucfpos);
+            WriteStatus(ec, incoming, static_cast<std::int32_t>(openErr), __func__);
+            return 0;
+        }
+        entry.lastValue = ufmtval;
     }
 
     auto local = static_cast<UErrorCode>(incoming);
-    const std::int8_t hasNext = ufmtval_nextPosition(static_cast<const UFormattedValue*>(ufmtval), hostPos, &local);
+    const std::int8_t hasNext = ufmtval_nextPosition(static_cast<const UFormattedValue*>(ufmtval), entry.handle, &local);
     if (hasNext && U_SUCCESS(local)) {
         UErrorCode readErr = U_ZERO_ERROR;
-        gp.category = ucfpos_getCategory(hostPos, &readErr);
-        gp.field = ucfpos_getField(hostPos, &readErr);
-        ucfpos_getIndexes(hostPos, &gp.start, &gp.limit, &readErr);
-        GuestCopyOut_nid_no_patch(ucfpos, &gp, sizeof(gp));
-    } else if (!hasNext) {
-        std::lock_guard<std::mutex> lock(RegistryMutex());
-        auto it = PosMap().find(ucfpos);
-        if (it != PosMap().end()) {
-            if (it->second.handle) ucfpos_close(it->second.handle);
-            PosMap().erase(it);
+        gp.category = ucfpos_getCategory(entry.handle, &readErr);
+        gp.field = ucfpos_getField(entry.handle, &readErr);
+        ucfpos_getIndexes(entry.handle, &gp.start, &gp.limit, &readErr);
+        const int writeErrno = errno;
+        const bool writeOk = GuestCopyOut_nid_no_patch(ucfpos, &gp, sizeof(gp));
+        errno = writeErrno;
+        if (!writeOk) {
+            throw std::invalid_argument("ufmtval_nextPosition: unwritable UConstrainedFieldPosition");
         }
+    } else if (!hasNext) {
+        ucfpos_close(entry.handle);
+        map.erase(ucfpos);
     }
     WriteStatus(ec, incoming, local, __func__);
     return hasNext;
@@ -853,19 +877,6 @@ void ResourceGetAllItemsWithFallback(const void* bundle, const char* path, void*
         return;
     }
     WriteStatus(status, incoming, static_cast<std::int32_t>(U_UNSUPPORTED_ERROR), __func__);
-}
-
-std::int32_t ResourceSwap(const void* ds, const void* inData, std::int32_t length, void* outData, std::int32_t* status) {
-    const auto incoming = ReadStatus(status, __func__);
-    if (incoming > 0) return 0;
-    if (!ds || !inData || length < 0) {
-        WriteStatus(status, incoming, static_cast<std::int32_t>(U_ILLEGAL_ARGUMENT_ERROR), __func__);
-        return 0;
-    }
-    auto local = static_cast<UErrorCode>(incoming);
-    const auto swapped = ures_swap(static_cast<const UDataSwapper*>(ds), inData, length, outData, &local);
-    WriteStatus(status, incoming, local, __func__);
-    return swapped;
 }
 
 }

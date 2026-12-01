@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libSceIcu/ExtraHost.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libc/include/General.hpp"
 #include <cstdint>
@@ -75,6 +76,7 @@ UConstrainedFieldPosition* APS5_VABI ucfpos_open_nid_postfix(std::int32_t* error
 }
 
 void APS5_VABI ucfpos_close_nid_postfix(UConstrainedFieldPosition* handle) {
+    Icu::FormattedValueReleasePosition(handle);
     std::int32_t error = 0;
     auto* position = Validate(handle, &error, __func__);
     if (!position) return;
@@ -85,6 +87,7 @@ void APS5_VABI ucfpos_close_nid_postfix(UConstrainedFieldPosition* handle) {
 void APS5_VABI ucfpos_constrainCategory_nid_postfix(UConstrainedFieldPosition* handle, std::int32_t category, std::int32_t* error) {
     auto* position = Validate(handle, error, __func__);
     if (!position) return;
+    Icu::FormattedValueReleasePosition(handle);
     position->constraint = Constraint::Category;
     position->category = category;
 }
@@ -92,6 +95,7 @@ void APS5_VABI ucfpos_constrainCategory_nid_postfix(UConstrainedFieldPosition* h
 void APS5_VABI ucfpos_constrainField_nid_postfix(UConstrainedFieldPosition* handle, std::int32_t category, std::int32_t field, std::int32_t* error) {
     auto* position = Validate(handle, error, __func__);
     if (!position) return;
+    Icu::FormattedValueReleasePosition(handle);
     position->constraint = Constraint::Field;
     position->category = category;
     position->field = field;

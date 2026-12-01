@@ -48,6 +48,7 @@ std::int32_t RelativeDateTimeFormatterFormatNumeric(const void* reldatefmt, doub
 
 const char16_t* FormattedValueGetString(const void* ufmtval, std::int32_t* pLength, std::int32_t* ec);
 std::int8_t FormattedValueNextPosition(const void* ufmtval, void* ucfpos, std::int32_t* ec);
+void FormattedValueReleasePosition(void* ucfpos);
 
 void* LocaleDisplayNamesOpenForContext(const char* locale, std::int32_t* contexts, std::int32_t length, std::int32_t* status);
 void LocaleDisplayNamesClose(void* names);
@@ -88,6 +89,5 @@ void* ResourceFindResource(const char* pathToResource, void* fillIn, std::int32_
 void* ResourceFindSubResource(const void* resB, const char* pathToSubResource, void* fillIn, std::int32_t* status);
 void ResourceGetValueWithFallback(const void* bundle, const char* path, void* tempFillIn, void* value, std::int32_t* status);
 void ResourceGetAllItemsWithFallback(const void* bundle, const char* path, void* sink, std::int32_t* status);
-std::int32_t ResourceSwap(const void* ds, const void* inData, std::int32_t length, void* outData, std::int32_t* status);
 
 }
