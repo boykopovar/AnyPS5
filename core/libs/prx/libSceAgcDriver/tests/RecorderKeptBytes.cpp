@@ -419,8 +419,14 @@ void FailedSubmission(VkResult endResult, VkResult submitResult, VkResult idleRe
         Expect(mock.idleWaits == (submitResult == VK_ERROR_DEVICE_LOST ? 1u : 0u), "a failed submission did not settle device loss before releasing its resources");
         mock.lostSubmissionPending = false;
         mock.endResult = mock.submitResult = VK_SUCCESS;
-        recorder.Sync();
         const bool lost = submitResult == VK_ERROR_DEVICE_LOST;
+        bool lossReported = false;
+        try {
+            recorder.Sync();
+        } catch (const std::exception&) {
+            lossReported = true;
+        }
+        Expect(lossReported == lost, lost ? "sync after the device was lost did not report it" : "sync after a failed submission threw");
         Expect(recorder.Idle() && !completed && earlierCompleted == !lost && earlierWrittenBack == !lost,
             lost ? "sync after the device was lost ran a batch's completions" : "sync ran the failed batch's completions or lost the earlier batch's completions");
         Expect(recorder.InFlightKeptBytes() == 0, "the failed batch's objects stayed counted in flight after the earlier batch's completion");

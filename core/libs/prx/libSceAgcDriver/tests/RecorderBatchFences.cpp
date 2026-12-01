@@ -83,6 +83,7 @@ struct MockDevice {
     VkResult waitResult = VK_SUCCESS;
     VkResult pollResult = VK_SUCCESS;
     VkResult idleResult = VK_SUCCESS;
+    VkResult queryResult = VK_SUCCESS;
     VkResult queueIdleResult = VK_SUCCESS;
     VkResult watcherWaitResult = VK_TIMEOUT;
     VkResult watcherCounterResult = VK_SUCCESS;
@@ -273,7 +274,7 @@ VKAPI_ATTR void VKAPI_CALL mockCmdWriteTimestamp(VkCommandBuffer, VkPipelineStag
 }
 VKAPI_ATTR VkResult VKAPI_CALL mockGetQueryPoolResults(VkDevice, VkQueryPool, std::uint32_t, std::uint32_t, std::size_t size, void* data, VkDeviceSize, VkQueryResultFlags) {
     std::memset(data, 0, size);
-    return VK_SUCCESS;
+    return mock.queryResult;
 }
 VKAPI_ATTR void VKAPI_CALL mockCmdCopyQueryPoolResults(VkCommandBuffer, VkQueryPool, std::uint32_t, std::uint32_t, VkBuffer, VkDeviceSize, VkDeviceSize, VkQueryResultFlags) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdBindPipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {}
@@ -671,8 +672,16 @@ void FailedWait(Mode mode, VkResult result, VkResult idle = VK_SUCCESS) {
         }
         mock.waitResult = VK_SUCCESS;
         mock.idleResult = VK_SUCCESS;
-        recorder->Sync();
+        bool lossReported = false;
+        for (int attempt = 0; attempt < 3 && !recorder->Idle(); ++attempt) {
+            try {
+                recorder->Sync();
+            } catch (const std::exception&) {
+                lossReported = true;
+            }
+        }
         Expect(mode, recorder->Idle(), what + ": a sync after it left batches in flight");
+        Expect(mode, lossReported == deviceLost, what + (deviceLost ? ": a sync after the loss did not report it" : ": a sync after it threw"));
         const unsigned ran = deviceLost ? 0 : 1;
         Expect(mode, completions[0] == ran && completions[1] == ran, what + ": the batches' completions ran " + Count(completions[0]) + " and " + Count(completions[1]) + " times, not " + Count(ran) + " each");
         std::size_t missing = 0;
@@ -915,6 +924,33 @@ void TeardownLosingInCompletion(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void QueryLossAfterWait(Mode mode) {
+    const std::string what = "a sync whose batch stamp read lost the device after the wait";
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    unsigned completed = 0;
+    std::array<unsigned, 2> discarded{};
+    bool threw = false;
+    {
+        const auto recorder = Make(mode);
+        recorder->OnComplete([&completed] { ++completed; });
+        recorder->OnDiscard([&discarded] { ++discarded[0]; });
+        Batch(*recorder, 0);
+        recorder->OnDiscard([&discarded] { ++discarded[1]; });
+        Batch(*recorder, 1);
+        mock.queryResult = VK_ERROR_DEVICE_LOST;
+        try {
+            recorder->Sync();
+        } catch (const std::exception& error) {
+            threw = std::string_view(error.what()).find("Vulkan result -4") != std::string_view::npos;
+        }
+        Expect(mode, threw, what + " did not report the loss");
+        Expect(mode, completed == 0 && discarded[0] == 1, what + " ran its completion " + Count(completed) + " times and its discard " + Count(discarded[0]) + " times, not 0 and 1");
+    }
+    Expect(mode, discarded[1] == 1, what + ": a later batch with only a discard action ran it " + Count(discarded[1]) + " times at the teardown, not once");
+    ExpectNoLeaks(mode);
+}
+
 void TeardownWithUnsubmittedBatch(Mode mode) {
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -1075,7 +1111,10 @@ int main() {
         TimelineCreationFails();
         WalksAgree();
         Recorder::RequestBatchStamps();
-        for (const auto mode : Modes) SubmitDrainFailure(mode);
+        for (const auto mode : Modes) {
+            SubmitDrainFailure(mode);
+            QueryLossAfterWait(mode);
+        }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
