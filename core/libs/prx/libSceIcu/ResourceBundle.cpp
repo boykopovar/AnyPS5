@@ -105,4 +105,22 @@ std::uint32_t APS5_VABI ures_getUInt_nid_postfix(const UResourceBundle* resB, st
     return resource & ValueMask;
 }
 
+std::uint32_t APS5_VABI _ZNK6icu_6814ResourceBundle7getUIntER10UErrorCode_nid_postfix(
+    const void* object, std::int32_t* status) {
+    constexpr std::uintptr_t cppUIntResourceOffset = 8;
+    if (!object) APS5_INVALID_ARG_EX;
+    const int savedErrno = errno;
+    const auto address = reinterpret_cast<std::uintptr_t>(object);
+    if (address > UINTPTR_MAX - cppUIntResourceOffset) NotImplemented_nid_no_patch(__func__);
+    const UResourceBundle* resource = nullptr;
+    CopyIn(&resource, reinterpret_cast<const void*>(address + cppUIntResourceOffset),
+           sizeof(resource), savedErrno, __func__);
+    if (reinterpret_cast<std::uintptr_t>(resource) > UINTPTR_MAX - Icu68ResourceOffset && status) {
+        std::int32_t incoming = 0;
+        CopyIn(&incoming, status, sizeof(incoming), savedErrno, __func__);
+        if (incoming <= 0) NotImplemented_nid_no_patch(__func__);
+    }
+    return ures_getUInt_nid_postfix(resource, status);
+}
+
 }

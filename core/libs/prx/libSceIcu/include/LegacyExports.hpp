@@ -1494,7 +1494,6 @@ int APS5_VABI _ZN6icu_6818UnicodeSetIteratorD0Ev_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_fj0k1BArqS4_nid_no_patch();
 int APS5_VABI _ZN6icu_687UVector15insertElementAtEPviR10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_6810NormalizerC1ERKNS_13UnicodeStringE18UNormalizationMode_nid_postfix();
-int APS5_VABI _ZNK6icu_6814ResourceBundle7getUIntER10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_689UVector325_initEiR10UErrorCode_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_fpukSRJrA2g_nid_no_patch();
 int APS5_VABI utrie2_serialize_nid_postfix();
