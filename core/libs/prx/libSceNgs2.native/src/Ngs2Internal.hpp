@@ -195,6 +195,39 @@ using Ngs2PendingControl = std::variant<std::uint32_t, Ngs2VoicePortVolumeParam,
     Ngs2MatrixControl, Ngs2SamplerVoicePitchParam, Ngs2MasteringVoiceGainParam, Ngs2CustomVoicePitchShiftParam, Ngs2SubmixerVoiceUserFxParam, Ngs2CustomVoiceUserFxParam, Ngs2UserFxControl,
     Ngs2ParamControl>;
 
+struct Ngs2VoiceCustomDelayTap {
+    float delayMs = 0.0f;
+    float feedback = 0.0f;
+    float wetLevel = 0.0f;
+    bool active = false;
+};
+
+struct Ngs2VoiceCustomDelay {
+    std::uint32_t type = 0;
+    std::uint32_t maxTaps = 0;
+    float maxLengthMs = 0.0f;
+    float dryLevel = 1.0f;
+    bool configured = false;
+    std::array<Ngs2VoiceCustomDelayTap, 8> taps{};
+    std::vector<std::vector<float>> ring;
+    std::size_t writePos = 0;
+};
+
+struct Ngs2VoiceCustomConvolution {
+    bool configured = false;
+    float wetLevel = 1.0f;
+    float dryLevel = 0.0f;
+    std::vector<float> impulse;
+    std::size_t partitionSize = 0;
+    std::size_t fftSize = 0;
+    std::vector<std::vector<float>> irFreqReal;
+    std::vector<std::vector<float>> irFreqImag;
+    std::vector<std::vector<std::vector<float>>> fdlReal;
+    std::vector<std::vector<std::vector<float>>> fdlImag;
+    std::vector<std::vector<float>> overlap;
+    std::size_t fdlCursor = 0;
+};
+
 struct Ngs2Voice {
     Ngs2Rack* rack = nullptr;
     Ngs2PlayState state = Ngs2PlayState::Empty;
@@ -251,6 +284,8 @@ struct Ngs2Voice {
     std::vector<Ngs2VoiceCustomGain> customGain;
     std::vector<Ngs2VoiceCustomChannelMixer> customChannelMixer;
     std::vector<Ngs2Filter> customFilter;
+    std::vector<Ngs2VoiceCustomDelay> customDelay;
+    std::vector<Ngs2VoiceCustomConvolution> customConvolution;
     Ngs2SubmixerCompressor compressor;
     std::vector<Ngs2PitchShift> customPitchShift;
     Ngs2VoiceTransition outputTransition = Ngs2VoiceTransition::None;
