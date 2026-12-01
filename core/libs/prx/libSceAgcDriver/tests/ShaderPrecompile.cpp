@@ -1,0 +1,205 @@
+#include "../tools/ShaderPrecompileCore.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+void Require(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+void SetEnv(const char* name, const std::filesystem::path& value) {
+#ifdef _WIN32
+    std::wstring wideName(name, name + std::strlen(name));
+    Require(_wputenv_s(wideName.c_str(), value.c_str()) == 0, "cannot set environment");
+#else
+    Require(setenv(name, value.c_str(), 1) == 0, "cannot set environment");
+#endif
+}
+
+void SetEnvAscii(const char* name, const char* value) {
+#ifdef _WIN32
+    Require(_putenv_s(name, value) == 0, "cannot set environment");
+#else
+    Require(setenv(name, value, 1) == 0, "cannot set environment");
+#endif
+}
+
+struct TempDir {
+    std::filesystem::path path;
+    explicit TempDir(const char* prefix) {
+        const auto base = std::filesystem::temp_directory_path();
+        for (unsigned attempt = 0; attempt < 1000; ++attempt) {
+            const auto candidate = base / (std::string(prefix) + "_" + std::to_string(attempt) + "_" + std::to_string(std::rand()));
+            std::error_code error;
+            if (std::filesystem::create_directories(candidate, error) && !error) {
+                path = candidate;
+                return;
+            }
+        }
+        throw std::runtime_error("cannot create temporary directory");
+    }
+    ~TempDir() {
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+    }
+};
+
+std::vector<std::byte> BuildRawComputeHeader(std::uint32_t shaderBytes, bool wave32) {
+    std::array<ShaderRegister, 7> shRegs{{
+        {0x20cu, 0u},
+        {0x20du, 0u},
+        {0x212u, 0u},
+        {0x213u, 0u},
+        {0x207u, 64u},
+        {0x208u, 1u},
+        {0x209u, 1u},
+    }};
+    ShaderSpecialRegs specials{};
+    specials.dispatch_modifier = wave32 ? 0x8000u : 0u;
+    const auto align8 = [](std::size_t n) { return (n + 7u) & ~std::size_t(7u); };
+    const std::size_t specialsOffset = align8(sizeof(Shader));
+    const std::size_t shOffset = align8(specialsOffset + sizeof(ShaderSpecialRegs));
+    const std::size_t headerSize = align8(shOffset + shRegs.size() * sizeof(ShaderRegister));
+    std::vector<std::byte> raw(headerSize);
+    Shader header{};
+    header.file_header = 0x34333231u;
+    header.version = 0x18u;
+    header.header_size = static_cast<std::uint32_t>(headerSize);
+    header.shader_size = shaderBytes;
+    header.special_sizes_bytes = sizeof(ShaderSpecialRegs);
+    header.type = 0u;
+    header.num_cx_registers = 0u;
+    header.num_sh_registers = static_cast<std::uint8_t>(shRegs.size());
+    std::memcpy(raw.data(), &header, sizeof(header));
+    const auto writeRel = [&](std::size_t fieldOffset, std::size_t targetOffset) {
+        const std::uint64_t rel = targetOffset - fieldOffset;
+        std::memcpy(raw.data() + fieldOffset, &rel, sizeof(rel));
+    };
+    writeRel(offsetof(Shader, specials), specialsOffset);
+    writeRel(offsetof(Shader, sh_registers), shOffset);
+    std::memcpy(raw.data() + specialsOffset, &specials, sizeof(specials));
+    std::memcpy(raw.data() + shOffset, shRegs.data(), shRegs.size() * sizeof(ShaderRegister));
+    return raw;
+}
+
+}
+
+int main() {
+    try {
+        TempDir cacheRoot("agc_shader_precompile_test");
+        SetEnv("ANYPS5_SHADER_CACHE_DIR", cacheRoot.path);
+        SetEnvAscii("ANYPS5_NO_SHADER_CACHE", "0");
+        SetEnvAscii("APS5_NO_PIPELINE_JOURNAL", "1");
+        SetEnvAscii("APS5_SHADER_REQUEST_JOURNAL", "0");
+
+        const std::array<std::uint32_t, 1> code{0xbf810000u};
+        const auto validHeader = BuildRawComputeHeader(static_cast<std::uint32_t>(code.size() * sizeof(std::uint32_t)), true);
+        auto corruptHeader = validHeader;
+        const std::uint64_t bogusRel = 0x100000ull;
+        std::memcpy(corruptHeader.data() + offsetof(Shader, sh_registers), &bogusRel, sizeof(bogusRel));
+
+        std::vector<std::byte> syntheticBlob;
+        const auto appendBytes = [&](std::span<const std::byte> data) {
+            syntheticBlob.insert(syntheticBlob.end(), data.begin(), data.end());
+        };
+        const auto codeBytes = std::as_bytes(std::span<const std::uint32_t>(code));
+        appendBytes(corruptHeader);
+        appendBytes(codeBytes);
+        appendBytes(validHeader);
+        appendBytes(codeBytes);
+        appendBytes(validHeader);
+        appendBytes(codeBytes);
+
+        std::set<std::array<std::uint64_t, 2>> seen;
+        std::vector<AgcShaderPrecompile::DiscoveredShader> discovered;
+        AgcShaderPrecompile::ScanTotals scanTotals;
+        AgcShaderPrecompile::ScanBuffer(syntheticBlob, AgcShaderPrecompile::StageFilter::Compute, seen, discovered, scanTotals);
+        Require(scanTotals.candidatesSeen == 2u, "scanner did not reject corrupt header and keep both valid copies");
+        Require(scanTotals.duplicatesSkipped == 1u, "scanner did not deduplicate identical shader");
+        Require(discovered.size() == 1u, "scanner did not return one unique shader");
+
+        std::unique_ptr<AgcDriver::VulkanDevice> device;
+        try {
+            device = std::make_unique<AgcDriver::VulkanDevice>();
+        } catch (const std::exception& error) {
+            if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
+            std::fprintf(stderr, "agc_shader_precompile_tests: skipped (%s)\n", error.what());
+            return 77;
+        }
+
+        const auto corruptOutcome = AgcShaderPrecompile::PrecompileRegisteredShader(corruptHeader, code, *device);
+        Require(!corruptOutcome.error.empty(), "corrupt relative header offset was not rejected");
+        Require(corruptOutcome.variantsPrepared == 0, "corrupt shader prepared variants");
+
+        const auto first = AgcShaderPrecompile::PrecompileRegisteredShader(discovered[0].header, discovered[0].code, *device);
+        Require(first.error.empty(), ("precompile failed: " + first.error).c_str());
+        Require(!first.skipped, "compute shader was unexpectedly skipped");
+        Require(first.variantsPrepared == 2u, "compute shader did not prepare both regular and partial-group variants");
+        ShaderRecompiler::ShaderDiskCache::Flush();
+        Require(ShaderRecompiler::ShaderDiskCache::Totals().writes >= 2u, "precompile did not write both variants to the disk cache");
+
+        const auto beforeSecond = ShaderRecompiler::ShaderDiskCache::Totals();
+        const auto second = AgcShaderPrecompile::PrecompileRegisteredShader(discovered[0].header, discovered[0].code, *device);
+        Require(second.error.empty() && second.variantsPrepared == 2u, "second precompile failed");
+        const auto afterSecond = ShaderRecompiler::ShaderDiskCache::Totals();
+        Require(afterSecond.writes == beforeSecond.writes, "second precompile unexpectedly rewrote cache entries");
+
+        const auto journalPath = cacheRoot.path / "requests.journal";
+        {
+            AgcDriver::Graphics::ShaderRequestJournalWriter journalWriter(journalPath, 16ull << 20u);
+            ShaderRecompiler::ShaderPixelStageInfo interpPixel{};
+            interpPixel.interpolatorCount = 1u;
+            interpPixel.interpolatorSettings[0] = 0x400u;
+            interpPixel.wave32 = false;
+            interpPixel.inputAddr = ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::PerspectiveCenter);
+            interpPixel.hasPerspectiveCenterVgpr = true;
+            interpPixel.targetOutputMode[0] = 9u;
+            interpPixel.targetExportMapping.fill(0xe4u);
+
+            ShaderRecompiler::RecompileRequest psRequest{};
+            psRequest.shader = {ShaderRecompiler::ShaderStage::Fragment, 0x33330000ull, code, 0u, {}};
+            psRequest.context.waveSize = 64u;
+            psRequest.context.pixel = interpPixel;
+            psRequest.layout = {0u, 0u, device->GraphicsPipelineLibraries() ? AgcDriver::Graphics::FixedPushOffset(ShaderRecompiler::ShaderStage::Fragment) : 0u, 128u};
+            Require(journalWriter.Record(psRequest), "failed recording interpolator PS request to journal");
+        }
+        Require(AgcShaderPrecompile::IsShaderRequestJournal(journalPath), "IsShaderRequestJournal did not recognize journal file");
+        std::vector<AgcDriver::Graphics::JournaledShaderRequest> journalRequests;
+        AgcDriver::Graphics::ShaderRequestJournalLoadStats journalStats{};
+        Require(AgcDriver::Graphics::LoadShaderRequestJournal(journalPath, journalRequests, &journalStats), "failed loading shader request journal");
+        Require(journalRequests.size() == 1u && journalStats.codeRecords == 1u && journalStats.droppedRecords == 0u, "unexpected journal contents");
+
+        const auto journalFirst = AgcShaderPrecompile::PrecompileJournaledRequest(journalRequests[0], *device);
+        Require(journalFirst.error.empty(), ("journal precompile failed: " + journalFirst.error).c_str());
+        Require(!journalFirst.skipped, "journal interpolator PS was unexpectedly skipped");
+        Require(journalFirst.variantsPrepared == 1u, "journal interpolator PS did not prepare one variant");
+        ShaderRecompiler::ShaderDiskCache::Flush();
+
+        const auto beforeJournalHit = ShaderRecompiler::ShaderDiskCache::Totals();
+        const auto journalSecond = AgcShaderPrecompile::PrecompileJournaledRequest(journalRequests[0], *device);
+        Require(journalSecond.error.empty() && !journalSecond.skipped && journalSecond.variantsPrepared == 1u, "second journal precompile failed");
+        const auto afterJournalHit = ShaderRecompiler::ShaderDiskCache::Totals();
+        Require(afterJournalHit.writes == beforeJournalHit.writes, "second journal precompile unexpectedly rewrote disk cache");
+
+        device.reset();
+        ShaderRecompiler::ShaderDiskCache::Shutdown();
+        AgcDriver::StopProfileOutput_nid_no_patch();
+        std::printf("agc_shader_precompile_tests: passed (variants=%u journal_variants=%u)\n", first.variantsPrepared, journalFirst.variantsPrepared);
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "agc_shader_precompile_tests: failed: %s\n", error.what());
+        return 1;
+    }
+}
