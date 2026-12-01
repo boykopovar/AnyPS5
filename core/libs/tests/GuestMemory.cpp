@@ -3726,7 +3726,7 @@ static void CheckFlexibleMemoryFallbacks() {
     limited.rlim_cur = static_cast<rlim_t>(lowest);
     Require(setrlimit(RLIMIT_NOFILE, &limited) == 0);
     void* starved = nullptr;
-    const int result = sceKernelMapFlexibleMemory(&starved, page * 2, 3, 0);
+    const int result = sceKernelMapFlexibleMemory(&starved, page * 2, 0x33, 0);
     Require(setrlimit(RLIMIT_NOFILE, &previous) == 0);
     Require(result == 0 && starved != nullptr);
     auto* bytes = static_cast<volatile unsigned char*>(starved);
