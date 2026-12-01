@@ -4542,7 +4542,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settlePendingHtileClear(context, target.address);
     std::unique_lock lock(surfacesMutex());
-    const bool cleared = takeClearedHtile(target);
+    const bool cleared = findClearedHtile(target) != clearedHtiles().end();
     DepthSurface* surface = nullptr;
     for (const auto& candidate : surfaces()) {
         if (candidate->active->load(std::memory_order_acquire) && candidate->context.device == context.device && sameSurface(candidate->target, target)) {
@@ -4605,6 +4605,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     const VkImageAspectFlags clearAspects = htileCleared | (cleared ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u);
     if (created) {
         auto nodes = reservePlanes(*surface);
+        if (cleared) takeClearedHtile(target);
         const auto supplied = receivePlanes(*surface, true, clearAspects);
         if ((supplied & VK_IMAGE_ASPECT_DEPTH_BIT) == 0u && target.htileAddress == 0) surface->TakeStorage(mirrorable(target) ? std::optional(mirrorResource(target)) : std::nullopt);
         surfacesSerial.fetch_add(1, std::memory_order_release);
@@ -4612,6 +4613,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         ++mirrorEpoch;
         commitPlanes(*surface, std::move(nodes));
     } else {
+        if (cleared) takeClearedHtile(target);
         takePlanes(*surface, clearAspects);
     }
     if (cleared || htileCleared != 0u) surface->expanded = false;
