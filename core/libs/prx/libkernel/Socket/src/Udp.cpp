@@ -55,6 +55,7 @@
 #include "prx/libkernel/Socket/include/SubmittedRecords.hpp"
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <climits>
 #include <cstdint>
@@ -228,6 +229,8 @@ void DrainWaker(NativeSocket waker) {
 std::mutex socketsMutex;
 std::map<int, std::shared_ptr<Socket>> sockets;
 std::set<int> closeOnExecDescriptors;
+std::mutex releasingMutex;
+std::bitset<GuestSocketDescriptorLimit> releasingNumbers;
 #ifdef _WIN32
 int ReserveNumber(NativeSocket) {
     const HANDLE placeholder = ::CreateFileW(L"NUL", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -300,6 +303,16 @@ void ReleaseNumber(int number) {
     ::close(number);
 }
 #endif
+void MarkReleasing(int number) {
+    if (number < 0 || number >= GuestSocketDescriptorLimit) return;
+    std::lock_guard lock(releasingMutex);
+    releasingNumbers.set(static_cast<std::size_t>(number));
+}
+void ReleaseMarkedNumber(int number) {
+    std::lock_guard lock(releasingMutex);
+    ReleaseNumber(number);
+    if (number >= 0 && number < GuestSocketDescriptorLimit) releasingNumbers.reset(static_cast<std::size_t>(number));
+}
 int Install(std::shared_ptr<Socket> socket) {
     const int number = ReserveNumber(socket->value);
     if (number < 0) return -1;
@@ -314,6 +327,7 @@ int Install(std::shared_ptr<Socket> socket) {
 }
 std::atomic<const KernelSocketPoll::Forwards*> socketForwards{nullptr};
 std::atomic<void (*)(int)> g_connectStartForTests{nullptr};
+std::atomic<void (*)(int)> g_closingForTests{nullptr};
 struct Forwarded {
     const KernelSocketPoll::Forwards* forwards = nullptr;
     int family = 0;
@@ -633,14 +647,22 @@ int GuestSockets::Close(int descriptor) {
         released = std::move(found->second);
         sockets.erase(found);
         closeOnExecDescriptors.erase(descriptor);
+        MarkReleasing(descriptor);
     }
+    if (const auto hook = g_closingForTests.load()) hook(descriptor);
     EqueueDescriptorClosed(descriptor);
-    ReleaseNumber(descriptor);
+    ReleaseMarkedNumber(descriptor);
 #ifdef _WIN32
     DisposePassages(released);
     ReleaseSequencedEnd(std::move(released));
 #endif
     return 0;
+}
+
+bool GuestSockets::Releasing(int descriptor) {
+    if (descriptor < 0 || descriptor >= GuestSocketDescriptorLimit) return false;
+    std::lock_guard lock(releasingMutex);
+    return releasingNumbers.test(static_cast<std::size_t>(descriptor));
 }
 
 void GuestSockets::Forget(int descriptor) {
@@ -1972,9 +1994,10 @@ extern "C" bool KernelReleaseBorrowedSocket_nid_no_patch(int descriptor, const s
         released = std::move(found->second);
         sockets.erase(found);
         closeOnExecDescriptors.erase(descriptor);
+        MarkReleasing(descriptor);
     }
     EqueueDescriptorClosed(descriptor);
-    ReleaseNumber(descriptor);
+    ReleaseMarkedNumber(descriptor);
     return true;
 }
 
@@ -3837,6 +3860,10 @@ extern "C" bool GuestSocketReadGuest_nid_no_patch(void* destination, const void*
 
 extern "C" void GuestSocketConnectStartForTests_nid_no_patch(void (*hook)(int descriptor)) {
     g_connectStartForTests.store(hook);
+}
+
+extern "C" void GuestSocketClosingForTests_nid_no_patch(void (*hook)(int descriptor)) {
+    g_closingForTests.store(hook);
 }
 
 std::int64_t GuestSockets::Read(int descriptor, void* buffer, std::size_t length) {
