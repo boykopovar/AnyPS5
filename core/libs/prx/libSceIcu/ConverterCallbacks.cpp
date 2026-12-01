@@ -3,6 +3,8 @@
 #include "unicode/ucnv.h"
 #include "unicode/ucnv_cb.h"
 #include "unicode/ucnv_err.h"
+#include "ucnv_bld.h"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -220,7 +222,29 @@ extern "C" {
 
 void APS5_VABI ucnv_cbFromUWriteBytes(Icu::ConverterFromUnicodeArgs* arguments, const char* source,
                                      std::int32_t length, std::int32_t offsetIndex, std::int32_t* error) {
-    if (!error || (*error <= 0 && !arguments)) APS5_INVALID_ARG_EX;
+    std::int32_t status = 0;
+    if (!GuestCopyIn_nid_no_patch(&status, error, sizeof(status))) APS5_INVALID_ARG_EX;
+    if (status > 0) return;
+    if (!arguments) APS5_INVALID_ARG_EX;
+    if (length <= 0) return;
+
+    UConverterFromUnicodeArgs native{};
+    if (!GuestCopyIn_nid_no_patch(&native, arguments, sizeof(native)) ||
+        !GuestWritable_nid_no_patch(arguments, sizeof(native))) APS5_INVALID_ARG_EX;
+    const auto start = reinterpret_cast<std::uintptr_t>(native.target);
+    const auto limit = reinterpret_cast<std::uintptr_t>(native.targetLimit);
+    if (limit < start) APS5_INVALID_ARG_EX;
+    const auto requested = static_cast<std::size_t>(length);
+    const auto transferred = (std::min)(requested, static_cast<std::size_t>(limit - start));
+    const auto remaining = requested - transferred;
+    const bool bufferRemainder = remaining > 0 && native.converter;
+    if (bufferRemainder && (remaining > sizeof(UConverter::charErrorBuffer) ||
+        !GuestWritable_nid_no_patch(native.converter, sizeof(UConverter)))) APS5_INVALID_ARG_EX;
+    if (!GuestReadable_nid_no_patch(source, bufferRemainder ? requested : transferred) ||
+        !GuestWritable_nid_no_patch(native.target, transferred) ||
+        (native.offsets && !GuestWritable_nid_no_patch(native.offsets, transferred * sizeof(std::int32_t))) ||
+        (remaining && !GuestWritable_nid_no_patch(error, sizeof(*error)))) APS5_INVALID_ARG_EX;
+
     U_ICU_ENTRY_POINT_RENAME(ucnv_cbFromUWriteBytes)(reinterpret_cast<UConverterFromUnicodeArgs*>(arguments),
                                                    source, length, offsetIndex, reinterpret_cast<UErrorCode*>(error));
 }

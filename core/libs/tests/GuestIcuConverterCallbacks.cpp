@@ -241,6 +241,27 @@ void WriteBytes() {
     Require(offsets == std::array<std::int32_t, 8>{11, 12, 23, 23, 15, 16, 17, 18}, "byte writer overflow offsets and guards");
     Require(converter.charErrorBufferLength == 2 && converter.charErrorBuffer[0] == 0xff && converter.charErrorBuffer[1] == 'z', "byte writer overflow buffer");
 
+    constexpr auto capacity = sizeof(converter.charErrorBuffer);
+    std::array<char, capacity + 2> boundarySource{};
+    boundarySource.fill('b');
+    arguments.target = target.data() + 2;
+    arguments.targetLimit = arguments.target + 1;
+    arguments.offsets = offsets.data() + 2;
+    const auto beforeTarget = target;
+    const auto beforeOffsets = offsets;
+    error = U_ZERO_ERROR;
+    Require(Rejects([&] {
+        ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(&arguments), boundarySource.data(),
+                             static_cast<std::int32_t>(boundarySource.size()), 9, &error);
+    }), "byte writer rejects overflow beyond converter capacity");
+    Require(target == beforeTarget && offsets == beforeOffsets && error == U_ZERO_ERROR &&
+            converter.charErrorBufferLength == 2 && arguments.target == target.data() + 2 &&
+            arguments.offsets == offsets.data() + 2, "capacity rejection preserves callback state");
+    ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(&arguments), boundarySource.data(),
+                         static_cast<std::int32_t>(capacity + 1), 9, &error);
+    Require(error == U_BUFFER_OVERFLOW_ERROR && converter.charErrorBufferLength == capacity &&
+            converter.charErrorBuffer[capacity - 1] == 'b', "byte writer accepts exact overflow capacity");
+
     arguments.converter = reinterpret_cast<UConverter*>(std::uintptr_t{1});
     arguments.target = target.data() + 4;
     arguments.targetLimit = target.data() + 4;
