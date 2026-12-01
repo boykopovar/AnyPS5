@@ -1392,6 +1392,36 @@ void interfaceIdTests() {
     std::cout << "interface ids: interfaces differing in any compared field get distinct ids and both register\n";
 }
 
+void residentRewriteTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    const auto rewritten = service.Register(fixture.Registration(0u, 1u));
+    const auto resident = service.Register(fixture.Registration(1u, 1u));
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 2> both{rewritten, resident};
+    const std::array<std::uint64_t, 1> alone{rewritten};
+    service.Serve(both, recorder);
+    service.Serve(alone, recorder);
+    Require(service.Find(fixture.Key(0u)).has_value() && service.Find(fixture.Key(1u)).has_value(), "the two one-record tables were not primed");
+    fixture.records[0] = fixture.records[1];
+    fixture.write(0u, true);
+    const auto beforeRewrite = service.Totals();
+    service.Serve(alone, recorder);
+    const auto afterRewrite = service.Totals();
+    Require(afterRewrite.recordsChanged - beforeRewrite.recordsChanged == 1u && afterRewrite.created == beforeRewrite.created, "the rewrite to the resident T# was not re-decoded without installing anything");
+    fixture.memory->Touch(fixture.resolver->Surface(fixture.records[1].image), TextureService::PageBytes);
+    const auto beforeServe = service.Totals();
+    service.Serve(alone, recorder);
+    const auto afterServe = service.Totals();
+    recorder.Sync();
+    Require(afterServe.servedStale - beforeServe.servedStale == 1u, "the serve after a rewrite to a resident key did not re-check the key the record now names: stale " + std::to_string(afterServe.servedStale - beforeServe.servedStale));
+    std::cout << "resident rewrite: the next serve re-checks the resident key a record was rewritten to\n";
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1414,6 +1444,10 @@ int main(int argc, char** argv) {
         if (mode == "--driver") {
             driverTests(*device);
             r128Tests(*device);
+            return 0;
+        }
+        if (mode == "--resident-rewrite") {
+            residentRewriteTests(*device);
             return 0;
         }
         serviceTests(*device);

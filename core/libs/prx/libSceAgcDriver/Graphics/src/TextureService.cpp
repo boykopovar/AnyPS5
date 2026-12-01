@@ -658,7 +658,10 @@ void TextureService::redecode(Tracked& tracked, Recorder& recorder, Lock& lock) 
     totals.pagesChanged += pagesChanged;
     totals.recordsRead += recordsRead;
     std::set<DeviceImageKeys::Key> wanted;
-    if (!rewritten.empty()) tracked.perUseEpoch = ~std::uint64_t{0};
+    if (!rewritten.empty()) {
+        tracked.perUseEpoch = ~std::uint64_t{0};
+        tracked.surfaceEpoch = ~std::uint64_t{0};
+    }
     for (auto& [record, words] : rewritten) {
         std::copy(words.begin(), words.end(), tracked.words.begin() + static_cast<std::ptrdiff_t>(record) * Abi::DescriptorWords);
         ++totals.recordsChanged;
