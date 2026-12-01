@@ -914,7 +914,7 @@ int native_message_flags(int flags) {
 
 constexpr int RECEIVE_NOTHING = -1;
 
-#if defined(_WIN32) || defined(__linux__)
+#ifndef __APPLE__
 int empty_stream_receive(const Sock& socket) {
     sockaddr_storage peer{};
     NativeLength length = sizeof(peer);
@@ -937,7 +937,7 @@ int empty_stream_receive(const Sock& socket) {
 }
 #endif
 
-#ifdef __linux__
+#if !defined(_WIN32) && !defined(__APPLE__)
 int wait_for_local_address(int, const Sock& socket, bool empty, int) {
     return socket.type == NET_SOCK_STREAM && empty ? empty_stream_receive(socket) : 0;
 }
