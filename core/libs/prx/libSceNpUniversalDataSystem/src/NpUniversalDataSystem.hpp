@@ -75,6 +75,8 @@ struct ContextOwner {
 
 std::optional<ContextOwner> FindContext(int context);
 
+std::recursive_mutex& PublicEventPropertyMutex();
+
 }
 
 #endif

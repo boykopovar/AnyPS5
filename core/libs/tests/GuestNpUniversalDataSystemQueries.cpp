@@ -7,6 +7,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <atomic>
+#include <thread>
+#include <vector>
 
 static void Require(bool value, int line) {
     if (value) return;
@@ -212,6 +215,47 @@ int main() {
     CHECK(sceNpUniversalDataSystemDestroyEventPropertyObject(liveObject) == 0);
     CHECK(sceNpUniversalDataSystemEventPropertyObjectSetInt32(liveObject, "k", 1) == nullObject);
     CHECK(sceNpUniversalDataSystemEventPropertyArraySetInt32(childArray, 5) == nullArray);
+
+    constexpr std::size_t concurrentPrefill = 2000000;
+    constexpr int concurrentAppends = 100;
+    constexpr int concurrentValidations = 100;
+    constexpr int concurrentRounds = 4;
+    NpUniversalDataSystemEventPropertyObject* concurrentRoot = nullptr;
+    CHECK(sceNpUniversalDataSystemCreateEventPropertyObject(&concurrentRoot) == 0 && concurrentRoot != nullptr);
+    NpUniversalDataSystemEventPropertyArray* concurrentSource = nullptr;
+    CHECK(sceNpUniversalDataSystemCreateEventPropertyArray(&concurrentSource) == 0 && concurrentSource != nullptr);
+    NpUniversalDataSystemEventPropertyArray* concurrentNested = nullptr;
+    CHECK(sceNpUniversalDataSystemEventPropertyObjectSetArray(concurrentRoot, "list", concurrentSource, &concurrentNested) == 0 && concurrentNested != nullptr);
+    CHECK(sceNpUniversalDataSystemDestroyEventPropertyArray(concurrentSource) == 0);
+    auto* concurrentForged = reinterpret_cast<NpUniversalDataSystemEventPropertyArray*>(std::uintptr_t{0x10});
+    const std::vector<std::uint8_t> concurrentPayload(1u << 22, 0x5a);
+    for (int round = 0; round < concurrentRounds; ++round) {
+        concurrentNested->values.clear();
+        concurrentNested->values.shrink_to_fit();
+        concurrentNested->values.reserve(concurrentPrefill);
+        for (std::size_t index = 0; index < concurrentPrefill; ++index) {
+            concurrentNested->values.emplace_back(static_cast<std::int32_t>(index));
+        }
+        std::atomic<int> concurrentScans{0};
+        std::thread validator([&] {
+            for (int index = 0; index < concurrentValidations; ++index) {
+                CHECK(sceNpUniversalDataSystemEventPropertyArraySetInt32(concurrentForged, index) == nullArray);
+                concurrentScans.fetch_add(1, std::memory_order_release);
+                std::this_thread::yield();
+            }
+        });
+        while (concurrentScans.load(std::memory_order_acquire) < 10) std::this_thread::yield();
+        std::thread appender([&] {
+            CHECK(sceNpUniversalDataSystemEventPropertyArraySetBinary(concurrentNested, concurrentPayload.data(), concurrentPayload.size()) == 0);
+            for (int index = 1; index < concurrentAppends; ++index) {
+                sceNpUniversalDataSystemEventPropertyArraySetInt32(concurrentNested, index);
+            }
+        });
+        appender.join();
+        validator.join();
+        CHECK(concurrentNested->values.size() == concurrentPrefill + concurrentAppends);
+    }
+    CHECK(sceNpUniversalDataSystemDestroyEventPropertyObject(concurrentRoot) == 0);
 
     CHECK(sceNpUniversalDataSystemTerminate() == 0);
     CHECK(sceNpUniversalDataSystemInitialize(&init) == 0);
