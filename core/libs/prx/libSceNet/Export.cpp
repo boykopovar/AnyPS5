@@ -108,6 +108,7 @@ static_assert(sizeof(NetIpv6InterfaceAddress) == 20);
 namespace {
 // FreeBSD errno numbers as reported through sceNetErrnoLoc (SCE_NET_ERROR_* is 0x80410100 + errno).
 constexpr int NET_ENOENT = 2;
+constexpr int NET_ENXIO = 6;
 constexpr int NET_EINTR = 4;
 constexpr int NET_EBADF = 9;
 constexpr int NET_EACCES = 13;
@@ -1955,6 +1956,46 @@ static bool GuestBufferReadable(const void* buffer, std::size_t length) {
     return GuestCopyIn_nid_no_patch(&value, bytes + (length - 1), 1);
 }
 
+static bool UnknownScope(const sockaddr_in6& address) {
+    const auto& host = address.sin6_addr;
+    if (address.sin6_scope_id == 0 || (!IN6_IS_ADDR_LINKLOCAL(&host) && !IN6_IS_ADDR_MC_LINKLOCAL(&host) && !IN6_IS_ADDR_MC_NODELOCAL(&host))) return false;
+#ifdef _WIN32
+    NET_LUID luid{};
+    return ConvertInterfaceIndexToLuid(address.sin6_scope_id, &luid) != NO_ERROR;
+#else
+    char name[IF_NAMESIZE];
+    return if_indextoname(address.sin6_scope_id, name) == nullptr;
+#endif
+}
+
+static int ZeroPortAnswer(const Sock& socket, const sockaddr_storage& destination) {
+    constexpr int NotAnswered = -1;
+    constexpr int Sent = 0;
+    if (socket.type != NET_SOCK_DGRAM) return NotAnswered;
+    if (destination.ss_family == AF_INET6) {
+        const auto& remote = reinterpret_cast<const sockaddr_in6&>(destination);
+        if (remote.sin6_port != 0) return NotAnswered;
+        if (UnknownScope(remote)) return NET_ENXIO;
+        int ipv6Only = 0;
+        NativeLength size = sizeof(ipv6Only);
+        if (IN6_IS_ADDR_V4MAPPED(&remote.sin6_addr) &&
+            (::getsockopt(socket.native->value, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<char*>(&ipv6Only), &size) || !ipv6Only)) return NotAnswered;
+        return NET_EADDRNOTAVAIL;
+    }
+    if (destination.ss_family != AF_INET) return NotAnswered;
+    const auto& remote = reinterpret_cast<const sockaddr_in&>(destination);
+    if (remote.sin_port != 0) return NotAnswered;
+    sockaddr_storage peer{};
+    NativeLength peerSize = sizeof(peer);
+    if (::getpeername(socket.native->value, reinterpret_cast<sockaddr*>(&peer), &peerSize) == 0) return NotAnswered;
+    sockaddr_in local{};
+    NativeLength localSize = sizeof(local);
+    const bool bound = ::getsockname(socket.native->value, reinterpret_cast<sockaddr*>(&local), &localSize) == 0 && local.sin_port != 0 &&
+        local.sin_addr.s_addr != htonl(INADDR_ANY);
+    if (bound && remote.sin_addr.s_addr != htonl(INADDR_ANY) && remote.sin_addr.s_addr != htonl(INADDR_BROADCAST)) return Sent;
+    return NET_EADDRNOTAVAIL;
+}
+
 static bool ConnectedDatagramDestination(const Sock& socket, const sockaddr_storage& destination) {
     if (socket.type != NET_SOCK_DGRAM) return false;
     if (destination.ss_family == AF_INET6 && reinterpret_cast<const sockaddr_in6&>(destination).sin6_port == 0) return false;
@@ -2000,6 +2041,10 @@ int64_t APS5_VABI sceNetSendto(int s, const void* buf, size_t len, int flags, co
         if (!guest_to_native_address(address.data(), address_length, destination, destination_length)) return fail(NET_EINVAL);
         if (destination.ss_family != (socket.family == NET_AF_INET ? AF_INET : AF_INET6)) return fail(NET_EAFNOSUPPORT);
         if (ConnectedDatagramDestination(socket, destination)) return fail(GuestBufferReadable(buf, len) ? NET_EISCONN : NET_EFAULT);
+        if (const int answer = ZeroPortAnswer(socket, destination); answer >= 0) {
+            if (!GuestBufferReadable(buf, len)) return fail(NET_EFAULT);
+            return answer == 0 ? static_cast<int64_t>(len) : fail(answer);
+        }
 #ifdef __APPLE__
         result = send_stream_in_chunks(*socket.native, flags, static_cast<const char*>(buf), len, [&](const char* data, std::size_t size) {
             return ::sendto(socket.native->value, data, size, NATIVE_SEND_FLAGS | native_message_flags(flags),
