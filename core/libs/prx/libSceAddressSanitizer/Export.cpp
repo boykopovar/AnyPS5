@@ -119,6 +119,7 @@ void RecordAllocation(SanitizerRuntime& rt, void* ptr, std::size_t requestedSize
 void SetPoisonRangeLocked(SanitizerRuntime& rt, std::uintptr_t start, std::size_t size, std::uint8_t value, bool poison) {
     if (size == 0) return;
     const std::uintptr_t end = (start > UINTPTR_MAX - size) ? UINTPTR_MAX : (start + size);
+    if (end <= start) return;
     std::vector<PoisonRange> updated;
     updated.reserve(rt.poisonRanges.size() + 2);
     for (const auto& r : rt.poisonRanges) {
@@ -268,6 +269,9 @@ void SetShadowPartial(std::uintptr_t addr, std::size_t size, std::uint8_t k) {
     const std::uintptr_t poisonStart = (addr > UINTPTR_MAX - offset) ? UINTPTR_MAX : (addr + offset);
     auto& rt = Runtime();
     std::lock_guard<std::mutex> lock(rt.mutex);
+    if (poisonStart > addr) {
+        SetPoisonRangeLocked(rt, addr, static_cast<std::size_t>(poisonStart - addr), 0, false);
+    }
     SetPoisonRangeLocked(rt, poisonStart, 8 - k, k, true);
 }
 
@@ -321,12 +325,13 @@ void StackFreeImpl(std::uintptr_t ptr, std::size_t) {
 
 extern "C" {
 
-void* APS5_VABI __asan_addr_is_in_fake_stack(void*, void* addr, void** beg, void** end) {
+void* APS5_VABI __asan_addr_is_in_fake_stack(void* fake_stack, void* addr, void** beg, void** end) {
+    if (!fake_stack) return nullptr;
     const auto target = reinterpret_cast<std::uintptr_t>(addr);
     auto& rt = Runtime();
     std::lock_guard<std::mutex> lock(rt.mutex);
     for (const auto& [base, frame] : rt.fakeFrames) {
-        if (target >= frame.start && target < frame.end) {
+        if (frame.owner == fake_stack && target >= frame.start && target < frame.end) {
             if (beg) *beg = reinterpret_cast<void*>(frame.start);
             if (end) *end = reinterpret_cast<void*>(frame.end);
             return reinterpret_cast<void*>(frame.start);
@@ -372,7 +377,7 @@ void* APS5_VABI __asan_aligned_alloc(std::size_t alignment, std::size_t size) {
 void APS5_VABI __asan_alloca_poison(std::uintptr_t addr, std::uintptr_t size) {
     auto& rt = Runtime();
     std::lock_guard<std::mutex> lock(rt.mutex);
-    SetPoisonRangeLocked(rt, addr, static_cast<std::size_t>(size), 0xca, true);
+    SetPoisonRangeLocked(rt, addr, static_cast<std::size_t>(size), 0, false);
 }
 
 void APS5_VABI __asan_allocas_unpoison(std::uintptr_t top, std::uintptr_t bottom) {
