@@ -262,8 +262,11 @@ bool InitializeDecoderWorkspace(const SdecConfig2& config, const SdecRecord2& re
         !handleWritable) {
         return false;
     }
-    const bool hasBlock1 = memory.blocks[1].size != 0 && memory.blocks[1].base != 0;
+    const bool hasBlock1 = memory.blocks[1].size != 0;
     if (hasBlock1) {
+        if (memory.blocks[1].base == 0) {
+            return false;
+        }
         std::uint64_t block1End = 0;
         if (!CheckedAdd(memory.blocks[1].base, memory.blocks[1].size, &block1End)) {
             return false;

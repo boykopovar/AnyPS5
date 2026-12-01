@@ -435,6 +435,17 @@ void CheckCreateRollback(std::array<std::byte, 64>& process) {
     Require(IsAllByte(block0.data() + 0x18, 0x20, std::byte{0xCC}), "unwritable blocks[1] must leave workspace header untouched");
     Require(IsAllByte(block0.data() + codecOffset, 0x180, std::byte{0xCC}), "unwritable blocks[1] must leave codec object untouched");
 
+    SdecMemory nullBlock1 = memory;
+    nullBlock1.blocks[0].base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block0.data()));
+    nullBlock1.blocks[1].base = 0;
+    nullBlock1.blocks[2].base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block2.data()));
+    handle = sentinel;
+    errno = 72;
+    Require(sceSdecCreateSw2(&config, &attributes, &cRecord, &nullBlock1, &handle) == Invalid, "null blocks[1] base with nonzero size must return Invalid");
+    Require(errno == 72, "null blocks[1] base must preserve errno");
+    Require(handle == sentinel, "null blocks[1] base must leave output handle untouched");
+    Require(IsAllByte(block0.data(), block0.size(), std::byte{0xCC}), "null blocks[1] base must leave block0 untouched");
+
     std::fill(block0.begin(), block0.end(), std::byte{0xCC});
     SdecMemory goodMem = memory;
     goodMem.blocks[0].base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block0.data()));
