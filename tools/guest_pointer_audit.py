@@ -212,7 +212,16 @@ def _all_accesses(body, names):
     return found_by_name
 
 
-def _all_checked_argument_dereferences(body, names):
+def _takes_address(argument):
+    argument = argument.strip()
+    while True:
+        stripped = CAST.sub("", argument, count=1).lstrip()
+        if stripped == argument:
+            return argument.startswith("&")
+        argument = stripped
+
+
+def _all_checked_argument_accesses(body, names):
     found_by_name = {name: [] for name in names}
     for match in _SAFE_CALL.finditer(body):
         open_paren = match.end() - 1
@@ -220,27 +229,25 @@ def _all_checked_argument_dereferences(body, names):
         for position in SAFE[match.group(1)]:
             if position < len(arguments):
                 offset, argument = arguments[position]
-                if "*" not in argument:
+                if "*" not in argument and "[" not in argument:
                     continue
                 active = {name for name in names if name in argument}
                 if not active:
                     continue
                 cleaned = quiet(argument)
-                per_arg = {name: [] for name in active}
-                if "_cast" in cleaned:
-                    _scan_pattern_for_names(cleaned, "dereference", _DEREF_PATTERN, active, per_arg)
-                else:
-                    _scan_simple_pattern_for_names(cleaned, "dereference", _SIMPLE_DEREF_PATTERN, active, per_arg)
+                per_arg = _all_accesses(cleaned, active)
+                addressed = _takes_address(cleaned)
                 base = open_paren + 1 + offset
                 for name, hits in per_arg.items():
-                    if hits:
-                        found_by_name[name].extend((base + index, kind) for index, kind in hits)
+                    found_by_name[name].extend((base + index, kind) for index, kind in hits
+                                               if kind == "dereference" or kind == "index" and not addressed)
     return found_by_name
 
 
 def checked_argument_dereferences(body, name):
     if _IDENTIFIER.fullmatch(name):
-        return _all_checked_argument_dereferences(body, {name})[name]
+        return [(index, kind) for index, kind in _all_checked_argument_accesses(body, {name})[name]
+                if kind == "dereference"]
     found = []
     for match in _SAFE_CALL.finditer(body):
         open_paren = match.end() - 1
@@ -497,7 +504,7 @@ def audit_text(text):
         by_param = _all_accesses(body, active_set)
         if "Guest" in original_body and _SAFE_CALL.search(original_body) is not None:
             evaluated_body = quiet(original_body, safe=False)
-            checked = _all_checked_argument_dereferences(evaluated_body, active_set)
+            checked = _all_checked_argument_accesses(evaluated_body, active_set)
         else:
             checked = None
         line_base += text.count("\n", line_pos, body_start)

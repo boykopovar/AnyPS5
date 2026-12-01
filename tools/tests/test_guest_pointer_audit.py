@@ -138,6 +138,7 @@ class AccessTests(unittest.TestCase):
             "int APS5_VABI sceExampleMembers(Info* info) { int values[2]{}; return WriteGuestBytes(info->values, values, sizeof(values)); }\n"
             "int APS5_VABI sceExampleRead(const Info* info) { Info copy{}; return ReadGuest(info, copy); }\n"
             "int APS5_VABI sceExampleReadBytes(const Info* info) { Info copy{}; return ReadGuestBytes(&copy, info, sizeof(copy)); }\n"
+            "int APS5_VABI sceExampleElement(int** table) { const int v = 1; return WriteGuest(&table[0], v); }\n"
             "int APS5_VABI sceExampleCallback(void (*callback)(int), int value) { callback(value); return value * 2; }\n"
             "int APS5_VABI sceExampleReference(Info& info) { info.size = 1; return 0; }\n"
             "int APS5_VABI sceExampleNull(void* out) { return out == nullptr ? 22 : 0; }\n"
@@ -148,10 +149,14 @@ class AccessTests(unittest.TestCase):
         source = (
             "int APS5_VABI sceExampleWrite(int** table) { const int v = 1; return WriteGuest(*table, v); }\n"
             "int APS5_VABI sceExampleRead(int** table) { int v = 0; return ReadGuest(v, *table); }\n"
+            "int APS5_VABI sceExampleWriteElement(int** table) { const int v = 1; return WriteGuest(table[0], v); }\n"
+            "int APS5_VABI sceExampleReadElement(int** table) { int v = 0; return ReadGuest(v, table[0]); }\n"
         )
         self.assertEqual(findings(source), [
             ("sceExampleWrite", "table", ["dereference"]),
             ("sceExampleRead", "table", ["dereference"]),
+            ("sceExampleWriteElement", "table", ["index"]),
+            ("sceExampleReadElement", "table", ["index"]),
         ])
 
     def test_qualified_members_named_like_the_parameter_are_not_reported(self):
