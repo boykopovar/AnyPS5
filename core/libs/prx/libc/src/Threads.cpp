@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include <algorithm>
 #include <atomic>
@@ -294,16 +295,19 @@ int APS5_VABI _Mtx_trylock_nid_postfix(void** handle) {
     void* current = handle ? __atomic_load_n(handle, __ATOMIC_ACQUIRE) : nullptr;
     if (current == &destroyedMutexMarker)
         return threadError;
-    if (handle && !current && GuestWritable_nid_no_patch(handle, sizeof(*handle))) {
-        auto* created = new (std::nothrow) DinkumwareMutex();
-        if (!created)
-            return threadNomem;
-        void* expected = nullptr;
-        if (!__atomic_compare_exchange_n(handle, &expected, static_cast<void*>(created), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-            delete created;
-        current = __atomic_load_n(handle, __ATOMIC_ACQUIRE);
-        if (current == &destroyedMutexMarker)
-            return threadError;
+    if (handle && !current) {
+        const GuestArena::HostWrite slotWrite(handle, sizeof(*handle));
+        if (slotWrite.Open() && GuestWritable_nid_no_patch(handle, sizeof(*handle))) {
+            auto* created = new (std::nothrow) DinkumwareMutex();
+            if (!created)
+                return threadNomem;
+            void* expected = nullptr;
+            if (!__atomic_compare_exchange_n(handle, &expected, static_cast<void*>(created), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                delete created;
+            current = __atomic_load_n(handle, __ATOMIC_ACQUIRE);
+            if (current == &destroyedMutexMarker)
+                return threadError;
+        }
     }
     if (current && static_cast<const DinkumwareMutex*>(current)->tag != mutexTag)
         return threadError;
