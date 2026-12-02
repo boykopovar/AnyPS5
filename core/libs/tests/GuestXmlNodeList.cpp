@@ -344,6 +344,45 @@ void APS5_VABI ReadOnlyBlockDeallocate(XmlMemAllocator* self, void* pointer, voi
 
 const XmlMemAllocatorVtable g_readOnlyBlockVtable{TestDestroy, TestDestroy, ReadOnlyBlockAllocate, ReadOnlyBlockDeallocate};
 
+struct StaticBlockAllocator {
+    XmlMemAllocator base;
+    alignas(void*) std::uint8_t storage[72]{};
+    bool deallocated = false;
+};
+
+void* APS5_VABI StaticBlockAllocate(XmlMemAllocator* self, std::size_t, void*) {
+    return reinterpret_cast<StaticBlockAllocator*>(self)->storage;
+}
+
+void APS5_VABI StaticBlockDeallocate(XmlMemAllocator* self, void* pointer, void*) {
+    auto* allocator = reinterpret_cast<StaticBlockAllocator*>(self);
+    Require(pointer == allocator->storage, "static allocator deallocates its storage");
+    allocator->deallocated = true;
+}
+
+const XmlMemAllocatorVtable g_staticBlockVtable{TestDestroy, TestDestroy, StaticBlockAllocate, StaticBlockDeallocate};
+
+struct ProtectOnAllocateAllocator {
+    XmlMemAllocator base;
+    GuardedPage* page = nullptr;
+    alignas(void*) std::uint8_t storage[72]{};
+    bool deallocated = false;
+};
+
+void* APS5_VABI ProtectOnAllocate(XmlMemAllocator* self, std::size_t, void*) {
+    auto* allocator = reinterpret_cast<ProtectOnAllocateAllocator*>(self);
+    allocator->page->ProtectReadOnly();
+    return allocator->storage;
+}
+
+void APS5_VABI ProtectOnDeallocate(XmlMemAllocator* self, void* pointer, void*) {
+    auto* allocator = reinterpret_cast<ProtectOnAllocateAllocator*>(self);
+    Require(pointer == allocator->storage, "post-allocate rollback deallocates the allocated block");
+    allocator->deallocated = true;
+}
+
+const XmlMemAllocatorVtable g_protectOnAllocateVtable{TestDestroy, TestDestroy, ProtectOnAllocate, ProtectOnDeallocate};
+
 bool Same(XmlNodeId left, XmlNodeId right) {
     return left.first == right.first && left.second == right.second && left.flag == right.flag;
 }
@@ -606,6 +645,135 @@ void TestCopyIntoLiveDestination() {
     Require(CountLiveBlocks(f.allocator) == liveWithBoth - 2, "destroying source frees remaining block");
 }
 
+void TestInvalidStoredStatePointer() {
+    Fixture f;
+    const XmlNodeId sampleNode{reinterpret_cast<void*>(0x1111), reinterpret_cast<void*>(0x2222), 1};
+
+    alignas(void*) std::uint8_t fakeBlock[72]{};
+    void* bogusPtr = reinterpret_cast<void*>(0xdeadbeefULL);
+    std::memcpy(fakeBlock, &bogusPtr, sizeof(bogusPtr));
+    XmlHandle fakeHandle{fakeBlock};
+    XmlHandle copyDst{nullptr};
+
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) {
+            void* nullPtr = nullptr;
+            std::memcpy(fakeBlock, &nullPtr, sizeof(nullPtr));
+        }
+        ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeList5clearEv(&fakeHandle); }, "clear rejects fake block with untrusted state pointer");
+        ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeList9terminateEv(&fakeHandle); }, "terminate rejects fake block with untrusted state pointer");
+        ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeListD1Ev(&fakeHandle); }, "destroy rejects fake block with untrusted state pointer");
+        ExpectLogicError([&] { _ZNK3sce3Xml3Dom8NodeList9getLengthEv(&fakeHandle); }, "getLength rejects fake block with untrusted state pointer");
+        ExpectLogicError([&] { _ZNK3sce3Xml3Dom8NodeList4itemEj(&fakeHandle, 0); }, "item rejects fake block with untrusted state pointer");
+        ExpectLogicError([&] { _ZNK3sce3Xml3Dom8NodeListixEj(&fakeHandle, 0); }, "operator[] rejects fake block with untrusted state pointer");
+        ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeList11insertFirstENS1_6NodeIdE(&fakeHandle, sampleNode); }, "insertFirst rejects fake block with untrusted state pointer");
+        ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeList10insertLastENS1_6NodeIdE(&fakeHandle, sampleNode); }, "insertLast rejects fake block with untrusted state pointer");
+        ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeList10removeItemENS1_6NodeIdE(&fakeHandle, sampleNode); }, "removeItem rejects fake block with untrusted state pointer");
+        ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeListC1ERKS2_(&copyDst, &fakeHandle); }, "copy from fake block rejects untrusted state pointer");
+        ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeListC1ERKS2_(&fakeHandle, &fakeHandle); }, "self-copy on fake block rejects untrusted state pointer");
+        Require(fakeHandle.impl == fakeBlock, "fake handle impl remains untouched");
+        Require(copyDst.impl == nullptr, "copy destination remains null after rejected fake block");
+    }
+
+    XmlHandle live{nullptr};
+    Require(Start(&live, &f.initializer) == 0, "live list starts for corruption test");
+    Require(_ZN3sce3Xml3Dom8NodeList10insertLastENS1_6NodeIdE(&live, sampleNode) == 0, "insert item into live list");
+    void* const liveImpl = live.impl;
+    const std::size_t liveBlocksBeforeCorrupt = CountLiveBlocks(f.allocator);
+
+    std::uint8_t savedStateBytes[sizeof(void*)]{};
+    std::memcpy(savedStateBytes, live.impl, sizeof(savedStateBytes));
+    void* corruptedPtr = reinterpret_cast<void*>(0x12345678ULL);
+    std::memcpy(live.impl, &corruptedPtr, sizeof(corruptedPtr));
+
+    ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeList5clearEv(&live); }, "clear rejects corrupted state pointer in live block");
+    ExpectLogicError([&] { _ZNK3sce3Xml3Dom8NodeList9getLengthEv(&live); }, "getLength rejects corrupted state pointer in live block");
+    ExpectLogicError([&] { _ZNK3sce3Xml3Dom8NodeList4itemEj(&live, 0); }, "item rejects corrupted state pointer in live block");
+    ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeList10insertLastENS1_6NodeIdE(&live, sampleNode); }, "insertLast rejects corrupted state pointer in live block");
+    ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeList9terminateEv(&live); }, "terminate rejects corrupted state pointer in live block");
+    ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeListD1Ev(&live); }, "destroy rejects corrupted state pointer in live block");
+    ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeListC1ERKS2_(&copyDst, &live); }, "copy rejects corrupted state pointer in live block");
+    Require(live.impl == liveImpl, "corrupted live block impl remains untouched");
+    Require(CountLiveBlocks(f.allocator) == liveBlocksBeforeCorrupt, "rejected corrupted operations do not free live block");
+    Require(copyDst.impl == nullptr, "copy destination remains null after rejected corrupted block");
+
+    std::memcpy(live.impl, savedStateBytes, sizeof(savedStateBytes));
+    Require(_ZNK3sce3Xml3Dom8NodeList9getLengthEv(&live) == 1, "restored live block keeps length");
+    Require(Same(_ZNK3sce3Xml3Dom8NodeList4itemEj(&live, 0), sampleNode), "restored live block keeps item");
+    Require(_ZN3sce3Xml3Dom8NodeList9terminateEv(&live) == 0, "restored live block terminates cleanly");
+    Require(live.impl == nullptr, "terminated live block clears impl");
+    Require(CountLiveBlocks(f.allocator) == liveBlocksBeforeCorrupt - 1, "terminated live block frees allocation");
+
+    StaticBlockAllocator staticAlloc{};
+    staticAlloc.base.vtable = &g_staticBlockVtable;
+    XmlInitParameter staticParam{&staticAlloc.base, nullptr, {0, 0}};
+    XmlHandle staticInit{&staticParam};
+    XmlHandle staticLive{nullptr};
+    Require(Start(&staticLive, &staticInit) == 0, "static allocator list starts");
+    XmlHandle staleHandle{staticLive.impl};
+    Require(_ZN3sce3Xml3Dom8NodeList9terminateEv(&staticLive) == 0, "static list terminates");
+    Require(staticAlloc.deallocated, "static list deallocates block");
+    ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeList5clearEv(&staleHandle); }, "clear rejects stale terminated block");
+    ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeList9terminateEv(&staleHandle); }, "terminate rejects stale terminated block");
+}
+
+void TestCopyOwnershipPreservesAliasedBlock() {
+    Fixture f;
+    const XmlNodeId ownerNode{reinterpret_cast<void*>(0x1111), reinterpret_cast<void*>(0x2222), 1};
+    const XmlNodeId srcNode{reinterpret_cast<void*>(0x3333), reinterpret_cast<void*>(0x4444), 2};
+
+    XmlHandle ownerList{nullptr};
+    XmlHandle srcList{nullptr};
+    Require(Start(&ownerList, &f.initializer) == 0, "owner list starts");
+    Require(_ZN3sce3Xml3Dom8NodeList10insertLastENS1_6NodeIdE(&ownerList, ownerNode) == 0, "insert item into owner list");
+    Require(Start(&srcList, &f.initializer) == 0, "src list starts");
+    Require(_ZN3sce3Xml3Dom8NodeList10insertLastENS1_6NodeIdE(&srcList, srcNode) == 0, "insert item into src list");
+
+    const std::size_t liveBeforeAlias = CountLiveBlocks(f.allocator);
+    XmlHandle aliasedDest{ownerList.impl};
+    _ZN3sce3Xml3Dom8NodeListC1ERKS2_(&aliasedDest, &srcList);
+    Require(aliasedDest.impl != nullptr && aliasedDest.impl != ownerList.impl, "copy into unowned aliased handle installs new block");
+    Require(CountLiveBlocks(f.allocator) == liveBeforeAlias + 1, "copy into unowned aliased handle preserves owner block");
+    Require(_ZNK3sce3Xml3Dom8NodeList9getLengthEv(&aliasedDest) == 1, "aliased copy has source length");
+    Require(Same(_ZNK3sce3Xml3Dom8NodeList4itemEj(&aliasedDest, 0), srcNode), "aliased copy has source item");
+    Require(_ZNK3sce3Xml3Dom8NodeList9getLengthEv(&ownerList) == 1, "owner list length remains intact");
+    Require(Same(_ZNK3sce3Xml3Dom8NodeList4itemEj(&ownerList, 0), ownerNode), "owner list item remains intact");
+
+    XmlHandle aliasedEmptyDest{ownerList.impl};
+    const XmlHandle empty{nullptr};
+    _ZN3sce3Xml3Dom8NodeListC1ERKS2_(&aliasedEmptyDest, &empty);
+    Require(aliasedEmptyDest.impl == nullptr, "copying empty into unowned aliased handle clears impl");
+    Require(CountLiveBlocks(f.allocator) == liveBeforeAlias + 1, "copying empty into unowned aliased handle does not free owner block");
+    Require(_ZNK3sce3Xml3Dom8NodeList9getLengthEv(&ownerList) == 1, "owner list remains intact after empty copy to alias");
+    Require(Same(_ZNK3sce3Xml3Dom8NodeList4itemEj(&ownerList, 0), ownerNode), "owner list item remains readable after empty copy to alias");
+
+    _ZN3sce3Xml3Dom8NodeListD1Ev(&aliasedDest);
+    _ZN3sce3Xml3Dom8NodeListD1Ev(&srcList);
+    _ZN3sce3Xml3Dom8NodeListD1Ev(&ownerList);
+    Require(CountLiveBlocks(f.allocator) == liveBeforeAlias - 2, "all blocks freed cleanly on destroy");
+}
+
+void TestAttachPostAllocateReadOnlyRollback() {
+    GuardedPage handlePage;
+    auto* guestList = reinterpret_cast<XmlHandle*>(handlePage.Start());
+    *guestList = XmlHandle{nullptr};
+
+    ProtectOnAllocateAllocator alloc{};
+    alloc.base.vtable = &g_protectOnAllocateVtable;
+    alloc.page = &handlePage;
+    XmlInitParameter param{&alloc.base, nullptr, {0, 0}};
+    XmlHandle init{&param};
+
+    ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeList10initializeEPKNS0_11InitializerE(guestList, &init); }, "initialize rolls back when self becomes read-only during allocate");
+    Require(alloc.deallocated, "post-allocate rollback deallocates block");
+
+    handlePage.ProtectReadWrite();
+    Require(guestList->impl == nullptr, "guest handle remains null after post-allocate rollback");
+
+    XmlHandle rolledBack{alloc.storage};
+    ExpectLogicError([&] { _ZN3sce3Xml3Dom8NodeList5clearEv(&rolledBack); }, "rolled-back block is unregistered from live blocks");
+}
+
 }
 
 int main() {
@@ -616,5 +784,8 @@ int main() {
     TestRemoveFirstDuplicate();
     TestGuestHandleSafety();
     TestCopyIntoLiveDestination();
+    TestInvalidStoredStatePointer();
+    TestCopyOwnershipPreservesAliasedBlock();
+    TestAttachPostAllocateReadOnlyRollback();
     return 0;
 }
