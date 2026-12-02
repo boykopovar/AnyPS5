@@ -1,5 +1,6 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/general/AsmMacros.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <atomic>
@@ -60,45 +61,45 @@ void FaultTestSimdDivideResume();
 }
 
 asm(".text\n"
-    ".globl FaultTestRead\n"
-    "FaultTestRead:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestRead") "\n"
+    APS5_ASM_SYMBOL("FaultTestRead") ":\n"
     "    xorl %eax, %eax\n"
-    ".globl FaultTestReadSite\n"
-    "FaultTestReadSite:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestReadSite") "\n"
+    APS5_ASM_SYMBOL("FaultTestReadSite") ":\n"
     "    movq (%rdi), %rax\n"
-    ".globl FaultTestReadResume\n"
-    "FaultTestReadResume:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestReadResume") "\n"
+    APS5_ASM_SYMBOL("FaultTestReadResume") ":\n"
     "    ret\n"
-    ".globl FaultTestWrite\n"
-    "FaultTestWrite:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestWrite") "\n"
+    APS5_ASM_SYMBOL("FaultTestWrite") ":\n"
     "    xorl %eax, %eax\n"
-    ".globl FaultTestWriteSite\n"
-    "FaultTestWriteSite:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestWriteSite") "\n"
+    APS5_ASM_SYMBOL("FaultTestWriteSite") ":\n"
     "    movq %rsi, (%rdi)\n"
-    ".globl FaultTestWriteResume\n"
-    "FaultTestWriteResume:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestWriteResume") "\n"
+    APS5_ASM_SYMBOL("FaultTestWriteResume") ":\n"
     "    ret\n"
-    ".globl FaultTestIllegal\n"
-    "FaultTestIllegal:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestIllegal") "\n"
+    APS5_ASM_SYMBOL("FaultTestIllegal") ":\n"
     "    xorl %eax, %eax\n"
-    ".globl FaultTestIllegalSite\n"
-    "FaultTestIllegalSite:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestIllegalSite") "\n"
+    APS5_ASM_SYMBOL("FaultTestIllegalSite") ":\n"
     "    ud2\n"
-    ".globl FaultTestIllegalResume\n"
-    "FaultTestIllegalResume:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestIllegalResume") "\n"
+    APS5_ASM_SYMBOL("FaultTestIllegalResume") ":\n"
     "    ret\n"
-    ".globl FaultTestDivide\n"
-    "FaultTestDivide:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestDivide") "\n"
+    APS5_ASM_SYMBOL("FaultTestDivide") ":\n"
     "    movl %edi, %eax\n"
     "    cltd\n"
-    ".globl FaultTestDivideSite\n"
-    "FaultTestDivideSite:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestDivideSite") "\n"
+    APS5_ASM_SYMBOL("FaultTestDivideSite") ":\n"
     "    idivl %esi\n"
-    ".globl FaultTestDivideResume\n"
-    "FaultTestDivideResume:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestDivideResume") "\n"
+    APS5_ASM_SYMBOL("FaultTestDivideResume") ":\n"
     "    ret\n"
-    ".globl FaultTestRegisters\n"
-    "FaultTestRegisters:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestRegisters") "\n"
+    APS5_ASM_SYMBOL("FaultTestRegisters") ":\n"
     "    pushq %r12\n"
     "    pushq %r13\n"
     "    pushq %rbx\n"
@@ -112,11 +113,11 @@ asm(".text\n"
     "1:\n"
     "    movdqu 0(%rbx), %xmm8\n"
     "2:\n"
-    ".globl FaultTestRegistersSite\n"
-    "FaultTestRegistersSite:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestRegistersSite") "\n"
+    APS5_ASM_SYMBOL("FaultTestRegistersSite") ":\n"
     "    movq (%rdi), %rax\n"
-    ".globl FaultTestRegistersResume\n"
-    "FaultTestRegistersResume:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestRegistersResume") "\n"
+    APS5_ASM_SYMBOL("FaultTestRegistersResume") ":\n"
     "    movq %r12, 72(%rbx)\n"
     "    movq %r13, 80(%rbx)\n"
     "    cmpl $0, 64(%rbx)\n"
@@ -131,8 +132,8 @@ asm(".text\n"
     "    popq %r13\n"
     "    popq %r12\n"
     "    ret\n"
-    ".globl FaultTestJump\n"
-    "FaultTestJump:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestJump") "\n"
+    APS5_ASM_SYMBOL("FaultTestJump") ":\n"
     "    pushq %rbx\n"
     "    pushq %rbp\n"
     "    pushq %r12\n"
@@ -151,8 +152,8 @@ asm(".text\n"
     "    movq %r15, 56(%rsi)\n"
     "    stmxcsr 64(%rsi)\n"
     "    fnstcw 68(%rsi)\n"
-    ".globl FaultTestJumpSite\n"
-    "FaultTestJumpSite:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestJumpSite") "\n"
+    APS5_ASM_SYMBOL("FaultTestJumpSite") ":\n"
     "    movq (%rdi), %rax\n"
     "    xorl %eax, %eax\n"
     "5:\n"
@@ -164,8 +165,8 @@ asm(".text\n"
     "    popq %rbp\n"
     "    popq %rbx\n"
     "    ret\n"
-    ".globl FaultTestSimdDivide\n"
-    "FaultTestSimdDivide:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestSimdDivide") "\n"
+    APS5_ASM_SYMBOL("FaultTestSimdDivide") ":\n"
     "    subq $8, %rsp\n"
     "    stmxcsr (%rsp)\n"
     "    movl $0x1d80, 4(%rsp)\n"
@@ -174,11 +175,11 @@ asm(".text\n"
     "    cvtsi2ss %eax, %xmm0\n"
     "    xorps %xmm1, %xmm1\n"
     "    xorl %eax, %eax\n"
-    ".globl FaultTestSimdDivideSite\n"
-    "FaultTestSimdDivideSite:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestSimdDivideSite") "\n"
+    APS5_ASM_SYMBOL("FaultTestSimdDivideSite") ":\n"
     "    divss %xmm1, %xmm0\n"
-    ".globl FaultTestSimdDivideResume\n"
-    "FaultTestSimdDivideResume:\n"
+    ".globl " APS5_ASM_SYMBOL("FaultTestSimdDivideResume") "\n"
+    APS5_ASM_SYMBOL("FaultTestSimdDivideResume") ":\n"
     "    ldmxcsr (%rsp)\n"
     "    addq $8, %rsp\n"
     "    ret\n");
@@ -203,6 +204,10 @@ static constexpr std::size_t TrapnoOffset = 0xc0;
 static constexpr std::size_t AddrOffset = 0xc8;
 static constexpr std::size_t ErrOffset = 0xd8;
 static constexpr std::size_t RipOffset = 0xe0;
+static constexpr std::size_t FpformatOffset = 0x110;
+static constexpr std::size_t OwnedfpOffset = 0x118;
+static constexpr std::uint64_t MC_FPFMT_XMM = 0x10002;
+static constexpr std::uint64_t MC_FPOWNED_FPU = 0x20001;
 static constexpr std::size_t Xmm8Offset = 0x140 + 160 + 8 * 16;
 static constexpr std::uintptr_t NullAddress = 0x10;
 static constexpr std::uintptr_t NonCanonicalAddress = 0x8000000000000000ULL;
@@ -216,7 +221,7 @@ static constexpr int ChildTimeoutSeconds = 10;
 static constexpr const char* RemoveAndReturnMode = "remove-and-return";
 static constexpr const char* HandledMarker = "[guest_exception_fault] handler removed itself\n";
 
-enum class Mode { Resume, Registers, Nested, Jump, Retry, Unprotect, Remove };
+enum class Mode { Resume, Registers, Nested, Jump, Sigreturn, Retry, Unprotect, Remove };
 
 static void RequireFailed(const char* expression, const char* file, int line) {
     std::fprintf(stderr, "[guest_exception_fault] Require failed: %s at %s:%d\n", expression, file, line);
@@ -283,6 +288,8 @@ static void Check(int signum, void* context, const Expected& want) {
     Require(Field<std::uint32_t>(context, TrapnoOffset) == want.trapno);
     Require(Field<std::uint64_t>(context, AddrOffset) == want.addr);
     Require(Field<std::uint64_t>(context, RipOffset) == want.site);
+    Require(Field<std::uint64_t>(context, FpformatOffset) == MC_FPFMT_XMM);
+    Require(Field<std::uint64_t>(context, OwnedfpOffset) == MC_FPOWNED_FPU);
 }
 
 static void Resume(void* context, std::uintptr_t resume) {
@@ -318,6 +325,10 @@ static void APS5_VABI Handler(int signum, void* context) {
         return;
     }
     if (mode == Mode::Jump) longjmp_nid_postfix(jumpBuffer, JumpValue);
+    if (mode == Mode::Sigreturn) {
+        Resume(context, expected.resume);
+        Require(SigreturnContext_nid_no_patch(static_cast<const UserUcontext*>(context)) != -1);
+    }
     if (mode == Mode::Nested) Require(FaultTestIllegal() == Resumed);
     if (mode == Mode::Registers) {
         Require(Field<std::uint64_t>(context, R13Offset) == 0x5555666677778888ULL);
@@ -432,6 +443,15 @@ static void TestJumpOut() {
     for (int round = 0; round < 3; ++round) {
         Arm(Mode::Jump, {GUEST_SIGSEGV, T_PAGEFLT, NullAddress, Address(FaultTestJumpSite), 0});
         Require(FaultTestJump(NullAddress, jumpBuffer) == JumpValue);
+        Require(calls.load() == 1);
+    }
+    TestRead();
+}
+
+static void TestSigreturn() {
+    for (int round = 0; round < 3; ++round) {
+        Arm(Mode::Sigreturn, {GUEST_SIGSEGV, T_PAGEFLT, NullAddress, Address(FaultTestReadSite), Address(FaultTestReadResume)});
+        Require(FaultTestRead(NullAddress) == Resumed);
         Require(calls.load() == 1);
     }
     TestRead();
@@ -609,6 +629,7 @@ int main(int argc, char** argv) {
     TestRegisters();
     TestNested();
     TestJumpOut();
+    TestSigreturn();
     TestOtherThread();
     TestWatchedStore();
     TestReturnUnchanged();

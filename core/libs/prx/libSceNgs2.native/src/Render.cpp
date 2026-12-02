@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "Ngs2Internal.hpp"
 
@@ -90,6 +92,12 @@ std::uint32_t Ngs2ReadSamplerPcm(Ngs2Voice& voice, float* dest, std::uint32_t st
         }
         if (block.data != nullptr && block.dataCursor >= block.info.data_size) {
             if (voice.blocks.size() == 1 && voice.acceptsBlocks) break;
+            const auto samples = static_cast<std::uint64_t>(block.info.num_skip_samples) + block.info.num_samples;
+            if (block.info.num_repeats == UINT32_MAX && voice.blocks.size() > 1 && block.info.data_size != 0 && samples * frameBytes > block.info.data_size) {
+                block.dataCursor = 0;
+                ++block.numRepeated;
+                continue;
+            }
             Ngs2FinishBlock(voice);
             continue;
         }
@@ -313,9 +321,8 @@ static std::vector<float> PortGains(const Ngs2Voice& voice, const Ngs2Voice& sou
     return gains;
 }
 
-static void MixPort(Ngs2Voice& voice, const Ngs2Voice& source, const Ngs2Port& port, std::uint32_t sourceBuffer, const std::vector<float>& gains, std::uint32_t grain) {
+static void MixPort(Ngs2Voice& voice, const Ngs2Voice& source, const Ngs2Port& port, std::uint32_t sourceBuffer, const std::vector<float>& gains, std::vector<float>& destSamples, std::uint32_t grain) {
     const auto& sourceSamples = source.Samples(sourceBuffer);
-    auto& destSamples = voice.Samples(port.destInput);
     if (sourceSamples.size() != static_cast<std::size_t>(grain) * source.channels ||
         destSamples.size() != static_cast<std::size_t>(grain) * voice.InputChannels()) {
         throw std::runtime_error("NGS2: channel layout changes during input rendering are not implemented");
@@ -341,6 +348,11 @@ static void MixPort(Ngs2Voice& voice, const Ngs2Voice& source, const Ngs2Port& p
 }
 
 static void MixInputs(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices, std::uint32_t grain, std::uint32_t systemRate) {
+    auto& key = voice.compressor.keySamples;
+    const bool useKey = !PS4_LIBRARY && voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER &&
+        voice.rack->maxInputs >= 2 && (voice.compressor.param.flags & 0x9u) == 0x8u;
+    if (useKey) key.assign(voice.samples.size(), 0.0f);
+    else key.clear();
     for (auto* source : voices) {
         for (std::size_t p = 0; p < source->ports.size(); p++) {
             auto& port = source->ports[p];
@@ -363,16 +375,90 @@ static void MixInputs(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices, s
             std::uint32_t outputs = 0;
             auto gains = PortGains(voice, *source, port, outputs);
             if (port.mixed && (port.mixedOutputs != outputs || port.mixedSources != source->channels)) port.mixed = false;
-            const bool unmixedInput = destInput != 0 && voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER;
-            if (source->hasSamples && !source->KilledForRender() && !unmixedInput) {
+            const bool secondaryInput = destInput != 0 && voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER;
+            if (source->hasSamples && !source->KilledForRender() && (!secondaryInput || (useKey && destInput == 1))) {
                 const auto sourceBuffer = source->rack->customPortBuffers.empty() ? 0u : source->rack->customPortBuffers[p];
-                MixPort(voice, *source, port, sourceBuffer, gains, grain);
-                voice.hasSamples = true;
+                auto& samples = secondaryInput ? key : voice.Samples(destInput);
+                MixPort(voice, *source, port, sourceBuffer, gains, samples, grain);
+                if (!secondaryInput) voice.hasSamples = true;
             }
             port.mixedGains = std::move(gains);
             port.mixedOutputs = outputs;
             port.mixedSources = source->channels;
             port.mixed = true;
+        }
+    }
+}
+
+static float CompressorCoefficient(float seconds, std::uint32_t sampleRate) {
+    const auto samples = static_cast<std::int32_t>(seconds * static_cast<float>(sampleRate));
+    return samples == 0 ? 0.0f : std::exp(-1.0f / static_cast<float>(samples));
+}
+
+static bool CompressorKnee(float knee) {
+    if (knee == 0.0f) return false;
+    if (!PS4_LIBRARY) return true;
+    return ApplicationCompiledSdkVersion() >= 0x1700000;
+}
+
+static void ProcessCompressor(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t sampleRate) {
+    auto& compressor = voice.compressor;
+    if (!compressor.configured) return;
+    const auto& param = compressor.param;
+    const bool mastering = voice.rack->rackId == SCE_NGS2_RACK_ID_MASTERING;
+    if ((param.flags & 1u) != 0) {
+        compressor.gain.fill(1.0f);
+        return;
+    }
+    if (voice.userFxHandler != nullptr) throw std::runtime_error("NGS2: a submixer compressor on a voice with a UserFx handler is not implemented");
+    const auto channels = std::min<std::uint32_t>(voice.channels, NGS2_MAX_CHANNELS);
+    const auto& detector = compressor.keySamples.empty() ? voice.samples : compressor.keySamples;
+    const float attack = CompressorCoefficient(param.attack_time, sampleRate);
+    const float release = CompressorCoefficient(param.release_time, sampleRate);
+    const bool knee = CompressorKnee(param.knee);
+    std::array<float, NGS2_MAX_CHANNELS> level{};
+    for (std::uint32_t start = 0; start < grain; start += 32) {
+        const auto count = std::min<std::uint32_t>(32, grain - start);
+        for (std::uint32_t channel = 0; channel < channels; channel++) {
+            const float* samples = detector.data() + static_cast<std::size_t>(channel) * grain + start;
+            float value = 0.0f;
+            if ((param.flags & 2u) != 0) {
+                for (std::uint32_t i = 0; i < count; i++) value += samples[i] * samples[i];
+                value = std::sqrt(value / static_cast<float>(count));
+            } else {
+                for (std::uint32_t i = 0; i < count; i++) value = std::max(value, std::abs(samples[i]));
+            }
+            level[channel] = value;
+        }
+        if (PS4_LIBRARY || (param.flags & 0x20u) == 0) {
+            const bool lfeApart = (param.flags & (PS4_LIBRARY ? 0x8u : 0x10u)) != 0;
+            float loudest = 0.0f;
+            for (std::uint32_t channel = 0; channel < channels; channel++) {
+                if (!lfeApart || channel != 3) loudest = std::max(loudest, level[channel]);
+            }
+            for (std::uint32_t channel = 0; channel < channels; channel++) {
+                if (!lfeApart || channel != 3) level[channel] = loudest;
+            }
+        }
+        const float kneeStart = knee ? param.threshold * (1.0f - param.knee * 0.5f) : param.threshold;
+        const float kneeWidth = param.threshold - kneeStart;
+        for (std::uint32_t channel = 0; channel < channels; channel++) {
+            const float x = level[channel];
+            float target = 1.0f;
+            if (x > kneeStart && x - kneeStart <= kneeWidth) {
+                const float d = x - kneeStart;
+                target = (kneeStart + d * (1.0f + 0.5f * (d / kneeWidth) * (param.ratio - 1.0f))) / x;
+            } else if (x > kneeStart) {
+                target = mastering ? param.threshold / x : (param.threshold + (x - param.threshold) * param.ratio) / x;
+            }
+            float& gain = compressor.gain[channel];
+            const float coefficient = gain <= target ? release : attack;
+            float* samples = voice.samples.data() + static_cast<std::size_t>(channel) * grain + start;
+            for (std::uint32_t i = 0; i < count; i++) {
+                gain = coefficient * gain + (1.0f - coefficient) * target;
+                samples[i] *= gain * param.level;
+            }
+            if (std::abs(target - gain) <= 0.01f && (mastering || coefficient * gain + (1.0f - coefficient) * target == gain)) gain = target;
         }
     }
 }
@@ -441,6 +527,11 @@ static void RenderVoice(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices,
             else if (voice.outputTransition != Ngs2VoiceTransition::Kill) RenderSampler(voice, grain, systemRate);
         } else {
             MixInputs(voice, voices, grain, systemRate);
+            if (voice.masteringLfe.enabled) Ngs2ApplyMasteringLfe(voice, grain, systemRate);
+            if (voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER ||
+                (!PS4_LIBRARY && voice.rack->rackId == SCE_NGS2_RACK_ID_MASTERING)) {
+                ProcessCompressor(voice, grain, systemRate);
+            }
         }
         if (voice.rack->rackId == SCE_NGS2_RACK_ID_REVERB && voice.reverb) voice.hasSamples = Ngs2ProcessReverb(voice, grain, systemRate);
         Ngs2ProcessLegacyUserFx(voice, grain, systemRate);
@@ -566,13 +657,13 @@ static std::size_t SampleBytes(std::uint32_t waveformType) {
 }
 
 static bool HasMasteringMap(std::uint32_t channels, std::uint32_t outputChannels) {
-    if (PS4_LIBRARY) return channels == 2 && (outputChannels == 6 || outputChannels == 8);
     return HasDefaultMap(channels) && HasDefaultMap(outputChannels);
 }
 
-static float MasteringOutputLevel(std::uint32_t channels, std::uint32_t channel, std::uint32_t outputChannels, std::uint32_t dest) {
+static float MasteringOutputLevel(std::uint32_t channels, std::uint32_t channel, std::uint32_t outputChannels, std::uint32_t dest, bool customMastering) {
+    if (PS4_LIBRARY && customMastering) return channel == dest ? 1.0f : 0.0f;
     if (channels == outputChannels) return PS4_LIBRARY || HasDefaultMap(channels) ? static_cast<float>(channel == dest) : OddCountLevel(channels, channel, channels, dest);
-    if (channels == 1) return dest == 0 ? 1.0f : 0.0f;
+    if (channels == 1 && !PS4_LIBRARY) return dest == 0 ? 1.0f : 0.0f;
     return Ngs2DefaultLevel(channels, channel, outputChannels, dest);
 }
 
@@ -617,6 +708,16 @@ static std::vector<std::size_t> OutputBytes(const Ngs2System& system, const Ngs2
     return outputBytes;
 }
 
+void Ngs2RenderRefused(const Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo, std::uint32_t numBufferInfo) {
+    const std::size_t grain = system.option.num_grain_samples;
+    for (std::uint32_t i = 0; i < numBufferInfo; i++) {
+        const auto& output = bufferInfo[i];
+        const std::size_t bytes = grain * output.num_channels * SampleBytes(output.waveform_type);
+        if (output.buffer_size < bytes) throw std::invalid_argument("NGS2: render buffer " + std::to_string(i) + " is too small");
+        if (output.buffer != nullptr) std::memset(output.buffer, 0, bytes);
+    }
+}
+
 void Ngs2RenderSilence(const Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo, std::uint32_t numBufferInfo) {
     const auto outputBytes = OutputBytes(system, bufferInfo, numBufferInfo);
     for (std::uint32_t i = 0; i < numBufferInfo; i++) {
@@ -648,14 +749,29 @@ void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo
         std::vector<std::vector<float>> mixes(numBufferInfo);
         for (auto* voice : voices) {
             RenderVoice(*voice, voices, grain, system.option.sample_rate);
-            if ((voice->rack->rackId != SCE_NGS2_RACK_ID_MASTERING && voice->rack->rackId != SCE_NGS2_RACK_ID_CUSTOM_MASTERING) || !voice->hasSamples || voice->KilledForRender()) continue;
+            if ((voice->rack->rackId != SCE_NGS2_RACK_ID_MASTERING && voice->rack->rackId != SCE_NGS2_RACK_ID_CUSTOM_MASTERING) || !voice->hasSamples || voice->KilledForRender() || Ngs2MasteringOutputUnbound(*voice, numBufferInfo)) continue;
             auto& mix = OutputMix(mixes, bufferInfo, numBufferInfo, *voice, grain);
             const std::uint32_t outputChannels = bufferInfo[voice->outputId].num_channels;
+            if (!PS4_LIBRARY && voice->rack->rackId == SCE_NGS2_RACK_ID_MASTERING) {
+                std::vector<float> mapped(grain);
+                for (std::uint32_t dest = 0; dest < outputChannels; dest++) {
+                    std::fill(mapped.begin(), mapped.end(), 0.0f);
+                    for (std::uint32_t channel = 0; channel < voice->channels; channel++) {
+                        const float map = MasteringOutputLevel(voice->channels, channel, outputChannels, dest, false);
+                        if (map == 0.0f) continue;
+                        for (std::uint32_t i = 0; i < grain; i++) mapped[i] += voice->samples[channel * grain + i] * map;
+                    }
+                    const bool lfe = dest == 3 && voice->channels >= 4 && outputChannels >= 4;
+                    const float level = lfe ? voice->lfeLevel : voice->fbwLevel;
+                    for (std::uint32_t i = 0; i < grain; i++) mix[i * outputChannels + dest] += mapped[i] * level;
+                }
+                continue;
+            }
             for (std::uint32_t channel = 0; channel < voice->channels; channel++) {
                 const bool lfe = channel == 3 && (voice->channels == 6 || voice->channels == 8);
                 const float level = lfe ? voice->lfeLevel : voice->fbwLevel;
                 for (std::uint32_t dest = 0; dest < outputChannels; dest++) {
-                    const float map = MasteringOutputLevel(voice->channels, channel, outputChannels, dest);
+                    const float map = MasteringOutputLevel(voice->channels, channel, outputChannels, dest, voice->rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING);
                     if (map == 0.0f) continue;
                     for (std::uint32_t i = 0; i < grain; i++) mix[i * outputChannels + dest] += voice->samples[channel * grain + i] * level * map;
                 }
