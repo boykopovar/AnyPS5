@@ -152,6 +152,15 @@ int main() {
     Require(cpuset_getid_nid_postfix(LevelCpuset, WhichIrq, -1, &setid) == -1 && Error() == Einval);
     Require(cpuset_getid_nid_postfix(LevelCpuset, WhichDomain, -1, &setid) == -1 && Error() == Einval);
 
+    std::uint64_t untouched[1] = {0x5a};
+    Require(cpuset_getaffinity_nid_postfix(LevelWhich, WhichDomain, -1, 8, untouched) == -1 && Error() == Esrch && untouched[0] == 0x5a);
+    Require(cpuset_getaffinity_nid_postfix(LevelWhich, WhichDomain, 0, 8, untouched) == -1 && Error() == Esrch && untouched[0] == 0x5a);
+    Require(cpuset_getaffinity_nid_postfix(LevelWhich, WhichDomain, 999999, 8, untouched) == -1 && Error() == Esrch && untouched[0] == 0x5a);
+    Require(!SetAffinity(LevelRoot, WhichDomain, -1, 0) && Error() == Einval);
+    Require(!SetAffinity(LevelCpuset, WhichDomain, -1, 0) && Error() == Einval);
+    Require(!SetAffinity(LevelWhich, WhichDomain, -1, 0) && Error() == Einval);
+    Require(!SetAffinity(LevelWhich, WhichDomain, 999999, 0) && Error() == Einval);
+
     Require(cpuset_getid_nid_postfix(LevelWhich, WhichProcess, -1, &setid) == -1 && Error() == Einval);
     Require(cpuset_getid_nid_postfix(LevelWhich, WhichThread, -1, &setid) == -1 && Error() == Einval);
 
