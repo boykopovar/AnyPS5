@@ -698,6 +698,9 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
         if (index >= voice.customPitchShift.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_PITCH_SHIFT) APS5_INVALID_ARG_EX;
         return ParamAs<Ngs2CustomVoicePitchShiftParam>(param);
     }
+    if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION) {
+        return Ngs2CaptureConvolutionControl(voice, param);
+    }
     if (voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER && param.id == SCE_NGS2_SUBMIXER_VOICE_PARAM_USER_FX)
         return ParamAs<Ngs2SubmixerVoiceUserFxParam>(param);
     if (voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER && param.id == SCE_NGS2_SUBMIXER_VOICE_PARAM_FILTER) {
@@ -863,6 +866,9 @@ void Ngs2Voice::ApplyPendingControls() {
                         port.detachedDest = 0;
                         port.destInput = patch.dest_input_id;
                     } else ApplyParam(*this, param);
+                } else if constexpr (std::is_same_v<TValue, Ngs2ConvolutionControl>) {
+                    applyEvents();
+                    Ngs2ApplyConvolutionControl(*this, std::move(value));
                 } else Ngs2ApplyCustomParam(*this, value.header);
             }, control);
             ++applied;

@@ -190,8 +190,11 @@ int Ngs2CheckCustomRack(std::uint32_t rackId, const Ngs2CustomRackOption& option
             if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
                 throw std::runtime_error("NGS2: the custom Convolution module on this rack is not implemented");
             }
-            if (option.module[m].option != nullptr && option.module[m].option->size < sizeof(Ngs2CustomModuleOption)) {
-                throw std::runtime_error("NGS2: this custom Convolution module option size is not implemented");
+            if (const auto* moduleOption = option.module[m].option) {
+                constexpr std::uint32_t ConvolutionOptionSize = 64;
+                if (moduleOption->size != sizeof(Ngs2CustomModuleOption) && moduleOption->size != ConvolutionOptionSize) {
+                    throw std::runtime_error("NGS2: this custom Convolution module option size is not implemented");
+                }
             }
             continue;
         }
@@ -541,9 +544,9 @@ static void Radix2Fft(std::vector<float>& real, std::vector<float>& imag, bool i
 
 static void EnsureConvolutionPrepared(Ngs2VoiceCustomConvolution& conv, std::uint32_t channels, std::uint32_t grain) {
     if (!conv.configured || conv.impulse.empty() || grain == 0) return;
-    std::size_t partSize = 1;
-    while (partSize < grain) partSize <<= 1;
-    const std::size_t fftSize = partSize * 2;
+    const std::size_t partSize = grain;
+    std::size_t fftSize = 1;
+    while (fftSize < partSize * 2) fftSize <<= 1;
     const std::size_t numPartitions = (conv.impulse.size() + partSize - 1) / partSize;
     if (conv.partitionSize != partSize || conv.fftSize != fftSize || conv.irFreqReal.size() != numPartitions) {
         conv.partitionSize = partSize;
@@ -594,7 +597,7 @@ static void ProcessDelay(Ngs2Voice& voice, std::size_t module, std::uint32_t gra
             for (std::uint32_t t = 0; t < delay.maxTaps && t < 8; ++t) {
                 if (!delay.taps[t].active) continue;
                 const std::size_t rp = (wp + maxSamples - tapSamples[t]) % maxSamples;
-                const float delayed = buf[rp];
+                const float delayed = tapSamples[t] == 0 ? in : buf[rp];
                 wet += delayed * delay.taps[t].wetLevel;
                 feedbackSum += delayed * delay.taps[t].feedback;
             }
@@ -646,8 +649,7 @@ static void ProcessConvolution(Ngs2Voice& voice, std::size_t module, std::uint32
             chData[i] = dry * conv.dryLevel + wet * conv.wetLevel;
         }
         for (std::size_t i = 0; i < partSize; ++i) {
-            overlap[i] = (i + grain < fftSize) ? accumReal[i + grain] : 0.0f;
-            if (i + grain < partSize) overlap[i] += overlap[i + grain];
+            overlap[i] = accumReal[i + partSize];
         }
     }
     conv.fdlCursor = (conv.fdlCursor + 1) % numPartitions;
@@ -675,6 +677,32 @@ static void ProcessChannelMixer(Ngs2Voice& voice, std::size_t module, std::uint3
         }
     }
     RefreshHasSamples(voice);
+}
+
+Ngs2ConvolutionControl Ngs2CaptureConvolutionControl(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
+    const auto index = param.id & 0xffu;
+    if ((index & 0xe0u) != 0) throw std::runtime_error("NGS2: custom Convolution parameter position bits 5 to 7 are not implemented");
+    if (index >= voice.customConvolution.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION) {
+        throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
+    }
+    if (param.size < sizeof(Ngs2CustomVoiceConvolutionParam)) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE};
+    const auto& convolution = reinterpret_cast<const Ngs2CustomVoiceConvolutionParam&>(param);
+    if (!std::isfinite(convolution.wet_level) || !std::isfinite(convolution.dry_level)) APS5_INVALID_ARG_EX;
+    Ngs2ConvolutionControl control{index, convolution.wet_level, convolution.dry_level, {}};
+    if (convolution.impulse_response != nullptr && convolution.ir_length > 0) {
+        control.impulse.resize(convolution.ir_length);
+        if (!GuestCopyIn_nid_no_patch(control.impulse.data(), convolution.impulse_response, control.impulse.size() * sizeof(float))) APS5_INVALID_ARG_EX;
+    }
+    return control;
+}
+
+void Ngs2ApplyConvolutionControl(Ngs2Voice& voice, Ngs2ConvolutionControl control) {
+    auto& conv = voice.customConvolution[control.index];
+    conv = {};
+    conv.wetLevel = control.wetLevel;
+    conv.dryLevel = control.dryLevel;
+    conv.impulse = std::move(control.impulse);
+    conv.configured = !conv.impulse.empty();
 }
 
 void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
@@ -714,33 +742,7 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         return;
     }
     if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION) {
-        const auto rawIndex = param.id & 0xffu;
-        if ((rawIndex & 0xe0u) != 0) throw std::runtime_error("NGS2: custom Convolution parameter position bits 5 to 7 are not implemented");
-        if (rawIndex >= voice.customConvolution.size() || voice.rack->customModuleIds[rawIndex] != SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION) {
-            throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
-        }
-        if (param.size < sizeof(Ngs2CustomVoiceConvolutionParam)) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE};
-        const auto& convParam = reinterpret_cast<const Ngs2CustomVoiceConvolutionParam&>(param);
-        if (!std::isfinite(convParam.wet_level) || !std::isfinite(convParam.dry_level)) APS5_INVALID_ARG_EX;
-        auto& conv = voice.customConvolution[rawIndex];
-        conv.wetLevel = convParam.wet_level;
-        conv.dryLevel = convParam.dry_level;
-        conv.impulse.clear();
-        conv.partitionSize = 0;
-        conv.fftSize = 0;
-        conv.irFreqReal.clear();
-        conv.irFreqImag.clear();
-        conv.fdlReal.clear();
-        conv.fdlImag.clear();
-        conv.overlap.clear();
-        conv.fdlCursor = 0;
-        if (convParam.impulse_response != nullptr && convParam.ir_length > 0) {
-            conv.impulse.resize(convParam.ir_length);
-            if (!GuestCopyIn_nid_no_patch(conv.impulse.data(), convParam.impulse_response, conv.impulse.size() * sizeof(float))) APS5_INVALID_ARG_EX;
-            conv.configured = true;
-        } else {
-            conv.configured = false;
-        }
+        Ngs2ApplyConvolutionControl(voice, Ngs2CaptureConvolutionControl(voice, param));
         return;
     }
     if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER) {

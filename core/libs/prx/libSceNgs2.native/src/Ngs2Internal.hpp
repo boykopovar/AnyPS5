@@ -185,6 +185,13 @@ struct Ngs2ParamControl {
     bool destDestroyed = false;
 };
 
+struct Ngs2ConvolutionControl {
+    std::uint32_t index;
+    float wetLevel;
+    float dryLevel;
+    std::vector<float> impulse;
+};
+
 struct Ngs2Atrac9Frame {
     std::uint32_t frameSamples = 0;
     std::uint32_t framesInSuperframe = 0;
@@ -193,7 +200,7 @@ struct Ngs2Atrac9Frame {
 
 using Ngs2PendingControl = std::variant<std::uint32_t, Ngs2VoicePortVolumeParam, Ngs2VoicePortMatrixParam,
     Ngs2MatrixControl, Ngs2SamplerVoicePitchParam, Ngs2MasteringVoiceGainParam, Ngs2CustomVoicePitchShiftParam, Ngs2SubmixerVoiceUserFxParam, Ngs2CustomVoiceUserFxParam, Ngs2UserFxControl,
-    Ngs2ParamControl>;
+    Ngs2ParamControl, Ngs2ConvolutionControl>;
 
 struct Ngs2VoiceCustomDelayTap {
     float delayMs = 0.0f;
@@ -470,6 +477,8 @@ std::uint32_t Ngs2ReadSamplerVag(Ngs2Voice& voice, float* dest, std::uint32_t st
 void Ngs2CleanupUserFx(Ngs2Rack& rack);
 int Ngs2ApplyCustomGainParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);
 void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);
+Ngs2ConvolutionControl Ngs2CaptureConvolutionControl(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);
+void Ngs2ApplyConvolutionControl(Ngs2Voice& voice, Ngs2ConvolutionControl control);
 int Ngs2CheckMasteringParamId(const Ngs2Rack& rack, std::uint32_t id);
 void Ngs2CheckMasteringModuleParam(const Ngs2VoiceParamHeader& param);
 bool Ngs2IsMasteringModuleParam(const Ngs2Voice& voice, std::uint32_t id);
