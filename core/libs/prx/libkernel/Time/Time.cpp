@@ -25,6 +25,7 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -131,6 +132,24 @@ GuestClockPause& ClockPause() {
     return pause;
 }
 
+struct HostStall {
+    std::mutex mutex;
+    TimedWait::Condition ended;
+    unsigned depth = 0;
+};
+
+HostStall& Stall() {
+    static HostStall stall;
+    return stall;
+}
+
+constexpr std::uint64_t HELD_SLEEP_NANOS = 500000000ULL;
+
+bool HoldSleepsForHostStalls() {
+    static const bool enabled = std::getenv("APS5_NO_SLEEP_HOLD") == nullptr;
+    return enabled;
+}
+
 }
 
 static std::uint64_t PausedRawMonotonicNanos() {
@@ -158,6 +177,19 @@ extern "C" void KernelPauseGuestClock_nid_no_patch() {
     pause.pausedAt.store(RawMonotonicNanos() - pause.pausedNanos.load());
     pause.paused.store(true);
     pause.sequence.fetch_add(1);
+}
+
+extern "C" void KernelBeginHostStall_nid_no_patch() {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    ++stall.depth;
+}
+
+extern "C" void KernelEndHostStall_nid_no_patch() {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    if (stall.depth == 0 || --stall.depth != 0) return;
+    stall.ended.NotifyAll();
 }
 
 extern "C" void KernelResumeGuestClock_nid_no_patch() {
@@ -402,6 +434,20 @@ void KernelTraceWait_nid_postfix(const char* kind, const void* caller, std::uint
     for (auto& [name, s] : sites) s = Site{};
 }
 
+static void HoldForHostStall(std::uint64_t nanos, bool cancellable) {
+    if (nanos < HELD_SLEEP_NANOS || !HoldSleepsForHostStalls()) return;
+    auto& stall = Stall();
+    std::unique_lock lock(stall.mutex);
+    while (stall.depth != 0) {
+        if (!cancellable) {
+            stall.ended.Wait(lock);
+            continue;
+        }
+        if (ThreadCancel::Requested()) return;
+        ThreadCancel::Wait(stall.ended, lock, std::nullopt);
+    }
+}
+
 static void CancellableSleep(std::uint64_t nanos) {
     ThreadCancel::Check();
     const int savedErrno = errno;
@@ -417,6 +463,7 @@ static void CancellableSleep(std::uint64_t nanos) {
             ThreadCancel::Wait(condition, lock, deadline);
         }
     }
+    HoldForHostStall(nanos, true);
     errno = savedErrno;
     ThreadCancel::Check();
 }
@@ -424,6 +471,7 @@ static void CancellableSleep(std::uint64_t nanos) {
 static void SleepUntilComplete(std::uint64_t nanos) {
     ThreadCancel::Check();
     SleepWake::Sleep(nanos);
+    HoldForHostStall(nanos, false);
     ThreadCancel::Check();
 }
 

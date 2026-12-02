@@ -35,6 +35,8 @@ extern "C" {
 
     void KernelPauseGuestClock_nid_no_patch();
     void KernelResumeGuestClock_nid_no_patch();
+    void KernelBeginHostStall_nid_no_patch();
+    void KernelEndHostStall_nid_no_patch();
 
     // Debug aid: APS5_TRACE_WAITS=1 aggregates blocking waits (event flags, semaphores, condition
     // variables, event queues) per guest call site and prints the sites that wait longest every 3 s,
