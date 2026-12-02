@@ -131,9 +131,11 @@ int NativeBoolean(int option) {
     }
 }
 
-bool BroadcastKeptAsBit(int option, int type) {
+bool KeptAsBit(int option, int type) {
 #ifdef _WIN32
-    return option == GuestBroadcast && type == 1;
+    if (type == 1) return option == GuestBroadcast;
+    if (type == 2) return option == GuestKeepAlive || option == GuestOobInline;
+    return false;
 #else
     static_cast<void>(option);
     static_cast<void>(type);
@@ -283,7 +285,7 @@ int SetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
             return 0;
         }
         const int enabled = number != 0 ? 1 : 0;
-        if (BroadcastKeptAsBit(option, type)) {
+        if (KeptAsBit(option, type)) {
             state.keptFlags = enabled != 0 ? state.keptFlags | option : state.keptFlags & ~option;
             return 0;
         }
@@ -352,7 +354,7 @@ int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
         return Copy(value, length, &time, sizeof(time));
     }
     int number = 0;
-    if (BroadcastKeptAsBit(option, type)) {
+    if (KeptAsBit(option, type)) {
         number = state.keptFlags & option;
     } else if (const int nativeOption = NativeBoolean(option); nativeOption != -1) {
         int enabled = 0;
