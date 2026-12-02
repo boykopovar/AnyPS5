@@ -10,6 +10,7 @@
 
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -68,8 +69,12 @@ void APS5_VABI _ZN6icu_6814ResourceBundle13resetIteratorEv_nid_postfix(void* obj
     const auto resourceAddress = reinterpret_cast<std::uintptr_t>(resource);
     if (resourceAddress > UINTPTR_MAX - CppResetIndexOffset) NotImplemented_nid_no_patch(__func__);
     const std::int32_t index = -1;
-    CopyOut(reinterpret_cast<void*>(resourceAddress + CppResetIndexOffset), &index,
-            sizeof(index), savedErrno, __func__);
+    auto* destination = reinterpret_cast<void*>(resourceAddress + CppResetIndexOffset);
+    const GuestArena::HostWrite access(destination, sizeof(index));
+    const bool writable = access.Open() && GuestWritable_nid_no_patch(destination, sizeof(index));
+    errno = savedErrno;
+    if (!writable) NotImplemented_nid_no_patch(__func__);
+    CopyOut(destination, &index, sizeof(index), savedErrno, __func__);
 }
 
 const char* APS5_VABI ures_getLocaleInternal_nid_postfix(const UResourceBundle* bundle, std::int32_t* status) {

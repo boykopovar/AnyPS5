@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "uresimp.h"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -236,6 +237,15 @@ void CheckCppBundleReset() {
     indexPages.ReadOnly();
     RequireThrows([&] { reset(&object); });
     Require(*isolatedIndex == 99);
+    CppResetPages splitPages;
+    for (const std::size_t accessible : {1u, 2u, 3u}) {
+        auto* splitIndex = splitPages.data + splitPages.page - accessible;
+        std::fill_n(splitIndex, accessible, std::uint8_t{0x35});
+        object.resource = reinterpret_cast<void*>(
+            reinterpret_cast<std::uintptr_t>(splitIndex) - offsetof(GuestResetResource, index));
+        RequireThrows([&] { reset(&object); });
+        Require(std::all_of(splitIndex, splitIndex + accessible, [](auto byte) { return byte == 0x35; }));
+    }
     CppResetPages objectPages;
     auto* objectResourceField = reinterpret_cast<void**>(objectPages.data + objectPages.page - sizeof(void*));
     *objectResourceField = &guest;
