@@ -604,6 +604,8 @@ std::int32_t APS5_VABI sceAudioPropagationSystemDestroy(AudioPropagationHandle s
     std::erase_if(state.objects, [&](const auto& entry) {
         if (entry.second.system != system) return false;
         if (entry.second.kind != Kind::Path) state.orphans.insert(entry);
+        if (entry.second.kind == Kind::Source) state.sourceRooms.erase(entry.first);
+        if (entry.second.kind == Kind::Portal) state.portalAttrs.erase(entry.first);
         return true;
     });
     const auto& configuration = *reinterpret_cast<const SystemState*>(system);
@@ -935,11 +937,9 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCalculateAudioPaths(AudioPropaga
 
     std::vector<AudioPath> computed;
     if (srcRoom == 0 || dstRoom == 0 || srcRoom == dstRoom) {
-        const float d = distBetween(srcPos, dstPos);
-        const float atten = 1.0f / std::max(1.0f, d);
         AudioPath direct{};
         direct.desc = {PathId, sizeof(AudioPath)};
-        direct.points[0] = makePoint(srcPos, atten, 0);
+        direct.points[0] = makePoint(srcPos, 1.0f, 0);
         direct.points[1] = makePoint(dstPos, 1.0f, 0);
         direct.pointCount = 2;
         direct.flags = 0;

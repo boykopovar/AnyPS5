@@ -592,7 +592,8 @@ int main() {
         Require(sceAudioPropagationSourceSetAttributes(source, &srcPosAttr, 1) == 0, "set source position");
         Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, calcOut.data(), 3) == 0, "direct path calculation succeeds");
         Require(calcOut[0].pointCount == 2 && calcOut[0].flags == 0, "direct path has 2 points");
-        Require(calcOut[0].points[0].gain > 0.24f && calcOut[0].points[0].gain < 0.26f, "direct path distance attenuation");
+        Require(calcOut[0].points[0].gain == 1.0f && calcOut[0].points[1].gain == 1.0f,
+                "direct path points leave distance attenuation to the renderer");
         Require(calcOut[1].pointCount == 0 && calcOut[1].flags == AudioPropagation::PathInvalid, "unused output slot invalidated");
 
         AudioPropagationHandle roomA = 0, roomB = 0, portalAB = 0;
