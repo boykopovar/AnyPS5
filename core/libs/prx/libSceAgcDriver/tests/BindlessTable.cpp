@@ -584,6 +584,7 @@ void gpuTests(const Device& device) {
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[2], 0x333u), Groups);
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(1u, Iterations, *results[3], 0x444u), Groups);
     const auto firstBatch = recorder.OpenSerial();
+    recorder.OweHostRead();
     recorder.Submit();
     recorder.Sync();
     std::uint32_t failures = 0;
@@ -647,6 +648,7 @@ void gpuTests(const Device& device) {
     Require(table.Heap().PendingReleases() == 1u, "a slot was freed while its batch was open");
     auto* slotWords = reinterpret_cast<std::uint32_t*>(fixture.slotList->Bytes().data());
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[0], 0x555u), Groups);
+    recorder.OweHostRead();
     recorder.Submit();
     recorder.Sync();
     auto retiredImage = updatedImage;
@@ -658,6 +660,7 @@ void gpuTests(const Device& device) {
     Require(table.Heap().Collect(recorder.CompletedThrough()) == 1u && table.Heap().PendingReleases() == 0u, "the retired slot was not freed after its batch completed");
     slotWords[updated + 1u] = retiredIndex;
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(1u, Iterations, *results[1], 0x666u), Groups);
+    recorder.OweHostRead();
     recorder.Submit();
     recorder.Sync();
     auto nulledSlotImage = imageOf;
@@ -705,6 +708,7 @@ void dedupTests(const Device& device) {
         table.Publish(recorder);
         fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *result, pc), Groups);
         fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *result, pc + 1u), Groups);
+        recorder.OweHostRead();
         recorder.Submit();
         recorder.Sync();
         const auto after = table.Totals();
@@ -777,6 +781,7 @@ void growthTests(const Device& device) {
     table.Publish(recorder);
     const auto bucketsAtFirst = table.Totals().buckets;
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[0], 0x711u), Groups);
+    recorder.OweHostRead();
     recorder.Submit();
     auto grownImage = imageOf;
     auto grownMode = modeOf;
@@ -792,6 +797,7 @@ void growthTests(const Device& device) {
         table.Publish(recorder);
         bucketsAtMiddle = table.Totals().buckets;
         fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[1], 0x722u), Groups);
+        recorder.OweHostRead();
         recorder.Submit();
         middleImage = grownImage;
         middleMode = grownMode;
@@ -799,6 +805,7 @@ void growthTests(const Device& device) {
     table.Publish(recorder);
     const auto bucketsAtEnd = table.Totals().buckets;
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[2], 0x733u), Groups);
+    recorder.OweHostRead();
     recorder.Submit();
     recorder.Sync();
     Require(bucketsAtFirst < bucketsAtMiddle && bucketsAtMiddle < bucketsAtEnd, "the key table did not grow between the publications: " + std::to_string(bucketsAtFirst) + ", " + std::to_string(bucketsAtMiddle) + ", " + std::to_string(bucketsAtEnd) + " buckets");
@@ -837,6 +844,7 @@ double Benchmark(const Device& device, std::uint32_t records, std::uint32_t work
         Recorder recorder(context, device.Timeline());
         recorder.Activate();
         fixture.table->Publish(recorder);
+        recorder.OweHostRead();
         recorder.Submit();
         recorder.Sync();
         recorder.FlushDeferredReleases();
