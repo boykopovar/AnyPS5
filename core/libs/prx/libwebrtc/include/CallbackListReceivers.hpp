@@ -1,12 +1,13 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 struct WebRtcCallbackListReceivers {
     void* begin;
     void* end;
     void* capacity;
-    bool sendInProgress;
+    std::uint8_t sendInProgress;
 };
 
 static_assert(sizeof(WebRtcCallbackListReceivers) == 32);

@@ -79,6 +79,8 @@ void PushBack(WebRtcSigslotSignal* signal, const WebRtcSigslotConnection& connec
     const auto count = Read<std::uint64_t>(CountOf(signal), "sigslot signal has an unreadable connection count");
     if (!last)
         throw std::invalid_argument("sigslot signal has a corrupt connection list");
+    if (!GuestWritable_nid_no_patch(signal, sizeof(*signal)) || !GuestWritable_nid_no_patch(last, sizeof(WebRtcSigslotListLinks)))
+        throw std::invalid_argument("sigslot signal has an unwritable connection list");
     auto* node = static_cast<WebRtcSigslotConnectionNode*>(_Znwm_nid_postfix(sizeof(WebRtcSigslotConnectionNode)));
     auto* links = reinterpret_cast<WebRtcSigslotListLinks*>(node);
     Write(node, WebRtcSigslotConnectionNode{{last, end}, connection}, "sigslot connection is unwritable");
@@ -201,6 +203,8 @@ WebRtcSigslotSignal WebRtcSigslotEmptySignal(WebRtcSigslotSignal* signal) {
 void WebRtcSigslotCheckSignal(WebRtcSigslotSignal* signal) {
     if (!signal)
         throw std::invalid_argument("sigslot signal requires an object");
+    if (!GuestWritable_nid_no_patch(signal, sizeof(*signal)))
+        throw std::invalid_argument("sigslot signal is unwritable");
     auto* end = End(signal);
     const auto count = Read<std::uint64_t>(CountOf(signal), "sigslot signal has an unreadable connection count");
     auto* previous = end;
@@ -211,6 +215,8 @@ void WebRtcSigslotCheckSignal(WebRtcSigslotSignal* signal) {
         const auto node = Read<WebRtcSigslotConnectionNode>(it, "sigslot signal has an unreadable connection");
         if (node.links.previous != previous)
             throw std::invalid_argument("sigslot signal has a corrupt connection list");
+        if (!GuestWritable_nid_no_patch(it, sizeof(WebRtcSigslotListLinks)))
+            throw std::invalid_argument("sigslot signal has an unwritable connection");
         SignalDisconnectOf(node.connection.destination);
         previous = it;
         it = node.links.next;

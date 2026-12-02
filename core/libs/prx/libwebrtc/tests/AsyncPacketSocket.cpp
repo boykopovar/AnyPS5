@@ -289,12 +289,14 @@ void TestDestructorOrder() {
     Fixture fixture;
     InitFixture(fixture);
     auto& socket = *fixture.socket;
+    const void* firstFunction = fixture.callbacks[0].function;
+    const void* thirdFunction = fixture.callbacks[2].function;
     _ZN3rtc17AsyncPacketSocketD2Ev_nid_postfix(&socket);
     auto* state = &socket.receivedPacketCallback.state;
     Require(events == std::vector<Event>{
         {EventKind::Manager, reinterpret_cast<const void*>(1), state, state},
-        {EventKind::Delete, fixture.callbacks[2].function, nullptr, nullptr},
-        {EventKind::Delete, fixture.callbacks[0].function, nullptr, nullptr},
+        {EventKind::Delete, thirdFunction, nullptr, nullptr},
+        {EventKind::Delete, firstFunction, nullptr, nullptr},
         {EventKind::Free, fixture.callbacks, nullptr, nullptr},
         {EventKind::Free, fixture.nodes[3], nullptr, nullptr},
         {EventKind::Disconnect, &fixture.listeners[3], &socket.signalConnect, nullptr},
@@ -348,6 +350,11 @@ void TestDestructorFailures() {
     Require(events.empty());
 
     InitSocket(*socket);
+    std::memset(reinterpret_cast<unsigned char*>(&socket->onClose) + offsetof(WebRtcCallbackListReceivers, sendInProgress), 2, 1);
+    RequireThrows<std::runtime_error>([&] { _ZN3rtc17AsyncPacketSocketD2Ev_nid_postfix(socket); });
+    Require(events.empty());
+
+    InitSocket(*socket);
     std::array<WebRtcCallbackListCallback, 2> callbacks{};
     socket->onClose = {callbacks.data() + 1, callbacks.data(), callbacks.data() + 2, false};
     RequireThrows<std::invalid_argument>([&] { _ZN3rtc17AsyncPacketSocketD2Ev_nid_postfix(socket); });
@@ -386,8 +393,10 @@ void TestCloseCallbacksReadAfterPacketCallback() {
     auto* original = CloseCallbackStorage(1);
     socket->onClose = {original, original + 1, original + 1, false};
     WebRtcCallbackListCallback* grown = nullptr;
+    std::array<const void*, 2> grownFunctions{};
     managerAction = [&] {
         grown = CloseCallbackStorage(2);
+        grownFunctions = {grown[0].function, grown[1].function};
         std::memcpy(grown, original, sizeof(WebRtcCallbackListCallback));
         _ZdlPv_nid_postfix(original);
         socket->onClose = {grown, grown + 2, grown + 2, false};
@@ -398,8 +407,8 @@ void TestCloseCallbacksReadAfterPacketCallback() {
     Require(events == std::vector<Event>{
         {EventKind::Manager, reinterpret_cast<const void*>(1), state, state},
         {EventKind::Free, original, nullptr, nullptr},
-        {EventKind::Delete, grown[1].function, nullptr, nullptr},
-        {EventKind::Delete, grown[0].function, nullptr, nullptr},
+        {EventKind::Delete, grownFunctions[1], nullptr, nullptr},
+        {EventKind::Delete, grownFunctions[0], nullptr, nullptr},
         {EventKind::Free, grown, nullptr, nullptr},
         {EventKind::DisconnectAll, socket, nullptr, nullptr},
     });
@@ -591,6 +600,7 @@ void TestCopySocketInformationToPacketInfo() {
         {nullptr, GuestStringStorage::LargeAllocation},
         {reinterpret_cast<char*>(pages.Readable()), GuestStringStorage::LargeAllocation - 1},
         {reinterpret_cast<char*>(pages.Readable()) + 64, GuestStringStorage::LargeAllocation},
+        {reinterpret_cast<char*>(pages.Readable()) + 64, SIZE_MAX},
     };
     std::memset(pages.Readable(), 0, 128);
     for (const auto& [pointer, capacity] : malformed) {
