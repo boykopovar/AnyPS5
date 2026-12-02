@@ -344,7 +344,7 @@ void htileDepthSampleKeysTests() {
     Require(sample(0u, true) == DccKeys::Clear0000, "an HTILE fill to the clear depth 0.0 must sample as 0.0");
     Require(sample(0xfffc000fu, true) == DccKeys::Uncompressed, "an expanded HTILE word means the depth plane holds its texels: read as stored");
     Require(sample(0xfffc0000u, false) == DccKeys::Uncompressed, "HTILE words nothing filled are not read as a clear");
-    Require(unlockedSample(0xfffc0000u) != DccKeys::Clear1111,"a caller without the GPU lock must not be given a proved HTILE clear");
+    Require(unlockedSample(0xfffc0000u) == DccKeys::Uncompressed, "a caller without the GPU lock reads a covered, proved HTILE clear as stored");
     Require(unlockedSample(0xfffc000fu) == DccKeys::Uncompressed, "a caller without the GPU lock still reads an expanded HTILE word as stored");
     std::fill(words.begin(), words.end(), 0xfffc0000u);
     words[words.size() / 2] = 0xfffc000fu;

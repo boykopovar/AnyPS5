@@ -5205,7 +5205,8 @@ HtileSample SampledHtileClear(const GuestTextureResource& resource) {
     const bool zero = proves(0.0f);
     const bool one = !zero && proves(1.0f);
     if (!zero && !one) return HtileSample::Stored;
-    if (!GuestMemory::GpuMutex().HeldByThisThread() || !covered()) return HtileSample::Unknown;
+    if (!covered()) return HtileSample::Unknown;
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) return HtileSample::Stored;
     return zero ? HtileSample::ClearZero : HtileSample::ClearOne;
 }
 
