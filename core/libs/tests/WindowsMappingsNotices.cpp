@@ -64,10 +64,13 @@ int main() {
         Require(mappings.Collect(firstAddress, view, pages.data(), &count, true));
         Require(mappings.NoticeArmed(firstAddress, view));
         noticeCount = 0;
-        {
-            Require(mappings.BeginHostWrite(firstAddress + 2 * subpage, 16));
-            mappings.EndHostWrite(firstAddress + 2 * subpage, 16);
-        }
+        Require(mappings.BeginHostWrite(firstAddress + 2 * subpage, 16));
+        Require(noticeCount == 2);
+        Require(Noticed(firstAddress + 2 * subpage, firstAddress + 3 * subpage));
+        Require(Noticed(secondAddress + 2 * subpage, secondAddress + 3 * subpage));
+        noticeCount = 0;
+        mappings.EndHostWrite(firstAddress + 2 * subpage, 16);
+        Require(noticeCount == 2);
         Require(Noticed(firstAddress + 2 * subpage, firstAddress + 3 * subpage));
         Require(Noticed(secondAddress + 2 * subpage, secondAddress + 3 * subpage));
         mappings.CompareWhenShared(firstAddress, view);

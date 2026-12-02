@@ -442,7 +442,9 @@ public:
         for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
             if (store) --it->second.hostWrites;
             else --it->second.hostImports;
-            if (store) invalidate(it->first, it->second, subpagesOf(it->first, address, end));
+            const auto written = subpagesOf(it->first, address, end);
+            if (store && it->second.page) notifyAliases(*it->second.page, written);
+            if (store) invalidate(it->first, it->second, written);
             else if (it->second.resident) forgetClean(it->first, it->first + pageBytes);
         }
     }
