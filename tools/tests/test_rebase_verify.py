@@ -410,6 +410,14 @@ class RebaseVerifyTests(unittest.TestCase):
         self.git("commit", "-q", "--amend", "--no-edit", "--author=Someone Else <other@example.com>", "-a")
         self.assertIn("authors or subjects differ between the old and the new commits", self.verify())
 
+    def test_a_signature_the_log_shows_is_neither_a_commit_nor_an_author(self):
+        header, _, message = self.git("cat-file", "commit", "old", raw=True).partition(b"\n\n")
+        signature = b"gpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----\n"
+        signed = self.git("hash-object", "-t", "commit", "-w", "--stdin", input_bytes=header + b"\n" + signature + b"\n" + message)
+        self.git("update-ref", "refs/heads/old", signed)
+        self.git("config", "log.showSignature", "true")
+        self.assertEqual(rebase_verify.verify(self.root, "old", "new", "main")[1:], (2, 2, []))
+
     def test_a_dropped_commit_is_reported(self):
         self.git("reset", "-q", "--hard", "main")
         self.git("cherry-pick", f"{self.old}~2..{self.old}~1")

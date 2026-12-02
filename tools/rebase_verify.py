@@ -30,7 +30,7 @@ def default_onto(root, name=None):
 
 
 def people(root, base, tip):
-    lines = git(root, "log", "--no-merges", "--format=%an <%ae>%x1f%s", f"{base}..{tip}", "--", raw=True).split(b"\n")
+    lines = git(root, "log", "--no-merges", "--no-show-signature", "--format=%an <%ae>%x1f%s", f"{base}..{tip}", "--", raw=True).split(b"\n")
     return collections.Counter(line.decode("utf-8", "surrogateescape") for line in lines if line)
 
 
