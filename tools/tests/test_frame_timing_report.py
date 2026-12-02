@@ -46,6 +46,23 @@ class FrameTimingReportTest(unittest.TestCase):
         self.assertEqual(frames, 0)
         self.assertEqual(rows, [])
 
+    def test_cli_window_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(LOG))
+            for start, end, expected_frames in (
+                ('0.015', '0.016', 1),
+                ('0.016', '0.016', 1),
+                ('0.016000000000000001', '1', 0),
+                ('0.015', '0.015999999999999999', 0),
+            ):
+                with self.subTest(start=start, end=end):
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        status = frame_timing_report.main([str(path), '--from', start, '--to', end, '--json'])
+                    self.assertEqual(json.loads(output.getvalue())['frames'], expected_frames)
+                    self.assertEqual(status, 0 if expected_frames else 1)
+
     def test_cli_json_and_match(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'frame-timing.log'

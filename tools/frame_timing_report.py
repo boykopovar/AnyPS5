@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from decimal import Decimal, InvalidOperation
 import json
 import re
 import sys
@@ -9,6 +10,9 @@ FLIP = re.compile(r' flip_complete_at_ms=([0-9.]+)')
 
 
 def summarize(lines, start=0.0, end=None):
+    start = Decimal(str(start))
+    if end is not None:
+        end = Decimal(str(end))
     first = None
     frames = 0
     stages = {}
@@ -18,10 +22,10 @@ def summarize(lines, start=0.0, end=None):
         flip = FLIP.search(line)
         if flip is None:
             continue
-        at = float(flip.group(1)) / 1000.0
+        at = Decimal(flip.group(1))
         if first is None:
             first = at
-        offset = at - first
+        offset = (at - first) / 1000
         if offset < start or (end is not None and offset > end):
             continue
         frames += 1
@@ -45,11 +49,21 @@ def summarize(lines, start=0.0, end=None):
     return frames, rows
 
 
+def window_bound(value):
+    try:
+        bound = Decimal(value)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError('expected a decimal number of seconds') from None
+    if bound.is_nan():
+        raise argparse.ArgumentTypeError('expected a decimal number of seconds')
+    return bound
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Rank the stages of an APS5_ENABLE_TIMING_LOG frame-timing.log by milliseconds per frame over a window of flips.')
     parser.add_argument('log')
-    parser.add_argument('--from', dest='start', type=float, default=0.0, help='window start, seconds after the first frame')
-    parser.add_argument('--to', dest='end', type=float, default=None, help='window end, seconds after the first frame')
+    parser.add_argument('--from', dest='start', type=window_bound, default='0', help='window start, seconds after the first logged flip')
+    parser.add_argument('--to', dest='end', type=window_bound, default=None, help='window end, seconds after the first logged flip')
     parser.add_argument('--top', type=int, default=30)
     parser.add_argument('--match', default=None, help='keep stages whose name contains this text')
     parser.add_argument('--json', action='store_true')
