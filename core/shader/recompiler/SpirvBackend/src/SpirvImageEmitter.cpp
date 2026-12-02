@@ -3044,7 +3044,8 @@ SpirvBindlessProbe EmitBindlessProbe(SpirvValueEmitContext& ctx, const IrValue& 
     if (samplerClass == BindlessImageAbi::DirectSamplerClass) same = Binary(state, spv::OpLogicalAnd, boolean, same, BindlessSameAsFirst(state, uvec4, samplerWords, 4u));
     const auto uniform = BindlessSubgroupAll(state, same);
     const auto lead = Binary(state, spv::OpLogicalOr, boolean, Unary(state, spv::OpLogicalNot, boolean, uniform), BindlessElect(state));
-    const auto looked = EmitValueOrDefaultIfCondition(state, lead, uvec4, ConstantU32CompositeZero(state, 4u), call);
+    const auto missed = BindlessVector(state, ConstantU32(state, BindlessMiss << BindlessStatusShift), ConstantU32(state, InvalidTableSelector), ConstantU32(state, 0u), ConstantU32(state, 0u));
+    const auto looked = EmitValueOrDefaultIfCondition(state, lead, uvec4, missed, call);
     state.module.EmitCapability(spv::CapabilityGroupNonUniformBallot);
     const auto broadcast = state.module.AllocateId();
     state.module.AddFunction(spv::OpGroupNonUniformBroadcastFirst, uvec4, broadcast, ConstantU32(state, spv::ScopeSubgroup), looked);
