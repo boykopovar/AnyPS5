@@ -252,6 +252,7 @@ public:
             VkDeviceSize offset = 0;
             std::size_t bytes = 0;
             VkBuffer handle = VK_NULL_HANDLE;
+            std::size_t allocation = std::numeric_limits<std::size_t>::max();
             std::span<std::byte> Bytes() const { return buffer->Bytes().subspan(static_cast<std::size_t>(offset), bytes); }
         };
         DescriptorCache* cache = nullptr;
@@ -473,7 +474,12 @@ private:
     friend class AgcDriver::VulkanDevice;
     bool refreshData(VkCommandBuffer commands, const CompiledShader& shader, Recorder* recorder);
     std::optional<std::size_t> shaderDataAllocation(const CompiledShader& shader) const;
-    VkBuffer shaderDataBuffer(const CompiledShader& shader) const;
+    struct BoundData {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        const DrawBindings::Snapshot* snapshot = nullptr;
+    };
+    std::optional<BoundData> boundShaderData(const CompiledShader& shader, const DrawBindings* overlay) const;
     void forgetShaderDataWords(const CompiledShader& shader);
     struct DescribedRange {
         const char* kind;
