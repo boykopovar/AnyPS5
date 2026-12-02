@@ -156,13 +156,14 @@ void CheckCppBundleHasNext() {
     using Query = std::int8_t (APS5_VABI*)(const void*);
     static_assert(std::is_same_v<decltype(&_ZNK6icu_6814ResourceBundle7hasNextEv_nid_postfix), Query>);
     struct alignas(8) GuestIteration {
-        std::array<std::uint8_t, 192> prefix;
+        std::array<std::uint8_t, 188> prefix;
         std::int32_t index;
         std::int32_t size;
+        std::array<std::uint8_t, 4> tailPadding;
     };
     static_assert(sizeof(GuestIteration) == 200);
-    static_assert(offsetof(GuestIteration, index) == 192);
-    static_assert(offsetof(GuestIteration, size) == 196);
+    static_assert(offsetof(GuestIteration, index) == 188);
+    static_assert(offsetof(GuestIteration, size) == 192);
     struct Object {
         std::uintptr_t vtable;
         const void* resource;
@@ -172,6 +173,7 @@ void CheckCppBundleHasNext() {
     const Query hasNext = _ZNK6icu_6814ResourceBundle7hasNextEv_nid_postfix;
     GuestIteration guest{};
     guest.prefix.fill(0xa5);
+    guest.tailPadding.fill(0x5a);
     Object object{1, &guest, 1};
     UResourceBundle native{};
     NativeInit(&native);
@@ -186,7 +188,8 @@ void CheckCppBundleHasNext() {
             errno = 73;
             Require(hasNext(&object) == expected);
             Require(errno == 73);
-            Require(guest.prefix == before.prefix && guest.index == before.index && guest.size == before.size);
+            Require(guest.prefix == before.prefix && guest.index == before.index && guest.size == before.size &&
+                    guest.tailPadding == before.tailPadding);
             Require(object.vtable == 1 && object.resource == &guest && object.locale == 1);
         }
     }
@@ -201,12 +204,13 @@ void CheckCppBundleHasNext() {
     const auto partialObject = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(&field) - 8);
     Require(hasNext(partialObject) == 1);
     const std::array<std::int32_t, 2> isolatedIteration{2, 4};
-    object.resource = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(isolatedIteration.data()) - 192);
+    object.resource = reinterpret_cast<const void*>(
+        reinterpret_cast<std::uintptr_t>(isolatedIteration.data()) - offsetof(GuestIteration, index));
     Require(hasNext(&object) == 1);
     RequireThrows([&] { hasNext(nullptr); });
     RequireThrows([&] { hasNext(reinterpret_cast<const void*>(std::uintptr_t{1})); });
     RequireThrows([&] { hasNext(reinterpret_cast<const void*>(UINTPTR_MAX - 4)); });
-    for (const auto address : {std::uintptr_t{1}, UINTPTR_MAX - 100, UINTPTR_MAX - 192}) {
+    for (const auto address : {std::uintptr_t{1}, UINTPTR_MAX - 100, UINTPTR_MAX - offsetof(GuestIteration, index)}) {
         object.resource = reinterpret_cast<const void*>(address);
         RequireThrows([&] { hasNext(&object); });
     }
