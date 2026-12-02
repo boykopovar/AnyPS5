@@ -318,7 +318,6 @@ void TestMoveParameters() {
 void TestFailures() {
     ReadOnlyPage readOnly;
     auto* roFormat = static_cast<WebRtcSdpAudioFormat*>(readOnly.address);
-    auto* roMap = static_cast<WebRtcStringMap*>(readOnly.address);
     WebRtcStringMap source;
     InitEmptyMap(source);
     AttachSampleTree(source);
@@ -348,6 +347,22 @@ void TestFailures() {
     readOnlyRootMap.beginNode = readOnlyRootNode;
     readOnlyRootMap.size = 1;
 
+    auto* const readOnlyMapRoot = MakeNode("ptime", "20", true);
+    const WebRtcStringMap readOnlyMapValue{readOnlyMapRoot, readOnlyMapRoot, 1};
+    ReadOnlyPage readOnlyMapPage(&readOnlyMapValue, sizeof(readOnlyMapValue));
+    auto* const roMap = static_cast<WebRtcStringMap*>(readOnlyMapPage.address);
+    readOnlyMapRoot->links.parent = EndNode(*roMap);
+
+    WebRtcSdpAudioFormat aliased;
+    std::memset(&aliased, 0xcd, sizeof(aliased));
+    auto* const aliasedRoot = MakeNode("ptime", "20", true);
+    aliasedRoot->links.parent = EndNode(aliased.parameters);
+    aliased.parameters.beginNode = aliasedRoot;
+    aliased.parameters.root = aliasedRoot;
+    aliased.parameters.size = 1;
+    WebRtcSdpAudioFormat aliasedBefore;
+    std::memcpy(&aliasedBefore, &aliased, sizeof(aliased));
+
     const auto baseline = live;
     WebRtcSdpAudioFormat format;
     std::memset(&format, 0xcd, sizeof(format));
@@ -364,10 +379,12 @@ void TestFailures() {
     Require(ThrowsInvalid([&] { ConstructPlain(&format, unreadable, 1, 1); }));
     Require(ThrowsInvalid([&] { ConstructPlain(&format, {unreadable.data - 2, 3}, 1, 1); }));
     Require(ThrowsInvalid([&] { ConstructCopy(&format, name, 1, 1, nullptr); }));
-    Require(ThrowsInvalid([&] { ConstructCopy(&format, name, 1, 1, &format.parameters); }));
+    Require(ThrowsInvalid([&] { ConstructCopy(&aliased, name, 1, 1, &aliased.parameters); }));
     Require(ThrowsInvalid([&] { ConstructMove(&format, name, 1, 1, nullptr); }));
     Require(ThrowsInvalid([&] { ConstructMove(&format, name, 1, 1, roMap); }));
-    Require(ThrowsInvalid([&] { ConstructMove(&format, name, 1, 1, &format.parameters); }));
+    Require(ThrowsInvalid([&] { ConstructMove(&aliased, name, 1, 1, &aliased.parameters); }));
+    Require(std::memcmp(&aliased, &aliasedBefore, sizeof(aliased)) == 0);
+    Require(roMap->root == readOnlyMapRoot && roMap->size == 1 && readOnlyMapRoot->links.parent == EndNode(*roMap));
     Require(ThrowsInvalid([&] { ConstructCopy(&format, {nullptr, 3}, 1, 1, &source); }));
     Require(ThrowsInvalid([&] { ConstructMove(&format, {nullptr, 3}, 1, 1, &source); }));
     Require(source.size == 4 && source.root->links.parent == EndNode(source));
@@ -414,6 +431,8 @@ void TestFailures() {
     Require(std::memcmp(&format, &untouched, sizeof(format)) == 0);
 
     DestroyMap(source);
+    DestroyMap(aliased.parameters);
+    _ZdlPv_nid_postfix(readOnlyMapRoot);
     _ZdlPv_nid_postfix(repeatedChild);
     _ZdlPv_nid_postfix(repeatedRoot);
     Require(live.empty());
