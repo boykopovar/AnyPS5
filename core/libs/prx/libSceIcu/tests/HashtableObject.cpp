@@ -42,8 +42,10 @@ void Require(bool value, std::source_location location = std::source_location::c
 
 std::vector<void*> liveBlocks;
 std::int32_t allowedAllocations = -1;
+void (*onAllocate)() = nullptr;
 
 void* APS5_VABI Allocate(const void*, std::size_t size) {
+    if (onAllocate) onAllocate();
     if (allowedAllocations == 0) return nullptr;
     if (allowedAllocations > 0) --allowedAllocations;
     void* block = std::malloc(size);
@@ -390,6 +392,86 @@ void HostWrites() {
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }
 
+#ifdef _WIN32
+constexpr std::size_t OwnedBlockBytes = 0x10000;
+unsigned char* ownedBlock = nullptr;
+std::int32_t armProbes = 0;
+std::int32_t armedProbes = 0;
+
+bool ArmOwnedBlock() {
+    std::uint64_t word = 0;
+    return GuestArena::GuestArenaArmOwned_nid_no_patch(reinterpret_cast<std::uintptr_t>(ownedBlock), OwnedBlockBytes, &word, 1, 1);
+}
+
+void ProbeArm() {
+    ++armProbes;
+    if (ArmOwnedBlock()) ++armedProbes;
+}
+
+UHashtableObject* ArmedTable() {
+    auto* table = reinterpret_cast<UHashtableObject*>(ownedBlock + 64);
+    std::memset(table, 0x5a, sizeof(*table));
+    Require(ArmOwnedBlock());
+    armProbes = 0;
+    armedProbes = 0;
+    return table;
+}
+
+void HeldWrites() {
+    if (!GuestArena::GuestArenaWriteWatched_nid_postfix()) return;
+    ownedBlock = static_cast<unsigned char*>(GuestArena::GuestArenaAllocate_nid_postfix(OwnedBlockBytes, OwnedBlockBytes));
+    Require(ownedBlock != nullptr);
+    GuestArena::GuestArenaCommit_nid_postfix(ownedBlock, OwnedBlockBytes, PAGE_READWRITE, OwnedBlockBytes);
+    onAllocate = ProbeArm;
+    std::int32_t status = 0;
+    UHashtableObject* table = ArmedTable();
+    _ZN6icu_689Hashtable4initEPFi8UElementEPFaS1_S1_ES5_R10UErrorCode_nid_postfix(table, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, &status);
+    Require(status == 0 && armProbes > 0 && armedProbes == 0);
+    _ZN6icu_689HashtableD1Ev_nid_postfix(table);
+    table = ArmedTable();
+    _ZN6icu_689Hashtable8initSizeEPFi8UElementEPFaS1_S1_ES5_iR10UErrorCode_nid_postfix(table, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, 10, &status);
+    Require(status == 0 && armProbes > 0 && armedProbes == 0);
+    _ZN6icu_689HashtableD2Ev_nid_postfix(table);
+    table = ArmedTable();
+    _ZN6icu_689HashtableC1EaiR10UErrorCode_nid_postfix(table, 1, 10, &status);
+    Require(status == 0 && armProbes > 0 && armedProbes == 0);
+    RequireTable(*table, CaselessHasher(), CaselessComparator(), nullptr, 13);
+    onAllocate = nullptr;
+    _ZN6icu_689HashtableD1Ev_nid_postfix(table);
+    GuestArena::GuestArenaReset_nid_postfix(ownedBlock, OwnedBlockBytes);
+    GuestArena::GuestArenaRelease_nid_postfix(ownedBlock, OwnedBlockBytes);
+    ownedBlock = nullptr;
+}
+
+unsigned char* readOnlyPage = nullptr;
+std::size_t readOnlyBytes = 0;
+
+void ProtectHashPointer() {
+    DWORD old = 0;
+    Require(VirtualProtect(readOnlyPage, readOnlyBytes, PAGE_READONLY, &old));
+}
+
+void UnpublishedTable() {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    readOnlyBytes = info.dwPageSize;
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, readOnlyBytes * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    readOnlyPage = pages;
+    auto* table = reinterpret_cast<UHashtableObject*>(pages + readOnlyBytes - sizeof(UHashtable*));
+    std::memset(table, 0x5a, sizeof(*table));
+    std::int32_t status = 0;
+    onAllocate = ProtectHashPointer;
+    RequireThrows([&] { _ZN6icu_689Hashtable4initEPFi8UElementEPFaS1_S1_ES5_R10UErrorCode_nid_postfix(table, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, &status); });
+    onAllocate = nullptr;
+    Require(status == 0 && liveBlocks.empty());
+    DWORD old = 0;
+    Require(VirtualProtect(pages, readOnlyBytes, PAGE_READWRITE, &old));
+    Require(VirtualFree(pages, 0, MEM_RELEASE));
+    readOnlyPage = nullptr;
+}
+#endif
+
 void CaseSensitive() {
     UHashtableObject table = Garbage();
     std::int32_t status = 0;
@@ -569,6 +651,10 @@ int main() {
     Failures();
     Init();
     HostWrites();
+#ifdef _WIN32
+    HeldWrites();
+    UnpublishedTable();
+#endif
     CaseSensitive();
     Caseless();
     Values();

@@ -38,17 +38,34 @@ static_assert(sizeof(UHashtableObject) == 88);
 
 namespace {
 
+struct KeptErrno {
+    int value;
+    ~KeptErrno() { errno = value; }
+};
+
+class Access {
+public:
+    Access(void* pointer, std::size_t bytes, const char* function) : kept{errno}, guard(pointer, bytes) {
+        const bool writable = guard.Open() && GuestWritable_nid_no_patch(pointer, bytes);
+        errno = kept.value;
+        if (!writable) throw std::invalid_argument(std::string(function) + ": unwritable Hashtable");
+    }
+    ~Access() { kept.value = errno; }
+    Access(const Access&) = delete;
+    Access& operator=(const Access&) = delete;
+
+private:
+    KeptErrno kept;
+    GuestArena::HostWrite guard;
+};
+
 UHashtableObject* Object(UHashtableObject* self, const char* function) {
     if (!self) throw std::invalid_argument(std::string(function) + ": null Hashtable");
-    const int savedErrno = errno;
-    bool writable = false;
-    {
-        const GuestArena::HostWrite guard(self, sizeof(*self));
-        writable = guard.Open() && GuestWritable_nid_no_patch(self, sizeof(*self));
-    }
-    errno = savedErrno;
-    if (!writable) throw std::invalid_argument(std::string(function) + ": unwritable Hashtable");
     return self;
+}
+
+std::size_t Bytes(const UHashtable* hash) {
+    return hash ? sizeof(*hash) : 0;
 }
 
 UHashtable* Hash(const UHashtableObject* self, const char* function) {
@@ -75,20 +92,30 @@ UKeyComparator Comparator(bool ignoreKeyCase) {
     return ignoreKeyCase ? &uhash_compareCaselessUnicodeString_nid_postfix : &uhash_compareUnicodeString_nid_postfix;
 }
 
+void Publish(UHashtableObject* self, const char* function) {
+    try {
+        SetHash(self, &self->hashObj, function);
+    } catch (...) {
+        uhash_close_nid_postfix(&self->hashObj);
+        throw;
+    }
+    uhash_setKeyDeleter_nid_postfix(&self->hashObj, uprv_deleteUObject_nid_postfix);
+}
+
 void Init(UHashtableObject* self, UHashFunction keyHash, UKeyComparator keyComp, UValueComparator valueComp, std::int32_t* status, const char* function) {
     if (Icu::Failure(status)) return;
-    uhash_init_nid_postfix(&Object(self, function)->hashObj, keyHash, keyComp, valueComp, status);
+    const Access access(Object(self, function), sizeof(*self), function);
+    uhash_init_nid_postfix(&self->hashObj, keyHash, keyComp, valueComp, status);
     if (Icu::Failure(status)) return;
-    SetHash(self, &self->hashObj, function);
-    uhash_setKeyDeleter_nid_postfix(&self->hashObj, uprv_deleteUObject_nid_postfix);
+    Publish(self, function);
 }
 
 void InitSize(UHashtableObject* self, UHashFunction keyHash, UKeyComparator keyComp, UValueComparator valueComp, std::int32_t size, std::int32_t* status, const char* function) {
     if (Icu::Failure(status)) return;
-    uhash_initSize_nid_postfix(&Object(self, function)->hashObj, keyHash, keyComp, valueComp, size, status);
+    const Access access(Object(self, function), sizeof(*self), function);
+    uhash_initSize_nid_postfix(&self->hashObj, keyHash, keyComp, valueComp, size, status);
     if (Icu::Failure(status)) return;
-    SetHash(self, &self->hashObj, function);
-    uhash_setKeyDeleter_nid_postfix(&self->hashObj, uprv_deleteUObject_nid_postfix);
+    Publish(self, function);
 }
 
 void Construct(UHashtableObject* self, std::int32_t* status, const char* function) {
@@ -113,7 +140,9 @@ void ConstructCaseSize(UHashtableObject* self, std::int8_t ignoreKeyCase, std::i
 
 void Destroy(UHashtableObject* self, const char* function) {
     UHashtable* hash = Hash(self, function);
-    if (hash) uhash_close_nid_postfix(hash);
+    if (!hash) return;
+    const Access access(hash, sizeof(*hash), function);
+    uhash_close_nid_postfix(hash);
 }
 
 }
@@ -179,7 +208,9 @@ void APS5_VABI _ZN6icu_689Hashtable8initSizeEPFi8UElementEPFaS1_S1_ES5_iR10UErro
 }
 
 GuestUObjectDeleter APS5_VABI _ZN6icu_689Hashtable15setValueDeleterEPFvPvE_nid_postfix(UHashtableObject* self, GuestUObjectDeleter function) {
-    return uhash_setValueDeleter_nid_postfix(Hash(self, __func__), function);
+    UHashtable* hash = Hash(self, __func__);
+    const Access access(hash, Bytes(hash), __func__);
+    return uhash_setValueDeleter_nid_postfix(hash, function);
 }
 
 std::int32_t APS5_VABI _ZNK6icu_689Hashtable5countEv_nid_postfix(const UHashtableObject* self) {
@@ -195,15 +226,21 @@ std::int32_t APS5_VABI _ZNK6icu_689Hashtable4getiERKNS_13UnicodeStringE_nid_post
 }
 
 void* APS5_VABI _ZN6icu_689Hashtable6removeERKNS_13UnicodeStringE_nid_postfix(UHashtableObject* self, const void* key) {
-    return uhash_remove_nid_postfix(Hash(self, __func__), key);
+    UHashtable* hash = Hash(self, __func__);
+    const Access access(hash, Bytes(hash), __func__);
+    return uhash_remove_nid_postfix(hash, key);
 }
 
 std::int32_t APS5_VABI _ZN6icu_689Hashtable7removeiERKNS_13UnicodeStringE_nid_postfix(UHashtableObject* self, const void* key) {
-    return uhash_removei_nid_postfix(Hash(self, __func__), key);
+    UHashtable* hash = Hash(self, __func__);
+    const Access access(hash, Bytes(hash), __func__);
+    return uhash_removei_nid_postfix(hash, key);
 }
 
 void APS5_VABI _ZN6icu_689Hashtable9removeAllEv_nid_postfix(UHashtableObject* self) {
-    uhash_removeAll_nid_postfix(Hash(self, __func__));
+    UHashtable* hash = Hash(self, __func__);
+    const Access access(hash, Bytes(hash), __func__);
+    uhash_removeAll_nid_postfix(hash);
 }
 
 const UHashElement* APS5_VABI _ZNK6icu_689Hashtable4findERKNS_13UnicodeStringE_nid_postfix(const UHashtableObject* self, const void* key) {
@@ -215,11 +252,15 @@ const UHashElement* APS5_VABI _ZNK6icu_689Hashtable11nextElementERi_nid_postfix(
 }
 
 UKeyComparator APS5_VABI _ZN6icu_689Hashtable16setKeyComparatorEPFa8UElementS1_E_nid_postfix(UHashtableObject* self, UKeyComparator keyComp) {
-    return uhash_setKeyComparator_nid_postfix(Hash(self, __func__), keyComp);
+    UHashtable* hash = Hash(self, __func__);
+    const Access access(hash, Bytes(hash), __func__);
+    return uhash_setKeyComparator_nid_postfix(hash, keyComp);
 }
 
 UValueComparator APS5_VABI _ZN6icu_689Hashtable18setValueComparatorEPFa8UElementS1_E_nid_postfix(UHashtableObject* self, UValueComparator valueComp) {
-    return uhash_setValueComparator_nid_postfix(Hash(self, __func__), valueComp);
+    UHashtable* hash = Hash(self, __func__);
+    const Access access(hash, Bytes(hash), __func__);
+    return uhash_setValueComparator_nid_postfix(hash, valueComp);
 }
 
 std::int8_t APS5_VABI _ZNK6icu_689Hashtable6equalsERKS0__nid_postfix(const UHashtableObject* self, const UHashtableObject* that) {
