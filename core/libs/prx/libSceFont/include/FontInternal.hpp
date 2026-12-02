@@ -96,6 +96,7 @@ struct RenderSurfaceSystemUse {
 };
 
 void Backoff();
+int Control(std::int32_t command, void* object, std::uintptr_t argument);
 std::uint32_t AcquireWordLock(std::uint32_t& word);
 FontHandleNative* GetNativeFont(FontHandle handle);
 bool AcquireLibraryLock(FontLibNative* library, std::uint32_t& previous);

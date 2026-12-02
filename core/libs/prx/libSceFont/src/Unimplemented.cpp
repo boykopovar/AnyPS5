@@ -4,6 +4,7 @@
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceFont/include/FontGraphics.hpp"
+#include "prx/libSceFont/include/FontInternal.hpp"
 #include "prx/libSceFont/include/FontTypes.hpp"
 #include "prx/libSceFont/include/FontWords.hpp"
 
@@ -61,6 +62,10 @@ static_assert(offsetof(FontGraphicsDeviceUsage, second) == 48);
 #pragma GCC visibility push(default)
 
 extern "C" {
+
+int APS5_VABI sceFontControl(std::int32_t command, void* object, std::uintptr_t argument) {
+    return Font::Control(command, object, argument);
+}
 
 int APS5_VABI sceFontCreateGraphicsDevice(const FontMemory* memory, const FontGraphicsDeviceParam* param, FontGraphicsDevice** device) {
     NotImplemented_nid_no_patch(__func__);

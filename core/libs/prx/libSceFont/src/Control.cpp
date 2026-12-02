@@ -309,15 +309,9 @@ int ControlLibraryFlag(void* object, std::uintptr_t argument) {
 
 }
 
-static_assert(sizeof(ControlAliasRequest) == 24);
-static_assert(offsetof(ControlAliasRequest, fontId) == 16);
-static_assert(offsetof(ControlAliasRequest, written) == 20);
+namespace Font {
 
-#pragma GCC visibility push(default)
-
-extern "C" {
-
-int APS5_VABI sceFontControl(std::int32_t command, void* object, std::uintptr_t argument) {
+int Control(std::int32_t command, void* object, std::uintptr_t argument) {
     if (command == ControlCommandAliasFontPath) return ControlAliasFontPath(object, argument);
     if (command == ControlCommandLibraryObject || command == ControlCommandLibrarySlot) return ControlLibraryStore(command, object, argument);
     if (command == ControlCommandLibraryFlag) return ControlLibraryFlag(object, argument);
@@ -326,4 +320,6 @@ int APS5_VABI sceFontControl(std::int32_t command, void* object, std::uintptr_t 
 
 }
 
-#pragma GCC visibility pop
+static_assert(sizeof(ControlAliasRequest) == 24);
+static_assert(offsetof(ControlAliasRequest, fontId) == 16);
+static_assert(offsetof(ControlAliasRequest, written) == 20);
