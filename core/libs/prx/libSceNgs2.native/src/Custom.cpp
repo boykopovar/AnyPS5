@@ -705,6 +705,19 @@ void Ngs2ApplyConvolutionControl(Ngs2Voice& voice, Ngs2ConvolutionControl contro
     conv.configured = !conv.impulse.empty();
 }
 
+const Ngs2CustomVoiceDelayParam& Ngs2CheckDelayControl(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
+    const auto index = param.id & 0xffu;
+    if ((index & 0xe0u) != 0) throw std::runtime_error("NGS2: custom Delay parameter position bits 5 to 7 are not implemented");
+    if (index >= voice.customDelay.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_DELAY) {
+        throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
+    }
+    if (param.size < sizeof(Ngs2CustomVoiceDelayParam)) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE};
+    const auto& value = reinterpret_cast<const Ngs2CustomVoiceDelayParam&>(param);
+    if (value.tap_index >= voice.customDelay[index].maxTaps || value.tap_index >= 8) APS5_INVALID_ARG_EX;
+    if (!std::isfinite(value.delay_ms) || !std::isfinite(value.feedback) || !std::isfinite(value.wet_level) || !std::isfinite(value.dry_level)) APS5_INVALID_ARG_EX;
+    return value;
+}
+
 void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
     const auto rackId = voice.rack->rackId;
     if (Ngs2IsMasteringModuleParam(voice, param.id)) {
@@ -722,16 +735,8 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         return;
     }
     if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_DELAY) {
-        const auto rawIndex = param.id & 0xffu;
-        if ((rawIndex & 0xe0u) != 0) throw std::runtime_error("NGS2: custom Delay parameter position bits 5 to 7 are not implemented");
-        if (rawIndex >= voice.customDelay.size() || voice.rack->customModuleIds[rawIndex] != SCE_NGS2_CUSTOM_MODULE_ID_DELAY) {
-            throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
-        }
-        if (param.size < sizeof(Ngs2CustomVoiceDelayParam)) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE};
-        const auto& delayParam = reinterpret_cast<const Ngs2CustomVoiceDelayParam&>(param);
-        auto& delay = voice.customDelay[rawIndex];
-        if (delayParam.tap_index >= delay.maxTaps || delayParam.tap_index >= 8) APS5_INVALID_ARG_EX;
-        if (!std::isfinite(delayParam.delay_ms) || !std::isfinite(delayParam.feedback) || !std::isfinite(delayParam.wet_level) || !std::isfinite(delayParam.dry_level)) APS5_INVALID_ARG_EX;
+        const auto& delayParam = Ngs2CheckDelayControl(voice, param);
+        auto& delay = voice.customDelay[param.id & 0xffu];
         auto& tap = delay.taps[delayParam.tap_index];
         tap.delayMs = std::clamp(delayParam.delay_ms, 0.0f, delay.maxLengthMs);
         tap.feedback = std::clamp(delayParam.feedback, -0.99f, 0.99f);

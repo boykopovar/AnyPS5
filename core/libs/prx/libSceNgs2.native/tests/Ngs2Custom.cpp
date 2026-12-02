@@ -1124,6 +1124,13 @@ static void TestCustomConvolution(std::uint32_t grain) {
             Require(std::fabs(out[sample * 2 + 1] - expected) < 1e-3f);
         }
     }
+    Event(sampler, SCE_NGS2_VOICE_EVENT_STOP_IMM);
+    Event(sampler, SCE_NGS2_VOICE_EVENT_PLAY);
+    Render(system, grain);
+    Event(sampler, SCE_NGS2_VOICE_EVENT_STOP_IMM);
+    Event(convVoice, SCE_NGS2_VOICE_EVENT_STOP_IMM);
+    Event(convVoice, SCE_NGS2_VOICE_EVENT_PLAY);
+    for (const float sample : Render(system, grain)) Require(std::fabs(sample) < 1e-3f);
     Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 #endif

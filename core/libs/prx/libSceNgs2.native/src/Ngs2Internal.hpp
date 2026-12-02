@@ -478,6 +478,7 @@ void Ngs2CleanupUserFx(Ngs2Rack& rack);
 int Ngs2ApplyCustomGainParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);
 void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);
 Ngs2ConvolutionControl Ngs2CaptureConvolutionControl(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);
+const Ngs2CustomVoiceDelayParam& Ngs2CheckDelayControl(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);
 void Ngs2ApplyConvolutionControl(Ngs2Voice& voice, Ngs2ConvolutionControl control);
 int Ngs2CheckMasteringParamId(const Ngs2Rack& rack, std::uint32_t id);
 void Ngs2CheckMasteringModuleParam(const Ngs2VoiceParamHeader& param);
