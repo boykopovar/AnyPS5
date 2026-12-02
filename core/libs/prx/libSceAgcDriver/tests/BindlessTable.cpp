@@ -1001,6 +1001,26 @@ void capacityTests() {
         Require(reserved(narrow) <= pools, "the heap pool reserves " + std::to_string(reserved(narrow)) + " descriptors on a device whose update-after-bind pools hold " + std::to_string(pools));
         Require(narrow.samplers > 1u && narrow.storageImages > 1u && narrow.sampledImages > 1u, "a heap fitted to " + std::to_string(pools) + " pool descriptors lost an array");
     }
+    constexpr std::uint32_t RequiredMinimum = 500000u;
+    indexed.maxDescriptorSetUpdateAfterBindSamplers = indexed.maxPerStageDescriptorUpdateAfterBindSamplers = RequiredMinimum;
+    indexed.maxDescriptorSetUpdateAfterBindSampledImages = indexed.maxPerStageDescriptorUpdateAfterBindSampledImages = RequiredMinimum;
+    indexed.maxDescriptorSetUpdateAfterBindStorageImages = indexed.maxPerStageDescriptorUpdateAfterBindStorageImages = RequiredMinimum;
+    indexed.maxPerStageUpdateAfterBindResources = RequiredMinimum;
+    indexed.maxUpdateAfterBindDescriptorsInAllPools = ~0u;
+    context.limits.maxPerStageDescriptorStorageImages = 1u << 20u;
+    context.limits.maxSamplerAllocationCount = ~0u;
+    for (const auto& [images, samplers, fits] : {std::tuple{0u, 0u, true}, std::tuple{65536u, 1024u, true}, std::tuple{131072u, 1024u, true}, std::tuple{262144u, 1024u, false}}) {
+        context.imageTableCapacity = images;
+        context.samplerTableCapacity = samplers;
+        const auto heap = DescriptorHeap::DeviceCapacities(context);
+        const auto own = DescriptorHeap::PerDrawReservation(context);
+        const auto label = std::to_string(images) + "-image table";
+        Require(DescriptorHeap::Unfit(heap).has_value() != fits, "a heap beside a " + label + " was " + (fits ? "refused" : "accepted") + " at the required minimum limits");
+        if (!fits) continue;
+        Require(heap.sampledImages + own.sampledImages <= RequiredMinimum && heap.storageImages + own.storageImages <= RequiredMinimum && heap.samplers + own.samplers <= RequiredMinimum, "a heap stage beside a " + label + " exceeds a per-stage update-after-bind limit");
+        Require(heap.sampledImages + 2u * own.sampledImages <= RequiredMinimum && heap.storageImages + 2u * own.storageImages <= RequiredMinimum && heap.samplers + 2u * own.samplers <= RequiredMinimum, "a heap pipeline beside two per-draw sets with a " + label + " exceeds a per-set update-after-bind limit");
+        Require(std::uint64_t{heap.sampledImages} + heap.storageImages + own.sampledImages + own.storageImages <= RequiredMinimum, "a heap stage beside a " + label + " exceeds maxPerStageUpdateAfterBindResources");
+    }
     std::cout << "heap capacity tests passed\n";
 }
 

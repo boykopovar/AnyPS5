@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/DescriptorHeap.hpp"
 #include "BindlessImageAbi.hpp"
+#include "RuntimeAbi.hpp"
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -9,23 +10,36 @@ namespace AgcDriver::Graphics {
 namespace {
 
 namespace Abi = ShaderRecompiler::BindlessImageAbi;
+namespace Runtime = ShaderRecompiler::RuntimeAbi;
 
 constexpr std::array<const char*, 3> ArrayNames{"sampler", "sampled image", "storage image"};
 constexpr std::uint32_t ReservedStageResources = 1u << 12u;
 constexpr std::uint32_t ReservedPoolDescriptors = 1u << 16u;
+constexpr std::uint64_t PerDrawSets = 2u;
+constexpr std::uint64_t SampledHeapElements = static_cast<std::uint64_t>(Runtime::FirstStorageImageBinding - Runtime::FirstImageBinding) * Runtime::SampledHeapCapacity;
+constexpr std::uint64_t StorageHeapElements = static_cast<std::uint64_t>(static_cast<std::uint32_t>(Runtime::Binding::Samplers) - Runtime::FirstStorageImageBinding) * Runtime::StorageHeapCapacity;
 
 static_assert(static_cast<std::uint32_t>(DescriptorHeap::Array::Samplers) == Abi::SamplerBinding);
 static_assert(static_cast<std::uint32_t>(DescriptorHeap::Array::SampledImages) == Abi::SampledImageBinding);
 static_assert(static_cast<std::uint32_t>(DescriptorHeap::Array::StorageImages) == Abi::StorageImageBinding);
 
+std::uint64_t Room(std::uint64_t limit, std::uint64_t reserve) {
+    return limit > reserve ? limit - reserve : 0u;
+}
+
+}
+
+DescriptorHeap::StageReservation DescriptorHeap::PerDrawReservation(const Context& context) {
+    return {Runtime::SamplerHeapCapacity + std::uint64_t{context.samplerTableCapacity}, SampledHeapElements + context.imageTableCapacity, StorageHeapElements + StorageTableCapacity(context)};
 }
 
 DescriptorHeap::Capacities DescriptorHeap::DeviceCapacities(const Context& context) {
     const auto& limits = context.descriptorIndexingLimits;
-    auto samplers = std::min({limits.maxDescriptorSetUpdateAfterBindSamplers, limits.maxPerStageDescriptorUpdateAfterBindSamplers, context.limits.maxSamplerAllocationCount});
-    auto storage = std::min({limits.maxDescriptorSetUpdateAfterBindStorageImages, limits.maxPerStageDescriptorUpdateAfterBindStorageImages, Abi::StorageImageSlots});
-    const auto resources = limits.maxPerStageUpdateAfterBindResources > storage + ReservedStageResources ? limits.maxPerStageUpdateAfterBindResources - storage - ReservedStageResources : 0u;
-    auto sampled = std::min({limits.maxDescriptorSetUpdateAfterBindSampledImages, limits.maxPerStageDescriptorUpdateAfterBindSampledImages, Abi::SampledImageSlots, resources});
+    const auto own = PerDrawReservation(context);
+    auto samplers = static_cast<std::uint32_t>(std::min({Room(limits.maxDescriptorSetUpdateAfterBindSamplers, own.samplers * PerDrawSets), Room(limits.maxPerStageDescriptorUpdateAfterBindSamplers, own.samplers), std::uint64_t{context.limits.maxSamplerAllocationCount}}));
+    auto storage = static_cast<std::uint32_t>(std::min({Room(limits.maxDescriptorSetUpdateAfterBindStorageImages, own.storageImages * PerDrawSets), Room(limits.maxPerStageDescriptorUpdateAfterBindStorageImages, own.storageImages), std::uint64_t{Abi::StorageImageSlots}}));
+    const auto resources = Room(limits.maxPerStageUpdateAfterBindResources, std::uint64_t{storage} + own.sampledImages + own.storageImages + ReservedStageResources);
+    auto sampled = static_cast<std::uint32_t>(std::min({Room(limits.maxDescriptorSetUpdateAfterBindSampledImages, own.sampledImages * PerDrawSets), Room(limits.maxPerStageDescriptorUpdateAfterBindSampledImages, own.sampledImages), std::uint64_t{Abi::SampledImageSlots}, resources}));
     const std::uint64_t pooled = limits.maxUpdateAfterBindDescriptorsInAllPools > ReservedPoolDescriptors ? limits.maxUpdateAfterBindDescriptorsInAllPools - ReservedPoolDescriptors : 0u;
     const std::uint64_t perView = pooled / MaxViews;
     const std::uint64_t wanted = std::uint64_t{samplers} + storage + sampled + 1u;
@@ -36,6 +50,11 @@ DescriptorHeap::Capacities DescriptorHeap::DeviceCapacities(const Context& conte
         sampled = share(sampled);
     }
     return {samplers, sampled, storage};
+}
+
+std::optional<std::string> DescriptorHeap::Unfit(const Capacities& capacities) {
+    if (capacities.samplers > 1u && capacities.sampledImages > 1u && capacities.storageImages > 1u) return std::nullopt;
+    return "room in the update-after-bind descriptor limits beside the per-draw arrays (" + std::to_string(capacities.samplers) + " samplers, " + std::to_string(capacities.sampledImages) + " sampled images, " + std::to_string(capacities.storageImages) + " storage images left for the heap)";
 }
 
 DescriptorHeap::DescriptorHeap(const Context& context, Capacities capacities) : context(context) {

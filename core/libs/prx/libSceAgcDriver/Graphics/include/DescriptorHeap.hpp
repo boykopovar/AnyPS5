@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -19,6 +21,11 @@ public:
         std::uint32_t sampledImages;
         std::uint32_t storageImages;
     };
+    struct StageReservation {
+        std::uint64_t samplers;
+        std::uint64_t sampledImages;
+        std::uint64_t storageImages;
+    };
 
     DescriptorHeap(const Context& context, Capacities capacities);
     ~DescriptorHeap();
@@ -26,6 +33,8 @@ public:
     DescriptorHeap& operator=(const DescriptorHeap&) = delete;
 
     static Capacities DeviceCapacities(const Context& context);
+    static StageReservation PerDrawReservation(const Context& context);
+    static std::optional<std::string> Unfit(const Capacities& capacities);
     VkDescriptorSetLayout Layout(VkShaderStageFlags stages);
     VkDescriptorSetLayout EmptyLayout();
     void SetHeader(VkBuffer buffer, VkDeviceSize bytes);
