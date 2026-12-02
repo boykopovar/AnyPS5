@@ -85,6 +85,7 @@ public:
         const std::span<std::uint8_t> seg,
         const std::vector<InstructionMatch>& matches,
         const Domain::ProgramHeader& ph,
+        const std::vector<Domain::CodeRange>& data,
         const std::vector<std::uint64_t>& branchTargets,
         const std::set<std::size_t>& pending,
         const std::set<std::size_t>& claimed,
@@ -93,7 +94,7 @@ public:
         const std::optional<std::size_t> firstModifiedOffset,
         const IAmd64OnlyInstructionMatcher& matcher,
         const bool keepSegmentAccesses
-    ) : _seg(seg), _matches(matches), _ph(ph), _branchTargets(branchTargets), _pending(pending), _claimed(claimed), _instructionStarts(instructionStarts), _nonEntryWindowStarts(nonEntryWindowStarts), _firstModifiedOffset(firstModifiedOffset), _matcher(matcher), _keepSegmentAccesses(keepSegmentAccesses) {}
+    ) : _seg(seg), _matches(matches), _ph(ph), _data(data), _branchTargets(branchTargets), _pending(pending), _claimed(claimed), _instructionStarts(instructionStarts), _nonEntryWindowStarts(nonEntryWindowStarts), _firstModifiedOffset(firstModifiedOffset), _matcher(matcher), _keepSegmentAccesses(keepSegmentAccesses) {}
 
     [[nodiscard]] std::optional<Placement> Window(const std::size_t index) const {
         std::optional<Placement> fallback;
@@ -137,6 +138,7 @@ private:
     std::span<std::uint8_t> _seg;
     const std::vector<InstructionMatch>& _matches;
     const Domain::ProgramHeader& _ph;
+    const std::vector<Domain::CodeRange>& _data;
     const std::vector<std::uint64_t>& _branchTargets;
     const std::set<std::size_t>& _pending;
     const std::set<std::size_t>& _claimed;
@@ -167,6 +169,18 @@ private:
         return _paddingInfo(_seg, static_cast<std::size_t>(_matches[index].Offset), _info(index));
     }
 
+    [[nodiscard]] bool _overlapsData(const std::size_t offset, const std::size_t length) const {
+        if (_data.empty())
+            return false;
+        const auto range = std::upper_bound(
+            _data.begin(),
+            _data.end(),
+            static_cast<std::uint64_t>(offset),
+            [](const std::uint64_t offVal, const Domain::CodeRange& item) { return offVal < item.End; }
+        );
+        return range != _data.end() && range->Begin < offset + length;
+    }
+
     [[nodiscard]] bool _mayBeEnteredAtBoundary(const std::size_t windowStart) const {
         const auto boundaryOffset = static_cast<std::size_t>(_matches[windowStart].Offset);
         if (!_firstModifiedOffset || *_firstModifiedOffset >= boundaryOffset)
@@ -182,7 +196,7 @@ private:
                     break;
                 }
             }
-            if (prev == cursor)
+            if (prev == cursor || _overlapsData(prev, cursor - prev))
                 return true;
             const auto info = _decoder.DecodeInstruction(_seg.data() + prev, cursor - prev);
             if (_blocksFollowingInfo(info))
@@ -347,7 +361,7 @@ private:
 
 class Amd64OnlyConverter : public IAmd64OnlyConverter {
 public:
-    Amd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses) : _matcher(MakeAmd64OnlyInstructionMatcher(target)), progress(std::move(progress)), _keepSegmentAccesses(keepSegmentAccesses) {}
+    Amd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses) : _matcher(MakeAmd64OnlyInstructionMatcher(target)), progress(std::move(progress)), _keepSegmentAccesses(keepSegmentAccesses), _tolerantScan(target == Amd64OnlyTarget::FlushOnly) {}
 
     [[nodiscard]] ConvertResult Convert(
         std::vector<std::uint8_t> fileBytes,
@@ -365,6 +379,7 @@ private:
     std::unique_ptr<IAmd64OnlyInstructionMatcher> _matcher;
     std::function<void(std::uint64_t, std::uint64_t)> progress;
     bool _keepSegmentAccesses = false;
+    bool _tolerantScan = false;
 
     void _convertSegment(
         std::vector<std::uint8_t>& fileBytes,
@@ -426,6 +441,7 @@ SegmentAnalysis Amd64OnlyConverter::_analyzeTrampolineSegment(
     for (std::size_t off = 0; off < decodedLimit;) {
         const auto info = decoder.DecodeInstruction(seg.data() + off, seg.size() - off);
         if (overlapsData(off, info.Length)) {
+            mayBeEntered = true;
             off += info.Length;
             continue;
         }
@@ -604,6 +620,10 @@ void Amd64OnlyConverter::_convertSegment(
         } catch (const CodegenException& e) {
             if (std::all_of(scanCursor, scanCursor + available, [](const std::uint8_t b) { return b == 0; }))
                 break;
+            if (_tolerantScan) {
+                ++decodedLimit;
+                continue;
+            }
             throw CodegenException(std::string("Cannot decode instruction: ") + e.what(), ph.Offset + decodedLimit);
         }
         const auto next = decodedLimit + length;
@@ -694,7 +714,7 @@ void Amd64OnlyConverter::_convertSegment(
         }
         case Amd64OnlyLowering::Trampoline: {
             if (substitution.RelocatableWindow && match.Length < Amd64OnlySubstitutionTable::kJmpRel32.Size) {
-                WindowPlacer placer(seg, matches, ph, branchTargets, pendingIndices, claimed, analysis.InstructionStarts, analysis.NonEntryWindowStarts, firstModifiedOffset, *_matcher, _keepSegmentAccesses);
+                WindowPlacer placer(seg, matches, ph, data, branchTargets, pendingIndices, claimed, analysis.InstructionStarts, analysis.NonEntryWindowStarts, firstModifiedOffset, *_matcher, _keepSegmentAccesses);
                 auto placement = placer.Window(item.Index);
                 if (!placement) {
                     placement = placer.Island(item.Index);

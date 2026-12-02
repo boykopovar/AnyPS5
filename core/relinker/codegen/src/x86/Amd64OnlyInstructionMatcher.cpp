@@ -506,6 +506,19 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
         return std::nullopt;
     const auto lead = data[pos];
 
+    if (_target == Amd64OnlyTarget::FlushOnly) {
+        if (lead != TwoByteOpcodeEscape || pos + 1 >= length || data[pos + 1] != 0xAE)
+            return std::nullopt;
+        const DecodedInstruction instr{data, length};
+        const Entry* flush = instr.IsClflush() ? &kClflush : instr.IsClflushopt() ? &kClflushopt : instr.IsClwb() ? &kClwb : nullptr;
+        if (flush == nullptr)
+            return std::nullopt;
+        const auto opcode = instr.Data + pos;
+        if (std::find(instr.Data, opcode, PrefixLock) != opcode)
+            return std::nullopt;
+        return _inPlace(*flush, length, {});
+    }
+
     if (lead == TwoByteOpcodeEscape) {
         if (pos + 1 >= length)
             return std::nullopt;

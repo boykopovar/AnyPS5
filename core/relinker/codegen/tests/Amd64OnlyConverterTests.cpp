@@ -1485,6 +1485,30 @@ void cacheFlushSubstitutions() {
     }
 }
 
+void flushOnlySubstitutions() {
+    using Codegen::Amd64OnlyLowering;
+    const auto match = [](const auto& matcher, const Bytes& bytes) { return matcher->Match(bytes.data(), bytes.size()); };
+    const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::FlushOnly);
+    const auto expect = [&](const Bytes& bytes, const char* name, const Bytes& replacement) {
+        const auto found = match(matcher, bytes);
+        require(found && found->Lowering == Amd64OnlyLowering::InPlace && found->InstructionName == std::string(name) && found->ReplacementBytes == replacement, (std::string(name) + " was not replaced by a NOP of the same length in the flush-only lowering").c_str());
+    };
+    expect({0x0F, 0xAE, 0x38}, "CLFLUSH", {0x0F, 0x1F, 0x00});
+    expect({0x0F, 0xAE, 0x7C, 0x24, 0x08}, "CLFLUSH", {0x0F, 0x1F, 0x44, 0x00, 0x00});
+    expect({0x66, 0x0F, 0xAE, 0x38}, "CLFLUSHOPT", {0x0F, 0x1F, 0x40, 0x00});
+    expect({0x66, 0x0F, 0xAE, 0x30}, "CLWB", {0x0F, 0x1F, 0x40, 0x00});
+    expect({0x66, 0x0F, 0xAE, 0x74, 0x24, 0x08}, "CLWB", {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00});
+    require(!match(matcher, {0xF0, 0x0F, 0xAE, 0x3F}).has_value(), "LOCK CLFLUSH was not left unchanged in the flush-only lowering");
+    require(!match(matcher, {0x66, 0xF0, 0x0F, 0xAE, 0x38}).has_value(), "LOCK CLFLUSHOPT was not left unchanged in the flush-only lowering");
+    require(!match(matcher, {0xF0, 0x66, 0x0F, 0xAE, 0x30}).has_value(), "LOCK CLWB was not left unchanged in the flush-only lowering");
+    require(!match(matcher, {0x0F, 0xAE, 0xF8}).has_value(), "SFENCE (the register form of 0F AE /7) was taken for CLFLUSH in the flush-only lowering");
+    require(!match(matcher, {0x66, 0x0F, 0xAE, 0xF1}).has_value(), "TPAUSE (the register form of 66 0F AE /6) was taken for CLWB in the flush-only lowering");
+    require(!match(matcher, {0x0F, 0x01, 0xFC}).has_value(), "CLZERO was lowered in the flush-only lowering");
+    require(!match(matcher, {0xF3, 0x0F, 0x2B, 0x07}).has_value(), "MOVNTSS was lowered in the flush-only lowering");
+    require(!match(matcher, {0x48, 0x0F, 0xAE, 0x37}).has_value(), "XSAVEOPT was lowered in the flush-only lowering");
+    require(!match(matcher, {0x0F, 0xC7, 0xF8}).has_value(), "RDSEED was lowered in the flush-only lowering");
+}
+
 void rosettaScalarCompares() {
     const auto rosetta = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
     const auto match = [&](const Bytes& bytes) { return rosetta->Match(bytes.data(), bytes.size()); };
@@ -2807,6 +2831,24 @@ void converterLongPaddingWindowBoundary() {
     requireFailure([&] { (void)rosetta->Convert(rewrittenMonitorxFile, {segmentHeader(rewrittenMonitorxSize)}); },
         "A short wide store after RET, MONITORX rewritten to NOP, and >512 bytes of NOP padding must treat the store as a potential entry");
 
+    const auto buildRaw = [](const Bytes& text) {
+        Bytes file(0x300 + text.size(), 0xCC);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return std::pair{std::move(file), text.size()};
+    };
+    const auto [contiguousFile, contiguousSize] = buildRaw({0x31, 0xC0, 0x90, 0xC5, 0xFC, 0x11, 0x07, 0xEB, 0xFE});
+    const auto contiguous = rosetta->Convert(contiguousFile, {segmentHeader(contiguousSize)});
+    require(contiguous.Trampolines.size() == 1 && contiguous.Trampolines[0].Offset == 0x202 && contiguous.Trampolines[0].Length == 5,
+        "A short wide store after contiguous XOR and NOP did not relocate backward");
+
+    const auto [dataGapFile, dataGapSize] = buildRaw({0x31, 0xC0, 0x00, 0x90, 0xC5, 0xFC, 0x11, 0x07, 0xEB, 0xFE});
+    requireFailure([&] { (void)rosetta->Convert(dataGapFile, {segmentHeader(dataGapSize)}, {{0x1002, 0x1003}}); },
+        "A short wide store after XOR, a marked data gap, and NOP must treat the store as a potential entry");
+
+    const auto [liveDataGapFile, liveDataGapSize] = buildRaw({0x0F, 0x01, 0xFA, 0x31, 0xC0, 0x00, 0x90, 0xC5, 0xFC, 0x11, 0x07, 0xEB, 0xFE});
+    requireFailure([&] { (void)rosetta->Convert(liveDataGapFile, {segmentHeader(liveDataGapSize)}, {{0x1005, 0x1006}}); },
+        "A short wide store after MONITORX, XOR, a marked data gap, and NOP must stop the live predecessor walk at the data gap");
+
     const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
     const Bytes rexBeforeVex2 = {0x48, 0xC5, 0xFC, 0x11, 0x07};
     const Bytes rexBeforeVex3 = {0x48, 0xC4, 0xE2, 0x70, 0xF2, 0xC1};
@@ -2850,6 +2892,7 @@ int main() {
         xsaveoptExecution();
         converterRosetta();
         cacheFlushSubstitutions();
+        flushOnlySubstitutions();
         converterAvxShortSites();
         rosettaScalarCompares();
         converterRosettaScalarCompare();
