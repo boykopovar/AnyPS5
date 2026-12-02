@@ -1,0 +1,85 @@
+#include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+
+#include <algorithm>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+
+namespace {
+
+using WideCharacter = std::uint16_t;
+
+struct StringStorage {
+    std::size_t allocationAndFlag;
+    std::size_t size;
+    std::uintptr_t dataAddress;
+};
+
+static_assert(sizeof(StringStorage) == 24);
+static_assert(offsetof(StringStorage, size) == 8 && offsetof(StringStorage, dataAddress) == 16);
+
+constexpr std::size_t ShortCapacity = 10;
+constexpr std::size_t LongFlag = 1;
+constexpr std::size_t MaximumCapacity = std::numeric_limits<std::size_t>::max() / sizeof(WideCharacter) - 8;
+constexpr std::size_t GrowthCutoff = MaximumCapacity / 2 - 9;
+constexpr std::size_t AllocationMask = 3;
+
+}
+
+extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(
+    void* self, std::size_t oldCapacity, std::size_t growth, std::size_t oldSize,
+    std::size_t prefix, std::size_t erased, std::size_t inserted) {
+    if (oldCapacity > MaximumCapacity || growth > MaximumCapacity - oldCapacity)
+        _ZSt14_Xlength_errorPKc_nid_postfix("basic_string");
+
+    StringStorage storage{};
+    if (!GuestCopyIn_nid_no_patch(&storage, self, sizeof(storage)))
+        throw std::invalid_argument("libc++ wide string growth: unreadable string");
+
+    const bool heapBacked = (storage.allocationAndFlag & LongFlag) != 0;
+    const auto oldAllocation = storage.allocationAndFlag & ~LongFlag;
+    const bool invalidCapacity = heapBacked
+        ? oldAllocation <= ShortCapacity || oldCapacity != oldAllocation - 1 || storage.dataAddress == 0
+        : oldCapacity != ShortCapacity;
+    if (invalidCapacity || oldSize > oldCapacity || prefix > oldSize || erased > oldSize - prefix)
+        throw std::invalid_argument("libc++ wide string growth: invalid source range");
+
+    auto allocation = MaximumCapacity;
+    if (oldCapacity <= GrowthCutoff) {
+        const auto requested = std::max(oldCapacity + growth, 2 * oldCapacity);
+        allocation = (requested | AllocationMask) + 1;
+    }
+    const auto preserved = oldSize - erased;
+    if (preserved >= allocation || inserted >= allocation - preserved)
+        throw std::invalid_argument("libc++ wide string growth: invalid destination range");
+
+    auto* const oldData = reinterpret_cast<std::byte*>(storage.dataAddress);
+    const auto* const source = heapBacked
+        ? oldData
+        : reinterpret_cast<const std::byte*>(&storage) + sizeof(WideCharacter);
+    if (heapBacked && !GuestReadable_nid_no_patch(source, oldSize * sizeof(WideCharacter)))
+        throw std::invalid_argument("libc++ wide string growth: unreadable source range");
+
+    const GuestArena::HostWrite output(self, sizeof(storage));
+    if (!output.Open() || !GuestWritable_nid_no_patch(self, sizeof(storage)))
+        throw std::invalid_argument("libc++ wide string growth: unwritable string");
+
+    std::unique_ptr<WideCharacter, decltype(&_ZdlPv_nid_postfix)> data{
+        static_cast<WideCharacter*>(_Znwm_nid_postfix(allocation * sizeof(WideCharacter))), &_ZdlPv_nid_postfix,
+    };
+    const auto suffix = oldSize - prefix - erased;
+    if (!GuestCopyIn_nid_no_patch(data.get(), source, prefix * sizeof(WideCharacter)) ||
+        !GuestCopyIn_nid_no_patch(data.get() + prefix + inserted, source + (prefix + erased) * sizeof(WideCharacter),
+                                 suffix * sizeof(WideCharacter)))
+        throw std::invalid_argument("libc++ wide string growth: unreadable characters");
+
+    storage.allocationAndFlag = allocation | LongFlag;
+    storage.dataAddress = reinterpret_cast<std::uintptr_t>(data.get());
+    if (!GuestCopyOut_nid_no_patch(self, &storage, sizeof(storage)))
+        throw std::invalid_argument("libc++ wide string growth: unwritable string");
+
+    data.release();
+    if (heapBacked)
+        _ZdlPv_nid_postfix(oldData);
+}
