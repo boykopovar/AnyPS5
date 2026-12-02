@@ -61,7 +61,7 @@ constexpr std::array<std::uint32_t, 3> StripeKill{0x7e040f00u, 0x36040482u, 0x7d
 constexpr std::uint64_t SampleReady = 1ull << 63u;
 constexpr std::size_t SampleDumpStride = 256;
 
-enum class Kill { None, BeforeExport, AfterExport, Stripes };
+enum class Kill { None, BeforeExport, AfterExport, Stripes, MaskExport };
 
 alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{
     0xe0382000, 0x80000005, 0xbf8c3f70, 0xf80008cf, 0x03020100, 0xbf810000,
@@ -96,7 +96,7 @@ std::span<const std::uint32_t> Program(const std::array<std::uint32_t, 4>& vgprs
     Require(programCount < Programs.size(), "too many test programs");
     auto& code = Programs[programCount++];
     std::size_t at = 0;
-    if (kill == Kill::BeforeExport) {
+    if (kill == Kill::BeforeExport || kill == Kill::MaskExport) {
         for (const auto word : CheckerboardKill) code[at++] = word;
     }
     if (kill == Kill::Stripes) {
@@ -113,6 +113,10 @@ std::span<const std::uint32_t> Program(const std::array<std::uint32_t, 4>& vgprs
         code[at++] = 0xf8001890u;
         code[at++] = 0u;
     } else {
+        if (kill == Kill::MaskExport) {
+            code[at++] = 0xf8000084u;
+            code[at++] = 0x07060504u;
+        }
         code[at++] = compressed ? 0xf8001c0fu : 0xf800180fu;
         code[at++] = compressed ? 0x00000504u : 0x07060504u;
     }
@@ -706,6 +710,40 @@ void MultisampledKillWhileCounting(AgcDriver::VulkanDevice& device, Block& block
     Require(counts.size() == 2u && counts.back() - counts.front() == expected, "the CPU sample total counted " + std::to_string(counts.back() - counts.front()) + " samples around a refused multisampled killing merge and a single-sample one, expected " + std::to_string(expected));
 }
 
+void RefusedWhileCounting(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color, const AgcDriver::Graphics::ColorTarget& refused, std::span<const std::uint32_t> refusedProgram, std::uint32_t refusedControl, const char* needle, const std::string& what) {
+    const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
+    SampleMarks marks(device, false);
+    Require(marks.Mark(), "the CPU sample total could not be read before " + what);
+    bool thrown = false;
+    std::string message = "no exception";
+    try {
+        DrawCase(device, refused, 0x1u, 0xf000u, Float32Export, refusedProgram, {PositionInputs, refusedControl});
+    } catch (const std::exception& error) {
+        message = error.what();
+        thrown = message.find(needle) != std::string::npos;
+    }
+    Require(thrown, what + " was not refused while counting: " + message.substr(0, 300));
+    const auto before = Fill(block, 1101u);
+    const auto mask = DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill});
+    Require(marks.Mark(), "the CPU sample total could not be read after the plain killing merge");
+    ExpectKilled(device, block, layout, before, Packed(rgba), mask, "a plain killing merge drawn after " + what);
+    const auto counts = marks.Counts();
+    const std::uint64_t expected = static_cast<std::uint64_t>(ScissorWidth) * Height / 2u;
+    Require(counts.size() == 2u && counts.back() - counts.front() == expected, "the CPU sample total counted " + std::to_string(counts.back() - counts.front()) + " samples around " + what + " and a plain killing merge, expected " + std::to_string(expected));
+}
+
+void CoverageSamplesKillWhileCounting(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
+    const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
+    auto eqaa = color;
+    eqaa.coverageSamples = 2u;
+    RefusedWhileCounting(device, block, layout, color, eqaa, Float32Program(rgba, Kill::BeforeExport), LateKill, "a color target with several coverage samples", "a killing merge to a one-fragment target with several coverage samples");
+}
+
+void SampleMaskKillWhileCounting(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
+    const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
+    RefusedWhileCounting(device, block, layout, color, color, Float32Program(rgba, Kill::MaskExport), LateKill | 0x100u, "exports depth, stencil or coverage", "a killing merge whose pixel shader exports a sample mask");
+}
+
 void DiscardedCountStart(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
     const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
     auto before = Fill(block, 901u);
@@ -746,6 +784,8 @@ int main(int argc, char** argv) {
         const bool discardedStart = argc > 1 && std::strcmp(argv[1], "discarded-start") == 0;
         const bool withoutGpuCounter = argc > 1 && std::strcmp(argv[1], "no-gpu-counter") == 0;
         const bool multisampledKill = argc > 1 && std::strcmp(argv[1], "multisampled-kill") == 0;
+        const bool coverageKill = argc > 1 && std::strcmp(argv[1], "coverage-kill") == 0;
+        const bool maskKill = argc > 1 && std::strcmp(argv[1], "sample-mask-kill") == 0;
         if (withoutGpuCounter) AgcDriver::Graphics::Recorder::RefuseGpuSampleCounterForTest(true);
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -764,6 +804,16 @@ int main(int argc, char** argv) {
         if (withoutGpuCounter) {
             WithoutGpuCounter(*device, block, layout, color);
             std::puts("4_4_4_4 unorm partial write test passed without the GPU occlusion counter: a killing merge drawn before counting is not counted, and one drawn while counting is refused");
+            return 0;
+        }
+        if (coverageKill) {
+            CoverageSamplesKillWhileCounting(*device, block, layout, color);
+            std::puts("4_4_4_4 unorm partial write test passed with a killing merge to a target with several coverage samples: it is refused while counting, and a plain one after it counts its samples");
+            return 0;
+        }
+        if (maskKill) {
+            SampleMaskKillWhileCounting(*device, block, layout, color);
+            std::puts("4_4_4_4 unorm partial write test passed with a killing merge that exports a sample mask: the shader is refused when it is compiled, and a plain one after it counts its samples");
             return 0;
         }
         if (multisampledKill) {
