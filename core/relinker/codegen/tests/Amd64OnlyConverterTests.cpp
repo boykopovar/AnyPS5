@@ -1219,7 +1219,13 @@ void converterXrstorKeepsSegmentAccesses() {
         require(kept.Reports.size() == 1 && kept.Reports[0].Lowering == Codegen::Amd64OnlyLowering::Kept && kept.Reports[0].InstructionName == "XRSTOR", "A kept FS- or GS-relative XRSTOR was not reported");
         const auto moved = convert(fallback, text).second;
         require(moved.KeptCount == 0 && moved.Trampolines.size() == 1 && moved.Trampolines[0].Offset == 0x200, "Without the option, an FS- or GS-relative XRSTOR no longer lowers through its stub");
+        const Bytes save = {0x90, 0x90, segment, 0x48, 0x0F, 0xC7, 0x67, 0x40, 0x90, 0x90, 0x90, 0x90, 0xC3};
+        require(failureOffset([&] { (void)convert(converter, save); }, "An FS- or GS-relative XSAVEC was moved into a stub when segment accesses must stay in place") == 0x202, "FS- or GS-relative XSAVEC failure does not carry the file offset");
+        const auto movedSave = convert(fallback, save).second;
+        require(movedSave.Trampolines.size() == 1 && movedSave.Trampolines[0].Offset == 0x202, "Without the option, an FS- or GS-relative XSAVEC no longer lowers through its stub");
     }
+    const auto saved = convert(converter, {0x48, 0x0F, 0xC7, 0x67, 0x40, 0x90, 0x90, 0x90, 0x90, 0xC3}).second;
+    require(saved.KeptCount == 0 && saved.Trampolines.size() == 1, "An XSAVEC without a segment prefix was refused when segment accesses must stay in place");
     const auto plain = convert(converter, {0x48, 0x0F, 0xAE, 0x6F, 0x40, 0x90, 0x90, 0x90, 0x90, 0xC3}).second;
     require(plain.KeptCount == 0 && plain.Trampolines.size() == 1, "An XRSTOR without a segment prefix was kept when segment accesses must stay in place");
 }

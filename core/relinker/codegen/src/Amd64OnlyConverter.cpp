@@ -482,10 +482,14 @@ void Amd64OnlyConverter::_convertSegment(
             break;
         }
         case Amd64OnlyLowering::Trampoline: {
-            if (substitution.Optional && _keepSegmentAccesses && X64InstructionDecoder().DecodeInstruction(seg.data() + match.Offset, match.Length).SegmentPrefix != 0) {
-                ++result.KeptCount;
-                result.Reports.push_back({substitution.InstructionName, fileOffset, match.Length, 0, Amd64OnlyLowering::Kept});
-                continue;
+            if (_keepSegmentAccesses && X64InstructionDecoder().DecodeInstruction(seg.data() + match.Offset, match.Length).SegmentPrefix != 0) {
+                if (substitution.Optional) {
+                    ++result.KeptCount;
+                    result.Reports.push_back({substitution.InstructionName, fileOffset, match.Length, 0, Amd64OnlyLowering::Kept});
+                    continue;
+                }
+                if (substitution.InstructionName == Amd64OnlySubstitutionTable::kXsavec.Name)
+                    throw CodegenException("FS- or GS-relative XSAVEC cannot be lowered where segment accesses must stay in place", fileOffset);
             }
             if (substitution.RelocatableWindow && match.Length < Amd64OnlySubstitutionTable::kJmpRel32.Size) {
                 WindowPlacer placer(seg, matches, ph, branchTargets, pendingIndices, claimed, *_matcher, _keepSegmentAccesses);
