@@ -14,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #ifdef _WIN32
 #include <windows.h>
@@ -986,6 +987,84 @@ void CheckTransactionInvalidation() {
     Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0, "the transaction resource releases");
 }
 
+bool BlockPublicationAndRollback(const char* step, const char* path) {
+    if (std::strcmp(step, "transaction.rollback") == 0) return false;
+    return std::strcmp(step, "transaction.place") != 0 || !std::string_view(path).ends_with("/recovery-b.param");
+}
+
+void CheckFailedPublicationRecovery() {
+    SceSaveDataDirName names[2]{};
+    std::strcpy(names[0].data, "recovery-a");
+    std::strcpy(names[1].data, "recovery-b");
+    SaveDataPrepareParam prepare{};
+    prepare.resource = sceSaveDataCreateTransactionResource(0);
+    SaveDataMountResult mounted[2]{};
+    std::filesystem::path staged[2];
+    std::filesystem::path live[2];
+    for (std::size_t i = 0; i < 2; ++i) {
+        Check(MountSave(&names[i], MountCreate2, &mounted[i]), "the recovery fixture mounts");
+        live[i] = std::filesystem::path("_sd") / names[i].data;
+        WriteText(live[i] / "payload", "committed");
+        SaveDataParam metadata{};
+        std::strcpy(metadata.title, "previous");
+        Check(sceSaveDataSetParam(&mounted[i].mount_point, 0, &metadata, sizeof(metadata)) == 0, "save the original metadata");
+        Check(sceSaveDataPrepare(&mounted[i].mount_point, &prepare) == 0, "prepare both recovery fixture saves");
+        staged[i] = ResolveDiskPath_nid_no_patch(mounted[i].mount_point.data);
+        WriteText(staged[i] / "payload", "pending");
+        std::strcpy(metadata.title, "candidate");
+        Check(sceSaveDataSetParam(&mounted[i].mount_point, 0, &metadata, sizeof(metadata)) == 0, "change the prepared metadata");
+    }
+    SaveDataCommitParam commit{};
+    commit.resource = prepare.resource;
+    SaveDataSetFileStepHook_nid_no_patch(BlockPublicationAndRollback);
+    Check(sceSaveDataCommit(&commit) == SaveDataErrorInternal, "the failed publication and its failed rollback are reported");
+    Check(ReadText(live[0] / "payload") == "pending" && !std::filesystem::exists(live[1].string() + ".param"),
+          "the interrupted publication left both saves in need of recovery");
+    Check(sceSaveDataUmount2(2, &mounted[0].mount_point) == SaveDataErrorInternal, "invalidate refuses to drop the mount before recovery succeeds");
+    Check(ReadText(staged[0] / "payload") == "pending" && ReadText(staged[1] / "payload") == "pending", "failed recovery keeps both prepared copies");
+    ClearFailingStep();
+    for (std::size_t i = 0; i < 2; ++i) {
+        Check(sceSaveDataUmount2(2, &mounted[i].mount_point) == 0, "invalidate succeeds after recovery");
+        Check(MountSave(&names[i], 1, &mounted[i]), "the recovered save remounts");
+        SaveDataParam metadata{};
+        Check(sceSaveDataGetParam(&mounted[i].mount_point, 0, &metadata, sizeof(metadata), nullptr) == 0 && std::strcmp(metadata.title, "previous") == 0,
+              "recovery restores the original metadata");
+        Check(ReadText(live[i] / "payload") == "committed", "recovery restores the original payload");
+        Check(sceSaveDataUmount2(0, &mounted[i].mount_point) == 0, "the recovered mount releases");
+    }
+    Check(!std::filesystem::exists("_sd_transaction/publication"), "successful recovery retires the publication record");
+    Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0, "the recovery fixture resource releases");
+}
+
+void CheckStartupPublicationRecovery() {
+    const auto pending = std::filesystem::path("_sd_transaction/publication");
+    const auto first = pending / "startup-a";
+    const auto second = pending / "startup-b";
+    std::filesystem::create_directories(first / "previous");
+    std::filesystem::create_directories(second / "previous");
+    std::filesystem::create_directories(second / "next");
+    std::filesystem::create_directories("_sd/startup-a");
+    WriteText(first / "previous/payload", "previous A");
+    WriteText(first / "previous.param", "previous metadata");
+    WriteText(first / "state", std::string(1, char{0x3b}));
+    WriteText("_sd/startup-a/payload", "published A");
+    WriteText("_sd/startup-a.param", "published metadata");
+    WriteText("_sd/startup-a.blocks", "new sidecar");
+    WriteText(second / "previous/payload", "previous B");
+    WriteText(second / "next/payload", "prepared B");
+    WriteText(second / "state", std::string(1, char{0x09}));
+    FailStep("transaction.rollback", 1);
+    Check(sceSaveDataInitialize3(nullptr) == SaveDataErrorInternal, "startup reports an interrupted recovery that cannot finish");
+    Check(std::filesystem::exists(pending), "startup preserves the incomplete publication after a failed recovery");
+    ClearFailingStep();
+    Check(sceSaveDataInitialize3(nullptr) == 0, "startup can retry publication recovery");
+    Check(ReadText("_sd/startup-a/payload") == "previous A" && ReadText("_sd/startup-b/payload") == "previous B", "startup restores both original saves");
+    Check(ReadText("_sd/startup-a.param") == "previous metadata", "startup restores original metadata");
+    Check(!std::filesystem::exists("_sd/startup-a.blocks"), "startup discards a sidecar that did not previously exist");
+    Check(!std::filesystem::exists(pending), "startup retires the resolved publication");
+    Check(sceSaveDataTerminate() == 0, "the recovered SaveData context terminates");
+}
+
 void CheckMountCapacityAndLifecycle() {
     Check(sceSaveDataAbort() == 0, "abort after init succeeds");
     Check(sceSaveDataClearProgress() == 0, "clearProgress after init succeeds");
@@ -1136,7 +1215,9 @@ int main() {
     CheckBackupGuestErrors();
     CheckUmount2BackupModes();
     CheckTransactionInvalidation();
+    CheckFailedPublicationRecovery();
     Check(sceSaveDataTerminate() == 0, "SaveData terminates");
+    CheckStartupPublicationRecovery();
     Check(sceSaveDataAbort() == SaveDataErrorNotInitialized, "abort post-terminate returns NOT_INITIALIZED");
     Check(sceSaveDataClearProgress() == SaveDataErrorNotInitialized, "clearProgress post-terminate returns NOT_INITIALIZED");
     std::filesystem::current_path(previous);

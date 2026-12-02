@@ -4,7 +4,7 @@
 
 ## add Functional
 
-- [sceSaveDataPrepare, sceSaveDataCommit, sceSaveDataUmount2](../../../core/libs/prx/libSceSaveData.native/Export.cpp) (libSceSaveData.native) - preparing a mount gives the title a private working copy. A commit publishes prepared mounts for the specified resource, and unmount mode 2 discards subsequent changes. [Gotyourdetailz's PPSA38500 report](https://github.com/boykopovar/AnyPS5/discussions/27523#discussioncomment-20068872) describes both the rollback probe and the committed control. Console behavior with open descriptors, invalidation without preparation, combined invalidation flags, preparation and commit mode modifiers, empty resources and recovery from a power loss during publication remains unmeasured.
+- [sceSaveDataPrepare, sceSaveDataCommit, sceSaveDataUmount2](../../../core/libs/prx/libSceSaveData.native/Export.cpp) (libSceSaveData.native) - preparing a mount gives the title a private working copy. A commit publishes prepared mounts for the specified resource, and unmount mode 2 discards subsequent changes. [Gotyourdetailz's PPSA38500 report](https://github.com/boykopovar/AnyPS5/discussions/27523#discussioncomment-20068872) describes both the rollback probe and the committed control. Interrupted host publication restores the previous committed state before reuse. Mode values other than zero for Prepare and Commit are unsupported. Console behavior with open descriptors, combined invalidation flags, empty resources and host power-loss durability remains unmeasured.
 
 ## change [sceSaveDataUmountWithBackup, sceSaveDataCheckBackupData, sceSaveDataRestoreBackupData]
 

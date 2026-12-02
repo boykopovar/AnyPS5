@@ -27,6 +27,7 @@
 #include <utility>
 #ifndef _WIN32
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 #include "SceTypes.hpp"
@@ -54,6 +55,9 @@ static int publish_transactions(const std::vector<const MountSlot*>& mounts);
 }
 
 static constexpr char SAVE_DIR[] = "_sd";
+static constexpr char TRANSACTION_DIR[] = "_sd_transaction";
+static constexpr char PUBLICATION_DIR[] = "_sd_transaction/publication";
+static constexpr char PUBLICATION_LOCK[] = "_sd_transaction/publication.lock";
 
 static std::atomic<std::int32_t> g_transaction_counter{1};
 static std::atomic<int> g_initializations{0};
@@ -612,6 +616,7 @@ int APS5_VABI sceSaveDataBackup(const SaveDataBackup* backup) {
 int APS5_VABI sceSaveDataCommit(const SaveDataCommitParam* param) {
     SaveDataCommitParam local{};
     if (param != nullptr && !readGuest(param, local)) return SAVE_DATA_ERROR_PARAMETER;
+    if (local.commit_mode != 0) NotImplemented_nid_no_patch(__func__);
     std::lock_guard lock(g_slots_mutex);
     std::vector<const MountSlot*> mounts;
     for (const auto& slot : g_slots) {
@@ -813,15 +818,58 @@ static void require_plain_paths(const std::string& dirName, std::initializer_lis
     }
 }
 
+static void ensure_transaction_directory() {
+    if (plain_type(TRANSACTION_DIR) == std::filesystem::file_type::not_found) make_directories(TRANSACTION_DIR);
+    if (plain_type(TRANSACTION_DIR) != std::filesystem::file_type::directory) {
+        throw std::filesystem::filesystem_error("SaveData: the transaction root is not a directory", TRANSACTION_DIR, std::make_error_code(std::errc::not_a_directory));
+    }
+}
+
+class PublicationLock {
+public:
+    PublicationLock() {
+        ensure_transaction_directory();
+        static_cast<void>(plain_type(PUBLICATION_LOCK));
+#ifdef _WIN32
+        handle = CreateFileW(std::filesystem::path(PUBLICATION_LOCK).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            throw std::filesystem::filesystem_error("SaveData: cannot lock transaction publication", PUBLICATION_LOCK, std::error_code(static_cast<int>(GetLastError()), std::system_category()));
+        }
+#else
+        descriptor = ::open(PUBLICATION_LOCK, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (descriptor >= 0 && ::flock(descriptor, LOCK_EX | LOCK_NB) == 0) return;
+        const int error = errno;
+        if (descriptor >= 0) ::close(descriptor);
+        throw std::filesystem::filesystem_error("SaveData: cannot lock transaction publication", PUBLICATION_LOCK, std::error_code(error, std::generic_category()));
+#endif
+    }
+
+    ~PublicationLock() {
+#ifdef _WIN32
+        CloseHandle(handle);
+#else
+        ::close(descriptor);
+#endif
+    }
+    PublicationLock(const PublicationLock&) = delete;
+    PublicationLock& operator=(const PublicationLock&) = delete;
+
+private:
+#ifdef _WIN32
+    HANDLE handle = INVALID_HANDLE_VALUE;
+#else
+    int descriptor = -1;
+#endif
+};
+
 struct TransactionDirectory {
     std::string path;
 
     TransactionDirectory() {
         static std::uint64_t next = 0;
-        const std::string root = "_sd_transaction";
-        if (plain_type(root) == std::filesystem::file_type::not_found) make_directories(root);
+        ensure_transaction_directory();
         do {
-            path = root + "/" + std::to_string(++next);
+            path = std::string(TRANSACTION_DIR) + "/" + std::to_string(++next);
         } while (!std::filesystem::create_directory(path));
     }
 
@@ -844,33 +892,121 @@ static void copy_transaction_save(const std::string& source, const std::string& 
     }
 }
 
-static int publish_transactions(const std::vector<const MountSlot*>& mounts) {
-    if (mounts.empty()) return SAVE_DATA_OK;
+static bool valid_dir_name(const std::string& name) {
+    return !name.empty() && name != "." && name != ".." && name.find_first_of("/\\:") == std::string::npos;
+}
+
+static constexpr std::array transaction_suffixes{"", ".param", ".blocks"};
+
+static void move_transaction_file(const char* step, const std::string& from, const std::string& to) {
+    file_step(step, to);
+    rename_path(from, to);
+    flush_path(std::filesystem::path(from).parent_path().string(), true);
+    flush_path(std::filesystem::path(to).parent_path().string(), true);
+}
+
+static void write_publication_state(const std::string& staging, const std::string& live) {
+    int state = 0;
+    for (std::size_t i = 0; i < transaction_suffixes.size(); ++i) {
+        state |= path_exists(live + transaction_suffixes[i]) ? 1 << i : 0;
+        state |= path_exists(staging + "/next" + transaction_suffixes[i]) ? 1 << (i + transaction_suffixes.size()) : 0;
+    }
+    const std::string path = staging + "/state";
+    std::ofstream file(path, std::ios::binary);
+    file.put(static_cast<char>(state));
+    file.close();
+    if (!file) throw std::filesystem::filesystem_error("SaveData: cannot write publication state", path, std::make_error_code(std::errc::io_error));
+}
+
+static void restore_publication_entry(const std::string& dirName, const std::string& staging) {
+    if (!valid_dir_name(dirName) || plain_type(staging) != std::filesystem::file_type::directory) {
+        throw std::filesystem::filesystem_error("SaveData: invalid publication entry", staging, std::make_error_code(std::errc::io_error));
+    }
+    require_plain_paths(dirName, {SAVE_DIR});
+    require_plain_tree(staging);
+    std::ifstream file(staging + "/state", std::ios::binary);
+    const int state = file.get();
+    if (state < 0 || state >= (1 << (2 * transaction_suffixes.size())) || file.peek() != std::ifstream::traits_type::eof() || file.bad()) {
+        throw std::filesystem::filesystem_error("SaveData: invalid publication state", staging, std::make_error_code(std::errc::io_error));
+    }
+    file.close();
+    for (std::size_t i = 0; i < transaction_suffixes.size(); ++i) {
+        const auto suffix = transaction_suffixes[i];
+        const std::string live = save_root() + "/" + dirName + suffix;
+        const std::string previous = staging + "/previous" + suffix;
+        const std::string next = staging + "/next" + suffix;
+        const bool hadPrevious = (state & (1 << i)) != 0;
+        const bool hadNext = (state & (1 << (i + transaction_suffixes.size()))) != 0;
+        const bool hasPrevious = path_exists(previous);
+        const bool hasLive = path_exists(live);
+        if ((hasPrevious && !hadPrevious) || (hadPrevious && !hasPrevious && !hasLive)) {
+            throw std::filesystem::filesystem_error("SaveData: previous publication data is incomplete", live, std::make_error_code(std::errc::io_error));
+        }
+        if (hasLive && (hasPrevious || !hadPrevious)) {
+            if (!hadNext || path_exists(next)) {
+                throw std::filesystem::filesystem_error("SaveData: publication data is ambiguous", live, std::make_error_code(std::errc::io_error));
+            }
+            move_transaction_file("transaction.rollback", live, next);
+        }
+        if (hasPrevious) move_transaction_file("transaction.rollback", previous, live);
+    }
+}
+
+static void recover_publication() {
+    if (plain_type(PUBLICATION_DIR) == std::filesystem::file_type::not_found) return;
+    if (std::filesystem::is_empty(PUBLICATION_DIR)) {
+        throw std::filesystem::filesystem_error("SaveData: the pending publication is empty", PUBLICATION_DIR, std::make_error_code(std::errc::io_error));
+    }
+    for_each_entry<std::filesystem::directory_iterator>(PUBLICATION_DIR, [](const std::filesystem::directory_entry& entry) {
+        restore_publication_entry(entry.path().filename().string(), entry.path().string());
+    });
+    const TransactionDirectory cleanup;
+    move_transaction_file("transaction.recovered", PUBLICATION_DIR, cleanup.path + "/publication");
+}
+
+static int recover_publication_if_needed() {
     try {
-        TransactionDirectory publication;
-        FileSwap swap;
+        const auto root = plain_type(TRANSACTION_DIR);
+        if (root == std::filesystem::file_type::not_found ||
+            (root == std::filesystem::file_type::directory && plain_type(PUBLICATION_DIR) == std::filesystem::file_type::not_found)) return SAVE_DATA_OK;
+        const PublicationLock lock;
+        recover_publication();
+    } catch (const std::filesystem::filesystem_error&) {
+        return SAVE_DATA_ERROR_INTERNAL;
+    }
+    return SAVE_DATA_OK;
+}
+
+static int publish_transactions(const std::vector<const MountSlot*>& mounts) {
+    if (mounts.empty()) return recover_publication_if_needed();
+    try {
+        const PublicationLock lock;
+        recover_publication();
+        const TransactionDirectory publication;
+        const std::string prepared = publication.path + "/prepared";
+        make_directories(prepared);
+        for (const auto* mount : mounts) {
+            const std::string dirName = std::filesystem::path(mount->real_path).filename().string();
+            require_plain_paths(dirName, {SAVE_DIR});
+            const std::string staging = prepared + "/" + dirName;
+            make_directories(staging);
+            copy_transaction_save(mount->data_path(), staging + "/next");
+            write_publication_state(staging, mount->real_path);
+        }
+        flush_tree(prepared);
         try {
-            for (std::size_t i = 0; i < mounts.size(); ++i) {
-                const auto& mount = *mounts[i];
-                require_plain_paths(std::filesystem::path(mount.real_path).filename().string(), {SAVE_DIR});
-                const std::string staging = publication.path + "/" + std::to_string(i);
-                make_directories(staging);
-                const std::string next = staging + "/next";
-                copy_transaction_save(mount.data_path(), next);
-                flush_tree(staging);
-                for (const char* suffix : {"", ".param", ".blocks"}) {
-                    const std::string live = mount.real_path + suffix;
-                    if (path_exists(live)) swap.move("transaction.aside", live, staging + "/previous" + suffix);
-                    if (path_exists(next + suffix)) swap.move("transaction.place", next + suffix, live);
+            move_transaction_file("transaction.begin", prepared, PUBLICATION_DIR);
+            for (const auto* mount : mounts) {
+                const std::string staging = std::string(PUBLICATION_DIR) + "/" + std::filesystem::path(mount->real_path).filename().string();
+                for (const char* suffix : transaction_suffixes) {
+                    const std::string live = mount->real_path + suffix;
+                    if (path_exists(live)) move_transaction_file("transaction.aside", live, staging + "/previous" + suffix);
+                    if (path_exists(staging + "/next" + suffix)) move_transaction_file("transaction.place", staging + "/next" + suffix, live);
                 }
             }
+            move_transaction_file("transaction.complete", PUBLICATION_DIR, publication.path + "/committed");
         } catch (...) {
-            try {
-                swap.undo("transaction.rollback");
-            } catch (...) {
-                publication.path.clear();
-                throw;
-            }
+            recover_publication();
             throw;
         }
     } catch (const std::filesystem::filesystem_error&) {
@@ -889,7 +1025,7 @@ static bool parse_dir_name(const SceSaveDataDirName* name, std::string* dirName)
         return false;
     }
     dirName->assign(localName.data, static_cast<std::size_t>(nameEnd - localName.data));
-    return !dirName->empty() && *dirName != "." && *dirName != ".." && dirName->find_first_of("/\\:") == std::string::npos;
+    return valid_dir_name(*dirName);
 }
 
 static bool running_title(const SceSaveDataTitleId* titleId) {
@@ -1085,6 +1221,8 @@ static int deleteSave(const SaveDataDelete* del, std::string* traceDir) {
     if (traceDir != nullptr) *traceDir = dirName;
     const std::string path = save_root() + "/" + dirName;
     std::lock_guard lock(g_slots_mutex);
+    const int recovery = recover_publication_if_needed();
+    if (recovery != SAVE_DATA_OK) return recovery;
     std::error_code error;
     if (isMountedDirectory(path, error)) return SAVE_DATA_ERROR_BUSY;
     if (error) return SAVE_DATA_ERROR_INTERNAL;
@@ -1512,6 +1650,8 @@ int APS5_VABI sceSaveDataGetSaveDataMemory2(SaveDataMemoryGet2* get_param) {
 int APS5_VABI sceSaveDataInitialize3(const void* init) {
     (void)init;
     std::lock_guard lock(g_slots_mutex);
+    const int recovery = recover_publication_if_needed();
+    if (recovery != SAVE_DATA_OK) return recovery;
     ++g_initializations;
     return SAVE_DATA_OK;
 }
@@ -1581,6 +1721,8 @@ static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result
     if (traceDir != nullptr) *traceDir = dirName;
     const std::string real_path = save_root() + "/" + dirName;
     std::lock_guard lock(g_slots_mutex);
+    const int recovery = recover_publication_if_needed();
+    if (recovery != SAVE_DATA_OK) return recovery;
     std::error_code error;
     if (isMountedDirectory(real_path, error)) return SAVE_DATA_ERROR_BUSY;
     if (error) return SAVE_DATA_ERROR_INTERNAL;
@@ -1707,9 +1849,12 @@ int APS5_VABI sceSaveDataPrepare(const SaveDataMountPoint* mount_point, const Sa
     if (!copy_mount_point(mount_point, &point) || (param != nullptr && !readGuest(param, local))) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
+    if (local.prepare_mode != 0) NotImplemented_nid_no_patch(__func__);
     std::lock_guard lock(g_slots_mutex);
     const int slot = find_slot_by_mount_point(point.data);
     if (slot < 0) return SAVE_DATA_ERROR_NOT_MOUNTED;
+    const int recovery = recover_publication_if_needed();
+    if (recovery != SAVE_DATA_OK) return recovery;
     auto& mount = g_slots[slot];
     const auto resource = param == nullptr ? mount.resource : local.resource;
     if (!mount.transaction_dir.empty()) return mount.resource == resource ? SAVE_DATA_OK : SAVE_DATA_ERROR_BUSY;
@@ -2124,6 +2269,8 @@ static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string*
         if (slot == -1) {
             return SAVE_DATA_ERROR_NOT_MOUNTED;
         }
+        const int recovery = recover_publication_if_needed();
+        if (recovery != SAVE_DATA_OK) return recovery;
         const MountSlot mounted = g_slots[slot];
         if (invalidate && mounted.transaction_dir.empty()) {
             throw std::runtime_error("sceSaveDataUmount2: invalidation without a prepared save is not implemented");
@@ -2740,6 +2887,8 @@ static int restoreBackupData(const SaveDataRestoreBackupData* restore, std::stri
     }
     const std::string target = save_root() + "/" + dirName;
     std::lock_guard lock(g_slots_mutex);
+    const int recovery = recover_publication_if_needed();
+    if (recovery != SAVE_DATA_OK) return recovery;
     std::error_code error;
     if (isMountedDirectory(target, error)) {
         return SAVE_DATA_ERROR_BUSY;
