@@ -49,6 +49,10 @@
 #include <windows.h>
 #endif
 
+extern "C" {
+static int publish_transactions(const std::vector<const MountSlot*>& mounts);
+}
+
 static constexpr char SAVE_DIR[] = "_sd";
 
 static std::atomic<std::int32_t> g_transaction_counter{1};
@@ -606,8 +610,16 @@ int APS5_VABI sceSaveDataBackup(const SaveDataBackup* backup) {
 }
 
 int APS5_VABI sceSaveDataCommit(const SaveDataCommitParam* param) {
-    (void)param;
-    return SAVE_DATA_OK;
+    SaveDataCommitParam local{};
+    if (param != nullptr && !readGuest(param, local)) return SAVE_DATA_ERROR_PARAMETER;
+    std::lock_guard lock(g_slots_mutex);
+    std::vector<const MountSlot*> mounts;
+    for (const auto& slot : g_slots) {
+        if (!slot.transaction_dir.empty() && slot.resource == local.resource) mounts.push_back(&slot);
+    }
+    const int rc = publish_transactions(mounts);
+    SAVEDATA_TRACE("commit resource=%d mode=0x%x mounts=%zu -> 0x%08x", local.resource, local.commit_mode, mounts.size(), static_cast<unsigned>(rc));
+    return rc;
 }
 
 int APS5_VABI sceSaveDataCreateTransactionResource(uint32_t size) {
@@ -799,6 +811,72 @@ static void require_plain_paths(const std::string& dirName, std::initializer_lis
             require_plain_tree(path);
         }
     }
+}
+
+struct TransactionDirectory {
+    std::string path;
+
+    TransactionDirectory() {
+        static std::uint64_t next = 0;
+        const std::string root = "_sd_transaction";
+        if (plain_type(root) == std::filesystem::file_type::not_found) make_directories(root);
+        do {
+            path = root + "/" + std::to_string(++next);
+        } while (!std::filesystem::create_directory(path));
+    }
+
+    ~TransactionDirectory() {
+        std::error_code ignored;
+        if (!path.empty()) RemoveTree(path, ignored);
+    }
+
+    TransactionDirectory(const TransactionDirectory&) = delete;
+    TransactionDirectory& operator=(const TransactionDirectory&) = delete;
+};
+
+static void copy_transaction_save(const std::string& source, const std::string& destination) {
+    require_plain_tree(source);
+    copy_tree("transaction.copy", source, destination);
+    for (const char* suffix : {".param", ".blocks"}) {
+        if (plain_type(source + suffix) != std::filesystem::file_type::not_found) {
+            copy_file_step("transaction.copy", source + suffix, destination + suffix);
+        }
+    }
+}
+
+static int publish_transactions(const std::vector<const MountSlot*>& mounts) {
+    if (mounts.empty()) return SAVE_DATA_OK;
+    try {
+        TransactionDirectory publication;
+        FileSwap swap;
+        try {
+            for (std::size_t i = 0; i < mounts.size(); ++i) {
+                const auto& mount = *mounts[i];
+                require_plain_paths(std::filesystem::path(mount.real_path).filename().string(), {SAVE_DIR});
+                const std::string staging = publication.path + "/" + std::to_string(i);
+                make_directories(staging);
+                const std::string next = staging + "/next";
+                copy_transaction_save(mount.data_path(), next);
+                flush_tree(staging);
+                for (const char* suffix : {"", ".param", ".blocks"}) {
+                    const std::string live = mount.real_path + suffix;
+                    if (path_exists(live)) swap.move("transaction.aside", live, staging + "/previous" + suffix);
+                    if (path_exists(next + suffix)) swap.move("transaction.place", next + suffix, live);
+                }
+            }
+        } catch (...) {
+            try {
+                swap.undo("transaction.rollback");
+            } catch (...) {
+                publication.path.clear();
+                throw;
+            }
+            throw;
+        }
+    } catch (const std::filesystem::filesystem_error&) {
+        return SAVE_DATA_ERROR_INTERNAL;
+    }
+    return SAVE_DATA_OK;
 }
 
 static bool parse_dir_name(const SceSaveDataDirName* name, std::string* dirName) {
@@ -1295,7 +1373,7 @@ static int getMountInfo(const SaveDataMountPoint* mount_point, SaveDataMountInfo
         return SAVE_DATA_ERROR_NOT_MOUNTED;
     }
     SaveDataMountInfo localInfo{};
-    const auto search = search_info(g_slots[slot].real_path);
+    const auto search = search_info(g_slots[slot].data_path());
     localInfo.blocks = search.blocks;
     localInfo.free_blocks = search.free_blocks;
     if (!GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo))) {
@@ -1326,7 +1404,7 @@ static int getParam(const SaveDataMountPoint* mount_point, uint32_t param_type, 
     if (!param_field(param_type, &field) || param_buf_size < field.size) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
-    const SaveDataParam param = load_param(g_slots[slot].real_path);
+    const SaveDataParam param = load_param(g_slots[slot].data_path());
     if (got_size != nullptr) {
         std::size_t previousGotSize{};
         if (!GuestCopyIn_nid_no_patch(&previousGotSize, got_size, sizeof(previousGotSize)) ||
@@ -1565,6 +1643,7 @@ static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result
     g_slots[slot].user_id = localMount.user_id;
     g_slots[slot].mount_point = mountPoint;
     g_slots[slot].real_path = real_path;
+    g_slots[slot].resource = localMount.resource;
     if (traceResult != nullptr) *traceResult = localResult;
     return SAVE_DATA_OK;
 }
@@ -1623,8 +1702,30 @@ int APS5_VABI sceSaveDataMount2(const SaveDataMount2* mount, SaveDataMountResult
 }
 
 int APS5_VABI sceSaveDataPrepare(const SaveDataMountPoint* mount_point, const SaveDataPrepareParam* param) {
-    (void)mount_point;
-    (void)param;
+    SaveDataMountPoint point{};
+    SaveDataPrepareParam local{};
+    if (!copy_mount_point(mount_point, &point) || (param != nullptr && !readGuest(param, local))) {
+        return SAVE_DATA_ERROR_PARAMETER;
+    }
+    std::lock_guard lock(g_slots_mutex);
+    const int slot = find_slot_by_mount_point(point.data);
+    if (slot < 0) return SAVE_DATA_ERROR_NOT_MOUNTED;
+    auto& mount = g_slots[slot];
+    const auto resource = param == nullptr ? mount.resource : local.resource;
+    if (!mount.transaction_dir.empty()) return mount.resource == resource ? SAVE_DATA_OK : SAVE_DATA_ERROR_BUSY;
+    try {
+        require_plain_paths(std::filesystem::path(mount.real_path).filename().string(), {SAVE_DIR});
+        TransactionDirectory working;
+        const std::string data = entry_save(working.path);
+        copy_transaction_save(mount.real_path, data);
+        const auto absolute = std::filesystem::absolute(data).string();
+        AddPathAlias_nid_no_patch(mount.mount_point.c_str(), absolute.c_str());
+        mount.transaction_dir.swap(working.path);
+        mount.resource = resource;
+    } catch (const std::filesystem::filesystem_error&) {
+        return SAVE_DATA_ERROR_INTERNAL;
+    }
+    SAVEDATA_TRACE("prepare point=%s resource=%d mode=0x%x -> 0", point.data, resource, local.prepare_mode);
     return SAVE_DATA_OK;
 }
 
@@ -1719,7 +1820,7 @@ static int setParam(const SaveDataMountPoint* mount_point, uint32_t param_type, 
     if (!param_field(param_type, &field) || param_buf_size == 0 || (!field.text && param_buf_size < field.size)) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
-    SaveDataParam param = load_param(g_slots[slot].real_path);
+    SaveDataParam param = load_param(g_slots[slot].data_path());
     char* destination = reinterpret_cast<char*>(&param) + field.offset;
     if (field.text) {
         const std::size_t length = std::min(param_buf_size, field.size - 1);
@@ -1738,7 +1839,7 @@ static int setParam(const SaveDataMountPoint* mount_point, uint32_t param_type, 
     if (param_type != SAVE_DATA_PARAM_TYPE_MTIME) {
         param.mtime = static_cast<std::int64_t>(std::time(nullptr));
     }
-    return store_param(g_slots[slot].real_path, param) ? SAVE_DATA_OK : SAVE_DATA_ERROR_INTERNAL;
+    return store_param(g_slots[slot].data_path(), param) ? SAVE_DATA_OK : SAVE_DATA_ERROR_INTERNAL;
 }
 
 int APS5_VABI sceSaveDataSetParam(const SaveDataMountPoint* mount_point, uint32_t param_type, const void* param_buf, size_t param_buf_size) {
@@ -2006,7 +2107,7 @@ int APS5_VABI sceSaveDataTransferringMount(const SaveDataTransferringMount* moun
     return rc;
 }
 
-static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string* tracePoint, bool backup) {
+static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string* tracePoint, bool backup, bool invalidate = false) {
     SaveDataMountPoint localPoint{};
     if (!copy_mount_point(mount_point, &localPoint)) {
         return SAVE_DATA_ERROR_PARAMETER;
@@ -2024,6 +2125,17 @@ static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string*
             return SAVE_DATA_ERROR_NOT_MOUNTED;
         }
         const MountSlot mounted = g_slots[slot];
+        if (invalidate && mounted.transaction_dir.empty()) {
+            throw std::runtime_error("sceSaveDataUmount2: invalidation without a prepared save is not implemented");
+        }
+        if (!mounted.transaction_dir.empty()) {
+            if (!invalidate) {
+                const int rc = publish_transactions({&mounted});
+                if (rc != SAVE_DATA_OK) return rc;
+            }
+            std::error_code ignored;
+            RemoveTree(mounted.transaction_dir, ignored);
+        }
         RemovePathAlias_nid_no_patch(mounted.mount_point.c_str());
         g_slots[slot] = MountSlot{};
         if (backup) {
@@ -2050,7 +2162,9 @@ static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string*
 }
 
 static int umount2(uint32_t mode, const SaveDataMountPoint* mount_point, std::string* tracePoint) {
+    if (mode == SAVE_DATA_UMOUNT_MODE_INVALIDATE) return unmountMountPoint(mount_point, tracePoint, false, true);
     if ((mode & ~(SAVE_DATA_UMOUNT_MODE_BACKUP | SAVE_DATA_UMOUNT_MODE_BACKUP_FORCE)) != 0) {
+        SAVEDATA_TRACE("umount2 unsupported mode=0x%x", mode);
         throw std::runtime_error("sceSaveDataUmount2: unknown mode");
     }
     return unmountMountPoint(mount_point, tracePoint, (mode & SAVE_DATA_UMOUNT_MODE_BACKUP) != 0);
