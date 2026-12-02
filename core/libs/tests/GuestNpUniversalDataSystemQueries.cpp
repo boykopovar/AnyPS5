@@ -39,6 +39,8 @@ struct EventPropertyCheckpointState {
     std::condition_variable changed;
     std::thread::id validator;
     std::thread::id appender;
+    std::thread::id traversalLockOwner;
+    std::thread::id mutationLockOwner;
     bool traversalActive = false;
     bool appenderRegistered = false;
     bool mutationEntered = false;
@@ -51,11 +53,13 @@ struct EventPropertyCheckpointState {
 
 EventPropertyCheckpointState checkpointState;
 
-void ObserveEventPropertyCheckpoint(Uds::EventPropertyCheckpoint checkpoint) {
+void ObserveEventPropertyCheckpoint(Uds::EventPropertyCheckpoint checkpoint, std::thread::id lockOwner) {
     std::unique_lock lock(checkpointState.mutex);
     switch (checkpoint) {
     case Uds::EventPropertyCheckpoint::TraversalBegin:
         if (std::this_thread::get_id() != checkpointState.validator) return;
+        CHECK(lockOwner == std::this_thread::get_id());
+        checkpointState.traversalLockOwner = lockOwner;
         checkpointState.traversalActive = true;
         ++checkpointState.traversals;
         if (checkpointState.mutationEntered) {
@@ -66,11 +70,14 @@ void ObserveEventPropertyCheckpoint(Uds::EventPropertyCheckpoint checkpoint) {
         return;
     case Uds::EventPropertyCheckpoint::TraversalEnd:
         if (std::this_thread::get_id() != checkpointState.validator) return;
+        CHECK(lockOwner == std::this_thread::get_id());
         checkpointState.traversalActive = false;
         checkpointState.changed.notify_all();
         return;
     case Uds::EventPropertyCheckpoint::MutationBegin:
         if (std::this_thread::get_id() != checkpointState.appender) return;
+        CHECK(lockOwner == std::this_thread::get_id());
+        checkpointState.mutationLockOwner = lockOwner;
         checkpointState.mutationEntered = true;
         if (checkpointState.traversalActive) {
             checkpointState.overlap = true;
@@ -302,6 +309,8 @@ int main() {
             std::lock_guard lock(checkpointState.mutex);
             checkpointState.validator = std::thread::id{};
             checkpointState.appender = std::thread::id{};
+            checkpointState.traversalLockOwner = std::thread::id{};
+            checkpointState.mutationLockOwner = std::thread::id{};
             checkpointState.traversalActive = false;
             checkpointState.appenderRegistered = false;
             checkpointState.mutationEntered = false;
@@ -333,7 +342,7 @@ int main() {
                 });
                 CHECK(entered);
             }
-            std::unique_lock<std::recursive_mutex> observed(Uds::PublicEventPropertyMutex(), std::try_to_lock);
+            std::unique_lock<Uds::EventPropertyMutex> observed(Uds::PublicEventPropertyMutex(), std::try_to_lock);
             {
                 std::lock_guard lock(checkpointState.mutex);
                 checkpointState.mutationHeldLock = !observed.owns_lock();
@@ -362,6 +371,8 @@ int main() {
         validator.join();
         CHECK(checkpointState.traversals > 0);
         CHECK(checkpointState.mutationHeldLock);
+        CHECK(checkpointState.mutationLockOwner == checkpointState.appender);
+        CHECK(checkpointState.traversalLockOwner == checkpointState.validator);
         CHECK(!checkpointState.overlap);
         CHECK(concurrentNested->values.size() == concurrentPrefill + concurrentAppends);
     }

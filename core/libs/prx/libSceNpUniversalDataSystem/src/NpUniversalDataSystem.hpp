@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <utility>
 
 #include "SceTypes.hpp"
@@ -76,10 +77,21 @@ struct ContextOwner {
 
 std::optional<ContextOwner> FindContext(int context);
 
-std::recursive_mutex& PublicEventPropertyMutex();
+class EventPropertyMutex {
+public:
+    void lock();
+    void unlock();
+    bool try_lock();
+    std::thread::id Owner() const;
+
+private:
+    std::recursive_mutex mutex;
+};
+
+EventPropertyMutex& PublicEventPropertyMutex();
 
 enum class EventPropertyCheckpoint { TraversalBegin, TraversalEnd, MutationBegin };
-using EventPropertyCheckpointHook = void (*)(EventPropertyCheckpoint);
+using EventPropertyCheckpointHook = void (*)(EventPropertyCheckpoint checkpoint, std::thread::id lockOwner);
 
 std::atomic<EventPropertyCheckpointHook>& EventPropertyCheckpointSlot();
 void NotifyEventPropertyCheckpoint(EventPropertyCheckpoint checkpoint);

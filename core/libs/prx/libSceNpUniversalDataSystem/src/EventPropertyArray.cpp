@@ -11,14 +11,38 @@
 
 namespace Uds {
 
+namespace {
+thread_local int eventPropertyMutexDepth = 0;
+}
+
 Owned<NpUniversalDataSystemEventPropertyArray>& PublicEventPropertyArrays() {
     static Owned<NpUniversalDataSystemEventPropertyArray> registry;
     return registry;
 }
 
-std::recursive_mutex& PublicEventPropertyMutex() {
-    static std::recursive_mutex mutex;
+EventPropertyMutex& PublicEventPropertyMutex() {
+    static EventPropertyMutex mutex;
     return mutex;
+}
+
+void EventPropertyMutex::lock() {
+    mutex.lock();
+    ++eventPropertyMutexDepth;
+}
+
+void EventPropertyMutex::unlock() {
+    --eventPropertyMutexDepth;
+    mutex.unlock();
+}
+
+bool EventPropertyMutex::try_lock() {
+    if (!mutex.try_lock()) return false;
+    ++eventPropertyMutexDepth;
+    return true;
+}
+
+std::thread::id EventPropertyMutex::Owner() const {
+    return eventPropertyMutexDepth > 0 ? std::this_thread::get_id() : std::thread::id{};
 }
 
 std::atomic<EventPropertyCheckpointHook>& EventPropertyCheckpointSlot() {
@@ -28,7 +52,7 @@ std::atomic<EventPropertyCheckpointHook>& EventPropertyCheckpointSlot() {
 
 void NotifyEventPropertyCheckpoint(EventPropertyCheckpoint checkpoint) {
     const auto hook = EventPropertyCheckpointSlot().load(std::memory_order_acquire);
-    if (hook != nullptr) hook(checkpoint);
+    if (hook != nullptr) hook(checkpoint, PublicEventPropertyMutex().Owner());
 }
 
 Owned<NpUniversalDataSystemEventPropertyObject>& PublicEventPropertyObjects();
@@ -97,7 +121,7 @@ bool PublicArrayIsLive(const void* target) {
 extern "C" {
 
 int APS5_VABI sceNpUniversalDataSystemCreateEventPropertyArray(NpUniversalDataSystemEventPropertyArray** new_array) {
-    std::lock_guard<std::recursive_mutex> propertyLock(Uds::PublicEventPropertyMutex());
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (new_array == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
     auto* created = Uds::PublicEventPropertyArrays().Adopt(std::make_unique<NpUniversalDataSystemEventPropertyArray>());
     const bool copied = GuestCopyOut_nid_no_patch(new_array, &created, sizeof(created));
@@ -109,7 +133,7 @@ int APS5_VABI sceNpUniversalDataSystemCreateEventPropertyArray(NpUniversalDataSy
 }
 
 int APS5_VABI sceNpUniversalDataSystemDestroyEventPropertyArray(NpUniversalDataSystemEventPropertyArray* array) {
-    std::lock_guard<std::recursive_mutex> propertyLock(Uds::PublicEventPropertyMutex());
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     Uds::PublicEventPropertyArrays().Release(array);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
@@ -117,7 +141,7 @@ int APS5_VABI sceNpUniversalDataSystemDestroyEventPropertyArray(NpUniversalDataS
 int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetString(
     NpUniversalDataSystemEventPropertyArray* array, const char* value)
 {
-    std::lock_guard<std::recursive_mutex> propertyLock(Uds::PublicEventPropertyMutex());
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (array == nullptr || !Uds::PublicArrayIsLive(array)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     if (value == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE;
     array->Add(std::string(value));
@@ -127,7 +151,7 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetString(
 int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetInt32(
     NpUniversalDataSystemEventPropertyArray* array, int32_t value)
 {
-    std::lock_guard<std::recursive_mutex> propertyLock(Uds::PublicEventPropertyMutex());
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (array == nullptr || !Uds::PublicArrayIsLive(array)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     array->Add(value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
@@ -136,7 +160,7 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetInt32(
 int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetUInt32(
     NpUniversalDataSystemEventPropertyArray* array, uint32_t value)
 {
-    std::lock_guard<std::recursive_mutex> propertyLock(Uds::PublicEventPropertyMutex());
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (array == nullptr || !Uds::PublicArrayIsLive(array)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     array->Add(value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
@@ -145,7 +169,7 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetUInt32(
 int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetInt64(
     NpUniversalDataSystemEventPropertyArray* array, int64_t value)
 {
-    std::lock_guard<std::recursive_mutex> propertyLock(Uds::PublicEventPropertyMutex());
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (array == nullptr || !Uds::PublicArrayIsLive(array)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     array->Add(value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
@@ -154,7 +178,7 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetInt64(
 int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetUInt64(
     NpUniversalDataSystemEventPropertyArray* array, uint64_t value)
 {
-    std::lock_guard<std::recursive_mutex> propertyLock(Uds::PublicEventPropertyMutex());
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (array == nullptr || !Uds::PublicArrayIsLive(array)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     array->Add(value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
@@ -163,7 +187,7 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetUInt64(
 int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetFloat32(
     NpUniversalDataSystemEventPropertyArray* array, float value)
 {
-    std::lock_guard<std::recursive_mutex> propertyLock(Uds::PublicEventPropertyMutex());
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (array == nullptr || !Uds::PublicArrayIsLive(array)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     array->Add(value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
@@ -172,7 +196,7 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetFloat32(
 int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetFloat64(
 NpUniversalDataSystemEventPropertyArray* array, double value)
 {
-    std::lock_guard<std::recursive_mutex> propertyLock(Uds::PublicEventPropertyMutex());
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (array == nullptr || !Uds::PublicArrayIsLive(array)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     array->Add(value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
@@ -181,7 +205,7 @@ NpUniversalDataSystemEventPropertyArray* array, double value)
 int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetBool(
     NpUniversalDataSystemEventPropertyArray* array, bool value)
 {
-    std::lock_guard<std::recursive_mutex> propertyLock(Uds::PublicEventPropertyMutex());
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (array == nullptr || !Uds::PublicArrayIsLive(array)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     array->Add(value);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
@@ -190,7 +214,7 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetBool(
 int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetBinary(
     NpUniversalDataSystemEventPropertyArray* array, const void* value, size_t value_size)
 {
-    std::lock_guard<std::recursive_mutex> propertyLock(Uds::PublicEventPropertyMutex());
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (array == nullptr || !Uds::PublicArrayIsLive(array)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     if (value == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE;
     const auto* bytes = static_cast<const std::uint8_t*>(value);
@@ -203,7 +227,7 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetObject(
     const NpUniversalDataSystemEventPropertyObject* value,
     NpUniversalDataSystemEventPropertyObject** value_ptr)
 {
-    std::lock_guard<std::recursive_mutex> propertyLock(Uds::PublicEventPropertyMutex());
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (array == nullptr || !Uds::PublicArrayIsLive(array)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     if (value != nullptr && !Uds::PublicObjectIsLive(value)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_OBJECT;
     auto child = std::make_shared<NpUniversalDataSystemEventPropertyObject>(value != nullptr ? value->Clone() : NpUniversalDataSystemEventPropertyObject{});
@@ -221,7 +245,7 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetArray(
     const NpUniversalDataSystemEventPropertyArray* value,
     NpUniversalDataSystemEventPropertyArray** value_ptr)
 {
-    std::lock_guard<std::recursive_mutex> propertyLock(Uds::PublicEventPropertyMutex());
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (array == nullptr || !Uds::PublicArrayIsLive(array)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     if (value != nullptr && !Uds::PublicArrayIsLive(value)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     auto child = std::make_shared<NpUniversalDataSystemEventPropertyArray>(value != nullptr ? value->Clone() : NpUniversalDataSystemEventPropertyArray{});
