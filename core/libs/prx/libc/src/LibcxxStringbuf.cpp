@@ -72,6 +72,18 @@ extern "C" void* APS5_VABI _ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9
         _ZSt14_Xlength_errorPKc_nid_postfix("basic_string");
 
     ShortString shortString{};
+    auto* const highWater = advanceHighWater ? &guest->highWater : nullptr;
+    const auto highWaterBytes = advanceHighWater ? sizeof(last) : 0;
+    const GuestArena::HostWrite resultAccess(result, sizeof(shortString));
+    const GuestArena::HostWrite highWaterAccess(highWater, highWaterBytes);
+    const auto checkOutputs = [&] {
+        if (!resultAccess.Open() || !GuestWritable_nid_no_patch(result, sizeof(shortString)))
+            throw std::invalid_argument("libc++ stringbuf: unwritable string result");
+        if (advanceHighWater && (!highWaterAccess.Open() || !GuestWritable_nid_no_patch(highWater, highWaterBytes)))
+            throw std::invalid_argument("libc++ stringbuf: unwritable high water mark");
+    };
+    checkOutputs();
+
     LongString longString{};
     const void* completed = &shortString;
     std::unique_ptr<char, decltype(&_ZdlPv_nid_postfix)> data{nullptr, &_ZdlPv_nid_postfix};
@@ -89,6 +101,10 @@ extern "C" void* APS5_VABI _ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9
         const GuestArena::HostWrite dataAccess(data.get(), size + 1);
         if (!dataAccess.Open() || !GuestWritable_nid_no_patch(data.get(), size + 1))
             throw std::invalid_argument("libc++ stringbuf: unwritable string data");
+        Stringbuf current{};
+        if (!GuestCopyIn_nid_no_patch(&current, guest, sizeof(current)) ||
+            std::memcmp(&current, &stream, sizeof(current)) != 0)
+            throw std::invalid_argument("libc++ stringbuf: buffer changed during allocation");
         if (!GuestCopyIn_nid_no_patch(data.get(), first, size))
             throw std::invalid_argument("libc++ stringbuf: unreadable string data");
 
@@ -97,15 +113,7 @@ extern "C" void* APS5_VABI _ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9
         completed = &longString;
     }
 
-    auto* const highWater = advanceHighWater ? &guest->highWater : nullptr;
-    const auto highWaterBytes = advanceHighWater ? sizeof(last) : 0;
-    const GuestArena::HostWrite resultAccess(result, sizeof(shortString));
-    const GuestArena::HostWrite highWaterAccess(highWater, highWaterBytes);
-    if (!resultAccess.Open() || !GuestWritable_nid_no_patch(result, sizeof(shortString)))
-        throw std::invalid_argument("libc++ stringbuf: unwritable string result");
-    if (advanceHighWater && (!highWaterAccess.Open() || !GuestWritable_nid_no_patch(highWater, highWaterBytes)))
-        throw std::invalid_argument("libc++ stringbuf: unwritable high water mark");
-
+    checkOutputs();
     std::memcpy(result, completed, sizeof(shortString));
     if (advanceHighWater)
         std::memcpy(highWater, &last, highWaterBytes);

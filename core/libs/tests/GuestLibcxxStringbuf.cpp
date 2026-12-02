@@ -105,7 +105,11 @@ void TestLibcxxStringbufGetter() {
     GuardedBuffer guarded;
     stream.highWater = Output.data() + 2;
     stream.putCurrent = Output.data() + Output.size();
+    payloadWriteAddress = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RecordPayloadWrite);
     checkRejected(guarded.At(16), 16);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(payloadWriteAddress == 0);
 
     for (const auto size : {8u, 32u}) {
         stream.putStart = guarded.At<char>(size - 4);
