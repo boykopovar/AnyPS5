@@ -189,6 +189,35 @@ void CheckThreads() {
         for (unsigned thread = 0; thread < 8; ++thread) Require(region.base[page * Page + 64 + thread] == thread + 1, "a concurrent store was lost");
 }
 
+void RunStoreRace(const char* label, unsigned writers, int rounds) {
+    constexpr auto Budget = std::chrono::seconds(20);
+    Region region(Page);
+    std::atomic<bool> done{false};
+    std::vector<std::thread> threads;
+    for (unsigned writer = 0; writer < writers; ++writer) {
+        threads.emplace_back([&, writer] {
+            auto* volatile target = region.base + 64 + writer;
+            std::uint8_t value = 0;
+            while (!done.load(std::memory_order_relaxed)) *target = ++value;
+        });
+    }
+    const auto started = std::chrono::steady_clock::now();
+    int round = 0;
+    for (; round < rounds && std::chrono::steady_clock::now() - started < Budget; ++round) {
+        const auto before = notices.load();
+        if (GuestWriteWatchArmWrites_nid_postfix(region.Address(), Page) != 1u) break;
+        while (notices.load() == before && std::chrono::steady_clock::now() - started < Budget) std::this_thread::yield();
+    }
+    done.store(true, std::memory_order_relaxed);
+    for (auto& thread : threads) thread.join();
+    Require(round == rounds, std::string(label) + ": only " + std::to_string(round) + " of " + std::to_string(rounds) + " arms were fired within the time budget");
+    std::printf("%s: %d arms of a page that %u threads keep storing to, each fired by a store\n", label, rounds, writers);
+}
+
+void CheckArmRace() {
+    RunStoreRace("arm race", 1u, 20000);
+}
+
 double Microseconds(std::chrono::steady_clock::duration duration) {
     return std::chrono::duration<double, std::micro>(duration).count();
 }
@@ -292,6 +321,7 @@ int main(int argc, char** argv) {
         else if (mode == "reset") CheckReset();
         else if (mode == "refused") CheckRefused();
         else if (mode == "threads") CheckThreads();
+        else if (mode == "armrace") CheckArmRace();
         else if (mode == "cost") Cost();
         else throw std::invalid_argument("unknown mode");
         std::printf("windows write trap %s passed\n", argv[1]);

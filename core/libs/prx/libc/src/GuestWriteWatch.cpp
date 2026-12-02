@@ -2236,11 +2236,16 @@ public:
             if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) break;
             const auto stop = std::min<std::uintptr_t>(last, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
             DWORD previous = 0;
-            if (memory.State == MEM_COMMIT && memory.Protect == PAGE_READWRITE && VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, PAGE_READONLY, &previous)) {
-                _armed.emplace(cursor, Run{stop, false});
-                _pages.fetch_add((stop - cursor) / PageBytes, std::memory_order_relaxed);
-                armed += (stop - cursor) / PageBytes;
-                _rearms.fetch_add(1, std::memory_order_relaxed);
+            if (memory.State == MEM_COMMIT && memory.Protect == PAGE_READWRITE) {
+                const auto pages = (stop - cursor) / PageBytes;
+                _pages.fetch_add(pages, std::memory_order_acq_rel);
+                if (VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, PAGE_READONLY, &previous)) {
+                    _armed.emplace(cursor, Run{stop, false});
+                    armed += pages;
+                    _rearms.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    _pages.fetch_sub(pages, std::memory_order_acq_rel);
+                }
             }
             cursor = stop;
         }
@@ -2359,7 +2364,7 @@ private:
     bool handle(std::uintptr_t address) {
         if (!_everArmed.load(std::memory_order_acquire)) return false;
         const auto page = pageStart(address);
-        if (_pages.load(std::memory_order_acquire) == 0) return writable(page);
+        if (_pages.load(std::memory_order_acquire) == 0 && writable(page)) return true;
         const auto started = std::chrono::steady_clock::now();
         std::uintptr_t first = 0;
         std::uintptr_t last = 0;
