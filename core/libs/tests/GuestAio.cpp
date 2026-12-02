@@ -503,10 +503,10 @@ int main(int argc, char** argv) {
     };
     std::int32_t writeIds[2] = {0, 0};
     Check(sceKernelAioSubmitWriteCommandsMultiple(writeBatch, 2, 1, writeIds) == 0);
-    Check(sceKernelLseek(batchFd, 0, 1) == 2);
     Check(writeIds[0] > 0 && writeIds[1] > 0 && writeIds[0] != writeIds[1]);
     std::int32_t writeStates[2] = {0, 0};
     Check(sceKernelAioWaitRequests(writeIds, 2, writeStates, 1, nullptr) == 0);
+    Check(sceKernelLseek(batchFd, 0, 1) == 2);
     Check(writeStates[0] == 3 && writeStates[1] == 3);
     Check(patchResult.state == 3 && patchResult.return_value == 4);
     Check(badResult.state == 3 && badResult.return_value == SCE_KERNEL_ERROR_EBADF);

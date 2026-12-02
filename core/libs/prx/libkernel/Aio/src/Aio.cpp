@@ -61,8 +61,8 @@ class AioDescriptor {
 public:
     ~AioDescriptor() { Close(); }
 
-    void Acquire(int source) {
-        if (source < 0) return;
+    int Acquire(int source) {
+        if (source < 0) return 0;
         const int nativeErrno = errno;
         int* const guestErrno = __error_nid_postfix();
         const int savedGuestErrno = *guestErrno;
@@ -70,8 +70,9 @@ public:
         const int error = *guestErrno;
         *guestErrno = savedGuestErrno;
         errno = nativeErrno;
-        if (descriptor < 0 && error != (SCE_KERNEL_ERROR_EBADF & 0xffff))
-            throw std::runtime_error("AIO: cannot retain file descriptor");
+        if (descriptor >= 0 || error == (SCE_KERNEL_ERROR_EBADF & 0xffff)) return 0;
+        if (error <= 0 || error > 0xffff) return SCE_KERNEL_ERROR_EIO;
+        return (SCE_KERNEL_ERROR_EIO & ~0xffff) | error;
     }
 
     int Get() const { return descriptor; }
@@ -354,7 +355,9 @@ int SubmitCommands(const KernelAioRwRequest* req, std::int32_t size, std::int32_
         if (!CanWrite(request.result, sizeof(*request.result))) return SCE_KERNEL_ERROR_EFAULT;
         if (request.fd >= 0 && !DescriptorIsOpen_nid_no_patch(request.fd)) request.fd = -1;
     }
-    for (std::int32_t i = 0; i < size; ++i) batch.descriptors[i].Acquire(batch.requests[i].fd);
+    for (std::int32_t i = 0; i < size; ++i) {
+        if (const int error = batch.descriptors[i].Acquire(batch.requests[i].fd); error != 0) return error;
+    }
     static std::once_flag started;
     std::call_once(started, [] { std::thread(Worker).detach(); });
     return reservation.Publish(id, pending) ? 0 : SCE_KERNEL_ERROR_EFAULT;
@@ -390,7 +393,7 @@ int WaitTimeout(const std::uint32_t* usec, std::optional<std::uint32_t>& limit, 
     }
     if (*limit == 0) return 0;
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
-    return elapsed > static_cast<std::int64_t>(*limit) ? SCE_KERNEL_ERROR_ETIMEDOUT : 0;
+    return elapsed >= static_cast<std::int64_t>(*limit) ? SCE_KERNEL_ERROR_ETIMEDOUT : 0;
 }
 
 int ApplyToIds(const std::int32_t* guestIds, std::int32_t num, std::int32_t* out, const char* function, bool requireFinished,
@@ -522,7 +525,7 @@ int APS5_VABI sceKernelAioWaitRequests(int32_t* id, int32_t num, int32_t* state,
     for (;;) {
         bool allDone = true;
         bool anyCompleted = false;
-        bool reported = false;
+        int timeout = 0;
         {
             std::unique_lock lock(Aio().mutex);
             for (int32_t i = 0; i < num; ++i) {
@@ -532,29 +535,21 @@ int APS5_VABI sceKernelAioWaitRequests(int32_t* id, int32_t num, int32_t* state,
             }
             if (allDone || (mode == AioWaitOr && anyCompleted)) {
                 for (int32_t i = 0; i < num; ++i) states[i] = ReportLocked(ids[i]);
-                reported = true;
-            } else if (usec == nullptr || limit == 0u) {
+            } else {
 #ifdef ANYPS5_AIO_TESTING
                 waiter.Observe();
 #endif
-                Aio().completed.wait(lock);
-                continue;
-            }
-        }
-        if (reported) return CopyStatesOut(state, states, num);
-#ifdef ANYPS5_AIO_TESTING
-        waiter.Observe();
-#endif
-        const int timeout = WaitTimeout(usec, limit, start);
-        if (timeout == SCE_KERNEL_ERROR_ETIMEDOUT) {
-            {
-                std::lock_guard<std::mutex> lock(Aio().mutex);
+                timeout = WaitTimeout(usec, limit, start);
+                if (timeout == 0) {
+                    if (!limit || *limit == 0) Aio().completed.wait(lock);
+                    else Aio().completed.wait_until(lock, start + std::chrono::microseconds(*limit));
+                    continue;
+                }
+                if (timeout != SCE_KERNEL_ERROR_ETIMEDOUT) return timeout;
                 for (int32_t i = 0; i < num; ++i) states[i] = ReportLocked(ids[i]);
             }
-            return CopyStatesOut(state, states, num, timeout);
         }
-        if (timeout != 0) return timeout;
-        PreciseSleepUs(10);
+        return CopyStatesOut(state, states, num, timeout);
     }
 }
 
@@ -567,25 +562,24 @@ int APS5_VABI sceKernelAioWaitRequest(int32_t id, int32_t* state, uint32_t* usec
 #endif
     for (;;) {
         std::int32_t current;
+        int timeout = 0;
         {
             std::unique_lock lock(Aio().mutex);
             current = ReportLocked(id);
-            if (current == AioProcessing && (usec == nullptr || limit == 0u)) {
+            if (current == AioProcessing) {
 #ifdef ANYPS5_AIO_TESTING
                 waiter.Observe();
 #endif
-                Aio().completed.wait(lock);
-                continue;
+                timeout = WaitTimeout(usec, limit, start);
+                if (timeout == 0) {
+                    if (!limit || *limit == 0) Aio().completed.wait(lock);
+                    else Aio().completed.wait_until(lock, start + std::chrono::microseconds(*limit));
+                    continue;
+                }
             }
         }
-        if (current != AioProcessing) return CopyStateOut(state, current);
-#ifdef ANYPS5_AIO_TESTING
-        waiter.Observe();
-#endif
-        const int timeout = WaitTimeout(usec, limit, start);
-        if (timeout == SCE_KERNEL_ERROR_ETIMEDOUT) return CopyStateOut(state, current, timeout);
-        if (timeout != 0) return timeout;
-        PreciseSleepUs(10);
+        if (timeout != 0 && timeout != SCE_KERNEL_ERROR_ETIMEDOUT) return timeout;
+        return CopyStateOut(state, current, timeout);
     }
 }
 
