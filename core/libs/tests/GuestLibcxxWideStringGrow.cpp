@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
@@ -82,7 +83,23 @@ void TestGrowth() {
     large.size = extended.size();
     std::memcpy(storage.data(), &large, sizeof(large));
 
-    _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(storage.data(), 23, 32, extended.size(), 0, 5, 30);
+    const auto grow = _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix;
+    const auto before = storage;
+    {
+        const auto pin = GuestAllocations::GuestAllocationsLookup_nid_postfix(
+            reinterpret_cast<std::uintptr_t>(large.data), false);
+        Require(pin != nullptr);
+        bool rejected = false;
+        try {
+            grow(storage.data(), 23, 32, extended.size(), 0, 5, 30);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected && storage == before);
+        Require(std::equal(extended.begin(), extended.end(), large.data));
+    }
+
+    grow(storage.data(), 23, 32, extended.size(), 0, 5, 30);
     large = ReadLong(storage);
     Require(large.taggedAllocation == 57 && large.size == extended.size() && large.data != nullptr);
     Require(std::equal(extended.begin() + 5, extended.end(), large.data + 30));

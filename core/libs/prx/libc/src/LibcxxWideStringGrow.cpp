@@ -89,8 +89,8 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
 
     storage.allocationAndFlag = allocation | LongFlag;
     storage.dataAddress = reinterpret_cast<std::uintptr_t>(data.get());
-    std::memcpy(self, &storage, sizeof(storage));
-    data.release();
     if (heapBacked)
         _ZdlPv_nid_postfix(oldData);
+    std::memcpy(self, &storage, sizeof(storage));
+    data.release();
 }
