@@ -127,13 +127,12 @@ struct CliRunResult {
     std::string stderrText;
 };
 
-CliRunResult RunPrecompileTool(
+CliRunResult RunPrecompileCommand(
     const std::filesystem::path& tool,
-    const std::filesystem::path& cacheDir,
-    const std::filesystem::path& inputFile,
+    const std::string& args,
     const std::filesystem::path& outFile,
     const std::filesystem::path& errFile) {
-    auto command = "\"" + tool.string() + "\" --cache-dir \"" + cacheDir.string() + "\" --threads 1 \"" + inputFile.string() + "\" > \"" + outFile.string() + "\" 2> \"" + errFile.string() + "\"";
+    auto command = "\"" + tool.string() + "\" " + args + " > \"" + outFile.string() + "\" 2> \"" + errFile.string() + "\"";
 #ifdef _WIN32
     command = "\"" + command + "\"";
 #endif
@@ -146,6 +145,16 @@ CliRunResult RunPrecompileTool(
         std::fflush(stderr);
     }
     return result;
+}
+
+CliRunResult RunPrecompileTool(
+    const std::filesystem::path& tool,
+    const std::filesystem::path& cacheDir,
+    const std::filesystem::path& inputFile,
+    const std::filesystem::path& outFile,
+    const std::filesystem::path& errFile) {
+    const auto args = "--cache-dir \"" + cacheDir.string() + "\" --threads 1 \"" + inputFile.string() + "\"";
+    return RunPrecompileCommand(tool, args, outFile, errFile);
 }
 
 }
@@ -183,6 +192,19 @@ int main(int argc, char** argv) {
         Require(scanTotals.candidatesSeen == 2u, "scanner did not reject corrupt header and keep both valid copies");
         Require(scanTotals.duplicatesSkipped == 1u, "scanner did not deduplicate identical shader");
         Require(discovered.size() == 1u, "scanner did not return one unique shader");
+
+        const auto validHeaderWave64 = BuildRawComputeHeader(static_cast<std::uint32_t>(code.size() * sizeof(std::uint32_t)), false);
+        std::vector<std::byte> twoShaderBlob;
+        twoShaderBlob.insert(twoShaderBlob.end(), validHeader.begin(), validHeader.end());
+        twoShaderBlob.insert(twoShaderBlob.end(), codeBytes.begin(), codeBytes.end());
+        twoShaderBlob.insert(twoShaderBlob.end(), validHeaderWave64.begin(), validHeaderWave64.end());
+        twoShaderBlob.insert(twoShaderBlob.end(), codeBytes.begin(), codeBytes.end());
+        std::set<std::array<std::uint64_t, 2>> limitSeen;
+        std::vector<AgcShaderPrecompile::DiscoveredShader> limitDiscovered;
+        AgcShaderPrecompile::ScanTotals limitTotals;
+        AgcShaderPrecompile::ScanBuffer(twoShaderBlob, AgcShaderPrecompile::StageFilter::Compute, limitSeen, limitDiscovered, limitTotals, 1u);
+        Require(limitDiscovered.size() == 1u, "ScanBuffer did not enforce maxDiscovered limit");
+        Require(limitTotals.candidatesSeen == 1u, "ScanBuffer did not stop scanning after reaching maxDiscovered");
         Require(!AgcShaderPrecompile::MatchesStageFilter(static_cast<std::uint8_t>(1u), AgcShaderPrecompile::StageFilter::Geometry), "geometry filter accepted raw fragment shader");
         Require(AgcShaderPrecompile::MatchesStageFilter(static_cast<std::uint8_t>(2u), AgcShaderPrecompile::StageFilter::Geometry), "geometry filter rejected raw geometry shader");
         Require(AgcShaderPrecompile::MatchesStageFilter(static_cast<std::uint8_t>(1u), AgcShaderPrecompile::StageFilter::Graphics), "graphics filter rejected raw fragment shader");
@@ -290,6 +312,47 @@ int main(int argc, char** argv) {
             Require(okRun.stdoutText.find("\"failed\":0") != std::string::npos, ("expected failed:0 in success JSON: " + okRun.stdoutText).c_str());
             Require(okRun.stdoutText.find("\"shaders_prepared\":1") != std::string::npos, ("expected shaders_prepared:1 in success JSON: " + okRun.stdoutText).c_str());
             Require(okRun.stdoutText.find("\"variants_prepared\":2") != std::string::npos, ("expected variants_prepared:2 in success JSON: " + okRun.stdoutText).c_str());
+            Require(okRun.stdoutText.find("\"journal_dropped_records\":0") != std::string::npos, ("expected journal_dropped_records:0 in success JSON: " + okRun.stdoutText).c_str());
+
+            std::vector<std::byte> secondOkBlob;
+            secondOkBlob.insert(secondOkBlob.end(), validHeaderWave64.begin(), validHeaderWave64.end());
+            secondOkBlob.insert(secondOkBlob.end(), codeBytes.begin(), codeBytes.end());
+            const auto secondOkInput = cacheRoot.path / "valid_compute_wave64.bin";
+            WriteBytes(secondOkInput, secondOkBlob);
+            const auto limitArgs = "--stats-only --limit 1 \"" + okInput.string() + "\" \"" + secondOkInput.string() + "\"";
+            const auto limitRun = RunPrecompileCommand(toolPath, limitArgs, cacheRoot.path / "limit.json", cacheRoot.path / "limit.log");
+            Require(limitRun.exitCode == 0, ("expected exit code 0 on --stats-only --limit 1, got " + std::to_string(limitRun.exitCode)).c_str());
+            Require(limitRun.stdoutText.find("\"files_scanned\":1") != std::string::npos, ("expected early stop after 1 file with --limit 1: " + limitRun.stdoutText).c_str());
+            Require(limitRun.stdoutText.find("\"selected_unique\":1") != std::string::npos, ("expected selected_unique:1 with --limit 1: " + limitRun.stdoutText).c_str());
+
+            const auto tornDir = cacheRoot.path / "torn_journal";
+            std::filesystem::create_directories(tornDir);
+            const auto tornJournal = tornDir / "torn.journal";
+            auto tornLock = tornJournal;
+            tornLock += ".lock";
+            std::filesystem::copy_file(journalPath, tornJournal);
+            {
+                std::ofstream append(tornJournal, std::ios::binary | std::ios::app);
+                const std::array<char, 11> garbage{'b', 'a', 'd', 't', 'a', 'i', 'l', 1, 2, 3, 4};
+                append.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+                Require(!append.fail(), "failed appending torn tail to CLI test journal");
+            }
+            const auto tornStatsRun = RunPrecompileCommand(toolPath, "--stats-only --requests \"" + tornJournal.string() + "\"", cacheRoot.path / "torn_stats.json", cacheRoot.path / "torn_stats.log");
+            Require(tornStatsRun.exitCode == 0, ("expected exit code 0 on torn journal stats, got " + std::to_string(tornStatsRun.exitCode)).c_str());
+            Require(tornStatsRun.stdoutText.find("\"ok\":true") != std::string::npos, ("expected ok:true in torn stats JSON: " + tornStatsRun.stdoutText).c_str());
+            Require(tornStatsRun.stdoutText.find("\"journal_requests\":1") != std::string::npos, ("expected journal_requests:1 in torn stats JSON: " + tornStatsRun.stdoutText).c_str());
+            Require(tornStatsRun.stdoutText.find("\"journal_dropped_records\":1") != std::string::npos, ("expected journal_dropped_records:1 in torn stats JSON: " + tornStatsRun.stdoutText).c_str());
+            Require(tornStatsRun.stderrText.find("dropped record") != std::string::npos, ("expected dropped record warning on stderr: " + tornStatsRun.stderrText).c_str());
+            Require(!std::filesystem::exists(tornLock), "precompile --stats-only --requests created a .lock file beside the journal");
+
+            const auto tornCompileArgs = "--cache-dir \"" + cliCache.string() + "\" --threads 1 --requests \"" + tornJournal.string() + "\"";
+            const auto tornCompileRun = RunPrecompileCommand(toolPath, tornCompileArgs, cacheRoot.path / "torn_compile.json", cacheRoot.path / "torn_compile.log");
+            Require(tornCompileRun.exitCode == 0, ("expected exit code 0 on torn journal compile, got " + std::to_string(tornCompileRun.exitCode)).c_str());
+            Require(tornCompileRun.stdoutText.find("\"ok\":true") != std::string::npos, ("expected ok:true in torn compile JSON: " + tornCompileRun.stdoutText).c_str());
+            Require(tornCompileRun.stdoutText.find("\"journal_dropped_records\":1") != std::string::npos, ("expected journal_dropped_records:1 in torn compile JSON: " + tornCompileRun.stdoutText).c_str());
+            Require(tornCompileRun.stdoutText.find("\"failed\":0") != std::string::npos, ("expected failed:0 in torn compile JSON: " + tornCompileRun.stdoutText).c_str());
+            Require(tornCompileRun.stderrText.find("dropped record") != std::string::npos, ("expected dropped record warning on stderr: " + tornCompileRun.stderrText).c_str());
+            Require(!std::filesystem::exists(tornLock), "precompile --requests created a .lock file beside the journal");
         }
 
         std::printf("agc_shader_precompile_tests: passed (variants=%u journal_variants=%u)\n", first.variantsPrepared, journalFirst.variantsPrepared);
