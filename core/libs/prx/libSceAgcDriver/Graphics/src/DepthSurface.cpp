@@ -5592,7 +5592,7 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
         }
         if (overlaps) {
             surface->sampling.Refuse("native multisample depth metadata fill transition is not implemented");
-            surface->htilePartlyFilled = true;
+            if (!HtileFillCovers(target.htileAddress, target.extent, address, bytes)) surface->htilePartlyFilled = true;
         }
         if (HtileFillCovers(target.htileAddress, target.extent, address, bytes)) {
             const VkImageAspectFlags written = VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
