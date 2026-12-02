@@ -1046,6 +1046,7 @@ public:
             const VkClearDepthStencilValue clear{quantizeDepth(target.format, hostFormat, this->sampling.initialDepth.value_or(target.clearDepth)), this->sampling.initialStencil.value_or(this->sampling.aliasStencil.value_or(target.clearStencil))};
             const VkImageSubresourceRange clearRange{aspects, 0, 1, 0, 1};
             context.Function<PFN_vkCmdClearDepthStencilImage>("vkCmdClearDepthStencilImage")(commands, image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &clearRange);
+            laidOut = true;
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
             std::vector<std::shared_ptr<void>> imported;
             if (this->sampling.importedSamples != nullptr) importSamples(commands, recorder, imported);
@@ -1119,7 +1120,8 @@ public:
                     const auto htileLease = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
                     Require(GuestMemory::Accessible(reinterpret_cast<const void*>(range.address), range.bytes), "native multisample depth HTILE was unmapped under a pending GPU store");
                     if (clearedHtilePlane(range)) {
-                        RecordClearValue(VK_IMAGE_ASPECT_DEPTH_BIT, target.clearDepth, 0u);
+                        if (laidOut) RecordClearValue(VK_IMAGE_ASPECT_DEPTH_BIT, target.clearDepth, 0u);
+                        else sampling.initialDepth = target.clearDepth;
                         expanded = false;
                     }
                     else if (!expandedHtilePlane(range)) sampling.refusal = "external GPU writes over native multisample depth are not implemented";
@@ -1220,7 +1222,8 @@ public:
                 for (const auto& range : current) GuestMemory::CollectWritesUncached(range.address, range.bytes);
                 Require(GuestMemory::UnchangedSinceAll(current), "CPU writes raced native multisample depth HTILE expansion");
                 if (cleared) {
-                    RecordClearValue(VK_IMAGE_ASPECT_DEPTH_BIT, target.clearDepth, 0u);
+                    if (laidOut) RecordClearValue(VK_IMAGE_ASPECT_DEPTH_BIT, target.clearDepth, 0u);
+                    else sampling.initialDepth = target.clearDepth;
                     expanded = false;
                 }
                 sampling.initial = current;
@@ -2198,6 +2201,7 @@ public:
     std::uint64_t stencilFillFloor = 0u;
     bool stencilStored = false;
     bool expanded = false;
+    bool laidOut = false;
     std::uint32_t renderControl = 0u;
     std::shared_ptr<OwnedImage> owned;
     std::shared_ptr<OwnedImage> sampleShadow;
