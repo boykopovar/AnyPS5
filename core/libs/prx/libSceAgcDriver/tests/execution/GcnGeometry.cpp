@@ -64,6 +64,18 @@ alignas(256) constexpr std::array<std::uint32_t, 20> GcnCopy{
     0x05040302, 0xf800020f, 0x08070706, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 20> GcnCopyVcc{
+    0x34020082, 0xe0305000, 0x80400201, 0xe0305100, 0x80400301, 0xe0305200, 0x80400401, 0xb06a0300,
+    0xe0305000, 0x6a400501, 0xe0305400, 0x80400601, 0xbf8c0000, 0x7e0e0280, 0x7e1002f2, 0xf80008cf,
+    0x05040302, 0xf800020f, 0x08070706, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 21> GcnCopyVccClobbered{
+    0x34020082, 0xe0305000, 0x80400201, 0xe0305100, 0x80400301, 0xe0305200, 0x80400401, 0xb06a0300,
+    0x7d840100, 0xe0305000, 0x6a400501, 0xe0305400, 0x80400601, 0xbf8c0000, 0x7e0e0280, 0x7e1002f2,
+    0xf80008cf, 0x05040302, 0xf800020f, 0x08070706, 0xbf810000,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 15> GcnCopyFolded{
     0x34020082, 0xb0040200, 0xb7840100, 0x8f058881, 0x92068a81, 0xe0305000, 0x04400201, 0xe0305000,
     0x05400301, 0xe0305000, 0x06400401, 0xbf8c0000, 0xf80008cf, 0x02040302, 0xbf810000,
@@ -274,6 +286,7 @@ void RequireCopyLayout() {
     Require(exports[1].target == 0x20u && exports[1].constants == 0xeu && exports[1].values == std::array<std::uint32_t, 4>{4u, 0u, 0u, 0x3f800000u}, "the parameter export did not read GSVS dword 4 beside the constants 0, 0 and 1.0");
     const auto folded = ShaderRecompiler::ParseGeometryCopyProgram(GcnCopyFolded, 4u, 5u, std::nullopt);
     Require(folded.size() == 1u && folded[0].constants == 0u && folded[0].values == std::array<std::uint32_t, 4>{3u, 1u, 4u, 3u}, "scalar offsets built by s_addk_i32, s_lshl_b32 and s_bfm_b32 did not select GSVS dwords 3, 1 and 4");
+    Require(ShaderRecompiler::ParseGeometryCopyProgram(GcnCopyVcc, 4u, 5u, std::nullopt) == exports, "a GSVS ring read whose scalar offset s_movk_i32 put in VCC_LO did not read GSVS dword 3 like the same read through an SGPR");
     bool refused = false;
     try {
         static_cast<void>(ShaderRecompiler::ParseGeometryCopyProgram(GcnCopyComputed, 4u, 5u, std::nullopt));
@@ -308,7 +321,7 @@ void RequireCopyLayout() {
         refused = std::string(error.what()).find("a copy program branch on a condition not known at draw time") != std::string::npos;
     }
     Require(refused, "a copy program branch on the stream ID was followed without the stream-out configuration SGPR");
-    for (const auto& [code, reason] : {std::pair{std::span<const std::uint32_t>(GcnCopyBranch), "control flow other than a scalar condition in a copy program"}, std::pair{std::span<const std::uint32_t>(GcnCopyExec), "a copy program that writes EXEC"}, std::pair{std::span<const std::uint32_t>(GcnCopyMovedIndex), "not addressed by the vertex index times 4"}, std::pair{std::span<const std::uint32_t>(GcnCopyStore), "a memory access other than a GSVS ring read in a copy program"}, std::pair{std::span<const std::uint32_t>(GcnCopyLds), "a GSVS ring read into LDS"}, std::pair{std::span<const std::uint32_t>(GcnCopyTwoDescriptors), "GSVS ring reads through more than one buffer descriptor"}, std::pair{std::span<const std::uint32_t>(GcnCopyDescriptorReloaded), "GSVS ring reads through more than one buffer descriptor"}}) {
+    for (const auto& [code, reason] : {std::pair{std::span<const std::uint32_t>(GcnCopyBranch), "control flow other than a scalar condition in a copy program"}, std::pair{std::span<const std::uint32_t>(GcnCopyExec), "a copy program that writes EXEC"}, std::pair{std::span<const std::uint32_t>(GcnCopyMovedIndex), "not addressed by the vertex index times 4"}, std::pair{std::span<const std::uint32_t>(GcnCopyStore), "a memory access other than a GSVS ring read in a copy program"}, std::pair{std::span<const std::uint32_t>(GcnCopyLds), "a GSVS ring read into LDS"}, std::pair{std::span<const std::uint32_t>(GcnCopyTwoDescriptors), "GSVS ring reads through more than one buffer descriptor"}, std::pair{std::span<const std::uint32_t>(GcnCopyDescriptorReloaded), "GSVS ring reads through more than one buffer descriptor"}, std::pair{std::span<const std::uint32_t>(GcnCopyVccClobbered), "a GSVS ring read whose scalar offset is not a constant"}}) {
         refused = false;
         try {
             static_cast<void>(ShaderRecompiler::ParseGeometryCopyProgram(code, 4u, 5u, std::nullopt));
