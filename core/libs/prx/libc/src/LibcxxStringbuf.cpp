@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
 #include <limits>
@@ -48,6 +49,10 @@ extern "C" void* APS5_VABI _ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9
     if (!GuestCopyIn_nid_no_patch(&stream, guest, sizeof(stream)))
         throw std::invalid_argument("libc++ stringbuf: unreadable buffer");
 
+    const GuestArena::HostWrite resultAccess(result, sizeof(ShortString));
+    if (!resultAccess.Open() || !GuestWritable_nid_no_patch(result, sizeof(ShortString)))
+        throw std::invalid_argument("libc++ stringbuf: unwritable string result");
+
     const char* first = nullptr;
     const char* last = nullptr;
     if ((stream.mode & Output) != 0) {
@@ -55,7 +60,9 @@ extern "C" void* APS5_VABI _ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9
         last = stream.highWater;
         if (reinterpret_cast<std::uintptr_t>(last) < reinterpret_cast<std::uintptr_t>(stream.putCurrent)) {
             last = stream.putCurrent;
-            if (!GuestCopyOut_nid_no_patch(&guest->highWater, &last, sizeof(last)))
+            const GuestArena::HostWrite highWaterAccess(&guest->highWater, sizeof(last));
+            if (!highWaterAccess.Open() || !GuestWritable_nid_no_patch(&guest->highWater, sizeof(last)) ||
+                !GuestCopyOut_nid_no_patch(&guest->highWater, &last, sizeof(last)))
                 throw std::invalid_argument("libc++ stringbuf: unwritable high water mark");
         }
     } else if ((stream.mode & Input) != 0) {

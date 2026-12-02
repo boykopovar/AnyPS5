@@ -1,8 +1,11 @@
+#include "GuardedBuffer.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string_view>
 
 namespace {
@@ -71,6 +74,19 @@ void TestLibcxxStringbufGetter() {
     stream.putCurrent = Output.data() + 5;
     check(Output, 32);
     Require(stream.highWater == Output.data() + Output.size());
+
+    GuardedBuffer guarded;
+    auto* const partialResult = guarded.At(16);
+    stream.highWater = Output.data() + 2;
+    stream.putCurrent = Output.data() + Output.size();
+    bool rejected = false;
+    try {
+        _ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEE3strEv_nid_postfix(partialResult, &stream);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    Require(rejected && stream.highWater == Output.data() + 2);
+    Require(std::all_of(partialResult, partialResult + 16, [](unsigned char byte) { return byte == 0xa5; }));
 }
 
 }
