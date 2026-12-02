@@ -1354,8 +1354,8 @@ void RunConversionModeTests(AgcDriver::VulkanDevice& device, std::uint32_t group
         const auto guarded = Run(device, ReadTableBarrierCode, 1, Lanes, 64);
         Require(guarded.fullSubgroups == full.fullSubgroups, name + ": a read followed by a barrier in a scalar branch " + (guarded.fullSubgroups ? "spans" : "does not span") + " host subgroups where the read alone " + (full.fullSubgroups ? "does" : "does not"));
         if (Faulted(full)) {
-            Require(Faulted(cut) || Zeros(cut), name + ": a refused entry read with part of EXEC clear returned texels:\n" + cut.log);
-            Require(Faulted(guarded) || Zeros(guarded), name + ": a refused entry read followed by a barrier in a scalar branch returned texels:\n" + guarded.log);
+            Require(Zeros(cut), name + ": a refused entry read with part of EXEC clear returned texels:\n" + cut.log);
+            Require(Zeros(guarded), name + ": a refused entry read followed by a barrier in a scalar branch returned texels:\n" + guarded.log);
             continue;
         }
         Require(!Faulted(guarded) && guarded.words == full.words, name + ": a read followed by a barrier in a scalar branch differs from the read alone:\n" + guarded.log);
