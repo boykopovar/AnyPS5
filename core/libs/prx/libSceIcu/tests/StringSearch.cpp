@@ -269,7 +269,7 @@ void FailingStatus(UStringSearch* search, const char16_t* words) {
             usearch_setText_nid_postfix(target, nullptr, 0, &status);
             Require(status == incoming);
             usearch_setAttribute_nid_postfix(target, 0, AttributeValueCount, &status);
-            Require(status == incoming);
+            Require(status == IllegalArgument);
         }
     }
 }
@@ -344,6 +344,40 @@ void NullStatus(UStringSearch* search, const char16_t* words) {
     }
 }
 
+void AttributeFailureSentinel(UStringSearch* opened, UStringSearch* forged) {
+    const auto overlap = Icu::StringSearchHost::GetAttribute(opened, 0);
+    for (auto* target : {opened, forged, static_cast<UStringSearch*>(nullptr)}) {
+        for (const auto incoming : {1, 2, 7, 9, 15, 16, 27}) {
+            auto nativeStatus = incoming;
+            Icu::StringSearchHost::SetAttribute(target, 0, AttributeValueCount, nativeStatus);
+            auto status = incoming;
+            errno = EINVAL;
+            usearch_setAttribute_nid_postfix(target, 0, AttributeValueCount, &status);
+            Require(errno == EINVAL);
+            Require(nativeStatus == IllegalArgument);
+            Require(status == nativeStatus);
+            Require(Icu::StringSearchHost::GetAttribute(opened, 0) == overlap);
+        }
+        {
+            ReadOnlyPage page;
+            auto* unchanged = page.Set<std::int32_t>(IllegalArgument);
+            page.Protect();
+            errno = EINVAL;
+            usearch_setAttribute_nid_postfix(target, 0, AttributeValueCount, unchanged);
+            Require(errno == EINVAL);
+            Require(*unchanged == IllegalArgument);
+        }
+        {
+            ReadOnlyPage page;
+            auto* changed = page.Set<std::int32_t>(7);
+            page.Protect();
+            Rejects([&] { usearch_setAttribute_nid_postfix(target, 0, AttributeValueCount, changed); });
+            Require(*changed == 7);
+            Require(Icu::StringSearchHost::GetAttribute(opened, 0) == overlap);
+        }
+    }
+}
+
 void GuestPointers(UStringSearch* search, const char16_t* words) {
     auto* badStatus = reinterpret_cast<std::int32_t*>(0x10);
     Rejects([&] { usearch_next_nid_postfix(nullptr, badStatus); });
@@ -407,6 +441,7 @@ void Run() {
     Require(opened != nullptr);
     Require(status <= 0);
     Require(usearch_getMatchedLength_nid_postfix(opened) == 0);
+    AttributeFailureSentinel(opened, search);
     usearch_reset_nid_postfix(opened);
     Require(usearch_getMatchedLength_nid_postfix(opened) == 0);
     status = 0;
