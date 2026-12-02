@@ -56,7 +56,7 @@ void APS5_VABI ures_initStackObject_nid_postfix(UResourceBundle* resB) {
 
 void APS5_VABI _ZN6icu_6814ResourceBundle13resetIteratorEv_nid_postfix(void* object) {
     constexpr std::size_t CppResetResourceOffset = 8;
-    constexpr std::size_t CppResetIndexOffset = 192;
+    constexpr std::size_t CppResetIndexOffset = 188;
     if (!object) APS5_INVALID_ARG_EX;
     const int savedErrno = errno;
     const auto objectAddress = reinterpret_cast<std::uintptr_t>(object);

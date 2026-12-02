@@ -183,9 +183,10 @@ void CheckCppBundleReset() {
     using Reset = void (APS5_VABI*)(void*);
     static_assert(std::is_same_v<decltype(&_ZN6icu_6814ResourceBundle13resetIteratorEv_nid_postfix), Reset>);
     struct alignas(8) GuestResetResource {
-        std::array<std::uint8_t, 192> prefix;
+        std::array<std::uint8_t, 188> prefix;
         std::int32_t index;
         std::int32_t size;
+        std::array<std::uint8_t, 4> tailPadding;
     };
     struct CppResetObject {
         std::uintptr_t vtable;
@@ -193,11 +194,13 @@ void CheckCppBundleReset() {
         std::uintptr_t locale;
     };
     static_assert(sizeof(GuestResetResource) == 200);
-    static_assert(offsetof(GuestResetResource, index) == 192);
+    static_assert(offsetof(GuestResetResource, index) == 188);
+    static_assert(offsetof(GuestResetResource, size) == 192);
     static_assert(offsetof(CppResetObject, resource) == 8);
     const Reset reset = _ZN6icu_6814ResourceBundle13resetIteratorEv_nid_postfix;
     GuestResetResource guest{};
     guest.prefix.fill(0xa5);
+    guest.tailPadding.fill(0x5a);
     guest.size = 37;
     CppResetObject object{1, &guest, 1};
     UResourceBundle native{};
@@ -211,7 +214,7 @@ void CheckCppBundleReset() {
         reset(&object);
         Require(errno == 73);
         Require(guest.index == native.fIndex && guest.index == -1);
-        Require(guest.prefix == before.prefix && guest.size == before.size);
+        Require(guest.prefix == before.prefix && guest.size == before.size && guest.tailPadding == before.tailPadding);
         Require(object.vtable == 1 && object.resource == &guest && object.locale == 1);
     }
     object.resource = nullptr;
@@ -225,7 +228,8 @@ void CheckCppBundleReset() {
     CppResetPages indexPages;
     auto* isolatedIndex = reinterpret_cast<std::int32_t*>(indexPages.data + indexPages.page - sizeof(std::int32_t));
     *isolatedIndex = 42;
-    object.resource = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(isolatedIndex) - 192);
+    object.resource = reinterpret_cast<void*>(
+        reinterpret_cast<std::uintptr_t>(isolatedIndex) - offsetof(GuestResetResource, index));
     reset(&object);
     Require(*isolatedIndex == -1);
     *isolatedIndex = 99;
@@ -242,7 +246,7 @@ void CheckCppBundleReset() {
     RequireThrows([&] { reset(nullptr); });
     RequireThrows([&] { reset(reinterpret_cast<void*>(std::uintptr_t{1})); });
     RequireThrows([&] { reset(reinterpret_cast<void*>(UINTPTR_MAX - 4)); });
-    for (const auto address : {std::uintptr_t{1}, UINTPTR_MAX - 100, UINTPTR_MAX - 192}) {
+    for (const auto address : {std::uintptr_t{1}, UINTPTR_MAX - 100, UINTPTR_MAX - offsetof(GuestResetResource, index)}) {
         object.resource = reinterpret_cast<void*>(address);
         RequireThrows([&] { reset(&object); });
     }
