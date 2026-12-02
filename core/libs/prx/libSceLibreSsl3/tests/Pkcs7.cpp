@@ -14,6 +14,15 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 std::unordered_map<void*, std::size_t> allocations;
@@ -64,6 +73,53 @@ void RequireThrows(TAction action, std::source_location location = std::source_l
         return;
     }
     Require(false, location);
+}
+
+std::size_t PageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    return static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+unsigned char* ReservePage() {
+#ifdef _WIN32
+    auto* base = static_cast<unsigned char*>(VirtualAlloc(nullptr, PageSize(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    auto* base = static_cast<unsigned char*>(mmap(nullptr, PageSize(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (base == MAP_FAILED) base = nullptr;
+#endif
+    Require(base != nullptr);
+    return base;
+}
+
+void ProtectReadOnly(unsigned char* base) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(base, PageSize(), PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(base, PageSize(), PROT_READ) == 0);
+#endif
+}
+
+void ProtectNone(unsigned char* base) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(base, PageSize(), PAGE_NOACCESS, &previous) != 0);
+#else
+    Require(mprotect(base, PageSize(), PROT_NONE) == 0);
+#endif
+}
+
+void ReleasePage(unsigned char* base) {
+#ifdef _WIN32
+    VirtualFree(base, 0, MEM_RELEASE);
+#else
+    munmap(base, PageSize());
+#endif
 }
 
 constexpr unsigned char SignedMessage[] = {
@@ -547,6 +603,36 @@ void TestLongFormLengths() {
     RequireRefused(Wrap(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)), Joined({0xa0, 0xff}, octets))), 102);
 }
 
+void TestGuestPointerProbes() {
+    const std::vector<unsigned char> der = {
+        0x30, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0xa0, 0x03, 0x04, 0x01, 0x78,
+    };
+
+    unsigned char* const inputSlotPage = ReservePage();
+    ProtectNone(inputSlotPage);
+    const unsigned char** const inputSlot = reinterpret_cast<const unsigned char**>(inputSlotPage);
+    RequireThrows([&] { d2i_PKCS7_nid_postfix(nullptr, inputSlot, static_cast<std::int64_t>(der.size())); });
+    ReleasePage(inputSlotPage);
+
+    unsigned char* const outputPage = ReservePage();
+    LibreSsl3Pkcs7** const outputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(outputPage);
+    *outputSlot = nullptr;
+    ProtectReadOnly(outputPage);
+    const unsigned char* outputCursor = der.data();
+    RequireThrows([&] { d2i_PKCS7_nid_postfix(outputSlot, &outputCursor, static_cast<std::int64_t>(der.size())); });
+    Require(outputCursor == der.data());
+    ReleasePage(outputPage);
+
+    unsigned char* const dataPage = ReservePage();
+    ProtectNone(dataPage);
+    const unsigned char* dataCursor = dataPage;
+    RequireThrows([&] { d2i_PKCS7_nid_postfix(nullptr, &dataCursor, static_cast<std::int64_t>(der.size())); });
+    Require(dataCursor == dataPage);
+    ReleasePage(dataPage);
+
+    Require(allocations.empty());
+}
+
 void TestUnsupported() {
     RequireThrows([] { Decode(ContentInfo(Pkcs7Oid(3), Wrap(0x30, {}))); });
     RequireThrows([] { Decode({0x30, 0x80, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0x00, 0x00}); });
@@ -568,6 +654,7 @@ int main() {
         reinterpret_cast<void*>(UnexpectedAlign_nid_no_patch), reinterpret_cast<void*>(UnexpectedRealign_nid_no_patch),
         reinterpret_cast<void*>(UnexpectedPosixAlign_nid_no_patch)};
     ApplicationHeapRegister_nid_no_patch(api.data());
+    TestGuestPointerProbes();
     TestSignedMessage();
     TestCertificatesAndCrl();
     TestDataAndOtherTypes();

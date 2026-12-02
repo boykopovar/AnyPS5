@@ -612,21 +612,57 @@ extern "C" {
 LibreSsl3Pkcs7* APS5_VABI d2i_PKCS7_nid_postfix(LibreSsl3Pkcs7** output, const unsigned char** input, std::int64_t length) {
     if (!input) throw std::invalid_argument(std::string(__func__) + ": null input");
     if (length < 0) return nullptr;
-    if (!*input && length > 0) throw std::invalid_argument(std::string(__func__) + ": null input data");
-    std::span<const unsigned char> remaining(*input, static_cast<std::size_t>(length));
+    const unsigned char* cursor = nullptr;
+    int savedErrno = errno;
+    const bool cursorReadable = GuestCopyIn_nid_no_patch(&cursor, input, sizeof(cursor));
+    errno = savedErrno;
+    if (!cursorReadable) throw std::invalid_argument("d2i_PKCS7: unreadable guest pointer");
+    if (!cursor && length > 0) throw std::invalid_argument(std::string(__func__) + ": null input data");
+    const std::size_t count = static_cast<std::size_t>(length);
+    if (count != 0 && !GuestReadable_nid_no_patch(cursor, count))
+        throw std::invalid_argument("d2i_PKCS7: unreadable guest pointer");
+    LibreSsl3Pkcs7* previous = nullptr;
+    if (output) {
+        savedErrno = errno;
+        const bool outputReadable = GuestCopyIn_nid_no_patch(&previous, output, sizeof(previous));
+        errno = savedErrno;
+        if (!outputReadable) throw std::invalid_argument("d2i_PKCS7: unreadable guest pointer");
+        savedErrno = errno;
+        const bool outputWritable = GuestCopyOut_nid_no_patch(output, &previous, sizeof(previous));
+        errno = savedErrno;
+        if (!outputWritable) throw std::invalid_argument("d2i_PKCS7: unwritable guest pointer");
+    }
+    std::span<const unsigned char> remaining(cursor, count);
     LibreSsl3Pkcs7* pkcs7 = DecodePkcs7(remaining, 1);
     if (!pkcs7) {
         if (output) {
-            FreePkcs7(*output);
-            *output = nullptr;
+            LibreSsl3Pkcs7* cleared = nullptr;
+            savedErrno = errno;
+            const bool clearedStored = GuestCopyOut_nid_no_patch(output, &cleared, sizeof(cleared));
+            errno = savedErrno;
+            if (!clearedStored) throw std::invalid_argument("d2i_PKCS7: unwritable guest pointer");
+            FreePkcs7(previous);
         }
         return nullptr;
     }
-    if (output) {
-        FreePkcs7(*output);
-        *output = pkcs7;
+    const unsigned char* advanced = cursor + (count - remaining.size());
+    savedErrno = errno;
+    const bool advancedStored = GuestCopyOut_nid_no_patch(input, &advanced, sizeof(advanced));
+    errno = savedErrno;
+    if (!advancedStored) {
+        FreePkcs7(pkcs7);
+        throw std::invalid_argument("d2i_PKCS7: unwritable guest pointer");
     }
-    *input += static_cast<std::size_t>(length) - remaining.size();
+    if (output) {
+        savedErrno = errno;
+        const bool stored = GuestCopyOut_nid_no_patch(output, &pkcs7, sizeof(pkcs7));
+        errno = savedErrno;
+        if (!stored) {
+            FreePkcs7(pkcs7);
+            throw std::invalid_argument("d2i_PKCS7: unwritable guest pointer");
+        }
+        FreePkcs7(previous);
+    }
     return pkcs7;
 }
 
