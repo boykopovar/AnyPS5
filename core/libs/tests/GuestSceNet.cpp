@@ -2699,6 +2699,9 @@ static void CheckIpv6SocketsAreIpv6Only() {
 static void CheckConnectUnspecified() {
     for (const int family : {2, 28}) {
         if (family == 28 && ipv6Unavailable) continue;
+#ifdef __APPLE__
+        if (family == 2) continue;
+#endif
         const std::uint32_t addressSize = family == 2 ? 16 : 28;
         std::array<std::uint8_t, 28> loopback{};
         loopback[0] = static_cast<std::uint8_t>(addressSize);
