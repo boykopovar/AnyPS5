@@ -81,6 +81,7 @@ namespace {
 struct CoreSwitches {
     bool committer = false;
     bool finisher = false;
+    bool graphicsQueue = false;
     std::optional<unsigned> logical;
 };
 
@@ -92,19 +93,21 @@ struct Reservation {
 
 constexpr std::size_t CommitterSlot = 0;
 constexpr std::size_t FinisherSlot = 1;
+constexpr std::size_t GraphicsQueueSlot = 2;
 
 std::mutex reservationMutex;
-std::array<std::optional<Reservation>, 2> reservations;
+std::array<std::optional<Reservation>, 3> reservations;
 std::vector<unsigned long> workerThreads;
 std::vector<std::uint32_t> pipelineCpus;
 
 const CoreSwitches& Switches() {
     static const CoreSwitches switches = [] {
         CoreSwitches result;
+        const bool workersPinned = WorkerAffinityMask() != 0;
+        result.graphicsQueue = !workersPinned && std::getenv("APS5_NO_GRAPHICS_QUEUE_CORE") == nullptr;
         if (std::getenv("APS5_NO_COMMITTER_CORE") != nullptr) return result;
         const char* text = std::getenv("APS5_COMMITTER_CPU");
         if (text != nullptr && *text != '\0') result.logical = static_cast<unsigned>(std::strtoul(text, nullptr, 10));
-        const bool workersPinned = WorkerAffinityMask() != 0;
         result.committer = result.logical.has_value() || !workersPinned;
         result.finisher = !workersPinned && std::getenv("APS5_NO_FINISHER_CORE") == nullptr;
         return result;
@@ -220,8 +223,12 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
     for (const auto& held : reservations) {
         if (held.has_value()) taken.push_back(held->set);
     }
-    if (slot == FinisherSlot && !reservations[CommitterSlot].has_value() && Switches().committer) {
-        if (const auto ahead = CpuTopology::ChooseReservedCore(sets, taken, Switches().logical)) taken.push_back(ahead->chosen);
+    const auto& switches = Switches();
+    if (slot != CommitterSlot && !reservations[CommitterSlot].has_value() && switches.committer) {
+        if (const auto ahead = CpuTopology::ChooseReservedCore(sets, taken, switches.logical)) taken.push_back(ahead->chosen);
+    }
+    if (slot == GraphicsQueueSlot && !reservations[FinisherSlot].has_value() && switches.finisher) {
+        if (const auto ahead = CpuTopology::ChooseReservedCore(sets, taken, std::nullopt)) taken.push_back(ahead->chosen);
     }
     const auto reservation = CpuTopology::ChooseReservedCore(sets, taken, logical);
     if (!reservation.has_value()) {
@@ -340,6 +347,12 @@ void ReserveCommitterCore() {
 void ReserveFinisherCore() {
 #if defined(_WIN32) || defined(__linux__)
     if (Switches().finisher) Reserve(FinisherSlot, "draw finisher", std::nullopt);
+#endif
+}
+
+void ReserveGraphicsQueueCore() {
+#if defined(_WIN32) || defined(__linux__)
+    if (Switches().graphicsQueue) Reserve(GraphicsQueueSlot, "graphics queue worker", std::nullopt);
 #endif
 }
 
