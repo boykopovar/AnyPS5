@@ -190,7 +190,6 @@ int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetBool(
 int APS5_VABI sceNpUniversalDataSystemEventPropertyArraySetBinary(
     NpUniversalDataSystemEventPropertyArray* array, const void* value, size_t value_size)
 {
-    Uds::NotifyEventPropertyCheckpoint(Uds::EventPropertyCheckpoint::MutationAttempt);
     std::lock_guard<std::recursive_mutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (array == nullptr || !Uds::PublicArrayIsLive(array)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_ARRAY;
     if (value == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_VALUE;

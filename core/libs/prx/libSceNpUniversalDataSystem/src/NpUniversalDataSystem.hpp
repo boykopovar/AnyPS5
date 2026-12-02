@@ -78,7 +78,7 @@ std::optional<ContextOwner> FindContext(int context);
 
 std::recursive_mutex& PublicEventPropertyMutex();
 
-enum class EventPropertyCheckpoint { TraversalBegin, TraversalEnd, MutationBegin, MutationAttempt };
+enum class EventPropertyCheckpoint { TraversalBegin, TraversalEnd, MutationBegin };
 using EventPropertyCheckpointHook = void (*)(EventPropertyCheckpoint);
 
 std::atomic<EventPropertyCheckpointHook>& EventPropertyCheckpointSlot();

@@ -41,9 +41,9 @@ struct EventPropertyCheckpointState {
     std::thread::id appender;
     bool traversalActive = false;
     bool appenderRegistered = false;
-    bool mutationAttempted = false;
-    bool mutationBegan = false;
-    bool awaitMutation = false;
+    bool mutationEntered = false;
+    bool probeDone = false;
+    bool mutationHeldLock = false;
     bool overlap = false;
     bool stop = false;
     int traversals = 0;
@@ -58,39 +58,31 @@ void ObserveEventPropertyCheckpoint(Uds::EventPropertyCheckpoint checkpoint) {
         if (std::this_thread::get_id() != checkpointState.validator) return;
         checkpointState.traversalActive = true;
         ++checkpointState.traversals;
-        checkpointState.changed.notify_all();
-        if (checkpointState.awaitMutation) {
-            checkpointState.awaitMutation = false;
-            const bool attempted = checkpointState.changed.wait_for(lock, std::chrono::milliseconds(2000), [] {
-                return checkpointState.appenderRegistered && checkpointState.mutationAttempted;
-            });
-            CHECK(attempted && checkpointState.appenderRegistered && checkpointState.mutationAttempted);
-            CHECK(!checkpointState.changed.wait_for(lock, std::chrono::milliseconds(500), [] {
-                return checkpointState.overlap;
-            }));
+        if (checkpointState.mutationEntered) {
+            checkpointState.overlap = true;
+            checkpointState.stop = true;
         }
+        checkpointState.changed.notify_all();
         return;
     case Uds::EventPropertyCheckpoint::TraversalEnd:
         if (std::this_thread::get_id() != checkpointState.validator) return;
         checkpointState.traversalActive = false;
         checkpointState.changed.notify_all();
         return;
-    case Uds::EventPropertyCheckpoint::MutationAttempt:
-        if (std::this_thread::get_id() != checkpointState.appender) return;
-        checkpointState.mutationAttempted = true;
-        checkpointState.changed.notify_all();
-        return;
     case Uds::EventPropertyCheckpoint::MutationBegin:
         if (std::this_thread::get_id() != checkpointState.appender) return;
-        checkpointState.mutationBegan = true;
+        checkpointState.mutationEntered = true;
         if (checkpointState.traversalActive) {
             checkpointState.overlap = true;
             checkpointState.stop = true;
         }
         checkpointState.changed.notify_all();
-        checkpointState.changed.wait_for(lock, std::chrono::milliseconds(500), [] {
-            return !checkpointState.traversalActive;
+        const bool probed = checkpointState.changed.wait_for(lock, std::chrono::seconds(10), [] {
+            return checkpointState.probeDone;
         });
+        CHECK(probed);
+        checkpointState.mutationEntered = false;
+        checkpointState.changed.notify_all();
         return;
     }
 }
@@ -312,34 +304,19 @@ int main() {
             checkpointState.appender = std::thread::id{};
             checkpointState.traversalActive = false;
             checkpointState.appenderRegistered = false;
-            checkpointState.mutationAttempted = false;
-            checkpointState.mutationBegan = false;
-            checkpointState.awaitMutation = true;
+            checkpointState.mutationEntered = false;
+            checkpointState.probeDone = false;
+            checkpointState.mutationHeldLock = false;
             checkpointState.overlap = false;
             checkpointState.stop = false;
             checkpointState.traversals = 0;
         }
-        std::thread validator([&] {
-            {
-                std::lock_guard lock(checkpointState.mutex);
-                checkpointState.validator = std::this_thread::get_id();
-            }
-            for (int index = 0; index < concurrentValidations; ++index) {
-                CHECK(sceNpUniversalDataSystemEventPropertyArraySetInt32(concurrentForged, index) == nullArray);
-                std::lock_guard lock(checkpointState.mutex);
-                if (checkpointState.stop) break;
-            }
-        });
         std::thread appender([&] {
             {
-                std::unique_lock lock(checkpointState.mutex);
+                std::lock_guard lock(checkpointState.mutex);
                 checkpointState.appender = std::this_thread::get_id();
                 checkpointState.appenderRegistered = true;
                 checkpointState.changed.notify_all();
-                const bool active = checkpointState.changed.wait_for(lock, std::chrono::milliseconds(5000), [] {
-                    return checkpointState.traversalActive || checkpointState.stop;
-                });
-                CHECK(active);
             }
             CHECK(sceNpUniversalDataSystemEventPropertyArraySetBinary(concurrentNested, concurrentPayload.data(), concurrentPayload.size()) == 0);
             for (int index = 1; index < concurrentAppends; ++index) {
@@ -348,11 +325,43 @@ int main() {
                 if (checkpointState.stop) break;
             }
         });
-        validator.join();
+        std::thread probe([&] {
+            {
+                std::unique_lock lock(checkpointState.mutex);
+                const bool entered = checkpointState.changed.wait_for(lock, std::chrono::seconds(10), [] {
+                    return checkpointState.appenderRegistered && checkpointState.mutationEntered;
+                });
+                CHECK(entered);
+            }
+            std::unique_lock<std::recursive_mutex> observed(Uds::PublicEventPropertyMutex(), std::try_to_lock);
+            {
+                std::lock_guard lock(checkpointState.mutex);
+                checkpointState.mutationHeldLock = !observed.owns_lock();
+                checkpointState.probeDone = true;
+                checkpointState.changed.notify_all();
+            }
+            CHECK(checkpointState.mutationHeldLock);
+        });
+        std::thread validator([&] {
+            {
+                std::unique_lock lock(checkpointState.mutex);
+                checkpointState.validator = std::this_thread::get_id();
+                const bool probed = checkpointState.changed.wait_for(lock, std::chrono::seconds(10), [] {
+                    return checkpointState.probeDone || checkpointState.stop;
+                });
+                CHECK(probed);
+            }
+            for (int index = 0; index < concurrentValidations; ++index) {
+                CHECK(sceNpUniversalDataSystemEventPropertyArraySetInt32(concurrentForged, index) == nullArray);
+                std::lock_guard lock(checkpointState.mutex);
+                if (checkpointState.stop) break;
+            }
+        });
         appender.join();
+        probe.join();
+        validator.join();
         CHECK(checkpointState.traversals > 0);
-        CHECK(checkpointState.mutationAttempted);
-        CHECK(checkpointState.mutationBegan);
+        CHECK(checkpointState.mutationHeldLock);
         CHECK(!checkpointState.overlap);
         CHECK(concurrentNested->values.size() == concurrentPrefill + concurrentAppends);
     }
