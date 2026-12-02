@@ -3127,11 +3127,28 @@ std::uint32_t BindlessQuadSelector(SpirvEmitterState& state, const BindlessAcces
     state.module.EmitCapability(spv::CapabilityGroupNonUniformQuad);
     const auto u32 = TypeU32(state);
     const auto invalid = ConstantU32(state, InvalidTableSelector);
+    const auto broadcast = [&](std::uint32_t value, std::uint32_t lane) {
+        const auto result = state.module.AllocateId();
+        state.module.AddFunction(spv::OpGroupNonUniformQuadBroadcast, u32, result, ConstantU32(state, spv::ScopeSubgroup), value, ConstantU32(state, lane));
+        return result;
+    };
+    const bool sampler = state.tableAccess.samplerElement != 0u;
     auto fallback = invalid;
+    auto fallbackElement = state.tableAccess.element;
+    auto fallbackSampler = state.tableAccess.samplerElement;
     for (std::uint32_t lane = 4u; lane-- > 0u;) {
-        const auto neighbour = state.module.AllocateId();
-        state.module.AddFunction(spv::OpGroupNonUniformQuadBroadcast, u32, neighbour, ConstantU32(state, spv::ScopeSubgroup), access.selector, ConstantU32(state, lane));
-        fallback = Select(state, u32, Binary(state, spv::OpINotEqual, TypeBool(state), neighbour, invalid), neighbour, fallback);
+        const auto neighbour = broadcast(access.selector, lane);
+        const auto neighbourElement = broadcast(state.tableAccess.element, lane);
+        const auto chosen = Binary(state, spv::OpINotEqual, TypeBool(state), neighbour, invalid);
+        fallback = Select(state, u32, chosen, neighbour, fallback);
+        fallbackElement = Select(state, u32, chosen, neighbourElement, fallbackElement);
+        if (sampler) fallbackSampler = Select(state, u32, chosen, broadcast(state.tableAccess.samplerElement, lane), fallbackSampler);
+    }
+    state.tableAccess.element = Select(state, u32, access.valid, state.tableAccess.element, fallbackElement);
+    DecorateTableNonUniform(state, state.tableAccess.element);
+    if (sampler) {
+        state.tableAccess.samplerElement = Select(state, u32, access.valid, state.tableAccess.samplerElement, fallbackSampler);
+        DecorateTableNonUniform(state, state.tableAccess.samplerElement);
     }
     return Select(state, u32, access.valid, access.selector, fallback);
 }
