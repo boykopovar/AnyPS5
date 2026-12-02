@@ -49,6 +49,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -62,7 +63,7 @@ bool WellFormed(const WebRtcGuestString& string) {
         return false;
     if (string.capacity == WebRtcGuestStringInlineCapacity)
         return true;
-    if (!string.pointer)
+    if (!string.pointer || string.capacity == std::numeric_limits<std::uint64_t>::max())
         return false;
     void* allocation = nullptr;
     return string.capacity + 1 < GuestStringStorage::LargeAllocation ||

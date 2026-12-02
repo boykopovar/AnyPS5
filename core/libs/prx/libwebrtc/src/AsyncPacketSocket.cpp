@@ -71,6 +71,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -130,7 +131,7 @@ AnyInvocableManager PacketCallbackManager(WebRtcAsyncPacketSocket* socket) {
 WebRtcCallbackListReceivers CloseCallbacks(WebRtcAsyncPacketSocket* socket) {
     const auto receivers = Read<WebRtcCallbackListReceivers>(Field<WebRtcCallbackListReceivers>(socket, offsetof(WebRtcAsyncPacketSocket, onClose)),
                                                              "rtc::AsyncPacketSocket::~AsyncPacketSocket requires readable close callbacks");
-    if (receivers.sendInProgress)
+    if (receivers.sendInProgress != 0)
         throw std::runtime_error("webrtc::callback_list_impl::CallbackListReceivers::~CallbackListReceivers: RTC_CHECK(!send_in_progress_) failed");
     const auto begin = reinterpret_cast<std::uintptr_t>(receivers.begin);
     const auto end = reinterpret_cast<std::uintptr_t>(receivers.end);
@@ -172,7 +173,7 @@ bool WellFormed(const WebRtcGuestString& hostname) {
         return false;
     if (hostname.capacity == WebRtcGuestStringInlineCapacity)
         return true;
-    if (!hostname.pointer)
+    if (!hostname.pointer || hostname.capacity == std::numeric_limits<std::uint64_t>::max())
         return false;
     void* allocation = nullptr;
     return hostname.capacity + 1 < GuestStringStorage::LargeAllocation ||
