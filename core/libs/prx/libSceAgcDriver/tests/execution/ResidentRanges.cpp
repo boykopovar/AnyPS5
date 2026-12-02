@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -152,6 +153,10 @@ int main() {
                 std::puts("skipped, host imports are unavailable: resident ranges not tested");
                 return VulkanTestSkipped;
             }
+        }
+        if (AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::NoResidentRanges)) {
+            std::puts("skipped, resident ranges are disabled: resident ranges not tested");
+            return VulkanTestSkipped;
         }
 
         Register(CopySelfCode.data(), sizeof(CopySelfCode));
