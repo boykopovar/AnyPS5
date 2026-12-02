@@ -852,8 +852,14 @@ void rosettaSubstitutions() {
     require(xsaveoptRip && xsaveoptRip->ReplacementBytes == Bytes{0x0F, 0xAE, 0x25, 0x00, 0x01, 0x00, 0x00}, "RIP-relative XSAVEOPT was not rewritten to XSAVE with the same displacement");
     const auto xsaveoptFs = match(rosetta, {0x64, 0x0F, 0xAE, 0x34, 0x25, 0x40, 0x00, 0x00, 0x00});
     require(xsaveoptFs && xsaveoptFs->ReplacementBytes == Bytes{0x64, 0x0F, 0xAE, 0x24, 0x25, 0x40, 0x00, 0x00, 0x00}, "FS-relative XSAVEOPT was not rewritten to XSAVE");
-    for (const auto& other : {Bytes{0x0F, 0xAE, 0x27}, Bytes{0x0F, 0xAE, 0x2F}, Bytes{0x0F, 0xAE, 0xF0}, Bytes{0xF3, 0x0F, 0xAE, 0xF0}, Bytes{0xF2, 0x0F, 0xAE, 0xF1}, Bytes{0xF3, 0x0F, 0xAE, 0x37}})
-        require(!match(rosetta, other).has_value(), "XSAVE, XRSTOR, MFENCE, UMONITOR, UMWAIT or a prefixed 0F AE /6 was taken for XSAVEOPT");
+    for (const auto& other : {Bytes{0x0F, 0xAE, 0x27}, Bytes{0x0F, 0xAE, 0xF0}, Bytes{0xF3, 0x0F, 0xAE, 0xF0}, Bytes{0xF2, 0x0F, 0xAE, 0xF1}, Bytes{0xF3, 0x0F, 0xAE, 0x37}, Bytes{0x0F, 0xAE, 0xE8}})
+        require(!match(rosetta, other).has_value(), "XSAVE, MFENCE, UMONITOR, UMWAIT, LFENCE or a prefixed 0F AE /6 was taken for XSAVEOPT");
+    const auto xsavec = match(rosetta, {0x48, 0x0F, 0xC7, 0x64, 0x24, 0x40});
+    require(xsavec && xsavec->Lowering == Amd64OnlyLowering::Trampoline && !xsavec->Optional && xsavec->InstructionName == "XSAVEC", "XSAVEC64 was not lowered through a required stub");
+    const auto xrstor = match(rosetta, {0x0F, 0xAE, 0x2F});
+    require(xrstor && xrstor->Lowering == Amd64OnlyLowering::Trampoline && xrstor->Optional && xrstor->InstructionName == "XRSTOR", "XRSTOR was not lowered through an optional stub");
+    for (const auto& bytes : {Bytes{0x0F, 0xC7, 0x27}, Bytes{0x0F, 0xAE, 0x2F}})
+        require(!match(intel, bytes).has_value(), "XSAVEC or XRSTOR was converted for an Intel host");
     const auto clflush = match(rosetta, {0x0F, 0xAE, 0x3F});
     require(clflush && clflush->InstructionName == std::string("CLFLUSH"), "CLFLUSH was taken for XSAVEOPT");
     const auto rdpid = match(rosetta, {0xF3, 0x41, 0x0F, 0xC7, 0xFB});
@@ -1423,8 +1429,18 @@ void converterAvxShortSites() {
     require(returned.Trampolines.size() == 1 && returned.Reports.size() == 1 && returned.Reports[0].InstructionName == "MOVBE" && returned.Trampolines[0].Length == 5, "A 4-byte MOVBE before a return was not lowered with the return");
     const auto rosetta = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta);
     require(convert(rosetta, count).Reports.empty() && convert(rosetta, movbe).Reports.empty(), "The Rosetta target lowered TZCNT or MOVBE");
-    const Bytes rosettaOnly = {0xC5, 0xFC, 0x11, 0x07, 0x0F, 0xC7, 0xF8, 0x0F, 0xAE, 0x37, 0xC3};
-    require(convert(avx, rosettaOnly).Reports.empty(), "The AVX target applied a Rosetta workaround to a 256-bit store, RDSEED or XSAVEOPT");
+    const Bytes rosettaOnly = {0xC5, 0xFC, 0x11, 0x07, 0x0F, 0xC7, 0xF8, 0x0F, 0xAE, 0x37, 0x48, 0x0F, 0xC7, 0x64, 0x24, 0x40, 0x48, 0x0F, 0xAE, 0x6C, 0x24, 0x40, 0xC3};
+    require(convert(avx, rosettaOnly).Reports.empty(), "The AVX target applied a Rosetta workaround to a 256-bit store, RDSEED, XSAVEOPT, XSAVEC or XRSTOR");
+    const auto saved = convert(rosetta, {0x48, 0x0F, 0xC7, 0x64, 0x24, 0x40, 0xC3});
+    require(saved.Trampolines.size() == 1 && saved.Reports.size() == 1 && saved.Reports[0].InstructionName == "XSAVEC" && saved.Trampolines[0].Length == 6, "The Rosetta target did not move a 6-byte XSAVEC64 to a stub");
+    const auto moved = convert(rosetta, {0x0F, 0xAE, 0x2F, 0x48, 0x89, 0xC1, 0xC3});
+    require(moved.Trampolines.size() == 1 && moved.KeptCount == 0 && moved.Reports.size() == 1 && moved.Reports[0].InstructionName == "XRSTOR" && moved.Trampolines[0].Length == 6, "A 3-byte XRSTOR did not take the following MOV into its stub");
+    const Bytes restoreThenReturn = {0x0F, 0xAE, 0x2F, 0xC3};
+    Bytes keptFile(0x300 + restoreThenReturn.size(), 0xCC);
+    std::copy(restoreThenReturn.begin(), restoreThenReturn.end(), keptFile.begin() + 0x200);
+    const auto kept = convert(rosetta, restoreThenReturn);
+    require(kept.Trampolines.empty() && kept.KeptCount == 1 && kept.Reports.size() == 1 && kept.Reports[0].Lowering == Codegen::Amd64OnlyLowering::Kept && kept.Bytes == keptFile,
+            "A 3-byte XRSTOR before a return was not kept in place");
     const Bytes rdpid = {0xF3, 0x0F, 0xC7, 0xF9, 0x48, 0x83, 0xC1, 0x01, 0xC3};
     const auto processor = convert(avx, rdpid);
     require(processor.Reports.size() == 1 && processor.Reports[0].InstructionName == "RDPID", "The AVX target did not lower RDPID");

@@ -1,0 +1,5 @@
+# relinker
+
+## change XSAVEC raises an illegal instruction under Rosetta and is not converted
+
+- `--to-rosetta` lowers XSAVEC only while its RFBM stays within x87, SSE and AVX, where the compacted and standard layouts coincide; beyond them the original instruction runs and faults. Rosetta's XRSTOR runs the standard form for any XCOMP_BV and raises no #GP for a malformed header, an illegal MXCSR or a misaligned area (M4 Pro, macOS 26.7.3). The [XRSTOR stub](../../../core/relinker/codegen/src/x86/XsaveLowering.cpp) applies the compacted-form MXCSR rule ([SDM vol. 1](https://cdrdv2-public.intel.com/812382/253665-sdm-vol-1.pdf) 13.8.2) but adds no #GP check. An XRSTOR shorter than 5 bytes with no movable instruction after it is [kept](../../../core/relinker/codegen/src/x86/Amd64OnlyInstructionMatcher.cpp) and takes MXCSR from a compacted area by the standard rule. The XSAVEC stub saves every requested component, as without the init optimization. XSAVEOPT becomes XSAVE in place. Fault delivery inside the stubs is unverified.
