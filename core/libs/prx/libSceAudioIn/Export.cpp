@@ -220,6 +220,7 @@ int checkMicLevel(int type, int level) {
 }
 
 int checkMuteType(int type) {
+    if (type < 0) return 0;
     const std::uint32_t index = static_cast<std::uint32_t>(type) & 0x7fffffffu;
     if (index - 1 > 6 || !(0x6fu >> (index - 1) & 1u)) return AUDIO_IN_ERROR_INVALID_DEVICE;
     return 0;
