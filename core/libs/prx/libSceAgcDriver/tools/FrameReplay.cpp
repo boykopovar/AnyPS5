@@ -91,6 +91,7 @@ struct Options {
     std::size_t submits = 0;
     bool traceSerials = false;
     bool coldPipelines = false;
+    bool journalOnly = false;
 };
 
 class Frames {
@@ -1271,6 +1272,7 @@ struct Replay {
 int usage() {
     std::fprintf(stderr, "usage: agc_frame_replay <capture directory> [--no-pace] [--pace-timeout-ms <n>] [--no-release] [--release-after-ms <n>] [--strict]\n"
                          "                        [--repeat <n>] [--cold-pipelines] [--dump <address>:<bytes>:<file>]...\n"
+                         "       agc_frame_replay --pipeline-journal-only\n"
                          "  replays the driver calls and guest memory that APS5_FRAME_CAPTURE=<directory> recorded, through this\n"
                          "  build's AGC driver with no title running, and prints one JSON line with the frame times\n"
                          "  --no-pace           issues calls without waiting for the in-flight depth the title had\n"
@@ -1285,6 +1287,8 @@ int usage() {
                          "  --repeat <n>        replays the frames n times in this process, restoring the snapshot before each pass;\n"
                          "                      with n > 1 the frame times come from passes 2 to n, after the first warmed the caches\n"
                          "  --cold-pipelines    starts with an empty Vulkan pipeline cache instead of the title's pipeline cache file\n"
+                         "  --pipeline-journal-only  builds the recorded graphics and compute pipelines into the Vulkan cache\n"
+                         "                           without a frame capture or a running title\n"
                          "  --shaders           replays nothing and maps no guest memory; lists each shader registration with its code\n"
                          "                      address, size and code hash as the snapshot and the captured writes before it hold them,\n"
                          "                      and how many registrations share that code\n"
@@ -1806,7 +1810,8 @@ int main(int argc, char** argv) {
     if (const char* fault = std::getenv("APS5_REPLAY_RESET_FAULT_FOR_TEST"); fault != nullptr) options.resetFault = std::string_view(fault) == "owners" ? ResetFault::KeepOwners : std::string_view(fault) == "bytes" ? ResetFault::WrongByte : std::string_view(fault) == "omit" ? ResetFault::OmitOwners : std::string_view(fault) == "remap" ? ResetFault::Remap : ResetFault::None;
     for (int index = 1; index < count; ++index) {
         const std::string_view argument = arguments[index];
-        if (argument == "--no-pace") options.pace = false;
+        if (argument == "--pipeline-journal-only" && count == 2) options.journalOnly = true;
+        else if (argument == "--no-pace") options.pace = false;
         else if (argument == "--no-release") options.release = false;
         else if (argument == "--no-synthesize") options.synthesize = false;
         else if (argument == "--pace-timeout-ms" && index + 1 < count) options.paceTimeout = std::chrono::milliseconds(std::strtoll(arguments[++index].c_str(), nullptr, 10));
@@ -1830,12 +1835,17 @@ int main(int argc, char** argv) {
         else if (!argument.starts_with("-") && options.directory.empty()) options.directory = paths[index];
         else return usage();
     }
-    if (options.directory.empty()) return usage();
+    if (!options.journalOnly && options.directory.empty()) return usage();
     configureEnvironment(options);
     int code = 2;
     const bool listing = options.shaders || options.submits != 0;
     try {
-        code = options.shaders ? listShaders(options) : options.submits != 0 ? listSubmits(options) : run(options);
+        if (options.journalOnly) {
+            AgcDriverWaitForPipelineJournal_nid_postfix();
+            code = 0;
+        } else {
+            code = options.shaders ? listShaders(options) : options.submits != 0 ? listSubmits(options) : run(options);
+        }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "agc_frame_replay: %s\n", error.what());
     }
