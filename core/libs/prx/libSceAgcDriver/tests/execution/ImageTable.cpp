@@ -2502,7 +2502,7 @@ void RunPointerArmTests(AgcDriver::VulkanDevice& device, bool copies) {
 
 enum class PointerMask { LaneAnd, High, HighSecond, HighSecondLane, LaneNot };
 
-void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape) {
+void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape, bool heap = false) {
     Fill();
     alignas(256) std::array<std::array<std::uint32_t, 64>, 2> records{};
     alignas(256) std::array<std::uint32_t, 16> second{};
@@ -2561,7 +2561,16 @@ void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape) {
     const auto untouched = [](const Outcome& outcome) { return std::all_of(outcome.words.begin(), outcome.words.end(), [](auto word) { return word == 0xdeadbeefu; }); };
     const auto taken = run();
     Require(!Faulted(taken), name + ": the record's pointer faulted:\n" + taken.log);
+    if (heap) Require(taken.bindlessHeap, name + ": the program does not read the bindless heap");
     for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(taken, group, Lanes, sampled(group), name + ": the T# read through the record's pointer in a waterfall loop");
+    if (heap) {
+        Keys[3] = 2u;
+        const auto again = run();
+        Keys[3] = 0u;
+        Require(!Faulted(again) && again.words == taken.words, name + ": a second read of the same record's high word changed the heap result:\n" + again.log);
+        std::puts((name + ": a T# through a record pointer whose high word the shader builds from other reads is read through the bindless heap at the shader's pointer").c_str());
+        return;
+    }
     const bool recordsBelow4GiB = (reinterpret_cast<std::uintptr_t>(records.data()) >> 32u) == 0u;
     const auto outside = [&](std::uint32_t selector, std::uint32_t arm, std::uint32_t variant, const std::string& what) {
         Keys[selector] = arm;
@@ -3706,6 +3715,11 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::strcmp(argv[1], "--pointer-phi-high-second-lane") == 0) {
             RunPointerMaskTests(*device, PointerMask::HighSecondLane);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--pointer-phi-high-heap") == 0) {
+            RunPointerMaskTests(*device, PointerMask::High, true);
+            RunPointerMaskTests(*device, PointerMask::HighSecondLane, true);
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--pointer-phi-lane-not") == 0) {

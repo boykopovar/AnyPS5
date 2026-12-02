@@ -3015,6 +3015,7 @@ struct BindlessColumn {
     const TableColumn* column = nullptr;
     const IrValue* offset = nullptr;
     std::vector<const IrValue*> heap;
+    std::array<const IrValue*, 2> pointer{};
 };
 
 BindlessColumn BindlessColumnOf(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t source, std::size_t argument, std::uint32_t width) {
@@ -3027,8 +3028,12 @@ BindlessColumn BindlessColumnOf(SpirvValueEmitContext& ctx, const IrValue& inst,
     const auto words = kept.find(handle);
     const auto heapWords = column.dynamic ? (column.address ? 2u : 4u) : sources[column.heapSource].dwordCount;
     if (handle->ArgumentCount() != width || words == kept.end() || words->second.size() != heapWords) ctx.Fail(inst, "has a bindless table handle without its local heap dwords");
-    BindlessColumn found{&column, handle->Argument(0), {}};
+    BindlessColumn found{&column, handle->Argument(0), {}, {}};
     for (const auto* reference : words->second) found.heap.push_back(reference->Argument(0));
+    if (column.pointerKeyed && column.indirect && !sources[column.heapSource].tableColumn.has_value()) {
+        if (handle->ArgumentCount() < 3u) ctx.Fail(inst, "has a pointer-keyed bindless table handle without its pointer");
+        found.pointer = {handle->Argument(1), handle->Argument(2)};
+    }
     return found;
 }
 
@@ -3145,7 +3150,13 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
             return value;
         });
     };
-    auto pair = readPointer(Binary(state, spv::OpIAdd, u64, base, aligned));
+    std::uint32_t pair = 0;
+    if (column.pointer[0] != nullptr) {
+        pair = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, uvec2, pair, ctx.Def(column.pointer[0]), ctx.Def(column.pointer[1]));
+    } else {
+        pair = readPointer(Binary(state, spv::OpIAdd, u64, base, aligned));
+    }
     const auto part = [&](std::uint32_t index) {
         const auto value = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeExtract, u32, value, pair, index);
@@ -3184,6 +3195,9 @@ BindlessInputs BindlessInputsOf(SpirvValueEmitContext& ctx, const IrValue& inst,
         inputs.scalars.push_back(source);
         inputs.values.push_back(found.offset);
         inputs.values.insert(inputs.values.end(), found.heap.begin(), found.heap.end());
+        for (const auto* word : found.pointer) {
+            if (word != nullptr) inputs.values.push_back(word);
+        }
     };
     inputs.scalars.push_back(memory.resource);
     column(info.images.at(memory.resource).source, 0u, 8u);
