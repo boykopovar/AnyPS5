@@ -284,8 +284,8 @@ void CheckLocaleGetters() {
 }
 
 void CheckIcuResourceBundle() {
+    CheckCppBundleReset();
     UresClose::Run();
     UresHasNext::Run();
     CheckLocaleGetters();
-    CheckCppBundleReset();
 }
