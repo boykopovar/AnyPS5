@@ -2632,7 +2632,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
                 tableUses.insert(use);
             }
         }
-        tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
+        if (!image.sampledOnly) tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
     }
     std::map<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, std::set<Bindless::TableUse>> runs;
     for (const auto& [table, tableUses] : uses) {
