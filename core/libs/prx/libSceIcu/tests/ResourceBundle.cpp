@@ -224,8 +224,11 @@ void CheckCppBundleUInt() {
         status = U_INVALID_CHAR_FOUND;
         Require(getUInt(&object, &status) == UINT32_MAX && status == U_INVALID_CHAR_FOUND);
         Require(getUInt(&object, nullptr) == NativeCppBundleUInt(nullptr, nullptr));
-        status = 0;
-        RequireThrows([&] { getUInt(&object, &status); });
+        for (const auto incoming : {U_ZERO_ERROR, U_USING_DEFAULT_WARNING}) {
+            status = incoming;
+            RequireThrows([&] { getUInt(&object, &status); });
+            Require(status == incoming);
+        }
     }
     object.resource = guestResource;
     static const std::int32_t readOnlyStatus = 0;

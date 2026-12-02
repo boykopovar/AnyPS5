@@ -115,12 +115,17 @@ std::uint32_t APS5_VABI _ZNK6icu_6814ResourceBundle7getUIntER10UErrorCode_nid_po
     const UResourceBundle* resource = nullptr;
     CopyIn(&resource, reinterpret_cast<const void*>(address + cppUIntResourceOffset),
            sizeof(resource), savedErrno, __func__);
-    if (reinterpret_cast<std::uintptr_t>(resource) > UINTPTR_MAX - Icu68ResourceOffset && status) {
-        std::int32_t incoming = 0;
-        CopyIn(&incoming, status, sizeof(incoming), savedErrno, __func__);
-        if (incoming <= 0) NotImplemented_nid_no_patch(__func__);
+    if (!status) return UINT32_MAX;
+    std::int32_t incoming = 0;
+    CopyIn(&incoming, status, sizeof(incoming), savedErrno, __func__);
+    if (incoming > 0) return UINT32_MAX;
+    if (reinterpret_cast<std::uintptr_t>(resource) > UINTPTR_MAX - Icu68ResourceOffset) {
+        NotImplemented_nid_no_patch(__func__);
     }
-    return ures_getUInt_nid_postfix(resource, status);
+    auto outgoing = incoming;
+    const auto result = ures_getUInt_nid_postfix(resource, &outgoing);
+    if (outgoing != incoming) CopyOut(status, &outgoing, sizeof(outgoing), savedErrno, __func__);
+    return result;
 }
 
 }
