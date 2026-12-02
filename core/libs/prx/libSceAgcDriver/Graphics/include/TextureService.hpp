@@ -169,6 +169,8 @@ public:
     BindlessTable& Table() { return table; }
     const BindlessTable& Table() const { return table; }
     std::uint64_t Register(const BindlessTableRegistration& registration);
+    void StopWorker();
+    bool WorkerRunning() const;
     bool Primed(std::uint64_t id) const;
     std::vector<BindlessTableRegistration> Registrations() const;
     bool WaitPrimed(std::uint64_t id, std::uint32_t milliseconds);
