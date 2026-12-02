@@ -10,11 +10,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <set>
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -89,6 +91,8 @@ const void* createdBy = nullptr;
 std::string createdName;
 std::int32_t createdPriority = -1;
 WebRtcTaskQueueBase* nextQueue = nullptr;
+std::function<void()> createAction;
+std::function<void()> deleteAction;
 
 void APS5_VABI Unexpected(void*) {
     Require(false);
@@ -100,11 +104,15 @@ void* APS5_VABI CreateTaskQueue(WebRtcTaskQueueBase** result, const void* factor
     createdName.assign(name, size);
     createdPriority = priority;
     *result = nextQueue;
+    if (createAction)
+        std::exchange(createAction, nullptr)();
     return result;
 }
 
 void APS5_VABI DeleteQueue(WebRtcTaskQueueBase* queue) {
     ++reinterpret_cast<FakeQueue*>(queue)->deletes;
+    if (deleteAction)
+        std::exchange(deleteAction, nullptr)();
 }
 
 const std::array<const void*, 3> FactoryVtable{
@@ -255,6 +263,26 @@ void TestDeletingDestructorReleasesBuffers() {
     Require(live.empty());
 }
 
+void TestDestructorRereadsBuffersAfterDelete() {
+    auto* buffer = static_cast<WebRtcAudioDeviceBuffer*>(_Znwm_nid_postfix(sizeof(WebRtcAudioDeviceBuffer)));
+    queue.deletes = 0;
+    nextQueue = reinterpret_cast<WebRtcTaskQueueBase*>(&queue);
+    Construct(buffer, &factory, false);
+    buffer->playBuffer.data = static_cast<std::int16_t*>(_Znam_nid_postfix(960 * sizeof(std::int16_t)));
+    buffer->playBuffer.size = 960;
+    buffer->playBuffer.capacity = 960;
+    deleteAction = [buffer] {
+        _ZdaPv_nid_postfix(buffer->playBuffer.data);
+        buffer->playBuffer.data = static_cast<std::int16_t*>(_Znam_nid_postfix(480 * sizeof(std::int16_t)));
+        buffer->playBuffer.size = 480;
+        buffer->playBuffer.capacity = 480;
+    };
+    const auto* vtable = static_cast<const void* const*>(buffer->vtable);
+    reinterpret_cast<void(APS5_VABI*)(WebRtcAudioDeviceBuffer*)>(const_cast<void*>(vtable[1]))(buffer);
+    Require(queue.deletes == 1 && !deleteAction);
+    Require(live.empty());
+}
+
 void TestUnimplementedVirtuals() {
     Storage storage;
     Fill(storage);
@@ -317,6 +345,66 @@ private:
     std::size_t _size = 0;
 };
 
+class TwoPages {
+public:
+    TwoPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        _size = info.dwPageSize != 0 ? info.dwPageSize : 4096u;
+        _base = static_cast<unsigned char*>(VirtualAlloc(nullptr, 2 * _size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        Require(_base != nullptr);
+#else
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        _size = pageSize > 0 ? static_cast<std::size_t>(pageSize) : 4096u;
+        void* mapped = mmap(nullptr, 2 * _size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        _base = static_cast<unsigned char*>(mapped);
+#endif
+    }
+
+    ~TwoPages() {
+#ifdef _WIN32
+        VirtualFree(_base, 0, MEM_RELEASE);
+#else
+        munmap(_base, 2 * _size);
+#endif
+    }
+
+    TwoPages(const TwoPages&) = delete;
+    TwoPages& operator=(const TwoPages&) = delete;
+
+    unsigned char* Boundary() const { return _base + _size; }
+
+    void ProtectSecond(bool readOnly) const {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(Boundary(), _size, readOnly ? PAGE_READONLY : PAGE_READWRITE, &oldProtect) != 0);
+#else
+        Require(mprotect(Boundary(), _size, readOnly ? PROT_READ : PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+
+private:
+    unsigned char* _base = nullptr;
+    std::size_t _size = 0;
+};
+
+void TestFactoryProtectingObjectLeavesItUntouched() {
+    TwoPages pages;
+    unsigned char* const object = pages.Boundary() - 256;
+    std::memset(object, Sentinel, sizeof(WebRtcAudioDeviceBuffer));
+    queue.deletes = 0;
+    nextQueue = reinterpret_cast<WebRtcTaskQueueBase*>(&queue);
+    createAction = [&pages] { pages.ProtectSecond(true); };
+    RequireThrows<std::invalid_argument>([&] { Construct(reinterpret_cast<WebRtcAudioDeviceBuffer*>(object), &factory, false); });
+    Require(!createAction && queue.deletes == 1);
+    for (std::size_t offset = 0; offset < sizeof(WebRtcAudioDeviceBuffer); ++offset)
+        Require(object[offset] == Sentinel);
+    pages.ProtectSecond(false);
+    Require(live.empty());
+}
+
 void TestInvalid() {
     nextQueue = reinterpret_cast<WebRtcTaskQueueBase*>(&queue);
     const int before = creates;
@@ -353,7 +441,9 @@ int main() {
     TestConstructs(true);
     TestNullQueue();
     TestDeletingDestructorReleasesBuffers();
+    TestDestructorRereadsBuffersAfterDelete();
     TestUnimplementedVirtuals();
+    TestFactoryProtectingObjectLeavesItUntouched();
     TestInvalid();
     std::puts("webrtc::AudioDeviceBuffer constructor tests passed");
     return 0;

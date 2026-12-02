@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <set>
 #include <source_location>
 #include <stdexcept>
@@ -432,6 +433,11 @@ void TestInvalid() {
         value.turnLoggingId.size = 0;
     });
     requireRejected([&](WebRtcRtcConfiguration& value) {
+        value.turnLoggingId.pointer = reinterpret_cast<char*>(afterNull) + 64;
+        value.turnLoggingId.capacity = std::numeric_limits<std::size_t>::max();
+        value.turnLoggingId.size = 0;
+    });
+    requireRejected([&](WebRtcRtcConfiguration& value) {
         SetLargeEmptyVector<WebRtcNetworkMaskVector, WebRtcNetworkMask>(value.vpnList, afterUnreadable);
     });
     requireRejected([&](WebRtcRtcConfiguration& value) {
@@ -440,6 +446,16 @@ void TestInvalid() {
     requireRejected([&](WebRtcRtcConfiguration& value) {
         SetLargeEmptyVector<WebRtcIceServerVector, WebRtcIceServer>(value.servers, afterUnreadable);
     });
+
+    WebRtcIceServer& server = valid.servers.begin[0];
+    const WebRtcIceServer validServer = server;
+    requireRejected([&](WebRtcRtcConfiguration&) { server.username.size = server.username.capacity + 1; });
+    server = validServer;
+    requireRejected([&](WebRtcRtcConfiguration&) { server.urls.capacityEnd = server.urls.begin; });
+    server = validServer;
+    char* const firstUrl = server.urls.begin[0].pointer;
+    requireRejected([&](WebRtcRtcConfiguration&) { server.urls.begin[0].pointer = nullptr; });
+    server.urls.begin[0].pointer = firstUrl;
 
     Pages readOnlyCertificate(1);
     FakeIdentity readOnlyIdentity{IdentityVtable.data()};

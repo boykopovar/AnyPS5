@@ -56,6 +56,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -145,10 +146,38 @@ void ReleaseStorage(TElement* begin, TElement* capacityEnd) {
 
 void ValidateString(const WebRtcGuestString& string) {
     if (string.capacity < WebRtcGuestStringInlineCapacity || string.size > string.capacity ||
-        (string.capacity > WebRtcGuestStringInlineCapacity && !string.pointer))
+        (string.capacity > WebRtcGuestStringInlineCapacity && !string.pointer) ||
+        string.capacity == std::numeric_limits<std::uint64_t>::max())
         throw std::invalid_argument(DestructorMessage);
     if (string.capacity > WebRtcGuestStringInlineCapacity)
         ValidateAllocation(string.pointer, string.capacity + 1);
+}
+
+void ValidateStrings(const WebRtcGuestStringVector& strings) {
+    const std::size_t count = ValidateVector(strings);
+    for (std::size_t index = 0; index < count; ++index) {
+        WebRtcGuestString string{};
+        if (!GuestCopyIn_nid_no_patch(&string, strings.begin + index, sizeof(string)))
+            throw std::invalid_argument(DestructorMessage);
+        ValidateString(string);
+    }
+}
+
+std::size_t ValidateServers(const WebRtcIceServerVector& servers) {
+    const std::size_t count = ValidateVector(servers);
+    for (std::size_t index = 0; index < count; ++index) {
+        WebRtcIceServer server{};
+        if (!GuestCopyIn_nid_no_patch(&server, servers.begin + index, sizeof(server)))
+            throw std::invalid_argument(DestructorMessage);
+        ValidateString(server.uri);
+        ValidateStrings(server.urls);
+        ValidateString(server.username);
+        ValidateString(server.password);
+        ValidateString(server.hostname);
+        ValidateStrings(server.tlsAlpnProtocols);
+        ValidateStrings(server.tlsEllipticCurves);
+    }
+    return count;
 }
 
 bool CertificateWritable(WebRtcRtcCertificate* certificate) {
@@ -203,7 +232,7 @@ void APS5_VABI _ZN6webrtc23PeerConnectionInterface16RTCConfigurationD1Ev_nid_pos
         ErrnoGuard guard;
         if (!GuestCopyIn_nid_no_patch(&local, configuration, sizeof(local)))
             throw std::invalid_argument(DestructorMessage);
-        serverCount = ValidateVector(local.servers);
+        serverCount = ValidateServers(local.servers);
         certificates = ReadCertificates(local.certificates);
         ValidateString(local.turnLoggingId);
         ValidateVector(local.vpnList);

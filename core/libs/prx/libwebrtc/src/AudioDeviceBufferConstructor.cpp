@@ -97,11 +97,13 @@ void* Slot(const void* object, std::size_t slot, const char* message) {
     return function;
 }
 
-void RequireWritable(WebRtcAudioDeviceBuffer* buffer, const char* message) {
-    if (!buffer)
-        throw std::invalid_argument(message);
+bool Writable(WebRtcAudioDeviceBuffer* buffer) {
     GuestArena::HostWrite write(buffer, sizeof(*buffer));
-    if (!write.Open() || !GuestWritable_nid_no_patch(buffer, sizeof(*buffer)))
+    return write.Open() && GuestWritable_nid_no_patch(buffer, sizeof(*buffer));
+}
+
+void RequireWritable(WebRtcAudioDeviceBuffer* buffer, const char* message) {
+    if (!buffer || !Writable(buffer))
         throw std::invalid_argument(message);
 }
 
@@ -111,7 +113,7 @@ bool CopyOutConstructed(WebRtcAudioDeviceBuffer* buffer, const WebRtcAudioDevice
     const auto* source = reinterpret_cast<const unsigned char*>(&staged);
     auto* destination = reinterpret_cast<unsigned char*>(buffer);
     ErrnoGuard guard;
-    return GuestCopyOut_nid_no_patch(destination, source, gapBegin) &&
+    return Writable(buffer) && GuestCopyOut_nid_no_patch(destination, source, gapBegin) &&
            GuestCopyOut_nid_no_patch(destination + gapEnd, source + gapEnd, sizeof(staged) - gapEnd);
 }
 
@@ -131,6 +133,8 @@ void APS5_VABI DestroyAudioDeviceBuffer_nid_no_patch(WebRtcAudioDeviceBuffer* bu
     {
         ErrnoGuard guard;
         if (!GuestCopyOut_nid_no_patch(reinterpret_cast<unsigned char*>(buffer) + offsetof(WebRtcAudioDeviceBuffer, taskQueue), &released, sizeof(released)))
+            throw std::invalid_argument(DestructorMessage);
+        if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local)))
             throw std::invalid_argument(DestructorMessage);
     }
     if (local.recBuffer.data)
@@ -196,7 +200,13 @@ void APS5_VABI _ZN6webrtc17AudioDeviceBufferC1EPNS_16TaskQueueFactoryEb_nid_post
     staged.vtable = Vtable + 2;
     PthreadMutexattr attribute = nullptr;
     Check(pthread_mutexattr_init_nid_postfix(&attribute), "pthread_mutexattr_init");
-    const int initialized = pthread_mutex_init_nid_postfix(&staged.lock, &attribute);
+    int initialized = 0;
+    try {
+        initialized = pthread_mutex_init_nid_postfix(&staged.lock, &attribute);
+    } catch (...) {
+        pthread_mutexattr_destroy_nid_postfix(&attribute);
+        throw;
+    }
     const int destroyed = pthread_mutexattr_destroy_nid_postfix(&attribute);
     Check(initialized, "pthread_mutex_init");
     if (destroyed != 0) {
