@@ -1,0 +1,5 @@
+# libSceFreeTypeOt
+
+## add Functional
+
+- [FT_Set_Debug_Hook](../../../core/libs/prx/libSceFreeTypeOt/Export.cpp) (libSceFreeTypeOt) - the provider's prototype is assumed to be FreeType's public one, unverified on a console. This provider reported FreeType 2.4.11 from `FT_Library_Version` on a device (firmware 13.00). A null library, a null hook or an index of 4 or more is ignored without reading the library, as in [FreeType 2.4.11 ftobjs.c](https://github.com/freetype/freetype/blob/c6a66b49e64e9a21c013f23c867d238cf1aa98cb/src/base/ftobjs.c#L4726-L4734) with its four [`debug_hooks`](https://github.com/freetype/freetype/blob/c6a66b49e64e9a21c013f23c867d238cf1aa98cb/include/freetype/internal/ftobjs.h#L877) slots; 2.4.12 has the same code. Installing a hook throws: a TrueType hook replaces the bytecode interpreter and receives the provider's 2.4.11 `TT_ExecContext`, which the bundled FreeType 2.15.0 context does not match, and the guest has no exported `TT_RunIns` to run instructions with.

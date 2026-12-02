@@ -220,7 +220,8 @@ int APS5_VABI FT_Render_Glyph_Internal_nid_postfix(FreeType::GuestLibrary* libra
     return FT_Render_Glyph_nid_postfix(slot, renderMode);
 }
 
-int APS5_VABI FT_Set_Debug_Hook_nid_postfix() {
+void APS5_VABI FT_Set_Debug_Hook_nid_postfix(FreeType::GuestLibrary* library, std::uint32_t hookIndex, void* debugHook) {
+    if (!library || !debugHook || hookIndex >= 4) return;
     NotImplemented_nid_no_patch(__func__);
 }
 
