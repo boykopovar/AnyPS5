@@ -1,0 +1,9 @@
+# libSceLibreSsl
+
+## change [PEM_read_bio_X509]
+
+- [PEM_read_bio_X509](../../../core/libs/prx/libSceLibreSsl/src/PemReadBioX509.cpp) is not measured on a PS5. It reads the first matching record following 2.5.4 [`pem_lib.c`](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/pem/pem_lib.c) (`PEM_read_bio`, `check_pem`, `PEM_bytes_read_bio`, `PEM_get_EVP_CIPHER_INFO`, `PEM_do_header`, `PEM_def_callback`), [`evp_key.c`](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/evp/evp_key.c) and [`encode.c`](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/evp/encode.c#L217-L423), then throws at `d2i_X509`. Traditional encrypted PEM handles AES-128/192/256-CBC, DES-EDE3-CBC and DES-CBC; other LibreSSL 2.5.4 DEK-Info ciphers throw. Null callback with null userdata queues `PEM_R_BAD_PASSWORD_READ` without a TTY prompt. `Expecting: %s` error data is not kept.
+
+## add Functional
+
+- [PEM_read_bio_PrivateKey and PEM_read_RSAPrivateKey (traditional encrypted PEM)](../../../core/libs/prx/libSceLibreSsl/src/PemPrivateKey.cpp) - not measured on a PS5; PKCS#8 behavior is tracked separately. Traditional `Proc-Type: 4,ENCRYPTED` / `DEK-Info` RSA keys work for AES-128/192/256-CBC, DES-EDE3-CBC and DES-CBC (and aliases `AES128`/`AES192`/`AES256`/`DES3`/`DES`) via MD5 1-iteration `EVP_BytesToKey` with the first 8 IV bytes as salt and PKCS#5 padding check, queueing LibreSSL 2.5.4 errors for bad IV hex, unknown ciphers, bad password reads, truncated ciphertext and bad decrypts. Other LibreSSL 2.5.4 DEK-Info ciphers and non-RSA traditional keys throw; null callback with null userdata returns `PEM_R_BAD_PASSWORD_READ` without a TTY prompt, and unreadable `userdata` pointers throw via `GuestCopyIn_nid_no_patch`.

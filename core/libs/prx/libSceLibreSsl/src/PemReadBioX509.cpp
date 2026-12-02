@@ -1,5 +1,6 @@
 /* Derived from LibreSSL 2.5.4 (openbsd 2e2c612066aa993717528a0249c15c51128d61cb) src/lib/libcrypto/pem/pem_lib.c
- * (pem_lib.c,v 1.44) and src/lib/libcrypto/evp/encode.c (encode.c,v 1.24) */
+ * (pem_lib.c,v 1.44), src/lib/libcrypto/evp/encode.c (encode.c,v 1.24) and src/lib/libcrypto/evp/evp_key.c
+ * (evp_key.c,v 1.24) */
 /* Copyright (C) 1995-1998 Eric Young (eay@cryptsoft.com)
  * All rights reserved.
  *
@@ -60,13 +61,17 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
+#include <mbedtls/md.h>
 #include "prx/libSceLibreSsl/include/Bio.hpp"
 #include "PemReadBio.hpp"
 
@@ -74,20 +79,31 @@ namespace LibreSsl {
 
 namespace {
 
+constexpr int EvpLibrary = 6;
 constexpr int BufferLibrary = 7;
 constexpr int BioLibrary = 32;
 constexpr int PemLibrary = 9;
 constexpr int ErrorFunctionUnknown = 0xfff;
 constexpr int ErrorMallocFailure = 65;
+constexpr int EvpBadDecrypt = 100;
+constexpr int EvpWrongFinalBlockLength = 109;
 constexpr int BioUninitialized = 120;
 constexpr int BioUnsupportedMethod = 121;
 constexpr int PemBadBase64Decode = 100;
+constexpr int PemBadDecrypt = 101;
 constexpr int PemBadEndLine = 102;
+constexpr int PemBadIvChars = 103;
+constexpr int PemBadPasswordRead = 104;
 constexpr int PemNotDekInfo = 105;
 constexpr int PemNotEncrypted = 106;
 constexpr int PemNotProcType = 107;
 constexpr int PemNoStartLine = 108;
 constexpr int PemShortHeader = 112;
+constexpr int PemUnsupportedEncryption = 114;
+constexpr std::size_t MaxIvLength = 16;
+constexpr std::size_t MaxKeyLength = 32;
+constexpr std::size_t Pkcs5SaltLength = 8;
+constexpr int PemBufSize = 1024;
 constexpr int BioCallbackGets = 0x05;
 constexpr int BioCallbackReturn = 0x80;
 constexpr int KeyRsa = 6;
@@ -433,7 +449,82 @@ bool CheckPem(const char* found, const char* wanted) {
     return false;
 }
 
-bool ReadCipherInfo(const char* header, const char* function) {
+struct CipherInfo {
+    bool encrypted = false;
+    CipherSpec spec{};
+    unsigned char iv[MaxIvLength]{};
+};
+
+struct MdContextGuard {
+    mbedtls_md_context_t context;
+    ~MdContextGuard() { mbedtls_md_free(&context); }
+};
+
+bool LookupDekCipher(std::string_view name, CipherSpec& spec, const char* function) {
+    constexpr std::pair<std::string_view, CipherSpec> supported[] {
+        {"AES-128-CBC", {CipherKind::Aes, 16, 16, 16}},
+        {"AES128", {CipherKind::Aes, 16, 16, 16}},
+        {"AES-192-CBC", {CipherKind::Aes, 24, 16, 16}},
+        {"AES192", {CipherKind::Aes, 24, 16, 16}},
+        {"AES-256-CBC", {CipherKind::Aes, 32, 16, 16}},
+        {"AES256", {CipherKind::Aes, 32, 16, 16}},
+        {"DES-EDE3-CBC", {CipherKind::Des3, 24, 8, 8}},
+        {"DES3", {CipherKind::Des3, 24, 8, 8}},
+        {"DES-CBC", {CipherKind::Des, 8, 8, 8}},
+        {"DES", {CipherKind::Des, 8, 8, 8}},
+    };
+    for (const auto& [cipherName, entry] : supported) {
+        if (name == cipherName) {
+            spec = entry;
+            return true;
+        }
+    }
+    constexpr std::string_view unsupportedKnown[] {
+        "AES-128-CBC-HMAC-SHA1", "AES-128-CFB", "AES-128-CFB1", "AES-128-CFB8", "AES-128-CTR",
+        "AES-128-ECB", "AES-128-OFB", "AES-128-XTS", "AES-192-CFB", "AES-192-CFB1", "AES-192-CFB8",
+        "AES-192-CTR", "AES-192-ECB", "AES-192-OFB", "AES-256-CBC-HMAC-SHA1", "AES-256-CFB",
+        "AES-256-CFB1", "AES-256-CFB8", "AES-256-CTR", "AES-256-ECB", "AES-256-OFB", "AES-256-XTS",
+        "BF", "BF-CBC", "BF-CFB", "BF-ECB", "BF-OFB", "CAMELLIA-128-CBC", "CAMELLIA-128-CFB",
+        "CAMELLIA-128-CFB1", "CAMELLIA-128-CFB8", "CAMELLIA-128-ECB", "CAMELLIA-128-OFB",
+        "CAMELLIA-192-CBC", "CAMELLIA-192-CFB", "CAMELLIA-192-CFB1", "CAMELLIA-192-CFB8",
+        "CAMELLIA-192-ECB", "CAMELLIA-192-OFB", "CAMELLIA-256-CBC", "CAMELLIA-256-CFB",
+        "CAMELLIA-256-CFB1", "CAMELLIA-256-CFB8", "CAMELLIA-256-ECB", "CAMELLIA-256-OFB",
+        "CAMELLIA128", "CAMELLIA192", "CAMELLIA256", "CAST", "CAST5-CBC", "CAST5-CFB",
+        "CAST5-ECB", "CAST5-OFB", "DES-CFB", "DES-CFB1", "DES-CFB8", "DES-ECB", "DES-EDE",
+        "DES-EDE-CBC", "DES-EDE-CFB", "DES-EDE-OFB", "DES-EDE3", "DES-EDE3-CFB", "DES-EDE3-CFB1",
+        "DES-EDE3-CFB8", "DES-EDE3-OFB", "DES-OFB", "DESX", "DESX-CBC", "IDEA", "IDEA-CBC",
+        "IDEA-CFB", "IDEA-ECB", "IDEA-OFB", "RC2", "RC2-40-CBC", "RC2-64-CBC", "RC2-CBC",
+        "RC2-CFB", "RC2-ECB", "RC2-OFB", "RC4", "RC4-40", "RC4-HMAC-MD5",
+    };
+    for (const auto known : unsupportedKnown) {
+        if (name == known)
+            NotImplemented_nid_no_patch((std::string(function) + ": DEK-Info cipher " + std::string(name)).c_str());
+    }
+    PutPemError(PemUnsupportedEncryption);
+    return false;
+}
+
+bool LoadIv(const char*& from, unsigned char* to, std::size_t ivLength) {
+    std::memset(to, 0, ivLength);
+    const std::size_t digits = ivLength * 2;
+    for (std::size_t index = 0; index < digits; ++index) {
+        const char ch = *from;
+        int value = 0;
+        if (ch >= '0' && ch <= '9') value = ch - '0';
+        else if (ch >= 'A' && ch <= 'F') value = ch - 'A' + 10;
+        else if (ch >= 'a' && ch <= 'f') value = ch - 'a' + 10;
+        else {
+            PutPemError(PemBadIvChars);
+            return false;
+        }
+        ++from;
+        to[index / 2] |= static_cast<unsigned char>(value << ((index & 1) == 0 ? 4 : 0));
+    }
+    return true;
+}
+
+bool ReadCipherInfo(const char* header, CipherInfo& cipher, const char* function) {
+    cipher = {};
     if (header == nullptr || *header == '\0' || *header == '\n') return true;
     if (std::strncmp(header, "Proc-Type: ", 11) != 0) {
         PutPemError(PemNotProcType);
@@ -456,7 +547,78 @@ bool ReadCipherInfo(const char* header, const char* function) {
         PutPemError(PemNotDekInfo);
         return false;
     }
-    NotImplemented_nid_no_patch((std::string(function) + ": DEK-Info cipher lookup and decryption of an encrypted PEM record").c_str());
+    header += 10;
+    const char* const nameStart = header;
+    while ((*header >= 'A' && *header <= 'Z') || *header == '-' || (*header >= '0' && *header <= '9')) ++header;
+    const std::string_view cipherName(nameStart, static_cast<std::size_t>(header - nameStart));
+    if (*header != '\0') ++header;
+    if (!LookupDekCipher(cipherName, cipher.spec, function)) return false;
+    if (!LoadIv(header, cipher.iv, cipher.spec.ivLength)) return false;
+    cipher.encrypted = true;
+    return true;
+}
+
+bool BytesToKeyMd5(std::size_t keyLength, const unsigned char* salt, const char* data, int dataLength,
+                   unsigned char* key) {
+    const auto* info = mbedtls_md_info_from_type(MBEDTLS_MD_MD5);
+    if (info == nullptr || data == nullptr || dataLength < 0) return false;
+    std::array<unsigned char, MBEDTLS_MD_MAX_SIZE> digest{};
+    WipeGuard digestGuard{digest.data(), digest.size()};
+    MdContextGuard contextGuard;
+    mbedtls_md_init(&contextGuard.context);
+    if (mbedtls_md_setup(&contextGuard.context, info, 0) != 0) return false;
+    const std::size_t digestLength = mbedtls_md_get_size(info);
+    std::size_t remaining = keyLength;
+    std::size_t offset = 0;
+    bool addDigest = false;
+    while (remaining > 0) {
+        if (mbedtls_md_starts(&contextGuard.context) != 0 ||
+            (addDigest && mbedtls_md_update(&contextGuard.context, digest.data(), digestLength) != 0) ||
+            mbedtls_md_update(&contextGuard.context, reinterpret_cast<const unsigned char*>(data),
+                              static_cast<std::size_t>(dataLength)) != 0 ||
+            (salt != nullptr && mbedtls_md_update(&contextGuard.context, salt, Pkcs5SaltLength) != 0) ||
+            mbedtls_md_finish(&contextGuard.context, digest.data()) != 0) {
+            return false;
+        }
+        addDigest = true;
+        const std::size_t chunk = std::min(remaining, digestLength);
+        std::memcpy(key + offset, digest.data(), chunk);
+        offset += chunk;
+        remaining -= chunk;
+    }
+    return true;
+}
+
+bool PemDoHeader(const CipherInfo& cipher, PemBuffers& record, long& length,
+                 LibreSslPemPasswordCallback callback, void* userData, const char* function) {
+    if (!cipher.encrypted) return true;
+    char passbuf[PemBufSize];
+    WipeGuard passGuard{passbuf, sizeof(passbuf)};
+    const int passlen = ReadPemPassword(passbuf, static_cast<int>(sizeof(passbuf)), callback, userData, function);
+    if (passlen <= 0) {
+        PutPemError(PemBadPasswordRead);
+        return false;
+    }
+    unsigned char key[MaxKeyLength]{};
+    WipeGuard keyGuard{key, sizeof(key)};
+    if (!BytesToKeyMd5(cipher.spec.keyLength, cipher.iv, passbuf, passlen, key)) return false;
+    std::vector<unsigned char> decrypted;
+    VectorWipeGuard decryptedGuard{decrypted};
+    const DecryptStatus status = DecryptCbcPkcs5(
+        cipher.spec, key, cipher.iv, reinterpret_cast<const unsigned char*>(record.data->data), length, decrypted);
+    if (status != DecryptStatus::Success) {
+        LibreSslPutError_nid_no_patch(
+            EvpLibrary, ErrorFunctionUnknown,
+            status == DecryptStatus::WrongFinalBlockLength ? EvpWrongFinalBlockLength : EvpBadDecrypt,
+            __FILE__, __LINE__);
+        PutPemError(PemBadDecrypt);
+        return false;
+    }
+    Zeroize(record.data->data, static_cast<std::size_t>(length));
+    if (!decrypted.empty()) std::memcpy(record.data->data, decrypted.data(), decrypted.size());
+    length = static_cast<long>(decrypted.size());
+    record.data->length = decrypted.size();
+    return true;
 }
 
 }
@@ -496,23 +658,25 @@ int OldPrivateKeyType(const char* name, int length) {
     return 0;
 }
 
-bool ReadPemBytes(Bio* bio, const char* name, PemBuffers& record, long& length, const char* function) {
+bool ReadPemBytes(Bio* bio, const char* name, PemBuffers& record, long& length,
+                  LibreSslPemPasswordCallback callback, void* userData, const char* function) {
     for (;;) {
         record.Clear();
         if (!ReadPem(bio, record, length)) return false;
         if (CheckPem(record.name->data, name)) break;
     }
-    return ReadCipherInfo(record.header->data, function);
+    CipherInfo cipher;
+    WipeGuard ivGuard{cipher.iv, sizeof(cipher.iv)};
+    if (!ReadCipherInfo(record.header->data, cipher, function)) return false;
+    return PemDoHeader(cipher, record, length, callback, userData, function);
 }
 
 LibreSslX509* ReadPemRecord(Bio* bio, LibreSslX509** certificate, LibreSslPemPasswordCallback callback,
                             void* userData, const char* name, const char* function) {
     static_cast<void>(certificate);
-    static_cast<void>(callback);
-    static_cast<void>(userData);
     PemBuffers record;
     long length = 0;
-    if (!ReadPemBytes(bio, name, record, length, function)) return nullptr;
+    if (!ReadPemBytes(bio, name, record, length, callback, userData, function)) return nullptr;
     NotImplemented_nid_no_patch(function);
 }
 

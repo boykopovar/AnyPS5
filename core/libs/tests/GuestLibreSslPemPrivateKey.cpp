@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <source_location>
@@ -535,6 +536,109 @@ constexpr char EncryptedRsaKey[] =
     "RdzgyXBmvAHz4tteqV9cWH4Ymzz86CAaEqgKN3PJ9u1yO4e2K4AvloPR31CmvLHb\n"
     "-----END RSA PRIVATE KEY-----\n";
 
+constexpr char TraditionalAes128Key[] =
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: AES-128-CBC,F7F35BA82A90125FE3DD9736C292620E\n"
+    "\n"
+    "P7RoXdjtRGDVFLSNEWgtFVLxivnF+XJSAa+qlwazrBtDKJuaFxEbGp9FZv3iZizd\n"
+    "XksO2IigMQ2rcLG/WGk9Lrtrr8VCoQzMN0QyditmbEJBTLTNcAbAnZofw4BI6Hgq\n"
+    "iLzggwscSCcVJqWRaHx/hQPql6YE/UqoSH55+wPswcCKVA6H/ANWXON0dGvupbpK\n"
+    "KgypXoH9e5JHwg13fpHnajzWBngxqsFYEQv16VT9T/KkhjyjRvZU/iGHLiQkw4PO\n"
+    "MVDT2YikbyLpMKYcTQfWD5JBl0DaavyohPhCtBgBOFgsVFGGiRIGkVGIGahU/O4J\n"
+    "79UQfQQw4/Tqdxmo+lWAN2ZCj++SX77IRSWvQsygY9/doUb6JvTN2sQmePsmTpmo\n"
+    "H7bDSSLziRqZ4WyTtDukW79YMTZnzlNBYcOkqD2Mr8IJbw9P8a8RP/8hk28ooD4s\n"
+    "-----END RSA PRIVATE KEY-----\n";
+
+constexpr char TraditionalAes192Key[] =
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: AES-192-CBC,63BF2BDD995B4E90512F8383DEE8BA8A\n"
+    "\n"
+    "2KBPg18BVSldM0//uMAv0xCK28za4QPfx8cUeFIbJp800n5odYbzDhBmw75XdwXT\n"
+    "5E3P/lPjQ3F6T0zv5CF7/rXg24M0SnBw7i/nZZKYR06ePzJF9Ni8+hUMD2gbQmo7\n"
+    "Mq+1Et0WlD4Y5IAHeRkI+nPXWnBFOeXemVvcrpI9i4A2LidVUGgCX29C5tTe432y\n"
+    "Ny3uMMtdnUgQ7ZA1MKqvoKMFklY00Qls8Z8D6rl5j20lrJf8UHXtWCMu+FH3N0Ke\n"
+    "QeOSaJIQjf8Ps4fnlq3V2fTEUFj2h8SfL6aDS3TvK8hi3qtC050Lo59B6qYo/+Qt\n"
+    "saj4TxWe7iaM5L4U/z2s1F4m0ItaFPPLLYAhLQ2WcyD3amvZS57XRo/H68r6TV9T\n"
+    "QC/w2AfIHkSw3XHN+czNAYrWJUHRsNkmlDGkpcf/6U8qmbIA7rbbi86oDYgKVgLO\n"
+    "-----END RSA PRIVATE KEY-----\n";
+
+constexpr char TraditionalAes256Key[] =
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: AES-256-CBC,4D305F3F73F585D3DC4E0BF192582979\n"
+    "\n"
+    "Vswo3JbkM8r49C+8xXPbDckacNOlK4Pg8K5d0Wd/z/S+0dIWnsbAwKlpVD09PWLu\n"
+    "7pDiWBeiA11NIkqXOkM9DoifEBzcyr5THKP0fOUofFQRXGnNoBOIaylIc90SGGY0\n"
+    "49x/urEboMCAZAjDNQmaZtVsZzHoLqnj6gPojMjx8TXhlQyIIuQuhlc7kRxNmhAt\n"
+    "dIr8NvZ/vfRpH+JGxuvk0bCpOmCAqTYTgvKHV2JWMOPiWqikYCr7zJ7KXoWcQa/v\n"
+    "XnpQfzDos/nTDgWKgh49jbPfcHhsK3KNJIOv52RxoBiVC/hZ67lL0IglRoYnm/Pi\n"
+    "vVIrOdBO3NUqdV2aRz8Mh8n6pJMP9E3pGCDkj2fCclD/nPocj+SwNuRj2TAKMPMf\n"
+    "Kovxw90Rr5Jb/CSsa0H7mrQiainLxGl+fMQqzFZvtB/R8hgD+b1ty0V+mIrKK4no\n"
+    "-----END RSA PRIVATE KEY-----\n";
+
+constexpr char TraditionalDes3Key[] =
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: DES-EDE3-CBC,DCFE003013BC38C7\n"
+    "\n"
+    "b048gwBDT5Qo83EUdJDTW+bBg9maJnMt9aOFvI2VTFtjf6fuIgo01sWu9R2fYex+\n"
+    "3DhRc1TgdhwvFl5KkglcX5EUCLBv3lqFLGhXygw62SpRUScfdmgYmAK5zxADPksP\n"
+    "uXR/G9N0wMX2xlgZVoj5XIPiwl9JPxO0nkX0NiBiMLoJQw484Qz3voJrDlIUm9er\n"
+    "NJjlRYOXCuV8cAyR7n829Sz4Mef5Rwmj/fzjiy2IjeNU7e2id9JsVHyTF5mY2QJ8\n"
+    "nhb/z83ht2eKP/m0HwjYRtJ9ScelK5NuR2p/PjDVaC+/lc/1spauOl4/K5wjpXyK\n"
+    "+GWejZ2R+tnL3yVRd6eEHoBZ93Q0gINZKWjih0h3KF6pXp9hRieLzMGTg1OBpJGj\n"
+    "4LejnUpefm+cKiE4ffPQWAZ0x9vAwyGnLZoFeK07CIBOf0mOe68lJA==\n"
+    "-----END RSA PRIVATE KEY-----\n";
+
+constexpr char TraditionalDesKey[] =
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: DES-CBC,BDE0B308A9636C1F\n"
+    "\n"
+    "cTTBjt59zrBH7hG7UMczVtorVtIrs4PuEie/zfLvitowT+ZR65KIqNEbDxkOQS44\n"
+    "i0yb2eRJeb0G0WAPhM8/HjZPLv2+8nrNaYgIZsV5/cUDh6/+AN7Ffl2hJ6b46q5H\n"
+    "59+VCukR2KVimVQRjk/NeUYWPdbbyXI6rsAor1a/29mTgNRzP/LoomZ8ZDdm4KNP\n"
+    "oJ+5WsmXMkZNwpVi0Hwf5XP8nkPPd/aIcX3izjQnLrL0vHCuQzOZgxCGaIMdLD8M\n"
+    "XlC75cEP27TGaTcDwnxH0ldPBFQOE0ZB9Es2XCqZa+1Ls+64DAiTsT+WpmtXYiSA\n"
+    "Ln+dtbllQtukxGGsn/pSyA2K0dAPszIsnv8h5czo+cwS7Aih/6hL2fHSHZNtMDGM\n"
+    "zAfs4e4Z+HeSnkKa5Tse9yEeAEoxM7Yegb6Ae4FyK3SLa1OXELrcVw==\n"
+    "-----END RSA PRIVATE KEY-----\n";
+
+constexpr char TraditionalTruncated5Key[] =
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: AES-128-CBC,30313233343536373839616263646566\n"
+    "\n"
+    "AQIDBAU=\n"
+    "-----END RSA PRIVATE KEY-----\n";
+
+constexpr char TraditionalValidPadBadDerKey[] =
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: AES-128-CBC,101112131415161718191A1B1C1D1E1F\n"
+    "\n"
+    "K0xSF+zUDG/aEFWzIf96dA==\n"
+    "-----END RSA PRIVATE KEY-----\n";
+
+constexpr char TraditionalWrappedPkcs8Key[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: AES-128-CBC,AABBCCDDEEFF0102030405060708090A\n"
+    "\n"
+    "cMOWOk9Deb4JORnm2ei3eQsT2a6ayIRN4iPtCwGYxdZKZ5muNdo5am7GI0uqRxgV\n"
+    "A84AURBVJ8aMglk1MmpsyO3j16sn5J6etS36/xtCioNWqcyRm1ljzgXACr7I/37G\n"
+    "VQRAOmR7xvLXTYsJPXVyxUYO0g/fe4K44Y4w33IWFfS3pbLmNRQS5BM6yfrIZMSs\n"
+    "KiMpGJT33jT3m6vUgIL/D02PQ+SDFQ5ZiMn5hboDsU6+lk8GBXdSlIggcTIhvEdr\n"
+    "IEs8EB42tGxi/phqu3vXjH/QFIkhkg2dMCWmtWT2U7nfcdZJ2/mza7XcadhZHBzZ\n"
+    "0K7GZO3BKcLRgOerOeUPcyJzL1WL0CnK+pFkhP1Uf1tpQHmx5jvUPxWrQzrAXaRl\n"
+    "Av9Xk4tFmpksLUlWnE3hiACil34kRVBzhZf3JaPOnxu+TdzAFaS66+93W6BeqR68\n"
+    "ugYNmX4uSG6mRNEXyfRLiFI5MJYsm1lQx+OGB+P2PhRhyQwvmDEGQxv+70YM0oRu\n"
+    "GEdjjXx0H6q7FKtXnjuOYPxTGyilDXk5+2Nb05O37jRfCDLmV/HQEl0RGmDDn7Oh\n"
+    "lwELYZl708rMlHwZcKfvbw==\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
 constexpr char EncryptedPkcs8Key[] =
     "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
     "MIIBxTBfBgkqhkiG9w0BBQ0wUjAxBgkqhkiG9w0BBQwwJAQQlJ/brjLdMh7Wnqr7\n"
@@ -853,7 +957,8 @@ void* ReadBioWithPass(const std::string& text, LibreSslPemPasswordCallback callb
     return PEM_read_bio_PrivateKey_nid_postfix(bio, reuse, callback, userData);
 }
 
-LibreSslRsa* ReadFile(const std::string& text, LibreSslRsa** reuse = nullptr) {
+LibreSslRsa* ReadFileWithPass(const std::string& text, LibreSslPemPasswordCallback callback, void* userData,
+                               LibreSslRsa** reuse = nullptr) {
     std::FILE* native = std::tmpfile();
     Require(native != nullptr);
     FileStream stream(native);
@@ -863,7 +968,11 @@ LibreSslRsa* ReadFile(const std::string& text, LibreSslRsa** reuse = nullptr) {
     } guard{&stream};
     Require(fwrite_nid_postfix(text.data(), 1, text.size(), &stream) == text.size());
     Require(fflush_nid_postfix(&stream) == 0 && fseek_nid_postfix(&stream, 0, SEEK_SET) == 0);
-    return PEM_read_RSAPrivateKey_nid_postfix(&stream, reuse, nullptr, nullptr);
+    return PEM_read_RSAPrivateKey_nid_postfix(&stream, reuse, callback, userData);
+}
+
+LibreSslRsa* ReadFile(const std::string& text, LibreSslRsa** reuse = nullptr) {
+    return ReadFileWithPass(text, nullptr, nullptr, reuse);
 }
 
 void RequireBioKey(const std::string& text, std::initializer_list<std::uint64_t> errors = {},
@@ -1115,6 +1224,199 @@ void TestEncryptedPkcs8() {
     RSA_free_nid_postfix(preservedRsa);
 }
 
+void RequireTraditionalRsa(const std::string& text, const char* pass,
+                           std::source_location location = std::source_location::current()) {
+    ERR_clear_error_nid_postfix();
+    PasswordSource supplied {pass, 0};
+    void* key = ReadBioWithPass(text, &SupplyPassword, &supplied);
+    Require(key != nullptr && EVP_PKEY_id_nid_postfix(key) == PkeyRsa, location);
+    Require(supplied.calls == 1, location);
+    auto* rsa = EVP_PKEY_get1_RSA_nid_postfix(key);
+    RequireKey(rsa, location);
+    RequireErrors({}, location);
+    RSA_free_nid_postfix(rsa);
+    EVP_PKEY_free_nid_postfix(key);
+
+    ERR_clear_error_nid_postfix();
+    key = ReadBioWithPass(text, nullptr, const_cast<char*>(pass));
+    Require(key != nullptr && EVP_PKEY_id_nid_postfix(key) == PkeyRsa, location);
+    rsa = EVP_PKEY_get1_RSA_nid_postfix(key);
+    RequireKey(rsa, location);
+    RequireErrors({}, location);
+    RSA_free_nid_postfix(rsa);
+    EVP_PKEY_free_nid_postfix(key);
+
+    ERR_clear_error_nid_postfix();
+    PasswordSource wrong {"badpassword", 0};
+    Require(ReadBioWithPass(text, &SupplyPassword, &wrong) == nullptr, location);
+    Require(wrong.calls == 1, location);
+    RequireErrors({Error(6, 100), Error(9, 101)}, location);
+
+    ERR_clear_error_nid_postfix();
+    Require(ReadBioWithPass(text, nullptr, const_cast<char*>("badpassword")) == nullptr, location);
+    RequireErrors({Error(6, 100), Error(9, 101)}, location);
+}
+
+void TestTraditionalEncryptedPem() {
+    RequireTraditionalRsa(TraditionalAes128Key, "fixture");
+    RequireTraditionalRsa(TraditionalAes192Key, "fixture192");
+    RequireTraditionalRsa(TraditionalAes256Key, "a-longer-password-for-aes256-key-derivation");
+    RequireTraditionalRsa(TraditionalDes3Key, "des3pass");
+    RequireTraditionalRsa(TraditionalDesKey, "despass");
+
+    RequireTraditionalRsa(Replace(TraditionalAes128Key, "AES-128-CBC", "AES128"), "fixture");
+    RequireTraditionalRsa(Replace(TraditionalAes192Key, "AES-192-CBC", "AES192"), "fixture192");
+    RequireTraditionalRsa(Replace(TraditionalAes256Key, "AES-256-CBC", "AES256"),
+                          "a-longer-password-for-aes256-key-derivation");
+    RequireTraditionalRsa(Replace(TraditionalDes3Key, "DES-EDE3-CBC", "DES3"), "des3pass");
+    RequireTraditionalRsa(Replace(TraditionalDesKey, "DES-CBC", "DES"), "despass");
+    RequireTraditionalRsa(
+        Replace(TraditionalAes128Key, "F7F35BA82A90125FE3DD9736C292620E", "f7f35ba82a90125fe3dd9736c292620e"),
+        "fixture");
+
+    ERR_clear_error_nid_postfix();
+    PasswordSource filePass {"fixture", 0};
+    auto* rsa = ReadFileWithPass(TraditionalAes128Key, &SupplyPassword, &filePass);
+    Require(filePass.calls == 1);
+    RequireKey(rsa);
+    RequireErrors({});
+    RSA_free_nid_postfix(rsa);
+
+    ERR_clear_error_nid_postfix();
+    rsa = ReadFileWithPass(TraditionalDes3Key, nullptr, const_cast<char*>("des3pass"));
+    RequireKey(rsa);
+    RequireErrors({});
+    RSA_free_nid_postfix(rsa);
+
+    ERR_clear_error_nid_postfix();
+    Require(ReadFileWithPass(TraditionalAes128Key, nullptr, const_cast<char*>("badpassword")) == nullptr);
+    RequireErrors({Error(6, 100), Error(9, 101)});
+
+    ERR_clear_error_nid_postfix();
+    auto* oldRsa = RSA_new_nid_postfix();
+    Require(oldRsa != nullptr);
+    void* old = EVP_PKEY_new_nid_postfix();
+    Require(old != nullptr && EVP_PKEY_set1_RSA_nid_postfix(old, oldRsa) == 1 && oldRsa->references == 2);
+    void* slot = old;
+    PasswordSource supplied {"fixture", 0};
+    void* key = ReadBioWithPass(TraditionalAes128Key, &SupplyPassword, &supplied, &slot);
+    Require(key == old && slot == old && oldRsa->references == 1 && supplied.calls == 1);
+    auto* reusedRsa = EVP_PKEY_get1_RSA_nid_postfix(key);
+    RequireKey(reusedRsa);
+    RequireErrors({});
+    RSA_free_nid_postfix(reusedRsa);
+    EVP_PKEY_free_nid_postfix(key);
+    RSA_free_nid_postfix(oldRsa);
+
+    ERR_clear_error_nid_postfix();
+    auto* preservedRsa = RSA_new_nid_postfix();
+    Require(preservedRsa != nullptr);
+    void* preserved = EVP_PKEY_new_nid_postfix();
+    Require(preserved != nullptr && EVP_PKEY_set1_RSA_nid_postfix(preserved, preservedRsa) == 1 &&
+            preservedRsa->references == 2);
+    slot = preserved;
+    PasswordSource wrong {"badpassword", 0};
+    Require(ReadBioWithPass(TraditionalAes128Key, &SupplyPassword, &wrong, &slot) == nullptr && slot == preserved &&
+            preservedRsa->references == 2 && wrong.calls == 1);
+    RequireErrors({Error(6, 100), Error(9, 101)});
+    Require(ReadBioWithPass(TraditionalValidPadBadDerKey, nullptr, const_cast<char*>("fixture"), &slot) == nullptr &&
+            slot == preserved && preservedRsa->references == 1);
+    RequireErrors({Error(4, 4), Error(9, 13)});
+    EVP_PKEY_free_nid_postfix(preserved);
+    RSA_free_nid_postfix(preservedRsa);
+
+    const struct { std::string pem; std::initializer_list<std::uint64_t> errors; } failures[] {
+        {Replace(TraditionalAes128Key, "AES-128-CBC", "UNKNOWN-CIPHER"), {Error(9, 114)}},
+        {Replace(TraditionalAes128Key, "AES-128-CBC", "aes-128-cbc"), {Error(9, 114)}},
+        {Replace(TraditionalAes128Key, "AES-128-CBC", ""), {Error(9, 114)}},
+        {Replace(TraditionalAes128Key, "F7F35BA82A90125FE3DD9736C292620E", "F7F35BA82A90125FE3DD9736C292620G"),
+         {Error(9, 103)}},
+        {Replace(TraditionalAes128Key, "F7F35BA82A90125FE3DD9736C292620E", "00112233445566"), {Error(9, 103)}},
+        {Replace(TraditionalAes128Key, ",F7F35BA82A90125FE3DD9736C292620E", ""), {Error(9, 103)}},
+        {Replace(TraditionalAes128Key, "Proc-Type: 4,ENCRYPTED", "Proc-Type: 3,ENCRYPTED"), {}},
+        {Replace(TraditionalAes128Key, "Proc-Type: 4,ENCRYPTED", "Proc-Type: 4;ENCRYPTED"), {}},
+        {TraditionalTruncated5Key, {Error(6, 109), Error(9, 101)}},
+        {Replace(TraditionalTruncated5Key, "AQIDBAU=\n", ""), {}},
+    };
+    for (const auto& failure : failures) {
+        ERR_clear_error_nid_postfix();
+        Require(ReadBioWithPass(failure.pem, nullptr, const_cast<char*>("fixture")) == nullptr);
+        RequireErrors(failure.errors);
+    }
+
+    ERR_clear_error_nid_postfix();
+    Require(ReadBioWithPass(EncryptedRsaKey, nullptr, const_cast<char*>("wrongpass")) == nullptr);
+    RequireErrors({Error(6, 100), Error(9, 101)});
+    Require(ReadBioWithPass(TraditionalAes128Key, nullptr, const_cast<char*>("")) == nullptr);
+    RequireErrors({Error(9, 104)});
+    Require(ReadBioWithPass(TraditionalAes128Key, &RejectPassword, nullptr) == nullptr);
+    RequireErrors({Error(9, 104)});
+    Require(ReadBioWithPass(TraditionalAes128Key, &NegativePassword, nullptr) == nullptr);
+    RequireErrors({Error(9, 104)});
+    Require(ReadBioWithPass(TraditionalAes128Key, &OversizedPassword, nullptr) == nullptr);
+    RequireErrors({Error(9, 104)});
+    RequireThrows([&] {
+        ReadBioWithPass(TraditionalAes128Key, nullptr, reinterpret_cast<void*>(std::uintptr_t{0x1000}));
+    });
+    RequireThrows([&] {
+        ReadBioWithPass(RsaAes128CbcSha1Key, nullptr, reinterpret_cast<void*>(std::uintptr_t{0x1000}));
+    });
+
+    alignas(4096) static char passwordPages[8192];
+    std::memcpy(passwordPages + 4093, "fixture", 8);
+    ERR_clear_error_nid_postfix();
+    void* pageBoundaryKey = ReadBioWithPass(TraditionalAes128Key, nullptr, passwordPages + 4093);
+    Require(pageBoundaryKey != nullptr && EVP_PKEY_id_nid_postfix(pageBoundaryKey) == PkeyRsa);
+    auto* pageBoundaryRsa = EVP_PKEY_get1_RSA_nid_postfix(pageBoundaryKey);
+    RequireKey(pageBoundaryRsa);
+    RequireErrors({});
+    RSA_free_nid_postfix(pageBoundaryRsa);
+    EVP_PKEY_free_nid_postfix(pageBoundaryKey);
+
+    for (const char* unsupportedCipher : {"BF-CBC", "CAMELLIA-128-CBC", "AES-128-ECB", "DES-EDE-CBC"}) {
+        RequireThrows([&] {
+            ReadBioWithPass(Replace(TraditionalAes128Key, "AES-128-CBC", unsupportedCipher), nullptr,
+                            const_cast<char*>("fixture"));
+        });
+    }
+
+    ERR_clear_error_nid_postfix();
+    PasswordSource wrappedPass {"fixture", 0};
+    void* wrappedKey = ReadBioWithPass(TraditionalWrappedPkcs8Key, &SupplyPassword, &wrappedPass);
+    Require(wrappedPass.calls == 2);
+    RequireDecryptedRsaKey(wrappedKey, 512);
+    RequireErrors({});
+    EVP_PKEY_free_nid_postfix(wrappedKey);
+
+    const std::string encryptedCert = Relabel(TraditionalAes128Key, "RSA PRIVATE KEY", "CERTIFICATE");
+    LibreSslX509* certificate = nullptr;
+    auto* certBio = BIO_new_mem_buf_nid_postfix(encryptedCert.data(), static_cast<int>(encryptedCert.size()));
+    Require(certBio != nullptr);
+    ERR_clear_error_nid_postfix();
+    Require(PEM_read_bio_X509_nid_postfix(certBio, &certificate, nullptr, const_cast<char*>("badpassword")) == nullptr);
+    RequireErrors({Error(6, 100), Error(9, 101)});
+    BIO_free_nid_postfix(certBio);
+
+    certBio = BIO_new_mem_buf_nid_postfix(encryptedCert.data(), static_cast<int>(encryptedCert.size()));
+    Require(certBio != nullptr);
+    ERR_clear_error_nid_postfix();
+    RequireThrows([&] {
+        PEM_read_bio_X509_nid_postfix(certBio, &certificate, nullptr, const_cast<char*>("fixture"));
+    });
+    Require(ERR_get_error_nid_postfix() == 0);
+    BIO_free_nid_postfix(certBio);
+
+    certBio = BIO_new_mem_buf_nid_postfix(encryptedCert.data(), static_cast<int>(encryptedCert.size()));
+    Require(certBio != nullptr);
+    ERR_clear_error_nid_postfix();
+    PasswordSource certCbPass {"fixture", 0};
+    RequireThrows([&] {
+        PEM_read_bio_X509_nid_postfix(certBio, &certificate, &SupplyPassword, &certCbPass);
+    });
+    Require(certCbPass.calls == 1 && ERR_get_error_nid_postfix() == 0);
+    BIO_free_nid_postfix(certBio);
+}
+
 void TestErrors() {
     RequireBioFailure("no PEM here\n", {Error(9, 108)});
     RequireBioFailure(Relabel(RsaKey, "RSA PRIVATE KEY", "DH PRIVATE KEY"), {Error(9, 108)});
@@ -1136,13 +1438,16 @@ void TestErrors() {
     Require(PEM_read_RSAPrivateKey_nid_postfix(nullptr, nullptr, nullptr, nullptr) == nullptr);
     RequireErrors({Error(9, 7)});
 
-    RequireThrows([] { ReadBio(EncryptedRsaKey); });
+    ERR_clear_error_nid_postfix();
+    Require(ReadBio(EncryptedRsaKey) == nullptr);
+    RequireErrors({Error(9, 104)});
     Require(ReadBio(EncryptedPkcs8Key) == nullptr);
     RequireErrors({Error(9, 104)});
     RequireThrows([] { ReadBio(EcKey); });
     RequireThrows([] { ReadBio(EcPkcs8Key); });
     RequireThrows([] { ReadFile(EcKey); });
     TestEncryptedPkcs8();
+    TestTraditionalEncryptedPem();
 }
 
 void TestCertificate() {

@@ -193,16 +193,9 @@ constexpr int HmacWithSha256Nid = 799;
 constexpr int HmacWithSha384Nid = 800;
 constexpr int HmacWithSha512Nid = 801;
 
-struct WipeGuard {
-    void* data;
-    std::size_t length;
-    ~WipeGuard() { mbedtls_platform_zeroize(data, length); }
-};
-
-struct VectorWipeGuard {
-    std::vector<unsigned char>& bytes;
-    ~VectorWipeGuard() { mbedtls_platform_zeroize(bytes.data(), bytes.size()); }
-};
+using LibreSsl::CipherKind;
+using LibreSsl::VectorWipeGuard;
+using LibreSsl::WipeGuard;
 
 struct MdContextGuard {
     mbedtls_md_context_t context;
@@ -225,7 +218,6 @@ struct Cursor {
 };
 
 enum class Field { Present, Absent, Failed };
-enum class CipherKind { Aes, Des3, Des };
 enum class DecryptResult { Success, BadDecrypt, WrongFinalBlockLength, UnknownPbe, DecodeError, Pkcs12DecodeError,
                            PbeMissingIteration, Pkcs12MissingIteration, PbeUnsupportedRounds, UnsupportedKdf,
                            UnsupportedCipher, UnsupportedPrf, CipherParameterError, KdfParameterWrongTag,
@@ -663,58 +655,11 @@ DecryptResult DerivePbe(const Algorithm& algorithm, const char* pass, int passle
 }
 
 DecryptResult DecryptCipher(const DerivedKey& derived, const Element& encrypted, std::vector<unsigned char>& output) {
-    if (encrypted.length <= 0 || encrypted.length % derived.blockSize != 0)
-        return DecryptResult::WrongFinalBlockLength;
-    output.assign(static_cast<std::size_t>(encrypted.length), 0);
-    bool decrypted = false;
-    if (derived.kind == CipherKind::Aes) {
-        unsigned char iv[16];
-        std::memcpy(iv, derived.iv, sizeof(iv));
-        WipeGuard ivGuard {iv, sizeof(iv)};
-        mbedtls_aes_context context;
-        mbedtls_aes_init(&context);
-        WipeGuard contextGuard {&context, sizeof(context)};
-        decrypted = mbedtls_aes_setkey_dec(&context, derived.key, static_cast<unsigned>(derived.keyLength * 8)) == 0 &&
-                    mbedtls_aes_crypt_cbc(&context, MBEDTLS_AES_DECRYPT, output.size(), iv, encrypted.content, output.data()) == 0;
-        mbedtls_aes_free(&context);
-    } else if (derived.kind == CipherKind::Des3) {
-        unsigned char iv[8];
-        std::memcpy(iv, derived.iv, sizeof(iv));
-        WipeGuard ivGuard {iv, sizeof(iv)};
-        mbedtls_des3_context context;
-        mbedtls_des3_init(&context);
-        WipeGuard contextGuard {&context, sizeof(context)};
-        decrypted = mbedtls_des3_set3key_dec(&context, derived.key) == 0 &&
-                    mbedtls_des3_crypt_cbc(&context, MBEDTLS_DES_DECRYPT, output.size(), iv, encrypted.content, output.data()) == 0;
-        mbedtls_des3_free(&context);
-    } else {
-        unsigned char iv[8];
-        std::memcpy(iv, derived.iv, sizeof(iv));
-        WipeGuard ivGuard {iv, sizeof(iv)};
-        mbedtls_des_context context;
-        mbedtls_des_init(&context);
-        WipeGuard contextGuard {&context, sizeof(context)};
-        decrypted = mbedtls_des_setkey_dec(&context, derived.key) == 0 &&
-                    mbedtls_des_crypt_cbc(&context, MBEDTLS_DES_DECRYPT, output.size(), iv, encrypted.content, output.data()) == 0;
-        mbedtls_des_free(&context);
-    }
-    if (!decrypted || output.empty()) {
-        mbedtls_platform_zeroize(output.data(), output.size());
-        return DecryptResult::BadDecrypt;
-    }
-    const unsigned padding = output.back();
-    if (padding < 1 || padding > static_cast<unsigned>(derived.blockSize) || padding > output.size()) {
-        mbedtls_platform_zeroize(output.data(), output.size());
-        return DecryptResult::BadDecrypt;
-    }
-    for (std::size_t index = 0; index < padding; ++index) {
-        if (output[output.size() - 1 - index] != padding) {
-            mbedtls_platform_zeroize(output.data(), output.size());
-            return DecryptResult::BadDecrypt;
-        }
-    }
-    output.resize(output.size() - padding);
-    return DecryptResult::Success;
+    const LibreSsl::CipherSpec spec {derived.kind, derived.keyLength, derived.ivLength, derived.blockSize};
+    const LibreSsl::DecryptStatus status =
+        LibreSsl::DecryptCbcPkcs5(spec, derived.key, derived.iv, encrypted.content, encrypted.length, output);
+    if (status == LibreSsl::DecryptStatus::WrongFinalBlockLength) return DecryptResult::WrongFinalBlockLength;
+    return status == LibreSsl::DecryptStatus::Success ? DecryptResult::Success : DecryptResult::BadDecrypt;
 }
 
 DecryptResult DecryptPrivateKey(const Algorithm& algorithm, const Element& encrypted, const char* pass, int passlen,
@@ -878,6 +823,102 @@ void* DecodeRsaPrivateKey(void** reuse, const unsigned char** input, long length
 
 }
 
+namespace LibreSsl {
+
+void Zeroize(void* data, std::size_t length) {
+    mbedtls_platform_zeroize(data, length);
+}
+
+int ReadPemPassword(char* buffer, int size, LibreSslPemPasswordCallback callback, void* userData,
+                    const char* function) {
+    int length = -1;
+    if (callback != nullptr) {
+        length = callback(buffer, size, 0, userData);
+    } else if (userData != nullptr && size > 0) {
+        constexpr std::uintptr_t Page = 4096;
+        char chunk[Page];
+        WipeGuard chunkGuard {chunk, sizeof(chunk)};
+        auto address = reinterpret_cast<std::uintptr_t>(userData);
+        std::size_t copied = 0;
+        const auto limit = static_cast<std::size_t>(size);
+        while (copied < limit) {
+            const std::size_t pageRemaining = Page - address % Page;
+            const std::size_t count = std::min(pageRemaining, limit - copied);
+            if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), count)) {
+                Zeroize(buffer, limit);
+                NotImplemented_nid_no_patch(function);
+            }
+            const auto* end = static_cast<const char*>(std::memchr(chunk, '\0', count));
+            const std::size_t take = end ? static_cast<std::size_t>(end - chunk) : count;
+            if (take > 0) std::memcpy(buffer + copied, chunk, take);
+            copied += take;
+            if (end) break;
+            address += count;
+        }
+        length = static_cast<int>(copied);
+    }
+    if (length > size) length = -1;
+    return length;
+}
+
+DecryptStatus DecryptCbcPkcs5(const CipherSpec& spec, const unsigned char* key, const unsigned char* ivSource,
+                              const unsigned char* input, long inputLength, std::vector<unsigned char>& output) {
+    if (inputLength <= 0 || inputLength % spec.blockSize != 0)
+        return DecryptStatus::WrongFinalBlockLength;
+    output.assign(static_cast<std::size_t>(inputLength), 0);
+    bool decrypted = false;
+    if (spec.kind == CipherKind::Aes) {
+        unsigned char iv[16];
+        std::memcpy(iv, ivSource, sizeof(iv));
+        WipeGuard ivGuard {iv, sizeof(iv)};
+        mbedtls_aes_context context;
+        mbedtls_aes_init(&context);
+        WipeGuard contextGuard {&context, sizeof(context)};
+        decrypted = mbedtls_aes_setkey_dec(&context, key, static_cast<unsigned>(spec.keyLength * 8)) == 0 &&
+                    mbedtls_aes_crypt_cbc(&context, MBEDTLS_AES_DECRYPT, output.size(), iv, input, output.data()) == 0;
+        mbedtls_aes_free(&context);
+    } else if (spec.kind == CipherKind::Des3) {
+        unsigned char iv[8];
+        std::memcpy(iv, ivSource, sizeof(iv));
+        WipeGuard ivGuard {iv, sizeof(iv)};
+        mbedtls_des3_context context;
+        mbedtls_des3_init(&context);
+        WipeGuard contextGuard {&context, sizeof(context)};
+        decrypted = mbedtls_des3_set3key_dec(&context, key) == 0 &&
+                    mbedtls_des3_crypt_cbc(&context, MBEDTLS_DES_DECRYPT, output.size(), iv, input, output.data()) == 0;
+        mbedtls_des3_free(&context);
+    } else {
+        unsigned char iv[8];
+        std::memcpy(iv, ivSource, sizeof(iv));
+        WipeGuard ivGuard {iv, sizeof(iv)};
+        mbedtls_des_context context;
+        mbedtls_des_init(&context);
+        WipeGuard contextGuard {&context, sizeof(context)};
+        decrypted = mbedtls_des_setkey_dec(&context, key) == 0 &&
+                    mbedtls_des_crypt_cbc(&context, MBEDTLS_DES_DECRYPT, output.size(), iv, input, output.data()) == 0;
+        mbedtls_des_free(&context);
+    }
+    if (!decrypted || output.empty()) {
+        Zeroize(output.data(), output.size());
+        return DecryptStatus::BadDecrypt;
+    }
+    const unsigned padding = output.back();
+    if (padding < 1 || padding > static_cast<unsigned>(spec.blockSize) || padding > output.size()) {
+        Zeroize(output.data(), output.size());
+        return DecryptStatus::BadDecrypt;
+    }
+    for (std::size_t index = 0; index < padding; ++index) {
+        if (output[output.size() - 1 - index] != padding) {
+            Zeroize(output.data(), output.size());
+            return DecryptStatus::BadDecrypt;
+        }
+    }
+    output.resize(output.size() - padding);
+    return DecryptStatus::Success;
+}
+
+}
+
 extern "C" {
 
 void* APS5_VABI PEM_read_bio_PrivateKey_nid_postfix(LibreSsl::Bio* bio, void** key, LibreSslPemPasswordCallback callback,
@@ -885,7 +926,7 @@ void* APS5_VABI PEM_read_bio_PrivateKey_nid_postfix(LibreSsl::Bio* bio, void** k
     LibreSsl::PemBuffers record;
 
     long length = 0;
-    if (!LibreSsl::ReadPemBytes(bio, "ANY PRIVATE KEY", record, length, __func__)) return nullptr;
+    if (!LibreSsl::ReadPemBytes(bio, "ANY PRIVATE KEY", record, length, callback, userData, __func__)) return nullptr;
     const char* const name = record.name->data;
     const auto* data = reinterpret_cast<const unsigned char*>(record.data->data);
     void* result = nullptr;
@@ -915,17 +956,8 @@ void* APS5_VABI PEM_read_bio_PrivateKey_nid_postfix(LibreSsl::Bio* bio, void** k
         }
         char passbuf[1024];
         WipeGuard passGuard {passbuf, sizeof(passbuf)};
-        int passlen = -1;
-        if (callback != nullptr) {
-            passlen = callback(passbuf, static_cast<int>(sizeof(passbuf)), 0, userData);
-        } else if (userData != nullptr) {
-            const char* const text = static_cast<const char*>(userData);
-            std::size_t count = 0;
-            while (count < sizeof(passbuf) && text[count]) ++count;
-            std::memcpy(passbuf, text, count);
-            passlen = static_cast<int>(count);
-        }
-        if (passlen > static_cast<int>(sizeof(passbuf))) passlen = -1;
+        const int passlen =
+            LibreSsl::ReadPemPassword(passbuf, static_cast<int>(sizeof(passbuf)), callback, userData, __func__);
         if (passlen <= 0) {
             mbedtls_platform_zeroize(passbuf, sizeof(passbuf));
             PutError(PemLibrary, ReasonBadPasswordRead);
