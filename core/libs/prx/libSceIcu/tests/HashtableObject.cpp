@@ -389,6 +389,31 @@ void HostWrites() {
     hostWrites.clear();
     _ZN6icu_689Hashtable4initEPFi8UElementEPFaS1_S1_ES5_R10UErrorCode_nid_postfix(&table, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, &status);
     Require(status == 12 && hostWrites.empty());
+
+    table = Garbage();
+    status = 0;
+    _ZN6icu_689Hashtable4initEPFi8UElementEPFaS1_S1_ES5_R10UErrorCode_nid_postfix(&table, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, &status);
+    Require(status == 0);
+    const auto header = std::make_pair(reinterpret_cast<std::uintptr_t>(&table.hashObj), sizeof(table.hashObj));
+    const auto openedHeader = [&header] {
+        const bool opened = std::find(hostWrites.begin(), hostWrites.end(), header) != hostWrites.end();
+        hostWrites.clear();
+        return opened;
+    };
+    const void* missing = reinterpret_cast<const void*>(std::uintptr_t{5});
+    hostWrites.clear();
+    _ZN6icu_689Hashtable15setValueDeleterEPFvPvE_nid_postfix(&table, nullptr);
+    Require(openedHeader());
+    _ZN6icu_689Hashtable16setKeyComparatorEPFa8UElementS1_E_nid_postfix(&table, uhash_compareLong_nid_postfix);
+    Require(openedHeader());
+    _ZN6icu_689Hashtable18setValueComparatorEPFa8UElementS1_E_nid_postfix(&table, nullptr);
+    Require(openedHeader());
+    Require(_ZN6icu_689Hashtable6removeERKNS_13UnicodeStringE_nid_postfix(&table, missing) == nullptr && openedHeader());
+    Require(_ZN6icu_689Hashtable7removeiERKNS_13UnicodeStringE_nid_postfix(&table, missing) == 0 && openedHeader());
+    _ZN6icu_689Hashtable9removeAllEv_nid_postfix(&table);
+    Require(openedHeader());
+    _ZN6icu_689HashtableD1Ev_nid_postfix(&table);
+    Require(openedHeader());
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }
 
