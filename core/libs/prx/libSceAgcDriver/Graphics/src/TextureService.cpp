@@ -5,6 +5,7 @@
 #include "Recompiler.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -30,9 +31,11 @@ std::uint64_t Elapsed(std::chrono::steady_clock::time_point started) {
 std::uint64_t EnvironmentNumber(const char* name, std::uint64_t fallback) {
     const char* value = std::getenv(name);
     if (value == nullptr || *value == '\0') return fallback;
+    Require(std::isdigit(static_cast<unsigned char>(*value)) != 0 || (*value == '+' && std::isdigit(static_cast<unsigned char>(value[1])) != 0), std::string(name) + " is not an unsigned decimal number: " + value);
+    errno = 0;
     char* end = nullptr;
     const auto parsed = std::strtoull(value, &end, 10);
-    Require(end != nullptr && *end == '\0', std::string(name) + " is not a decimal number: " + value);
+    Require(errno == 0 && end != value && end != nullptr && *end == '\0', std::string(name) + " is not an unsigned decimal number: " + value);
     return parsed;
 }
 
@@ -409,21 +412,24 @@ std::uint32_t TextureService::refuse(const DeviceImageKeys::Key& key, const std:
         if (auto normalized = NormalizedReason(reason); reportedReasons.insert(normalized).second) std::fprintf(stderr, "[bindless] refusal reason (first of its kind, %s, %s): %s\n", RefusalKindNames[static_cast<std::size_t>(ClassifyBindlessRefusal(reason))], permanent ? "kept" : "retried on mapping changes", normalized.c_str());
     }
     if (const auto found = rejectionIndex.find(key); found != rejectionIndex.end()) {
-        if (found->second + 1u != cappedRejection) rejections[found->second] = RejectionDetail(key, reason);
+        rejections[found->second] = RejectionDetail(key, reason);
         return found->second + 1u;
     }
-    if (cappedRejection == 0u) {
-        if (rejections.size() < MaxRejectionDetails) {
-            rejections.push_back(RejectionDetail(key, reason));
-        } else {
-            rejections.push_back("further texture service refusal details were suppressed because the detail cap was reached");
-            cappedRejection = static_cast<std::uint32_t>(rejections.size());
-        }
+    if (cappedRejection != 0u) {
+        ++totals.refused;
+        return cappedRejection;
     }
-    const auto fault = cappedRejection != 0u ? cappedRejection : static_cast<std::uint32_t>(rejections.size());
-    rejectionIndex.emplace(key, fault - 1u);
+    if (rejections.size() < MaxRejectionDetails) {
+        rejections.push_back(RejectionDetail(key, reason));
+        const auto fault = static_cast<std::uint32_t>(rejections.size());
+        rejectionIndex.emplace(key, fault - 1u);
+        ++totals.refused;
+        return fault;
+    }
+    rejections.push_back("further texture service refusal details were suppressed because the detail cap was reached");
+    cappedRejection = static_cast<std::uint32_t>(rejections.size());
     ++totals.refused;
-    return fault;
+    return cappedRejection;
 }
 
 std::uint32_t TextureService::acquireImage(VkImageView view, VkImageLayout layout) {
@@ -1023,9 +1029,8 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
                 tracked.unmapped = false;
                 tracked.state = TableState::Queued;
             }
-            if (tracked.state != TableState::Done) {
-                completeTable(tracked, recorder, lock);
-            } else {
+            if (tracked.state != TableState::Done) completeTable(tracked, recorder, lock);
+            if (tracked.state == TableState::Done) {
                 redecode(tracked, recorder, lock);
                 if (tracked.evictionEpoch != evictionEpoch) reverify(tracked, recorder, lock);
             }
@@ -1149,11 +1154,25 @@ void TextureService::Revalidate(Recorder& recorder) {
         replace(key, recorder, lock, &item);
     }
     totals.earlyDropped += prepared.size();
+    const auto open = recorder.OpenSerial();
+    const auto idleBefore = open > options.idleSubmits ? open - options.idleSubmits : 0u;
     const auto budget = currentBudget();
     if (budget != 0 && pinnedBytes > budget) {
-        const auto open = recorder.OpenSerial();
-        const auto idleBefore = open > options.idleSubmits ? open - options.idleSubmits : 0u;
         if (idleBefore != 0) evictIdle(recorder, 0u, idleBefore, budget / 4u * 3u);
+    }
+    if (options.maxIdleTables != 0u && tables.size() > options.maxIdleTables && idleBefore != 0) {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> reclaimable;
+        for (const auto& [id, tracked] : tables) {
+            if (tracked.state == TableState::Done && tracked.lastUsed != 0u && tracked.lastUsed < idleBefore) reclaimable.emplace_back(tracked.lastUsed, id);
+        }
+        std::sort(reclaimable.begin(), reclaimable.end());
+        for (const auto& [used, id] : reclaimable) {
+            if (tables.size() <= options.maxIdleTables) break;
+            const auto found = tables.find(id);
+            if (found == tables.end()) continue;
+            ids.erase(found->second.registration);
+            tables.erase(found);
+        }
     }
     retireNow(recorder);
     totals.revalidateNanoseconds += Elapsed(started);

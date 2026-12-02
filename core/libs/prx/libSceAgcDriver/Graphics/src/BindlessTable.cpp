@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cctype>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <span>
@@ -35,8 +37,11 @@ bool BindlessImagesRequested() {
 std::uint32_t BindlessRingRecords() {
     const char* value = std::getenv("APS5_BINDLESS_RING_RECORDS");
     if (value == nullptr || *value == '\0') return BindlessTable::DefaultRingCapacity;
-    const auto records = std::strtoull(value, nullptr, 0);
-    Require(records >= 64u && records <= (1u << 20u) && std::has_single_bit(records), "APS5_BINDLESS_RING_RECORDS must be a power of two from 64 to 1048576");
+    Require(std::isdigit(static_cast<unsigned char>(*value)) != 0 || (*value == '+' && std::isdigit(static_cast<unsigned char>(value[1])) != 0), "APS5_BINDLESS_RING_RECORDS must be a power of two from 64 to 1048576");
+    errno = 0;
+    char* end = nullptr;
+    const auto records = std::strtoull(value, &end, 0);
+    Require(errno == 0 && end != value && end != nullptr && *end == '\0' && records >= 64u && records <= (1u << 20u) && std::has_single_bit(records), "APS5_BINDLESS_RING_RECORDS must be a power of two from 64 to 1048576");
     return static_cast<std::uint32_t>(records);
 }
 
@@ -126,13 +131,19 @@ void BindlessTable::Publish(Recorder& recorder) {
     ++totals.publications;
     if (!assign && !rebuilt && changed.empty() && !clear) return;
     if (discarded || discardBatch != batch) {
+        batchClearedSeen = false;
         recorder.OnDiscard([this] {
             std::lock_guard discardLock(mutex);
             republish = true;
+            if (std::exchange(batchClearedSeen, false)) {
+                std::lock_guard ringLock(rings->mutex);
+                rings->clearSeen = true;
+            }
         });
         discardBatch = batch;
     }
-    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    if (clear) batchClearedSeen = true;
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     if (clear) {
         context.Resolved(&DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, seen->Handle(), 0, VK_WHOLE_SIZE, 0u);
         ++totals.seenClears;

@@ -103,6 +103,7 @@ public:
         std::uint64_t budgetBytes = 0;
         std::function<std::uint64_t()> budgetSource;
         std::uint64_t idleSubmits = 64u;
+        std::size_t maxIdleTables = 4096u;
     };
 
     struct Counts {

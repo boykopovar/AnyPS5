@@ -1275,10 +1275,10 @@ struct VulkanDevice::State {
             Graphics::DestroyShadows(device);
             textureService.reset();
             recorder.reset();
-            bindlessTable.reset();
             // Cached graphics pipelines (with their framebuffers, modules, render passes and layouts)
             // belong to this device and must be destroyed while it lives.
             Graphics::ClearCachedPipelines(device);
+            bindlessTable.reset();
             Graphics::ClearDepthSurfaces(device);
             Graphics::ClearMultisampleTargets(device);
             Graphics::ClearSampleOrders(device);
