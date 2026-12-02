@@ -2,13 +2,13 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "DepthFastClearHarness.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
-#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
-#include "DepthFastClearHarness.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "tests/TemporaryFile.hpp"
 #include "prx/libSceAgcDriver/tests/MeshGeometryFixture.hpp"
@@ -370,6 +370,14 @@ alignas(256) constexpr std::array<std::uint32_t, 34> PointerChainRecordCode{
     0xf40c0917u, 0xfa000020u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu,
     0x3e000000u, 0xf09c0f08u, 0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u,
     0x80070408u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 36> PointerChainRecordCutCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4240b02u, 0x24000008u, 0xf4040b96u, 0xfa000010u,
+    0xf40c0917u, 0xfa000020u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu,
+    0x3e000000u, 0x7da400ffu, 0x00001000u, 0xf09c0f08u, 0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u,
+    0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
 alignas(256) std::array<std::uint32_t, Records * 16> Indirect{};
@@ -820,7 +828,7 @@ void RequireSnapshotFault(const Outcome& outcome, const char* reason, const std:
         Require(!Faulted(outcome) && outcome.log.find("BDA access failed") != std::string::npos && outcome.log.find("reason=1") != std::string::npos, what + " (bindless heap: the descriptor read did not fault as unmapped):\n" + outcome.log);
         return;
     }
-    Require(!Faulted(outcome), what + " (bindless heap: the live descriptor read faulted):\n" + outcome.log);
+    Require(!Faulted(outcome) && outcome.log.find("BDA access failed") == std::string::npos, what + " (bindless heap: the live descriptor read faulted):\n" + outcome.log);
 }
 
 bool Holds(const std::vector<std::array<std::uint32_t, 4>>& samplers, const std::array<std::uint32_t, 4>& sampler) {
@@ -939,7 +947,7 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
         Keys[0] = 0;
         Keys[1] = 1;
         const auto inactiveImage = RunDirectCode(device, TableDirectSamplerCode, opaqueBlack, image);
-        Require(BindlessHeap() || inactiveImage.imageTableCount == 2u, name + ": the inactive alpha-moving T# was not included in the snapshot");
+        Require(inactiveImage.bindlessHeap || inactiveImage.imageTableCount == 2u, name + ": the inactive alpha-moving T# was not included in the snapshot");
         Require(!Faulted(inactiveImage) && Group(inactiveImage, 0) == Group(directOpaque, 0), name + ": an inactive rejected table T# poisoned the active T#/direct S# pair:\n" + inactiveImage.log);
         Keys[0] = 1;
         Keys[1] = 0;
@@ -953,7 +961,7 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
             Keys[0] = 0;
             Keys[1] = 1;
             const auto inactiveSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, image) : RunDirectCode(device, TableSamplerCode, PointClamp, image);
-            Require(BindlessHeap() || Holds(inactiveSampler.samplerTable, opaqueBlack), pair + ": the inactive opaque-black S# was not included in the snapshot");
+            Require(inactiveSampler.bindlessHeap || Holds(inactiveSampler.samplerTable, opaqueBlack), pair + ": the inactive opaque-black S# was not included in the snapshot");
             Require(!Faulted(inactiveSampler) && Group(inactiveSampler, 0) == Group(control, 0), pair + ": an inactive rejected S# poisoned the active pair:\n" + inactiveSampler.log);
             Keys[0] = 1;
             Keys[1] = 0;
@@ -975,7 +983,7 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
         Keys[1] = 0;
     }
     const auto cut = Run(device, TableCutCode, 1, Lanes, 64);
-    Require(BindlessHeap() || Holds(cut.samplerTable, opaqueBlack), "image table border: the EXEC-clear opaque-black S# was not included in the snapshot");
+    Require(cut.bindlessHeap || Holds(cut.samplerTable, opaqueBlack), "image table border: the EXEC-clear opaque-black S# was not included in the snapshot");
     Require(!Faulted(cut), "image table border: an opaque-black S# selected with EXEC clear faulted:\n" + cut.log);
     Require(std::all_of(cut.words.begin(), cut.words.end(), [](std::uint32_t word) { return word == 0xdeadbeefu; }), "image table border: the EXEC-clear shader wrote output");
     for (const std::uint32_t border : {0u, 2u}) {
@@ -990,7 +998,7 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
         Keys[0] = 0;
         Keys[1] = 1;
         const auto inactiveImage = RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage);
-        Require(BindlessHeap() || inactiveImage.imageTableCount == 2u, name + ": the inactive integer T# was not included in the snapshot");
+        Require(inactiveImage.bindlessHeap || inactiveImage.imageTableCount == 2u, name + ": the inactive integer T# was not included in the snapshot");
         Require(!Faulted(inactiveImage) && Group(inactiveImage, 0) == Group(direct, 0), name + ": an inactive integer T# poisoned the float-border pair:\n" + inactiveImage.log);
         Keys[0] = 1;
         Keys[1] = 0;
@@ -1002,7 +1010,7 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
             Keys[0] = 0;
             Keys[1] = 1;
             const auto inactiveSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, floatImage) : RunDirectCode(device, TableSamplerCode, PointClamp, floatImage);
-            Require(BindlessHeap() || Holds(inactiveSampler.samplerTable, sampler), pair + ": the inactive border S# was not included in the snapshot");
+            Require(inactiveSampler.bindlessHeap || Holds(inactiveSampler.samplerTable, sampler), pair + ": the inactive border S# was not included in the snapshot");
             Require(!Faulted(inactiveSampler) && Group(inactiveSampler, 0) == Group(direct, 0), pair + ": an inactive rejected S# poisoned the active pair:\n" + inactiveSampler.log);
             Keys[0] = 1;
             Keys[1] = 0;
@@ -1010,7 +1018,7 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
             requireFault(activeSampler, "sampler table entry with a border needs dynamic texture numeric-class pairing", pair);
         }
         const auto inactiveExec = Run(device, TableCutCode, 1, Lanes, 64);
-        Require(BindlessHeap() || Holds(inactiveExec.samplerTable, sampler), name + ": the EXEC-clear border S# was not included in the snapshot");
+        Require(inactiveExec.bindlessHeap || Holds(inactiveExec.samplerTable, sampler), name + ": the EXEC-clear border S# was not included in the snapshot");
         Require(!Faulted(inactiveExec) && std::all_of(inactiveExec.words.begin(), inactiveExec.words.end(), [](std::uint32_t word) { return word == 0xdeadbeefu; }), name + ": the EXEC-clear border S# faulted or wrote output:\n" + inactiveExec.log);
     }
 }
@@ -2104,6 +2112,32 @@ void RunPointerChainRecordTests(AgcDriver::VulkanDevice& device) {
     store(Links.data() + 8u + 4u, Indirect.data() + 2u * 16u);
     const auto relinked = RunIndirectRecords(device, PointerChainRecordCode, 3);
     RequireRed(relinked, 1, Lanes, texels[0], "float texels after record 1's second pointer moved to another T#");
+
+    void* reserved = nullptr;
+#ifdef _WIN32
+    reserved = VirtualAlloc(nullptr, 65536, MEM_RESERVE, PAGE_NOACCESS);
+#else
+    reserved = mmap(nullptr, 65536, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (reserved == MAP_FAILED) reserved = nullptr;
+#endif
+    Require(reserved != nullptr, "cannot reserve an inaccessible range");
+    const auto kept = std::array{Table[Stride / 4u + 2u], Table[Stride / 4u + 3u]};
+    const auto lost = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(reserved));
+    Table[Stride / 4u + 2u] = static_cast<std::uint32_t>(lost);
+    Table[Stride / 4u + 3u] = static_cast<std::uint32_t>(lost >> 32u);
+    const auto cut = RunIndirectRecords(device, PointerChainRecordCutCode, 3);
+    Require(!Faulted(cut) && cut.log.find("BDA access failed") == std::string::npos, "image table: an unmapped link in a record's pointer chain selected with EXEC clear faulted:\n" + cut.log);
+    if (BindlessHeap()) {
+        const auto active = RunIndirectRecords(device, PointerChainRecordCode, 3);
+        Require(active.log.find("BDA access failed") != std::string::npos, "image table (bindless heap): an unmapped link in a record's pointer chain selected with EXEC set did not fault:\n" + active.log);
+    }
+    Table[Stride / 4u + 2u] = kept[0];
+    Table[Stride / 4u + 3u] = kept[1];
+#ifdef _WIN32
+    VirtualFree(reserved, 0, MEM_RELEASE);
+#else
+    munmap(reserved, 65536);
+#endif
 }
 
 void RunNestedSamplerTests(AgcDriver::VulkanDevice& device) {
@@ -3077,6 +3111,7 @@ void RequirePixelHeap(const PixelDraw& drawn, const std::string& what, AgcDriver
     const auto capabilities = device.Target().supportedCapabilities;
     const bool quad = std::find(capabilities.begin(), capabilities.end(), SpirvGroupNonUniformQuad) != capabilities.end();
     Require((drawn.quadBroadcasts != 0u) == (BindlessHeap() && quad), what + ": the implicit-LOD heap sample has " + std::to_string(drawn.quadBroadcasts) + " quad broadcasts");
+    Require(drawn.quadBroadcasts == 0u || (drawn.quadBroadcasts >= 8u && drawn.quadBroadcasts % 4u == 0u), what + ": the quad fallback broadcasts " + std::to_string(drawn.quadBroadcasts) + " values, not the mode and the image slot (and the sampler slot) of the chosen lane from each of the 4 lanes");
     Require(drawn.pixelHeap == BindlessHeap(), what + ": the pixel shader was " + (drawn.pixelHeap ? "" : "not ") + "lowered to the descriptor heap");
     Require(!drawn.vertexHeap, what + ": the table-free vertex shader was lowered to the descriptor heap");
     Require(!BindlessHeap() || !drawn.pixelTableBinding, what + ": the heap-served pixel table kept its image table binding");
@@ -3241,10 +3276,10 @@ void RunPixelRefusalTests(AgcDriver::VulkanDevice& device) {
     const auto first = refusedDraw();
     Require(first.find("through the bindless heap") != std::string::npos && first.find("rejected by the driver") != std::string::npos && first.find("matches no runtime mode") != std::string::npos, "bindless pixel refusal: a pixel draw that selected a refused entry did not fault with its reason: " + first);
     const auto after = service.Totals();
-    Require(after.refused > before.refused && after.refusals[noMode] > before.refusals[noMode] && kinds(after) - kinds(before) == after.refusals[noMode] - before.refusals[noMode], "bindless pixel refusal: the draw's refusal was not counted as no-mode: refused " + std::to_string(after.refused - before.refused) + ", by kind " + std::to_string(kinds(after) - kinds(before)) + ", no-mode " + std::to_string(after.refusals[noMode] - before.refusals[noMode]));
+    Require(after.refused - before.refused == 1u && after.refusals[noMode] - before.refusals[noMode] == 1u && kinds(after) - kinds(before) == 1u, "bindless pixel refusal: the draw's refusal was not counted once as no-mode: refused " + std::to_string(after.refused - before.refused) + ", by kind " + std::to_string(kinds(after) - kinds(before)) + ", no-mode " + std::to_string(after.refusals[noMode] - before.refusals[noMode]));
     const auto second = refusedDraw();
     const auto again = service.Totals();
-    Require(second.find("matches no runtime mode") != std::string::npos && kinds(again) == kinds(after) && again.created == after.created, "bindless pixel refusal: a second draw did not fault on the cached refusal, or refused the key again: " + second);
+    Require(second.find("matches no runtime mode") != std::string::npos && again.refused == after.refused && kinds(again) == kinds(after) && again.created == after.created, "bindless pixel refusal: a second draw did not fault on the cached refusal, or refused the key again: " + second);
     FillSampleTextures();
     std::puts("bindless pixel refusal: a pixel draw that selected a key-determined refusal faulted with its reason, counted once as no-mode, then cached");
 }

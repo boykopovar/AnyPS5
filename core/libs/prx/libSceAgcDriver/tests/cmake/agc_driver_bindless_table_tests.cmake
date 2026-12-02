@@ -7,11 +7,13 @@ add_custom_command(
         COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.2 -o "${agcBindlessLookupSpv}" "${agcBindlessLookupSource}"
         COMMAND ${CMAKE_COMMAND} -DINPUT=${agcBindlessLookupSpv} -DOUTPUT=${agcBindlessLookupHeader}
         -DSYMBOL=BINDLESS_LOOKUP_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
-        DEPENDS "${agcBindlessLookupSource}" glslang-standalone
+        DEPENDS "${agcBindlessLookupSource}" "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake" glslang-standalone
         VERBATIM
 )
+add_custom_target(agc_bindless_lookup_shader DEPENDS "${agcBindlessLookupHeader}")
 
-add_test_executable(agc_driver_bindless_table_tests EXCLUDE_FROM_ALL tests/BindlessTable.cpp ${agcBindlessLookupHeader})
+add_test_executable(agc_driver_bindless_table_tests EXCLUDE_FROM_ALL tests/BindlessTable.cpp)
+add_dependencies(agc_driver_bindless_table_tests agc_bindless_lookup_shader)
 target_include_directories(agc_driver_bindless_table_tests PRIVATE ${LIBS_INCLUDE_DIR} ${agcTestShaderGeneratedRoot} ${CMAKE_SOURCE_DIR}/core/shader/recompiler ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
 target_link_libraries(agc_driver_bindless_table_tests PRIVATE libSceAgcDriver SDL2-static libc)
 set_target_properties(agc_driver_bindless_table_tests PROPERTIES CXX_EXTENSIONS OFF)

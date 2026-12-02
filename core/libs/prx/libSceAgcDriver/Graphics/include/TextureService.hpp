@@ -103,6 +103,7 @@ public:
         std::uint64_t budgetBytes = 0;
         std::function<std::uint64_t()> budgetSource;
         std::uint64_t idleSubmits = 64u;
+        std::size_t maxIdleTables = 4096u;
     };
 
     struct Counts {
@@ -169,11 +170,13 @@ public:
     BindlessTable& Table() { return table; }
     const BindlessTable& Table() const { return table; }
     std::uint64_t Register(const BindlessTableRegistration& registration);
+    void StopWorker();
+    bool WorkerRunning() const;
     bool Primed(std::uint64_t id) const;
     std::vector<BindlessTableRegistration> Registrations() const;
     bool WaitPrimed(std::uint64_t id, std::uint32_t milliseconds);
     void Serve(std::span<const std::uint64_t> ids, Recorder& recorder);
-    void Publish(Recorder& recorder) { Serve({}, recorder); }
+    void Publish(Recorder& recorder);
     std::uint64_t PresentSerial(Recorder& recorder);
     void AfterPresentWait(Recorder& recorder, std::uint64_t waitedNanoseconds);
     void PrepareRevalidation();

@@ -102,6 +102,9 @@ private:
     std::shared_ptr<Buffer> seen;
     std::shared_ptr<Buffer> ring;
     std::uint64_t ringBatch = 0;
+    bool republish = false;
+    bool batchClearedSeen = false;
+    std::uint64_t discardBatch = 0;
     std::shared_ptr<Rings> rings;
     Counts totals;
 };
