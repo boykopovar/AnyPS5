@@ -16,6 +16,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -311,6 +314,61 @@ void TestSignalSlotDuplicate() {
     FreeNodes(signal);
 }
 
+class ProtectedPage {
+public:
+    ProtectedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        address = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(address != nullptr);
+#else
+        pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        address = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(address != MAP_FAILED);
+#endif
+    }
+    ProtectedPage(const ProtectedPage&) = delete;
+    ProtectedPage& operator=(const ProtectedPage&) = delete;
+    ~ProtectedPage() {
+#ifdef _WIN32
+        VirtualFree(address, 0, MEM_RELEASE);
+#else
+        munmap(address, pageSize);
+#endif
+    }
+    void* Address() const { return address; }
+    void ReadOnly(bool readOnly) const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(address, pageSize, readOnly ? PAGE_READONLY : PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(address, pageSize, readOnly ? PROT_READ : PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+
+private:
+    void* address = nullptr;
+    std::size_t pageSize = 0;
+};
+
+void TestSignalSlotDuplicateOnReadOnlySignal() {
+    ProtectedPage page;
+    auto* manager = static_cast<WebRtcNetworkManagerBase*>(page.Address());
+    _ZN3rtc18NetworkManagerBaseC2Ev_nid_postfix(manager);
+    auto& signal = manager->signalError;
+    auto original = Slots();
+    auto copy = Slots();
+    auto* node = Connect(signal, original, 7, 0x77);
+    page.ReadOnly(true);
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { reinterpret_cast<SlotDuplicate>(signal.slotDuplicate)(&signal, &original, &copy); });
+    Require(events.empty() && node->links.next == &signal.connectedSlots && signal.connectedSlotCount == 1);
+    page.ReadOnly(false);
+    FreeNodes(signal);
+}
+
 void TestInvalidObjects() {
     RequireThrows<std::invalid_argument>([] { _ZN3rtc18NetworkManagerBaseC2Ev_nid_postfix(nullptr); });
 }
@@ -329,6 +387,7 @@ int main() {
         TestVtables();
         TestSignalSlotDisconnect();
         TestSignalSlotDuplicate();
+        TestSignalSlotDuplicateOnReadOnlySignal();
         TestInvalidObjects();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "libwebrtc NetworkManagerBase exception: %s\n", error.what());

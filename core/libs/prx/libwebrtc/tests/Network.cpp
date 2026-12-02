@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <source_location>
 #include <stdexcept>
 #include <vector>
@@ -238,6 +239,14 @@ public:
 #endif
     }
     char* Readable() const { return static_cast<char*>(address) + pageSize; }
+    void ReadOnly(bool readOnly) const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(Readable(), pageSize, readOnly ? PAGE_READONLY : PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(Readable(), pageSize, readOnly ? PROT_READ : PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
 
 private:
     void* address = nullptr;
@@ -261,11 +270,12 @@ void TestMalformedHeapStringsThrowFirst() {
         char* pointer;
         std::size_t capacity;
     };
-    const std::array<Malformed, 4> malformed{{
+    const std::array<Malformed, 5> malformed{{
         {nullptr, WebRtcGuestStringInlineCapacity + 1},
         {nullptr, GuestStringStorage::LargeAllocation},
         {pages.Readable(), GuestStringStorage::LargeAllocation - 1},
         {pages.Readable() + 64, GuestStringStorage::LargeAllocation},
+        {pages.Readable() + 64, SIZE_MAX},
     }};
     for (const auto& string : malformed) {
         network->key = {};
@@ -286,6 +296,22 @@ void TestMalformedHeapStringsThrowFirst() {
                                          {EventKind::Free, node, nullptr},
                                          {EventKind::Disconnect, &slots, &network->signalTypeChanged}});
     delete network;
+}
+
+void TestReadOnlyNetworkThrowsFirst() {
+    GuardedPages pages;
+    auto* network = new (pages.Readable()) WebRtcNetwork(EmptyNetwork());
+    InitSignal(network->signalTypeChanged);
+    InitSignal(network->signalNetworkPreferenceChanged);
+    network->name = HeapString(31, 'n');
+    void* name = network->name.pointer;
+    pages.ReadOnly(true);
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { _ZN3rtc7NetworkD1Ev_nid_postfix(network); });
+    Require(events.empty());
+    pages.ReadOnly(false);
+    _ZN3rtc7NetworkD1Ev_nid_postfix(network);
+    Require(events == std::vector<Event>{{EventKind::Free, name, nullptr}});
 }
 
 void TestInvalidNetworks() {
@@ -351,6 +377,7 @@ int main() {
         TestEmptyNetwork();
         TestInvalidNetworks();
         TestMalformedHeapStringsThrowFirst();
+        TestReadOnlyNetworkThrowsFirst();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "libwebrtc Network exception: %s\n", error.what());
         return 1;
