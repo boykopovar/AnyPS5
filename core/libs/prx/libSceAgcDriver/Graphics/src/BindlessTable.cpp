@@ -125,10 +125,13 @@ void BindlessTable::Publish(Recorder& recorder) {
     }
     ++totals.publications;
     if (!assign && !rebuilt && changed.empty() && !clear) return;
-    recorder.OnDiscard([this] {
-        std::lock_guard discardLock(mutex);
-        republish = true;
-    });
+    if (discarded || discardBatch != batch) {
+        recorder.OnDiscard([this] {
+            std::lock_guard discardLock(mutex);
+            republish = true;
+        });
+        discardBatch = batch;
+    }
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     if (clear) {
         context.Resolved(&DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, seen->Handle(), 0, VK_WHOLE_SIZE, 0u);
