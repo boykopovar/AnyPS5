@@ -53,19 +53,33 @@
 
 namespace {
 
-void RequireWritable(void* address, std::size_t bytes, const char* message) {
+struct KeptErrno {
+    int value;
+    ~KeptErrno() { errno = value; }
+};
+
+void* NonNull(void* address, const char* message) {
     if (!address)
         throw std::invalid_argument(message);
-    const int savedErrno = errno;
-    bool writable = false;
-    {
-        const GuestArena::HostWrite guard(address, bytes);
-        writable = guard.Open() && GuestWritable_nid_no_patch(address, bytes);
-    }
-    errno = savedErrno;
-    if (!writable)
-        throw std::invalid_argument(message);
+    return address;
 }
+
+class HostAccess {
+public:
+    HostAccess(void* address, std::size_t bytes, const char* message) : kept{errno}, guard(NonNull(address, message), bytes) {
+        const bool writable = guard.Open() && GuestWritable_nid_no_patch(address, bytes);
+        errno = kept.value;
+        if (!writable)
+            throw std::invalid_argument(message);
+    }
+    ~HostAccess() { kept.value = errno; }
+    HostAccess(const HostAccess&) = delete;
+    HostAccess& operator=(const HostAccess&) = delete;
+
+private:
+    KeptErrno kept;
+    GuestArena::HostWrite guard;
+};
 
 }
 
@@ -74,8 +88,8 @@ extern "C" {
 void APS5_VABI _ZN6webrtc12AudioDecoder11ParseResultC1EjiNSt8__sce_v210unique_ptrINS0_17EncodedAudioFrameENS2_14default_deleteIS4_EEEE_nid_postfix(
     WebRtcAudioDecoderParseResult* result, std::uint32_t timestamp, std::int32_t priority, void** frame) {
     constexpr const char* message = "AudioDecoder::ParseResult constructor requires a writable result and frame";
-    RequireWritable(result, sizeof(*result), message);
-    RequireWritable(frame, sizeof(*frame), message);
+    const HostAccess resultAccess(result, sizeof(*result), message);
+    const HostAccess frameAccess(frame, sizeof(*frame), message);
     void* const owned = *frame;
     *frame = nullptr;
     result->timestamp = timestamp;

@@ -1,6 +1,8 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -80,6 +82,46 @@ bool ThrowsInvalid(TCall call) {
     return false;
 }
 
+#ifdef _WIN32
+constexpr std::size_t OwnedBlockBytes = 0x10000;
+unsigned char* ownedBlock = nullptr;
+std::uintptr_t probeAt = 0;
+std::int32_t armProbes = 0;
+std::int32_t armedProbes = 0;
+
+bool ArmOwnedBlock() {
+    std::uint64_t word = 0;
+    return GuestArena::GuestArenaArmOwned_nid_no_patch(reinterpret_cast<std::uintptr_t>(ownedBlock), OwnedBlockBytes, &word, 1, 1);
+}
+
+void ProbeArm(std::uintptr_t address, std::size_t) {
+    if (address != probeAt) return;
+    ++armProbes;
+    if (ArmOwnedBlock()) ++armedProbes;
+}
+
+void HeldWrites() {
+    if (!GuestArena::GuestArenaWriteWatched_nid_postfix()) return;
+    ownedBlock = static_cast<unsigned char*>(GuestArena::GuestArenaAllocate_nid_postfix(OwnedBlockBytes, OwnedBlockBytes));
+    Require(ownedBlock != nullptr);
+    GuestArena::GuestArenaCommit_nid_postfix(ownedBlock, OwnedBlockBytes, PAGE_READWRITE, OwnedBlockBytes);
+    auto* result = reinterpret_cast<WebRtcAudioDecoderParseResult*>(ownedBlock + 64);
+    std::memset(result, 0xCD, sizeof(*result));
+    Frame frame{frameVtable};
+    void* owner = &frame;
+    Require(ArmOwnedBlock());
+    probeAt = reinterpret_cast<std::uintptr_t>(&owner);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ProbeArm);
+    Construct(result, 5, 2, &owner);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(armProbes > 0 && armedProbes == 0);
+    Require(result->timestamp == 5 && result->priority == 2 && result->frame == &frame && owner == nullptr);
+    GuestArena::GuestArenaReset_nid_postfix(ownedBlock, OwnedBlockBytes);
+    GuestArena::GuestArenaRelease_nid_postfix(ownedBlock, OwnedBlockBytes);
+    ownedBlock = nullptr;
+}
+#endif
+
 }
 
 int main() {
@@ -118,6 +160,10 @@ int main() {
     Require(ThrowsInvalid([&] { Construct(&result, 1, 0, static_cast<void**>(readOnly.address)); }));
     Require(std::memcmp(&result, &untouched, sizeof(result)) == 0);
     Require(errno == 71);
+
+#ifdef _WIN32
+    HeldWrites();
+#endif
 
     std::puts("libwebrtc AudioDecoder::ParseResult constructor tests passed");
     return 0;

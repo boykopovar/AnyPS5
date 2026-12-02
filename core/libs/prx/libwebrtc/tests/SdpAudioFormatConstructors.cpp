@@ -2,6 +2,7 @@
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
 #include <cerrno>
@@ -28,8 +29,11 @@ namespace {
 std::set<void*> live;
 std::size_t failAfterAllocations = static_cast<std::size_t>(-1);
 std::size_t allocationCounter = 0;
+void (*onAllocate)() = nullptr;
 
 void* APS5_VABI TestAllocate(std::size_t size) {
+    if (onAllocate)
+        onAllocate();
     if (allocationCounter >= failAfterAllocations)
         throw std::bad_alloc();
     ++allocationCounter;
@@ -371,6 +375,8 @@ void TestFailures() {
     auto* const sourceBegin = source.beginNode;
     Require(ThrowsInvalid([&] { ConstructMove(reinterpret_cast<WebRtcSdpAudioFormat*>(sourceRoot), name, 1, 1, &source); }));
     Require(ThrowsInvalid([&] { ConstructMove(reinterpret_cast<WebRtcSdpAudioFormat*>(sourceBegin), name, 1, 1, &source); }));
+    Require(ThrowsInvalid([&] { ConstructCopy(reinterpret_cast<WebRtcSdpAudioFormat*>(sourceRoot), name, 1, 1, &source); }));
+    Require(ThrowsInvalid([&] { ConstructCopy(reinterpret_cast<WebRtcSdpAudioFormat*>(sourceBegin), name, 1, 1, &source); }));
     Require(source.root == sourceRoot && source.beginNode == sourceBegin && source.size == 4);
     Require(sourceRoot->links.parent == EndNode(source) && sourceRoot->links.left == sourceBegin && sourceBegin->links.parent == sourceRoot);
     source.size = 3;
@@ -413,6 +419,65 @@ void TestFailures() {
     Require(live.empty());
 }
 
+#ifdef _WIN32
+constexpr std::size_t OwnedBlockBytes = 0x10000;
+unsigned char* ownedBlock = nullptr;
+std::int32_t armProbes = 0;
+std::int32_t armedProbes = 0;
+
+bool ArmOwnedBlock() {
+    std::uint64_t word = 0;
+    return GuestArena::GuestArenaArmOwned_nid_no_patch(reinterpret_cast<std::uintptr_t>(ownedBlock), OwnedBlockBytes, &word, 1, 1);
+}
+
+void ProbeArm() {
+    ++armProbes;
+    if (ArmOwnedBlock())
+        ++armedProbes;
+}
+
+WebRtcSdpAudioFormat* ArmedFormat() {
+    auto* format = reinterpret_cast<WebRtcSdpAudioFormat*>(ownedBlock + 64);
+    std::memset(format, 0xcd, sizeof(*format));
+    Require(ArmOwnedBlock());
+    armProbes = 0;
+    armedProbes = 0;
+    return format;
+}
+
+void TestHeldWrites() {
+    if (!GuestArena::GuestArenaWriteWatched_nid_postfix())
+        return;
+    ownedBlock = static_cast<unsigned char*>(GuestArena::GuestArenaAllocate_nid_postfix(OwnedBlockBytes, OwnedBlockBytes));
+    Require(ownedBlock != nullptr);
+    GuestArena::GuestArenaCommit_nid_postfix(ownedBlock, OwnedBlockBytes, PAGE_READWRITE, OwnedBlockBytes);
+    const WebRtcStringView name = View("a-long-name-that-the-guest-heap-holds");
+    WebRtcStringMap source;
+    InitEmptyMap(source);
+    AttachSampleTree(source);
+    onAllocate = ProbeArm;
+    WebRtcSdpAudioFormat* format = ArmedFormat();
+    ConstructPlain(format, name, 48000, 2);
+    Require(armProbes > 0 && armedProbes == 0);
+    Destroy(*format);
+    format = ArmedFormat();
+    ConstructCopy(format, View("opus"), 48000, 2, &source);
+    Require(armProbes > 0 && armedProbes == 0);
+    Require(format->parameters.size == 4 && format->parameters.root != source.root);
+    Destroy(*format);
+    format = ArmedFormat();
+    ConstructMove(format, name, 48000, 2, &source);
+    Require(armProbes > 0 && armedProbes == 0);
+    Require(format->parameters.size == 4 && source.size == 0);
+    onAllocate = nullptr;
+    Destroy(*format);
+    Require(live.empty());
+    GuestArena::GuestArenaReset_nid_postfix(ownedBlock, OwnedBlockBytes);
+    GuestArena::GuestArenaRelease_nid_postfix(ownedBlock, OwnedBlockBytes);
+    ownedBlock = nullptr;
+}
+#endif
+
 }
 
 int main() {
@@ -426,6 +491,9 @@ int main() {
     TestCopyParameters();
     TestMoveParameters();
     TestFailures();
+#ifdef _WIN32
+    TestHeldWrites();
+#endif
     std::puts("libwebrtc SdpAudioFormat constructors tests passed");
     return 0;
 }
