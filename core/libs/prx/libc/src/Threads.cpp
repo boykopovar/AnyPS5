@@ -172,10 +172,11 @@ char destroyedMutexMarker;
 DinkumwareMutex* ResolveMutex(void** handle, const char* function) {
     if (!handle)
         throw std::invalid_argument(std::string(function) + ": null mutex handle pointer");
-    auto* mutex = static_cast<DinkumwareMutex*>(*handle);
+    void* const current = __atomic_load_n(handle, __ATOMIC_ACQUIRE);
+    auto* mutex = static_cast<DinkumwareMutex*>(current);
     if (!mutex)
         throw std::invalid_argument(std::string(function) + ": null mutex handle");
-    if (*handle == &destroyedMutexMarker)
+    if (current == &destroyedMutexMarker)
         throw std::invalid_argument(std::string(function) + ": destroyed mutex");
     if (mutex->tag != mutexTag)
         throw std::invalid_argument(std::string(function) + ": not a mutex created by _Mtx_init");
@@ -256,17 +257,21 @@ int APS5_VABI _Mtx_lock_nid_postfix(void** handle) {
 }
 
 int APS5_VABI _Mtx_trylock_nid_postfix(void** handle) {
-    if (handle && *handle == &destroyedMutexMarker)
+    void* current = handle ? __atomic_load_n(handle, __ATOMIC_ACQUIRE) : nullptr;
+    if (current == &destroyedMutexMarker)
         return threadError;
-    if (handle && !*handle) {
+    if (handle && !current) {
         auto* created = new (std::nothrow) DinkumwareMutex();
         if (!created)
             return threadNomem;
         void* expected = nullptr;
         if (!__atomic_compare_exchange_n(handle, &expected, static_cast<void*>(created), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
             delete created;
+        current = __atomic_load_n(handle, __ATOMIC_ACQUIRE);
+        if (current == &destroyedMutexMarker)
+            return threadError;
     }
-    if (handle && *handle && static_cast<const DinkumwareMutex*>(*handle)->tag != mutexTag)
+    if (current && static_cast<const DinkumwareMutex*>(current)->tag != mutexTag)
         return threadError;
     auto* mutex = ResolveMutex(handle, "_Mtx_trylock");
     const auto self = std::this_thread::get_id();
