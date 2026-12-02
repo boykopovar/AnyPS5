@@ -2287,6 +2287,16 @@ static void ConnectAgainWhileSendPolls(int socket) {
     pendingReconnectError = *sceNetErrnoLoc();
 }
 
+static std::array<std::uint8_t, 16> connectWhenSendStarts{};
+static std::atomic<int> connectWhenSendStartsResult{0};
+static std::atomic<int> connectWhenSendStartsError{0};
+
+static void ConnectWhenSendStarts(int socket) {
+    GuestSceNetTest::SetSendStartForTests_nid_no_patch(nullptr);
+    connectWhenSendStartsResult = sceNetConnect(socket, connectWhenSendStarts.data(), connectWhenSendStarts.size());
+    connectWhenSendStartsError = *sceNetErrnoLoc();
+}
+
 static void CheckSendDuringConnect() {
     const int listener = socket_nid_postfix(2, 1, 0);
     Require(listener >= 0);
@@ -2339,6 +2349,33 @@ static void CheckSendDuringConnect() {
     Require(refusedReconnect < 0 && pendingReconnect < 0 && pendingReconnectError == 36);
     Require(Failed(staleSend, 57));
     Require(Failed(sceNetSend(stale, "x", 1, 0), 57));
+    const int late = sceNetSocket("late-connect", 2, 1, 6);
+    Require(late >= 0 && Failed(sceNetConnect(late, closedAddress.data(), closedAddress.size()), 61));
+    Require(sceNetSetsockopt(late, 0xffff, 0x1200, &on, sizeof(on)) == 0);
+    connectWhenSendStarts = address;
+    GuestSceNetTest::SetSendStartForTests_nid_no_patch(ConnectWhenSendStarts);
+    const auto lateSend = sceNetSend(late, "x", 1, 0);
+    GuestSceNetTest::SetSendStartForTests_nid_no_patch(nullptr);
+    Require(connectWhenSendStartsResult < 0 && connectWhenSendStartsError == 36);
+    Require(Failed(lateSend, 57));
+    Require(sceNetSocketClose(late) == 0);
+    const int open = socket_nid_postfix(2, 1, 0);
+    std::array<std::uint8_t, 16> openAddress{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(open >= 0 && bind_nid_postfix(open, openAddress.data(), openAddress.size()) == 0 && listen_nid_postfix(open, 8) == 0);
+    size = openAddress.size();
+    Require(getsockname_nid_postfix(open, openAddress.data(), &size) == 0);
+    const int timed = sceNetSocket("timed-connect", 2, 1, 6);
+    const int timeout = 2000000;
+    Require(timed >= 0 && sceNetSetsockopt(timed, 0xffff, 0x1109, &timeout, sizeof(timeout)) == 0);
+    sendWhileConnectStarts = 0;
+    connectWhileConnectStarts = 0;
+    GuestSceNetTest::SetConnectStartForTests_nid_no_patch(SendWhileConnectStarts);
+    const int timedConnected = sceNetConnect(timed, openAddress.data(), openAddress.size());
+    GuestSceNetTest::SetConnectStartForTests_nid_no_patch(nullptr);
+    Require(sendWhileConnectStarts == static_cast<int>(0x80410100u | 57));
+    Require(connectWhileConnectStarts < 0);
+    Require(timedConnected == 0 && sceNetSend(timed, "x", 1, 0) == 1);
+    Require(sceNetSocketClose(timed) == 0 && close_nid_postfix(open) == 0);
     Require(sceNetSocketClose(stale) == 0 && close_nid_postfix(closed) == 0);
     for (const int client : clients) Require(sceNetSocketClose(client) == 0);
     Require(close_nid_postfix(listener) == 0);

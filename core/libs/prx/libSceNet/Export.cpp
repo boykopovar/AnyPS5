@@ -484,6 +484,7 @@ std::array<std::uint8_t, 32> g_net_init_param{};
 std::atomic<GuestSceNetTest::ResolverLookup> g_resolverLookupForTests{nullptr};
 std::atomic<GuestSceNetTest::ConnectStart> g_connectStartForTests{nullptr};
 std::atomic<GuestSceNetTest::ConnectStart> g_sendPolledForTests{nullptr};
+std::atomic<GuestSceNetTest::ConnectStart> g_sendStartForTests{nullptr};
 std::atomic<GuestSceNetTest::ResolverReverseLookup> g_resolverReverseLookupForTests{nullptr};
 std::atomic<std::uint32_t> g_lo0_flags{NET_IFF_LO0_DEFAULT};
 
@@ -1076,6 +1077,10 @@ void GuestSceNetTest::SetConnectStartForTests_nid_no_patch(ConnectStart hook) no
 
 void GuestSceNetTest::SetSendPolledForTests_nid_no_patch(ConnectStart hook) noexcept {
     g_sendPolledForTests.store(hook);
+}
+
+void GuestSceNetTest::SetSendStartForTests_nid_no_patch(ConnectStart hook) noexcept {
+    g_sendStartForTests.store(hook);
 }
 
 void GuestSceNetTest::SetResolverReverseLookupForTests_nid_no_patch(ResolverReverseLookup lookup) noexcept {
@@ -1747,24 +1752,30 @@ static void end_connect(int s, const Sock& socket, bool pending) {
     errno = saved;
 }
 
-static bool send_before_connect(int s, Sock socket) {
+static bool send_before_connect(int s, const Sock& snapshot) {
+    if (const auto hook = g_sendStartForTests.load()) hook(s);
     for (;;) {
+        Sock socket;
+        {
+            std::lock_guard lock(g_mutex);
+            const auto current = g_socks.find(s);
+            if (current == g_socks.end() || current->second.native != snapshot.native) return false;
+            socket = current->second;
+        }
         if (!socket.connectPending) return false;
         if (socket.connectsInHost > 0) return true;
         pollfd entry{socket.native->value, POLLOUT, 0};
         int ready;
         do ready = ::poll(&entry, 1, 0); while (ready < 0 && errno == EINTR);
         if (ready < 0) throw std::runtime_error("sceNetSend: polling a pending connect failed, errno " + std::to_string(errno));
-        if (ready == 0) return true;
         if (const auto hook = g_sendPolledForTests.load()) hook(s);
         std::lock_guard lock(g_mutex);
         const auto current = g_socks.find(s);
-        if (current == g_socks.end() || current->second.native != socket.native) return false;
-        if (current->second.connectAttempt == socket.connectAttempt && current->second.connectsInHost == 0) {
-            current->second.connectPending = false;
-            return false;
-        }
-        socket = current->second;
+        if (current == g_socks.end() || current->second.native != snapshot.native) return false;
+        if (!current->second.connectPending || current->second.connectsInHost != 0 || current->second.connectAttempt != socket.connectAttempt) continue;
+        if (ready == 0) return true;
+        current->second.connectPending = false;
+        return false;
     }
 }
 #endif
@@ -1835,7 +1846,16 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
     }
 #endif
     if (socket.type == NET_SOCK_STREAM && connectTimeout > 0 && !socket.native->nonblock) {
+#ifdef __linux__
+        const bool timedBegan = begin_connect(s, socket);
+        if (timedBegan) {
+            if (const auto hook = g_connectStartForTests.load()) hook(s);
+        }
+#endif
         const int error = connect_within(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length, connectTimeout);
+#ifdef __linux__
+        if (timedBegan) end_connect(s, socket, false);
+#endif
         if (error == CONNECT_EXPIRED) {
             socket.native->connectExpired = 1;
             return fail(NET_EAGAIN);
