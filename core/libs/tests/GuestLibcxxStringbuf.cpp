@@ -1,6 +1,7 @@
 #include "GuardedBuffer.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -13,6 +14,14 @@ namespace {
 void Require(bool value) {
     if (!value)
         std::abort();
+}
+
+std::uintptr_t payloadWriteAddress = 0;
+std::size_t payloadWriteSize = 0;
+
+void RecordPayloadWrite(std::uintptr_t address, std::size_t size) {
+    if (size == payloadWriteSize)
+        payloadWriteAddress = address;
 }
 
 void TestLibcxxStringbufGetter() {
@@ -47,8 +56,10 @@ void TestLibcxxStringbufGetter() {
             Require(taggedAllocation == (allocation | 1) && size == expected.size() && bytes != nullptr);
         }
         Require(std::string_view(bytes, expected.size()) == expected && bytes[expected.size()] == '\0');
+        const auto address = reinterpret_cast<std::uintptr_t>(bytes);
         if (allocation != 0)
             _ZdlPv_nid_postfix(const_cast<char*>(bytes));
+        return address;
     };
 
     check("");
@@ -67,7 +78,11 @@ void TestLibcxxStringbufGetter() {
     stream.putStart = Output.data();
     stream.putCurrent = Output.data() + Output.size();
     stream.highWater = Output.data() + 2;
-    check(Output, 32);
+    payloadWriteSize = Output.size() + 1;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RecordPayloadWrite);
+    const auto payload = check(Output, 32);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(payloadWriteAddress == payload);
     Require(stream.highWater == stream.putCurrent);
 
     stream.mode = 0x10;
@@ -75,18 +90,37 @@ void TestLibcxxStringbufGetter() {
     check(Output, 32);
     Require(stream.highWater == Output.data() + Output.size());
 
+    auto checkRejected = [&](unsigned char* result, std::size_t writableSize) {
+        const auto* const highWater = stream.highWater;
+        bool rejected = false;
+        try {
+            _ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEE3strEv_nid_postfix(result, &stream);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        Require(rejected && stream.highWater == highWater);
+        Require(std::all_of(result, result + writableSize, [](unsigned char byte) { return byte == 0xa5; }));
+    };
+
     GuardedBuffer guarded;
-    auto* const partialResult = guarded.At(16);
     stream.highWater = Output.data() + 2;
     stream.putCurrent = Output.data() + Output.size();
-    bool rejected = false;
-    try {
-        _ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEE3strEv_nid_postfix(partialResult, &stream);
-    } catch (const std::invalid_argument&) {
-        rejected = true;
+    checkRejected(guarded.At(16), 16);
+
+    for (const auto size : {8u, 32u}) {
+        stream.putStart = guarded.At<char>(size - 4);
+        stream.putCurrent = stream.putStart + size;
+        stream.highWater = stream.putStart + 2;
+        std::array<unsigned char, 24> result{};
+        result.fill(0xa5);
+        checkRejected(result.data(), result.size());
     }
-    Require(rejected && stream.highWater == Output.data() + 2);
-    Require(std::all_of(partialResult, partialResult + 16, [](unsigned char byte) { return byte == 0xa5; }));
+
+    stream.putStart = Output.data();
+    stream.putCurrent = Output.data() + 5;
+    stream.highWater = Output.data() + 2;
+    check(Output.substr(0, 5));
+    Require(stream.highWater == stream.putCurrent);
 }
 
 }

@@ -2,6 +2,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -49,22 +50,15 @@ extern "C" void* APS5_VABI _ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9
     if (!GuestCopyIn_nid_no_patch(&stream, guest, sizeof(stream)))
         throw std::invalid_argument("libc++ stringbuf: unreadable buffer");
 
-    const GuestArena::HostWrite resultAccess(result, sizeof(ShortString));
-    if (!resultAccess.Open() || !GuestWritable_nid_no_patch(result, sizeof(ShortString)))
-        throw std::invalid_argument("libc++ stringbuf: unwritable string result");
-
     const char* first = nullptr;
     const char* last = nullptr;
+    bool advanceHighWater = false;
     if ((stream.mode & Output) != 0) {
         first = stream.putStart;
         last = stream.highWater;
-        if (reinterpret_cast<std::uintptr_t>(last) < reinterpret_cast<std::uintptr_t>(stream.putCurrent)) {
+        advanceHighWater = reinterpret_cast<std::uintptr_t>(last) < reinterpret_cast<std::uintptr_t>(stream.putCurrent);
+        if (advanceHighWater)
             last = stream.putCurrent;
-            const GuestArena::HostWrite highWaterAccess(&guest->highWater, sizeof(last));
-            if (!highWaterAccess.Open() || !GuestWritable_nid_no_patch(&guest->highWater, sizeof(last)) ||
-                !GuestCopyOut_nid_no_patch(&guest->highWater, &last, sizeof(last)))
-                throw std::invalid_argument("libc++ stringbuf: unwritable high water mark");
-        }
     } else if ((stream.mode & Input) != 0) {
         first = stream.getStart;
         last = stream.getEnd;
@@ -78,30 +72,43 @@ extern "C" void* APS5_VABI _ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9
         _ZSt14_Xlength_errorPKc_nid_postfix("basic_string");
 
     ShortString shortString{};
+    LongString longString{};
+    const void* completed = &shortString;
+    std::unique_ptr<char, decltype(&_ZdlPv_nid_postfix)> data{nullptr, &_ZdlPv_nid_postfix};
     if (size < shortString.data.size()) {
         shortString.sizeShifted = static_cast<unsigned char>(size << 1);
-        if (!GuestCopyIn_nid_no_patch(shortString.data.data(), first, size) ||
-            !GuestCopyOut_nid_no_patch(result, &shortString, sizeof(shortString)))
-            throw std::invalid_argument("libc++ stringbuf: inaccessible short string");
-        return result;
+        if (!GuestCopyIn_nid_no_patch(shortString.data.data(), first, size))
+            throw std::invalid_argument("libc++ stringbuf: unreadable short string");
+    } else {
+        if (!GuestReadable_nid_no_patch(first, size))
+            throw std::invalid_argument("libc++ stringbuf: unreadable string data");
+
+        constexpr std::size_t SmallestLongAllocation = 26;
+        const auto allocation = size == shortString.data.size() ? SmallestLongAllocation : (size | AllocationMask) + 1;
+        data.reset(static_cast<char*>(_Znwm_nid_postfix(allocation)));
+        const GuestArena::HostWrite dataAccess(data.get(), size + 1);
+        if (!dataAccess.Open() || !GuestWritable_nid_no_patch(data.get(), size + 1))
+            throw std::invalid_argument("libc++ stringbuf: unwritable string data");
+        if (!GuestCopyIn_nid_no_patch(data.get(), first, size))
+            throw std::invalid_argument("libc++ stringbuf: unreadable string data");
+
+        data.get()[size] = '\0';
+        longString = {allocation | 1, size, data.get()};
+        completed = &longString;
     }
 
-    if (!GuestReadable_nid_no_patch(first, size))
-        throw std::invalid_argument("libc++ stringbuf: unreadable string data");
-
-    constexpr std::size_t SmallestLongAllocation = 26;
-    const auto allocation = size == shortString.data.size() ? SmallestLongAllocation : (size | AllocationMask) + 1;
-    std::unique_ptr<char, decltype(&_ZdlPv_nid_postfix)> data{
-        static_cast<char*>(_Znwm_nid_postfix(allocation)), &_ZdlPv_nid_postfix,
-    };
-    if (!GuestCopyIn_nid_no_patch(data.get(), first, size))
-        throw std::invalid_argument("libc++ stringbuf: unreadable string data");
-
-    data.get()[size] = '\0';
-    const LongString longString{allocation | 1, size, data.get()};
-    if (!GuestCopyOut_nid_no_patch(result, &longString, sizeof(longString)))
+    auto* const highWater = advanceHighWater ? &guest->highWater : nullptr;
+    const auto highWaterBytes = advanceHighWater ? sizeof(last) : 0;
+    const GuestArena::HostWrite resultAccess(result, sizeof(shortString));
+    const GuestArena::HostWrite highWaterAccess(highWater, highWaterBytes);
+    if (!resultAccess.Open() || !GuestWritable_nid_no_patch(result, sizeof(shortString)))
         throw std::invalid_argument("libc++ stringbuf: unwritable string result");
+    if (advanceHighWater && (!highWaterAccess.Open() || !GuestWritable_nid_no_patch(highWater, highWaterBytes)))
+        throw std::invalid_argument("libc++ stringbuf: unwritable high water mark");
 
+    std::memcpy(result, completed, sizeof(shortString));
+    if (advanceHighWater)
+        std::memcpy(highWater, &last, highWaterBytes);
     data.release();
     return result;
 }
