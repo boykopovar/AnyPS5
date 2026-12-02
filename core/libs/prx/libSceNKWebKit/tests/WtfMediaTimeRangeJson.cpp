@@ -7,6 +7,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -107,6 +108,65 @@ void TestWholeRange() {
     Require(ToJSON(Double(2.5, Valid | DoubleValue), Double(-1, Valid | DoubleValue)) == "{\"start\":{\"value\":2.5},\"end\":{\"value\":-1}}");
 }
 
+const NKWebKit::JsonAbi::Value& ObjectProperty(const NKWebKit::JsonAbi::Object& object, unsigned index, std::string_view name) {
+    Require(index < object.order.size && object.order.buffer && object.map.table);
+    auto* key = object.order.buffer[index].impl;
+    Require(key && std::string_view(static_cast<const char*>(key->data), key->length) == name);
+    const unsigned size = reinterpret_cast<const unsigned*>(object.map.table)[-1];
+    for (unsigned i = 0; i < size; ++i) {
+        const auto& bucket = object.map.table[i];
+        if (bucket.key.impl == key)
+            return *bucket.value;
+    }
+    std::abort();
+}
+
+void TestObjectProperties() {
+    using NKWebKit::JsonAbi::ValueType;
+    auto rational = Rational(-7, 2, Valid | HasBeenRounded);
+    auto result = _ZNK3WTF9MediaTime12toJSONObjectEv(&rational);
+    Require(result->refCount == 1 && result->valueType == ValueType::Object && result->order.size == 4);
+    const auto& value = ObjectProperty(*result, 0, "value");
+    const auto& numerator = ObjectProperty(*result, 1, "numerator");
+    const auto& denominator = ObjectProperty(*result, 2, "denominator");
+    const auto& flags = ObjectProperty(*result, 3, "flags");
+    Require(value.valueType == ValueType::Double && value.data.number == -3.5);
+    Require(numerator.valueType == ValueType::Double && numerator.data.number == -7);
+    Require(denominator.valueType == ValueType::Integer && denominator.data.number == 2);
+    Require(flags.valueType == ValueType::Integer && flags.data.number == 3);
+
+    auto floating = Double(2.5, Valid | DoubleValue);
+    auto single = _ZNK3WTF9MediaTime12toJSONObjectEv(&floating);
+    Require(single->order.size == 1 && ObjectProperty(*single, 0, "value").data.number == 2.5);
+
+    auto invalid = Rational(0, 0, 0);
+    auto invalidResult = _ZNK3WTF9MediaTime12toJSONObjectEv(&invalid);
+    const auto& marker = ObjectProperty(*invalidResult, 0, "invalid");
+    Require(invalidResult->order.size == 4 && marker.valueType == ValueType::Boolean && marker.data.boolean);
+}
+
+void TestObjectStringProperty() {
+    auto time = Rational(0, 1, Valid | Indefinite);
+    auto object = _ZNK3WTF9MediaTime12toJSONObjectEv(&time);
+    const String key(_ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>("value"), 5));
+    String value;
+    Require(_ZNK3WTF8JSONImpl10ObjectBase9getStringERKNS_6StringERS2_(object.Get(), key, value));
+    Require(std::string(static_cast<const char*>(value.impl->data), value.impl->length) == "NaN");
+    _ZN3WTF8JSONImpl10ObjectBase6removeERKNS_6StringE(object.Get(), key);
+    Require(object->order.size == 3);
+    Require(!_ZNK3WTF8JSONImpl10ObjectBase9getStringERKNS_6StringERS2_(object.Get(), key, value));
+}
+
+void TestNullObject() {
+    bool threw = false;
+    try {
+        _ZNK3WTF9MediaTime12toJSONObjectEv(nullptr);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+}
+
 void TestNullRange() {
     bool threw = false;
     try {
@@ -124,6 +184,9 @@ int main() {
     TestSpecialTimes();
     TestDoubleTimes();
     TestWholeRange();
+    TestObjectProperties();
+    TestObjectStringProperty();
+    TestNullObject();
     TestNullRange();
     return 0;
 }

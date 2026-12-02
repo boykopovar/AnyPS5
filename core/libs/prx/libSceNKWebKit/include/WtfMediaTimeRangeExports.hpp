@@ -5,6 +5,7 @@
 #include "prx/libSceNKWebKit/src/MediaTypes.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 
+#include "prx/libSceNKWebKit/src/WtfJsonTypes.hpp"
 #include <cstddef>
 
 namespace NKWebKit::MediaAbi {
@@ -22,6 +23,8 @@ static_assert(offsetof(MediaTimeRange, end) == 16);
 }
 
 extern "C" {
+
+NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Object> APS5_VABI _ZNK3WTF9MediaTime12toJSONObjectEv(const WTF::MediaTime* self);
 
 NKWebKit::WtfAbi::String APS5_VABI _ZNK3WTF14MediaTimeRange12toJSONStringEv(const NKWebKit::MediaAbi::MediaTimeRange* self);
 

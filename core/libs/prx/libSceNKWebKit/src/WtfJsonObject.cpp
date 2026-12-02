@@ -61,6 +61,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -146,8 +147,8 @@ StringValuePair* Find(const StringValueMap& map, const String& name) {
 
 void Rehash(StringValueMap& map, unsigned newTableSize) {
     StringValuePair* oldTable = map.table;
-    unsigned oldTableSize = Metadata(oldTable)[TableSizeOffset];
-    unsigned keyCount = Metadata(oldTable)[KeyCountOffset];
+    unsigned oldTableSize = oldTable ? Metadata(oldTable)[TableSizeOffset] : 0;
+    unsigned keyCount = oldTable ? Metadata(oldTable)[KeyCountOffset] : 0;
     auto* storage = static_cast<unsigned char*>(_ZN3WTF16fastZeroedMallocEm(MetadataSize + std::size_t(newTableSize) * sizeof(StringValuePair)));
     auto* table = reinterpret_cast<StringValuePair*>(storage + MetadataSize);
     Metadata(table)[TableSizeOffset] = newTableSize;
@@ -169,7 +170,7 @@ void Rehash(StringValueMap& map, unsigned newTableSize) {
         oldEntry.key.impl = nullptr;
         oldEntry.value.ptr = nullptr;
     }
-    _ZN3WTF8fastFreeEPv(reinterpret_cast<unsigned char*>(oldTable) - MetadataSize);
+    if (oldTable) _ZN3WTF8fastFreeEPv(reinterpret_cast<unsigned char*>(oldTable) - MetadataSize);
     map.table = table;
 }
 
@@ -197,6 +198,20 @@ void RemoveFirstFromOrder(Vector<String>& order, const String& name) {
         NKWebKit::WtfAbi::Release(removed);
         return;
     }
+}
+
+void ReserveOrderSlot(Vector<String>& order) {
+    if (order.size < order.capacity) return;
+    if (order.capacity > std::numeric_limits<unsigned>::max() / 2U)
+        throw std::length_error("WTF JSON ordering capacity exceeded");
+    unsigned capacity = order.capacity ? order.capacity * 2U : 4U;
+    auto* buffer = static_cast<String*>(_ZN3WTF10fastMallocEm(std::size_t(capacity) * sizeof(String)));
+    if (order.buffer) {
+        std::memcpy(static_cast<void*>(buffer), static_cast<const void*>(order.buffer), std::size_t(order.size) * sizeof(String));
+        _ZN3WTF8fastFreeEPv(order.buffer);
+    }
+    order.buffer = buffer;
+    order.capacity = capacity;
 }
 
 void DestroyOrder(Vector<String>& order) {
@@ -274,6 +289,40 @@ const ValueVtableStorage ObjectVtableInstance = {
 };
 
 }  // namespace
+
+void NKWebKit::JsonAbi::SetObjectProperty(ObjectBase& object, const String& key, Ref<Value> value) {
+    if (!key.impl) throw std::invalid_argument("null WTF JSON object key");
+    auto& map = object.map;
+    if (auto* existing = Find(map, key)) {
+        existing->value = std::move(value);
+        return;
+    }
+
+    ReserveOrderSlot(object.order);
+    if (!map.table) Rehash(map, MinimumTableSize);
+    unsigned* metadata = Metadata(map.table);
+    unsigned size = metadata[TableSizeOffset];
+    unsigned occupiedAfterInsert = metadata[KeyCountOffset] + metadata[DeletedCountOffset] + 1U;
+    unsigned expansionThreshold = size <= 1024U ? size - size / 4U : size / 2U;
+    if (occupiedAfterInsert >= expansionThreshold) {
+        if (size > std::numeric_limits<unsigned>::max() / 2U)
+            throw std::length_error("WTF JSON property capacity exceeded");
+        Rehash(map, size * 2U);
+        metadata = Metadata(map.table);
+    }
+    unsigned mask = metadata[TableSizeMaskOffset];
+    unsigned index = KeyHash(key.impl) & mask;
+    unsigned probeCount = 0;
+    while (!IsEmptyBucket(map.table[index]) && !IsDeletedBucket(map.table[index]))
+        index = (index + ++probeCount) & mask;
+    auto& entry = map.table[index];
+    if (IsDeletedBucket(entry)) --metadata[DeletedCountOffset];
+    key.impl->refCount += 4U;
+    entry.key.impl = key.impl;
+    entry.value.ptr = value.Leak();
+    ++metadata[KeyCountOffset];
+    object.order.buffer[object.order.size++].impl = key.impl;
+}
 
 Ref<Object> APS5_VABI _ZN3WTF8JSONImpl6Object6createEv() {
     auto* self = static_cast<Object*>(_ZN3WTF10fastMallocEm(sizeof(Object)));

@@ -1,6 +1,8 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/include/MediaExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfMediaTimeRangeExports.hpp"
 #include "prx/libSceNKWebKit/src/MediaTypes.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include "prx/libc/include/General.hpp"
@@ -15,6 +17,7 @@
 #include <limits>
 #include <new>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -627,6 +630,41 @@ double APS5_VABI _ZNK3WTF9MediaTime8toDoubleEv(const WTF::MediaTime* self) {
     if (!loadMediaTime(time, self))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return mediaTimeToDouble(time);
+}
+
+NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Object> APS5_VABI _ZNK3WTF9MediaTime12toJSONObjectEv(const WTF::MediaTime* self) {
+    WTF::MediaTime time;
+    if (!loadMediaTime(time, self))
+        throw std::invalid_argument("unreadable WTF::MediaTime");
+
+    auto makeString = [](std::string_view text) {
+        return _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>(text.data()), static_cast<unsigned>(text.size()));
+    };
+    auto object = _ZN3WTF8JSONImpl6Object6createEv();
+    auto set = [&](std::string_view key, NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Value> value) {
+        NKWebKit::JsonAbi::SetObjectProperty(*object, makeString(key), std::move(value));
+    };
+
+    if (mediaTimeHasDoubleValue(time)) {
+        set("value", _ZN3WTF8JSONImpl5Value6createEd(mediaTimeToDouble(time)));
+        return object;
+    }
+
+    if (mediaTimeIsInvalid(time))
+        set("invalid", _ZN3WTF8JSONImpl5Value6createEb(true));
+    else if (mediaTimeIsIndefinite(time))
+        set("value", _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(makeString("NaN")));
+    else if (mediaTimeIsPositiveInfinite(time))
+        set("value", _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(makeString("POSITIVE_INFINITY")));
+    else if (mediaTimeIsNegativeInfinite(time))
+        set("value", _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(makeString("NEGATIVE_INFINITY")));
+    else
+        set("value", _ZN3WTF8JSONImpl5Value6createEd(mediaTimeToDouble(time)));
+
+    set("numerator", _ZN3WTF8JSONImpl5Value6createEd(static_cast<double>(time.m_timeValue)));
+    set("denominator", _ZN3WTF8JSONImpl5Value6createEi(static_cast<int>(time.m_timeScale)));
+    set("flags", _ZN3WTF8JSONImpl5Value6createEi(time.m_timeFlags));
+    return object;
 }
 
 NKWebKit::WtfAbi::String APS5_VABI _ZNK3WTF9MediaTime8toStringEv(const WTF::MediaTime* self) {

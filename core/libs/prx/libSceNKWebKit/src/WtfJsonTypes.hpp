@@ -187,6 +187,8 @@ struct ObjectBase : Value {
 
 struct Object : ObjectBase {};
 
+void SetObjectProperty(ObjectBase& object, const NKWebKit::WtfAbi::String& key, Ref<Value> value);
+
 struct ArrayBase : Value {
     Vector<Ref<Value>> elements;
 };
