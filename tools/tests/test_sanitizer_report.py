@@ -50,6 +50,31 @@ class SanitizerReportTests(unittest.TestCase):
         self.assertEqual(json.loads(stdout)["tests"][0]["report"], "ERROR: AddressSanitizer: sample")
         parse.assert_called_once_with(path)
 
+    def test_passing_ctest_cases_with_sanitizer_findings_fail_the_run(self):
+        undefined = r"D:\build folder\src\value.cpp:12:3: runtime error: shift exponent 64"
+        path = self.write(suite(
+            case("undefined", body=f"<system-err>{undefined}</system-err>"),
+            case("address", body="<system-out>==41==ERROR: AddressSanitizer: invalid access</system-out>"),
+            case("thread", body="<system-err>WARNING: ThreadSanitizer: data race</system-err>"),
+            case("application", body="<system-out>runtime error: invalid fixture argument</system-out>"),
+            case("skipped", body='<skipped message="SKIP_RETURN_CODE=77"/>'),
+        ))
+        code, stdout, stderr = self.run_main(path, "--json")
+        self.assertEqual((code, stderr), (1, ""))
+        data = json.loads(stdout)
+        self.assertTrue(data["unexpected_failure"])
+        self.assertEqual({test["name"]: test["outcome"] for test in data["tests"]},
+                         {"undefined": "failed", "address": "failed", "thread": "failed", "application": "passed",
+                          "skipped": "skipped"})
+        self.assertEqual(data["tests"][-1]["report"], undefined)
+
+    def test_recoverable_sanitizer_finding_can_be_known(self):
+        path = self.write(suite(case("known", body="<system-err>src.cc:2:4: runtime error: signed overflow</system-err>")))
+        known = self.write_known("known undefined tracked finding")
+        code, stdout, stderr = self.run_main(path, "--known", known, "--sanitizer", "undefined")
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIn("0 passed, 0 skipped, 1 failed (1 known)", stdout)
+
     def test_classifies_passed_skipped_failed_and_not_run_tests(self):
         path = self.write(suite(
             case("passes"),
