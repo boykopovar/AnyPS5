@@ -676,6 +676,7 @@ static void UnusableHandlePointers() {
     RequireThrows<std::invalid_argument>([&] { _Cnd_destroy_nid_postfix(unmapped); });
     RequireThrows<std::invalid_argument>([&] { _ZNSt8__sce_v219_Mtx_init_with_nameEPP13pthread_mutexiPKc_nid_postfix(unmapped, plain, "unmapped"); });
     RequireThrows<std::invalid_argument>([&] { _ZNSt8__sce_v29_Mtx_initEPP13pthread_mutexi_nid_postfix(readOnlyNull, plain); });
+    RequireThrows<std::invalid_argument>([&] { _Mtx_trylock_nid_postfix(readOnlyNull); });
     Require(*static_cast<void* volatile*>(readOnlyNull) == nullptr);
     _Cnd_destroy_nid_postfix(readOnlyNull);
 
