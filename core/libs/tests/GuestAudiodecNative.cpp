@@ -406,7 +406,32 @@ int main(int argc, char** argv) {
     Require(sceAudiodecDeleteDecoderEx(liveCtx, static_cast<std::uint32_t>(handle)) == 0, "DeleteDecoderEx succeeds");
     Require(sceAudiodecDeleteDecoderEx(liveCtx, static_cast<std::uint32_t>(handle)) == ErrorInvalidHandle, "Double DeleteDecoderEx fails");
     Require(sceAudiodecUnregisterCodec(liveCtx, 3) == 0, "Unregister M4AAC");
+
+    Require(sceAudiodecRegisterCodec(liveCtx, 2) == 0, "Register MP3");
+    AudiodecParamMp3 mp3Param{sizeof(mp3Param), 1};
+    AudiodecMp3Info mp3Info{};
+    mp3Info.ui_size = sizeof(mp3Info);
+    AudiodecCtrl mp3Ctrl{&mp3Param, &mp3Info, &au, &pcm};
+    const int mp3Handle = sceAudiodecCreateDecoderEx(liveCtx, &mp3Ctrl, 2);
+    Require(mp3Handle >= 0, "CreateDecoderEx MP3 succeeds");
+    constexpr std::uint32_t mp3FrameBytes = 96;
+    std::array<std::uint8_t, mp3FrameBytes + 1> mp3Frame{0xFF, 0xFB, 0x14, 0xC4};
+    mp3Frame.back() = 0xFF;
+    au.p_au_addr = mp3Frame.data();
+    au.ui_au_size = static_cast<std::uint32_t>(mp3Frame.size());
+    pcm.ui_pcm_size = static_cast<std::uint32_t>(pcmOut.size() * sizeof(std::int16_t));
+    Require(sceAudiodecDecode2Ex(liveCtx, static_cast<std::uint32_t>(mp3Handle), &mp3Ctrl) == 0,
+            "Decode2Ex accepts a valid MP3 frame followed by an incomplete header");
+    Require(au.ui_au_size == mp3FrameBytes && pcm.ui_pcm_size == 1152 * sizeof(std::int16_t),
+            "Decode2Ex consumes only the complete MP3 frame and returns its PCM");
+    Require(mp3Info.ui_header == 0xFFFB14C4u && mp3Info.uc_mode == 3,
+            "Decode2Ex preserves metadata from the complete MP3 frame");
+
+    std::uint32_t liveAjmContext = 0;
+    Require(sceAudiodecGetAjmContext(liveCtx, nullptr, &liveAjmContext) == 0, "Get live AJM context");
     Require(sceAudiodecTerminate(liveCtx) == 0, "Terminate live context");
+    Require(sceAjmInstanceDestroy(liveAjmContext, static_cast<std::uint32_t>(mp3Handle)) == static_cast<int>(0x80930003u),
+            "Terminate releases the live decoder's AJM instance");
 
     Require(sceAudiodecRegisterCodec(reference.data(), 3) == 0, "Register M4AAC on module context");
     const int modHandle = sceAudiodecCreateDecoderEx(reference.data(), &aacCtrl, 3);

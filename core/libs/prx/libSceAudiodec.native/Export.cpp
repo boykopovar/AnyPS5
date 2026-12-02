@@ -311,14 +311,15 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
     std::size_t totalConsumed = 0;
     std::vector<std::uint8_t> totalPcm;
     Audiodec::DecodeResult lastDecoded{};
+    Audiodec::DecodeStatus stopStatus = Audiodec::DecodeStatus::Ok;
     bool producedAny = false;
     do {
         const std::size_t remainingIn = auData.size() - totalConsumed;
         const std::size_t remainingOut = pcmItem.ui_pcm_size - totalPcm.size();
         std::vector<std::uint8_t> chunkPcm;
         const Audiodec::DecodeResult decoded = instance.decoder->Decode(auData.data() + totalConsumed, remainingIn, chunkPcm, remainingOut);
-        lastDecoded = decoded;
         if (decoded.status == Audiodec::DecodeStatus::Ok) {
+            lastDecoded = decoded;
             totalConsumed += decoded.consumed;
             if (decoded.produced > 0) {
                 totalPcm.insert(totalPcm.end(), chunkPcm.begin(), chunkPcm.begin() + static_cast<std::ptrdiff_t>(decoded.produced));
@@ -326,6 +327,8 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
             producedAny = true;
             if (decode2 == 0 || decoded.consumed == 0 || totalConsumed >= auData.size() || totalPcm.size() >= pcmItem.ui_pcm_size) break;
         } else {
+            stopStatus = decoded.status;
+            if (!producedAny) lastDecoded = decoded;
             break;
         }
     } while (decode2 != 0);
@@ -335,8 +338,8 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
             throw std::runtime_error("M4AAC surround channel interleave order " + std::to_string(instance.surroundChannelInterleaveOrder) + " is not implemented for " + std::to_string(lastDecoded.channels) + " decoded channels");
         }
         info.m4aac.i_result = producedAny ? 0
-            : lastDecoded.status == Audiodec::DecodeStatus::InvalidData ? M4aacResultDecodeError
-            : lastDecoded.status == Audiodec::DecodeStatus::PartialInput ? M4aacResultInsufficientData : 0;
+            : stopStatus == Audiodec::DecodeStatus::InvalidData ? M4aacResultDecodeError
+            : stopStatus == Audiodec::DecodeStatus::PartialInput ? M4aacResultInsufficientData : 0;
         if (lastDecoded.channels != 0) {
             info.m4aac.ui_sampling_freq = lastDecoded.sampleRate;
             info.m4aac.ui_number_of_channels = lastDecoded.channels;
@@ -346,7 +349,7 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
     }
 
     if (!producedAny) {
-        if (lastDecoded.status == Audiodec::DecodeStatus::NotEnoughRoom) return AudiodecErrorInvalidPcmSize;
+        if (stopStatus == Audiodec::DecodeStatus::NotEnoughRoom) return AudiodecErrorInvalidPcmSize;
         auInfo.ui_au_size = 0;
         pcmItem.ui_pcm_size = 0;
         if (!CopyOutBytes(localCtrl.pAuInfo, &auInfo, sizeof(auInfo))) return AudiodecErrorInvalidAuInfoPointer;
@@ -658,20 +661,22 @@ int APS5_VABI sceAudiodecTerminate(void* context) {
     if (address > UINTPTR_MAX - 0x1Fu) return AudiodecErrorArgument;
     std::uint32_t ids[2]{};
     if (!CopyInBytes(ids, context, sizeof(ids))) return AudiodecErrorArgument;
-    auto* const lockPtr = reinterpret_cast<PthreadRwlock*>((address + 0xFu) & ~static_cast<std::uintptr_t>(7u));
-    PthreadRwlock lockVal = nullptr;
-    if (ReadGuest(lockVal, lockPtr) && lockVal != nullptr && WritableGuest(lockPtr, sizeof(*lockPtr))) {
-        scePthreadRwlockDestroy(lockPtr);
-    }
     {
         std::lock_guard lock(g_instancesMutex);
         for (auto it = g_instances.begin(); it != g_instances.end();) {
             if (it->second.ownerAjmContext == ids[1]) {
+                const int destroyStatus = RetryService([&] { return sceAjmInstanceDestroy(ids[1], it->first); });
+                if (destroyStatus < 0 && destroyStatus != AjmInvalidInstance) return destroyStatus;
                 it = g_instances.erase(it);
             } else {
                 ++it;
             }
         }
+    }
+    auto* const lockPtr = reinterpret_cast<PthreadRwlock*>((address + 0xFu) & ~static_cast<std::uintptr_t>(7u));
+    PthreadRwlock lockVal = nullptr;
+    if (ReadGuest(lockVal, lockPtr) && lockVal != nullptr && WritableGuest(lockPtr, sizeof(*lockPtr))) {
+        scePthreadRwlockDestroy(lockPtr);
     }
     int status = 0;
     if (ids[0] != 0) {
