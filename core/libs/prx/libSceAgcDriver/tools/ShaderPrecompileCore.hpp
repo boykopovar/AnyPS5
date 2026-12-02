@@ -155,7 +155,9 @@ inline void ScanBuffer(
     StageFilter filter,
     std::set<std::array<std::uint64_t, 2>>& seen,
     std::vector<DiscoveredShader>& discovered,
-    ScanTotals& totals) {
+    ScanTotals& totals,
+    std::size_t maxDiscovered = 0) {
+    if (maxDiscovered != 0 && discovered.size() >= maxDiscovered) return;
     static constexpr std::array<std::byte, 8> Magic{
         std::byte{'1'}, std::byte{'2'}, std::byte{'3'}, std::byte{'4'},
         std::byte{0x18}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
@@ -185,6 +187,7 @@ inline void ScanBuffer(
                 entry.code.resize(header.shader_size / sizeof(std::uint32_t));
                 std::memcpy(entry.code.data(), codeSpan.data(), header.shader_size);
                 discovered.push_back(std::move(entry));
+                if (maxDiscovered != 0 && discovered.size() >= maxDiscovered) break;
             } else {
                 ++totals.duplicatesSkipped;
             }
