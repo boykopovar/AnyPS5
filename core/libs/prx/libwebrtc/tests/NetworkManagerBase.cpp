@@ -1,7 +1,9 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +30,7 @@ enum class EventKind {
     Free,
     Connect,
     Disconnect,
+    HostWrite,
 };
 
 struct Event {
@@ -98,6 +101,20 @@ void APS5_VABI RecordDisconnect(void* slots, WebRtcSigslotSignal* signal) {
 
 void APS5_VABI UnexpectedDisconnectAll(void*) {
     Require(false);
+}
+
+void RecordHostWrite(std::uintptr_t address, std::size_t bytes) {
+    events.push_back({EventKind::HostWrite, reinterpret_cast<const void*>(address), reinterpret_cast<const void*>(bytes)});
+}
+
+Event HostWrite(const void* address, std::size_t bytes) {
+    return {EventKind::HostWrite, address, reinterpret_cast<const void*>(bytes)};
+}
+
+std::size_t IndexOf(const Event& event, std::source_location location = std::source_location::current()) {
+    const auto found = std::find(events.begin(), events.end(), event);
+    Require(found != events.end(), location);
+    return static_cast<std::size_t>(found - events.begin());
 }
 
 const int slotsVtable = 0;
@@ -314,6 +331,41 @@ void TestSignalSlotDuplicate() {
     FreeNodes(signal);
 }
 
+void TestSignalChecksOpenHostWrites() {
+    static ManagerStorage storage;
+    auto* manager = Construct(storage);
+    auto& signal = manager->signalNetworksChanged;
+    auto original = Slots();
+    auto other = Slots();
+    auto copy = Slots();
+    auto* first = Connect(signal, original, 8, 0x88);
+    auto* second = Connect(signal, other, 9, 0x99);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RecordHostWrite);
+
+    events.clear();
+    reinterpret_cast<SlotDuplicate>(signal.slotDuplicate)(&signal, &original, &copy);
+    const auto allocated = static_cast<std::size_t>(
+        std::find_if(events.begin(), events.end(), [](const Event& event) { return event.kind == EventKind::Allocate; }) - events.begin());
+    Require(allocated < events.size());
+    const void* added = events[allocated].first;
+    Require(IndexOf(HostWrite(&signal, sizeof(WebRtcSigslotSignal))) < allocated);
+    Require(IndexOf(HostWrite(&second->links, sizeof(WebRtcSigslotListLinks))) < allocated);
+    Require(IndexOf(HostWrite(added, sizeof(WebRtcSigslotConnectionNode))) > allocated);
+    Require(signal.connectedSlotCount == 3 && signal.connectedSlots.previous == added);
+
+    signal.currentIterator = &first->links;
+    events.clear();
+    reinterpret_cast<SlotDisconnect>(signal.slotDisconnect)(&signal, &original);
+    const auto freed = IndexOf({EventKind::Free, first, nullptr});
+    Require(IndexOf(HostWrite(&signal.connectedSlots.next, sizeof(void*))) < freed);
+    Require(IndexOf(HostWrite(&second->links.previous, sizeof(void*))) < freed);
+    Require(IndexOf(HostWrite(&signal.connectedSlotCount, sizeof(std::uint64_t))) < freed);
+    Require(IndexOf(HostWrite(&signal.currentIterator, sizeof(void*))) < freed);
+    Require(signal.currentIterator == &second->links && signal.connectedSlotCount == 2);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    FreeNodes(signal);
+}
+
 class ProtectedPage {
 public:
     ProtectedPage() {
@@ -387,6 +439,7 @@ int main() {
         TestVtables();
         TestSignalSlotDisconnect();
         TestSignalSlotDuplicate();
+        TestSignalChecksOpenHostWrites();
         TestSignalSlotDuplicateOnReadOnlySignal();
         TestInvalidObjects();
     } catch (const std::exception& error) {
