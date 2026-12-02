@@ -1067,6 +1067,10 @@ void TestShaderLevelsPastTheView(const Context& context, TextureDetiler& detiler
     const auto pastBase = ShaderRecompiler::ResourceMaterializer::LevelsPastChain(image, extraBase);
     Require(pastBase.levels == 0u && pastBase.base, "a single extra-base view lost its unrepresented base");
     Require(accepts(ShaderRecompiler::ImageLevelUseLoad, ShaderRecompiler::NoTable, extraBase), "a plain load of one backed extra array mip must be served");
+    auto compressedExtraBase = extraBase;
+    compressedExtraBase.dwords[1] = (compressedExtraBase.dwords[1] & ~(0x1ffu << 20u)) | (181u << 20u);
+    Require(!accepts(ShaderRecompiler::ImageLevelUseLoad, ShaderRecompiler::NoTable, compressedExtraBase),
+            "a block-compressed extra mip load must be refused before storage allocation");
     Require(!accepts(ShaderRecompiler::ImageLevelUseLoad, 0u, extraBase), "an extra array mip load through an image table must be refused");
     Require(!accepts(ShaderRecompiler::ImageLevelUseLoad | ShaderRecompiler::ImageLevelUseSample, ShaderRecompiler::NoTable, extraBase), "a load sharing an extra mip view with filtered sampling must be refused");
     Require(accepts(ShaderRecompiler::ImageLevelUseQuery, ShaderRecompiler::NoTable, extraBase), "a size-only query at an extra array base must retain its one level");

@@ -2771,6 +2771,8 @@ bool ResourceMaterializer::UsesExtraMipLoad(const ImageResource& image, const De
     if (image.resourceClass != ImageResourceClass::Sampled || image.table != NoTable || image.levelUses != ImageLevelUseLoad || image.packed || image.byElements != 0u || GcnGuestShaders() || descriptor.dwordCount != 8u) return false;
     const auto type = rawImageType(descriptor);
     if (type != ImageType::Color2D && type != ImageType::Color2DArray) return false;
+    const auto format = rawImageFormat(descriptor);
+    if (format >= IrBufferFormat::Bc1UNorm && format <= IrBufferFormat::Bc7Srgb) return false;
     const auto base = (descriptor.dwords[3] >> 12u) & 0xfu;
     const auto last = (descriptor.dwords[3] >> 16u) & 0xfu;
     const auto maxMip = (descriptor.dwords[5] >> 4u) & 0xfu;
