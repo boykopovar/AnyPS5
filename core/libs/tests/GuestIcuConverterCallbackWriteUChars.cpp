@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "unicode/ucnv.h"
 #include <array>
 #include <cerrno>
@@ -9,6 +10,15 @@
 #include <type_traits>
 
 namespace {
+
+std::array<std::uintptr_t, 6> expectedWrites{};
+std::uint32_t observedWrites = 0;
+
+void ObserveHostWrite(std::uintptr_t address, std::size_t bytes) {
+    for (std::size_t index = 0; index < expectedWrites.size(); ++index)
+        if (bytes && address == expectedWrites[index]) observedWrites |= 1u << index;
+    errno = EIO;
+}
 
 using WriteUChars = void (APS5_VABI*)(Icu::ConverterFromUnicodeArgs*, const char16_t**, const char16_t*, std::int32_t, std::int32_t*);
 static_assert(std::is_same_v<decltype(&ucnv_cbFromUWriteUChars_nid_postfix), WriteUChars>);
@@ -120,7 +130,17 @@ void OverflowWrite(Converter& converter) {
     arguments.offsets = offsets.data() + 1;
     std::int32_t status = U_ZERO_ERROR;
     errno = 19;
+    expectedWrites = {reinterpret_cast<std::uintptr_t>(&arguments),
+                      reinterpret_cast<std::uintptr_t>(&source),
+                      reinterpret_cast<std::uintptr_t>(arguments.target),
+                      reinterpret_cast<std::uintptr_t>(arguments.offsets),
+                      reinterpret_cast<std::uintptr_t>(converter.value),
+                      reinterpret_cast<std::uintptr_t>(&status)};
+    observedWrites = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ObserveHostWrite);
     ucnv_cbFromUWriteUChars_nid_postfix(Guest(&arguments), &source, input.data() + input.size(), 23, &status);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(observedWrites == 63, "UChar writer guards every native output");
     Require(status == U_BUFFER_OVERFLOW_ERROR, "overflow status");
     Require(source == input.data() + input.size(), "overflow source buffered");
     Require(arguments.target == target.data() + 2 && target[1] == 'A', "overflow direct target");

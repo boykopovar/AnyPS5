@@ -1,8 +1,10 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "unicode/ucnv.h"
 #include "unicode/ucnv_cb.h"
 #include "unicode/ucnv_err.h"
+#include "ucnv_bld.h"
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -17,6 +19,11 @@
 namespace {
 
 constexpr std::int32_t IllegalArgument = 1;
+
+struct RestoreCallbackErrno {
+    int saved = errno;
+    ~RestoreCallbackErrno() { errno = saved; }
+};
 
 void ValidateReason(std::int32_t reason) {
     if (reason < 0 || reason > 7) APS5_INVALID_ARG_EX;
@@ -263,7 +270,36 @@ void APS5_VABI ucnv_cbFromUWriteSub_nid_postfix(Icu::ConverterFromUnicodeArgs* a
 }
 
 void APS5_VABI ucnv_cbFromUWriteUChars_nid_postfix(Icu::ConverterFromUnicodeArgs* arguments, const char16_t** source, const char16_t* sourceLimit, std::int32_t offsetIndex, std::int32_t* error) {
-    if (!error || (*error <= 0 && !arguments)) APS5_INVALID_ARG_EX;
+    const RestoreCallbackErrno restore;
+    std::int32_t status = 0;
+    if (!GuestCopyIn_nid_no_patch(&status, error, sizeof(status))) APS5_INVALID_ARG_EX;
+    if (status > 0) return;
+    UConverterFromUnicodeArgs native{};
+    const char16_t* input = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&native, arguments, sizeof(native)) ||
+        !GuestCopyIn_nid_no_patch(&input, source, sizeof(input))) APS5_INVALID_ARG_EX;
+    const auto target = reinterpret_cast<std::uintptr_t>(native.target);
+    const auto targetLimit = reinterpret_cast<std::uintptr_t>(native.targetLimit);
+    const auto inputStart = reinterpret_cast<std::uintptr_t>(input);
+    const auto inputLimit = reinterpret_cast<std::uintptr_t>(sourceLimit);
+    if (targetLimit < target || inputLimit < inputStart ||
+        targetLimit - target > SIZE_MAX / sizeof(std::int32_t)) APS5_INVALID_ARG_EX;
+    const auto capacity = static_cast<std::size_t>(targetLimit - target);
+    const GuestArena::HostWrite argumentAccess(arguments, sizeof(native));
+    const GuestArena::HostWrite sourceAccess(source, sizeof(*source));
+    const GuestArena::HostWrite targetAccess(native.target, capacity);
+    const GuestArena::HostWrite offsetAccess(native.offsets, native.offsets ? capacity * sizeof(std::int32_t) : 0);
+    const GuestArena::HostWrite converterAccess(native.converter, sizeof(UConverter));
+    const GuestArena::HostWrite errorAccess(error, sizeof(*error));
+    if (!argumentAccess.Open() || !sourceAccess.Open() || !targetAccess.Open() ||
+        !offsetAccess.Open() || !converterAccess.Open() || !errorAccess.Open() ||
+        !GuestWritable_nid_no_patch(arguments, sizeof(native)) ||
+        !GuestWritable_nid_no_patch(source, sizeof(*source)) ||
+        !GuestWritable_nid_no_patch(native.target, capacity) ||
+        (native.offsets && !GuestWritable_nid_no_patch(native.offsets, capacity * sizeof(std::int32_t))) ||
+        !GuestWritable_nid_no_patch(native.converter, sizeof(UConverter)) ||
+        !GuestWritable_nid_no_patch(error, sizeof(*error)) ||
+        !GuestReadable_nid_no_patch(input, inputLimit - inputStart)) APS5_INVALID_ARG_EX;
     ucnv_cbFromUWriteUChars(reinterpret_cast<UConverterFromUnicodeArgs*>(arguments), reinterpret_cast<const UChar**>(source), reinterpret_cast<const UChar*>(sourceLimit), offsetIndex, reinterpret_cast<UErrorCode*>(error));
 }
 
