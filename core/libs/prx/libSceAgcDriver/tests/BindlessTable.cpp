@@ -117,9 +117,16 @@ public:
                 const AgcDriver::Graphics::BindlessFeatureSupport support{features12.bufferDeviceAddress == VK_TRUE, robustness.nullDescriptor == VK_TRUE, features12.runtimeDescriptorArray == VK_TRUE, features12.descriptorBindingPartiallyBound == VK_TRUE, features12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE, features12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE, features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE, candidate.limits.maxBoundDescriptorSets};
                 if (AgcDriver::Graphics::BindlessUnsupported(support).has_value() || features.features.shaderInt64 != VK_TRUE) continue;
                 VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
-                VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &subgroup};
+                VkPhysicalDeviceDescriptorIndexingPropertiesEXT indexingLimits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES_EXT, &subgroup};
+                VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &indexingLimits};
                 physicalProperties2(physical, &props2);
                 if ((subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) == 0u) continue;
+                Context probeContext{};
+                probeContext.limits = candidate.limits;
+                probeContext.descriptorIndexingLimits = indexingLimits;
+                probeContext.imageTableCapacity = AgcDriver::Graphics::ImageTableCapacity(probeContext);
+                probeContext.samplerTableCapacity = AgcDriver::Graphics::SamplerTableCapacity(probeContext);
+                if (DescriptorHeap::DeviceCapacities(probeContext).sampledImages < 33003u) continue;
                 std::uint32_t queueCount = 0;
                 queues(physical, &queueCount, nullptr);
                 std::vector<VkQueueFamilyProperties> families(queueCount);
@@ -485,9 +492,10 @@ void keyTests() {
 }
 
 struct Fixture {
-    Fixture(const Device& device, std::uint32_t records, std::uint32_t missing, std::uint32_t list, std::uint32_t workingSet = 0u, std::uint32_t ringCapacity = BindlessTable::DefaultRingCapacity) : context(device.GetContext()) {
+    Fixture(const Device& device, std::uint32_t records, std::uint32_t missing, std::uint32_t list, std::uint32_t workingSet = 0u, std::uint32_t ringCapacity = BindlessTable::DefaultRingCapacity, std::uint32_t peakSlots = 0u) : context(device.GetContext()) {
         const auto capacities = DescriptorHeap::DeviceCapacities(context);
-        Require(capacities.sampledImages > records, "the device's update-after-bind sampled image limit is below the test's records: " + std::to_string(capacities.sampledImages));
+        const auto neededSlots = std::max(peakSlots, records + 1u);
+        Require(capacities.sampledImages >= neededSlots, "the device's update-after-bind sampled image limit is below the test's peak slots (" + std::to_string(neededSlots) + "): " + std::to_string(capacities.sampledImages));
         table = std::make_unique<BindlessTable>(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), capacities.sampledImages, std::min(capacities.storageImages, 64u)}, DeviceImageKeys::InitialBuckets, DeviceImageKeys::MaxBuckets, ringCapacity);
         images = std::make_unique<Images>(context, DistinctImages);
         pipeline = std::make_unique<LookupPipeline>(context, table->Heap(), images->View(0));
@@ -569,7 +577,7 @@ void gpuTests(const Device& device) {
     constexpr std::uint32_t Threads = Groups * 64u;
     constexpr std::uint32_t Iterations = 4u;
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-    Fixture fixture(device, Records, Missing, 1u << 16u);
+    Fixture fixture(device, Records, Missing, 1u << 16u, 0u, BindlessTable::DefaultRingCapacity, Records + 3u);
     const auto& context = fixture.context;
     auto& table = *fixture.table;
     Recorder recorder(context, device.Timeline());
@@ -698,11 +706,12 @@ void gpuTests(const Device& device) {
 
 void discardTests(const Device& device) {
     constexpr std::uint32_t Records = 256u;
+    constexpr std::uint32_t Missing = 16u;
     constexpr std::uint32_t Groups = 4u;
     constexpr std::uint32_t Threads = Groups * 64u;
     constexpr std::uint32_t Iterations = 4u;
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-    Fixture fixture(device, Records, 0u, 1u << 10u);
+    Fixture fixture(device, Records, Missing, 1u << 10u);
     auto& table = *fixture.table;
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
@@ -712,6 +721,15 @@ void discardTests(const Device& device) {
         imageOf[record] = record % DistinctImages;
         modeOf[record] = RecordMode(record);
     }
+    auto initial = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
+    table.Publish(recorder);
+    fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *initial, 0x775u), Groups);
+    recorder.OweHostRead();
+    recorder.Submit();
+    recorder.Sync();
+    Require(Mismatches(initial->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, imageOf, modeOf); }, "initial lookup before discard") == 0u, "initial lookup before discard failed");
+    Require(!table.TakeMisses().empty(), "missing keys were not reported before ForgetReportedMisses");
+    table.ForgetReportedMisses();
     auto discarded = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     table.Publish(recorder);
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *discarded, 0x777u), Groups);
@@ -732,6 +750,7 @@ void discardTests(const Device& device) {
     recorder.Sync();
     const auto failures = Mismatches(result->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, imageOf, modeOf); }, "lookup after a discarded publication");
     Require(failures == 0u, std::to_string(failures) + " invocations read a key table whose publication was discarded with its batch");
+    Require(!table.TakeMisses().empty(), "a pending seen-table clear was lost when its batch submission failed");
     std::cout << "discarded publication tests passed\n";
     recorder.Sync();
     recorder.FlushDeferredReleases();
@@ -829,7 +848,7 @@ void growthTests(const Device& device) {
     constexpr std::uint32_t Threads = Groups * 64u;
     constexpr std::uint32_t Iterations = 4u;
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-    Fixture fixture(device, Present, Grown - Present, 1u << 16u);
+    Fixture fixture(device, Present, Grown - Present, 1u << 16u, 0u, BindlessTable::DefaultRingCapacity, Grown + 1u);
     auto& table = *fixture.table;
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();

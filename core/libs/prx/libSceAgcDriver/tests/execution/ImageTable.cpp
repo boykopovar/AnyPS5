@@ -827,7 +827,7 @@ void RequireSnapshotFault(const Outcome& outcome, const char* reason, const std:
         Require(!Faulted(outcome) && outcome.log.find("BDA access failed") != std::string::npos && outcome.log.find("reason=1") != std::string::npos, what + " (bindless heap: the descriptor read did not fault as unmapped):\n" + outcome.log);
         return;
     }
-    Require(!Faulted(outcome), what + " (bindless heap: the live descriptor read faulted):\n" + outcome.log);
+    Require(!Faulted(outcome) && outcome.log.find("BDA access failed") == std::string::npos, what + " (bindless heap: the live descriptor read faulted):\n" + outcome.log);
 }
 
 bool Holds(const std::vector<std::array<std::uint32_t, 4>>& samplers, const std::array<std::uint32_t, 4>& sampler) {

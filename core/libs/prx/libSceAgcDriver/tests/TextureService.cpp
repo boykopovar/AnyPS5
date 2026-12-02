@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +38,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -1433,13 +1435,9 @@ int flagTests(bool on) {
         }
     }();
     if (device == nullptr) return Skipped;
-    if (on && !device->BindlessImagesEnabled()) {
-        try {
-            Device probe;
-        } catch (const std::exception& error) {
-            std::cout << "skipped, device lacks bindless support: " << error.what() << '\n';
-            return Skipped;
-        }
+    if (on && !device->BindlessImagesEnabled() && !device->BindlessUnsupportedReason().empty()) {
+        std::cout << "skipped, the device lacks " << device->BindlessUnsupportedReason() << " for the bindless heap\n";
+        return Skipped;
     }
     Require(device->TextureServiceRunning() == on && device->BindlessImagesEnabled() == on, on ? "APS5_BINDLESS_IMAGES=1 did not start the texture service" : "the texture service runs without APS5_BINDLESS_IMAGES=1");
     device->BindlessPresentWait();
@@ -1566,7 +1564,45 @@ void stateConsistencyTests(const Device& device) {
         recorder.Sync();
         recorder.FlushDeferredReleases();
     }
-    std::cout << "state consistency: resident-rewrite surface invalidation, lazy per-use refresh, replacement rollback, and unmapped table remap passed\n";
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+        const auto id = service.Register(fixture.Registration(0u, 8u));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (service.Totals().workerPrepared == 0u && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(service.Totals().workerPrepared != 0u, "worker did not prepare the table before Serve");
+        fixture.records[0].image = 9u;
+        fixture.write(0u, true);
+        const std::array<std::uint64_t, 1> served{id};
+        service.Serve(served, recorder);
+        Require(service.Find(fixture.Key(0u)).has_value(), "a table rewritten before its first Serve was not redecoded after completion");
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        options.idleSubmits = 1u;
+        options.maxIdleTables = 2u;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        for (std::uint32_t index = 0u; index < 4u; ++index) {
+            const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(index * 4u, 4u))};
+            service.Serve(served, recorder);
+            Advance(recorder);
+        }
+        service.Revalidate(recorder);
+        Require(service.Registrations().size() <= options.maxIdleTables, "idle registrations exceeded maxIdleTables after Revalidate: " + std::to_string(service.Registrations().size()));
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
+    std::cout << "state consistency: resident-rewrite surface invalidation, lazy per-use refresh, replacement rollback, unmapped remap, prepared redecode, and idle table reclamation passed\n";
 }
 
 }
