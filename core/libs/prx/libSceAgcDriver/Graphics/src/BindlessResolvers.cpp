@@ -169,6 +169,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     Require(state != nullptr, "a bindless entry reached commit without its prepared state");
     const auto depthSurfaces = DepthSurfacesSerial();
     const bool depthBacked = DepthSurfaceAt(prepared.address);
+    const auto pendingStores = StorageTexture::PendingSerial();
     auto texture = CachedTableTexture(context, state->words, state->resource, state->guestBytes, state->depthCompare);
     Require(texture != nullptr, "the texture cache returned no texture for a bindless entry");
     BindlessResolution resolution;
@@ -182,6 +183,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.generation = prepared.generation;
     resolution.depthSurfaces = depthSurfaces;
     resolution.depthBacked = depthBacked;
+    resolution.pendingStores = pendingStores;
     resolution.dcc = state->resource.dccAddress != 0u;
     resolution.perUse = texture->IsDepthCopy() || texture->RefreshedPerUse() || resolution.dcc;
     if (state->samplerClass != Heap::NoSamplerClass) {
@@ -225,6 +227,10 @@ bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {
     if (const auto serial = DepthSurfacesSerial(); resolution.depthSurfaces != serial) {
         if (DepthSurfaceAt(resolution.address) != resolution.depthBacked) return false;
         resolution.depthSurfaces = serial;
+    }
+    if (const auto serial = StorageTexture::PendingSerial(); resolution.pendingStores != serial) {
+        if (resolution.bytes != 0u && StorageTexture::AnyPendingInside(resolution.address, static_cast<std::size_t>(resolution.bytes), nullptr)) return false;
+        resolution.pendingStores = serial;
     }
     return true;
 }
