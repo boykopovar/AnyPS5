@@ -384,6 +384,36 @@ public:
         AwaitImages(0, "recorded MSAA targets were not fully released");
     }
 
+    void ResidentRetirement() {
+        GuestBlock block;
+        const auto target = Target(block);
+        VkImage oldImage = VK_NULL_HANDLE;
+        Image old{};
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            old = ImageFor(MultisampleTargetView(context, target), &oldImage);
+        }
+        Sync();
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            const auto keptBefore = context.recorder->OpenKeptBytes();
+            Require(ImageFor(MultisampleTargetView(context, target)).generation == old.generation, "a resident MSAA lookup changed its owner");
+            Require(context.recorder->OpenKeptBytes() == keptBefore, "a resident, unchanged MSAA target is charged again in a new batch");
+        }
+        block.Unmap();
+        block.Map();
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            const auto keptBefore = context.recorder->OpenKeptBytes();
+            const auto replacement = ImageFor(MultisampleTargetView(context, target));
+            CheckPendingImages();
+            Require(replacement.generation != old.generation && Alive(oldImage, old), "a resident MSAA target held by the open batch lost its image on remap");
+            Require(context.recorder->OpenKeptBytes() >= keptBefore + AllocationBytesOf(old) + AllocationBytesOf(replacement), "a retired MSAA target held by the open batch is missing from its budget");
+        }
+        Sync();
+        AwaitImages(1, "the completed retired resident MSAA target was not released");
+    }
+
     void SampledRemap() {
         GuestBlock block;
         const auto target = Target(block);
@@ -508,9 +538,9 @@ public:
             const auto keptBefore = context.recorder->OpenKeptBytes();
             Require(MultisampleTargetStorageView(context, resource) == storageView, "a later MSAA storage lookup changed its promoted image");
             const auto kept = context.recorder->OpenKeptBytes();
-            Require(kept == keptBefore + totalBytes, "an already-storable MSAA target is missing allocations from the new batch budget");
+            Require(kept == keptBefore, "a resident, unchanged MSAA target is charged again in a new batch");
             Require(MultisampleTargetStorageView(context, resource) == storageView, "a repeated promoted MSAA lookup changed its view");
-            Require(context.recorder->OpenKeptBytes() == kept, "an already-storable MSAA target double-counts its allocations in one batch");
+            Require(context.recorder->OpenKeptBytes() == kept, "a repeated lookup of a resident MSAA target changes the batch budget");
         }
         block.Unmap();
         block.Map();
@@ -705,6 +735,7 @@ int main() {
         Run run(*device);
         run.IdleRemaps();
         run.RecordedRemap();
+        run.ResidentRetirement();
         run.SampledRemap();
         run.LiveBinds();
         run.ReplacedPlane();
