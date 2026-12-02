@@ -366,6 +366,7 @@ void SpirvModule::ApplyFunctionReplacements() {
 
 void SpirvModule::AllowInliningSingleCalls(std::span<const std::uint32_t> functions) {
     if (capturing || inHelperFunction) throw std::runtime_error("SpirvModule function controls are changed only from the entry function");
+    if (functions.empty()) return;
     std::unordered_map<std::uint32_t, std::size_t> calls;
     for (const auto function : functions) calls.emplace(function, 0u);
     for (const auto* stream : {&functionInstructions, &helperFunctionInstructions}) {
