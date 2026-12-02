@@ -6467,10 +6467,6 @@ int APS5_VABI _ZThn32_N7WebCore14DocumentLoader12dataReceivedERNS_14CachedResour
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore17CSSPrimitiveValue13setFloatValueENS_11CSSUnitTypeEd() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore8Document25setConsoleMessageListenerEON3WTF6RefPtrINS_14StringCallbackENS1_13DumbPtrTraitsIS3_EEEE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -6891,10 +6887,6 @@ int APS5_VABI WKBundleSetMinimumLogicalFontSize() {
 }
 
 int APS5_VABI _ZN7WebCore9FrameView8addChildERNS_6WidgetE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore17CSSPrimitiveValue14setStringValueENS_11CSSUnitTypeERKN3WTF6StringE() {
     NotImplemented_nid_no_patch(__func__);
 }
 

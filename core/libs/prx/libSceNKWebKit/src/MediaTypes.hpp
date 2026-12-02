@@ -152,6 +152,7 @@ static_assert(!std::is_trivially_destructible_v<Ref<TimeRanges>>);
 
 enum ExceptionCode {
     IndexSizeError = 0,
+    NoModificationAllowedError = 4,
 };
 
 struct Exception {
