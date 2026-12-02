@@ -5459,7 +5459,7 @@ bool chargeShaderKey(ChurnCounts& profile, const ResourceCache::Key& key, std::s
             return true;
         }
         at += descriptorWords;
-        for (int flags = 0; flags < 11; ++flags) {
+        for (std::size_t flags = 0; flags < ContentKeyFlags.size(); ++flags) {
             if (at >= end) {
                 ++profile.layout;
                 return true;
