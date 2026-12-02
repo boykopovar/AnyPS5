@@ -190,25 +190,23 @@ void* Pkcs8ToKey(const LibreSsl::Pkcs8Key& info, const char* function) {
     const bool rsa = info.algorithm == KeyRsa || info.algorithm == KeyRsaAlias;
     if (!rsa && IsOtherKeyMethod(info.algorithm))
         NotImplemented_nid_no_patch((std::string(function) + ": a PKCS#8 key of type " + std::to_string(info.algorithm)).c_str());
-    void* pkey = EVP_PKEY_new_nid_postfix();
-    if (!pkey) {
+    PkeyGuard guard{EVP_PKEY_new_nid_postfix()};
+    if (!guard.pkey) {
         PutError(EvpLibrary, ReasonMallocFailure);
         return nullptr;
     }
     if (!rsa) {
         PutError(EvpLibrary, ReasonUnsupportedAlgorithm);
         PutError(EvpLibrary, ReasonUnsupportedPrivateKeyAlgorithm);
-        EVP_PKEY_free_nid_postfix(pkey);
         return nullptr;
     }
-    EVP_PKEY_set1_RSA_nid_postfix(pkey, nullptr);
+    EVP_PKEY_set1_RSA_nid_postfix(guard.pkey, nullptr);
     const unsigned char* key = info.key;
-    if (!DecodeOldRsaKey(pkey, &key, info.keyLength, function)) {
+    if (!DecodeOldRsaKey(guard.pkey, &key, info.keyLength, function)) {
         PutError(EvpLibrary, ReasonPrivateKeyDecodeError);
-        EVP_PKEY_free_nid_postfix(pkey);
         return nullptr;
     }
-    return pkey;
+    return guard.Release();
 }
 
 void* ReadGuestKeySlot(void** slot, const char* function) {
@@ -233,27 +231,24 @@ void* DecodeRsaIntoPkey(void* pkey, const unsigned char** input, long length, co
 
 void* DecodeRsaPrivateKey(void** reuse, const unsigned char** input, long length, const char* function) {
     void* const existing = reuse ? ReadGuestKeySlot(reuse, function) : nullptr;
-    void* pkey = existing;
+    PkeyGuard guard{existing ? nullptr : EVP_PKEY_new_nid_postfix()};
+    void* const pkey = existing ? existing : guard.pkey;
     if (!pkey) {
-        pkey = EVP_PKEY_new_nid_postfix();
-        if (!pkey) {
-            PutError(Asn1Library, EvpLibrary);
-            return nullptr;
-        }
+        PutError(Asn1Library, EvpLibrary);
+        return nullptr;
     }
     bool replaced = false;
     void* const result = DecodeRsaIntoPkey(pkey, input, length, function, replaced);
     if (replaced) {
-        EVP_PKEY_free_nid_postfix(pkey);
+        PkeyGuard replacement{result};
+        if (reuse && !GuestWritable_nid_no_patch(reuse, sizeof(void*))) NotImplemented_nid_no_patch(function);
+        if (existing) EVP_PKEY_free_nid_postfix(existing);
         if (reuse) WriteGuestKeySlot(reuse, result, function);
-        return result;
+        return replacement.Release();
     }
-    if (!result) {
-        if (existing != pkey) EVP_PKEY_free_nid_postfix(pkey);
-        return nullptr;
-    }
+    if (!result) return nullptr;
     if (reuse) WriteGuestKeySlot(reuse, result, function);
-    return result;
+    return existing ? result : guard.Release();
 }
 
 int BioReadChunk(LibreSsl::Bio* bio, char* buffer, int size) {

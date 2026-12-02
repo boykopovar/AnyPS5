@@ -2,6 +2,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/MallocManagedSize.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -124,6 +125,11 @@ struct TestPkey {
     int type;
     int saveType;
     int references;
+    const void* ameth;
+    void* engine;
+    void* key;
+    int saveParameters;
+    void* attributes;
 };
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
@@ -233,6 +239,12 @@ void RequireBioFailure(const std::string& text, std::initializer_list<std::uint6
     RequireErrors(errors, location);
 }
 
+std::size_t GuestHeapInUse(std::source_location location = std::source_location::current()) {
+    MallocManagedSize stats {sizeof(MallocManagedSize), 1, 0, 0, 0, 0, 0};
+    Require(malloc_stats_fast_nid_postfix(&stats) == 0, location);
+    return stats.currentInuseSize;
+}
+
 void TestKeys() {
     for (const std::string text : {RsaKey, Pkcs8Key}) {
         RequireBioKey(text);
@@ -334,6 +346,45 @@ void TestCertificate() {
     BIO_free_nid_postfix(bio);
 }
 
+void TestRelabeledEcInRsaExceptionCleanup() {
+    const std::string ecInRsaPem = Relabel(EcPkcs8Key, "PRIVATE KEY", "RSA PRIVATE KEY");
+    const std::size_t baseline = GuestHeapInUse();
+    for (int attempt = 0; attempt < 16; ++attempt) RequireThrows([&] { ReadBio(ecInRsaPem); });
+    Require(GuestHeapInUse() == baseline);
+
+    Require(ReadBio(Replace(RsaKey, "MIIBPAIBAAJBANLA", "AAAAAAAAAAAAAAAA")) == nullptr);
+    Require(ReadBio(UnknownPkcs8Key) == nullptr);
+    Require(ReadBio(Replace(Pkcs8Key, "wggE8AgEAAkEA", "wggE8AwEAAkEA")) == nullptr);
+    Require(GuestHeapInUse() == baseline);
+
+    void* emptySlot = nullptr;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        RequireThrows([&] { ReadBio(ecInRsaPem, &emptySlot); });
+        Require(emptySlot == nullptr);
+    }
+    Require(GuestHeapInUse() == baseline);
+
+    void* owned = EVP_PKEY_new_nid_postfix();
+    Require(owned != nullptr && static_cast<TestPkey*>(owned)->references == 1);
+    const std::size_t withOwned = GuestHeapInUse();
+    Require(withOwned > baseline);
+    void* slot = owned;
+    RequireThrows([&] { ReadBio(ecInRsaPem, &slot); });
+    Require(GuestHeapInUse() == withOwned);
+    Require(slot == owned && static_cast<TestPkey*>(owned)->references == 1);
+
+    int dummyAttributes = 0;
+    static_cast<TestPkey*>(owned)->attributes = &dummyAttributes;
+    RequireThrows([&] { ReadBio(Relabel(Pkcs8Key, "PRIVATE KEY", "RSA PRIVATE KEY"), &slot); });
+    Require(GuestHeapInUse() == withOwned);
+    Require(slot == owned && static_cast<TestPkey*>(owned)->references == 1);
+    static_cast<TestPkey*>(owned)->attributes = nullptr;
+
+    EVP_PKEY_free_nid_postfix(owned);
+    Require(GuestHeapInUse() == baseline);
+    ERR_clear_error_nid_postfix();
+}
+
 }
 
 int main() {
@@ -343,5 +394,6 @@ int main() {
     TestReuse();
     TestErrors();
     TestCertificate();
+    TestRelabeledEcInRsaExceptionCleanup();
     std::puts("libSceLibreSsl PEM private key tests passed");
 }
