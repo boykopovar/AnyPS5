@@ -80,6 +80,20 @@ void invalidSelection() {
     }
 }
 
+void unsupportedFlag() {
+    for (const auto flags : {0x400u, 0xabcd0480u, 0x8400u}) {
+        Storage storage;
+        const auto before = storage.words;
+        const auto missing = NotImplementedCalls_nid_no_patch();
+        bool rejected = false;
+        try { sceAgcAcbResetQueue(&storage.buffer, flags, 0); }
+        catch (const std::runtime_error&) { rejected = true; }
+        check(rejected && NotImplementedCalls_nid_no_patch() == missing + 1, "unsupported ACB reset flag did not use the standard missing-function path");
+        check(storage.count() == 0 && storage.buffer.cursor_down == storage.buffer.top && storage.words == before,
+              "unsupported ACB reset flag altered the command buffer");
+    }
+}
+
 std::vector<ShaderRegister> expectedRegisters(std::uint32_t version) {
     std::vector<ShaderRegister> result;
     for (const auto* root : {sceAgcGetRegisterDefaults2(version), sceAgcGetRegisterDefaults2Internal(version)}) {
@@ -250,8 +264,8 @@ int main(int argc, char** argv) {
     try {
         check(argc == 2, "expected one queue-reset test mode");
         const std::string mode = argv[1];
-        if (mode == "uninitialized") { uninitialized(); upwardOnly(); invalidSelection(); }
-        else if (mode == "initialized") initialized();
+        if (mode == "uninitialized") { uninitialized(); upwardOnly(); invalidSelection(); unsupportedFlag(); }
+        else if (mode == "initialized") { initialized(); unsupportedFlag(); }
         else if (mode == "zero") zeroVersion();
         else if (mode == "growth") growth();
         else if (mode == "cache") cache();
