@@ -751,7 +751,12 @@ std::int32_t APS5_VABI sceUsbdSubmitTransfer(UsbdTransfer* transfer) {
     auto* handle = KnownHandle(submitted.deviceHandle, __func__);
     if ((submitted.flags & ~SUPPORTED_TRANSFER_FLAGS) != 0) throw std::runtime_error(std::string(__func__) + ": transfer flags " + std::to_string(submitted.flags) + " are not supported");
     if (submitted.numIsoPackets < 0) return SCE_USBD_ERROR_INVALID_ARG;
-    std::vector<UsbdIsoPacketDescriptor> packets(static_cast<std::size_t>(submitted.numIsoPackets));
+    std::vector<UsbdIsoPacketDescriptor> packets;
+    try {
+        packets.resize(static_cast<std::size_t>(submitted.numIsoPackets));
+    } catch (const std::bad_alloc&) {
+        return ToGuestError(LIBUSB_ERROR_NO_MEM);
+    }
     if (!packets.empty()) {
         const int packetErrno = errno;
         const bool read = GuestCopyIn_nid_no_patch(packets.data(), reinterpret_cast<const std::uint8_t*>(transfer) + offsetof(UsbdTransfer, isoPacketDescriptors), packets.size() * sizeof(UsbdIsoPacketDescriptor));
