@@ -152,6 +152,15 @@ if(BUILD_TESTING)
         set_tests_properties(guest_pad_handle_validation PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
     endif()
+    add_test_executable(guest_pad_device_open_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadDeviceOpen.cpp)
+    target_include_directories(guest_pad_device_open_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_pad_device_open_tests PRIVATE libScePad libc)
+    configure_windows_unwind(guest_pad_device_open_tests)
+    add_test(NAME guest_pad_device_open COMMAND guest_pad_device_open_tests)
+    if(WIN32)
+        set_tests_properties(guest_pad_device_open PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
+    endif()
 endif()
 
 if(BUILD_TESTING)

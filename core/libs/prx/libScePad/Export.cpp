@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <chrono>
 #include <thread>
@@ -91,6 +92,13 @@ bool OpenHandle(int handle) {
 constexpr std::size_t PAD_LEONARDO_UNIQUE_DATA_SIZE = 0x18;
 constexpr std::uint32_t PAD_HISTORY_BUFFER_SIZE = 0x960;
 constexpr std::int32_t PAD_OPEN_EXT2_PARAM_SIZE = 0x10;
+constexpr int PAD_DEVICE_SLOT_COUNT = 24;
+
+std::array<std::atomic_bool, PAD_DEVICE_SLOT_COUNT> g_deviceSlotUsed{};
+std::array<std::uint64_t, PAD_DEVICE_SLOT_COUNT> g_deviceSlotIds{};
+std::array<std::int32_t, PAD_DEVICE_SLOT_COUNT> g_deviceSlotTypes{};
+std::array<std::int32_t, PAD_DEVICE_SLOT_COUNT> g_deviceSlotIndexes{};
+std::mutex g_deviceSlotMutex{};
 
 void WriteDefaultData(PadData* data) {
     std::memset(data, 0, sizeof(*data));
@@ -706,8 +714,19 @@ int APS5_VABI scePadOpenExt2(std::int32_t userId, std::int32_t paramSize, const 
 }
 
 int APS5_VABI scePadDeviceOpen(std::uint64_t deviceId, std::int32_t type, std::int32_t index) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+    {
+        std::lock_guard lock(g_deviceSlotMutex);
+        for (int slot = 0; slot < PAD_DEVICE_SLOT_COUNT; ++slot) {
+            if (g_deviceSlotUsed[slot].load(std::memory_order_relaxed)) continue;
+            g_deviceSlotUsed[slot].store(true, std::memory_order_relaxed);
+            g_deviceSlotIds[slot] = deviceId;
+            g_deviceSlotTypes[slot] = type;
+            g_deviceSlotIndexes[slot] = index;
+            NotImplemented_nid_no_patch(__func__);
+        }
+    }
+    return PAD_ERROR_ALREADY_OPENED;
 }
 
 int APS5_VABI scePadGetDataInternal(std::uint8_t port, PadData* data) {
