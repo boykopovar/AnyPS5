@@ -4,8 +4,10 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_packed_unorm4444_partial_write_no_gpu_counter PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     add_test(NAME agc_driver_packed_unorm4444_partial_write_discarded_start COMMAND agc_driver_packed_unorm4444_partial_write_tests discarded-start)
     set_tests_properties(agc_driver_packed_unorm4444_partial_write_discarded_start PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
+    add_test(NAME agc_driver_packed_unorm4444_partial_write_multisampled_kill COMMAND agc_driver_packed_unorm4444_partial_write_tests multisampled-kill)
+    set_tests_properties(agc_driver_packed_unorm4444_partial_write_multisampled_kill PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     if(WIN32)
-        set_tests_properties(agc_driver_packed_unorm4444_partial_write_no_gpu_counter agc_driver_packed_unorm4444_partial_write_discarded_start PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_driver_packed_unorm4444_partial_write_no_gpu_counter agc_driver_packed_unorm4444_partial_write_discarded_start agc_driver_packed_unorm4444_partial_write_multisampled_kill PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
