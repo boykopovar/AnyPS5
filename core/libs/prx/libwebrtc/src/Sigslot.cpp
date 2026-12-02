@@ -10,10 +10,13 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <unordered_set>
 #include <vector>
@@ -42,6 +45,38 @@ void Write(void* address, const T& value, const char* message) {
         throw std::invalid_argument(message);
 }
 
+struct KeptErrno {
+    int value;
+    ~KeptErrno() { errno = value; }
+};
+
+void* NonNull(void* address, const char* message) {
+    if (!address)
+        throw std::invalid_argument(message);
+    return address;
+}
+
+class HostAccess {
+public:
+    HostAccess(void* address, std::size_t bytes, const char* message) : kept{errno}, guard(NonNull(address, message), bytes) {
+        const bool writable = guard.Open() && GuestWritable_nid_no_patch(address, bytes);
+        errno = kept.value;
+        if (!writable)
+            throw std::invalid_argument(message);
+    }
+    ~HostAccess() { kept.value = errno; }
+    HostAccess(const HostAccess&) = delete;
+    HostAccess& operator=(const HostAccess&) = delete;
+
+private:
+    KeptErrno kept;
+    GuestArena::HostWrite guard;
+};
+
+void RequireWritable(void* address, std::size_t bytes, const char* message) {
+    const HostAccess access(address, bytes, message);
+}
+
 WebRtcSigslotListLinks* End(WebRtcSigslotSignal* signal) {
     return At<WebRtcSigslotListLinks>(signal, offsetof(WebRtcSigslotSignal, connectedSlots));
 }
@@ -62,15 +97,22 @@ WebRtcSigslotListLinks** CurrentOf(WebRtcSigslotSignal* signal) {
     return At<WebRtcSigslotListLinks*>(signal, offsetof(WebRtcSigslotSignal, currentIterator));
 }
 
-WebRtcSigslotListLinks* Erase(WebRtcSigslotSignal* signal, WebRtcSigslotListLinks* node, const WebRtcSigslotListLinks& links) {
+void Erase(WebRtcSigslotSignal* signal, WebRtcSigslotListLinks* node, const WebRtcSigslotListLinks& links, bool advanceIterator) {
     const auto count = Read<std::uint64_t>(CountOf(signal), "sigslot signal has an unreadable connection count");
     if (count == 0 || !links.previous || !links.next)
         throw std::invalid_argument("sigslot signal has a corrupt connection list");
+    const HostAccess nextAccess(NextOf(links.previous), sizeof(WebRtcSigslotListLinks*), "sigslot signal has an unwritable connection");
+    const HostAccess previousAccess(PreviousOf(links.next), sizeof(WebRtcSigslotListLinks*), "sigslot signal has an unwritable connection");
+    const HostAccess countAccess(CountOf(signal), sizeof(std::uint64_t), "sigslot signal has an unwritable connection count");
+    std::optional<HostAccess> iteratorAccess;
+    if (advanceIterator)
+        iteratorAccess.emplace(CurrentOf(signal), sizeof(WebRtcSigslotListLinks*), "sigslot signal has an unwritable iterator");
     Write(NextOf(links.previous), links.next, "sigslot signal has an unwritable connection");
     Write(PreviousOf(links.next), links.previous, "sigslot signal has an unwritable connection");
     Write(CountOf(signal), count - 1, "sigslot signal has an unwritable connection count");
     _ZdlPv_nid_postfix(node);
-    return links.next;
+    if (advanceIterator)
+        Write(CurrentOf(signal), links.next, "sigslot signal has an unwritable iterator");
 }
 
 void PushBack(WebRtcSigslotSignal* signal, const WebRtcSigslotConnection& connection) {
@@ -79,9 +121,16 @@ void PushBack(WebRtcSigslotSignal* signal, const WebRtcSigslotConnection& connec
     const auto count = Read<std::uint64_t>(CountOf(signal), "sigslot signal has an unreadable connection count");
     if (!last)
         throw std::invalid_argument("sigslot signal has a corrupt connection list");
-    if (!GuestWritable_nid_no_patch(signal, sizeof(*signal)) || !GuestWritable_nid_no_patch(last, sizeof(WebRtcSigslotListLinks)))
-        throw std::invalid_argument("sigslot signal has an unwritable connection list");
+    const HostAccess signalAccess(signal, sizeof(*signal), "sigslot signal has an unwritable connection list");
+    const HostAccess lastAccess(last, sizeof(WebRtcSigslotListLinks), "sigslot signal has an unwritable connection list");
     auto* node = static_cast<WebRtcSigslotConnectionNode*>(_Znwm_nid_postfix(sizeof(WebRtcSigslotConnectionNode)));
+    std::optional<HostAccess> nodeAccess;
+    try {
+        nodeAccess.emplace(node, sizeof(*node), "sigslot connection is unwritable");
+    } catch (...) {
+        _ZdlPv_nid_postfix(node);
+        throw;
+    }
     auto* links = reinterpret_cast<WebRtcSigslotListLinks*>(node);
     Write(node, WebRtcSigslotConnectionNode{{last, end}, connection}, "sigslot connection is unwritable");
     Write(NextOf(last), links, "sigslot signal has an unwritable connection");
@@ -100,9 +149,7 @@ void APS5_VABI SignalBaseSlotDisconnect(WebRtcSigslotSignal* signal, void* slots
         const auto node = Read<WebRtcSigslotConnectionNode>(it, "sigslot signal has an unreadable connection");
         if (node.connection.destination == slots) {
             const auto current = Read<WebRtcSigslotListLinks*>(CurrentOf(signal), "sigslot signal has an unreadable iterator");
-            auto* following = Erase(signal, it, node.links);
-            if (current == it)
-                Write(CurrentOf(signal), following, "sigslot signal has an unwritable iterator");
+            Erase(signal, it, node.links, current == it);
         }
         it = node.links.next;
     }
@@ -203,8 +250,7 @@ WebRtcSigslotSignal WebRtcSigslotEmptySignal(WebRtcSigslotSignal* signal) {
 void WebRtcSigslotCheckSignal(WebRtcSigslotSignal* signal) {
     if (!signal)
         throw std::invalid_argument("sigslot signal requires an object");
-    if (!GuestWritable_nid_no_patch(signal, sizeof(*signal)))
-        throw std::invalid_argument("sigslot signal is unwritable");
+    RequireWritable(signal, sizeof(*signal), "sigslot signal is unwritable");
     auto* end = End(signal);
     const auto count = Read<std::uint64_t>(CountOf(signal), "sigslot signal has an unreadable connection count");
     auto* previous = end;
@@ -215,8 +261,7 @@ void WebRtcSigslotCheckSignal(WebRtcSigslotSignal* signal) {
         const auto node = Read<WebRtcSigslotConnectionNode>(it, "sigslot signal has an unreadable connection");
         if (node.links.previous != previous)
             throw std::invalid_argument("sigslot signal has a corrupt connection list");
-        if (!GuestWritable_nid_no_patch(it, sizeof(WebRtcSigslotListLinks)))
-            throw std::invalid_argument("sigslot signal has an unwritable connection");
+        RequireWritable(it, sizeof(WebRtcSigslotListLinks), "sigslot signal has an unwritable connection");
         SignalDisconnectOf(node.connection.destination);
         previous = it;
         it = node.links.next;
@@ -230,7 +275,8 @@ void WebRtcSigslotCheckHasSlots(WebRtcSigslotHasSlots* slots) {
         throw std::invalid_argument("sigslot has_slots requires an object");
     if (!Read<void*>(At<void*>(slots, offsetof(WebRtcSigslotHasSlots, disconnectAll)), "sigslot has_slots is unreadable"))
         throw std::invalid_argument("sigslot has_slots has no disconnect_all");
-    SenderNodesInDestroyOrder(slots);
+    if (!SenderNodesInDestroyOrder(slots).empty())
+        RequireWritable(SendersOf(slots), sizeof(WebRtcSigslotSenderSet), "sigslot has_slots has an unwritable sender set");
 }
 
 void WebRtcSigslotDestroySignal(WebRtcSigslotSignal* signal) {
@@ -244,9 +290,10 @@ void WebRtcSigslotDestroySignal(WebRtcSigslotSignal* signal) {
         const auto node = Read<WebRtcSigslotConnectionNode>(front, "sigslot signal has an unreadable connection");
         void* destination = node.connection.destination;
         void* disconnect = SignalDisconnectOf(destination);
-        Erase(signal, front, node.links);
+        Erase(signal, front, node.links, false);
         reinterpret_cast<SignalDisconnectFunction>(disconnect)(destination, signal);
     }
+    const HostAccess iteratorAccess(CurrentOf(signal), sizeof(WebRtcSigslotListLinks*), "sigslot signal has an unwritable iterator");
     Write(CurrentOf(signal), end, "sigslot signal has an unwritable iterator");
 }
 
@@ -261,8 +308,9 @@ void WebRtcSigslotDestroyHasSlots(WebRtcSigslotHasSlots* slots) {
     const auto nodes = SenderNodesInDestroyOrder(slots);
     if (nodes.empty())
         return;
+    auto* senders = SendersOf(slots);
+    const HostAccess sendersAccess(senders, sizeof(*senders), "sigslot has_slots has an unwritable sender set");
     for (auto* node : nodes)
         _ZdlPv_nid_postfix(node);
-    auto* senders = SendersOf(slots);
     Write(senders, WebRtcSigslotSenderSet{SenderEndNode(senders), nullptr, 0}, "sigslot has_slots has an unwritable sender set");
 }

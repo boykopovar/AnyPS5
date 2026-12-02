@@ -1,7 +1,9 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +34,7 @@ enum class EventKind {
     Delete,
     Invoke,
     GetLocalAddress,
+    HostWrite,
 };
 
 struct Event {
@@ -119,6 +122,20 @@ void APS5_VABI RecordInvoker(WebRtcAnyInvocableState* state, WebRtcAsyncPacketSo
 
 void APS5_VABI RecordDelete(void* function) {
     events.push_back({EventKind::Delete, function, nullptr, nullptr});
+}
+
+void RecordHostWrite(std::uintptr_t address, std::size_t bytes) {
+    events.push_back({EventKind::HostWrite, reinterpret_cast<const void*>(address), reinterpret_cast<const void*>(bytes), nullptr});
+}
+
+Event HostWrite(const void* address, std::size_t bytes) {
+    return {EventKind::HostWrite, address, reinterpret_cast<const void*>(bytes), nullptr};
+}
+
+std::size_t IndexOf(const Event& event, std::size_t from = 0, std::source_location location = std::source_location::current()) {
+    const auto found = std::find(events.begin() + static_cast<std::ptrdiff_t>(from), events.end(), event);
+    Require(found != events.end(), location);
+    return static_cast<std::size_t>(found - events.begin());
 }
 
 const int slotsVtable = 0;
@@ -313,6 +330,35 @@ void TestDestructorOrder() {
     });
     Require(Empty(socket.signalSentPacket) && Empty(socket.signalReadyToSend) && Empty(socket.signalAddressReady) && Empty(socket.signalConnect));
     Require(socket.slots.senders.beginNode == reinterpret_cast<WebRtcSigslotSenderNode*>(&socket.slots.senders.root));
+    Require(!socket.slots.senders.root && socket.slots.senders.size == 0);
+    delete fixture.socket;
+}
+
+void TestDestructorOpensHostWrites() {
+    Fixture fixture;
+    InitFixture(fixture);
+    auto& socket = *fixture.socket;
+    WebRtcSigslotSignal* signals[] = {&socket.signalSentPacket, &socket.signalReadyToSend, &socket.signalAddressReady, &socket.signalConnect};
+    socket.signalConnect.currentIterator = &fixture.nodes[3]->links;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RecordHostWrite);
+    _ZN3rtc17AsyncPacketSocketD2Ev_nid_postfix(&socket);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    auto* state = &socket.receivedPacketCallback.state;
+    const auto manager = IndexOf({EventKind::Manager, reinterpret_cast<const void*>(1), state, state});
+    for (std::size_t index = 0; index < 4; ++index) {
+        Require(IndexOf(HostWrite(signals[index], sizeof(WebRtcSigslotSignal))) < manager);
+        Require(IndexOf(HostWrite(&fixture.nodes[index]->links, sizeof(WebRtcSigslotListLinks))) < manager);
+        const auto freed = IndexOf({EventKind::Free, fixture.nodes[index], nullptr, nullptr});
+        Require(IndexOf(HostWrite(&signals[index]->connectedSlots.next, sizeof(void*)), manager) < freed);
+        Require(IndexOf(HostWrite(&signals[index]->connectedSlots.previous, sizeof(void*)), manager) < freed);
+        Require(IndexOf(HostWrite(&signals[index]->connectedSlotCount, sizeof(std::uint64_t)), manager) < freed);
+        Require(IndexOf(HostWrite(&signals[index]->currentIterator, sizeof(void*)), freed) > freed);
+    }
+    Require(IndexOf(HostWrite(&socket.slots.senders, sizeof(WebRtcSigslotSenderSet))) < manager);
+    const auto disconnectAll = IndexOf({EventKind::DisconnectAll, &socket, nullptr, nullptr});
+    Require(IndexOf(HostWrite(&socket.slots.senders, sizeof(WebRtcSigslotSenderSet)), disconnectAll) <
+            IndexOf({EventKind::Free, fixture.left, nullptr, nullptr}));
+    Require(Empty(socket.signalSentPacket) && Empty(socket.signalReadyToSend) && Empty(socket.signalAddressReady) && Empty(socket.signalConnect));
     Require(!socket.slots.senders.root && socket.slots.senders.size == 0);
     delete fixture.socket;
 }
@@ -607,9 +653,10 @@ void TestCopySocketInformationToPacketInfo() {
         localHostnamePointer = pointer;
         localHostnameCapacity = capacity;
         localHostnameSize = 1;
+        info.packetSizeBytes = 0;
         events.clear();
         RequireThrows<std::invalid_argument>([&] { _ZN3rtc33CopySocketInformationToPacketInfoEmRKNS_17AsyncPacketSocketEPNS_10PacketInfoE_nid_postfix(9, socket, &info); });
-        Require(info.ipOverheadBytes == 77 && events.size() == 1 && events[0].kind == EventKind::GetLocalAddress);
+        Require(info.packetSizeBytes == 9 && info.ipOverheadBytes == 77 && events.size() == 1 && events[0].kind == EventKind::GetLocalAddress);
     }
     localHostnameExternal = false;
     localHostnamePointer = nullptr;
@@ -629,6 +676,7 @@ int main() {
     ApplicationHeapRegister_nid_no_patch(api.data());
     try {
         TestDestructorOrder();
+        TestDestructorOpensHostWrites();
         TestDestructorWithEmptyMembers();
         TestDestructorFailures();
         TestCloseCallbacksReadAfterPacketCallback();
