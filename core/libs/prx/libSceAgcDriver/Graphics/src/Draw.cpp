@@ -2000,6 +2000,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     if (inputs.shaderCountsSamples) inputs.countingProgram = std::ranges::find(shaders, ShaderRecompiler::ShaderStage::Fragment, &CompiledShader::stage)->codeAddress;
     if (inputs.shaderCountsSamples || (state.pixelKill && !state.pixelEarlyZ && std::ranges::any_of(state.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0; }))) {
         const auto* recorder = Recorder::Active();
+        Require(recorder == nullptr || !recorder->CountingSamples() || !inputs.shaderCountsSamples || state.samples == 1u, "a partial write of a packed color target that merges inside the pixel shader and kills pixels under late tests cannot be drawn to a multisampled target while occlusion queries count samples: the shader sample counter counts surviving invocations, and one invocation covers several samples");
         Require(recorder == nullptr || !recorder->CountingSamples() || (inputs.shaderCountsSamples && recorder->CountsShaderSamples()), "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, so a shader that kills pixels under late tests counts its own samples while occlusion queries count samples, which needs the device's shader sample counter and the GPU occlusion counter");
     }
     timer.phase(PhaseValidate);

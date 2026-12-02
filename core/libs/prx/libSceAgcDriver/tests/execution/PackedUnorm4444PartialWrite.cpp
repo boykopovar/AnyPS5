@@ -155,6 +155,7 @@ struct DrawSetup {
     std::uint64_t depth = 0;
     bool depthWrite = false;
     VkCompareOp depthCompare = VK_COMPARE_OP_LESS;
+    std::uint32_t samples = 1u;
 };
 
 struct Block {
@@ -266,6 +267,7 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     state.blends = {blend};
     state.blend = blend;
     state.blendConstants = {};
+    state.samples = setup.samples;
     state.pixelKill = (setup.shaderControl & LateKill) != 0u;
     if (setup.depth != 0) {
         state.depth = AgcDriver::Graphics::DepthTarget{setup.depth, 0, {Width, Height}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0, false};
@@ -684,6 +686,26 @@ void WithoutGpuCounter(AgcDriver::VulkanDevice& device, Block& block, const Colo
     Require(after.size() == 2u && after.back() == 0u, "the CPU sample total counted " + std::to_string(after.back()) + " samples after a refused draw, on a device without the GPU occlusion counter");
 }
 
+void MultisampledKillWhileCounting(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
+    const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
+    SampleMarks marks(device, false);
+    Require(marks.Mark(), "the CPU sample total could not be read before a multisampled killing merge");
+    bool refused = false;
+    try {
+        DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill, Triangle, 0u, false, VK_COMPARE_OP_LESS, 4u});
+    } catch (const std::exception& error) {
+        refused = std::string(error.what()).find("cannot be drawn to a multisampled target while occlusion queries count samples") != std::string::npos;
+    }
+    Require(refused, "a killing merge to a multisampled target was not refused while counting");
+    const auto before = Fill(block, 1001u);
+    const auto mask = DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill});
+    Require(marks.Mark(), "the CPU sample total could not be read after the single-sample killing merge");
+    ExpectKilled(device, block, layout, before, Packed(rgba), mask, "a single-sample killing merge drawn after a refused multisampled one");
+    const auto counts = marks.Counts();
+    const std::uint64_t expected = static_cast<std::uint64_t>(ScissorWidth) * Height / 2u;
+    Require(counts.size() == 2u && counts.back() - counts.front() == expected, "the CPU sample total counted " + std::to_string(counts.back() - counts.front()) + " samples around a refused multisampled killing merge and a single-sample one, expected " + std::to_string(expected));
+}
+
 void DiscardedCountStart(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
     const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
     auto before = Fill(block, 901u);
@@ -723,6 +745,7 @@ int main(int argc, char** argv) {
     try {
         const bool discardedStart = argc > 1 && std::strcmp(argv[1], "discarded-start") == 0;
         const bool withoutGpuCounter = argc > 1 && std::strcmp(argv[1], "no-gpu-counter") == 0;
+        const bool multisampledKill = argc > 1 && std::strcmp(argv[1], "multisampled-kill") == 0;
         if (withoutGpuCounter) AgcDriver::Graphics::Recorder::RefuseGpuSampleCounterForTest(true);
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -741,6 +764,11 @@ int main(int argc, char** argv) {
         if (withoutGpuCounter) {
             WithoutGpuCounter(*device, block, layout, color);
             std::puts("4_4_4_4 unorm partial write test passed without the GPU occlusion counter: a killing merge drawn before counting is not counted, and one drawn while counting is refused");
+            return 0;
+        }
+        if (multisampledKill) {
+            MultisampledKillWhileCounting(*device, block, layout, color);
+            std::puts("4_4_4_4 unorm partial write test passed with a multisampled killing merge while counting: it is refused before it is counted, and a single-sample one after it counts its samples");
             return 0;
         }
         if (discardedStart) {
