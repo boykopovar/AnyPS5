@@ -46,12 +46,19 @@ struct GraphicsPipelineRecipe {
 [[nodiscard]] GraphicsPipelineRecipe MakeGraphicsPipelineRecipe(const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout);
 [[nodiscard]] std::vector<std::byte> EncodeGraphicsPipelineRecipe(const GraphicsPipelineRecipe& recipe);
 [[nodiscard]] bool DecodeGraphicsPipelineRecipe(std::span<const std::byte> bytes, GraphicsPipelineRecipe& recipe);
+// A stage result as the journal stores it: only the fields pipeline creation reads (the module
+// words, specialization, subgroup and memory flags, push constant use, bindings' shape and role,
+// and the fields Require checks read), independent of ShaderDiskCache::FormatVersion. Every other
+// field decodes to its default.
+[[nodiscard]] std::vector<std::byte> EncodePipelineJournalStage(const ShaderRecompiler::RecompileResult& result);
+[[nodiscard]] bool DecodePipelineJournalStage(std::span<const std::byte> bytes, ShaderRecompiler::RecompileResult& result);
 
 struct PipelineJournalCounters {
     std::uint64_t loadedRecipes = 0;
     std::uint64_t loadedModules = 0;
     std::uint64_t loadedBytes = 0;
     std::uint64_t droppedRecords = 0;
+    std::uint64_t carriedRecipes = 0;
     double loadMs = 0;
     std::uint64_t replayedGraphics = 0;
     std::uint64_t replayedCompute = 0;
