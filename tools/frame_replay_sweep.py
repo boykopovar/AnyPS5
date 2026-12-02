@@ -96,7 +96,9 @@ def _sweep_markdown(cases):
              f"The cases share the same staged capture and baseline recipe at `{baseline_commit}`.", "",
              "| Case | Candidate commit | Candidate runtime bytes vs. baseline | Changed environment keys | Baseline healthy / attempted | Candidate healthy / attempted | Candidate trial outcomes | Comparison state |",
              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
-    lines.extend("| " + " | ".join(map(_markdown_cell, row)) + " |" for row in rows)
+    for label, *cells in rows:
+        escaped_label = re.sub(r"([*_~])", r"\\\1", _markdown_cell(label))
+        lines.append("| " + " | ".join([escaped_label, *map(_markdown_cell, cells)]) + " |")
     lines.extend(["", "The individual reports retain the trial logs and observed host and GPU context."])
     return "\n".join(lines) + "\n"
 
