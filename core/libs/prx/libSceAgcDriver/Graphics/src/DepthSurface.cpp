@@ -2253,7 +2253,7 @@ private:
             auto& kept = publication[index];
             if (kept.range.address == range.address && kept.range.bytes == range.bytes) {
                 const auto generation = GuestMemory::CollectWritesUncached(range.address, range.bytes);
-                if (GuestMemory::UnchangedSinceCollected(range.address, range.bytes, kept.range.generation) && GuestMemory::UnchangedSince(range.address, range.bytes, kept.range.generation)) {
+                if (generation != 0u && GuestMemory::UnchangedSinceCollected(range.address, range.bytes, kept.range.generation) && GuestMemory::UnchangedSince(range.address, range.bytes, kept.range.generation)) {
                     kept.range = range;
                     kept.range.generation = generation;
                     return;
