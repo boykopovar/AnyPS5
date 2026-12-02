@@ -8,22 +8,27 @@ from pathlib import Path
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/build.yml"
 
-RETRIED_LOG = """1/8 Test #1: fails_then_passes .................***Failed    0.08 sec
-2/8 Test #2: segfaults_then_passes .............***Exception: SegFault  0.02 sec
-3/8 Test #3: aborts_on_linux_then_passes .......Subprocess aborted***Exception:   0.02 sec
-4/8 Test #4: aborts_on_windows_then_passes .....Exit code 0xc0000409***Exception:   0.25 sec
-5/8 Test #5: times_out_then_passes .............***Timeout   2.94 sec
-6/8 Test #6: always_fails ......................***Failed    0.01 sec
-7/8 Test #7: always_passes .....................   Passed    0.13 sec
-8/8 Test #8: aborts_twice_then_passes ..........Subprocess aborted***Exception:   0.02 sec
-    Test #1: fails_then_passes .................   Passed    0.06 sec
-    Test #2: segfaults_then_passes .............   Passed    0.10 sec
-    Test #3: aborts_on_linux_then_passes .......   Passed    0.00 sec
-    Test #4: aborts_on_windows_then_passes .....   Passed    0.02 sec
-    Test #5: times_out_then_passes .............   Passed    0.02 sec
-    Test #6: always_fails ......................***Failed    0.01 sec
-    Test #8: aborts_twice_then_passes ..........Exit code 0xc0000409***Exception:   0.25 sec
-    Test #8: aborts_twice_then_passes ..........   Passed    0.01 sec
+RETRIED_LOG = """ 1/11 Test  #1: fails_then_passes .................***Failed    0.08 sec
+ 2/11 Test  #2: segfaults_then_passes .............***Exception: SegFault  0.02 sec
+ 3/11 Test  #3: aborts_on_linux_then_passes .......Subprocess aborted***Exception:   0.02 sec
+ 4/11 Test  #4: aborts_on_windows_then_passes .....Exit code 0xc0000409***Exception:   0.25 sec
+ 5/11 Test  #5: times_out_then_passes .............***Timeout   2.94 sec
+ 6/11 Test  #6: always_fails ......................***Failed    0.01 sec
+ 7/11 Test  #7: always_passes .....................   Passed    0.13 sec
+ 8/11 Test  #8: aborts_twice_then_passes ..........Subprocess aborted***Exception:   0.02 sec
+ 9/11 Test  #9: spaced name fails then passes .....Subprocess aborted***Exception:   0.02 sec
+10/11 Test #10: spaced name always fails ..........***Failed    0.01 sec
+11/11 Test #11: spaced name always passes .........   Passed    0.01 sec
+      Test  #1: fails_then_passes .................   Passed    0.06 sec
+      Test  #2: segfaults_then_passes .............   Passed    0.10 sec
+      Test  #3: aborts_on_linux_then_passes .......   Passed    0.00 sec
+      Test  #4: aborts_on_windows_then_passes .....   Passed    0.02 sec
+      Test  #5: times_out_then_passes .............   Passed    0.02 sec
+      Test  #6: always_fails ......................***Failed    0.01 sec
+      Test  #8: aborts_twice_then_passes ..........Exit code 0xc0000409***Exception:   0.25 sec
+      Test  #8: aborts_twice_then_passes ..........   Passed    0.01 sec
+      Test  #9: spaced name fails then passes .....   Passed    0.01 sec
+      Test #10: spaced name always fails ..........***Failed    0.01 sec
 """
 
 
@@ -69,9 +74,9 @@ class RelinkerTestStepTests(unittest.TestCase):
                 program = report[len("awk '"):report.index("'", len("awk '"))]
                 output = subprocess.run(["awk", program, log.name], cwd=directory,
                                         env=dict(os.environ, RUNNER_OS="Linux"), capture_output=True, text=True, check=True).stdout
-                self.assertEqual(re.findall(r"^::warning title=Flaky test::(\S+) failed and then passed on a retry on Linux;", output, re.M), [
+                self.assertEqual(re.findall(r"^::warning title=Flaky test::(.+) failed and then passed on a retry on Linux;", output, re.M), [
                     "fails_then_passes", "segfaults_then_passes", "aborts_on_linux_then_passes", "aborts_on_windows_then_passes",
-                    "times_out_then_passes", "aborts_twice_then_passes"])
+                    "times_out_then_passes", "aborts_twice_then_passes", "spaced name fails then passes"])
 
 
 if __name__ == "__main__":
