@@ -859,7 +859,7 @@ void TextureService::checkMapping(Recorder& recorder) {
             else retiring.insert(key);
             continue;
         }
-        if (entry.resolution.bytes == 0 || memory->Mapped(entry.resolution.address, static_cast<std::size_t>(entry.resolution.bytes))) continue;
+        if (entry.resolution.bytes == 0 || memory->Mapped(entry.resolution.address, 1u)) continue;
         retiring.insert(key);
         ++totals.unmapped;
     }
