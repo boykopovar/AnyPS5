@@ -68,6 +68,23 @@ void CheckTranslationModes(const std::string& name, std::span<const std::uint32_
             Require(HasOpcode(block, IrOpcode::SelectF32), name + ": missing denormal flush selects");
         }
     }
+
+    for (const std::uint32_t floatModeBits : {0xd1u, 0xd2u, 0xd3u, 0xe1u, 0xe2u, 0xe3u}) {
+        IrProgram program;
+        auto& block = program.CreateBlock();
+        program.SetEntryBlock(block);
+        TranslationContext context(program, block, 256);
+        context.SetFloatMode(ShaderFloatMode{floatModeBits, true, false, false});
+        context.SetFloat32DenormPreserve(true);
+        context.SetFloat32FlushToZero(false);
+        bool threw = false;
+        try {
+            context.TranslateInstruction(instruction);
+        } catch (const std::runtime_error& error) {
+            threw = std::string_view(error.what()).find("needs f32 directed rounding") != std::string_view::npos;
+        }
+        Require(threw, name + ": directed rounding accepted in mode " + std::to_string(floatModeBits));
+    }
 }
 
 void CheckRecompile(const std::string& name, std::span<const std::uint32_t> code, std::uint32_t floatModeBits, bool preserve) {
