@@ -1268,6 +1268,53 @@ void driverTests(const Device& device) {
     recorder.FlushDeferredReleases();
 }
 
+void oneDimensionalArrayTests(const Device& device) {
+    using ShaderRecompiler::ResourceMaterializer;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    GuestBlock block;
+    ShaderRecompiler::ImageResource image{};
+    image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+    image.dimension = ShaderRecompiler::RdnaImageDimension::Dim1D;
+    image.read = true;
+    image.mipCount = 307u;
+    const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+    const std::uint64_t Interface = ResourceMaterializer::RegisterBindlessInterface(image, modes);
+    std::vector<std::uint32_t> words(8u, 0u);
+    auto descriptor = GuestDescriptor(block.Surface(0), 64u);
+    descriptor[2] = (64u - 1u) >> 2u;
+    descriptor[3] = (descriptor[3] & 0x0fffffffu) | (12u << 28u);
+    descriptor[4] = 1u;
+    std::copy(descriptor.begin(), descriptor.end(), words.begin());
+    Require(AgcDriver::Graphics::DecodeTextureResource(descriptor).dimension == AgcDriver::Graphics::TextureDimension::k1DArray, "the test T# does not decode as a 1D array");
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    } clearTextures{context.device};
+    const auto capacities = DescriptorHeap::DeviceCapacities(context);
+    BindlessTable table(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 64u), std::min(capacities.storageImages, 64u)});
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+    auto serving = context;
+    serving.textureService = &service;
+    const std::array<BindlessTableRegistration, 1> tables{BindlessTableRegistration{reinterpret_cast<std::uint64_t>(words.data()), 1u, 32u, {BindlessUse{Interface, 0u, {}}}}};
+    AgcDriver::Graphics::PrimeBindlessTables(serving, tables);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto key = Abi::MakeKey(std::span<const std::uint32_t, 8>(words.data(), 8u), Interface, 0u);
+    const auto value = service.Find(key);
+    Require(value.has_value(), "the 1D-array record was not primed");
+    Require(value->fault == 0u, "a 1D read of a 1D-array T# was refused: " + service.Rejection(value->fault).value_or(""));
+    Require(value->slot != 0u && service.Owner(key) != nullptr, "a 1D read of a 1D-array T# did not get a texture slot");
+    recorder.Submit();
+    recorder.Sync();
+    std::cout << "1D array: a 1D read of a 1D-array T# is served from its first layer\n";
+}
+
 void r128Tests(const Device& device) {
     using ShaderRecompiler::ResourceMaterializer;
     auto context = device.GetContext();
@@ -1543,6 +1590,10 @@ int main(int argc, char** argv) {
         }
         if (mode == "--per-use-gain") {
             perUseGainTests(*device);
+            return 0;
+        }
+        if (mode == "--one-dimensional-array") {
+            oneDimensionalArrayTests(*device);
             return 0;
         }
         serviceTests(*device);
