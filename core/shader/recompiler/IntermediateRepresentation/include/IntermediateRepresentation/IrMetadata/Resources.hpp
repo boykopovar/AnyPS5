@@ -160,6 +160,7 @@ struct SamplerResource {
     std::uint16_t uses = 0;
     bool foldTexelOffsetsOnly = false;
     std::uint32_t table = NoTable;
+    bool nestedTable = false;
 
     bool operator==(const SamplerResource& other) const = default;
 };

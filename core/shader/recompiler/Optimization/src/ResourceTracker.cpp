@@ -2660,6 +2660,7 @@ private:
         for (auto& sampler : m_info.samplers) {
             if (TableSource(sampler.source)) {
                 sampler.table = next++;
+                sampler.nestedTable = TableSource(m_sources[sampler.source].tableColumn->heapSource);
             }
         }
     }
@@ -2668,8 +2669,8 @@ private:
         return TableSource(source) && m_sources[source].tableColumn->dynamic;
     }
 
-    bool LoweredImage(const ImageResource& image) const {
-        return ResourceMaterializer::BindlessCandidate(image, m_program.Resources().stage);
+    bool LoweredImage(std::uint32_t image) const {
+        return image < m_info.images.size() && ResourceMaterializer::BindlessCandidate(m_info.images[image], m_program.Resources().stage) && !ResourceMaterializer::PairedWithNestedSampler(m_info, image);
     }
 
     [[noreturn]] void FailRuntimeAddress(std::uint32_t source) {
@@ -2686,13 +2687,13 @@ private:
     }
 
     void RequireRuntimeAddressesLowered() {
-        for (const auto& image : m_info.images) {
-            if (DynamicSource(image.source) && !LoweredImage(image)) FailRuntimeAddress(image.source);
+        for (std::uint32_t image = 0; image < m_info.images.size(); image++) {
+            if (DynamicSource(m_info.images[image].source) && !LoweredImage(image)) FailRuntimeAddress(m_info.images[image].source);
         }
         for (std::uint32_t sampler = 0; sampler < m_info.samplers.size(); sampler++) {
             if (!DynamicSource(m_info.samplers[sampler].source)) continue;
             for (const auto& pair : m_info.sampledPairs) {
-                if (pair.sampler == sampler && (pair.image >= m_info.images.size() || !LoweredImage(m_info.images[pair.image]))) FailRuntimeAddress(m_info.samplers[sampler].source);
+                if (pair.sampler == sampler && !LoweredImage(pair.image)) FailRuntimeAddress(m_info.samplers[sampler].source);
             }
         }
     }

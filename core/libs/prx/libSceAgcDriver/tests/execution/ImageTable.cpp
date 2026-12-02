@@ -398,6 +398,14 @@ alignas(256) constexpr std::array<std::uint32_t, 38> NestedSamplerCode{
     0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 41> NestedSamplerImageTableCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080c00u, 0xfa000050u,
+    0x8f108302u, 0xf4200444u, 0x20000000u, 0xf4200504u, 0x20000004u, 0x8f128411u, 0x8f158514u, 0x8f148414u,
+    0xf4240b02u, 0x24000008u, 0xf4080616u, 0xfa0000a0u, 0xf428080cu, 0x28000000u, 0xf42c0918u, 0x2a000000u,
+    0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x060202f2u, 0x7e0402ffu, 0x3e000000u, 0xf09c0f08u,
+    0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 33> PointerSamplerCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf40c0900u, 0xfa000030u,
     0x8f108302u, 0xf4200444u, 0x20000000u, 0x8f128411u, 0xf4240b02u, 0x24000008u, 0xf4080816u, 0xfa000020u,
@@ -2144,6 +2152,8 @@ void RunNestedSamplerTests(AgcDriver::VulkanDevice& device) {
     alignas(512) std::array<std::array<std::uint32_t, 64>, 2> records{};
     alignas(256) std::array<std::array<std::uint32_t, 16>, 2> palettes{};
     std::vector<std::uint32_t> extra;
+    alignas(256) std::array<std::uint32_t, 16> imageRecords{};
+    std::array<std::uint32_t, 4> imageTable{};
     const std::array<std::array<std::array<std::uint32_t, 4>, 2>, 2> samplers{{{PointWrap, PointClamp}, {PointClamp, PointWrap}}};
     Table = {};
     Keys = {};
@@ -2168,7 +2178,9 @@ void RunNestedSamplerTests(AgcDriver::VulkanDevice& device) {
         std::copy(keys.begin(), keys.end(), Srt.begin() + 4u);
         std::copy(output.begin(), output.end(), Srt.begin() + 8u);
         std::copy(image.begin(), image.end(), Srt.begin() + 12u);
+        std::copy(imageTable.begin(), imageTable.end(), Srt.begin() + 20u);
         std::vector<ShaderRecompiler::MemoryRegion> memory{
+            {reinterpret_cast<std::uintptr_t>(imageRecords.data()), std::as_bytes(std::span(imageRecords))},
             {reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)},
             {reinterpret_cast<std::uintptr_t>(Srt.data()), std::as_bytes(std::span(Srt))},
             {reinterpret_cast<std::uintptr_t>(Table.data()), std::as_bytes(std::span(Table))},
@@ -2197,6 +2209,13 @@ void RunNestedSamplerTests(AgcDriver::VulkanDevice& device) {
     const auto original = run();
     Require(!Faulted(original), "nested sampler table: valid independent keys faulted:\n" + original.log);
     for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(original, group, Lanes, sampled(keys[group * 2u], keys[group * 2u + 1u]), "nested sampler table: the sampler selected through record, pointer and V#");
+    std::copy(image.begin(), image.end(), imageRecords.begin());
+    std::copy(image.begin(), image.end(), imageRecords.begin() + 8u);
+    imageTable = Buffer(imageRecords.data(), static_cast<std::uint32_t>(sizeof(imageRecords)));
+    const auto tabled = run(NestedSamplerImageTableCode);
+    Require(!Faulted(tabled), "nested sampler table: an image table paired with the nested sampler table faulted:\n" + tabled.log);
+    Require(tabled.words == original.words, "nested sampler table: an image table paired with the nested sampler table disagrees with the direct image");
+    imageTable = {};
     const auto wave32 = run(NestedSamplerCode, 32u);
     Require(!Faulted(wave32) && wave32.words == original.words, "nested sampler table: wave32 and wave64 disagree");
     std::copy(PointWrap.begin(), PointWrap.end(), palettes[1].begin());
