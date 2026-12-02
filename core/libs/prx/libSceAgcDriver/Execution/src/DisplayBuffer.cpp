@@ -64,6 +64,43 @@ std::size_t texelOffset(const DisplayBuffer& buffer, std::uint32_t x, std::uint3
     return block * 65536u + (texelBytes == 8u ? tileOffset64(x, y) : tileOffset(x, y));
 }
 
+const Graphics::ColorAxisOffsets& axisOffsets(const DisplayBuffer& buffer, std::uint32_t texelBytes) {
+    thread_local Graphics::ColorAxisOffsets axes;
+    thread_local std::array<std::uint32_t, 5> key{};
+    thread_local bool built = false;
+    const std::array<std::uint32_t, 5> wanted{buffer.tilingMode, buffer.width, buffer.height, buffer.pitchInPixel, texelBytes};
+    if (built && key == wanted) return axes;
+    built = false;
+    if (buffer.tilingMode == DisplayTilingGcn) {
+        axes = gcnLayout(buffer, texelBytes).AxisOffsets();
+    } else {
+        axes = {};
+        axes.xBlock.resize(buffer.width);
+        axes.yBlock.resize(buffer.height);
+        axes.xSwizzle.assign(buffer.width, 0u);
+        axes.ySwizzle.assign(buffer.height, 0u);
+        if (buffer.tilingMode == 1) {
+            const auto pitch = buffer.pitchInPixel == 0 ? buffer.width : buffer.pitchInPixel;
+            for (std::uint32_t x = 0; x < buffer.width; ++x) axes.xBlock[x] = static_cast<std::size_t>(x) * texelBytes;
+            for (std::uint32_t y = 0; y < buffer.height; ++y) axes.yBlock[y] = static_cast<std::size_t>(y) * pitch * texelBytes;
+        } else {
+            const auto blocksPerRow = (buffer.width + 127u) / 128u;
+            const auto blockHeight = 65536u / 128u / texelBytes;
+            for (std::uint32_t x = 0; x < buffer.width; ++x) {
+                axes.xBlock[x] = static_cast<std::size_t>(x / 128u) * 65536u;
+                axes.xSwizzle[x] = texelBytes == 8u ? tileOffset64(x, 0) : tileOffset(x, 0);
+            }
+            for (std::uint32_t y = 0; y < buffer.height; ++y) {
+                axes.yBlock[y] = static_cast<std::size_t>(y / blockHeight) * blocksPerRow * 65536u;
+                axes.ySwizzle[y] = texelBytes == 8u ? tileOffset64(0, y) : tileOffset(0, y);
+            }
+        }
+    }
+    key = wanted;
+    built = true;
+    return axes;
+}
+
 void decodeHalfFloatTexel(const std::byte* texel, std::byte* pixel, bool redLow) {
     std::array<std::uint16_t, 4> halves{};
     std::memcpy(halves.data(), texel, sizeof(halves));
@@ -178,8 +215,9 @@ std::vector<std::byte> DecodeDisplayBuffer(const DisplayBuffer& buffer, std::spa
     if (DisplayHalfFloat(buffer.pixelFormat)) {
         const bool redLow = DisplayRedLow(buffer.pixelFormat);
         timing.Mark("validate_allocate");
+        const auto& axes = axisOffsets(buffer, 8u);
         for (std::uint32_t y = 0; y < buffer.height; ++y) {
-            for (std::uint32_t x = 0; x < buffer.width; ++x) decodeHalfFloatTexel(source.data() + texelOffset(buffer, x, y, 8u), pixels.data() + (static_cast<std::size_t>(y) * buffer.width + x) * 4, redLow);
+            for (std::uint32_t x = 0; x < buffer.width; ++x) decodeHalfFloatTexel(source.data() + axes.Offset(x, y), pixels.data() + (static_cast<std::size_t>(y) * buffer.width + x) * 4, redLow);
         }
         timing.Mark("detile_convert");
         return pixels;
@@ -191,12 +229,10 @@ std::vector<std::byte> DecodeDisplayBuffer(const DisplayBuffer& buffer, std::spa
     // COLOR_2_10_10_10 into it). Presented as 8-bit BGRA by dropping the low two bits of each channel.
     const bool tenBit = (buffer.pixelFormat & PixelFormatUnormBit) != 0;
     timing.Mark("validate_allocate");
+    const auto& axes = axisOffsets(buffer, 4u);
     for (std::uint32_t y = 0; y < buffer.height; ++y) {
-        for (std::uint32_t x = 0; x < buffer.width; ++x) {
-            const auto tiled = texelOffset(buffer, x, y, 4u);
-            const auto linear = (static_cast<std::size_t>(y) * buffer.width + x) * 4;
-            decodeTexel(source.data() + tiled, pixels.data() + linear, rgba, tenBit, pq, whiteNits);
-        }
+        auto* row = pixels.data() + static_cast<std::size_t>(y) * buffer.width * 4;
+        for (std::uint32_t x = 0; x < buffer.width; ++x) decodeTexel(source.data() + axes.Offset(x, y), row + static_cast<std::size_t>(x) * 4, rgba, tenBit, pq, whiteNits);
     }
     timing.Mark("detile_convert");
     return pixels;
@@ -276,8 +312,9 @@ std::vector<std::byte> DisplayBufferTexels(const DisplayBuffer& buffer, std::spa
     require(source.size() == DisplayBufferSize(buffer), "VideoOut: invalid display buffer size");
     require(DisplayTexelBytes(buffer.pixelFormat) == 4u, "VideoOut: raw display texels are only read for 4-byte formats");
     std::vector<std::byte> texels(static_cast<std::size_t>(buffer.width) * buffer.height * 4);
+    const auto& axes = axisOffsets(buffer, 4u);
     for (std::uint32_t y = 0; y < buffer.height; ++y) {
-        for (std::uint32_t x = 0; x < buffer.width; ++x) std::memcpy(texels.data() + (static_cast<std::size_t>(y) * buffer.width + x) * 4, source.data() + texelOffset(buffer, x, y, 4u), 4);
+        for (std::uint32_t x = 0; x < buffer.width; ++x) std::memcpy(texels.data() + (static_cast<std::size_t>(y) * buffer.width + x) * 4, source.data() + axes.Offset(x, y), 4);
     }
     return texels;
 }

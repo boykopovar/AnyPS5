@@ -11,6 +11,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -173,6 +174,54 @@ void reportedWhiteLevel() {
     Expect(rows.size() == 8 && std::memcmp(rows.data(), texels.data(), 4) == 0 && std::memcmp(rows.data() + 4, texels.data() + 8, 4) == 0, "raw linear PQ texels are not read row by row unchanged");
 }
 
+void tableDecodeMatchesTexelOffsets() {
+    resetHost();
+    struct Shape {
+        std::uint64_t format;
+        std::uint32_t width;
+        std::uint32_t height;
+        std::uint32_t tiling;
+        std::uint32_t pitch;
+        std::uint32_t alignment;
+    };
+    const std::array<Shape, 8> shapes{{
+        {0x8000000000000000ull, 259, 137, 0, 0, 65536},
+        {0x8100000022000000ull, 131, 70, 1, 160, 65536},
+        {0x8000000022000000ull, 300, 90, AgcDriver::DisplayTilingGcn, 384, 4096},
+        {0x8100070422000000ull, 141, 33, AgcDriver::DisplayTilingGcn, 256, 4096},
+        {0xc001000622000000ull, 200, 67, 0, 0, 65536},
+        {0xc001000600000000ull, 97, 41, 1, 128, 65536},
+        {0x8000000000000000ull, 300, 90, AgcDriver::DisplayTilingGcn, 384, 4096},
+        {0x8000000000000000ull, 259, 137, 0, 0, 65536},
+    }};
+    for (const auto& shape : shapes) {
+        AgcDriver::DisplayBuffer buffer{65536, shape.format, shape.width, shape.height, shape.tiling, shape.pitch};
+        buffer.alignment = shape.alignment;
+        const auto texelBytes = AgcDriver::DisplayTexelBytes(shape.format);
+        std::vector<std::byte> source(AgcDriver::DisplayBufferSize(buffer));
+        for (std::size_t i = 0; i < source.size(); ++i) source[i] = static_cast<std::byte>((i * 2654435761u) >> 13u);
+        const auto pixels = AgcDriver::DecodeDisplayBuffer(buffer, source);
+        const AgcDriver::DisplayBuffer single{65536, shape.format, 1, 1, 1, 0};
+        bool same = pixels.size() == static_cast<std::size_t>(shape.width) * shape.height * 4u;
+        for (std::uint32_t y = 0; same && y < shape.height; ++y) {
+            for (std::uint32_t x = 0; same && x < shape.width; ++x) {
+                const auto offset = AgcDriver::DisplayBufferOffset(buffer, x, y);
+                const auto expected = AgcDriver::DecodeDisplayBuffer(single, std::span(source).subspan(offset, texelBytes));
+                same = std::memcmp(pixels.data() + (static_cast<std::size_t>(y) * shape.width + x) * 4u, expected.data(), 4) == 0;
+            }
+        }
+        Expect(same, "a display buffer decode does not read every texel from its texel offset");
+        if (texelBytes == 4u) {
+            const auto raw = AgcDriver::DisplayBufferTexels(buffer, source);
+            bool rawSame = true;
+            for (std::uint32_t y = 0; rawSame && y < shape.height; ++y) {
+                for (std::uint32_t x = 0; rawSame && x < shape.width; ++x) rawSame = std::memcmp(raw.data() + (static_cast<std::size_t>(y) * shape.width + x) * 4u, source.data() + AgcDriver::DisplayBufferOffset(buffer, x, y), 4) == 0;
+            }
+            Expect(rawSame, "raw display texels are not read from their texel offsets");
+        }
+    }
+}
+
 }
 
 int main() {
@@ -183,6 +232,7 @@ int main() {
     hostState();
     reportedWhiteLevel();
     forceSdr();
+    tableDecodeMatchesTexelOffsets();
     if (failures != 0) return 1;
     std::puts("host HDR tests passed");
     return 0;

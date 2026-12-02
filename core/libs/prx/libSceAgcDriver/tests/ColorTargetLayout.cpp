@@ -263,4 +263,15 @@ void RunColorTargetLayoutTests() {
     readback.fill(std::byte{0});
     ReadColorTarget(target, readback);
     Require(readback == pixels && guest[0] == std::byte{0x6b}, "display XOR guest color transfer lost pixels or wrote the untagged block origin");
+
+    for (const auto mode : {ColorTileMode::Linear, ColorTileMode::GcnLinear, ColorTileMode::Standard4KB, ColorTileMode::Standard64KB, ColorTileMode::S4KBX, ColorTileMode::D4KBX, ColorTileMode::Z64KBX, ColorTileMode::D64KBX, ColorTileMode::RenderTarget, ColorTileMode::GcnThin1D, ColorTileMode::GcnDisplay1D, ColorTileMode::GcnDisplay2D, ColorTileMode::GcnThin2D}) {
+        for (const std::uint32_t bpe : {1u, 2u, 4u, 8u, 16u}) {
+            const auto bankXor = mode == ColorTileMode::RenderTarget || mode == ColorTileMode::D64KBX ? 0x4600u : mode == ColorTileMode::GcnDisplay2D || mode == ColorTileMode::GcnThin2D ? GcnLayerBankXor(GcnTiling(ColorTextureTileMode(mode), bpe), 1u) : 0u;
+            const ColorTargetLayout layout(517, 263, mode, bpe, bankXor);
+            const auto axes = layout.AxisOffsets();
+            for (std::uint32_t y = 0; y < 263u; ++y) {
+                for (std::uint32_t x = 0; x < 517u; ++x) Require(axes.Offset(x, y) == layout.Offset(x, y), "a color layout's per-axis offsets differ from its texel offset");
+            }
+        }
+    }
 }
