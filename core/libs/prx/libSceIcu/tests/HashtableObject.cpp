@@ -15,6 +15,12 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 static_assert(std::is_same_v<decltype(&_ZNK6icu_689Hashtable4getiERKNS_13UnicodeStringE_nid_postfix),
                              std::int32_t (APS5_VABI*)(const UHashtableObject*, const void*)>);
@@ -125,20 +131,35 @@ void* Put(UHashtableObject& table, const GuestString* key, void* value) {
     return previous;
 }
 
+template <typename Function>
+Function Exported(const char* name, Function linked) {
+#ifdef _WIN32
+    (void)linked;
+    const auto resolved = reinterpret_cast<Function>(GetProcAddress(GetModuleHandleA("libSceIcu.prx"), name));
+    Require(resolved != nullptr);
+    return resolved;
+#else
+    (void)name;
+    return linked;
+#endif
+}
+
+#define Linked(symbol) Exported(#symbol, &symbol)
+
 UHashFunction CaseHasher() {
-    return &uhash_hashUnicodeString_nid_postfix;
+    return Linked(uhash_hashUnicodeString_nid_postfix);
 }
 
 UHashFunction CaselessHasher() {
-    return &uhash_hashCaselessUnicodeString_nid_postfix;
+    return Linked(uhash_hashCaselessUnicodeString_nid_postfix);
 }
 
 UKeyComparator CaseComparator() {
-    return &uhash_compareUnicodeString_nid_postfix;
+    return Linked(uhash_compareUnicodeString_nid_postfix);
 }
 
 UKeyComparator CaselessComparator() {
-    return &uhash_compareCaselessUnicodeString_nid_postfix;
+    return Linked(uhash_compareCaselessUnicodeString_nid_postfix);
 }
 
 void RequireTable(const UHashtableObject& table, UHashFunction hasher, UKeyComparator comparator, UValueComparator values, std::int32_t length) {
@@ -146,7 +167,7 @@ void RequireTable(const UHashtableObject& table, UHashFunction hasher, UKeyCompa
     Require(table.hashObj.keyHasher == hasher);
     Require(table.hashObj.keyComparator == comparator);
     Require(table.hashObj.valueComparator == values);
-    Require(table.hashObj.keyDeleter == &uprv_deleteUObject_nid_postfix);
+    Require(table.hashObj.keyDeleter == Linked(uprv_deleteUObject_nid_postfix));
     Require(table.hashObj.valueDeleter == nullptr);
     Require(table.hashObj.length == length);
     Require(table.hashObj.allocated == 0);
