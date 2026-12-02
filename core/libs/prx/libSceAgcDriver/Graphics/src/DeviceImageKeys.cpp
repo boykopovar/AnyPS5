@@ -10,6 +10,17 @@ namespace AgcDriver::Graphics {
 
 namespace Abi = ShaderRecompiler::DeviceImageTableAbi;
 
+namespace {
+
+std::uint32_t firstScanBucket(std::span<const std::uint32_t> source, std::uint32_t buckets) {
+    for (std::uint32_t bucket = 0; bucket < buckets; ++bucket) {
+        if (source[static_cast<std::size_t>(bucket) * Abi::BucketWords + Abi::StateWord] != Abi::LiveState) return (bucket + 1u) & (buckets - 1u);
+    }
+    return 0u;
+}
+
+}
+
 DeviceImageKeys::DeviceImageKeys(std::uint32_t buckets, std::uint32_t maxBuckets) : maxBuckets(maxBuckets) {
     if (!std::has_single_bit(buckets) || buckets < Abi::ProbeSteps || maxBuckets < buckets || !std::has_single_bit(maxBuckets)) throw std::invalid_argument("device image keys: the bucket counts must be powers of two of at least " + std::to_string(Abi::ProbeSteps) + " buckets, the maximum not below the start");
     words.assign(static_cast<std::size_t>(buckets) * Abi::BucketWords, 0u);
@@ -46,7 +57,10 @@ std::uint32_t DeviceImageKeys::Retain(const std::function<bool(const Key&)>& kee
     std::vector<std::uint32_t> kept(words.size(), 0u);
     std::uint32_t dropped = 0;
     std::uint32_t live = 0;
-    for (std::uint32_t bucket = 0; bucket < Buckets(); ++bucket) {
+    const auto buckets = Buckets();
+    const auto start = firstScanBucket(words, buckets);
+    for (std::uint32_t offset = 0; offset < buckets; ++offset) {
+        const auto bucket = (start + offset) & (buckets - 1u);
         const auto* at = words.data() + static_cast<std::size_t>(bucket) * Abi::BucketWords;
         if (at[Abi::StateWord] != Abi::LiveState) continue;
         Key key{};
@@ -70,10 +84,13 @@ std::uint32_t DeviceImageKeys::Retain(const std::function<bool(const Key&)>& kee
 }
 
 bool DeviceImageKeys::grow() {
-    for (auto buckets = Buckets() * 2u; buckets != 0u && buckets <= maxBuckets; buckets *= 2u) {
+    const auto oldBuckets = Buckets();
+    const auto start = firstScanBucket(words, oldBuckets);
+    for (auto buckets = oldBuckets * 2u; buckets != 0u && buckets <= maxBuckets; buckets *= 2u) {
         std::vector<std::uint32_t> moved(static_cast<std::size_t>(buckets) * Abi::BucketWords, 0u);
         bool complete = true;
-        for (std::uint32_t bucket = 0; bucket < Buckets() && complete; ++bucket) {
+        for (std::uint32_t offset = 0; offset < oldBuckets && complete; ++offset) {
+            const auto bucket = (start + offset) & (oldBuckets - 1u);
             const auto* at = words.data() + static_cast<std::size_t>(bucket) * Abi::BucketWords;
             if (at[Abi::StateWord] != Abi::LiveState) continue;
             Key key{};

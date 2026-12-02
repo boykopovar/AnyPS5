@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -17,7 +18,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
-#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -136,7 +136,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     std::copy_n(key.begin(), Abi::DescriptorWords, state->words.begin());
     if (found->image.r128) {
         state->words = R128TextureWords(state->words);
-        static const bool stats = [] { const char* value = std::getenv("APS5_BINDLESS_STATS"); return value != nullptr && value[0] != '\0' && value[0] != '0'; }();
+        static const bool stats = BindlessStatsRequested();
         static std::atomic<std::uint32_t> reports{0};
         if (stats && reports.fetch_add(1u, std::memory_order_relaxed) < 16u) {
             std::fprintf(stderr, "[bindless] 128-bit T# %08x %08x %08x %08x read as %08x %08x %08x %08x 0 %08x 0 0 (MAX_MIP from LAST_LEVEL%s)\n",
@@ -145,13 +145,14 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     }
     state->resource = DecodeTextureResource(state->words);
     const auto shape = ShapeOf(mode.dimension);
-    state->firstLayer = shape == ShaderRecompiler::DescriptorImageShape::Image2D && state->resource.dimension == TextureDimension::k2DArray;
-    if (!state->firstLayer && !MatchesGuestDimension(shape, state->resource.dimension)) throw BindlessKeyRefusal("AGC graphics: guest texture dimension disagrees with the bindless mode's image shape (shape " + std::to_string(static_cast<int>(shape)) + ", dimension " + std::to_string(static_cast<int>(state->resource.dimension)) + ")");
+    const auto dimension = state->resource.dimension;
+    state->firstLayer = (shape == ShaderRecompiler::DescriptorImageShape::Image2D && (dimension == TextureDimension::k2DArray || (mode.depthCompare && dimension == TextureDimension::k1DArray))) || (shape == ShaderRecompiler::DescriptorImageShape::Image1D && dimension == TextureDimension::k1DArray);
+    const bool depth1D = mode.depthCompare && ((shape == ShaderRecompiler::DescriptorImageShape::Image2D && dimension == TextureDimension::k1D) || (shape == ShaderRecompiler::DescriptorImageShape::Image2DArray && dimension == TextureDimension::k1DArray));
+    if (!state->firstLayer && !depth1D && !MatchesGuestDimension(shape, state->resource.dimension)) throw BindlessKeyRefusal("AGC graphics: guest texture dimension disagrees with the bindless mode's image shape (shape " + std::to_string(static_cast<int>(shape)) + ", dimension " + std::to_string(static_cast<int>(state->resource.dimension)) + ")");
     static_cast<void>(ResolveTextureFormat(state->resource.format));
     state->guestBytes = DescribeSurface(state->resource).guestBytes;
     const auto address = state->resource.baseAddress;
-    const auto bytes = static_cast<std::size_t>(state->guestBytes);
-    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes) && GuestMemory::CommittedRanges(address, bytes, false).empty()) throw std::runtime_error("AGC graphics: the bindless entry's surface at " + Hex(address) + " (" + Hex(state->guestBytes) + " bytes) is not mapped");
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), 1u)) throw std::runtime_error("AGC graphics: the bindless entry's surface at " + Hex(address) + " (" + Hex(state->guestBytes) + " bytes) is not mapped at its base address");
     state->depthCompare = mode.depthCompare;
     state->mode = *match.mode;
     state->samplerClass = key[Abi::SamplerClassWord];
@@ -176,7 +177,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     }
     prepared.address = address;
     prepared.bytes = state->guestBytes;
-    prepared.generation = GuestMemory::CollectWrites(address, bytes);
+    prepared.generation = GuestMemory::CollectWrites(address, static_cast<std::size_t>(state->guestBytes));
     prepared.state = std::move(state);
     return prepared;
 }
@@ -205,6 +206,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         descriptor.compareEnable = state->depthCompare;
         if (table) {
             Sampler::Validate(context, descriptor);
+            Require(!Sampler::ShaderAppliesLodBias(descriptor), "a sampler table entry with a LOD bias beyond the sampler limit needs a per-entry shader bias, which is not implemented");
             Require(!Sampler::ReadsOpaqueBlackBorder(descriptor), "a sampler table entry with an opaque black border needs dynamic texture BC-swizzle pairing, which is not implemented");
             Require(descriptor.addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && descriptor.addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && descriptor.addressModeW != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, "a sampler table entry with a border needs dynamic texture numeric-class pairing, which is not implemented");
             Require(!descriptor.nonSeamlessCube || context.nonSeamlessCubeMap, "a sampler table entry that disables seamless cube filtering needs VK_EXT_non_seamless_cube_map because dynamic texture/sampler pairing is not implemented");

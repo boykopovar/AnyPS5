@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/DescriptorHeap.hpp"
 #include "BindlessImageAbi.hpp"
+#include "RuntimeAbi.hpp"
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -9,29 +10,65 @@ namespace AgcDriver::Graphics {
 namespace {
 
 namespace Abi = ShaderRecompiler::BindlessImageAbi;
+namespace Runtime = ShaderRecompiler::RuntimeAbi;
 
 constexpr std::array<const char*, 3> ArrayNames{"sampler", "sampled image", "storage image"};
 constexpr std::uint32_t ReservedStageResources = 1u << 12u;
+constexpr std::uint32_t ReservedPoolDescriptors = 1u << 16u;
+constexpr std::uint64_t PerDrawSets = 2u;
+constexpr std::uint64_t SampledHeapElements = static_cast<std::uint64_t>(Runtime::FirstStorageImageBinding - Runtime::FirstImageBinding) * Runtime::SampledHeapCapacity;
+constexpr std::uint64_t StorageHeapElements = static_cast<std::uint64_t>(static_cast<std::uint32_t>(Runtime::Binding::Samplers) - Runtime::FirstStorageImageBinding) * Runtime::StorageHeapCapacity;
 
 static_assert(static_cast<std::uint32_t>(DescriptorHeap::Array::Samplers) == Abi::SamplerBinding);
 static_assert(static_cast<std::uint32_t>(DescriptorHeap::Array::SampledImages) == Abi::SampledImageBinding);
 static_assert(static_cast<std::uint32_t>(DescriptorHeap::Array::StorageImages) == Abi::StorageImageBinding);
 
+std::uint64_t Room(std::uint64_t limit, std::uint64_t reserve) {
+    return limit > reserve ? limit - reserve : 0u;
+}
+
+}
+
+DescriptorHeap::StageReservation DescriptorHeap::PerDrawReservation(const Context& context) {
+    return {Runtime::SamplerHeapCapacity + std::uint64_t{context.samplerTableCapacity}, SampledHeapElements + context.imageTableCapacity, StorageHeapElements + StorageTableCapacity(context)};
 }
 
 DescriptorHeap::Capacities DescriptorHeap::DeviceCapacities(const Context& context) {
     const auto& limits = context.descriptorIndexingLimits;
-    const auto samplers = std::min({limits.maxDescriptorSetUpdateAfterBindSamplers, limits.maxPerStageDescriptorUpdateAfterBindSamplers, context.limits.maxSamplerAllocationCount});
-    const auto storage = std::min({limits.maxDescriptorSetUpdateAfterBindStorageImages, limits.maxPerStageDescriptorUpdateAfterBindStorageImages, Abi::StorageImageSlots});
-    const auto resources = limits.maxPerStageUpdateAfterBindResources > storage + ReservedStageResources ? limits.maxPerStageUpdateAfterBindResources - storage - ReservedStageResources : 0u;
-    const auto sampled = std::min({limits.maxDescriptorSetUpdateAfterBindSampledImages, limits.maxPerStageDescriptorUpdateAfterBindSampledImages, Abi::SampledImageSlots, resources});
+    const auto own = PerDrawReservation(context);
+    auto samplers = static_cast<std::uint32_t>(std::min({Room(limits.maxDescriptorSetUpdateAfterBindSamplers, own.samplers * PerDrawSets), Room(limits.maxPerStageDescriptorUpdateAfterBindSamplers, own.samplers), std::uint64_t{context.limits.maxSamplerAllocationCount}}));
+    auto storage = static_cast<std::uint32_t>(std::min({Room(limits.maxDescriptorSetUpdateAfterBindStorageImages, own.storageImages * PerDrawSets), Room(limits.maxPerStageDescriptorUpdateAfterBindStorageImages, own.storageImages), std::uint64_t{Abi::StorageImageSlots}}));
+    const auto resources = Room(limits.maxPerStageUpdateAfterBindResources, std::uint64_t{storage} + own.sampledImages + own.storageImages + ReservedStageResources);
+    auto sampled = static_cast<std::uint32_t>(std::min({Room(limits.maxDescriptorSetUpdateAfterBindSampledImages, own.sampledImages * PerDrawSets), Room(limits.maxPerStageDescriptorUpdateAfterBindSampledImages, own.sampledImages), std::uint64_t{Abi::SampledImageSlots}, resources}));
+    if (limits.maxUpdateAfterBindDescriptorsInAllPools != 0u) {
+        const std::uint64_t pooled = limits.maxUpdateAfterBindDescriptorsInAllPools > ReservedPoolDescriptors ? limits.maxUpdateAfterBindDescriptorsInAllPools - ReservedPoolDescriptors : 0u;
+        const std::uint64_t perView = pooled / MaxViews;
+        const std::uint64_t wanted = std::uint64_t{samplers} + storage + sampled + 1u;
+        if (wanted > perView) {
+            const auto share = [&](std::uint32_t count) { return static_cast<std::uint32_t>(std::uint64_t{count} * perView / wanted); };
+            samplers = share(samplers);
+            storage = share(storage);
+            sampled = share(sampled);
+        }
+    }
     return {samplers, sampled, storage};
+}
+
+std::optional<std::string> DescriptorHeap::Unfit(const Capacities& capacities) {
+    if (capacities.samplers > 1u && capacities.sampledImages > 1u && capacities.storageImages > 1u) return std::nullopt;
+    return "room in the update-after-bind descriptor limits beside the per-draw arrays (" + std::to_string(capacities.samplers) + " samplers, " + std::to_string(capacities.sampledImages) + " sampled images, " + std::to_string(capacities.storageImages) + " storage images left for the heap)";
 }
 
 DescriptorHeap::DescriptorHeap(const Context& context, Capacities capacities) : context(context) {
     Require(capacities.samplers > 1u && capacities.sampledImages > 1u && capacities.storageImages > 1u, "the descriptor heap needs room for its null descriptors and one guest descriptor of each type");
     Require(capacities.sampledImages <= Abi::SlotMask + 1u && capacities.storageImages <= Abi::SlotMask + 1u && capacities.samplers <= Abi::SlotMask + 1u, "the descriptor heap is larger than a packed slot can name");
     Require(context.nullDescriptors, "the descriptor heap's null image descriptors need VK_EXT_robustness2 nullDescriptor");
+    const std::uint64_t perSet = static_cast<std::uint64_t>(capacities.samplers) + capacities.sampledImages + capacities.storageImages + 1u;
+    const auto poolLimit = context.descriptorIndexingLimits.maxUpdateAfterBindDescriptorsInAllPools;
+    if (poolLimit != 0u) {
+        Require(perSet <= poolLimit, "the descriptor heap's capacities exceed maxUpdateAfterBindDescriptorsInAllPools");
+        maxViews = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(poolLimit / perSet, 1u, MaxViews));
+    }
     const std::array<std::pair<std::uint32_t, VkDescriptorType>, static_cast<std::size_t>(Array::Count)> types{{{capacities.samplers, VK_DESCRIPTOR_TYPE_SAMPLER}, {capacities.sampledImages, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}, {capacities.storageImages, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}};
     for (std::size_t index = 0; index < arrays.size(); ++index) {
         arrays[index].capacity = types[index].first;
@@ -39,11 +76,11 @@ DescriptorHeap::DescriptorHeap(const Context& context, Capacities capacities) : 
     }
     try {
         std::array<VkDescriptorPoolSize, static_cast<std::size_t>(Array::Count) + 1u> sizes{};
-        for (std::size_t index = 0; index < arrays.size(); ++index) sizes[index] = {arrays[index].type, arrays[index].capacity * MaxViews};
-        sizes.back() = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, MaxViews};
+        for (std::size_t index = 0; index < arrays.size(); ++index) sizes[index] = {arrays[index].type, arrays[index].capacity * maxViews};
+        sizes.back() = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, maxViews};
         VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
-        poolInfo.maxSets = MaxViews;
+        poolInfo.maxSets = maxViews;
         poolInfo.poolSizeCount = static_cast<std::uint32_t>(sizes.size());
         poolInfo.pPoolSizes = sizes.data();
         Check(context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(context.device, &poolInfo, nullptr, &pool), "vkCreateDescriptorPool descriptor heap");
@@ -107,7 +144,7 @@ const DescriptorHeap::View& DescriptorHeap::view(VkShaderStageFlags stages) {
     for (const auto& item : views) {
         if (item.stages == stages) return item;
     }
-    Require(views.size() < MaxViews, "the descriptor heap has a view for every one of " + std::to_string(MaxViews) + " stage combinations");
+    Require(views.size() < maxViews, "the descriptor heap has a view for every one of " + std::to_string(maxViews) + " stage combinations");
     View created{stages, VK_NULL_HANDLE, VK_NULL_HANDLE};
     std::array<VkDescriptorSetLayoutBinding, static_cast<std::size_t>(Array::Count) + 1u> bindings{};
     std::array<VkDescriptorBindingFlags, static_cast<std::size_t>(Array::Count) + 1u> flags{};

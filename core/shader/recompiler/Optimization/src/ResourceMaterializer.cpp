@@ -2429,6 +2429,27 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTab
 
 namespace {
 
+struct BindlessAnyField {
+    template<typename TField>
+    operator TField() const;
+};
+
+template<typename TStruct, std::size_t... Index>
+constexpr bool bindlessBracedWith(std::index_sequence<Index...>) {
+    return requires { TStruct{(static_cast<void>(Index), BindlessAnyField{})...}; };
+}
+
+template<typename TStruct, std::size_t Count = 0>
+constexpr std::size_t bindlessFieldCount() {
+    if constexpr (bindlessBracedWith<TStruct>(std::make_index_sequence<Count + 1>{})) return bindlessFieldCount<TStruct, Count + 1>();
+    else return Count;
+}
+
+static_assert(bindlessFieldCount<ImageResource>() == 53, "ImageResource changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageOverwrite>() == 4, "ImageOverwrite changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageOverwriteAxis>() == 6, "ImageOverwriteAxis changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageOverwriteRange>() == 5, "ImageOverwriteRange changed: update mixBindlessInterface");
+
 ImageResource bindlessInterfaceImage(const ImageResource& image) {
     auto normalized = image;
     normalized.source = 0u;
@@ -2442,6 +2463,8 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
         hash ^= value;
         hash *= 0x100000001b3ull;
     };
+    mix(image.source);
+    mix(image.firstUsePc);
     mix(static_cast<std::uint64_t>(image.resourceClass));
     mix(static_cast<std::uint64_t>(image.numericClass));
     mix(static_cast<std::uint64_t>(image.dimension));
@@ -2451,13 +2474,33 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix(image.shaderSwizzle);
     mix((image.read ? 1u : 0u) | (image.written ? 2u : 0u) | (image.atomic ? 4u : 0u) | (image.atomic64 ? 8u : 0u) | (image.depthCompare ? 16u : 0u) | (image.cube ? 32u : 0u) | (image.r128 ? 64u : 0u) | (image.srgbDecode ? 128u : 0u));
     mix((image.srgbDecodeCompatible ? 1u : 0u) | (image.depthBits ? 2u : 0u) | (image.depthUnorm16 ? 4u : 0u) | (image.packed ? 8u : 0u) | (image.fmaskCompatible ? 16u : 0u) | (image.depthBitsCompatible ? 32u : 0u) | (image.constantSwizzle ? 64u : 0u) | (image.constantSwizzleCompatible ? 128u : 0u));
-    mix((image.flatVolumeCompatible ? 1u : 0u) | (image.flatLineCompatible ? 2u : 0u) | (image.foldTexelOffsetsOnly ? 4u : 0u) | (image.table != NoTable ? 8u : 0u) | (image.cubeFaceCompatible ? 16u : 0u) | (image.singleMipPlaneBiasCompatible ? 32u : 0u) | (image.flatVolumeLineCompatible ? 64u : 0u));
+    mix((image.flatVolumeCompatible ? 1u : 0u) | (image.flatLineCompatible ? 2u : 0u) | (image.foldTexelOffsetsOnly ? 4u : 0u) | (image.table != NoTable ? 8u : 0u) | (image.cubeFaceCompatible ? 16u : 0u) | (image.singleMipPlaneBiasCompatible ? 32u : 0u) | (image.flatVolumeLineCompatible ? 64u : 0u) | (image.volumeArraySampleCompatible ? 128u : 0u));
+    mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u));
+    mix((image.optionalDescriptor ? 1u : 0u) | (image.volumeGather ? 2u : 0u) | (image.nestedTable ? 4u : 0u) | (image.targetMerge ? 8u : 0u) | (image.overwrite.proved ? 16u : 0u));
     mix(image.srgbDecodeFormats);
+    mix(image.maxArrayLayers);
     mix(image.byElements);
     mix(image.byComponents);
     mix(static_cast<std::uint64_t>(image.packedFormat));
     mix(image.emulatedCompare);
+    mix(image.table);
     mix(static_cast<std::uint64_t>(image.tableOperation));
+    mix(image.overwrite.fullGroups);
+    for (const auto& axis : image.overwrite.axes) {
+        mix(axis.groupAxis);
+        mix(axis.tile);
+        mix(axis.offsetRegister);
+        mix(axis.boundRegister);
+        mix(axis.boundImmediate);
+        mix(axis.maxLane);
+    }
+    for (const auto& range : image.overwrite.ranges) {
+        mix(range.groupAxis);
+        mix(range.scale);
+        mix(static_cast<std::uint32_t>(range.minLane));
+        mix(static_cast<std::uint32_t>(range.maxLane));
+        mix(range.bits);
+    }
     return hash;
 }
 
@@ -2479,7 +2522,11 @@ bool ResourceMaterializer::BindlessCandidate(const ImageResource& image, IrShade
 }
 
 bool ResourceMaterializer::BindlessImage(const ShaderInfo& info, IrShaderStage stage, std::uint32_t resource) {
-    return resource < info.images.size() && resource < info.runtimeImageModes.size() && BindlessCandidate(info.images[resource], stage) && !info.runtimeImageModes[resource].empty();
+    if (resource >= info.images.size() || resource >= info.runtimeImageModes.size() || !BindlessCandidate(info.images[resource], stage) || info.runtimeImageModes[resource].empty()) return false;
+    for (const auto& pair : info.sampledPairs) {
+        if (pair.image == resource && pair.sampler < info.samplers.size() && info.samplers[pair.sampler].nestedTable) return false;
+    }
+    return true;
 }
 
 bool ResourceMaterializer::UsesBindlessImages(const ShaderInfo& info, IrShaderStage stage) {
@@ -2585,7 +2632,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
                 tableUses.insert(use);
             }
         }
-        tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
+        if (!image.sampledOnly) tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
     }
     std::map<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, std::set<Bindless::TableUse>> runs;
     for (const auto& [table, tableUses] : uses) {

@@ -7310,6 +7310,44 @@ void verifyBindlessHeapLowering() {
         refusal = error.what();
     }
     require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime S# address on a nested table was not refused by the resource analysis: " + refusal).c_str());
+
+    for (std::uint32_t entry = 0; entry < 4u; ++entry) heap[entry] = TableT(textures[entry & 1u].bytes.data(), TableFormat8888UNorm, TableType2D);
+    const std::array<std::uint32_t, 4> paletteSampler{0x92u, (4u * 256u) << 12u, 0u, 0u};
+    for (std::uint32_t outer = 0; outer < 2u; ++outer) {
+        nestedPalettes[outer].fill(0u);
+        std::copy(paletteSampler.begin(), paletteSampler.end(), nestedPalettes[outer].begin());
+        std::copy(paletteSampler.begin(), paletteSampler.end(), nestedPalettes[outer].begin() + 8u);
+    }
+    auto flatImageV = TableV(heap.data(), 128u, 1u);
+    flatImageV[3] = 0x31016facu;
+    std::copy(flatImageV.begin(), flatImageV.end(), nestedSrt.begin() + 12u);
+    const std::vector<std::uint32_t> nestedSamplerCode{
+        0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080300u, 0xfa000030u,
+        0x8f108302u, 0xf4200444u, 0x20000000u, 0xf4200504u, 0x20000004u, 0x8f128411u, 0x8f148514u,
+        0xf4240b02u, 0x24000008u, 0xf4080616u, 0xfa0000a0u, 0xf42c0906u, 0x28000000u, 0xf428080cu, 0x28000000u,
+        0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c0f08u,
+        0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+    };
+    auto nestedSamplerRequest = TableRequest(nestedSamplerCode, nestedUserData);
+    nestedSamplerRequest.context.compute = nestedRequest.context.compute;
+    nestedSamplerRequest.target.bindlessImages = true;
+    const auto nestedSamplerPlan = GetResourcePlan(nestedSamplerRequest);
+    require(nestedSamplerPlan->info.images.size() == 1u && !nestedSamplerPlan->info.images[0].nestedTable && nestedSamplerPlan->info.samplers.size() == 1u && nestedSamplerPlan->info.samplers[0].nestedTable, "bindless heap fallback: nested sampler table was not classified as nestedTable");
+    const auto nestedSampler = CompileTable(nestedSamplerRequest);
+    require(nestedSampler.result && !nestedSampler.result->bindlessHeap && nestedSampler.result->bindlessTables.empty() && TableBinding(*nestedSampler.result, DescriptorRole::ImageTable) != nullptr && TableBinding(*nestedSampler.result, DescriptorRole::SamplerTable) != nullptr, "bindless heap fallback: flat image table paired with nested sampler table lowered to the bindless heap");
+
+    auto runtimeImageNestedSamplerCode = nestedSamplerCode;
+    runtimeImageNestedSamplerCode.insert(runtimeImageNestedSamplerCode.begin() + 23, {0x361c0081u, 0x341c1c83u, 0xe0341020u, 0x80020c0eu, 0xbf8c0070u, 0x7e60050cu, 0x7e62050du, 0xf40c0918u, 0xfa000000u, 0xbf8cc07fu});
+    auto runtimeImageNestedSamplerRequest = TableRequest(runtimeImageNestedSamplerCode, nestedUserData);
+    runtimeImageNestedSamplerRequest.context.compute = nestedRequest.context.compute;
+    runtimeImageNestedSamplerRequest.target.bindlessImages = true;
+    refusal.clear();
+    try {
+        static_cast<void>(CompileTable(runtimeImageNestedSamplerRequest));
+    } catch (const std::exception& error) {
+        refusal = error.what();
+    }
+    require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime T# address paired with a nested sampler table was not refused by the resource analysis: " + refusal).c_str());
 }
 
 void verifyDescriptorPhis() {

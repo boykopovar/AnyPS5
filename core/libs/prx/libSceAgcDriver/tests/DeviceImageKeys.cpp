@@ -212,6 +212,54 @@ void testRetain() {
     }
     Expect(keys.Rebuilt() && keys.TakeChanged().empty(), "Retain rebuilds the table, which uploads it whole");
     Expect(keys.Retain([](const DeviceImageKeys::Key&) { return true; }) == 0u && keys.Entries() == 13u, "keeping every key drops none");
+
+    DeviceImageKeys wrapped(64u, 64u);
+    std::vector<DeviceImageKeys::Key> tailCluster;
+    DeviceImageKeys::Key headKey{};
+    DeviceImageKeys::Key droppedKey{};
+    bool haveHead = false;
+    bool haveDropped = false;
+    for (std::uint32_t seed = 1u; tailCluster.size() < Abi::ProbeSteps || !haveHead || !haveDropped; ++seed) {
+        const auto candidate = MakeKey(seed);
+        const auto home = Home(candidate, 64u);
+        if (home == 63u && tailCluster.size() < Abi::ProbeSteps) tailCluster.push_back(candidate);
+        else if (home == 0u && !haveHead) {
+            headKey = candidate;
+            haveHead = true;
+        } else if (home == 32u && !haveDropped) {
+            droppedKey = candidate;
+            haveDropped = true;
+        }
+    }
+    for (std::uint32_t index = 0; index < tailCluster.size(); ++index) Expect(wrapped.Insert(tailCluster[index], {index + 1u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "wrapped tail cluster key is inserted");
+    Expect(wrapped.Insert(headKey, {99u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "wrapped head key is inserted after tail cluster");
+    Expect(wrapped.Insert(droppedKey, {100u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "unrelated key is inserted");
+    Expect(wrapped.Retain([&](const DeviceImageKeys::Key& key) { return key != droppedKey; }) == 1u, "Retain drops unrelated key with wrapped cluster present");
+    for (std::uint32_t index = 0; index < tailCluster.size(); ++index) Expect(wrapped.Find(tailCluster[index]) == DeviceImageValue{index + 1u, 0u, 0u}, "wrapped tail cluster key survives Retain");
+    Expect(wrapped.Find(headKey) == DeviceImageValue{99u, 0u, 0u}, "wrapped head key survives Retain");
+
+    DeviceImageKeys wrappedGrow(64u, 128u);
+    std::vector<DeviceImageKeys::Key> growTail;
+    DeviceImageKeys::Key growHead{};
+    std::vector<DeviceImageKeys::Key> growFill;
+    bool haveGrowHead = false;
+    for (std::uint32_t seed = 1u; growTail.size() < Abi::ProbeSteps || !haveGrowHead || growFill.size() < 16u; ++seed) {
+        const auto candidate = MakeKey(seed);
+        const auto home128 = Home(candidate, 128u);
+        if (home128 == 127u && growTail.size() < Abi::ProbeSteps) growTail.push_back(candidate);
+        else if (home128 == 0u && !haveGrowHead) {
+            growHead = candidate;
+            haveGrowHead = true;
+        } else if (home128 >= 20u && home128 < 50u && growFill.size() < 16u) {
+            growFill.push_back(candidate);
+        }
+    }
+    for (std::uint32_t index = 0; index < growTail.size(); ++index) Expect(wrappedGrow.Insert(growTail[index], {index + 1u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "grow tail key is inserted");
+    Expect(wrappedGrow.Insert(growHead, {77u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "grow head key is inserted");
+    for (std::uint32_t index = 0; index < growFill.size(); ++index) Expect(wrappedGrow.Insert(growFill[index], {200u + index, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "grow filler key triggers clean wrapped growth to 128 buckets");
+    Expect(wrappedGrow.Buckets() == 128u, "wrapped table grew to 128 buckets");
+    for (std::uint32_t index = 0; index < growTail.size(); ++index) Expect(wrappedGrow.Find(growTail[index]) == DeviceImageValue{index + 1u, 0u, 0u}, "grow tail key survives wrapped growth");
+    Expect(wrappedGrow.Find(growHead) == DeviceImageValue{77u, 0u, 0u}, "grow head key survives wrapped growth");
 }
 
 int main() {
