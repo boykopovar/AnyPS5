@@ -1063,7 +1063,14 @@ void CheckStartupPublicationRecovery() {
     Check(sceSaveDataInitialize3(nullptr) == SaveDataErrorInternal, "startup reports an interrupted recovery that cannot finish");
     Check(std::filesystem::exists(pending), "startup preserves the incomplete publication after a failed recovery");
     ClearFailingStep();
-    Check(sceSaveDataInitialize3(nullptr) == 0, "startup can retry publication recovery");
+    FailStep("transaction.recovery.flush", 1);
+    Check(sceSaveDataInitialize3(nullptr) == SaveDataErrorInternal && stepCalls == 1, "a save-root flush failure leaves recovery incomplete");
+    ClearFailingStep();
+    Check(ReadText("_sd/startup-a/payload") == "previous A" && ReadText("_sd/startup-b/payload") == "previous B" &&
+          std::filesystem::exists(pending), "recovery keeps the record after the old files are visible");
+    FailStep("transaction.recovery.flush", 2);
+    Check(sceSaveDataInitialize3(nullptr) == 0 && stepCalls == 1, "startup retries the save-root flush after the files have been restored");
+    ClearFailingStep();
     Check(ReadText("_sd/startup-a/payload") == "previous A" && ReadText("_sd/startup-b/payload") == "previous B", "startup restores both original saves");
     Check(ReadText("_sd/startup-a.param") == "previous metadata", "startup restores original metadata");
     Check(!std::filesystem::exists("_sd/startup-a.blocks"), "startup discards a sidecar that did not previously exist");

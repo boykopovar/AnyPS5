@@ -974,6 +974,9 @@ static void recover_publication() {
     for_each_entry<std::filesystem::directory_iterator>(PUBLICATION_DIR, [](const std::filesystem::directory_entry& entry) {
         restore_publication_entry(entry.path().filename().string(), entry.path().string());
     });
+    const auto root = save_root();
+    file_step("transaction.recovery.flush", root);
+    flush_path(root, true);
     TransactionDirectory cleanup;
     retire_publication("transaction.recovered", cleanup, "publication");
 }
