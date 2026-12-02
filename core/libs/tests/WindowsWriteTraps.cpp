@@ -189,6 +189,21 @@ void CheckThreads() {
         for (unsigned thread = 0; thread < 8; ++thread) Require(region.base[page * Page + 64 + thread] == thread + 1, "a concurrent store was lost");
 }
 
+void CheckProtection() {
+    Region region(2 * Page);
+    Region readOnly(Page, PAGE_READONLY);
+    Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(), Page) == 1u, "a page was not armed");
+    std::uint32_t armed = PAGE_READONLY;
+    Require(GuestArena::GuestArenaProtection_nid_postfix(region.Address(), &armed) && armed == PAGE_READWRITE, "an armed page does not read as writable to the logical protection");
+    std::uint32_t untouched = PAGE_READWRITE;
+    Require(!GuestArena::GuestArenaProtection_nid_postfix(region.Address(1), &untouched) && untouched == PAGE_READWRITE, "an unarmed read-write page changed its logical protection");
+    std::uint32_t genuine = PAGE_READONLY;
+    Require(!GuestArena::GuestArenaProtection_nid_postfix(readOnly.Address(), &genuine) && genuine == PAGE_READONLY, "a read-only page that is not armed read as writable");
+    region.base[9] = 0x33;
+    std::uint32_t fired = PAGE_READWRITE;
+    Require(!GuestArena::GuestArenaProtection_nid_postfix(region.Address(), &fired) && fired == PAGE_READWRITE, "a fired page changed its logical protection");
+}
+
 void RunStoreRace(const char* label, unsigned writers, int rounds) {
     constexpr auto Budget = std::chrono::seconds(20);
     Region region(Page);
@@ -321,6 +336,7 @@ int main(int argc, char** argv) {
         else if (mode == "reset") CheckReset();
         else if (mode == "refused") CheckRefused();
         else if (mode == "threads") CheckThreads();
+        else if (mode == "protection") CheckProtection();
         else if (mode == "armrace") CheckArmRace();
         else if (mode == "cost") Cost();
         else throw std::invalid_argument("unknown mode");
