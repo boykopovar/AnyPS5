@@ -11,7 +11,7 @@ add_custom_command(OUTPUT "${fontconfigData}"
         "${fontconfigSource}/src/fcobjs.h"
         "${fontconfigSource}/fontconfig/fontconfig.h"
     VERBATIM)
-add_library(libfontconfig SHARED EXCLUDE_FROM_ALL Export.cpp Config.cpp Sets.cpp Objects.cpp src/PatternFormat.cpp "${fontconfigData}")
+add_library(libfontconfig SHARED EXCLUDE_FROM_ALL Export.cpp Config.cpp Sets.cpp Objects.cpp Match.cpp src/PatternFormat.cpp "${fontconfigData}")
 target_include_directories(libfontconfig PRIVATE ${LIBS_INCLUDE_DIR} "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(libfontconfig PRIVATE libSceFreeType freetype)
 configure_windows_unwind(libfontconfig)
@@ -81,6 +81,16 @@ if(BUILD_TESTING)
     set_tests_properties(guest_fontconfig_format PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_fontconfig_format PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libfontconfig>")
+    endif()
+    add_test_executable(guest_fontconfig_match_tests ${LIBS_INCLUDE_DIR}/tests/GuestFontconfigMatch.cpp)
+    target_include_directories(guest_fontconfig_match_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_fontconfig_match_tests PRIVATE libfontconfig libc)
+    configure_windows_unwind(guest_fontconfig_match_tests)
+    add_test(NAME guest_fontconfig_match COMMAND guest_fontconfig_match_tests)
+    set_tests_properties(guest_fontconfig_match PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_fontconfig_match PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libfontconfig>")
     endif()
 endif()
