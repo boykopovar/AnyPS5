@@ -3076,6 +3076,7 @@ void RequirePixelHeap(const PixelDraw& drawn, const std::string& what, AgcDriver
     const auto capabilities = device.Target().supportedCapabilities;
     const bool quad = std::find(capabilities.begin(), capabilities.end(), SpirvGroupNonUniformQuad) != capabilities.end();
     Require((drawn.quadBroadcasts != 0u) == (BindlessHeap() && quad), what + ": the implicit-LOD heap sample has " + std::to_string(drawn.quadBroadcasts) + " quad broadcasts");
+    Require(drawn.quadBroadcasts == 0u || (drawn.quadBroadcasts >= 8u && drawn.quadBroadcasts % 4u == 0u), what + ": the quad fallback broadcasts " + std::to_string(drawn.quadBroadcasts) + " values, not the mode and the image slot (and the sampler slot) of the chosen lane from each of the 4 lanes");
     Require(drawn.pixelHeap == BindlessHeap(), what + ": the pixel shader was " + (drawn.pixelHeap ? "" : "not ") + "lowered to the descriptor heap");
     Require(!drawn.vertexHeap, what + ": the table-free vertex shader was lowered to the descriptor heap");
     Require(!BindlessHeap() || !drawn.pixelTableBinding, what + ": the heap-served pixel table kept its image table binding");
