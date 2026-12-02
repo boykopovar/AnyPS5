@@ -324,6 +324,17 @@ void htileDepthSampleKeysTests() {
     const auto sample = [&](std::uint32_t word, bool filled) {
         std::fill(words.begin(), words.end(), word);
         if (filled) NoteHtileDepthClear(address, bytes);
+        DccKeys keys;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            keys = TextureClearKeys(resource, extent.width * extent.height * 4u);
+        }
+        forget();
+        return keys;
+    };
+    const auto unlockedSample = [&](std::uint32_t word) {
+        std::fill(words.begin(), words.end(), word);
+        NoteHtileDepthClear(address, bytes);
         const auto keys = TextureClearKeys(resource, extent.width * extent.height * 4u);
         forget();
         return keys;
@@ -333,6 +344,8 @@ void htileDepthSampleKeysTests() {
     Require(sample(0u, true) == DccKeys::Clear0000, "an HTILE fill to the clear depth 0.0 must sample as 0.0");
     Require(sample(0xfffc000fu, true) == DccKeys::Uncompressed, "an expanded HTILE word means the depth plane holds its texels: read as stored");
     Require(sample(0xfffc0000u, false) == DccKeys::Uncompressed, "HTILE words nothing filled are not read as a clear");
+    Require(unlockedSample(0xfffc0000u) != DccKeys::Clear1111,"a caller without the GPU lock must not be given a proved HTILE clear");
+    Require(unlockedSample(0xfffc000fu) == DccKeys::Uncompressed, "a caller without the GPU lock still reads an expanded HTILE word as stored");
     std::fill(words.begin(), words.end(), 0xfffc0000u);
     words[words.size() / 2] = 0xfffc000fu;
     NoteHtileDepthClear(address, bytes);
@@ -380,7 +393,10 @@ void htileDepthSampleKeysTests() {
     // The proved lookup answers from the one scan.
     std::fill(words.begin(), words.end(), 0xfffc0000u);
     NoteHtileDepthClear(address, bytes);
-    Require(ProvedClearKeys(resource, extent.width * extent.height * 4u, proofSlot) == DccKeys::Clear1111, "a proved lookup over an HTILE fill must give the clear depth");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(ProvedClearKeys(resource, extent.width * extent.height * 4u, proofSlot) == DccKeys::Clear1111, "a proved lookup over an HTILE fill must give the clear depth");
+    }
     forget();
 }
 
