@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -169,6 +170,71 @@ Text<char16_t> Terminated(const char16_t* first, const char* caller) {
     }
 }
 
+std::size_t UnitsToPageEnd(const char16_t* first) {
+    return std::max<std::size_t>((PageSize - Address(first) % PageSize) / sizeof(char16_t), 1);
+}
+
+std::size_t UnitsFromPageStart(const char16_t* last) {
+    return std::max<std::size_t>(((Address(last) - 1) % PageSize + 1) / sizeof(char16_t), 1);
+}
+
+void CopyUnits(std::vector<char16_t>& units, const char16_t* first, std::size_t count, const char* caller) {
+    units.resize(count);
+    if (count != 0 && !GuestCopyIn_nid_no_patch(units.data(), first, count * sizeof(char16_t))) Invalid(caller, "unreadable text");
+}
+
+template <typename TSearch>
+const char16_t* SearchForward(const char16_t* position, const char16_t* limit, const char* caller, TSearch search) {
+    const std::size_t total = limit ? Length(position, limit, caller) : std::numeric_limits<std::size_t>::max();
+    if (total == 0) return position;
+    std::vector<char16_t> units;
+    std::size_t from = 0;
+    std::size_t read = 0;
+    for (;;) {
+        const std::size_t end = read + std::min(total - read, UnitsToPageEnd(position + read));
+        CopyUnits(units, position + from, end - from, caller);
+        std::size_t last = end;
+        bool complete = end == total;
+        if (!limit) {
+            const auto terminator = std::find(units.begin() + static_cast<std::ptrdiff_t>(read - from), units.end(), u'\0');
+            if (terminator != units.end()) {
+                last = from + static_cast<std::size_t>(terminator - units.begin()) + 1;
+                complete = true;
+            }
+        }
+        if (!complete && U16_IS_LEAD(units[last - from - 1])) --last;
+        read = end;
+        if (last == from) continue;
+        const char16_t* begin = units.data();
+        const char16_t* found = search(begin, begin + (last - from));
+        if (complete || found != begin + (last - from)) return position + from + (found - begin);
+        const bool pair = last - from >= 2 && U16_IS_TRAIL(units[last - from - 1]) && U16_IS_LEAD(units[last - from - 2]);
+        from = last - (pair ? 2 : 1);
+    }
+}
+
+template <typename TSearch>
+const char16_t* SearchBackward(const char16_t* start, const char16_t* position, const char* caller, TSearch search) {
+    const std::size_t total = Length(start, position, caller);
+    if (total == 0) return position;
+    std::vector<char16_t> units;
+    std::size_t to = 0;
+    std::size_t read = 0;
+    for (;;) {
+        const std::size_t reach = read + std::min(total - read, UnitsFromPageStart(position - read));
+        CopyUnits(units, position - reach, reach - to, caller);
+        const bool complete = reach == total;
+        const std::size_t first = !complete && U16_IS_TRAIL(units[0]) ? 1 : 0;
+        read = reach;
+        if (first == units.size()) continue;
+        const char16_t* begin = units.data();
+        const char16_t* found = search(begin + first, begin + units.size());
+        if (complete || found != begin + first) return position - reach + (found - begin);
+        const bool pair = units.size() - first >= 2 && U16_IS_LEAD(units[first]) && U16_IS_TRAIL(units[first + 1]);
+        to = reach - first - (pair ? 2 : 1);
+    }
+}
+
 template <typename T>
 const T* ReadPointer(const T* const* guest, const char* caller) {
     if (!guest) Invalid(caller, "null text pointer");
@@ -214,8 +280,9 @@ const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl20findNextCompBoundaryEPKD
                                                                                                 std::int8_t onlyContiguous) {
     const auto& native = Native(impl, __func__);
     if (position == limit) return position;
-    const Text<char16_t> text = limit ? Range(position, limit, __func__) : Terminated(position, __func__);
-    return text.Guest((native.*Get(NextCompBoundary{}))(text.Begin(), text.End(), onlyContiguous != 0));
+    return SearchForward(position, limit, __func__, [&](const char16_t* first, const char16_t* last) {
+        return (native.*Get(NextCompBoundary{}))(first, last, onlyContiguous != 0);
+    });
 }
 
 const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl19findNextFCDBoundaryEPKDsS2__nid_postfix(const Icu::Normalizer2Impl* impl,
@@ -223,8 +290,8 @@ const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl19findNextFCDBoundaryEPKDs
                                                                                                const char16_t* limit) {
     const auto& native = Native(impl, __func__);
     if (!Before(position, limit)) return position;
-    const auto text = Range(position, limit, __func__);
-    return text.Guest((native.*Get(NextFCDBoundary{}))(text.Begin(), text.End()));
+    return SearchForward(position, limit, __func__,
+                         [&](const char16_t* first, const char16_t* last) { return (native.*Get(NextFCDBoundary{}))(first, last); });
 }
 
 const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl24findPreviousCompBoundaryEPKDsS2_a_nid_postfix(const Icu::Normalizer2Impl* impl,
@@ -232,8 +299,9 @@ const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl24findPreviousCompBoundary
                                                                                                     const char16_t* position,
                                                                                                     std::int8_t onlyContiguous) {
     const auto& native = Native(impl, __func__);
-    const auto text = Range(start, position, __func__);
-    return text.Guest((native.*Get(PreviousCompBoundary{}))(text.Begin(), text.End(), onlyContiguous != 0));
+    return SearchBackward(start, position, __func__, [&](const char16_t* first, const char16_t* last) {
+        return (native.*Get(PreviousCompBoundary{}))(first, last, onlyContiguous != 0);
+    });
 }
 
 const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl23findPreviousFCDBoundaryEPKDsS2__nid_postfix(const Icu::Normalizer2Impl* impl,
@@ -241,8 +309,8 @@ const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl23findPreviousFCDBoundaryE
                                                                                                    const char16_t* position) {
     const auto& native = Native(impl, __func__);
     if (!Before(start, position)) return position;
-    const auto text = Range(start, position, __func__);
-    return text.Guest((native.*Get(PreviousFCDBoundary{}))(text.Begin(), text.End()));
+    return SearchBackward(start, position, __func__,
+                          [&](const char16_t* first, const char16_t* last) { return (native.*Get(PreviousFCDBoundary{}))(first, last); });
 }
 
 std::uint8_t APS5_VABI _ZNK6icu_6815Normalizer2Impl18getPreviousTrailCCEPKDsS2__nid_postfix(const Icu::Normalizer2Impl* impl,
@@ -283,6 +351,12 @@ std::int8_t APS5_VABI _ZNK6icu_6815Normalizer2Impl21hasCompBoundaryBeforeEPKDsS2
                                                                                              const char16_t* source,
                                                                                              const char16_t* limit) {
     const auto& native = Native(impl, __func__);
+    if (source && !limit) {
+        char16_t units[2] = {ReadUnit(source, __func__), 0};
+        const std::size_t count = U16_IS_LEAD(units[0]) ? 2 : 1;
+        if (count == 2) units[1] = ReadUnit(source + 1, __func__);
+        return static_cast<std::int8_t>((native.*Get(CompBoundaryBefore16{}))(units, units + count));
+    }
     const auto text = Head(source, limit, __func__);
     return static_cast<std::int8_t>((native.*Get(CompBoundaryBefore16{}))(text.Begin(), text.End()));
 }

@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -248,6 +249,11 @@ void TestCompBoundaries(const Icu::Normalizer2Impl* impl) {
     ExpectInt(before16(impl, text + 2, text + 5), 0, "hasCompBoundaryBefore U+0301");
     ExpectInt(before16(impl, text + 2, text + 2), 1, "hasCompBoundaryBefore empty");
     ExpectInt(before16(impl, nullptr, nullptr), 1, "hasCompBoundaryBefore null empty");
+    const char16_t stem[] = u"\U0001D165";
+    ExpectInt(before16(impl, text, nullptr), 1, "hasCompBoundaryBefore a with a null limit");
+    ExpectInt(before16(impl, text + 2, nullptr), 0, "hasCompBoundaryBefore U+0301 with a null limit");
+    ExpectInt(before16(impl, stem, nullptr), 0, "hasCompBoundaryBefore U+1D165 with a null limit");
+    ExpectThrow<std::invalid_argument>([&] { before16(impl, unreadable, nullptr); }, "hasCompBoundaryBefore unreadable text with a null limit");
     ExpectInt(after16(impl, text, text + 2, 0), 0, "hasCompBoundaryAfter e");
     ExpectInt(after16(impl, text, text + 3, 0), 0, "hasCompBoundaryAfter U+0301");
     ExpectInt(after16(impl, text, text + 5, 0), 1, "hasCompBoundaryAfter 1");
@@ -361,6 +367,58 @@ void TestFcd(const Icu::Normalizer2Impl* impl) {
     ExpectThrow<std::invalid_argument>([&] { previousFcd(impl, nullptr, &cursor); }, "previousFCD16 null text");
 }
 
+void TestPagedBoundaries(const Icu::Normalizer2Impl* impl) {
+    constexpr std::uintptr_t PageBytes = 0x1000;
+    constexpr std::size_t PageUnits = PageBytes / sizeof(char16_t);
+    std::vector<char16_t> storage(4 * PageUnits, u'b');
+    const auto address = reinterpret_cast<std::uintptr_t>(storage.data());
+    char16_t* page = storage.data() + (PageBytes - address % PageBytes) % PageBytes / sizeof(char16_t);
+    char16_t* boundary = page + PageUnits;
+    const char16_t* end = page + 3 * PageUnits;
+    const auto* distant = reinterpret_cast<const char16_t*>(reinterpret_cast<std::uintptr_t>(page) + (std::uintptr_t{1} << 46));
+    const auto* low = reinterpret_cast<const char16_t*>(std::uintptr_t{0x10});
+    const auto nextComp = _ZNK6icu_6815Normalizer2Impl20findNextCompBoundaryEPKDsS2_a_nid_postfix;
+    const auto previousComp = _ZNK6icu_6815Normalizer2Impl24findPreviousCompBoundaryEPKDsS2_a_nid_postfix;
+    const auto nextFcd = _ZNK6icu_6815Normalizer2Impl19findNextFCDBoundaryEPKDsS2__nid_postfix;
+    const auto previousFcd = _ZNK6icu_6815Normalizer2Impl23findPreviousFCDBoundaryEPKDsS2__nid_postfix;
+
+    for (std::int8_t contiguous : {std::int8_t{0}, std::int8_t{1}}) {
+        ExpectAt(nextComp(impl, page + 8, distant, contiguous), page, 8, "findNextCompBoundary stops before an unreadable limit");
+        ExpectAt(previousComp(impl, low, page + 8, contiguous), page, 7, "findPreviousCompBoundary stops after an unreadable start");
+    }
+    ExpectAt(nextFcd(impl, page + 8, distant), page, 8, "findNextFCDBoundary stops before an unreadable limit");
+    ExpectAt(previousFcd(impl, low, page + 8), page, 8, "findPreviousFCDBoundary stops after an unreadable start");
+
+    boundary[-2] = 0x301;
+    boundary[-1] = 0x301;
+    boundary[0] = 0x302;
+    boundary[1] = u'b';
+    for (const char16_t* limit : {end, distant}) {
+        for (std::int8_t contiguous : {std::int8_t{0}, std::int8_t{1}}) {
+            ExpectAt(nextComp(impl, boundary - 2, limit, contiguous), boundary, 1, "findNextCompBoundary across a page");
+        }
+        ExpectAt(nextFcd(impl, boundary - 2, limit), boundary, 1, "findNextFCDBoundary across a page");
+    }
+
+    boundary[-1] = 0xd834;
+    boundary[0] = 0xdd65;
+    for (const char16_t* limit : {end, distant}) {
+        for (std::int8_t contiguous : {std::int8_t{0}, std::int8_t{1}}) {
+            ExpectAt(nextComp(impl, boundary - 2, limit, contiguous), boundary, 1, "findNextCompBoundary with a pair across a page");
+        }
+        ExpectAt(nextFcd(impl, boundary - 2, limit), boundary, 1, "findNextFCDBoundary with a pair across a page");
+    }
+
+    boundary[-2] = u'b';
+    boundary[1] = 0x301;
+    for (const char16_t* start : {static_cast<const char16_t*>(page), low}) {
+        for (std::int8_t contiguous : {std::int8_t{0}, std::int8_t{1}}) {
+            ExpectAt(previousComp(impl, start, boundary + 2, contiguous), boundary, -2, "findPreviousCompBoundary with a pair across a page");
+        }
+        ExpectAt(previousFcd(impl, start, boundary + 2), boundary, -1, "findPreviousFCDBoundary with a pair across a page");
+    }
+}
+
 void TestNullImpl() {
     const char16_t text[] = u"a";
     const char16_t* cursor = text;
@@ -390,6 +448,7 @@ int main() {
     TestCompBoundaries(impl);
     TestQuickCheck(impl);
     TestFcd(impl);
+    TestPagedBoundaries(impl);
     TestNullImpl();
     std::puts("normalizer2 impl span tests passed");
     return 0;
