@@ -3190,8 +3190,16 @@ bool BindlessQuadUniform(const SpirvEmitterState& state, const IrValue& inst) {
 
 std::uint32_t BindlessQuadSelector(SpirvEmitterState& state, const BindlessAccess& access) {
     state.module.EmitCapability(spv::CapabilityGroupNonUniformQuad);
+    state.module.EmitCapability(spv::CapabilityGroupNonUniformBallot);
+    if (state.subgroupLocalInvocationIdVariable == 0) FailEmit("SubgroupLocalInvocationId was not declared for bindless quad fallback");
     const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
     const auto invalid = ConstantU32(state, InvalidTableSelector);
+    const auto hostLane = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, u32, hostLane, state.subgroupLocalInvocationIdVariable);
+    const auto ballot = state.module.AllocateId();
+    state.module.AddFunction(spv::OpGroupNonUniformBallot, TypeU32Vector(state, 4u), ballot, ConstantU32(state, spv::ScopeSubgroup), ConstantBool(state, true));
+    const auto quadBase = Binary(state, spv::OpBitwiseAnd, u32, hostLane, ConstantU32(state, ~3u));
     const auto broadcast = [&](std::uint32_t value, std::uint32_t lane) {
         const auto result = state.module.AllocateId();
         state.module.AddFunction(spv::OpGroupNonUniformQuadBroadcast, u32, result, ConstantU32(state, spv::ScopeSubgroup), value, ConstantU32(state, lane));
@@ -3202,9 +3210,12 @@ std::uint32_t BindlessQuadSelector(SpirvEmitterState& state, const BindlessAcces
     auto fallbackElement = state.tableAccess.element;
     auto fallbackSampler = state.tableAccess.samplerElement;
     for (std::uint32_t lane = 4u; lane-- > 0u;) {
+        const auto sourceLane = lane == 0u ? quadBase : Binary(state, spv::OpBitwiseOr, u32, quadBase, ConstantU32(state, lane));
+        const auto laneActive = state.module.AllocateId();
+        state.module.AddFunction(spv::OpGroupNonUniformBallotBitExtract, boolean, laneActive, ConstantU32(state, spv::ScopeSubgroup), ballot, sourceLane);
         const auto neighbour = broadcast(access.selector, lane);
         const auto neighbourElement = broadcast(state.tableAccess.element, lane);
-        const auto chosen = Binary(state, spv::OpINotEqual, TypeBool(state), neighbour, invalid);
+        const auto chosen = Binary(state, spv::OpLogicalAnd, boolean, laneActive, Binary(state, spv::OpINotEqual, boolean, neighbour, invalid));
         fallback = Select(state, u32, chosen, neighbour, fallback);
         fallbackElement = Select(state, u32, chosen, neighbourElement, fallbackElement);
         if (sampler) fallbackSampler = Select(state, u32, chosen, broadcast(state.tableAccess.samplerElement, lane), fallbackSampler);
