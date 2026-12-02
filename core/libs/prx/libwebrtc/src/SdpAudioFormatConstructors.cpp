@@ -145,6 +145,9 @@ void APS5_VABI _ZN6webrtc14SdpAudioFormatC1ENSt8__sce_v217basic_string_viewIcNS1
         throw std::invalid_argument(message);
     std::vector<WebRtcStringMapNode*> nodes;
     ValidateMapNodes(*parameters, message, nodes);
+    for (const WebRtcStringMapNode* node : nodes)
+        if (Overlaps(format, sizeof(*format), node, sizeof(*node)))
+            throw std::invalid_argument(message);
     if (parameters->size != 0)
         RequireHostWritable(&parameters->root->links.parent, sizeof(parameters->root->links.parent), message);
     StringGuard nameGuard;

@@ -367,6 +367,12 @@ void TestFailures() {
     Require(ThrowsInvalid([&] { ConstructCopy(&format, {nullptr, 3}, 1, 1, &source); }));
     Require(ThrowsInvalid([&] { ConstructMove(&format, {nullptr, 3}, 1, 1, &source); }));
     Require(source.size == 4 && source.root->links.parent == EndNode(source));
+    auto* const sourceRoot = source.root;
+    auto* const sourceBegin = source.beginNode;
+    Require(ThrowsInvalid([&] { ConstructMove(reinterpret_cast<WebRtcSdpAudioFormat*>(sourceRoot), name, 1, 1, &source); }));
+    Require(ThrowsInvalid([&] { ConstructMove(reinterpret_cast<WebRtcSdpAudioFormat*>(sourceBegin), name, 1, 1, &source); }));
+    Require(source.root == sourceRoot && source.beginNode == sourceBegin && source.size == 4);
+    Require(sourceRoot->links.parent == EndNode(source) && sourceRoot->links.left == sourceBegin && sourceBegin->links.parent == sourceRoot);
     source.size = 3;
     Require(ThrowsInvalid([&] { ConstructCopy(&format, name, 1, 1, &source); }));
     Require(ThrowsInvalid([&] { ConstructMove(&format, name, 1, 1, &source); }));

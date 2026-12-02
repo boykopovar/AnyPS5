@@ -209,6 +209,7 @@ inline void CloneMap(const WebRtcStringMap& source, WebRtcStringMap& destination
         return;
 
     NodeGuard guard;
+    guard.nodes.reserve(validated.size());
     struct CloneTask {
         const WebRtcStringMapNode* source;
         WebRtcStringMapNode** slot;
