@@ -111,6 +111,7 @@ int main() {
     std::memcpy(page.Guard() - 4, "Opus", 4);
     Require(Equals({page.Guard() - 4, 4}, View("oPUS")));
     Require(Throws({page.Guard() - 4, 5}, View("oPUS!")));
+    Require(Throws({page.Guard() - 4, 5}, View("Xpus!")));
     Require(Throws({page.Guard(), 4}, View("opus")));
     Require(Throws(View("opus"), {page.Guard(), 4}));
     Require(Throws({nullptr, 4}, View("opus")));
