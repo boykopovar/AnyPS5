@@ -291,6 +291,7 @@ struct NativeSocketHandle : KernelSocketPoll::NativeOwner {
 
 int ReadGuestAddress(const void* address, std::uint32_t length,
                      std::array<std::uint8_t, sizeof(sockaddr_storage)>& snapshot) {
+    if (length > 255) return NET_ENAMETOOLONG;
     if (!address || length < 2) return NET_EINVAL;
     if (!GuestSocketReadGuest_nid_no_patch(snapshot.data(), address, std::min<std::size_t>(length, snapshot.size())))
         return NET_EFAULT;
@@ -1992,6 +1993,7 @@ int64_t APS5_VABI sceNetSendto(int s, const void* buf, size_t len, int flags, co
         }, true, static_cast<int>(len));
 #endif
     } else {
+        if (tolen > 255) return fail(NET_ENAMETOOLONG);
         std::array<std::uint8_t, sizeof(sockaddr_storage)> address{};
         const auto address_length = std::min<std::uint32_t>(tolen, address.size());
         if (address_length && !GuestSocketReadGuest_nid_no_patch(address.data(), to, address_length)) return fail(NET_EFAULT);
