@@ -62,11 +62,6 @@ static_assert(offsetof(FontGraphicsDeviceUsage, second) == 48);
 
 extern "C" {
 
-int APS5_VABI sceFontControl(std::int32_t command, void* object, std::uintptr_t argument) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceFontCreateGraphicsDevice(const FontMemory* memory, const FontGraphicsDeviceParam* param, FontGraphicsDevice** device) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
