@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace {
 
@@ -33,6 +34,28 @@ LongString ReadLong(const Representation& storage) {
     return result;
 }
 
+void RecordReplacementWrite(std::uintptr_t address, std::size_t bytes) {
+    if (bytes == 24 * sizeof(Character))
+        replacementWrite = address;
+}
+
+void TestReadOnlyDescriptor() {
+    alignas(8) static constexpr Representation readOnly{2, 0x41};
+    auto* const descriptor = const_cast<Character*>(readOnly.data());
+    Require(!GuestWritable_nid_no_patch(descriptor, sizeof(readOnly)));
+    replacementWrite = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RecordReplacementWrite);
+    bool rejected = false;
+    try {
+        _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(
+            descriptor, 10, 13, 1, 1, 0, 12);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(rejected && replacementWrite == 0);
+}
+
 void TestGrowth() {
     constexpr std::array<Character, 10> initial{0x41, 0, 0x20ac, 0x61, 0x62, 0xd834, 0xdd1e, 0xfd, 0x2d, 0x5a};
     alignas(8) Representation storage{};
@@ -41,10 +64,7 @@ void TestGrowth() {
     std::size_t preservedWord{};
     std::memcpy(&preservedWord, storage.data() + 4, sizeof(preservedWord));
 
-    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) {
-        if (bytes == 24 * sizeof(Character))
-            replacementWrite = address;
-    });
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RecordReplacementWrite);
     _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(storage.data(), 10, 13, 10, 3, 2, 12);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     auto large = ReadLong(storage);
@@ -73,6 +93,7 @@ void TestGrowth() {
 
 int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
+    TestReadOnlyDescriptor();
     TestGrowth();
     return 0;
 }
