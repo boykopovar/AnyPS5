@@ -2904,7 +2904,8 @@ TableAccessResult EmitTableAccess(SpirvValueEmitContext& ctx, const IrValue& ins
         state.tableAccess.uniform = base.source < sources.size() && sources[base.source].tableColumn.has_value() && sources[base.source].tableColumn->selected;
         if (!state.tableAccess.uniform) DecorateTableNonUniform(state, state.tableAccess.element);
         state.tableAccess.dword3 = dword3;
-        for (std::uint32_t component = 0u; component < state.tableAccess.swizzle.size(); ++component) {
+        const bool swizzled = inst.Opcode() != IrOpcode::ImageQueryDimensions && inst.Opcode() != IrOpcode::ImageQueryLod && ImageOpcodeInfoOf(inst.Opcode()).access != ImageAccess::Atomic;
+        for (std::uint32_t component = 0u; swizzled && component < state.tableAccess.swizzle.size(); ++component) {
             const auto selector = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, dword3, ConstantU32(state, component * 3u)), ConstantU32(state, 7u));
             state.tableAccess.swizzle[component] = DecodeSwizzleSelector(state, selector);
         }
