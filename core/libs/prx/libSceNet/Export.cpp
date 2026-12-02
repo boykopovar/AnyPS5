@@ -219,6 +219,7 @@ constexpr int NET_SO_TYPE = 0x1008;
 constexpr int NET_SO_ACCEPTCONN = 0x2;
 constexpr int NET_MSG_PEEK = 0x2;
 constexpr int NET_MSG_TRUNC = 0x10;
+constexpr int NET_MSG_WAITALL = 0x40;
 constexpr int NET_MSG_DONTWAIT = 0x80;
 constexpr int NET_MSG_NOSIGNAL = 0x20000;
 constexpr int NET_UIO_MAXIOV = 1024;
@@ -1850,6 +1851,7 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
 }
 
 int64_t APS5_VABI sceNetRecv(int s, void* buf, size_t len, int flags) {
+    if ((flags & NET_MSG_WAITALL) != 0) return sceNetRecvfrom(s, buf, len, flags, nullptr, nullptr);
     const int64_t result = ReceiveStream(s, buf, len, flags);
     if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
     return result;
@@ -1911,8 +1913,20 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
     return result;
 }
 
+static int64_t ReceiveAll(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen) {
+    const int single = flags & ~NET_MSG_WAITALL;
+    if ((flags & NET_MSG_PEEK) != 0 || !IsStreamSocket(s)) return ReceiveFrom(s, buf, len, single, from, fromlen);
+    size_t received = 0;
+    for (;;) {
+        const auto result = ReceiveFrom(s, buf == nullptr ? nullptr : static_cast<char*>(buf) + received, len - received, single, from, fromlen);
+        if (result < 0) return received > 0 ? static_cast<int64_t>(received) : result;
+        received += static_cast<size_t>(result);
+        if (result == 0 || received == len) return static_cast<int64_t>(received);
+    }
+}
+
 int64_t APS5_VABI sceNetRecvfrom(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen) {
-    const int64_t result = ReceiveFrom(s, buf, len, flags, from, fromlen);
+    const int64_t result = (flags & NET_MSG_WAITALL) != 0 ? ReceiveAll(s, buf, len, flags, from, fromlen) : ReceiveFrom(s, buf, len, flags, from, fromlen);
     if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
     return result;
 }
