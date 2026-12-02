@@ -176,7 +176,9 @@ void CheckCase(AgcDriver::VulkanDevice& device, std::uint32_t width, std::uint32
         texture = StorageTexture::Create(context, *context.detiler, descriptor, 0u);
         if (auto* recorder = Recorder::Active()) recorder->Sync();
     }
-    auto directUploads = StorageTexture::SinglePassMoves() - beforeCreate;
+    const auto directCreates = StorageTexture::SinglePassMoves() - beforeCreate;
+    Require((directCreates != 0u) == singlePass, "extra-mip fixture used the wrong create upload path");
+    std::uint64_t directRefreshes = 0;
     std::uint64_t directWriteBacks = 0;
     for (std::size_t index = 0; index < selected.size(); ++index) {
         const std::array<std::uint32_t, 4> value{0x71350000u + selected[index], 0x20304050u + selected[index], 0xabcdef01u, 0x98765432u};
@@ -201,7 +203,8 @@ void CheckCase(AgcDriver::VulkanDevice& device, std::uint32_t width, std::uint32
         const auto beforeRefresh = StorageTexture::SinglePassMoves();
         static_cast<void>(texture->Refresh());
         if (auto* recorder = Recorder::Active()) recorder->Sync();
-        directUploads += StorageTexture::SinglePassMoves() - beforeRefresh;
+        directRefreshes = StorageTexture::SinglePassMoves() - beforeRefresh;
+        Require((directRefreshes != 0u) == singlePass, "extra-mip fixture used the wrong refresh upload path");
         ClearAttachment(context, texture->AttachmentView(StorageFormatForGuest(context, format), selected[2], 0u, 1u, layer), StorageFormatForGuest(context, format), laterValue);
         texture->MarkDirty();
         const auto beforeWriteBack = StorageTexture::SinglePassMoves();
@@ -211,8 +214,7 @@ void CheckCase(AgcDriver::VulkanDevice& device, std::uint32_t width, std::uint32
     }
     std::memcpy(expected.data() + 65536u + offsets[2], laterValue.data(), BytesPerElement(format));
     Require(std::equal(expected.begin(), expected.end(), block.registered), "extra-mip refresh or the next writeback lost a CPU-written sibling or changed guest bounds");
-    std::printf("extra-mip transfer profile: direct-enabled=%u direct-uploads=%llu direct-write-backs=%llu\n", context.singlePassStorage ? 1u : 0u, static_cast<unsigned long long>(directUploads), static_cast<unsigned long long>(directWriteBacks));
-    Require((directUploads != 0u) == singlePass, "extra-mip fixture used the wrong upload path");
+    std::printf("extra-mip transfer profile: direct-enabled=%u direct-creates=%llu direct-refreshes=%llu direct-write-backs=%llu\n", context.singlePassStorage ? 1u : 0u, static_cast<unsigned long long>(directCreates), static_cast<unsigned long long>(directRefreshes), static_cast<unsigned long long>(directWriteBacks));
     const bool expectDirectWriteBack = singlePass && !extraMips;
     Require((directWriteBacks != 0u) == expectDirectWriteBack, "extra-mip fixture used the wrong write-back path");
     {
@@ -531,14 +533,20 @@ void CheckReadback(AgcDriver::VulkanDevice& device) {
         const auto& region = copy.region;
         const auto& subresource = region.imageSubresource;
         const auto image = std::find(readbackImages.begin(), readbackImages.end(), copy.image);
+        Require(image != readbackImages.end(), "extra-mip diagnostic copy used an unexpected source image");
         const auto imageIndex = static_cast<std::size_t>(image - readbackImages.begin());
         const auto guestMip = imageIndex == 0u ? subresource.mipLevel : geometry.imageLevels + imageIndex - 1u;
+        Require(guestMip < descriptor.mipCount, "extra-mip diagnostic copy used an unexpected source mip");
         const auto layers = subresource.layerCount == VK_REMAINING_ARRAY_LAYERS ? geometry.imageLayers - subresource.baseArrayLayer : subresource.layerCount;
         const auto rowLength = region.bufferRowLength == 0u ? region.imageExtent.width : region.bufferRowLength;
         const auto imageHeight = region.bufferImageHeight == 0u ? region.imageExtent.height : region.bufferImageHeight;
         const auto layerBytes = VkDeviceSize{rowLength} * imageHeight * region.imageExtent.depth * 4u;
         for (std::uint32_t index = 0; index < layers; ++index) {
             const auto layer = subresource.baseArrayLayer + index;
+            const auto& mip = geometry.mips[guestMip];
+            Require(region.imageOffset.x == 0 && region.imageOffset.y == 0 && region.imageOffset.z == geometry.CopyDepth(layer) &&
+                region.imageExtent.width == mip.width && region.imageExtent.height == mip.height && region.imageExtent.depth == 1u,
+                "extra-mip diagnostic copy does not cover the guest mip dimensions");
             Require(region.bufferOffset + index * layerBytes == geometry.LinearLayerOffset(layer) + geometry.mips[guestMip].linearOffset, "extra-mip diagnostic copy writes a mip or layer to another destination slot");
         }
     }
@@ -583,7 +591,7 @@ int main(int argc, char** argv) {
         Require(argc == 1 || mode == "--recorded" || mode == "--immediate" || mode == "--readback" || mode == "--clearmip" || mode == "--mirror" || singlePass, "unknown extra-mip fixture mode");
         if (mode == "--recorded" || mode == "--immediate") {
             SetEnvironmentVariable("APS5_PROFILE_DRAW", "1");
-            if (mode == "--immediate") SetEnvironmentVariable("APS5_SYNC_DRAWS", "1");
+            SetEnvironmentVariable("APS5_SYNC_DRAWS", mode == "--immediate" ? "1" : "");
         }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -595,9 +603,12 @@ int main(int argc, char** argv) {
             CheckDraw(*device, mode == "--recorded", 3u);
             return 0;
         }
-        if (singlePass && !AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).singlePassStorage) {
-            std::puts("extra-mip single-pass transfer requires unformatted storage image reads and writes");
-            return VulkanTestSkipped;
+        if (singlePass) {
+            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+            if (!context.singlePassStorage || context.hostImportAlignment == 0) {
+                std::puts("extra-mip single-pass transfer requires host imports and unformatted storage image reads and writes");
+                return VulkanTestSkipped;
+            }
         }
         CheckCase(*device, 512u, 256u, 12u, 75u, TextureTileMode::kD64KBX, ColorTileMode::D64KBX, 1u, singlePass);
         CheckCase(*device, 32u, 16u, 8u, 20u, TextureTileMode::kR64KBX, ColorTileMode::RenderTarget, 2u, singlePass);
