@@ -37,13 +37,13 @@ struct Options {
 
 void PrintUsage(std::ostream& out) {
     out << "usage: agc_shader_precompile [options] [<file-or-dir>...]\n"
-        << "  --help, -h             show this help and exit\n"
-        << "  --requests FILE        load shader requests from a requests.journal file (repeatable)\n"
-        << "  --only cs|ps|gs|all    restrict scanned or journaled shader stages (default: all)\n"
-        << "  --threads N            worker thread count (1..64)\n"
-        << "  --limit N              stop after N unique shaders or journaled requests\n"
-        << "  --cache-dir DIR        override ANYPS5_SHADER_CACHE_DIR\n"
-        << "  --stats-only           scan inputs and report shader counts without compiling\n";
+        << "  --help, -h                     show this help and exit\n"
+        << "  --requests FILE                load shader requests from a requests.journal file (repeatable)\n"
+        << "  --only cs|ps|gs|graphics|all   restrict scanned or journaled shader stages (default: all)\n"
+        << "  --threads N                    worker thread count (1..64)\n"
+        << "  --limit N                      stop after N unique shaders or journaled requests\n"
+        << "  --cache-dir DIR                override ANYPS5_SHADER_CACHE_DIR\n"
+        << "  --stats-only                   scan inputs and report shader counts without compiling\n";
 }
 
 std::string Quote(std::string_view text) {
@@ -158,7 +158,8 @@ Options ParseOptions(int argc, TChar** argv) {
             const auto stage = Ascii(needArg());
             if (stage == "cs") options.stageFilter = AgcShaderPrecompile::StageFilter::Compute;
             else if (stage == "ps") options.stageFilter = AgcShaderPrecompile::StageFilter::Fragment;
-            else if (stage == "gs" || stage == "vs" || stage == "graphics") options.stageFilter = AgcShaderPrecompile::StageFilter::Graphics;
+            else if (stage == "gs" || stage == "vs") options.stageFilter = AgcShaderPrecompile::StageFilter::Geometry;
+            else if (stage == "graphics") options.stageFilter = AgcShaderPrecompile::StageFilter::Graphics;
             else if (stage == "all") options.stageFilter = AgcShaderPrecompile::StageFilter::All;
             else throw std::runtime_error("unknown --only stage: " + stage);
         } else if (flag == "--threads") {
@@ -176,7 +177,7 @@ Options ParseOptions(int argc, TChar** argv) {
         }
     }
     if (options.inputs.empty() && options.requestJournals.empty()) {
-        throw std::runtime_error("usage: agc_shader_precompile [--help] [--requests FILE] [--only cs|ps|gs|all] [--threads N] [--limit N] [--cache-dir DIR] [--stats-only] [<file-or-dir>...]");
+        throw std::runtime_error("usage: agc_shader_precompile [--help] [--requests FILE] [--only cs|ps|gs|graphics|all] [--threads N] [--limit N] [--cache-dir DIR] [--stats-only] [<file-or-dir>...]");
     }
     if (options.threads == 0) {
         const auto hw = std::thread::hardware_concurrency();
@@ -298,6 +299,9 @@ int Run(int argc, TChar** argv) {
         const auto workerCount = std::min<std::size_t>(options.threads, std::max<std::size_t>(1u, totalItems));
 
         const auto recordOutcome = [&](AgcShaderPrecompile::PrecompileOutcome&& outcome) -> bool {
+            if (outcome.variantsPrepared != 0) {
+                variantsPrepared.fetch_add(outcome.variantsPrepared, std::memory_order_relaxed);
+            }
             if (!outcome.error.empty()) {
                 failed.fetch_add(1, std::memory_order_relaxed);
                 std::lock_guard lock(errorMutex);
@@ -308,7 +312,6 @@ int Run(int argc, TChar** argv) {
                 if (outcome.incompatibleLayout) incompatibleLayout.fetch_add(1, std::memory_order_relaxed);
             } else {
                 shadersPrepared.fetch_add(1, std::memory_order_relaxed);
-                variantsPrepared.fetch_add(outcome.variantsPrepared, std::memory_order_relaxed);
             }
             const auto done = completed.fetch_add(1, std::memory_order_relaxed) + 1;
             if (done % 250 == 0 || done == totalItems) {
@@ -325,23 +328,49 @@ int Run(int argc, TChar** argv) {
             return true;
         };
 
+        struct WorkerGroup {
+            std::atomic<bool>& abortFlag;
+            std::vector<std::thread> workers;
+            bool joined = false;
+            WorkerGroup(std::atomic<bool>& flag, std::size_t reserveCount) : abortFlag(flag) {
+                workers.reserve(reserveCount);
+            }
+            void join() {
+                for (auto& worker : workers) {
+                    if (worker.joinable()) worker.join();
+                }
+                joined = true;
+            }
+            ~WorkerGroup() {
+                if (!joined) abortFlag.store(true, std::memory_order_release);
+                for (auto& worker : workers) {
+                    if (worker.joinable()) worker.join();
+                }
+            }
+        };
+
         if (!discovered.empty()) {
             std::atomic<std::size_t> nextIndex{0};
             const auto batchWorkers = std::min<std::size_t>(workerCount, discovered.size());
-            std::vector<std::thread> workers;
-            workers.reserve(batchWorkers);
+            WorkerGroup group(abortWorkers, batchWorkers);
             for (std::size_t worker = 0; worker < batchWorkers; ++worker) {
-                workers.emplace_back([&] {
-                    for (;;) {
-                        if (abortWorkers.load(std::memory_order_acquire)) break;
-                        const auto index = nextIndex.fetch_add(1, std::memory_order_relaxed);
-                        if (index >= discovered.size()) break;
-                        const auto& shader = discovered[index];
-                        if (!recordOutcome(AgcShaderPrecompile::PrecompileRegisteredShader(shader.header, shader.code, *device))) break;
+                group.workers.emplace_back([&] {
+                    try {
+                        for (;;) {
+                            if (abortWorkers.load(std::memory_order_acquire)) break;
+                            const auto index = nextIndex.fetch_add(1, std::memory_order_relaxed);
+                            if (index >= discovered.size()) break;
+                            const auto& shader = discovered[index];
+                            if (!recordOutcome(AgcShaderPrecompile::PrecompileRegisteredShader(shader.header, shader.code, *device))) break;
+                        }
+                    } catch (...) {
+                        std::lock_guard lock(errorMutex);
+                        if (!fatalError) fatalError = std::current_exception();
+                        abortWorkers.store(true, std::memory_order_release);
                     }
                 });
             }
-            for (auto& worker : workers) worker.join();
+            group.join();
         }
 
         if (!journaledRequests.empty() && !abortWorkers.load(std::memory_order_acquire)) {
@@ -356,20 +385,25 @@ int Run(int argc, TChar** argv) {
                 ShaderRecompiler::SetGcnGuestShaders(gcn);
                 std::atomic<std::size_t> nextIndex{0};
                 const auto batchWorkers = std::min<std::size_t>(workerCount, indices.size());
-                std::vector<std::thread> workers;
-                workers.reserve(batchWorkers);
+                WorkerGroup group(abortWorkers, batchWorkers);
                 for (std::size_t worker = 0; worker < batchWorkers; ++worker) {
-                    workers.emplace_back([&] {
-                        for (;;) {
-                            if (abortWorkers.load(std::memory_order_acquire)) break;
-                            const auto slot = nextIndex.fetch_add(1, std::memory_order_relaxed);
-                            if (slot >= indices.size()) break;
-                            const auto& entry = journaledRequests[indices[slot]];
-                            if (!recordOutcome(AgcShaderPrecompile::PrecompileJournaledRequest(entry, *device))) break;
+                    group.workers.emplace_back([&] {
+                        try {
+                            for (;;) {
+                                if (abortWorkers.load(std::memory_order_acquire)) break;
+                                const auto slot = nextIndex.fetch_add(1, std::memory_order_relaxed);
+                                if (slot >= indices.size()) break;
+                                const auto& entry = journaledRequests[indices[slot]];
+                                if (!recordOutcome(AgcShaderPrecompile::PrecompileJournaledRequest(entry, *device))) break;
+                            }
+                        } catch (...) {
+                            std::lock_guard lock(errorMutex);
+                            if (!fatalError) fatalError = std::current_exception();
+                            abortWorkers.store(true, std::memory_order_release);
                         }
                     });
                 }
-                for (auto& worker : workers) worker.join();
+                group.join();
             };
             runJournalBatch(rdnaIndices, false);
             runJournalBatch(gcnIndices, true);
@@ -388,8 +422,9 @@ int Run(int argc, TChar** argv) {
         ShaderRecompiler::ShaderDiskCache::Shutdown();
         AgcDriver::StopProfileOutput_nid_no_patch();
         const double totalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - totalStart).count();
+        const auto failedCount = failed.load();
 
-        std::cout << "{\"ok\":true"
+        std::cout << "{\"ok\":" << (failedCount == 0 ? "true" : "false")
                   << ",\"device\":" << Quote(deviceName)
                   << ",\"driver\":" << Quote(driverInfo)
                   << ",\"cache_dir\":" << Quote(cacheDirectory.string())
@@ -405,7 +440,7 @@ int Run(int argc, TChar** argv) {
                   << ",\"skipped\":" << skipped.load()
                   << ",\"deferred\":" << deferred.load()
                   << ",\"incompatible_layout\":" << incompatibleLayout.load()
-                  << ",\"failed\":" << failed.load()
+                  << ",\"failed\":" << failedCount
                   << ",\"disk_cache_hits\":" << cacheTotals.hits
                   << ",\"disk_cache_misses\":" << cacheTotals.misses
                   << ",\"disk_cache_writes\":" << cacheTotals.writes
@@ -416,7 +451,7 @@ int Run(int argc, TChar** argv) {
         for (const auto& message : sampleErrors) {
             std::fprintf(stderr, "[shader-precompile] sample error: %s\n", message.c_str());
         }
-        return 0;
+        return failedCount == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -1167,7 +1167,18 @@ struct JournalStore {
                     alreadyPresent = true;
                 } else {
                     fresh = !headerValid;
-                    if (!fresh) {
+                    if (fresh) {
+                        const auto size = std::filesystem::file_size(path, error);
+                        if (!error && size >= sizeof(FileHeader)) {
+                            std::ifstream existing(path, std::ios::binary);
+                            FileHeader existingHeader{};
+                            if (existing && existing.read(reinterpret_cast<char*>(&existingHeader), sizeof(existingHeader)) &&
+                                existing.gcount() == sizeof(existingHeader) && validFileHeader(existingHeader)) {
+                                retry = true;
+                                fresh = false;
+                            }
+                        }
+                    } else {
                         const auto size = std::filesystem::file_size(path, error);
                         if (error) {
                             fresh = true;
