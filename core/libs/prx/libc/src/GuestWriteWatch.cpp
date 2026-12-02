@@ -2355,7 +2355,11 @@ private:
                 _pages.fetch_add((runEnd - to) / PageBytes, std::memory_order_relaxed);
             }
             DWORD previous = 0;
-            VirtualProtect(reinterpret_cast<void*>(from), to - from, PAGE_READWRITE, &previous);
+            if (!VirtualProtect(reinterpret_cast<void*>(from), to - from, PAGE_READWRITE, &previous)) {
+                _armed.emplace(from, Run{to, false});
+                _pages.fetch_add((to - from) / PageBytes, std::memory_order_relaxed);
+                continue;
+            }
             opened.emplace_back(from, to);
         }
         return opened;
