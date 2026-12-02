@@ -58,7 +58,10 @@ def closed_dependency_status(repo, number):
     out = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{number}"], capture_output=True, text=True,
                          encoding="utf-8")
     if out.returncode:
-        raise RuntimeError(f"could not inspect dependency pull request #{number}: {out.stderr.strip()}")
+        error = out.stderr.strip()
+        if error.endswith("(HTTP 404)"):
+            return None
+        raise RuntimeError(f"could not inspect dependency pull request #{number}: {error}")
     try:
         data = json.loads(out.stdout)
     except json.JSONDecodeError:
