@@ -100,7 +100,9 @@ void ScanFile(
     AgcShaderPrecompile::StageFilter filter,
     std::set<std::array<std::uint64_t, 2>>& seen,
     std::vector<AgcShaderPrecompile::DiscoveredShader>& discovered,
-    AgcShaderPrecompile::ScanTotals& totals) {
+    AgcShaderPrecompile::ScanTotals& totals,
+    std::size_t maxDiscovered = 0) {
+    if (maxDiscovered != 0 && discovered.size() >= maxDiscovered) return;
     std::error_code error;
     const auto size = std::filesystem::file_size(path, error);
     if (error || size < sizeof(Shader)) return;
@@ -111,7 +113,7 @@ void ScanFile(
     if (!file) throw std::runtime_error("cannot read input file: " + path.string());
     ++totals.filesScanned;
     totals.bytesScanned += size;
-    AgcShaderPrecompile::ScanBuffer(buffer, filter, seen, discovered, totals);
+    AgcShaderPrecompile::ScanBuffer(buffer, filter, seen, discovered, totals, maxDiscovered);
 }
 
 void CollectInputFiles(const std::filesystem::path& input, std::vector<std::filesystem::path>& files) {
@@ -222,9 +224,14 @@ int Run(int argc, TChar** argv) {
         std::set<std::array<std::uint64_t, 2>> seenJournalRequests;
         std::set<std::array<std::uint64_t, 2>> seenJournalCodes;
         std::vector<AgcDriver::Graphics::JournaledShaderRequest> journaledRequests;
+        std::uint64_t journalDroppedRecords = 0u;
         const auto scanStart = std::chrono::steady_clock::now();
-        for (const auto& file : rawFiles) ScanFile(file, options.stageFilter, seen, discovered, scanTotals);
+        for (const auto& file : rawFiles) {
+            if (options.limit != 0 && discovered.size() >= options.limit) break;
+            ScanFile(file, options.stageFilter, seen, discovered, scanTotals, options.limit);
+        }
         for (const auto& journal : journalFiles) {
+            if (options.limit != 0 && discovered.size() + journaledRequests.size() >= options.limit) break;
             std::vector<AgcDriver::Graphics::JournaledShaderRequest> loaded;
             AgcDriver::Graphics::ShaderRequestJournalLoadStats loadStats{};
             if (!AgcDriver::Graphics::LoadShaderRequestJournal(journal, loaded, &loadStats)) {
@@ -232,7 +239,14 @@ int Run(int argc, TChar** argv) {
             }
             ++scanTotals.filesScanned;
             scanTotals.bytesScanned += loadStats.fileBytes;
+            if (loadStats.droppedRecords != 0u) {
+                journalDroppedRecords += loadStats.droppedRecords;
+                std::fprintf(stderr, "[shader-precompile] warning: %llu dropped record(s) while loading %s\n",
+                    static_cast<unsigned long long>(loadStats.droppedRecords), journal.string().c_str());
+                std::fflush(stderr);
+            }
             for (auto& entry : loaded) {
+                if (options.limit != 0 && discovered.size() + journaledRequests.size() >= options.limit) break;
                 seenJournalCodes.insert(entry.codeId);
                 if (!AgcShaderPrecompile::MatchesStageFilter(entry.stage, options.stageFilter)) continue;
                 if (seenJournalRequests.insert(entry.requestId).second) {
@@ -244,15 +258,6 @@ int Run(int argc, TChar** argv) {
         }
         const double scanMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - scanStart).count();
 
-        if (options.limit != 0) {
-            if (discovered.size() > options.limit) {
-                discovered.resize(options.limit);
-                journaledRequests.clear();
-            } else if (discovered.size() + journaledRequests.size() > options.limit) {
-                journaledRequests.resize(options.limit - discovered.size());
-            }
-        }
-
         if (options.statsOnly) {
             std::cout << "{\"ok\":true,\"mode\":\"stats\""
                       << ",\"files_scanned\":" << scanTotals.filesScanned
@@ -261,6 +266,7 @@ int Run(int argc, TChar** argv) {
                       << ",\"selected_unique\":" << discovered.size()
                       << ",\"journal_requests\":" << journaledRequests.size()
                       << ",\"journal_codes\":" << seenJournalCodes.size()
+                      << ",\"journal_dropped_records\":" << journalDroppedRecords
                       << ",\"duplicates_skipped\":" << scanTotals.duplicatesSkipped
                       << ",\"by_type\":{\"cs\":" << scanTotals.byType[0]
                       << ",\"ps\":" << scanTotals.byType[1]
@@ -433,6 +439,7 @@ int Run(int argc, TChar** argv) {
                   << ",\"selected_unique\":" << discovered.size()
                   << ",\"journal_requests\":" << journaledRequests.size()
                   << ",\"journal_codes\":" << seenJournalCodes.size()
+                  << ",\"journal_dropped_records\":" << journalDroppedRecords
                   << ",\"duplicates_skipped\":" << scanTotals.duplicatesSkipped
                   << ",\"threads\":" << workerCount
                   << ",\"shaders_prepared\":" << shadersPrepared.load()

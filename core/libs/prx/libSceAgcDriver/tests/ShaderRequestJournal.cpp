@@ -17,8 +17,77 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace {
+
+class ExclusiveTestLock {
+public:
+    explicit ExclusiveTestLock(const std::filesystem::path& path) {
+#ifdef _WIN32
+        handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) return;
+        OVERLAPPED overlapped{};
+        if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped)) {
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
+#else
+        descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (descriptor >= 0 && ::flock(descriptor, LOCK_EX) != 0) {
+            ::close(descriptor);
+            descriptor = -1;
+        }
+#endif
+    }
+
+    ~ExclusiveTestLock() {
+        Release();
+    }
+
+    ExclusiveTestLock(const ExclusiveTestLock&) = delete;
+    ExclusiveTestLock& operator=(const ExclusiveTestLock&) = delete;
+
+    void Release() {
+#ifdef _WIN32
+        if (handle == INVALID_HANDLE_VALUE) return;
+        OVERLAPPED overlapped{};
+        UnlockFileEx(handle, 0, 1, 0, &overlapped);
+        CloseHandle(handle);
+        handle = INVALID_HANDLE_VALUE;
+#else
+        if (descriptor < 0) return;
+        ::flock(descriptor, LOCK_UN);
+        ::close(descriptor);
+        descriptor = -1;
+#endif
+    }
+
+#ifdef _WIN32
+    [[nodiscard]] bool Held() const { return handle != INVALID_HANDLE_VALUE; }
+#else
+    [[nodiscard]] bool Held() const { return descriptor >= 0; }
+#endif
+
+private:
+#ifdef _WIN32
+    HANDLE handle = INVALID_HANDLE_VALUE;
+#else
+    int descriptor = -1;
+#endif
+};
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -580,6 +649,105 @@ void TestMultiThreadGlobalRecordAndFlush(const std::filesystem::path& cacheRoot)
     Require(totals.duplicateRequests == 96u, "global journal duplicate count mismatch");
 }
 
+void TestReadOnlyLoadDoesNotCreateLock(const std::filesystem::path& dir) {
+    using namespace AgcDriver::Graphics;
+    using namespace ShaderRecompiler;
+
+    const auto srcPath = dir / "ro_src.journal";
+    const std::vector<std::uint32_t> code{0xbf810000u, 0xbf800000u};
+    RecompileRequest req{};
+    req.shader = {ShaderStage::Compute, 0x1000u, code, 0u, {}};
+    req.context.waveSize = 64u;
+    req.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {}, false, 1u, {}};
+    {
+        ShaderRequestJournalWriter writer(srcPath, 16ull << 20u);
+        Require(writer.Record(req), "source journal request was not recorded");
+    }
+
+    const auto roDir = dir / "ro_load";
+    std::filesystem::create_directories(roDir);
+    const auto copyPath = roDir / "requests.journal";
+    auto copyLockPath = copyPath;
+    copyLockPath += ".lock";
+    std::filesystem::copy_file(srcPath, copyPath);
+    Require(!std::filesystem::exists(copyLockPath), "unexpected pre-existing lock file");
+
+    std::vector<JournaledShaderRequest> loaded;
+    ShaderRequestJournalLoadStats stats{};
+    Require(LoadShaderRequestJournal(copyPath, loaded, &stats), "read-only journal load failed");
+    Require(loaded.size() == 1u && stats.codeRecords == 1u && stats.droppedRecords == 0u, "read-only journal load mismatch");
+    Require(!std::filesystem::exists(copyLockPath), "LoadShaderRequestJournal created a lock file beside the journal");
+}
+
+void TestRetryAfterFailedAppendAndQueueBudget() {
+    using namespace AgcDriver::Graphics;
+    using namespace ShaderRecompiler;
+
+    const auto journalPath = ShaderRequestJournalPath();
+    auto lockPath = journalPath;
+    lockPath += ".lock";
+
+    std::error_code error;
+    std::filesystem::remove(lockPath, error);
+    Require(std::filesystem::create_directory(lockPath), "failed creating blocking lock directory");
+
+    const auto beforeFail = ShaderRequestJournalTotals();
+    const std::vector<std::uint32_t> retryCode{0xbf800000u, 0x7e000009u, 0xbf810000u};
+    RecompileRequest retryReq{};
+    retryReq.shader = {ShaderStage::Compute, 0x90000000ull, retryCode, 0u, {}};
+    retryReq.context.waveSize = 64u;
+    retryReq.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 512u, {}, false, 1u, {}};
+    retryReq.layout = {0u, 0u, 0u, 128u};
+    RecordShaderRequest(retryReq);
+    FlushShaderRequestJournal();
+
+    const auto afterFail = ShaderRequestJournalTotals();
+    Require(afterFail.writeFailures == beforeFail.writeFailures + 1u, "failed append did not increment writeFailures");
+    Require(afterFail.recordedRequests == beforeFail.recordedRequests, "failed append unexpectedly recorded request");
+
+    Require(std::filesystem::remove(lockPath), "failed removing blocking lock directory");
+    RecordShaderRequest(retryReq);
+    FlushShaderRequestJournal();
+
+    const auto afterRetry = ShaderRequestJournalTotals();
+    Require(afterRetry.recordedRequests == beforeFail.recordedRequests + 1u, "retried request was not recorded after recovery");
+
+    ExclusiveTestLock blocker(lockPath);
+    Require(blocker.Held(), "failed acquiring exclusive test lock");
+    const auto beforeBudget = ShaderRequestJournalTotals();
+    std::vector<std::uint32_t> bigCode(3u * 1024u * 1024u, 0xbf800000u);
+    bigCode.back() = 0xbf810000u;
+    for (std::uint32_t i = 0u; i < 7u; ++i) {
+        bigCode[0] = 0xbf800000u + i;
+        RecompileRequest bigReq{};
+        bigReq.shader = {ShaderStage::Compute, 0xa0000000ull + i * 0x1000ull, bigCode, 0u, {}};
+        bigReq.context.waveSize = 64u;
+        bigReq.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 1024u + i, {}, false, 1u, {}};
+        bigReq.layout = {0u, 0u, 0u, 128u};
+        RecordShaderRequest(bigReq);
+    }
+    const auto duringBlock = ShaderRequestJournalTotals();
+    Require(duringBlock.writeFailures > beforeBudget.writeFailures, "pending capture queue budget did not reject excess captures");
+
+    blocker.Release();
+    FlushShaderRequestJournal();
+
+    const auto afterDrain = ShaderRequestJournalTotals();
+    Require(afterDrain.recordedRequests < beforeBudget.recordedRequests + 7u, "excess queued requests were unexpectedly recorded");
+
+    bigCode[0] = 0xbf800000u + 6u;
+    RecompileRequest retryLast{};
+    retryLast.shader = {ShaderStage::Compute, 0xa0000000ull + 6u * 0x1000ull, bigCode, 0u, {}};
+    retryLast.context.waveSize = 64u;
+    retryLast.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 1030u, {}, false, 1u, {}};
+    retryLast.layout = {0u, 0u, 0u, 128u};
+    RecordShaderRequest(retryLast);
+    FlushShaderRequestJournal();
+
+    const auto afterBudgetRetry = ShaderRequestJournalTotals();
+    Require(afterBudgetRetry.recordedRequests == afterDrain.recordedRequests + 1u, "request skipped by queue budget was not retryable after queue drained");
+}
+
 } // namespace
 
 int main() {
@@ -589,7 +757,9 @@ int main() {
         TestDedupAndTornTail(root.path);
         TestCorruptAndOutOfRangeRejection(root.path);
         TestMaxBytesLimit(root.path);
+        TestReadOnlyLoadDoesNotCreateLock(root.path);
         TestMultiThreadGlobalRecordAndFlush(root.path / "cache");
+        TestRetryAfterFailedAppendAndQueueBudget();
         std::printf("agc_shader_request_journal_tests: passed\n");
         return 0;
     } catch (const std::exception& error) {
