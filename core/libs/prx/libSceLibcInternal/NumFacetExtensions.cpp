@@ -150,6 +150,7 @@ template<typename TChar>
 GuestLocale::OutputIterator PutScaledFloating(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, TChar fill, const char* digits, std::size_t beforePoint, std::size_t afterPoint, std::size_t trailing, std::size_t count) {
     if (stream == nullptr || stream->locale == nullptr || *stream->locale == nullptr) throw std::invalid_argument("num_put::_Fput: a stream without a locale");
     if (count == SIZE_MAX) throw std::invalid_argument("num_put::_Fput: the digit count leaves no room for a terminator");
+    if (!GuestReadable_nid_no_patch(digits, count)) throw std::invalid_argument("num_put::_Fput: an unreadable digit buffer");
     std::string raw(count, '\0');
     if (count != 0 && !GuestCopyIn_nid_no_patch(raw.data(), digits, count)) throw std::invalid_argument("num_put::_Fput: an unreadable digit buffer");
     std::string terminated;

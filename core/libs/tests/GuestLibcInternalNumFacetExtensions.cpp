@@ -233,12 +233,30 @@ void TestGroupingReleasedWhenHostCopyThrows() {
     Require(g_hugeGroupingFreed, "the guest grouping string is released when the host copy throws");
 }
 
+void TestCountBeyondReadableDigits() {
+    auto ios = MakeIos(IosFixed, 0, &_ZSt21_sceLibcClassicLocale_nid_postfix);
+    auto capture = MakeCapture();
+    GuestLocale::Facet facet{};
+    const char digits[] = "1.5";
+    bool threw = false;
+    try {
+        _ZNKSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE5_FputES3_RSt8ios_basecPKcmmmm_nid_postfix(
+            &facet, GuestLocale::OutputIterator{false, &capture.buffer}, &ios, '*', digits, 0, 0, 0, std::string().max_size() + 1);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    } catch (const std::exception&) {
+    }
+    Require(threw, "a digit count beyond the readable buffer throws std::invalid_argument before the host copy is allocated");
+    Require(capture.accepted.empty(), "a rejected digit buffer writes nothing");
+}
+
 }
 
 int main() {
     RegisterHeap();
     TestFourSizeFput();
     TestGroupingReleasedWhenHostCopyThrows();
+    TestCountBeyondReadableDigits();
     std::puts("num facet extensions tests passed");
     return 0;
 }

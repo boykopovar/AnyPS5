@@ -144,9 +144,12 @@ void TestSetGlobalLocale() {
     Require(_ZNSt6locale16_GetgloballocaleEv_nid_postfix() == classic, "the rebuilt C locale is global");
 
     _ZNSt6locale16_SetgloballocaleEPv_nid_postfix(nullptr);
-    GuestLocale::Implementation* const acquired = LibcAcquireGlobalLocale_nid_no_patch();
-    Require(acquired == classic && _ZNSt6locale16_GetgloballocaleEv_nid_postfix() == classic, "a facet lookup rebuilds the C locale after a null global");
-    LibcReleaseLocale_nid_no_patch(acquired);
+    GuestLocale::Implementation transparent{{nullptr, 1, 0}, nullptr, 0, 0, true, "*"};
+    GuestLocale::Implementation* transparentPointer = &transparent;
+    GuestLocale::IosBase stream{};
+    stream.locale = &transparentPointer;
+    LibcNumPutInteger_nid_no_patch(GuestLocale::OutputIterator{false, nullptr}, &stream, ' ', "12", 2);
+    Require(_ZNSt6locale16_GetgloballocaleEv_nid_postfix() == classic, "a transparent facet lookup rebuilds the C locale after a null global");
 
     _ZNSt6locale16_SetgloballocaleEPv_nid_postfix(nullptr);
     GuestLocale::Implementation copy{};
