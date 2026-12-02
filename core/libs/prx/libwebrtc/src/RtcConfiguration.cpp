@@ -153,8 +153,15 @@ void ValidateString(const WebRtcGuestString& string) {
         ValidateAllocation(string.pointer, string.capacity + 1);
 }
 
+bool Writable(void* pointer, std::size_t bytes) {
+    const GuestArena::HostWrite guard(pointer, bytes);
+    return guard.Open() && GuestWritable_nid_no_patch(pointer, bytes);
+}
+
 void ValidateStrings(const WebRtcGuestStringVector& strings) {
     const std::size_t count = ValidateVector(strings);
+    if (count && !Writable(strings.begin, count * sizeof(WebRtcGuestString)))
+        throw std::invalid_argument(DestructorMessage);
     for (std::size_t index = 0; index < count; ++index) {
         WebRtcGuestString string{};
         if (!GuestCopyIn_nid_no_patch(&string, strings.begin + index, sizeof(string)))
@@ -165,6 +172,8 @@ void ValidateStrings(const WebRtcGuestStringVector& strings) {
 
 std::size_t ValidateServers(const WebRtcIceServerVector& servers) {
     const std::size_t count = ValidateVector(servers);
+    if (count && !Writable(servers.begin, count * sizeof(WebRtcIceServer)))
+        throw std::invalid_argument(DestructorMessage);
     for (std::size_t index = 0; index < count; ++index) {
         WebRtcIceServer server{};
         if (!GuestCopyIn_nid_no_patch(&server, servers.begin + index, sizeof(server)))
@@ -180,11 +189,6 @@ std::size_t ValidateServers(const WebRtcIceServerVector& servers) {
     return count;
 }
 
-bool CertificateWritable(WebRtcRtcCertificate* certificate) {
-    const GuestArena::HostWrite guard(certificate, sizeof(*certificate));
-    return guard.Open() && GuestWritable_nid_no_patch(certificate, sizeof(*certificate));
-}
-
 std::vector<WebRtcRtcCertificate*> ReadCertificates(const WebRtcRtcCertificateVector& certificates) {
     const std::size_t count = ValidateVector(certificates);
     std::vector<WebRtcRtcCertificate*> found;
@@ -193,7 +197,7 @@ std::vector<WebRtcRtcCertificate*> ReadCertificates(const WebRtcRtcCertificateVe
         if (!GuestCopyIn_nid_no_patch(&certificate, certificates.begin + index, sizeof(certificate)))
             throw std::invalid_argument(DestructorMessage);
         if (certificate && (reinterpret_cast<std::uintptr_t>(certificate) % alignof(WebRtcRtcCertificate) ||
-                            !CertificateWritable(certificate)))
+                            !Writable(certificate, sizeof(*certificate))))
             throw std::invalid_argument(DestructorMessage);
         found.push_back(certificate);
     }

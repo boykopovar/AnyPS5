@@ -457,6 +457,26 @@ void TestInvalid() {
     requireRejected([&](WebRtcRtcConfiguration&) { server.urls.begin[0].pointer = nullptr; });
     server.urls.begin[0].pointer = firstUrl;
 
+    Pages readOnlyServer(1);
+    std::memcpy(readOnlyServer.Page(0), &validServer, sizeof(validServer));
+    readOnlyServer.Protect(0, true);
+    requireRejected([&](WebRtcRtcConfiguration& value) {
+        value.servers.begin = reinterpret_cast<WebRtcIceServer*>(readOnlyServer.Page(0));
+        value.servers.end = value.servers.begin + 1;
+        value.servers.capacityEnd = value.servers.end;
+    });
+
+    Pages readOnlyUrls(1);
+    const std::size_t urlCount = static_cast<std::size_t>(validServer.urls.end - validServer.urls.begin);
+    std::memcpy(readOnlyUrls.Page(0), validServer.urls.begin, urlCount * sizeof(WebRtcGuestString));
+    readOnlyUrls.Protect(0, true);
+    requireRejected([&](WebRtcRtcConfiguration&) {
+        server.urls.begin = reinterpret_cast<WebRtcGuestString*>(readOnlyUrls.Page(0));
+        server.urls.end = server.urls.begin + urlCount;
+        server.urls.capacityEnd = server.urls.end;
+    });
+    server = validServer;
+
     Pages readOnlyCertificate(1);
     FakeIdentity readOnlyIdentity{IdentityVtable.data()};
     WebRtcRtcCertificate readOnlyValue{};
