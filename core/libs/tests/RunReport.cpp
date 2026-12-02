@@ -1534,23 +1534,30 @@ void ChildRecipeCaptureTest() {
         std::snprintf(entry, sizeof(entry), "ANYPS5_MANY_%03d=v%03d", index, index);
         environment.emplace_back(entry);
     }
+    for (const char* name : {"USER", "USERNAME", "LOGNAME", "HOME", "USERPROFILE", "HOSTNAME", "COMPUTERNAME"}) {
+        if (const char* value = std::getenv(name)) environment.push_back(std::string(name) + "=" + value);
+    }
+    const auto host = RunReport::CurrentHostIdentifiers();
+    const auto kept = [&](const std::string& value) { return RunReport::RedactedValue(value, host); };
     const int status = ExecuteChild(copy, directory.path, arguments, environment);
     Require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the recipe child did not exit normally");
     const auto text = Read(directory.path / "anyps5-recipe.json");
-    Require(Contains(text, "\"argv\": [\n    \"[redacted]\",\n    \"--child\",\n    \"recipe\",\n    \"" + nonAscii + "\",\n    \"[redacted]\",\n    \"two words\",\n    \"[redacted]\"\n  ]"),
+    Require(Contains(text, "\"argv\": [\n    \"[redacted]\",\n    \"" + kept("--child") + "\",\n    \"" + kept("recipe") + "\",\n    \"" + kept(nonAscii) + "\",\n    \"[redacted]\",\n    \"" + kept("two words") + "\",\n    \"[redacted]\"\n  ]"),
         "argv is not recorded in order as the process received it, with the path, the empty and the invalid UTF-8 argument redacted: " + text);
-    std::string expected = "\"environment\": {\n    \"ANYPS5_DUP\": \"zfirst\",\n    \"ANYPS5_EMPTY\": \"[redacted]\",\n    \"ANYPS5_GPU\": \"Radeon \xc3\xa9\",\n    \"ANYPS5_INPUT_CONFIG\": \"[redacted]\",\n";
+    std::string expected = "\"environment\": {\n    \"ANYPS5_DUP\": \"" + kept("zfirst") + "\",\n    \"ANYPS5_EMPTY\": \"[redacted]\",\n    \"ANYPS5_GPU\": \"" + kept("Radeon \xc3\xa9") + "\",\n    \"ANYPS5_INPUT_CONFIG\": \"[redacted]\",\n";
     for (int index = 0; index < many; ++index) {
-        char entry[48];
-        std::snprintf(entry, sizeof(entry), "    \"ANYPS5_MANY_%03d\": \"v%03d\",\n", index, index);
-        expected += entry;
+        char value[8];
+        std::snprintf(value, sizeof(value), "v%03d", index);
+        char entry[32];
+        std::snprintf(entry, sizeof(entry), "    \"ANYPS5_MANY_%03d\": \"", index);
+        expected += entry + kept(value) + "\",\n";
     }
-    expected += "    \"ANYPS5_PAIR\": \"b=c\"\n  }";
+    expected += "    \"ANYPS5_PAIR\": \"" + kept("b=c") + "\"\n  }";
     Require(Contains(text, expected), "the environment is not the sorted ANYPS5 variables the process received, each with the value getenv reads: " + text);
     for (const char* absent : {"NOEQUALS", "LEADING", "asecond", "hidden", "API_TOKEN", "anyps5_lower", "PATH", "APS5_REPORT"}) {
         Require(!Contains(text, absent), std::string("the recipe records what it must not: ") + absent + ": " + text);
     }
-    Require(Contains(text, "\"configFiles\": [\n    \"pad.json\"\n  ]"), "the input config file name is missing: " + text);
+    Require(Contains(text, "\"configFiles\": [\n    \"" + kept("pad.json") + "\"\n  ]"), "the input config file name is missing: " + text);
 }
 
 void LibraryFromSourceTest() {
