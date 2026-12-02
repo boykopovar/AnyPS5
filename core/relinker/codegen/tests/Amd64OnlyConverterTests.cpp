@@ -1226,6 +1226,25 @@ void converterXrstorKeepsSegmentAccesses() {
     }
     const auto saved = convert(converter, {0x48, 0x0F, 0xC7, 0x67, 0x40, 0x90, 0x90, 0x90, 0x90, 0xC3}).second;
     require(saved.KeptCount == 0 && saved.Trampolines.size() == 1, "An XSAVEC without a segment prefix was refused when segment accesses must stay in place");
+    const auto covers = [](const Codegen::ConvertResult& result, const std::uint64_t begin, const std::uint64_t end) {
+        return std::ranges::any_of(result.Trampolines, [&](const Codegen::TrampolineSite& site) { return site.Offset < 0x200 + end && 0x200 + begin < site.Offset + site.Length; });
+    };
+    for (const auto segment : {std::uint8_t{0x64}, std::uint8_t{0x65}}) {
+        const Bytes afterShort = {0x0F, 0x01, 0xF9, segment, 0x48, 0x0F, 0xAE, 0x6F, 0x40, 0x90, 0x90, 0x90, 0x90, 0xC3};
+        const auto [shortFile, shortKept] = convert(converter, afterShort);
+        require(shortKept.KeptCount == 2 && shortKept.Trampolines.empty() && shortKept.Bytes == shortFile, "An FS- or GS-relative XRSTOR was moved with the short instruction before it when segment accesses must stay in place");
+        const auto shortMoved = convert(fallback, afterShort).second;
+        require(shortMoved.KeptCount == 0 && shortMoved.Trampolines.size() == 1 && covers(shortMoved, 3, 9), "Without the option, a short instruction no longer takes the following FS- or GS-relative XRSTOR into its stub");
+        const Bytes saveAfterShort = {0x0F, 0x01, 0xF9, segment, 0x48, 0x0F, 0xC7, 0x67, 0x40, 0x90, 0x90, 0x90, 0x90, 0xC3};
+        require(failureOffset([&] { (void)convert(converter, saveAfterShort); }, "An FS- or GS-relative XSAVEC was moved with the short instruction before it when segment accesses must stay in place") == 0x203, "FS- or GS-relative XSAVEC after a short instruction does not fail at its own offset");
+        Bytes afterStore = {0xE8, 0x00, 0x00, 0x00, 0x00, 0xC5, 0xFC, 0x11, 0x07, segment, 0x48, 0x0F, 0xAE, 0x6F, 0x40};
+        for (int index = 0; index < 4; ++index)
+            afterStore.insert(afterStore.end(), {0x48, 0x83, 0xC1, 0x01});
+        const auto storeKept = convert(converter, afterStore).second;
+        require(storeKept.KeptCount == 1 && !storeKept.Trampolines.empty() && !covers(storeKept, 9, 15), "A 256-bit store moved the FS- or GS-relative XRSTOR after it when segment accesses must stay in place");
+        const auto storeMoved = convert(fallback, afterStore).second;
+        require(storeMoved.KeptCount == 0 && covers(storeMoved, 9, 15), "Without the option, a 256-bit store no longer takes the following FS- or GS-relative XRSTOR into its window");
+    }
     const auto plain = convert(converter, {0x48, 0x0F, 0xAE, 0x6F, 0x40, 0x90, 0x90, 0x90, 0x90, 0xC3}).second;
     require(plain.KeptCount == 0 && plain.Trampolines.size() == 1, "An XRSTOR without a segment prefix was kept when segment accesses must stay in place");
 }
