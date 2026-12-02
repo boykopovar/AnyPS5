@@ -952,6 +952,20 @@ static void restore_publication_entry(const std::string& dirName, const std::str
     }
 }
 
+static void retire_publication(const char* step, TransactionDirectory& transaction, const char* name) {
+    const std::string destination = transaction.path + "/" + name;
+    file_step(step, destination);
+    rename_path(PUBLICATION_DIR, destination);
+    try {
+        file_step("transaction.retire.flush", destination);
+        flush_path(TRANSACTION_DIR, true);
+        flush_path(transaction.path, true);
+    } catch (const std::filesystem::filesystem_error& error) {
+        SAVEDATA_TRACE("retired publication retained at %s: %s", destination.c_str(), error.what());
+        transaction.path.clear();
+    }
+}
+
 static void recover_publication() {
     if (plain_type(PUBLICATION_DIR) == std::filesystem::file_type::not_found) return;
     if (std::filesystem::is_empty(PUBLICATION_DIR)) {
@@ -960,8 +974,8 @@ static void recover_publication() {
     for_each_entry<std::filesystem::directory_iterator>(PUBLICATION_DIR, [](const std::filesystem::directory_entry& entry) {
         restore_publication_entry(entry.path().filename().string(), entry.path().string());
     });
-    const TransactionDirectory cleanup;
-    move_transaction_file("transaction.recovered", PUBLICATION_DIR, cleanup.path + "/publication");
+    TransactionDirectory cleanup;
+    retire_publication("transaction.recovered", cleanup, "publication");
 }
 
 static int recover_publication_if_needed() {
@@ -982,7 +996,7 @@ static int publish_transactions(const std::vector<const MountSlot*>& mounts) {
     try {
         const PublicationLock lock;
         recover_publication();
-        const TransactionDirectory publication;
+        TransactionDirectory publication;
         const std::string prepared = publication.path + "/prepared";
         make_directories(prepared);
         for (const auto* mount : mounts) {
@@ -994,6 +1008,7 @@ static int publish_transactions(const std::vector<const MountSlot*>& mounts) {
             write_publication_state(staging, mount->real_path);
         }
         flush_tree(prepared);
+        flush_path(".", true);
         try {
             move_transaction_file("transaction.begin", prepared, PUBLICATION_DIR);
             for (const auto* mount : mounts) {
@@ -1004,7 +1019,7 @@ static int publish_transactions(const std::vector<const MountSlot*>& mounts) {
                     if (path_exists(staging + "/next" + suffix)) move_transaction_file("transaction.place", staging + "/next" + suffix, live);
                 }
             }
-            move_transaction_file("transaction.complete", PUBLICATION_DIR, publication.path + "/committed");
+            retire_publication("transaction.complete", publication, "committed");
         } catch (...) {
             recover_publication();
             throw;

@@ -969,7 +969,13 @@ void CheckTransactionInvalidation() {
     Check(sceSaveDataCommit(&commit) == SaveDataErrorInternal, "failure while publishing metadata is reported");
     ClearFailingStep();
     Check(!std::filesystem::exists(live / "keep") && !std::filesystem::exists(live.string() + ".param"), "a failed commit retains the previous file and metadata state");
-    Check(sceSaveDataCommit(&commit) == 0, "the prepared transaction can be committed after a failed attempt");
+    FailStep("transaction.complete", 1);
+    Check(sceSaveDataCommit(&commit) == SaveDataErrorInternal && stepCalls == 1, "failed record retirement reports a failed commit");
+    ClearFailingStep();
+    Check(!std::filesystem::exists(live / "keep") && !std::filesystem::exists(live.string() + ".param"), "failed retirement rolls back both replacements");
+    FailStep("transaction.retire.flush", 1);
+    Check(sceSaveDataCommit(&commit) == 0 && stepCalls == 1, "a flush failure after record retirement preserves the successful commit result");
+    ClearFailingStep();
     Check(ReadText(live / "keep") == "committed", "the committed contents reach the save");
     std::filesystem::remove(active / "keep");
     WriteText(active / "probe", "another change");
