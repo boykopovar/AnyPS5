@@ -1022,6 +1022,32 @@ void perUseTests(const Device& device) {
     std::cout << "per-use refresh: DCC entries re-resolved for the tables being served only (1, 2, 3 of 3), none after the record moved off its DCC surface\n";
 }
 
+void perUseGainTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 16u))};
+    service.Serve(served, recorder);
+    const auto image = fixture.records[5].image;
+    Require(service.Find(fixture.Key(5u)).has_value(), "the table was not primed");
+    fixture.resolver->dcc = {image};
+    fixture.memory->Touch(fixture.resolver->Surface(image), TextureService::PageBytes);
+    const auto beforeReprove = service.Totals();
+    service.Serve(served, recorder);
+    const auto afterReprove = service.Totals();
+    Require(afterReprove.servedStale - beforeReprove.servedStale >= 1u, "the changed surface was not re-proved");
+    const auto beforeServe = service.Totals();
+    service.Serve(served, recorder);
+    const auto afterServe = service.Totals();
+    recorder.Sync();
+    Require(afterServe.dccRefreshed - beforeServe.dccRefreshed >= 1u, "an entry that became per-use when it was re-proved with the same view was not refreshed per use");
+    std::cout << "per-use gain: an entry re-proved as per-use with the same view is refreshed at the next serve\n";
+}
+
 void budgetTests(const Device& device) {
     Fixture fixture(device);
     Recorder recorder(fixture.context, device.Timeline());
@@ -1514,6 +1540,10 @@ int main(int argc, char** argv) {
         if (mode == "--driver") {
             driverTests(*device);
             r128Tests(*device);
+            return 0;
+        }
+        if (mode == "--per-use-gain") {
+            perUseGainTests(*device);
             return 0;
         }
         serviceTests(*device);
