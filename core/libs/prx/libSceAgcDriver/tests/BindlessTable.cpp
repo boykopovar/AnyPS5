@@ -693,6 +693,13 @@ void gpuTests(const Device& device) {
     recorder.FlushDeferredReleases();
 }
 
+void ShaderWriteBarrier(const Context& context, VkCommandBuffer commands) {
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
 void dedupTests(const Device& device) {
     constexpr std::uint32_t Records = 256u;
     constexpr std::uint32_t Missing = 64u;
@@ -725,6 +732,7 @@ void dedupTests(const Device& device) {
         const auto before = table.Totals();
         table.Publish(recorder);
         fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *result, pc), Groups);
+        ShaderWriteBarrier(fixture.context, recorder.Commands());
         fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *result, pc + 1u), Groups);
         recorder.OweHostRead();
         recorder.Submit();
