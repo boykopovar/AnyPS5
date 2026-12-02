@@ -653,9 +653,10 @@ void TestCopySocketInformationToPacketInfo() {
         localHostnamePointer = pointer;
         localHostnameCapacity = capacity;
         localHostnameSize = 1;
+        info.packetSizeBytes = 0;
         events.clear();
         RequireThrows<std::invalid_argument>([&] { _ZN3rtc33CopySocketInformationToPacketInfoEmRKNS_17AsyncPacketSocketEPNS_10PacketInfoE_nid_postfix(9, socket, &info); });
-        Require(info.ipOverheadBytes == 77 && events.size() == 1 && events[0].kind == EventKind::GetLocalAddress);
+        Require(info.packetSizeBytes == 9 && info.ipOverheadBytes == 77 && events.size() == 1 && events[0].kind == EventKind::GetLocalAddress);
     }
     localHostnameExternal = false;
     localHostnamePointer = nullptr;

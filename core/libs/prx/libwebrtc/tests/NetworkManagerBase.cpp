@@ -123,12 +123,13 @@ constexpr unsigned char Fill = 0xa5;
 
 using SlotDisconnect = void (APS5_VABI*)(WebRtcSigslotSignal*, void*);
 using SlotDuplicate = void (APS5_VABI*)(WebRtcSigslotSignal*, const void*, void*);
-using ManagerFunction = void (APS5_VABI*)(WebRtcNetworkManagerBase*);
+using ManagerFunction = void (APS5_VABI*)(void*);
 using EnumerationPermission = std::int32_t (APS5_VABI*)(const WebRtcNetworkManagerBase*);
 using GetDefaultLocalAddress = bool (APS5_VABI*)(const WebRtcNetworkManagerBase*, std::int32_t, WebRtcIpAddress*);
 using GetMdnsResponder = void* (APS5_VABI*)(const void*);
-using SetVpnList = void (APS5_VABI*)(WebRtcNetworkManagerBase*, const void*);
-using NetworkList = void (APS5_VABI*)(void*, WebRtcNetworkManagerBase*);
+using SetVpnList = void (APS5_VABI*)(void*, const void*);
+using GetNetworks = void (APS5_VABI*)(void*, const void*);
+using GetAnyAddressNetworks = void (APS5_VABI*)(void*, void*);
 
 WebRtcSigslotHasSlots Slots() {
     WebRtcSigslotHasSlots slots{};
@@ -257,10 +258,10 @@ void TestVtables() {
     std::array<unsigned char, 24> result{};
     RequireThrows<std::runtime_error>([&] { Slot<ManagerFunction>(primary, 0)(manager); });
     RequireThrows<std::runtime_error>([&] { Slot<ManagerFunction>(primary, 1)(manager); });
-    RequireThrows<std::runtime_error>([&] { Slot<NetworkList>(primary, 6)(result.data(), manager); });
-    RequireThrows<std::runtime_error>([&] { Slot<NetworkList>(primary, 8)(result.data(), manager); });
-    RequireThrows<std::runtime_error>([&] { Slot<ManagerFunction>(secondary, 0)(manager); });
-    RequireThrows<std::runtime_error>([&] { Slot<ManagerFunction>(secondary, 1)(manager); });
+    RequireThrows<std::runtime_error>([&] { Slot<GetNetworks>(primary, 6)(result.data(), manager); });
+    RequireThrows<std::runtime_error>([&] { Slot<GetAnyAddressNetworks>(primary, 8)(result.data(), manager); });
+    RequireThrows<std::runtime_error>([&] { Slot<ManagerFunction>(secondary, 0)(&manager->mdnsResponderProviderVTable); });
+    RequireThrows<std::runtime_error>([&] { Slot<ManagerFunction>(secondary, 1)(&manager->mdnsResponderProviderVTable); });
 }
 
 void TestSignalSlotDisconnect() {
