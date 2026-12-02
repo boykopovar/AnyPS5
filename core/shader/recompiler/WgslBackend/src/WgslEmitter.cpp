@@ -2285,7 +2285,25 @@ WgslSource::WgslSource(IrProgram program) : program(std::move(program)) {}
 
 std::shared_ptr<const WgslModule> WgslSource::Module(const ShaderStageInputInfo& inputInfo, std::span<const PipelineSpecializationConstant> constants, std::span<const WgslPlanBinding> planBindings) const {
     std::vector<std::uint32_t> key;
-    key.reserve(constants.size() * 2u + planBindings.size() * 2u + 1u);
+    key.reserve(constants.size() * 2u + planBindings.size() * 2u + 64u);
+    key.push_back(inputInfo.vertex != nullptr);
+    if (const auto* vertex = inputInfo.vertex) {
+        key.insert(key.end(), {vertex->fetchEmbedded, vertex->clipSpace.enabled});
+        for (const float value : vertex->clipSpace.scale) key.push_back(std::bit_cast<std::uint32_t>(value));
+        for (const float value : vertex->clipSpace.offset) key.push_back(std::bit_cast<std::uint32_t>(value));
+        for (const float value : vertex->clipSpace.halfExtent) key.push_back(std::bit_cast<std::uint32_t>(value));
+    }
+    key.push_back(inputInfo.pixel != nullptr);
+    if (const auto* pixel = inputInfo.pixel) {
+        key.insert(key.end(), {pixel->inputNum, pixel->customInterpolationMask, pixel->psNoPerspective, pixel->psAlphaToCoverage});
+        key.insert(key.end(), std::begin(pixel->interpolatorSettings), std::end(pixel->interpolatorSettings));
+        key.insert(key.end(), std::begin(pixel->targetOutputMode), std::end(pixel->targetOutputMode));
+    }
+    key.push_back(inputInfo.compute != nullptr);
+    if (const auto* compute = inputInfo.compute) {
+        key.insert(key.end(), std::begin(compute->threadsNum), std::end(compute->threadsNum));
+        key.push_back(compute->ldsSizeDwords);
+    }
     for (const auto& constant : constants) key.insert(key.end(), {constant.id, constant.value});
     key.push_back(0xffffffffu);
     for (const auto& binding : planBindings) key.insert(key.end(), {binding.binding, binding.count});
