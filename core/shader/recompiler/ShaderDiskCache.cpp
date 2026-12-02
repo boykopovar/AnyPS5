@@ -1160,15 +1160,36 @@ void decodeMemoryInfo(Reader& in, MemoryInfo& memory) {
 
 bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
     const bool fromCompact = plan.valueStorage.Size() == 0 && !plan.compact.values.empty();
+    const auto& compact = plan.compact;
+    std::unordered_map<const IrValue*, std::uint32_t> values;
+    std::unordered_map<const IrBlock*, std::uint32_t> blocks;
+    bool owned = true;
     if (fromCompact) {
-        const auto& compact = plan.compact;
         if (compact.sourceDwords.size() != plan.descriptorSources.size() * 8u || compact.conditions.size() != plan.controlFlow.size() || compact.srtReads.size() != plan.srtReads.size()) return false;
-        writer.Value(plan.stage);
-        writer.Value(plan.shaderHash);
-        writer.Value(plan.userDataBase);
-        writer.Value(plan.userDataCount);
-        writer.Value(plan.srgbDecodeFormats);
-        writer.Value(plan.maxImageArrayLayers);
+    } else {
+        if (std::ranges::any_of(plan.blockStorage, [](const auto& block) { return block == nullptr; })) return false;
+        values.reserve(plan.valueStorage.Size());
+        blocks.reserve(plan.blockStorage.size());
+        for (std::size_t index = 0; index < plan.valueStorage.Size(); ++index) values.emplace(&plan.valueStorage[index], static_cast<std::uint32_t>(index));
+        for (std::size_t index = 0; index < plan.blockStorage.size(); ++index) blocks.emplace(plan.blockStorage[index].get(), static_cast<std::uint32_t>(index));
+        owned = values.size() == plan.valueStorage.Size() && blocks.size() == plan.blockStorage.size();
+    }
+    const auto valueIndex = [&](const IrValue* value) {
+        if (value == nullptr) return NoPlanIndex;
+        const auto found = values.find(value);
+        if (found == values.end()) {
+            owned = false;
+            return NoPlanIndex;
+        }
+        return found->second;
+    };
+    writer.Value(plan.stage);
+    writer.Value(plan.shaderHash);
+    writer.Value(plan.userDataBase);
+    writer.Value(plan.userDataCount);
+    writer.Value(plan.srgbDecodeFormats);
+    writer.Value(plan.maxImageArrayLayers);
+    if (fromCompact) {
         writer.Values(std::span<const std::uint32_t>(compact.phiBlockIds));
         writer.Value<std::uint64_t>(compact.values.size());
         for (std::size_t current = 0; current < compact.values.size(); ++current) {
@@ -1200,129 +1221,44 @@ bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
                 }
             }
         }
-        writer.List(plan.memoryInfo, encodeMemoryInfo);
-        std::size_t sourceIndex = 0;
-        writer.List(plan.descriptorSources, [&](Writer& out, const DescriptorSource& source) {
-            for (std::size_t dword = 0; dword < source.dwords.size(); ++dword) out.Value(compact.sourceDwords[sourceIndex * 8u + dword]);
-            ++sourceIndex;
-            out.Value(source.dwordCount);
-            const auto column = source.tableColumn.value_or(TableColumn{});
-            out.Value(source.tableColumn.has_value());
-            out.Value(column.heapSource);
-            out.Value(column.stride);
-            out.Value(column.addend);
-            out.Value(column.offset);
-            out.Value(column.dwordCount);
-            out.Value(column.maxKey);
-            out.Value(column.sampler);
-            out.Value(column.address);
-            out.Value(column.buffer);
-            out.List(column.keyDomains, [](Writer& domains, const KeyDomain& domain) {
-                domains.Value(domain.source);
-                domains.Value(domain.offset);
-                domains.Value(domain.stride);
-                domains.Value(domain.value);
-            });
-            out.Value(column.unkeyed);
-            out.Value(column.indirect);
-            out.Value(column.indirectOffset);
-            out.Value(column.indirectImmediate);
-            out.List(column.pointerHops, [](Writer& hops, const PointerHop& hop) {
-                hops.Value(hop.offset);
-                hops.Value(hop.immediate);
-            });
-            out.Value(column.foldedAddend);
-            out.Value(column.foldedCarry);
-            out.Value(column.selected);
-            out.Value(column.selection);
-            out.Value(column.pointerKeyed);
-            out.Values(std::span<const std::uint32_t>(source.requiredBlocks));
-        });
-        std::size_t blockIndex = 0;
-        writer.List(plan.controlFlow, [&](Writer& out, const ResourceBlock& block) {
-            out.Value(compact.conditions[blockIndex++]);
-            out.Values(std::span<const std::uint32_t>(block.successors));
-            out.Values(std::span<const std::uint32_t>(block.sources));
-            out.Values(std::span<const std::uint32_t>(block.images));
-            out.Values(std::span<const std::uint32_t>(block.flatSlots));
-        });
-        writer.Values(std::span<const std::uint32_t>(plan.materializationSources));
-        std::size_t slotIndex = 0;
-        writer.List(plan.srtReads, [&](Writer& out, const SrtRead& read) {
-            out.Value(compact.srtReads[slotIndex++]);
-            out.Value(read.flatOffset);
-        });
-        writer.Values(std::span<const std::uint32_t>(plan.guardedSrtSlots));
-        writer.Value(plan.srtGuardOffset);
-        writer.Values(std::span<const std::uint8_t>(plan.cleanFlatSlots));
-        writer.Values(std::span<const std::uint8_t>(plan.pureFlatSlots));
-        writer.Value(plan.denseValueIds);
-        writer.Value(plan.requiresSpecializationMemory);
-        writer.Value(plan.srtPlanComplete);
-        writer.Value(plan.resourceTrackingComplete);
-        encodeShaderInfo(writer, plan.info);
-        const auto& fill = plan.uniformFill.fill;
-        writer.Value(fill.kind);
-        writer.Value(fill.resource);
-        for (const auto stride : fill.groupStride) writer.Value(stride);
-        writer.Value(fill.words);
-        writer.Value(fill.value);
-        for (const auto index : compact.uniformFillValues) writer.Value(index);
-        return true;
-    }
-    if (std::ranges::any_of(plan.blockStorage, [](const auto& block) { return block == nullptr; })) return false;
-    std::unordered_map<const IrValue*, std::uint32_t> values;
-    std::unordered_map<const IrBlock*, std::uint32_t> blocks;
-    values.reserve(plan.valueStorage.Size());
-    blocks.reserve(plan.blockStorage.size());
-    for (std::size_t index = 0; index < plan.valueStorage.Size(); ++index) values.emplace(&plan.valueStorage[index], static_cast<std::uint32_t>(index));
-    for (std::size_t index = 0; index < plan.blockStorage.size(); ++index) blocks.emplace(plan.blockStorage[index].get(), static_cast<std::uint32_t>(index));
-    bool owned = values.size() == plan.valueStorage.Size() && blocks.size() == plan.blockStorage.size();
-    std::uint32_t current = 0;
-    const auto valueIndex = [&](const IrValue* value) {
-        if (value == nullptr) return NoPlanIndex;
-        const auto found = values.find(value);
-        if (found == values.end()) {
-            owned = false;
-            return NoPlanIndex;
+    } else {
+        writer.List(plan.blockStorage, [](Writer& out, const std::unique_ptr<IrBlock>& block) { out.Value(block->Id()); });
+        writer.Value<std::uint64_t>(plan.valueStorage.Size());
+        std::uint32_t current = 0;
+        for (const auto& stored : plan.valueStorage) {
+            const auto* value = &stored;
+            const auto bank = static_cast<std::uint32_t>(value->Register().bank);
+            if (bank > 0xfu) owned = false;
+            writer.Compact(static_cast<std::uint32_t>(value->Opcode()));
+            writer.Compact(static_cast<std::uint32_t>(value->Type()));
+            writer.Compact(value->Id());
+            writer.Compact(value->Flags<std::uint64_t>());
+            writer.Compact((static_cast<std::uint64_t>(value->Register().index) << 4u) | (bank & 0xfu));
+            writer.Compact((static_cast<std::uint64_t>(value->ArgumentCount()) << 1u) | (value->HasImmediate() ? 1u : 0u));
+            if (value->HasImmediate()) writer.Compact(value->ImmediateU64());
+            for (const auto* argument : value->Arguments()) {
+                const auto index = valueIndex(argument);
+                const auto delta = static_cast<std::int64_t>(index) - static_cast<std::int64_t>(current);
+                writer.Compact(argument == nullptr ? 0u : ((static_cast<std::uint64_t>(delta) << 1u) ^ static_cast<std::uint64_t>(delta >> 63)) + 1u);
+            }
+            if (value->IsPhi() && value->PhiBlockCount() != value->ArgumentCount()) owned = false;
+            for (std::size_t operand = 0; value->IsPhi() && operand < value->ArgumentCount(); ++operand) {
+                const auto found = operand < value->PhiBlockCount() ? blocks.find(value->PhiBlock(operand)) : blocks.end();
+                if (found == blocks.end()) owned = false;
+                writer.Compact(found != blocks.end() ? found->second : 0u);
+            }
+            ++current;
         }
-        return found->second;
-    };
-    writer.Value(plan.stage);
-    writer.Value(plan.shaderHash);
-    writer.Value(plan.userDataBase);
-    writer.Value(plan.userDataCount);
-    writer.Value(plan.srgbDecodeFormats);
-    writer.Value(plan.maxImageArrayLayers);
-    writer.List(plan.blockStorage, [](Writer& out, const std::unique_ptr<IrBlock>& block) { out.Value(block->Id()); });
-    writer.Value<std::uint64_t>(plan.valueStorage.Size());
-    for (const auto& stored : plan.valueStorage) {
-        const auto* value = &stored;
-        const auto bank = static_cast<std::uint32_t>(value->Register().bank);
-        if (bank > 0xfu) owned = false;
-        writer.Compact(static_cast<std::uint32_t>(value->Opcode()));
-        writer.Compact(static_cast<std::uint32_t>(value->Type()));
-        writer.Compact(value->Id());
-        writer.Compact(value->Flags<std::uint64_t>());
-        writer.Compact((static_cast<std::uint64_t>(value->Register().index) << 4u) | (bank & 0xfu));
-        writer.Compact((static_cast<std::uint64_t>(value->ArgumentCount()) << 1u) | (value->HasImmediate() ? 1u : 0u));
-        if (value->HasImmediate()) writer.Compact(value->ImmediateU64());
-        for (const auto* argument : value->Arguments()) {
-            const auto index = valueIndex(argument);
-            const auto delta = static_cast<std::int64_t>(index) - static_cast<std::int64_t>(current);
-            writer.Compact(argument == nullptr ? 0u : ((static_cast<std::uint64_t>(delta) << 1u) ^ static_cast<std::uint64_t>(delta >> 63)) + 1u);
-        }
-        if (value->IsPhi() && value->PhiBlockCount() != value->ArgumentCount()) owned = false;
-        for (std::size_t operand = 0; value->IsPhi() && operand < value->ArgumentCount(); ++operand) {
-            const auto found = operand < value->PhiBlockCount() ? blocks.find(value->PhiBlock(operand)) : blocks.end();
-            if (found == blocks.end()) owned = false;
-            writer.Compact(found != blocks.end() ? found->second : 0u);
-        }
-        ++current;
     }
     writer.List(plan.memoryInfo, encodeMemoryInfo);
+    std::size_t sourceIndex = 0;
     writer.List(plan.descriptorSources, [&](Writer& out, const DescriptorSource& source) {
-        for (const auto* dword : source.dwords) out.Value(valueIndex(dword));
+        if (fromCompact) {
+            for (std::size_t dword = 0; dword < source.dwords.size(); ++dword) out.Value(compact.sourceDwords[sourceIndex * 8u + dword]);
+            ++sourceIndex;
+        } else {
+            for (const auto* dword : source.dwords) out.Value(valueIndex(dword));
+        }
         out.Value(source.dwordCount);
         const auto column = source.tableColumn.value_or(TableColumn{});
         out.Value(source.tableColumn.has_value());
@@ -1356,16 +1292,18 @@ bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
         out.Value(column.pointerKeyed);
         out.Values(std::span<const std::uint32_t>(source.requiredBlocks));
     });
+    std::size_t blockIndex = 0;
     writer.List(plan.controlFlow, [&](Writer& out, const ResourceBlock& block) {
-        out.Value(valueIndex(block.condition));
+        out.Value(fromCompact ? compact.conditions[blockIndex++] : valueIndex(block.condition));
         out.Values(std::span<const std::uint32_t>(block.successors));
         out.Values(std::span<const std::uint32_t>(block.sources));
         out.Values(std::span<const std::uint32_t>(block.images));
         out.Values(std::span<const std::uint32_t>(block.flatSlots));
     });
     writer.Values(std::span<const std::uint32_t>(plan.materializationSources));
+    std::size_t slotIndex = 0;
     writer.List(plan.srtReads, [&](Writer& out, const SrtRead& read) {
-        out.Value(valueIndex(read.value));
+        out.Value(fromCompact ? compact.srtReads[slotIndex++] : valueIndex(read.value));
         out.Value(read.flatOffset);
     });
     writer.Values(std::span<const std::uint32_t>(plan.guardedSrtSlots));
@@ -1383,7 +1321,11 @@ bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
     for (const auto stride : fill.groupStride) writer.Value(stride);
     writer.Value(fill.words);
     writer.Value(fill.value);
-    for (const auto* value : plan.uniformFill.values) writer.Value(valueIndex(value));
+    if (fromCompact) {
+        for (const auto index : compact.uniformFillValues) writer.Value(index);
+    } else {
+        for (const auto* value : plan.uniformFill.values) writer.Value(valueIndex(value));
+    }
     return owned;
 }
 
