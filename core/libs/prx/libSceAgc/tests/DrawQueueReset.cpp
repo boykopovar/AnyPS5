@@ -117,6 +117,14 @@ void Initialized(std::uint32_t version) {
 }
 
 void Capacity() {
+    Storage upward;
+    upward.buffer.cursor_down = nullptr;
+    upward.buffer.top = upward.words.data() + EmptyReset.size() + 7;
+    upward.buffer.reserved_dw = 7;
+    Check(sceAgcDcbResetQueue(&upward.buffer, 0x3ff, 0) == upward.words.data(), "upward-only draw reset failed");
+    Check(upward.Count() == EmptyReset.size() && std::equal(EmptyReset.begin(), EmptyReset.end(), upward.words.begin()),
+          "upward-only draw reset changed the packet words");
+    Check(upward.words[upward.Count()] == 0xa5a5a5a5u, "upward-only draw reset used reserved words");
     for (std::size_t capacity = 0; capacity <= EmptyReset.size() + 7; ++capacity) {
         Storage storage;
         storage.buffer.cursor_down = storage.words.data() + capacity;

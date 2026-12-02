@@ -14,28 +14,13 @@
 #include "prx/libSceAgc/Command/include/RegisterDefaults.hpp"
 #include <cstring>
 #include <initializer_list>
-#include <limits>
 
 namespace {
 
-bool ReserveDrawReset(CommandBuffer* buffer, std::uint32_t words, bool checkCallback = true) {
-    const auto available = [&] {
-        const auto up = reinterpret_cast<std::uintptr_t>(buffer->cursor_up);
-        const auto down = reinterpret_cast<std::uintptr_t>(buffer->cursor_down);
-        Agc::Command::Require(((up | down) & 3u) == 0 && up <= down, __func__, "invalid command buffer cursors");
-        const auto count = (down - up) / sizeof(std::uint32_t);
-        return count >= buffer->reserved_dw ? count - buffer->reserved_dw : 0;
-    };
-    if (available() >= words) return true;
-    if (buffer->callback == nullptr || words > std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw) return false;
-    const auto grown = buffer->callback(buffer, words + buffer->reserved_dw, buffer->user_data);
-    return (!checkCallback || grown) && available() >= words;
-}
-
 bool DrawResetPacket(CommandBuffer* buffer, std::initializer_list<std::uint32_t> words) {
-    if (!ReserveDrawReset(buffer, static_cast<std::uint32_t>(words.size()))) return false;
-    std::memcpy(buffer->cursor_up, words.begin(), words.size() * sizeof(std::uint32_t));
-    buffer->cursor_up += words.size();
+    auto* packet = Agc::Command::TryAllocate(buffer, static_cast<std::uint32_t>(words.size()), __func__);
+    if (packet == nullptr) return false;
+    std::memcpy(packet, words.begin(), words.size() * sizeof(std::uint32_t));
     return true;
 }
 
@@ -79,12 +64,12 @@ std::uint32_t* APS5_VABI sceAgcDcbResetQueue(CommandBuffer* buf, std::uint32_t f
     if ((flags & 0x400u) != 0 || ((flags & 0x8000u) == 0 && instance >= 2)) NotImplemented_nid_no_patch(__func__);
     const auto state = Agc::Command::GetQueueResetState(instance, (flags & 0x8000u) != 0);
     const auto marker = 0xce000000u | (!state.external ? 0x200000u : 0u) | flags;
-    if (!ReserveDrawReset(buf, 1)) return nullptr;
-    auto* result = buf->cursor_up;
-    *buf->cursor_up++ = 0xffff1000u;
-    if (!ReserveDrawReset(buf, sceAgcDriverUserDataGetPacketSize(4), false)) return nullptr;
-    const auto version = state.version;
-    buf->cursor_up += sceAgcDriverUserDataWritePacket(buf->cursor_up, 0, marker, &version, sizeof(version));
+    auto* result = Agc::Command::TryAllocate(buf, 1, __func__);
+    if (result == nullptr) return nullptr;
+    *result = 0xffff1000u;
+    auto* prefix = Agc::Command::TryAllocate(buf, sceAgcDriverUserDataGetPacketSize(4), __func__, false);
+    if (prefix == nullptr) return nullptr;
+    sceAgcDriverUserDataWritePacket(prefix, 0, marker, &state.version, sizeof(state.version));
     if ((flags & 0x80u) != 0 && !DrawResetPacket(buf, {0xc0004600u, 0x407u})) return nullptr;
     if ((flags & 0x100u) != 0 && !DrawResetPacket(buf, {0xc0004600u, 0x410u})) return nullptr;
     if ((flags & 1u) != 0 && !DrawResetRegisters(buf, 0xc0039f00u, state.context)) return nullptr;
@@ -108,8 +93,9 @@ std::uint32_t* APS5_VABI sceAgcDcbResetQueue(CommandBuffer* buf, std::uint32_t f
         if (!DrawResetPacket(buf, {0xc0004600u, 0x2cu})) return nullptr;
     }
     if ((flags & 0x200u) != 0 && !DrawResetPacket(buf, {0xc0024600u, 0x138u, 0x07fffc00u, 0u})) return nullptr;
-    if (!ReserveDrawReset(buf, sceAgcDriverUserDataGetPacketSize(0), false)) return nullptr;
-    buf->cursor_up += sceAgcDriverUserDataWritePacket(buf->cursor_up, 0, (marker & 0xcf600000u) | 0x800000u, nullptr, 0);
+    auto* suffix = Agc::Command::TryAllocate(buf, sceAgcDriverUserDataGetPacketSize(0), __func__, false);
+    if (suffix == nullptr) return nullptr;
+    sceAgcDriverUserDataWritePacket(suffix, 0, (marker & 0xcf600000u) | 0x800000u, nullptr, 0);
     return result;
 }
 

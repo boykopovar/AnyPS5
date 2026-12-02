@@ -14,6 +14,7 @@ std::uint32_t Header(std::uint32_t opcode, std::uint32_t count, std::uint32_t fl
 std::uint32_t AvailableWords(const CommandBuffer& buffer, const char* function);
 void Reserve(CommandBuffer* buffer, std::uint32_t count, const char* function);
 std::uint32_t* Allocate(CommandBuffer* buffer, std::uint32_t count, const char* function);
+std::uint32_t* TryAllocate(CommandBuffer* buffer, std::uint32_t count, const char* function, bool checkCallback = true);
 std::uint32_t* Emit(CommandBuffer* buffer, std::uint32_t opcode, std::initializer_list<std::uint32_t> payload, const char* function);
 void ValidatePacket(const std::uint32_t* packet, std::uint32_t opcode, std::uint32_t count, const char* function);
 std::uint32_t* WriteNop(CommandBuffer* buffer, std::uint32_t count, const char* function);
