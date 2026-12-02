@@ -491,6 +491,11 @@ void Run() {
     Require(usearch_next_nid_postfix(opened, &status) == Done);
     Require(status <= 0);
     usearch_reset_nid_postfix(opened);
+    usearch_setOffset_nid_postfix(opened, 3, &status);
+    Require(status <= 0);
+    Require(usearch_next_nid_postfix(opened, &status) == Done);
+    Require(status <= 0);
+    usearch_reset_nid_postfix(opened);
     Require(usearch_next_nid_postfix(opened, &status) == 2);
     auto* collator = usearch_getCollator_nid_postfix(opened);
     Require(collator != nullptr);
