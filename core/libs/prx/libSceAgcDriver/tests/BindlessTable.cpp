@@ -87,11 +87,29 @@ public:
             std::vector<VkPhysicalDevice> devices(count);
             Check(enumerate(instance, &count, devices.data()), "vkEnumeratePhysicalDevices");
             const auto physicalProperties = function<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties");
+            const auto usable = [&](VkPhysicalDevice physical) {
+                std::uint32_t extensionCount = 0;
+                const auto listExtensions = function<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
+                if (listExtensions(physical, nullptr, &extensionCount, nullptr) != VK_SUCCESS) return false;
+                std::vector<VkExtensionProperties> offered(extensionCount);
+                if (listExtensions(physical, nullptr, &extensionCount, offered.data()) != VK_SUCCESS) return false;
+                const auto offers = [&](const char* name) { return std::any_of(offered.begin(), offered.end(), [&](const VkExtensionProperties& item) { return std::strcmp(item.extensionName, name) == 0; }); };
+                if (!offers(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) || !offers(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) return false;
+                VkPhysicalDeviceRobustness2FeaturesEXT candidateRobustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+                VkPhysicalDeviceVulkan12Features candidate12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &candidateRobustness};
+                VkPhysicalDeviceFeatures2 candidateFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &candidate12};
+                function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(physical, &candidateFeatures);
+                VkPhysicalDeviceProperties candidateProperties{};
+                function<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")(physical, &candidateProperties);
+                const AgcDriver::Graphics::BindlessFeatureSupport candidateSupport{candidate12.bufferDeviceAddress == VK_TRUE, candidateRobustness.nullDescriptor == VK_TRUE, candidate12.runtimeDescriptorArray == VK_TRUE, candidate12.descriptorBindingPartiallyBound == VK_TRUE, candidate12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE, candidate12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE, candidate12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE, candidate12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE, candidate12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE, candidateProperties.limits.maxBoundDescriptorSets};
+                return !AgcDriver::Graphics::BindlessUnsupported(candidateSupport) && candidateFeatures.features.shaderInt64 == VK_TRUE;
+            };
             int selectedRank = -1;
             for (const auto physical : devices) {
                 VkPhysicalDeviceProperties candidate{};
                 physicalProperties(physical, &candidate);
                 if (candidate.apiVersion < VK_API_VERSION_1_2) continue;
+                if (!usable(physical)) continue;
                 const int rank = candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 1 : 0;
                 if (rank <= selectedRank) continue;
                 context.physical = physical;
