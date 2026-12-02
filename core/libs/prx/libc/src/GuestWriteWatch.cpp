@@ -2241,6 +2241,7 @@ public:
                 _pages.fetch_add(pages, std::memory_order_acq_rel);
                 if (VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, PAGE_READONLY, &previous)) {
                     _armed.emplace(cursor, Run{stop, false});
+                    _changes.fetch_add(1, std::memory_order_acq_rel);
                     armed += pages;
                     _rearms.fetch_add(1, std::memory_order_relaxed);
                 } else {
@@ -2360,6 +2361,7 @@ private:
                 _pages.fetch_add((to - from) / PageBytes, std::memory_order_relaxed);
                 continue;
             }
+            _changes.fetch_add(1, std::memory_order_acq_rel);
             opened.emplace_back(from, to);
         }
         return opened;
@@ -2383,6 +2385,7 @@ private:
             DWORD previous = 0;
             if (!VirtualProtect(reinterpret_cast<void*>(first), last - first, PAGE_READWRITE, &previous)) return false;
             run->second.open = true;
+            _changes.fetch_add(1, std::memory_order_acq_rel);
             _pages.fetch_sub((last - first) / PageBytes, std::memory_order_relaxed);
         }
         if (const auto sink = _sink.load(std::memory_order_acquire); sink != nullptr) sink(first, last, GuestWriteTrapTitle);
@@ -2391,11 +2394,14 @@ private:
         return true;
     }
 
-    static bool writable(std::uintptr_t page) {
+    bool writable(std::uintptr_t page) {
         thread_local std::uintptr_t retryPage = 0;
+        thread_local std::uint64_t retryChanges = 0;
         thread_local unsigned retries = 0;
-        if (retryPage != page) {
+        const auto changes = _changes.load(std::memory_order_acquire);
+        if (retryPage != page || retryChanges != changes) {
             retryPage = page;
+            retryChanges = changes;
             retries = 0;
         }
         if (++retries > WritableRetries) return false;
@@ -2417,6 +2423,7 @@ private:
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostWrites;
     std::atomic<void (*)(std::uintptr_t, std::uintptr_t, unsigned)> _sink{nullptr};
     std::atomic<std::uint64_t> _pages{0};
+    std::atomic<std::uint64_t> _changes{0};
     std::atomic<std::uint64_t> _fired{0};
     std::atomic<std::uint64_t> _nanoseconds{0};
     std::atomic<std::uint64_t> _hostOpened{0};

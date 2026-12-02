@@ -233,6 +233,10 @@ void CheckArmRace() {
     RunStoreRace("arm race", 1u, 20000);
 }
 
+void CheckOpenRace() {
+    RunStoreRace("open race", 2u, 2000);
+}
+
 double Microseconds(std::chrono::steady_clock::duration duration) {
     return std::chrono::duration<double, std::micro>(duration).count();
 }
@@ -338,6 +342,7 @@ int main(int argc, char** argv) {
         else if (mode == "threads") CheckThreads();
         else if (mode == "protection") CheckProtection();
         else if (mode == "armrace") CheckArmRace();
+        else if (mode == "openrace") CheckOpenRace();
         else if (mode == "cost") Cost();
         else throw std::invalid_argument("unknown mode");
         std::printf("windows write trap %s passed\n", argv[1]);
