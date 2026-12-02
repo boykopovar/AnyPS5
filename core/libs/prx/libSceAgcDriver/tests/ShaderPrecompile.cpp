@@ -280,6 +280,59 @@ int main(int argc, char** argv) {
         const auto mismatchedOutcome = AgcShaderPrecompile::PrecompileJournaledRequest(mismatchedLayoutRequest, *device);
         Require(mismatchedOutcome.error.empty() && mismatchedOutcome.skipped && mismatchedOutcome.incompatibleLayout && mismatchedOutcome.variantsPrepared == 0u, "cross-device fragment push layout mismatch was not skipped");
 
+        {
+            constexpr std::uint64_t UnsuppressedAddr = 0x44440000ull;
+            constexpr std::uint64_t SuppressedAddr = 0x55550000ull;
+            struct SuppressionGuard {
+                std::uint64_t address = 0u;
+                bool active = false;
+                explicit SuppressionGuard(std::uint64_t target) : address(target), active(ShaderRecompiler::SuppressNanSpeculation(target)) {}
+                ~SuppressionGuard() {
+                    if (active) ShaderRecompiler::RestoreNanSpeculation(address);
+                }
+            };
+            SuppressionGuard suppressionGuard(SuppressedAddr);
+            Require(!ShaderRecompiler::NanSpeculationSuppressed(UnsuppressedAddr), "unsuppressed precompile address was unexpectedly suppressed");
+            Require(ShaderRecompiler::NanSpeculationSuppressed(SuppressedAddr), "suppressed precompile address was not suppressed");
+
+            const std::array<std::uint32_t, 2> addrCode{0xbf800000u, 0xbf810000u};
+            const auto addrJournalPath = cacheRoot.path / "addr_variants.journal";
+            {
+                AgcDriver::Graphics::ShaderRequestJournalWriter addrWriter(addrJournalPath, 16ull << 20u);
+                ShaderRecompiler::RecompileRequest unsuppressedReq{};
+                unsuppressedReq.shader = {ShaderRecompiler::ShaderStage::Compute, UnsuppressedAddr, addrCode, 0u, {}};
+                unsuppressedReq.context.waveSize = 64u;
+                unsuppressedReq.context.compute = ShaderRecompiler::ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {}, false, 1u, {}};
+                unsuppressedReq.layout = {0u, 0u, 0u, 128u};
+
+                ShaderRecompiler::RecompileRequest suppressedReq = unsuppressedReq;
+                suppressedReq.shader.codeAddress = SuppressedAddr;
+
+                Require(addrWriter.Record(unsuppressedReq), "failed recording unsuppressed address variant");
+                Require(addrWriter.Record(suppressedReq), "suppressed address variant was unexpectedly deduplicated");
+            }
+
+            std::vector<AgcDriver::Graphics::JournaledShaderRequest> addrRequests;
+            AgcDriver::Graphics::ShaderRequestJournalLoadStats addrStats{};
+            Require(AgcDriver::Graphics::LoadShaderRequestJournal(addrJournalPath, addrRequests, &addrStats), "failed loading address variant journal");
+            Require(addrRequests.size() == 2u && addrStats.codeRecords == 1u && addrStats.droppedRecords == 0u, "address variant journal did not preserve both entries");
+            Require(addrRequests[0].codeAddress == UnsuppressedAddr && addrRequests[1].codeAddress == SuppressedAddr, "address variant journal addresses mismatch");
+
+            const auto beforeAddrPrecompile = ShaderRecompiler::ShaderDiskCache::Totals();
+            const auto unsuppressedOutcome = AgcShaderPrecompile::PrecompileJournaledRequest(addrRequests[0], *device);
+            Require(unsuppressedOutcome.error.empty() && !unsuppressedOutcome.skipped && unsuppressedOutcome.variantsPrepared == 1u, ("unsuppressed address variant precompile failed: " + unsuppressedOutcome.error).c_str());
+            const auto suppressedOutcome = AgcShaderPrecompile::PrecompileJournaledRequest(addrRequests[1], *device);
+            Require(suppressedOutcome.error.empty() && !suppressedOutcome.skipped && suppressedOutcome.variantsPrepared == 1u, ("suppressed address variant precompile failed: " + suppressedOutcome.error).c_str());
+            ShaderRecompiler::ShaderDiskCache::Flush();
+            const auto afterAddrPrecompile = ShaderRecompiler::ShaderDiskCache::Totals();
+            Require(afterAddrPrecompile.writes >= beforeAddrPrecompile.writes + 2u, "address-sensitive suppression variants did not produce distinct disk cache entries");
+
+            const auto suppressedReplay = AgcShaderPrecompile::PrecompileJournaledRequest(addrRequests[1], *device);
+            Require(suppressedReplay.error.empty() && !suppressedReplay.skipped && suppressedReplay.variantsPrepared == 1u, "suppressed address variant cache hit replay failed");
+            const auto afterSuppressedReplay = ShaderRecompiler::ShaderDiskCache::Totals();
+            Require(afterSuppressedReplay.writes == afterAddrPrecompile.writes, "suppressed address variant replay unexpectedly rewrote disk cache");
+        }
+
         device.reset();
         ShaderRecompiler::ShaderDiskCache::Shutdown();
         AgcDriver::StopProfileOutput_nid_no_patch();
