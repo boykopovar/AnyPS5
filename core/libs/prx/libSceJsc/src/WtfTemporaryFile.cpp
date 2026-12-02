@@ -82,6 +82,7 @@
 #include "prx/libSceJsc/src/WtfStringAbi.hpp"
 #include "prx/libScePosixForWebKit/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
@@ -220,7 +221,7 @@ Jsc::WtfAbi::String* APS5_VABI _ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6
     Require(Writable(result, sizeof(*result)), savedErrno, "WTF::FileSystemImpl::openTemporaryFile: unwritable return storage");
     Require(Writable(handle, sizeof(*handle)), savedErrno, "WTF::FileSystemImpl::openTemporaryFile: unwritable handle");
     const std::string prefixUtf8 = StringUtf8(prefix, savedErrno);
-    const char* tmpDir = __wrap_getenv("TMPDIR");
+    const char* tmpDir = getenv_nid_postfix("TMPDIR");
     if (!tmpDir) tmpDir = "/tmp";
     std::array<char, GuestPathMax> buffer{};
     StringImpl* path = nullptr;
