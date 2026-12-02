@@ -883,7 +883,8 @@ void RequireStoreOverwrite(AgcDriver::VulkanDevice& device, const Context& conte
     ClearDepthSurfaces(context.device);
 }
 
-void RequireLayeredStencilPreservation(AgcDriver::VulkanDevice& device, const Context& context, const Shaders& shaders, const char* name) {
+void RequireLayeredStencilPreservation(AgcDriver::VulkanDevice& device, Context context, const Shaders& shaders, const char* name) {
+    if (device.DriverId() != VK_DRIVER_ID_MESA_LLVMPIPE) context.depthUploadImage = true;
     GuestBlock block;
     const auto depth0 = Address(block.Plane(0));
     const auto stencil0 = Address(block.Plane(2));
@@ -911,8 +912,11 @@ void RequireLayeredStencilPreservation(AgcDriver::VulkanDevice& device, const Co
     WriteTextureValues(context, layered, Width, Height, layer0, 0);
     WriteTextureValues(context, layered, Width, Height, layer1, 1);
     device.WaitIdle();
+    const auto uploads = AgcDriver::Graphics::DepthUploadCount();
     Require(DepthSurfaceStoreBack(context, *layered), std::string(name) + ": the layered depth store-back was not taken");
     device.WaitIdle();
+    const auto expectedUploads = AgcDriver::Graphics::DepthUploadImage(context) ? 2u : 0u;
+    Require(AgcDriver::Graphics::DepthUploadCount() == uploads + expectedUploads, std::string(name) + ": the layered store-back did not use each slice's upload image when enabled");
     auto afterStorage = DepthSurfaceStorage(context, words, resource, 0);
     Require(afterStorage != nullptr, std::string(name) + ": the layered depth re-export was not served");
     device.WaitIdle();
