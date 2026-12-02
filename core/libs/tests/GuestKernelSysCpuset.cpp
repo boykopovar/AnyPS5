@@ -107,8 +107,8 @@ void VacatedSetAffinity(int current) {
     Require(!SetAffinity(LevelRoot, WhichCpuset, 1, available) && Error() == Eperm);
     Require(Throws([] { Affinity(LevelCpuset, WhichCpuset, 1); }));
     Require(Throws([] { Affinity(LevelWhich, WhichCpuset, 1); }));
-    Require(Throws([&] { SetAffinity(LevelCpuset, WhichCpuset, 1, available); }));
-    Require(Throws([&] { SetAffinity(LevelWhich, WhichCpuset, 1, available); }));
+    Require(!SetAffinity(LevelCpuset, WhichCpuset, 1, available) && Error() == Eperm);
+    Require(!SetAffinity(LevelWhich, WhichCpuset, 1, available) && Error() == Eperm);
 }
 
 } // namespace

@@ -152,7 +152,7 @@ int APS5_VABI cpuset_setaffinity_nid_postfix(int level, int which, std::int64_t 
             return fail(GuestEinval);
         }
         if (level == LevelRoot || cpuset == GuestCpusetTarget::Root) return fail(GuestEperm);
-        if (cpuset == GuestCpusetTarget::Other) NotImplemented_nid_no_patch("cpuset_setaffinity of a set the process is not in");
+        if (cpuset == GuestCpusetTarget::Other) return fail(GuestEperm);
         break;
     case LevelWhich:
         switch (which) {
@@ -166,7 +166,7 @@ int APS5_VABI cpuset_setaffinity_nid_postfix(int level, int which, std::int64_t 
             cpuset = FindGuestCpuset(id);
             if (cpuset == GuestCpusetTarget::Missing) return fail(GuestEsrch);
             if (cpuset == GuestCpusetTarget::Root) return fail(GuestEperm);
-            if (cpuset == GuestCpusetTarget::Other) NotImplemented_nid_no_patch("cpuset_setaffinity of a set the process is not in");
+            if (cpuset == GuestCpusetTarget::Other) return fail(GuestEperm);
             break;
         case WhichJail:
             return fail(GuestEsrch);
