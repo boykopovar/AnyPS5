@@ -12,6 +12,7 @@ namespace Abi = ShaderRecompiler::BindlessImageAbi;
 
 constexpr std::array<const char*, 3> ArrayNames{"sampler", "sampled image", "storage image"};
 constexpr std::uint32_t ReservedStageResources = 1u << 12u;
+constexpr std::uint32_t ReservedPoolDescriptors = 1u << 16u;
 
 static_assert(static_cast<std::uint32_t>(DescriptorHeap::Array::Samplers) == Abi::SamplerBinding);
 static_assert(static_cast<std::uint32_t>(DescriptorHeap::Array::SampledImages) == Abi::SampledImageBinding);
@@ -21,10 +22,19 @@ static_assert(static_cast<std::uint32_t>(DescriptorHeap::Array::StorageImages) =
 
 DescriptorHeap::Capacities DescriptorHeap::DeviceCapacities(const Context& context) {
     const auto& limits = context.descriptorIndexingLimits;
-    const auto samplers = std::min({limits.maxDescriptorSetUpdateAfterBindSamplers, limits.maxPerStageDescriptorUpdateAfterBindSamplers, context.limits.maxSamplerAllocationCount});
-    const auto storage = std::min({limits.maxDescriptorSetUpdateAfterBindStorageImages, limits.maxPerStageDescriptorUpdateAfterBindStorageImages, Abi::StorageImageSlots});
+    auto samplers = std::min({limits.maxDescriptorSetUpdateAfterBindSamplers, limits.maxPerStageDescriptorUpdateAfterBindSamplers, context.limits.maxSamplerAllocationCount});
+    auto storage = std::min({limits.maxDescriptorSetUpdateAfterBindStorageImages, limits.maxPerStageDescriptorUpdateAfterBindStorageImages, Abi::StorageImageSlots});
     const auto resources = limits.maxPerStageUpdateAfterBindResources > storage + ReservedStageResources ? limits.maxPerStageUpdateAfterBindResources - storage - ReservedStageResources : 0u;
-    const auto sampled = std::min({limits.maxDescriptorSetUpdateAfterBindSampledImages, limits.maxPerStageDescriptorUpdateAfterBindSampledImages, Abi::SampledImageSlots, resources});
+    auto sampled = std::min({limits.maxDescriptorSetUpdateAfterBindSampledImages, limits.maxPerStageDescriptorUpdateAfterBindSampledImages, Abi::SampledImageSlots, resources});
+    const std::uint64_t pooled = limits.maxUpdateAfterBindDescriptorsInAllPools > ReservedPoolDescriptors ? limits.maxUpdateAfterBindDescriptorsInAllPools - ReservedPoolDescriptors : 0u;
+    const std::uint64_t perView = pooled / MaxViews;
+    const std::uint64_t wanted = std::uint64_t{samplers} + storage + sampled + 1u;
+    if (wanted > perView) {
+        const auto share = [&](std::uint32_t count) { return static_cast<std::uint32_t>(std::uint64_t{count} * perView / wanted); };
+        samplers = share(samplers);
+        storage = share(storage);
+        sampled = share(sampled);
+    }
     return {samplers, sampled, storage};
 }
 
