@@ -1,4 +1,6 @@
 #include "prx/libSceFont/include/Api.hpp"
+#include "prx/libSceFont/include/FontDriver.hpp"
+#include "prx/libSceFontFt/include/Api.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +25,14 @@ bool Throws(Call call) {
         return true;
     }
     return false;
+}
+
+static void* APS5_VABI Allocate(void*, std::uint32_t size) {
+    return std::malloc(size);
+}
+
+static void APS5_VABI Release(void*, void* pointer) {
+    std::free(pointer);
 }
 
 struct AliasRequest {
@@ -65,6 +75,41 @@ int main() {
     Require(sceFontControl(0x460100, nullptr, 0) == SCE_FONT_OK);
     Require(sceFontControl(0x460001, nullptr, 0) == SCE_FONT_OK);
     Require(sceFontControl(0x460001, nullptr, reinterpret_cast<std::uintptr_t>("xyz")) == SCE_FONT_OK);
+
+    const FontMemoryInterface iface{Allocate, Release, nullptr, nullptr, nullptr, nullptr};
+    FontMemory memory{};
+    Require(sceFontMemoryInit(&memory, nullptr, 0, &iface, nullptr, nullptr, nullptr) == SCE_FONT_OK);
+    FontLibrary library = nullptr;
+    Require(sceFontCreateLibrary(&memory, sceFontSelectLibraryFt(0), &library) == SCE_FONT_OK);
+    auto* native = static_cast<Font::FontLibNative*>(library);
+
+    Font::FontLibNative bad{};
+    Require(sceFontControl(0x460000, &bad, 0x1234) == SCE_FONT_ERROR_INVALID_LIBRARY);
+
+    Require(sceFontControl(0x460000, library, 0x1111) == SCE_FONT_OK);
+    std::uint64_t slot = 0;
+    std::memcpy(&slot, native->reserved_0x90, sizeof(slot));
+    Require(slot == 0x1111);
+    std::memcpy(&slot, native->reserved_0x90 + 8, sizeof(slot));
+    Require(slot == 0x1111);
+
+    Require(sceFontControl(0x460100, library, 0x2222) == SCE_FONT_OK);
+    std::memcpy(&slot, native->reserved_0x90, sizeof(slot));
+    Require(slot == 0x1111);
+    std::memcpy(&slot, native->reserved_0x90 + 8, sizeof(slot));
+    Require(slot == 0x2222);
+
+    Require((static_cast<std::uint8_t*>(library)[0xb] & 0x80) == 0);
+    Require(sceFontControl(0x460001, library, reinterpret_cast<std::uintptr_t>("xyz")) == SCE_FONT_OK);
+    Require((static_cast<std::uint8_t*>(library)[0xb] & 0x80) == 0);
+    Require(sceFontControl(0x460001, library, reinterpret_cast<std::uintptr_t>("all")) == SCE_FONT_OK);
+    Require((static_cast<std::uint8_t*>(library)[0xb] & 0x80) != 0);
+
+    char exact[31] = {};
+    AliasRequest exactFit{reinterpret_cast<std::uintptr_t>(exact), reinterpret_cast<std::uintptr_t>(exact + sizeof(exact)), 0x18070043u, 0};
+    Require(sceFontControl(0x46fa00, nullptr, reinterpret_cast<std::uintptr_t>(&exactFit)) == SCE_FONT_OK);
+    Require(exactFit.written == sizeof(exact));
+    Require(std::strcmp(exact, "/:dev_font:/SST-EU-ROMAN-L.OTF") == 0);
     std::puts("GuestFontControl passed");
     return 0;
 }
