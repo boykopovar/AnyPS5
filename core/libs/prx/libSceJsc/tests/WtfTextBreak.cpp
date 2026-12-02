@@ -51,13 +51,11 @@ GuestText Initializer() {
     return text;
 }
 
-UTextWithBuffer PreparedBuffer() {
-    UTextWithBuffer text{};
+void PrepareBuffer(UTextWithBuffer& text) {
     text.text = Initializer();
     for (auto& unit : text.buffer) unit = 0xaaaa;
     text.text.extraSize = sizeof(text.buffer);
     text.text.pExtra = text.buffer;
-    return text;
 }
 
 GuestText* Open8(UTextWithBuffer* text, const std::string& string, std::int32_t& status) {
@@ -116,7 +114,8 @@ void TestOpenWithInlineBuffer() {
     const std::string string = "The quick brown fox jumps \xe9t\xe9 over the lazy dog \xff!";
     const std::u16string wide = Widen(string);
     const auto length = static_cast<std::int64_t>(string.size());
-    UTextWithBuffer storage = PreparedBuffer();
+    UTextWithBuffer storage{};
+    PrepareBuffer(storage);
     std::int32_t status = 0;
     GuestText* text = Open8(&storage, string, status);
     Check(text == &storage.text && status == 0, __LINE__);
@@ -201,7 +200,8 @@ void TestOpenWithInlineBuffer() {
     Check(Throws<std::invalid_argument>([&] { functions->extract(text, 0, 4, output, 64, nullptr); }), __LINE__);
 
     Check(functions->access(text, 20, 1), __LINE__);
-    UTextWithBuffer cloneStorage = PreparedBuffer();
+    UTextWithBuffer cloneStorage{};
+    PrepareBuffer(cloneStorage);
     cloneStorage.text.providerProperties = 3;
     std::int32_t cloneStatus = 0;
     text->providerProperties = 5;
@@ -252,6 +252,8 @@ void TestHeapStorage() {
     Check(clone->pFuncs->access(clone, 4, 1) && Chunk(clone) == Widen(string.substr(4)), __LINE__);
     Check(utext_close(reinterpret_cast<::UText*>(clone)) == nullptr, __LINE__);
     Check(releases.size() == 1 && releases[0] == allocations[1].first, __LINE__);
+    Check(Throws<std::invalid_argument>([&] { text->pFuncs->clone(nullptr, nullptr, 0, &cloneStatus); }), __LINE__);
+    Check(cloneStatus == 0 && allocations.size() == 2 && releases.size() == 1, __LINE__);
 
     status = 0;
     Check(Open8(&storage, string.substr(5), status) == text && status == 0 && allocations.size() == 2, __LINE__);
@@ -268,7 +270,8 @@ void TestHeapStorage() {
     Check(Open8(&storage, string, status) == nullptr && status == MemoryAllocation, __LINE__);
     Check(storage.text.flags == 0 && storage.text.pExtra == nullptr && storage.text.extraSize == 0, __LINE__);
     status = 0;
-    UTextWithBuffer source = PreparedBuffer();
+    UTextWithBuffer source{};
+    PrepareBuffer(source);
     Check(Open8(&source, string, status) != nullptr, __LINE__);
     Check(source.text.pFuncs->clone(nullptr, &source.text, 0, &status) == nullptr && status == MemoryAllocation, __LINE__);
     failAllocations = false;
@@ -280,7 +283,8 @@ void TestReopenAndErrors() {
     UTextFuncs foreign{};
     foreign.tableSize = sizeof(UTextFuncs);
     foreign.close = ForeignClose;
-    UTextWithBuffer storage = PreparedBuffer();
+    UTextWithBuffer storage{};
+    PrepareBuffer(storage);
     storage.text.flags = Open;
     storage.text.pFuncs = &foreign;
     storage.text.privA = 9;
@@ -294,7 +298,8 @@ void TestReopenAndErrors() {
     storage.text.pFuncs = nullptr;
     Check(Throws<std::invalid_argument>([&] { Open8(&storage, string, status); }), __LINE__);
 
-    UTextWithBuffer untouched = PreparedBuffer();
+    UTextWithBuffer untouched{};
+    PrepareBuffer(untouched);
     UTextWithBuffer before = untouched;
     status = IllegalArgument;
     Check(Open8(&untouched, string, status) == nullptr && status == IllegalArgument, __LINE__);
@@ -302,14 +307,16 @@ void TestReopenAndErrors() {
     status = NotTerminated;
     Check(Open8(&untouched, string, status) == &untouched.text && status == NotTerminated, __LINE__);
 
-    UTextWithBuffer bad = PreparedBuffer();
+    UTextWithBuffer bad{};
+    PrepareBuffer(bad);
     bad.text.magic = 0;
     before = bad;
     status = 0;
     Check(Open8(&bad, string, status) == nullptr && status == IllegalArgument, __LINE__);
     Check(std::memcmp(&before, &bad, sizeof(before)) == 0, __LINE__);
 
-    UTextWithBuffer other = PreparedBuffer();
+    UTextWithBuffer other{};
+    PrepareBuffer(other);
     status = 0;
     Check(_ZN3WTF23openLatin1UTextProviderEPNS_15UTextWithBufferEPKhjP10UErrorCode(&other, nullptr, 3, &status) == nullptr, __LINE__);
     Check(status == IllegalArgument && other.text.flags == 0, __LINE__);

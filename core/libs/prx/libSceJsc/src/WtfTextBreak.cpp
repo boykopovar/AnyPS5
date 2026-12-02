@@ -262,6 +262,7 @@ void ClearChunk(const UText& text, const char* caller) {
 UText* APS5_VABI Latin1Clone(UText* destination, const UText* source, std::int8_t, std::int32_t* status) {
     std::int32_t local = Load<std::int32_t>(status, __func__, "status");
     if (Failure(local)) return nullptr;
+    static_cast<void>(Load<UText>(source, __func__, "source UText"));
     UText* result = SetupText(destination, sizeof(char16_t) * UTextWithBufferInlineCapacity, local, __func__);
     if (Failure(local)) {
         Store(status, local, __func__, "status");

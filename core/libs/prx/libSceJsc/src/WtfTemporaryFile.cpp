@@ -208,6 +208,13 @@ void ReleaseStringImpl(StringImpl* string) {
     if (string) FastMalloc().deallocate(string);
 }
 
+void Discard(StringImpl* path, int created, const char* name) {
+    ReleaseStringImpl(path);
+    if (created < 0) return;
+    close_nid_postfix(created);
+    unlink_nid_postfix(name);
+}
+
 } // namespace
 
 extern "C" {
@@ -232,8 +239,7 @@ Jsc::WtfAbi::String* APS5_VABI _ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6
             try {
                 path = StringFromUtf8(buffer.data());
             } catch (...) {
-                close_nid_postfix(created);
-                unlink_nid_postfix(buffer.data());
+                Discard(nullptr, created, buffer.data());
                 errno = savedErrno;
                 throw;
             }
@@ -242,14 +248,16 @@ Jsc::WtfAbi::String* APS5_VABI _ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6
     if (created < 0) created = InvalidPlatformFileHandle;
     const int resultErrno = errno;
     const String string{path};
-    const bool copied = GuestPtr<int>(handle).CopyOut(created) && GuestPtr<String>(result).CopyOut(string);
-    if (!copied) {
-        ReleaseStringImpl(path);
-        if (created >= 0) {
-            close_nid_postfix(created);
-            unlink_nid_postfix(buffer.data());
-        }
+    bool copied = false;
+    try {
+        copied = GuestPtr<int>(handle).CopyOut(created) && GuestPtr<String>(result).CopyOut(string);
+        if (!copied && created >= 0) GuestPtr<int>(handle).CopyOut(InvalidPlatformFileHandle);
+    } catch (...) {
+        Discard(path, created, buffer.data());
+        errno = savedErrno;
+        throw;
     }
+    if (!copied) Discard(path, created, buffer.data());
     Require(copied, resultErrno, "WTF::FileSystemImpl::openTemporaryFile: unwritable result");
     return result;
 }
