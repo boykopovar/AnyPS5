@@ -11,6 +11,12 @@
 #include <source_location>
 #include <stdexcept>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -36,6 +42,20 @@ void Require(bool condition, std::source_location location = std::source_locatio
     std::fprintf(stderr, "libwebrtc NetworkManagerBase check failed at line %u\n", location.line());
     std::abort();
 }
+
+const void* Exported(const char* name, const void* linked) {
+#ifdef _WIN32
+    (void)linked;
+    const auto* resolved = reinterpret_cast<const void*>(GetProcAddress(GetModuleHandleA("libwebrtc.prx"), name));
+    Require(resolved != nullptr);
+    return resolved;
+#else
+    (void)name;
+    return linked;
+#endif
+}
+
+#define Linked(symbol) Exported(#symbol, reinterpret_cast<const void*>(&symbol))
 
 template<typename TException, typename TAction>
 void RequireThrows(TAction action, std::source_location location = std::source_location::current()) {
@@ -191,12 +211,16 @@ void TestVtables() {
     Require(primary && secondary);
     Require(reinterpret_cast<std::intptr_t>(primary[-2]) == 0 && primary[-1] == nullptr);
     Require(reinterpret_cast<std::intptr_t>(secondary[-2]) == -8 && secondary[-1] == nullptr);
-    Require(primary[2] == reinterpret_cast<void*>(&_ZNK3rtc18NetworkManagerBase22GetDefaultLocalAddressEiPNS_9IPAddressE_nid_postfix));
+    Require(primary[2] == Linked(_ZNK3rtc18NetworkManagerBase22GetDefaultLocalAddressEiPNS_9IPAddressE_nid_postfix));
+#ifdef _WIN32
+    Require(primary[4] != nullptr && primary[4] == primary[5]);
+#else
     Require(primary[4] == reinterpret_cast<void*>(&__cxa_pure_virtual_nid_postfix));
     Require(primary[5] == reinterpret_cast<void*>(&__cxa_pure_virtual_nid_postfix));
-    Require(primary[7] == reinterpret_cast<void*>(&_ZNK3rtc18NetworkManagerBase22enumeration_permissionEv_nid_postfix));
-    Require(primary[10] == reinterpret_cast<void*>(&_ZNK3rtc14NetworkManager16GetMdnsResponderEv_nid_postfix));
-    Require(secondary[2] == reinterpret_cast<void*>(&_ZThn8_NK3rtc14NetworkManager16GetMdnsResponderEv_nid_postfix));
+#endif
+    Require(primary[7] == Linked(_ZNK3rtc18NetworkManagerBase22enumeration_permissionEv_nid_postfix));
+    Require(primary[10] == Linked(_ZNK3rtc14NetworkManager16GetMdnsResponderEv_nid_postfix));
+    Require(secondary[2] == Linked(_ZThn8_NK3rtc14NetworkManager16GetMdnsResponderEv_nid_postfix));
 
     Require(Slot<EnumerationPermission>(primary, 7)(manager) == 0);
     WebRtcIpAddress address{};

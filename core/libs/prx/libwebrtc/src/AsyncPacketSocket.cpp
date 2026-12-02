@@ -140,6 +140,8 @@ WebRtcCallbackListReceivers CloseCallbacks(WebRtcAsyncPacketSocket* socket) {
                                   : !end && !capacity;
     if (!wellFormed)
         throw std::invalid_argument("rtc::AsyncPacketSocket::~AsyncPacketSocket requires well-formed close callbacks");
+    for (auto callback = begin; callback != end; callback += sizeof(WebRtcCallbackListCallback))
+        Read<WebRtcCallbackListCallback>(reinterpret_cast<const void*>(callback), "rtc::AsyncPacketSocket::~AsyncPacketSocket requires a readable close callback");
     return receivers;
 }
 
@@ -166,7 +168,15 @@ std::uint64_t Overhead(std::int32_t family) {
 }
 
 bool WellFormed(const WebRtcGuestString& hostname) {
-    return hostname.capacity >= WebRtcGuestStringInlineCapacity && hostname.size <= hostname.capacity;
+    if (hostname.capacity < WebRtcGuestStringInlineCapacity || hostname.size > hostname.capacity)
+        return false;
+    if (hostname.capacity == WebRtcGuestStringInlineCapacity)
+        return true;
+    if (!hostname.pointer)
+        return false;
+    void* allocation = nullptr;
+    return hostname.capacity + 1 < GuestStringStorage::LargeAllocation ||
+           (GuestPtr<void* const>(reinterpret_cast<void* const*>(hostname.pointer) - 1).CopyIn(allocation) && allocation);
 }
 
 void ReleaseHostname(const WebRtcGuestString& hostname) {
@@ -182,14 +192,14 @@ void APS5_VABI _ZN3rtc17AsyncPacketSocketD2Ev_nid_postfix(WebRtcAsyncPacketSocke
     if (!socket)
         throw std::invalid_argument("rtc::AsyncPacketSocket::~AsyncPacketSocket requires a socket");
     const auto manager = PacketCallbackManager(socket);
-    const auto receivers = CloseCallbacks(socket);
+    CloseCallbacks(socket);
     for (const auto offset : SignalOffsets)
         WebRtcSigslotCheckSignal(Signal(socket, offset));
     auto* slots = Field<WebRtcSigslotHasSlots>(socket, offsetof(WebRtcAsyncPacketSocket, slots));
     WebRtcSigslotCheckHasSlots(slots);
     auto* state = Field<WebRtcAnyInvocableState>(ReceivedPacketCallback(socket), offsetof(WebRtcAnyInvocable, state));
     manager(AnyInvocableDispose, state, state);
-    DestroyCloseCallbacks(receivers);
+    DestroyCloseCallbacks(CloseCallbacks(socket));
     for (const auto offset : SignalOffsets)
         WebRtcSigslotDestroySignal(Signal(socket, offset));
     WebRtcSigslotDestroyHasSlots(slots);
