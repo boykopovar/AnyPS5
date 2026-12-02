@@ -482,6 +482,11 @@ void Amd64OnlyConverter::_convertSegment(
             break;
         }
         case Amd64OnlyLowering::Trampoline: {
+            if (substitution.Optional && _keepSegmentAccesses && X64InstructionDecoder().DecodeInstruction(seg.data() + match.Offset, match.Length).SegmentPrefix != 0) {
+                ++result.KeptCount;
+                result.Reports.push_back({substitution.InstructionName, fileOffset, match.Length, 0, Amd64OnlyLowering::Kept});
+                continue;
+            }
             if (substitution.RelocatableWindow && match.Length < Amd64OnlySubstitutionTable::kJmpRel32.Size) {
                 WindowPlacer placer(seg, matches, ph, branchTargets, pendingIndices, claimed, *_matcher, _keepSegmentAccesses);
                 auto placement = placer.Window(item.Index);

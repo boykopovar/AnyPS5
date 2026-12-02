@@ -298,8 +298,13 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::_matchRosetta(const D
     }
     if (const auto xsavec = _target == Amd64OnlyTarget::Rosetta ? DecodeXsavec(instr.Data, instr.Length) : std::nullopt)
         return _trampoline(kXsavec.Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { EmitXsavec(body, *xsavec); }), false, true);
-    if (const auto xrstor = _target == Amd64OnlyTarget::Rosetta ? DecodeXrstor(instr.Data, instr.Length) : std::nullopt)
-        return _trampoline(kXrstor.Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { EmitXrstor(body, *xrstor); }), true);
+    if (const auto xrstor = _target == Amd64OnlyTarget::Rosetta ? DecodeXrstor(instr.Data, instr.Length) : std::nullopt) {
+        try {
+            return _trampoline(kXrstor.Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { EmitXrstor(body, *xrstor); }), true);
+        } catch (const CodegenException&) {
+            return std::nullopt;
+        }
+    }
     if (instr.IsRdpid())
         return _trampoline(kRdpid.Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { body.Raw(_rdpidReplacement(instr)); }), true);
     if (_target == Amd64OnlyTarget::Rosetta && instr.IsRdtscp())
