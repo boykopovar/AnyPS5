@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/Normalizer2ImplSpans.hpp"
 #include "prx/libc/include/General.hpp"
 #include "normalizer2impl.h"
+#include "unicode/ucptrie.h"
 #include "unicode/utf16.h"
 #include <algorithm>
 #include <cstddef>
@@ -69,6 +70,11 @@ struct NextFCDBoundary {
     friend Type Get(NextFCDBoundary);
 };
 
+struct NormTrie {
+    using Type = const UCPTrie* icu::Normalizer2Impl::*;
+    friend Type Get(NormTrie);
+};
+
 template struct Expose<CompBoundaryBefore16, &icu::Normalizer2Impl::hasCompBoundaryBefore>;
 template struct Expose<CompBoundaryBefore8, &icu::Normalizer2Impl::hasCompBoundaryBefore>;
 template struct Expose<CompBoundaryAfter16, &icu::Normalizer2Impl::hasCompBoundaryAfter>;
@@ -79,6 +85,7 @@ template struct Expose<PreviousCompBoundary, &icu::Normalizer2Impl::findPrevious
 template struct Expose<NextCompBoundary, &icu::Normalizer2Impl::findNextCompBoundary>;
 template struct Expose<PreviousFCDBoundary, &icu::Normalizer2Impl::findPreviousFCDBoundary>;
 template struct Expose<NextFCDBoundary, &icu::Normalizer2Impl::findNextFCDBoundary>;
+template struct Expose<NormTrie, &icu::Normalizer2Impl::normTrie>;
 
 constexpr std::size_t PreviousCodePointWindow = 8;
 constexpr std::size_t NextCodePointWindow = 4;
@@ -183,8 +190,25 @@ void CopyUnits(std::vector<char16_t>& units, const char16_t* first, std::size_t 
     if (count != 0 && !GuestCopyIn_nid_no_patch(units.data(), first, count * sizeof(char16_t))) Invalid(caller, "unreadable text");
 }
 
-template <typename TSearch>
-const char16_t* SearchForward(const char16_t* position, const char16_t* limit, const char* caller, TSearch search) {
+std::uint16_t FirstNorm16(const icu::Normalizer2Impl& native, const char16_t* first, const char16_t* last) {
+    const UCPTrie* trie = native.*Get(NormTrie{});
+    UChar32 c = 0;
+    std::uint16_t norm16 = 0;
+    UCPTRIE_FAST_U16_NEXT(trie, UCPTRIE_16, first, last, c, norm16);
+    return norm16;
+}
+
+std::uint16_t LastNorm16(const icu::Normalizer2Impl& native, const char16_t* first, const char16_t* last) {
+    const UCPTrie* trie = native.*Get(NormTrie{});
+    UChar32 c = 0;
+    std::uint16_t norm16 = 0;
+    UCPTRIE_FAST_U16_PREV(trie, UCPTRIE_16, first, last, c, norm16);
+    return norm16;
+}
+
+template <typename TSearch, typename TBoundary>
+const char16_t* SearchForward(const char16_t* position, const char16_t* limit, const char* caller, TSearch search,
+                              TBoundary boundaryAtEnd) {
     const std::size_t total = limit ? Length(position, limit, caller) : std::numeric_limits<std::size_t>::max();
     if (total == 0) return position;
     std::vector<char16_t> units;
@@ -206,15 +230,17 @@ const char16_t* SearchForward(const char16_t* position, const char16_t* limit, c
         read = end;
         if (last == from) continue;
         const char16_t* begin = units.data();
-        const char16_t* found = search(begin, begin + (last - from));
-        if (complete || found != begin + (last - from)) return position + from + (found - begin);
+        const char16_t* stop = begin + (last - from);
+        const char16_t* found = search(begin, stop);
+        if (complete || found != stop || boundaryAtEnd(begin, stop)) return position + from + (found - begin);
         const bool pair = last - from >= 2 && U16_IS_TRAIL(units[last - from - 1]) && U16_IS_LEAD(units[last - from - 2]);
         from = last - (pair ? 2 : 1);
     }
 }
 
-template <typename TSearch>
-const char16_t* SearchBackward(const char16_t* start, const char16_t* position, const char* caller, TSearch search) {
+template <typename TSearch, typename TBoundary>
+const char16_t* SearchBackward(const char16_t* start, const char16_t* position, const char* caller, TSearch search,
+                               TBoundary boundaryAtStart) {
     const std::size_t total = Length(start, position, caller);
     if (total == 0) return position;
     std::vector<char16_t> units;
@@ -229,7 +255,9 @@ const char16_t* SearchBackward(const char16_t* start, const char16_t* position, 
         if (first == units.size()) continue;
         const char16_t* begin = units.data();
         const char16_t* found = search(begin + first, begin + units.size());
-        if (complete || found != begin + first) return position - reach + (found - begin);
+        if (complete || found != begin + first || boundaryAtStart(begin + first, begin + units.size())) {
+            return position - reach + (found - begin);
+        }
         const bool pair = units.size() - first >= 2 && U16_IS_LEAD(units[first]) && U16_IS_TRAIL(units[first + 1]);
         to = reach - first - (pair ? 2 : 1);
     }
@@ -280,9 +308,10 @@ const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl20findNextCompBoundaryEPKD
                                                                                                 std::int8_t onlyContiguous) {
     const auto& native = Native(impl, __func__);
     if (position == limit) return position;
-    return SearchForward(position, limit, __func__, [&](const char16_t* first, const char16_t* last) {
-        return (native.*Get(NextCompBoundary{}))(first, last, onlyContiguous != 0);
-    });
+    return SearchForward(
+        position, limit, __func__,
+        [&](const char16_t* first, const char16_t* last) { return (native.*Get(NextCompBoundary{}))(first, last, onlyContiguous != 0); },
+        [&](const char16_t* first, const char16_t* last) { return (native.*Get(CompBoundaryAfter16{}))(first, last, onlyContiguous != 0) != 0; });
 }
 
 const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl19findNextFCDBoundaryEPKDsS2__nid_postfix(const Icu::Normalizer2Impl* impl,
@@ -290,8 +319,9 @@ const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl19findNextFCDBoundaryEPKDs
                                                                                                const char16_t* limit) {
     const auto& native = Native(impl, __func__);
     if (!Before(position, limit)) return position;
-    return SearchForward(position, limit, __func__,
-                         [&](const char16_t* first, const char16_t* last) { return (native.*Get(NextFCDBoundary{}))(first, last); });
+    return SearchForward(
+        position, limit, __func__, [&](const char16_t* first, const char16_t* last) { return (native.*Get(NextFCDBoundary{}))(first, last); },
+        [&](const char16_t* first, const char16_t* last) { return native.norm16HasDecompBoundaryAfter(LastNorm16(native, first, last)) != 0; });
 }
 
 const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl24findPreviousCompBoundaryEPKDsS2_a_nid_postfix(const Icu::Normalizer2Impl* impl,
@@ -299,9 +329,10 @@ const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl24findPreviousCompBoundary
                                                                                                     const char16_t* position,
                                                                                                     std::int8_t onlyContiguous) {
     const auto& native = Native(impl, __func__);
-    return SearchBackward(start, position, __func__, [&](const char16_t* first, const char16_t* last) {
-        return (native.*Get(PreviousCompBoundary{}))(first, last, onlyContiguous != 0);
-    });
+    return SearchBackward(
+        start, position, __func__,
+        [&](const char16_t* first, const char16_t* last) { return (native.*Get(PreviousCompBoundary{}))(first, last, onlyContiguous != 0); },
+        [&](const char16_t* first, const char16_t* last) { return (native.*Get(CompBoundaryBefore16{}))(first, last) != 0; });
 }
 
 const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl23findPreviousFCDBoundaryEPKDsS2__nid_postfix(const Icu::Normalizer2Impl* impl,
@@ -309,8 +340,9 @@ const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl23findPreviousFCDBoundaryE
                                                                                                    const char16_t* position) {
     const auto& native = Native(impl, __func__);
     if (!Before(start, position)) return position;
-    return SearchBackward(start, position, __func__,
-                          [&](const char16_t* first, const char16_t* last) { return (native.*Get(PreviousFCDBoundary{}))(first, last); });
+    return SearchBackward(
+        start, position, __func__, [&](const char16_t* first, const char16_t* last) { return (native.*Get(PreviousFCDBoundary{}))(first, last); },
+        [&](const char16_t* first, const char16_t* last) { return native.norm16HasDecompBoundaryBefore(FirstNorm16(native, first, last)) != 0; });
 }
 
 std::uint8_t APS5_VABI _ZNK6icu_6815Normalizer2Impl18getPreviousTrailCCEPKDsS2__nid_postfix(const Icu::Normalizer2Impl* impl,

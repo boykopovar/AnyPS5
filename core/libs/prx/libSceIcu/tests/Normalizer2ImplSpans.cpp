@@ -5,6 +5,18 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -419,6 +431,110 @@ void TestPagedBoundaries(const Icu::Normalizer2Impl* impl) {
     }
 }
 
+class GuardedPage {
+public:
+    GuardedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        memory = static_cast<char*>(VirtualAlloc(nullptr, size * 3, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        Expect(memory != nullptr, "VirtualAlloc");
+#else
+        const auto page = sysconf(_SC_PAGESIZE);
+        Expect(page > 0, "sysconf");
+        size = static_cast<std::size_t>(page);
+        void* mapped = mmap(nullptr, size * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Expect(mapped != MAP_FAILED, "mmap");
+        memory = static_cast<char*>(mapped);
+#endif
+        Unreadable(0);
+        Unreadable(2);
+    }
+
+    ~GuardedPage() {
+#ifdef _WIN32
+        VirtualFree(memory, 0, MEM_RELEASE);
+#else
+        munmap(memory, size * 3);
+#endif
+    }
+
+    GuardedPage(const GuardedPage&) = delete;
+    GuardedPage& operator=(const GuardedPage&) = delete;
+
+    char16_t* Begin() const {
+        return reinterpret_cast<char16_t*>(memory + size);
+    }
+
+    char16_t* End() const {
+        return reinterpret_cast<char16_t*>(memory + 2 * size);
+    }
+
+    const char16_t* Below() const {
+        return reinterpret_cast<const char16_t*>(memory);
+    }
+
+    const char16_t* Above() const {
+        return reinterpret_cast<const char16_t*>(memory + 3 * size);
+    }
+
+private:
+    void Unreadable(std::size_t page) {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Expect(VirtualProtect(memory + page * size, size, PAGE_NOACCESS, &previous) != 0, "VirtualProtect");
+#else
+        Expect(mprotect(memory + page * size, size, PROT_NONE) == 0, "mprotect");
+#endif
+    }
+
+    char* memory = nullptr;
+    std::size_t size = 0;
+};
+
+void TestPageEdges(const Icu::Normalizer2Impl* impl) {
+    GuardedPage page;
+    char16_t* begin = page.Begin();
+    char16_t* end = page.End();
+    const auto nextComp = _ZNK6icu_6815Normalizer2Impl20findNextCompBoundaryEPKDsS2_a_nid_postfix;
+    const auto previousComp = _ZNK6icu_6815Normalizer2Impl24findPreviousCompBoundaryEPKDsS2_a_nid_postfix;
+    const auto nextFcd = _ZNK6icu_6815Normalizer2Impl19findNextFCDBoundaryEPKDsS2__nid_postfix;
+    const auto previousFcd = _ZNK6icu_6815Normalizer2Impl23findPreviousFCDBoundaryEPKDsS2__nid_postfix;
+
+    begin[0] = u'b';
+    begin[1] = 0x301;
+    for (std::int8_t contiguous : {std::int8_t{0}, std::int8_t{1}}) {
+        ExpectAt(previousComp(impl, page.Below(), begin + 2, contiguous), begin, 0,
+                 "findPreviousCompBoundary at a page start does not read the page before");
+    }
+    begin[0] = 0xc0;
+    ExpectAt(previousFcd(impl, page.Below(), begin + 2), begin, 0, "findPreviousFCDBoundary at a page start does not read the page before");
+
+    begin[0] = 0x301;
+    for (std::int8_t contiguous : {std::int8_t{0}, std::int8_t{1}}) {
+        ExpectThrow<std::invalid_argument>([&] { previousComp(impl, page.Below(), begin + 2, contiguous); },
+                                           "findPreviousCompBoundary reads the page before when it needs it");
+        ExpectAt(previousComp(impl, begin, begin + 2, contiguous), begin, 0, "findPreviousCompBoundary stops at the start");
+    }
+    ExpectThrow<std::invalid_argument>([&] { previousFcd(impl, page.Below(), begin + 2); },
+                                       "findPreviousFCDBoundary reads the page before when it needs it");
+
+    end[-2] = 0x301;
+    end[-1] = 0x301;
+    for (std::int8_t contiguous : {std::int8_t{0}, std::int8_t{1}}) {
+        ExpectThrow<std::invalid_argument>([&] { nextComp(impl, end - 2, page.Above(), contiguous); },
+                                           "findNextCompBoundary reads the page after when it needs it");
+        ExpectAt(nextComp(impl, end - 2, end, contiguous), end, 0, "findNextCompBoundary stops at the limit");
+    }
+    ExpectThrow<std::invalid_argument>([&] { nextFcd(impl, end - 2, page.Above()); }, "findNextFCDBoundary reads the page after when it needs it");
+    end[-1] = u'b';
+    for (std::int8_t contiguous : {std::int8_t{0}, std::int8_t{1}}) {
+        ExpectAt(nextComp(impl, end - 2, page.Above(), contiguous), end, -1, "findNextCompBoundary before the last unit of a page");
+    }
+    ExpectAt(nextFcd(impl, end - 2, page.Above()), end, -1, "findNextFCDBoundary before the last unit of a page");
+}
+
 void TestNullImpl() {
     const char16_t text[] = u"a";
     const char16_t* cursor = text;
@@ -449,6 +565,7 @@ int main() {
     TestQuickCheck(impl);
     TestFcd(impl);
     TestPagedBoundaries(impl);
+    TestPageEdges(impl);
     TestNullImpl();
     std::puts("normalizer2 impl span tests passed");
     return 0;
