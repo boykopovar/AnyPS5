@@ -36,7 +36,6 @@ constexpr std::size_t CallerOffset = 0x0000;
 constexpr std::size_t InputOffset = 0x2000;
 constexpr std::size_t OutputOffset = 0x3000;
 constexpr std::size_t UserBlockOffset = 0x5000;
-constexpr std::size_t TableBase = 0x10000;
 constexpr std::size_t ReturnOffset = 0x18000;
 constexpr std::size_t ReturnStride = 16;
 constexpr std::size_t CalleeOffset = 0x1f000;
@@ -45,8 +44,9 @@ constexpr std::uint32_t LinkedTargets = 64;
 constexpr std::size_t LongCodeBytes = 2u << 20u;
 constexpr std::uint32_t LongCalleeWords = (1u << 18u) - 64u;
 constexpr std::uint32_t LongCallees = 65;
+constexpr std::uint32_t SplitTargets = 2048;
 
-enum class Mode { Loop, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees };
+enum class Mode { Loop, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TargetsAt, TargetsOver };
 
 struct Callee {
     std::vector<std::uint32_t> code;
@@ -171,6 +171,20 @@ std::vector<std::uint64_t> TableEntries(Mode mode, const std::array<std::uint64_
             for (std::uint32_t index = 0; index < LongCallees; ++index) entries.push_back(code + index * sizeof(std::uint32_t));
             break;
         }
+        case Mode::TargetsAt: {
+            for (std::uint32_t entry = 0; entry < MaxCalls; ++entry) entries.push_back(targets[entry % 3u]);
+            auto* code = NewBlock();
+            const std::vector<std::uint32_t> words(SplitTargets - 3u, 0xbe80200eu);
+            std::memcpy(code, words.data(), words.size() * sizeof(std::uint32_t));
+            for (std::uint32_t index = 0; index < words.size(); ++index) entries.push_back(Address(code) + index * sizeof(std::uint32_t));
+            break;
+        }
+        case Mode::TargetsOver: {
+            for (std::uint32_t entry = 0; entry < MaxCalls; ++entry) entries.push_back(targets[entry % 3u]);
+            const auto code = Address(NewBlock());
+            for (std::uint32_t index = 0; index < SplitTargets - 2u; ++index) entries.push_back(code + 2u + index * sizeof(std::uint32_t));
+            break;
+        }
     }
     return entries;
 }
@@ -189,7 +203,9 @@ int main(int argc, char** argv) {
             else if (argument == "--straight-at") mode = Mode::StraightAt;
             else if (argument == "--misaligned-callee") mode = Mode::MisalignedCallee;
             else if (argument == "--long-callees") mode = Mode::LongCallees;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees]");
+            else if (argument == "--targets-at") mode = Mode::TargetsAt;
+            else if (argument == "--targets-over") mode = Mode::TargetsOver;
+            else throw std::runtime_error("usage: [--cpu-rounds] [--wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --targets-at | --targets-over]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
@@ -210,9 +226,9 @@ int main(int argc, char** argv) {
             input[index] = 0x9e3779b9u * (index + 1u);
             output[index] = 0xdeadbeefu;
         }
-        auto* table = reinterpret_cast<std::uint64_t*>(block + TableBase);
+        auto* table = reinterpret_cast<std::uint64_t*>(NewBlock());
         const auto entries = TableEntries(mode, targets, block);
-        Require(TableBase + entries.size() * 16u <= ReturnOffset, "split table call driver: the call table overlaps its callees");
+        Require(entries.size() * 16u <= BlockBytes, "split table call driver: the call table does not fit its block");
         for (std::size_t entry = 0; entry < entries.size(); ++entry) table[entry * 2u] = entries[entry];
         const auto tableDescriptor = BufferDescriptor(Address(table), static_cast<std::uint32_t>(entries.size() * 16u));
         std::memcpy(block + UserBlockOffset + TableOffset, tableDescriptor.data(), sizeof(tableDescriptor));
