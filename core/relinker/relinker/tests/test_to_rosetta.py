@@ -37,17 +37,17 @@ def relink(relinker, directory, name, *options, code=SITES):
 def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-rosetta-") as directory:
-        for options, expected in (((), SITES), (("--to-intel",), INTEL)):
+        for options, expected in (((), INTEL), (("--to-intel",), INTEL)):
             result, output = relink(relinker, directory, "keep" + "".join(options), *options)
             assert result.returncode == 0, (options, result.stdout, result.stderr)
             data = output.read_bytes()
-            assert expected in data and LOWERED not in data and (expected == SITES or SITES not in data), f"{options or 'a plain relink'} did not leave exactly {'CLWB' if expected == SITES else 'CLWB replaced by a NOP'}, RDSEED and XSAVEOPT"
+            assert expected in data and LOWERED not in data and SITES not in data, f"{options or 'a plain relink'} did not replace CLWB with a NOP and leave RDSEED and XSAVEOPT"
         for options in (("--to-rosetta",), ("--to-rosetta", "--to-intel")):
             result, output = relink(relinker, directory, "lower" + "".join(options), *options)
             assert result.returncode == 0, (options, result.stdout, result.stderr)
             data = output.read_bytes()
             assert LOWERED in data and SITES not in data, f"{options} did not lower RDSEED, CLWB and XSAVEOPT"
-        for options, expected in ((("--macos",), SITES), (("--macos", "--to-intel"), INTEL), (("--macos", "--to-rosetta"), LOWERED)):
+        for options, expected in ((("--macos",), INTEL), (("--macos", "--to-intel"), INTEL), (("--macos", "--to-rosetta"), LOWERED)):
             result, output = relink(relinker, directory, "macos" + "".join(options), *options)
             assert result.returncode == 0, (options, result.stdout, result.stderr)
             data = output.read_bytes()
