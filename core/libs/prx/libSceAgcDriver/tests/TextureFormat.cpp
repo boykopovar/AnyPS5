@@ -352,10 +352,31 @@ void htileDepthSampleKeysTests() {
     Require(sample(0xfffc0000u, true) == DccKeys::Clear1111, "a single-layer array texture over an HTILE fill must sample as the clear depth");
     resource.depthOrLastArray = 3u;
     Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a layered texture over an HTILE fill must be read as stored");
+    resource.baseArray = 2u;
+    resource.depthOrLastArray = 2u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a single-layer view of a later layer over an HTILE fill must be read as stored");
+    resource.baseArray = 0u;
+    resource.depthOrLastArray = 3u;
     resource.dimension = TextureDimension::kCube;
     Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a cube texture over an HTILE fill must be read as stored");
+    {
+        alignas(64) std::array<std::uint8_t, 1024> clearKeys{};
+        clearKeys.fill(0xc0);
+        auto uncovered = resource;
+        uncovered.dccAddress = reinterpret_cast<std::uint64_t>(clearKeys.data());
+        Require(TextureClearKeys(uncovered, extent.width * extent.height * 4u) == DccKeys::Clear1111, "an uncovered cube texture with clear DCC keys must read as its clear value");
+        uncovered.dimension = TextureDimension::k2DArray;
+        uncovered.depthOrLastArray = 3u;
+        Require(TextureClearKeys(uncovered, extent.width * extent.height * 4u) == DccKeys::Clear1111, "an uncovered layered texture with clear DCC keys must read as its clear value");
+    }
     resource.dimension = TextureDimension::k2D;
     resource.depthOrLastArray = 0u;
+    resource.mipCount = 3u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a multi-level texture over an HTILE fill must not be proved clear");
+    resource.mipCount = 1u;
+    resource.lastLevel = 2u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a view exposing several levels over an HTILE fill must not be proved clear");
+    resource.lastLevel = 0u;
     // The proved lookup answers from the one scan.
     std::fill(words.begin(), words.end(), 0xfffc0000u);
     NoteHtileDepthClear(address, bytes);

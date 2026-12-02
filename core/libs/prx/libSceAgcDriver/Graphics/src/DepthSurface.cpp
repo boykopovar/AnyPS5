@@ -5169,15 +5169,14 @@ bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
 HtileSample SampledHtileClear(const GuestTextureResource& resource) {
     const auto depthFormat = ResolveTextureFormat(resource.format);
     if (resource.dccAddress == 0u || (depthFormat != VK_FORMAT_R32_SFLOAT && depthFormat != VK_FORMAT_R16_UNORM)) return HtileSample::Unknown;
-    // Only layer 0's HTILE is read and a later layer's sits at its own slice stride, so a layered
-    // texture is not proved clear from it: its texels are read as stored.
-    if (resource.dimension == TextureDimension::kCube || resource.dimension == TextureDimension::k3D || (resource.dimension == TextureDimension::k2DArray && resource.depthOrLastArray > resource.baseArray)) return HtileSample::Stored;
     const auto bytes = static_cast<std::size_t>(HtileMetadataBytes({resource.width, resource.height}));
     {
         std::lock_guard lock(surfacesMutex());
         const auto& cleared = clearedHtiles();
         if (std::none_of(cleared.begin(), cleared.end(), [&](const auto& entry) { return HtileFillCovers(resource.dccAddress, {resource.width, resource.height}, entry.first, entry.second); })) return HtileSample::Unknown;
     }
+    if (resource.dimension == TextureDimension::kCube || resource.dimension == TextureDimension::k3D || (resource.dimension == TextureDimension::k2DArray && (resource.baseArray != 0u || resource.depthOrLastArray > resource.baseArray))) return HtileSample::Stored;
+    if (resource.mipCount > 1u || resource.lastLevel > resource.baseLevel) return HtileSample::Stored;
     // Words under a unit shadow's fresh results are stale: under the device lock they are published
     // first (as readDccKeys does); without it nothing can be proved from them.
     if (AnyShadowedOverlaps(resource.dccAddress, bytes)) {
