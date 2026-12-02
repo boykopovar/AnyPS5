@@ -20,13 +20,10 @@
 #include <string>
 #include <thread>
 #include <vector>
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <sys/mman.h>
-#endif
 
 namespace {
+
+constexpr std::uint32_t GuestReadWrite = 0x04u;
 
 void Require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
@@ -97,15 +94,9 @@ void SetRecord(std::uint32_t record, const void* texels) {
 
 struct Texels {
     Texels() {
-#ifdef _WIN32
         data = static_cast<std::uint32_t*>(GuestArena::GuestArenaAllocate_nid_postfix(BlockBytes, BlockBytes));
         Require(data != nullptr, "cannot reserve guest memory for the texels");
-        GuestArena::GuestArenaCommit_nid_postfix(data, BlockBytes, PAGE_READWRITE, BlockBytes);
-#else
-        void* raw = mmap(nullptr, BlockBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        Require(raw != MAP_FAILED, "cannot map the texels");
-        data = static_cast<std::uint32_t*>(raw);
-#endif
+        GuestArena::GuestArenaCommit_nid_postfix(data, BlockBytes, GuestReadWrite, BlockBytes);
         Register();
     }
 
@@ -204,15 +195,9 @@ void Sample(std::uint32_t queue, Slot& slot, const std::string& what) {
 
 struct Fixture {
     Fixture() {
-#ifdef _WIN32
         data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Bytes, BlockBytes));
         Require(data != nullptr, "cannot reserve guest memory for the fixture");
-        GuestArena::GuestArenaCommit_nid_postfix(data, Bytes, PAGE_READWRITE, Bytes);
-#else
-        void* raw = mmap(nullptr, Bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        Require(raw != MAP_FAILED, "cannot map the fixture");
-        data = static_cast<std::uint8_t*>(raw);
-#endif
+        GuestArena::GuestArenaCommit_nid_postfix(data, Bytes, GuestReadWrite, Bytes);
         TablePointer = new (data) TableWords{};
         KeysPointer = new (data + BlockBytes) KeyWords{};
         SlotPointers[0] = new (data + 2u * BlockBytes) Slot{};
@@ -260,9 +245,7 @@ void RunTests() {
     RequireSampled(slot, [](std::uint32_t lane) { return 0x4000u + lane; }, "an evicted region: the first sample");
     second.Unregister();
     GuestArena::GuestArenaReset_nid_postfix(second.data, BlockBytes);
-#ifdef _WIN32
-    GuestArena::GuestArenaCommit_nid_postfix(second.data, BlockBytes, PAGE_READWRITE, BlockBytes);
-#endif
+    GuestArena::GuestArenaCommit_nid_postfix(second.data, BlockBytes, GuestReadWrite, BlockBytes);
     second.Register();
     second.Fill(0x5000u);
     Sample(0x20, slot, "an evicted region: the sample after the title rewrote it");
