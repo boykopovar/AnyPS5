@@ -391,6 +391,15 @@ void CheckFlush() {
     std::uint64_t outputTime = 0;
     Require(sceAudioOutGetLastOutputTime(nextHandle, &outputTime) == 0 && outputTime != 0,
             "flush before the first push opens output and submits the queued frame");
+    Require(sceAudio3dPortAdvance(0) == 0 && sceAudio3dPortAdvance(0) == 0, "queue two mixed frames");
+    Require(sceAudioOutClose(nextHandle) == 0, "invalidate the mixed output handle");
+    const int invalidHandle = sceAudioOutOutput(nextHandle, nullptr);
+    Require(invalidHandle < 0, "AudioOut rejects the closed handle");
+    Require(sceAudio3dPortFlush(0) == invalidHandle, "flush propagates a rejected mixed submission");
+    RequireLevel(2, 0, "a failed mixed submission retains both queued frames");
+    Require(sceAudioOutOpen(SYSTEM_USER, 0, 0, parameters.granularity, 48000, 1) == nextHandle, "restore the mixed output handle");
+    Require(sceAudio3dPortFlush(0) == 0, "retry the mixed flush");
+    RequireLevel(0, 2, "the retry drains the retained frames");
     Require(sceAudio3dPortClose(0) == 0, "close");
 }
 
@@ -416,6 +425,11 @@ void CheckAudioOutPorts() {
     for (std::uint32_t i = 0; i < parameters.queue_depth; ++i) {
         Require(sceAudio3dAudioOutOutput(handle, block.data()) == 0, "audio out output");
     }
+    Require(sceAudioOutClose(handle) == 0, "invalidate the associated output handle");
+    const int invalidHandle = sceAudioOutOutput(handle, nullptr);
+    Require(invalidHandle < 0, "AudioOut rejects the closed associated handle");
+    Require(sceAudio3dPortFlush(0) == invalidHandle, "flush propagates a rejected associated submission");
+    Require(sceAudioOutOpen(SYSTEM_USER, 0, 0, granularity, 48000, 1) == handle, "restore the associated output handle");
     Require(sceAudio3dAudioOutOutput(handle, block.data()) == NOT_READY, "a full pending queue must be NOT_READY");
     Require(sceAudio3dPortPush(0, 1) == 0, "sync push drains the associated ports");
     Require(sceAudio3dAudioOutOutput(handle, block.data()) == 0, "push drains the pending queue");
