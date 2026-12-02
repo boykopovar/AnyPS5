@@ -526,35 +526,42 @@ int APS5_VABI sceAudiodecCreateDecoderEx(void* context, AudiodecCtrl* ctrl, std:
     });
     if (createStatus < 0) return createStatus;
 
+    struct AjmInstanceGuard {
+        std::uint32_t contextId;
+        std::uint32_t instanceHandle;
+        bool armed = true;
+
+        ~AjmInstanceGuard() noexcept {
+            if (armed) {
+                try {
+                    RetryService([&] { return sceAjmInstanceDestroy(contextId, instanceHandle); });
+                } catch (...) {
+                }
+            }
+        }
+    };
+    AjmInstanceGuard guard{ajmContext, handle};
+
     NativeInstance instance{};
     instance.ownerAjmContext = ajmContext;
     instance.codecType = codecType;
     if (codecType == TypeAt9) {
         instance.decoder = Audiodec::CreateAt9(param.at9.i_bw_pcm, param.at9.ui_config_data, instance.at9);
-        if (!instance.decoder) {
-            RetryService([&] { return sceAjmInstanceDestroy(ajmContext, handle); });
-            return AudiodecErrorAt9InvalidConfigData;
-        }
+        if (!instance.decoder) return AudiodecErrorAt9InvalidConfigData;
         FillAt9Info(&info.at9, instance.at9);
-        if (!CopyOutBytes(localCtrl.pBsiInfo, &info.at9, bsiInfoSize)) {
-            RetryService([&] { return sceAjmInstanceDestroy(ajmContext, handle); });
-            return AudiodecErrorInvalidBsiInfoPointer;
-        }
+        if (!CopyOutBytes(localCtrl.pBsiInfo, &info.at9, bsiInfoSize)) return AudiodecErrorInvalidBsiInfoPointer;
     } else if (codecType == TypeMp3) {
         instance.decoder = Audiodec::CreateMp3(param.mp3.i_bw_pcm);
     } else {
-        if (const int aacStatus = CreateAacInstance(&param.m4aac, &info.m4aac, instance); aacStatus != 0) {
-            RetryService([&] { return sceAjmInstanceDestroy(ajmContext, handle); });
-            return aacStatus;
-        }
-        if (!CopyOutBytes(localCtrl.pBsiInfo, &info.m4aac, bsiInfoSize)) {
-            RetryService([&] { return sceAjmInstanceDestroy(ajmContext, handle); });
-            return AudiodecErrorInvalidBsiInfoPointer;
-        }
+        if (const int aacStatus = CreateAacInstance(&param.m4aac, &info.m4aac, instance); aacStatus != 0) return aacStatus;
+        if (!CopyOutBytes(localCtrl.pBsiInfo, &info.m4aac, bsiInfoSize)) return AudiodecErrorInvalidBsiInfoPointer;
     }
 
-    std::lock_guard lock(g_instancesMutex);
-    g_instances.emplace(handle, std::move(instance));
+    {
+        std::lock_guard lock(g_instancesMutex);
+        g_instances.emplace(handle, std::move(instance));
+        guard.armed = false;
+    }
     return static_cast<int>(handle);
 }
 
