@@ -112,7 +112,7 @@ constexpr std::uint32_t CodeEncodingRaw = 0u;
 constexpr std::uint32_t CodeEncodingZstd = 1u;
 constexpr std::uint64_t RecordAlignment = 8u;
 constexpr std::size_t CodeRecordHeaderBytes = 24u;
-constexpr std::size_t RequestRecordHeaderBytes = 24u;
+constexpr std::size_t RequestRecordHeaderBytes = 16u;
 constexpr std::uint32_t MaxCodeWords = 4u * 1024u * 1024u;
 constexpr std::uint64_t MaxPayloadBytes = 64u * 1024u * 1024u;
 constexpr std::uint32_t MaxUserDataCount = 128u;
@@ -843,6 +843,7 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     canonical.reserve(384u);
     Writer writer(canonical);
     writer.Hash(out.codeId);
+    writer.U64(request.shader.codeAddress);
     writer.Bool(ShaderRecompiler::GcnGuestShaders());
     writer.U8(static_cast<std::uint8_t>(request.shader.stage));
     writer.U32(request.context.waveSize);
@@ -893,7 +894,6 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     out.requestPayload.reserve(RequestRecordHeaderBytes + canonical.size());
     Writer payloadWriter(out.requestPayload);
     payloadWriter.Hash(out.requestId);
-    payloadWriter.U64(request.shader.codeAddress);
     out.requestPayload.insert(out.requestPayload.end(), canonical.begin(), canonical.end());
     return true;
 }
@@ -946,7 +946,6 @@ bool decodeRequestRecordPayload(std::span<const std::byte> payload, JournaledSha
     if (payload.size() < RequestRecordHeaderBytes) return false;
     Reader headerReader(payload.subspan(0, RequestRecordHeaderBytes));
     out.requestId = headerReader.Hash();
-    out.codeAddress = headerReader.U64();
     if (!headerReader.Done()) return false;
 
     const auto canonical = payload.subspan(RequestRecordHeaderBytes);
@@ -954,6 +953,7 @@ bool decodeRequestRecordPayload(std::span<const std::byte> payload, JournaledSha
 
     Reader reader(canonical);
     out.codeId = reader.Hash();
+    out.codeAddress = reader.U64();
     out.gcnGuestShaders = reader.Bool();
     const auto stage = reader.U8();
     if (!validStage(stage)) return false;
