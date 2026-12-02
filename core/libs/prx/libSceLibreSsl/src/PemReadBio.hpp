@@ -1,10 +1,13 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Bio.hpp"
 
 namespace LibreSsl {
+
+enum class Asn1HeaderStatus { Read, Bad, TooLong };
 
 struct PemBuffer {
     std::size_t length;
@@ -45,5 +48,10 @@ LibreSslX509* ReadPemRecord(Bio* bio, LibreSslX509** certificate, LibreSslPemPas
                             void* userData, const char* name, const char* function);
 LibreSslRsa* DecodeRsaPrivateKey(const unsigned char** input, long length, const char* function);
 bool DecodePkcs8(const unsigned char** input, long length, Pkcs8Key& key, const char* function);
+Asn1HeaderStatus ReadAsn1Header(const unsigned char* start, std::int64_t available, std::size_t& headerLength,
+                                std::int64_t& contentLength, bool& constructed, bool& indefinite);
+int CountTopSequenceElements(const unsigned char* input, long length, const char* function);
+void* DecodePrivateKeyDer(int type, const unsigned char** input, std::int64_t length, const char* function);
+void* ReadDerPrivateKeyFromBio(Bio* bio, const char* function);
 
 }

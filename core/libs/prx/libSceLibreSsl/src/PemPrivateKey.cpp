@@ -1,6 +1,6 @@
 /* Derived from LibreSSL 2.5.4 (openbsd 2e2c612066aa993717528a0249c15c51128d61cb) src/lib/libcrypto/pem/pem_pkey.c
- * (pem_pkey.c,v 1.22), src/lib/libcrypto/asn1/d2i_pr.c (d2i_pr.c,v 1.15) and src/lib/libcrypto/evp/evp_pkey.c
- * (evp_pkey.c,v 1.19) */
+ * (pem_pkey.c,v 1.22), src/lib/libcrypto/asn1/d2i_pr.c (d2i_pr.c,v 1.15), src/lib/libcrypto/asn1/a_d2i_fp.c
+ * (a_d2i_fp.c,v 1.16) and src/lib/libcrypto/evp/evp_pkey.c (evp_pkey.c,v 1.19) */
 /* Copyright (C) 1995-1998 Eric Young (eay@cryptsoft.com)
  * All rights reserved.
  *
@@ -115,12 +115,17 @@
  */
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include "prx/libSceLibreSsl/include/Bio.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
+#include <climits>
 #include <cstring>
 #include <iterator>
+#include <limits>
+#include <stdexcept>
 #include <string>
+#include <vector>
 #include "PemReadBio.hpp"
 
 namespace {
@@ -128,16 +133,42 @@ namespace {
 constexpr int RsaLibrary = 4;
 constexpr int EvpLibrary = 6;
 constexpr int Asn1Library = 13;
+constexpr int BioLibrary = 32;
 constexpr int FunctionUnknown = 0xfff;
 constexpr int ReasonMallocFailure = 65;
 constexpr int ReasonUnsupportedPrivateKeyAlgorithm = 118;
+constexpr int BioUninitialized = 120;
+constexpr int BioUnsupportedMethod = 121;
+constexpr int ReasonHeaderTooLong = 123;
+constexpr int ReasonNotEnoughData = 142;
 constexpr int ReasonPrivateKeyDecodeError = 145;
+constexpr int ReasonTooLong = 155;
 constexpr int ReasonUnsupportedAlgorithm = 156;
+constexpr int ReasonUnknownPublicKeyType = 163;
+constexpr int ReasonUnsupportedPublicKeyType = 167;
+constexpr int BioCallbackRead = 0x02;
+constexpr int BioCallbackReturn = 0x80;
 constexpr int KeyRsa = 6;
 constexpr int KeyRsaAlias = 19;
+constexpr int KeyDsa = 116;
+constexpr int KeyEc = 408;
 constexpr int OctetString = 4;
 constexpr int Sequence = 16;
 constexpr int OtherKeyMethods[] {28, 66, 67, 70, 113, 116, 408, 811, 815, 855, 894, 946, 947};
+
+struct PkeyGuard {
+    void* pkey;
+    ~PkeyGuard() { EVP_PKEY_free_nid_postfix(pkey); }
+    void* Release() {
+        void* const result = pkey;
+        pkey = nullptr;
+        return result;
+    }
+};
+
+bool IsOtherKeyMethod(int algorithm) {
+    return std::find(std::begin(OtherKeyMethods), std::end(OtherKeyMethods), algorithm) != std::end(OtherKeyMethods);
+}
 
 void PutError(int library, int reason) {
     LibreSslPutError_nid_no_patch(library, FunctionUnknown, reason, __FILE__, __LINE__);
@@ -157,7 +188,7 @@ bool DecodeOldRsaKey(void* pkey, const unsigned char** input, long length, const
 void* Pkcs8ToKey(const LibreSsl::Pkcs8Key& info, const char* function) {
     if (info.keyType != OctetString && info.keyType != Sequence) return nullptr;
     const bool rsa = info.algorithm == KeyRsa || info.algorithm == KeyRsaAlias;
-    if (!rsa && std::find(std::begin(OtherKeyMethods), std::end(OtherKeyMethods), info.algorithm) != std::end(OtherKeyMethods))
+    if (!rsa && IsOtherKeyMethod(info.algorithm))
         NotImplemented_nid_no_patch((std::string(function) + ": a PKCS#8 key of type " + std::to_string(info.algorithm)).c_str());
     void* pkey = EVP_PKEY_new_nid_postfix();
     if (!pkey) {
@@ -190,6 +221,16 @@ void WriteGuestKeySlot(void** slot, void* value, const char* function) {
     if (!GuestCopyOut_nid_no_patch(slot, &value, sizeof(value))) NotImplemented_nid_no_patch(function);
 }
 
+void* DecodeRsaIntoPkey(void* pkey, const unsigned char** input, long length, const char* function, bool& replaced) {
+    replaced = false;
+    EVP_PKEY_set1_RSA_nid_postfix(pkey, nullptr);
+    if (DecodeOldRsaKey(pkey, input, length, function)) return pkey;
+    LibreSsl::Pkcs8Key info;
+    if (!LibreSsl::DecodePkcs8(input, length, info, function)) return nullptr;
+    replaced = true;
+    return Pkcs8ToKey(info, function);
+}
+
 void* DecodeRsaPrivateKey(void** reuse, const unsigned char** input, long length, const char* function) {
     void* const existing = reuse ? ReadGuestKeySlot(reuse, function) : nullptr;
     void* pkey = existing;
@@ -200,18 +241,164 @@ void* DecodeRsaPrivateKey(void** reuse, const unsigned char** input, long length
             return nullptr;
         }
     }
-    EVP_PKEY_set1_RSA_nid_postfix(pkey, nullptr);
-    if (!DecodeOldRsaKey(pkey, input, length, function)) {
-        LibreSsl::Pkcs8Key info;
-        if (!LibreSsl::DecodePkcs8(input, length, info, function)) {
-            if (existing != pkey) EVP_PKEY_free_nid_postfix(pkey);
+    bool replaced = false;
+    void* const result = DecodeRsaIntoPkey(pkey, input, length, function, replaced);
+    if (replaced) {
+        EVP_PKEY_free_nid_postfix(pkey);
+        if (reuse) WriteGuestKeySlot(reuse, result, function);
+        return result;
+    }
+    if (!result) {
+        if (existing != pkey) EVP_PKEY_free_nid_postfix(pkey);
+        return nullptr;
+    }
+    if (reuse) WriteGuestKeySlot(reuse, result, function);
+    return result;
+}
+
+int BioReadChunk(LibreSsl::Bio* bio, char* buffer, int size) {
+    if (bio == nullptr || bio->method == nullptr || bio->method->read == nullptr) {
+        PutError(BioLibrary, BioUnsupportedMethod);
+        return -2;
+    }
+    const auto callback = bio->callback;
+    int result = 0;
+    if (callback && (result = static_cast<int>(callback(bio, BioCallbackRead, buffer, size, 0, 1))) <= 0) return result;
+    if (!bio->initialized) {
+        PutError(BioLibrary, BioUninitialized);
+        return -2;
+    }
+    result = bio->method->read(bio, buffer, size);
+    if (result > 0) bio->bytesRead += static_cast<std::uint64_t>(result);
+    if (callback) result = static_cast<int>(callback(bio, BioCallbackRead | BioCallbackReturn, buffer, size, 0, result));
+    return result;
+}
+
+bool ReadDerObjectFromBio(LibreSsl::Bio* bio, std::vector<unsigned char>& buffer, std::size_t& derLength, const char* function) {
+    constexpr std::size_t Asn1HeaderSize = 8;
+    constexpr std::size_t Asn1ChunkInitialSize = 16384;
+    ERR_clear_error_nid_postfix();
+    std::size_t off = 0;
+    std::size_t want = Asn1HeaderSize;
+    for (;;) {
+        const std::size_t available = buffer.size() - off;
+        if (want >= available) {
+            want -= available;
+            if (want > 0) {
+                const std::size_t oldSize = buffer.size();
+                buffer.resize(oldSize + want);
+                const int count = BioReadChunk(bio, reinterpret_cast<char*>(buffer.data() + oldSize), static_cast<int>(want));
+                if (count < 0 && available == 0) {
+                    PutError(Asn1Library, ReasonNotEnoughData);
+                    return false;
+                }
+                buffer.resize(oldSize + (count > 0 ? static_cast<std::size_t>(count) : 0));
+            }
+        }
+        const std::size_t currentAvailable = buffer.size() - off;
+        if (currentAvailable == 0) {
+            PutError(Asn1Library, ReasonHeaderTooLong);
+            return false;
+        }
+        std::size_t headerLength = 0;
+        std::int64_t contentLength = 0;
+        bool constructed = false;
+        bool indefinite = false;
+        const LibreSsl::Asn1HeaderStatus status = LibreSsl::ReadAsn1Header(
+            buffer.data() + off, static_cast<std::int64_t>(currentAvailable), headerLength, contentLength, constructed, indefinite);
+        if (status == LibreSsl::Asn1HeaderStatus::Bad) {
+            PutError(Asn1Library, ReasonHeaderTooLong);
+            return false;
+        }
+        if (indefinite) NotImplemented_nid_no_patch((std::string(function) + ": indefinite-length BER").c_str());
+        off += headerLength;
+        if (contentLength > static_cast<std::int64_t>(buffer.size() - off)) {
+            std::size_t remaining = static_cast<std::size_t>(contentLength) - (buffer.size() - off);
+            if (remaining > static_cast<std::size_t>(INT_MAX) || buffer.size() + remaining < buffer.size()) {
+                PutError(Asn1Library, ReasonTooLong);
+                return false;
+            }
+            std::size_t chunkMax = Asn1ChunkInitialSize;
+            while (remaining > 0) {
+                std::size_t chunk = std::min(remaining, chunkMax);
+                remaining -= chunk;
+                while (chunk > 0) {
+                    const std::size_t oldSize = buffer.size();
+                    buffer.resize(oldSize + chunk);
+                    const int count = BioReadChunk(bio, reinterpret_cast<char*>(buffer.data() + oldSize), static_cast<int>(chunk));
+                    if (count <= 0) {
+                        PutError(Asn1Library, ReasonNotEnoughData);
+                        return false;
+                    }
+                    buffer.resize(oldSize + static_cast<std::size_t>(count));
+                    chunk -= static_cast<std::size_t>(count);
+                }
+                if (chunkMax < static_cast<std::size_t>(INT_MAX) / 2) chunkMax *= 2;
+            }
+        }
+        if (static_cast<std::uint64_t>(off) + static_cast<std::uint64_t>(contentLength) > static_cast<std::uint64_t>(INT_MAX)) {
+            PutError(Asn1Library, ReasonTooLong);
+            return false;
+        }
+        off += static_cast<std::size_t>(contentLength);
+        break;
+    }
+    derLength = off;
+    return true;
+}
+
+}
+
+namespace LibreSsl {
+
+void* DecodePrivateKeyDer(int type, const unsigned char** input, std::int64_t length, const char* function) {
+    PkeyGuard guard{EVP_PKEY_new_nid_postfix()};
+    if (!guard.pkey) {
+        PutError(EvpLibrary, ReasonMallocFailure);
+        PutError(Asn1Library, EvpLibrary);
+        return nullptr;
+    }
+    if (type == KeyRsa || type == KeyRsaAlias) {
+        if (length > 0 && (!input || !*input)) throw std::invalid_argument(std::string(function) + ": null DER input");
+        if (length > std::numeric_limits<long>::max()) NotImplemented_nid_no_patch(function);
+        if (length <= 0) {
+            PutError(RsaLibrary, RsaLibrary);
             return nullptr;
         }
-        EVP_PKEY_free_nid_postfix(pkey);
-        pkey = Pkcs8ToKey(info, function);
+        if (!GuestReadable_nid_no_patch(*input, static_cast<std::size_t>(length)))
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        bool replaced = false;
+        void* const result = DecodeRsaIntoPkey(guard.pkey, input, static_cast<long>(length), function, replaced);
+        if (!result) return nullptr;
+        return replaced ? result : guard.Release();
     }
-    if (reuse) WriteGuestKeySlot(reuse, pkey, function);
-    return pkey;
+    if (IsOtherKeyMethod(type))
+        NotImplemented_nid_no_patch((std::string(function) + ": private key DER decoding for type " + std::to_string(type)).c_str());
+    PutError(EvpLibrary, ReasonUnsupportedAlgorithm);
+    PutError(Asn1Library, ReasonUnknownPublicKeyType);
+    return nullptr;
+}
+
+void* ReadDerPrivateKeyFromBio(Bio* bio, const char* function) {
+    std::vector<unsigned char> buffer;
+    std::size_t derLength = 0;
+    if (!ReadDerObjectFromBio(bio, buffer, derLength, function)) return nullptr;
+    const unsigned char* cursor = buffer.data();
+    const long length = static_cast<long>(derLength);
+    if (derLength > 0) {
+        const int elements = CountTopSequenceElements(cursor, length, function);
+        if (elements == 6) return DecodePrivateKeyDer(KeyDsa, &cursor, length, function);
+        if (elements == 4) return DecodePrivateKeyDer(KeyEc, &cursor, length, function);
+        if (elements == 3) {
+            Pkcs8Key info;
+            if (!DecodePkcs8(&cursor, length, info, function)) {
+                PutError(Asn1Library, ReasonUnsupportedPublicKeyType);
+                return nullptr;
+            }
+            return Pkcs8ToKey(info, function);
+        }
+    }
+    return DecodePrivateKeyDer(KeyRsa, &cursor, length, function);
 }
 
 }

@@ -646,6 +646,44 @@ void TestSetBio() {
     SSL_CTX_free_nid_postfix(ctx);
 }
 
+void TestPrivateKeyLifecycle() {
+    static const char RsaPem[] =
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "MIICXgIBAAKBgQDXG/cKQiTQV385t97uCVYCcWYYi1uinGvSV7XkO9tPPcSoRfNb\n"
+        "JK9zZXr37r7leL71w39JbNNYrZnRTD6DpF57NgEuisux/q2LrVshIFzuQU/3ETxs\n"
+        "7G9VD8lRPi45cg6gzOZkQPysvOkasnXi6WK+C9A8cGD4YX0XmwpsZLbUNQIDAQAB\n"
+        "AoGANZHYTuy0AFKZ84TP9tXKXqdg9qHV+0QbMfH38VPaxPwr+oAZH8yeCQ3vtsj1\n"
+        "L26Hl+rMyztX0tDA6rejJeOMR4v9eIO5+qray9JOJqO26iFLEo+l7/cDVzcP+Tob\n"
+        "YnPzhqizafxNdYhDXjn4+BsDcoOAzmNQ/65OwIGNwtn9v40CQQDv5rbgK61lvAuz\n"
+        "KxmGs94M9SNXpk0ZJGnzhaI/Ocji36Pd+ywJC5WSkcJtm8bCuXD2koj8GcvMgGh0\n"
+        "KiqM3FgXAkEA5YtYw2pySZWGvG9aJ3Zu/NNa89FzxiC8rPFYycWkQLnXLNficKMf\n"
+        "Ez0AYPkCQT1AnSo4tvdF8LlBhbyRFtoZkwJBALZ0zlmoXnSllHBsMznTyuon9v1O\n"
+        "qgyZOUvRMxjLJhIG7WaDBXbLrLKQ0ULz2zN2PogJ4s16ARpD/y16dGo1m3kCQQDb\n"
+        "QBxKm3QKgP4vIpUUOHWOnDq1xIw25LIS5nwOTe+zu06iEJrDR6u47n1cIrxaoC0F\n"
+        "cXy2lr2BTxIcsZ5MG4ptAkEAtQ+mjpfxefpf6yx5owf4wxD1m+5oDDr+qTosvCeY\n"
+        "l7fCFIMPMYVswrM6JvfnT3uuFO4aJGqAKFI97oirklLBRg==\n"
+        "-----END RSA PRIVATE KEY-----\n";
+    LibreSsl::Bio* bio = BIO_new_mem_buf_nid_postfix(RsaPem, static_cast<int>(std::strlen(RsaPem)));
+    Require(bio != nullptr);
+    void* pkey = PEM_read_bio_PrivateKey_nid_postfix(bio, nullptr, nullptr, nullptr);
+    Require(BIO_free_nid_postfix(bio) == 1 && pkey != nullptr);
+
+    LibreSslCtx* ctx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    LibreSslCtx* other = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    Require(SSL_CTX_use_PrivateKey_nid_postfix(ctx, pkey) == 1);
+    Require(SSL_CTX_use_PrivateKey_nid_postfix(other, pkey) == 1);
+    EVP_PKEY_free_nid_postfix(pkey);
+
+    LibreSslSsl* ssl = SSL_new_nid_postfix(ctx);
+    Require(ssl != nullptr && SSL_get_privatekey_nid_postfix(ssl) == pkey);
+    Require(SSL_set_SSL_CTX_nid_postfix(ssl, other) == other);
+    Require(SSL_get_privatekey_nid_postfix(ssl) == pkey);
+
+    SSL_free_nid_postfix(ssl);
+    SSL_CTX_free_nid_postfix(other);
+    SSL_CTX_free_nid_postfix(ctx);
+}
+
 }
 
 int main() {
@@ -664,6 +702,7 @@ int main() {
     Run(TestInheritedLists);
     Run(TestDescriptors);
     Run(TestSetBio);
+    Run(TestPrivateKeyLifecycle);
     Require(live.empty());
     std::puts("libSceLibreSsl SSL lifecycle tests passed");
     return 0;

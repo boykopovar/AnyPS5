@@ -70,6 +70,14 @@ void APS5_VABI EVP_PKEY_free_nid_postfix(void* value) {
     free_nid_postfix(pkey);
 }
 
+void LibreSslPkeyAddRef_nid_no_patch(void* value) {
+    if (!value) throw std::invalid_argument(std::string(__func__) + ": null key");
+    auto* const pkey = static_cast<Pkey*>(value);
+    if (!GuestWritable_nid_no_patch(pkey, sizeof(Pkey)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    std::atomic_ref<int>(pkey->references).fetch_add(1, std::memory_order_relaxed);
+}
+
 int APS5_VABI EVP_PKEY_set1_RSA_nid_postfix(void* value, LibreSslRsa* key) {
     if (!value) throw std::invalid_argument(std::string(__func__) + ": null key");
     auto& pkey = *static_cast<Pkey*>(value);

@@ -143,7 +143,14 @@ extern "C" {
 
 bool LibreSslIsUndefinedFunction_nid_no_patch(SslStateFunction function);
 void LibreSslPutSslError_nid_no_patch(const LibreSslSsl* ssl, int reason);
+void LibreSslPutSslErrorAtState_nid_no_patch(const LibreSslSsl* ssl, int reason, const char* function);
 void LibreSslPutSslErrorX_nid_no_patch(int reason);
+void LibreSslPkeyAddRef_nid_no_patch(void* pkey);
+void* LibreSslNewCertificate_nid_no_patch();
+int LibreSslSetPrivateKey_nid_no_patch(void* certificate, void* pkey);
+int LibreSslCtxUsePrivateKey_nid_no_patch(LibreSslCtx* ctx, void* pkey, const char* function);
+void LibreSslCtxPasswordCallbacks_nid_no_patch(const LibreSslCtx* ctx, void** callback, void** userdata, const char* function);
+int LibreSslUsePrivateKey_nid_no_patch(LibreSslSsl* ssl, void* pkey, const char* function);
 std::int64_t LibreSslSetTlsExtHostName_nid_no_patch(LibreSslSsl& connection, std::int64_t type, const void* name);
 int LibreSslStateFunction_nid_no_patch(int state);
 

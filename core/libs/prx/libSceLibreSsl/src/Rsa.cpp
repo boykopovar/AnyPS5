@@ -199,7 +199,7 @@ struct Cursor {
 
 enum class Header { Read, Bad, TooLong };
 
-Header ReadObjectHeader(const unsigned char* start, std::int64_t available, Element& element) {
+Header ParseObjectHeader(const unsigned char* start, std::int64_t available, Element& element, std::int64_t* rawLength) {
     if (available <= 0) return Header::Bad;
     const unsigned char* data = start;
     std::int64_t remaining = available;
@@ -246,9 +246,18 @@ Header ReadObjectHeader(const unsigned char* start, std::int64_t available, Elem
     if (length > static_cast<std::uint64_t>(INT64_MAX)) return Header::Bad;
     if (indefinite && !constructed) return Header::Bad;
     const long header = data - start;
-    if (length > static_cast<std::uint64_t>(available - header)) return Header::TooLong;
+    if (rawLength) *rawLength = static_cast<std::int64_t>(length);
+    if (length > static_cast<std::uint64_t>(available - header)) {
+        const long clamped = length > static_cast<std::uint64_t>(LONG_MAX) ? LONG_MAX : static_cast<long>(length);
+        element = {tag, tagClass, constructed, indefinite, data, clamped, nullptr};
+        return Header::TooLong;
+    }
     element = {tag, tagClass, constructed, indefinite, data, static_cast<long>(length), data + length};
     return Header::Read;
+}
+
+Header ReadObjectHeader(const unsigned char* start, std::int64_t available, Element& element) {
+    return ParseObjectHeader(start, available, element, nullptr);
 }
 
 bool ReadHeader(const unsigned char* start, std::int64_t available, Element& element) {
@@ -1853,6 +1862,36 @@ bool DecodePkcs8(const unsigned char** input, long length, Pkcs8Key& key, const 
     key.keyLength = key.keyType == 16 ? privateKey.end - start : privateKey.length;
     *input = sequence.end;
     return true;
+}
+
+Asn1HeaderStatus ReadAsn1Header(const unsigned char* start, std::int64_t available, std::size_t& headerLength,
+                                std::int64_t& contentLength, bool& constructed, bool& indefinite) {
+    Element element {};
+    std::int64_t rawLength = 0;
+    const Header status = ParseObjectHeader(start, available, element, &rawLength);
+    if (status == Header::Bad) return Asn1HeaderStatus::Bad;
+    headerLength = static_cast<std::size_t>(element.content - start);
+    contentLength = rawLength;
+    constructed = element.constructed;
+    indefinite = element.indefinite;
+    return status == Header::TooLong ? Asn1HeaderStatus::TooLong : Asn1HeaderStatus::Read;
+}
+
+int CountTopSequenceElements(const unsigned char* input, long length, const char* function) {
+    Element sequence;
+    if (!ReadTop(input, length, 16, sequence) || !sequence.constructed) return -1;
+    if (sequence.indefinite) UnsupportedEncoding(function, "indefinite-length SEQUENCE");
+    Cursor fields {sequence.content, sequence.length};
+    int count = 0;
+    Element item;
+    for (;;) {
+        const Field state = ReadField(fields, -1, item);
+        if (state == Field::Absent) break;
+        if (state == Field::Failed || !ValidAny(item, function)) return -1;
+        Advance(fields, item);
+        ++count;
+    }
+    return count;
 }
 
 }

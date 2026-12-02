@@ -276,6 +276,11 @@ void TestReuse() {
     out = pkey;
     Require(ReadBio(UnknownPkcs8Key, &out) == nullptr && out == nullptr && static_cast<TestPkey*>(pkey)->references == 1);
     RequireErrors({Error(6, 156), Error(6, 118), Error(9, 13)});
+    static_cast<TestPkey*>(pkey)->references = 2;
+    out = pkey;
+    Require(ReadBio(Relabel(UnknownPkcs8Key, "PRIVATE KEY", "RSA PRIVATE KEY"), &out) == nullptr && out == nullptr &&
+            static_cast<TestPkey*>(pkey)->references == 1);
+    RequireErrors({Error(4, 4), Error(6, 156), Error(6, 118), Error(9, 13)});
     EVP_PKEY_free_nid_postfix(pkey);
 
     old->references = 2;

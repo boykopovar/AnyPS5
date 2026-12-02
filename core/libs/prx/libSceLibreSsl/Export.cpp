@@ -14,6 +14,7 @@
 #include "SceTypes.hpp"
 #include "prx/libSceLibreSsl/include/Bio.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
+#include "prx/libSceLibreSsl/include/SslInternal.hpp"
 #include "prx/libSceLibreSsl/ErrorQueue.hpp"
 #include "src/PemReadBio.hpp"
 #include "prx/libc/include/General.hpp"
@@ -325,12 +326,8 @@ int APS5_VABI SSL_CTX_set_alpn_protos_nid_postfix(void) {
 
 
 
-int APS5_VABI SSL_CTX_use_PrivateKey_nid_postfix(LibreSslCtx*, void* pkey) {
-    if (!pkey) {
-        LibreSslPutError_nid_no_patch(20, 0xfff, 67);
-        return 0;
-    }
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI SSL_CTX_use_PrivateKey_nid_postfix(LibreSslCtx* ctx, void* pkey) {
+    return LibreSslCtxUsePrivateKey_nid_no_patch(ctx, pkey, __func__);
 }
 
 int APS5_VABI SSL_CTX_use_PrivateKey_file_nid_postfix(LibreSslCtx* ctx, const char* file, int type) {
@@ -338,6 +335,7 @@ int APS5_VABI SSL_CTX_use_PrivateKey_file_nid_postfix(LibreSslCtx* ctx, const ch
     constexpr int ErrorFunctionUnknown = 0xfff;
     constexpr int ErrorReasonBuffer = 7;
     constexpr int ErrorReasonSystem = 2;
+    constexpr int ErrorReasonPemLibrary = 9;
     constexpr int SslFileTypePem = 1;
     constexpr int SslFileTypeAsn1 = 2;
     constexpr int BioControlSetFilename = 108;
@@ -362,8 +360,27 @@ int APS5_VABI SSL_CTX_use_PrivateKey_file_nid_postfix(LibreSslCtx* ctx, const ch
         LibreSslPutError_nid_no_patch(ErrorLibrarySsl, ErrorFunctionUnknown, 124, __FILE__, __LINE__);
         return 0;
     }
-    static_cast<void>(ctx);
-    NotImplemented_nid_no_patch(__func__);
+    void* pkey = nullptr;
+    int reason = 0;
+    if (type == SslFileTypePem) {
+        reason = ErrorReasonPemLibrary;
+        void* callback = nullptr;
+        void* userdata = nullptr;
+        LibreSslCtxPasswordCallbacks_nid_no_patch(ctx, &callback, &userdata, __func__);
+        pkey = PEM_read_bio_PrivateKey_nid_postfix(input, nullptr, reinterpret_cast<LibreSslPemPasswordCallback>(callback), userdata);
+    } else {
+        reason = ErrorAsn1Library;
+        pkey = LibreSsl::ReadDerPrivateKeyFromBio(input, __func__);
+    }
+    if (!pkey) {
+        LibreSslPutError_nid_no_patch(ErrorLibrarySsl, ErrorFunctionUnknown, reason, __FILE__, __LINE__);
+        return 0;
+    }
+    struct PkeyGuard {
+        void* pkey;
+        ~PkeyGuard() { EVP_PKEY_free_nid_postfix(pkey); }
+    } pkeyGuard{pkey};
+    return SSL_CTX_use_PrivateKey_nid_postfix(ctx, pkey);
 }
 
 int APS5_VABI SSL_CTX_use_certificate_ASN1_nid_postfix(LibreSslCtx* context, int length, const unsigned char* data) {
@@ -490,9 +507,18 @@ int APS5_VABI SSL_set_session_nid_postfix(void) {
     return 0;
 }
 
-int APS5_VABI SSL_use_PrivateKey_ASN1_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI SSL_use_PrivateKey_ASN1_nid_postfix(int type, LibreSslSsl* ssl, const unsigned char* data, std::int64_t length) {
+    const unsigned char* cursor = data;
+    void* const pkey = LibreSsl::DecodePrivateKeyDer(type, &cursor, length, __func__);
+    if (!pkey) {
+        LibreSslPutSslErrorAtState_nid_no_patch(ssl, ErrorAsn1Library, __func__);
+        return 0;
+    }
+    struct PkeyGuard {
+        void* pkey;
+        ~PkeyGuard() { EVP_PKEY_free_nid_postfix(pkey); }
+    } guard{pkey};
+    return LibreSslUsePrivateKey_nid_no_patch(ssl, pkey, __func__);
 }
 
 int APS5_VABI SSL_use_certificate_ASN1_nid_postfix(void) {

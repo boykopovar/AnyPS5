@@ -970,7 +970,7 @@ int APS5_VABI SSL_set_fd_nid_postfix(LibreSslSsl* ssl, int fd);
 int APS5_VABI SSL_set_session_nid_postfix(void);
 void APS5_VABI SSL_set_verify_nid_postfix(LibreSslSsl* ssl, int mode, void* callback);
 int APS5_VABI SSL_shutdown_nid_postfix(LibreSslSsl* ssl);
-int APS5_VABI SSL_use_PrivateKey_ASN1_nid_postfix(void);
+int APS5_VABI SSL_use_PrivateKey_ASN1_nid_postfix(int type, LibreSslSsl* ssl, const unsigned char* data, std::int64_t length);
 int APS5_VABI SSL_use_certificate_ASN1_nid_postfix(void);
 int APS5_VABI SSL_version_nid_postfix(const LibreSslSsl* ssl);
 int APS5_VABI SSL_want_nid_postfix(const LibreSslSsl* ssl);

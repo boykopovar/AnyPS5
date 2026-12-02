@@ -337,4 +337,43 @@ void* APS5_VABI SSL_get_ex_data_nid_postfix(const LibreSslSsl* ssl, int index) {
     return sk_value_nid_postfix(stack, index);
 }
 
+void LibreSslPutSslErrorAtState_nid_no_patch(const LibreSslSsl* ssl, int reason, const char* function) {
+    if (!ssl) throw std::invalid_argument(std::string(function) + ": null connection");
+    LibreSslSslInternal* internal = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&internal, reinterpret_cast<const unsigned char*>(ssl) + offsetof(LibreSslSsl, internal), sizeof(internal)))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (!internal) throw std::invalid_argument(std::string(function) + ": null internal state");
+    int state = 0;
+    if (!GuestCopyIn_nid_no_patch(&state, reinterpret_cast<const unsigned char*>(internal) + offsetof(LibreSslSslInternal, state), sizeof(state)))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    LibreSslPutError_nid_no_patch(SslLayout::ErrorLibrarySsl, LibreSslStateFunction_nid_no_patch(state), reason);
+}
+
+int LibreSslUsePrivateKey_nid_no_patch(LibreSslSsl* ssl, void* pkey, const char* function) {
+    constexpr int ReasonPassedNullParameter = 67;
+    if (!pkey) {
+        LibreSslPutSslErrorAtState_nid_no_patch(ssl, ReasonPassedNullParameter, function);
+        return 0;
+    }
+    if (!ssl) throw std::invalid_argument(std::string(function) + ": null connection");
+    void* cert = nullptr;
+    auto* const certAddress = reinterpret_cast<unsigned char*>(ssl) + offsetof(LibreSslSsl, cert);
+    if (!GuestCopyIn_nid_no_patch(&cert, certAddress, sizeof(cert)))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (!cert) {
+        if (!GuestWritable_nid_no_patch(certAddress, sizeof(cert)))
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        cert = LibreSslNewCertificate_nid_no_patch();
+        if (!cert) {
+            LibreSslPutSslErrorX_nid_no_patch(SslLayout::ErrorMallocFailure);
+            LibreSslPutSslErrorX_nid_no_patch(SslLayout::ErrorMallocFailure);
+            LibreSslPutSslErrorAtState_nid_no_patch(ssl, SslLayout::ErrorMallocFailure, function);
+            return 0;
+        }
+        if (!GuestCopyOut_nid_no_patch(certAddress, &cert, sizeof(cert)))
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    return LibreSslSetPrivateKey_nid_no_patch(cert, pkey);
+}
+
 }

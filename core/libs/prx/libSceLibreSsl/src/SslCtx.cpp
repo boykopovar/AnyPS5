@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include "prx/libSceLibreSsl/include/SslInternal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include <cerrno>
 #include <climits>
@@ -10,6 +11,7 @@
 #include <type_traits>
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
+#include "PemReadBio.hpp"
 
 static_assert(sizeof(LibreSslCtxInternal) == 464);
 static_assert(offsetof(LibreSslCtxInternal, exData) == 248);
@@ -111,14 +113,11 @@ enum Command : int {
 };
 
 constexpr int ErrLibSsl = 20;
-constexpr int ErrLibEvp = 6;
-constexpr int ErrLibAsn1 = 13;
 constexpr int ErrFunctionNone = 0xfff;
 constexpr int ErrMallocFailure = 65;
-constexpr int ErrEvpLibrary = 6;
-constexpr int ErrUnsupportedAlgorithm = 156;
-constexpr int ErrUnknownPublicKeyType = 163;
 constexpr int ShouldNotHaveBeenCalled = 66;
+constexpr int ErrPassedNullParameter = 67;
+constexpr int ErrAsn1Library = 13;
 constexpr int SessionIdContextTooLong = 273;
 constexpr int InvalidTicketKeysLength = 325;
 constexpr int NoCertificateAssigned = 177;
@@ -300,22 +299,18 @@ int APS5_VABI SSL_CTX_set_ex_data_nid_postfix(LibreSslCtx* ctx, int index, void*
     return SetCtxExData_nid_no_patch(Internal(ctx, __func__), index, value);
 }
 
-int APS5_VABI SSL_CTX_use_PrivateKey_ASN1_nid_postfix(int type, LibreSslCtx*, const unsigned char*, std::int64_t) {
-    if (type != 0) NotImplemented_nid_no_patch(__func__);
-
-    void* const pkey = EVP_PKEY_new_nid_postfix();
+int APS5_VABI SSL_CTX_use_PrivateKey_ASN1_nid_postfix(int type, LibreSslCtx* ctx, const unsigned char* data, std::int64_t length) {
+    const unsigned char* cursor = data;
+    void* const pkey = LibreSsl::DecodePrivateKeyDer(type, &cursor, length, __func__);
     if (!pkey) {
-        LibreSslPutError_nid_no_patch(ErrLibEvp, ErrFunctionNone, ErrMallocFailure);
-        LibreSslPutError_nid_no_patch(ErrLibAsn1, ErrFunctionNone, ErrEvpLibrary);
-        PutSslError(13);
+        PutSslError(ErrAsn1Library);
         return 0;
     }
-
-    LibreSslPutError_nid_no_patch(ErrLibEvp, ErrFunctionNone, ErrUnsupportedAlgorithm);
-    LibreSslPutError_nid_no_patch(ErrLibAsn1, ErrFunctionNone, ErrUnknownPublicKeyType);
-    EVP_PKEY_free_nid_postfix(pkey);
-    PutSslError(13);
-    return 0;
+    struct Guard {
+        void* pkey;
+        ~Guard() { EVP_PKEY_free_nid_postfix(pkey); }
+    } guard{pkey};
+    return SSL_CTX_use_PrivateKey_nid_postfix(ctx, pkey);
 }
 
 std::int64_t APS5_VABI SSL_CTX_ctrl_nid_postfix(LibreSslCtx* ctx, int cmd, std::int64_t larg, void* parg) {
@@ -481,6 +476,33 @@ void* APS5_VABI SSL_CTX_get_ex_data_nid_postfix(const LibreSslCtx* ctx, int inde
     const auto* const data = static_cast<const LibreSslStack*>(ReadField(GuestInternal(ctx, __func__), &LibreSslCtxInternal::exData, __func__));
     if (!data || index >= sk_num_nid_postfix(data)) return nullptr;
     return sk_value_nid_postfix(data, index);
+}
+
+int LibreSslCtxUsePrivateKey_nid_no_patch(LibreSslCtx* ctx, void* pkey, const char* function) {
+    if (!pkey) {
+        PutSslError(ErrPassedNullParameter);
+        return 0;
+    }
+    auto* const internal = GuestInternal(ctx, function);
+    void* cert = ReadField(internal, &LibreSslCtxInternal::cert, function);
+    if (!cert) {
+        RequireGuestWritablePreservingErrno(FieldBytes(internal, &LibreSslCtxInternal::cert), sizeof(cert), function);
+        cert = LibreSslNewCertificate_nid_no_patch();
+        if (!cert) {
+            PutSslError(ErrMallocFailure);
+            PutSslError(ErrMallocFailure);
+            PutSslError(ErrMallocFailure);
+            return 0;
+        }
+        WriteField(internal, &LibreSslCtxInternal::cert, cert, function);
+    }
+    return LibreSslSetPrivateKey_nid_no_patch(cert, pkey);
+}
+
+void LibreSslCtxPasswordCallbacks_nid_no_patch(const LibreSslCtx* ctx, void** callback, void** userdata, const char* function) {
+    if (!ctx) throw std::invalid_argument(std::string(function) + ": null context");
+    *callback = ReadField(ctx, &LibreSslCtx::defaultPasswdCallback, function);
+    *userdata = ReadField(ctx, &LibreSslCtx::defaultPasswdCallbackUserdata, function);
 }
 
 }
