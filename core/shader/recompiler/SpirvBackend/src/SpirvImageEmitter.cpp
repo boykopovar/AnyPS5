@@ -3009,11 +3009,15 @@ SpirvBindlessProbe EmitBindlessProbe(SpirvValueEmitContext& ctx, const IrValue& 
     auto samplerAddress = BdaConstant(state, 0u);
     auto samplerCount = ConstantU32(state, 0u);
     auto samplerWords = ConstantU32CompositeZero(state, 4u);
+    std::uint32_t samplerInvalid = 0u;
+    std::uint32_t samplerBase = 0u;
     std::uint32_t addressed = 0u;
     if (samplerClass == BindlessImageAbi::TableSamplerClass) {
         const auto sampler = EmitBindlessAddress(ctx, inst, BindlessColumnOf(ctx, inst, info.samplers.at(memory.sampler).source, 1u, 4u));
         samplerAddress = sampler.address;
         samplerCount = sampler.count;
+        samplerInvalid = sampler.invalid;
+        samplerBase = sampler.base;
         addressed = 1u;
     } else if (samplerClass == BindlessImageAbi::DirectSamplerClass) {
         const auto words = BindlessDirectSampler(ctx, inst);
@@ -3028,6 +3032,11 @@ SpirvBindlessProbe EmitBindlessProbe(SpirvValueEmitContext& ctx, const IrValue& 
     probe.extra = BindlessVector(state, ConstantU32(state, static_cast<std::uint32_t>(id)), ConstantU32(state, static_cast<std::uint32_t>(id >> 32u)), ConstantU32(state, samplerClass), counts);
     probe.invalid = image.invalid;
     probe.base = image.base;
+    if (samplerInvalid != 0u) {
+        const auto imageInvalid = image.invalid != 0u ? image.invalid : ConstantBool(state, false);
+        probe.invalid = Binary(state, spv::OpLogicalOr, boolean, imageInvalid, samplerInvalid);
+        probe.base = Select(state, TypeScalarU64(state), imageInvalid, image.base, samplerBase);
+    }
     const auto call = [&] {
         const auto result = state.module.AllocateId();
         state.module.AddFunction(spv::OpFunctionCall, uvec4, result, state.bindlessProbeFunctions[addressed], probe.image, probe.sampler, probe.samplerWords, probe.extra, ConstantU32(state, 0u), ConstantBool(state, false));
