@@ -7,11 +7,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 namespace {
 
@@ -56,10 +61,10 @@ struct TempDir {
     }
 };
 
-std::vector<std::byte> BuildRawComputeHeader(std::uint32_t shaderBytes, bool wave32) {
+std::vector<std::byte> BuildRawComputeHeader(std::uint32_t shaderBytes, bool wave32, bool includeProgramPair = true) {
     std::array<ShaderRegister, 7> shRegs{{
-        {0x20cu, 0u},
-        {0x20du, 0u},
+        {includeProgramPair ? 0x20cu : 0x20eu, 0u},
+        {includeProgramPair ? 0x20du : 0x20fu, 0u},
         {0x212u, 0u},
         {0x213u, 0u},
         {0x207u, 64u},
@@ -94,9 +99,58 @@ std::vector<std::byte> BuildRawComputeHeader(std::uint32_t shaderBytes, bool wav
     return raw;
 }
 
+void WriteBytes(const std::filesystem::path& path, std::span<const std::byte> data) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    Require(out.is_open(), "cannot open output file");
+    out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    out.flush();
+    Require(!out.fail(), "cannot write output file");
 }
 
-int main() {
+std::string ReadText(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    Require(in.is_open(), "cannot open text file");
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+int DecodeExitCode(int status) {
+#ifdef _WIN32
+    return status;
+#else
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+}
+
+struct CliRunResult {
+    int exitCode = -1;
+    std::string stdoutText;
+    std::string stderrText;
+};
+
+CliRunResult RunPrecompileTool(
+    const std::filesystem::path& tool,
+    const std::filesystem::path& cacheDir,
+    const std::filesystem::path& inputFile,
+    const std::filesystem::path& outFile,
+    const std::filesystem::path& errFile) {
+    auto command = "\"" + tool.string() + "\" --cache-dir \"" + cacheDir.string() + "\" --threads 1 \"" + inputFile.string() + "\" > \"" + outFile.string() + "\" 2> \"" + errFile.string() + "\"";
+#ifdef _WIN32
+    command = "\"" + command + "\"";
+#endif
+    CliRunResult result;
+    result.exitCode = DecodeExitCode(std::system(command.c_str()));
+    result.stdoutText = ReadText(outFile);
+    result.stderrText = ReadText(errFile);
+    if (!result.stderrText.empty()) {
+        std::fwrite(result.stderrText.data(), 1, result.stderrText.size(), stderr);
+        std::fflush(stderr);
+    }
+    return result;
+}
+
+}
+
+int main(int argc, char** argv) {
     try {
         TempDir cacheRoot("agc_shader_precompile_test");
         SetEnv("ANYPS5_SHADER_CACHE_DIR", cacheRoot.path);
@@ -129,6 +183,12 @@ int main() {
         Require(scanTotals.candidatesSeen == 2u, "scanner did not reject corrupt header and keep both valid copies");
         Require(scanTotals.duplicatesSkipped == 1u, "scanner did not deduplicate identical shader");
         Require(discovered.size() == 1u, "scanner did not return one unique shader");
+        Require(!AgcShaderPrecompile::MatchesStageFilter(static_cast<std::uint8_t>(1u), AgcShaderPrecompile::StageFilter::Geometry), "geometry filter accepted raw fragment shader");
+        Require(AgcShaderPrecompile::MatchesStageFilter(static_cast<std::uint8_t>(2u), AgcShaderPrecompile::StageFilter::Geometry), "geometry filter rejected raw geometry shader");
+        Require(AgcShaderPrecompile::MatchesStageFilter(static_cast<std::uint8_t>(1u), AgcShaderPrecompile::StageFilter::Graphics), "graphics filter rejected raw fragment shader");
+        Require(!AgcShaderPrecompile::MatchesStageFilter(ShaderRecompiler::ShaderStage::Fragment, AgcShaderPrecompile::StageFilter::Geometry), "geometry filter accepted journal fragment stage");
+        Require(AgcShaderPrecompile::MatchesStageFilter(ShaderRecompiler::ShaderStage::Vertex, AgcShaderPrecompile::StageFilter::Geometry), "geometry filter rejected journal vertex stage");
+        Require(AgcShaderPrecompile::MatchesStageFilter(ShaderRecompiler::ShaderStage::Fragment, AgcShaderPrecompile::StageFilter::Graphics), "graphics filter rejected journal fragment stage");
 
         std::unique_ptr<AgcDriver::VulkanDevice> device;
         try {
@@ -193,9 +253,45 @@ int main() {
         const auto afterJournalHit = ShaderRecompiler::ShaderDiskCache::Totals();
         Require(afterJournalHit.writes == beforeJournalHit.writes, "second journal precompile unexpectedly rewrote disk cache");
 
+        auto mismatchedLayoutRequest = journalRequests[0];
+        mismatchedLayoutRequest.layout.pushConstantOffsetBytes = device->GraphicsPipelineLibraries() ? 0u : AgcDriver::Graphics::FixedPushOffset(ShaderRecompiler::ShaderStage::Fragment);
+        const auto mismatchedOutcome = AgcShaderPrecompile::PrecompileJournaledRequest(mismatchedLayoutRequest, *device);
+        Require(mismatchedOutcome.error.empty() && mismatchedOutcome.skipped && mismatchedOutcome.incompatibleLayout && mismatchedOutcome.variantsPrepared == 0u, "cross-device fragment push layout mismatch was not skipped");
+
         device.reset();
         ShaderRecompiler::ShaderDiskCache::Shutdown();
         AgcDriver::StopProfileOutput_nid_no_patch();
+
+        if (argc >= 2) {
+            const std::filesystem::path toolPath(argv[1]);
+            const auto cliCache = cacheRoot.path / "cli-cache";
+            const auto failHeader = BuildRawComputeHeader(static_cast<std::uint32_t>(code.size() * sizeof(std::uint32_t)), true, false);
+            std::vector<std::byte> failBlob;
+            failBlob.insert(failBlob.end(), failHeader.begin(), failHeader.end());
+            failBlob.insert(failBlob.end(), codeBytes.begin(), codeBytes.end());
+            const auto failInput = cacheRoot.path / "missing_program_pair.bin";
+            WriteBytes(failInput, failBlob);
+
+            const auto failRun = RunPrecompileTool(toolPath, cliCache, failInput, cacheRoot.path / "fail.json", cacheRoot.path / "fail.log");
+            Require(failRun.exitCode == 1, ("expected exit code 1 on preparation failure, got " + std::to_string(failRun.exitCode)).c_str());
+            Require(failRun.stdoutText.find("\"ok\":false") != std::string::npos, ("expected ok:false in failure JSON: " + failRun.stdoutText).c_str());
+            Require(failRun.stdoutText.find("\"failed\":1") != std::string::npos, ("expected failed:1 in failure JSON: " + failRun.stdoutText).c_str());
+            Require(failRun.stdoutText.find("\"shaders_prepared\":0") != std::string::npos, ("expected shaders_prepared:0 in failure JSON: " + failRun.stdoutText).c_str());
+
+            std::vector<std::byte> okBlob;
+            okBlob.insert(okBlob.end(), validHeader.begin(), validHeader.end());
+            okBlob.insert(okBlob.end(), codeBytes.begin(), codeBytes.end());
+            const auto okInput = cacheRoot.path / "valid_compute.bin";
+            WriteBytes(okInput, okBlob);
+
+            const auto okRun = RunPrecompileTool(toolPath, cliCache, okInput, cacheRoot.path / "ok.json", cacheRoot.path / "ok.log");
+            Require(okRun.exitCode == 0, ("expected exit code 0 on valid shader, got " + std::to_string(okRun.exitCode)).c_str());
+            Require(okRun.stdoutText.find("\"ok\":true") != std::string::npos, ("expected ok:true in success JSON: " + okRun.stdoutText).c_str());
+            Require(okRun.stdoutText.find("\"failed\":0") != std::string::npos, ("expected failed:0 in success JSON: " + okRun.stdoutText).c_str());
+            Require(okRun.stdoutText.find("\"shaders_prepared\":1") != std::string::npos, ("expected shaders_prepared:1 in success JSON: " + okRun.stdoutText).c_str());
+            Require(okRun.stdoutText.find("\"variants_prepared\":2") != std::string::npos, ("expected variants_prepared:2 in success JSON: " + okRun.stdoutText).c_str());
+        }
+
         std::printf("agc_shader_precompile_tests: passed (variants=%u journal_variants=%u)\n", first.variantsPrepared, journalFirst.variantsPrepared);
         return 0;
     } catch (const std::exception& error) {
