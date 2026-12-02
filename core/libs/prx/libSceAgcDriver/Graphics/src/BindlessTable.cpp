@@ -113,9 +113,10 @@ void BindlessTable::Publish(Recorder& recorder) {
     if (recorder.HasQueuedKeyStores()) recorder.FlushKeyStores();
     VkCommandBuffer commands = recorder.Commands();
     const auto batch = recorder.OpenSerial();
-    const bool assign = ring == nullptr || ringBatch != batch;
+    const bool discarded = std::exchange(republish, false);
+    const bool assign = discarded || ring == nullptr || ringBatch != batch;
     const bool grown = table == nullptr || keys.Buckets() != tableBuckets;
-    const bool rebuilt = grown || keys.Rebuilt();
+    const bool rebuilt = grown || discarded || keys.Rebuilt();
     const auto changed = keys.TakeChanged();
     bool clear = false;
     {
@@ -124,6 +125,10 @@ void BindlessTable::Publish(Recorder& recorder) {
     }
     ++totals.publications;
     if (!assign && !rebuilt && changed.empty() && !clear) return;
+    recorder.OnDiscard([this] {
+        std::lock_guard discardLock(mutex);
+        republish = true;
+    });
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     if (clear) {
         context.Resolved(&DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, seen->Handle(), 0, VK_WHOLE_SIZE, 0u);

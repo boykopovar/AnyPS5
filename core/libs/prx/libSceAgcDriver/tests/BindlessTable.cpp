@@ -693,6 +693,47 @@ void gpuTests(const Device& device) {
     recorder.FlushDeferredReleases();
 }
 
+void discardTests(const Device& device) {
+    constexpr std::uint32_t Records = 256u;
+    constexpr std::uint32_t Groups = 4u;
+    constexpr std::uint32_t Threads = Groups * 64u;
+    constexpr std::uint32_t Iterations = 4u;
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    Fixture fixture(device, Records, 0u, 1u << 10u);
+    auto& table = *fixture.table;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    std::vector<std::uint32_t> imageOf(fixture.total, ~0u);
+    std::vector<std::uint32_t> modeOf(fixture.total, 0u);
+    for (std::uint32_t record = 0; record < Records; ++record) {
+        imageOf[record] = record % DistinctImages;
+        modeOf[record] = RecordMode(record);
+    }
+    auto discarded = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
+    table.Publish(recorder);
+    fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *discarded, 0x777u), Groups);
+    Recorder::FailNextSubmitsForTest(1u);
+    bool failed = false;
+    try {
+        recorder.Submit();
+    } catch (const std::exception&) {
+        failed = true;
+    }
+    Recorder::FailNextSubmitsForTest(0u);
+    Require(failed, "the injected submit failure did not fail the batch");
+    auto result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
+    table.Publish(recorder);
+    fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *result, 0x778u), Groups);
+    recorder.OweHostRead();
+    recorder.Submit();
+    recorder.Sync();
+    const auto failures = Mismatches(result->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, imageOf, modeOf); }, "lookup after a discarded publication");
+    Require(failures == 0u, std::to_string(failures) + " invocations read a key table whose publication was discarded with its batch");
+    std::cout << "discarded publication tests passed\n";
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+}
+
 void ShaderWriteBarrier(const Context& context, VkCommandBuffer commands) {
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -962,6 +1003,7 @@ int main(int argc, char** argv) {
         gpuTests(*device);
         dedupTests(*device);
         growthTests(*device);
+        discardTests(*device);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "bindless table test failed: " << error.what() << '\n';
