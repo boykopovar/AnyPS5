@@ -14,6 +14,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderPreparation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderPreparationScope.hpp"
 #include "CompiledVariant.hpp"
+#include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
@@ -2544,13 +2545,13 @@ std::uint64_t RegistrationPrepareCommitBudgetBytes() {
 
 bool RegistrationPrepareWithinMemoryBudget() {
     const auto privateBytes = ReadProcessPrivateBytes();
-    return !privateBytes || RegistrationPreparationAllowed(*privateBytes, RegistrationPrepareCommitBudgetBytes());
+    return !privateBytes || RegistrationPreparationAllowed(RegistrationPreparationHeldBytes(*privateBytes, ShaderRecompiler::ShaderDiskCache::MappedBytes()), RegistrationPrepareCommitBudgetBytes());
 }
 
 void LogRegistrationPrepareDeferred() {
     static std::atomic<bool> reported{false};
     if (reported.exchange(true, std::memory_order_relaxed)) return;
-    APS5_LOG_OUT("%s", "process private memory reached the registered shader preparation budget; later registrations are prepared when first used (APS5_REGISTRATION_PREPARE_COMMIT_GB)");
+    APS5_LOG_OUT("%s", "process private memory and mapped shader cache files reached the registered shader preparation budget; later registrations are prepared when first used (APS5_REGISTRATION_PREPARE_COMMIT_GB)");
 }
 
 void PrepareRegisteredInBackground(std::shared_ptr<const ShaderSnapshot> snapshot, std::shared_ptr<RegisteredPreparation> plan) {
