@@ -684,10 +684,44 @@ void WithoutGpuCounter(AgcDriver::VulkanDevice& device, Block& block, const Colo
     Require(after.size() == 2u && after.back() == 0u, "the CPU sample total counted " + std::to_string(after.back()) + " samples after a refused draw, on a device without the GPU occlusion counter");
 }
 
+void DiscardedCountStart(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
+    const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
+    auto before = Fill(block, 901u);
+    auto mask = DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill});
+    ExpectKilled(device, block, layout, before, Packed(rgba), mask, "a killing merge drawn before counting started");
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        auto& recorder = TestRecorder();
+        recorder.CountSamples();
+        AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(1u);
+        bool failed = false;
+        try {
+            recorder.Submit();
+        } catch (const std::runtime_error&) {
+            failed = true;
+        }
+        AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(0u);
+        Require(failed, "the batch that started counting was submitted past an injected failure");
+    }
+    device.WaitIdle();
+    SampleMarks marks(device, false);
+    Require(marks.Mark(), "the CPU sample total could not be read after the batch that started counting was discarded");
+    before = Fill(block, 902u);
+    mask = DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill});
+    Require(marks.Mark(), "the CPU sample total could not be read after a counted killing merge");
+    ExpectKilled(device, block, layout, before, Packed(rgba), mask, "a killing merge drawn after the batch that started counting was discarded");
+    const auto counts = marks.Counts();
+    Require(counts.size() == 2u, "the CPU sample total was not read twice");
+    Require(counts.front() == 0u, "the CPU sample total counted " + std::to_string(counts.front()) + " samples drawn before counting started, after the batch that reset the shader counter was discarded");
+    const std::uint64_t expected = static_cast<std::uint64_t>(ScissorWidth) * Height / 2u;
+    Require(counts.back() - counts.front() == expected, "a counted killing merge counted " + std::to_string(counts.back() - counts.front()) + " samples, expected " + std::to_string(expected) + ", after the batch that started counting was discarded");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
+        const bool discardedStart = argc > 1 && std::strcmp(argv[1], "discarded-start") == 0;
         const bool withoutGpuCounter = argc > 1 && std::strcmp(argv[1], "no-gpu-counter") == 0;
         if (withoutGpuCounter) AgcDriver::Graphics::Recorder::RefuseGpuSampleCounterForTest(true);
         const auto device = OpenVulkanTestDevice();
@@ -707,6 +741,11 @@ int main(int argc, char** argv) {
         if (withoutGpuCounter) {
             WithoutGpuCounter(*device, block, layout, color);
             std::puts("4_4_4_4 unorm partial write test passed without the GPU occlusion counter: a killing merge drawn before counting is not counted, and one drawn while counting is refused");
+            return 0;
+        }
+        if (discardedStart) {
+            DiscardedCountStart(*device, block, layout, color);
+            std::puts("4_4_4_4 unorm partial write test passed with the batch that started counting discarded: samples drawn before counting never count, and a counted killing merge after it does");
             return 0;
         }
         BlendedWrites(*device, block, layout);

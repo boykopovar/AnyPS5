@@ -854,6 +854,7 @@ private:
         std::uint32_t segmentSlot = 0;
         bool segmentActive = false;
         bool shaderSamples = false;
+        bool countingStarted = false;
         std::uint32_t queuedDumps = 0;
         std::vector<std::uint64_t> timedKeys;
         std::vector<std::uint64_t> timedBytes;
