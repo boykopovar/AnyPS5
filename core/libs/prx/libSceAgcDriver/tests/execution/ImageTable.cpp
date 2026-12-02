@@ -371,6 +371,14 @@ alignas(256) constexpr std::array<std::uint32_t, 34> PointerChainRecordCode{
     0x80070408u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 36> PointerChainRecordCutCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4240b02u, 0x24000008u, 0xf4040b96u, 0xfa000010u,
+    0xf40c0917u, 0xfa000020u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu,
+    0x3e000000u, 0x7da400ffu, 0x00001000u, 0xf09c0f08u, 0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u,
+    0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
+
 alignas(256) std::array<std::uint32_t, Records * 16> Indirect{};
 alignas(256) std::array<std::uint32_t, Records * 8> Links{};
 
@@ -2103,6 +2111,32 @@ void RunPointerChainRecordTests(AgcDriver::VulkanDevice& device) {
     store(Links.data() + 8u + 4u, Indirect.data() + 2u * 16u);
     const auto relinked = RunIndirectRecords(device, PointerChainRecordCode, 3);
     RequireRed(relinked, 1, Lanes, texels[0], "float texels after record 1's second pointer moved to another T#");
+
+    void* reserved = nullptr;
+#ifdef _WIN32
+    reserved = VirtualAlloc(nullptr, 65536, MEM_RESERVE, PAGE_NOACCESS);
+#else
+    reserved = mmap(nullptr, 65536, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (reserved == MAP_FAILED) reserved = nullptr;
+#endif
+    Require(reserved != nullptr, "cannot reserve an inaccessible range");
+    const auto kept = std::array{Table[Stride / 4u + 2u], Table[Stride / 4u + 3u]};
+    const auto lost = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(reserved));
+    Table[Stride / 4u + 2u] = static_cast<std::uint32_t>(lost);
+    Table[Stride / 4u + 3u] = static_cast<std::uint32_t>(lost >> 32u);
+    const auto cut = RunIndirectRecords(device, PointerChainRecordCutCode, 3);
+    Require(!Faulted(cut) && cut.log.find("BDA access failed") == std::string::npos, "image table: an unmapped link in a record's pointer chain selected with EXEC clear faulted:\n" + cut.log);
+    if (BindlessHeap()) {
+        const auto active = RunIndirectRecords(device, PointerChainRecordCode, 3);
+        Require(active.log.find("BDA access failed") != std::string::npos, "image table (bindless heap): an unmapped link in a record's pointer chain selected with EXEC set did not fault:\n" + active.log);
+    }
+    Table[Stride / 4u + 2u] = kept[0];
+    Table[Stride / 4u + 3u] = kept[1];
+#ifdef _WIN32
+    VirtualFree(reserved, 0, MEM_RELEASE);
+#else
+    munmap(reserved, 65536);
+#endif
 }
 
 void RunNestedSamplerTests(AgcDriver::VulkanDevice& device) {
