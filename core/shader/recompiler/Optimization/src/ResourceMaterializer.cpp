@@ -2522,7 +2522,11 @@ bool ResourceMaterializer::BindlessCandidate(const ImageResource& image, IrShade
 }
 
 bool ResourceMaterializer::BindlessImage(const ShaderInfo& info, IrShaderStage stage, std::uint32_t resource) {
-    return resource < info.images.size() && resource < info.runtimeImageModes.size() && BindlessCandidate(info.images[resource], stage) && !info.runtimeImageModes[resource].empty();
+    if (resource >= info.images.size() || resource >= info.runtimeImageModes.size() || !BindlessCandidate(info.images[resource], stage) || info.runtimeImageModes[resource].empty()) return false;
+    for (const auto& pair : info.sampledPairs) {
+        if (pair.image == resource && pair.sampler < info.samplers.size() && info.samplers[pair.sampler].nestedTable) return false;
+    }
+    return true;
 }
 
 bool ResourceMaterializer::UsesBindlessImages(const ShaderInfo& info, IrShaderStage stage) {
