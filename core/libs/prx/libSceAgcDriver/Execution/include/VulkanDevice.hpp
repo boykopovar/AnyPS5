@@ -90,6 +90,7 @@ public:
     VulkanDevice& operator=(const VulkanDevice&) = delete;
     std::string DeviceName() const;
     bool BindlessImagesEnabled() const;
+    const std::string& BindlessUnsupportedReason() const;
     bool TextureServiceRunning() const;
     const Graphics::TextureService* BindlessService() const;
     void BindlessPresentWait();

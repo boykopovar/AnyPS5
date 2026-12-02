@@ -972,6 +972,10 @@ int flagTests(bool on) {
     }();
     if (device == nullptr) return Skipped;
     Require(AgcDriver::Graphics::BindlessImagesRequested() == on, "APS5_BINDLESS_IMAGES does not match the test mode");
+    if (on && !device->BindlessImagesEnabled() && !device->BindlessUnsupportedReason().empty()) {
+        std::cout << "skipped, the device lacks " << device->BindlessUnsupportedReason() << " for the bindless heap\n";
+        return Skipped;
+    }
     Require(device->BindlessImagesEnabled() == on, on ? "APS5_BINDLESS_IMAGES=1 did not create the bindless table on a device that supports it" : "the bindless table exists without APS5_BINDLESS_IMAGES=1");
     std::cout << "bindless flag " << (on ? "on" : "off") << ": table " << (device->BindlessImagesEnabled() ? "created" : "absent") << " on " << device->DeviceName() << '\n';
     return 0;
