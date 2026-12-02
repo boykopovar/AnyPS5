@@ -52,6 +52,9 @@ struct Counters {
     std::uint64_t maxLoadNanoseconds = 0;
     std::uint64_t prebuiltBytesRead = 0;
     std::uint64_t prebuiltLoadNanoseconds = 0;
+    std::uint64_t evictions = 0;
+    std::uint64_t evictedBytes = 0;
+    std::uint64_t retiredVersions = 0;
 };
 
 [[nodiscard]] std::uint64_t SourceVersion();
@@ -85,6 +88,7 @@ void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan>
 [[nodiscard]] bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words);
 void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words);
 void Flush();
+void Trim();
 void ReleaseMapped(const SharedSpirv& spirv) noexcept;
 void Shutdown();
 [[nodiscard]] unsigned Writers();

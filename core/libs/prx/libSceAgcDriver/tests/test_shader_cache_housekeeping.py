@@ -41,7 +41,7 @@ def main():
         match = re.search(r'housekeeping version ([0-9a-f]{16})', bootstrap.stdout)
         assert match, bootstrap.stdout
         version = match.group(1)
-        siblings = [digit + version[1:] for digit in '0123' if digit != version[0]]
+        siblings = [digit + version[1:] for digit in '01234' if digit != version[0]][:4]
         root = sandbox / 'cache-\u00e4\u6f22'
         if mode.endswith('long'):
             while len(str(root)) < 230:
@@ -52,6 +52,7 @@ def main():
         current = root / version
         current.mkdir(parents=True)
         old = time.time() - 30 * 24 * 3600
+        recent = time.time() - 2 * 24 * 3600
         for parent in (root, outside):
             for index, name in enumerate(siblings):
                 folder = parent / name
@@ -59,7 +60,7 @@ def main():
                 (folder / 'sentinel').write_bytes(b'preserve outside the cache root')
                 if index != 1:
                     (folder / 'last-used').write_bytes(b'')
-                    os.utime(folder / 'last-used', (old if index == 0 else time.time(),) * 2)
+                    os.utime(folder / 'last-used', ({0: old, 2: time.time(), 3: recent}[index],) * 2)
                 os.utime(folder, (old, old))
         (outside / 'outside.tmp.1').write_bytes(b'not a cache temporary')
         os.utime(outside / 'outside.tmp.1', (old, old))
@@ -92,6 +93,8 @@ def main():
         assert (current / 'last-used').stat().st_mtime >= started - 2, 'active cache stamp was not refreshed'
         for name in siblings[:2]:
             assert not (root / name).exists(), 'stale cache directory was not removed'
+        assert not (root / siblings[3]).exists(), 'a cache directory older than the newest kept sibling was not removed'
+        assert not list(root.glob('*.deleting')), 'a removed cache directory was left behind'
         assert (root / siblings[2] / 'sentinel').read_bytes() == b'preserve outside the cache root'
         assert not (current / 'old.tmp.1').exists(), 'old temporary file was not removed'
         assert (current / 'fresh.tmp.1').read_bytes() == b'cached bytes'

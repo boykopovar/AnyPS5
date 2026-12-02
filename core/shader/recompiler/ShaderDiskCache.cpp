@@ -3,6 +3,7 @@
 #include "RdnaDecoder/DiagnosticSink.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "CacheKey.hpp"
+#include "ShaderCacheBudget.hpp"
 #include "ShaderCachePack.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ThreadOwned.hpp"
@@ -1542,6 +1543,11 @@ LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byt
 
 std::atomic<unsigned> runningWriters{0};
 
+ShaderCacheBudget::EntryId entryId(std::span<const std::byte> key) {
+    const auto hashes = HashBytes<2>(key, {0x5eed0001ull, 0x5eed0002ull});
+    return {hashes[0], hashes[1]};
+}
+
 class DiskStore {
 public:
     explicit DiskStore(bool stopped) {
@@ -1549,11 +1555,14 @@ public:
         if (root.empty()) return;
         this->root = root;
         directory = root / hex(SourceVersion());
+        budget = ShaderCacheBudget::ReadSettings();
         discoverPrebuilt();
         stopping = stopped;
         if (stopping) return;
         writer = Libc::StartHostThread([this] { run(); });
         runningWriters.fetch_add(1, std::memory_order_acq_rel);
+        keeperRunning = true;
+        keeper = Libc::StartHostThread([this] { keep(); });
     }
 
     [[nodiscard]] bool Enabled() const { return !directory.empty(); }
@@ -1605,11 +1614,13 @@ public:
     }
 
     std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, const CompiledVariant& variant) {
-        const auto path = directory / EntryName(key);
+        const auto id = entryId(key);
+        const auto path = directory / ShaderCacheBudget::EntryFileName(id);
         const auto file = EncodeEntry(key, variant);
         if (!WriteFileAtomically(path, file)) return nullptr;
         writes.fetch_add(1, std::memory_order_relaxed);
         bytesWritten.fetch_add(file.size(), std::memory_order_relaxed);
+        noteWrite(id, file.size());
         auto mapped = MapFile(path);
         if (mapped == nullptr) return nullptr;
         auto persisted = std::make_shared<CompiledVariant>();
@@ -1635,9 +1646,31 @@ public:
             stopped = std::move(writer);
         }
         wake.notify_all();
-        if (!stopped.joinable()) return;
-        if (stopped.get_id() == std::this_thread::get_id()) stopped.detach();
-        else stopped.join();
+        if (stopped.joinable()) {
+            if (stopped.get_id() == std::this_thread::get_id()) stopped.detach();
+            else stopped.join();
+        }
+        std::thread keeping;
+        {
+            std::lock_guard lock(keeperMutex);
+            keeperStop.store(true, std::memory_order_relaxed);
+            keeperRunning = false;
+            touches.clear();
+            keeping = std::move(keeper);
+        }
+        keeperWake.notify_all();
+        if (!keeping.joinable()) return;
+        if (keeping.get_id() == std::this_thread::get_id()) keeping.detach();
+        else keeping.join();
+    }
+
+    void Trim() {
+        {
+            std::unique_lock lock(keeperMutex);
+            keeperWake.wait(lock, [&] { return indexed || !keeperRunning; });
+            if (!indexed) return;
+        }
+        trim();
     }
 
     Counters Totals() const {
@@ -1667,6 +1700,9 @@ public:
         counters.maxLoadNanoseconds = maxLoadNanoseconds.load(std::memory_order_relaxed);
         counters.prebuiltBytesRead = prebuiltBytesRead.load(std::memory_order_relaxed);
         counters.prebuiltLoadNanoseconds = prebuiltLoadNanoseconds.load(std::memory_order_relaxed);
+        counters.evictions = evictions.load(std::memory_order_relaxed);
+        counters.evictedBytes = evictedBytes.load(std::memory_order_relaxed);
+        counters.retiredVersions = retiredVersions.load(std::memory_order_relaxed);
         return counters;
     }
 
@@ -1769,7 +1805,8 @@ private:
     template<typename TDecode>
     bool load(std::span<const std::byte> key, TDecode&& decode, std::atomic<std::uint64_t>& hitCount, std::atomic<std::uint64_t>& missCount, std::atomic<std::uint64_t>& failureCount) {
         const auto started = std::chrono::steady_clock::now();
-        const auto name = EntryName(key);
+        const auto id = entryId(key);
+        const auto name = ShaderCacheBudget::EntryFileName(id);
         thread_local std::vector<std::byte>* fileSlot = nullptr;
         auto& file = ThreadOwned(fileSlot);
         bool loaded = false;
@@ -1789,6 +1826,7 @@ private:
                     hitCount.fetch_add(1, std::memory_order_relaxed);
                     bytesRead.fetch_add(bytes.size(), std::memory_order_relaxed);
                     loaded = true;
+                    noteHit(id);
                     break;
                 case LoadStatus::Absent:
                 case LoadStatus::KeyMismatch:
@@ -1822,7 +1860,6 @@ private:
 
     void run() {
         std::fprintf(stderr, "[shader-disk-cache] %s (source version %s, format %u)\n", directory.string().c_str(), hex(SourceVersion()).c_str(), FormatVersion);
-        housekeeping();
         std::unique_lock lock(mutex);
         while (true) {
             wake.wait_for(lock, std::chrono::seconds(10), [&] { return !jobs.empty() || stopping; });
@@ -1847,12 +1884,136 @@ private:
 
     void write(const Job& job) {
         const auto file = job.plan != nullptr ? EncodePlanEntry(job.key, *job.plan) : !job.words.empty() ? wrapEntry(job.key, std::as_bytes(std::span(job.words))) : EncodeEntry(job.key, *job.variant);
-        if (!file.empty() && WriteFileAtomically(directory / EntryName(job.key), file)) {
+        const auto id = entryId(job.key);
+        const auto path = directory / ShaderCacheBudget::EntryFileName(id);
+        if (!file.empty() && WriteFileAtomically(path, file)) {
             (job.plan != nullptr ? planWrites : !job.words.empty() ? specializedWrites : writes).fetch_add(1, std::memory_order_relaxed);
             bytesWritten.fetch_add(file.size(), std::memory_order_relaxed);
+            noteWrite(id, file.size());
         } else {
             const auto failures = writeFailures.fetch_add(1, std::memory_order_relaxed);
-            if (failures < 4) std::fprintf(stderr, "[shader-disk-cache] cannot write %s\n", (directory / EntryName(job.key)).string().c_str());
+            if (failures < 4) std::fprintf(stderr, "[shader-disk-cache] cannot write %s\n", path.string().c_str());
+        }
+    }
+
+    void noteWrite(ShaderCacheBudget::EntryId id, std::uint64_t bytes) {
+        index.Note(id, bytes, ShaderCacheBudget::Clock::now());
+        if (budget.maxBytes == 0 || index.Bytes() <= budget.maxBytes) return;
+        {
+            std::lock_guard lock(keeperMutex);
+            if (!keeperRunning) return;
+        }
+        keeperWake.notify_all();
+    }
+
+    void noteHit(ShaderCacheBudget::EntryId id) {
+        bool wakeKeeper = false;
+        {
+            std::lock_guard lock(keeperMutex);
+            if (!keeperRunning || budget.maxBytes == 0) return;
+            touches.push_back(id);
+            wakeKeeper = touches.size() == TouchBatch;
+        }
+        if (wakeKeeper) keeperWake.notify_all();
+    }
+
+    bool overBudget() const {
+        return indexed && budget.maxBytes != 0 && index.Bytes() > budget.maxBytes;
+    }
+
+    std::filesystem::path nativeDirectory() const {
+#ifdef _WIN32
+        std::error_code error;
+        auto native = NativeCachePath_nid_no_patch(directory, error);
+        return error ? directory : native;
+#else
+        return directory;
+#endif
+    }
+
+    void keep() {
+        housekeeping();
+        removeRetired();
+        {
+            std::lock_guard guard(trimMutex);
+            if (budget.maxBytes != 0) {
+                const auto started = std::chrono::steady_clock::now();
+                ShaderCacheBudget::ScanEntries(nativeDirectory(), keeperStop, [&](ShaderCacheBudget::EntryId id, std::uint64_t bytes, ShaderCacheBudget::Clock::time_point used) { index.Discover(id, bytes, used); });
+                if (keeperStop.load(std::memory_order_relaxed)) return finishKeeper();
+                std::fprintf(stderr, "[shader-disk-cache] %zu entries, %.1f MiB of a %llu MiB budget (ANYPS5_SHADER_CACHE_MAX_MIB), listed in %.0f ms\n", index.Count(), static_cast<double>(index.Bytes()) / (1024.0 * 1024.0),
+                             static_cast<unsigned long long>(budget.maxBytes >> 20u), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+            }
+        }
+        {
+            std::lock_guard lock(keeperMutex);
+            indexed = true;
+        }
+        keeperWake.notify_all();
+        auto stamped = std::chrono::steady_clock::now();
+        std::unique_lock lock(keeperMutex);
+        while (!keeperStop.load(std::memory_order_relaxed)) {
+            lock.unlock();
+            trim();
+            if (std::chrono::steady_clock::now() - stamped >= ShaderCacheBudget::StampInterval) {
+                refreshWriteTime(nativeDirectory() / "last-used");
+                stamped = std::chrono::steady_clock::now();
+            }
+            lock.lock();
+            keeperWake.wait_for(lock, std::chrono::seconds(60), [&] { return keeperStop.load(std::memory_order_relaxed) || touches.size() >= TouchBatch || overBudget(); });
+        }
+        lock.unlock();
+        finishKeeper();
+    }
+
+    void finishKeeper() {
+        {
+            std::lock_guard lock(keeperMutex);
+            keeperRunning = false;
+        }
+        keeperWake.notify_all();
+    }
+
+    void trim() {
+        std::lock_guard guard(trimMutex);
+        std::vector<ShaderCacheBudget::EntryId> pending;
+        {
+            std::lock_guard lock(keeperMutex);
+            pending.swap(touches);
+        }
+        const auto active = nativeDirectory();
+        const auto now = ShaderCacheBudget::Clock::now();
+        for (const auto id : pending) {
+            const auto touched = index.Touch(id, sessionStart, now);
+            if (touched == ShaderCacheBudget::Index::Touched::Recent) continue;
+            const auto path = active / ShaderCacheBudget::EntryFileName(id);
+            refreshWriteTime(path);
+            if (touched != ShaderCacheBudget::Index::Touched::Unknown) continue;
+            std::error_code error;
+            const auto bytes = std::filesystem::file_size(path, error);
+            if (!error) index.Discover(id, bytes, now);
+        }
+        if (!overBudget()) return;
+        const auto victims = index.TakeOldest(ShaderCacheBudget::TrimTarget(budget.maxBytes));
+        std::uint64_t freed = 0;
+        std::size_t removed = 0;
+        for (const auto& victim : victims) {
+            std::error_code error;
+            if (std::filesystem::remove(active / ShaderCacheBudget::EntryFileName(victim.id), error)) {
+                freed += victim.bytes;
+                ++removed;
+            }
+            if (keeperStop.load(std::memory_order_relaxed)) break;
+        }
+        evictions.fetch_add(removed, std::memory_order_relaxed);
+        evictedBytes.fetch_add(freed, std::memory_order_relaxed);
+        if (removed != 0) ShaderRecompiler::ProfileLine("[shader-disk-cache] removed %zu least recently used entries (%.1f MiB) to stay within %llu MiB (ANYPS5_SHADER_CACHE_MAX_MIB); %.1f MiB left\n", removed, static_cast<double>(freed) / (1024.0 * 1024.0),
+                                                        static_cast<unsigned long long>(budget.maxBytes >> 20u), static_cast<double>(index.Bytes()) / (1024.0 * 1024.0));
+    }
+
+    void removeRetired() {
+        for (const auto& retired : retiring) {
+            if (keeperStop.load(std::memory_order_relaxed)) return;
+            if (ShaderCacheBudget::RemoveRetired(retired, keeperStop)) retiredVersions.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -1903,18 +2064,31 @@ private:
         std::ofstream(stamp, std::ios::binary | std::ios::trunc).close();
         refreshWriteTime(stamp);
         const auto now = std::chrono::system_clock::now();
-        const auto hexDigits = std::filesystem::path("0123456789abcdef").native();
+        std::vector<ShaderCacheBudget::Version> siblings;
         File::ForEachDirectoryEntry(cacheRoot, error, [&](const auto& entry) {
-            const auto name = entry.filename().native();
+            const auto name = entry.filename();
             std::error_code entryError;
-            if (entry == active || name.size() != 16 || name.find_first_not_of(hexDigits) != name.npos ||
-                !std::filesystem::is_directory(entry, entryError)) return;
+            if (entry == active || !std::filesystem::is_directory(entry, entryError) || entryError) return;
+            if (ShaderCacheBudget::IsRetiredName(name)) {
+                retiring.push_back(entry);
+                return;
+            }
+            if (!ShaderCacheBudget::IsVersionName(name)) return;
             auto used = lastWriteTime(entry / "last-used");
             if (!used) used = lastWriteTime(entry);
-            if (used && now - *used > std::chrono::hours(24 * 14)) {
-                RemoveTree(entry, entryError);
-            }
+            siblings.push_back({entry, used});
         });
+        for (const auto& stale : ShaderCacheBudget::StaleVersions(std::move(siblings), budget.keepVersions, now)) {
+            const auto retired = ShaderCacheBudget::RetiredName(stale);
+            std::error_code renameError;
+            std::filesystem::rename(stale, retired, renameError);
+            if (renameError) {
+                std::fprintf(stderr, "[shader-disk-cache] kept %s: cannot move it aside for removal (%s); another process may be using it\n", stale.string().c_str(), renameError.message().c_str());
+                continue;
+            }
+            std::fprintf(stderr, "[shader-disk-cache] removing %s: another recompiler version's cache, not among the %zu newest kept (ANYPS5_SHADER_CACHE_KEEP_VERSIONS)\n", stale.string().c_str(), budget.keepVersions);
+            retiring.push_back(retired);
+        }
         const auto temporaryMarker = std::filesystem::path(".tmp.").native();
         File::ForEachDirectoryEntry(active, error, [&](const auto& entry) {
             if (entry.filename().native().find(temporaryMarker) == std::filesystem::path::string_type::npos) return;
@@ -1956,8 +2130,23 @@ private:
         reportedLoadNs = loadNs;
     }
 
+    static constexpr std::size_t TouchBatch = 4096;
+
     std::filesystem::path root;
     std::filesystem::path directory;
+    ShaderCacheBudget::Settings budget;
+    ShaderCacheBudget::Index index;
+    const ShaderCacheBudget::Clock::time_point sessionStart = ShaderCacheBudget::Clock::now();
+    std::vector<std::filesystem::path> retiring;
+    std::mutex keeperMutex;
+    std::condition_variable keeperWake;
+    std::vector<ShaderCacheBudget::EntryId> touches;
+    std::atomic<bool> keeperStop{false};
+    bool keeperRunning = false;
+    std::atomic<bool> indexed{false};
+    std::thread keeper;
+    std::mutex trimMutex;
+    std::atomic<std::uint64_t> evictions{0}, evictedBytes{0}, retiredVersions{0};
     std::vector<std::unique_ptr<CachePack>> packs;
     std::vector<std::filesystem::path> looseDirectories;
     std::mutex mutex;
@@ -2060,8 +2249,7 @@ void BuildPlanKey(const RecompileRequest& request, std::uint32_t hostSubgroupSiz
 }
 
 std::string EntryName(std::span<const std::byte> key) {
-    const auto hashes = HashBytes<2>(key, {0x5eed0001ull, 0x5eed0002ull});
-    return hex(hashes[0]) + hex(hashes[1]) + ".bin";
+    return ShaderCacheBudget::EntryFileName(entryId(key));
 }
 
 void EncodeResult(const RecompileResult& result, std::vector<std::byte>& out) {
@@ -2193,6 +2381,11 @@ std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, c
 void Flush() {
     auto& instance = store();
     if (instance.Enabled()) instance.Flush();
+}
+
+void Trim() {
+    auto& instance = store();
+    if (instance.Enabled()) instance.Trim();
 }
 
 void ReleaseMapped(const SharedSpirv& spirv) noexcept {

@@ -1,6 +1,7 @@
 #include "ShaderDiskCache.hpp"
 #include "ImageTableAbi.hpp"
 #include "CacheKey.hpp"
+#include "ShaderCacheBudget.hpp"
 #include "ShaderCachePack.hpp"
 #include "VertexInputSpecialization.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
@@ -3112,11 +3113,149 @@ void verifyNanSpeculationKey() {
     require(ShaderDiskCache::SourceVersionFor(off, true) != version(base), "enabling speculation does not change the cache version");
 }
 
+void verifyStaleVersions() {
+    using namespace ShaderCacheBudget;
+    const auto now = Clock::now();
+    const auto hours = [&](int count) { return std::optional<Clock::time_point>(now - std::chrono::hours(count)); };
+    const std::vector<Version> siblings{
+        {"a", hours(72)}, {"b", hours(48)}, {"c", std::nullopt}, {"d", hours(24 * 30)}, {"e", hours(24)},
+    };
+    const auto names = [](const std::vector<std::filesystem::path>& paths) {
+        std::vector<std::string> sorted;
+        for (const auto& path : paths) sorted.push_back(path.string());
+        std::ranges::sort(sorted);
+        return sorted;
+    };
+    require(names(StaleVersions(siblings, 1, now)) == std::vector<std::string>{"a", "b", "d"}, "keeping one version did not keep only the most recently used one");
+    require(names(StaleVersions(siblings, 2, now)) == std::vector<std::string>{"a", "d"}, "keeping two versions did not keep the two most recently used ones");
+    require(names(StaleVersions(siblings, 0, now)) == std::vector<std::string>{"a", "b", "d", "e"}, "keeping no version kept one");
+    require(names(StaleVersions(siblings, 10, now)) == std::vector<std::string>{"d"}, "a version unused for 30 days was kept");
+    const std::vector<Version> busy{{"old", hours(48)}, {"running", std::optional<Clock::time_point>(now - std::chrono::minutes(20))}, {"other", std::optional<Clock::time_point>(now - std::chrono::minutes(5))}};
+    require(names(StaleVersions(busy, 0, now)) == std::vector<std::string>{"old"}, "a version another process used within the hour was removed");
+    require(IsVersionName("0123456789abcdef") && !IsVersionName("0123456789abcdeF") && !IsVersionName("compute-ahead"), "version folder names are not recognized");
+    require(IsRetiredName(RetiredName("0123456789abcdef")) && !IsRetiredName("compute-ahead.deleting"), "retired folder names are not recognized");
+}
+
+void verifyBudgetIndex() {
+    using namespace ShaderCacheBudget;
+    const EntryId id{0x0123456789abcdefull, 0xfedcba9876543210ull};
+    require(EntryFileName(id) == "0123456789abcdeffedcba9876543210.bin", "entry file names changed");
+    require(ParseEntryName(EntryFileName(id)) == id, "an entry file name does not parse back");
+    require(!ParseEntryName("vk-pipelines-1002-73bf-00800000-0.bin") && !ParseEntryName("0123456789abcdeffedcba9876543210.bin.tmp.1") && !ParseEntryName("last-used"), "a file that is not an entry parses as one");
+    require(TrimTarget(1000) == 900, "the trim target is not nine tenths of the budget");
+
+    const auto start = Clock::now();
+    const auto at = [&](int seconds) { return start + std::chrono::seconds(seconds); };
+    Index index;
+    index.Discover({1, 0}, 100, at(1));
+    index.Discover({2, 0}, 100, at(2));
+    index.Discover({3, 0}, 100, at(3));
+    index.Discover({4, 0}, 100, at(4));
+    index.Discover({4, 0}, 900, at(0));
+    require(index.Bytes() == 400 && index.Count() == 4, "a rediscovered entry was counted twice");
+    index.Note({2, 0}, 150, at(2));
+    require(index.Bytes() == 450, "a rewritten entry did not replace its size");
+    require(index.Touch({1, 0}, at(5), at(10)) == Index::Touched::Refreshed, "touching an entry older than the session did not ask for its time to be refreshed");
+    require(index.Touch({1, 0}, at(5), at(11)) == Index::Touched::Recent, "an entry touched in this session asked for a second refresh");
+    require(index.Touch({9, 0}, at(5), at(10)) == Index::Touched::Unknown, "an entry the index does not hold was not reported as unknown");
+    require(index.TakeOldest(450).empty(), "an index within its target evicted entries");
+    const auto victims = index.TakeOldest(200);
+    require(victims.size() == 2 && victims[0].id == EntryId{2, 0} && victims[1].id == EntryId{3, 0}, "eviction did not remove the least recently used entries first");
+    require(victims[0].bytes == 150 && index.Bytes() == 200 && index.Count() == 2, "eviction did not account the bytes it removed");
+}
+
+void verifyBudgetSettings() {
+    clearEnvironment("ANYPS5_SHADER_CACHE_MAX_MIB");
+    clearEnvironment("ANYPS5_SHADER_CACHE_KEEP_VERSIONS");
+    auto settings = ShaderCacheBudget::ReadSettings();
+    require(settings.maxBytes == (ShaderCacheBudget::DefaultMaxMiB << 20u) && settings.keepVersions == ShaderCacheBudget::DefaultKeepVersions, "the budget defaults changed");
+    setEnvironment("ANYPS5_SHADER_CACHE_MAX_MIB", "0");
+    setEnvironment("ANYPS5_SHADER_CACHE_KEEP_VERSIONS", "3");
+    settings = ShaderCacheBudget::ReadSettings();
+    require(settings.maxBytes == 0 && settings.keepVersions == 3, "the budget settings were not read");
+    for (const char* malformed : {"-1", "12 GiB", "0x10", "99999999999999999999"}) {
+        setEnvironment("ANYPS5_SHADER_CACHE_MAX_MIB", malformed);
+        bool refused = false;
+        try {
+            static_cast<void>(ShaderCacheBudget::ReadSettings());
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        require(refused, std::string("a malformed ANYPS5_SHADER_CACHE_MAX_MIB was accepted: ") + malformed);
+    }
+    clearEnvironment("ANYPS5_SHADER_CACHE_MAX_MIB");
+    clearEnvironment("ANYPS5_SHADER_CACHE_KEEP_VERSIONS");
+}
+
+std::vector<std::byte> budgetKey(std::uint8_t index) {
+    return {std::byte{0x62}, std::byte{0x75}, std::byte{0x64}, std::byte{0x67}, std::byte{index}};
+}
+
+const std::vector<std::uint32_t>& budgetWords() {
+    static const std::vector<std::uint32_t> words = [] {
+        std::vector<std::uint32_t> filled(75000);
+        for (std::size_t index = 0; index < filled.size(); ++index) filled[index] = static_cast<std::uint32_t>(index * 2654435761u);
+        return filled;
+    }();
+    return words;
+}
+
+int runBudgetSeed() {
+    for (std::uint8_t index = 1; index <= 4; ++index) ShaderDiskCache::StoreSpecialized(budgetKey(index), budgetWords());
+    ShaderDiskCache::Flush();
+    return 0;
+}
+
+int runBudgetTrim() {
+    const auto started = std::filesystem::file_time_type::clock::now();
+    const auto entry = [](std::uint8_t index) { return ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(budgetKey(index)); };
+    std::vector<std::uint32_t> loaded;
+    require(ShaderDiskCache::LoadSpecialized(budgetKey(3), loaded) && loaded == budgetWords(), "the third budget entry does not load");
+    ShaderDiskCache::Trim();
+    require(!std::filesystem::exists(entry(2)), "the least recently used entry was kept over the budget");
+    for (const std::uint8_t index : {1, 3, 4}) require(std::filesystem::exists(entry(index)), "an entry within the budget was removed: " + std::to_string(index));
+    require(std::filesystem::exists(ShaderDiskCache::EntryDirectory() / "vk-pipelines-budget.bin"), "the budget removed the pipeline cache");
+    require(std::filesystem::last_write_time(entry(3)) >= started - std::chrono::seconds(2), "a loaded entry's time was not refreshed");
+    ShaderDiskCache::StoreSpecialized(budgetKey(5), budgetWords());
+    ShaderDiskCache::Flush();
+    ShaderDiskCache::Trim();
+    require(!std::filesystem::exists(entry(4)), "the oldest entry was kept after a write went over the budget");
+    for (const std::uint8_t index : {1, 3, 5}) require(std::filesystem::exists(entry(index)), "a recently used entry was removed: " + std::to_string(index));
+    const auto totals = ShaderDiskCache::Totals();
+    require(totals.evictions == 2 && totals.evictedBytes > 2 * budgetWords().size() * sizeof(std::uint32_t), "the evictions were not counted");
+    std::cout << "the shader disk cache kept to its budget, least recently used first\n";
+    return 0;
+}
+
+void verifyBudget(const std::filesystem::path& self, const std::filesystem::path& restore) {
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-shader-cache-budget-" + std::to_string(std::random_device{}()));
+    setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+    setEnvironment("ANYPS5_SHADER_CACHE_MAX_MIB", "0");
+    require(RunSelf(self, "--budget-seed") == 0, "the budget seeding process failed");
+    const auto version = directory / ShaderDiskCache::EntryDirectory().filename();
+    const auto now = std::filesystem::file_time_type::clock::now();
+    const auto age = [&](const std::filesystem::path& path, int days) { std::filesystem::last_write_time(path, now - std::chrono::hours(24 * days)); };
+    const int days[] = {10, 40, 30, 20};
+    for (std::uint8_t index = 1; index <= 4; ++index) age(version / ShaderDiskCache::EntryName(budgetKey(index)), days[index - 1]);
+    {
+        std::ofstream pipelines(version / "vk-pipelines-budget.bin", std::ios::binary);
+        pipelines << std::string(400000, 'p');
+    }
+    age(version / "vk-pipelines-budget.bin", 50);
+    setEnvironment("ANYPS5_SHADER_CACHE_MAX_MIB", "1");
+    const auto status = RunSelf(self, "--budget-trim");
+    clearEnvironment("ANYPS5_SHADER_CACHE_MAX_MIB");
+    setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", restore);
+    require(status == 0, "the budget process failed");
+    removeCacheDirectory(directory);
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--housekeeping-safety") {
             const auto directory = ShaderDiskCache::EntryDirectory();
             require(!directory.empty(), "the housekeeping fixture cache is disabled");
+            ShaderDiskCache::Trim();
             ShaderDiskCache::Shutdown();
             require(ShaderDiskCache::Writers() == 0, "the housekeeping writer did not stop");
             std::cout << "housekeeping version " << directory.filename().string() << '\n';
@@ -3161,12 +3300,17 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--load-prebuilt") return runPrebuiltLoadingProcess();
         if (argc == 2 && std::string_view(argv[1]) == "--no-failure-memo") return runWithoutFailureMemo();
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized();
+        if (argc == 2 && std::string_view(argv[1]) == "--budget-seed") return runBudgetSeed();
+        if (argc == 2 && std::string_view(argv[1]) == "--budget-trim") return runBudgetTrim();
         if (argc == 2 && std::string_view(argv[1]).starts_with("--load-plan")) return runPlanLoadingProcess(argv[1]);
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-shader-disk-cache-test-" + std::to_string(std::random_device{}()));
         std::filesystem::remove_all(directory);
         verifyDefaultDirectory(ArgumentPath(argv, 0));
         setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
         setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+        verifyStaleVersions();
+        verifyBudgetIndex();
+        verifyBudgetSettings();
         verifyNanSpeculationKey();
         verifyAtomicReplacement(directory);
         verifyResultRoundTrip();
@@ -3201,6 +3345,7 @@ int main(int argc, char** argv) {
         verifySharedPlanBudget();
         verifyQueuedPlanWrite();
         verifyPlanReport();
+        verifyBudget(ArgumentPath(argv, 0), directory);
         ShaderRecompiler::ShaderDiskCache::Flush();
         removeCacheDirectory(directory);
         std::cout << "shader disk cache tests passed\n";
