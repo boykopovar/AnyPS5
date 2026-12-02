@@ -38,7 +38,6 @@ constexpr std::size_t CallerOffset = 0x0000;
 constexpr std::size_t InputOffset = 0x2000;
 constexpr std::size_t OutputOffset = 0x3000;
 constexpr std::size_t UserBlockOffset = 0x5000;
-constexpr std::size_t TableBase = 0x10000;
 constexpr std::size_t ReturnOffset = 0x18000;
 constexpr std::size_t ReturnStride = 16;
 constexpr std::size_t CalleeOffset = 0x1f000;
@@ -47,12 +46,13 @@ constexpr std::uint32_t LinkedTargets = 64;
 constexpr std::size_t LongCodeBytes = 2u << 20u;
 constexpr std::uint32_t LongCalleeWords = (1u << 18u) - 64u;
 constexpr std::uint32_t LongCallees = 65;
+constexpr std::uint32_t SplitTargets = 2048;
 
 constexpr std::size_t ShiftedCalleeOffset = 0x1f800;
 constexpr std::uint32_t FirstTargets = 40;
 constexpr std::uint32_t DisjointTargets = 60;
 
-enum class Mode { Loop, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence };
+enum class Mode { Loop, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, TargetsAt, TargetsOver };
 
 struct Callee {
     std::vector<std::uint32_t> code;
@@ -193,6 +193,20 @@ std::vector<std::vector<std::uint64_t>> TableStages(Mode mode, const std::array<
             stages.push_back(std::exchange(entries, {}));
             return stages;
         }
+        case Mode::TargetsAt: {
+            loopEntries(targets);
+            auto* code = NewBlock();
+            const std::vector<std::uint32_t> words(SplitTargets - 3u, 0xbe80200eu);
+            std::memcpy(code, words.data(), words.size() * sizeof(std::uint32_t));
+            for (std::uint32_t index = 0; index < words.size(); ++index) entries.push_back(Address(code) + index * sizeof(std::uint32_t));
+            break;
+        }
+        case Mode::TargetsOver: {
+            loopEntries(targets);
+            const auto code = Address(NewBlock());
+            for (std::uint32_t index = 0; index < SplitTargets - 2u; ++index) entries.push_back(code + 2u + index * sizeof(std::uint32_t));
+            break;
+        }
     }
     return {entries};
 }
@@ -215,7 +229,9 @@ int main(int argc, char** argv) {
             else if (argument == "--misaligned-callee") mode = Mode::MisalignedCallee;
             else if (argument == "--long-callees") mode = Mode::LongCallees;
             else if (argument == "--table-sequence") mode = Mode::TableSequence;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence]");
+            else if (argument == "--targets-at") mode = Mode::TargetsAt;
+            else if (argument == "--targets-over") mode = Mode::TargetsOver;
+            else throw std::runtime_error("usage: [--cpu-rounds] [--wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --targets-at | --targets-over]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
@@ -245,7 +261,7 @@ int main(int argc, char** argv) {
             input[index] = 0x9e3779b9u * (index + 1u);
             output[index] = 0xdeadbeefu;
         }
-        auto* table = reinterpret_cast<std::uint64_t*>(block + TableBase);
+        auto* table = reinterpret_cast<std::uint64_t*>(NewBlock());
         const auto stages = TableStages(mode, targets, shifted, block);
         std::vector<std::uint32_t> userData(UserData, 0u);
         const auto inputDescriptor = BufferDescriptor(Address(input), Lanes * Groups * 4u);
@@ -257,7 +273,7 @@ int main(int argc, char** argv) {
         userData[13] = static_cast<std::uint32_t>(userBlock >> 32u);
         for (std::size_t stage = 0; stage < stages.size(); ++stage) {
             const auto& entries = stages[stage];
-            Require(TableBase + entries.size() * 16u <= ReturnOffset, "split table call driver: the call table overlaps its callees");
+            Require(entries.size() * 16u <= BlockBytes, "split table call driver: the call table does not fit its block");
             std::vector<std::uint64_t> words(entries.size() * 2u, 0u);
             for (std::size_t entry = 0; entry < entries.size(); ++entry) words[entry * 2u] = entries[entry];
             const auto tableDescriptor = BufferDescriptor(Address(table), static_cast<std::uint32_t>(entries.size() * 16u));
