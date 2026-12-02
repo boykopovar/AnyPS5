@@ -2249,7 +2249,17 @@ private:
     void RebasePublication(std::size_t index) {
         if (publication.empty()) return;
         try {
-            publication[index] = CapturePublication(sampling.initial[index]);
+            const auto& range = sampling.initial[index];
+            auto& kept = publication[index];
+            if (kept.range.address == range.address && kept.range.bytes == range.bytes) {
+                const auto generation = GuestMemory::CollectWritesUncached(range.address, range.bytes);
+                if (GuestMemory::UnchangedSinceCollected(range.address, range.bytes, kept.range.generation) && GuestMemory::UnchangedSince(range.address, range.bytes, kept.range.generation)) {
+                    kept.range = range;
+                    kept.range.generation = generation;
+                    return;
+                }
+            }
+            publication[index] = CapturePublication(range);
         } catch (...) {
             publicationFailure = std::current_exception();
             publication.clear();
