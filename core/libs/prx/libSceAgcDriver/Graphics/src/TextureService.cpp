@@ -353,7 +353,13 @@ TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessRes
         }
         lateLineAt = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     }
-    if (options.worker) worker = std::thread([this] { workerLoop(); });
+    if (!options.worker) return;
+    try {
+        worker = std::thread([this] { workerLoop(); });
+    } catch (...) {
+        ReleaseNotices();
+        throw;
+    }
 }
 
 TextureService::~TextureService() {
