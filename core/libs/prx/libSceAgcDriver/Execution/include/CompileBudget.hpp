@@ -149,11 +149,11 @@ inline std::optional<std::uint64_t> CgroupHeadroomUnder(const std::string& mount
     for (;;) {
         const auto directory = mount + (leaf == "/" ? std::string{} : leaf);
         if (const auto current = readFirstWord(directory + "/memory.current"); current.has_value() && !current->empty() && std::isdigit(static_cast<unsigned char>(current->front()))) {
-            const auto used = std::strtoull(current->c_str(), nullptr, 10);
+            const std::uint64_t used = std::strtoull(current->c_str(), nullptr, 10);
             for (const char* file : {"/memory.max", "/memory.high"}) {
                 const auto text = readFirstWord(directory + file);
                 if (!text.has_value() || text->empty() || !std::isdigit(static_cast<unsigned char>(text->front()))) continue;
-                const auto limit = std::strtoull(text->c_str(), nullptr, 10);
+                const std::uint64_t limit = std::strtoull(text->c_str(), nullptr, 10);
                 const auto room = limit > used ? limit - used : std::uint64_t{0};
                 lowest = lowest.has_value() ? std::min(*lowest, room) : room;
             }
