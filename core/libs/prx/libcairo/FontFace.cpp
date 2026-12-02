@@ -1,5 +1,8 @@
 #include "prx/libcairo/include/FontFace.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libfontconfig/libfontconfig.hpp"
+
+#include <CairoBackend.h>
 
 #include <atomic>
 #include <cerrno>
@@ -7,15 +10,13 @@
 #include <map>
 #include <mutex>
 #include <new>
-#include <tuple>
 #include <vector>
 
 namespace {
 
 constexpr int kSuccess = 0;
 constexpr int kNoMemory = 1;
-
-using CacheKey = std::tuple<const FreeType::GuestFaceRec*, std::int64_t, unsigned>;
+constexpr int kFileNotFound = 18;
 
 }
 
@@ -29,7 +30,9 @@ struct CairoFontFaceState {
     bool immortal{};
     bool finalizing{};
     int status{kSuccess};
-    CacheKey key{};
+    CairoFtFontFaceKey key{};
+    FcPattern* pattern{};
+    cairo_font_face_t* backend{};
     std::vector<UserDataSlot> userData;
 };
 
@@ -40,8 +43,8 @@ std::mutex& CacheMutex() {
     return *mutex;
 }
 
-std::map<CacheKey, CairoFontFaceState*>& Cache() {
-    static auto* cache = new std::map<CacheKey, CairoFontFaceState*>;
+std::map<CairoFtFontFaceKey, CairoFontFaceState*>& Cache() {
+    static auto* cache = new std::map<CairoFtFontFaceKey, CairoFontFaceState*>;
     return *cache;
 }
 
@@ -53,12 +56,15 @@ CairoFontFace* Handle(CairoFontFaceState* state) {
     return reinterpret_cast<CairoFontFace*>(state);
 }
 
-CairoFontFace* NilFace() {
-    static CairoFontFaceState nil{.immortal = true, .status = kNoMemory};
-    return Handle(&nil);
+std::mutex& BackendMutex() {
+    static auto* mutex = new std::mutex;
+    return *mutex;
 }
 
+const cairo_user_data_key_t backendKey{};
+
 void Finalize(CairoFontFaceState* state) {
+    if (state->pattern) FcPatternDestroy_nid_postfix(state->pattern);
     for (std::size_t slot = state->userData.size(); slot-- > 0;) {
         const auto& entry = state->userData[slot];
         if (entry.data && entry.destroy) entry.destroy(entry.data);
@@ -66,18 +72,51 @@ void Finalize(CairoFontFaceState* state) {
     delete state;
 }
 
+void FinalizeBackend(void* data) {
+    auto* state = static_cast<CairoFontFaceState*>(data);
+    state->finalizing = true;
+    Finalize(state);
 }
 
-extern "C" {
+}
 
-CairoFontFace* APS5_VABI cairo_ft_font_face_create_for_ft_face(FreeType::GuestFaceRec* face, int loadFlags) {
-    if (!face) NotImplemented_nid_no_patch(__func__);
-    std::int64_t faceIndex{};
-    const int savedErrno = errno;
-    const bool readable = GuestCopyIn_nid_no_patch(&faceIndex, &face->face_index, sizeof(faceIndex));
-    errno = savedErrno;
-    if (!readable) NotImplemented_nid_no_patch(__func__);
-    const CacheKey key{face, faceIndex, static_cast<unsigned>(loadFlags)};
+CairoFontFace* CairoFontFaceFromBackend_nid_no_patch(cairo_font_face_t* face) {
+    if (!face) return nullptr;
+    std::lock_guard lock(BackendMutex());
+    if (aps5_cairo_font_face_get_reference_count(face) == 0) {
+        static auto* faces = new std::map<cairo_font_face_t*, CairoFontFaceState*>;
+        auto& state = (*faces)[face];
+        if (!state) state = new CairoFontFaceState{.immortal = true, .status = aps5_cairo_font_face_status(face), .backend = face};
+        return Handle(state);
+    }
+    if (auto* found = aps5_cairo_font_face_get_user_data(face, &backendKey))
+        return Handle(static_cast<CairoFontFaceState*>(found));
+    auto* state = new CairoFontFaceState{.backend = face};
+    if (aps5_cairo_font_face_set_user_data(face, &backendKey, state, FinalizeBackend) != CAIRO_STATUS_SUCCESS) {
+        delete state;
+        throw std::bad_alloc();
+    }
+    return Handle(state);
+}
+
+cairo_font_face_t* CairoFontFaceBackend_nid_no_patch(CairoFontFace* face, const char* function) {
+    if (!face) return nullptr;
+    auto* backend = State(face)->backend;
+    if (!backend) NotImplemented_nid_no_patch(function);
+    return backend;
+}
+
+CairoFontFace* CairoFontFaceNilNoMemory() {
+    static CairoFontFaceState nil{.immortal = true, .status = kNoMemory};
+    return Handle(&nil);
+}
+
+CairoFontFace* CairoFontFaceNilFileNotFound() {
+    static CairoFontFaceState nil{.immortal = true, .status = kFileNotFound};
+    return Handle(&nil);
+}
+
+CairoFontFace* CairoFtFontFaceFind(const CairoFtFontFaceKey& key) {
     std::lock_guard lock(CacheMutex());
     auto& cache = Cache();
     if (const auto found = cache.find(key); found != cache.end()) {
@@ -85,18 +124,48 @@ CairoFontFace* APS5_VABI cairo_ft_font_face_create_for_ft_face(FreeType::GuestFa
         return Handle(found->second);
     }
     auto* state = new (std::nothrow) CairoFontFaceState;
-    if (!state) return NilFace();
-    state->key = key;
+    if (!state) return CairoFontFaceNilNoMemory();
     try {
-        cache.emplace(key, state);
+        state->key = key;
+        cache.emplace(state->key, state);
     } catch (const std::bad_alloc&) {
         delete state;
-        return NilFace();
+        return CairoFontFaceNilNoMemory();
     }
     return Handle(state);
 }
 
+CairoFontFace* CairoFtFontFaceForPattern(FcPattern* duplicate) {
+    auto* state = new (std::nothrow) CairoFontFaceState;
+    if (!state) {
+        FcPatternDestroy_nid_postfix(duplicate);
+        return CairoFontFaceNilNoMemory();
+    }
+    state->pattern = duplicate;
+    return Handle(state);
+}
+
+extern "C" {
+
+CairoFontFace* APS5_VABI cairo_ft_font_face_create_for_ft_face(FreeType::GuestFaceRec* face, int loadFlags) {
+    if (!face) NotImplemented_nid_no_patch(__func__);
+    std::int64_t faceIndex{};
+    const bool readable = GuestCopyIn_nid_no_patch(&faceIndex, &face->face_index, sizeof(faceIndex));
+    if (!readable) NotImplemented_nid_no_patch(__func__);
+    CairoFtFontFaceKey key;
+    key.fromFace = true;
+    key.face = face;
+    key.id = faceIndex;
+    key.loadFlags = loadFlags;
+    return CairoFtFontFaceFind(key);
+}
+
 CairoFontFace* APS5_VABI cairo_font_face_reference(CairoFontFace* fontFace) {
+    if (fontFace && State(fontFace)->backend) {
+        if (State(fontFace)->finalizing) NotImplemented_nid_no_patch(__func__);
+        aps5_cairo_font_face_reference(State(fontFace)->backend);
+        return fontFace;
+    }
     if (fontFace && !State(fontFace)->immortal)
         State(fontFace)->references.fetch_add(1, std::memory_order_relaxed);
     return fontFace;
@@ -105,6 +174,11 @@ CairoFontFace* APS5_VABI cairo_font_face_reference(CairoFontFace* fontFace) {
 void APS5_VABI cairo_font_face_destroy(CairoFontFace* fontFace) {
     if (!fontFace || State(fontFace)->immortal) return;
     auto* state = State(fontFace);
+    if (state->backend) {
+        if (state->finalizing) NotImplemented_nid_no_patch(__func__);
+        aps5_cairo_font_face_destroy(state->backend);
+        return;
+    }
     {
         std::lock_guard lock(CacheMutex());
         auto count = state->references.load(std::memory_order_acquire);
@@ -113,7 +187,8 @@ void APS5_VABI cairo_font_face_destroy(CairoFontFace* fontFace) {
         if (state->finalizing) NotImplemented_nid_no_patch(__func__);
         state->finalizing = true;
         auto& cache = Cache();
-        if (const auto found = cache.find(state->key); found != cache.end() && found->second == state) cache.erase(found);
+        if (!state->pattern)
+            if (const auto found = cache.find(state->key); found != cache.end() && found->second == state) cache.erase(found);
     }
     Finalize(state);
 }
