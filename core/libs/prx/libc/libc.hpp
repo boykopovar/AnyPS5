@@ -7,3 +7,4 @@
 #include "prx/libc/include/SonyCrt.hpp"
 #include "prx/libc/include/LibcxxStringSearch.hpp"
 #include "prx/libc/include/WindowsFormatting.hpp"
+#include "prx/libc/include/LibcxxStreambufTransfer.hpp"
