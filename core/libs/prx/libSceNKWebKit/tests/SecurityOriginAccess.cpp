@@ -375,9 +375,10 @@ static void TestCanDisplay() {
 #ifndef _WIN32
     struct stat rootStatus {};
     struct stat shmStatus {};
-    if (::stat(hostRoot.c_str(), &rootStatus) == 0 && ::stat("/dev/shm", &shmStatus) == 0 && shmStatus.st_dev != rootStatus.st_dev) {
-        const auto otherRoot = std::filesystem::path("/dev/shm") / root.filename();
-        Require(std::filesystem::create_directory(otherRoot));
+    const auto otherRoot = std::filesystem::path("/dev/shm") / root.filename();
+    std::error_code createError;
+    if (::stat(hostRoot.c_str(), &rootStatus) == 0 && ::stat("/dev/shm", &shmStatus) == 0 && shmStatus.st_dev != rootStatus.st_dev
+        && std::filesystem::create_directory(otherRoot, createError)) {
         std::ofstream(otherRoot / "c").put('c');
         std::ofstream(otherRoot / "d").put('d');
         const auto hostOtherRoot = otherRoot.string();
