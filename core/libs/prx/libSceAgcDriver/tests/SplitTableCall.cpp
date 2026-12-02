@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #if ANYPS5_ENABLE_SPIRV_TOOLS
 #include <spirv-tools/libspirv.hpp>
@@ -124,30 +125,43 @@ void CheckSamePart(const SplitTableCallProgram& lazy, const SplitTableCallProgra
 }
 
 void CheckLazyContinuationMatches() {
+    std::vector<TableCallee> callees{{0x10000u, {0xbf068000u, 0x4a020285u, 0xbe80200eu}}, {0x20000u, {0x4a0202c0u, 0xbe80200eu}}, {0x30000u, {0x34020281u, 0xbe80200eu}}, {0x40000u, {0xbe8c0380u, 0xbe80200eu}}};
+    for (std::uint64_t target = 0x50000u; target < 0x50000u + 64u * 0x10u; target += 0x10u) callees.push_back({target, {0xbe80200eu}});
     const auto caller = ContinuedCaller();
     const auto program = RdnaInstructionDecoder{}.Decode(caller);
     const auto calls = FindTableCalls(program, SwappcInfo{false, 0u, 14u, 32u});
     Check(calls.size() == 1u, "the continued caller holds no table call");
-    std::vector<TableCallee> callees{{0x10000u, {0xbf068000u, 0x4a020285u, 0xbe80200eu}}, {0x20000u, {0x4a0202c0u, 0xbe80200eu}}, {0x30000u, {0x34020281u, 0xbe80200eu}}, {0x40000u, {0xbe8c0380u, 0xbe80200eu}}};
-    for (std::uint64_t target = 0x50000u; target < 0x50000u + 64u * 0x10u; target += 0x10u) callees.push_back({target, {0xbe80200eu}});
     std::string refusal;
     const auto continuation = ContinueTableCall(program, calls[0], callees, 56u, refusal);
     Check(continuation.has_value(), "the continued caller cannot continue: " + refusal);
     const auto eager = BuildTableCallContinuation(program, calls[0], callees, *continuation);
-    const auto frame = PrepareTableCallContinuation(program, calls[0], *continuation);
-    Check(frame.slots == eager.stateVectors, "the continuation frame holds " + std::to_string(frame.slots) + " state slots, the eager build " + std::to_string(eager.stateVectors));
-    CheckSamePart(frame.entry, eager.entry, "entry");
-    CheckSamePart(frame.resume, eager.resume, "resume");
     Check(eager.callees.size() == callees.size(), "the eager build holds " + std::to_string(eager.callees.size()) + " callee parts for " + std::to_string(callees.size()) + " callees");
+    TableCallContinuationFrame frame;
+    {
+        const auto ownCaller = ContinuedCaller();
+        const auto ownProgram = RdnaInstructionDecoder{}.Decode(ownCaller);
+        const auto ownCalls = FindTableCalls(ownProgram, SwappcInfo{false, 0u, 14u, 32u});
+        Check(ownCalls.size() == 1u, "the continued caller copy holds no table call");
+        std::string ownRefusal;
+        const auto ownContinuation = ContinueTableCall(ownProgram, ownCalls[0], callees, 56u, ownRefusal);
+        Check(ownContinuation.has_value(), "the continued caller copy cannot continue: " + ownRefusal);
+        frame = PrepareTableCallContinuation(ownProgram, ownCalls[0], *ownContinuation);
+    }
+    TableCallContinuationFrame moved(std::move(frame));
+    TableCallContinuationFrame assigned;
+    assigned = std::move(moved);
+    Check(assigned.slots == eager.stateVectors, "the continuation frame holds " + std::to_string(assigned.slots) + " state slots, the eager build " + std::to_string(eager.stateVectors));
+    CheckSamePart(assigned.entry, eager.entry, "entry");
+    CheckSamePart(assigned.resume, eager.resume, "resume");
     const std::array<std::uint32_t, 16> userData{};
     for (std::size_t index = 0; index < callees.size(); ++index) {
         const auto name = "callee " + std::to_string(index);
-        const auto lazy = BuildTableCallContinuationCallee(frame, callees[index]);
+        const auto lazy = BuildTableCallContinuationCallee(assigned, callees[index]);
         CheckSamePart(lazy, eager.callees[index], name);
         if (index < 5u) CheckSplitModule(RecompileSplit(lazy, userData, 0x720000u + index * 0x1000u), name);
     }
-    CheckSplitModule(RecompileSplit(frame.entry, userData, 0x710000u), "continued entry");
-    CheckSplitModule(RecompileSplit(frame.resume, userData, 0x730000u), "continued resume");
+    CheckSplitModule(RecompileSplit(assigned.entry, userData, 0x710000u), "continued entry");
+    CheckSplitModule(RecompileSplit(assigned.resume, userData, 0x730000u), "continued resume");
 }
 
 struct Interpolation {
