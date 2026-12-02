@@ -285,6 +285,11 @@ void APS5_VABI ucnv_cbFromUWriteUChars_nid_postfix(Icu::ConverterFromUnicodeArgs
     if (targetLimit < target || inputLimit < inputStart ||
         targetLimit - target > SIZE_MAX / sizeof(std::int32_t)) APS5_INVALID_ARG_EX;
     const auto capacity = static_cast<std::size_t>(targetLimit - target);
+    if (inputStart == inputLimit && inputLimit != UINTPTR_MAX && capacity <= INT32_MAX && native.converter) {
+        UConverter state{};
+        if (!GuestCopyIn_nid_no_patch(&state, native.converter, sizeof(state))) APS5_INVALID_ARG_EX;
+        if (state.charErrorBufferLength <= 0 && state.preFromULength >= 0) return;
+    }
     const GuestArena::HostWrite argumentAccess(arguments, sizeof(native));
     const GuestArena::HostWrite sourceAccess(source, sizeof(*source));
     const GuestArena::HostWrite targetAccess(native.target, capacity);

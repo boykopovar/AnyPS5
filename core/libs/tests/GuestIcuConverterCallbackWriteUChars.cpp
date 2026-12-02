@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "unicode/ucnv.h"
+#include "unicode/ucnv_cb.h"
 #include <array>
 #include <cerrno>
 #include <cstdint>
@@ -8,6 +9,12 @@
 #include <cstdlib>
 #include <exception>
 #include <type_traits>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -51,6 +58,40 @@ struct Converter {
     ~Converter() {
         ucnv_close(value);
     }
+};
+
+class ReadOnlyStatus {
+public:
+    explicit ReadOnlyStatus(std::int32_t value) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        bytes = info.dwPageSize;
+        status = static_cast<std::int32_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(status != nullptr, "allocate status page");
+        *status = value;
+        DWORD previous = 0;
+        Require(VirtualProtect(status, bytes, PAGE_READONLY, &previous) != 0, "protect status page");
+#else
+        bytes = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        auto* page = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(page != MAP_FAILED, "allocate status page");
+        status = static_cast<std::int32_t*>(page);
+        *status = value;
+        Require(mprotect(status, bytes, PROT_READ) == 0, "protect status page");
+#endif
+    }
+
+    ~ReadOnlyStatus() {
+#ifdef _WIN32
+        VirtualFree(status, 0, MEM_RELEASE);
+#else
+        munmap(status, bytes);
+#endif
+    }
+
+    std::int32_t* status = nullptr;
+    std::size_t bytes = 0;
 };
 
 Icu::ConverterFromUnicodeArgs* Guest(UConverterFromUnicodeArgs* arguments) {
@@ -112,6 +153,70 @@ void EmptyWrite(Converter& converter) {
     Require(target == std::array<char, 4>{'x', 'x', 'x', 'x'}, "empty target unchanged");
     Require(offsets == std::array<std::int32_t, 4>{31, 31, 31, 31}, "empty offsets unchanged");
     Require(errno == 37, "empty write preserves errno");
+}
+
+void EmptyReadOnlyStatus(Converter& converter) {
+    ucnv_resetFromUnicode(converter.value);
+    const std::array<char16_t, 1> input{u'Q'};
+    const char16_t* source = input.data();
+    std::array<char, 4> target{'x', 'x', 'x', 'x'};
+    std::array<std::int32_t, 4> offsets{31, 31, 31, 31};
+    UConverterFromUnicodeArgs arguments{};
+    arguments.size = sizeof(arguments);
+    arguments.converter = converter.value;
+    arguments.target = target.data() + 1;
+    arguments.targetLimit = target.data() + 3;
+    arguments.offsets = offsets.data() + 1;
+    for (const auto value : {U_ZERO_ERROR, U_USING_DEFAULT_WARNING}) {
+        ReadOnlyStatus status(value);
+        ucnv_cbFromUWriteUChars(&arguments, &source, source, 12, reinterpret_cast<UErrorCode*>(status.status));
+        Require(*status.status == value, "native empty read-only status unchanged");
+        expectedWrites = {reinterpret_cast<std::uintptr_t>(&arguments),
+                          reinterpret_cast<std::uintptr_t>(&source),
+                          reinterpret_cast<std::uintptr_t>(arguments.target),
+                          reinterpret_cast<std::uintptr_t>(arguments.offsets),
+                          reinterpret_cast<std::uintptr_t>(converter.value),
+                          reinterpret_cast<std::uintptr_t>(status.status)};
+        observedWrites = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ObserveHostWrite);
+        errno = 37;
+        ucnv_cbFromUWriteUChars_nid_postfix(Guest(&arguments), &source, source, 12, status.status);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(observedWrites == 0, "clean empty input opens no output guards");
+        Require(*status.status == value && source == input.data(), "empty read-only status and source unchanged");
+        Require(arguments.target == target.data() + 1 && arguments.offsets == offsets.data() + 1, "empty read-only output pointers unchanged");
+        Require(target == std::array<char, 4>{'x', 'x', 'x', 'x'}, "empty read-only target unchanged");
+        Require(offsets == std::array<std::int32_t, 4>{31, 31, 31, 31}, "empty read-only offsets unchanged");
+        Require(errno == 37, "empty read-only call preserves errno");
+    }
+}
+
+void EmptyWriteWithPendingBuffer(Converter& converter) {
+    ucnv_resetFromUnicode(converter.value);
+    const std::array<char16_t, 3> input{u'A', u'B', u'C'};
+    const char16_t* source = input.data();
+    std::array<char, 1> firstTarget{};
+    UConverterFromUnicodeArgs arguments{};
+    arguments.size = sizeof(arguments);
+    arguments.converter = converter.value;
+    arguments.target = firstTarget.data();
+    arguments.targetLimit = firstTarget.data() + firstTarget.size();
+    UErrorCode status = U_ZERO_ERROR;
+    ucnv_cbFromUWriteUChars(&arguments, &source, input.data() + input.size(), 0, &status);
+    Require(status == U_BUFFER_OVERFLOW_ERROR && source == input.data() + input.size(), "native callback seeds pending bytes");
+    std::array<char, 4> target{'x', 'x', 'x', 'x'};
+    std::array<std::int32_t, 4> offsets{31, 31, 31, 31};
+    arguments.target = target.data() + 1;
+    arguments.targetLimit = target.data() + 3;
+    arguments.offsets = offsets.data() + 1;
+    std::int32_t guestStatus = U_ZERO_ERROR;
+    errno = 41;
+    ucnv_cbFromUWriteUChars_nid_postfix(Guest(&arguments), &source, source, 14, &guestStatus);
+    Require(guestStatus == U_ZERO_ERROR && source == input.data() + input.size(), "pending empty call preserves source and status");
+    Require(target == std::array<char, 4>{'x', 'B', 'C', 'x'}, "pending empty call drains bytes");
+    Require(offsets == std::array<std::int32_t, 4>{31, 14, 14, 31}, "pending empty call writes callback offsets");
+    Require(arguments.target == target.data() + 3 && arguments.offsets == offsets.data() + 3, "pending empty call advances output pointers");
+    Require(errno == 41, "pending empty call preserves errno");
 }
 
 void OverflowWrite(Converter& converter) {
@@ -189,6 +294,8 @@ int main() {
     Converter converter;
     SuccessfulWrite(converter);
     EmptyWrite(converter);
+    EmptyReadOnlyStatus(converter);
+    EmptyWriteWithPendingBuffer(converter);
     OverflowWrite(converter);
     FailedStatusNoAccess();
     NullPointers();
