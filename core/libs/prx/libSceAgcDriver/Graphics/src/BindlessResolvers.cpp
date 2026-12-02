@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
@@ -15,7 +16,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
-#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -117,7 +117,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     std::copy_n(key.begin(), Abi::DescriptorWords, state->words.begin());
     if (found->image.r128) {
         state->words = R128TextureWords(state->words);
-        static const bool stats = std::getenv("APS5_BINDLESS_STATS") != nullptr || std::getenv("APS5_PROFILE_DRAW") != nullptr;
+        static const bool stats = BindlessStatsRequested();
         static std::atomic<std::uint32_t> reports{0};
         if (stats && reports.fetch_add(1u, std::memory_order_relaxed) < 16u) {
             std::fprintf(stderr, "[bindless] 128-bit T# %08x %08x %08x %08x read as %08x %08x %08x %08x 0 %08x 0 0 (MAX_MIP from LAST_LEVEL%s)\n",
