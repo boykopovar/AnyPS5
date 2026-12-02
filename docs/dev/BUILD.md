@@ -120,6 +120,10 @@ target counts as up to date, so a stale patched module is not rebuilt.
 
 `tools/public_headers_manifest.py [--root <dir>]` inventories the inputs of the public header package, with a content hash for each file, without creating an archive. `--root` defaults to the repository that contains the script.
 
+Each manifest entry uses its path in the archive, such as `include/anyps5/...` or `LICENSE`. The `headers` count
+excludes the license. Compare `entries` by `path`, using `size` in bytes and `sha256` to find changed inputs before
+building an archive.
+
 ## Windows setup and troubleshooting
 
 The full build also requires Python 3 for glslang and Git for Windows with Bash for libusb's version-header generation. A minimal Git installation without Bash is insufficient for the full build.
