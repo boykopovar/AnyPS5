@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderRequestJournal.hpp"
+#include "CacheKey.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include <algorithm>
@@ -414,8 +415,7 @@ void TestDedupAndTornTail(const std::filesystem::path& dir) {
     reqA.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {}, false, 1u, {}};
     reqA.layout = {0u, 0u, 0u, 128u};
 
-    RecompileRequest reqADupAddr = reqA;
-    reqADupAddr.shader.codeAddress = 0x99990000ull;
+    RecompileRequest reqADup = reqA;
 
     RecompileRequest reqB = reqA;
     reqB.context.compute->partialThreads = {1u, 1u, 1u};
@@ -429,7 +429,7 @@ void TestDedupAndTornTail(const std::filesystem::path& dir) {
     {
         ShaderRequestJournalWriter writer(path, 16ull << 20u);
         Require(writer.Record(reqA), "first request should record");
-        Require(!writer.Record(reqADupAddr), "duplicate request with different codeAddress should deduplicate");
+        Require(!writer.Record(reqADup), "identical request should deduplicate");
         Require(writer.Record(reqB), "second variant sharing code should record");
         const auto totals = writer.Totals();
         Require(totals.recordedCodes == 1u, "shared code should be recorded once");
@@ -473,6 +473,63 @@ void TestDedupAndTornTail(const std::filesystem::path& dir) {
     }
 }
 
+void TestAddressSensitiveSuppressionVariants(const std::filesystem::path& dir) {
+    using namespace AgcDriver::Graphics;
+    using namespace ShaderRecompiler;
+
+    constexpr std::uint64_t UnsuppressedAddr = 0x11110000ull;
+    constexpr std::uint64_t SuppressedAddr = 0x22220000ull;
+    struct SuppressionGuard {
+        std::uint64_t address = 0u;
+        bool active = false;
+        explicit SuppressionGuard(std::uint64_t target) : address(target), active(SuppressNanSpeculation(target)) {}
+        ~SuppressionGuard() {
+            if (active) RestoreNanSpeculation(address);
+        }
+    };
+    SuppressionGuard guard(SuppressedAddr);
+    Require(!NanSpeculationSuppressed(UnsuppressedAddr), "unsuppressed address was unexpectedly suppressed");
+    Require(NanSpeculationSuppressed(SuppressedAddr), "suppressed address was not marked suppressed");
+
+    const std::vector<std::uint32_t> sharedCode{0x06020300u, 0xbf810000u};
+    RecompileRequest unsuppressedReq{};
+    unsuppressedReq.shader = {ShaderStage::Compute, UnsuppressedAddr, sharedCode, 0u, {}};
+    unsuppressedReq.context.waveSize = 64u;
+    unsuppressedReq.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {}, false, 1u, {}};
+    unsuppressedReq.layout = {0u, 0u, 0u, 128u};
+
+    RecompileRequest suppressedReq = unsuppressedReq;
+    suppressedReq.shader.codeAddress = SuppressedAddr;
+
+    std::vector<std::uint64_t> unsuppressedKey;
+    std::vector<std::uint64_t> suppressedKey;
+    RecompileCacheKey::Build(unsuppressedReq, unsuppressedKey);
+    RecompileCacheKey::Build(suppressedReq, suppressedKey);
+    Require(unsuppressedKey != suppressedKey, "cache keys for unsuppressed and suppressed addresses unexpectedly matched");
+
+    const auto path = dir / "address_suppression.journal";
+    {
+        ShaderRequestJournalWriter writer(path, 16ull << 20u);
+        Require(writer.Record(unsuppressedReq), "unsuppressed request should record");
+        Require(writer.Record(suppressedReq), "same-code request at distinct suppressed codeAddress should not deduplicate");
+        Require(!writer.Record(suppressedReq), "identical request at same suppressed codeAddress should deduplicate");
+        const auto totals = writer.Totals();
+        Require(totals.recordedCodes == 1u, "shared code across addresses should be recorded once");
+        Require(totals.recordedRequests == 2u, "both address-distinct requests should be recorded");
+        Require(totals.duplicateRequests == 1u, "duplicate count for repeated suppressed request mismatch");
+    }
+
+    std::vector<JournaledShaderRequest> loaded;
+    ShaderRequestJournalLoadStats stats{};
+    Require(LoadShaderRequestJournal(path, loaded, &stats), "address suppression journal failed to load");
+    Require(stats.headerValid && stats.codeRecords == 1u && stats.requestRecords == 2u && stats.droppedRecords == 0u, "address suppression journal stats mismatch");
+    Require(loaded.size() == 2u, "expected both address-distinct requests after round-trip");
+    Require(loaded[0].requestId != loaded[1].requestId, "distinct codeAddress requests produced identical requestId");
+    Require(loaded[0].codeId == loaded[1].codeId && loaded[0].code == loaded[1].code, "address-distinct requests did not share code buffer");
+    Require(loaded[0].codeAddress == UnsuppressedAddr && loaded[1].codeAddress == SuppressedAddr, "round-trip codeAddress values mismatch");
+    Require(!NanSpeculationSuppressed(loaded[0].codeAddress) && NanSpeculationSuppressed(loaded[1].codeAddress), "suppression states did not survive round-trip");
+}
+
 void TestCorruptAndOutOfRangeRejection(const std::filesystem::path& dir) {
     using namespace AgcDriver::Graphics;
 
@@ -507,6 +564,7 @@ void TestCorruptAndOutOfRangeRejection(const std::filesystem::path& dir) {
     std::vector<std::byte> badStageCanonical;
     AppendValue(badStageCanonical, fakeCodeId[0]);
     AppendValue(badStageCanonical, fakeCodeId[1]);
+    AppendValue<std::uint64_t>(badStageCanonical, 0x1000ull);
     AppendValue<std::uint8_t>(badStageCanonical, 0u);
     AppendValue<std::uint8_t>(badStageCanonical, 99u);
     AppendValue<std::uint32_t>(badStageCanonical, 64u);
@@ -523,7 +581,6 @@ void TestCorruptAndOutOfRangeRejection(const std::filesystem::path& dir) {
     std::vector<std::byte> badReqPayload;
     AppendValue(badReqPayload, badReqId[0]);
     AppendValue(badReqPayload, badReqId[1]);
-    AppendValue<std::uint64_t>(badReqPayload, 0x1000ull);
     badReqPayload.insert(badReqPayload.end(), badStageCanonical.begin(), badStageCanonical.end());
 
     const std::array<std::uint32_t, 1> goodCode{0xbf810000u};
@@ -538,6 +595,7 @@ void TestCorruptAndOutOfRangeRejection(const std::filesystem::path& dir) {
     std::vector<std::byte> badInterpCanonical;
     AppendValue(badInterpCanonical, goodCodeId[0]);
     AppendValue(badInterpCanonical, goodCodeId[1]);
+    AppendValue<std::uint64_t>(badInterpCanonical, 0x2000ull);
     AppendValue<std::uint8_t>(badInterpCanonical, 0u);
     AppendValue<std::uint8_t>(badInterpCanonical, static_cast<std::uint8_t>(ShaderRecompiler::ShaderStage::Fragment));
     AppendValue<std::uint32_t>(badInterpCanonical, 64u);
@@ -553,7 +611,6 @@ void TestCorruptAndOutOfRangeRejection(const std::filesystem::path& dir) {
     std::vector<std::byte> badInterpPayload;
     AppendValue(badInterpPayload, badInterpId[0]);
     AppendValue(badInterpPayload, badInterpId[1]);
-    AppendValue<std::uint64_t>(badInterpPayload, 0x2000ull);
     badInterpPayload.insert(badInterpPayload.end(), badInterpCanonical.begin(), badInterpCanonical.end());
 
     WriteRawJournal(badEnumsPath, FileHeaderRaw{ShaderRequestJournalMagic, ShaderRequestJournalFormat, 0u, 0u, {0u, 0u}}, {
@@ -624,7 +681,7 @@ void TestMultiThreadGlobalRecordAndFlush(const std::filesystem::path& cacheRoot)
                 const auto codeIdx = variant % 8u;
                 const auto lds = (variant / 8u) * 256u + (t % 2u) * 128u;
                 RecompileRequest req{};
-                req.shader = {ShaderStage::Compute, 0x80000000ull + variant * 0x100ull + t, codes[codeIdx], 0u, {}};
+                req.shader = {ShaderStage::Compute, 0x80000000ull + variant * 0x100ull + (t % 2u) * 0x10ull, codes[codeIdx], 0u, {}};
                 req.context.waveSize = 64u;
                 req.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, lds, {}, false, 1u, {}};
                 req.layout = {0u, 0u, 0u, 128u};
@@ -755,6 +812,7 @@ int main() {
         TempDir root("agc_shader_request_journal_test");
         TestAllStageRoundtrip(root.path);
         TestDedupAndTornTail(root.path);
+        TestAddressSensitiveSuppressionVariants(root.path);
         TestCorruptAndOutOfRangeRejection(root.path);
         TestMaxBytesLimit(root.path);
         TestReadOnlyLoadDoesNotCreateLock(root.path);
