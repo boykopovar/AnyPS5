@@ -65,6 +65,8 @@ struct BindlessResolution {
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
+    mutable std::uint64_t depthSurfaces = 0;
+    bool depthBacked = false;
     bool perUse = false;
     bool dcc = false;
 };

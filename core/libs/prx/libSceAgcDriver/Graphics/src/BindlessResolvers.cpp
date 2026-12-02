@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -166,6 +167,8 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
 BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepared) {
     const auto state = std::static_pointer_cast<Prepared>(prepared.state);
     Require(state != nullptr, "a bindless entry reached commit without its prepared state");
+    const auto depthSurfaces = DepthSurfacesSerial();
+    const bool depthBacked = DepthSurfaceAt(prepared.address);
     auto texture = CachedTableTexture(context, state->words, state->resource, state->guestBytes, state->depthCompare);
     Require(texture != nullptr, "the texture cache returned no texture for a bindless entry");
     BindlessResolution resolution;
@@ -177,6 +180,8 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.address = prepared.address;
     resolution.bytes = prepared.bytes;
     resolution.generation = prepared.generation;
+    resolution.depthSurfaces = depthSurfaces;
+    resolution.depthBacked = depthBacked;
     resolution.dcc = state->resource.dccAddress != 0u;
     resolution.perUse = texture->IsDepthCopy() || texture->RefreshedPerUse() || resolution.dcc;
     if (state->samplerClass != Heap::NoSamplerClass) {
@@ -215,7 +220,13 @@ bool DriverBindlessResolver::RefreshGeneration(BindlessPrepared& prepared) {
 
 bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {
     const auto texture = std::static_pointer_cast<Texture>(resolution.owner);
-    return texture == nullptr || !texture->Released();
+    if (texture == nullptr) return true;
+    if (texture->Released()) return false;
+    if (const auto serial = DepthSurfacesSerial(); resolution.depthSurfaces != serial) {
+        if (DepthSurfaceAt(resolution.address) != resolution.depthBacked) return false;
+        resolution.depthSurfaces = serial;
+    }
+    return true;
 }
 
 }

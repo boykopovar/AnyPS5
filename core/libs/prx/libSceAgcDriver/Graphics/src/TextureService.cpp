@@ -591,6 +591,8 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     if (refusal.empty() && fresh.view == found->second.resolution.view && fresh.sampler == found->second.resolution.sampler && fresh.owner == found->second.resolution.owner && fresh.value == found->second.resolution.value) {
         auto& kept = found->second.resolution;
         kept.generation = fresh.generation;
+        kept.depthSurfaces = fresh.depthSurfaces;
+        kept.depthBacked = fresh.depthBacked;
         kept.perUse = fresh.perUse;
         kept.dcc = fresh.dcc;
         if (!kept.perUse && perUseKeys.erase(key) != 0u) ++perUseEpoch;
