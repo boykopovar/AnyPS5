@@ -1,6 +1,8 @@
+#include "GuardedBuffer.hpp"
 #include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 #include <array>
 #include <cstdlib>
+#include <new>
 
 namespace {
 
@@ -119,6 +121,67 @@ void TestOverlappingBuffers() {
     Require(stream.putCurrent == bytes.data() + 3);
 }
 
+int APS5_VABI UnderflowWithoutBuffer(LibcxxStreambuf*) {
+    return 0xfe;
+}
+
+void TestUflowWithoutReadableBuffer() {
+    auto methods = Methods;
+    methods.underflow = UnderflowWithoutBuffer;
+    LibcxxStreambuf stream{};
+    stream.vtable = &methods;
+    Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_postfix(&stream) == 0xfe);
+    Require(stream.getCurrent == nullptr);
+
+    char sentinel = 'z';
+    stream.getStart = stream.getCurrent = stream.getEnd = &sentinel;
+    Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_postfix(&stream) == 0xfe);
+    Require(stream.getCurrent == &sentinel);
+
+    GuardedBuffer buffer;
+    auto* const unreadable = buffer.At<char>(1) + 1;
+    stream.getCurrent = unreadable;
+    stream.getEnd = unreadable + 1;
+    Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_postfix(&stream) == 0xfe);
+    Require(stream.getCurrent == unreadable);
+}
+
+void TestPartialTransferAtGuardPage() {
+    GuardedBuffer buffer;
+    auto* const byte = buffer.At<char>(1);
+    Fixture fixture{};
+    auto& stream = fixture.stream;
+    stream.vtable = &Methods;
+    char input = 'r';
+    char output = '.';
+    stream.getStart = stream.getCurrent = &input;
+    stream.getEnd = &input + 1;
+    Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsgetnEPcl_nid_postfix(&stream, byte, 2) == 1);
+    Require(*byte == input && stream.getCurrent == stream.getEnd && fixture.uflowCalls == 0);
+
+    stream.putStart = stream.putCurrent = &output;
+    stream.putEnd = &output + 1;
+    Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsputnEPKcl_nid_postfix(&stream, byte, 2) == 1);
+    Require(output == input && stream.putCurrent == stream.putEnd && fixture.overflowCalls == 0);
+}
+
+void TestBufferedCopyRequiresWritableCursor() {
+    GuardedBuffer buffer;
+    auto* const stream = new (buffer.At<LibcxxStreambuf>(1)) LibcxxStreambuf{};
+    char input = 'r';
+    char output = '.';
+    char destination = '.';
+    stream->getStart = stream->getCurrent = &input;
+    stream->getEnd = &input + 1;
+    stream->putStart = stream->putCurrent = &output;
+    stream->putEnd = &output + 1;
+    buffer.ReadOnly();
+    Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsgetnEPcl_nid_postfix(stream, &destination, 1) == 0);
+    Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsputnEPKcl_nid_postfix(stream, &input, 1) == 0);
+    Require(destination == '.' && output == '.');
+    Require(stream->getCurrent == &input && stream->putCurrent == &output);
+}
+
 }
 
 int main() {
@@ -126,6 +189,9 @@ int main() {
     TestRead();
     TestWrite();
     TestOverlappingBuffers();
+    TestUflowWithoutReadableBuffer();
+    TestPartialTransferAtGuardPage();
+    TestBufferedCopyRequiresWritableCursor();
     Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsgetnEPcl_nid_postfix(nullptr, nullptr, 0) == 0);
     Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsgetnEPcl_nid_postfix(nullptr, nullptr, -1) == 0);
     Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsputnEPKcl_nid_postfix(nullptr, nullptr, 0) == 0);
