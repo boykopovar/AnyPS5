@@ -1,4 +1,5 @@
-add_test_executable(agc_driver_texture_service_tests EXCLUDE_FROM_ALL tests/TextureService.cpp ${agcBindlessLookupHeader})
+add_test_executable(agc_driver_texture_service_tests EXCLUDE_FROM_ALL tests/TextureService.cpp)
+add_dependencies(agc_driver_texture_service_tests agc_bindless_lookup_shader)
 target_include_directories(agc_driver_texture_service_tests PRIVATE ${LIBS_INCLUDE_DIR} ${agcTestShaderGeneratedRoot} ${CMAKE_SOURCE_DIR}/core/shader/recompiler ${CMAKE_SOURCE_DIR}/core/shader/recompiler/ControlFlow/include ${CMAKE_SOURCE_DIR}/core/shader/recompiler/IntermediateRepresentation/include ${CMAKE_SOURCE_DIR}/core/shader/recompiler/Optimization/include ${CMAKE_SOURCE_DIR}/core/shader/recompiler/RdnaDecoder/include ${CMAKE_SOURCE_DIR}/core/shader/recompiler/SpirvBackend/include ${CMAKE_SOURCE_DIR}/core/shader/recompiler/Translation/include ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
 target_link_libraries(agc_driver_texture_service_tests PRIVATE libSceAgcDriver SDL2-static libc)
 set_target_properties(agc_driver_texture_service_tests PROPERTIES CXX_EXTENSIONS OFF)
