@@ -2123,6 +2123,7 @@ public:
     std::shared_ptr<std::atomic<bool>> active = std::make_shared<std::atomic<bool>>(true);
     bool sampleable = true;
     bool samplingActive = false;
+    bool htilePartlyFilled = false;
     DepthSamplingState sampling;
     mutable std::vector<GuestMemory::GpuUseObservation> samplingObservations;
     bool clearPending = false;
@@ -4591,6 +4592,26 @@ bool resident(std::uint64_t address, std::uint64_t bytes) {
     return GuestMemory::DescribeCommitted(address, static_cast<std::size_t>(bytes)).whole;
 }
 
+void endSurfacesUnderReusedHtile(const Context& context, const DepthTarget& target) {
+    if (target.htileAddress == 0u) return;
+    const auto end = target.htileAddress + HtileMetadataBytes(target.extent);
+    for (const auto& candidate : surfaces()) {
+        const auto& held = candidate->target;
+        if (!candidate->active->load(std::memory_order_acquire) || candidate->context.device != context.device || !candidate->htilePartlyFilled || holdsTarget(held, target)) continue;
+        if (held.htileAddress >= end || target.htileAddress >= held.htileAddress + HtileMetadataBytes(held.extent)) continue;
+        static std::atomic<std::uint32_t> reports{0};
+        if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] native multisample depth 0x%llx (%ux%u, %u samples, HTILE 0x%llx) ends: its partly filled HTILE is reused by depth target 0x%llx (%ux%u, %u samples, HTILE 0x%llx)\n", static_cast<unsigned long long>(held.address), held.extent.width, held.extent.height, held.samples, static_cast<unsigned long long>(held.htileAddress), static_cast<unsigned long long>(target.address), target.extent.width, target.extent.height, target.samples, static_cast<unsigned long long>(target.htileAddress));
+        {
+            std::unique_lock guardLock(depthGuardMutex());
+            candidate->active->store(false, std::memory_order_release);
+            candidate->hostWritten->store(false, std::memory_order_release);
+            const auto removed = std::erase_if(depthGuards(), [&](const auto& range) { return range.active == candidate->active; });
+            publishDepthGuards(removed != 0);
+        }
+        retire(*candidate);
+    }
+}
+
 }
 
 VkImageView DepthSurfaceView(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilTested) {
@@ -4609,6 +4630,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     settlePendingHtileClear(context, target.address);
     std::unique_lock lock(surfacesMutex());
     const bool cleared = takeClearedHtile(target);
+    endSurfacesUnderReusedHtile(context, target);
     DepthSurface* surface = nullptr;
     for (const auto& candidate : surfaces()) {
         if (candidate->active->load(std::memory_order_acquire) && candidate->context.device == context.device && sameSurface(candidate->target, target)) {
@@ -5568,7 +5590,10 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
             }
             continue;
         }
-        if (overlaps) surface->sampling.Refuse("native multisample depth metadata fill transition is not implemented");
+        if (overlaps) {
+            surface->sampling.Refuse("native multisample depth metadata fill transition is not implemented");
+            surface->htilePartlyFilled = true;
+        }
         if (HtileFillCovers(target.htileAddress, target.extent, address, bytes)) {
             const VkImageAspectFlags written = VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
             surface->ForgetClear(written);

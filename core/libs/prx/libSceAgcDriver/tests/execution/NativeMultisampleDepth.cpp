@@ -3274,6 +3274,34 @@ void CheckEligibility(Context context) {
     NoteDepthMetadataFill(target.htileAddress, HtileMetadataBytes(extent) - 4u, 0u);
     TargetRefuses([&] { lookup(target); }, "metadata fill transition");
     clear();
+    {
+        constexpr VkExtent2D wideExtent{1025u, 67u};
+        const auto wideBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(wideExtent, 4u, samples));
+        TargetMemory wideMemory(wideBytes), apartMetadata(65536u);
+        std::memset(apartMetadata.Data(), 0, 65536u);
+        auto wide = target;
+        wide.address = wideMemory.Address();
+        wide.extent = wideExtent;
+        auto reused = target;
+        reused.address = stencil.Address();
+        reused.samples = 1u;
+        const auto reusedBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+        Require(reusedBytes < HtileMetadataBytes(wideExtent) && HtileMetadataBytes(wideExtent) <= 65536u, "the HTILE reuse cases need a smaller HTILE inside the older one");
+        DepthSurfaceView(context, wide);
+        Require(lookup(wide) != nullptr, "a fresh native depth target was not sampled");
+        NoteDepthMetadataFill(wide.htileAddress, reusedBytes, 0u);
+        TargetRefuses([&] { lookup(wide); }, "metadata fill transition");
+        auto apart = reused;
+        apart.htileAddress = apartMetadata.Address();
+        Require(DepthSurfaceView(context, apart) != VK_NULL_HANDLE, "a depth target with its own HTILE was not bound");
+        TargetRefuses([&] { lookup(wide); }, "metadata fill transition");
+        Require(DepthSurfaceView(context, reused) != VK_NULL_HANDLE, "a depth target bound over the partly filled HTILE of a native depth surface was refused");
+        Require(ResidentDepthOwnersOver(wide.address, wideBytes, false) == 0u, "a native depth surface outlived a different target bound over its partly filled HTILE");
+        clear();
+        DepthSurfaceView(context, wide);
+        Require(lookup(wide) != nullptr, "a native depth target bound again after its HTILE was reused kept the older surface's refusal");
+        clear();
+    }
     DepthSurfaceView(context, target);
     NoteDepthMetadataFill(target.htileAddress, HtileMetadataBytes(extent), 0u);
     TargetRefuses([&] { lookup(target); }, "no complete tracked HTILE store");
