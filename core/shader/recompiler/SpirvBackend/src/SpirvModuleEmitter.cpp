@@ -1162,7 +1162,18 @@ void EmitSurvivingSampleCount(SpirvEmitterState& state) {
         state.module.AddFunction(spv::OpAtomicIAdd, u32, previous, pointer, device, relaxed, ConstantU32(state, 1u));
         return previous;
     };
-    EmitIfCondition(state, EmitCompareU32Constant(state, spv::OpINotEqual, EmitOrU32(state, low, high), 0u), [&] {
+    auto counts = EmitCompareU32Constant(state, spv::OpINotEqual, EmitOrU32(state, low, high), 0u);
+    if (state.pixelValidMaskVariable != 0u) {
+        const auto valid = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, u32, valid, state.pixelValidMaskVariable);
+        counts = Binary(state, spv::OpLogicalAnd, TypeBool(state), counts, EmitCompareU32Constant(state, spv::OpINotEqual, valid, 0u));
+    }
+    if (const auto helperVariable = InputVariableForKind(state, StageInputKind::HelperInvocation); helperVariable != 0u) {
+        const auto helper = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, TypeBool(state), helper, helperVariable);
+        counts = Binary(state, spv::OpLogicalAnd, TypeBool(state), counts, Unary(state, spv::OpLogicalNot, TypeBool(state), helper));
+    }
+    EmitIfCondition(state, counts, [&] {
         const auto previous = add(address);
         EmitIfCondition(state, EmitCompareU32Constant(state, spv::OpIEqual, previous, 0xffffffffu), [&] {
             add(Binary(state, spv::OpIAdd, u64, address, widen(ConstantU32(state, 4u))));
