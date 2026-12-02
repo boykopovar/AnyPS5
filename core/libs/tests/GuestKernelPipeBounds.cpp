@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -132,6 +133,48 @@ void AuditBrokenPipeEpipeBounds() {
     Require(close_nid_postfix(broken[1]) == 0);
 }
 
+int brokenPipeSignals = 0;
+int brokenPipeSignal = 0;
+
+void APS5_VABI CountBrokenPipe(int signal) {
+    ++brokenPipeSignals;
+    brokenPipeSignal = signal;
+    *__error_nid_postfix() = 0;
+}
+
+void AuditBrokenPipeRaisesSigpipe() {
+    constexpr int sigpipe = 13;
+    const auto ignore = reinterpret_cast<GuestHandler>(static_cast<std::uintptr_t>(1));
+    int broken[2] = {-1, -1};
+    Require(pipe_nid_postfix(broken) == 0);
+    Require(close_nid_postfix(broken[0]) == 0);
+    Require(signal_nid_postfix(sigpipe, CountBrokenPipe) != reinterpret_cast<GuestHandler>(static_cast<std::uintptr_t>(-1)));
+
+    char byte = 'z';
+    *__error_nid_postfix() = 0;
+    Require(write_nid_postfix(broken[1], &byte, 1) == -1);
+    Require(*__error_nid_postfix() == guestEpipe && brokenPipeSignals == 1 && brokenPipeSignal == sigpipe);
+
+    *__error_nid_postfix() = 0;
+    Require(_write_nid_postfix(broken[1], &byte, 1) == -1);
+    Require(*__error_nid_postfix() == guestEpipe && brokenPipeSignals == 2);
+
+    KernelIovec vector{&byte, 1};
+    *__error_nid_postfix() = 0;
+    Require(writev_nid_postfix(broken[1], &vector, 1) == -1);
+    Require(*__error_nid_postfix() == guestEpipe && brokenPipeSignals == 3);
+
+    int working[2] = {-1, -1};
+    Require(pipe_nid_postfix(working) == 0);
+    Require(write_nid_postfix(working[1], &byte, 1) == 1 && brokenPipeSignals == 3);
+
+    Require(signal_nid_postfix(sigpipe, ignore) == CountBrokenPipe);
+    Require(write_nid_postfix(broken[1], &byte, 1) == -1);
+    Require(*__error_nid_postfix() == guestEpipe && brokenPipeSignals == 3);
+
+    for (const int descriptor : {broken[1], working[0], working[1]}) Require(close_nid_postfix(descriptor) == 0);
+}
+
 void AuditNonblockingReadWriteBounds() {
     int nbPipe[2] = {-1, -1};
     Require(pipe_nid_postfix(nbPipe) == 0);
@@ -214,6 +257,7 @@ int main() {
     AuditDescriptorAllocationAndRecycling();
     AuditPipePayloadAndEofBounds();
     AuditBrokenPipeEpipeBounds();
+    AuditBrokenPipeRaisesSigpipe();
     AuditNonblockingReadWriteBounds();
     AuditCloseOnExecDescriptorFlags();
     return 0;
