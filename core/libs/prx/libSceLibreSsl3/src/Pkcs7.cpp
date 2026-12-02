@@ -177,13 +177,19 @@ bool RestoreOutput(LibreSsl3Pkcs7** output, LibreSsl3Pkcs7* previous) {
     return restored;
 }
 
-void RestoreCursor(const unsigned char** input, const unsigned char* cursor) {
+bool RestoreCursor(const unsigned char** input, const unsigned char* cursor) {
     const int savedErrno = errno;
+    bool restored = false;
     try {
         GuestCopyOut_nid_no_patch(input, &cursor, sizeof(cursor));
+        const unsigned char* current = nullptr;
+        if (GuestCopyIn_nid_no_patch(&current, input, sizeof(current)))
+            restored = current == cursor;
     } catch (...) {
+        restored = false;
     }
     errno = savedErrno;
+    return restored;
 }
 
 bool Next(std::span<const unsigned char>& input, unsigned char tag, Tlv& value) {
@@ -716,7 +722,8 @@ LibreSsl3Pkcs7* APS5_VABI d2i_PKCS7_nid_postfix(LibreSsl3Pkcs7** output, const u
                 errno = savedErrno;
                 if (!clearedStored) throw std::invalid_argument("d2i_PKCS7: unwritable guest pointer");
             } catch (...) {
-                RestoreOutput(output, previous);
+                if (!RestoreOutput(output, previous))
+                    throw std::runtime_error("d2i_PKCS7: the output slot could not be restored");
                 throw;
             }
             FreePkcs7(previous);
@@ -736,9 +743,10 @@ LibreSsl3Pkcs7* APS5_VABI d2i_PKCS7_nid_postfix(LibreSsl3Pkcs7** output, const u
             if (!advancedStored) throw std::invalid_argument("d2i_PKCS7: unwritable guest pointer");
         } catch (...) {
             const bool restored = RestoreOutput(output, previous);
-            RestoreCursor(input, cursor);
+            const bool cursorRestored = RestoreCursor(input, cursor);
             if (!restored) throw std::runtime_error("d2i_PKCS7: the output slot could not be restored");
             FreePkcs7(pkcs7);
+            if (!cursorRestored) throw std::runtime_error("d2i_PKCS7: the input cursor could not be restored");
             throw;
         }
         FreePkcs7(previous);
@@ -749,8 +757,9 @@ LibreSsl3Pkcs7* APS5_VABI d2i_PKCS7_nid_postfix(LibreSsl3Pkcs7** output, const u
             errno = savedErrno;
             if (!advancedStored) throw std::invalid_argument("d2i_PKCS7: unwritable guest pointer");
         } catch (...) {
-            RestoreCursor(input, cursor);
+            const bool cursorRestored = RestoreCursor(input, cursor);
             FreePkcs7(pkcs7);
+            if (!cursorRestored) throw std::runtime_error("d2i_PKCS7: the input cursor could not be restored");
             throw;
         }
     }

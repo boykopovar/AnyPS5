@@ -28,8 +28,10 @@ namespace {
 std::unordered_map<void*, std::size_t> allocations;
 unsigned char* allocationWatchPage = nullptr;
 unsigned char* allocationWatchSecondPage = nullptr;
+unsigned char* allocationWatchNonePage = nullptr;
 
 void ProtectReadOnly(unsigned char* base);
+void ProtectNone(unsigned char* base);
 
 void* APS5_VABI Allocate_nid_no_patch(std::size_t size) {
     void* result = std::malloc(size ? size : 1);
@@ -53,6 +55,11 @@ void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
         unsigned char* const page = allocationWatchSecondPage;
         allocationWatchSecondPage = nullptr;
         ProtectReadOnly(page);
+    }
+    if (allocationWatchNonePage) {
+        unsigned char* const page = allocationWatchNonePage;
+        allocationWatchNonePage = nullptr;
+        ProtectNone(page);
     }
     void* result = std::calloc(count ? count : 1, size ? size : 1);
     if (result) allocations.emplace(result, count * size);
@@ -85,6 +92,28 @@ void RequireThrows(TAction action, std::source_location location = std::source_l
         return;
     } catch (const std::invalid_argument&) {
         return;
+    }
+    Require(false, location);
+}
+
+template <typename TAction>
+void RequireThrowsRuntime(TAction action, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::runtime_error&) {
+        return;
+    } catch (...) {
+    }
+    Require(false, location);
+}
+
+template <typename TAction>
+void RequireThrowsInvalid(TAction action, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::invalid_argument&) {
+        return;
+    } catch (...) {
     }
     Require(false, location);
 }
@@ -700,7 +729,7 @@ void TestGuestPointerProbes() {
     *splitOutputSlot = nullptr;
     const unsigned char* splitOutputCursor = der.data();
     allocationWatchPage = splitOutputSecond;
-    RequireThrows([&] { d2i_PKCS7_nid_postfix(splitOutputSlot, &splitOutputCursor, static_cast<std::int64_t>(der.size())); });
+    RequireThrowsInvalid([&] { d2i_PKCS7_nid_postfix(splitOutputSlot, &splitOutputCursor, static_cast<std::int64_t>(der.size())); });
     Require(splitOutputCursor == der.data());
     Require(*splitOutputSlot == nullptr);
     Require(allocations.empty());
@@ -715,13 +744,49 @@ void TestGuestPointerProbes() {
     LibreSsl3Pkcs7** const splitCursorOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(splitCursorOutputPage);
     *splitCursorOutputSlot = nullptr;
     allocationWatchPage = splitCursorSecond;
-    RequireThrows([&] { d2i_PKCS7_nid_postfix(splitCursorOutputSlot, splitCursorSlot, static_cast<std::int64_t>(der.size())); });
+    RequireThrowsInvalid([&] { d2i_PKCS7_nid_postfix(splitCursorOutputSlot, splitCursorSlot, static_cast<std::int64_t>(der.size())); });
     Require(*splitCursorSlot == der.data());
     Require(*splitCursorOutputSlot == nullptr);
     Require(allocations.empty());
     ProtectReadWrite(splitCursorSecond);
     ReleasePages(splitCursorPages, 2);
     ReleasePage(splitCursorOutputPage);
+
+    LibreSsl3Pkcs7* const retained = Decode(ContentInfo(Pkcs7Oid(1), Wrap(0x04, {'a'})));
+    const std::vector<unsigned char> malformed = ContentInfo(Pkcs7Oid(1), Wrap(0x02, {0x01}));
+    unsigned char* const unverifiedOutputPages = ReservePages(2);
+    unsigned char* const unverifiedOutputSecond = unverifiedOutputPages + PageSize();
+    LibreSsl3Pkcs7** const unverifiedOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(unverifiedOutputSecond - 4);
+    *unverifiedOutputSlot = retained;
+    const unsigned char* unverifiedOutputCursor = malformed.data();
+    allocationWatchNonePage = unverifiedOutputSecond;
+    RequireThrowsRuntime([&] {
+        d2i_PKCS7_nid_postfix(unverifiedOutputSlot, &unverifiedOutputCursor, static_cast<std::int64_t>(malformed.size()));
+    });
+    Require(unverifiedOutputCursor == malformed.data());
+    ProtectReadWrite(unverifiedOutputSecond);
+    Require(*unverifiedOutputSlot == retained);
+    PKCS7_free_nid_postfix(retained);
+    Require(allocations.empty());
+    ReleasePages(unverifiedOutputPages, 2);
+
+    unsigned char* const unverifiedCursorPages = ReservePages(2);
+    unsigned char* const unverifiedCursorSecond = unverifiedCursorPages + PageSize();
+    const unsigned char** const unverifiedCursorSlot = reinterpret_cast<const unsigned char**>(unverifiedCursorSecond - 4);
+    *unverifiedCursorSlot = der.data();
+    unsigned char* const unverifiedCursorOutputPage = ReservePage();
+    LibreSsl3Pkcs7** const unverifiedCursorOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(unverifiedCursorOutputPage);
+    *unverifiedCursorOutputSlot = nullptr;
+    allocationWatchNonePage = unverifiedCursorSecond;
+    RequireThrowsRuntime([&] {
+        d2i_PKCS7_nid_postfix(unverifiedCursorOutputSlot, unverifiedCursorSlot, static_cast<std::int64_t>(der.size()));
+    });
+    ProtectReadWrite(unverifiedCursorSecond);
+    Require(*unverifiedCursorSlot == der.data());
+    Require(*unverifiedCursorOutputSlot == nullptr);
+    Require(allocations.empty());
+    ReleasePages(unverifiedCursorPages, 2);
+    ReleasePage(unverifiedCursorOutputPage);
 
     unsigned char* const extentPages = ReservePages(2);
     std::memcpy(extentPages, der.data(), der.size());
