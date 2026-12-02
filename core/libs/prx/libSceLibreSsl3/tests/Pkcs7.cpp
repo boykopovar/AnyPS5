@@ -27,6 +27,7 @@ namespace {
 
 std::unordered_map<void*, std::size_t> allocations;
 unsigned char* allocationWatchPage = nullptr;
+unsigned char* allocationWatchSecondPage = nullptr;
 
 void ProtectReadOnly(unsigned char* base);
 
@@ -46,6 +47,11 @@ void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
     if (allocationWatchPage) {
         unsigned char* const page = allocationWatchPage;
         allocationWatchPage = nullptr;
+        ProtectReadOnly(page);
+    }
+    if (allocationWatchSecondPage) {
+        unsigned char* const page = allocationWatchSecondPage;
+        allocationWatchSecondPage = nullptr;
         ProtectReadOnly(page);
     }
     void* result = std::calloc(count ? count : 1, size ? size : 1);
@@ -104,6 +110,17 @@ unsigned char* ReservePage() {
     return base;
 }
 
+unsigned char* ReservePages(std::size_t pages) {
+#ifdef _WIN32
+    auto* base = static_cast<unsigned char*>(VirtualAlloc(nullptr, PageSize() * pages, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    auto* base = static_cast<unsigned char*>(mmap(nullptr, PageSize() * pages, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (base == MAP_FAILED) base = nullptr;
+#endif
+    Require(base != nullptr);
+    return base;
+}
+
 void ProtectReadOnly(unsigned char* base) {
 #ifdef _WIN32
     DWORD previous = 0;
@@ -136,6 +153,14 @@ void ReleasePage(unsigned char* base) {
     VirtualFree(base, 0, MEM_RELEASE);
 #else
     munmap(base, PageSize());
+#endif
+}
+
+void ReleasePages(unsigned char* base, std::size_t pages) {
+#ifdef _WIN32
+    VirtualFree(base, 0, MEM_RELEASE);
+#else
+    munmap(base, PageSize() * pages);
 #endif
 }
 
@@ -668,6 +693,53 @@ void TestGuestPointerProbes() {
     Require(allocations.empty());
     ProtectReadWrite(lateOutputPage);
     ReleasePage(lateOutputPage);
+
+    unsigned char* const splitOutputPages = ReservePages(2);
+    unsigned char* const splitOutputSecond = splitOutputPages + PageSize();
+    LibreSsl3Pkcs7** const splitOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(splitOutputSecond - 4);
+    *splitOutputSlot = nullptr;
+    const unsigned char* splitOutputCursor = der.data();
+    allocationWatchPage = splitOutputSecond;
+    RequireThrows([&] { d2i_PKCS7_nid_postfix(splitOutputSlot, &splitOutputCursor, static_cast<std::int64_t>(der.size())); });
+    Require(splitOutputCursor == der.data());
+    Require(*splitOutputSlot == nullptr);
+    Require(allocations.empty());
+    ProtectReadWrite(splitOutputSecond);
+    ReleasePages(splitOutputPages, 2);
+
+    unsigned char* const splitCursorPages = ReservePages(2);
+    unsigned char* const splitCursorSecond = splitCursorPages + PageSize();
+    const unsigned char** const splitCursorSlot = reinterpret_cast<const unsigned char**>(splitCursorSecond - 4);
+    *splitCursorSlot = der.data();
+    unsigned char* const splitCursorOutputPage = ReservePage();
+    LibreSsl3Pkcs7** const splitCursorOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(splitCursorOutputPage);
+    *splitCursorOutputSlot = nullptr;
+    allocationWatchPage = splitCursorSecond;
+    RequireThrows([&] { d2i_PKCS7_nid_postfix(splitCursorOutputSlot, splitCursorSlot, static_cast<std::int64_t>(der.size())); });
+    Require(*splitCursorSlot == der.data());
+    Require(*splitCursorOutputSlot == nullptr);
+    Require(allocations.empty());
+    ProtectReadWrite(splitCursorSecond);
+    ReleasePages(splitCursorPages, 2);
+    ReleasePage(splitCursorOutputPage);
+
+    unsigned char* const extentPages = ReservePages(2);
+    std::memcpy(extentPages, der.data(), der.size());
+    ProtectNone(extentPages + PageSize());
+    const unsigned char* extentCursor = extentPages;
+    bool extentThrew = false;
+    LibreSsl3Pkcs7* extentDecoded = nullptr;
+    try {
+        extentDecoded = d2i_PKCS7_nid_postfix(nullptr, &extentCursor, static_cast<std::int64_t>(PageSize() * 2));
+    } catch (...) {
+        extentThrew = true;
+    }
+    Require(!extentThrew && extentDecoded != nullptr);
+    Require(extentCursor == extentPages + der.size());
+    PKCS7_free_nid_postfix(extentDecoded);
+    Require(allocations.empty());
+    ProtectReadWrite(extentPages + PageSize());
+    ReleasePages(extentPages, 2);
 
     Require(allocations.empty());
 }
