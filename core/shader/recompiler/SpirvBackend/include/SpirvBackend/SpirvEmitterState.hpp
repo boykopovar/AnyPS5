@@ -162,6 +162,7 @@ struct SpirvEmitterState {
         std::uint32_t guard = 0;
     };
     std::map<std::vector<std::uint32_t>, std::vector<FaultCheckEntry>> faultChecks;
+    std::unordered_map<std::uint32_t, std::vector<const IrBlock*>> checkedSrtGuards;
     std::unordered_map<const IrBlock*, const IrBlock*> faultDominators;
     bool faultCheckDedup = false;
     struct BufferLengthCacheEntry {
