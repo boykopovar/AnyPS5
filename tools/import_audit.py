@@ -30,7 +30,7 @@ _QUALIFIED_KEYWORDS = frozenset({
     "and", "or", "not", "xor", "bitand", "bitor", "compl",
 })
 _WRAPPER_CANDIDATE = re.compile(r"\)\s*(?:const\s*)?(?:noexcept\s*)?(?:->\s*[\w:<>*&\s]+?)?\{")
-BRANCH_VARIANT_LIMIT = 256
+BRANCH_VARIANT_LIMIT = 16384
 PE_DIRECTORY_OFFSET = {0x20b: 112, 0x10b: 96}
 ELF_SYMBOL_TAGS = {
     2: "DT_PLTRELSZ", 7: "DT_RELA", 8: "DT_RELASZ", 9: "DT_RELAENT",
