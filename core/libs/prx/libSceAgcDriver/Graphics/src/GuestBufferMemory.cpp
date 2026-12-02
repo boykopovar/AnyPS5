@@ -7102,9 +7102,15 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
     prepared = true;
     resolveOverlays();
     servedInsideBase.clear();
-    std::vector<std::uint32_t> order(regions.size());
-    std::iota(order.begin(), order.end(), 0u);
-    std::sort(order.begin(), order.end(), [&](std::uint32_t left, std::uint32_t right) { return regions[left].begin < regions[right].begin; });
+    const bool orderedDisjoint = std::adjacent_find(regions.begin(), regions.end(), [](const Region& previous, const Region& next) {
+        return previous.begin >= next.begin || previous.end > next.begin;
+    }) == regions.end();
+    std::vector<std::uint32_t> order;
+    if (!orderedDisjoint) {
+        order.resize(regions.size());
+        std::iota(order.begin(), order.end(), 0u);
+        std::sort(order.begin(), order.end(), [&](std::uint32_t left, std::uint32_t right) { return regions[left].begin < regions[right].begin; });
+    }
     // Merged regions stay sparse when either part covered uncommitted pages.
     const auto mergeBacked = [](Region& into, const Region& from) {
         if (!into.sparse && !from.sparse) return;
@@ -7122,7 +7128,7 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
         if (!into.sparse) into.backed.clear();
     };
     std::vector<Region> merged;
-    merged.reserve(regions.size());
+    merged.reserve(order.size());
     for (const auto index : order) {
         auto& region = regions[index];
         if (!merged.empty() && region.begin < merged.back().end) {
@@ -7168,7 +7174,7 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
             merged.push_back(std::move(region));
         }
     }
-    regions = std::move(merged);
+    if (!orderedDisjoint) regions = std::move(merged);
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto started = std::chrono::steady_clock::now();
     for (auto& region : regions) {
