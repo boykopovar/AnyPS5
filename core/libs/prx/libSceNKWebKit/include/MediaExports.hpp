@@ -7,7 +7,13 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace WebCore {
+struct MediaSample;
+}
+
 extern "C" {
+
+void** APS5_VABI _ZNK7WebCore11MediaSample16getRGBAImageDataEv(void** result, const WebCore::MediaSample* self);
 
 WTF::MediaTime APS5_VABI _ZN3WTF3absERKNS_9MediaTimeE(const WTF::MediaTime& rhs);
 const WTF::MediaTime& APS5_VABI _ZN3WTF9MediaTime11invalidTimeEv();

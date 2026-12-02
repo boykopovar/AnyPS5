@@ -248,6 +248,13 @@ void WebCore::TimeRanges::deref() const {
 
 extern "C" {
 
+void** APS5_VABI _ZNK7WebCore11MediaSample16getRGBAImageDataEv(void** result, const WebCore::MediaSample* self) {
+    void* empty = nullptr;
+    if (!self || !GuestCopyOut_nid_no_patch(result, &empty, sizeof(empty)))
+        NotImplemented_nid_no_patch(__func__);
+    return result;
+}
+
 const WTF::MediaTime& APS5_VABI _ZN3WTF9MediaTime11invalidTimeEv() {
     static const WTF::MediaTime time{-1, 1, 0};
     return time;

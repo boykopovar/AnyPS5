@@ -4366,10 +4366,6 @@ int APS5_VABI _ZN7WebCore19HTMLTextAreaElement8setValueERKN3WTF6StringE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore11MediaSample16getRGBAImageDataEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore9FrameView29setLayoutViewportOverrideRectEN3WTF8OptionalINS_10LayoutRectEEENS0_18TriggerLayoutOrNotE() {
     NotImplemented_nid_no_patch(__func__);
 }
