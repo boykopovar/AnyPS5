@@ -12,6 +12,13 @@
 #include <stdexcept>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 enum class EventKind {
@@ -203,6 +210,84 @@ void TestEmptyNetwork() {
     delete network;
 }
 
+class GuardedPages {
+public:
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        address = VirtualAlloc(nullptr, 2 * pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(address != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(address, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+        pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        address = mmap(nullptr, 2 * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(address != MAP_FAILED);
+        Require(mprotect(address, pageSize, PROT_NONE) == 0);
+#endif
+    }
+    GuardedPages(const GuardedPages&) = delete;
+    GuardedPages& operator=(const GuardedPages&) = delete;
+    ~GuardedPages() {
+#ifdef _WIN32
+        VirtualFree(address, 0, MEM_RELEASE);
+#else
+        munmap(address, 2 * pageSize);
+#endif
+    }
+    char* Readable() const { return static_cast<char*>(address) + pageSize; }
+
+private:
+    void* address = nullptr;
+    std::size_t pageSize = 0;
+};
+
+void TestMalformedHeapStringsThrowFirst() {
+    GuardedPages pages;
+    std::memset(pages.Readable(), 0, 128);
+    auto* network = new WebRtcNetwork(EmptyNetwork());
+    InitSignal(network->signalTypeChanged);
+    InitSignal(network->signalNetworkPreferenceChanged);
+    auto slots = Slots();
+    Connect(network->signalTypeChanged, slots);
+    network->name = HeapString(31, 'n');
+    auto* ips = static_cast<WebRtcInterfaceAddress*>(_Znwm_nid_postfix(sizeof(WebRtcInterfaceAddress)));
+    network->ipsBegin = ips;
+    network->ipsEnd = ips;
+    network->ipsCapacity = ips + 1;
+    struct Malformed {
+        char* pointer;
+        std::size_t capacity;
+    };
+    const std::array<Malformed, 4> malformed{{
+        {nullptr, WebRtcGuestStringInlineCapacity + 1},
+        {nullptr, GuestStringStorage::LargeAllocation},
+        {pages.Readable(), GuestStringStorage::LargeAllocation - 1},
+        {pages.Readable() + 64, GuestStringStorage::LargeAllocation},
+    }};
+    for (const auto& string : malformed) {
+        network->key = {};
+        network->key.pointer = string.pointer;
+        network->key.size = 1;
+        network->key.capacity = string.capacity;
+        events.clear();
+        RequireThrows<std::invalid_argument>([&] { _ZN3rtc7NetworkD1Ev_nid_postfix(network); });
+        Require(events.empty() && network->signalTypeChanged.connectedSlotCount == 1);
+    }
+    network->key = InlineString("");
+    void* name = network->name.pointer;
+    auto* node = network->signalTypeChanged.connectedSlots.next;
+    events.clear();
+    _ZN3rtc7NetworkD1Ev_nid_postfix(network);
+    Require(events == std::vector<Event>{{EventKind::Free, ips, nullptr},
+                                         {EventKind::Free, name, nullptr},
+                                         {EventKind::Free, node, nullptr},
+                                         {EventKind::Disconnect, &slots, &network->signalTypeChanged}});
+    delete network;
+}
+
 void TestInvalidNetworks() {
     RequireThrows<std::invalid_argument>([] { _ZN3rtc7NetworkD1Ev_nid_postfix(nullptr); });
 
@@ -265,6 +350,7 @@ int main() {
         TestDestroysMembersInReverseOrder();
         TestEmptyNetwork();
         TestInvalidNetworks();
+        TestMalformedHeapStringsThrowFirst();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "libwebrtc Network exception: %s\n", error.what());
         return 1;
