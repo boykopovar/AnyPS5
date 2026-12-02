@@ -813,10 +813,10 @@ bool UrgentPending(Descriptor descriptor) {
     if (value < 0) return false;
     constexpr int MaskBits = static_cast<int>(sizeof(std::int32_t) * CHAR_BIT);
     std::array<std::int32_t, FD_SETSIZE / MaskBits> fixed{};
-    std::vector<std::int32_t> grown;
+    thread_local std::vector<std::int32_t> grown;
     std::int32_t* bits = fixed.data();
     if (value >= FD_SETSIZE) {
-        grown.resize(static_cast<std::size_t>(value / MaskBits + 1));
+        grown.assign(static_cast<std::size_t>(value / MaskBits + 1), 0);
         bits = grown.data();
     }
     bits[value / MaskBits] = static_cast<std::int32_t>(std::uint32_t{1} << (value % MaskBits));
@@ -1859,7 +1859,7 @@ int GuestSockets::Poll(KernelSocketPoll::Entry* entries, int count, int timeoutM
     constexpr bool waitsForUrgent = false;
 #endif
     const int step = waitsForUrgent ? 1 : SocketCloseCheckMilliseconds;
-    std::vector<bool> urgent(held.size());
+    std::vector<bool> urgent(waitsForUrgent ? held.size() : 0);
     const auto probeUrgent = [&] {
         bool any = false;
         for (std::size_t index = 0; index < held.size(); ++index) {

@@ -1121,7 +1121,7 @@ int PollSockets(KernelSocketPoll::Entry* entries, int count, int timeoutMillisec
     const int result = WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), timeoutMilliseconds);
 #elif defined(__APPLE__)
     const bool waitsForUrgent = std::any_of(descriptors.begin(), descriptors.end(), [](const pollfd& descriptor) { return (descriptor.events & NativeUrgent) != 0; });
-    std::vector<bool> urgent(descriptors.size());
+    std::vector<bool> urgent(waitsForUrgent ? descriptors.size() : 0);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMilliseconds < 0 ? 0 : timeoutMilliseconds);
     int result = 0;
     for (;;) {
