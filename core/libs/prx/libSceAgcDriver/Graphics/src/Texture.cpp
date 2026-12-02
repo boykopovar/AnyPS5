@@ -47,6 +47,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <stdexcept>
 #include <vector>
 #include <atomic>
@@ -422,6 +423,28 @@ static bool DecodeRdna2Bc1(std::uint32_t guestFormat) {
     return enabled && guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Bc1UNorm);
 }
 
+static std::uint32_t DownscaleSetting(const char* name, std::uint32_t unset, std::uint32_t largest) {
+    const char* text = std::getenv(name);
+    if (text == nullptr || *text == '\0') return unset;
+    const std::string_view value(text);
+    const bool digits = value.size() <= 9u && std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; });
+    const auto number = digits ? std::strtoul(text, nullptr, 10) : 0ul;
+    Require(digits && number <= largest, std::string(name) + " is '" + text + "', not a whole number from 0 to " + std::to_string(largest));
+    return static_cast<std::uint32_t>(number);
+}
+
+static std::uint32_t DownscaleLevels(const GuestTextureResource& descriptor, bool depthCompare) {
+    static const std::uint32_t levels = DownscaleSetting("APS5_TEXTURE_DOWNSCALE", 0u, 3u);
+    static const std::uint32_t minimum = DownscaleSetting("APS5_TEXTURE_DOWNSCALE_MIN", 1024u, 16384u);
+    if (levels == 0 || depthCompare || !IsBlockCompressed(descriptor.format)) return 0;
+    if (descriptor.dimension != TextureDimension::k2D && descriptor.dimension != TextureDimension::k2DArray) return 0;
+    if (std::max(descriptor.width, descriptor.height) < minimum || descriptor.baseLevel != 0) return 0;
+    const auto lastViewLevel = std::min(descriptor.lastLevel, descriptor.mipCount - 1u);
+    const auto skip = std::min(levels, lastViewLevel);
+    if (skip == 0 || std::min(descriptor.width, descriptor.height) >> skip < 4u) return 0;
+    return skip;
+}
+
 static std::uint32_t UnmappedLevelsBelowMinLod(const GuestTextureResource& descriptor, const SurfaceGeometry& geometry) {
     if (descriptor.baseLevel != 0 || (descriptor.dimension != TextureDimension::k2D && descriptor.dimension != TextureDimension::k2DArray) || geometry.thick) return 0;
     const auto lastViewLevel = std::min(descriptor.lastLevel, descriptor.mipCount - 1u);
@@ -620,6 +643,12 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         }
         const auto linearBytes = sliceLinearBytes * uploaded.size();
         const std::uint64_t copyScale = decodeBc1 ? 8u : 1u;
+        const auto dropped = srgbExpand || layerRows || clear != nullptr || IsRepackedTextureFormat(descriptor.format) ? 0u : DownscaleLevels(descriptor, depthCompare);
+        const auto imageLevels = descriptor.mipCount - dropped;
+        if (dropped != 0) {
+            static std::atomic<std::uint64_t> downscaled{0};
+            if (downscaled.fetch_add(1) == 0) std::fprintf(stderr, "[downscale] dropping %u top mip level(s) of large block-compressed textures (first: %ux%u -> %ux%u)\n", dropped, descriptor.width, descriptor.height, descriptor.width >> dropped, descriptor.height >> dropped);
+        }
         Require(std::max(sliceLinearBytes, linearBytes) <= std::numeric_limits<std::size_t>::max() / copyScale, "sampled texture upload buffer size overflows");
 
         const bool depth1D = depthCompare && (descriptor.dimension == TextureDimension::k1D || descriptor.dimension == TextureDimension::k1DArray);
@@ -629,8 +658,9 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         imageInfo.flags = (descriptor.dimension == TextureDimension::kCube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u) | (SrgbTwinFormat(context, vkFormat) != VK_FORMAT_UNDEFINED ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u);
         imageInfo.imageType = depth1D || layerRows ? VK_IMAGE_TYPE_2D : ImageTypeFor(descriptor.dimension);
         imageInfo.format = vkFormat;
-        imageInfo.extent = {descriptor.width, layerRows ? rowLayers * 2u : depth1D ? 1u : descriptor.height, geometry.imageDepth};
-        imageInfo.mipLevels = layerRows ? 1u : descriptor.mipCount;
+        imageInfo.extent = {std::max(descriptor.width >> dropped, 1u), layerRows ? rowLayers * 2u : depth1D ? 1u : std::max(descriptor.height >> dropped, 1u), geometry.imageDepth};
+        imageInfo.mipLevels = layerRows ? 1u : imageLevels;
+        extent = imageInfo.extent;
         Require(layerRows || geometry.imageLayers <= context.limits.maxImageArrayLayers, "a texture array with more layers than maxImageArrayLayers is not implemented");
         imageInfo.arrayLayers = layerRows ? 1u : geometry.imageLayers;
         imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -639,7 +669,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         const auto unmapped = residentSnapshot ? residency->levels : depthCompare || srgbExpand || clear != nullptr ? 0u : UnmappedLevelsBelowMinLod(descriptor, geometry);
-        auto skip = unmapped != 0 && SparseLevelsSupported(context, imageInfo) ? unmapped : 0u;
+        auto skip = unmapped > dropped && SparseLevelsSupported(context, imageInfo) ? unmapped - dropped : 0u;
         const auto denseInfo = imageInfo;
         const std::array<std::uint32_t, 2> families{context.queueFamily, context.sparseFamily};
         if (skip != 0) {
@@ -670,7 +700,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
                 owned->image = image;
             }
         }
-        const auto firstUploaded = residentSnapshot ? residency->levels : skip;
+        const auto firstUploaded = std::max(dropped + skip, residentSnapshot ? residency->levels : 0u);
         if (!sparseBinds) {
             owned->Allocate(context, imageInfo, "vkAllocateMemory texture", true, true);
             allocationBytes = owned->memoryBytes;
@@ -815,7 +845,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
                 if (recorder != nullptr) recorder->Keep(linear, decodedBytes);
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
                 for (const auto& slot : uploaded) {
-                    for (std::uint32_t level = skip; level < mips.size(); ++level) {
+                    for (std::uint32_t level = dropped + skip; level < mips.size(); ++level) {
                         if (!geometry.HasLayer(level, slot.layer)) continue;
                         const auto& mip = mips[level];
                         const auto offset = slot.linearOffset + mip.linearOffset;
@@ -854,7 +884,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
             toTransferDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             toTransferDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             toTransferDst.image = uploadImage;
-            toTransferDst.subresourceRange = layerRows ? VkImageSubresourceRange{barrierAspect, 0, 1, 0, 1} : VkImageSubresourceRange{barrierAspect, 0, descriptor.mipCount, 0, geometry.imageLayers};
+            toTransferDst.subresourceRange = layerRows ? VkImageSubresourceRange{barrierAspect, 0, 1, 0, 1} : VkImageSubresourceRange{barrierAspect, 0, imageLevels, 0, geometry.imageLayers};
             context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (zeros != nullptr ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0u), VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, static_cast<std::uint32_t>(readBarriers.size()), readBarriers.data(), 1, &toTransferDst);
 
             const auto layerRegions = [&](std::uint32_t layer, std::uint64_t linearLayerOffset, std::vector<VkBufferImageCopy>& regions) {
@@ -865,7 +895,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
                     region.bufferOffset = (linearLayerOffset + mip.linearOffset) * copyScale;
                     region.bufferRowLength = mip.pitchBytes / BytesPerElement(descriptor.format) * BlockWidth(descriptor.format);
                     region.bufferImageHeight = 0;
-                    region.imageSubresource = {aspect, level, geometry.CopyLayer(layer), 1};
+                    region.imageSubresource = {aspect, level - dropped, geometry.CopyLayer(layer), 1};
                     region.imageOffset = {0, 0, geometry.CopyDepth(layer)};
                     region.imageExtent = {std::max(descriptor.width >> level, 1u), std::max(descriptor.height >> level, 1u), 1u};
                     regions.push_back(region);
@@ -905,9 +935,9 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
             }
             std::unique_ptr<Buffer> dump;
             if (dumpWanted && linear != nullptr) {
-                dump = std::make_unique<Buffer>(context, static_cast<std::size_t>(mips[0].linearSize), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+                dump = std::make_unique<Buffer>(context, static_cast<std::size_t>(mips[dropped].linearSize), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-                CopyBuffer(context, commands, (encodedBc1 != nullptr ? encodedBc1 : linear)->Handle(), mips[0].linearOffset, dump->Handle(), 0, mips[0].linearSize);
+                CopyBuffer(context, commands, (encodedBc1 != nullptr ? encodedBc1 : linear)->Handle(), mips[dropped].linearOffset, dump->Handle(), 0, mips[dropped].linearSize);
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
             }
 
@@ -935,7 +965,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
                     std::snprintf(name, sizeof(name), "texture_%llx_%d.raw", static_cast<unsigned long long>(descriptor.baseAddress), count++);
                     if (std::FILE* file = std::fopen(name, "wb")) {
                         const auto dumpFormat = decodeBc1 ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK : vkFormat;
-                        const std::uint32_t header[3] = {mips[0].pitchBytes / static_cast<std::uint32_t>(elementBytes), mips[0].height, static_cast<std::uint32_t>(dumpFormat)};
+                        const std::uint32_t header[3] = {mips[dropped].pitchBytes / static_cast<std::uint32_t>(elementBytes), mips[dropped].height, static_cast<std::uint32_t>(dumpFormat)};
                         std::fwrite(header, sizeof(header), 1, file);
                         std::fwrite(dump->Bytes().data(), 1, dump->Bytes().size(), file);
                         std::fclose(file);
@@ -945,7 +975,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
             }
         }
 
-        const auto viewLevelCount = std::min(descriptor.lastLevel, descriptor.mipCount - 1u) - descriptor.baseLevel + 1u;
+        const auto viewLevelCount = std::min(descriptor.lastLevel, descriptor.mipCount - 1u) - descriptor.baseLevel + 1u - dropped;
         const auto viewLayerCount = geometry.imageLayers - descriptor.baseArray;
         if (descriptor.dimension == TextureDimension::kCube) {
             Require(viewLayerCount >= 6u, "guest cube texture view holds fewer than 6 array slices");
@@ -960,6 +990,8 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         viewInfo.subresourceRange = layerRows ? VkImageSubresourceRange{aspect, 0, 1, 0, 1} : VkImageSubresourceRange{aspect, descriptor.baseLevel, viewLevelCount, descriptor.baseArray, viewLayerCount};
         VkImageViewMinLodCreateInfoEXT minLod{VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT};
         ChainMinLod(context, descriptor, viewInfo, minLod);
+        if (dropped != 0) minLod.minLod = std::max(0.0f, minLod.minLod - static_cast<float>(dropped));
+        viewMinLod = viewInfo.pNext == &minLod ? minLod.minLod : 0.0f;
         viewComponents = viewInfo.components;
 
         Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &view), "vkCreateImageView");
@@ -967,6 +999,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         createFirstLayerView(descriptor, viewInfo);
         prepareBaseLevelView(descriptor, viewInfo);
         prepareSrgbView(descriptor, viewInfo);
+        if (dropped != 0) srgbMinLod = std::max(0.0f, srgbMinLod - static_cast<float>(dropped));
         if (profile) {
             auto& totals = Profile();
             totals.view += timer.lap();
