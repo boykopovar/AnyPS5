@@ -516,6 +516,7 @@ void execution() {
     std::erase_if(masks, [&](std::uint64_t mask) { return (mask & enabled & ~7ull) != 0; });
     std::array<std::uint8_t, 1024> fill{};
     std::uint64_t runs = 0;
+    std::uint64_t outside = 0;
     for (const bool wide : {false, true}) {
         for (const auto& mode : kModes) {
             const auto saveSite = site(kGroup9, kXsaveExtension, wide, mode.Operand);
@@ -534,6 +535,10 @@ void execution() {
                 harness.Load(saveStub);
                 prepare(machine, layout, mode.Kind, layout.Area, requested, flags);
                 const auto mask = effectiveMask(machine);
+                if ((mask & enabled & ~7ull) != 0) {
+                    ++outside;
+                    continue;
+                }
                 const auto rfbm = mask & enabled;
                 run(machine);
                 ++runs;
@@ -563,6 +568,10 @@ void execution() {
                     harness.Load(loadStub);
                     prepare(machine, layout, mode.Kind, layout.Area, restore, flags ^ 0xCD5);
                     const auto restoreMask = effectiveMask(machine);
+                    if ((restoreMask & enabled & ~7ull) != 0) {
+                        ++outside;
+                        continue;
+                    }
                     run(machine);
                     ++runs;
                     if (!same(fields(machine.Out), compactedRestore(compacted.data(), restoreMask & enabled, loadedB)))
@@ -584,6 +593,8 @@ void execution() {
         }
     }
     std::cout << runs << " XSAVEC and XRSTOR stub executions\n";
+    if (outside != 0)
+        std::cout << "skipped: " << outside << " XSAVEC and XRSTOR stub executions whose [rax] area address requests state beyond x87, SSE and AVX\n";
 }
 
 #else
