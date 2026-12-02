@@ -302,7 +302,7 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::_matchRosetta(const D
         try {
             return _trampoline(kXrstor.Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { EmitXrstor(body, *xrstor); }), true);
         } catch (const CodegenException&) {
-            return std::nullopt;
+            return Amd64OnlyMatch{kXrstor.Name, instr.Length, Amd64OnlyLowering::Kept, {}, {}, 0};
         }
     }
     if (instr.IsRdpid())

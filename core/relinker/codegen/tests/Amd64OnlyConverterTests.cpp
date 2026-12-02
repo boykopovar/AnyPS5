@@ -862,7 +862,8 @@ void rosettaSubstitutions() {
         require(!match(intel, bytes).has_value(), "XSAVEC or XRSTOR was converted for an Intel host");
     const auto xrstorStack = match(rosetta, {0x48, 0x0F, 0xAE, 0xAC, 0x24, 0x4F, 0xFF, 0xFF, 0x7F});
     require(xrstorStack && xrstorStack->Lowering == Amd64OnlyLowering::Trampoline && xrstorStack->Optional, "XRSTOR64 with the largest stack displacement that fits after spilling was not lowered");
-    require(!match(rosetta, {0x48, 0x0F, 0xAE, 0xAC, 0x24, 0x50, 0xFF, 0xFF, 0x7F}).has_value(), "XRSTOR64 whose stack displacement does not fit after spilling was not left in place");
+    const auto xrstorFar = match(rosetta, {0x48, 0x0F, 0xAE, 0xAC, 0x24, 0x50, 0xFF, 0xFF, 0x7F});
+    require(xrstorFar && xrstorFar->Lowering == Amd64OnlyLowering::Kept && xrstorFar->InstructionName == "XRSTOR" && xrstorFar->StubBody.empty(), "XRSTOR64 whose stack displacement does not fit after spilling was not reported as kept");
     const auto clflush = match(rosetta, {0x0F, 0xAE, 0x3F});
     require(clflush && clflush->InstructionName == std::string("CLFLUSH"), "CLFLUSH was taken for XSAVEOPT");
     const auto rdpid = match(rosetta, {0xF3, 0x41, 0x0F, 0xC7, 0xFB});
@@ -1245,6 +1246,10 @@ void converterXrstorKeepsSegmentAccesses() {
         const auto storeMoved = convert(fallback, afterStore).second;
         require(storeMoved.KeptCount == 0 && covers(storeMoved, 9, 15), "Without the option, a 256-bit store no longer takes the following FS- or GS-relative XRSTOR into its window");
     }
+    const Bytes farAfterShort = {0x0F, 0x01, 0xF9, 0x48, 0x0F, 0xAE, 0xAC, 0x24, 0x50, 0xFF, 0xFF, 0x7F, 0xC3};
+    const auto [farFile, farKept] = convert(fallback, farAfterShort);
+    require(farKept.KeptCount == 1 && farKept.Trampolines.size() == 1 && covers(farKept, 0, 12), "A short instruction no longer moves the following XRSTOR whose stub cannot be built");
+    require(std::ranges::any_of(farKept.Reports, [](const auto& report) { return report.Lowering == Codegen::Amd64OnlyLowering::Kept && report.InstructionName == "XRSTOR" && report.Offset == 0x203 && report.OriginalLength == 9; }), "An XRSTOR whose stub cannot be built was not reported as kept");
     const auto plain = convert(converter, {0x48, 0x0F, 0xAE, 0x6F, 0x40, 0x90, 0x90, 0x90, 0x90, 0xC3}).second;
     require(plain.KeptCount == 0 && plain.Trampolines.size() == 1, "An XRSTOR without a segment prefix was kept when segment accesses must stay in place");
 }

@@ -450,8 +450,12 @@ void Amd64OnlyConverter::_convertSegment(
         const auto next = match.Offset + match.Length;
         const std::span<const std::uint8_t> following(seg.data() + next, next < seg.size() ? std::min<std::size_t>(seg.size() - next, kFlagScanBytes) : 0);
         auto substitution = _atFileOffset(ph.Offset + match.Offset, [&] { return _matcher->Match(seg.data() + match.Offset, match.Length, {}, following); });
-        if (substitution.has_value())
+        if (substitution.has_value() && substitution->Lowering == Amd64OnlyLowering::Kept) {
+            ++result.KeptCount;
+            result.Reports.push_back({substitution->InstructionName, static_cast<Domain::FileByteOffset>(ph.Offset + match.Offset), match.Length, 0, Amd64OnlyLowering::Kept});
+        } else if (substitution.has_value()) {
             pending.push_back({index, match, std::move(*substitution)});
+        }
     }
     if (progress) progress(completed + std::uint64_t{2} * segSize, total);
     if (pending.empty()) {
@@ -532,7 +536,8 @@ void Amd64OnlyConverter::_convertSegment(
                         const auto& following = matches[next];
                         const std::span<const std::uint8_t> bytes(seg.data() + following.Offset, following.Length);
                         const auto info = decoder.DecodeInstruction(bytes.data(), bytes.size());
-                        const bool amdOnly = _matcher->Match(bytes.data(), bytes.size()).has_value();
+                        const auto neighbour = _matcher->Match(bytes.data(), bytes.size());
+                        const bool amdOnly = neighbour.has_value() && neighbour->Lowering != Amd64OnlyLowering::Kept;
                         const bool bound = _keepSegmentAccesses && _segmentBound(*_matcher, bytes);
                         if (amdOnly && trailingBytes == 0 && !bound) {
                             sequence.push_back(bytes);
