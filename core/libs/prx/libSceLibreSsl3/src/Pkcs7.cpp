@@ -658,6 +658,9 @@ LibreSsl3Pkcs7* APS5_VABI d2i_PKCS7_nid_postfix(LibreSsl3Pkcs7** output, const u
         const bool stored = GuestCopyOut_nid_no_patch(output, &pkcs7, sizeof(pkcs7));
         errno = savedErrno;
         if (!stored) {
+            savedErrno = errno;
+            GuestCopyOut_nid_no_patch(input, &cursor, sizeof(cursor));
+            errno = savedErrno;
             FreePkcs7(pkcs7);
             throw std::invalid_argument("d2i_PKCS7: unwritable guest pointer");
         }

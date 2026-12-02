@@ -26,6 +26,9 @@
 namespace {
 
 std::unordered_map<void*, std::size_t> allocations;
+unsigned char* allocationWatchPage = nullptr;
+
+void ProtectReadOnly(unsigned char* base);
 
 void* APS5_VABI Allocate_nid_no_patch(std::size_t size) {
     void* result = std::malloc(size ? size : 1);
@@ -40,6 +43,11 @@ void APS5_VABI Free_nid_no_patch(void* pointer) {
 }
 
 void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
+    if (allocationWatchPage) {
+        unsigned char* const page = allocationWatchPage;
+        allocationWatchPage = nullptr;
+        ProtectReadOnly(page);
+    }
     void* result = std::calloc(count ? count : 1, size ? size : 1);
     if (result) allocations.emplace(result, count * size);
     return result;
@@ -102,6 +110,15 @@ void ProtectReadOnly(unsigned char* base) {
     Require(VirtualProtect(base, PageSize(), PAGE_READONLY, &previous) != 0);
 #else
     Require(mprotect(base, PageSize(), PROT_READ) == 0);
+#endif
+}
+
+void ProtectReadWrite(unsigned char* base) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(base, PageSize(), PAGE_READWRITE, &previous) != 0);
+#else
+    Require(mprotect(base, PageSize(), PROT_READ | PROT_WRITE) == 0);
 #endif
 }
 
@@ -629,6 +646,28 @@ void TestGuestPointerProbes() {
     RequireThrows([&] { d2i_PKCS7_nid_postfix(nullptr, &dataCursor, static_cast<std::int64_t>(der.size())); });
     Require(dataCursor == dataPage);
     ReleasePage(dataPage);
+
+    unsigned char* const cursorPage = ReservePage();
+    const unsigned char** const cursorSlot = reinterpret_cast<const unsigned char**>(cursorPage);
+    *cursorSlot = der.data();
+    ProtectReadOnly(cursorPage);
+    RequireThrows([&] { d2i_PKCS7_nid_postfix(nullptr, cursorSlot, static_cast<std::int64_t>(der.size())); });
+    Require(*cursorSlot == der.data());
+    Require(allocations.empty());
+    ProtectReadWrite(cursorPage);
+    ReleasePage(cursorPage);
+
+    unsigned char* const lateOutputPage = ReservePage();
+    LibreSsl3Pkcs7** const lateOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(lateOutputPage);
+    *lateOutputSlot = nullptr;
+    const unsigned char* lateCursor = der.data();
+    allocationWatchPage = lateOutputPage;
+    RequireThrows([&] { d2i_PKCS7_nid_postfix(lateOutputSlot, &lateCursor, static_cast<std::int64_t>(der.size())); });
+    Require(lateCursor == der.data());
+    Require(*lateOutputSlot == nullptr);
+    Require(allocations.empty());
+    ProtectReadWrite(lateOutputPage);
+    ReleasePage(lateOutputPage);
 
     Require(allocations.empty());
 }
