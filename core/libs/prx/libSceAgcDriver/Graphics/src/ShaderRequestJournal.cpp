@@ -200,20 +200,36 @@ std::uint64_t configured(const char* name, std::uint64_t fallback, std::uint64_t
 
 class FileLock {
 public:
-    explicit FileLock(const std::filesystem::path& path) {
+    enum class Mode {
+        ExclusiveCreate,
+        SharedExisting,
+    };
+
+    explicit FileLock(const std::filesystem::path& path, Mode mode = Mode::ExclusiveCreate) {
 #ifdef _WIN32
-        handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const DWORD access = mode == Mode::ExclusiveCreate ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+        const DWORD creation = mode == Mode::ExclusiveCreate ? OPEN_ALWAYS : OPEN_EXISTING;
+        const DWORD lockFlags = mode == Mode::ExclusiveCreate ? LOCKFILE_EXCLUSIVE_LOCK : 0u;
+        handle = CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, creation, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle == INVALID_HANDLE_VALUE) return;
         OVERLAPPED overlapped{};
-        if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped)) {
+        if (!LockFileEx(handle, lockFlags, 0, 1, 0, &overlapped)) {
             CloseHandle(handle);
             handle = INVALID_HANDLE_VALUE;
         }
 #else
-        descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        if (descriptor >= 0 && ::flock(descriptor, LOCK_EX) != 0) {
-            ::close(descriptor);
-            descriptor = -1;
+        if (mode == Mode::ExclusiveCreate) {
+            descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+            if (descriptor >= 0 && ::flock(descriptor, LOCK_EX) != 0) {
+                ::close(descriptor);
+                descriptor = -1;
+            }
+        } else {
+            descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (descriptor >= 0 && ::flock(descriptor, LOCK_SH) != 0) {
+                ::close(descriptor);
+                descriptor = -1;
+            }
         }
 #endif
     }
@@ -1118,10 +1134,17 @@ struct JournalStore {
         requestsOut = writtenRequests;
     }
 
-    bool appendPrepared(const PreparedRecord& prepared, std::span<const std::uint32_t> code) {
+    enum class AppendResult {
+        Written,
+        Duplicate,
+        CapStopped,
+        Failed,
+    };
+
+    AppendResult appendPrepared(const PreparedRecord& prepared, std::span<const std::uint32_t> code) {
         if (!ensureIndexed()) {
             writeFailures.fetch_add(1, std::memory_order_relaxed);
-            return false;
+            return AppendResult::Failed;
         }
         for (unsigned attempt = 0; attempt < 3u; ++attempt) {
             bool needCode = false;
@@ -1129,11 +1152,11 @@ struct JournalStore {
                 std::lock_guard lock(mutex);
                 if (capReached.load(std::memory_order_relaxed)) {
                     capStopped.fetch_add(1, std::memory_order_relaxed);
-                    return false;
+                    return AppendResult::CapStopped;
                 }
                 if (writtenRequests.contains(prepared.requestId)) {
                     duplicateRequests.fetch_add(1, std::memory_order_relaxed);
-                    return false;
+                    return AppendResult::Duplicate;
                 }
                 needCode = !writtenCodes.contains(prepared.codeId);
             }
@@ -1142,7 +1165,7 @@ struct JournalStore {
             if (needCode) {
                 if (code.empty()) {
                     writeFailures.fetch_add(1, std::memory_order_relaxed);
-                    return false;
+                    return AppendResult::Failed;
                 }
                 codePayload = encodeCodeRecordPayload(prepared.codeId, code);
             }
@@ -1155,7 +1178,7 @@ struct JournalStore {
                     std::fprintf(stderr, "[shader-request-journal] cannot lock %s; requests are not recorded while it cannot be locked\n", lockPath.string().c_str());
                 }
                 writeFailures.fetch_add(1, std::memory_order_relaxed);
-                return false;
+                return AppendResult::Failed;
             }
 
             bool fresh = false;
@@ -1207,12 +1230,12 @@ struct JournalStore {
             }
             if (alreadyPresent) {
                 duplicateRequests.fetch_add(1, std::memory_order_relaxed);
-                return false;
+                return AppendResult::Duplicate;
             }
             if (retry) {
                 if (!indexLocked()) {
                     writeFailures.fetch_add(1, std::memory_order_relaxed);
-                    return false;
+                    return AppendResult::Failed;
                 }
                 continue;
             }
@@ -1228,7 +1251,7 @@ struct JournalStore {
                     if (!capReported.exchange(true, std::memory_order_relaxed)) {
                         std::fprintf(stderr, "[shader-request-journal] %s reached APS5_SHADER_REQUEST_JOURNAL_MAX_MIB; further requests are not recorded\n", path.string().c_str());
                     }
-                    return false;
+                    return AppendResult::CapStopped;
                 }
             }
 
@@ -1255,14 +1278,14 @@ struct JournalStore {
             std::ofstream file(path, fresh ? std::ios::binary | std::ios::trunc : std::ios::binary | std::ios::app);
             if (!file) {
                 writeFailures.fetch_add(1, std::memory_order_relaxed);
-                return false;
+                return AppendResult::Failed;
             }
             if (!prefix.empty()) file.write(reinterpret_cast<const char*>(prefix.data()), static_cast<std::streamsize>(prefix.size()));
             file.write(reinterpret_cast<const char*>(batch.data()), static_cast<std::streamsize>(batch.size()));
             file.flush();
             if (file.fail()) {
                 writeFailures.fetch_add(1, std::memory_order_relaxed);
-                return false;
+                return AppendResult::Failed;
             }
 
             {
@@ -1275,10 +1298,10 @@ struct JournalStore {
             if (needCode) recordedCodes.fetch_add(1, std::memory_order_relaxed);
             recordedRequests.fetch_add(1, std::memory_order_relaxed);
             writtenBytes.fetch_add(prefix.size() + batch.size(), std::memory_order_relaxed);
-            return true;
+            return AppendResult::Written;
         }
         writeFailures.fetch_add(1, std::memory_order_relaxed);
-        return false;
+        return AppendResult::Failed;
     }
 
     ShaderRequestJournalCounters totals() const {
@@ -1326,7 +1349,7 @@ ShaderRequestJournalWriter::~ShaderRequestJournalWriter() = default;
 bool ShaderRequestJournalWriter::Record(const ShaderRecompiler::RecompileRequest& request) {
     PreparedRecord prepared;
     if (!prepareRequestRecord(request, prepared)) return false;
-    return state->appendPrepared(prepared, request.shader.code);
+    return state->appendPrepared(prepared, request.shader.code) == JournalStore::AppendResult::Written;
 }
 
 ShaderRequestJournalCounters ShaderRequestJournalWriter::Totals() const {
@@ -1334,6 +1357,8 @@ ShaderRequestJournalCounters ShaderRequestJournalWriter::Totals() const {
 }
 
 namespace {
+
+constexpr std::size_t MaxQueuedBytes = 64u * 1024u * 1024u;
 
 class Journal {
 public:
@@ -1365,15 +1390,31 @@ public:
                 fastDuplicates.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
-            seenRequests.insert(pending.prepared.requestId);
+            std::shared_ptr<const std::vector<std::uint32_t>> existingCode;
+            bool needNewCode = false;
             if (!confirmedCodes.contains(pending.prepared.codeId)) {
                 auto found = inflightCodes.find(pending.prepared.codeId);
-                if (found != inflightCodes.end()) pending.code = found->second.lock();
-                if (pending.code == nullptr) {
-                    pending.code = std::make_shared<std::vector<std::uint32_t>>(request.shader.code.begin(), request.shader.code.end());
-                    inflightCodes[pending.prepared.codeId] = pending.code;
-                }
+                if (found != inflightCodes.end()) existingCode = found->second.lock();
+                needNewCode = existingCode == nullptr;
             }
+            const std::size_t addedBytes = pending.prepared.requestPayload.size() +
+                (needNewCode ? request.shader.code.size() * sizeof(std::uint32_t) : 0u);
+            if (!queue.empty() && (addedBytes > MaxQueuedBytes || queuedBytes > MaxQueuedBytes - addedBytes)) {
+                writer->writeFailures.fetch_add(1, std::memory_order_relaxed);
+                if (!queueLimitReported.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "[shader-request-journal] pending capture queue reached %zu MiB; skipping captures until queue drains\n", MaxQueuedBytes >> 20u);
+                }
+                return;
+            }
+            seenRequests.insert(pending.prepared.requestId);
+            if (needNewCode) {
+                pending.code = std::make_shared<std::vector<std::uint32_t>>(request.shader.code.begin(), request.shader.code.end());
+                inflightCodes[pending.prepared.codeId] = pending.code;
+            } else {
+                pending.code = std::move(existingCode);
+            }
+            pending.accountedBytes = addedBytes;
+            queuedBytes += addedBytes;
             queue.push_back(std::move(pending));
         }
         wake.notify_one();
@@ -1396,6 +1437,7 @@ private:
     struct Pending {
         PreparedRecord prepared;
         std::shared_ptr<const std::vector<std::uint32_t>> code;
+        std::size_t accountedBytes = 0u;
     };
 
     static std::atomic<Journal*>& created() {
@@ -1450,12 +1492,13 @@ private:
                 wake.wait(lock, [&] { return !queue.empty(); });
                 pending = std::move(queue.front());
                 queue.pop_front();
+                queuedBytes = queuedBytes >= pending.accountedBytes ? queuedBytes - pending.accountedBytes : 0u;
                 writing = true;
             }
-            bool wrote = false;
+            auto result = JournalStore::AppendResult::Failed;
             try {
                 const std::span<const std::uint32_t> codeSpan = pending.code != nullptr ? std::span<const std::uint32_t>(*pending.code) : std::span<const std::uint32_t>{};
-                wrote = writer->appendPrepared(pending.prepared, codeSpan);
+                result = writer->appendPrepared(pending.prepared, codeSpan);
             } catch (const std::exception& error) {
                 writer->writeFailures.fetch_add(1, std::memory_order_relaxed);
                 static std::atomic<std::uint64_t> reported{0u};
@@ -1465,9 +1508,11 @@ private:
             }
             {
                 std::lock_guard lock(mutex);
-                if (wrote) {
+                if (result == JournalStore::AppendResult::Written) {
                     confirmedCodes.insert(pending.prepared.codeId);
                     inflightCodes.erase(pending.prepared.codeId);
+                } else if (result == JournalStore::AppendResult::Failed) {
+                    seenRequests.erase(pending.prepared.requestId);
                 }
                 writing = false;
                 if (queue.empty()) idle.notify_all();
@@ -1482,12 +1527,14 @@ private:
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<Pending> queue;
+    std::size_t queuedBytes = 0u;
     std::set<Hash128> confirmedCodes;
     std::map<Hash128, std::weak_ptr<const std::vector<std::uint32_t>>> inflightCodes;
     std::set<Hash128> seenRequests;
     bool startupDone = false;
     bool writing = false;
     std::atomic<std::uint64_t> fastDuplicates{0u};
+    std::atomic<bool> queueLimitReported{false};
 };
 
 } // namespace
@@ -1536,7 +1583,7 @@ bool LoadShaderRequestJournal(const std::filesystem::path& path, std::vector<Jou
 
     auto lockPath = resolved;
     lockPath += ".lock";
-    FileLock fileLock(lockPath);
+    FileLock fileLock(lockPath, FileLock::Mode::SharedExisting);
 
     const auto fileSize = std::filesystem::file_size(resolved, error);
     if (error) return finish(false);
