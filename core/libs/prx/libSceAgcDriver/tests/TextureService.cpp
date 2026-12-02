@@ -36,6 +36,7 @@
 #include <mutex>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1436,6 +1437,7 @@ int flagTests(bool on) {
     }();
     if (device == nullptr) return Skipped;
     if (on && !device->BindlessImagesEnabled() && !device->BindlessUnsupportedReason().empty()) {
+        if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw std::runtime_error("the device lacks " + device->BindlessUnsupportedReason() + " for the bindless heap");
         std::cout << "skipped, the device lacks " << device->BindlessUnsupportedReason() << " for the bindless heap\n";
         return Skipped;
     }
