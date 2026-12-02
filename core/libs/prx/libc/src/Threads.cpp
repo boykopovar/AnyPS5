@@ -294,7 +294,7 @@ int APS5_VABI _Mtx_trylock_nid_postfix(void** handle) {
     void* current = handle ? __atomic_load_n(handle, __ATOMIC_ACQUIRE) : nullptr;
     if (current == &destroyedMutexMarker)
         return threadError;
-    if (handle && !current) {
+    if (handle && !current && GuestWritable_nid_no_patch(handle, sizeof(*handle))) {
         auto* created = new (std::nothrow) DinkumwareMutex();
         if (!created)
             return threadNomem;
