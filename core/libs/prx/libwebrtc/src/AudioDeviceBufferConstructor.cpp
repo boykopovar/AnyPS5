@@ -102,10 +102,28 @@ bool Writable(WebRtcAudioDeviceBuffer* buffer) {
     return write.Open() && GuestWritable_nid_no_patch(buffer, sizeof(*buffer));
 }
 
-void RequireWritable(WebRtcAudioDeviceBuffer* buffer, const char* message) {
-    if (!buffer || !Writable(buffer))
+WebRtcAudioDeviceBuffer* NonNull(WebRtcAudioDeviceBuffer* buffer, const char* message) {
+    if (!buffer)
         throw std::invalid_argument(message);
+    return buffer;
 }
+
+class HostAccess {
+public:
+    HostAccess(WebRtcAudioDeviceBuffer* buffer, const char* message) : kept{errno}, guard(NonNull(buffer, message), sizeof(*buffer)) {
+        const bool writable = guard.Open() && GuestWritable_nid_no_patch(buffer, sizeof(*buffer));
+        errno = kept.savedErrno;
+        if (!writable)
+            throw std::invalid_argument(message);
+    }
+    ~HostAccess() { kept.savedErrno = errno; }
+    HostAccess(const HostAccess&) = delete;
+    HostAccess& operator=(const HostAccess&) = delete;
+
+private:
+    ErrnoGuard kept;
+    GuestArena::HostWrite guard;
+};
 
 bool CopyOutConstructed(WebRtcAudioDeviceBuffer* buffer, const WebRtcAudioDeviceBuffer& staged) {
     constexpr std::size_t gapBegin = offsetof(WebRtcAudioDeviceBuffer, recStartTime);
@@ -118,7 +136,7 @@ bool CopyOutConstructed(WebRtcAudioDeviceBuffer* buffer, const WebRtcAudioDevice
 }
 
 void APS5_VABI DestroyAudioDeviceBuffer_nid_no_patch(WebRtcAudioDeviceBuffer* buffer) {
-    RequireWritable(buffer, DestructorMessage);
+    const HostAccess access(buffer, DestructorMessage);
     WebRtcAudioDeviceBuffer local{};
     {
         ErrnoGuard guard;
@@ -191,7 +209,7 @@ void* const Vtable[] = {
 extern "C" {
 
 void APS5_VABI _ZN6webrtc17AudioDeviceBufferC1EPNS_16TaskQueueFactoryEb_nid_postfix(WebRtcAudioDeviceBuffer* buffer, const WebRtcTaskQueueFactory* factory, bool) {
-    RequireWritable(buffer, ConstructorMessage);
+    const HostAccess access(buffer, ConstructorMessage);
     if (!factory)
         throw std::invalid_argument(FactoryMessage);
     const auto createTaskQueue = reinterpret_cast<CreateTaskQueueFunction>(Slot(factory, CreateTaskQueueSlot, FactoryMessage));

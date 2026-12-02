@@ -1,6 +1,7 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <array>
@@ -428,6 +429,58 @@ void TestInvalid() {
     RequireThrows<std::invalid_argument>([] { _ZN6webrtc17AudioDeviceBufferC1EPNS_16TaskQueueFactoryEb_nid_postfix(nullptr, nullptr, false); });
 }
 
+#ifdef _WIN32
+constexpr std::size_t OwnedBlockBytes = 0x10000;
+unsigned char* ownedBlock = nullptr;
+int armProbes = 0;
+int armedProbes = 0;
+
+bool ArmOwnedBlock() {
+    std::uint64_t word = 0;
+    return GuestArena::GuestArenaArmOwned_nid_no_patch(reinterpret_cast<std::uintptr_t>(ownedBlock), OwnedBlockBytes, &word, 1, 1);
+}
+
+void ProbeArm() {
+    ++armProbes;
+    if (ArmOwnedBlock())
+        ++armedProbes;
+}
+
+void ArmBlock() {
+    Require(ArmOwnedBlock());
+    armProbes = 0;
+    armedProbes = 0;
+}
+
+void TestHeldWrites() {
+    if (!GuestArena::GuestArenaWriteWatched_nid_postfix())
+        return;
+    ownedBlock = static_cast<unsigned char*>(GuestArena::GuestArenaAllocate_nid_postfix(OwnedBlockBytes, OwnedBlockBytes));
+    Require(ownedBlock != nullptr);
+    GuestArena::GuestArenaCommit_nid_postfix(ownedBlock, OwnedBlockBytes, PAGE_READWRITE, OwnedBlockBytes);
+    auto* const buffer = reinterpret_cast<WebRtcAudioDeviceBuffer*>(ownedBlock + 64);
+    std::memset(buffer, Sentinel, sizeof(*buffer));
+    queue.deletes = 0;
+    nextQueue = reinterpret_cast<WebRtcTaskQueueBase*>(&queue);
+    ArmBlock();
+    createAction = ProbeArm;
+    Construct(buffer, &factory, false);
+    Require(!createAction && armProbes == 1 && armedProbes == 0);
+    Require(buffer->taskQueue == reinterpret_cast<WebRtcTaskQueueBase*>(&queue));
+    const void* const* vtable = nullptr;
+    std::memcpy(&vtable, buffer, sizeof(vtable));
+    ArmBlock();
+    deleteAction = ProbeArm;
+    reinterpret_cast<void(APS5_VABI*)(WebRtcAudioDeviceBuffer*)>(const_cast<void*>(vtable[0]))(buffer);
+    Require(!deleteAction && armProbes == 1 && armedProbes == 0);
+    Require(queue.deletes == 1 && buffer->taskQueue == nullptr);
+    Require(live.empty());
+    GuestArena::GuestArenaReset_nid_postfix(ownedBlock, OwnedBlockBytes);
+    GuestArena::GuestArenaRelease_nid_postfix(ownedBlock, OwnedBlockBytes);
+    ownedBlock = nullptr;
+}
+#endif
+
 }
 
 int main() {
@@ -445,6 +498,9 @@ int main() {
     TestUnimplementedVirtuals();
     TestFactoryProtectingObjectLeavesItUntouched();
     TestInvalid();
+#ifdef _WIN32
+    TestHeldWrites();
+#endif
     std::puts("webrtc::AudioDeviceBuffer constructor tests passed");
     return 0;
 }

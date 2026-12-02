@@ -2,6 +2,7 @@
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,6 +35,15 @@ namespace {
 std::set<void*> live;
 std::vector<void*> freed;
 int allocations = 0;
+constexpr std::size_t OwnedBlockBytes = 0x10000;
+unsigned char* ownedBlocks = nullptr;
+void (*onFree)(void*) = nullptr;
+
+bool InOwnedBlocks(const void* pointer) {
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    const auto owned = reinterpret_cast<std::uintptr_t>(ownedBlocks);
+    return ownedBlocks && address >= owned && address - owned < 2 * OwnedBlockBytes;
+}
 
 void* APS5_VABI TestAllocate(std::size_t size) {
     void* pointer = std::malloc(size ? size : 1);
@@ -45,6 +55,12 @@ void* APS5_VABI TestAllocate(std::size_t size) {
 void APS5_VABI TestFree(void* pointer) {
     if (!pointer)
         return;
+    if (onFree)
+        onFree(pointer);
+    if (InOwnedBlocks(pointer)) {
+        freed.push_back(pointer);
+        return;
+    }
     if (live.erase(pointer) != 1)
         std::abort();
     freed.push_back(pointer);
@@ -495,6 +511,72 @@ void TestInvalid() {
     Require(live.empty());
 }
 
+#ifdef _WIN32
+int armProbes = 0;
+int armedProbes = 0;
+void* vpnStorage = nullptr;
+void* uriStorage = nullptr;
+
+unsigned char* Block(std::size_t index) {
+    return ownedBlocks + index * OwnedBlockBytes;
+}
+
+bool ArmBlock(std::size_t index) {
+    std::uint64_t word = 0;
+    return GuestArena::GuestArenaArmOwned_nid_no_patch(reinterpret_cast<std::uintptr_t>(Block(index)), OwnedBlockBytes, &word, 1, 1);
+}
+
+void Probe(std::size_t index) {
+    ++armProbes;
+    if (ArmBlock(index))
+        ++armedProbes;
+}
+
+void ProbeOnFree(void* pointer) {
+    if (pointer == vpnStorage) {
+        Probe(0);
+        Probe(1);
+    }
+    if (pointer == uriStorage)
+        Probe(1);
+}
+
+void TestHeldWrites() {
+    if (!GuestArena::GuestArenaWriteWatched_nid_postfix())
+        return;
+    ownedBlocks = static_cast<unsigned char*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * OwnedBlockBytes, OwnedBlockBytes));
+    Require(ownedBlocks != nullptr);
+    GuestArena::GuestArenaCommit_nid_postfix(ownedBlocks, 2 * OwnedBlockBytes, PAGE_READWRITE, OwnedBlockBytes);
+    Storage storage;
+    Construct(storage);
+    WebRtcRtcConfiguration& configuration = *Configuration(storage);
+    auto* const certificate = reinterpret_cast<WebRtcRtcCertificate*>(Block(0) + 64);
+    certificate->refCount = 2;
+    certificate->identity = nullptr;
+    AllocateVector<WebRtcRtcCertificateVector, WebRtcRtcCertificate*>(configuration.certificates, 1, 1);
+    configuration.certificates.begin[0] = certificate;
+    auto* const server = reinterpret_cast<WebRtcIceServer*>(Block(1) + 64);
+    FillServer(*server, "turns:held.example.org:5349?transport=tcp");
+    configuration.servers.begin = server;
+    configuration.servers.end = server + 1;
+    configuration.servers.capacityEnd = server + 1;
+    AllocateVector<WebRtcNetworkMaskVector, WebRtcNetworkMask>(configuration.vpnList, 1, 1);
+    std::memset(configuration.vpnList.begin, 0, sizeof(WebRtcNetworkMask));
+    vpnStorage = configuration.vpnList.begin;
+    uriStorage = server->uri.pointer;
+    Require(ArmBlock(0) && ArmBlock(1));
+    onFree = ProbeOnFree;
+    Destroy(storage);
+    onFree = nullptr;
+    Require(armProbes == 3 && armedProbes == 0);
+    Require(certificate->refCount == 1);
+    Require(live.empty());
+    GuestArena::GuestArenaReset_nid_postfix(ownedBlocks, 2 * OwnedBlockBytes);
+    GuestArena::GuestArenaRelease_nid_postfix(ownedBlocks, 2 * OwnedBlockBytes);
+    ownedBlocks = nullptr;
+}
+#endif
+
 }
 
 int main() {
@@ -508,6 +590,9 @@ int main() {
     TestDestroyPopulated();
     TestDestroyLargeVectors();
     TestInvalid();
+#ifdef _WIN32
+    TestHeldWrites();
+#endif
     std::puts("webrtc::PeerConnectionInterface::RTCConfiguration tests passed");
     return 0;
 }

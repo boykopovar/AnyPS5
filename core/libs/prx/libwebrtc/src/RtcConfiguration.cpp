@@ -57,6 +57,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -158,6 +159,32 @@ bool Writable(void* pointer, std::size_t bytes) {
     return guard.Open() && GuestWritable_nid_no_patch(pointer, bytes);
 }
 
+class HeldWrite {
+public:
+    HeldWrite() = default;
+    HeldWrite(HeldWrite&&) = default;
+    HeldWrite& operator=(HeldWrite&&) = delete;
+    ~HeldWrite() { Close(); }
+
+    bool Open(void* pointer, std::size_t bytes) {
+        guard = std::make_unique<GuestArena::HostWrite>(pointer, bytes);
+        return guard->Open() && GuestWritable_nid_no_patch(pointer, bytes);
+    }
+
+    void Close() {
+        const ErrnoGuard kept;
+        guard.reset();
+    }
+
+private:
+    std::unique_ptr<GuestArena::HostWrite> guard;
+};
+
+struct HeldCertificate {
+    WebRtcRtcCertificate* certificate = nullptr;
+    HeldWrite write;
+};
+
 void ValidateStrings(const WebRtcGuestStringVector& strings) {
     const std::size_t count = ValidateVector(strings);
     if (count && !Writable(strings.begin, count * sizeof(WebRtcGuestString)))
@@ -170,9 +197,9 @@ void ValidateStrings(const WebRtcGuestStringVector& strings) {
     }
 }
 
-std::size_t ValidateServers(const WebRtcIceServerVector& servers) {
+std::size_t ValidateServers(const WebRtcIceServerVector& servers, HeldWrite& write) {
     const std::size_t count = ValidateVector(servers);
-    if (count && !Writable(servers.begin, count * sizeof(WebRtcIceServer)))
+    if (count && !write.Open(servers.begin, count * sizeof(WebRtcIceServer)))
         throw std::invalid_argument(DestructorMessage);
     for (std::size_t index = 0; index < count; ++index) {
         WebRtcIceServer server{};
@@ -189,25 +216,27 @@ std::size_t ValidateServers(const WebRtcIceServerVector& servers) {
     return count;
 }
 
-std::vector<WebRtcRtcCertificate*> ReadCertificates(const WebRtcRtcCertificateVector& certificates) {
+void ReadCertificates(const WebRtcRtcCertificateVector& certificates, std::vector<HeldCertificate>& found) {
     const std::size_t count = ValidateVector(certificates);
-    std::vector<WebRtcRtcCertificate*> found;
     for (std::size_t index = 0; index < count; ++index) {
         WebRtcRtcCertificate* certificate = nullptr;
         if (!GuestCopyIn_nid_no_patch(&certificate, certificates.begin + index, sizeof(certificate)))
             throw std::invalid_argument(DestructorMessage);
+        HeldCertificate& held = found.emplace_back();
+        held.certificate = certificate;
         if (certificate && (reinterpret_cast<std::uintptr_t>(certificate) % alignof(WebRtcRtcCertificate) ||
-                            !Writable(certificate, sizeof(*certificate))))
+                            !held.write.Open(certificate, sizeof(*certificate))))
             throw std::invalid_argument(DestructorMessage);
-        found.push_back(certificate);
     }
-    return found;
 }
 
-void ReleaseCertificate(WebRtcRtcCertificate* certificate) {
+void ReleaseCertificate(HeldCertificate& held) {
+    WebRtcRtcCertificate* const certificate = held.certificate;
     if (!certificate)
         return;
-    if (std::atomic_ref<std::int32_t>(certificate->refCount).fetch_sub(1, std::memory_order_acq_rel) != 1)
+    const bool last = std::atomic_ref<std::int32_t>(certificate->refCount).fetch_sub(1, std::memory_order_acq_rel) == 1;
+    held.write.Close();
+    if (!last)
         return;
     _ZN3rtc14RTCCertificateD1Ev_nid_postfix(certificate);
     _ZdlPv_nid_postfix(certificate);
@@ -230,14 +259,15 @@ void APS5_VABI _ZN6webrtc23PeerConnectionInterface16RTCConfigurationD1Ev_nid_pos
     if (!configuration)
         throw std::invalid_argument(DestructorMessage);
     WebRtcRtcConfiguration local{};
-    std::vector<WebRtcRtcCertificate*> certificates;
+    HeldWrite servers;
+    std::vector<HeldCertificate> certificates;
     std::size_t serverCount = 0;
     {
         ErrnoGuard guard;
         if (!GuestCopyIn_nid_no_patch(&local, configuration, sizeof(local)))
             throw std::invalid_argument(DestructorMessage);
-        serverCount = ValidateServers(local.servers);
-        certificates = ReadCertificates(local.certificates);
+        serverCount = ValidateServers(local.servers, servers);
+        ReadCertificates(local.certificates, certificates);
         ValidateString(local.turnLoggingId);
         ValidateVector(local.vpnList);
     }
@@ -249,6 +279,7 @@ void APS5_VABI _ZN6webrtc23PeerConnectionInterface16RTCConfigurationD1Ev_nid_pos
     ReleaseStorage(local.certificates.begin, local.certificates.capacityEnd);
     for (std::size_t index = serverCount; index > 0; --index)
         _ZN6webrtc23PeerConnectionInterface9IceServerD1Ev_nid_postfix(local.servers.begin + index - 1);
+    servers.Close();
     ReleaseStorage(local.servers.begin, local.servers.capacityEnd);
 }
 
