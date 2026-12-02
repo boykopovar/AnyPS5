@@ -148,6 +148,10 @@ int main() {
         {
             const auto probe = OpenVulkanTestDevice();
             if (!probe) return VulkanTestSkipped;
+            if (probe->graphicsContext().hostImportAlignment == 0) {
+                std::puts("skipped, host imports are unavailable: resident ranges not tested");
+                return VulkanTestSkipped;
+            }
         }
 
         Register(CopySelfCode.data(), sizeof(CopySelfCode));
