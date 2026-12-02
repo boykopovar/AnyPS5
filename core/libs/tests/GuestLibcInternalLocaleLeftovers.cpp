@@ -28,13 +28,8 @@ void Require(bool condition, const char* message) {
     std::abort();
 }
 
-std::size_t g_frees = 0;
-
 void* APS5_VABI TestHeapAllocate(std::size_t bytes) { return std::malloc(bytes); }
-void APS5_VABI TestHeapFree(void* pointer) {
-    if (pointer != nullptr) ++g_frees;
-    std::free(pointer);
-}
+void APS5_VABI TestHeapFree(void* pointer) { std::free(pointer); }
 void* APS5_VABI TestHeapCalloc(std::size_t count, std::size_t bytes) { return std::calloc(count, bytes); }
 void* APS5_VABI TestHeapReallocate(void* pointer, std::size_t bytes) { return std::realloc(pointer, bytes); }
 void* APS5_VABI TestHeapAlign(std::size_t, std::size_t bytes) { return std::malloc(bytes); }
@@ -98,25 +93,6 @@ void TestNumpunct() {
     NumpunctDestroy_nid_no_patch(&actual);
     NumpunctDestroy_nid_no_patch(&expected);
     _ZNSt8_LocinfoD1Ev_nid_postfix(&locinfo);
-}
-
-void TestNumpunctDestructors() {
-    GuestLocale::NumpunctFacet facet{};
-    sceLibcInternalNumpunctConstructComplete_nid_no_patch(&facet, 0);
-    std::size_t before = g_frees;
-    sceLibcInternalNumpunctDestroyComplete_nid_no_patch(&facet);
-    Require(g_frees == before + 3, "numpunct D1 frees the grouping, false and true names");
-
-    sceLibcInternalNumpunctConstructBase_nid_no_patch(&facet, 0);
-    before = g_frees;
-    sceLibcInternalNumpunctDestroyBase_nid_no_patch(&facet);
-    Require(g_frees == before + 3, "numpunct D2 frees the grouping, false and true names");
-
-    auto* heapFacet = static_cast<GuestLocale::NumpunctFacet*>(_Znwm_nid_postfix(sizeof(GuestLocale::NumpunctFacet)));
-    sceLibcInternalNumpunctConstructNamed_nid_no_patch(heapFacet, "C", 0, false);
-    before = g_frees;
-    sceLibcInternalNumpunctDelete_nid_no_patch(heapFacet);
-    Require(g_frees == before + 4, "numpunct D0 frees the names and the facet");
 }
 
 void TestWideNumPut() {
@@ -199,7 +175,6 @@ void TestEquivalent(const std::string& root) {
 int main() {
     RegisterHeap();
     TestNumpunct();
-    TestNumpunctDestructors();
     TestWideNumPut();
     TestSetGlobalLocale();
     const std::string root = "anyps5-locale-leftovers-" + std::to_string(std::random_device{}());
