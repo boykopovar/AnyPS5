@@ -3,6 +3,7 @@
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <array>
 #include <atomic>
 #include <barrier>
@@ -690,6 +691,33 @@ static void UnusableHandlePointers() {
     Require(condition == nullptr);
 }
 
+#ifdef _WIN32
+static void WriteWatchedNullHandle() {
+    if (!GuestArena::GuestArenaAvailable_nid_postfix() || !GuestArena::GuestArenaWriteWatched_nid_postfix()) return;
+    constexpr std::size_t bytes = 0x10000;
+    auto* const watched = static_cast<unsigned char*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, bytes));
+    Require(watched != nullptr);
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    GuestArena::GuestArenaMap_nid_postfix(watched, bytes, section, 0, PAGE_READWRITE);
+    CloseHandle(section);
+    auto** const slot = reinterpret_cast<void**>(watched);
+    *slot = nullptr;
+    std::array<void*, 16> pages{};
+    std::size_t count = pages.size();
+    Require(GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(watched), bytes, pages.data(), &count, true));
+    count = pages.size();
+    Require(GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(watched), bytes, pages.data(), &count, true));
+    Require(count == 0);
+    MEMORY_BASIC_INFORMATION memory{};
+    Require(VirtualQuery(slot, &memory, sizeof(memory)) == sizeof(memory) && memory.Protect == PAGE_READONLY);
+    Require(_Mtx_trylock_nid_postfix(slot) == success);
+    Require(*slot != nullptr);
+    Require(_Mtx_unlock_nid_postfix(slot) == success);
+    _Mtx_destroy_nid_postfix(slot);
+}
+#endif
+
 int main() {
     ThreadExitLifecycle();
     KernelKeys();
@@ -708,4 +736,7 @@ int main() {
     PadDetach();
     ThreadHelpers();
     UnusableHandlePointers();
+#ifdef _WIN32
+    WriteWatchedNullHandle();
+#endif
 }
