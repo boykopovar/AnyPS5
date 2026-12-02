@@ -4,6 +4,7 @@
 #include "Recompiler.hpp"
 #include "SpirvBackend/SpirvAnalysis.hpp"
 #include "SplitStateAbi.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <exception>
@@ -138,7 +139,7 @@ void CheckLazyContinuationMatches() {
     Check(eager.callees.size() == callees.size(), "the eager build holds " + std::to_string(eager.callees.size()) + " callee parts for " + std::to_string(callees.size()) + " callees");
     TableCallContinuationFrame frame;
     {
-        const auto ownCaller = ContinuedCaller();
+        auto ownCaller = ContinuedCaller();
         const auto ownProgram = RdnaInstructionDecoder{}.Decode(ownCaller);
         const auto ownCalls = FindTableCalls(ownProgram, SwappcInfo{false, 0u, 14u, 32u});
         Check(ownCalls.size() == 1u, "the continued caller copy holds no table call");
@@ -146,6 +147,7 @@ void CheckLazyContinuationMatches() {
         const auto ownContinuation = ContinueTableCall(ownProgram, ownCalls[0], callees, 56u, ownRefusal);
         Check(ownContinuation.has_value(), "the continued caller copy cannot continue: " + ownRefusal);
         frame = PrepareTableCallContinuation(ownProgram, ownCalls[0], *ownContinuation);
+        std::ranges::fill(ownCaller, 0u);
     }
     TableCallContinuationFrame moved(std::move(frame));
     TableCallContinuationFrame assigned;
