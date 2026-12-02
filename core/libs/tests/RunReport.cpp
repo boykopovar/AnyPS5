@@ -1109,6 +1109,9 @@ void ObservationsTest() {
     collector.NoteShader(1);
     collector.NoteShader(2);
     collector.NoteMissingFunction("libSceNpTrophy", "sceNpTrophyCreateContext", "core/libs/prx/libSceNpTrophy/a.cpp:10");
+    collector.NoteMissingFunction("libTest", "fnCallers", "", "eboot.bin+0x1000");
+    collector.NoteMissingFunction("libTest", "fnCallers", "", "eboot.bin+0x1000");
+    collector.NoteMissingFunction("libTest", "fnCallers", "", "eboot.bin+0x2000");
     collector.NoteMissingFunction("libSceNpTrophy", "sceNpTrophyCreateContext", "core/libs/prx/libSceNpTrophy/a.cpp:10");
     collector.NoteMissingFunction("", "legacyCaller", "");
     collector.NoteUnsupportedInstruction("VOP3", "V_CVT_PK_U8_F32", 256, "core/shader/recompiler/Translator/src/Vop3.cpp:812");

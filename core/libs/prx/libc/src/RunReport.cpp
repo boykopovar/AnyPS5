@@ -38,6 +38,10 @@
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
+#if defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#include <execinfo.h>
+#endif
 #include <climits>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -803,7 +807,16 @@ void NormalizeObservations(Observations& o, const HostIdentifiers& host) {
     const auto optionalOk = [&](std::optional<std::string>& value, const char* pattern) {
         if (value && (!Matches(*value, pattern) || !SafeText(*value, host).has_value())) value.reset();
     };
-    for (auto& entry : o.functions) optionalOk(entry.library, "[A-Za-z0-9_.-]{1,64}");
+    for (auto& entry : o.functions) {
+        optionalOk(entry.library, "[A-Za-z0-9_.-]{1,64}");
+        std::erase_if(entry.callers, [&](const std::string& caller) {
+            const auto plus = caller.rfind("+0x");
+            if (plus == std::string::npos || plus == 0u) return true;
+            const auto mod = caller.substr(0, plus);
+            return !Matches(caller, R"([A-Za-z0-9_.-]{1,64}\+0x[0-9a-f]{1,16})") || !SafeText(mod, host).has_value();
+        });
+        if (entry.callers.size() > 8u) entry.callers.resize(8u);
+    }
     clean(o.functions, o.truncated.functions, MaxListedFunctions,
           [&](const FunctionEntry& entry) { return Matches(entry.name, "[A-Za-z0-9_.$]{1,128}") && SafeText(entry.name, host).has_value(); },
           [](const FunctionEntry& a, const FunctionEntry& b) { return a.calls != b.calls ? a.calls > b.calls : std::tie(a.library, a.name) < std::tie(b.library, b.name); });
@@ -935,6 +948,11 @@ std::string RenderReport(const Report& report) {
         json.String("library", entry.library);
         json.String("name", std::string_view(entry.name));
         json.Int("calls", entry.calls);
+        if (!entry.callers.empty()) {
+            json.BeginArray("callers");
+            for (const auto& caller : entry.callers) json.String(nullptr, std::string_view(caller));
+            json.EndArray();
+        }
         json.EndObject();
     }
     json.EndArray();
@@ -1624,7 +1642,7 @@ void Collector::NoteQuitRequested(bool windowClosed) noexcept {
     }
 }
 
-void Collector::NoteMissingFunction(std::string_view library, std::string_view name, std::string_view) {
+void Collector::NoteMissingFunction(std::string_view library, std::string_view name, std::string_view, std::string_view caller) {
     if (!started_) return;
     std::unique_lock guard(tables->mutex, std::defer_lock);
     if (!guard.try_lock_for(settings.tableWait)) {
@@ -1637,8 +1655,15 @@ void Collector::NoteMissingFunction(std::string_view library, std::string_view n
     });
     if (found != list.end()) {
         ++found->calls;
+        if (!caller.empty() && found->callers.size() < 8u) {
+            if (std::ranges::find(found->callers, caller) == found->callers.end()) {
+                found->callers.emplace_back(caller);
+            }
+        }
     } else if (list.size() < TrackedEntries) {
-        list.push_back({library.empty() ? std::nullopt : std::optional<std::string>(library), std::string(name), 1});
+        std::vector<std::string> callers;
+        if (!caller.empty()) callers.emplace_back(caller);
+        list.push_back({library.empty() ? std::nullopt : std::optional<std::string>(library), std::string(name), 1, std::move(callers)});
     } else if (tables->droppedFunctionKeys.size() < 4096u) {
         if (tables->droppedFunctionKeys.insert(std::string(library) + "|" + std::string(name)).second) ++tables->dropped.functions;
     } else {
@@ -1988,6 +2013,79 @@ extern "C" void LibcRunReportSetFormatCounters_nid_no_patch(const std::atomic<un
     if (collector != nullptr) collector->SetFormatCounters(counters, count);
 }
 
+namespace {
+
+std::string CallerSiteFromAddress(void* address) {
+    if (address == nullptr) return {};
+#ifdef _WIN32
+    HMODULE handle = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            static_cast<LPCSTR>(address), &handle) || handle == nullptr) {
+        return {};
+    }
+    char path[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameA(handle, path, sizeof(path));
+    if (length == 0 || length >= sizeof(path)) return {};
+    const char* name = path;
+    for (const char* cursor = path; *cursor; ++cursor) {
+        if (*cursor == '\\' || *cursor == '/') name = cursor + 1;
+    }
+    std::string moduleName(name);
+    constexpr std::string_view guestSuffix = ".guest.prx";
+    if (moduleName.size() > guestSuffix.size() &&
+        moduleName.compare(moduleName.size() - guestSuffix.size(), std::string::npos, guestSuffix) == 0) {
+        moduleName.resize(moduleName.size() - guestSuffix.size());
+    }
+    const auto offset = reinterpret_cast<std::uintptr_t>(address) - reinterpret_cast<std::uintptr_t>(handle);
+    char buffer[128];
+    std::snprintf(buffer, sizeof(buffer), "%s+0x%llx", moduleName.c_str(), static_cast<unsigned long long>(offset));
+    return buffer;
+#elif defined(__linux__) || defined(__APPLE__)
+    Dl_info info{};
+    if (dladdr(address, &info) == 0 || info.dli_fbase == nullptr || info.dli_fname == nullptr) return {};
+    const char* name = info.dli_fname;
+    for (const char* cursor = info.dli_fname; *cursor; ++cursor) {
+        if (*cursor == '/') name = cursor + 1;
+    }
+    std::string moduleName(name);
+    constexpr std::string_view guestSuffix = ".guest.prx";
+    if (moduleName.size() > guestSuffix.size() &&
+        moduleName.compare(moduleName.size() - guestSuffix.size(), std::string::npos, guestSuffix) == 0) {
+        moduleName.resize(moduleName.size() - guestSuffix.size());
+    }
+    const auto offset = reinterpret_cast<std::uintptr_t>(address) - reinterpret_cast<std::uintptr_t>(info.dli_fbase);
+    char buffer[128];
+    std::snprintf(buffer, sizeof(buffer), "%s+0x%llx", moduleName.c_str(), static_cast<unsigned long long>(offset));
+    return buffer;
+#else
+    return {};
+#endif
+}
+
+std::string CaptureCallerSite() {
+    void* frames[16]{};
+    int count = 0;
+#ifdef _WIN32
+    count = RtlCaptureStackBackTrace(1, 16, frames, nullptr);
+#elif defined(__linux__) || defined(__APPLE__)
+    count = backtrace(frames, 16);
+#endif
+    if (count <= 1) return {};
+
+    for (int index = 1; index < count; ++index) {
+        const auto site = CallerSiteFromAddress(frames[index]);
+        if (site.empty()) continue;
+        if (site.rfind("libc.", 0) == 0 || site.rfind("libc+0x", 0) == 0) continue;
+        if (site.rfind("libSce", 0) == 0 && site.find(".guest.prx") == std::string::npos && index + 1 < count) {
+            const auto caller = CallerSiteFromAddress(frames[index + 1]);
+            if (!caller.empty()) return caller;
+        }
+        return site;
+    }
+    return {};
+}
+
+}
 extern "C" void LibcRunReportMissingFunction_nid_no_patch(const char* name, const char* file, int line) noexcept {
     try {
         if (collector == nullptr || name == nullptr) return;
@@ -1998,7 +2096,8 @@ extern "C" void LibcRunReportMissingFunction_nid_no_patch(const char* name, cons
         missing.library = source ? LibraryOf(*source) : std::string();
         missing.name = std::string(ExportName(name));
         missing.source = source;
-        collector->NoteMissingFunction(missing.library, missing.name, source.value_or(""));
+        const auto caller = CaptureCallerSite();
+        collector->NoteMissingFunction(missing.library, missing.name, source.value_or(""), caller);
     } catch (...) {
     }
 }
