@@ -295,6 +295,11 @@ void markReleased(const std::shared_ptr<Texture>& texture) {
     TexturesReleased().store(true, std::memory_order_release);
 }
 
+void noteReleased(const std::shared_ptr<Texture>& texture, std::uint64_t address) {
+    markReleased(texture);
+    GuestMemory::NoteTextureReleased(address);
+}
+
 bool SamplerCacheDisabled() {
     static const bool disabled = std::getenv("APS5_NO_SAMPLER_CACHE") != nullptr;
     return disabled;
@@ -326,10 +331,7 @@ void eraseTexture(TextureCache& cache, std::list<CachedTexture>::iterator it) {
             }
         }
     }
-    if (it->accounted != 0 && it->texture.use_count() > 1) {
-        markReleased(it->texture);
-        GuestMemory::NoteTextureReleased(it->address);
-    }
+    if (it->accounted != 0 && it->texture.use_count() > 1) noteReleased(it->texture, it->address);
     cache.index.erase(it->key);
     cache.entries.erase(it);
     ++cache.erasures;
