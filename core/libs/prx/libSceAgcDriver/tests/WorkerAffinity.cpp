@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libc/include/CpuTopology.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
@@ -47,20 +48,25 @@ std::vector<CpuTopology::CpuSet> Sets() {
     return sets;
 }
 
-std::vector<int> Allowed() {
+std::vector<int> ReservedThreadSelection() {
     using GetSelected = BOOL(WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
     static const auto getSelected = Kernel32<GetSelected>("GetThreadSelectedCpuSets");
     Require(getSelected != nullptr, "GetThreadSelectedCpuSets is unavailable");
     ULONG count = 0;
     getSelected(GetCurrentThread(), nullptr, 0, &count);
     std::vector<int> ids;
-    if (count == 0) {
-        for (const auto& set : Sets()) ids.push_back(static_cast<int>(set.id));
-        return ids;
-    }
+    if (count == 0) return ids;
     std::vector<ULONG> selected(count);
     Require(getSelected(GetCurrentThread(), selected.data(), count, &count) != 0, "GetThreadSelectedCpuSets failed");
     for (ULONG i = 0; i < count; ++i) ids.push_back(static_cast<int>(selected[i]));
+    return ids;
+}
+
+std::vector<int> Allowed() {
+    auto ids = ReservedThreadSelection();
+    if (ids.empty()) {
+        for (const auto& set : Sets()) ids.push_back(static_cast<int>(set.id));
+    }
     return ids;
 }
 
@@ -86,6 +92,10 @@ std::vector<int> Allowed() {
         if (CPU_ISSET(cpu, &set)) cpus.push_back(cpu);
     }
     return cpus;
+}
+
+std::vector<int> ReservedThreadSelection() {
+    return Allowed();
 }
 
 void SetVariable(const char* name, const char* value) {
@@ -135,28 +145,38 @@ int main(int argc, char** argv) {
     std::promise<void> finisherReserved;
     std::thread thread([&] {
         AgcDriver::DriverDetail::ReserveCommitterCore();
-        committer = Allowed();
+        committer = ReservedThreadSelection();
         reserved.set_value();
         finisherReserved.get_future().wait();
-        committerAfterFinisher = Allowed();
+        committerAfterFinisher = ReservedThreadSelection();
     });
     reserved.get_future().wait();
     const auto after = Allowed();
     std::vector<int> finisher;
     std::thread finisherThread([&] {
         AgcDriver::DriverDetail::ReserveFinisherCore();
-        finisher = Allowed();
+        finisher = ReservedThreadSelection();
     });
     finisherThread.join();
     const auto afterFinisher = Allowed();
     finisherReserved.set_value();
     thread.join();
-    const int chosen = static_cast<int>(expected->chosen.id);
-    Require(Contains(committer, chosen), "the committer is not allowed its reserved processor");
 #ifdef _WIN32
     static_cast<void>(before);
+    if (requested == nullptr && committer.empty() && !CpuTopology::ChooseReservedCore(Sets(), {}, std::nullopt).has_value()) {
+        std::puts("this host reserves no committer core");
+        return 77;
+    }
     Require(committer.size() == 1, "the committer does not select its reserved CPU set alone");
+    const int chosen = committer.front();
+    const auto committerCore = std::ranges::find(sets, static_cast<std::uint32_t>(chosen), &CpuTopology::CpuSet::id);
+    Require(committerCore != sets.end(), "the committer selects an unknown CPU set");
+    if (requested != nullptr)
+        Require(chosen == static_cast<int>(expected->chosen.id), "an explicit APS5_COMMITTER_CPU did not select the requested CPU set");
+    Require(committerAfterFinisher == committer, "the finisher reservation changed the committer's CPU set selection");
 #else
+    const int chosen = static_cast<int>(expected->chosen.id);
+    Require(Contains(committer, chosen), "the committer is not allowed its reserved processor");
     if (requested != nullptr) {
         Require(committer.size() == 1, "an explicit APS5_COMMITTER_CPU did not pin the committer to that processor alone");
     } else {
@@ -164,13 +184,23 @@ int main(int argc, char** argv) {
     }
 #endif
     Require(!Contains(after, chosen), "another thread of the process kept the reserved processor");
+#ifdef _WIN32
+    const auto second = CpuTopology::ChooseReservedCore(Sets(), {*committerCore}, std::nullopt);
+    if (second.has_value() || !finisher.empty()) {
+        Require(finisher.size() == 1, "the finisher does not select its reserved CPU set alone");
+        const int finisherChosen = finisher.front();
+        const auto finisherCore = std::ranges::find(sets, static_cast<std::uint32_t>(finisherChosen), &CpuTopology::CpuSet::id);
+        Require(finisherCore != sets.end(), "the finisher selects an unknown CPU set");
+        Require(finisherCore->group != committerCore->group || finisherCore->core != committerCore->core, "the finisher selected the committer's physical core");
+#else
     const auto second = CpuTopology::ChooseReservedCore(sets, {expected->chosen}, std::nullopt);
     if (second.has_value()) {
         const int finisherChosen = static_cast<int>(second->chosen.id);
-        Require(!Contains(afterFinisher, finisherChosen), "the finisher reserved no core: another thread of the process kept its processor");
         Require(Contains(finisher, finisherChosen) && !Contains(finisher, chosen), "the finisher is not allowed its own reserved processor alone among the reserved ones");
         Require(!Contains(committerAfterFinisher, finisherChosen), "the committer kept the processor the finisher reserved after it");
         Require(Contains(committerAfterFinisher, chosen), "the finisher reservation took the committer off its reserved processor");
+#endif
+        Require(!Contains(afterFinisher, finisherChosen), "the finisher reserved no core: another thread of the process kept its processor");
         std::printf("committer allowed %zu processors, reserved %d, others %zu; after the finisher reserved %d, committer allowed %zu, finisher %zu\n", committer.size(), chosen, after.size(), finisherChosen, committerAfterFinisher.size(), finisher.size());
     } else {
         std::printf("committer allowed %zu processors, reserved %d, others %zu\n", committer.size(), chosen, after.size());
