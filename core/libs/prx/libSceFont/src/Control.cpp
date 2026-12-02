@@ -246,7 +246,7 @@ const ControlFontRecord* FindControlFont(std::uint32_t fontId) {
 }
 
 int ControlAliasFontPath(void* object, std::uintptr_t argument) {
-    if (object != nullptr) NotImplemented_nid_no_patch(__func__);
+    if (object != nullptr) NotImplemented_nid_no_patch("sceFontControl");
     if (argument == 0) return SCE_FONT_ERROR_INVALID_PARAMETER;
     ControlAliasRequest request{};
     if (!GuestCopyIn_nid_no_patch(&request, reinterpret_cast<const void*>(argument), sizeof(request)))
@@ -296,7 +296,7 @@ int ControlLibraryFlag(void* object, std::uintptr_t argument) {
     if (object == nullptr || argument == 0) return SCE_FONT_OK;
     char tag[4] = {};
     if (!GuestCopyIn_nid_no_patch(tag, reinterpret_cast<const void*>(argument), sizeof(tag)))
-        throw std::runtime_error("sceFontControl: unreadable object");
+        throw std::runtime_error("sceFontControl: unreadable tag");
     if (std::memcmp(tag, "all", sizeof(tag)) != 0) return SCE_FONT_OK;
     std::uint8_t flags = 0;
     auto* flagByte = static_cast<std::uint8_t*>(object) + 0xb;
