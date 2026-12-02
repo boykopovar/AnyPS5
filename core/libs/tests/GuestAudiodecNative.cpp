@@ -372,7 +372,7 @@ int main(int argc, char** argv) {
     aacCtrl.pParam = &aacParam;
     aacCtrl.pBsiInfo = &aacInfo;
 
-    const int handle = sceAudiodecCreateDecoderEx(liveCtx, &aacCtrl, 3);
+    int handle = sceAudiodecCreateDecoderEx(liveCtx, &aacCtrl, 3);
     Require(handle > 0, "CreateDecoderEx M4AAC succeeds");
 
     std::vector<std::int16_t> pcmOut(16384, 0);
@@ -402,6 +402,39 @@ int main(int argc, char** argv) {
     pcm.ui_pcm_size = static_cast<std::uint32_t>(pcmOut.size() * sizeof(std::int16_t));
     Require(sceAudiodecDecode2WithPriorityEx(liveCtx, static_cast<std::uint32_t>(handle), &aacCtrl, 60) == 0, "Decode2WithPriorityEx succeeds");
     Require(au.ui_au_size == sizeof(AAC_ADTS) && pcm.ui_pcm_size >= 4096 * 2, "Decode2WithPriorityEx decodes multiple frames");
+
+    auto recreateDecoder = [&] {
+        Require(sceAudiodecDeleteDecoderEx(liveCtx, static_cast<std::uint32_t>(handle)) == 0, "delete AAC decoder before comparison");
+        handle = sceAudiodecCreateDecoderEx(liveCtx, &aacCtrl, 3);
+        Require(handle > 0, "create fresh AAC decoder for comparison");
+        au.p_au_addr = const_cast<std::uint8_t*>(AAC_ADTS);
+        au.ui_au_size = sizeof(AAC_ADTS);
+        pcm.ui_pcm_size = static_cast<std::uint32_t>(pcmOut.size() * sizeof(std::int16_t));
+    };
+    recreateDecoder();
+    Require(sceAudiodecDecode2Ex(liveCtx, static_cast<std::uint32_t>(handle), &aacCtrl) == 0, "decode AAC reference in one call");
+    const auto expectedBytes = pcm.ui_pcm_size;
+    const auto expectedPcm = pcmOut;
+    recreateDecoder();
+    au.ui_au_size = sizeof(AAC_ADTS);
+    pcm.ui_pcm_size = 6144;
+    Require(sceAudiodecDecode2Ex(liveCtx, static_cast<std::uint32_t>(handle), &aacCtrl) == 0,
+            "Decode2Ex succeeds with capacity for only the first AAC frame");
+    const auto firstAuBytes = au.ui_au_size;
+    const auto firstPcmBytes = pcm.ui_pcm_size;
+    Require(firstAuBytes > 0 && firstAuBytes < sizeof(AAC_ADTS) && firstPcmBytes == 4096,
+            "Decode2Ex reports only the first frame consumed and produced");
+    au.p_au_addr = const_cast<std::uint8_t*>(AAC_ADTS) + firstAuBytes;
+    au.ui_au_size = sizeof(AAC_ADTS) - firstAuBytes;
+    pcm.p_pcm_addr = pcmOut.data() + firstPcmBytes / sizeof(std::int16_t);
+    pcm.ui_pcm_size = static_cast<std::uint32_t>(pcmOut.size() * sizeof(std::int16_t)) - firstPcmBytes;
+    Require(sceAudiodecDecode2Ex(liveCtx, static_cast<std::uint32_t>(handle), &aacCtrl) == 0,
+            "Decode2Ex retries the remaining AAC input");
+    Require(firstAuBytes + au.ui_au_size == sizeof(AAC_ADTS) && firstPcmBytes + pcm.ui_pcm_size == expectedBytes,
+            "retry reports the same totals as a single Decode2Ex call");
+    Require(std::memcmp(pcmOut.data(), expectedPcm.data(), expectedBytes) == 0,
+            "the capacity-limited retry produces identical AAC samples");
+    pcm.p_pcm_addr = pcmOut.data();
 
     Require(sceAudiodecDeleteDecoderEx(liveCtx, static_cast<std::uint32_t>(handle)) == 0, "DeleteDecoderEx succeeds");
     Require(sceAudiodecDeleteDecoderEx(liveCtx, static_cast<std::uint32_t>(handle)) == ErrorInvalidHandle, "Double DeleteDecoderEx fails");

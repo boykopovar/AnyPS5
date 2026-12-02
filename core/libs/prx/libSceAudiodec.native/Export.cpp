@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -83,6 +84,9 @@ struct NativeInstance {
     std::uint32_t surroundChannelInterleaveOrder = 0;
     Audiodec::At9Format at9{};
     std::unique_ptr<Audiodec::Decoder> decoder;
+    std::vector<std::uint8_t> pendingAu;
+    std::vector<std::uint8_t> pendingPcm;
+    Audiodec::DecodeResult pendingResult{};
 };
 
 std::mutex g_instancesMutex;
@@ -260,6 +264,28 @@ int LoadDecodeInfo(const AudiodecCtrl& localCtrl, std::uint32_t codecType, InfoB
     return CopyInBytes(&info, localCtrl.pBsiInfo, expected) ? 0 : AudiodecErrorInvalidBsiInfoPointer;
 }
 
+Audiodec::DecodeResult DecodeChunk(NativeInstance& instance, const std::uint8_t* au, std::size_t auSize,
+                                  std::vector<std::uint8_t>& pcm, std::size_t pcmSize) {
+    using Audiodec::DecodeStatus;
+    if (!instance.pendingAu.empty()) {
+        if (auSize < instance.pendingAu.size()) return {DecodeStatus::PartialInput};
+        if (!std::equal(instance.pendingAu.begin(), instance.pendingAu.end(), au)) return {DecodeStatus::InvalidData};
+        if (instance.pendingPcm.size() > pcmSize) return {DecodeStatus::NotEnoughRoom};
+        pcm = std::move(instance.pendingPcm);
+        instance.pendingAu.clear();
+        return instance.pendingResult;
+    }
+    if (instance.codecType == TypeAt9) return instance.decoder->Decode(au, auSize, pcm, pcmSize);
+
+    auto result = instance.decoder->Decode(au, auSize, pcm, std::numeric_limits<std::size_t>::max());
+    if (result.status != DecodeStatus::Ok || result.produced <= pcmSize) return result;
+
+    instance.pendingAu.assign(au, au + result.consumed);
+    instance.pendingPcm = std::move(pcm);
+    instance.pendingResult = result;
+    return {DecodeStatus::NotEnoughRoom};
+}
+
 int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl, std::int32_t priority, std::uint32_t decode2) {
     if (context == nullptr) return AudiodecErrorArgument;
     if (ctrl == nullptr) return AudiodecErrorInvalidCtrlPointer;
@@ -317,7 +343,7 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
         const std::size_t remainingIn = auData.size() - totalConsumed;
         const std::size_t remainingOut = pcmItem.ui_pcm_size - totalPcm.size();
         std::vector<std::uint8_t> chunkPcm;
-        const Audiodec::DecodeResult decoded = instance.decoder->Decode(auData.data() + totalConsumed, remainingIn, chunkPcm, remainingOut);
+        const Audiodec::DecodeResult decoded = DecodeChunk(instance, auData.data() + totalConsumed, remainingIn, chunkPcm, remainingOut);
         if (decoded.status == Audiodec::DecodeStatus::Ok) {
             lastDecoded = decoded;
             totalConsumed += decoded.consumed;
@@ -444,6 +470,8 @@ int APS5_VABI sceAudiodecClearContextEx(void* context, std::uint32_t handle) {
         return AudiodecErrorInvalidHandle;
     }
     found->second.decoder->Reset();
+    found->second.pendingAu.clear();
+    found->second.pendingPcm.clear();
     return 0;
 }
 
