@@ -263,6 +263,16 @@ void RunGuestTextureResourceTests() {
     auto missingFmaskMetadata = fmask;
     missingFmaskMetadata.metaCompress = true;
     rejectFields(missingFmaskMetadata, "FMASK CMASK compression is not implemented");
+    for (const auto& [format, surface] : std::array<std::pair<std::uint32_t, std::uint32_t>, 4>{{{162u, 11u}, {164u, 20u}, {167u, 62u}, {168u, 62u}}}) {
+        auto wide = fmask;
+        wide.format = format;
+        Require(DecodeTextureResource(pack(wide)).format == surface, "a 16-sample FMASK format did not use an integer Z surface of its storage width");
+        wide.dstSelX = 4u;
+        wide.dstSelY = 5u;
+        wide.dstSelZ = 6u;
+        wide.dstSelW = 7u;
+        Require(DecodeTextureResource(pack(wide)).format == surface, "a 16-sample FMASK view with identity selectors was refused");
+    }
     Require(result.dstSelX == 4 && result.dstSelY == 5 && result.dstSelZ == 6 && result.dstSelW == 7, "decoded destination selectors changed");
 
     Fields wide = base;
@@ -799,8 +809,18 @@ void RunGuestTextureResourceTests() {
     Require(!ArrayLayersServeView(twoSlices, layered(TextureDimension::k2D, 0, 1)), "a 2D view of a later layer must not be served by the array's first layer");
     Require(ArrayLayersServeView(layered(TextureDimension::k2D, 0), layered(TextureDimension::k2D, 0)), "a 2D texture must view the same 2D surface");
     Require(!ArrayLayersServeView(layered(TextureDimension::k2D, 0), twoSlices), "a 2D surface must not serve a 2D array view");
+    Require(ArrayLayersServeView(layered(TextureDimension::k2D, 0), layered(TextureDimension::k2DArray, 0)), "a 2D surface must serve a one-slice 2D array view");
+    Require(!ArrayLayersServeView(layered(TextureDimension::k2D, 0), layered(TextureDimension::k2DArray, 1, 1)), "a 2D surface must not serve a 2D array view of a later slice");
+    Require(!ArrayLayersServeView(layered(TextureDimension::k2D, 0), layered(TextureDimension::k2DArray, 0, 1)), "a 2D surface must not serve a one-slice 2D array view whose base slice is not 0");
+    Require(!ArrayLayersServeView(layered(TextureDimension::k2D, 0), layered(TextureDimension::k1DArray, 0)), "a 2D surface must not serve a one-slice 1D array view");
     Require(!ArrayLayersServeView(layered(TextureDimension::k3D, 1), layered(TextureDimension::k2D, 0)), "a 3D surface's first slice must not serve a 2D texture");
     Require(!ArrayLayersServeView(layered(TextureDimension::kCube, 5), layered(TextureDimension::k2D, 0)), "a cube's first face must not serve a 2D texture");
+    Require(StorageDimension(layered(TextureDimension::k2DArray, 0)) == TextureDimension::k2D, "a one-slice 2D array must store as its 2D surface");
+    Require(StorageDimension(layered(TextureDimension::k2DArray, 1)) == TextureDimension::k2DArray, "a 2D array of two slices must store as a 2D array");
+    Require(StorageDimension(layered(TextureDimension::k2DArray, 1, 1)) == TextureDimension::k2DArray, "a one-slice view of a later slice must store as a 2D array");
+    Require(StorageDimension(layered(TextureDimension::k2DArray, 0, 1)) == TextureDimension::k2DArray, "a 2D array whose base slice is not 0 must store as a 2D array");
+    Require(StorageDimension(layered(TextureDimension::k1DArray, 0)) == TextureDimension::k1DArray, "a one-slice 1D array must store as a 1D array");
+    Require(StorageDimension(layered(TextureDimension::k2D, 0)) == TextureDimension::k2D, "a 2D surface must store as a 2D surface");
 
     Fields streamed = base;
     streamed.minLodWarn = 0xabc;
@@ -850,6 +870,21 @@ void RunGuestTextureResourceTests() {
     Require(gcnResult.baseAddress == 0x100000u, "a PS4 T# took MTYPE_L2 above its 38-bit base as address bits");
     Require(gcnNull, "a PS4 T# with a zero base and MTYPE_L2 set was not classified as null");
     Require(gcnAllocation && *gcnAllocation == gcnResult.baseAddress, "a PS4 T# with MTYPE_L2 set looked up its allocation at an address other than its 38-bit base");
+
+    const std::array<std::pair<std::uint32_t, TextureTileMode>, 4> gcnOneDArrayModes{{{5u, TextureTileMode::kGcnThin1D}, {9u, TextureTileMode::kGcnDisplay1D}, {13u, TextureTileMode::kGcnThin1D}, {14u, TextureTileMode::kGcnThin2D}}};
+    for (const auto& [tilingIndex, expectedMode] : gcnOneDArrayModes) {
+        const std::array<std::uint32_t, 8> gcnOneDArray{0x00001000u, 0x00a000c0u, 0x0000003fu, 0xc0000facu | (tilingIndex << 20u), 0x000fe000u, 3u << 13u, 0u, 0u};
+        auto gcnTwoDArray = gcnOneDArray;
+        gcnTwoDArray[3] = (gcnOneDArray[3] & 0x0fffffffu) | 0xd0000000u;
+        ShaderRecompiler::SetGcnGuestShaders(true);
+        const auto oneD = DecodeTextureResource(ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnOneDArray)));
+        const auto twoD = DecodeTextureResource(ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnTwoDArray)));
+        ShaderRecompiler::SetGcnGuestShaders(false);
+        Require(oneD.dimension == TextureDimension::k1DArray && oneD.tileMode == expectedMode && oneD.width == 64u && oneD.height == 1u && oneD.depthOrLastArray == 3u && oneD.gcnPitch == 128u, "a PS4 1D array T# with a tiled PS4 tile mode index decoded incorrectly");
+        const auto oneDGeometry = DescribeSurface(oneD);
+        const auto twoDGeometry = DescribeSurface(twoD);
+        Require(oneDGeometry.layers == 4u && oneDGeometry.layers == twoDGeometry.layers && oneDGeometry.layerBytes == twoDGeometry.layerBytes && oneDGeometry.guestBytes == twoDGeometry.guestBytes && oneDGeometry.mips.size() == twoDGeometry.mips.size() && oneDGeometry.mips[0].tiledSize == twoDGeometry.mips[0].tiledSize && oneDGeometry.mips[0].pitchBytes == twoDGeometry.mips[0].pitchBytes, "a PS4 1D array was not laid out like the height-1 2D array the PS4 tile mode table describes");
+    }
 
     RunRememberedRejectionTests();
 }
