@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Opt-in draw paths
+
+- [Bindless heap gaps](../../../core/libs/prx/libSceAgcDriver/Graphics/src/TextureService.cpp) (`APS5_BINDLESS_IMAGES=1`) - with `APS5_BINDLESS_LAZY=1` a table is never decoded and a key it hits through an entry another table installed is never reported, so the service cannot tell which per-use DCC and depth-copy entries a lazy draw reads, and refreshes them only at present. Every present waits for the GPU, because each present's publish assigns a new miss ring. Each heap array takes up to the whole per-stage update-after-bind limit for its type (capped at 262144 sampled and 65536 storage images), so a heap stage with its own descriptors of that type exceeds the limit on a device whose limit is below the array plus the stage's own; a heap stage cannot fall back to per-draw arrays. Closes when: lazy draws report the keys they read, a present waits only when its frame can miss, and a heap stage that would exceed a per-stage limit takes the per-draw path.
