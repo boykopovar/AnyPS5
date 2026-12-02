@@ -358,12 +358,21 @@ TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessRes
 
 TextureService::~TextureService() {
     ReleaseNotices();
+    StopWorker();
+    if (worker.joinable()) worker.join();
+}
+
+void TextureService::StopWorker() {
     {
         std::lock_guard lock(mutex);
         stopping = true;
     }
     changed.notify_all();
-    if (worker.joinable()) worker.join();
+}
+
+bool TextureService::WorkerRunning() const {
+    std::lock_guard lock(mutex);
+    return worker.joinable() && !stopping;
 }
 
 std::uint64_t TextureService::Register(const BindlessTableRegistration& registration) {
@@ -531,6 +540,13 @@ void TextureService::workerLoop() {
         auto& gpu = GuestMemory::GpuMutex();
         if (!gpu.try_lock()) continue;
         try {
+            lock.lock();
+            const bool stopped = stopping;
+            lock.unlock();
+            if (stopped) {
+                gpu.unlock();
+                return;
+            }
             if (auto* recorder = Recorder::Active(); recorder != nullptr) {
                 lock.lock();
                 bool committed = false;

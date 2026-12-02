@@ -215,6 +215,8 @@ public:
     static std::uint64_t ReprovedTotal();
     static const TextureService* NoticeOwner();
     void ReleaseNotices();
+    void StopWorker();
+    bool WorkerRunning() const;
     bool LateBinding() const { return options.lateBinding; }
     class StoreBack {
     public:

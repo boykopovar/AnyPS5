@@ -25,11 +25,13 @@ int main() {
             return VulkanTestSkipped;
         }
         Require(TextureService::NoticeOwner() == firstService, "the first device's texture service does not own the write notices");
+        Require(firstService->WorkerRunning(), "the first device's texture service has no worker to stop");
         {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             first->PrepareForReplacement();
         }
         Require(TextureService::NoticeOwner() == nullptr, "a device prepared for replacement kept the write notices");
+        Require(!firstService->WorkerRunning(), "a device prepared for replacement kept its texture service's worker, which would commit into the replacement's recorder");
         auto second = OpenVulkanTestDevice();
         Require(second != nullptr && second->BindlessService() != nullptr, "the replacement device has no texture service");
         Require(TextureService::NoticeOwner() == second->BindlessService(), "the replacement device's texture service did not take the write notices over");
