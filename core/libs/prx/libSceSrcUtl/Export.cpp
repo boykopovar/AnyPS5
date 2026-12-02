@@ -274,7 +274,9 @@ int APS5_VABI sceSrcUtilityFlush(void* handle, std::int32_t maxOutputSamples, vo
     std::uint32_t remainingDelay = 0;
     if (producedSamples < static_cast<std::uint32_t>(maxOutputSamples) ||
         (QueryDelaySamples(ajmContext, ajmInstance, priority, remainingDelay) == 0 && remainingDelay == 0)) {
-        WriteHandleWord(handle, SRC_UTILITY_STATE_OFFSET, SRC_UTILITY_STATE_FLUSHED);
+        if (!WriteHandleWord(handle, SRC_UTILITY_STATE_OFFSET, SRC_UTILITY_STATE_FLUSHED)) {
+            return SRC_UTILITY_ERROR_INVALID_HANDLE;
+        }
     }
     return 0;
 }

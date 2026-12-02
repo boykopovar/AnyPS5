@@ -84,7 +84,7 @@ void CheckPriority() {
     Require(sceSrcUtilityGetPriority(handle.data(), &priority) == INVALID_HANDLE && priority == 7, "a changed magic is rejected");
 }
 
-void CheckUnwritablePriorityOutput() {
+void CheckGuestPointerAccess() {
     constexpr std::size_t kRegionSize = 0xA000;
     std::uint8_t* page = nullptr;
 #ifdef _WIN32
@@ -113,6 +113,28 @@ void CheckUnwritablePriorityOutput() {
             "get must report an unreadable priority field as invalid handle");
     Require(sceSrcUtilitySetPriority(page, 1) == INVALID_HANDLE && errno == 71,
             "set must report an unwritable handle as invalid handle");
+#ifdef _WIN32
+    Require(VirtualProtect(page, 4096, PAGE_READWRITE, &oldProtect) != 0, "make first page writable for initialization");
+#else
+    Require(mprotect(page, 4096, PROT_READ | PROT_WRITE) == 0, "make first page writable for initialization");
+#endif
+    std::memset(page, 0, kRegionSize);
+    Require(sceSrcUtilityInitialize(1, 0, 44100, 48000, page) == 0, "initialize the mapped handle");
+#ifdef _WIN32
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &oldProtect) != 0, "make the state field read-only");
+#else
+    Require(mprotect(page, 4096, PROT_READ) == 0, "make the state field read-only");
+#endif
+    float output = 0.0f;
+    std::uint32_t produced = 0;
+    Require(sceSrcUtilityFlush(page, 1, &output, &produced) == INVALID_HANDLE, "flush reports failure to store terminal state");
+#ifdef _WIN32
+    Require(VirtualProtect(page, 4096, PAGE_READWRITE, &oldProtect) != 0, "restore the writable state field");
+#else
+    Require(mprotect(page, 4096, PROT_READ | PROT_WRITE) == 0, "restore the writable state field");
+#endif
+    Require(sceSrcUtilityFlush(page, 1, &output, &produced) == 0, "flush can publish terminal state after restoring write access");
+    Require(sceSrcUtilityFinalize(page) == 0, "finalize the mapped handle");
 #ifdef _WIN32
     VirtualFree(page, 0, MEM_RELEASE);
 #else
@@ -239,7 +261,7 @@ void CheckResampleAndFlush() {
 int main() {
     CheckHandleSize();
     CheckPriority();
-    CheckUnwritablePriorityOutput();
+    CheckGuestPointerAccess();
     CheckEarlyAnswers();
     CheckResampleAndFlush();
 }
