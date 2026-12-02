@@ -32,19 +32,19 @@ std::size_t BufferedBytes(const char* current, const char* end, std::int64_t cou
     return first < last ? std::min<std::size_t>(last - first, static_cast<std::size_t>(count)) : 0;
 }
 
-void CopyBuffered(char* destination, const char* source, std::size_t bytes) {
+bool CopyBuffered(char* destination, const char* source, std::size_t bytes, char** cursor, char* next) {
     if (!GuestReadable_nid_no_patch(source, bytes))
-        throw std::invalid_argument("libc++ streambuf: unreadable source range");
+        return false;
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
     const GuestArena::HostWrite write(destination, bytes);
     if (!write.Open() || !GuestWritable_nid_no_patch(destination, bytes))
-        throw std::invalid_argument("libc++ streambuf: unwritable destination range");
+        return false;
+    const GuestArena::HostWrite advance(cursor, sizeof(next));
+    if (!advance.Open() || !GuestWritable_nid_no_patch(cursor, sizeof(next)))
+        return false;
     std::memmove(destination, source, bytes);
-}
-
-void StoreCursor(char** slot, char* value) {
-    if (!GuestPtr<char*>(slot).CopyOut(value))
-        throw std::invalid_argument("libc++ streambuf: unwritable cursor");
+    std::memcpy(cursor, &next, sizeof(next));
+    return true;
 }
 
 }
@@ -53,12 +53,16 @@ extern "C" {
 
 int APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_postfix(LibcxxStreambuf* self) {
     const auto underflow = ReadVirtual(ReadGuest(self), &LibcxxStreambufVtable::underflow);
-    if (underflow(self) == GuestEof)
-        return GuestEof;
-    auto* const current = ReadGuest(&self->getCurrent);
-    const auto value = ReadGuest(current);
-    StoreCursor(&self->getCurrent, current + 1);
-    return static_cast<unsigned char>(value);
+    const auto result = underflow(self);
+    if (result == GuestEof)
+        return result;
+    const auto stream = ReadGuest(self);
+    unsigned char value{};
+    if (BufferedBytes(stream.getCurrent, stream.getEnd, 1) == 0 ||
+        !GuestPtr<const unsigned char>(stream.getCurrent).CopyIn(value) ||
+        !GuestPtr<char*>(&self->getCurrent).CopyOut(stream.getCurrent + 1))
+        return result;
+    return value;
 }
 
 std::int64_t APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsgetnEPcl_nid_postfix(
@@ -69,16 +73,20 @@ std::int64_t APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsgetnE
         const auto buffered = BufferedBytes(stream.getCurrent, stream.getEnd, count - transferred);
         if (buffered != 0) {
             const auto bytes = std::min<std::size_t>(buffered, std::numeric_limits<int>::max());
-            CopyBuffered(destination + transferred, stream.getCurrent, bytes);
-            StoreCursor(&self->getCurrent, stream.getCurrent + bytes);
+            if (!CopyBuffered(destination + transferred, stream.getCurrent, bytes,
+                              &self->getCurrent, stream.getCurrent + bytes))
+                break;
             transferred += static_cast<std::int64_t>(bytes);
         } else {
+            auto* const output = reinterpret_cast<unsigned char*>(destination + transferred);
+            const GuestArena::HostWrite write(output, 1);
+            if (!write.Open() || !GuestWritable_nid_no_patch(output, 1))
+                break;
             const auto uflow = ReadVirtual(stream, &LibcxxStreambufVtable::uflow);
             const auto value = uflow(self);
             if (value == GuestEof)
                 break;
-            if (!GuestPtr<unsigned char>(destination + transferred).CopyOut(static_cast<unsigned char>(value)))
-                throw std::invalid_argument("libc++ streambuf: unwritable destination byte");
+            *output = static_cast<unsigned char>(value);
             ++transferred;
         }
     }
@@ -92,11 +100,14 @@ std::int64_t APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsputnE
         const auto stream = ReadGuest(self);
         const auto bytes = BufferedBytes(stream.putCurrent, stream.putEnd, count - transferred);
         if (bytes != 0) {
-            CopyBuffered(stream.putCurrent, source + transferred, bytes);
-            StoreCursor(&self->putCurrent, stream.putCurrent + bytes);
+            if (!CopyBuffered(stream.putCurrent, source + transferred, bytes,
+                              &self->putCurrent, stream.putCurrent + bytes))
+                break;
             transferred += static_cast<std::int64_t>(bytes);
         } else {
-            const auto value = static_cast<unsigned char>(ReadGuest(source + transferred));
+            unsigned char value{};
+            if (!GuestPtr<const unsigned char>(source + transferred).CopyIn(value))
+                break;
             const auto overflow = ReadVirtual(stream, &LibcxxStreambufVtable::overflow);
             if (overflow(self, value) == GuestEof)
                 break;
