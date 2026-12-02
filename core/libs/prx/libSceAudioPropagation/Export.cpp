@@ -414,12 +414,14 @@ void computePathRender(Registry& state, AudioPropagationHandle path, const PathS
         render.unsupported = "a portal path";
         return;
     }
-    if (data.pointCount != 3) {
-        render.unsupported = "a path without exactly three points";
+    const bool direct = data.pointCount == 2;
+    if (!direct && data.pointCount != 3) {
+        render.unsupported = "a path with neither two nor three points";
         return;
     }
-    if (data.points[0].material != 0 || data.points[2].material != 0 || data.points[1].material == 0) {
-        render.unsupported = "a path whose middle point has no material or whose end points have one";
+    const auto& listenerPoint = data.points[data.pointCount - 1];
+    if (data.points[0].material != 0 || listenerPoint.material != 0 || (!direct && data.points[1].material == 0)) {
+        render.unsupported = "a path with unsupported point materials";
         return;
     }
     AudioPropagationHandle owner = 0;
@@ -449,13 +451,15 @@ void computePathRender(Registry& state, AudioPropagationHandle path, const PathS
             length += std::sqrt(dx * dx + dy * dy + dz * dz);
         }
     }
-    const auto& absorption = state.materials.at(data.points[1].material);
-    render.absorption = absorption;
-    const bool uniform = std::all_of(absorption.begin(), absorption.end(), [&](float value) { return value == absorption[0]; });
-    if (uniform) {
-        gain *= 1.0f - absorption[0];
-    } else {
-        render.filtered = true;
+    if (!direct) {
+        const auto& absorption = state.materials.at(data.points[1].material);
+        render.absorption = absorption;
+        const bool uniform = std::all_of(absorption.begin(), absorption.end(), [&](float value) { return value == absorption[0]; });
+        if (uniform) {
+            gain *= 1.0f - absorption[0];
+        } else {
+            render.filtered = true;
+        }
     }
     const float sourceDistance = std::sqrt(info.position[0] * info.position[0] + info.position[1] * info.position[1] + info.position[2] * info.position[2]);
     if (!std::isfinite(sourceDistance) || !std::isfinite(length)) throw std::runtime_error(std::string(__func__) + ": a source position or path length that is not finite is not measured");
@@ -465,14 +469,30 @@ void computePathRender(Registry& state, AudioPropagationHandle path, const PathS
     if (!std::isfinite(render.delay) || render.delay > maximumDelay) throw std::runtime_error(std::string(__func__) + ": a path delay above " + std::to_string(static_cast<std::uint64_t>(maximumDelay)) + " samples is not supported");
     const float toward[3] = {data.points[1].position[0] - info.position[0], data.points[1].position[1] - info.position[1], data.points[1].position[2] - info.position[2]};
     gain *= distanceGain(info, length) * coneGain(info, toward);
-    const auto& arrival = data.points[1].position;
-    const auto& listener = data.points[2].position;
+    const auto& arrival = data.points[data.pointCount - 2].position;
+    const auto& listener = listenerPoint.position;
     float v[3] = {arrival[0] - listener[0], arrival[1] - listener[1], arrival[2] - listener[2]};
     const float norm = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
     if (norm > 0.0f) {
         for (auto& component : v) component /= norm;
     }
     render.target = {gain, -v[0] * gain, v[1] * gain, v[2] * gain};
+}
+
+void updateCalculatedPaths(Registry& state, AudioPropagationHandle source, const std::vector<AudioPath>& computed) {
+    const auto& owned = state.sourcePaths.at(source);
+    for (std::size_t slot = 0; slot < owned.size(); ++slot) {
+        PathState updated{};
+        if (slot < computed.size()) {
+            updated.data = computed[slot];
+            updated.gain = 1.0f;
+        } else {
+            updated.data.desc = {PathId, sizeof(AudioPath)};
+            updated.data.flags = PathInvalid;
+        }
+        state.paths.at(owned[slot]) = updated;
+        computePathRender(state, owned[slot], updated);
+    }
 }
 
 }
@@ -590,6 +610,7 @@ std::int32_t APS5_VABI sceAudioPropagationSystemDestroy(AudioPropagationHandle s
     state.systemIndices[configuration.index] = false;
     std::erase(state.systemOrder, system);
     state.systemLocks.erase(system);
+    state.systemAttrs.erase(system);
     reinterpret_cast<SystemState*>(system)->magic = 0;
     state.systems.erase(system);
     return 0;
@@ -875,6 +896,7 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCalculateAudioPaths(AudioPropaga
         for (std::uint32_t index = 0; index < pathCount; ++index) {
             require(copyGuestOut(reinterpret_cast<PathResult*>(outputs + index * sizeof(AudioPath) + offsetof(AudioPath, pointCount)), none), __func__);
         }
+        updateCalculatedPaths(state, source, {});
         return 0;
     }
     if (rayCount != 6 || reflectionOrder == 0 || pathCount == 0) return ErrorInvalidArgument;
@@ -918,7 +940,7 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCalculateAudioPaths(AudioPropaga
         AudioPath direct{};
         direct.desc = {PathId, sizeof(AudioPath)};
         direct.points[0] = makePoint(srcPos, atten, 0);
-        direct.points[1] = makePoint(dstPos, atten, 0);
+        direct.points[1] = makePoint(dstPos, 1.0f, 0);
         direct.pointCount = 2;
         direct.flags = 0;
         computed.push_back(direct);
@@ -945,17 +967,15 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCalculateAudioPaths(AudioPropaga
             std::vector<AudioPropagationHandle> portals;
         };
         std::queue<SearchNode> q;
-        std::unordered_set<AudioPropagationHandle> visited;
         q.push({srcRoom, {}});
-        visited.insert(srcRoom);
 
         while (!q.empty() && computed.size() < pathCount) {
             SearchNode cur = std::move(q.front());
             q.pop();
-            if (cur.portals.size() >= 2) continue;
             const auto adjIt = adj.find(cur.room);
             if (adjIt == adj.end()) continue;
             for (const auto& edge : adjIt->second) {
+                if (edge.toRoom == srcRoom || edge.toRoom == cur.room) continue;
                 std::vector<AudioPropagationHandle> nextPortals = cur.portals;
                 nextPortals.push_back(edge.portal);
                 if (edge.toRoom == dstRoom) {
@@ -980,11 +1000,10 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCalculateAudioPaths(AudioPropaga
                     }
                     routed.points[ptIdx++] = makePoint(dstPos, gain, 0);
                     routed.pointCount = ptIdx;
-                    routed.flags = 0;
+                    routed.flags = PathPortal;
                     computed.push_back(routed);
                     if (computed.size() >= pathCount) break;
-                } else if (!visited.count(edge.toRoom)) {
-                    visited.insert(edge.toRoom);
+                } else if (cur.portals.empty()) {
                     q.push({edge.toRoom, std::move(nextPortals)});
                 }
             }
@@ -1000,21 +1019,7 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCalculateAudioPaths(AudioPropaga
         }
     }
 
-    const auto& owned = state.sourcePaths.at(source);
-    for (std::size_t slot = 0; slot < owned.size(); ++slot) {
-        PathState updated{};
-        if (slot < computed.size()) {
-            updated.data = computed[slot];
-            updated.gain = computed[slot].points[0].gain;
-        } else {
-            updated.data.desc = {PathId, sizeof(AudioPath)};
-            updated.data.pointCount = 0;
-            updated.data.flags = PathInvalid;
-            updated.gain = 0.0f;
-        }
-        state.paths.at(owned[slot]) = updated;
-        computePathRender(state, owned[slot], updated);
-    }
+    updateCalculatedPaths(state, source, computed);
     return 0;
 }
 
