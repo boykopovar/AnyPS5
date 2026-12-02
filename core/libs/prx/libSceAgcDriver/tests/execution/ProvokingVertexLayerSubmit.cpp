@@ -49,6 +49,8 @@ constexpr std::uint32_t ShaderViewportIndexLayerCapability = 5254;
 constexpr std::uint32_t SetContextReg = 0x69u;
 constexpr std::uint32_t SetShReg = 0x76u;
 constexpr std::uint32_t SetUconfigReg = 0x79u;
+constexpr std::uint32_t SetBase = 0x11u;
+constexpr std::uint32_t DrawIndirect = 0x24u;
 constexpr std::uint32_t DrawIndexAuto = 0x2du;
 constexpr std::uint32_t TriangleFan = 5u;
 constexpr std::uint32_t TriangleList = 4u;
@@ -57,6 +59,7 @@ constexpr std::uint32_t RectList = 17u;
 constexpr float Unwritten = -7.0f;
 
 alignas(64) volatile std::uint32_t EndOfPipe = 0;
+alignas(256) std::array<std::uint32_t, 4> IndirectRecord{};
 
 alignas(256) constexpr std::array<std::uint32_t, 12> VertexCode{
     0xe0382000, 0x80020005, 0xe030201c, 0x80020405, 0xbf8c3f70, 0xf800020f, 0x03020100, 0xf80000cf, 0x03020100, 0xf80008d4, 0x04040404, 0xbf810000,
@@ -182,6 +185,7 @@ struct Case {
     std::span<const Vertex> vertices;
     std::uint32_t provoking;
     const char* refusal;
+    bool indirect = false;
 };
 
 std::vector<std::uint32_t> Frame(const std::uint8_t* surface, const Case& item) {
@@ -217,7 +221,14 @@ std::vector<std::uint32_t> Frame(const std::uint8_t* surface, const Case& item) 
     SetRegister(words, SetShReg, 0x08b, 4u << 1u);
     const auto descriptor = BufferDescriptor(item.vertices.data(), sizeof(Vertex), static_cast<std::uint32_t>(item.vertices.size()));
     for (std::uint32_t i = 0; i < descriptor.size(); ++i) SetRegister(words, SetShReg, 0x08c + i, descriptor[i]);
-    words.insert(words.end(), {0xc0000000u | (1u << 16u) | (DrawIndexAuto << 8u), static_cast<std::uint32_t>(item.vertices.size()), 2u});
+    if (item.indirect) {
+        IndirectRecord = {static_cast<std::uint32_t>(item.vertices.size()), 1u, 0u, 0u};
+        const auto record = reinterpret_cast<std::uintptr_t>(IndirectRecord.data());
+        words.insert(words.end(), {0xc0000000u | (2u << 16u) | (SetBase << 8u), 1u, static_cast<std::uint32_t>(record), static_cast<std::uint32_t>(static_cast<std::uint64_t>(record) >> 32u)});
+        words.insert(words.end(), {0xc0000000u | (3u << 16u) | (DrawIndirect << 8u), 0u, 0u, 0u, 2u});
+    } else {
+        words.insert(words.end(), {0xc0000000u | (1u << 16u) | (DrawIndexAuto << 8u), static_cast<std::uint32_t>(item.vertices.size()), 2u});
+    }
     const auto labelAddress = reinterpret_cast<std::uintptr_t>(&EndOfPipe);
     words.insert(words.end(), {0xc0064900u, 0x514u, (1u << 29u) | (2u << 24u), static_cast<std::uint32_t>(labelAddress), static_cast<std::uint32_t>(static_cast<std::uint64_t>(labelAddress) >> 32u), 1u, 0u, 0u});
     return words;
@@ -236,7 +247,7 @@ std::array<std::size_t, Slices> WrittenTexels(const std::vector<std::byte>& stor
 }
 
 std::string Describe(const Case& item) {
-    std::string what = std::string(item.route) + ", " + (item.last ? "last" : "first") + " provoking vertex, vertex layers";
+    std::string what = std::string(item.route) + (item.indirect ? " drawn through DRAW_INDIRECT" : "") + ", " + (item.last ? "last" : "first") + " provoking vertex, vertex layers";
     for (std::size_t i = 0; i < item.vertices.size(); ++i) what += (i == 0 ? " " : i + 1 == item.vertices.size() ? " and " : ", ") + std::to_string(item.vertices[i].layer);
     return what;
 }
@@ -309,9 +320,11 @@ int main() {
             }
         }
         if (emulatedBarycentrics) {
-            for (const auto* vertices : {&OddStripSecondVertexLayer, &OddStripOtherVertexLayers}) cases.push_back({stripRoute, TriangleStrip, &VertexValuePixelShader, false, *vertices, 1u, barycentricRefusal});
-            if (provokingVertexLast || patches) {
-                for (const auto* vertices : {&OddStripFourthVertexLayer, &OddStripFirstThreeLayers}) cases.push_back({stripRoute, TriangleStrip, &VertexValuePixelShader, true, *vertices, 3u, barycentricRefusal});
+            for (const bool indirect : {false, true}) {
+                for (const auto* vertices : {&OddStripSecondVertexLayer, &OddStripOtherVertexLayers}) cases.push_back({stripRoute, TriangleStrip, &VertexValuePixelShader, false, *vertices, 1u, barycentricRefusal, indirect});
+                if (provokingVertexLast || patches) {
+                    for (const auto* vertices : {&OddStripFourthVertexLayer, &OddStripFirstThreeLayers}) cases.push_back({stripRoute, TriangleStrip, &VertexValuePixelShader, true, *vertices, 3u, barycentricRefusal, indirect});
+                }
             }
             cases.push_back({patches ? "a triangle fan whose pixel shader reads emulated barycentrics (refused by the tessellation patches)" : "a triangle fan whose pixel shader reads emulated barycentrics (refused by the geometry stage)", TriangleFan, &VertexValuePixelShader, false, FirstVertexLayer, 0u, patches ? FanRefusal : GeometryRefusal});
         }
