@@ -2316,6 +2316,37 @@ void verifyTypeZeroImageMaterialization() {
         AgcDriver::ShaderMemory badVMemory({}, multiPending, nullptr, hookWaits);
         expectFailure([&] { static_cast<void>(badVMemory.Capture(request)); }, "buffer descriptor uses an unsupported type",
                       "genuinely invalid V# did not throw after force-sync retry");
+
+        auto goodV = outputV;
+        goodV[3] = (outputV[3] & 0x00000fffu) | 0xf007f000u;
+        srt.fill(0u);
+        std::copy(oldT.begin(), oldT.end(), srt.begin());
+        std::copy(goodV.begin(), goodV.end(), srt.begin() + 16u);
+        srt[20] = 1u;
+        AgcDriver::ShaderMemory indexedVMemory({}, multiPending, nullptr, hookWaits);
+        const auto indexedVCapture = indexedVMemory.Capture(request);
+        require(!indexedVCapture->snapshot.buffers.empty() && std::equal(goodV.begin(), goodV.end(), indexedVCapture->snapshot.buffers[0].dwords.begin()),
+                "indexed V# (type 3) capture did not publish the descriptor");
+
+        auto swizzledV = goodV;
+        swizzledV[1] |= 0x80000000u;
+        srt.fill(0u);
+        std::copy(oldT.begin(), oldT.end(), srt.begin());
+        std::copy(swizzledV.begin(), swizzledV.end(), srt.begin() + 16u);
+        srt[20] = 1u;
+        AgcDriver::ShaderMemory swizzledVMemory({}, multiPending, nullptr, hookWaits);
+        expectFailure([&] { static_cast<void>(swizzledVMemory.Capture(request)); }, "indexed shader buffer addressing is not implemented for this descriptor",
+                      "swizzled indexed V# did not throw");
+
+        auto strideOobV = goodV;
+        strideOobV[3] &= ~(1u << 29u);
+        srt.fill(0u);
+        std::copy(oldT.begin(), oldT.end(), srt.begin());
+        std::copy(strideOobV.begin(), strideOobV.end(), srt.begin() + 16u);
+        srt[20] = 1u;
+        AgcDriver::ShaderMemory strideOobVMemory({}, multiPending, nullptr, hookWaits);
+        expectFailure([&] { static_cast<void>(strideOobVMemory.Capture(request)); }, "indexed shader buffer addressing is not implemented for this descriptor",
+                      "indexed V# with stride-style OOB_SELECT did not throw");
     }
 
     {
