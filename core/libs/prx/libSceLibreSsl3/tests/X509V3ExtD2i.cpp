@@ -2421,6 +2421,366 @@ void TestCertificatePolicies() {
     for (const std::vector<int>& queue : otherIntFailures) Require(!queue.empty());
 }
 
+struct IssuingDistPoint {
+    DistPointName* distpoint;
+    int onlyuser;
+    int onlyCA;
+    Asn1String* onlysomereasons;
+    int indirectCRL;
+    int onlyattr;
+};
+
+struct PolicyConstraints {
+    Asn1String* requireExplicitPolicy;
+    Asn1String* inhibitPolicyMapping;
+};
+
+struct PolicyMapping {
+    Asn1Object_nid_no_patch* issuerDomainPolicy;
+    Asn1Object_nid_no_patch* subjectDomainPolicy;
+};
+
+void FreeIssuingDistPoint(void* value) {
+    auto* idp = static_cast<IssuingDistPoint*>(value);
+    if (idp->distpoint) {
+        if (idp->distpoint->type == 0) GENERAL_NAMES_free_nid_postfix(idp->distpoint->name.fullname);
+        else if (idp->distpoint->type == 1) FreeRelativeName(idp->distpoint->name.relativename);
+        free_nid_postfix(idp->distpoint);
+    }
+    ASN1_OCTET_STRING_free_nid_postfix(idp->onlysomereasons);
+    free_nid_postfix(idp);
+}
+
+void FreePolicyConstraints(void* value) {
+    auto* constraints = static_cast<PolicyConstraints*>(value);
+    FreeInteger(constraints->requireExplicitPolicy);
+    FreeInteger(constraints->inhibitPolicyMapping);
+    free_nid_postfix(constraints);
+}
+
+void FreePolicyMappings(void* value) {
+    sk_pop_free_nid_postfix(static_cast<LibreSslStack*>(value), +[](void* pointer) APS5_VABI {
+        auto* mapping = static_cast<PolicyMapping*>(pointer);
+        if (!mapping) return;
+        ASN1_OBJECT_free_nid_postfix(mapping->subjectDomainPolicy);
+        ASN1_OBJECT_free_nid_postfix(mapping->issuerDomainPolicy);
+        free_nid_postfix(mapping);
+    });
+}
+
+IssuingDistPoint* DecodeIssuingDistPoint(const Bytes& bytes) {
+    auto* idp = static_cast<IssuingDistPoint*>(DecodeValue(770, bytes));
+    Require(idp != nullptr);
+    RequireQueue({});
+    return idp;
+}
+
+PolicyConstraints* DecodePolicyConstraints(const Bytes& bytes) {
+    auto* constraints = static_cast<PolicyConstraints*>(DecodeValue(401, bytes));
+    Require(constraints != nullptr);
+    RequireQueue({});
+    return constraints;
+}
+
+LibreSslStack* DecodePolicyMappings(const Bytes& bytes) {
+    auto* mappings = static_cast<LibreSslStack*>(DecodeValue(747, bytes));
+    Require(mappings != nullptr);
+    RequireQueue({});
+    return mappings;
+}
+
+void TestIssuingDistPoint() {
+    static_assert(sizeof(IssuingDistPoint) == 32 && offsetof(IssuingDistPoint, onlyuser) == 8 &&
+        offsetof(IssuingDistPoint, onlyCA) == 12 && offsetof(IssuingDistPoint, onlysomereasons) == 16 &&
+        offsetof(IssuingDistPoint, indirectCRL) == 24 && offsetof(IssuingDistPoint, onlyattr) == 28);
+
+    for (const Bytes& empty : {FromHex("3000"), FromHex("30005a")}) {
+        IssuingDistPoint* idp = DecodeIssuingDistPoint(empty);
+        Require(idp->distpoint == nullptr && idp->onlyuser == 0 && idp->onlyCA == 0);
+        Require(idp->onlysomereasons == nullptr && idp->indirectCRL == 0 && idp->onlyattr == 0);
+        FreeIssuingDistPoint(idp);
+        Require(allocations.empty());
+    }
+
+    for (const unsigned char byte : {0x00, 0x01, 0xff}) {
+        const Bytes encoded{0x30, 0x03, 0x81, 0x01, byte};
+        IssuingDistPoint* idp = DecodeIssuingDistPoint(encoded);
+        Require(idp->distpoint == nullptr && idp->onlyuser == byte && idp->onlyCA == 0);
+        Require(idp->onlysomereasons == nullptr && idp->indirectCRL == 0 && idp->onlyattr == 0);
+        FreeIssuingDistPoint(idp);
+        Require(allocations.empty());
+    }
+
+    {
+        IssuingDistPoint* idp = DecodeIssuingDistPoint(FromHex("301081010182010183020080840101850101"));
+        Require(idp->distpoint == nullptr && idp->onlyuser == 1 && idp->onlyCA == 1);
+        Require(idp->indirectCRL == 1 && idp->onlyattr == 1);
+        RequireExactString(idp->onlysomereasons, 3, {0x80}, 8);
+        FreeIssuingDistPoint(idp);
+        Require(allocations.empty());
+    }
+    {
+        IssuingDistPoint* idp = DecodeIssuingDistPoint(FromHex("3005a302830100"));
+        Require(idp->distpoint == nullptr && idp->onlysomereasons != nullptr);
+        RequireExactString(idp->onlysomereasons, 3, {}, 8);
+        FreeIssuingDistPoint(idp);
+        Require(allocations.empty());
+    }
+    {
+        IssuingDistPoint* idp = DecodeIssuingDistPoint(FromHex("3006a30403020080"));
+        Require(idp->distpoint == nullptr && idp->onlysomereasons != nullptr);
+        RequireExactString(idp->onlysomereasons, 3, {0x80}, 8);
+        FreeIssuingDistPoint(idp);
+        Require(allocations.empty());
+    }
+    {
+        IssuingDistPoint* idp = DecodeIssuingDistPoint(FromHex("3009a30403020080840101"));
+        Require(idp->indirectCRL == 0 && idp->onlysomereasons != nullptr);
+        RequireExactString(idp->onlysomereasons, 3, {0x80, 0x01}, 8);
+        FreeIssuingDistPoint(idp);
+        Require(allocations.empty());
+    }
+    {
+        IssuingDistPoint* idp = DecodeIssuingDistPoint(FromHex("3008a380030200800000"));
+        Require(idp->onlysomereasons != nullptr);
+        RequireExactString(idp->onlysomereasons, 3, {0x80}, 8);
+        FreeIssuingDistPoint(idp);
+        Require(allocations.empty());
+    }
+    {
+        IssuingDistPoint* idp = DecodeIssuingDistPoint(FromHex("3009a007a0058203616263"));
+        Require(idp->distpoint != nullptr && idp->distpoint->type == 0 && idp->distpoint->dpname == nullptr);
+        Require(sk_num_nid_postfix(idp->distpoint->name.fullname) == 1);
+        RequireString(GeneralNameAt(idp->distpoint->name.fullname, 0, 2)->value, 22, {'a', 'b', 'c'});
+        FreeIssuingDistPoint(idp);
+        Require(allocations.empty());
+    }
+    {
+        IssuingDistPoint* idp = DecodeIssuingDistPoint(FromHex("300fa00da10b300906022a030c03616263"));
+        Require(idp->distpoint != nullptr && idp->distpoint->type == 1 && idp->distpoint->dpname == nullptr);
+        Require(sk_num_nid_postfix(idp->distpoint->name.relativename) == 1);
+        NameEntryAt(idp->distpoint->name.relativename, 0, {0x2a, 0x03}, 0, 12, {'a', 'b', 'c'});
+        FreeIssuingDistPoint(idp);
+        Require(allocations.empty());
+    }
+
+    static unsigned char idpOid[] = {0x55, 0x1d, 0x1c};
+    Fixture resolvedIdp(0, idpOid, sizeof(idpOid), {0x30, 0x03, 0x81, 0x01, 0x01});
+    {
+        auto* idp = static_cast<IssuingDistPoint*>(X509V3_EXT_d2i_nid_postfix(&resolvedIdp.extension));
+        Require(idp != nullptr && idp->onlyuser == 1);
+        FreeIssuingDistPoint(idp);
+    }
+    LibreSsl3X509Extension* builtIdp = X509V3_EXT_conf_nid_nid_postfix(nullptr, nullptr, 770, "DER:3003820101");
+    Require(builtIdp != nullptr);
+    {
+        auto* idp = static_cast<IssuingDistPoint*>(X509V3_EXT_d2i_nid_postfix(builtIdp));
+        Require(idp != nullptr && idp->onlyCA == 1);
+        FreeIssuingDistPoint(idp);
+    }
+    X509_EXTENSION_free_nid_postfix(builtIdp);
+    Require(allocations.empty());
+    RequireQueue({});
+
+    RequireMalformed(770, {
+        {FromHex("1000"), {149}},
+        {FromHex("3003860101"), {168, 58, 58}},
+        {FromHex("300481020001"), {106, 58}},
+        {FromHex("300483020800"), {220, 58}},
+        {FromHex("30058101010100"), {168, 58, 58}},
+        {FromHex("3003a10101"), {231, 58}},
+        {FromHex("3009800580058203616263"), {120}},
+        {FromHex("30040000810101"), {159}},
+        {FromHex("30058101050100"), {168, 58, 58}},
+        {FromHex("30058501010100"), {148}},
+        {FromHex("30058501010000"), {148}},
+        {FromHex("300281ff"), {102, 58, 58}},
+        {FromHex("300ca007a0058203616263860101"), {168, 58, 58}},
+        {FromHex("3010a30e230c230a23082306230423020300"), {197, 58}},
+        {FromHex("3005a380030100"), {137, 58}},
+        {FromHex("3007a3050301000000"), {159, 58}},
+        {FromHex("30028300"), {152, 58}},
+        {FromHex("300783020080860101"), {168, 58, 58}},
+        {FromHex("30058302008084"), {102, 58, 58}},
+        {FromHex("30058101010000"), {159}},
+        {FromHex("300f810101820101830200808401010000"), {159}},
+        {FromHex("3006810101810101"), {168, 58, 58}},
+        {FromHex("3005a003820101"), {143, 58, 58}},
+        {FromHex("300ba009a00582036162630500"), {148}},
+        {FromHex("300482020001"), {106, 58}},
+        {FromHex("3003a50101"), {231, 58}},
+    });
+    RequireUnmodelled(770, {FromHex("30808101010000")});
+
+    const std::vector<std::vector<int>> idpFailures = AllocationFailures(
+        770, FromHex("3013a007a005820361626381010183020080840101"), FreeIssuingDistPoint);
+    Require(!idpFailures.empty());
+    Require(idpFailures.front() == std::vector<int>{65, 58});
+    for (const std::vector<int>& queue : idpFailures) Require(!queue.empty());
+}
+
+void TestPolicyConstraints() {
+    static_assert(sizeof(PolicyConstraints) == 16 && offsetof(PolicyConstraints, inhibitPolicyMapping) == 8);
+
+    for (const Bytes& empty : {FromHex("3000"), FromHex("30005a")}) {
+        PolicyConstraints* constraints = DecodePolicyConstraints(empty);
+        Require(constraints->requireExplicitPolicy == nullptr && constraints->inhibitPolicyMapping == nullptr);
+        FreePolicyConstraints(constraints);
+        Require(allocations.empty());
+    }
+    {
+        PolicyConstraints* constraints = DecodePolicyConstraints(FromHex("3003800101"));
+        Require(constraints->requireExplicitPolicy != nullptr && constraints->inhibitPolicyMapping == nullptr);
+        RequireExactString(constraints->requireExplicitPolicy, 2, {0x01});
+        Require(ASN1_INTEGER_get_nid_postfix(constraints->requireExplicitPolicy) == 1);
+        FreePolicyConstraints(constraints);
+        Require(allocations.empty());
+    }
+    {
+        PolicyConstraints* constraints = DecodePolicyConstraints(FromHex("3006800101810102"));
+        Require(constraints->requireExplicitPolicy != nullptr && constraints->inhibitPolicyMapping != nullptr);
+        Require(ASN1_INTEGER_get_nid_postfix(constraints->requireExplicitPolicy) == 1);
+        Require(ASN1_INTEGER_get_nid_postfix(constraints->inhibitPolicyMapping) == 2);
+        FreePolicyConstraints(constraints);
+        Require(allocations.empty());
+    }
+    {
+        PolicyConstraints* constraints = DecodePolicyConstraints(FromHex("3003810101"));
+        Require(constraints->requireExplicitPolicy == nullptr && constraints->inhibitPolicyMapping != nullptr);
+        Require(ASN1_INTEGER_get_nid_postfix(constraints->inhibitPolicyMapping) == 1);
+        FreePolicyConstraints(constraints);
+        Require(allocations.empty());
+    }
+    {
+        PolicyConstraints* constraints = DecodePolicyConstraints(FromHex("30038001ff"));
+        RequireExactString(constraints->requireExplicitPolicy, 0x102, {0x01});
+        Require(ASN1_INTEGER_get_nid_postfix(constraints->requireExplicitPolicy) == -1);
+        FreePolicyConstraints(constraints);
+        Require(allocations.empty());
+    }
+
+    static unsigned char pconsOid[] = {0x55, 0x1d, 0x24};
+    Fixture resolvedPcons(0, pconsOid, sizeof(pconsOid), {0x30, 0x03, 0x80, 0x01, 0x03});
+    {
+        auto* constraints = static_cast<PolicyConstraints*>(X509V3_EXT_d2i_nid_postfix(&resolvedPcons.extension));
+        Require(constraints != nullptr && ASN1_INTEGER_get_nid_postfix(constraints->requireExplicitPolicy) == 3);
+        FreePolicyConstraints(constraints);
+    }
+    LibreSsl3X509Extension* builtPcons = X509V3_EXT_conf_nid_nid_postfix(nullptr, nullptr, 401, "DER:3003810104");
+    Require(builtPcons != nullptr);
+    {
+        auto* constraints = static_cast<PolicyConstraints*>(X509V3_EXT_d2i_nid_postfix(builtPcons));
+        Require(constraints != nullptr && ASN1_INTEGER_get_nid_postfix(constraints->inhibitPolicyMapping) == 4);
+        FreePolicyConstraints(constraints);
+    }
+    X509_EXTENSION_free_nid_postfix(builtPcons);
+    Require(allocations.empty());
+    RequireQueue({});
+
+    RequireMalformed(401, {
+        {FromHex("1000"), {149}},
+        {FromHex("3003a00101"), {231, 58}},
+        {FromHex("3003820101"), {168, 58, 58}},
+        {FromHex("30028000"), {62, 58}},
+        {FromHex("30058001010100"), {168, 58, 58}},
+        {FromHex("3003800000"), {62, 58}},
+        {FromHex("30040000800101"), {159}},
+        {FromHex("30078001018101020100"), {148}},
+        {FromHex("300280ff"), {102, 58, 58}},
+        {FromHex("300480020001"), {62, 58}},
+        {FromHex("30058001010000"), {159}},
+        {FromHex("3006800101800101"), {168, 58, 58}},
+        {FromHex("3003a10101"), {231, 58}},
+        {FromHex("300480010181"), {102, 58, 58}},
+    });
+    RequireUnmodelled(401, {FromHex("30808001010000")});
+
+    const std::vector<std::vector<int>> pconsFailures =
+        AllocationFailures(401, FromHex("3006800101810102"), FreePolicyConstraints);
+    Require(pconsFailures == std::vector<std::vector<int>>{{65, 58}, {58}, {65, 65, 58}, {58}, {65, 65, 58}});
+}
+
+void TestPolicyMappings() {
+    static_assert(sizeof(PolicyMapping) == 16 && offsetof(PolicyMapping, subjectDomainPolicy) == 8);
+
+    const Bytes oidA{0x2a, 0x03};
+    const Bytes oidB{0x2a, 0x04};
+    for (const Bytes& empty : {FromHex("1000"), FromHex("3000"), FromHex("30005a")}) {
+        LibreSslStack* mappings = DecodePolicyMappings(empty);
+        Require(sk_num_nid_postfix(mappings) == 0);
+        FreePolicyMappings(mappings);
+        Require(allocations.empty());
+    }
+    for (const std::string_view hex : {"300a300806022a0306022a04", "100a300806022a0306022a04"}) {
+        LibreSslStack* mappings = DecodePolicyMappings(FromHex(hex));
+        Require(sk_num_nid_postfix(mappings) == 1);
+        const auto* mapping = static_cast<const PolicyMapping*>(sk_value_nid_postfix(mappings, 0));
+        RequireObject(mapping->issuerDomainPolicy, oidA, 0);
+        RequireObject(mapping->subjectDomainPolicy, oidB, 0);
+        FreePolicyMappings(mappings);
+        Require(allocations.empty());
+    }
+    for (const std::string_view hex : {"3014300806022a0306022a04300806022a0506022a06",
+             "1014300806022a0306022a04300806022a0506022a06"}) {
+        LibreSslStack* mappings = DecodePolicyMappings(FromHex(hex));
+        Require(sk_num_nid_postfix(mappings) == 2);
+        const auto* first = static_cast<const PolicyMapping*>(sk_value_nid_postfix(mappings, 0));
+        const auto* second = static_cast<const PolicyMapping*>(sk_value_nid_postfix(mappings, 1));
+        RequireObject(first->issuerDomainPolicy, oidA, 0);
+        RequireObject(first->subjectDomainPolicy, oidB, 0);
+        RequireObject(second->issuerDomainPolicy, Bytes{0x2a, 0x05}, 0);
+        RequireObject(second->subjectDomainPolicy, Bytes{0x2a, 0x06}, 0);
+        FreePolicyMappings(mappings);
+        Require(allocations.empty());
+    }
+
+    static unsigned char pmapsOid[] = {0x55, 0x1d, 0x21};
+    Fixture resolvedPmaps(0, pmapsOid, sizeof(pmapsOid), {0x30, 0x0a, 0x30, 0x08, 0x06, 0x02, 0x2a, 0x03, 0x06, 0x02, 0x2a, 0x04});
+    {
+        auto* mappings = static_cast<LibreSslStack*>(X509V3_EXT_d2i_nid_postfix(&resolvedPmaps.extension));
+        Require(mappings != nullptr && sk_num_nid_postfix(mappings) == 1);
+        FreePolicyMappings(mappings);
+    }
+    LibreSsl3X509Extension* builtPmaps =
+        X509V3_EXT_conf_nid_nid_postfix(nullptr, nullptr, 747, "DER:300a300806022a0306022a04");
+    Require(builtPmaps != nullptr);
+    {
+        auto* mappings = static_cast<LibreSslStack*>(X509V3_EXT_d2i_nid_postfix(builtPmaps));
+        Require(mappings != nullptr && sk_num_nid_postfix(mappings) == 1);
+        FreePolicyMappings(mappings);
+    }
+    X509_EXTENSION_free_nid_postfix(builtPmaps);
+    Require(allocations.empty());
+    RequireQueue({});
+
+    RequireMalformed(747, {
+        {FromHex("300a100806022a0306022a04"), {149, 58}},
+        {FromHex("3006300406022a03"), {121, 58}},
+        {FromHex("300c300a06022a0306022a040500"), {148, 58}},
+        {FromHex("300a300806022a8006022a04"), {216, 58, 58}},
+        {FromHex("100a300806022a0381022a04"), {168, 58, 58, 58}},
+        {FromHex("1100"), {168, 58}},
+        {FromHex("30020000"), {159}},
+        {FromHex("10800000"), {102, 58}},
+        {FromHex("3004"), {155, 58}},
+        {FromHex("30023000"), {121, 58}},
+        {FromHex("300430020000"), {159, 58}},
+        {FromHex("3008300606022a030000"), {159, 58}},
+        {FromHex("300a300826022a0306022a04"), {231, 58, 58}},
+        {FromHex("300a300806022a0326022a04"), {231, 58, 58}},
+        {FromHex("300c300806022a0306022a043000"), {121, 58}},
+    });
+    RequireUnmodelled(747, {
+        FromHex("3080300806022a0306022a040000"),
+        FromHex("300c308006022a0306022a040000"),
+    });
+
+    const std::vector<std::vector<int>> pmapsFailures = AllocationFailures(
+        747, FromHex("3014300806022a0306022a04300806022a0506022a06"), FreePolicyMappings);
+    Require(!pmapsFailures.empty());
+    Require(pmapsFailures.front() == std::vector<int>{65});
+}
+
 void TestUnsupported() {
     Fixture serviceLocator(371, {0x30, 0x00});
     RequireNotImplemented([&] { X509V3_EXT_d2i_nid_postfix(&serviceLocator.extension); });
@@ -2625,6 +2985,9 @@ int main() {
     TestAuthorityInfoAccess();
     TestCrlDistPoints();
     TestCertificatePolicies();
+    TestIssuingDistPoint();
+    TestPolicyConstraints();
+    TestPolicyMappings();
     TestUnsupported();
     TestUnknownExtensions();
     TestMethodTable();

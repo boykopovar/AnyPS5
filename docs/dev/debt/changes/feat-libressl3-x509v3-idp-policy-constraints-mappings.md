@@ -1,0 +1,5 @@
+# libSceLibreSsl3
+
+## add Functional
+
+- [`X509V3_EXT_d2i` issuingDistributionPoint, policyConstraints and policyMappings](../../../core/libs/prx/libSceLibreSsl3/src/X509V3ExtD2i.cpp) (libSceLibreSsl3) - not checked on a console. Methods 770, 401 and 747 decode as LibreSSL 4.0.0 [`x509_crld.c`](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/x509/x509_crld.c), [`x509_pcons.c`](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/x509/x509_pcons.c) and [`x509_pmaps.c`](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/x509/x509_pmaps.c) into 32-byte `ISSUING_DIST_POINT`, 16-byte `POLICY_CONSTRAINTS` and `STACK_OF` 16-byte `POLICY_MAPPING`. Indefinite-length sequences or `DIST_POINT_NAME` fields, constructed `X509_NAME_ENTRY` values and unmodelled `GENERAL_NAME` forms throw. No free export exists for these structs. Closes when: compared with the console.

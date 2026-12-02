@@ -133,6 +133,9 @@ enum class Decoder {
     AuthorityInfoAccess,
     CrlDistPoints,
     CertificatePolicies,
+    IssuingDistPoint,
+    PolicyConstraints,
+    PolicyMappings,
     Null,
 };
 
@@ -173,12 +176,12 @@ constexpr Method Methods[] = {
     {370, Decoder::GeneralizedTime},
     {371, Decoder::Unsupported},
     {398, Decoder::AuthorityInfoAccess},
-    {401, Decoder::Unsupported},
+    {401, Decoder::PolicyConstraints},
     {430, Decoder::Object},
     {666, Decoder::Unsupported},
-    {747, Decoder::Unsupported},
+    {747, Decoder::PolicyMappings},
     {748, Decoder::Integer},
-    {770, Decoder::Unsupported},
+    {770, Decoder::IssuingDistPoint},
     {771, Decoder::Unsupported},
     {857, Decoder::CrlDistPoints},
     {1018, Decoder::Unsupported},
@@ -1991,6 +1994,257 @@ void* NewCertificatePolicies(std::span<const unsigned char> value) {
     return policies.release();
 }
 
+struct IssuingDistPoint {
+    DistPointName* distpoint;
+    int onlyuser;
+    int onlyCA;
+    Asn1String* onlysomereasons;
+    int indirectCRL;
+    int onlyattr;
+};
+
+static_assert(sizeof(IssuingDistPoint) == 32 && offsetof(IssuingDistPoint, onlyuser) == 8 &&
+    offsetof(IssuingDistPoint, onlyCA) == 12 && offsetof(IssuingDistPoint, onlysomereasons) == 16 &&
+    offsetof(IssuingDistPoint, indirectCRL) == 24 && offsetof(IssuingDistPoint, onlyattr) == 28);
+
+void FreeIssuingDistPoint(IssuingDistPoint* idp) {
+    if (!idp) return;
+    FreeDistPointName(idp->distpoint);
+    ASN1_OCTET_STRING_free_nid_postfix(idp->onlysomereasons);
+    free_nid_postfix(idp);
+}
+
+bool ReadImplicitBoolean(std::span<const unsigned char>& body, std::uint32_t tag, bool mandatory, int& value) {
+    Header header;
+    switch (CheckTag(body, tag, ContextClass, !mandatory, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutNestedErrors(2);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.constructed) {
+        PutHeaderError(TypeNotPrimitive);
+        return false;
+    }
+    if (header.length != 1) {
+        PutHeaderError(BooleanIsWrongLength);
+        return false;
+    }
+    value = body.front();
+    body = body.subspan(1);
+    return true;
+}
+
+bool ReadImplicitReasons(std::span<const unsigned char>& body, Asn1String*& reasons) {
+    Header header;
+    switch (CheckTag(body, 3, ContextClass, true, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutNestedErrors(2);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.constructed) {
+        std::vector<unsigned char> collected;
+        if (!CollectConstructedString(body, header.indefinite, 0, collected)) {
+            PutError(NestedAsn1Error);
+            return false;
+        }
+        reasons = NewBitString(collected);
+        if (!reasons) {
+            PutError(NestedAsn1Error);
+            return false;
+        }
+        return true;
+    }
+    reasons = NewBitString(body.first(header.length));
+    if (!reasons) {
+        PutError(NestedAsn1Error);
+        return false;
+    }
+    body = body.subspan(header.length);
+    return true;
+}
+
+void* NewIssuingDistPoint(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "ISSUING_DIST_POINT indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<IssuingDistPoint*>(calloc_nid_postfix(1, sizeof(IssuingDistPoint)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<IssuingDistPoint, void (*)(IssuingDistPoint*)> idp(allocated, FreeIssuingDistPoint);
+    if (body.empty()) return idp.release();
+    if (!ReadDistPointField(body, idp->distpoint)) return nullptr;
+    if (body.empty()) return idp.release();
+    if (!ReadImplicitBoolean(body, 1, false, idp->onlyuser)) return nullptr;
+    if (body.empty()) return idp.release();
+    if (!ReadImplicitBoolean(body, 2, false, idp->onlyCA)) return nullptr;
+    if (body.empty()) return idp.release();
+    if (!ReadImplicitReasons(body, idp->onlysomereasons)) return nullptr;
+    if (body.empty()) return idp.release();
+    if (!ReadImplicitBoolean(body, 4, false, idp->indirectCRL)) return nullptr;
+    if (body.empty()) return idp.release();
+    if (EndsDefiniteContent(body)) return nullptr;
+    if (!ReadImplicitBoolean(body, 5, true, idp->onlyattr)) return nullptr;
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return idp.release();
+}
+
+struct PolicyConstraints {
+    Asn1String* requireExplicitPolicy;
+    Asn1String* inhibitPolicyMapping;
+};
+
+static_assert(sizeof(PolicyConstraints) == 16 && offsetof(PolicyConstraints, inhibitPolicyMapping) == 8);
+
+void FreePolicyConstraints(PolicyConstraints* constraints) {
+    if (!constraints) return;
+    ASN1_INTEGER_free_nid_postfix(constraints->inhibitPolicyMapping);
+    ASN1_INTEGER_free_nid_postfix(constraints->requireExplicitPolicy);
+    free_nid_postfix(constraints);
+}
+
+bool ReadConstraintInteger(std::span<const unsigned char>& body, std::uint32_t tag, bool mandatory, Asn1String*& value) {
+    Header header;
+    switch (CheckTag(body, tag, ContextClass, !mandatory, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutNestedErrors(2);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.constructed) {
+        PutHeaderError(TypeNotPrimitive);
+        return false;
+    }
+    value = static_cast<Asn1String*>(NewImplicitInteger(body.first(header.length)));
+    if (!value) {
+        PutError(NestedAsn1Error);
+        return false;
+    }
+    body = body.subspan(header.length);
+    return true;
+}
+
+void* NewPolicyConstraints(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "POLICY_CONSTRAINTS indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<PolicyConstraints*>(calloc_nid_postfix(1, sizeof(PolicyConstraints)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<PolicyConstraints, void (*)(PolicyConstraints*)> constraints(allocated, FreePolicyConstraints);
+    if (body.empty()) return constraints.release();
+    if (!ReadConstraintInteger(body, 0, false, constraints->requireExplicitPolicy)) return nullptr;
+    if (body.empty()) return constraints.release();
+    if (EndsDefiniteContent(body)) return nullptr;
+    if (!ReadConstraintInteger(body, 1, true, constraints->inhibitPolicyMapping)) return nullptr;
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return constraints.release();
+}
+
+struct PolicyMapping {
+    Asn1Object_nid_no_patch* issuerDomainPolicy;
+    Asn1Object_nid_no_patch* subjectDomainPolicy;
+};
+
+static_assert(sizeof(PolicyMapping) == 16 && offsetof(PolicyMapping, subjectDomainPolicy) == 8);
+
+void FreePolicyMapping(PolicyMapping* mapping) {
+    if (!mapping) return;
+    ASN1_OBJECT_free_nid_postfix(mapping->subjectDomainPolicy);
+    ASN1_OBJECT_free_nid_postfix(mapping->issuerDomainPolicy);
+    free_nid_postfix(mapping);
+}
+
+void FreePolicyMappings(LibreSslStack* mappings) {
+    if (!mappings) return;
+    for (int index = 0; index < mappings->num; ++index)
+        FreePolicyMapping(reinterpret_cast<PolicyMapping*>(mappings->data[index]));
+    sk_free_nid_postfix(mappings);
+}
+
+PolicyMapping* NewPolicyMapping(std::span<const unsigned char>& input) {
+    Header header;
+    if (CheckTag(input, SequenceTag, 0, false, header) != TagCheck::Present) {
+        PutError(NestedAsn1Error);
+        return nullptr;
+    }
+    if (!header.constructed) {
+        PutError(SequenceNotConstructed);
+        return nullptr;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("POLICY_MAPPING indefinite length");
+    std::span<const unsigned char> content = input.first(header.length);
+    input = input.subspan(header.length);
+    auto* allocated = static_cast<PolicyMapping*>(calloc_nid_postfix(1, sizeof(PolicyMapping)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<PolicyMapping, void (*)(PolicyMapping*)> mapping(allocated, FreePolicyMapping);
+    if (EndsDefiniteContent(content)) return nullptr;
+    if (content.empty()) {
+        PutError(FieldMissing);
+        return nullptr;
+    }
+    mapping->issuerDomainPolicy = ReadObject(content);
+    if (!mapping->issuerDomainPolicy) return nullptr;
+    if (EndsDefiniteContent(content)) return nullptr;
+    if (content.empty()) {
+        PutError(FieldMissing);
+        return nullptr;
+    }
+    mapping->subjectDomainPolicy = ReadObject(content);
+    if (!mapping->subjectDomainPolicy) return nullptr;
+    if (!content.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return mapping.release();
+}
+
+void* NewPolicyMappings(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, true, "POLICY_MAPPINGS indefinite length", body)) return nullptr;
+    LibreSslStack* allocated = sk_new_nid_postfix(nullptr);
+    if (!allocated) {
+        PutError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> mappings(allocated, FreePolicyMappings);
+    while (!body.empty()) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        PolicyMapping* mapping = NewPolicyMapping(body);
+        if (!mapping) {
+            PutError(NestedAsn1Error);
+            return nullptr;
+        }
+        if (sk_push_nid_postfix(mappings.get(), mapping) == 0) {
+            FreePolicyMapping(mapping);
+            PutError(MallocFailure);
+            return nullptr;
+        }
+    }
+    return mappings.release();
+}
+
 struct UsagePeriodValue {
     Asn1String* notBefore;
     Asn1String* notAfter;
@@ -2093,6 +2347,12 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
         return NewCrlDistPoints(value);
     case Decoder::CertificatePolicies:
         return NewCertificatePolicies(value);
+    case Decoder::IssuingDistPoint:
+        return NewIssuingDistPoint(value);
+    case Decoder::PolicyConstraints:
+        return NewPolicyConstraints(value);
+    case Decoder::PolicyMappings:
+        return NewPolicyMappings(value);
     case Decoder::Null:
         return NewNull(value);
     case Decoder::Unsupported:
