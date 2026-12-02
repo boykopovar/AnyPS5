@@ -174,11 +174,16 @@ constinit const ClassTypeRecord SharedCountType {
 };
 }
 
+static_assert(sizeof(LibcException::ClassTypeRecord) == 2 * sizeof(void*));
+
 extern "C" {
 constinit const LibcException::SharedWeakCountRtti _ZTINSt3__119__shared_weak_countE_nid_postfix {
     &_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix.destroy,
     "NSt3__119__shared_weak_countE",
     0, 1, &SharedCountType, 0,
+};
+constinit const LibcException::ClassTypeRecord _ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix {
+    &_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix.destroy, "NSt3__115basic_streambufIcNS_11char_traitsIcEEEE",
 };
 FundamentalTypeRecord _ZTIv_nid_postfix {reinterpret_cast<const void*>(&_ZTVN10__cxxabiv123__fundamental_type_infoE_nid_postfix.destroy), "v"};
 FundamentalTypeRecord _ZTIw_nid_postfix {reinterpret_cast<const void*>(&_ZTVN10__cxxabiv123__fundamental_type_infoE_nid_postfix.destroy), "w"};
