@@ -14,4 +14,4 @@
 
 ## add Unknown function info
 
-- [sceOpusMultistreamDecTerminate](../../../core/libs/prx/libSceOpusDec/Export.cpp) (libSceOpusDec) - listed as a function export of the [13.60-labelled image](https://github.com/xdCloudy/PS5-13.60-Function-Stub-Library/blob/ba1933f305f1934ed2a12c94479a977844bdbe5a/data/firmware-13.60/libsceopusdec-69c895457e.jsonl) only, not of its 3.20 reference, and no argument checks were read for it; NID `ewfq1d5iJhU` is the SHA-1 of this name, but its parameter list and behaviour were not read, so the parameterless declaration only resolves the import and throws.
+- [sceOpusMultistreamDecTerminate](../../../core/libs/prx/libSceOpusDec/Export.cpp) (libSceOpusDec) - listed as a function export of the [13.60-labelled image](https://github.com/xdCloudy/PS5-13.60-Function-Stub-Library/blob/ba1933f305f1934ed2a12c94479a977844bdbe5a/data/firmware-13.60/libsceopusdec-69c895457e.jsonl) only, not of its 3.20 reference, and no argument checks were read for it; NID `ewfq1d5iJhU` is computed from this name, but its parameter list and behaviour were not read, so the parameterless declaration only resolves the import and throws.
