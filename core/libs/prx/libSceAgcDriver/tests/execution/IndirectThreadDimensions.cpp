@@ -77,8 +77,10 @@ std::uint32_t Load(const std::uint32_t& value) {
     return reinterpret_cast<const volatile std::uint32_t&>(value);
 }
 
-std::uint32_t Expected(const Shape& shape) {
-    return shape.threads[0] * shape.threads[1] * shape.threads[2];
+std::uint32_t Expected(const Shape& shape, std::uint32_t initiator = ThreadDimensions) {
+    const auto base = shape.threads[0] * shape.threads[1] * shape.threads[2];
+    if ((initiator & 0x20u) != 0) return base;
+    return base * shape.group[0] * shape.group[1] * shape.group[2];
 }
 
 void SetShaderRegister(std::vector<std::uint32_t>& words, std::uint32_t offset, std::uint32_t value) {
@@ -96,24 +98,41 @@ void Program(std::vector<std::uint32_t>& words, const void* code, std::array<std
     for (const auto value : userData) SetShaderRegister(words, offset++, value);
 }
 
-void Reset(Slot& slot) {
-    slot.arguments = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0};
+void Reset(Slot& slot, std::array<std::uint32_t, 3> initialArguments = {0xffffffffu, 0xffffffffu, 0xffffffffu}) {
+    slot.arguments = {initialArguments[0], initialArguments[1], initialArguments[2], 0};
     slot.counter = {};
     slot.counterDescriptor = Descriptor(slot.counter.data(), sizeof(slot.counter));
     slot.done = 0;
 }
 
-void Check(const Slot& slot, const Shape& shape, const std::string& name) {
+void Check(const Slot& slot, const Shape& shape, const std::string& name, std::uint32_t initiator = ThreadDimensions) {
     const auto start = std::chrono::steady_clock::now();
     while (Load(slot.done) == 0) {
         Require(std::chrono::steady_clock::now() - start < std::chrono::seconds(10), name + ": the completion label did not land");
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
-    Require(Load(slot.counter[0]) == Expected(shape), name + ": " + std::to_string(Load(slot.counter[0])) + " threads ran, expected " + std::to_string(Expected(shape)));
+    Require(Load(slot.counter[0]) == Expected(shape, initiator), name + ": " + std::to_string(Load(slot.counter[0])) + " threads ran, expected " + std::to_string(Expected(shape, initiator)));
 }
 
-void RunSubmitted(Slot& slot, const Shape& shape, bool producedOnGpu) {
-    Reset(slot);
+void WarmAddressWriter(Slot& slot) {
+    Reset(slot, {0u, 0u, 0u});
+    std::vector<std::uint32_t> words;
+    Program(words, AddressWriterCode.data(), {1u, 1u, 1u}, {Low(slot.arguments.data()), High(slot.arguments.data()), 1u, 1u, 1u});
+    words.insert(words.end(), {0xc0031500u, 1, 1, 1, GroupCounts});
+    words.insert(words.end(), {0xc0033700u, 0x00100200u, Low(&slot.done), High(&slot.done), 1u});
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    Require(sceAgcDriverSubmitAcb(Compute, &packet) == 0, "address writer warmup submit failed");
+    AgcDriverWaitIdle_nid_postfix();
+    const auto start = std::chrono::steady_clock::now();
+    while (Load(slot.done) == 0) {
+        Require(std::chrono::steady_clock::now() - start < std::chrono::seconds(10), "address writer warmup completion label did not land");
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    Require(Load(slot.arguments[0]) == 1u && Load(slot.arguments[1]) == 1u && Load(slot.arguments[2]) == 1u, "address writer warmup did not write expected arguments");
+}
+
+void RunSubmitted(Slot& slot, const Shape& shape, bool producedOnGpu, std::uint32_t initiator = ThreadDimensions, std::array<std::uint32_t, 3> initialArguments = {0xffffffffu, 0xffffffffu, 0xffffffffu}) {
+    Reset(slot, initialArguments);
     if (!producedOnGpu) {
         for (std::size_t axis = 0; axis < 3; ++axis) slot.arguments[axis] = shape.threads[axis];
     }
@@ -124,12 +143,12 @@ void RunSubmitted(Slot& slot, const Shape& shape, bool producedOnGpu) {
     }
     Program(words, CounterCode.data(), shape.group, {Low(slot.counterDescriptor.data()), High(slot.counterDescriptor.data())});
     words.insert(words.end(), {0xc0021102u, 1u, Low(slot.arguments.data()), High(slot.arguments.data())});
-    words.insert(words.end(), {0xc0011600u, 0u, ThreadDimensions});
+    words.insert(words.end(), {0xc0011600u, 0u, initiator});
     words.insert(words.end(), {0xc0033700u, 0x00100200u, Low(&slot.done), High(&slot.done), 1u});
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
     Require(sceAgcDriverSubmitAcb(Compute, &packet) == 0, "compute submit failed");
     AgcDriverWaitIdle_nid_postfix();
-    Check(slot, shape, std::string(shape.name) + (producedOnGpu ? ", arguments stored by the GPU" : ", arguments stored by the CPU"));
+    Check(slot, shape, std::string(shape.name) + (producedOnGpu ? ", arguments stored by the GPU" : ", arguments stored by the CPU"), initiator);
 }
 
 std::atomic<std::uint32_t*> activateBeforeAdoption{nullptr};
@@ -245,6 +264,43 @@ int main() {
             std::cout << shape.name << ": passed\n";
         }
         if (gpuThreadDimensions) {
+            WarmAddressWriter(*slot);
+            for (const auto initiator : {GroupCounts, ThreadDimensions}) {
+                const std::string mode = (initiator & 0x20u) != 0 ? "thread dimensions" : "group counts";
+                const auto beforeEmptyPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts().created;
+                const auto beforeEmptyCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+                for (std::size_t axis = 0; axis < 3; ++axis) {
+                    Shape empty{"cold empty GPU indirect", {1u, 1u, 1u}, {1u, 1u, 1u}};
+                    empty.threads[axis] = 0;
+                    RunSubmitted(*slot, empty, true, initiator, {0xffffffffu, 0xffffffffu, 0xffffffffu});
+                }
+                const auto emptyCreated = AgcDriver::VulkanDevice::ComputePipelineCounts().created - beforeEmptyPipelines;
+                const auto afterEmptyCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+                Require(emptyCreated == 0, "cold empty GPU indirect (" + mode + ") created " + std::to_string(emptyCreated) + " compute pipelines");
+                Require(afterEmptyCold.checked - beforeEmptyCold.checked == 3u, "cold empty GPU indirect (" + mode + ") checked " + std::to_string(afterEmptyCold.checked - beforeEmptyCold.checked) + " times, expected 3");
+                Require(afterEmptyCold.emptySkipped - beforeEmptyCold.emptySkipped == 3u, "cold empty GPU indirect (" + mode + ") skipped " + std::to_string(afterEmptyCold.emptySkipped - beforeEmptyCold.emptySkipped) + " times, expected 3");
+                Require(afterEmptyCold.nonEmpty == beforeEmptyCold.nonEmpty && afterEmptyCold.unreadable == beforeEmptyCold.unreadable, "cold empty GPU indirect (" + mode + ") had unexpected non-empty or unreadable outcomes");
+
+                const auto beforeNonEmptyPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts().created;
+                const auto beforeNonEmptyCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+                RunSubmitted(*slot, Shape{"cold non-empty GPU indirect", {1u, 1u, 1u}, {1u, 1u, 1u}}, true, initiator, {0u, 0u, 0u});
+                const auto nonEmptyCreated = AgcDriver::VulkanDevice::ComputePipelineCounts().created - beforeNonEmptyPipelines;
+                const auto afterNonEmptyCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+                Require(nonEmptyCreated == 1u, "cold non-empty GPU indirect (" + mode + ") created " + std::to_string(nonEmptyCreated) + " compute pipelines, expected 1");
+                Require(afterNonEmptyCold.checked - beforeNonEmptyCold.checked == 1u, "cold non-empty GPU indirect (" + mode + ") checked " + std::to_string(afterNonEmptyCold.checked - beforeNonEmptyCold.checked) + " times, expected 1");
+                Require(afterNonEmptyCold.nonEmpty - beforeNonEmptyCold.nonEmpty == 1u, "cold non-empty GPU indirect (" + mode + ") nonEmpty count did not increment");
+                Require(afterNonEmptyCold.emptySkipped == beforeNonEmptyCold.emptySkipped && afterNonEmptyCold.unreadable == beforeNonEmptyCold.unreadable, "cold non-empty GPU indirect (" + mode + ") had unexpected skip or unreadable outcome");
+
+                const auto beforeWarmPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts().created;
+                const auto beforeWarmCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+                RunSubmitted(*slot, Shape{"warm empty GPU indirect", {0u, 1u, 1u}, {1u, 1u, 1u}}, true, initiator, {0xffffffffu, 0xffffffffu, 0xffffffffu});
+                RunSubmitted(*slot, Shape{"warm non-empty GPU indirect", {2u, 1u, 1u}, {1u, 1u, 1u}}, true, initiator, {0u, 0u, 0u});
+                const auto warmCreated = AgcDriver::VulkanDevice::ComputePipelineCounts().created - beforeWarmPipelines;
+                const auto afterWarmCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+                Require(warmCreated == 0u, "warm GPU indirect (" + mode + ") created " + std::to_string(warmCreated) + " compute pipelines, expected 0");
+                Require(afterWarmCold.checked == beforeWarmCold.checked, "warm GPU indirect (" + mode + ") ran " + std::to_string(afterWarmCold.checked - beforeWarmCold.checked) + " cold checks, expected 0");
+                std::cout << "cold/warm GPU indirect (" << mode << "): passed\n";
+            }
             for (const auto& shape : Shapes) {
                 RunCpuFallback(*slot, shape);
                 std::cout << shape.name << ", CPU fallback: passed\n";
