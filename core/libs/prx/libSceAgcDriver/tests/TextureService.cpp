@@ -1259,6 +1259,26 @@ void r128Tests(const Device& device) {
     const std::uint64_t Interface = ResourceMaterializer::RegisterBindlessInterface(image, modes);
     const std::uint64_t WideInterface = ResourceMaterializer::RegisterBindlessInterface(wide, wideModes);
     Require(Interface != WideInterface, "a 128-bit image interface shares its id with the 256-bit one");
+    {
+        std::set<std::uint64_t> seen{WideInterface};
+        const auto checkDistinct = [&](auto mutate, const char* label) {
+            auto variant = wide;
+            mutate(variant);
+            const auto sameModesId = ResourceMaterializer::RegisterBindlessInterface(variant, wideModes);
+            Require(seen.insert(sameModesId).second, std::string("bindless interface id collided across ") + label + " with shared modes");
+            const auto rebuiltModes = ResourceMaterializer::RuntimeImageModes(variant);
+            if (!rebuiltModes.empty()) {
+                const auto rebuiltId = ResourceMaterializer::RegisterBindlessInterface(variant, rebuiltModes);
+                Require(rebuiltId != WideInterface, std::string("bindless interface id collided across ") + label + " with rebuilt modes");
+                seen.insert(rebuiltId);
+            }
+        };
+        checkDistinct([](ShaderRecompiler::ImageResource& v) { v.gathered = true; }, "gathered");
+        checkDistinct([](ShaderRecompiler::ImageResource& v) { v.layerRowsCompatible = false; }, "layerRowsCompatible");
+        checkDistinct([](ShaderRecompiler::ImageResource& v) { v.maxArrayLayers = 6u; }, "maxArrayLayers");
+        checkDistinct([](ShaderRecompiler::ImageResource& v) { v.optionalDescriptor = true; }, "optionalDescriptor");
+        checkDistinct([](ShaderRecompiler::ImageResource& v) { v.overwrite.proved = true; v.overwrite.fullGroups = 3u; }, "overwrite");
+    }
     constexpr std::uint32_t StreamedSide = 512u;
     constexpr std::uint32_t StreamedBase = 2u;
     constexpr std::uint32_t StreamedLast = 9u;
