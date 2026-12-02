@@ -73,8 +73,15 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnosti
     }
     try {
         auto handle = ShaderRecompiler::PrepareShader(request, preparation);
-        if (handle != nullptr && Graphics::ShaderRequestJournalEnabled() && !ShaderRecompiler::DebugProbeActive() && !DriverOwnedProgram(request.shader.codeAddress)) {
-            Graphics::RecordShaderRequest(request);
+        if (handle != nullptr && !ShaderRecompiler::DebugProbeActive() && !DriverOwnedProgram(request.shader.codeAddress)) {
+            try {
+                if (Graphics::ShaderRequestJournalEnabled()) Graphics::RecordShaderRequest(request);
+            } catch (const std::exception& error) {
+                static std::atomic<bool> journalErrorReported{false};
+                if (!journalErrorReported.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "[shader-request-journal] capture failed: %s\n", error.what());
+                }
+            }
         }
         if (!inputDump.empty()) std::fprintf(stderr, "[prepare-input] end %s\n", inputDump.c_str());
         return handle;

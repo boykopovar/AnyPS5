@@ -36,6 +36,7 @@ enum class StageFilter {
     All,
     Compute,
     Fragment,
+    Geometry,
     Graphics,
 };
 
@@ -69,6 +70,8 @@ inline bool MatchesStageFilter(std::uint8_t type, StageFilter filter) {
         return type == 0u;
     case StageFilter::Fragment:
         return type == 1u;
+    case StageFilter::Geometry:
+        return type != 0u && type != 1u;
     case StageFilter::Graphics:
         return type != 0u;
     }
@@ -83,6 +86,8 @@ inline bool MatchesStageFilter(ShaderRecompiler::ShaderStage stage, StageFilter 
         return stage == ShaderRecompiler::ShaderStage::Compute;
     case StageFilter::Fragment:
         return stage == ShaderRecompiler::ShaderStage::Fragment;
+    case StageFilter::Geometry:
+        return stage != ShaderRecompiler::ShaderStage::Compute && stage != ShaderRecompiler::ShaderStage::Fragment;
     case StageFilter::Graphics:
         return stage != ShaderRecompiler::ShaderStage::Compute;
     }
@@ -497,11 +502,13 @@ inline PrecompileOutcome PrecompileJournaledRequest(
         outcome.error = "journaled shader request has empty code";
         return outcome;
     }
-    if (entry.stage == Stage::Fragment && !device.GraphicsPipelineLibraries() &&
-        entry.layout.pushConstantOffsetBytes == AgcDriver::Graphics::FixedPushOffset(Stage::Fragment)) {
-        outcome.skipped = true;
-        outcome.incompatibleLayout = true;
-        return outcome;
+    if (entry.stage == Stage::Fragment) {
+        const bool usesFixedOffset = entry.layout.pushConstantOffsetBytes == AgcDriver::Graphics::FixedPushOffset(Stage::Fragment);
+        if (usesFixedOffset != device.GraphicsPipelineLibraries()) {
+            outcome.skipped = true;
+            outcome.incompatibleLayout = true;
+            return outcome;
+        }
     }
     if (entry.stage == Stage::Fragment && entry.pixel && entry.pixel->stencilRefExportEnable) {
         const auto& capabilities = device.Target().supportedCapabilities;
