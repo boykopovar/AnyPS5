@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "unicode/ucnv.h"
 #include "ucnv_bld.h"
 #include <array>
@@ -15,6 +16,15 @@
 #undef ucnv_cbFromUWriteBytes
 
 namespace {
+
+std::array<std::uintptr_t, 5> expectedWrites{};
+std::uint32_t observedWrites = 0;
+
+void ObserveHostWrite(std::uintptr_t address, std::size_t bytes) {
+    for (std::size_t index = 0; index < expectedWrites.size(); ++index)
+        if (bytes && address == expectedWrites[index]) observedWrites |= 1u << index;
+    errno = EIO;
+}
 
 static_assert(std::is_same_v<decltype(&ucnv_setFromUCallBack),
                              void (APS5_VABI*)(UConverter*, Icu::ConverterFromUCallback, const void*,
@@ -234,7 +244,18 @@ void WriteBytes() {
     arguments.targetLimit = target.data() + 4;
     arguments.offsets = offsets.data() + 2;
     error = U_ZERO_ERROR;
+    expectedWrites = {reinterpret_cast<std::uintptr_t>(&arguments),
+                      reinterpret_cast<std::uintptr_t>(arguments.target),
+                      reinterpret_cast<std::uintptr_t>(arguments.offsets),
+                      reinterpret_cast<std::uintptr_t>(&converter),
+                      reinterpret_cast<std::uintptr_t>(&error)};
+    observedWrites = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ObserveHostWrite);
+    errno = 73;
     ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(&arguments), source.data(), 4, 23, &error);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(observedWrites == 31, "byte writer guards every native output");
+    Require(errno == 73, "byte writer preserves errno across write-watch hooks");
     Require(error == U_BUFFER_OVERFLOW_ERROR, "byte writer overflow status");
     Require(arguments.target == target.data() + 4 && arguments.offsets == offsets.data() + 4, "byte writer overflow advances output pointers");
     Require(target == std::array<char, 8>{'L', 'x', 'a', '\0', 'x', 'x', 'x', 'R'}, "byte writer overflow target and guards");
