@@ -66,6 +66,7 @@ private:
     void release() noexcept;
 
     Context context;
+    std::uint32_t maxViews = MaxViews;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkSampler nullSampler = VK_NULL_HANDLE;
     VkDescriptorSetLayout emptyLayout = VK_NULL_HANDLE;

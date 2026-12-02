@@ -5044,12 +5044,14 @@ void VulkanDevice::BindlessPresentWait() {
     const auto waited = serial != 0 ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()) : 0u;
     state->textureService->PrepareRevalidation();
     timing.Mark("early_prepare");
-    std::lock_guard lock(GuestMemory::GpuMutex());
-    timing.Mark("gpu_mutex_wait");
-    if (serial != 0 && state->recorder->HasTimeline()) state->recorder->FinishUpTo(serial);
-    timing.Mark("finish_up_to");
-    state->textureService->AfterPresentWait(*state->recorder, waited);
-    timing.Mark("after_present_wait");
+    {
+        std::lock_guard lock(GuestMemory::GpuMutex());
+        timing.Mark("gpu_mutex_wait");
+        if (serial != 0 && state->recorder->HasTimeline()) state->recorder->FinishUpTo(serial);
+        timing.Mark("finish_up_to");
+        state->textureService->AfterPresentWait(*state->recorder, waited);
+        timing.Mark("after_present_wait");
+    }
     if (Graphics::BindlessStatsRequested()) std::fprintf(stderr, "%s\n", state->textureService->TakeFrameLine(Graphics::BindlessOldPathNanoseconds()).c_str());
 }
 
