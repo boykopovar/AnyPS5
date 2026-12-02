@@ -1202,24 +1202,24 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if sum(map(bool, (args.out, args.branch, args.names or args.from_file))) != 1:
         parser.error("pass exactly one of --out, --branch, --names or --from-file")
-    file_names = []
-    for path in args.from_file:
-        try:
-            file_names.extend(nid_names.symbol_file(path))
-        except ValueError:
-            parser.error(f"--from-file {path} is not valid UTF-8")
-        except OSError as error:
-            parser.error(str(error))
-    names = [*(args.names or []), *(name for raw in file_names if (name := raw.strip()))]
-    if args.from_file and not names:
-        parser.error("--from-file produced no names")
-    args.names = names or None
     if args.head_repo is not None and (not args.branch or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9_.-]+", args.head_repo) or args.head_repo.split("/", 1)[1] in (".", "..")):
         parser.error("--head-repo needs --branch and a GitHub owner/name")
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
     global REPO
     try:
+        file_names = []
+        for path in args.from_file:
+            try:
+                file_names.extend(nid_names.symbol_file(path))
+            except ValueError:
+                parser.error(f"--from-file {path} is not valid UTF-8")
+            except OSError as error:
+                parser.error(str(error))
+        names = [*(args.names or []), *(name for raw in file_names if (name := raw.strip()))]
+        if args.from_file and not names:
+            parser.error("--from-file produced no names")
+        args.names = names or None
         noisy = [name for name in args.names or () if not name or NAME_NOISE.search(name)]
         if noisy:
             raise ValueError("--names takes one function name per argument, without whitespace or control characters: "

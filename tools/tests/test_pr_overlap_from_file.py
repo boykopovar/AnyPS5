@@ -121,6 +121,19 @@ class FromFileArgumentTests(FromFileTestCase):
             code, _ = self.expect_exit(["--from-file", str(path), "--branch", "HEAD"])
         self.assertEqual(code, 2)
 
+    def test_invalid_jobs_is_reported_before_standard_input_is_read(self):
+        with patch.object(pr_overlap.nid_names, "symbol_file", side_effect=AssertionError("must not read")):
+            code, message = self.expect_exit(["--from-file", "-", "--jobs", "0"])
+        self.assertEqual(code, 2)
+        self.assertIn("--jobs", message)
+
+    def test_invalid_head_repo_is_reported_before_the_file_is_read(self):
+        path = self.write_bytes(b"x\n")
+        with patch.object(pr_overlap.nid_names, "symbol_file", side_effect=AssertionError("must not read")):
+            code, message = self.expect_exit(["--from-file", str(path), "--head-repo", "owner/fork"])
+        self.assertEqual(code, 2)
+        self.assertIn("--head-repo", message)
+
     def test_missing_file_names_itself_and_exits_before_any_network_work(self):
         path = self.temp_dir() / "absent.txt"
         with patch.object(pr_overlap, "upstream", side_effect=AssertionError("must not reach the network")):
