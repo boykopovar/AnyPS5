@@ -656,7 +656,9 @@ int APS5_VABI sceAudio3dObjectSetAttributes(uint32_t port_id, uint32_t object_id
             if (attribute.attribute_id != AUDIO3D_OBJECT_ATTRIBUTE_RESET_STATE && attribute.value == nullptr) missingValue = true;
             if (attribute.attribute_id == AUDIO3D_OBJECT_ATTRIBUTE_PCM) {
                 Audio3dPcm pcm{};
-                if (attribute.value == nullptr || !copyIn(&pcm, attribute.value, sizeof(pcm)) || pcm.num_samples == 0 || pcm.format > AUDIO3D_FORMAT_FLOAT) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                if (attribute.value == nullptr || !copyIn(&pcm, attribute.value, sizeof(pcm)) ||
+                    pcm.num_samples == 0 || pcm.num_samples > g_port.frame_samples ||
+                    pcm.format > AUDIO3D_FORMAT_FLOAT) return AUDIO3D_ERROR_INVALID_PARAMETER;
                 pcmDescriptors.push_back(pcm);
             }
             attributes.push_back(attribute);
@@ -672,14 +674,13 @@ int APS5_VABI sceAudio3dObjectSetAttributes(uint32_t port_id, uint32_t object_id
             case AUDIO3D_OBJECT_ATTRIBUTE_PCM: {
                 const Audio3dPcm& pcm = pcmDescriptors[pcmIndex++];
                 if (pcm.sample_buffer != nullptr) {
-                    const std::uint32_t samples = std::min(pcm.num_samples, g_port.frame_samples);
                     const std::size_t sampleSize = pcm.format == AUDIO3D_FORMAT_S16 ? sizeof(std::int16_t) : sizeof(float);
-                    const std::size_t bytes = static_cast<std::size_t>(samples) * sampleSize;
+                    const std::size_t bytes = static_cast<std::size_t>(pcm.num_samples) * sampleSize;
                     Audio3dObjectPcm entry;
                     entry.pcm.resize(bytes);
                     if (!copyIn(entry.pcm.data(), pcm.sample_buffer, bytes)) return AUDIO3D_ERROR_INVALID_PARAMETER;
                     entry.format = pcm.format;
-                    entry.samples = samples;
+                    entry.samples = pcm.num_samples;
                     if (obj.pcm_queue.size() >= g_port.queue_depth) obj.pcm_queue.pop_front();
                     obj.pcm_queue.push_back(std::move(entry));
                 }
@@ -688,14 +689,16 @@ int APS5_VABI sceAudio3dObjectSetAttributes(uint32_t port_id, uint32_t object_id
             case AUDIO3D_OBJECT_ATTRIBUTE_PRIORITY: {
                 if (attribute.value_size >= sizeof(std::uint32_t)) {
                     std::uint32_t value = 0;
-                    if (copyIn(&value, attribute.value, sizeof(value))) obj.priority = value;
+                    if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                    obj.priority = value;
                 }
                 break;
             }
             case AUDIO3D_OBJECT_ATTRIBUTE_POSITION: {
                 if (attribute.value_size >= sizeof(float) * 3) {
                     float pos[3]{};
-                    if (copyIn(pos, attribute.value, sizeof(pos)) && std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2])) {
+                    if (!copyIn(pos, attribute.value, sizeof(pos))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                    if (std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2])) {
                         obj.x = pos[0];
                         obj.y = pos[1];
                         obj.z = pos[2];
@@ -706,7 +709,8 @@ int APS5_VABI sceAudio3dObjectSetAttributes(uint32_t port_id, uint32_t object_id
             case AUDIO3D_OBJECT_ATTRIBUTE_SPREAD: {
                 if (attribute.value_size >= sizeof(float)) {
                     float value = 0.0f;
-                    if (copyIn(&value, attribute.value, sizeof(value)) && std::isfinite(value)) {
+                    if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                    if (std::isfinite(value)) {
                         obj.spread = std::clamp(value, 0.0f, 1.0f);
                     }
                 }
@@ -715,7 +719,8 @@ int APS5_VABI sceAudio3dObjectSetAttributes(uint32_t port_id, uint32_t object_id
             case AUDIO3D_OBJECT_ATTRIBUTE_GAIN: {
                 if (attribute.value_size >= sizeof(float)) {
                     float value = 0.0f;
-                    if (copyIn(&value, attribute.value, sizeof(value)) && std::isfinite(value)) {
+                    if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                    if (std::isfinite(value)) {
                         obj.gain = std::max(0.0f, value);
                     }
                 }
@@ -724,7 +729,8 @@ int APS5_VABI sceAudio3dObjectSetAttributes(uint32_t port_id, uint32_t object_id
             case AUDIO3D_OBJECT_ATTRIBUTE_RESTRICTED: {
                 if (attribute.value_size >= sizeof(std::uint8_t)) {
                     std::uint8_t value = 0;
-                    if (copyIn(&value, attribute.value, sizeof(value))) obj.restricted = value != 0;
+                    if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                    obj.restricted = value != 0;
                 }
                 break;
             }
@@ -734,21 +740,24 @@ int APS5_VABI sceAudio3dObjectSetAttributes(uint32_t port_id, uint32_t object_id
             case AUDIO3D_OBJECT_ATTRIBUTE_PASSTHROUGH: {
                 if (attribute.value_size >= sizeof(std::uint8_t)) {
                     std::uint8_t value = 0;
-                    if (copyIn(&value, attribute.value, sizeof(value))) obj.passthrough = value != 0;
+                    if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                    obj.passthrough = value != 0;
                 }
                 break;
             }
             case AUDIO3D_OBJECT_ATTRIBUTE_HEAD_TRACKED: {
                 if (attribute.value_size >= sizeof(std::uint8_t)) {
                     std::uint8_t value = 0;
-                    if (copyIn(&value, attribute.value, sizeof(value))) obj.head_tracked = value != 0;
+                    if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                    obj.head_tracked = value != 0;
                 }
                 break;
             }
             case AUDIO3D_OBJECT_ATTRIBUTE_OUTPUT_ROUTE: {
                 if (attribute.value_size >= sizeof(std::uint32_t)) {
                     std::uint32_t value = 0;
-                    if (copyIn(&value, attribute.value, sizeof(value))) obj.output_route = value;
+                    if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                    obj.output_route = value;
                 }
                 break;
             }
@@ -770,6 +779,12 @@ int APS5_VABI sceAudio3dPortFlush(uint32_t port_id) {
         {
             std::lock_guard lock(g_mutex);
             if (!PortIsOpen(port_id)) return AUDIO3D_ERROR_INVALID_PORT;
+            if (g_port.audio_out_handle == 0 && !g_port.mixed.empty()) {
+                const int opened = sceAudioOutOpen(AUDIO3D_USER_ID_SYSTEM, AUDIO3D_AUDIO_OUT_PORT_TYPE, 0,
+                    g_port.frame_samples, AUDIO3D_SAMPLE_RATE, AUDIO3D_AUDIO_OUT_FORMAT_STEREO);
+                if (opened < 0) return AUDIO3D_ERROR_OUT_OF_RESOURCES;
+                g_port.audio_out_handle = opened;
+            }
             framesToSubmit = std::move(g_port.mixed);
             g_port.mixed.clear();
             g_port.beds.clear();
