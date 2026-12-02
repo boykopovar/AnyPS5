@@ -545,10 +545,10 @@ DccKeys htileSampleKeys(HtileSample htile) {
     return htile == HtileSample::ClearOne ? DccKeys::Clear1111 : DccKeys::Clear0000;
 }
 
-DccKeys textureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, bool& memoized) {
+DccKeys textureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, bool& memoized, HtileSample htile) {
     memoized = false;
     if (resource.dccAddress == 0) return DccKeys::Uncompressed;
-    if (const auto htile = SampledHtileClear(resource); htile != HtileSample::Unknown) return htileSampleKeys(htile);
+    if (htile != HtileSample::Unknown) return htileSampleKeys(htile);
     DccKeys keys;
     if (const auto known = WaitForKeyWriters(resource, guestBytes)) keys = *known;
     else keys = currentDccKeys(resource.dccAddress, DccKeyBytes(guestBytes), memoized);
@@ -757,7 +757,7 @@ DccKeys ScannedDccKeys(std::uint64_t metaAddress, std::size_t keyCount) {
 
 DccKeys TextureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes) {
     bool memoized = false;
-    return textureClearKeys(resource, guestBytes, memoized);
+    return textureClearKeys(resource, guestBytes, memoized, SampledHtileClear(resource));
 }
 
 bool KeyFastPath() {
@@ -774,7 +774,8 @@ DccKeys ProvedClearKeys(const GuestTextureResource& resource, std::uint64_t gues
     }
     if (!KeyFastPath()) {
         counters.scanned.fetch_add(1, std::memory_order_relaxed);
-        return TextureClearKeys(resource, guestBytes);
+        bool unused = false;
+        return textureClearKeys(resource, guestBytes, unused, HtileSample::Unknown);
     }
     const auto count = static_cast<std::size_t>(guestBytes / KeyBytes);
     // The collect precedes the scan: a write landing between them is stamped above `collected`, so
@@ -785,7 +786,7 @@ DccKeys ProvedClearKeys(const GuestTextureResource& resource, std::uint64_t gues
         return proof.keys;
     }
     bool memoized = false;
-    const auto keys = textureClearKeys(resource, guestBytes, memoized);
+    const auto keys = textureClearKeys(resource, guestBytes, memoized, HtileSample::Unknown);
     bool stable = collected != 0 && !memoized;
     if (stable) {
         // After the scan: a write noted since the collect is stamped above it anyway; one noted

@@ -5187,7 +5187,7 @@ HtileSample SampledHtileClear(const GuestTextureResource& resource) {
         return std::any_of(cleared.begin(), cleared.end(), [&](const auto& entry) { return HtileFillCovers(resource.dccAddress, {resource.width, resource.height}, entry.first, entry.second); });
     };
     if (!covered()) return HtileSample::Unknown;
-    if (resource.dimension == TextureDimension::kCube || resource.dimension == TextureDimension::k3D || ((resource.dimension == TextureDimension::k2DArray || resource.dimension == TextureDimension::k1DArray) && (resource.baseArray != 0u || resource.depthOrLastArray > resource.baseArray))) return HtileSample::Unknown;
+    if (resource.dimension == TextureDimension::kCube || resource.dimension == TextureDimension::k3D || resource.baseArray != 0u || resource.samples != 1u || ((resource.dimension == TextureDimension::k2DArray || resource.dimension == TextureDimension::k1DArray) && resource.depthOrLastArray > resource.baseArray)) return HtileSample::Unknown;
     if (resource.mipCount > 1u || resource.lastLevel > resource.baseLevel) return HtileSample::Unknown;
     if (AnyShadowedOverlaps(resource.dccAddress, bytes)) {
         if (!GuestMemory::GpuMutex().HeldByThisThread()) return HtileSample::Stored;

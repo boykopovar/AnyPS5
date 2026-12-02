@@ -401,6 +401,16 @@ void htileDepthSampleKeysTests() {
     }
     resource.dimension = TextureDimension::k2D;
     resource.depthOrLastArray = 0u;
+    resource.baseArray = 2u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a 2D view of a later layer over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.dimension = TextureDimension::k1D;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a 1D view of a later layer over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.dimension = TextureDimension::k2D;
+    resource.baseArray = 0u;
+    resource.samples = 4u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a multisampled texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    Require(sample(0u, true) == DccKeys::Clear0000, "a multisampled texture over an HTILE fill whose DCC bytes are uniform reads those keys, not a proof from the HTILE words");
+    resource.samples = 1u;
     resource.mipCount = 3u;
     Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a multi-level texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
     resource.mipCount = 1u;
