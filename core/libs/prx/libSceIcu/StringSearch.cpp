@@ -214,7 +214,10 @@ void APS5_VABI usearch_reset_nid_postfix(UStringSearch* search) {
 void APS5_VABI usearch_setAttribute_nid_postfix(UStringSearch* search, std::int32_t attribute, std::int32_t value, std::int32_t* status) {
     Icu::RequireStatus(status);
     const auto incoming = CopyIn<std::int32_t>(status, __func__);
-    if (incoming > 0) return;
+    if (incoming > 0) {
+        if (value == AttributeValueCount) WriteChangedStatus(status, incoming, Icu::IllegalArgument, __func__);
+        return;
+    }
     if (value == AttributeValueCount) {
         if (search && attribute >= 0 && attribute < AttributeCount) {
             if (const auto state = FindRegistered(search)) {
