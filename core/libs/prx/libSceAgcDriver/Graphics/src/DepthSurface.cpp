@@ -5187,10 +5187,8 @@ HtileSample SampledHtileClear(const GuestTextureResource& resource) {
         return std::any_of(cleared.begin(), cleared.end(), [&](const auto& entry) { return HtileFillCovers(resource.dccAddress, {resource.width, resource.height}, entry.first, entry.second); });
     };
     if (!covered()) return HtileSample::Unknown;
-    if (resource.dimension == TextureDimension::kCube || resource.dimension == TextureDimension::k3D || (resource.dimension == TextureDimension::k2DArray && (resource.baseArray != 0u || resource.depthOrLastArray > resource.baseArray))) return HtileSample::Stored;
-    if (resource.mipCount > 1u || resource.lastLevel > resource.baseLevel) return HtileSample::Stored;
-    // Words under a unit shadow's fresh results are stale: under the device lock they are published
-    // first (as readDccKeys does); without it nothing can be proved from them.
+    if (resource.dimension == TextureDimension::kCube || resource.dimension == TextureDimension::k3D || ((resource.dimension == TextureDimension::k2DArray || resource.dimension == TextureDimension::k1DArray) && (resource.baseArray != 0u || resource.depthOrLastArray > resource.baseArray))) return HtileSample::Unknown;
+    if (resource.mipCount > 1u || resource.lastLevel > resource.baseLevel) return HtileSample::Unknown;
     if (AnyShadowedOverlaps(resource.dccAddress, bytes)) {
         if (!GuestMemory::GpuMutex().HeldByThisThread()) return HtileSample::Stored;
         PublishShadow(resource.dccAddress, bytes, PublishScope::Whole, PublishReason::Keys);
@@ -5199,14 +5197,13 @@ HtileSample SampledHtileClear(const GuestTextureResource& resource) {
         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(resource.dccAddress, bytes)) recorder->SyncThrough(resource.dccAddress, bytes);
     }
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(resource.dccAddress), bytes)) return HtileSample::Stored;
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) return HtileSample::Stored;
     const std::span words(reinterpret_cast<const std::uint32_t*>(resource.dccAddress), bytes / sizeof(std::uint32_t));
-    // One layout must prove the whole range, as the multisample path holds htileDepthOnly fixed.
     const auto proves = [&](float depth) { return std::ranges::any_of(std::array{true, false}, [&](bool depthOnly) { return std::ranges::all_of(words, [&](std::uint32_t word) { return htileProvesClear(word, depthOnly, depth); }); }); };
     const bool zero = proves(0.0f);
     const bool one = !zero && proves(1.0f);
     if (!zero && !one) return HtileSample::Stored;
     if (!covered()) return HtileSample::Unknown;
-    if (!GuestMemory::GpuMutex().HeldByThisThread()) return HtileSample::Stored;
     return zero ? HtileSample::ClearZero : HtileSample::ClearOne;
 }
 

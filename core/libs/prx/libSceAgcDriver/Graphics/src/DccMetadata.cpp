@@ -540,7 +540,6 @@ DccKeys readDccKeys(std::uint64_t metaAddress, std::size_t count, bool& memoized
 
 DccKeys currentDccKeys(std::uint64_t metaAddress, std::size_t count, bool& memoized);
 
-// The keys a proved HTILE sample (not Unknown) stands for.
 DccKeys htileSampleKeys(HtileSample htile) {
     if (htile == HtileSample::Stored) return DccKeys::Uncompressed;
     return htile == HtileSample::ClearOne ? DccKeys::Clear1111 : DccKeys::Clear0000;

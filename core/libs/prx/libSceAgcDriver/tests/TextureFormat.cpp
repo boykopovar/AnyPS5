@@ -349,29 +349,46 @@ void htileDepthSampleKeysTests() {
     std::fill(words.begin(), words.end(), 0xfffc0000u);
     words[words.size() / 2] = 0xfffc000fu;
     NoteHtileDepthClear(address, bytes);
-    Require(TextureClearKeys(resource, extent.width * extent.height * 4u) == DccKeys::Uncompressed, "one expanded tile among cleared ones must read the texels as stored");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(TextureClearKeys(resource, extent.width * extent.height * 4u) == DccKeys::Uncompressed, "one expanded tile among cleared ones must read the texels as stored");
+    }
     forget();
-    // Each layout must prove the whole range: two layouts split across it prove nothing.
     std::fill(words.begin(), words.begin() + words.size() / 2, 0xfffffff0u);
     std::fill(words.begin() + words.size() / 2, words.end(), 0xfffc0000u);
     NoteHtileDepthClear(address, bytes);
-    Require(TextureClearKeys(resource, extent.width * extent.height * 4u) == DccKeys::Uncompressed, "HTILE words of two layouts must not prove a clear");
-    Require(ProvedClearKeys(resource, extent.width * extent.height * 4u, proofSlot) == DccKeys::Uncompressed, "a proved lookup of HTILE words of two layouts must read the texels as stored");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(TextureClearKeys(resource, extent.width * extent.height * 4u) == DccKeys::Uncompressed, "HTILE words of two layouts must not prove a clear");
+        Require(ProvedClearKeys(resource, extent.width * extent.height * 4u, proofSlot) == DccKeys::Uncompressed, "a proved lookup of HTILE words of two layouts must read the texels as stored");
+    }
     forget();
-    // A layered texture is read as stored: only layer 0's HTILE is looked at.
     resource.dimension = TextureDimension::k2DArray;
     resource.baseArray = 0u;
     resource.depthOrLastArray = 0u;
     Require(sample(0xfffc0000u, true) == DccKeys::Clear1111, "a single-layer array texture over an HTILE fill must sample as the clear depth");
     resource.depthOrLastArray = 3u;
-    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a layered texture over an HTILE fill must be read as stored");
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a layered texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
     resource.baseArray = 2u;
     resource.depthOrLastArray = 2u;
-    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a single-layer view of a later layer over an HTILE fill must be read as stored");
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a single-layer view of a later layer over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
     resource.baseArray = 0u;
     resource.depthOrLastArray = 3u;
     resource.dimension = TextureDimension::kCube;
-    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a cube texture over an HTILE fill must be read as stored");
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a cube texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    Require(sample(0u, true) == DccKeys::Clear0000, "a cube texture over an HTILE fill whose DCC bytes are uniform reads those keys, not a proof from layer 0");
+    resource.dimension = TextureDimension::k1DArray;
+    resource.baseArray = 0u;
+    resource.depthOrLastArray = 0u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Clear1111, "a single-layer 1D array texture over an HTILE fill must sample as the clear depth");
+    resource.depthOrLastArray = 3u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a layered 1D array texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.baseArray = 2u;
+    resource.depthOrLastArray = 2u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a single-layer 1D array view of a later layer over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.baseArray = 0u;
+    resource.depthOrLastArray = 3u;
+    resource.dimension = TextureDimension::kCube;
     {
         alignas(64) std::array<std::uint8_t, 1024> clearKeys{};
         clearKeys.fill(0xc0);
@@ -385,12 +402,12 @@ void htileDepthSampleKeysTests() {
     resource.dimension = TextureDimension::k2D;
     resource.depthOrLastArray = 0u;
     resource.mipCount = 3u;
-    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a multi-level texture over an HTILE fill must not be proved clear");
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a multi-level texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
     resource.mipCount = 1u;
     resource.lastLevel = 2u;
-    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a view exposing several levels over an HTILE fill must not be proved clear");
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a view exposing several levels over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    Require(sample(0u, true) == DccKeys::Clear0000, "a multi-level view over an HTILE fill whose DCC bytes are uniform reads those keys, not a proof from level 0");
     resource.lastLevel = 0u;
-    // The proved lookup answers from the one scan.
     std::fill(words.begin(), words.end(), 0xfffc0000u);
     NoteHtileDepthClear(address, bytes);
     {
