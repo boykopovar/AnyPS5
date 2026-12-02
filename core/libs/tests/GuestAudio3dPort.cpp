@@ -249,15 +249,16 @@ void CheckAttributes() {
     Require(sceAudio3dPortSetAttribute(0, 0x10001, &value, 4) == 0, "late reverb level");
     Require(sceAudio3dPortSetAttribute(0, 0x10002, &value, 4) == 0, "downmix spread radius");
     Require(sceAudio3dPortSetAttribute(0, 0x10003, &flag, 4) == 0, "downmix spread height aware");
-    Require(sceAudio3dPortSetAttribute(0, 0x10003, &flag, 8) == 0, "height aware ignores the size");
+    Require(sceAudio3dPortSetAttribute(0, 0x10003, &flag, 8) == 0, "height aware accepts a larger value extent");
+    Require(sceAudio3dPortSetAttribute(0, 0x10003, &flag, sizeof(flag) - 1) == INVALID_PARAMETER, "height aware needs a full value");
     Require(sceAudio3dPortSetAttribute(0, 0x10003, nullptr, 4) == INVALID_PARAMETER, "height aware needs a value");
     Require(sceAudio3dPortSetAttribute(0, 0x10004, &value, 4) == INVALID_PARAMETER, "unknown attribute");
     Require(sceAudio3dPortSetAttribute(0, 0x10001, &value, 8) == INVALID_PARAMETER, "a float attribute is 4 bytes");
     Require(sceAudio3dPortSetAttribute(1, 0x10001, unreadable, 4) == INVALID_PORT, "invalid port precedes the float pointer");
     Require(sceAudio3dPortSetAttribute(0, 0x10004, unreadable, 4) == INVALID_PARAMETER, "unknown attribute precedes the float pointer");
     Require(sceAudio3dPortSetAttribute(0, 0x10001, unreadable, 8) == INVALID_PARAMETER, "float size precedes the pointer read");
-    Require(sceAudio3dPortSetAttribute(0, 0x10003, unreadable, 4) == 0, "height aware does not read the value");
     errno = 71;
+    Require(sceAudio3dPortSetAttribute(0, 0x10003, unreadable, 4) == INVALID_PARAMETER && errno == 71, "unreadable height-aware value preserves errno");
     Require(sceAudio3dPortSetAttribute(0, 0x10001, unreadable, 4) == INVALID_PARAMETER, "unreadable reverb value");
     Require(sceAudio3dPortSetAttribute(0, 0x10002, unreadable, 4) == INVALID_PARAMETER, "unreadable spread radius");
     Require(errno == 71, "float attribute copy failure preserves errno");
@@ -511,7 +512,9 @@ void CheckObjectAttributes() {
     Audio3dPcm pcm{0, samples, 4};
     Audio3dAttribute block{1, 0, &pcm, sizeof(pcm)};
     Require(sceAudio3dObjectSetAttributes(0, 1, 1, &block) == 0, "s16 pcm");
+    const float floatSamples[4] = {};
     pcm.format = 1;
+    pcm.sample_buffer = floatSamples;
     Require(sceAudio3dObjectSetAttributes(0, 1, 1, &block) == 0, "float pcm");
     pcm.format = 2;
     Require(sceAudio3dObjectSetAttributes(0, 1, 1, &block) == INVALID_PARAMETER, "unknown pcm format");

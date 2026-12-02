@@ -593,15 +593,13 @@ int APS5_VABI sceAudio3dPortSetAttribute(uint32_t port_id, uint32_t attribute_id
             return status;
         }
         case AUDIO3D_ATTRIBUTE_DOWNMIX_SPREAD_HEIGHT_AWARE: {
-            if (attribute == nullptr) return AUDIO3D_ERROR_INVALID_PARAMETER;
-            if (attribute_size >= sizeof(std::uint32_t)) {
-                std::uint32_t flag = 0;
-                const int savedErrno = errno;
-                if (GuestCopyIn_nid_no_patch(&flag, attribute, sizeof(flag))) {
-                    g_port.height_aware = flag != 0;
-                }
-                errno = savedErrno;
-            }
+            std::uint32_t flag = 0;
+            if (attribute == nullptr || attribute_size < sizeof(flag)) return AUDIO3D_ERROR_INVALID_PARAMETER;
+            const int savedErrno = errno;
+            const bool copied = GuestCopyIn_nid_no_patch(&flag, attribute, sizeof(flag));
+            errno = savedErrno;
+            if (!copied) return AUDIO3D_ERROR_INVALID_PARAMETER;
+            g_port.height_aware = flag != 0;
             return 0;
         }
         default:
