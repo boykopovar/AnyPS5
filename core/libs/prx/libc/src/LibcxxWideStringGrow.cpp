@@ -2,6 +2,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -61,24 +62,26 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
     if (heapBacked && !GuestReadable_nid_no_patch(source, oldSize * sizeof(WideCharacter)))
         throw std::invalid_argument("libc++ wide string growth: unreadable source range");
 
-    const GuestArena::HostWrite output(self, sizeof(storage));
-    if (!output.Open() || !GuestWritable_nid_no_patch(self, sizeof(storage)))
-        throw std::invalid_argument("libc++ wide string growth: unwritable string");
-
+    const auto bytes = allocation * sizeof(WideCharacter);
     std::unique_ptr<WideCharacter, decltype(&_ZdlPv_nid_postfix)> data{
-        static_cast<WideCharacter*>(_Znwm_nid_postfix(allocation * sizeof(WideCharacter))), &_ZdlPv_nid_postfix,
+        static_cast<WideCharacter*>(_Znwm_nid_postfix(bytes)), &_ZdlPv_nid_postfix,
     };
+    const GuestArena::HostWrite dataAccess(data.get(), bytes);
+    if (!dataAccess.Open() || !GuestWritable_nid_no_patch(data.get(), bytes))
+        throw std::invalid_argument("libc++ wide string growth: unwritable replacement");
     const auto suffix = oldSize - prefix - erased;
     if (!GuestCopyIn_nid_no_patch(data.get(), source, prefix * sizeof(WideCharacter)) ||
         !GuestCopyIn_nid_no_patch(data.get() + prefix + inserted, source + (prefix + erased) * sizeof(WideCharacter),
                                  suffix * sizeof(WideCharacter)))
         throw std::invalid_argument("libc++ wide string growth: unreadable characters");
 
-    storage.allocationAndFlag = allocation | LongFlag;
-    storage.dataAddress = reinterpret_cast<std::uintptr_t>(data.get());
-    if (!GuestCopyOut_nid_no_patch(self, &storage, sizeof(storage)))
+    const GuestArena::HostWrite output(self, sizeof(storage));
+    if (!output.Open() || !GuestWritable_nid_no_patch(self, sizeof(storage)))
         throw std::invalid_argument("libc++ wide string growth: unwritable string");
 
+    storage.allocationAndFlag = allocation | LongFlag;
+    storage.dataAddress = reinterpret_cast<std::uintptr_t>(data.get());
+    std::memcpy(self, &storage, sizeof(storage));
     data.release();
     if (heapBacked)
         _ZdlPv_nid_postfix(oldData);

@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +11,8 @@ namespace {
 
 using Character = std::uint16_t;
 using Representation = std::array<Character, 12>;
+
+std::uintptr_t replacementWrite = 0;
 
 struct LongString {
     std::size_t taggedAllocation;
@@ -38,9 +41,15 @@ void TestGrowth() {
     std::size_t preservedWord{};
     std::memcpy(&preservedWord, storage.data() + 4, sizeof(preservedWord));
 
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) {
+        if (bytes == 24 * sizeof(Character))
+            replacementWrite = address;
+    });
     _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(storage.data(), 10, 13, 10, 3, 2, 12);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     auto large = ReadLong(storage);
     Require(large.taggedAllocation == 25 && large.size == preservedWord && large.data != nullptr);
+    Require(replacementWrite == reinterpret_cast<std::uintptr_t>(large.data));
     Require(std::equal(initial.begin(), initial.begin() + 3, large.data));
     Require(std::equal(initial.begin() + 5, initial.end(), large.data + 15));
 
