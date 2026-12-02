@@ -1485,6 +1485,30 @@ void cacheFlushSubstitutions() {
     }
 }
 
+void flushOnlySubstitutions() {
+    using Codegen::Amd64OnlyLowering;
+    const auto match = [](const auto& matcher, const Bytes& bytes) { return matcher->Match(bytes.data(), bytes.size()); };
+    const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::FlushOnly);
+    const auto expect = [&](const Bytes& bytes, const char* name, const Bytes& replacement) {
+        const auto found = match(matcher, bytes);
+        require(found && found->Lowering == Amd64OnlyLowering::InPlace && found->InstructionName == std::string(name) && found->ReplacementBytes == replacement, (std::string(name) + " was not replaced by a NOP of the same length in the flush-only lowering").c_str());
+    };
+    expect({0x0F, 0xAE, 0x38}, "CLFLUSH", {0x0F, 0x1F, 0x00});
+    expect({0x0F, 0xAE, 0x7C, 0x24, 0x08}, "CLFLUSH", {0x0F, 0x1F, 0x44, 0x00, 0x00});
+    expect({0x66, 0x0F, 0xAE, 0x38}, "CLFLUSHOPT", {0x0F, 0x1F, 0x40, 0x00});
+    expect({0x66, 0x0F, 0xAE, 0x30}, "CLWB", {0x0F, 0x1F, 0x40, 0x00});
+    expect({0x66, 0x0F, 0xAE, 0x74, 0x24, 0x08}, "CLWB", {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00});
+    require(!match(matcher, {0xF0, 0x0F, 0xAE, 0x3F}).has_value(), "LOCK CLFLUSH was not left unchanged in the flush-only lowering");
+    require(!match(matcher, {0x66, 0xF0, 0x0F, 0xAE, 0x38}).has_value(), "LOCK CLFLUSHOPT was not left unchanged in the flush-only lowering");
+    require(!match(matcher, {0xF0, 0x66, 0x0F, 0xAE, 0x30}).has_value(), "LOCK CLWB was not left unchanged in the flush-only lowering");
+    require(!match(matcher, {0x0F, 0xAE, 0xF8}).has_value(), "SFENCE (the register form of 0F AE /7) was taken for CLFLUSH in the flush-only lowering");
+    require(!match(matcher, {0x66, 0x0F, 0xAE, 0xF1}).has_value(), "TPAUSE (the register form of 66 0F AE /6) was taken for CLWB in the flush-only lowering");
+    require(!match(matcher, {0x0F, 0x01, 0xFC}).has_value(), "CLZERO was lowered in the flush-only lowering");
+    require(!match(matcher, {0xF3, 0x0F, 0x2B, 0x07}).has_value(), "MOVNTSS was lowered in the flush-only lowering");
+    require(!match(matcher, {0x48, 0x0F, 0xAE, 0x37}).has_value(), "XSAVEOPT was lowered in the flush-only lowering");
+    require(!match(matcher, {0x0F, 0xC7, 0xF8}).has_value(), "RDSEED was lowered in the flush-only lowering");
+}
+
 void rosettaScalarCompares() {
     const auto rosetta = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
     const auto match = [&](const Bytes& bytes) { return rosetta->Match(bytes.data(), bytes.size()); };
@@ -2819,6 +2843,7 @@ int main() {
         xsaveoptExecution();
         converterRosetta();
         cacheFlushSubstitutions();
+        flushOnlySubstitutions();
         converterAvxShortSites();
         rosettaScalarCompares();
         converterRosettaScalarCompare();
