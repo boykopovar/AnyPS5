@@ -5,6 +5,10 @@
 #include <cerrno>
 #include <filesystem>
 #include <new>
+#ifdef __APPLE__
+#include <string>
+#include <sys/stat.h>
+#endif
 #ifdef _WIN32
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include <cstddef>
@@ -66,15 +70,15 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
     fs::rename(source, destination, error);
 #ifdef __APPLE__
     if (error == std::errc::permission_denied && replacesExisting) {
-        std::error_code check;
-        const auto sourceStatus = fs::symlink_status(source, check);
-        const auto destinationStatus = check ? fs::file_status() : fs::symlink_status(destination, check);
-        if (!check && fs::is_directory(sourceStatus) && fs::is_directory(destinationStatus) && (destinationStatus.permissions() & fs::perms::owner_write) == fs::perms::none) {
-            fs::permissions(destination, fs::perms::owner_write, fs::perm_options::add, check);
-            if (!check) {
+        struct stat from{};
+        struct stat to{};
+        if (::lstat(source.c_str(), &from) == 0 && ::lstat(destination.c_str(), &to) == 0 && S_ISDIR(from.st_mode) && S_ISDIR(to.st_mode) && (to.st_mode & S_IWUSR) == 0) {
+            const auto target = "/.vol/" + std::to_string(to.st_dev) + "/" + std::to_string(to.st_ino);
+            const mode_t mode = to.st_mode & 07777;
+            if (::chmod(target.c_str(), mode | S_IWUSR) == 0) {
                 error.clear();
                 fs::rename(source, destination, error);
-                if (error) fs::permissions(destination, destinationStatus.permissions(), check);
+                if (error) ::chmod(target.c_str(), mode);
             }
         }
     }

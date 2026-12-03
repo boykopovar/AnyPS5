@@ -1233,10 +1233,12 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
         const auto directSource = parent / "direct-rename-source";
         const auto directTarget = parent / "direct-rename-target";
         Require(std::filesystem::create_directory(directSource));
+        const auto directMode = std::filesystem::status(directSource).permissions();
         Require(std::filesystem::create_directory(directTarget));
         std::filesystem::permissions(directTarget, std::filesystem::perms::none);
         Require(rename_nid_postfix(directSource.string().c_str(), directTarget.string().c_str()) == 0);
         Require(!std::filesystem::exists(directSource) && std::filesystem::is_directory(directTarget));
+        Require(std::filesystem::status(directTarget).permissions() == directMode);
         const auto lockedSource = parent / "locked-rename-source";
         const auto otherParent = parent / "locked-rename-parent";
         const auto keptTarget = otherParent / "target";
