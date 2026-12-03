@@ -169,7 +169,7 @@ bool IsExecutableAddress(const void* address) {
         "I420Buffer::IsExecutableAddress");
     return mapping && mapping->executable;
 #else
-    NotImplemented_nid_no_patch("I420Buffer::IsExecutableAddress");
+    return false;
 #endif
 }
 
