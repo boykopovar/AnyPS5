@@ -151,7 +151,7 @@ HostStall& Stall() {
 constexpr std::uint64_t HELD_SLEEP_NANOS = 500000000ULL;
 
 bool HoldSleepsForHostStalls() {
-    static const bool enabled = std::getenv("APS5_NO_SLEEP_HOLD") == nullptr;
+    static const bool enabled = std::getenv("APS5_SLEEP_HOLD") != nullptr;
     return enabled;
 }
 
@@ -185,6 +185,7 @@ extern "C" void KernelPauseGuestClock_nid_no_patch() {
 }
 
 extern "C" std::uint64_t KernelBeginHostStall_nid_no_patch() {
+    if (!HoldSleepsForHostStalls()) return 0;
     try {
         auto& stall = Stall();
         std::lock_guard lock(stall.mutex);

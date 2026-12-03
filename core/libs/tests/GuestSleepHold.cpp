@@ -159,7 +159,7 @@ static void LongSleepWithoutAStallReturnsOnTime() {
     Require(slept >= milliseconds(490) && slept < milliseconds(5000));
 }
 
-static void SwitchedOffLongSleepReturnsDuringAStall() {
+static void LongSleepReturnsDuringAStallByDefault() {
     const auto stall = KernelBeginHostStall_nid_no_patch();
     const auto start = Clock::now();
     sceKernelUsleep_nid_postfix(500000);
@@ -169,8 +169,8 @@ static void SwitchedOffLongSleepReturnsDuringAStall() {
 }
 
 int main() {
-    if (std::getenv("APS5_NO_SLEEP_HOLD") != nullptr) {
-        SwitchedOffLongSleepReturnsDuringAStall();
+    if (std::getenv("APS5_SLEEP_HOLD") == nullptr) {
+        LongSleepReturnsDuringAStallByDefault();
         return 0;
     }
     RequireHeld([] { return LongSleepWaitsForTheStall(Usleep500, milliseconds(500)); });
