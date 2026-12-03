@@ -56,6 +56,12 @@ bool RegisterCacheLibrary_nid_no_patch(GuestLibrary* library) {
     }
 }
 
+bool IsRegisteredLibrary_nid_no_patch(const GuestLibrary* library) {
+    if (!library) return false;
+    std::lock_guard lock(cacheMutex);
+    return cacheManagers.find(const_cast<GuestLibrary*>(library)) != cacheManagers.end();
+}
+
 bool DestroyCacheManagers_nid_no_patch(GuestLibrary* library) {
     std::list<CacheManager> managers;
     {

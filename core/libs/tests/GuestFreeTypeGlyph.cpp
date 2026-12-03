@@ -803,6 +803,13 @@ static void GuardedGuestPointers() {
     straddlingBitmapSlot->internal = reinterpret_cast<unsigned char*>(straddlingBitmapSlot) - slotOffset;
     Require(Throws([&] { FT_Get_Glyph_nid_postfix(straddlingBitmapSlot, &outGlyph); }, "FT_Get_Glyph"));
 
+    alignas(16) std::array<unsigned char, 64> forgedLibraryBytes{};
+    forgedLibraryBytes.fill(0x5A);
+    GuestGlyphSlotRec forgedLibBitmapSlot = *bitmapFixture.face->glyph;
+    forgedLibBitmapSlot.library = forgedLibraryBytes.data();
+    outGlyph = validGlyph;
+    Require(FT_Get_Glyph_nid_postfix(&forgedLibBitmapSlot, &outGlyph) == FT_Err_Invalid_Library_Handle && outGlyph == validGlyph);
+
     Require(FT_Glyph_Copy_nid_postfix(guardGlyph, &outGlyph) == FT_Err_Invalid_Argument);
     Require(FT_Glyph_Copy_nid_postfix(validGlyph, guardTarget) == FT_Err_Invalid_Argument);
     Require(FT_Glyph_Copy_nid_postfix(validGlyph, readOnlyTarget) == FT_Err_Invalid_Argument);
