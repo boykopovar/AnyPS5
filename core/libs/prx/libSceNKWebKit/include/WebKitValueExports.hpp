@@ -13,6 +13,7 @@ struct OpaqueJSContext;
 struct OpaqueJSValue;
 using JSContextRef = const OpaqueJSContext*;
 using JSValueRef = const OpaqueJSValue*;
+struct WKGeolocationProviderBase;
 }
 
 extern "C" {
@@ -185,6 +186,7 @@ std::uint32_t APS5_VABI WKConnectionGetTypeID();
 const void* APS5_VABI WKContextCreate();
 const void* APS5_VABI WKContextCreateWithConfiguration(const void* configurationRef);
 const void* APS5_VABI WKContextCreateWithInjectedBundlePath(const void* pathRef);
+const void* APS5_VABI WKContextGetGeolocationManager(const void* contextRef);
 std::uint32_t APS5_VABI WKContextGetTypeID();
 bool APS5_VABI WKContextGetUsesSingleWebProcess(const void* contextRef);
 std::uint32_t APS5_VABI WKContextMenuItemGetTypeID();
@@ -242,6 +244,10 @@ void APS5_VABI WKFramePolicyListenerUseInNewProcess(const void* policyListenerRe
 void APS5_VABI WKFramePolicyListenerUseInNewProcessWithPolicies(const void* policyListenerRef, const void* websitePoliciesRef);
 void APS5_VABI WKFramePolicyListenerUseWithPolicies(const void* policyListenerRef, const void* websitePoliciesRef);
 std::uint32_t APS5_VABI WKGeolocationManagerGetTypeID();
+void APS5_VABI WKGeolocationManagerProviderDidChangePosition(const void* managerRef, const void* positionRef);
+void APS5_VABI WKGeolocationManagerProviderDidFailToDeterminePosition(const void* managerRef);
+void APS5_VABI WKGeolocationManagerProviderDidFailToDeterminePositionWithErrorMessage(const void* managerRef, const void* errorMessageRef);
+void APS5_VABI WKGeolocationManagerSetProvider(const void* managerRef, const NKWebKit::WKGeolocationProviderBase* provider);
 void APS5_VABI WKGeolocationPermissionRequestAllow(const void* permissionRequestRef);
 void APS5_VABI WKGeolocationPermissionRequestDeny(const void* permissionRequestRef);
 std::uint32_t APS5_VABI WKGeolocationPermissionRequestGetTypeID();
@@ -484,6 +490,17 @@ const void* APS5_VABI WKPageCopyCustomTextEncodingName(const void* pageRef);
 void APS5_VABI WKPageSetCustomTextEncodingName(const void* pageRef, const void* encodingNameRef);
 void APS5_VABI WKPageSetBackgroundExtendsBeyondPage(const void* pageRef, bool backgroundExtendsBeyondPage);
 bool APS5_VABI WKPageBackgroundExtendsBeyondPage(const void* pageRef);
+bool APS5_VABI WKPageGetIsControlledByAutomation(const void* pageRef);
+void APS5_VABI WKPageSetControlledByAutomation(const void* pageRef, bool controlled);
+bool APS5_VABI WKPageGetMediaCaptureEnabled(const void* pageRef);
+void APS5_VABI WKPageSetMediaCaptureEnabled(const void* pageRef, bool enabled);
+bool APS5_VABI WKPageIsContentEditable(const void* pageRef);
+bool APS5_VABI WKPageHasSelectedRange(const void* pageRef);
+bool APS5_VABI WKPageCanDelete(const void* pageRef);
+bool APS5_VABI WKPageIsPlayingAudio(const void* pageRef);
+bool APS5_VABI WKPageSupportsTextEncoding(const void* pageRef);
+const void* APS5_VABI WKPageGetSessionHistoryURLValueType();
+const void* APS5_VABI WKPageGetSessionBackForwardListItemValueType();
 bool APS5_VABI WKPageUseFixedLayout(const void* pageRef);
 bool APS5_VABI WKPageVerticalRubberBandingIsEnabled(const void* pageRef);
 bool APS5_VABI WKPageWillHandleHorizontalScrollEvents(const void* pageRef);
