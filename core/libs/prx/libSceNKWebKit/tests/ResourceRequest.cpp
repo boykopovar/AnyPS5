@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 using NKWebKit::WebCoreAbi::ResourceRequestBase;
 using NKWebKit::WtfAbi::StringImpl;
@@ -49,7 +50,7 @@ static void SetOwnedString(NKWebKit::WtfAbi::String& field, StringImpl& impl) {
 
 static NKWebKit::WebCoreAbi::FormData* CreateForm() {
     auto form = _ZN7WebCore8FormData6createEv();
-    return form.m_ptr;
+    return std::exchange(form.m_ptr, nullptr);
 }
 
 static void TestURL() {
