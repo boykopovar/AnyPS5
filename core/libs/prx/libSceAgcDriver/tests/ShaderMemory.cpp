@@ -11049,6 +11049,11 @@ void verifyUnnormalizedSamplers() {
     const auto [cubeAccesses, cubeOffsets] = offsetOperands(cube.spirv.Words());
     require(cubeAccesses != 0u && cubeOffsets == 0u, "cube texel offsets: a computed offset through a cube T# was not dropped without maintenance8");
     expectFailure([&] { static_cast<void>(recompile(cubeSample, imageData(normalized, Type2DArray, Format8888UNorm, 5u))); }, "takes only images an unnormalized S# can sample or cube images", "cube texel offsets: a computed offset through a normalized S# and a 2D-array T# was accepted without maintenance8");
+    auto lineSampleGather = offsetProgram(0xf0dc0f00u, 0x100u, 0u);
+    lineSampleGather.insert(lineSampleGather.begin() + 8, {0xf15c0100u, 0x00400c01u, 0xe0700010u, 0x80030c00u});
+    for (const auto& sampler : {normalized, unnormalized}) {
+        expectFailure([&] { static_cast<void>(recompile(lineSampleGather, imageData(sampler, Type1D, Format8888UNorm, 0u))); }, "texel offset that is not a constant", "cube texel offsets: a computed offset through a 1D T#, whose S# also serves a gather, was accepted without maintenance8");
+    }
 
     const auto gradient = program(0xf0880f08u);
     const auto gradientAddress = nextAddress += 0x1000u;
