@@ -255,6 +255,9 @@ public:
     bool htmlInputElementSpellcheckEnabled = true;
     bool htmlInputElementLastChangeWasUserEdit = false;
     bool htmlTextAreaElementLastChangeWasUserEdit = false;
+    std::uint8_t htmlInputElementAutoFillButtonType = 0;
+    std::uint8_t htmlInputElementLastAutoFillButtonType = 0;
+    RectValue elementBounds{{0.0, 0.0}, {0.0, 0.0}};
 };
 
 class Image final : public ObjectOf<ObjectType::Image> {
@@ -307,6 +310,7 @@ public:
     Retained<Object> topOverhangImage;
     Retained<Object> bottomOverhangImage;
     std::uint64_t paintedObjectsCounterThreshold = 0;
+    bool hasLocalDataForURL = false;
 };
 
 class Download final : public ObjectOf<ObjectType::Download> {
@@ -585,6 +589,20 @@ public:
     SizeValue size{ 0.0, 0.0 };
 };
 
+struct WKGeolocationProviderBase {
+    std::uint32_t version;
+    const void* clientInfo;
+};
+
+class GeolocationManager final : public ObjectOf<ObjectType::GeolocationManager> {
+public:
+    WKGeolocationProviderBase provider{0, nullptr};
+    bool hasProvider = false;
+    Retained<Object> lastPosition;
+    bool hasError = false;
+    std::u16string lastErrorMessage;
+};
+
 class ContentRuleListStore final : public ObjectOf<ObjectType::ContentRuleListStore> {
 public:
     std::u16string path;
@@ -597,6 +615,12 @@ public:
 
     Decision decision = Decision::None;
     Retained<Object> policies;
+};
+
+class FormSubmissionListener final : public ObjectOf<ObjectType::FormSubmissionListener> {
+public:
+    std::function<void()> completionHandler;
+    bool continued = false;
 };
 
 }  // namespace NKWebKit
