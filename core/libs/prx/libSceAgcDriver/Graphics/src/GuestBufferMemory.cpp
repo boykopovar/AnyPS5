@@ -5184,7 +5184,7 @@ SparseDmaBufProbe ProbeSparseDmaBufImport(const Context& context) {
         VkMemoryRequirements requirements{};
         context.Function<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(context.device, buffer, &requirements);
         const VkDeviceSize bytes = (requirements.size + 4095) / 4096 * 4096;
-        const VkDeviceSize target = requirements.size / 2;
+        const VkDeviceSize target = info.size / 2;
         file = memfd_create("aps5-sparse-dma-buf-probe", MFD_CLOEXEC | MFD_ALLOW_SEALING);
         if (file < 0) return "memfd_create";
         if (ftruncate(file, static_cast<off_t>(bytes)) != 0 || fcntl(file, F_ADD_SEALS, F_SEAL_SHRINK) != 0) return "the shared scratch file";
