@@ -1,4 +1,5 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
+#include "prx/libc/include/Api.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -16,7 +17,7 @@ static void Require(bool condition) {
 static void ExpectText(std::uint32_t address, std::size_t size, const char* expected) {
     char buffer[64];
     std::memset(buffer, 'x', sizeof(buffer));
-    errno = 0;
+    *__error_nid_postfix() = 0;
     char* result = inet_neta_nid_postfix(address, buffer, size);
     Require(result == buffer);
     Require(std::strcmp(buffer, expected) == 0);
@@ -24,9 +25,9 @@ static void ExpectText(std::uint32_t address, std::size_t size, const char* expe
 
 static void ExpectTooSmall(std::uint32_t address, std::size_t size) {
     char buffer[64];
-    errno = 0;
+    *__error_nid_postfix() = 0;
     Require(inet_neta_nid_postfix(address, buffer, size) == nullptr);
-    Require(errno == EMSGSIZE);
+    Require(*__error_nid_postfix() == 40);
 }
 
 int main() {
