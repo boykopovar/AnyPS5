@@ -278,7 +278,7 @@ ShaderRecompiler::ShaderVertexStageInfo DecodeVertexStageInfo(std::span<const st
     if (attribWord + 1u >= userData.size()) throw std::runtime_error("AGC graphics: vertex attribute table pointer exceeds the user-SGPR domain");
     if (shader.num_input_semantics == 0 || shader.num_input_semantics > ShaderRecompiler::ShaderVertexStageInfo::MaxResources) throw std::runtime_error("AGC graphics: vertex semantic count is outside the supported domain");
     if (shader.input_semantics == nullptr) throw std::runtime_error("AGC graphics: missing vertex input semantics");
-    std::array<ShaderSemantic, ShaderRecompiler::ShaderVertexStageInfo::MaxResources> semantics{};
+    std::array<ShaderSemantic, ShaderRecompiler::ShaderVertexStageInfo::MaxResources> semantics;
     _readHeaderArray(header, headerAddress, shader.input_semantics, shader.num_input_semantics, semantics.data());
     const auto attribTableAddr = static_cast<std::uint64_t>(userData[attribWord]) | (static_cast<std::uint64_t>(userData[attribWord + 1u]) << 32u);
     const auto bufferTableAddr = static_cast<std::uint64_t>(userData[bufferWord]) | (static_cast<std::uint64_t>(userData[bufferWord + 1u]) << 32u);
@@ -295,8 +295,8 @@ ShaderRecompiler::ShaderVertexStageInfo DecodeVertexStageInfo(std::span<const st
         read.size = static_cast<std::uint32_t>(bytes.size());
     };
     if (reads != nullptr) reads->reserve(reads->size() + 2u * shader.num_input_semantics);
-    std::array<std::uint32_t, ShaderRecompiler::ShaderVertexStageInfo::MaxResources> attribWords{};
-    std::array<std::array<std::uint32_t, 4>, ShaderRecompiler::ShaderVertexStageInfo::MaxResources> sharpWords{};
+    std::array<std::uint32_t, ShaderRecompiler::ShaderVertexStageInfo::MaxResources> attribWords;
+    std::array<std::array<std::uint32_t, 4>, ShaderRecompiler::ShaderVertexStageInfo::MaxResources> sharpWords;
     if (!staticAbi) {
         std::uint32_t firstSemantic = ~0u, lastSemantic = 0;
         for (std::uint32_t i = 0; i < shader.num_input_semantics; ++i) {
@@ -305,7 +305,7 @@ ShaderRecompiler::ShaderVertexStageInfo DecodeVertexStageInfo(std::span<const st
         }
         const auto readWords = [](std::uint64_t base, std::uint32_t stride, std::uint32_t first, std::uint32_t last, std::vector<std::uint32_t>& words, auto&& wanted) {
             const auto wordsPer = stride / 4u;
-            words.assign(static_cast<std::size_t>(last - first + 1u) * wordsPer, 0u);
+            words.resize(static_cast<std::size_t>(last - first + 1u) * wordsPer);
             const auto begin = base + static_cast<std::uint64_t>(first) * stride;
             if (AgcDriver::GuestMemory::Accessible(reinterpret_cast<const void*>(begin), words.size() * 4u)) {
                 AgcDriver::GuestMemory::Read(begin, std::as_writable_bytes(std::span(words)), 4);
@@ -347,26 +347,20 @@ ShaderRecompiler::ShaderVertexStageInfo DecodeVertexStageInfo(std::span<const st
             destination.attrId = static_cast<std::int32_t>(semantic.semantic);
             continue;
         }
-        std::array<std::byte, 4> attribWordBytes{};
         const auto attribWordAddress = attribTableAddr + static_cast<std::uint64_t>(semantic.semantic) * 4u;
-        std::memcpy(attribWordBytes.data(), &attribWords[i], 4);
-        record(attribWordAddress, attribWordBytes);
+        record(attribWordAddress, std::as_bytes(std::span(attribWords).subspan(i, 1)));
         const std::uint32_t attribWord = attribWords[i];
         const auto index = attribWord & 0x1fu;
         const auto format = (attribWord >> 5u) & 0x1ffu;
         const auto offset = (attribWord >> 14u) & 0xfffu;
         const auto fetchIndex = (attribWord >> 26u) & 0x1u;
         if (index >= ShaderRecompiler::ShaderVertexStageInfo::MaxResources) throw std::runtime_error("AGC graphics: vertex buffer index exceeds the supported domain");
-        std::array<std::byte, 16> sharpBytes{};
         const auto sharpAddress = bufferTableAddr + static_cast<std::uint64_t>(index) * 16u;
-        std::memcpy(sharpBytes.data(), sharpWords[i].data(), 16);
-        record(sharpAddress, sharpBytes);
-        std::array<std::uint32_t, 4> sharp{};
-        std::memcpy(sharp.data(), sharpBytes.data(), 16);
+        record(sharpAddress, std::as_bytes(std::span(sharpWords[i])));
         if (info.resourcesNum >= ShaderRecompiler::ShaderVertexStageInfo::MaxResources) throw std::runtime_error("AGC graphics: vertex resource count exceeds the supported domain");
         auto& resource = info.resources[info.resourcesNum];
         auto& destination = info.resourcesDst[info.resourcesNum];
-        resource.fields = sharp;
+        resource.fields = sharpWords[i];
         destination.registerStart = static_cast<std::int32_t>(semantic.hardware_mapping);
         destination.registersNum = static_cast<std::int32_t>(semantic.size_in_elements);
         destination.attrId = static_cast<std::int32_t>(semantic.semantic);

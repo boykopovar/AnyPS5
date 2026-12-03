@@ -358,54 +358,34 @@ private:
     }
 
     static void append(std::vector<std::uint64_t>& key, const SpirvTarget& value) {
-        append(key, value.vulkanVersion);
-        append(key, value.spirvVersion);
-        append(key, value.subgroupSize);
-        append(key, value.bdaAbiVersion);
+        key.insert(key.end(), {
+            value.vulkanVersion, value.spirvVersion, value.subgroupSize,
+            value.bdaAbiVersion,
+        });
+
         appendFeatureDigest(key, value);
-        append(key, value.fragmentShaderBarycentricEnabled);
-        append(key, value.maxWorkgroupSize);
-        append(key, value.maxWorkgroupInvocations);
-        append(key, value.maxWorkgroupSharedMemoryBytes);
+        key.insert(key.end(), {
+            value.fragmentShaderBarycentricEnabled,
+            value.maxWorkgroupSize[0], value.maxWorkgroupSize[1], value.maxWorkgroupSize[2],
+            value.maxWorkgroupInvocations, value.maxWorkgroupSharedMemoryBytes,
+        });
         append(key, value.mesh);
         append(key, value.tessellation);
-        append(key, value.nonConstantImageOffsets);
-        append(key, value.srgbDecodeFormats);
-        append(key, value.storageReadFormats);
-        append(key, value.maxImageArrayLayers);
-        append(key, value.narrowSubgroupClock);
-        append(key, value.fragmentBarycentricBuiltins);
-        append(key, value.float64DenormPreserve);
-        append(key, value.depthRangeRemap);
-        append(key, value.registrationModules);
-        append(key, value.registrationWordLimit);
-        append(key, value.vertexSubgroups);
-        append(key, value.tessellationEvaluationSubgroups);
-        append(key, value.pixelWave32Subgroups);
-        append(key, value.float16DenormPreserve);
-        append(key, value.spannedWaves);
-        append(key, value.spannedAnySubgroup);
-        append(key, value.robustBufferAccess2);
-        append(key, value.float32FlushToZero);
-        append(key, value.waveLdsMemoryBarriers);
-        append(key, value.float32DenormPreserve);
-        append(key, value.exactRobustLoads);
-        append(key, value.fusedExactArithmetic);
-        append(key, value.largePixelFunctionLdsBuffer);
-        append(key, value.pixelFunctionStorageDwords);
-        append(key, value.deviceScopeLdsMemoryBarriers);
-        append(key, value.ldsLockFences);
-        append(key, value.deviceAtomicWorkgroupMemoryBarriers);
-        append(key, value.meshWindowBuffer);
-        append(key, value.hostInterpolationFirst);
-        append(key, value.shaderImageMinLod);
-        append(key, value.float16WidenNans);
-        append(key, value.float16NarrowNans);
-        append(key, value.float16HostNans);
-        append(key, value.meshInlineFunctions);
-        append(key, value.spannedShuffleThroughMemory);
-        append(key, value.spannedUnreachableStays);
-        append(key, value.spannedUnreachableVerify);
+        key.insert(key.end(), {
+            value.nonConstantImageOffsets, value.srgbDecodeFormats, value.storageReadFormats[0],
+            value.storageReadFormats[1], value.maxImageArrayLayers, value.narrowSubgroupClock,
+            value.fragmentBarycentricBuiltins, value.float64DenormPreserve, value.depthRangeRemap,
+            value.registrationModules, value.registrationWordLimit, value.vertexSubgroups,
+            value.tessellationEvaluationSubgroups, value.pixelWave32Subgroups, value.float16DenormPreserve,
+            value.spannedWaves, value.spannedAnySubgroup, value.robustBufferAccess2,
+            value.float32FlushToZero, value.waveLdsMemoryBarriers, value.float32DenormPreserve,
+            value.exactRobustLoads, value.fusedExactArithmetic, value.largePixelFunctionLdsBuffer,
+            value.pixelFunctionStorageDwords, value.deviceScopeLdsMemoryBarriers, value.ldsLockFences,
+            value.deviceAtomicWorkgroupMemoryBarriers, value.meshWindowBuffer, value.hostInterpolationFirst,
+            value.shaderImageMinLod, value.float16WidenNans, value.float16NarrowNans,
+            value.float16HostNans, value.meshInlineFunctions, value.spannedShuffleThroughMemory,
+            value.spannedUnreachableStays, value.spannedUnreachableVerify,
+        });
     }
 };
 
