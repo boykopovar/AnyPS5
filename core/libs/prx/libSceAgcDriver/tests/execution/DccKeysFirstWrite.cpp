@@ -596,7 +596,7 @@ void RunUniformFillClear(AgcDriver::VulkanDevice& device, std::uint8_t* block, b
     const std::uint32_t other = 0x55667788u;
     for (std::size_t offset = 0; offset < SurfaceBytes; offset += 4) std::memcpy(texels + offset, &color, 4);
     if (!uniform) std::memcpy(texels + SurfaceBytes - 4, &other, 4);
-    static_cast<void>(AgcDriver::Graphics::HostImportFor(device.graphicsContext(), surface, SurfaceBytes));
+    const bool imported = AgcDriver::Graphics::HostImportFor(device.graphicsContext(), surface, SurfaceBytes) != nullptr;
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto texture = TextureDescriptor(texels, nullptr);
     std::vector<std::uint32_t> writeData(16, 0u);
@@ -616,7 +616,8 @@ void RunUniformFillClear(AgcDriver::VulkanDevice& device, std::uint8_t* block, b
     const bool resident = false;
 #endif
     Require(resident || !residentFixture, what + ": the resident fixture is not a resident run of guest memory");
-    const bool clearable = uniform && resident;
+    Require(imported || !residentFixture, what + ": the resident fixture has no host import");
+    const bool clearable = uniform && resident && imported;
     const bool cleared = uploaded[LookupOutcomes::UploadClear] == uploads[LookupOutcomes::UploadClear] + 1;
     Require(cleared == clearable, clearable ? what + ": the first write read the surface and uploaded it instead of clearing it on the GPU" : what + ": the surface was cleared on the GPU although it is not uniform resident guest memory");
     const auto fromMemory = [](const auto& counts) { return counts[LookupOutcomes::UploadDirect] + counts[LookupOutcomes::UploadCpu]; };
