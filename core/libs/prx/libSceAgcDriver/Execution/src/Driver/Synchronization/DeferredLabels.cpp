@@ -45,7 +45,7 @@ bool NeedsRecordedLabels(std::uint32_t header) {
     if (header == FlipPacketHeader) return true;
     switch ((header >> 8u) & 0xffu) {
         case 0x10: case 0x11: case 0x12: case 0x13: case 0x26: case 0x28: case 0x2a: case 0x2f:
-        case 0x42: case 0x46: case 0x58: case 0x68: case 0x69: case 0x76: case 0x78: case 0x79: case 0x7a: case 0x81:
+        case 0x42: case 0x46: case 0x58: case 0x68: case 0x69: case 0x76: case 0x78: case 0x79: case 0x7a: case 0x81: case 0x8e:
             return false;
         default: return true;
     }
@@ -204,10 +204,8 @@ namespace {
 
 std::atomic<void (*)()> captureCheckHook{nullptr};
 
-bool& recapturing() {
-    static thread_local bool active = false;
-    return active;
-}
+struct RecapturingTag {};
+using Recapturing = HostThreadSlot<bool, RecapturingTag>;
 
 }
 
@@ -220,7 +218,7 @@ void Driver::runCaptureCheckHook() {
 }
 
 bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<Graphics::GuestMemorySnapshot> compared, const PreparedShaderState::UserDataLink* linking) {
-    if (recapturing()) return false;
+    if (Recapturing::Get()) return false;
     const bool mark = compared.size() == regions.size();
     std::vector<VouchedRegions> vouched;
     if (linking != nullptr && vouchedValidation() && !validateLegacy()) linking->VouchRegions(regions, vouched);
@@ -238,12 +236,12 @@ bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegio
 }
 
 Driver::RecaptureScope::RecaptureScope() {
-    recapturing() = true;
+    Recapturing::Set(true);
     ++captureChangeRetries;
 }
 
 Driver::RecaptureScope::~RecaptureScope() {
-    recapturing() = false;
+    Recapturing::Set(false);
 }
 
 void Driver::noteQueuedLabels(std::uint32_t queue) {

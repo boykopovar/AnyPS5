@@ -8,6 +8,7 @@ extern "C" {
 #include "atrac9_dec.h"
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/error.h>
 #include <libavutil/log.h>
 #include <libavutil/mem.h>
 }
@@ -172,6 +173,7 @@ struct Instance {
     std::uint32_t opusSampleRate = 0;
     std::vector<std::uint8_t> opusPending;
     AVCodecContext* aac = nullptr;
+    AVCodecContext* ac3Encoder = nullptr;
     std::uint32_t aacConfig = 0;
     std::uint32_t aacFrequencyIndex = 0;
     std::uint32_t aacChannels = 0;
@@ -192,6 +194,7 @@ struct Instance {
         if (mp3) avcodec_free_context(&mp3);
         if (opus) avcodec_free_context(&opus);
         if (aac) avcodec_free_context(&aac);
+        avcodec_free_context(&ac3Encoder);
     }
 };
 
@@ -1725,7 +1728,50 @@ std::size_t ControlInitializeSize(std::uint32_t codec) {
     }
 }
 
+SidebandResult SetupAc3Encoder(Instance& instance, const JobHeader& job, const AjmBuffer* inputs) {
+    if (job.flags != AJM_AC3_ENCODER_SETUP_FLAGS || job.inputCount != 1 ||
+        inputs[0].size != sizeof(AjmAc3EncoderSetup) || job.sidebandSize != sizeof(SidebandResult)) {
+        NotImplemented_nid_no_patch("AJM AC-3 encoder control job other than the setup job");
+    }
+
+    AjmAc3EncoderSetup setup{};
+    CopyBatchIn(&setup, inputs[0].ptr, sizeof(setup), "AJM AC-3 setup record is unreadable");
+    if (setup.channels != 6 || setup.sampleRate != 48000 || setup.bitrate != 640000 ||
+        (setup.mode != 0 && setup.mode != 2) || instance.flags != (0x31u | (setup.mode << 7)) ||
+        std::to_array(setup.options) != std::array{0u, 1u, 1u, 0u, 0u}) {
+        NotImplemented_nid_no_patch("AJM AC-3 encoder setup parameters");
+    }
+
+    constexpr auto Failed = AJM_RESULT_CODEC_ERROR | AJM_RESULT_FATAL;
+    const AVCodec* codec = avcodec_find_encoder_by_name("ac3");
+    if (!codec) return {Failed, AVERROR_ENCODER_NOT_FOUND};
+    AVCodecContext* encoder = avcodec_alloc_context3(codec);
+    if (!encoder) return {Failed, AVERROR(ENOMEM)};
+
+    encoder->ch_layout = AV_CHANNEL_LAYOUT_5POINT1;
+    encoder->sample_rate = static_cast<int>(setup.sampleRate);
+    encoder->bit_rate = setup.bitrate;
+    encoder->sample_fmt = AV_SAMPLE_FMT_FLTP;
+    encoder->time_base = {1, encoder->sample_rate};
+    const int opened = avcodec_open2(encoder, codec, nullptr);
+    if (opened < 0) {
+        avcodec_free_context(&encoder);
+        return {Failed, opened};
+    }
+
+    avcodec_free_context(&instance.ac3Encoder);
+    instance.ac3Encoder = encoder;
+    instance.initialized = true;
+    return {};
+}
+
 void Control(Instance& instance, const JobHeader& job, const AjmBuffer* inputs) {
+    if (instance.codec == AJM_CODEC_AC3_ENCODER) {
+        const SidebandResult status = SetupAc3Encoder(instance, job, inputs);
+        AJM_TRACE("[ajm] instance %u AC-3 setup: result 0x%x, codec result %d\n", job.instance, static_cast<unsigned>(status.result), status.internalResult);
+        CopyBatchOut(job.sideband, &status, sizeof(status), "AJM AC-3 setup status is unwritable");
+        return;
+    }
     const std::size_t inputSize = job.inputCount ? inputs[0].size : 0;
     const std::size_t gaplessSize = (job.flags & SIDEBAND_GAPLESS_DECODE) ? sizeof(SidebandGaplessDecode) : 0;
     const std::size_t initializeSize = (job.flags & CONTROL_INITIALIZE) ? ControlInitializeSize(instance.codec) : 0;
@@ -1769,6 +1815,10 @@ void Execute(const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* out
         WriteResult(job.sideband, job.sidebandSize, AJM_RESULT_INVALID_PARAMETER);
         return;
     }
+    if (instance->codec == AJM_CODEC_AC3_ENCODER && job.kind != JobKind::Control) {
+        NotImplemented_nid_no_patch("AJM AC-3 encoder job other than setup");
+    }
+
     switch (job.kind) {
     case JobKind::Initialize: {
         const std::int32_t result = InitializeInstance(*instance, job.parameters, job.parameterSize);
