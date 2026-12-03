@@ -97,8 +97,14 @@ Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::
         countIndirect(path, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count());
         const bool empty = direct[1] == 0 || direct[2] == 0 || direct[3] == 0;
         if (!resolvingAhead()) {
+            const auto offset = currentPacketOffset();
             auto& resolved = resolvedAhead();
-            if (const auto found = resolved.find(currentPacketOffset()); found != resolved.end() && found->second.indirectArguments == 0 && found->second.packet[0] == 0xc0031500u) {
+            const auto found = resolved.find(offset);
+            if (!empty && found == resolved.end() && offset < skippedEmptyIndirectEnd()) {
+                clearResolvedAhead();
+                ++groupCaptureStats().argumentMismatches;
+                scope.source.ahead = AheadArguments::Differed;
+            } else if (found != resolved.end() && found->second.indirectArguments == 0 && found->second.packet[0] == 0xc0031500u) {
                 if (found->second.packet == direct) {
                     scope.source.ahead = AheadArguments::Matched;
                 } else {
@@ -108,8 +114,8 @@ Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::
                 }
             }
             if (empty) {
-                resolved.erase(currentPacketOffset());
-                if (resolved.empty()) gateOpened() = true;
+                resolved.erase(offset);
+                if (resolved.empty() && offset + packet.size() >= skippedEmptyIndirectEnd()) gateOpened() = true;
             }
         }
         if (empty) return IndirectDispatchResult::SkippedEmpty;
