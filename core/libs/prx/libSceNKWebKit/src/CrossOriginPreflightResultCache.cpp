@@ -569,15 +569,13 @@ PreparedTable PrepareGuestTable(StringImpl** table, bool foldCase, const char* f
     if (!GuestCopyIn_nid_no_patch(metadataValues, metadata, metadataBytes))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     const unsigned tableSize = metadataValues[kHashTableSizeField];
-    if (tableSize > std::numeric_limits<std::size_t>::max() / sizeof(StringImpl*))
+    std::size_t slotBytes = 0;
+    if (__builtin_mul_overflow(tableSize, sizeof(StringImpl*), &slotBytes))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    RequireReadableGuestBytes(table, slotBytes, function);
     std::vector<StringImpl*> slots(tableSize, nullptr);
-    if (tableSize > 0) {
-        const std::size_t slotBytes = static_cast<std::size_t>(tableSize) * sizeof(StringImpl*);
-        RequireReadableGuestBytes(table, slotBytes, function);
-        if (!GuestCopyIn_nid_no_patch(slots.data(), table, slotBytes))
-            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    }
+    if (slotBytes && !GuestCopyIn_nid_no_patch(slots.data(), table, slotBytes))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     for (StringImpl* entry : slots) {
         if (!entry || entry == reinterpret_cast<StringImpl*>(static_cast<std::intptr_t>(-1))) continue;
         std::u16string text = ReadGuestStringUnits(entry, function);
@@ -824,17 +822,19 @@ bool APS5_VABI _ZN7WebCore31CrossOriginPreflightResultCache16canSkipPreflightERK
     const std::u16string methodText = ReadGuestStringUnits(methodImpl, __func__);
     Validate(headersLocal.common);
     Validate(headersLocal.uncommon);
-    if (headersLocal.common.size > std::numeric_limits<std::size_t>::max() / sizeof(NKWebKit::HttpAbi::CommonHeader) ||
-        headersLocal.uncommon.size > std::numeric_limits<std::size_t>::max() / sizeof(NKWebKit::HttpAbi::UncommonHeader))
+    std::size_t commonBytes = 0;
+    std::size_t uncommonBytes = 0;
+    if (__builtin_mul_overflow(headersLocal.common.size, sizeof(NKWebKit::HttpAbi::CommonHeader), &commonBytes) ||
+        __builtin_mul_overflow(headersLocal.uncommon.size, sizeof(NKWebKit::HttpAbi::UncommonHeader), &uncommonBytes))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    RequireReadableGuestBytes(headersLocal.common.buffer, commonBytes, __func__);
+    RequireReadableGuestBytes(headersLocal.uncommon.buffer, uncommonBytes, __func__);
 
     std::vector<CopiedCommonHeader> commonHeaders;
     commonHeaders.reserve(headersLocal.common.size);
-    if (headersLocal.common.size > 0) {
-        const std::size_t bytes = static_cast<std::size_t>(headersLocal.common.size) * sizeof(NKWebKit::HttpAbi::CommonHeader);
-        RequireReadableGuestBytes(headersLocal.common.buffer, bytes, __func__);
-        std::vector<unsigned char> raw(bytes);
-        if (!GuestCopyIn_nid_no_patch(raw.data(), headersLocal.common.buffer, bytes))
+    if (commonBytes) {
+        std::vector<unsigned char> raw(commonBytes);
+        if (!GuestCopyIn_nid_no_patch(raw.data(), headersLocal.common.buffer, commonBytes))
             NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
         for (unsigned index = 0; index < headersLocal.common.size; ++index) {
             const unsigned char* base = raw.data() + static_cast<std::size_t>(index) * sizeof(NKWebKit::HttpAbi::CommonHeader);
@@ -851,11 +851,9 @@ bool APS5_VABI _ZN7WebCore31CrossOriginPreflightResultCache16canSkipPreflightERK
 
     std::vector<CopiedUncommonHeader> uncommonHeaders;
     uncommonHeaders.reserve(headersLocal.uncommon.size);
-    if (headersLocal.uncommon.size > 0) {
-        const std::size_t bytes = static_cast<std::size_t>(headersLocal.uncommon.size) * sizeof(NKWebKit::HttpAbi::UncommonHeader);
-        RequireReadableGuestBytes(headersLocal.uncommon.buffer, bytes, __func__);
-        std::vector<unsigned char> raw(bytes);
-        if (!GuestCopyIn_nid_no_patch(raw.data(), headersLocal.uncommon.buffer, bytes))
+    if (uncommonBytes) {
+        std::vector<unsigned char> raw(uncommonBytes);
+        if (!GuestCopyIn_nid_no_patch(raw.data(), headersLocal.uncommon.buffer, uncommonBytes))
             NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
         for (unsigned index = 0; index < headersLocal.uncommon.size; ++index) {
             const unsigned char* base = raw.data() + static_cast<std::size_t>(index) * sizeof(NKWebKit::HttpAbi::UncommonHeader);

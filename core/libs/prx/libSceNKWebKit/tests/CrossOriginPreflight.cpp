@@ -945,12 +945,13 @@ static void TestGuestPointers() {
     }, kAppendSymbol));
     Require(badMethodsMetaPtr == &badMethodsMetaItem);
 
-    auto* splitMeta = reinterpret_cast<unsigned*>(pages.Guard() - 16);
+    auto** splitTable = reinterpret_cast<StringImpl**>(pages.Guard() - sizeof(StringImpl*));
+    auto* splitMeta = reinterpret_cast<unsigned*>(reinterpret_cast<unsigned char*>(splitTable) - 4 * sizeof(unsigned));
     splitMeta[0] = 1;
     splitMeta[1] = 1;
     splitMeta[2] = 1;
     splitMeta[3] = 2;
-    CrossOriginPreflightResultCacheItem badMethodsSlotsItem{Now() + 60, doNotUse, reinterpret_cast<StringImpl**>(pages.Guard()), nullptr};
+    CrossOriginPreflightResultCacheItem badMethodsSlotsItem{Now() + 60, doNotUse, splitTable, nullptr};
     auto* badMethodsSlotsPtr = &badMethodsSlotsItem;
     Require(ThrowsNotImplemented([&] {
         _ZN7WebCore31CrossOriginPreflightResultCache11appendEntryERKN3WTF6StringERKNS1_3URLESt10unique_ptrINS_35CrossOriginPreflightResultCacheItemESt14default_deleteIS9_EE(
@@ -1008,14 +1009,16 @@ static void TestGuestPointers() {
     }, kCanSkipSymbol));
 
     HTTPHeaderMap badCommonBuf{};
-    badCommonBuf.common = {reinterpret_cast<NKWebKit::HttpAbi::CommonHeader*>(pages.Guard()), 1, 1};
+    const auto commonHeaderStart = pages.Guard() - sizeof(NKWebKit::HttpAbi::CommonHeader);
+    badCommonBuf.common = {reinterpret_cast<NKWebKit::HttpAbi::CommonHeader*>(commonHeaderStart), 2, 2};
     Require(ThrowsNotImplemented([&] {
         static_cast<void>(_ZN7WebCore31CrossOriginPreflightResultCache16canSkipPreflightERKN3WTF6StringERKNS1_3URLENS_23StoredCredentialsPolicyES4_RKNS_13HTTPHeaderMapE(
             Cache(), &origin, &url, doNotUse, &method, &badCommonBuf));
     }, kCanSkipSymbol));
 
     HTTPHeaderMap badUncommonBuf{};
-    badUncommonBuf.uncommon = {reinterpret_cast<NKWebKit::HttpAbi::UncommonHeader*>(pages.Guard()), 1, 1};
+    const auto uncommonHeaderStart = pages.Guard() - sizeof(NKWebKit::HttpAbi::UncommonHeader);
+    badUncommonBuf.uncommon = {reinterpret_cast<NKWebKit::HttpAbi::UncommonHeader*>(uncommonHeaderStart), 2, 2};
     Require(ThrowsNotImplemented([&] {
         static_cast<void>(_ZN7WebCore31CrossOriginPreflightResultCache16canSkipPreflightERKN3WTF6StringERKNS1_3URLENS_23StoredCredentialsPolicyES4_RKNS_13HTTPHeaderMapE(
             Cache(), &origin, &url, doNotUse, &method, &badUncommonBuf));
