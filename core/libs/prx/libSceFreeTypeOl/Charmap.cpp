@@ -1,6 +1,7 @@
 #include "prx/libSceFreeTypeOl/libSceFreeTypeOl.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 
 #include <algorithm>
@@ -55,11 +56,25 @@ struct Initialization {
     std::exception_ptr exception;
 };
 
+struct RestoreErrno {
+    int saved = errno;
+    ~RestoreErrno() { errno = saved; }
+};
+
 bool CopyIn(void* destination, const void* source, std::size_t size) {
-    const int saved = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(destination, source, size);
-    errno = saved;
-    return copied;
+    const RestoreErrno restore;
+    return GuestCopyIn_nid_no_patch(destination, source, size);
+}
+
+bool CopyOut(void* destination, const void* source, std::size_t size) {
+    const RestoreErrno restore;
+    return GuestCopyOut_nid_no_patch(destination, source, size);
+}
+
+bool Writable(void* destination, std::size_t size) {
+    const RestoreErrno restore;
+    const GuestArena::HostWrite write(destination, size);
+    return write.Open() && GuestWritable_nid_no_patch(destination, size);
 }
 
 GuestFace* Owner(const GuestCharMapRec& info) {
@@ -280,7 +295,7 @@ int APS5_VABI sceFreeTypeOlCMapNew_nid_no_patch(const GuestCMapClass* clazz, voi
         owner->nativeCharmapClass = &NativeClass;
         FreeTypeSyncCharmaps_nid_no_patch(*owner);
     }
-    if (output && !GuestWritable_nid_no_patch(output, sizeof(*output))) NotImplemented_nid_no_patch(__func__);
+    if (output && !Writable(output, sizeof(*output))) NotImplemented_nid_no_patch(__func__);
     if (methods.size > std::numeric_limits<FT_Long>::max()) NotImplemented_nid_no_patch(__func__);
     owner->rec.memory = GuestMemory(*owner, owner->host->memory);
     FT_CharMapRec nativeInfo{owner->host, static_cast<FT_Encoding>(info.encoding), info.platform_id, info.encoding_id};
@@ -288,14 +303,17 @@ int APS5_VABI sceFreeTypeOlCMapNew_nid_no_patch(const GuestCMapClass* clazz, voi
     FT_CMap created = nullptr;
     const auto error = FT_CMap_New(&CMapClass.clazz, &init, &nativeInfo, &created);
     if (error) {
-        if (output) *output = nullptr;
+        if (output) {
+            GuestCMap* cleared = nullptr;
+            if (!CopyOut(output, &cleared, sizeof(cleared))) NotImplemented_nid_no_patch(__func__);
+        }
         if (init.exception) std::rethrow_exception(init.exception);
         return error;
     }
     auto& bridge = *reinterpret_cast<Bridge*>(created);
     bridge.initializationException = nullptr;
     FreeTypeSyncCharmaps_nid_no_patch(*owner);
-    if (output) *output = init.guest;
+    if (output && !CopyOut(output, &init.guest, sizeof(init.guest))) NotImplemented_nid_no_patch(__func__);
     return FT_Err_Ok;
 #endif
 }
