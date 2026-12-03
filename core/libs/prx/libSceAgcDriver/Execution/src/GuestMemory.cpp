@@ -787,6 +787,27 @@ struct PageStates {
 
     void initialize();
 
+    bool allow(std::uintptr_t address, std::size_t bytes, std::uint8_t need) const {
+        if (!ready.load(std::memory_order_acquire) || bytes == 0) return false;
+        const PageSpan& span = arena.covers(address) ? arena : image;
+        if (!span.covers(address) || bytes > span.size - (address - span.base)) return false;
+        auto index = (address - span.base) / PageBytes;
+        const auto stop = (address - span.base + bytes - 1) / PageBytes + 1;
+        const std::uint64_t wide = 0x0101010101010101ull * need;
+        while (index < stop) {
+            const auto* at = span.entry(index, false);
+            if (at == nullptr) return false;
+            if (index % 8 == 0 && index + 8 <= stop) {
+                if ((PageSpan::loadWide(at) & wide) != wide) return false;
+                index += 8;
+                continue;
+            }
+            if ((PageSpan::loadByte(at) & need) != need) return false;
+            ++index;
+        }
+        return true;
+    }
+
     PageSpan* spanOf(std::uintptr_t address) {
         if (arena.covers(address)) return &arena;
         if (image.covers(address)) return &image;
@@ -1235,6 +1256,10 @@ std::string verify(std::uintptr_t address, std::size_t bytes, bool writable) {
     return reason;
 }
 
+bool arenaAllows(std::uintptr_t address, std::size_t bytes, bool writable) {
+    return !MemoryProfiled() && Pages().allow(address, bytes, writable ? PageReadable | PageWritable : PageReadable);
+}
+
 }
 
 void CheckRange(const void* pointer, std::size_t bytes, std::size_t alignment, bool writable) {
@@ -1242,6 +1267,7 @@ void CheckRange(const void* pointer, std::size_t bytes, std::size_t alignment, b
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
     require(address != 0 && address % alignment == 0, "null or misaligned address");
     require(bytes <= std::numeric_limits<std::uintptr_t>::max() - address, "address range overflow");
+    if (arenaAllows(address, bytes, writable)) return;
     const auto reason = verify(address, bytes, writable);
     if (!reason.empty()) {
         // Debug aid: APS5_TRACE_UNREADABLE names the code that checked an inaccessible range.
@@ -1253,7 +1279,7 @@ void CheckRange(const void* pointer, std::size_t bytes, std::size_t alignment, b
 
 bool Accessible(const void* pointer, std::size_t bytes, bool writable) {
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
-    return address != 0 && bytes <= std::numeric_limits<std::uintptr_t>::max() - address && checkAccess(address, bytes, writable, nullptr);
+    return address != 0 && bytes <= std::numeric_limits<std::uintptr_t>::max() - address && (arenaAllows(address, bytes, writable) || checkAccess(address, bytes, writable, nullptr));
 }
 
 std::uint64_t ForgetSerial() {
