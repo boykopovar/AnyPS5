@@ -1562,7 +1562,7 @@ void visitFootprint(const MultisampleTarget& owner, Visit visit) {
     if (target.eqaaFragments != 0) visit(target.fmaskAddress, fmaskBytes(target));
     if (target.dccAddress != 0) visit(target.dccAddress, MultisampledDccBytes(target));
     if (owner.cmask.Address() != 0) visit(owner.cmask.Address(), owner.cmask.Bytes());
-    if (target.dccAddress != 0u && nativeFmaskSamples(target.samples) && target.fmaskAddress != 0u && target.cmaskAddress != 0u) visit(target.fmaskAddress, DescribeSurface(fmaskResource(target)).guestBytes);
+    if (nativeFmaskSamples(target.samples) && target.fmaskAddress != 0u && target.cmaskAddress != 0u) visit(target.fmaskAddress, DescribeSurface(fmaskResource(target)).guestBytes);
     if (owner.htileAddress != 0u) visit(owner.htileAddress, owner.htileBytes);
 }
 

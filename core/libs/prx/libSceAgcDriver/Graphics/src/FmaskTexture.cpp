@@ -110,11 +110,11 @@ std::shared_ptr<Texture> StandaloneFmaskTexture_nid_no_patch(const Context& cont
     auto planes = std::make_shared<std::array<Plane, 2>>();
     (*planes)[0].query = {resource.baseAddress, static_cast<std::size_t>(SurfaceGuestBytes(resource)), 0u};
     (*planes)[1].query = {resource.fmaskCmaskAddress, CmaskLayout(resource.width, resource.height).Bytes(), 0u};
-    const auto ownership = pinPlanes(*planes);
-    for (auto& plane : *planes) settle(plane);
     const auto& fmask = (*planes)[0].query;
     const auto& cmask = (*planes)[1].query;
     Require(fmask.address + fmask.bytes <= cmask.address || cmask.address + cmask.bytes <= fmask.address, "standalone FMASK planes overlap");
+    const auto ownership = pinPlanes(*planes);
+    for (auto& plane : *planes) settle(plane);
     for (auto& plane : *planes) {
         plane.query.generation = GuestMemory::CollectWritesUncached(plane.query.address, plane.query.bytes);
         plane.bytes.resize(plane.query.bytes);
