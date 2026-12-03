@@ -1492,12 +1492,6 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
     const auto bits = Unary(state, spv::OpBitcast, u32, result);
     const auto resultNan = isNan(bits);
     if (!anySource) return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, ConstantU32(state, 0xffc00000u), bits));
-    const auto entry = state.currentLabel;
-    const auto propagate = state.module.AllocateId();
-    const auto merge = state.module.AllocateId();
-    state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlDontFlattenMask);
-    state.module.AddFunction(spv::OpBranchConditional, resultNan, propagate, merge);
-    EmitLabel(state, propagate);
     auto propagated = ConstantU32(state, 0xffc00000u);
     const bool guardedAddend = count == 3u && !(inst.Argument(2)->Resolve()->HasImmediate() && !inst.Argument(2)->Resolve()->ImmediateBool());
     const auto repeatsEarlier = [&](std::uint32_t index) {
@@ -1515,12 +1509,7 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
         propagated = Select(state, u32, selected, sourceBits, propagated);
     }
     if (quiet) propagated = Binary(state, spv::OpBitwiseOr, u32, propagated, ConstantU32(state, 0x00400000u));
-    const auto propagateExit = state.currentLabel;
-    state.module.AddFunction(spv::OpBranch, merge);
-    EmitLabel(state, merge);
-    const auto value = state.module.AllocateId();
-    state.module.AddFunction(spv::OpPhi, u32, value, propagated, propagateExit, bits, entry);
-    return Unary(state, spv::OpBitcast, TypeF32(state), value);
+    return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, propagated, bits));
 }
 
 void EmitDescriptorFault(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t condition, std::uint32_t low, std::uint32_t high, std::uint32_t programCounter) {
