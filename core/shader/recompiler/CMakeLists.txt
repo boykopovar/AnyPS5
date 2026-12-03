@@ -267,6 +267,8 @@ function(add_shader_recompiler target runtimeTarget)
             CaptureResources
             DebugProbeActive
             DecodeRdnaInstruction
+            DrawReplayMiss
+            DrawStageReplayBytes
             DepthBitsTextureWidth
             ExactF32Arithmetic
             HashBytes

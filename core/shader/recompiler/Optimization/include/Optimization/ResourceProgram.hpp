@@ -39,6 +39,9 @@ struct ResourceCapture {
     // and every other read sorted and deduplicated); empty otherwise.
     SrtReadTrace readTrace;
     SrtUserDataUse userDataUse;
+    std::shared_ptr<const Detail::SrtReplay> replay;
+    DrawReplayMiss replayPlanMiss = DrawReplayMiss::Plan;
+    std::size_t replayTapeNodes = 0;
     // APS5_PROFILE_DRAW: what CaptureResources spent resolving the source (the stage inputs, the
     // key over the code, the plan) before the walk.
     std::uint64_t sourceNanoseconds = 0;
@@ -58,13 +61,19 @@ struct SourceHandle {
     std::shared_ptr<const CompiledVariant> artifact;
     std::vector<std::uint64_t> staticKey;
 };
+struct DrawStageReplay;
+std::uint64_t DrawStageReplayBytes(const DrawStageReplay& replay);
 class PreparedShaderInvocation {
 public:
     static std::optional<PreparedShaderInvocation> TryCreate(const RecompileRequest& request, const std::shared_ptr<const SourceHandle>& handle);
     static std::optional<PreparedShaderInvocation> TryCreate(const RecompileRequest& request, const std::shared_ptr<const SourceHandle>& handle, std::span<const std::uint64_t> key);
     const RecompileRequest& Request() const { return request; }
-    std::shared_ptr<const ResourceCapture> Capture(const SrtRuntime& runtime) const;
+    std::shared_ptr<const ResourceCapture> Capture(const SrtRuntime& runtime, bool recordReplay = false) const;
     std::shared_ptr<const RecompileResult> Materialize(const ResourceCapture& capture) const;
+    std::shared_ptr<const RecompileResult> RecordReplay(const ResourceCapture& capture, std::shared_ptr<const DrawStageReplay>& replay, DrawReplayMiss& miss) const;
+    const CompiledVariant* ReplayArtifact() const { return handle->artifact.get(); }
+    std::shared_ptr<const RecompileResult> VerifyReplay(const ResourceCapture& capture, const RecompileResult& replayed, const ResourceSnapshot& replayedSnapshot) const;
+    std::shared_ptr<const RecompileResult> TryReplay(const DrawStageReplay& replay, const SrtRuntime& runtime, DrawReplayMiss& miss, ResourceSnapshot* snapshot = nullptr, bool* imagesPatched = nullptr) const;
     [[nodiscard]] std::shared_ptr<const RecompileResult> MaterializeIfMemoized(const ResourceCapture& capture, bool* contended = nullptr) const;
     [[nodiscard]] PreparedShaderInvocation Rebound(const RecompileRequest& request) const;
     [[nodiscard]] std::uint64_t SnapshotKey(const ResourceCapture& capture) const;

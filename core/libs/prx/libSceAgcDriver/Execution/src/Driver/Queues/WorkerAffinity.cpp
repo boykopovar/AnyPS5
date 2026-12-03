@@ -61,6 +61,7 @@ void NoteWorkerThread();
 void PinWorkerThread(const char* role) {
     TracyZone::NameThread(role);
 #ifdef __linux__
+    if (CpuPartition::CpuPartitionPinDriver_nid_no_patch(CpuPartition::DriverThread::Worker)) return;
     NoteWorkerThread();
 #endif
     const auto mask = WorkerAffinityMask();
@@ -276,12 +277,18 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
 #endif
 
 void ReserveCommitterCore() {
+#ifdef __linux__
+    if (CpuPartition::CpuPartitionPinDriver_nid_no_patch(CpuPartition::DriverThread::Committer)) return;
+#endif
 #if defined(_WIN32) || defined(__linux__)
     if (Switches().committer) Reserve(CommitterSlot, "draw committer", Switches().logical);
 #endif
 }
 
 void ReserveFinisherCore() {
+#ifdef __linux__
+    if (CpuPartition::CpuPartitionPinDriver_nid_no_patch(CpuPartition::DriverThread::Other)) return;
+#endif
 #if defined(_WIN32) || defined(__linux__)
     if (Switches().finisher) Reserve(FinisherSlot, "draw finisher", std::nullopt);
 #endif

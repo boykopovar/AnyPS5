@@ -5,6 +5,8 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/NanSpeculationCounters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ShaderPreparation.hpp"
+#include "prx/libc/include/CpuPartition.hpp"
 #include <algorithm>
 #include "prx/libSceAgcDriver/Execution/include/TracyZone.hpp"
 #include <cstdlib>
@@ -65,6 +67,7 @@ void Driver::UnregisterVideoOutput(std::uint32_t handle, const std::shared_ptr<I
 
 void Driver::AttachWindow(const PresentationWindow& window) {
     CheckFailure();
+    ShaderAbiMutation mutation;
     std::unique_lock replacing(deviceReplacement);
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
     PerformanceTimer timing("Driver.AttachWindow");
@@ -91,6 +94,10 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
     static thread_local bool pinned = false;
     if (!pinned) {
         pinned = true;
+#ifdef __linux__
+        if (CpuPartition::CpuPartitionEnabled_nid_no_patch()) TracyZone::NameThread("presenter");
+        else
+#endif
         PinWorkerThread("presenter");
         NameDriverThread("presenter");
         GuestMemory::MarkPresenterThread();

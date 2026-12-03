@@ -152,7 +152,7 @@ std::uint64_t SeparateSharedLoadPages(std::vector<std::uint8_t>& buf, std::vecto
     });
     for (std::size_t position = 1; position < loads.size(); ++position) {
         auto& previous = headers[loads[position - 1]];
-        const auto& current = headers[loads[position]];
+        auto& current = headers[loads[position]];
         if (current.MappedAddress - previous.MappedAddress >= previous.MemorySize)
             continue;
         const auto previousEnd = previous.MappedAddress + previous.MemorySize;
@@ -180,10 +180,26 @@ std::uint64_t SeparateSharedLoadPages(std::vector<std::uint8_t>& buf, std::vecto
                 : previousBacked
                     ? std::all_of(buf.begin() + previousAt, buf.begin() + previousAt + length, [](const std::uint8_t byte) { return byte == 0; })
                     : std::all_of(buf.begin() + currentAt, buf.begin() + currentAt + length, [](const std::uint8_t byte) { return byte == 0; });
-            if (!congruent)
-                throw Domain::RelinkerException("Overlapping PT_LOAD memory ranges", current.MappedAddress);
+            if (!congruent) {
+                if (current.Flags != 0 || previous.Flags == 0 || previousFileEnd > current.MappedAddress
+                    || previousEnd == current.MappedAddress + current.MemorySize
+                    || (position + 1 < loads.size() && headers[loads[position + 1]].MappedAddress < previousEnd))
+                    throw Domain::RelinkerException("Overlapping PT_LOAD memory ranges", current.MappedAddress);
+                const auto covered = previousEnd - current.MappedAddress;
+                if (covered > std::numeric_limits<std::uint64_t>::max() - current.PhysicalAddress)
+                    throw Domain::RelinkerException("PT_LOAD physical address overflows", current.MappedAddress);
+                current.MappedAddress = previousEnd;
+                current.PhysicalAddress += covered;
+                current.MemorySize -= covered;
+                current.FileSize -= std::min(covered, current.FileSize);
+                current.Offset = current.FileSize != 0 ? current.Offset + covered
+                    : previousEnd % std::max(current.Alignment, kDefaultLoadAlignment);
+                break;
+            }
             address = runEnd;
         }
+        if (current.MappedAddress == previousEnd)
+            continue;
         previous.MemorySize = current.MappedAddress - previous.MappedAddress;
         if (previous.FileSize > previous.MemorySize)
             previous.FileSize = previous.MemorySize;
@@ -208,7 +224,7 @@ std::uint64_t SeparateSharedLoadPages(std::vector<std::uint8_t>& buf, std::vecto
             }
         }
         const auto mapped = load.Offset - prefix;
-        bool differs = !congruent;
+        bool differs = !congruent || load.Offset > buf.size();
         for (std::size_t index = 0; index < image.size() && !differs; ++index)
             differs = covered[index] && (buf[static_cast<std::size_t>(mapped) + index] != image[index] || (load.FileSize == 0 && image[index] != 0));
         if (!differs)
@@ -218,7 +234,8 @@ std::uint64_t SeparateSharedLoadPages(std::vector<std::uint8_t>& buf, std::vecto
         const auto offset = static_cast<std::uint64_t>(buf.size());
         const auto fileSize = load.FileSize == 0 ? std::min(load.MemorySize, kDefaultLoadAlignment - prefix) : load.FileSize;
         buf.resize(static_cast<std::size_t>(offset + fileSize));
-        std::copy_n(buf.begin() + static_cast<std::ptrdiff_t>(load.Offset), static_cast<std::size_t>(load.FileSize), buf.begin() + static_cast<std::ptrdiff_t>(offset));
+        if (load.FileSize != 0)
+            std::copy_n(buf.begin() + static_cast<std::ptrdiff_t>(load.Offset), static_cast<std::size_t>(load.FileSize), buf.begin() + static_cast<std::ptrdiff_t>(offset));
         load.Offset = offset;
         load.FileSize = fileSize;
         if (load.Alignment > kDefaultLoadAlignment && (load.Alignment & (load.Alignment - 1)) == 0)

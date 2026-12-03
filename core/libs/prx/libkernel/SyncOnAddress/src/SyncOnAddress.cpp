@@ -33,9 +33,12 @@
 #include "prx/libc/include/Api.hpp"
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <limits>
 #include <list>
@@ -44,6 +47,8 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <unordered_map>
 
 #include "SceTypes.hpp"
@@ -53,6 +58,10 @@
 #include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -108,6 +117,7 @@ constexpr std::uint32_t USEM_HAS_WAITERS = 0x80000000u;
 constexpr std::uint32_t USEM_MAX_COUNT = 0x7fffffffu;
 
 constexpr int GUEST_EPERM = 1;
+constexpr int GUEST_EINTR = 4;
 constexpr int GUEST_EFAULT = 14;
 constexpr int GUEST_EBUSY = 16;
 constexpr int GUEST_EINVAL = 22;
@@ -120,11 +130,35 @@ constexpr int GUEST_EOWNERDEAD = 96;
 constexpr std::int64_t NANOS_PER_SECOND = 1000000000;
 constexpr std::uint64_t UNBOUNDED_WAIT_NANOS = 1ULL << 62;
 
+const bool umtxSizeZeroTimespec = [] {
+    const char* setting = std::getenv("APS5_UMTX_SIZE_ZERO_TIMESPEC");
+    return setting == nullptr || std::string_view(setting) == "1";
+}();
+
+#ifdef __linux__
+const bool umtxInterruptible = [] {
+    const char* setting = std::getenv("APS5_UMTX_INTERRUPTIBLE");
+    return setting != nullptr && std::string_view(setting) == "1";
+}();
+#endif
+
+const std::chrono::milliseconds umtxSlowThreshold = [] {
+    const char* setting = std::getenv("APS5_UMTX_TRACE_SLOW");
+    if (setting == nullptr) return std::chrono::milliseconds{0};
+    const std::string_view input(setting);
+    std::uint32_t value = 0;
+    const auto end = input.data() + input.size();
+    const auto parsed = std::from_chars(input.data(), end, value);
+    return std::chrono::milliseconds{parsed.ec == std::errc{} && parsed.ptr == end ? value : 0};
+}();
+
 struct UmtxTime {
     KernelTimespec timeout;
     std::uint32_t flags;
     std::uint32_t clockId;
 };
+
+static_assert(sizeof(KernelTimespec) == 16 && sizeof(UmtxTime) == 24);
 
 struct UserSemaphore2 {
     std::uint32_t count;
@@ -174,6 +208,9 @@ static_assert(sizeof(RobustListsParams) == 24);
 struct AddressWaiter {
     TimedWait::SingleWaiterCondition condition;
     bool woken = false;
+#ifdef __linux__
+    std::atomic<bool> interrupted{false};
+#endif
 };
 
 constexpr std::size_t kBucketCount = 64;
@@ -204,8 +241,130 @@ void DeferringDelivery(TFunction function) {
     TimedWait::DeliverDeferred();
 }
 
+class UmtxWaitTrace {
+public:
+    UmtxWaitTrace(void* object, int operation, const void* size, const void* time, const void* caller)
+        : object(object), operation(operation), size(size), time(time), caller(caller) {
+        const TimedWait::DeliveryDeferral deferral;
+        static auto& watchdog = *new Watchdog;
+        const std::lock_guard lock(watchdog.mutex);
+        start = Clock::now();
+        const bool wasEmpty = watchdog.waits.empty();
+        position = watchdog.waits.insert(watchdog.waits.end(), this);
+        owner = &watchdog;
+        previous = current;
+        current = this;
+        if (wasEmpty) watchdog.changed.notify_one();
+    }
+
+    ~UmtxWaitTrace() {
+        const TimedWait::DeliveryDeferral deferral;
+        const std::lock_guard lock(owner->mutex);
+        current = previous;
+        owner->waits.erase(position);
+        const auto elapsed = Clock::now() - start;
+        if (reported || elapsed >= umtxSlowThreshold) print("completed", elapsed);
+    }
+
+    UmtxWaitTrace(const UmtxWaitTrace&) = delete;
+    UmtxWaitTrace& operator=(const UmtxWaitTrace&) = delete;
+
+    static bool EnabledFor(int operation) {
+        return umtxSlowThreshold.count() != 0 && isWait(operation);
+    }
+
+    static void Timeout(const char* layout, const UmtxTime& value) {
+        if (current == nullptr) return;
+        const TimedWait::DeliveryDeferral deferral;
+        const std::lock_guard lock(current->owner->mutex);
+        current->layout = layout;
+        current->decoded = value;
+    }
+
+    void SetResult(int error) { result = error; }
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    struct Watchdog {
+        Watchdog() {
+            std::thread([this] { run(); }).detach();
+        }
+
+        void run() {
+            std::unique_lock lock(mutex);
+            for (;;) {
+                changed.wait(lock, [&] { return !waits.empty(); });
+                changed.wait_for(lock, umtxSlowThreshold);
+                const auto now = Clock::now();
+                for (auto* wait : waits) {
+                    if (wait->reported || now - wait->start < umtxSlowThreshold) continue;
+                    wait->reported = true;
+                    wait->print("pending", now - wait->start);
+                }
+            }
+        }
+
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::list<UmtxWaitTrace*> waits;
+    };
+
+    static bool isWait(int operation) {
+        switch (operation) {
+            case UMTX_OP_WAIT:
+            case UMTX_OP_WAIT_UINT:
+            case UMTX_OP_WAIT_UINT_PRIVATE:
+            case UMTX_OP_MUTEX_LOCK:
+            case UMTX_OP_MUTEX_WAIT:
+            case UMTX_OP_CV_WAIT:
+            case UMTX_OP_RW_RDLOCK:
+            case UMTX_OP_RW_WRLOCK:
+            case UMTX_OP_SEM_WAIT:
+            case UMTX_OP_SEM2_WAIT:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    void print(const char* state, Clock::duration elapsed) const {
+        const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+        char line[384];
+        const int length = std::snprintf(line, sizeof(line),
+            "[umtx-slow] %s id=%p elapsed_ms=%lld op=%d size=%zu object=%p timeout=%p caller=%p layout=%s sec=%lld nsec=%lld flags=%u clock=%u result=%d\n",
+            state, static_cast<const void*>(this), static_cast<long long>(milliseconds), operation, reinterpret_cast<std::uintptr_t>(size),
+            object, time, caller, time == nullptr ? "none" : layout, static_cast<long long>(decoded.timeout.tv_sec),
+            static_cast<long long>(decoded.timeout.tv_nsec), decoded.flags, decoded.clockId, result.load(std::memory_order_relaxed));
+        if (length <= 0 || static_cast<std::size_t>(length) >= sizeof(line)) return;
+#ifdef _WIN32
+        std::fputs(line, stderr);
+#else
+        const auto written = write(STDERR_FILENO, line, static_cast<std::size_t>(length));
+        static_cast<void>(written);
+#endif
+    }
+
+    static constinit thread_local UmtxWaitTrace* current;
+    UmtxWaitTrace* previous = nullptr;
+    Watchdog* owner = nullptr;
+    std::list<UmtxWaitTrace*>::iterator position;
+    Clock::time_point start{};
+    void* object;
+    int operation;
+    const void* size;
+    const void* time;
+    const void* caller;
+    const char* layout = "undecoded";
+    UmtxTime decoded{};
+    std::atomic<int> result{-1};
+    bool reported = false;
+};
+
+constinit thread_local UmtxWaitTrace* UmtxWaitTrace::current = nullptr;
+
 template <class TReady>
-std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TReady ready, std::optional<std::uint64_t> deadlineNanos, bool& woken) {
+std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TReady ready, std::optional<std::uint64_t> deadlineNanos, bool& woken, bool* interrupted) {
     auto& bucket = BucketOf(key);
     std::unique_lock<std::mutex> lock(bucket.mutex);
     if (ready()) {
@@ -216,30 +375,49 @@ std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TRea
     AddressWaiter waiter;
     auto& queue = bucket.waiters[key];
     const auto position = queue.insert(queue.end(), &waiter);
+    struct RemoveWaiter {
+        WaiterBucket& bucket;
+        std::uintptr_t key;
+        AddressWaiter& waiter;
+        std::list<AddressWaiter*>::iterator position;
+
+        ~RemoveWaiter() {
+            if (waiter.woken) return;
+            const auto entry = bucket.waiters.find(key);
+            entry->second.erase(position);
+            if (entry->second.empty()) bucket.waiters.erase(entry);
+        }
+    } remove{bucket, key, waiter, position};
     const auto isWoken = [&] { return waiter.woken; };
-    const auto waitStart = std::chrono::steady_clock::now();
+    const bool traceWait = KernelTraceWaitEnabled();
+    const auto waitStart = traceWait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+#ifdef __linux__
+    if (interrupted != nullptr) {
+        waiter.condition.WaitInterruptibly(lock, deadlineNanos ? &*deadlineNanos : nullptr, waiter.interrupted);
+        *interrupted = !waiter.woken && waiter.interrupted.load(std::memory_order_relaxed);
+    } else
+#else
+    static_cast<void>(interrupted);
+#endif
     if (!deadlineNanos) {
         waiter.condition.Wait(lock, isWoken);
     } else {
         waiter.condition.WaitUntil(lock, *deadlineNanos, isWoken);
     }
-    const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
+    std::optional<std::chrono::nanoseconds> waited;
+    if (traceWait) {
+        waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
+    }
 
     woken = waiter.woken;
-    if (!woken) {
-        queue.erase(position);
-        if (queue.empty()) {
-            bucket.waiters.erase(key);
-        }
-    }
     return waited;
 }
 
 template <class TReady>
-bool WaitOnKeyUntil(std::uintptr_t key, TReady ready, std::optional<std::uint64_t> deadlineNanos, const void* caller) {
+bool WaitOnKeyUntil(std::uintptr_t key, TReady ready, std::optional<std::uint64_t> deadlineNanos, const void* caller, bool* interrupted = nullptr) {
     bool woken = false;
     std::optional<std::chrono::nanoseconds> waited;
-    DeferringDelivery([&] { waited = WaitOnKeyLocked(key, ready, deadlineNanos, woken); });
+    DeferringDelivery([&] { waited = WaitOnKeyLocked(key, ready, deadlineNanos, woken, interrupted); });
     if (waited) {
         KernelTraceWait_nid_postfix("addr", caller, static_cast<std::uint64_t>(waited->count()), !woken);
     }
@@ -287,17 +465,6 @@ std::optional<TValue> TryLoadAddressValue(TValue* address) {
 }
 
 template <class TValue>
-bool WaitOnAddressUntil(TValue* address, TValue expected, std::optional<std::uint64_t> deadlineNanos, const void* caller, bool& differed) {
-    return WaitOnKeyUntil(reinterpret_cast<std::uintptr_t>(address), [&] { return differed = LoadAddressValue(address) != expected; }, deadlineNanos, caller);
-}
-
-template <class TValue>
-bool WaitOnAddressUntil(TValue* address, TValue expected, std::optional<std::uint64_t> deadlineNanos, const void* caller) {
-    bool differed = false;
-    return WaitOnAddressUntil(address, expected, deadlineNanos, caller, differed);
-}
-
-template <class TValue>
 int WaitOnAddress(TValue* address, TValue expected, KernelUseconds* timeout, const void* caller) {
     if (timeout != nullptr && *timeout == 0) {
         return SCE_KERNEL_ERROR_ETIMEDOUT;
@@ -333,11 +500,16 @@ std::int32_t WakeWaiters(WaiterBucket& bucket, std::uintptr_t key, std::int32_t 
     }
     auto& queue = entry->second;
     std::int32_t woken = 0;
-    for (; !queue.empty() && (woken < count || (wakesAtLeastOne && woken == 0)); ++woken) {
-        AddressWaiter* waiter = queue.front();
-        queue.pop_front();
+    for (auto position = queue.begin(); position != queue.end() && (woken < count || (wakesAtLeastOne && woken == 0));) {
+        const auto candidate = position++;
+        AddressWaiter* waiter = *candidate;
+#ifdef __linux__
+        if (waiter->interrupted.load(std::memory_order_relaxed)) continue;
+#endif
+        queue.erase(candidate);
         waiter->woken = true;
         waiter->condition.NotifyOne();
+        ++woken;
     }
     if (queue.empty()) {
         bucket.waiters.erase(entry);
@@ -371,17 +543,25 @@ int UmtxDeadline(const void* sizeArgument, const void* timeArgument, std::option
     if (timeArgument == nullptr) {
         return 0;
     }
-    if (sizeArgument == nullptr) {
+    if (sizeArgument == nullptr && !umtxSizeZeroTimespec) {
         const auto usecs = *static_cast<const std::uint32_t*>(timeArgument);
+        UmtxWaitTrace::Timeout("usec32", {{usecs / 1000000, (usecs % 1000000) * 1000}, 0, GUEST_CLOCK_REALTIME});
         deadlineNanos = TimedWait::DeadlineNanos(usecs);
         return 0;
     }
+
     UmtxTime time{{0, 0}, 0, GUEST_CLOCK_REALTIME};
-    if (reinterpret_cast<std::uintptr_t>(sizeArgument) <= sizeof(KernelTimespec)) {
+    const bool plain = reinterpret_cast<std::uintptr_t>(sizeArgument) <= sizeof(KernelTimespec);
+    if (umtxSizeZeroTimespec) {
+        const TimedWait::DeliveryDeferral deferral;
+        const auto bytes = plain ? sizeof(KernelTimespec) : sizeof(time);
+        if (!GuestCopyInUnsynced_nid_no_patch(&time, timeArgument, bytes)) return GUEST_EFAULT;
+    } else if (plain) {
         time.timeout = *static_cast<const KernelTimespec*>(timeArgument);
     } else {
         time = *static_cast<const UmtxTime*>(timeArgument);
     }
+    UmtxWaitTrace::Timeout(plain ? "timespec" : "umtx_time", time);
     if (time.timeout.tv_sec < 0 || time.timeout.tv_nsec < 0 || time.timeout.tv_nsec >= NANOS_PER_SECOND) {
         return GUEST_EINVAL;
     }
@@ -391,11 +571,12 @@ int UmtxDeadline(const void* sizeArgument, const void* timeArgument, std::option
         remaining = SaturatingNanos(time.timeout.tv_sec, time.timeout.tv_nsec);
     } else {
         KernelTimespec now{};
-        clock_gettime_nid_postfix(static_cast<int>(time.clockId), &now);
+        const int clockResult = clock_gettime_nid_postfix(static_cast<int>(time.clockId), &now);
+        if (umtxSizeZeroTimespec && clockResult != 0) return *__error_nid_postfix();
 
         remaining = SaturatingNanos(time.timeout.tv_sec - now.tv_sec, time.timeout.tv_nsec - now.tv_nsec);
     }
-    if (remaining < UNBOUNDED_WAIT_NANOS) {
+    if (umtxSizeZeroTimespec || remaining < UNBOUNDED_WAIT_NANOS) {
         deadlineNanos = TimedWait::NowNanos() + remaining;
     }
     return 0;
@@ -416,7 +597,16 @@ int UmtxWait(void* object, std::uint64_t expected, const void* sizeArgument, con
     if (expected > std::numeric_limits<TValue>::max()) {
         return 0;
     }
-    return WaitOnAddressUntil(static_cast<TValue*>(object), static_cast<TValue>(expected), deadline, caller) ? 0 : GUEST_ETIMEDOUT;
+    bool interrupted = false;
+    bool* interruptResult = nullptr;
+#ifdef __linux__
+    if (umtxInterruptible) interruptResult = &interrupted;
+#endif
+    const bool woken = WaitOnKeyUntil(reinterpret_cast<std::uintptr_t>(object), [&] {
+        return LoadAddressValue(static_cast<TValue*>(object)) != static_cast<TValue>(expected);
+    }, deadline, caller, interruptResult);
+    if (woken) return 0;
+    return interrupted ? GUEST_EINTR : GUEST_ETIMEDOUT;
 }
 
 int UmtxWake(void* object, std::uint64_t count, bool isPrivate) {
@@ -768,6 +958,9 @@ int ConditionDeadline(UserCondition* condition, std::uint64_t flags, const void*
         return 0;
     }
     const auto timeout = *static_cast<const KernelTimespec*>(timeArgument);
+    const int clock = (flags & (CVWAIT_ABSTIME | CVWAIT_CLOCKID)) == (CVWAIT_ABSTIME | CVWAIT_CLOCKID)
+        ? static_cast<int>(std::atomic_ref<std::uint32_t>(condition->clockId).load()) : GUEST_CLOCK_REALTIME;
+    UmtxWaitTrace::Timeout("cv_timespec", {timeout, static_cast<std::uint32_t>(flags), static_cast<std::uint32_t>(clock)});
     if (timeout.tv_sec < 0 || timeout.tv_nsec < 0 || timeout.tv_nsec >= NANOS_PER_SECOND) {
         return GUEST_EINVAL;
     }
@@ -775,7 +968,6 @@ int ConditionDeadline(UserCondition* condition, std::uint64_t flags, const void*
     if ((flags & CVWAIT_ABSTIME) == 0) {
         remaining = SaturatingNanos(timeout.tv_sec, timeout.tv_nsec);
     } else {
-        const int clock = (flags & CVWAIT_CLOCKID) != 0 ? static_cast<int>(std::atomic_ref<std::uint32_t>(condition->clockId).load()) : GUEST_CLOCK_REALTIME;
         KernelTimespec now{};
         clock_gettime_nid_postfix(clock, &now);
         remaining = SaturatingNanos(timeout.tv_sec - now.tv_sec, timeout.tv_nsec - now.tv_nsec);
@@ -1083,8 +1275,13 @@ int APS5_VABI sceKernelSyncOnAddressWake(void* address, std::int32_t count) {
     return WakeAddress(reinterpret_cast<std::uintptr_t>(address), count, true);
 }
 
-int APS5_VABI _umtx_op_nid_postfix(void* object, int operation, std::uint64_t value, void* sizeArgument, void* timeArgument) {
-    const void* caller = __builtin_return_address(0);
+}
+
+namespace {
+
+int UmtxOp(void* object, int operation, std::uint64_t value, void* sizeArgument, void* timeArgument, const void* caller) {
+    std::optional<UmtxWaitTrace> trace;
+    if (UmtxWaitTrace::EnabledFor(operation)) trace.emplace(object, operation, sizeArgument, timeArgument, caller);
     int error = 0;
     switch (operation) {
         case UMTX_OP_WAIT:
@@ -1165,6 +1362,13 @@ int APS5_VABI _umtx_op_nid_postfix(void* object, int operation, std::uint64_t va
             }
             break;
     }
+    if (trace) {
+        trace->SetResult(error);
+        trace.reset();
+        TimedWait::DeliverDeferred();
+    } else if (umtxSizeZeroTimespec && timeArgument != nullptr) {
+        TimedWait::DeliverDeferred();
+    }
     if (error == 0) {
         return 0;
     }
@@ -1173,3 +1377,43 @@ int APS5_VABI _umtx_op_nid_postfix(void* object, int operation, std::uint64_t va
 }
 
 }
+
+#ifdef __linux__
+extern "C" {
+extern const bool UmtxPreserveArguments_nid_no_patch = [] {
+    const char* setting = std::getenv("APS5_UMTX_PRESERVE_ARGUMENTS");
+    return setting == nullptr || std::string_view(setting) == "1";
+}();
+
+int UmtxOp_nid_no_patch(void* object, int operation, std::uint64_t value, void* sizeArgument, void* timeArgument, const void* caller) {
+    return UmtxOp(object, operation, value, sizeArgument, timeArgument, caller);
+}
+}
+
+asm(".text\n"
+    ".hidden UmtxPreserveArguments_nid_no_patch\n"
+    ".hidden UmtxOp_nid_no_patch\n"
+    ".globl _umtx_op_nid_postfix\n"
+    ".type _umtx_op_nid_postfix, @function\n"
+    "_umtx_op_nid_postfix:\n"
+    ".cfi_startproc\n"
+    "    movq (%rsp), %r9\n"
+    "    cmpb $0, UmtxPreserveArguments_nid_no_patch(%rip)\n"
+    "    je UmtxOp_nid_no_patch\n"
+    "    subq $24, %rsp\n"
+    "    .cfi_adjust_cfa_offset 24\n"
+    "    movq %rdi, (%rsp)\n"
+    "    movq %rsi, 8(%rsp)\n"
+    "    call UmtxOp_nid_no_patch\n"
+    "    movq (%rsp), %rdi\n"
+    "    movq 8(%rsp), %rsi\n"
+    "    addq $24, %rsp\n"
+    "    .cfi_adjust_cfa_offset -24\n"
+    "    ret\n"
+    ".cfi_endproc\n"
+    ".size _umtx_op_nid_postfix, .-_umtx_op_nid_postfix\n");
+#else
+extern "C" int APS5_VABI _umtx_op_nid_postfix(void* object, int operation, std::uint64_t value, void* sizeArgument, void* timeArgument) {
+    return UmtxOp(object, operation, value, sizeArgument, timeArgument, __builtin_return_address(0));
+}
+#endif

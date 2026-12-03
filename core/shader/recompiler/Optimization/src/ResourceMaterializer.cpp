@@ -1,6 +1,7 @@
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/SrtWalker/SrtFlatSlotClasses.hpp"
 #include "Optimization/SrtWalker/SrtEvaluator.hpp"
+#include "Optimization/SrtWalker/SrtTape.hpp"
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
@@ -844,6 +845,7 @@ public:
             }
             tables.shader = plan.shaderHash;
             tables.tables.resize(count);
+            tables.ranges.reserve(2u * static_cast<std::size_t>(count));
             const SrtForceSyncScope forceSync(runtime, checkEpoch && attempt == 2u);
             const auto invalidationsBefore = checkEpoch ? runtime.descriptorScope(runtime.userContext, 0u) : 0u;
             for (const auto& image : plan.info.images) {
@@ -1210,6 +1212,7 @@ private:
         const auto unread = [&] {
             if (!records.narrowed) records.states.assign(records.keys, RecordState::Read);
             records.words.assign(records.keys, 0u);
+            records.distinct.reserve(std::min<std::size_t>(records.keys, 8u));
         };
         const auto end = records.base + records.size;
         if (column.indirect) {
@@ -1666,6 +1669,7 @@ private:
 };
 
 void materializeSnapshot(const IrResourcePlan& plan, const SrtRuntime& runtime, SrtWalker& walker, ResourceSnapshot& snapshot, std::vector<std::uint8_t>& activeSources) {
+    if (runtime.replay != nullptr) runtime.replay->valid = false;
     snapshot = ResourceSnapshot{};
     snapshot.imageAllocationGeneration = runtime.imageViewGeneration != nullptr ? runtime.imageViewGeneration(runtime.userContext) : 0u;
     if (plan.uniformFill.fill.kind != UniformFillKind::None) {

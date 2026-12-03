@@ -91,6 +91,22 @@ struct StageDataHit {
 
 enum class DrawMiss : std::size_t { FrontDiffering, FragmentDiffering, OtherDiffering, QueuedStores, Layout, Gate, Stages, Count };
 
+using ShaderRecompiler::DrawReplayMiss;
+
+inline constexpr auto DrawReplayMissNames = std::to_array<const char*>({
+    "none", "new_key", "draw_ineligible", "stage_ineligible", "plan", "snapshot", "binding_patch", "recording_size",
+    "interface", "fragment", "vertex", "branch", "read", "image_descriptor", "sampler_descriptor", "buffer", "image_views",
+    "plan_gcn", "plan_table", "plan_uniform_fill", "plan_tape_disabled", "plan_tape_unavailable", "plan_tape_size",
+    "plan_tape_walk", "plan_condition", "plan_operand", "condition_changed"
+});
+static_assert(DrawReplayMissNames.size() == static_cast<std::size_t>(DrawReplayMiss::Count));
+
+struct DrawStageReplayCounters {
+    std::uint64_t full = 0, hits = 0, guardedHits = 0, verified = 0;
+    std::uint64_t imagesPatched = 0, attempts = 0;
+    std::array<std::uint64_t, DrawReplayMissNames.size()> misses{}, recordRefusals{};
+};
+
 struct DrawEntryCounters {
     std::uint64_t lookups = 0, absent = 0, hits = 0, stageValidations = 0, stageEqual = 0, variantsCompared = 0, inserts = 0, shapeUpdates = 0, variantsInserted = 0, variantsEvicted = 0, present = 0, unstable = 0, touches = 0, verifyHits = 0, verifyMismatches = 0;
     std::array<std::uint64_t, static_cast<std::size_t>(DrawMiss::Count)> misses{};
@@ -103,6 +119,9 @@ struct DrawEntryCounters {
     std::array<std::uint64_t, 6> registerKeyMissChanges{};
     std::uint64_t differingSameRuns = 0, differingWords = 0, differingRunsChanged = 0;
     std::uint64_t dataHits = 0, dataStagesReused = 0, dataStagesCompiled = 0, dataVerified = 0;
+    std::uint64_t stageReplayAttempts = 0, stageReplayHits = 0, stageReplayVerified = 0, stageReplayInserts = 0, stageReplayAlternateHits = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(DrawReplayMiss::Count)> stageReplayMisses{};
+    std::array<DrawStageReplayCounters, static_cast<std::size_t>(ShaderRecompiler::ShaderStage::Mesh) + 1> replayByStage{};
     std::uint64_t stageDataHits = 0, stageDataWords = 0, stageDataVerified = 0, stageDataInserts = 0, stageDataPositions = 0;
     std::uint64_t recordWordsForwarded = 0, recordStagesRecompiled = 0, recordWordsRefused = 0, recordWordsVerified = 0;
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
@@ -130,6 +149,15 @@ struct DrawSplit {
 };
 
 struct StageCapture {
+    DrawReplayMiss replayMiss = DrawReplayMiss::None;
+    DrawReplayMiss replayRecordMiss = DrawReplayMiss::None;
+    bool replayGuarded = false;
+    bool replayImagesPatched = false;
+    std::uint8_t replayAttempts = 0;
+    bool replayAttempted = false;
+    bool replayed = false;
+    bool replayInserted = false;
+    bool replayAlternate = false;
     std::shared_ptr<const ShaderRecompiler::RecompileResult> compiled;
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
     std::shared_ptr<const std::vector<ShaderRecompiler::RegisteredImageView>> registeredViews;

@@ -10,6 +10,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -17,7 +18,16 @@
 #include <unordered_map>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
+
+namespace AgcDriver::Graphics {
+struct CompiledShader;
+}
+
+namespace AgcDriver::Pm4 {
+struct DrawParameters;
+}
 
 namespace AgcDriver::DriverDetail {
 
@@ -25,6 +35,11 @@ class DrawPipeline {
 public:
     using Commit = std::function<void()>;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
+    struct DrawCommit {
+        std::shared_ptr<void> payload;
+        void (*invoke)(void*);
+        void operator()() const { invoke(payload.get()); }
+    };
     struct Watch {
         std::uint64_t retired = 0;
         std::size_t items = 0;
@@ -60,6 +75,7 @@ public:
 
     void Enqueue(Commit commit, std::vector<Range> writes, std::uint64_t labelAddress = 0, std::vector<std::byte> labelBytes = {}, std::vector<Range> reads = {}, bool draw = false);
     void Enqueue(CommitKind kind, Commit commit, std::vector<Range> writes, std::uint64_t labelAddress = 0, std::vector<std::byte> labelBytes = {}, std::vector<Range> reads = {}, bool draw = false);
+    void EnqueueDraw(CommitKind kind, DrawCommit commit, std::vector<Range> writes, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> stages, bool direct);
     void EnqueueStore(Commit commit, std::uint64_t address, std::vector<std::byte> bytes);
     static void NoteDrawKey(std::uint64_t key, std::uint64_t shape);
     void Drain(DrainReason reason, std::uint32_t opcode = 0x100, const char* site = nullptr);
@@ -95,7 +111,7 @@ public:
     static std::uint64_t CommitClockReads();
 private:
     struct Item {
-        Commit commit;
+        std::variant<Commit, DrawCommit> commit;
         std::vector<Range> writes;
         std::uint64_t labelAddress = 0;
         std::vector<std::byte> labelBytes;
@@ -103,6 +119,8 @@ private:
         bool draw = false;
         bool store = false;
         CommitKind kind = CommitKind::Other;
+        const Pm4::DrawParameters* queuedDraw = nullptr;
+        std::span<const Graphics::CompiledShader> queuedStages;
     };
     DrawPipeline() = default;
     void enqueue(Item item);
@@ -144,6 +162,9 @@ private:
     std::uint64_t commitNs = 0;
     std::uint64_t commitErrors = 0;
     std::uint64_t enqueued = 0;
+    std::uint64_t reportedHeldReadQueries = 0;
+    std::uint64_t deferredReadItems = 0;
+    std::uint64_t fullWaits = 0;
     std::uint64_t fullWaitNs = 0;
     std::array<std::uint64_t, static_cast<std::size_t>(DrainReason::Count)> drains{};
     std::array<std::uint64_t, static_cast<std::size_t>(DrainReason::Count)> drainWaitNs{};

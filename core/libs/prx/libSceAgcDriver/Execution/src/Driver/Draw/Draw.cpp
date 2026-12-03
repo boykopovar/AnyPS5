@@ -169,7 +169,6 @@ struct DrawTail {
     std::uint64_t captures = 0;
     std::chrono::steady_clock::time_point phaseLap{};
     std::chrono::steady_clock::time_point handedAt{};
-    DrawPhaseTiming phaseTiming{false, phaseMs, phaseLap};
     Pm4::DrawParameters drawParameters{};
     Pm4::DrawParameters resolvedParameters{};
     std::vector<DrawUserPatch> userPatches;
@@ -194,7 +193,6 @@ struct DrawTail {
     std::vector<std::vector<Graphics::DecodeRead>> decodeReads;
     std::unique_ptr<ShaderMemory> shaderMemory;
     std::vector<ShaderRecompiler::RecompileResult> results;
-    std::vector<std::shared_ptr<const ShaderRecompiler::RecompileResult>> compiledStages;
     std::vector<Graphics::CompiledShader> stages;
     std::uint32_t pushCursorBytes = 0;
     std::vector<const ShaderRecompiler::RecompileResult*> programResults;
@@ -231,13 +229,30 @@ struct DrawTail {
 
 namespace {
 
+template<typename TCommit>
+void EnqueueDraw(DrawPipeline::CommitKind kind, Pm4::DrawParameters draw, std::vector<Graphics::CompiledShader> stages, TCommit commit, std::vector<DrawPipeline::Range> writes, bool direct) {
+    struct Payload {
+        Pm4::DrawParameters draw;
+        std::vector<Graphics::CompiledShader> stages;
+        TCommit commit;
+    };
+    auto payload = std::make_shared<Payload>(Payload{std::move(draw), std::move(stages), std::move(commit)});
+    const auto& parameters = payload->draw;
+    const auto stageView = std::span<const Graphics::CompiledShader>(payload->stages);
+    const auto invoke = [](void* data) {
+        auto& draw = *static_cast<Payload*>(data);
+        draw.commit(draw.draw, draw.stages);
+    };
+    DrawPipeline::Queue0().EnqueueDraw(kind, {std::move(payload), invoke}, std::move(writes), parameters, stageView, direct);
+}
+
 void noteFinisherHandOff(bool handed) {
     static std::atomic<std::uint64_t> handedOff{0}, kept{0};
     static std::atomic<std::int64_t> reportedAt{0};
     (handed ? handedOff : kept).fetch_add(1, std::memory_order_relaxed);
     static const bool stats = std::getenv("APS5_PIPELINE_STATS") != nullptr || std::getenv("APS5_PROFILE_DRAW") != nullptr;
     if (!stats) return;
-    const auto tenSeconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 10;
+    const auto tenSeconds = std::chrono::duration_cast<std::chrono::seconds>(PerformanceTimer::ProfileNow().time_since_epoch()).count() / 10;
     if (reportedAt.exchange(tenSeconds, std::memory_order_relaxed) == tenSeconds) return;
     AgcDriver::ProfilePrint_nid_no_patch("[finisher] draws (10 s): %llu handed to the draw finisher, %llu finished on the worker%s\n", static_cast<unsigned long long>(handedOff.exchange(0)), static_cast<unsigned long long>(kept.exchange(0)), DrawFinisher::DrainText().c_str());
 }
@@ -398,16 +413,14 @@ std::unordered_map<std::uint64_t, bool>& CpuIndirectPrograms() {
 DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, std::string& rejected, DrawSplit& split) {
     PerformanceTimer timing("Driver.Draw");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
-    auto tailHolder = std::make_shared<DrawTail>();
-    auto& tail = *tailHolder;
+    DrawTail tail;
     tail.borderColorTable = Graphics::BorderColorTableBase(queue.context, Graphics::GraphicsBorderColorBase);
     auto& phaseMs = tail.phaseMs;
     auto& captures = tail.captures;
     auto& phaseLap = tail.phaseLap;
-    phaseLap = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    phaseLap = profile ? PerformanceTimer::ProfileNow() : std::chrono::steady_clock::time_point{};
     tail.profile = profile;
-    tail.phaseTiming.profile = profile;
-    auto& phaseTiming = tail.phaseTiming;
+    DrawPhaseTiming phaseTiming{profile, phaseMs, phaseLap};
     if (profile && packetStartedAt() != std::chrono::steady_clock::time_point{}) phaseMs[DrawRowPrologue] = std::chrono::duration<double, std::milli>(phaseLap - packetStartedAt()).count();
 
     const auto drawn = [&] {
@@ -491,7 +504,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     std::uint64_t drawIdentity = 0, drawAlias = 0;
     auto& userPatches = tail.userPatches;
     if (registerKey) {
-        const auto keyStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto keyStart = profile ? PerformanceTimer::ProfileNow() : std::chrono::steady_clock::time_point{};
         std::shared_ptr<const DrawRelocation> relocation;
         bool aliasFirst = false;
         if (drawRelocationEnabled()) {
@@ -523,7 +536,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         std::unique_lock cacheLock(drawCacheMutex);
         ++drawEntryCounters.lookups;
         ++drawEntryCounters.registerKeyLookups;
-        if (profile) drawEntryCounters.keyUs += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - keyStart).count();
+        if (profile) drawEntryCounters.keyUs += std::chrono::duration<double, std::micro>(PerformanceTimer::ProfileNow() - keyStart).count();
         const auto found = drawCache.find(drawKey);
         if (found != drawCache.end()) {
             entry = found->second;
@@ -635,12 +648,12 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         if (known != cpuIndirectPrograms.end() && known->second) {
             const auto& indirect = *drawParameters.indirect;
             recordQueuedLabelsBeforeRead(submission.queue);
-            const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const auto readStart = profile ? PerformanceTimer::ProfileNow() : std::chrono::steady_clock::time_point{};
             FinishLeaseWritesBeforeRead();
             const auto records = ReadIndirectRecords(*localDevice, indirect);
             const bool any = std::any_of(records.begin(), records.end(), recordDraws);
             if (!any) {
-                if (profile) Graphics::CountEmptyIndirectDraw(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count());
+                if (profile) Graphics::CountEmptyIndirectDraw(std::chrono::duration<double, std::milli>(PerformanceTimer::ProfileNow() - readStart).count());
                 timing.Mark("empty_indirect_skipped");
                 return drawn();
             }
@@ -722,8 +735,6 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     auto& shaderMemory = tail.shaderMemory;
     shaderMemory = std::make_unique<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
     auto& results = tail.results;
-    auto& compiledStages = tail.compiledStages;
-    compiledStages.reserve(programs.size());
     auto& stages = tail.stages;
     stages.reserve(programs.size());
     auto& pushCursorBytes = tail.pushCursorBytes;
@@ -765,7 +776,6 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         applyShaderDataPatches(*matched[i]);
         if (stageData[i].compiled != nullptr) stageData[i].compiled = patchDataWords(*matched[i], stageData[i].words);
     }
-    const auto relocatedDecode = decode;
     if (!userPatches.empty()) {
         std::lock_guard cacheLock(drawCacheMutex);
         if (drawHit || verifyHit) {
@@ -785,10 +795,10 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     if (!userPatches.empty() && !drawHit) {
         auto current = std::make_shared<DrawDecode>(*decode);
         for (const auto& patch : userPatches) current->programs[patch.program].userData[patch.index] = patch.value;
+        if (tail.programs == &decode->programs) tail.relocatedDecode = decode;
         decode = std::move(current);
     }
     tail.patchedStages = std::any_of(stageData.begin(), stageData.end(), [](const StageDataHit& hit) { return hit.compiled != nullptr; });
-    tail.relocatedDecode = relocatedDecode;
     std::uint64_t stageDataVerified = 0;
     const auto target = graphics.hasColorTarget ? graphics.color.address : 0;
     const VulkanDevice::DrawTraceContext trace{traceToken, submission.serial, submission.queue, packetOffset, target};
@@ -846,10 +856,13 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         DrawFinisher::Pending held;
         if (DrawFinisher::Overlap()) held = heldWrites(tail);
         const auto handedVerdict = drawn();
-        if (profile) tail.handedAt = std::chrono::steady_clock::now();
-        DrawFinisher::Get().Enqueue([this, tailHolder] {
+        if (profile) tail.handedAt = PerformanceTimer::ProfileNow();
+        const bool writable = tail.programs == &tail.writablePrograms;
+        auto tailHolder = std::make_shared<DrawTail>(std::move(tail));
+        if (writable) tailHolder->programs = &tailHolder->writablePrograms;
+        DrawFinisher::Get().Enqueue([this, tailHolder = std::move(tailHolder)] {
             auto& job = *tailHolder;
-            const auto pickedAt = job.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const auto pickedAt = job.profile ? PerformanceTimer::ProfileNow() : std::chrono::steady_clock::time_point{};
             PendingDrawPhases outer{};
             if (job.profile) {
                 job.phaseMs = {};
@@ -875,7 +888,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
                 throw std::runtime_error("draw at submission " + std::to_string(job.submissionSerial) + " offset " + std::to_string(job.packetOffset) + " (finished on the draw finisher): " + error.what());
             }
             if (!job.profile) return;
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = PerformanceTimer::ProfileNow();
             const auto& pending = pendingDrawPhases();
             const bool phases = finished && pending.phases;
             std::array<double, DrawDriverPhaseCount> ms{};
@@ -917,7 +930,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     auto& phaseMs = tail.phaseMs;
     auto& phaseLap = tail.phaseLap;
     auto& captures = tail.captures;
-    auto& phaseTiming = tail.phaseTiming;
+    DrawPhaseTiming phaseTiming{profile, phaseMs, phaseLap};
     auto& drawParameters = tail.drawParameters;
     const bool pipelined = tail.pipelined;
     static const bool pipelinedIndirect = std::getenv("APS5_NO_PIPELINED_INDIRECT") == nullptr;
@@ -946,7 +959,6 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     auto& decodeReads = tail.decodeReads;
     auto& shaderMemory = tail.shaderMemory;
     auto& results = tail.results;
-    auto& compiledStages = tail.compiledStages;
     auto& stages = tail.stages;
     auto& pushCursorBytes = tail.pushCursorBytes;
     auto& programResults = tail.programResults;
@@ -1072,6 +1084,14 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     std::vector<std::size_t> resultIndex(programs.size(), 0);
     const bool fixedSlots = localDevice->GraphicsPipelineLibraries();
     const bool hasFragment = std::ranges::any_of(programs, [](const DrawProgram& program) { return program.binary.stage == ShaderRecompiler::ShaderStage::Fragment; });
+    static const bool replayEnabled = [] {
+        const auto* value = std::getenv("APS5_DRAW_STAGE_REPLAY");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    static const bool dumpShaders = std::getenv("APS5_DUMP_GRAPHICS_SHADERS") != nullptr;
+    const bool stageReplay = replayEnabled && drawEntries() && drawDataHits() && !ShaderRecompiler::DebugProbeActive() &&
+        !drawParameters.indirect && !graphics.rectList && graphics.stages.path == Graphics::ShaderPath::Vertex &&
+        !AsyncDrawCompile() && !DrawTableSnapshotEnabled() && !dumpShaders && dumpTarget == 0u && dumpSlot1 == 0u;
     for (std::size_t i = 0; i < programs.size(); ++i) {
         if (roles[i] == Role::GeometryBack) continue;
         const auto& program = programs[i];
@@ -1101,13 +1121,16 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                         break;
                     }
                 }
-                compiledStages.push_back(materializeDrawStage(i, pushCursorBytes, queue, submission, packetOffset, trace.token, programs, graphics, pixel, vertexInfos, memory, linked, drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics));
+                const bool replayable = stageReplay && !StageLinksUserDataCallees(*program.snapshot, program.codeOffset) && !program.snapshot->userDataTailRegister;
+                if (replayEnabled && !replayable) {
+                    stageCaptures[i].replayMiss = stageReplay ? DrawReplayMiss::StageIneligible : DrawReplayMiss::DrawIneligible;
+                }
+                programResults[i] = materializeDrawStage(i, pushCursorBytes, queue, submission, packetOffset, trace.token, programs, graphics, pixel, vertexInfos, memory, linked, drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, false, replayable);
                 if (!rejected.empty()) return DrawVerdict::Rejected;
-                programResults[i] = compiledStages.back().get();
                 if (candidate != dataCandidates[i].end()) verifyDataStage(i, *candidate->first);
                 if (stageData[i].compiled != nullptr && verifyDrawDataHits()) verifyStageData(i);
             }
-            if (dataEntry != nullptr && reused[i]) ++dataStagesReused;
+            if (dataEntry != nullptr && (reused[i] || stageCaptures[i].replayed)) ++dataStagesReused;
             else if (dataEntry != nullptr) ++dataStagesCompiled;
         }
         const auto& result = *programResults[i];
@@ -1159,6 +1182,29 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     };
     const bool shapeNeedsEntry = shapeRefresh && registerKey && shapeKey != 0 && drawDataHits() && !drawParameters.indirect && dataEntry != nullptr && dataStagesCompiled != 0 && refreshSeenTwice();
     cacheDrawStages(stageEntries, drawHit, drawParameters, indirectCpu, programs, stageCaptures, vertexInfos, decodeReads, verifyHit, matched, stageData, fresh, drawKey, registerKey, decode, phaseTiming, reused, entry, shapeKey, shapeNeedsEntry);
+    if (replayEnabled && (profile || traceDrawCache())) {
+        std::lock_guard lock(drawCacheMutex);
+        for (std::size_t i = 0; i < stageCaptures.size(); ++i) {
+            const auto& capture = stageCaptures[i];
+            auto& counts = drawEntryCounters.replayByStage.at(static_cast<std::size_t>(programs[i].binary.stage));
+            counts.full += capture.capture != nullptr && !capture.replayed;
+            counts.hits += capture.replayed;
+            counts.guardedHits += capture.replayGuarded;
+            counts.imagesPatched += capture.replayImagesPatched;
+            counts.attempts += capture.replayAttempts;
+            counts.verified += capture.replayed && verifyDrawDataHits();
+            if (capture.replayMiss != DrawReplayMiss::None) ++counts.misses[static_cast<std::size_t>(capture.replayMiss)];
+            if (capture.replayRecordMiss != DrawReplayMiss::None) ++counts.recordRefusals[static_cast<std::size_t>(capture.replayRecordMiss)];
+            drawEntryCounters.stageReplayAttempts += capture.replayAttempted;
+            drawEntryCounters.stageReplayHits += capture.replayed;
+            drawEntryCounters.stageReplayVerified += capture.replayed && verifyDrawDataHits();
+            drawEntryCounters.stageReplayInserts += capture.replayInserted;
+            drawEntryCounters.stageReplayAlternateHits += capture.replayAlternate;
+            if (capture.replayMiss != DrawReplayMiss::None) {
+                ++drawEntryCounters.stageReplayMisses[static_cast<std::size_t>(capture.replayMiss)];
+            }
+        }
+    }
     timing.Mark("shader_compile_and_link");
 
     for (const auto& reads : decodeReads) {
@@ -1217,9 +1263,8 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         forcedBarycentrics = true;
         const auto pushBytes = programResults[1]->pushConstants.size();
         pixel = Graphics::DefaultUnexportedInputs(decode->pixel, programResults[0]->parameterExports);
-        compiledStages.push_back(materializeDrawStage(1, pushOffsets[1], queue, submission, packetOffset, traceToken, programs, graphics, pixel, vertexInfos, memory, linked, drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, true));
+        programResults[1] = materializeDrawStage(1, pushOffsets[1], queue, submission, packetOffset, traceToken, programs, graphics, pixel, vertexInfos, memory, linked, drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, true);
         if (!rejected.empty()) return DrawVerdict::Rejected;
-        programResults[1] = compiledStages.back().get();
         stages[1].program = programResults[1];
         stages[1].registeredImageViews = stageCaptures[1].registeredViews.get();
         require(programResults[1]->barycentricEmulation.active && programResults[1]->pushConstants.size() == pushBytes, "emulating barycentrics for a last provoking vertex changed the pixel shader's push constants or left it without emulated barycentrics");
@@ -1231,9 +1276,8 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         if (programResults[0]->meshBarycentrics != meshBarycentrics) {
             const auto pushBytes = programResults[0]->pushConstants.size();
             const auto exports = programResults[0]->parameterExports;
-            compiledStages.push_back(materializeDrawStage(0, pushOffsets[0], queue, submission, packetOffset, traceToken, programs, graphics, pixel, vertexInfos, memory, linked, drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics));
+            programResults[0] = materializeDrawStage(0, pushOffsets[0], queue, submission, packetOffset, traceToken, programs, graphics, pixel, vertexInfos, memory, linked, drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics);
             if (!rejected.empty()) return DrawVerdict::Rejected;
-            programResults[0] = compiledStages.back().get();
             stages[0].program = programResults[0];
             stages[0].registeredImageViews = stageCaptures[0].registeredViews.get();
             require(programResults[0]->pushConstants.size() == pushBytes && programResults[0]->parameterExports == exports, "pairing the mesh program with its pixel shader changed the push constants or the parameter exports the pixel shader was built for");
@@ -1296,10 +1340,10 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             programResults[i] = &results[resultIndex[i]];
         }
         recordQueuedLabelsBeforeRead(submission.queue);
-        const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto readStart = profile ? PerformanceTimer::ProfileNow() : std::chrono::steady_clock::time_point{};
         FinishLeaseWritesBeforeRead();
         auto records = ReadIndirectRecords(*localDevice, indirect);
-        if (profile) Graphics::CountIndirectDraw(*indirectCpu, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count());
+        if (profile) Graphics::CountIndirectDraw(*indirectCpu, std::chrono::duration<double, std::milli>(PerformanceTimer::ProfileNow() - readStart).count());
         const auto baseVertexWords = UserDataWords(programs, roles, indirect.baseVertexLocation);
         const auto startInstanceWords = UserDataWords(programs, roles, indirect.startInstanceLocation);
         const auto drawIndexWords = indirect.drawIndexEnabled ? UserDataWords(programs, roles, indirect.drawIndexLocation) : std::vector<std::pair<std::size_t, std::size_t>>{};
@@ -1484,17 +1528,15 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 }
                 phaseTiming.Phase(DrawRowVectors);
                 auto writes = drawWriteRanges(graphics, stages);
-                auto reads = QueuedDrawReadRanges(direct, stages);
                 const auto commitQueue = submission.queue;
                 const auto commitPacket = tail.packetOpcode;
                 const auto epoch = DrawPipeline::EpochToken().load(std::memory_order_relaxed);
-                auto commit = [this, localDevice = std::move(localDevice), decode = std::move(decode), direct, stages = std::move(stages), snapshots = std::move(snapshots), commitQueue, commitPacket, epoch, borderColorTable, writablePrograms = std::move(writablePrograms), results = std::move(results), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)] {
+                auto commit = [this, localDevice = std::move(localDevice), decode = std::move(decode), snapshots = std::move(snapshots), commitQueue, commitPacket, epoch, borderColorTable, writablePrograms = std::move(writablePrograms), results = std::move(results), stageCaptures = std::move(stageCaptures), matched = std::move(matched), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), stageData = std::move(stageData)](const Pm4::DrawParameters& direct, std::span<const Graphics::CompiledShader> stages) {
                     DrawPipeline::FollowEpoch(epoch);
                     GuestMemory::SetCurrentPacket(commitPacket, commitQueue);
                     commitDraw(localDevice, commitQueue, decode->state, direct, stages, snapshots, nullptr, {}, 0, nullptr, {}, 0, nullptr, borderColorTable);
                 };
-                auto held = std::make_shared<decltype(commit)>(std::move(commit));
-                DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::IndirectDraw, [held] { (*held)(); }, std::move(writes), 0, {}, std::move(reads));
+                EnqueueDraw(DrawPipeline::CommitKind::IndirectDraw, direct, std::move(stages), std::move(commit), std::move(writes), false);
                 phaseTiming.Phase(DrawRowLockWait);
                 countRecordWords();
                 timing.Mark("draw_enqueued");
@@ -1527,7 +1569,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         for (std::size_t i = 0; i < programs.size(); ++i) recipeStages.push_back(drawHit ? (matched[i] != nullptr && matched[i]->donor != nullptr ? matched[i]->donor : matched[i]) : fresh[i]);
         if (std::all_of(recipeStages.begin(), recipeStages.end(), [](const std::shared_ptr<DispatchVariant>& variant) { return variant == nullptr; })) recipeStages.clear();
     }
-    const auto recipeDonor = drawHit && entry != nullptr ? entry->donor : nullptr;
+    auto recipeDonor = drawHit && entry != nullptr ? entry->donor : nullptr;
     std::shared_ptr<const DrawRecipe> recipe;
     if (drawHit && !recipeStages.empty()) {
         recipe = findDrawRecipe(drawKey, recipeStages, recipeDonor);
@@ -1561,15 +1603,13 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         const auto commitQueue = submission.queue;
         const auto commitPacket = tail.packetOpcode;
         const auto epoch = DrawFinisher::OnFinisherThread() ? tail.epoch : DrawPipeline::EpochToken().load(std::memory_order_relaxed);
-        auto reads = QueuedDrawReadRanges(drawParameters, stages);
         auto contentKey = recipe == nullptr && DrawFinisher::OnFinisherThread() ? localDevice->DrawContentKey(decode->state, drawParameters, stages) : std::vector<std::uint32_t>{};
-        auto commit = [this, contentKey = std::move(contentKey), localDevice = std::move(localDevice), decode = std::move(decode), drawParameters, stages = std::move(stages), snapshots = std::move(snapshots), recipe = std::move(recipe), recipeStages = std::move(recipeStages), drawKey, recipeDonor, shape = tail.shapeKey, commitQueue, commitPacket, epoch, borderColorTable, trace = trace, writablePrograms = std::move(writablePrograms), results = std::move(results), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)]() mutable {
+        auto commit = [this, contentKey = std::move(contentKey), localDevice = std::move(localDevice), decode = std::move(decode), snapshots = std::move(snapshots), recipe = std::move(recipe), recipeStages = std::move(recipeStages), drawKey, recipeDonor = std::move(recipeDonor), shape = tail.shapeKey, commitQueue, commitPacket, epoch, borderColorTable, trace = trace, writablePrograms = std::move(writablePrograms), results = std::move(results), stageCaptures = std::move(stageCaptures), matched = std::move(matched), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), stageData = std::move(stageData)](const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages) {
             DrawPipeline::FollowEpoch(epoch);
             GuestMemory::SetCurrentPacket(commitPacket, commitQueue);
             commitDraw(localDevice, commitQueue, decode->state, drawParameters, stages, snapshots, recipe, recipeStages, drawKey, recipeDonor, trace, shape, contentKey.empty() ? nullptr : &contentKey, borderColorTable);
         };
-        auto held = std::make_shared<decltype(commit)>(std::move(commit));
-        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Draw, [held] { (*held)(); }, std::move(writes), 0, {}, std::move(reads), true);
+        EnqueueDraw(DrawPipeline::CommitKind::Draw, drawParameters, std::move(stages), std::move(commit), std::move(writes), true);
         phaseTiming.Phase(DrawRowLockWait);
         timing.Mark("draw_enqueued");
         return drawn();
@@ -1633,6 +1673,7 @@ void Driver::restartFinishedDraw(DrawTail& tail) {
         } else {
             auto patched = std::make_shared<DrawDecode>(*tail.decode);
             for (const auto& patch : tail.userPatches) patched->programs[patch.program].userData[patch.index] = patch.value;
+            if (tail.programs == &tail.decode->programs) tail.relocatedDecode = tail.decode;
             tail.decode = std::move(patched);
         }
     }
@@ -1644,7 +1685,6 @@ void Driver::restartFinishedDraw(DrawTail& tail) {
     tail.memory.clear();
     AppendProgramMemory(tail.memory, programs);
     tail.results.clear();
-    tail.compiledStages.clear();
     tail.stages.clear();
     tail.pushCursorBytes = 0;
     tail.programResults.assign(count, nullptr);

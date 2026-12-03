@@ -8,14 +8,36 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <cstdlib>
 #include <future>
 #include <cstring>
 #include <iostream>
 #include <latch>
 #include <map>
+#include <new>
 #include <optional>
 #include <semaphore>
 #include <thread>
+
+namespace {
+
+thread_local std::size_t allocations = 0;
+
+}
+
+void* operator new(std::size_t size) {
+    ++allocations;
+    if (void* memory = std::malloc(size != 0 ? size : 1)) return memory;
+    throw std::bad_alloc();
+}
+
+void operator delete(void* memory) noexcept {
+    std::free(memory);
+}
+
+void operator delete(void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
 
 namespace {
 
@@ -112,6 +134,40 @@ void Transactions() {
     reader.request_stop();
     reader.join();
     Require(!partial && front.prepared->entries.size() == 200 && pixel->prepared->entries.size() == 200, "concurrent group publication was partial or lost an update");
+}
+
+void RootTransactionFootprint() {
+    ShaderSnapshot shader{};
+    const auto before = allocations;
+    for (unsigned i = 0; i < 4; ++i) {
+        ShaderPreparationTransaction transaction;
+        Require(ShaderPreparationTransaction::CanReuseCommitted(), "an empty transaction was not reusable");
+        transaction.Commit();
+    }
+    Require(allocations == before, "an empty root transaction allocated");
+    {
+        ShaderPreparationTransaction transaction;
+        transaction.Edit(shader).rectangleRequested = true;
+        Require(transaction.Tracks(shader) && !ShaderPreparationTransaction::CanReuseCommitted(), "a transaction with changes was reusable");
+    }
+    Require(ShaderPreparationTransaction::CanReuseCommitted(), "an aborted root left its state behind");
+    {
+        ShaderPreparationTransaction transaction;
+        Require(!transaction.Tracks(shader) && ShaderPreparationTransaction::CanReuseCommitted(), "a new root inherited the previous root's changes");
+        transaction.Commit();
+    }
+    Require(!shader.prepared->rectangleRequested, "an aborted root published its changes");
+    std::optional<ShaderPreparationTransaction> open(std::in_place);
+    static_cast<void>(open->Read(shader));
+    open.reset();
+    auto other = std::async(std::launch::async, [&] {
+        ShaderPreparationTransaction transaction;
+        transaction.Edit(shader).rectangleRequested = true;
+        transaction.Commit();
+    });
+    Require(other.wait_for(std::chrono::seconds(10)) == std::future_status::ready, "a released root kept the writer lock");
+    other.get();
+    Require(shader.prepared->rectangleRequested, "a transaction after a released root did not publish");
 }
 
 void HeaderSelection() {
@@ -470,6 +526,7 @@ void PreparationPriority(bool beforeSubmit) {
 int main() {
     try {
         Transactions();
+        RootTransactionFootprint();
         HeaderSelection();
         FailedRegistrationPublication();
         RegistryVersions();

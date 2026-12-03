@@ -230,10 +230,12 @@ public:
     TraceThread(const TraceThread&) = delete;
     TraceThread& operator=(const TraceThread&) = delete;
 
-    void Add(const char* scope, const char* stage, Clock::time_point begin, Clock::time_point end) {
+    bool BufferingSlices() const { return buffering.load(std::memory_order_relaxed); }
+
+    void Add(const char* scope, const char* stage, Clock::time_point begin, Clock::time_point end, bool allowSlice = true) {
         const auto length = end - begin;
         account(scope, stage, length);
-        if (!buffering.load(std::memory_order_relaxed)) return;
+        if (!allowSlice || !BufferingSlices()) return;
         const auto present = presents.load(std::memory_order_relaxed);
         if (!sampled || present != sampledPresent) {
             if (sampled) append({nullptr, nullptr, sampleBegin, folded});

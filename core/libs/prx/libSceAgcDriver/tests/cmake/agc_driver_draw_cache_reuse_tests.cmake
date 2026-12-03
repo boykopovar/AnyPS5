@@ -40,6 +40,38 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_draw_data_hit_user_words_refresh PROPERTIES ENVIRONMENT "APS5_DRAW_PIPELINE=1" SKIP_RETURN_CODE 77)
     add_test(NAME agc_driver_draw_data_hit_user_words_table_keep COMMAND agc_driver_draw_data_hit_user_words_tests)
     set_tests_properties(agc_driver_draw_data_hit_user_words_table_keep PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_DRAW_PIPELINE=1;APS5_PIPELINED_DRAWS=32;APS5_PIPELINE_DISPATCH=1;APS5_DRAW_TABLE_SNAPSHOT=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    set_property(TEST
+        agc_driver_draw_cache_reuse
+        agc_driver_draw_cache_reuse_draw_pipeline
+        agc_driver_draw_cache_reuse_plan_verify
+        agc_driver_draw_cache_reuse_off
+        agc_driver_draw_cache_reuse_verify
+        agc_driver_draw_cache_reuse_entry_verify
+        agc_driver_draw_cache_reuse_inline
+        agc_driver_draw_cache_reuse_indirect
+        agc_driver_draw_cache_reuse_push_word
+        agc_driver_draw_cache_reuse_push_word_verify
+        agc_driver_draw_cache_reuse_pass_attachments_verify
+        agc_driver_draw_data_hit_user_words
+        agc_driver_draw_data_hit_user_words_draw_pipeline
+        agc_driver_draw_data_hit_user_words_plan_verify
+        agc_driver_draw_data_hit_user_words_verify
+        agc_driver_draw_data_hit_user_words_refresh
+        agc_driver_draw_data_hit_user_words_table_keep
+        APPEND PROPERTY ENVIRONMENT "APS5_DRAW_STAGE_REPLAY=0")
+    foreach(mode IN ITEMS live verify)
+        set(name agc_driver_draw_stage_replay_${mode})
+        add_test(NAME ${name} COMMAND agc_driver_draw_data_hit_user_words_tests --stage-replay)
+        set_tests_properties(${name} PROPERTIES
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_GPL=1;APS5_TRACE_DRAW_CACHE=1"
+            SKIP_RETURN_CODE 77 TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FATAL:")
+        if(mode STREQUAL "verify")
+            set_property(TEST ${name} APPEND PROPERTY ENVIRONMENT "APS5_DRAW_STAGE_REPLAY=1;APS5_VERIFY_DRAW_DATA_HITS=1")
+        endif()
+        if(WIN32)
+            set_tests_properties(${name} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
     if(WIN32)
         set_tests_properties(agc_driver_draw_cache_reuse_off agc_driver_draw_cache_reuse_verify agc_driver_draw_cache_reuse_inline agc_driver_draw_cache_reuse_indirect agc_driver_draw_cache_reuse_push_word agc_driver_draw_cache_reuse_push_word_verify agc_driver_draw_cache_reuse_pass_attachments_verify agc_driver_draw_data_hit_user_words_verify agc_driver_draw_data_hit_user_words_refresh agc_driver_draw_data_hit_user_words_table_keep PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")

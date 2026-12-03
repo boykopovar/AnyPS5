@@ -159,6 +159,9 @@ private:
 using SingleWaiterCondition = Condition;
 #else
 bool DeferDelivery(int signum);
+#ifdef __linux__
+void InterruptSingleWaiter();
+#endif
 
 class SingleWaiterCondition {
 public:
@@ -168,6 +171,10 @@ public:
     SingleWaiterCondition& operator=(const SingleWaiterCondition&) = delete;
 
     void NotifyOne();
+
+#ifdef __linux__
+    void WaitInterruptibly(std::unique_lock<std::mutex>& lock, const std::uint64_t* deadlineNanos, std::atomic<bool>& interrupted);
+#endif
 
     template <class TLock, class TPredicate>
     void Wait(TLock& lock, TPredicate predicate) {

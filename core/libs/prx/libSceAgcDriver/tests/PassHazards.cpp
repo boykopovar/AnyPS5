@@ -55,6 +55,12 @@ void testRangeSet() {
     Expect(set.Size() == 1 && !set.Overlaps(0x9000, 0x9001), "an empty range is ignored");
     set.Clear();
     Expect(set.Empty(), "cleared");
+    set.Insert(0x1000, 0x2000);
+    set.Insert(0x2000, 0x3000);
+    Expect(set.Size() == 1, "a range starting where the last one ends merges with it");
+    set.Insert(0x3001, 0x4000);
+    Expect(set.Size() == 2 && !set.Overlaps(0x3000, 0x3001) && set.Overlaps(0x2fff, 0x3000) && set.Overlaps(0x3fff, 0x4000), "a range one past the last one stays apart");
+    Expect(!set.Overlaps(0x4000, 0x5000) && !set.Overlaps(0x0, 0x1000) && set.Overlaps(0x0, 0x1001) && !set.Overlaps(0x5000, 0x6000), "queries past either end of the set find nothing");
 }
 
 void testRanges() {

@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Packets/PacketTiming.hpp"
@@ -13,7 +14,7 @@ DrainEpochs& DrainEpochCounts() {
 
 PacketTimer::~PacketTimer() {
     if (!enabled) return;
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = PerformanceTimer::ProfileNow();
     auto& entry = profile.byOpcode[key];
     ++entry.first;
     entry.second += std::chrono::duration<double, std::milli>(now - start).count();

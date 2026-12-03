@@ -17,6 +17,9 @@
 namespace ShaderRecompiler {
 struct SourceHandle;
 class PreparedShaderInvocation;
+struct DrawStageReplay;
+struct ResourceSnapshot;
+struct SrtRuntime;
 struct SrtWriteStamp;
 struct SrtGuestWords;
 }
@@ -72,12 +75,15 @@ public:
     // (the driver's memoized ShaderRecompiler::ResolveSource result) the capture skips the source
     // resolution.
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> Capture(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle = nullptr);
-    std::shared_ptr<const ShaderRecompiler::ResourceCapture> Capture(const ShaderRecompiler::PreparedShaderInvocation& invocation);
+    std::shared_ptr<const ShaderRecompiler::ResourceCapture> Capture(const ShaderRecompiler::PreparedShaderInvocation& invocation, bool recordReplay = false);
+    std::shared_ptr<const ShaderRecompiler::RecompileResult> Replay(const ShaderRecompiler::PreparedShaderInvocation& invocation, const ShaderRecompiler::DrawStageReplay& replay, ShaderRecompiler::DrawReplayMiss& miss, ShaderRecompiler::ResourceSnapshot* snapshot = nullptr, bool* imagesPatched = nullptr);
     [[nodiscard]] std::vector<ShaderRecompiler::MemoryRegion> Regions() const;
+    void Regions(std::vector<ShaderRecompiler::MemoryRegion>& result) const;
     // The page regions read since the previous call (or construction), a word read again
     // included, the initial regions excluded: one stage's own reads on the draw path's shared
     // ShaderMemory (Regions() stays the union). The spans point into the pages, as Regions()'s do.
     [[nodiscard]] std::vector<ShaderRecompiler::MemoryRegion> TakeRecentRegions();
+    void ClearRecentReads();
     // The driver's source handle memo outcomes, for the [capture] line (APS5_PROFILE_DRAW).
     static void CountHandleMemo(bool hit);
     struct SupplyCounts {
@@ -94,8 +100,9 @@ public:
     static std::uint64_t descriptorScope(void* context, std::size_t bytes);
 
 private:
-    std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation);
-    std::shared_ptr<const ShaderRecompiler::ResourceCapture> captureWaitingOnFailure(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation);
+    ShaderRecompiler::SrtRuntime captureRuntime(const ShaderRecompiler::RecompileRequest& request);
+    std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation, bool recordReplay = false);
+    std::shared_ptr<const ShaderRecompiler::ResourceCapture> captureWaitingOnFailure(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation, bool recordReplay = false);
     static constexpr std::size_t PageBytes = 4096;
     static constexpr std::size_t PageWords = PageBytes / sizeof(std::uint32_t);
 
@@ -145,6 +152,7 @@ private:
     };
 
     static bool read(void* context, std::uint64_t address, std::uint32_t* value);
+    static bool readReplay(void* context, std::uint64_t address, std::uint32_t* values, std::size_t count, std::size_t descriptorBytes);
     static bool readWords(void* context, std::uint64_t address, std::uint32_t* values, std::uint64_t count);
     static bool accessible(void* context, std::uint64_t address, std::uint64_t bytes);
     static bool pending(void* context, std::uint64_t address, std::uint64_t bytes);
@@ -157,13 +165,14 @@ private:
     bool invalidateChangedRawPages();
     Page& page(std::uint64_t base);
     void preparePage(Page& page, std::uint64_t base);
+    static void readLazyBlocks(Page& page, std::uint64_t base, std::size_t index, std::size_t count);
     [[nodiscard]] std::size_t pageAtOrAfter(std::uint64_t base) const;
     Page& addPage(std::size_t position, std::uint64_t base);
     [[nodiscard]] bool overlapsInitial(std::uint64_t begin, std::uint64_t end) const;
     bool place(std::uint64_t address, const std::uint32_t* values, std::uint64_t count, bool overwrite, bool recent);
     void spill(std::size_t index);
     void spillTouching(std::uint64_t begin, std::uint64_t end);
-    [[nodiscard]] std::vector<ShaderRecompiler::MemoryRegion> collect(bool recentOnly) const;
+    void collect(bool recentOnly, std::vector<ShaderRecompiler::MemoryRegion>& result) const;
 
     // Regions given at construction (the registered shader's code and header), referenced as given:
     // the caller keeps them alive for as long as the capture is used.

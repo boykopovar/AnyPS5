@@ -1,5 +1,6 @@
 #include <algorithm>
 #include "prx/libc/include/CpuTopology.hpp"
+#include "prx/libc/include/CpuPartition.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -194,6 +195,70 @@ static void SysfsTests() {
     Require(socketSets[0].core != socketSets[8].core, "equal core ids in two packages are different cores");
     std::filesystem::remove_all(sockets);
 }
+
+static CpuPartition::CpuMask Cpus(const char* list) {
+    const auto mask = CpuPartition::ParseCpuList(list);
+    Require(mask.has_value(), list);
+    return *mask;
+}
+
+static void PartitionTests() {
+    using namespace CpuPartition;
+    Require(FormatCpuList(Cpus("0,2-5,5,64,127-128")) == "0,2-5,64,127-128", "CPU list normalizes runs above 64");
+    for (const char* invalid : {"", " 1", "-1", "1,", "1--2", "2-1", "1;2", "1024", "4294967296"}) {
+        Require(!ParseCpuList(invalid), "malformed partition lists are rejected");
+    }
+
+    const auto root = FakeSysfs(1, 2, 6, true);
+    for (unsigned cpu = 0; cpu < 24; ++cpu) {
+        const auto base = root / ("cpu" + std::to_string(cpu));
+        const auto core = cpu % 12;
+        std::ofstream(base / "topology/thread_siblings_list") << core << ',' << core + 12 << '\n';
+        std::ofstream(base / "cache/index3/shared_cpu_list") << (core < 6 ? "0-5,12-17" : "6-11,18-23") << '\n';
+    }
+    const auto dual = ReadTopology(root, Cpus("0-23"));
+    std::filesystem::remove_all(root);
+    Require(dual.cores.size() == 12 && dual.l3.size() == 2, "sysfs reports twelve cores across two L3 domains");
+    const auto ccd = Select(dual, Mode::Auto);
+    Require(ccd && ccd->mode == Mode::Ccd && ccd->driver == Cpus("0-5,12-17") &&
+            ccd->guest == Cpus("6-11,18-23") && ccd->worker == ccd->driver && ccd->committer == ccd->driver,
+            "auto floats graphics threads on the first eligible L3 domain");
+    const auto pin = Select(dual, Mode::Pin);
+    Require(pin && pin->driver == Cpus("0-1,12-13") && pin->guest == Cpus("2-11,14-23") &&
+            pin->worker == Cpus("0") && pin->committer == Cpus("1") && pin->otherDriver == Cpus("0-1"),
+            "pin reserves both SMT siblings and pins the worker and committer to distinct cores");
+
+    auto limited = dual;
+    limited.allowed = Cpus("0-1,6-11,18-23");
+    const auto second = Select(limited, Mode::Auto);
+    Require(second && second->driver == Cpus("6-11,18-23"), "L3 selection skips domains without two complete cores in launch affinity");
+    limited.allowed = Cpus("0-5,12-17");
+    limited.l3 = {limited.allowed};
+    const auto single = Select(limited, Mode::Auto);
+    Require(single && single->mode == Mode::Cores && single->driver == Cpus("0-1,12-13") &&
+            single->guest == Cpus("2-5,14-17"), "single L3 reserves two whole cores");
+    Require(!Select(limited, Mode::Ccd), "forced CCD requires two cache domains without overrides");
+    limited.allowed = Cpus("0-1,12-13");
+    Require(!Select(limited, Mode::Auto), "guests must retain CPUs");
+    Require(Select(limited, Mode::Off)->driver.none(), "off never reserves CPUs");
+
+    const auto manualDriver = Select(dual, Mode::Auto, Cpus("3,15"));
+    Require(manualDriver && manualDriver->guest == (dual.allowed & ~Cpus("3,15")), "driver-only override takes the complement");
+    const auto manualGuest = Select(dual, Mode::Auto, {}, Cpus("3,15"));
+    Require(manualGuest && manualGuest->driver == (dual.allowed & ~Cpus("3,15")), "guest-only override takes the complement");
+    const auto manual = Select(dual, Mode::Ccd, Cpus("0-1"), Cpus("6-7"));
+    Require(manual && manual->driver == Cpus("0-1") && manual->guest == Cpus("6-7"), "two overrides can omit CPUs");
+    Require(!Select(dual, Mode::Auto, Cpus("0,64")), "override must be inside launch affinity");
+    Require(!Select(dual, Mode::Auto, Cpus("0"), Cpus("0-2")), "overlapping overrides are rejected");
+
+    const auto guest = Cpus("3,17,64,81,82");
+    Require(MapGuestMask(guest, 0xf, 4) == guest, "a full virtual mask maps to every guest CPU");
+    Require(MapGuestMask(guest, 0x8, 4) == Cpus("81-82"), "one virtual CPU can own several host CPUs");
+    Require(MapGuestMask(guest, 0x5, 4) == Cpus("3,64"), "non-contiguous virtual requests stay in the guest set");
+    Require(MapGuestMask(Cpus("17,81"), 1u << 12, 13) == Cpus("81"), "virtual CPUs can share a host CPU on small guest sets");
+    Require(MapGuestMask(guest, 0, 13).none(), "an empty virtual request never expands");
+    Require(MapGuestMask(guest, 1ull << 63, 64) == Cpus("82"), "the highest supported virtual bit maps without overflow");
+}
 #endif
 
 int main() {
@@ -233,6 +298,7 @@ int main() {
     ReservedCoreTests();
 #ifdef __linux__
     SysfsTests();
+    PartitionTests();
 #endif
 
     const auto& layout = CpuTopology::Get();

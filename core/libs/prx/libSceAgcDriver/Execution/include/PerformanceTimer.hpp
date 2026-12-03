@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iomanip>
 #include <map>
@@ -18,6 +19,10 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#if defined(__linux__) && defined(__x86_64__)
+#include "prx/libc/include/GuestCpu.hpp"
+#include <fstream>
+#endif
 
 namespace AgcDriver {
 
@@ -268,7 +273,8 @@ public:
         if (frame != nullptr) {
             total = frame->Get(scope, "total");
         }
-        if (frame != nullptr || trace != nullptr) start = Clock::now();
+        if (frame == nullptr && trace != nullptr && !trace->BufferingSlices()) summaryClock = summaryClockEnabled();
+        if (frame != nullptr || trace != nullptr) start = now();
         previous = start;
     }
 
@@ -282,33 +288,90 @@ public:
     void Finish() {
         zone.End();
         if (frame == nullptr && trace == nullptr) return;
-        const auto end = Clock::now();
-        if (trace != nullptr) trace->Add(scope, nullptr, start, end);
+        finishAt(now());
+    }
+
+    void FinishPacket(std::uint64_t serial, std::size_t offset, std::uint32_t opcode, std::size_t words) {
+        if (frame == nullptr) return Finish();
+        const auto end = now();
+        frame->NotePacket(serial, offset, opcode, words, end - start);
+        zone.End();
+        finishAt(end);
+    }
+
+    void Mark(const char* stage, std::uint64_t bytes = 0) {
+        if (frame == nullptr && trace == nullptr) return;
+        const auto point = now();
+        if (trace != nullptr) trace->Add(scope, stage, previous, point, !summaryClock);
+        if (frame != nullptr) {
+            if (tail == nullptr) tail = frame->Get(scope, "tail");
+            frame->Add(frame->Get(scope, stage), point - previous, bytes);
+        }
+        previous = point;
+    }
+
+    static FrameTiming::Clock::time_point ProfileNow() {
+        return readClock(summaryClockEnabled());
+    }
+
+private:
+    using Clock = FrameTiming::Clock;
+
+    static bool summaryClockEnabled() {
+#if defined(__linux__) && defined(__x86_64__)
+        static const bool enabled = [] {
+            const auto* setting = std::getenv("APS5_TRACE_SUMMARY_TSC");
+            if (setting != nullptr && std::string_view(setting) == "0") return false;
+            std::ifstream clocksource("/sys/devices/system/clocksource/clocksource0/current_clocksource");
+            std::string name;
+            return (clocksource >> name) && name == "tsc";
+        }();
+        return enabled;
+#else
+        return false;
+#endif
+    }
+
+    Clock::time_point now() const {
+        return readClock(summaryClock);
+    }
+
+    static Clock::time_point readClock([[maybe_unused]] bool calibrated) {
+#if defined(__linux__) && defined(__x86_64__)
+        if (calibrated) {
+            struct Calibration {
+                std::uint64_t cycles = 0;
+                Clock::time_point anchor{}, last{};
+                double nanosecondsPerCycle = 0;
+            };
+            static thread_local Calibration calibration;
+            const auto cycles = GuestCpu::ReadTsc();
+            const auto delta = cycles - calibration.cycles;
+            if (calibration.nanosecondsPerCycle == 0 || delta >= 64'000'000) {
+                const auto point = Clock::now();
+                if (delta >= 4'000'000) {
+                    calibration.nanosecondsPerCycle = calibration.cycles != 0 && cycles > calibration.cycles && point > calibration.anchor
+                        ? std::chrono::duration<double, std::nano>(point - calibration.anchor).count() / static_cast<double>(delta) : 0;
+                    calibration.cycles = cycles;
+                    calibration.anchor = point;
+                }
+                return calibration.last = std::max(point, calibration.last);
+            }
+            const auto elapsed = std::chrono::nanoseconds(static_cast<std::int64_t>(static_cast<double>(delta) * calibration.nanosecondsPerCycle));
+            return calibration.last = std::max(calibration.anchor + elapsed, calibration.last);
+        }
+#endif
+        return Clock::now();
+    }
+
+    void finishAt(Clock::time_point end) {
+        if (trace != nullptr) trace->Add(scope, nullptr, start, end, !summaryClock);
         trace = nullptr;
         if (frame == nullptr) return;
         if (tail != nullptr) frame->Add(tail, end - previous);
         frame->Add(total, end - start);
         frame = nullptr;
     }
-
-    void FinishPacket(std::uint64_t serial, std::size_t offset, std::uint32_t opcode, std::size_t words) {
-        if (frame != nullptr) frame->NotePacket(serial, offset, opcode, words, Clock::now() - start);
-        Finish();
-    }
-
-    void Mark(const char* stage, std::uint64_t bytes = 0) {
-        if (frame == nullptr && trace == nullptr) return;
-        const auto now = Clock::now();
-        if (trace != nullptr) trace->Add(scope, stage, previous, now);
-        if (frame != nullptr) {
-            if (tail == nullptr) tail = frame->Get(scope, "tail");
-            frame->Add(frame->Get(scope, stage), now - previous, bytes);
-        }
-        previous = now;
-    }
-
-private:
-    using Clock = FrameTiming::Clock;
 
     FrameTiming* frame;
     TraceThread* trace;
@@ -318,6 +381,7 @@ private:
     FrameTiming::Metric* tail = nullptr;
     Clock::time_point start{};
     Clock::time_point previous{};
+    bool summaryClock = false;
 };
 
 }

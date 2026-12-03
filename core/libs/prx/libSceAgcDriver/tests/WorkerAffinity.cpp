@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
     std::puts("worker affinity reservation is checked on Linux");
     return 77;
 #else
+    setenv("APS5_CPU_PARTITION", "off", 1);
     unsetenv("APS5_NO_COMMITTER_CORE");
     unsetenv("APS5_NO_FINISHER_CORE");
     unsetenv("APS5_WORKER_AFFINITY_MASK");

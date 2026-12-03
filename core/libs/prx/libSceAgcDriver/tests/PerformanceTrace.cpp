@@ -2,6 +2,7 @@
 #include <optional>
 
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TraceFile.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "zlib.h"
@@ -11,6 +12,7 @@
 #include <iostream>
 #include <iterator>
 #include <mutex>
+#include <sstream>
 
 namespace {
 
@@ -862,6 +864,66 @@ void AppendLines() {
     Check(written == "{\"presents\":1}\n{\"presents\":2}\n", "summary lines were not appended");
 }
 
+std::string CaptureFrame(AgcDriver::FrameTiming& frame) {
+    const auto now = Clock::now();
+    frame.IncludeSubmission(1, now, now, now, true);
+    frame.SetFlip(1, 0, now, now);
+    std::ostringstream output;
+    frame.Capture(0, 0, 0, now, Clock::duration::zero())(output);
+    return output.str();
+}
+
+bool Has(const std::string& text, const std::string& part) {
+    return text.find(part) != std::string::npos;
+}
+
+void TimerFrameMetrics() {
+    AgcDriver::FrameTiming frame(1, true);
+    {
+        AgcDriver::PerformanceContext context(&frame);
+        {
+            AgcDriver::PerformanceTimer timer("Probe.Scope");
+            timer.Mark("first", 8);
+            timer.Mark("second");
+            timer.Mark("second");
+            timer.FinishPacket(7, 3, 0x10, 5);
+            timer.Mark("late");
+            timer.Finish();
+        }
+        {
+            AgcDriver::PerformanceTimer timer("Probe.Plain");
+            timer.Finish();
+            timer.Finish();
+        }
+        {
+            AgcDriver::PerformanceTimer timer("Probe.Destroyed");
+        }
+    }
+    const auto text = CaptureFrame(frame);
+    Check(Has(text, " Probe.Scope.total=(1,"), "a finished timer did not record its total once");
+    Check(Has(text, " Probe.Scope.first=(1,") && Has(text, ",8) "), "a marked stage did not record its count and bytes");
+    Check(Has(text, " Probe.Scope.second=(2,"), "a stage marked twice did not record two laps");
+    Check(Has(text, " Probe.Scope.tail=(1,"), "the time after the last mark was not recorded as the tail");
+    Check(!Has(text, "Probe.Scope.late"), "a mark after the timer finished was recorded");
+    Check(Has(text, " packet_count=1 packet_dwords=5 slow_packet_submission=7 slow_packet_offset=3 slow_packet_opcode=16 "), "the finished packet was not noted");
+    Check(Has(text, " Probe.Plain.total=(1,"), "a timer finished twice recorded its total again");
+    Check(!Has(text, "Probe.Plain.tail"), "a timer without marks recorded a tail");
+    Check(Has(text, " Probe.Destroyed.total=(1,"), "a destroyed timer did not record its total");
+}
+
+void TimerWithoutFrame() {
+    AgcDriver::FrameTiming frame(2, true);
+    {
+        AgcDriver::PerformanceContext context(nullptr);
+        AgcDriver::PerformanceTimer timer("Probe.Unrecorded");
+        timer.Mark("stage", 4);
+        timer.FinishPacket(1, 0, 1, 1);
+    }
+    const auto text = CaptureFrame(frame);
+    Check(!Has(text, "Probe.Unrecorded"), "a timer without a frame recorded metrics");
+    Check(Has(text, " packet_count=0 "), "a timer without a frame noted a packet");
+}
+
 }
 
 int main() {
@@ -903,6 +965,8 @@ int main() {
         GzipFile();
         ReplaceGzipFile();
         AppendLines();
+        TimerFrameMetrics();
+        TimerWithoutFrame();
         std::cout << "performance trace tests passed\n";
         return 0;
     } catch (const std::exception& error) {

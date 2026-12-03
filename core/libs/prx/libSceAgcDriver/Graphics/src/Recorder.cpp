@@ -1630,6 +1630,30 @@ void CommandState::Invalidate() noexcept {
     dynamicSlots = 0;
     pipeline = VK_NULL_HANDLE;
     pipelineKnown = false;
+    indexBound = false;
+    boundVertexCount = 0;
+}
+
+void CommandState::BindIndexBuffer(const Context& context, VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
+    if (indexBound && boundIndexBuffer == buffer && boundIndexOffset == offset && boundIndexType == type) return;
+    context.Resolved(&DeviceFunctions::cmdBindIndexBuffer, "vkCmdBindIndexBuffer")(commands, buffer, offset, type);
+    indexBound = trackable != 0;
+    boundIndexBuffer = buffer;
+    boundIndexOffset = offset;
+    boundIndexType = type;
+}
+
+void CommandState::BindVertexBuffers(const Context& context, std::uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets) {
+    if (count == 0) return;
+    if (boundVertexCount == count && std::equal(buffers, buffers + count, boundVertexBuffers.begin()) && std::equal(offsets, offsets + count, boundVertexOffsets.begin())) return;
+    context.Resolved(&DeviceFunctions::cmdBindVertexBuffers, "vkCmdBindVertexBuffers")(commands, 0, count, buffers, offsets);
+    if (trackable != 0 && count <= boundVertexBuffers.size()) {
+        boundVertexCount = count;
+        std::copy_n(buffers, count, boundVertexBuffers.begin());
+        std::copy_n(offsets, count, boundVertexOffsets.begin());
+    } else {
+        boundVertexCount = 0;
+    }
 }
 
 template<typename TValue, typename TEqual, typename TEmit>
@@ -1687,6 +1711,7 @@ void CommandState::SetViewports(const Context& context, std::span<const VkViewpo
 
 void CommandState::ExecuteCommands(const Context& context, std::uint32_t count, const VkCommandBuffer* buffers) {
     context.tracked(&DeviceFunctions::cmdExecuteCommands, "vkCmdExecuteCommands")(commands, count, buffers);
+    Invalidate();
 }
 
 void CommandState::SetDepthBias(const Context& context, float constant, float clamp, float slope) {

@@ -165,9 +165,9 @@ void Driver::timed(double WorkerProfile::*bucket, TWork&& work) {
     }
     struct Slot {};
     auto& profile = ThreadScratch<WorkerProfile, Slot>();
-    const auto begin = std::chrono::steady_clock::now();
+    const auto begin = PerformanceTimer::ProfileNow();
     work();
-    const auto end = std::chrono::steady_clock::now();
+    const auto end = PerformanceTimer::ProfileNow();
     profile.*bucket += std::chrono::duration<double, std::milli>(end - begin).count();
     if (end - profile.reported > std::chrono::seconds(10)) {
         profile.reported = end;
@@ -400,10 +400,10 @@ void Driver::execute(Submission& submission) {
             continue;
         }
 
-        const auto flushStart = profilePackets ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto flushStart = profilePackets ? PerformanceTimer::ProfileNow() : std::chrono::steady_clock::time_point{};
         flushBetweenPackets(submission.queue, header, opcode == 0x49 || opcode == 0x37);
         timing.Mark("flush_between_packets");
-        PacketTimer packetTimer{profilePackets, header == FlipPacketHeader ? 0xffffu : opcode, submission.queue, packetProfile, profilePackets ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
+        PacketTimer packetTimer{profilePackets, header == FlipPacketHeader ? 0xffffu : opcode, submission.queue, packetProfile, profilePackets ? PerformanceTimer::ProfileNow() : std::chrono::steady_clock::time_point{}};
 
         if (profilePackets) {
             packetStartedAt() = packetTimer.start;
@@ -412,7 +412,7 @@ void Driver::execute(Submission& submission) {
         }
         const auto finishDispatchPacket = [&](bool indirect) {
             if (!profilePackets) return;
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = PerformanceTimer::ProfileNow();
             auto& pending = pendingDispatchPhases();
             if (pending.phases) {
                 pending.ms[PhaseEpilogue] = std::chrono::duration<double, std::milli>(now - pending.tailAt).count();
@@ -425,7 +425,7 @@ void Driver::execute(Submission& submission) {
         };
         const auto finishDrawPacket = [&](bool drawn) {
             if (!profilePackets) return;
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = PerformanceTimer::ProfileNow();
             auto& pending = pendingDrawPhases();
             std::array<double, DrawDriverPhaseCount> ms{};
             if (drawn && pending.phases) {
@@ -564,9 +564,9 @@ void Driver::execute(Submission& submission) {
                 static const bool traceDraws = std::getenv("APS5_TRACE_DRAWS") != nullptr;
                 static const bool profileDraws = std::getenv("APS5_PROFILE_DRAW") != nullptr;
                 const auto color = (static_cast<std::uint64_t>(readRegister(queue.context, 0x390)) << 40u) | (static_cast<std::uint64_t>(readRegister(queue.context, 0x318)) << 8u);
-                const auto started = profileDraws ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const auto started = profileDraws ? PerformanceTimer::ProfileNow() : std::chrono::steady_clock::time_point{};
                 const auto countSkip = [&](Graphics::DrawSkip kind) {
-                    if (profileDraws) Graphics::CountDrawSkip(kind, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count());
+                    if (profileDraws) Graphics::CountDrawSkip(kind, std::chrono::duration<double, std::micro>(PerformanceTimer::ProfileNow() - started).count());
                 };
 
                 try {

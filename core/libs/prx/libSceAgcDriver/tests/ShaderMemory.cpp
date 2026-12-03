@@ -3488,6 +3488,164 @@ bool readDirect(void*, std::uint64_t address, std::uint32_t* value) {
     return true;
 }
 
+void verifyFragmentStageReplay(bool registrationModules = false, std::uint32_t pushBytes = 128u) {
+    using namespace ShaderRecompiler;
+    const std::array<std::uint32_t, 21> code{
+        0xf4000400u, 0xfa000050u, 0xf4000080u, 0xfa000054u, 0xf4080500u, 0xfa000020u,
+        0xbf8cc07fu, 0xbf068010u, 0x7e000280u, 0x7e020280u, 0xbf850006u,
+        0xf40c0200u, 0xfa000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u,
+        0x7e020202u, 0xf800180fu, 0x00010100u, 0xbf810000u,
+    };
+    struct Memory {
+        std::uint64_t base = 0x500000u;
+        std::array<std::uint32_t, 32> words{};
+        bool conditionReadable = false;
+    } memory;
+    memory.words[0] = 0x21000u;
+    memory.words[1] = (static_cast<std::uint32_t>(IrBufferFormat::Format8_8_8_8UNorm) << 20u) | (3u << 30u);
+    memory.words[2] = 3u << 14u;
+    memory.words[3] = 0xfacu | (9u << 28u);
+    memory.words[20] = 1u;
+    memory.words[21] = 0x3e800000u;
+    std::array userData{static_cast<std::uint32_t>(memory.base), 0u};
+    ShaderPixelStageInfo pixel{};
+    pixel.targetOutputMode[0] = 9u;
+    pixel.targetExportMapping.fill(0xe4u);
+    RecompileRequest request{};
+    request.shader = {ShaderStage::Fragment, 0x23000u, code, 0, {}};
+    request.context.waveSize = 32;
+    request.context.pixel = pixel;
+    request.context.userData = userData;
+    request.target = BufferTarget();
+    request.target.registrationModules = registrationModules;
+    request.target.subgroupSize = 32u;
+    request.layout.pushConstantSizeBytes = pushBytes;
+    const auto handle = PrepareShader(request);
+    auto prepared = PreparedShaderInvocation::TryCreate(request, handle);
+    require(prepared.has_value(), "fragment replay: could not prepare the fixture");
+
+    SrtRuntime runtime{};
+    runtime.userData = userData;
+    runtime.shaderBase = request.shader.codeAddress;
+    runtime.userContext = &memory;
+    runtime.readMemory = [](void* context, std::uint64_t address, std::uint32_t* value) {
+        const auto& source = *static_cast<const Memory*>(context);
+        if (address < source.base || address - source.base >= sizeof(source.words) || address % 4u != 0u) return false;
+        if (SrtEvaluatingBranch() && !source.conditionReadable) return false;
+        *value = source.words[(address - source.base) / 4u];
+        return true;
+    };
+    runtime.readSpecializationMemory = runtime.readMemory;
+    runtime.descriptorScope = [](void*, std::size_t) -> std::uint64_t { return 0u; };
+    runtime.imageViewGeneration = [](void*) -> std::uint64_t { return 0u; };
+    runtime.snapshotCurrent = [](void*, std::span<const RegisteredImageView>) { return true; };
+
+    const auto capture = prepared->Capture(runtime, true);
+    require(capture->snapshot.images.size() == 1u && capture->snapshot.samplers.size() == 1u,
+        "fragment replay: fixture lacks direct sampled descriptors");
+    DrawReplayMiss miss = DrawReplayMiss::None;
+    std::shared_ptr<const DrawStageReplay> recording;
+    auto first = prepared->RecordReplay(*capture, recording, miss);
+    require(first != nullptr, "fragment replay: fixture did not materialize");
+    const auto* fragmentSetting = std::getenv("APS5_DRAW_STAGE_REPLAY_FRAGMENT");
+    if (fragmentSetting != nullptr && std::string_view(fragmentSetting) != "1") {
+        require(recording == nullptr && miss == DrawReplayMiss::PlanCondition,
+            "fragment replay: disabling fragment replay should refuse the undecided condition");
+        return;
+    }
+    require(recording != nullptr && capture->replay != nullptr && capture->replay->hasFailedSteps,
+        "fragment replay: the undecided condition was not recorded");
+
+    memory.base += 0x1000u;
+    userData[0] = static_cast<std::uint32_t>(memory.base);
+    memory.words[21] = 0x3f000000u;
+    ResourceSnapshot replayedSnapshot;
+    auto replayed = prepared->TryReplay(*recording, runtime, miss, &replayedSnapshot);
+    require(replayed != nullptr && miss == DrawReplayMiss::None, "fragment replay: moved live SRT did not replay");
+    const auto fresh = prepared->Capture(runtime);
+    require(fresh->snapshot.flattenedSrt != capture->snapshot.flattenedSrt, "fragment replay: fixture did not change a flat value");
+    static_cast<void>(prepared->VerifyReplay(*fresh, *replayed, replayedSnapshot));
+
+    const auto imageAddress = memory.words[0];
+    const auto imageSize = memory.words[2];
+    const auto imageWord = memory.words[1];
+    memory.words[0] += 0x100u;
+    memory.words[1] ^= 1u;
+    memory.words[2] ^= 1u | (1u << 14u);
+    bool imagesPatched = false;
+    auto movedImage = prepared->TryReplay(*recording, runtime, miss, &replayedSnapshot, &imagesPatched);
+    const auto* imageSetting = std::getenv("APS5_DRAW_STAGE_REPLAY_IMAGES");
+    if (imageSetting == nullptr || std::string_view(imageSetting) != "0") {
+        require(movedImage != nullptr && imagesPatched && miss == DrawReplayMiss::None,
+            "fragment replay: a moved or resized sampled image was not patched");
+        const auto movedCapture = prepared->Capture(runtime);
+        static_cast<void>(prepared->VerifyReplay(*movedCapture, *movedImage, replayedSnapshot));
+        const std::weak_ptr<const RecompileResult> released = movedImage;
+        movedImage.reset();
+        require(released.expired(), "fragment replay: the recycled result still has an owning reference");
+        memory.words[0] = imageAddress;
+        memory.words[1] = imageWord;
+        memory.words[2] = imageSize;
+        const auto restored = prepared->TryReplay(*recording, runtime, miss, &replayedSnapshot, &imagesPatched);
+        require(restored != nullptr && !imagesPatched, "fragment replay: restoring the original image failed");
+        static_cast<void>(prepared->VerifyReplay(*fresh, *restored, replayedSnapshot));
+        memory.words[0] = 0u;
+        require(prepared->TryReplay(*recording, runtime, miss) == nullptr && miss == DrawReplayMiss::ImageDescriptor,
+            "fragment replay: a null sampled image reused the bound image specialization");
+    } else {
+        require(movedImage == nullptr && miss == DrawReplayMiss::ImageDescriptor,
+            "fragment replay: moved image replayed with descriptor patching disabled");
+    }
+    memory.words[0] = imageAddress;
+    memory.words[2] = imageSize;
+    memory.words[1] = (imageWord & ~(0x1ffu << 20u)) | (static_cast<std::uint32_t>(IrBufferFormat::Format8_8_8_8UInt) << 20u);
+    require(prepared->TryReplay(*recording, runtime, miss) == nullptr && miss == DrawReplayMiss::ImageDescriptor,
+        "fragment replay: reused the recording after a T# format change");
+    const auto changedImage = prepared->Capture(runtime, true);
+    std::shared_ptr<const DrawStageReplay> changedRecording;
+    const auto changedResult = prepared->RecordReplay(*changedImage, changedRecording, miss);
+    require(changedRecording != nullptr && changedResult->specializationId != first->specializationId,
+        "fragment replay: the T# format change did not select a different specialization");
+    const auto changedReplay = prepared->TryReplay(*changedRecording, runtime, miss, &replayedSnapshot);
+    require(changedReplay != nullptr, "fragment replay: could not replay the new specialization");
+    static_cast<void>(prepared->VerifyReplay(*changedImage, *changedReplay, replayedSnapshot));
+    memory.words[1] = imageWord;
+    memory.words[8] ^= 2u;
+    require(prepared->TryReplay(*recording, runtime, miss) == nullptr && miss == DrawReplayMiss::SamplerDescriptor,
+        "fragment replay: reused the recording after an S# change");
+    memory.words[8] ^= 2u;
+    memory.conditionReadable = true;
+    require(prepared->TryReplay(*recording, runtime, miss) == nullptr && miss == DrawReplayMiss::ConditionChanged,
+        "fragment replay: reused both branches after their condition became decidable");
+
+    memory.words[20] = 0u;
+    const auto pruned = prepared->Capture(runtime, true);
+    std::shared_ptr<const DrawStageReplay> prunedRecording;
+    static_cast<void>(prepared->RecordReplay(*pruned, prunedRecording, miss));
+    require(prunedRecording != nullptr && pruned->snapshot.images != fresh->snapshot.images,
+        "fragment replay: reference capture did not prune the inactive descriptor");
+    require(prepared->TryReplay(*prunedRecording, runtime, miss, &replayedSnapshot) != nullptr,
+        "fragment replay: a stable branch could not replay");
+    memory.words[20] = 1u;
+    require(prepared->TryReplay(*prunedRecording, runtime, miss) == nullptr && miss == DrawReplayMiss::Branch,
+        "fragment replay: retained a recording after the branch flipped");
+
+    const auto words = first->spirv.Copy();
+    const auto identity = first->specializationId;
+    const auto held = first->spirv.Weaken();
+    replayed.reset();
+    recording.reset();
+    first.reset();
+    require(!held.Expired(), "fragment replay: specialization was released with the previous recording");
+    memory.conditionReadable = false;
+    const auto recaptured = prepared->Capture(runtime, true);
+    require(recaptured->replay != nullptr && recaptured->replay->program == capture->replay->program,
+        "fragment replay: the same branch and read layout was compiled twice");
+    const auto rerecorded = prepared->RecordReplay(*recaptured, recording, miss);
+    require(recording != nullptr && rerecorded->specializationId == identity && rerecorded->spirv.data() == held.Lock().Words().data() &&
+        std::ranges::equal(rerecorded->spirv.Words(), words), "fragment replay: rerecording did not reuse the exact specialized module");
+}
+
 void verifySrtTape() {
     using namespace ShaderRecompiler;
     struct Walk {
@@ -5199,6 +5357,83 @@ void verifyEmptyImageTableResolution() {
         const auto held = output.get_future().get();
         require(held && held->map.empty() && held->elements.empty() && held->samplers.empty() && held->poison.empty() && held->faults == 0u, "empty image tables: a result did not survive its resolving thread");
     }
+}
+
+void verifySrtTapeWalkGrowth() {
+    using namespace ShaderRecompiler;
+    struct alignas(256) Texture {
+        std::array<std::uint8_t, 256> bytes{};
+    };
+    struct alignas(4096) Guest {
+        std::array<std::uint32_t, 64> srt{};
+        std::array<std::uint32_t, 4> output{};
+    };
+    static Texture texture;
+    static Guest guest;
+    const std::vector<std::uint32_t> code{0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xbf8cc07fu, 0xf40c0200u, 0xfa000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+    const auto image = TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D);
+    std::copy(image.begin(), image.end(), guest.srt.begin());
+    const auto output = TableV(guest.output.data(), 0u, 16u);
+    std::copy(output.begin(), output.end(), guest.srt.begin() + 16);
+    guest.srt[20] = 1u;
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(guest.srt.data()));
+    const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
+    const auto plan = GetResourcePlan(TableRequest(code, userData));
+    const auto* tape = Detail::SrtTape::For(*plan);
+    require(tape != nullptr, "SRT tape growth: a complete plan has no tape");
+    SrtRuntime runtime{std::span<const std::uint32_t>(userData)};
+    runtime.readMemory = readDirect;
+    runtime.readSpecializationMemory = readDirect;
+    std::vector<DescriptorValue> results;
+    std::vector<std::uint32_t> flat;
+    std::vector<std::uint8_t> active;
+    {
+        SrtReadTrace trace;
+        SrtUserDataUse use;
+        runtime.readTrace = &trace;
+        runtime.userDataUse = &use;
+        for (int warm = 0; warm < 2; ++warm) require(tape->Run(*plan, runtime, results, flat, active), "SRT tape growth: the warming walk was refused");
+    }
+    for (const bool traced : {false, true}) {
+        SrtReadTrace trace;
+        SrtUserDataUse use;
+        runtime.readTrace = traced ? &trace : nullptr;
+        runtime.userDataUse = &use;
+        results.clear();
+        flat.clear();
+        active.clear();
+        const auto before = allocationCount;
+        const bool ok = tape->Run(*plan, runtime, results, flat, active);
+        const auto allocations = allocationCount - before;
+        require(ok && use.reads.size() > 8u, "SRT tape growth: the walk did not record its reads");
+        require(!traced || trace.otherReads.size() + trace.leaves.size() > 8u, "SRT tape growth: the walk did not trace its reads");
+        require(allocations <= (traced ? 6u : 4u), ("SRT tape growth: a walk of " + std::to_string(use.reads.size()) + " reads required " + std::to_string(allocations) + " allocations, expected one per recorded array").c_str());
+    }
+
+    Detail::SrtReplay recording;
+    SrtUserDataUse recordedUse;
+    runtime.readTrace = nullptr;
+    runtime.userDataUse = &recordedUse;
+    runtime.descriptorScope = [](void*, std::size_t) -> std::uint64_t { return 0; };
+    runtime.replay = &recording;
+    require(tape->Run(*plan, runtime, results, flat, active) && recording.valid, "SRT tape replay: recording was refused");
+    require(recording.program != nullptr, "SRT tape replay: recording had no instructions");
+
+    Guest moved = guest;
+    const auto movedOutput = TableV(moved.output.data(), 0u, 16u);
+    std::copy(movedOutput.begin(), movedOutput.end(), moved.srt.begin() + 16);
+    const auto movedAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(moved.srt.data()));
+    const std::array<std::uint32_t, 2> movedUserData{static_cast<std::uint32_t>(movedAddress), static_cast<std::uint32_t>(movedAddress >> 32u)};
+    runtime.userData = movedUserData;
+    runtime.replay = nullptr;
+    runtime.userDataUse = nullptr;
+    std::vector<DescriptorValue> replayedResults(results.size());
+    std::vector<std::uint32_t> replayedFlat(flat.size());
+    const auto replay = Detail::SrtTape::RunReplay(recording, runtime, replayedResults, 0u, replayedFlat);
+    require(replay == Detail::SrtTape::ReplayResult::Matched, "SRT tape replay: moved capture was refused");
+    require(replayedResults != results || replayedFlat != flat, "SRT tape replay: fixture did not change the recorded values");
+    require(tape->Run(*plan, runtime, results, flat, active), "SRT tape replay: full capture of the moved table was refused");
+    require(replayedResults == results && replayedFlat == flat, "SRT tape replay: replay differed from the full capture");
 }
 
 void verifyImageTableBindingGrowth() {
@@ -13794,6 +14029,11 @@ int main(int argc, char** argv) {
             std::cout << "Shared image table resolutions reuse allocations and preserve sampler invalidation\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--srt-tape-walk-growth") {
+            verifySrtTapeWalkGrowth();
+            std::cout << "SRT tape allocations stayed within the bound and replay matched the moved table\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--table-binding-growth") {
             verifyImageTableBindingGrowth();
             std::cout << "Image and sampler table bindings preserve metadata with bounded allocations\n";
@@ -13952,6 +14192,16 @@ int main(int argc, char** argv) {
             if (argc != 2 || std::string_view(argv[1]) != "--image-limits-" + std::string(part)) continue;
             verifyImageLimits(part);
             std::cout << "Image limits (" << part << ") passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--fragment-stage-replay") {
+            verifyFragmentStageReplay();
+            const auto* imageSetting = std::getenv("APS5_DRAW_STAGE_REPLAY_IMAGES");
+            if (imageSetting == nullptr || std::string_view(imageSetting) != "0") {
+                verifyFragmentStageReplay(true);
+                verifyFragmentStageReplay(true, 0u);
+            }
+            std::cout << "Fragment stage replay and descriptor guards passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--srt-read-patching") {

@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchTiming.hpp"
@@ -11,7 +12,7 @@ void Driver::addDriverPhases(DispatchClass which, const std::array<double, Drive
     ++totals.dispatches;
     if (hit) ++totals.hits;
     if (validated) ++totals.validations;
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = PerformanceTimer::ProfileNow();
     if (now - driverPhasesReport < std::chrono::seconds(10)) return;
     driverPhasesReport = now;
     for (std::size_t cls = 0; cls < DispatchClassCount; ++cls) {
@@ -42,7 +43,7 @@ std::chrono::steady_clock::time_point& Driver::packetStartedAt() {
 }
 
 double DispatchPhaseTiming::Elapsed() {
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = PerformanceTimer::ProfileNow();
     const auto ms = std::chrono::duration<double, std::milli>(now - lap).count();
     lap = now;
     return ms;
@@ -50,7 +51,7 @@ double DispatchPhaseTiming::Elapsed() {
 
 void DispatchPhaseTiming::Phase(DriverPhase which) {
     if (!profile) return;
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = PerformanceTimer::ProfileNow();
     phaseMs[which] += std::chrono::duration<double, std::milli>(now - phaseLap).count();
     phaseLap = now;
 }

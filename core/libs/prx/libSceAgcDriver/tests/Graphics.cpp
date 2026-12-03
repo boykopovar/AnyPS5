@@ -15739,7 +15739,14 @@ void commandStateTests() {
     constexpr auto front = VK_STENCIL_FACE_FRONT_BIT;
     constexpr auto back = VK_STENCIL_FACE_BACK_BIT;
     constexpr auto both = VK_STENCIL_FACE_FRONT_AND_BACK;
-    const auto functions = stateFunctions();
+    auto functions = stateFunctions();
+    functions.cmdBindVertexBuffers = [](VkCommandBuffer, std::uint32_t, std::uint32_t count, const VkBuffer*, const VkDeviceSize* offsets) {
+        stateNote("vertex", count, static_cast<std::uint32_t>(offsets[0]));
+    };
+    functions.cmdBindIndexBuffer = [](VkCommandBuffer, VkBuffer, VkDeviceSize offset, VkIndexType type) {
+        stateNote("index", static_cast<std::uint32_t>(offset), static_cast<std::uint32_t>(type));
+    };
+    functions.cmdExecuteCommands = [](VkCommandBuffer, std::uint32_t, const VkCommandBuffer*) {};
     auto context = mockContext();
     context.functions = &functions;
     stateLog.clear();
@@ -15771,6 +15778,45 @@ void commandStateTests() {
     const auto pipelineA = pipeline(0);
     const auto pipelineB = pipeline(1);
     const auto pipelineC = pipeline(2);
+
+    {
+        CommandState tracker;
+        tracker.Begin(commands);
+        std::array<VkBuffer, 17> vertex;
+        vertex.fill(makeHandle<VkBuffer>());
+        std::array<VkDeviceSize, 17> offsets{};
+        const auto index = makeHandle<VkBuffer>();
+        const auto bind = [&] {
+            tracker.BindVertexBuffers(context, 1, vertex.data(), offsets.data());
+            tracker.BindIndexBuffer(context, index, 0, VK_INDEX_TYPE_UINT16);
+        };
+        const auto vertexBind = stateLine("vertex", 1u, 0u);
+        const auto indexBind = stateLine("index", 0u, static_cast<std::uint32_t>(VK_INDEX_TYPE_UINT16));
+        bind();
+        bind();
+        expectStateLog({vertexBind, indexBind}, "repeated vertex and index bindings");
+        const auto anotherIndex = makeHandle<VkBuffer>();
+        vertex[0] = makeHandle<VkBuffer>();
+        tracker.BindVertexBuffers(context, 1, vertex.data(), offsets.data());
+        tracker.BindIndexBuffer(context, anotherIndex, 0, VK_INDEX_TYPE_UINT16);
+        expectStateLog({vertexBind, indexBind}, "changed vertex and index buffer handles");
+        const auto secondary = makeHandle<VkCommandBuffer>();
+        tracker.ExecuteCommands(context, 1, &secondary);
+        bind();
+        expectStateLog({vertexBind, indexBind}, "bindings after secondary command execution");
+        tracker.BindVertexBuffers(context, static_cast<std::uint32_t>(vertex.size()), vertex.data(), offsets.data());
+        tracker.BindIndexBuffer(context, index, 0, VK_INDEX_TYPE_UINT32);
+        bind();
+        expectStateLog({
+            stateLine("vertex", static_cast<std::uint32_t>(vertex.size()), 0u),
+            stateLine("index", 0u, static_cast<std::uint32_t>(VK_INDEX_TYPE_UINT32)),
+            vertexBind, indexBind,
+        }, "bindings after a large vertex bind and a different index type");
+        tracker.Begin(commands, false);
+        bind();
+        bind();
+        expectStateLog({vertexBind, indexBind, vertexBind, indexBind}, "unsuppressed vertex and index bindings");
+    }
 
     {
         CommandState tracker;
