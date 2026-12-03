@@ -275,6 +275,21 @@ void WriteHeader(std::vector<std::uint32_t>& words, std::uint16_t valueBits, std
     std::memcpy(words.data(), bytes.data(), bytes.size());
 }
 
+void WriteHeaderWithLayout(std::vector<std::uint32_t>& words, std::uint16_t valueBits, std::uint16_t indexLength,
+                           std::uint16_t shiftedDataLength, std::uint16_t index2NullOffset, std::uint16_t dataNullOffset,
+                           std::uint16_t shiftedHighStart) {
+    std::vector<std::uint8_t> bytes(words.size() * 4, 0);
+    const std::uint32_t signature = 0x54726932u;
+    std::memcpy(bytes.data() + 0, &signature, 4);
+    std::memcpy(bytes.data() + 4, &valueBits, 2);
+    std::memcpy(bytes.data() + 6, &indexLength, 2);
+    std::memcpy(bytes.data() + 8, &shiftedDataLength, 2);
+    std::memcpy(bytes.data() + 10, &index2NullOffset, 2);
+    std::memcpy(bytes.data() + 12, &dataNullOffset, 2);
+    std::memcpy(bytes.data() + 14, &shiftedHighStart, 2);
+    std::memcpy(words.data(), bytes.data(), bytes.size());
+}
+
 void TestMalformedSerializedBounds() {
     for (const std::int32_t valueBits : {ValueBits16, ValueBits32}) {
         const std::uint16_t indexLength = 16;
@@ -328,6 +343,90 @@ void TestReentrantCloseDuringEnum() {
     Expect(ctx.calls > 0, "reentrant enum callback invoked");
 }
 
+void TestIndexLayoutAndBlockValidation() {
+    for (const std::int32_t valueBits : {ValueBits16, ValueBits32}) {
+        std::int32_t status = Success;
+        UTrie2* trie = utrie2_openDummy_nid_postfix(valueBits, 0x1111u, 0x2222u, &status);
+        Expect(trie != nullptr && status == Success, "openDummy for layout tests");
+
+        status = Success;
+        const std::int32_t needed = utrie2_serialize_nid_postfix(trie, nullptr, 0, &status);
+        Expect(status == BufferOverflow && needed > 0, "serialize preflight for layout tests");
+
+        std::vector<std::uint32_t> baseBuffer(static_cast<std::size_t>(needed / 4));
+        status = Success;
+        const std::int32_t written = utrie2_serialize_nid_postfix(trie, baseBuffer.data(), needed, &status);
+        Expect(status == Success && written == needed, "serialize full for layout tests");
+        utrie2_close_nid_postfix(trie);
+
+        {
+            std::vector<std::uint32_t> badIndexEntry = baseBuffer;
+            auto* bytes = reinterpret_cast<std::uint8_t*>(badIndexEntry.data());
+            auto* indices = reinterpret_cast<std::uint16_t*>(bytes + 16);
+            indices[0] = static_cast<std::uint16_t>(10000u);
+            status = Success;
+            Expect(utrie2_openFromSerialized_nid_postfix(valueBits, badIndexEntry.data(), written, nullptr, &status) == nullptr &&
+                       status == InvalidFormat,
+                   "openFromSerialized rejects out-of-range data block reference in index-2");
+        }
+
+        {
+            std::vector<std::uint32_t> badIndex2Null = baseBuffer;
+            auto* bytes = reinterpret_cast<std::uint8_t*>(badIndex2Null.data());
+            const std::uint16_t badNull = 2112u;
+            std::memcpy(bytes + 10, &badNull, 2);
+            status = Success;
+            Expect(utrie2_openFromSerialized_nid_postfix(valueBits, badIndex2Null.data(), written, nullptr, &status) == nullptr &&
+                       status == InvalidFormat,
+                   "openFromSerialized rejects out-of-bounds index2NullOffset");
+        }
+
+        {
+            std::vector<std::uint32_t> badHighStart = baseBuffer;
+            auto* bytes = reinterpret_cast<std::uint8_t*>(badHighStart.data());
+            const std::uint16_t highStartShifted = 0x0030u;
+            std::memcpy(bytes + 14, &highStartShifted, 2);
+            status = Success;
+            Expect(utrie2_openFromSerialized_nid_postfix(valueBits, badHighStart.data(), written, nullptr, &status) == nullptr &&
+                       status == InvalidFormat,
+                   "openFromSerialized rejects inconsistent shiftedHighStart for indexLength");
+        }
+
+        {
+            const std::uint16_t indexLength = 2112u + 64u;
+            const std::uint16_t shiftedDataLength = 49u;
+            const std::size_t dataBytes =
+                (valueBits == ValueBits16 ? 2u : 4u) * (static_cast<std::size_t>(shiftedDataLength) << 2);
+            const std::size_t totalBytes = 16u + static_cast<std::size_t>(indexLength) * 2u + dataBytes;
+            std::vector<std::uint32_t> badIndex1((totalBytes + 3u) / 4u, 0);
+            const std::uint16_t dataNull = valueBits == ValueBits16 ? indexLength : 0u;
+            WriteHeaderWithLayout(badIndex1, static_cast<std::uint16_t>(valueBits), indexLength, shiftedDataLength, 0u, dataNull,
+                                  0x0021u);
+
+            auto* bytes = reinterpret_cast<std::uint8_t*>(badIndex1.data());
+            auto* indices = reinterpret_cast<std::uint16_t*>(bytes + 16);
+            const std::uint16_t validDataBlock = static_cast<std::uint16_t>((valueBits == ValueBits16 ? indexLength : 0u) >> 2);
+            const std::uint16_t validUtf8Offset = valueBits == ValueBits16 ? indexLength : 0u;
+            for (std::size_t i = 0; i < 2080u; ++i) {
+                indices[i] = validDataBlock;
+            }
+            for (std::size_t i = 2080u; i < 2112u; ++i) {
+                indices[i] = validUtf8Offset;
+            }
+            indices[2112u] = static_cast<std::uint16_t>(indexLength - 16u);
+            for (std::size_t i = 2113u; i < indexLength; ++i) {
+                indices[i] = validDataBlock;
+            }
+
+            status = Success;
+            Expect(utrie2_openFromSerialized_nid_postfix(valueBits, badIndex1.data(), static_cast<std::int32_t>(totalBytes),
+                                                         nullptr, &status) == nullptr &&
+                       status == InvalidFormat,
+                   "openFromSerialized rejects out-of-range index-1 block reference");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -336,5 +435,6 @@ int main() {
     TestErrorsAndNulls();
     TestMalformedSerializedBounds();
     TestReentrantCloseDuringEnum();
+    TestIndexLayoutAndBlockValidation();
     return 0;
 }

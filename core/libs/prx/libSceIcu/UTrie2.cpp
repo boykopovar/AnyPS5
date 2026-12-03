@@ -45,6 +45,19 @@ private:
     const UTrie2* trie_;
 };
 
+bool ValidateDataBlockOffset(std::int32_t valueBits, std::size_t block, std::size_t blockLength, std::size_t indexLength,
+                             std::size_t dataLength) {
+    if (valueBits == UTRIE2_16_VALUE_BITS) {
+        return block >= indexLength && block + blockLength <= indexLength + dataLength;
+    }
+    return block + blockLength <= dataLength;
+}
+
+bool ValidateShiftedDataBlockOffset(std::int32_t valueBits, std::uint16_t entry, std::size_t indexLength, std::size_t dataLength) {
+    return ValidateDataBlockOffset(valueBits, static_cast<std::size_t>(entry) << UTRIE2_INDEX_SHIFT, UTRIE2_DATA_BLOCK_LENGTH,
+                                   indexLength, dataLength);
+}
+
 bool ValidateSerializedTrie(std::int32_t valueBits, const void* data, std::int32_t length) {
     if (!data || length < static_cast<std::int32_t>(sizeof(UTrie2Header)) ||
         (reinterpret_cast<std::uintptr_t>(data) & 3u) != 0 ||
@@ -64,15 +77,66 @@ bool ValidateSerializedTrie(std::int32_t valueBits, const void* data, std::int32
     const std::size_t actualLength = sizeof(UTrie2Header) + indexLength * 2u + dataLength * dataElementSize;
 
     if (actualLength > static_cast<std::size_t>(length) ||
+        indexLength < static_cast<std::size_t>(UTRIE2_INDEX_1_OFFSET) ||
         dataLength <= static_cast<std::size_t>(UTRIE2_BAD_UTF8_DATA_OFFSET)) {
         return false;
     }
 
     const std::size_t dataNullOffset = static_cast<std::size_t>(header->dataNullOffset);
     if (valueBits == UTRIE2_16_VALUE_BITS) {
-        return dataNullOffset < indexLength + dataLength;
+        if (dataNullOffset < indexLength || dataNullOffset >= indexLength + dataLength) {
+            return false;
+        }
+    } else {
+        if (dataNullOffset >= dataLength) {
+            return false;
+        }
     }
-    return dataNullOffset < dataLength;
+
+    const std::size_t highStart = static_cast<std::size_t>(header->shiftedHighStart) << UTRIE2_SHIFT_1;
+    if (highStart > 0x110000u) {
+        return false;
+    }
+
+    const std::size_t index1Length = highStart > 0x10000u ? ((highStart - 0x10000u) >> UTRIE2_SHIFT_1) : 0u;
+    const std::size_t index2Start = static_cast<std::size_t>(UTRIE2_INDEX_1_OFFSET) + index1Length;
+    if (indexLength < index2Start) {
+        return false;
+    }
+
+    const std::size_t index2NullOffset = static_cast<std::size_t>(header->index2NullOffset);
+    if (index2NullOffset + static_cast<std::size_t>(UTRIE2_INDEX_2_BLOCK_LENGTH) > indexLength) {
+        return false;
+    }
+
+    const auto* baseIndex = reinterpret_cast<const std::uint16_t*>(header + 1);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(UTRIE2_INDEX_2_BMP_LENGTH); ++i) {
+        if (!ValidateShiftedDataBlockOffset(valueBits, baseIndex[i], indexLength, dataLength)) {
+            return false;
+        }
+    }
+
+    for (std::size_t i = static_cast<std::size_t>(UTRIE2_UTF8_2B_INDEX_2_OFFSET); i < static_cast<std::size_t>(UTRIE2_INDEX_1_OFFSET);
+         ++i) {
+        if (!ValidateDataBlockOffset(valueBits, static_cast<std::size_t>(baseIndex[i]), 0x40u, indexLength, dataLength)) {
+            return false;
+        }
+    }
+
+    for (std::size_t i = static_cast<std::size_t>(UTRIE2_INDEX_1_OFFSET); i < index2Start; ++i) {
+        const std::size_t i2Block = static_cast<std::size_t>(baseIndex[i]);
+        if (i2Block < index2Start || i2Block + static_cast<std::size_t>(UTRIE2_INDEX_2_BLOCK_LENGTH) > indexLength) {
+            return false;
+        }
+    }
+
+    for (std::size_t i = index2Start; i < indexLength; ++i) {
+        if (!ValidateShiftedDataBlockOffset(valueBits, baseIndex[i], indexLength, dataLength)) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 struct EnumCallbacks {
