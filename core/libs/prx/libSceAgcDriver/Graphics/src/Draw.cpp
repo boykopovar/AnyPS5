@@ -2544,7 +2544,7 @@ ResolvedResources resolveDrawResources(const Context& context, const State& stat
             const bool moveRefused = spaceHeld && recorder != nullptr && !moved.has_value();
             const bool valid = spaceHeld && !moveRefused && cached->Revalidate(shaders, nullptr, moved ? std::span<const ShaderResources::MovedBuffer>(*moved) : std::span<const ShaderResources::MovedBuffer>{});
             if (counted && spaceHeld && !valid && !moveRefused) reuse = AddressDrawReuse::Revalidation;
-            if (moved.has_value()) {
+            if (valid && moved.has_value()) {
                 if (trimKey) CheckBufferAliases(shaders, state.color, draw.indexAddress, indexBytes);
                 if (counted && verifyAddressDrawReuse()) verifyServedSpace(context, state, draw, shaders, snapshots, indexBytes, *cached);
                 static_cast<void>(heldSpace.release());
