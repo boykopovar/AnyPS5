@@ -14,6 +14,8 @@
 #include <stdexcept>
 #include <string>
 #include <algorithm>
+#include <optional>
+#include <unordered_map>
 
 namespace {
 
@@ -217,16 +219,74 @@ void ApplicationHeapFinalize_nid_no_patch() {
     finalize();
 }
 
+namespace {
+
+struct CustomAllocation {
+    std::size_t count = 0;
+    std::size_t bytes = 0;
+};
+
+struct CustomAllocationTable {
+    static constexpr std::size_t BucketCount = 64;
+    struct Bucket {
+        std::mutex lock;
+        std::unordered_map<const void*, CustomAllocation> entries;
+    };
+    std::array<Bucket, BucketCount> buckets;
+
+    Bucket& bucketFor(const void* pointer) {
+        const auto raw = reinterpret_cast<std::uintptr_t>(pointer);
+        return buckets[(raw ^ (raw >> 6) ^ (raw >> 16)) & (BucketCount - 1)];
+    }
+};
+
+CustomAllocationTable& customAllocations() {
+    static auto* table = new CustomAllocationTable;
+    return *table;
+}
+
+void trackCustomAllocate(const void* pointer, std::size_t bytes) {
+    if (pointer == nullptr || heapKind.load(std::memory_order_acquire) != 2) return;
+    auto& bucket = customAllocations().bucketFor(pointer);
+    std::lock_guard lock(bucket.lock);
+    auto& entry = bucket.entries[pointer];
+    ++entry.count;
+    entry.bytes = bytes;
+}
+
+std::optional<std::size_t> trackCustomRelease(const void* pointer) {
+    if (pointer == nullptr || heapKind.load(std::memory_order_acquire) != 2) return std::nullopt;
+    auto& bucket = customAllocations().bucketFor(pointer);
+    std::lock_guard lock(bucket.lock);
+    const auto found = bucket.entries.find(pointer);
+    if (found == bucket.entries.end()) return std::nullopt;
+    const std::size_t bytes = found->second.bytes;
+    if (--found->second.count == 0) bucket.entries.erase(found);
+    return bytes;
+}
+
+bool customAllocationOwns(const void* pointer, std::size_t minimumBytes) {
+    auto& bucket = customAllocations().bucketFor(pointer);
+    std::lock_guard lock(bucket.lock);
+    const auto found = bucket.entries.find(pointer);
+    return found != bucket.entries.end() && found->second.bytes >= minimumBytes;
+}
+
+}
+
 void* ApplicationHeapAllocate_nid_no_patch(std::size_t bytes) {
     const auto allocate = callback<Allocate>(0);
     CallbackScope scope;
-    return requireAllocation(allocate(bytes));
+    void* result = requireAllocation(allocate(bytes));
+    trackCustomAllocate(result, bytes);
+    return result;
 }
 
 void ApplicationHeapFree_nid_no_patch(void* pointer) {
     if (pointer == nullptr) return;
     const auto free = callback<Free>(1);
     CallbackScope scope;
+    trackCustomRelease(pointer);
     free(pointer);
 }
 
@@ -237,7 +297,15 @@ void* ApplicationHeapReallocate_nid_no_patch(void* pointer, std::size_t bytes) {
     }
     const auto reallocate = callback<Reallocate>(3);
     CallbackScope scope;
-    return requireAllocation(reallocate(pointer, bytes));
+    const auto previousBytes = trackCustomRelease(pointer);
+    try {
+        void* result = requireAllocation(reallocate(pointer, bytes));
+        trackCustomAllocate(result, bytes);
+        return result;
+    } catch (...) {
+        if (previousBytes) trackCustomAllocate(pointer, *previousBytes);
+        throw;
+    }
 }
 
 void* ApplicationHeapAlign_nid_no_patch(std::size_t alignment, std::size_t bytes) {
@@ -246,6 +314,7 @@ void* ApplicationHeapAlign_nid_no_patch(std::size_t alignment, std::size_t bytes
     CallbackScope scope;
     void* pointer = requireAllocation(align(alignment, bytes));
     if (reinterpret_cast<std::uintptr_t>(pointer) % alignment != 0) throw std::runtime_error("application heap: allocator returned a misaligned pointer");
+    trackCustomAllocate(pointer, bytes);
     return pointer;
 }
 
@@ -282,8 +351,16 @@ void* ApplicationHeapRealign_nid_no_patch(void* pointer, std::size_t bytes, std:
         else realign = defaultRealign;
     }
     CallbackScope scope;
-    void* result = requireAllocation(realign(pointer, bytes, alignment));
+    const auto previousBytes = trackCustomRelease(pointer);
+    void* result = nullptr;
+    try {
+        result = requireAllocation(realign(pointer, bytes, alignment));
+    } catch (...) {
+        if (previousBytes) trackCustomAllocate(pointer, *previousBytes);
+        throw;
+    }
     if (reinterpret_cast<std::uintptr_t>(result) % alignment != 0) throw std::runtime_error("application heap: allocator returned a misaligned pointer");
+    trackCustomAllocate(result, bytes);
     return result;
 }
 
@@ -291,7 +368,9 @@ void* ApplicationHeapCalloc_nid_no_patch(std::size_t count, std::size_t bytes) {
     if (bytes != 0 && count > std::numeric_limits<std::size_t>::max() / bytes) throw std::length_error("application heap: calloc size overflow");
     const auto calloc = callback<Calloc>(2);
     CallbackScope scope;
-    return requireAllocation(calloc(count, bytes));
+    void* result = requireAllocation(calloc(count, bytes));
+    trackCustomAllocate(result, count * bytes);
+    return result;
 }
 
 int ApplicationHeapPosixAlign_nid_no_patch(void** pointer, std::size_t alignment, std::size_t bytes) {
@@ -306,6 +385,7 @@ int ApplicationHeapPosixAlign_nid_no_patch(void** pointer, std::size_t alignment
     requireAllocation(result);
     if (reinterpret_cast<std::uintptr_t>(result) % alignment != 0) throw std::runtime_error("application heap: allocator returned a misaligned pointer");
     *pointer = result;
+    trackCustomAllocate(result, bytes);
     return 0;
 }
 
@@ -352,4 +432,25 @@ std::size_t ApplicationHeapUsableSize_nid_no_patch(void* pointer) {
     if (usableSize == nullptr) return GuestHeap::GuestHeapUsableSize_nid_postfix(pointer);
     CallbackScope scope;
     return usableSize(pointer);
+}
+
+bool ApplicationHeapOwns_nid_no_patch(const void* pointer, std::size_t minimumBytes) {
+    if (pointer == nullptr) return false;
+    int kind = heapKind.load(std::memory_order_acquire);
+    if (kind == 0) {
+        std::unique_lock lock(heapMutex);
+        ensureInitialized(lock);
+        if (heapFailure || heapFinalized) return false;
+        kind = heapKind.load(std::memory_order_acquire);
+    }
+    if (publishedApi.load(std::memory_order_acquire) == nullptr) return false;
+    if (kind == 1) {
+        try {
+            return GuestHeap::GuestHeapUsableSize_nid_postfix(pointer) >= minimumBytes;
+        } catch (...) {
+            return false;
+        }
+    }
+    if (kind == 2) return customAllocationOwns(pointer, minimumBytes);
+    return false;
 }

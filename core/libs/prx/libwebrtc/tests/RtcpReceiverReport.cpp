@@ -341,7 +341,42 @@ void TestGuardedPointers() {
     guardSmallStorage.reportBlocksCapacity = guardSmallStorage.reportBlocksBegin + 1;
     RequireInvalidArgument([&] { destroyFn(&guardSmallStorage); });
 
+    std::array<WebRtcRtcpReportBlock, 2> stackBlocks{};
+    WebRtcRtcpReceiverReport stackSmallStorage = validReport;
+    stackSmallStorage.reportBlocksBegin = stackBlocks.data();
+    stackSmallStorage.reportBlocksEnd = stackBlocks.data() + 1;
+    stackSmallStorage.reportBlocksCapacity = stackBlocks.data() + stackBlocks.size();
+    RequireInvalidArgument([&] { destroyFn(&stackSmallStorage); });
+    Require(stackSmallStorage.reportBlocksBegin == stackBlocks.data());
+
+    std::vector<unsigned char> unownedBig(147 * sizeof(WebRtcRtcpReportBlock) + 0x27, 0);
+    const auto alignedUnowned = (reinterpret_cast<std::uintptr_t>(unownedBig.data()) + 0x27) & ~std::uintptr_t{0x1f};
+    reinterpret_cast<void**>(alignedUnowned)[-1] = unownedBig.data();
+    WebRtcRtcpReceiverReport unownedBigReport = validReport;
+    unownedBigReport.reportBlocksBegin = reinterpret_cast<WebRtcRtcpReportBlock*>(alignedUnowned);
+    unownedBigReport.reportBlocksEnd = unownedBigReport.reportBlocksBegin;
+    unownedBigReport.reportBlocksCapacity = unownedBigReport.reportBlocksBegin + 147;
+    RequireInvalidArgument([&] { destroyFn(&unownedBigReport); });
+    Require(unownedBigReport.reportBlocksBegin == reinterpret_cast<WebRtcRtcpReportBlock*>(alignedUnowned));
+
+    auto* undersizedSmall = static_cast<WebRtcRtcpReportBlock*>(malloc_nid_postfix(sizeof(WebRtcRtcpReportBlock)));
+    Require(undersizedSmall != nullptr);
+    WebRtcRtcpReceiverReport undersizedSmallReport = validReport;
+    undersizedSmallReport.reportBlocksBegin = undersizedSmall;
+    undersizedSmallReport.reportBlocksEnd = undersizedSmall;
+    undersizedSmallReport.reportBlocksCapacity = undersizedSmall + 4;
+    RequireInvalidArgument([&] { destroyFn(&undersizedSmallReport); });
+    Require(undersizedSmallReport.reportBlocksBegin == undersizedSmall);
+
+    WebRtcRtcpReceiverReport stackDeleteReport = validReport;
+    SetBlocks(stackDeleteReport, {Block(1, 0)}, 1);
+    WebRtcRtcpReportBlock* ownedBlocks = stackDeleteReport.reportBlocksBegin;
+    RequireInvalidArgument([&] { deleteFn(&stackDeleteReport); });
+    Require(stackDeleteReport.reportBlocksBegin == ownedBlocks);
+
     Require(frees == freesBefore && errno == EAGAIN);
+    free_nid_postfix(undersizedSmall);
+    Destroy(stackDeleteReport);
     Destroy(validReport);
 }
 

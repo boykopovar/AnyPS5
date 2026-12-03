@@ -45,6 +45,7 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libwebrtc/include/ModuleStorage.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
@@ -175,8 +176,14 @@ bool IsExecutableAddress(const void* address) {
         "ReceiverReport::IsExecutableAddress");
     return mapping && mapping->executable;
 #else
-    NotImplemented_nid_no_patch("ReceiverReport::IsExecutableAddress");
+    throw std::runtime_error("ReceiverReport::IsExecutableAddress: no checked executable probe is available on this host");
 #endif
+}
+
+bool OwnedHeapAllocation(const void* pointer, std::size_t minimumBytes) {
+    if (!pointer) return false;
+    const ErrnoGuard savedErrno;
+    return ApplicationHeapOwns_nid_no_patch(pointer, minimumBytes);
 }
 
 bool TryBlockSpan(const WebRtcRtcpReportBlock* begin, const WebRtcRtcpReportBlock* end, std::size_t& count) {
@@ -317,12 +324,15 @@ void APS5_VABI DestroyReceiverReport_nid_no_patch(WebRtcRtcpReceiverReport* repo
             const auto rawAddr = reinterpret_cast<std::uintptr_t>(rawStorage);
             if (rawAddr > std::numeric_limits<std::uintptr_t>::max() - BigAllocationPadding ||
                 ((rawAddr + BigAllocationPadding) & ~(BigAllocationAlignment - 1)) != storageAddr ||
-                capacity > std::numeric_limits<std::size_t>::max() - BigAllocationPadding ||
-                !Writable(rawStorage, capacity + BigAllocationPadding))
+                capacity > std::numeric_limits<std::size_t>::max() - BigAllocationPadding)
                 throw std::invalid_argument("ReceiverReport destructor requires a valid large allocation back-pointer");
+            const std::size_t allocationBytes = capacity + BigAllocationPadding;
+            if (!OwnedHeapAllocation(rawStorage, allocationBytes) || !Writable(rawStorage, allocationBytes))
+                throw std::invalid_argument("ReceiverReport destructor requires owned writable large report block storage");
             releaseTarget = rawStorage;
-        } else if (!Writable(state.reportBlocksBegin, capacity != 0 ? capacity : std::size_t{1})) {
-            throw std::invalid_argument("ReceiverReport destructor requires writable report block storage");
+        } else if (!OwnedHeapAllocation(state.reportBlocksBegin, capacity) ||
+            !Writable(state.reportBlocksBegin, capacity != 0 ? capacity : std::size_t{1})) {
+            throw std::invalid_argument("ReceiverReport destructor requires owned writable report block storage");
         }
     }
     WebRtcRtcpReceiverReport cleared = state;
@@ -336,6 +346,8 @@ void APS5_VABI DestroyReceiverReport_nid_no_patch(WebRtcRtcpReceiverReport* repo
 }
 
 void APS5_VABI DeleteReceiverReport_nid_no_patch(WebRtcRtcpReceiverReport* report) {
+    if (!report || !OwnedHeapAllocation(report, sizeof(*report)))
+        throw std::invalid_argument("ReceiverReport deleting destructor requires an owned report object");
     DestroyReceiverReport_nid_no_patch(report);
     _ZdlPv_nid_postfix(report);
 }
