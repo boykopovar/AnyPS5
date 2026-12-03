@@ -1010,7 +1010,7 @@ void RecordLinkDependency(std::uint64_t address, std::span<const std::byte> byte
     RecordLinkDependency(std::move(block), dependencies);
 }
 
-std::vector<std::uint32_t> ReadUserDataCallee(std::uint64_t address, std::uint32_t linkRegister, std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>>& dependencies, bool allowGetpc = false) {
+std::vector<std::uint32_t> ReadUserDataCallee(std::uint64_t address, std::uint32_t linkRegister, std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>>& dependencies, bool allowGetpc = false, bool record = true) {
     constexpr std::uint64_t page = 4096u;
     constexpr std::size_t limitWords = 1024u * 1024u / 4u;
     if (address % 4u != 0u) throw std::runtime_error("its callee address " + hexText(address) + " is not dword aligned");
@@ -1026,7 +1026,7 @@ std::vector<std::uint32_t> ReadUserDataCallee(std::uint64_t address, std::uint32
         std::vector<std::uint32_t> current(cached->size());
         GuestMemory::Read(address, std::as_writable_bytes(std::span(current)));
         if (current == *cached) {
-            RecordLinkDependency(address, std::as_bytes(std::span(current)), dependencies);
+            if (record) RecordLinkDependency(address, std::as_bytes(std::span(current)), dependencies);
             return current;
         }
     }
@@ -1035,7 +1035,7 @@ std::vector<std::uint32_t> ReadUserDataCallee(std::uint64_t address, std::uint32
         const auto length = ShaderRecompiler::UserDataCalleeLength(words, linkRegister, allowGetpc);
         if (length) {
             words.resize(*length);
-            RecordLinkDependency(address, std::as_bytes(std::span(words)), dependencies);
+            if (record) RecordLinkDependency(address, std::as_bytes(std::span(words)), dependencies);
             std::lock_guard lock(knownMutex);
             if (known.size() >= 4096u) known.clear();
             known.insert_or_assign(key, std::make_shared<const std::vector<std::uint32_t>>(words));
@@ -1070,10 +1070,11 @@ std::vector<std::uint8_t> ReadGuestBytes(std::uint64_t address, std::uint64_t by
     return data;
 }
 
+constexpr std::size_t LinkedTableCallees = 64u;
+
 std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::TableCall& call, std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>>& dependencies, bool split = false) {
     constexpr std::uint64_t limitBytes = 64u << 20u;
-    constexpr std::size_t splitCallees = 1024u;
-    constexpr std::size_t limitCallees = 64u;
+    constexpr std::size_t limitCallees = LinkedTableCallees;
     const auto slot = call.userDataRegister - request.context.userDataBaseRegister;
     ShaderRecompiler::ShaderBufferResource descriptor{};
     if (call.descriptorInUserData) {
@@ -1083,12 +1084,12 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         std::memcpy(descriptor.fields.data(), words, sizeof(words));
     } else {
         const auto pointer = call.constantPointer ? *call.constantPointer : static_cast<std::uint64_t>(request.context.userData[slot]) | static_cast<std::uint64_t>(request.context.userData[slot + 1u]) << 32u;
-        const auto words = ReadGuestBytes(pointer + call.descriptorOffset, 16u, "call table descriptor", dependencies);
+        const auto words = ReadGuestBytes(pointer + call.descriptorOffset, 16u, "call table descriptor", dependencies, !split);
         std::memcpy(descriptor.fields.data(), words.data(), words.size());
     }
     if (call.nestedDescriptorOffset) {
         if (*call.nestedDescriptorOffset + 16ull > descriptor.GetSize()) throw std::runtime_error("the buffer holding its call table descriptor has " + std::to_string(descriptor.GetSize()) + " bytes, too few for offset " + hexText(*call.nestedDescriptorOffset));
-        const auto nested = ReadGuestBytes(descriptor.Base48() + *call.nestedDescriptorOffset, 16u, "nested call table descriptor", dependencies);
+        const auto nested = ReadGuestBytes(descriptor.Base48() + *call.nestedDescriptorOffset, 16u, "nested call table descriptor", dependencies, !split);
         std::memcpy(descriptor.fields.data(), nested.data(), nested.size());
     }
     const auto bytes = descriptor.GetSize();
@@ -1109,16 +1110,25 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         if (target != 0u) targets.insert(target);
         if (call.entryStride == 0u) break;
     }
-    for (const auto& [address, count] : dependency->runs) {
-        const auto offset = dependency->words.size();
-        dependency->words.resize(offset + count);
-        std::memcpy(dependency->words.data() + offset, table.data() + address - descriptor.Base48(), count * sizeof(std::uint32_t));
+    if (split && targets.size() > SplitTableCallMaxTargets) throw std::runtime_error("its call table holds " + std::to_string(targets.size()) + " distinct targets; at most " + std::to_string(SplitTableCallMaxTargets) + " are split");
+    if (!split) {
+        for (const auto& [address, count] : dependency->runs) {
+            const auto offset = dependency->words.size();
+            dependency->words.resize(offset + count);
+            std::memcpy(dependency->words.data() + offset, table.data() + address - descriptor.Base48(), count * sizeof(std::uint32_t));
+        }
+        RecordLinkDependency(std::move(dependency), dependencies);
     }
-    RecordLinkDependency(std::move(dependency), dependencies);
-    if (split && targets.size() > splitCallees) throw std::runtime_error("its call table holds " + std::to_string(targets.size()) + " distinct targets; at most " + std::to_string(splitCallees) + " are split");
     if (!split && targets.size() > limitCallees) throw std::runtime_error("its call table holds " + std::to_string(targets.size()) + " distinct targets; at most " + std::to_string(limitCallees) + " are linked");
     std::vector<ShaderRecompiler::TableCallee> callees;
-    for (const auto target : targets) callees.push_back({target, ReadUserDataCallee(target, call.linkRegister, dependencies, true)});
+    std::uint64_t calleeBytes = 0;
+    for (const auto target : targets) {
+        callees.push_back({target, ReadUserDataCallee(target, call.linkRegister, dependencies, true, !split)});
+        calleeBytes += callees.back().code.size() * sizeof(std::uint32_t);
+        if (split && calleeBytes > SplitTableCallMaxCalleeBytes) {
+            throw std::runtime_error("its call table's " + std::to_string(targets.size()) + " distinct targets hold more than " + std::to_string(SplitTableCallMaxCalleeBytes) + " bytes of callee code; at most " + std::to_string(SplitTableCallMaxCalleeBytes) + " are split");
+        }
+    }
     return callees;
 }
 
@@ -1423,12 +1433,15 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     if (!site->call.has_value()) return nullptr;
     const auto& program = site->program;
     const auto& call = *site->call;
+#ifdef __APPLE__
+    if (call.constantPointer && DriverDetail::RetargetPs5DriverMemory(*call.constantPointer) != *call.constantPointer) return nullptr;
+#endif
     std::vector<ShaderRecompiler::TableCallee> callees;
     try {
         std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> dependencies;
         callees = ReadTableCallees(request, call, dependencies, true);
     } catch (const std::exception& error) {
-        return nullptr;
+        throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " splits the call to a target loaded from a table at program counter " + hexText(call.programCounter) + ", but " + error.what());
     }
     ReportTableCallSplit(request.shader.codeAddress, program, call, callees, request.context.waveSize);
     std::vector<std::uint64_t> key{request.shader.codeAddress, codeHash, vectorCount, request.context.waveSize};
@@ -1459,16 +1472,21 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
         std::string continuationRefusal;
         const auto continuation = ShaderRecompiler::ContinueTableCall(program, call, callees, vectorCount, continuationRefusal);
         static std::mutex reportMutex;
-        static std::set<std::uint64_t> reported;
+        static std::set<std::array<std::uint64_t, 3>> reported;
         {
             std::lock_guard reportLock(reportMutex);
-            if (reported.insert(request.shader.codeAddress).second) {
+            const std::uint64_t slots = continuation ? ShaderRecompiler::SplitStateAbi::SlotCount(continuation->registers) : 0u;
+            if (reported.insert({request.shader.codeAddress, callees.size(), slots}).second) {
                 if (continuation) {
                     std::fprintf(stderr, "[gpu] compute shader 0x%llx: table call at pc 0x%x continues across dispatches from the loop at pc 0x%x, replaying from pc 0x%x, %zu callees, %u state slots\n", static_cast<unsigned long long>(request.shader.codeAddress), call.programCounter, continuation->headerProgramCounter, continuation->replayProgramCounter, callees.size(), ShaderRecompiler::SplitStateAbi::SlotCount(continuation->registers));
                 } else {
                     std::fprintf(stderr, "[gpu] compute shader 0x%llx: table call at pc 0x%x neither splits (%s) nor continues (%s)\n", static_cast<unsigned long long>(request.shader.codeAddress), call.programCounter, refusal.c_str(), continuationRefusal.c_str());
                 }
             }
+        }
+        if (!continuation && callees.size() > LinkedTableCallees) {
+            throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " calls a target loaded from a table at program counter " + hexText(call.programCounter) + ", but its call table holds " + std::to_string(callees.size()) +
+                " distinct targets, more than the " + std::to_string(LinkedTableCallees) + " that are linked, and the call neither splits (" + refusal + ") nor continues (" + continuationRefusal + ")");
         }
         if (!continuation) return nullptr;
         built = ShaderRecompiler::BuildTableCallContinuation(program, call, callees, *continuation);
