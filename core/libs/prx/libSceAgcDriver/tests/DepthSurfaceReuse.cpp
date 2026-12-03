@@ -1490,6 +1490,16 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
     DepthSurfaceView(owned, {base, 0, {256, 256}, VK_FORMAT_D16_UNORM, 1.0f, 0});
     rebindKeepsWrite(sameFormat, sameFormatImage, "a D32S8 pairing of the plane owner's format, after a D16 surface took the plane from that owner");
 
+    DepthTarget metadataReplaced{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    metadataReplaced.htileAddress = htileAddress;
+    DepthSurfaceView(owned, metadataReplaced);
+    const auto metadataReplacedImage = lastImage;
+    RetireDepthSurfaces(owned.device, base, stride);
+    RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(htileAddress), htileBytes);
+    DepthSurfaceView(owned, metadataReplaced);
+    Require(lastImage == metadataReplacedImage, "binding a retired depth surface again after only its HTILE memory was replaced must reuse it");
+    ClearDepthSurfaces(owned.device);
+
     const auto displacedByNonCovering = [&](const DepthTarget& alias, const std::string& what) {
         DepthTarget displaced{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
         displaced.htileAddress = htileAddress;
