@@ -486,10 +486,14 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
     const Entry* flush = instr.IsClflush() ? &kClflush : instr.IsClflushopt() ? &kClflushopt : instr.IsClwb() ? &kClwb : nullptr;
     if (flush != nullptr) {
         const auto opcode = instr.Data + instr.OpcodeOffset();
-        if (std::find(instr.Data, opcode, X64OpcodeConstants::PrefixLock) != opcode)
+        if (std::find(instr.Data, opcode, X64OpcodeConstants::PrefixLock) != opcode) {
+            if (_target == Amd64OnlyTarget::FlushOnly) return std::nullopt;
             throw CodegenException(std::string(flush->Name) + " with a LOCK prefix");
+        }
         return _inPlace(*flush, length, {});
     }
+    if (_target == Amd64OnlyTarget::FlushOnly)
+        return std::nullopt;
 
     if (instr.IsMovntss())
         return _matchMovnts(instr, kMovntss);
