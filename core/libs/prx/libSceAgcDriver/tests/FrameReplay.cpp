@@ -2149,6 +2149,51 @@ void testHeldLabelByte(const std::filesystem::path& tool) {
     check(replayedOrder == std::vector<std::byte>{std::byte{Compute}, std::byte{0}, std::byte{0}, std::byte{0}}, "the replay released the compute queue through a delta byte of its label before the graphics queue's fence, so graphics wrote last");
 }
 
+void testHeldSharedByte(const std::filesystem::path& tool) {
+    constexpr std::uint32_t ComputeQueue = 0x20;
+    constexpr std::uint32_t Stored = 3;
+    const auto layout = allocate();
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+
+    flip();
+    auto* const fence = layout.label + 1;
+    auto graphics = commands(layout.firstCommands);
+    sceAgcDcbWaitRegMem(&graphics, 0, 3, 0, 0, layout.label, Done, 0xffffffffu, 0);
+    sceAgcDcbWriteData(&graphics, GraphicsMemory, 0, at(layout.label), &Stored, 1, 0, 1);
+    Packet first{layout.firstCommands, static_cast<std::uint32_t>(graphics.cursor_up - layout.firstCommands), 0, {}};
+    check(sceAgcDriverSubmitDcb(&first) == 0, "graphics submission failed");
+    auto compute = commands(layout.secondCommands);
+    sceAgcAcbWaitRegMem(&compute, 0, 3, 0, layout.label, Done, Done, 0);
+    Packet second{layout.secondCommands, static_cast<std::uint32_t>(compute.cursor_up - layout.secondCommands), 0, {}};
+    check(sceAgcDriverSubmitAcb(ComputeQueue, &second) == 0, "compute submission failed");
+    waitUntil([&] {
+        std::array<AgcDriver::AwaitedWait, 8> waits{};
+        const auto count = AgcDriverAwaitedWaits_nid_postfix(waits.data(), waits.size());
+        return std::count_if(waits.begin(), waits.begin() + static_cast<std::ptrdiff_t>(count), [&](const auto& wait) { return wait.address == at(layout.label); }) == 2;
+    }, "both queues did not park on the label");
+    std::atomic_ref<std::uint32_t>(*fence).store(Done, std::memory_order_release);
+    const auto extra = allocate();
+    auto later = commands(extra.firstCommands);
+    writeDone(later, layout.label + 2);
+    Packet third{extra.firstCommands, static_cast<std::uint32_t>(later.cursor_up - extra.firstCommands), 0, {}};
+    check(sceAgcDriverSubmitDcb(&third) == 0, "later graphics submission failed");
+    std::atomic_ref<std::uint32_t>(*layout.label).store(Done, std::memory_order_release);
+    AgcDriverWaitIdle_nid_postfix();
+    check(*layout.label == Stored, "the graphics queue did not store behind its wait");
+    flip();
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    const auto capture = checkCapture(2);
+    {
+        const FrameCaptureReader reader(capture);
+        check(!deltaStoredBytes(reader, layout.label), "the capture restores the label the graphics queue stored, so a second restore of its byte is not observable");
+    }
+    const auto edited = withDeltaByte(capture, fence, Done, layout.label, std::byte{Done});
+    const auto replayedLabel = replayed(tool, edited, layout.label, 4);
+    check(replayedLabel == std::vector<std::byte>{std::byte{Stored}, std::byte{0}, std::byte{0}, std::byte{0}}, "the replay restored the label's delta byte once for each held wait, so the second release undid the graphics queue's store");
+}
+
 void testRewindPageRestored(const std::filesystem::path& tool) {
     constexpr std::uint32_t ComputeQueue = 0x20;
     constexpr std::size_t Deltas = 8;
@@ -2263,11 +2308,11 @@ void testFillClearedBeforeRange(const std::filesystem::path& tool) {
 int main(int argc, char** argv) {
     const std::string mode = argc == 3 ? argv[2] : "";
     const std::map<std::string, void (*)(const std::filesystem::path&)> rewound{
-        {"rewind_store", testStoreAfterGatedCopy}, {"store_idle", testStoreAfterGatedCopyIdle}, {"store_idle_rewind", testStoreAfterRewoundCopyIdle}, {"store_idle_unwatched", testUnwatchedStoreBeforeReservation}, {"store_second_wait", testStoreBeforeSecondWaitOnGate}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_copy_held", testStoreBesideHeldCopy}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"gpu_store", testGpuStoreBehindRewind}, {"gpu_store_half", testGpuStoreOverHalfLabel}, {"gpu_fill", testFillRewrittenByTitle}, {"gpu_fill_half", testFillWordHalfStored}, {"gpu_restore_cached", testGpuFillRestoredToCachedValue}, {"unwatched_start", testInitiallyUnwatchedTitleStores}, {"unwatched_late", testLaterUnwatchedTitleStores}, {"unwatched_shared", testSharedTitleStores}, {"section_once", testUnchangedSectionStoredOnce}, {"partly_watched_once", testPartlyWatchedBlockOnce}, {"gpu_cleared", testFillClearedBeforeRange}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"held_label_byte", testHeldLabelByte}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}};
+        {"rewind_store", testStoreAfterGatedCopy}, {"store_idle", testStoreAfterGatedCopyIdle}, {"store_idle_rewind", testStoreAfterRewoundCopyIdle}, {"store_idle_unwatched", testUnwatchedStoreBeforeReservation}, {"store_second_wait", testStoreBeforeSecondWaitOnGate}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_copy_held", testStoreBesideHeldCopy}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"gpu_store", testGpuStoreBehindRewind}, {"gpu_store_half", testGpuStoreOverHalfLabel}, {"gpu_fill", testFillRewrittenByTitle}, {"gpu_fill_half", testFillWordHalfStored}, {"gpu_restore_cached", testGpuFillRestoredToCachedValue}, {"unwatched_start", testInitiallyUnwatchedTitleStores}, {"unwatched_late", testLaterUnwatchedTitleStores}, {"unwatched_shared", testSharedTitleStores}, {"section_once", testUnchangedSectionStoredOnce}, {"partly_watched_once", testPartlyWatchedBlockOnce}, {"gpu_cleared", testFillClearedBeforeRange}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"held_label_byte", testHeldLabelByte}, {"held_shared_byte", testHeldSharedByte}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
         {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"single_sample_depth", testSingleSampleDepthPasses}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|store_idle|store_idle_rewind|store_idle_unwatched|store_second_wait|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|gpu_store|gpu_store_half|gpu_fill|gpu_fill_half|gpu_restore_cached|unwatched_start|unwatched_late|unwatched_shared|section_once|partly_watched_once|gpu_cleared|fence_reuse|busy_queue|held_label_byte|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|store_idle|store_idle_rewind|store_idle_unwatched|store_second_wait|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|gpu_store|gpu_store_half|gpu_fill|gpu_fill_half|gpu_restore_cached|unwatched_start|unwatched_late|unwatched_shared|section_once|partly_watched_once|gpu_cleared|fence_reuse|busy_queue|held_label_byte|held_shared_byte|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only]\n");
         return 2;
     }
     int status = 0;

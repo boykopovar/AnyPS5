@@ -1086,7 +1086,15 @@ struct Replay {
             std::memcpy(target + from, bytes.data() + from, size - from);
             deltaBytes += chunk->bytes;
         }
-        for (const auto index : order) staged.push_back(std::move(operands[index]));
+        for (const auto index : order) {
+            auto& operand = operands[index];
+            for (const auto& earlier : staged) {
+                const auto from = std::max(earlier.address, operand.address);
+                const auto to = std::min(earlier.address + earlier.value.size(), operand.address + operand.value.size());
+                if (from < to) std::fill_n(operand.restored.begin() + static_cast<std::ptrdiff_t>(from - operand.address), to - from, false);
+            }
+            staged.push_back(std::move(operand));
+        }
         for (const auto& [control, value] : controls) std::atomic_ref<std::uint32_t>(*control).store(value, std::memory_order_release);
         for (const auto& [control, value] : releases) std::atomic_ref<std::uint32_t>(*control).store(value, std::memory_order_release);
         return staged;
