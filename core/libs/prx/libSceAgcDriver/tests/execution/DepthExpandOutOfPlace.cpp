@@ -514,7 +514,7 @@ bool RunLayerExports(TexelReader& reader) {
     constexpr std::uint32_t layerExports = (1u << 18u) | (1u << 19u) | (1u << 21u) | (1u << 24u);
     std::printf("%s: read base 0x%llx, write base 0x%llx\n", name.c_str(), static_cast<unsigned long long>(surfaces.depth), static_cast<unsigned long long>(surfaces.written));
     Submit(DepthDraw(surfaces, false, false), name + ": depth draw at the read base");
-    Submit(DepthDraw(surfaces, true, true, {}, 1.0f, Vertices, layerExports), name + ": DB expand from the read base to the write base");
+    Submit(DepthDraw(surfaces, true, true, {}, 1.0f, Vertices, {Width, Height}, layerExports), name + ": DB expand from the read base to the write base");
     return Expanded(reader, surfaces.written, DrawnDepth(reader, surfaces, name), name);
 }
 
