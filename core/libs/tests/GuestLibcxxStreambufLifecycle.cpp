@@ -92,7 +92,7 @@ void TestConstruction() {
     Require(stream.putStart == nullptr && stream.putCurrent == nullptr && stream.putEnd == nullptr);
     const auto* classic = _ZNSt3__16locale7classicEv_nid_postfix();
     Require(stream.locale.imp != nullptr && stream.locale.imp == classic->imp);
-    Require(_ZNSt3__16localeeqERKS0__nid_postfix(&stream.locale, classic));
+    Require(_ZNKSt3__16localeeqERKS0__nid_postfix(&stream.locale, classic));
     Require(stream.vtable->sync(&stream) == 0 && stream.vtable->showmanyc(&stream) == 0);
     Require(stream.vtable->uflow(&stream) == -1);
     Require(stream.vtable->xsgetn(&stream, &sentinel, 1) == 0);
