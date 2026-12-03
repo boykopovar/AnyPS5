@@ -3476,7 +3476,16 @@ void StorageTexture::settleDiscarded(std::span<const std::uint32_t> units) {
     for (const auto unit : units) {
         const auto begin = layerBegin(unit);
         const auto end = begin + layerBytes(unit);
-        std::erase_if(discardedRanges, [&](const auto& range) { return range.first >= begin && range.second <= end; });
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
+        for (const auto& [from, to] : discardedRanges) {
+            if (to <= begin || from >= end) {
+                kept.emplace_back(from, to);
+                continue;
+            }
+            if (from < begin) kept.emplace_back(from, begin);
+            if (to > end) kept.emplace_back(end, to);
+        }
+        discardedRanges = std::move(kept);
         discardingUnits[unit] = false;
     }
     if (discardingUnits.Any()) return;
