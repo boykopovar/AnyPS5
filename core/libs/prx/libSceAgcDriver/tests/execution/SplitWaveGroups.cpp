@@ -8,6 +8,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "Recompiler.hpp"
+#include "SplitStateAbi.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -21,12 +22,21 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static void SetWorkGroupCountLimitX(VulkanDevice& device, std::uint32_t limit) { device.setWorkGroupCountLimitX(limit); }
+};
+
+}
 
 namespace {
 
@@ -63,6 +73,7 @@ const std::vector<Case>& Cases() {
         {"plane-wave32", PlaneCode, {16, 16, 1}, 0, 2, 0, {}, 32, 1},
         {"line", LineCode, {256, 1, 1}, 0, 1, 0, {}, 64, 4},
         {"line192", LineCode, {192, 1, 1}, 0, 1, 0, {}, 64, 3},
+        {"line128", LineCode, {128, 1, 1}, 0, 1, 0, {}, 64, 2},
         {"line96", LineCode, {96, 1, 1}, 0, 1, 0, {}, 64, 1},
         {"plane-lds", LdsCode, {16, 16, 1}, 256, 2, 0, {}, 64, 1},
         {"plane-barrier", BarrierCode, {16, 16, 1}, 0, 2, 0, {}, 64, 1},
@@ -83,7 +94,7 @@ std::uint64_t Fnv(std::span<const std::uint32_t> words) {
     return hash;
 }
 
-std::uint64_t Compile(AgcDriver::VulkanDevice& device, const Case& item, bool split, std::uint32_t* groups) {
+std::uint64_t Compile(AgcDriver::VulkanDevice& device, const Case& item, bool split, std::uint32_t* groups, std::span<const std::uint32_t> splitState = {}) {
     constexpr std::array<std::uint32_t, 4> userData{0x200000u, 4u << 16u, 1024u, StoredFormat};
     const ShaderRecompiler::ShaderComputeStageInfo compute{item.threads, item.ldsDwords, {true, false, false}, false, item.threadIds, item.partialThreads, item.scratchDwords};
     ShaderRecompiler::RecompileRequest request{
@@ -91,6 +102,7 @@ std::uint64_t Compile(AgcDriver::VulkanDevice& device, const Case& item, bool sp
         {item.wave, 0, userData, compute, std::nullopt, std::nullopt, {}, std::nullopt},
         device.ComputeTarget(item.wave),
         {0, 0, 0, 128}};
+    request.context.splitState = splitState;
     request.target.splitWaveGroups = split;
     const auto result = ShaderRecompiler::Recompile(request);
     *groups = result.groupMultiplier;
@@ -117,28 +129,40 @@ void Forms(AgcDriver::VulkanDevice& device) {
         Require(expectedGroups == 1u || split != plain, std::string(item.name) + ": the split form compiled to the plain module");
         std::printf("form %s split %u %016llx\n", item.name, expectedGroups, static_cast<unsigned long long>(split));
     }
+    const Case splitPart{"line128-split-state", LineCode, {128, 1, 1}, 0, 1, 0, {}, 64, 1};
+    const auto encodedState = ShaderRecompiler::SplitStateAbi::Encode(ShaderRecompiler::SplitStateAbi::Plan{});
+    std::uint32_t splitPartGroups = 0;
+    const auto splitPartPlain = Compile(device, splitPart, false, &splitPartGroups, encodedState);
+    Require(splitPartGroups == 1u, "line128-split-state: the plain request multiplied the workgroups");
+    const auto splitPartRequested = Compile(device, splitPart, true, &splitPartGroups, encodedState);
+    Require(splitPartGroups == 1u && splitPartRequested == splitPartPlain, "line128-split-state: a split-state part multiplied the workgroups or changed module");
 }
 
-std::span<std::uint32_t> GuestOutput() {
+std::uint8_t* AllocateGuestBlock(std::size_t bytes) {
     std::uint8_t* block = nullptr;
 #ifdef _WIN32
-    block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(BlockBytes, 65536));
-    if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, BlockBytes, PAGE_READWRITE, BlockBytes);
+    block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 65536));
+    if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, bytes, PAGE_READWRITE, bytes);
 #else
     constexpr std::uintptr_t alignment = 65536;
-    void* mapped = mmap(nullptr, BlockBytes + alignment, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* mapped = mmap(nullptr, bytes + alignment, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapped != MAP_FAILED) {
         const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
         const auto aligned = (begin + alignment - 1) & ~(alignment - 1);
         if (aligned != begin) munmap(mapped, aligned - begin);
-        if (aligned + BlockBytes != begin + BlockBytes + alignment) munmap(reinterpret_cast<void*>(aligned + BlockBytes), begin + alignment - aligned);
+        if (aligned + bytes != begin + bytes + alignment) munmap(reinterpret_cast<void*>(aligned + bytes), begin + alignment - aligned);
         block = reinterpret_cast<std::uint8_t*>(aligned);
-        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, BlockBytes);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, bytes);
     }
 #endif
     Require(block != nullptr, "cannot allocate the guest block for the output");
-    GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
-    return {reinterpret_cast<std::uint32_t*>(block), OutputWords};
+    std::memset(block, 0, bytes);
+    GuestAllocations::Mutation().Add(block, bytes, true, true, true);
+    return block;
+}
+
+std::span<std::uint32_t> GuestOutput() {
+    return {reinterpret_cast<std::uint32_t*>(AllocateGuestBlock(BlockBytes)), OutputWords};
 }
 
 struct Launch {
@@ -228,8 +252,186 @@ void Staged(std::span<std::uint32_t> output, const Launch& launch, const std::ve
     Require(AgcDriver::VulkanDevice::SplitWaveDispatches() == before + (split ? 1u : 0u), name + ": the split form ran after the switch was unset");
 }
 
-void Dispatches(bool applies) {
-    auto output = GuestOutput();
+void ChunkBoundary(AgcDriver::VulkanDevice& device, std::span<std::uint32_t> output, bool applies) {
+    struct LimitGuard {
+        AgcDriver::VulkanDevice& device;
+        std::uint32_t saved;
+        explicit LimitGuard(AgcDriver::VulkanDevice& target, std::uint32_t limit) : device(target), saved(target.WorkGroupCountLimit()[0]) {
+            AgcDriver::VulkanDeviceTestAccess::SetWorkGroupCountLimitX(device, limit);
+        }
+        ~LimitGuard() {
+            AgcDriver::VulkanDeviceTestAccess::SetWorkGroupCountLimitX(device, saved);
+        }
+    };
+
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(output.data()));
+    const std::array<std::uint32_t, 4> userData{
+        static_cast<std::uint32_t>(address),
+        static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (4u << 16u),
+        static_cast<std::uint32_t>(output.size()),
+        StoredFormat};
+    const auto compileForOutput = [&](std::span<const std::uint32_t> code, std::array<std::uint32_t, 3> threads, std::uint32_t threadIds) {
+        const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+        const ShaderRecompiler::ShaderComputeStageInfo compute{threads, 0, {true, false, false}, false, threadIds};
+        ShaderRecompiler::RecompileRequest request{
+            {ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+            {64, 0, userData, compute, std::nullopt, std::nullopt, memory},
+            device.ComputeTarget(64),
+            {0, 0, 0, 128},
+            std::nullopt,
+            false};
+        request.target.splitWaveGroups = true;
+        return ShaderRecompiler::Recompile(request);
+    };
+
+    const auto line192 = compileForOutput(std::span<const std::uint32_t>(LineCode), {192, 1, 1}, 1);
+    Require(line192.groupMultiplier == (applies ? 3u : 1u), "chunk boundary: unexpected 192x1 groupMultiplier");
+    const auto plane256 = compileForOutput(std::span<const std::uint32_t>(PlaneCode), {16, 16, 1}, 2);
+    Require(plane256.groupMultiplier == (applies ? 4u : 1u), "chunk boundary: unexpected 16x16 groupMultiplier");
+
+    {
+        LimitGuard guard(device, 10u);
+        std::fill(output.begin(), output.end(), Untouched);
+        const auto beforeLine = AgcDriver::VulkanDevice::SplitWaveDispatches();
+        device.Dispatch(line192, 4, 1, 1, {}, reinterpret_cast<std::uintptr_t>(LineCode.data()));
+        device.WaitIdle();
+        AgcDriver::GuestMemory::FlushGpuWrites(address, output.size_bytes());
+        Require(AgcDriver::VulkanDevice::SplitWaveDispatches() == beforeLine + (applies ? 1u : 0u), "chunk boundary: 192x1 dispatch did not match expected split form count");
+        Same({output.begin(), output.end()}, ExpectedWaves(192, 768), "a 192x1 dispatch one guest group past the x-chunk boundary");
+
+        std::fill(output.begin(), output.end(), Untouched);
+        const auto beforePlane = AgcDriver::VulkanDevice::SplitWaveDispatches();
+        device.Dispatch(plane256, 3, 1, 1, {}, reinterpret_cast<std::uintptr_t>(PlaneCode.data()));
+        device.WaitIdle();
+        AgcDriver::GuestMemory::FlushGpuWrites(address, output.size_bytes());
+        Require(AgcDriver::VulkanDevice::SplitWaveDispatches() == beforePlane + (applies ? 1u : 0u), "chunk boundary: 16x16 dispatch did not match expected split form count");
+        Same({output.begin(), output.end()}, ExpectedWaves(256, 768), "a 16x16 dispatch one guest group past the x-chunk boundary");
+    }
+
+    if (applies) {
+        LimitGuard guard(device, 2u);
+        bool refused = false;
+        try {
+            device.Dispatch(line192, 4, 1, 1, {}, reinterpret_cast<std::uintptr_t>(LineCode.data()));
+        } catch (const std::runtime_error& error) {
+            Require(std::string(error.what()).find("holds fewer workgroups than one split guest workgroup needs") != std::string::npos, "chunk boundary: unexpected zero-step refusal: " + std::string(error.what()));
+            refused = true;
+        }
+        device.WaitIdle();
+        Require(refused, "chunk boundary: a workgroup limit below groupMultiplier was not refused");
+    }
+}
+
+std::uint32_t ServedCallee(std::uint32_t value, std::uint32_t callee) {
+    switch (callee % 3u) {
+        case 0: return value + 5u;
+        case 1: return value + 64u;
+        default: return value << 1u;
+    }
+}
+
+void CheckSplitTableCall128() {
+    constexpr std::uint32_t TableLanes = 128;
+    constexpr std::uint32_t TableGroups = 4;
+    constexpr std::uint32_t TotalInvocations = TableLanes * TableGroups;
+    constexpr std::uint32_t TableUserData = 14;
+    constexpr std::uint32_t TableOffset = 0x270;
+    constexpr std::uint32_t MaxCalls = 8;
+    constexpr std::size_t TableBlockBytes = 131072;
+    constexpr std::size_t CallerOffset = 0x0000;
+    constexpr std::size_t InputOffset = 0x2000;
+    constexpr std::size_t OutputOffset = 0x3000;
+    constexpr std::size_t UserBlockOffset = 0x5000;
+    constexpr std::size_t TableEntriesOffset = 0x8000;
+    constexpr std::size_t CalleeOffset = 0x1f000;
+
+    auto* block = AllocateGuestBlock(TableBlockBytes);
+    std::vector<std::uint32_t> caller{0x8f15870eu, 0x4a060015u, 0x34040682u, 0xe0301000u, 0x80000102u, 0xbf8c3f70u, 0xbeaa047eu, 0xbe960380u, 0x36080087u, 0x4a080881u};
+    const auto loop = static_cast<std::int32_t>(caller.size());
+    caller.insert(caller.end(), {0x8f148416u, 0xf4080406u, 0xfa000270u, 0xbf8cc07fu, 0xf4280208u, 0x28000000u, 0xbf8cc07fu, 0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu, 0x80168116u, 0x7da20816u});
+    caller.push_back(0xbf890000u | (static_cast<std::uint32_t>(loop - static_cast<std::int32_t>(caller.size() + 1u)) & 0xffffu));
+    caller.insert(caller.end(), {0xbefe042au, 0xe0701000u, 0x80010102u, 0xbf810000u});
+    std::memcpy(block + CallerOffset, caller.data(), caller.size() * sizeof(std::uint32_t));
+
+    const std::array<std::vector<std::uint32_t>, 3> callees{{
+        {0xbf068000u, 0x4a020285u, 0xbe80200eu},
+        {0x4a0202c0u, 0xbe80200eu},
+        {0x34020281u, 0xbe80200eu},
+    }};
+    std::array<std::uint64_t, 3> targets{};
+    for (std::size_t index = 0; index < callees.size(); ++index) {
+        const auto offset = CalleeOffset + index * 0x100u;
+        std::memcpy(block + offset, callees[index].data(), callees[index].size() * sizeof(std::uint32_t));
+        targets[index] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block + offset));
+    }
+
+    auto* input = reinterpret_cast<std::uint32_t*>(block + InputOffset);
+    auto* output = reinterpret_cast<std::uint32_t*>(block + OutputOffset);
+    for (std::uint32_t index = 0; index < TotalInvocations; ++index) {
+        input[index] = 0x9e3779b9u * (index + 1u);
+        output[index] = Untouched;
+    }
+
+    auto* table = reinterpret_cast<std::uint64_t*>(block + TableEntriesOffset);
+    constexpr std::size_t EntryCount = 64u;
+    for (std::size_t entry = 0; entry < EntryCount; ++entry) table[entry * 2u] = targets[entry % 3u];
+
+    const auto bufferDescriptor = [](const void* data, std::uint32_t bytes) {
+        const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data));
+        return std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
+    };
+    const auto tableDescriptor = bufferDescriptor(table, static_cast<std::uint32_t>(EntryCount * 16u));
+    std::memcpy(block + UserBlockOffset + TableOffset, tableDescriptor.data(), sizeof(tableDescriptor));
+
+    std::vector<std::uint32_t> userData(TableUserData, 0u);
+    const auto inputDescriptor = bufferDescriptor(input, TotalInvocations * 4u);
+    const auto outputDescriptor = bufferDescriptor(output, TotalInvocations * 4u);
+    std::copy(inputDescriptor.begin(), inputDescriptor.end(), userData.begin());
+    std::copy(outputDescriptor.begin(), outputDescriptor.end(), userData.begin() + 4);
+    const auto userBlock = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block + UserBlockOffset));
+    userData[12] = static_cast<std::uint32_t>(userBlock);
+    userData[13] = static_cast<std::uint32_t>(userBlock >> 32u);
+
+    const auto callerAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block + CallerOffset));
+    std::vector<std::uint32_t> words;
+    const auto setReg = [&](std::uint32_t offset, std::uint32_t value) {
+        words.insert(words.end(), {0xc0017600u, offset, value});
+    };
+    setReg(0x20c, static_cast<std::uint32_t>(callerAddress >> 8u));
+    setReg(0x20d, static_cast<std::uint32_t>(callerAddress >> 40u) & 0xffu);
+    setReg(0x212, 13u);
+    setReg(0x207, TableLanes);
+    setReg(0x208, 1u);
+    setReg(0x209, 1u);
+    setReg(0x213, (static_cast<std::uint32_t>(userData.size()) << 1u) | (1u << 7u));
+    for (std::uint32_t index = 0; index < userData.size(); ++index) setReg(0x240 + index, userData[index]);
+    words.insert(words.end(), {0xc0031500u, TableGroups, 1u, 1u, 0x41u});
+
+    AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::SplitWaveGroups, true);
+    const auto before = AgcDriver::VulkanDevice::SplitWaveDispatches();
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    AgcDriver::Submit(&packet, 0);
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
+    AgcDriver::Submit(&packet, 0);
+    AgcDriverWaitIdle_nid_postfix();
+    Require(AgcDriver::VulkanDevice::SplitWaveDispatches() == before, "a 128-thread split table call multiplied its workgroups");
+    AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::SplitWaveGroups, false);
+
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(output), TotalInvocations * sizeof(std::uint32_t));
+    for (std::uint32_t index = 0; index < TotalInvocations; ++index) {
+        auto expected = input[index];
+        const auto calls = (index & (MaxCalls - 1u)) + 1u;
+        for (std::uint32_t call = 0; call < calls; ++call) expected = ServedCallee(expected, call);
+        if (output[index] != expected) {
+            char text[160];
+            std::snprintf(text, sizeof(text), "128-thread split table call: invocation %u holds 0x%08x, expected 0x%08x", index, output[index], expected);
+            throw std::runtime_error(text);
+        }
+    }
+}
+
+void Dispatches(std::span<std::uint32_t> output, bool applies) {
     Staged(output, {PlaneCode, {16, 16, 1}, Rsrc2(2, 0), 4, 0x41u}, ExpectedWaves(256, 1024), applies, "a 16x16 workgroup");
     Staged(output, {LineCode, {256, 1, 1}, Rsrc2(1, 0), 4, 0x41u}, ExpectedWaves(256, 1024), applies, "a 256x1 workgroup");
     Staged(output, {LineCode, {192, 1, 1}, Rsrc2(1, 0), 4, 0x41u}, ExpectedWaves(192, 768), applies, "a 192x1 workgroup");
@@ -247,6 +449,7 @@ void Dispatches(bool applies) {
     Same(Run(output, indirect), ExpectedWaves(256, 1024), "a direct 16x16 dispatch after the indirect ones");
     Require(AgcDriver::VulkanDevice::SplitWaveDispatches() == before + (applies ? 1u : 0u), "the direct dispatch beside the indirect ones did not run the split form");
     AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::SplitWaveGroups, false);
+    CheckSplitTableCall128();
 }
 
 }
@@ -255,14 +458,25 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc == 2 ? argv[1] : "";
         Require(argc == 1 || mode == "--forms" || mode == "--dispatch", "usage: agc_driver_split_wave_groups_tests [--forms|--dispatch]");
+#ifdef _WIN32
+        Require(_putenv_s("APS5_SPLIT_TABLE_CALLS", "1") == 0, "cannot set APS5_SPLIT_TABLE_CALLS");
+#else
+        Require(setenv("APS5_SPLIT_TABLE_CALLS", "1", 1) == 0, "cannot set APS5_SPLIT_TABLE_CALLS");
+#endif
+        const bool runDispatch = argc == 1 || mode == "--dispatch";
+        std::span<std::uint32_t> output;
         bool applies = false;
         {
             auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
             applies = SplitApplies(*device);
             if (argc == 1 || mode == "--forms") Forms(*device);
+            if (runDispatch) {
+                output = GuestOutput();
+                ChunkBoundary(*device, output, applies);
+            }
         }
-        if (argc == 1 || mode == "--dispatch") Dispatches(applies);
+        if (runDispatch) Dispatches(output, applies);
         AgcDriverShutdown_nid_postfix();
         std::puts("split wave group tests passed");
         return 0;
