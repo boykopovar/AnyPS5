@@ -1773,6 +1773,17 @@ void testGcnReachedBufferLowering() {
     std::atomic_ref<std::uint32_t>(rewound[7]).store(0x80000000u);
     AgcDriverWaitIdle_nid_postfix();
     check(load(5) == 0x66, "the tail of a REWIND in a called buffer did not run once the title released it");
+    labels.fill(0);
+    static std::vector<std::uint32_t> rewritten;
+    rewritten = joinPackets({eop(labels[0], 0x11, 0), writeWord(labels[5], 0x66)});
+    const auto replacement = writeWord(labels[5], 0x77);
+    auto rewrite = makePacket(0x37, {0x00100200u, low(&rewritten[6]), high(&rewritten[6])});
+    rewrite.insert(rewrite.end(), replacement.begin(), replacement.end());
+    rewrite[0] += static_cast<std::uint32_t>(replacement.size()) << 16u;
+    words = joinPackets({rewrite, indirectBuffer(rewritten)});
+    submitWords(words);
+    AgcDriverWaitIdle_nid_postfix();
+    check(load(0) == 0x11 && load(5) == 0x77, "a called buffer with a lowered packet ran as copied after a packet before it rewrote it");
     const auto predicatedTarget = eop(labels[0], 0x11, 0, 1u);
     auto predicated = indirectBuffer(predicatedTarget);
     expectFailure([&] { submitWords(predicated); }, "guest cache actions, GPU events and interrupt delivery are not implemented");

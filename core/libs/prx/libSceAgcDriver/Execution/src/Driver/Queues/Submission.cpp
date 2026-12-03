@@ -41,10 +41,13 @@ bool pendingWriteOver(const std::uint32_t* target, std::size_t words) {
 struct SegmentCopyStart {
     std::uint64_t generation;
     bool underWrite;
+    std::shared_ptr<const std::vector<std::uint32_t>> source;
 };
 
 SegmentCopyStart startSegmentCopy(const std::uint32_t* target, std::size_t words) {
-    return {GuestMemory::TrackerGeneration(), pendingWriteOver(target, words)};
+    SegmentCopyStart copied{GuestMemory::TrackerGeneration(), pendingWriteOver(target, words), nullptr};
+    if (ShaderRecompiler::GcnGuestShaders()) copied.source = std::make_shared<const std::vector<std::uint32_t>>(target, target + words);
+    return copied;
 }
 
 bool lowerGcnPacket(Submission& submission, std::span<const std::uint32_t> packet) {
@@ -54,8 +57,10 @@ bool lowerGcnPacket(Submission& submission, std::span<const std::uint32_t> packe
 }
 
 void noteIndirectSegment(Submission& submission, std::size_t start, const std::uint32_t* target, std::size_t words, const SegmentCopyStart& copied) {
-    if (submission.commands.size() - start != words || !std::equal(submission.commands.begin() + static_cast<std::ptrdiff_t>(start), submission.commands.end(), target)) return;
-    submission.indirectSegments.push_back({start, target, words, nullptr, copied.generation, copied.underWrite || pendingWriteOver(target, words)});
+    const bool same = submission.commands.size() - start == words && std::equal(submission.commands.begin() + static_cast<std::ptrdiff_t>(start), submission.commands.end(), target);
+    const bool lowered = !same && copied.source != nullptr && std::ranges::none_of(submission.indirectSegments, [&](const Submission::IndirectSegment& nested) { return nested.start >= start; });
+    if (!same && !lowered) return;
+    submission.indirectSegments.push_back({start, target, words, nullptr, copied.generation, copied.underWrite || pendingWriteOver(target, words), submission.commands.size() - start, lowered ? copied.source : nullptr});
 }
 
 void collectLabelDwords(std::span<const std::uint32_t> packet, std::set<std::uint64_t>& dwords) {
@@ -426,8 +431,9 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
     if (finisherWrites) DrawFinisher::Get().Drain();
     std::vector<std::uint32_t> words(segment.words);
     GuestMemory::Read(address, std::as_writable_bytes(std::span(words)), alignof(std::uint32_t));
-    const auto end = segment.start + segment.words;
-    if (std::equal(words.begin(), words.end(), submission.commands.begin() + static_cast<std::ptrdiff_t>(segment.start))) return false;
+    const auto copiedWords = segment.copiedWords != 0 ? segment.copiedWords : segment.words;
+    const auto end = segment.start + copiedWords;
+    if (segment.source != nullptr ? std::ranges::equal(words, *segment.source) : std::equal(words.begin(), words.end(), submission.commands.begin() + static_cast<std::ptrdiff_t>(segment.start))) return false;
     Submission expanded{};
     expanded.queue = submission.queue;
     std::size_t budget = std::size_t{1} << 26u;
@@ -460,7 +466,7 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
     }
     if (DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x3f, "indirect_buffer_changed");
     if (DrawFinisher::Busy()) DrawFinisher::Get().Drain();
-    const auto delta = static_cast<std::ptrdiff_t>(expanded.commands.size()) - static_cast<std::ptrdiff_t>(segment.words);
+    const auto delta = static_cast<std::ptrdiff_t>(expanded.commands.size()) - static_cast<std::ptrdiff_t>(copiedWords);
     const auto moved = [&](std::size_t cursor) { return cursor >= end ? static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cursor) + delta) : cursor; };
     auto& commands = submission.commands;
     commands.erase(commands.begin() + static_cast<std::ptrdiff_t>(segment.start), commands.begin() + static_cast<std::ptrdiff_t>(end));
@@ -482,8 +488,8 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
     }
     submission.heldAtSubmit = std::move(held);
     std::vector<Submission::IndirectSegment> segments(submission.indirectSegments.begin(), submission.indirectSegments.begin() + static_cast<std::ptrdiff_t>(index));
-    for (const auto& nested : expanded.indirectSegments) segments.push_back({segment.start + nested.start, nested.target, nested.words, segment.waits});
-    for (auto later = submission.indirectSegments.begin() + static_cast<std::ptrdiff_t>(index) + 1; later != submission.indirectSegments.end(); ++later) segments.push_back({moved(later->start), later->target, later->words, later->waits});
+    for (const auto& nested : expanded.indirectSegments) segments.push_back({segment.start + nested.start, nested.target, nested.words, segment.waits, 0, false, nested.copiedWords, nested.source});
+    for (auto later = submission.indirectSegments.begin() + static_cast<std::ptrdiff_t>(index) + 1; later != submission.indirectSegments.end(); ++later) segments.push_back({moved(later->start), later->target, later->words, later->waits, 0, false, later->copiedWords, later->source});
     std::ranges::sort(segments, {}, &Submission::IndirectSegment::start);
     submission.indirectSegments = std::move(segments);
     std::set<std::uint64_t> written;
