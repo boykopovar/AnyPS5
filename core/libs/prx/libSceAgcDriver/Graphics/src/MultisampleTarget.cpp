@@ -189,6 +189,7 @@ std::uint64_t guardedColorBytes(const ColorTarget& target) {
 std::atomic<void (*)()> dccPublishHookForTest{nullptr};
 std::atomic<void (*)()> dccCopyHookForTest{nullptr};
 std::atomic<void (*)()> dccMaterializeHookForTest{nullptr};
+std::atomic<void (*)()> dccRecreateHookForTest{nullptr};
 
 class DccPublication {
 public:
@@ -1632,7 +1633,9 @@ MultisampleTarget& acquire(const Context& context, const ColorTarget& requested,
                 anyGuarded().store(!guarded().empty(), std::memory_order_release);
             }
             try {
+                target->Keep();
                 target->Recreate(use);
+                if (const auto hook = dccRecreateHookForTest.load(std::memory_order_acquire)) hook();
                 target->use->hostOnly.store(true, std::memory_order_release);
                 guard(context, use, target->active, target->metadataValid, target->use, target);
                 target->ApplyFastClear(use);
@@ -2646,6 +2649,10 @@ void SetMultisampleDccCopyHookForTest(void (*hook)()) {
 
 void SetMultisampleDccMaterializeHookForTest(void (*hook)()) {
     dccMaterializeHookForTest.store(hook, std::memory_order_release);
+}
+
+void SetMultisampleDccRecreateHookForTest(void (*hook)()) {
+    dccRecreateHookForTest.store(hook, std::memory_order_release);
 }
 
 void ClaimMultisampleTargetMemory(std::uint64_t address, std::uint64_t bytes) {

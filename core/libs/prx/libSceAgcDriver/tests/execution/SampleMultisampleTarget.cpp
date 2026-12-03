@@ -2515,6 +2515,11 @@ void FailDccMaterialization() {
     throw std::runtime_error("injected DCC color materialization failure");
 }
 
+void FailDccAfterRecreate() {
+    AgcDriver::Graphics::SetMultisampleDccRecreateHookForTest(nullptr);
+    throw std::runtime_error("injected DCC post-recreation failure");
+}
+
 void TextureDccTarget(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
     using namespace AgcDriver::Graphics;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -2615,6 +2620,19 @@ void TextureDccTarget(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
         Require(failure == "injected DCC color materialization failure", "recreation did not propagate the materialization failure: " + failure);
         bind(recreated);
         Require(MultisampleDccUnwatchLocksGpu(metadata), "recreation retry left the DCC target without guards");
+        SetMultisampleDccRecreateHookForTest(&FailDccAfterRecreate);
+        failure.clear();
+        try {
+            Draw(device, TargetState(target));
+        } catch (const std::exception& error) {
+            failure = error.what();
+        }
+        SetMultisampleDccRecreateHookForTest(nullptr);
+        Require(failure == "injected DCC post-recreation failure", "recorded recreation did not propagate its failure: " + failure);
+        Draw(device, TargetState(target));
+        device.SubmitRecorded(true);
+        device.WaitIdle();
+        Require(MultisampleDccUnwatchLocksGpu(metadata), "recorded recreation retry left the DCC target without guards");
         clear();
     }
 #endif
