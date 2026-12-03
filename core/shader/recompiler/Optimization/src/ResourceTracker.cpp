@@ -871,8 +871,6 @@ private:
         FirstLaneOffset baseLane;
         bool laneBase = false;
         for (std::uint32_t dword = 0; dword < words; dword++) {
-            // An _a sample ORs its adjust values into the reserved bits of S# dword 3; the record
-            // is the read under that OR, as for a sampler that is not in a table (MakeSource).
             IrValue* read = ResolveInvariantPhi(m_program.Resources(), sampler && sampleAdjust && dword == 3u ? canonicalizeSampleAdjustDword3(handle.Argument(dword)) : handle.Argument(dword));
             if (read == nullptr) return false;
             std::uint32_t memoryIndex = 0;
