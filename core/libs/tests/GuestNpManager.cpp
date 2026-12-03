@@ -1337,6 +1337,10 @@ void CheckMemoryAllocator() {
     auto* block = static_cast<std::byte*>(allocator->allocate(0x40, allocator->context));
     Require(block != nullptr, "allocator allocate");
     for (std::size_t index = 0; index < 0x40; ++index) block[index] = static_cast<std::byte>(index);
+    allocator->release(nullptr, allocator->context);
+    auto* fresh = static_cast<std::byte*>(allocator->reallocate(nullptr, 0x20, allocator->context));
+    Require(fresh != nullptr, "allocator reallocate of a null block");
+    Require(allocator->reallocate(fresh, 0, allocator->context) == nullptr, "allocator reallocate to zero releases the block");
     auto* grown = static_cast<std::byte*>(allocator->reallocate(block, 0x100, allocator->context));
     Require(grown != nullptr, "allocator reallocate");
     for (std::size_t index = 0; index < 0x40; ++index) Require(grown[index] == static_cast<std::byte>(index), "allocator reallocate kept the contents");
@@ -1375,6 +1379,10 @@ void CheckIpcMemoryAllocator() {
     auto* block = static_cast<std::byte*>(allocator->allocate(0x40, allocator->context));
     Require(block != nullptr, "IPC allocator allocate");
     for (std::size_t index = 0; index < 0x40; ++index) block[index] = static_cast<std::byte>(index);
+    allocator->release(nullptr, allocator->context);
+    auto* fresh = static_cast<std::byte*>(allocator->reallocate(nullptr, 0x20, allocator->context));
+    Require(fresh != nullptr, "IPC allocator reallocate of a null block");
+    Require(allocator->reallocate(fresh, 0, allocator->context) == nullptr, "IPC allocator reallocate to zero releases the block");
     auto* grown = static_cast<std::byte*>(allocator->reallocate(block, 0x100, allocator->context));
     Require(grown != nullptr, "IPC allocator reallocate");
     for (std::size_t index = 0; index < 0x40; ++index) Require(grown[index] == static_cast<std::byte>(index), "IPC allocator reallocate kept the contents");

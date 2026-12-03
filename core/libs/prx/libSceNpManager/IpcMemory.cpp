@@ -134,7 +134,7 @@ void* APS5_VABI _sceNpIpcMallocImpl(std::size_t size, void*) {
         return nullptr;
     }
     if (kind == MemoryKind::Destroyed) return nullptr;
-    void* pointer = _sceNpHeapMalloc(&heap, size);
+    void* pointer = _sceNpHeapMalloc_nid_postfix(&heap, size);
     if (pointer != nullptr) {
         ++liveAllocations;
         return pointer;
@@ -152,13 +152,16 @@ void* APS5_VABI _sceNpIpcReallocImpl(void* pointer, std::size_t size, void*) {
         return nullptr;
     }
     if (kind == MemoryKind::Destroyed) return nullptr;
-    void* result = _sceNpHeapRealloc(&heap, pointer, size);
-    if (result == nullptr) {
-        Log("_sceNpIpcReallocImpl");
-        std::printf("realloc failed. size=%zd\n", size);
-        PrintStatus("_printMemStatus");
+    void* result = _sceNpHeapRealloc_nid_postfix(&heap, pointer, size);
+    if (result != nullptr) {
+        if (pointer == nullptr) ++liveAllocations;
+        return result;
     }
-    return result;
+    if (pointer != nullptr && size == 0u) --liveAllocations;
+    Log("_sceNpIpcReallocImpl");
+    std::printf("realloc failed. size=%zd\n", size);
+    PrintStatus("_printMemStatus");
+    return nullptr;
 }
 
 void APS5_VABI _sceNpIpcFreeImpl(void* pointer, void*) {
@@ -172,7 +175,8 @@ void APS5_VABI _sceNpIpcFreeImpl(void* pointer, void*) {
         std::printf("invalid memory state %d\n", static_cast<int>(kind));
         return;
     }
-    _sceNpHeapFree(&heap, pointer);
+    if (pointer == nullptr) return;
+    _sceNpHeapFree_nid_postfix(&heap, pointer);
     --liveAllocations;
 }
 

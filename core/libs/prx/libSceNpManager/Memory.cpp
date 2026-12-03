@@ -95,7 +95,7 @@ int APS5_VABI _sceNpManagerDestroyMemory() {
 void* APS5_VABI _sceNpManagerMallocImpl(std::size_t size, void*) {
     std::lock_guard lock(memoryMutex);
     if (!initialized || kind == MemoryKind::Destroyed) return nullptr;
-    void* pointer = _sceNpHeapMalloc(&heap, size);
+    void* pointer = _sceNpHeapMalloc_nid_postfix(&heap, size);
     if (pointer != nullptr) {
         ++liveAllocations;
         return pointer;
@@ -108,18 +108,22 @@ void* APS5_VABI _sceNpManagerMallocImpl(std::size_t size, void*) {
 void* APS5_VABI _sceNpManagerReallocImpl(void* pointer, std::size_t size, void*) {
     std::lock_guard lock(memoryMutex);
     if (!initialized || kind == MemoryKind::Destroyed) return nullptr;
-    void* result = _sceNpHeapRealloc(&heap, pointer, size);
-    if (result == nullptr) {
-        std::printf("[NpMgr] _sceNpManagerReallocImpl realloc failed\n");
-        PrintStatus();
+    void* result = _sceNpHeapRealloc_nid_postfix(&heap, pointer, size);
+    if (result != nullptr) {
+        if (pointer == nullptr) ++liveAllocations;
+        return result;
     }
-    return result;
+    if (pointer != nullptr && size == 0u) --liveAllocations;
+    std::printf("[NpMgr] _sceNpManagerReallocImpl realloc failed\n");
+    PrintStatus();
+    return nullptr;
 }
 
 void APS5_VABI _sceNpManagerFreeImpl(void* pointer, void*) {
     std::lock_guard lock(memoryMutex);
     if (!initialized || kind == MemoryKind::Destroyed) return;
-    _sceNpHeapFree(&heap, pointer);
+    if (pointer == nullptr) return;
+    _sceNpHeapFree_nid_postfix(&heap, pointer);
     --liveAllocations;
 }
 
