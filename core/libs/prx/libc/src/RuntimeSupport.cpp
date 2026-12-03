@@ -467,9 +467,10 @@ int CrtNewSetup_nid_no_patch(const void* table) {
         throw std::invalid_argument("_new_setup: unreadable primary slots");
     }
     if (!SlotGroupIsUniform(primary, 8)) return 1;
+    const bool primaryPresent = primary[0] != 0;
     const bool hasExtended = size >= extendedTableBytes;
     std::uintptr_t extended[4]{};
-    if (hasExtended && !CopyInOffset(extended, table, offsetof(CrtSetupTable, extended), sizeof(extended))) {
+    if (hasExtended && primaryPresent && !CopyInOffset(extended, table, offsetof(CrtSetupTable, extended), sizeof(extended))) {
         throw std::invalid_argument("_new_setup: unreadable extended slots");
     }
     const bool hasTrailing = size >= trailingTableBytes;
@@ -477,7 +478,6 @@ int CrtNewSetup_nid_no_patch(const void* table) {
     if (hasTrailing && !CopyInOffset(trailing, table, offsetof(CrtSetupTable, trailing), sizeof(trailing))) {
         throw std::invalid_argument("_new_setup: unreadable trailing slots");
     }
-    const bool primaryPresent = primary[0] != 0;
     if (primaryPresent) CopySlots(primary, g_crtPrimarySlots, 8);
     if (!hasExtended) return 0;
     if (primaryPresent) {

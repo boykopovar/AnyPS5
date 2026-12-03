@@ -169,6 +169,12 @@ void AbuttingChecks() {
 
     std::memset(region.table, 0, 0x50);
     region.table->size = 0x70;
+    errno = 78;
+    Require(_new_setup_nid_postfix(region.table) == 0);
+    Require(errno == 78);
+
+    std::memset(region.table, 0, 0x50);
+    region.table->size = 0x70;
     Fill(region.table->primary, 8, 0x5000);
     Require(ThrowsInvalid([&] { _new_setup_nid_postfix(region.table); }));
 
