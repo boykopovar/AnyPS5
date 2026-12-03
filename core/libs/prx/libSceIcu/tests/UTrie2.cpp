@@ -1,9 +1,12 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -627,6 +630,139 @@ void TestIndex1BlockReferences() {
     }
 }
 
+void TestOpenedTrieOwnsItsBytes() {
+    for (const std::int32_t valueBits : {ValueBits16, ValueBits32}) {
+        UTrie2* trie = nullptr;
+        {
+            TrieFixture fixture = BuildFixture(valueBits, true);
+            std::int32_t status = Success;
+            trie = OpenFixture(valueBits, fixture, status);
+            Expect(trie != nullptr && status == Success, "open fixture for ownership test");
+            std::fill(fixture.words.begin(), fixture.words.end(), 0xFFFFFFFFu);
+            Expect(utrie2_get32_nid_postfix(trie, 0x4E00) == FixtureSpecial, "lookup after caller overwrites serialized bytes");
+        }
+        Expect(utrie2_get32_nid_postfix(trie, 0x10800) == FixtureSpecial, "lookup after caller releases serialized bytes");
+        Expect(utrie2_get32_nid_postfix(trie, 0x11000) == FixtureHigh, "highValue after caller releases serialized bytes");
+
+        EnumContext state{0, 0, 0, {}};
+        utrie2_enum_nid_postfix(trie, nullptr, CollectRange_nid_no_patch, &state);
+        Expect(HasRange(state, 0x10800, 0x1081F, FixtureSpecial), "enum after caller releases serialized bytes");
+
+        TrieFixture expected = BuildFixture(valueBits, true);
+        std::vector<std::uint32_t> serialized(expected.words.size());
+        std::int32_t status = Success;
+        const std::int32_t written = utrie2_serialize_nid_postfix(trie, serialized.data(), expected.length, &status);
+        Expect(status == Success && written == expected.length &&
+                   std::memcmp(serialized.data(), expected.words.data(), static_cast<std::size_t>(written)) == 0,
+               "serialize reproduces the bytes the trie was opened from");
+        utrie2_close_nid_postfix(trie);
+    }
+}
+
+void TestCloseIsTerminal() {
+    std::int32_t status = Success;
+    UTrie2* trie = utrie2_openDummy_nid_postfix(ValueBits32, 0x1111u, 0x2222u, &status);
+    Expect(trie != nullptr && status == Success, "openDummy for terminal close");
+    utrie2_close_nid_postfix(trie);
+
+    const std::uint8_t utf8[] = {0xE2, 0x82, 0xAC};
+    Expect(Throws([trie] { utrie2_get32_nid_postfix(trie, 0x41); }), "get32 after close is rejected");
+    Expect(Throws([trie] { utrie2_get32FromLeadSurrogateCodeUnit_nid_postfix(trie, 0xD800); }),
+           "lead surrogate lookup after close is rejected");
+    Expect(Throws([trie] { utrie2_isFrozen_nid_postfix(trie); }), "isFrozen after close is rejected");
+    Expect(Throws([trie] {
+               std::int32_t err = Success;
+               utrie2_serialize_nid_postfix(trie, nullptr, 0, &err);
+           }),
+           "serialize after close is rejected");
+    Expect(Throws([trie] { utrie2_enum_nid_postfix(trie, nullptr, CollectRange_nid_no_patch, nullptr); }),
+           "enum after close is rejected");
+    Expect(Throws([trie] { utrie2_enumForLeadSurrogate_nid_postfix(trie, 0xD800, nullptr, CollectRange_nid_no_patch, nullptr); }),
+           "enumForLeadSurrogate after close is rejected");
+    Expect(Throws([trie, &utf8] { utrie2_internalU8NextIndex_nid_postfix(trie, utf8[0], utf8 + 1, utf8 + sizeof(utf8)); }),
+           "internalU8NextIndex after close is rejected");
+    Expect(Throws([trie, &utf8] { utrie2_internalU8PrevIndex_nid_postfix(trie, utf8[2], utf8, utf8 + 2); }),
+           "internalU8PrevIndex after close is rejected");
+    utrie2_close_nid_postfix(trie);
+}
+
+struct DeferredCloseContext {
+    UTrie2* trie;
+    std::int32_t calls;
+    bool rejectedAfterClose;
+    std::vector<EnumRangeRecord> ranges;
+};
+
+std::int8_t APS5_VABI CloseThenUseRange_nid_no_patch(const void* context, std::int32_t start, std::int32_t end,
+                                                     std::uint32_t value) {
+    auto* state = const_cast<DeferredCloseContext*>(static_cast<const DeferredCloseContext*>(context));
+    if (state->calls++ == 0) {
+        utrie2_close_nid_postfix(state->trie);
+        UTrie2* trie = state->trie;
+        state->rejectedAfterClose = Throws([trie] { utrie2_get32_nid_postfix(trie, 0x41); });
+    }
+    state->ranges.push_back({start, end, value});
+    return 1;
+}
+
+void TestCloseDuringEnumIsDeferred() {
+    for (const std::int32_t valueBits : {ValueBits16, ValueBits32}) {
+        TrieFixture fixture = BuildFixture(valueBits, true);
+        std::int32_t status = Success;
+        UTrie2* trie = OpenFixture(valueBits, fixture, status);
+        Expect(trie != nullptr && status == Success, "open fixture for deferred close");
+
+        DeferredCloseContext state{trie, 0, false, {}};
+        utrie2_enum_nid_postfix(trie, nullptr, CloseThenUseRange_nid_no_patch, &state);
+        Expect(state.rejectedAfterClose, "new use inside the enumeration is rejected once close is requested");
+        bool sawSupplementary = false;
+        for (const EnumRangeRecord& range : state.ranges) {
+            if (range.start == 0x10800 && range.end == 0x1081F && range.value == FixtureSpecial) sawSupplementary = true;
+        }
+        Expect(sawSupplementary, "enumeration finishes over intact data after close is requested");
+        Expect(Throws([trie] { utrie2_get32_nid_postfix(trie, 0x41); }), "get32 after deferred close completes is rejected");
+    }
+}
+
+struct BlockingEnumContext {
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    std::int32_t calls = 0;
+};
+
+std::int8_t APS5_VABI BlockingRange_nid_no_patch(const void* context, std::int32_t, std::int32_t, std::uint32_t) {
+    auto* state = const_cast<BlockingEnumContext*>(static_cast<const BlockingEnumContext*>(context));
+    if (state->calls++ == 0) {
+        state->entered = true;
+        while (!state->release) {
+            std::this_thread::yield();
+        }
+    }
+    return 1;
+}
+
+void TestConcurrentCloseWaitsForActiveUse() {
+    TrieFixture fixture = BuildFixture(ValueBits32, true);
+    std::int32_t status = Success;
+    UTrie2* trie = OpenFixture(ValueBits32, fixture, status);
+    Expect(trie != nullptr && status == Success, "open fixture for concurrent close");
+
+    BlockingEnumContext state;
+    std::thread worker([trie, &state] { utrie2_enum_nid_postfix(trie, nullptr, BlockingRange_nid_no_patch, &state); });
+    while (!state.entered) {
+        std::this_thread::yield();
+    }
+
+    utrie2_close_nid_postfix(trie);
+    const bool rejectedWhilePending = Throws([trie] { utrie2_get32_nid_postfix(trie, 0x41); });
+    state.release = true;
+    worker.join();
+
+    Expect(rejectedWhilePending, "new use from another thread is rejected while close is pending");
+    Expect(state.calls > 1, "active enumeration on another thread completes after close is requested");
+    Expect(Throws([trie] { utrie2_get32_nid_postfix(trie, 0x41); }), "get32 after concurrent close completes is rejected");
+}
+
 } // namespace
 
 int main() {
@@ -640,5 +776,9 @@ int main() {
     TestIndex1SharesBmpBlock();
     TestDataNullBlockBounds();
     TestIndex1BlockReferences();
+    TestOpenedTrieOwnsItsBytes();
+    TestCloseIsTerminal();
+    TestCloseDuringEnumIsDeferred();
+    TestConcurrentCloseWaitsForActiveUse();
     return 0;
 }

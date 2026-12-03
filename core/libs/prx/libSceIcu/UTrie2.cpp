@@ -1,48 +1,81 @@
 #include "prx/libSceIcu/UTrie2.hpp"
 #include "prx/libc/include/General.hpp"
+#include "cmemory.h"
 #include "utrie2_impl.h"
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
 namespace {
 
-struct ActiveTrieState {
-    std::size_t activeEnums = 0;
-    bool closePending = false;
+template <typename T>
+T* Required(T* pointer) {
+    if (!pointer) APS5_INVALID_ARG_EX;
+    return pointer;
+}
+
+UErrorCode* Status(std::int32_t* error) {
+    return reinterpret_cast<UErrorCode*>(Required(error));
+}
+
+struct OpenTrieState {
+    std::size_t users = 0;
+    bool closing = false;
 };
 
-std::mutex activeTriesMutex;
-std::unordered_map<const UTrie2*, ActiveTrieState> activeTries;
+std::mutex openTriesMutex;
+std::unordered_map<const UTrie2*, OpenTrieState> openTries;
 
-class ActiveEnumGuard {
+UTrie2* RegisterTrie(UTrie2* trie) {
+    if (!trie) return nullptr;
+    try {
+        std::lock_guard<std::mutex> lock(openTriesMutex);
+        openTries.insert_or_assign(trie, OpenTrieState{});
+    } catch (...) {
+        utrie2_close(trie);
+        throw;
+    }
+    return trie;
+}
+
+class TrieUse {
 public:
-    explicit ActiveEnumGuard(const UTrie2* trie) : trie_(trie) {
-        std::lock_guard<std::mutex> lock(activeTriesMutex);
-        ++activeTries[trie_].activeEnums;
+    explicit TrieUse(const UTrie2* trie) : trie_(Required(trie)) {
+        std::lock_guard<std::mutex> lock(openTriesMutex);
+        const auto it = openTries.find(trie_);
+        if (it == openTries.end() || it->second.closing) APS5_INVALID_ARG_EX;
+        ++it->second.users;
     }
 
-    ActiveEnumGuard(const ActiveEnumGuard&) = delete;
-    ActiveEnumGuard& operator=(const ActiveEnumGuard&) = delete;
+    TrieUse(const TrieUse&) = delete;
+    TrieUse& operator=(const TrieUse&) = delete;
 
-    ~ActiveEnumGuard() {
-        bool shouldClose = false;
+    ~TrieUse() {
+        bool destroy = false;
         {
-            std::lock_guard<std::mutex> lock(activeTriesMutex);
-            const auto it = activeTries.find(trie_);
-            if (it != activeTries.end() && --it->second.activeEnums == 0) {
-                shouldClose = it->second.closePending;
-                activeTries.erase(it);
+            std::lock_guard<std::mutex> lock(openTriesMutex);
+            const auto it = openTries.find(trie_);
+            if (it != openTries.end() && --it->second.users == 0 && it->second.closing) {
+                openTries.erase(it);
+                destroy = true;
             }
         }
-        if (shouldClose) {
+        if (destroy) {
             utrie2_close(const_cast<UTrie2*>(trie_));
         }
     }
 
+    const UTrie2* get() const { return trie_; }
+
 private:
     const UTrie2* trie_;
+};
+
+struct UprvFree {
+    void operator()(void* memory) const { uprv_free(memory); }
 };
 
 bool ValidateDataBlockOffset(std::int32_t valueBits, std::size_t block, std::size_t blockLength, std::size_t indexLength,
@@ -71,13 +104,19 @@ bool ValidateIndex2Block(std::int32_t valueBits, const std::uint16_t* index, std
     return true;
 }
 
-bool ValidateSerializedTrie(std::int32_t valueBits, const void* data, std::int32_t length) {
-    if (!data || length < static_cast<std::int32_t>(sizeof(UTrie2Header)) ||
-        (reinterpret_cast<std::uintptr_t>(data) & 3u) != 0 ||
-        (valueBits != UTRIE2_16_VALUE_BITS && valueBits != UTRIE2_32_VALUE_BITS)) {
-        return true;
-    }
+bool MeetsOpenPreconditions(std::int32_t valueBits, const void* data, std::int32_t length) {
+    return data && length >= static_cast<std::int32_t>(sizeof(UTrie2Header)) &&
+           (reinterpret_cast<std::uintptr_t>(data) & 3u) == 0 &&
+           (valueBits == UTRIE2_16_VALUE_BITS || valueBits == UTRIE2_32_VALUE_BITS);
+}
 
+std::size_t SerializedLength(std::int32_t valueBits, const UTrie2Header& header) {
+    const std::size_t dataLength = static_cast<std::size_t>(header.shiftedDataLength) << UTRIE2_INDEX_SHIFT;
+    const std::size_t dataElementSize = valueBits == UTRIE2_16_VALUE_BITS ? 2u : 4u;
+    return sizeof(UTrie2Header) + static_cast<std::size_t>(header.indexLength) * 2u + dataLength * dataElementSize;
+}
+
+bool ValidateSerializedTrie(std::int32_t valueBits, const void* data, std::size_t length) {
     const auto* header = static_cast<const UTrie2Header*>(data);
     if (header->signature != UTRIE2_SIG ||
         static_cast<std::int32_t>(header->options & UTRIE2_OPTIONS_VALUE_BITS_MASK) != valueBits) {
@@ -86,10 +125,8 @@ bool ValidateSerializedTrie(std::int32_t valueBits, const void* data, std::int32
 
     const std::size_t indexLength = static_cast<std::size_t>(header->indexLength);
     const std::size_t dataLength = static_cast<std::size_t>(header->shiftedDataLength) << UTRIE2_INDEX_SHIFT;
-    const std::size_t dataElementSize = valueBits == UTRIE2_16_VALUE_BITS ? 2u : 4u;
-    const std::size_t actualLength = sizeof(UTrie2Header) + indexLength * 2u + dataLength * dataElementSize;
 
-    if (actualLength > static_cast<std::size_t>(length) ||
+    if (SerializedLength(valueBits, *header) > length ||
         indexLength < static_cast<std::size_t>(UTRIE2_INDEX_1_OFFSET) ||
         dataLength <= static_cast<std::size_t>(UTRIE2_BAD_UTF8_DATA_OFFSET)) {
         return false;
@@ -161,16 +198,6 @@ UBool U_CALLCONV ForwardEnumRange(const void* context, UChar32 start, UChar32 en
     return callbacks.enumRange(callbacks.context, start, end, value);
 }
 
-template <typename T>
-T* Required(T* pointer) {
-    if (!pointer) APS5_INVALID_ARG_EX;
-    return pointer;
-}
-
-UErrorCode* Status(std::int32_t* error) {
-    return reinterpret_cast<UErrorCode*>(Required(error));
-}
-
 } // namespace
 
 extern "C" {
@@ -180,77 +207,110 @@ UTrie2* APS5_VABI utrie2_openFromSerialized_nid_postfix(std::int32_t valueBits, 
     UErrorCode* status = Status(error);
     if (U_FAILURE(*status)) return nullptr;
     if (!data && length > 0) APS5_INVALID_ARG_EX;
-    if (!ValidateSerializedTrie(valueBits, data, length)) {
+    const auto bits = static_cast<UTrie2ValueBits>(valueBits);
+    if (!MeetsOpenPreconditions(valueBits, data, length)) {
+        return utrie2_openFromSerialized(bits, data, length, actualLength, status);
+    }
+
+    UTrie2Header header;
+    std::memcpy(&header, data, sizeof(header));
+    const std::size_t serializedLength = SerializedLength(valueBits, header);
+    if (serializedLength > static_cast<std::size_t>(length)) {
         *status = U_INVALID_FORMAT_ERROR;
         return nullptr;
     }
-    return utrie2_openFromSerialized(static_cast<UTrie2ValueBits>(valueBits), data, length, actualLength, status);
+
+    std::unique_ptr<void, UprvFree> copy(uprv_malloc(serializedLength));
+    if (!copy) {
+        *status = U_MEMORY_ALLOCATION_ERROR;
+        return nullptr;
+    }
+    std::memcpy(copy.get(), data, serializedLength);
+    if (!ValidateSerializedTrie(valueBits, copy.get(), serializedLength)) {
+        *status = U_INVALID_FORMAT_ERROR;
+        return nullptr;
+    }
+
+    std::int32_t openedLength = 0;
+    UTrie2* trie =
+        utrie2_openFromSerialized(bits, copy.get(), static_cast<std::int32_t>(serializedLength), &openedLength, status);
+    if (!trie) return nullptr;
+    trie->isMemoryOwned = true;
+    copy.release();
+    if (actualLength) *actualLength = openedLength;
+    return RegisterTrie(trie);
 }
 
 UTrie2* APS5_VABI utrie2_openDummy_nid_postfix(std::int32_t valueBits, std::uint32_t initialValue, std::uint32_t errorValue,
                                                std::int32_t* error) {
     UErrorCode* status = Status(error);
     if (U_FAILURE(*status)) return nullptr;
-    return utrie2_openDummy(static_cast<UTrie2ValueBits>(valueBits), initialValue, errorValue, status);
+    return RegisterTrie(utrie2_openDummy(static_cast<UTrie2ValueBits>(valueBits), initialValue, errorValue, status));
 }
 
 void APS5_VABI utrie2_close_nid_postfix(UTrie2* trie) {
     if (!trie) return;
     {
-        std::lock_guard<std::mutex> lock(activeTriesMutex);
-        const auto it = activeTries.find(trie);
-        if (it != activeTries.end() && it->second.activeEnums > 0) {
-            it->second.closePending = true;
+        std::lock_guard<std::mutex> lock(openTriesMutex);
+        const auto it = openTries.find(trie);
+        if (it == openTries.end() || it->second.closing) return;
+        if (it->second.users > 0) {
+            it->second.closing = true;
             return;
         }
+        openTries.erase(it);
     }
     utrie2_close(trie);
 }
 
 std::uint32_t APS5_VABI utrie2_get32_nid_postfix(const UTrie2* trie, std::int32_t c) {
-    return utrie2_get32(Required(trie), c);
+    const TrieUse use(trie);
+    return utrie2_get32(use.get(), c);
 }
 
 std::uint32_t APS5_VABI utrie2_get32FromLeadSurrogateCodeUnit_nid_postfix(const UTrie2* trie, std::int32_t c) {
-    return utrie2_get32FromLeadSurrogateCodeUnit(Required(trie), c);
+    const TrieUse use(trie);
+    return utrie2_get32FromLeadSurrogateCodeUnit(use.get(), c);
 }
 
 std::int8_t APS5_VABI utrie2_isFrozen_nid_postfix(const UTrie2* trie) {
-    return utrie2_isFrozen(Required(trie));
+    const TrieUse use(trie);
+    return utrie2_isFrozen(use.get());
 }
 
 std::int32_t APS5_VABI utrie2_serialize_nid_postfix(const UTrie2* trie, void* data, std::int32_t capacity, std::int32_t* error) {
     UErrorCode* status = Status(error);
     if (U_FAILURE(*status)) return 0;
-    return utrie2_serialize(Required(trie), data, capacity, status);
+    const TrieUse use(trie);
+    return utrie2_serialize(use.get(), data, capacity, status);
 }
 
 void APS5_VABI utrie2_enum_nid_postfix(const UTrie2* trie, Icu::Trie2EnumValue enumValue, Icu::Trie2EnumRange enumRange,
                                        const void* context) {
-    Required(trie);
+    const TrieUse use(trie);
     if (!enumRange) return;
-    const ActiveEnumGuard guard(trie);
     const EnumCallbacks callbacks{enumValue, enumRange, context};
-    utrie2_enum(trie, enumValue ? ForwardEnumValue : nullptr, ForwardEnumRange, &callbacks);
+    utrie2_enum(use.get(), enumValue ? ForwardEnumValue : nullptr, ForwardEnumRange, &callbacks);
 }
 
 void APS5_VABI utrie2_enumForLeadSurrogate_nid_postfix(const UTrie2* trie, std::int32_t lead, Icu::Trie2EnumValue enumValue,
                                                        Icu::Trie2EnumRange enumRange, const void* context) {
-    Required(trie);
+    const TrieUse use(trie);
     if (!enumRange) return;
-    const ActiveEnumGuard guard(trie);
     const EnumCallbacks callbacks{enumValue, enumRange, context};
-    utrie2_enumForLeadSurrogate(trie, lead, enumValue ? ForwardEnumValue : nullptr, ForwardEnumRange, &callbacks);
+    utrie2_enumForLeadSurrogate(use.get(), lead, enumValue ? ForwardEnumValue : nullptr, ForwardEnumRange, &callbacks);
 }
 
 std::int32_t APS5_VABI utrie2_internalU8NextIndex_nid_postfix(const UTrie2* trie, std::int32_t c, const std::uint8_t* src,
                                                               const std::uint8_t* limit) {
-    return utrie2_internalU8NextIndex(Required(trie), c, Required(src), Required(limit));
+    const TrieUse use(trie);
+    return utrie2_internalU8NextIndex(use.get(), c, Required(src), Required(limit));
 }
 
 std::int32_t APS5_VABI utrie2_internalU8PrevIndex_nid_postfix(const UTrie2* trie, std::int32_t c, const std::uint8_t* start,
                                                               const std::uint8_t* src) {
-    return utrie2_internalU8PrevIndex(Required(trie), c, Required(start), Required(src));
+    const TrieUse use(trie);
+    return utrie2_internalU8PrevIndex(use.get(), c, Required(start), Required(src));
 }
 
 }
