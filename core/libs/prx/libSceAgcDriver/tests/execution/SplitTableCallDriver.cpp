@@ -31,10 +31,13 @@ constexpr std::uint32_t TableOffset = 0x270;
 constexpr std::uint32_t MaxCalls = 8;
 constexpr std::uint32_t SetShReg = 0x76u;
 constexpr std::uint32_t DispatchDirect = 0x15u;
+constexpr std::uint32_t WriteData = 0x37u;
 constexpr std::size_t BlockBytes = 131072;
 constexpr std::size_t CallerOffset = 0x0000;
+constexpr std::size_t WriterOffset = 0x1000;
 constexpr std::size_t InputOffset = 0x2000;
 constexpr std::size_t OutputOffset = 0x3000;
+constexpr std::size_t WriterOutputOffset = 0x8000;
 constexpr std::size_t UserBlockOffset = 0x5000;
 constexpr std::size_t ReturnOffset = 0x18000;
 constexpr std::size_t ReturnStride = 16;
@@ -46,7 +49,7 @@ constexpr std::uint32_t LongCalleeWords = (1u << 18u) - 64u;
 constexpr std::uint32_t LongCallees = 65;
 constexpr std::uint32_t SplitTargets = 2048;
 
-enum class Mode { Loop, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TargetsAt, TargetsOver };
+enum class Mode { Loop, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TargetsAt, TargetsOver, WrittenBefore };
 
 struct Callee {
     std::vector<std::uint32_t> code;
@@ -119,8 +122,12 @@ void SetRegister(std::vector<std::uint32_t>& words, std::uint32_t offset, std::u
     words.push_back(value);
 }
 
-void Dispatch(std::uint64_t code, const std::vector<std::uint32_t>& userData) {
-    std::vector<std::uint32_t> packet;
+const std::vector<std::uint32_t>& Writer() {
+    static const std::vector<std::uint32_t> code{0x8f15860eu, 0x4a060015u, 0x34040682u, 0xe0301000u, 0x80000102u, 0xbf8c3f70u, 0x4a020285u, 0xe0701000u, 0x80010102u, 0xbf810000u};
+    return code;
+}
+
+void AppendDispatch(std::vector<std::uint32_t>& packet, std::uint64_t code, const std::vector<std::uint32_t>& userData) {
     SetRegister(packet, 0x20c, static_cast<std::uint32_t>(code >> 8u));
     SetRegister(packet, 0x20d, static_cast<std::uint32_t>(code >> 40u) & 0xffu);
     SetRegister(packet, 0x212, 13u);
@@ -130,9 +137,17 @@ void Dispatch(std::uint64_t code, const std::vector<std::uint32_t>& userData) {
     SetRegister(packet, 0x213, (static_cast<std::uint32_t>(userData.size()) << 1u) | (1u << 7u));
     for (std::uint32_t i = 0; i < userData.size(); ++i) SetRegister(packet, 0x240 + i, userData[i]);
     packet.insert(packet.end(), {0xc0000000u | (3u << 16u) | (DispatchDirect << 8u), Groups, 1u, 1u, 0x41u});
+}
+
+void AppendWrite(std::vector<std::uint32_t>& packet, std::uint64_t address, std::uint64_t value) {
+    packet.insert(packet.end(), {0xc0000000u | (4u << 16u) | (WriteData << 8u), 5u << 8u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), static_cast<std::uint32_t>(value), static_cast<std::uint32_t>(value >> 32u)});
+}
+
+void Submit(std::vector<std::uint32_t>& packet) {
     Packet submission{packet.data(), static_cast<std::uint32_t>(packet.size()), 0, {}};
     Require(sceAgcDriverSubmitDcb(&submission) == 0, "split table call driver: the dispatch submission failed");
     AgcDriverWaitIdle_nid_postfix();
+    packet.clear();
 }
 
 std::vector<std::uint64_t> TableEntries(Mode mode, const std::array<std::uint64_t, 3>& targets, std::uint8_t* block) {
@@ -162,6 +177,7 @@ std::vector<std::uint64_t> TableEntries(Mode mode, const std::array<std::uint64_
             returns(LinkedTargets - 1u);
             break;
         case Mode::MisalignedCallee:
+        case Mode::WrittenBefore:
             for (std::uint32_t entry = 0; entry < Lanes; ++entry) entries.push_back(targets[entry % 3u]);
             entries.push_back(targets[0] + 2u);
             break;
@@ -205,7 +221,8 @@ int main(int argc, char** argv) {
             else if (argument == "--long-callees") mode = Mode::LongCallees;
             else if (argument == "--targets-at") mode = Mode::TargetsAt;
             else if (argument == "--targets-over") mode = Mode::TargetsOver;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --targets-at | --targets-over]");
+            else if (argument == "--written-before") mode = Mode::WrittenBefore;
+            else throw std::runtime_error("usage: [--cpu-rounds] [--wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --targets-at | --targets-over | --written-before]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
@@ -240,8 +257,33 @@ int main(int argc, char** argv) {
         const auto userBlock = Address(block + UserBlockOffset);
         userData[12] = static_cast<std::uint32_t>(userBlock);
         userData[13] = static_cast<std::uint32_t>(userBlock >> 32u);
-        Dispatch(Address(block + CallerOffset), userData);
+        std::vector<std::uint32_t> packet;
+        auto* writerOutput = reinterpret_cast<std::uint32_t*>(block + WriterOutputOffset);
+        if (mode == Mode::WrittenBefore) {
+            std::memcpy(block + WriterOffset, Writer().data(), Writer().size() * sizeof(std::uint32_t));
+            for (std::uint32_t index = 0; index < Lanes * Groups; ++index) writerOutput[index] = 0xdeadbeefu;
+            auto writerData = userData;
+            const auto writerDescriptor = BufferDescriptor(Address(writerOutput), Lanes * Groups * 4u);
+            std::copy(writerDescriptor.begin(), writerDescriptor.end(), writerData.begin() + 4);
+            AppendDispatch(packet, Address(block + WriterOffset), writerData);
+            Submit(packet);
+            for (std::uint32_t index = 0; index < Lanes * Groups; ++index) writerOutput[index] = 0xdeadbeefu;
+            AppendDispatch(packet, Address(block + WriterOffset), writerData);
+            AppendWrite(packet, Address(table + (entries.size() - 1u) * 2u), targets[0]);
+        }
+        AppendDispatch(packet, Address(block + CallerOffset), userData);
+        Submit(packet);
         AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(output, Lanes * Groups)));
+        if (mode == Mode::WrittenBefore) {
+            AgcDriver::GuestMemory::Read(Address(writerOutput), std::as_writable_bytes(std::span(writerOutput, Lanes * Groups)));
+            for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
+                if (writerOutput[index] != input[index] + 5u) {
+                    char text[160];
+                    std::snprintf(text, sizeof(text), "split table call driver: the writer's invocation %u holds 0x%08x, expected 0x%08x", index, writerOutput[index], input[index] + 5u);
+                    throw std::runtime_error(text);
+                }
+            }
+        }
         for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
             if (output[index] != Expected(input[index], index, loops)) {
                 char text[160];

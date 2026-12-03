@@ -502,6 +502,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         try {
             split = SplitTableCallPartsFor(request, ((rsrc1->second & 0x3fu) + 1u) * vectorGranule);
         } catch (const std::exception& error) {
+            if (resolving) throw;
             std::string reason = error.what();
             if (SkipRefusedDispatches()) {
                 ReportRefusedDispatch(address, reason);
