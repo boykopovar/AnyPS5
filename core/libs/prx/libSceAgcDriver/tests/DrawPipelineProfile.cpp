@@ -187,22 +187,23 @@ void TestUntimedCommits() {
 
 void TestCommitterTimingContext() {
     using AgcDriver::DriverDetail::DrawPipeline;
+    auto* const expectedFrame = AgcDriver::FrameTiming::Async();
+    Check(expectedFrame != nullptr, "committer timing test requires APS5_ENABLE_TIMING_LOG");
     auto& pipeline = DrawPipeline::Queue0();
     const auto caller = std::this_thread::get_id();
     std::thread::id ranOn;
-    AgcDriver::FrameTiming* context = reinterpret_cast<AgcDriver::FrameTiming*>(1);
+    AgcDriver::FrameTiming* context = nullptr;
     pipeline.Enqueue([&] {
         ranOn = std::this_thread::get_id();
         context = AgcDriver::PerformanceContext::Current();
         AgcDriver::PerformanceTimer timing("Test.Committer");
         timing.Mark("stage");
-    }, {});
+    }, {}, 0, {}, {}, true);
     pipeline.Stop();
     Check(ranOn != std::thread::id{} && ranOn != caller, "the commit did not run on the draw committer");
-    Check(context == AgcDriver::FrameTiming::Async(), "the draw committer did not record into the background frame timing");
-    if (auto* async = AgcDriver::FrameTiming::Async()) {
-        Check(async->Get("Test.Committer", "total")->count == 1u && async->Get("Test.Committer", "stage")->count == 1u, "a timer in a pipelined commit was not recorded");
-    }
+    Check(context == expectedFrame, "the draw committer did not record into the background frame timing");
+    Check(context->Get("Test.Committer", "total")->count == 1u, "the pipelined commit timer did not record its total");
+    Check(context->Get("Test.Committer", "stage")->count == 1u, "the pipelined commit timer did not record its stage");
 }
 
 void TestDecodeDrainSkip() {
