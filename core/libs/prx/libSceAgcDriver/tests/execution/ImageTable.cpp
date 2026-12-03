@@ -936,8 +936,8 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     Require(!Faulted(classes), "image table: valid entries faulted:\n" + classes.log);
     Require(classes.imageTableCount == 3u, "image table: the table binding does not hold one element per distinct T# (" + std::to_string(classes.imageTableCount) + ")");
 
-    const auto adjustedCode = [] {
-        constexpr std::size_t sample = 19u;
+    constexpr std::size_t sample = 19u;
+    const auto adjustedCode = [&] {
         static_assert(TableCode[sample] == 0xf09c8f08u);
         std::array<std::uint32_t, TableCode.size() + 2u> code{};
         std::copy_n(TableCode.begin(), sample, code.begin());
@@ -950,6 +950,28 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     const auto adjusted = Run(device, adjustedCode, 6, Lanes, 64);
     Require(!Faulted(adjusted), "adjusted sampler table: a valid record faulted:\n" + adjusted.log);
     Require(adjusted.words == classes.words, "adjusted sampler table: the reference texels changed");
+
+    constexpr std::size_t afterAdjustedSample = sample + 4u;
+    constexpr std::array ordinarySampleAndMerge{0xf09c8f08u, 0x01090a01u, 0x38081504u, 0x380a1705u, 0x380c1906u, 0x380e1b07u};
+    std::array<std::uint32_t, adjustedCode.size() + ordinarySampleAndMerge.size()> mixedCode{};
+    const auto tail = adjustedCode.begin() + afterAdjustedSample;
+    auto next = std::copy(adjustedCode.begin(), tail, mixedCode.begin());
+    next = std::copy(ordinarySampleAndMerge.begin(), ordinarySampleAndMerge.end(), next);
+    std::copy(tail, adjustedCode.end(), next);
+    auto plainMixedCode = mixedCode;
+    plainMixedCode[sample] = 0xbf800000u;
+    plainMixedCode[sample + 1u] = 0xbf800000u;
+    const auto plainMixed = Run(device, plainMixedCode, 6, Lanes, 64);
+    Require(!Faulted(plainMixed) && plainMixed.words == classes.words, "mixed sampler table: ordinary and adjusted samples changed the reference texels");
+    bool rejected = false;
+    try {
+        static_cast<void>(Run(device, mixedCode, 6, Lanes, 64));
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        if (message.find("GetSamplerResource dword ") == std::string::npos || message.find("is not a valid runtime value") == std::string::npos) throw;
+        rejected = true;
+    }
+    Require(rejected, "mixed sampler table: an ordinary use lost its dword-3 expression");
 
     const auto invariantPhiCode = [] {
         std::array<std::uint32_t, 39> code{};
