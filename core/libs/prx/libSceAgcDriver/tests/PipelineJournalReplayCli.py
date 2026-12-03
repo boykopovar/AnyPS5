@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import struct
@@ -47,7 +48,11 @@ def check_existing_root(tool, work):
 
 def check_cache_lifecycle(tool, fixture, work):
     env = {**os.environ, "MESA_SHADER_CACHE_DISABLE": "true"}
-    probe = run([fixture], work, env={**env, "ANYPS5_NO_SHADER_CACHE": "1"})
+    producer_root = work / "fixture-cache"
+    probe = run([fixture], work, env={
+        **env, "ANYPS5_SHADER_CACHE_DIR": str(producer_root), "ANYPS5_NO_SHADER_CACHE": "0",
+        "APS5_NO_PIPELINE_JOURNAL": "0", "APS5_PIPELINE_JOURNAL_THREADS": "1",
+    })
     if probe.returncode == 77:
         return 77
     probe.check_returncode()
@@ -75,6 +80,20 @@ def check_cache_lifecycle(tool, fixture, work):
     staged = list(root.rglob("pipelines.journal"))
     require(len(staged) == 1 and staged[0].read_bytes() == header, "replay failure did not preserve the staged journal")
     require(not list(root.rglob("pipelines.journal.tmp")), "a partial staged file remained")
+
+    journal, = producer_root.rglob("pipelines.journal")
+    original = journal.read_bytes()
+    success_root = work / "success-cache"
+    result = run([tool, journal, success_root, "0", "1", "1"], work, env=env)
+    result.check_returncode()
+    summary, = (json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"ok":'))
+    require(summary["ok"] is True and summary["compute"] == 1 and summary["graphics"] == 0,
+            f"expected one replayed compute pipeline, got {summary}")
+    require(summary["loaded_recipes"] == 1 and summary["loaded_modules"] == 1,
+            f"expected one recipe and its shader module, got {summary}")
+    staged, = success_root.rglob("pipelines.journal")
+    require(staged.read_bytes() == original and journal.read_bytes() == original,
+            "successful replay changed the journal contents")
     return 0
 
 
