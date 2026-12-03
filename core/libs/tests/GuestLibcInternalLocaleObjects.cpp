@@ -179,15 +179,21 @@ void CheckGuardedGuestPointers() {
             pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
             base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
             Require(base != nullptr, "allocate guarded pages");
-            DWORD oldProtect = 0;
-            Require(VirtualProtect(base + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect read-only page");
-            Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &oldProtect) != 0, "protect guard page");
 #else
             const long size = sysconf(_SC_PAGESIZE);
             pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
             void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             Require(mapped != MAP_FAILED, "allocate guarded pages");
             base = static_cast<unsigned char*>(mapped);
+#endif
+        }
+
+        void Protect() {
+#ifdef _WIN32
+            DWORD oldProtect = 0;
+            Require(VirtualProtect(base + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect read-only page");
+            Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &oldProtect) != 0, "protect guard page");
+#else
             Require(mprotect(base + pageSize, pageSize, PROT_READ) == 0, "protect read-only page");
             Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0, "protect guard page");
 #endif
@@ -207,6 +213,10 @@ void CheckGuardedGuestPointers() {
     };
 
     GuardedPages pages;
+    auto* roImpl = reinterpret_cast<GuestLocale::Implementation*>(pages.ReadOnly());
+    _ZNSt6locale7_LocimpC2Eb_nid_postfix(roImpl, false);
+    pages.Protect();
+
     GuestLocale::Implementation validImpl{};
     _ZNSt6locale7_LocimpC2Eb_nid_postfix(&validImpl, false);
     GuestLocaleFacade validFacade{&validImpl};
@@ -227,6 +237,9 @@ void CheckGuardedGuestPointers() {
     GuestLocaleFacade guardImplFacade{reinterpret_cast<GuestLocale::Implementation*>(pages.Guard())};
     Require(Throws([&] { _ZNSt6locale6globalERKS__nid_postfix(&outFacade, &guardImplFacade); }),
         "locale::global rejects guard locale implementation");
+    GuestLocaleFacade roImplFacade{roImpl};
+    Require(Throws([&] { _ZNSt6locale6globalERKS__nid_postfix(&outFacade, &roImplFacade); }),
+        "locale::global rejects read-only locale implementation");
 
     Require(Throws([&] { _Deletegloballocale_nid_postfix(pages.Guard()); }),
         "_Deletegloballocale rejects guard reference");
@@ -234,6 +247,9 @@ void CheckGuardedGuestPointers() {
     auto* guardLocale = reinterpret_cast<GuestLocale::Implementation*>(pages.Guard());
     Require(Throws([&] { _Deletegloballocale_nid_postfix(&guardLocale); }),
         "_Deletegloballocale rejects guard locale object");
+    GuestLocale::Implementation* roLocaleRef = roImpl;
+    Require(Throws([&] { _Deletegloballocale_nid_postfix(&roLocaleRef); }),
+        "_Deletegloballocale rejects read-only locale object");
 
     GuestLocale::Implementation badVtableLocale{};
     badVtableLocale.base.vtable = reinterpret_cast<const GuestLocale::FacetVtable*>(pages.Guard());

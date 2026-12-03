@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -69,6 +70,7 @@ bool IsExecutableAddress(const void* address) {
     MEMORY_BASIC_INFORMATION info{};
     if (VirtualQuery(address, &info, sizeof(info)) != sizeof(info)) return false;
     if (info.State != MEM_COMMIT) return false;
+    if ((info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
     const DWORD protect = info.Protect & 0xffU;
     return protect == PAGE_EXECUTE || protect == PAGE_EXECUTE_READ ||
         protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
@@ -103,6 +105,16 @@ bool IsExecutableAddress(const void* address) {
     }
     return false;
 #endif
+}
+
+void* ReferenceCountAddress(GuestLocale::Implementation* locale) {
+    if (locale == nullptr) return nullptr;
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(locale);
+    constexpr std::size_t offset = offsetof(GuestLocale::Facet, references);
+    if (offset > std::numeric_limits<std::uintptr_t>::max() - base) return nullptr;
+    const std::uintptr_t address = base + offset;
+    if (sizeof(std::uint32_t) - 1 > std::numeric_limits<std::uintptr_t>::max() - address) return nullptr;
+    return reinterpret_cast<void*>(address);
 }
 
 } // namespace
@@ -140,6 +152,10 @@ GuestLocaleFacade* APS5_VABI _ZNSt6locale6globalERKS__nid_postfix(GuestLocaleFac
         !IsExecutableAddress(reinterpret_cast<const void*>(vtableCopy.release)) ||
         !IsExecutableAddress(reinterpret_cast<const void*>(vtableCopy.deleteObject))) {
         throw std::invalid_argument("locale::global: invalid locale vtable");
+    }
+    const GuestWriteScope implRefWrite(ReferenceCountAddress(localeCopy.implementation), sizeof(std::uint32_t));
+    if (!implRefWrite.ok) {
+        throw std::invalid_argument("locale::global: unwritable locale implementation");
     }
     const GuestWriteScope resultWrite(result, sizeof(*result));
     if (!resultWrite.ok) {
@@ -192,7 +208,14 @@ void APS5_VABI _Deletegloballocale_nid_postfix(void* pointer) {
         !IsExecutableAddress(reinterpret_cast<const void*>(vtableCopy.release))) {
         throw std::invalid_argument("_Deletegloballocale: invalid locale vtable");
     }
-    auto* released = vtableCopy.release(reinterpret_cast<GuestLocale::Facet*>(locale));
+    GuestLocale::Facet* released = nullptr;
+    {
+        const GuestWriteScope refWrite(ReferenceCountAddress(locale), sizeof(std::uint32_t));
+        if (!refWrite.ok) {
+            throw std::invalid_argument("_Deletegloballocale: unwritable locale object");
+        }
+        released = vtableCopy.release(reinterpret_cast<GuestLocale::Facet*>(locale));
+    }
     if (released == nullptr) return;
     GuestLocale::Facet releasedCopy{};
     if (!CopyIn(released, releasedCopy) || releasedCopy.vtable == nullptr) {
