@@ -4,8 +4,11 @@
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "IntermediateRepresentation/IrMetadata/BufferFormat.hpp"
+#include <algorithm>
 #include <bit>
+#include <iterator>
 #include <limits>
 
 namespace AgcDriver::Graphics {
@@ -16,25 +19,30 @@ struct Plane {
     std::vector<std::byte> bytes;
 };
 
-void settle(Plane& plane) {
+void settle(Plane& plane, const GuestAllocations::Lease& ownership) {
     const auto [address, bytes, generation] = plane.query;
     Require(address != 0u && bytes != 0u && address <= std::numeric_limits<std::uint64_t>::max() - bytes, "standalone FMASK plane range overflows");
+    const auto found = std::upper_bound(ownership.begin(), ownership.end(), address, [](std::uint64_t value, const auto& range) { return value < range->address; });
+    Require(found != ownership.begin(), "standalone FMASK requires registered guest planes");
+    const auto& owner = *std::prev(found);
+    Require(address >= owner->address && address - owner->address <= owner->bytes && bytes <= owner->bytes - (address - owner->address), "standalone FMASK requires registered guest planes");
     RequireNoMultisampleTarget(address, bytes, "a standalone FMASK read");
     if (auto* recorder = Recorder::Active()) recorder->SyncThrough(address, bytes);
     StorageTexture::FlushPending(address, bytes);
     GuestMemory::FlushGpuWrites(address, bytes);
     Require(GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes), "standalone FMASK requires accessible planes");
     GuestMemory::MaterializeKnownZero(address, bytes);
+    Require(GuestMemory::Watched(address, bytes), "standalone FMASK requires write-watched planes");
 }
 
 bool holds(std::array<Plane, 2>& planes) {
     std::vector<GuestMemory::UnchangedQuery> watched;
     for (auto& plane : planes) {
         GuestMemory::CollectWritesUncached(plane.query.address, plane.query.bytes);
-        if (plane.query.generation != 0u) watched.push_back(plane.query);
-        else if (GuestMemory::CompareMapped(plane.query.address, plane.bytes) != GuestMemory::Compare::Equal) return false;
+        if (plane.query.generation == 0u) return false;
+        watched.push_back(plane.query);
     }
-    return watched.empty() || GuestMemory::UnchangedSinceAll(watched);
+    return GuestMemory::UnchangedSinceAll(watched);
 }
 
 GuestTextureResource snapshotResource(const GuestTextureResource& resource) {
@@ -97,7 +105,8 @@ std::shared_ptr<Texture> StandaloneFmaskTexture_nid_no_patch(const Context& cont
     auto planes = std::make_shared<std::array<Plane, 2>>();
     (*planes)[0].query = {resource.baseAddress, static_cast<std::size_t>(SurfaceGuestBytes(resource)), 0u};
     (*planes)[1].query = {resource.fmaskCmaskAddress, CmaskLayout(resource.width, resource.height).Bytes(), 0u};
-    for (auto& plane : *planes) settle(plane);
+    const auto ownership = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    for (auto& plane : *planes) settle(plane, ownership);
     const auto& fmask = (*planes)[0].query;
     const auto& cmask = (*planes)[1].query;
     Require(fmask.address + fmask.bytes <= cmask.address || cmask.address + cmask.bytes <= fmask.address, "standalone FMASK planes overlap");
@@ -108,12 +117,14 @@ std::shared_ptr<Texture> StandaloneFmaskTexture_nid_no_patch(const Context& cont
     }
     Require(holds(*planes), "guest writes raced standalone FMASK import");
     const auto bytes = decode(resource, snapshot, *planes);
+    if (auto* recorder = Recorder::Active()) recorder->BoundKeptBytes();
     auto texture = std::make_shared<Texture>(context, *context.detiler, snapshot, components, bytes);
     Require(holds(*planes), "guest writes raced standalone FMASK import");
     texture->MarkRefreshedPerUse();
     texture->SetReuseLookup([context, resource, components, planes, weak = std::weak_ptr<Texture>(texture)] {
         if (auto native = MultisampleTargetFmaskTexture_nid_no_patch(context, resource, components, 4u)) return native;
-        for (auto& plane : *planes) settle(plane);
+        const auto ownership = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        for (auto& plane : *planes) settle(plane, ownership);
         return holds(*planes) ? weak.lock() : nullptr;
     });
     return texture;

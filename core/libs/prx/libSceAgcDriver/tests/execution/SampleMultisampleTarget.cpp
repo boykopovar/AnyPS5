@@ -2629,6 +2629,8 @@ void NativeFmask(std::unique_ptr<AgcDriver::VulkanDevice>& device, std::uint32_t
             state.quadSampleMask.fill(static_cast<std::uint16_t>(1u << sample));
             Draw(*device, state, 0u, 2u, pixel);
         }
+        Require(ResidentOwnersOver(fmask.Address(), 1u, false) != 0u, "native FMASK plane is missing from the resident owner footprint");
+        Require(!GpuOwnedRanges(fmask.Address(), 1u).empty(), "native FMASK plane is missing from GPU-owned ranges");
         const auto native = LoadSamples(*device, TargetDescriptor(colorMemory, shift), samples);
         std::vector<std::uint32_t> covered;
         for (std::uint32_t pixel = 0; pixel < Side * Side; ++pixel) {

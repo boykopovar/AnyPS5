@@ -255,7 +255,7 @@ void RunNarrow(AgcDriver::VulkanDevice& device, const NarrowFmask& fmask, bool l
 }
 
 struct StandalonePlane {
-    StandalonePlane(std::size_t size, bool watch) : bytes((size + 65535u) & ~std::size_t{65535u}), watched(watch) {
+    StandalonePlane(std::size_t size, bool watch, bool registerGuest = true) : bytes((size + 65535u) & ~std::size_t{65535u}), watched(watch), registered(registerGuest) {
 #ifdef _WIN32
         if (watched) {
             data = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 65536u));
@@ -267,12 +267,14 @@ struct StandalonePlane {
 #endif
         Require(data != nullptr, "cannot allocate standalone FMASK fixture");
         std::memset(data, 0, bytes);
-        GuestAllocations::Mutation mutation;
-        mutation.Add(data, bytes, true, true, true);
+        if (registered) {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(data, bytes, true, true, true);
+        }
         Require(!watched || AgcDriver::GuestMemory::Watched(Address(), bytes), "standalone FMASK fixture is not watched");
     }
     ~StandalonePlane() {
-        {
+        if (registered) {
             GuestAllocations::Mutation mutation;
             mutation.Remove(data);
         }
@@ -291,6 +293,7 @@ struct StandalonePlane {
     std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(data); }
     std::size_t bytes;
     bool watched;
+    bool registered;
     std::byte* data = nullptr;
 };
 
@@ -503,6 +506,25 @@ void RunStandalone(AgcDriver::VulkanDevice& device, bool tiled, bool watched, bo
     std::cout << "standalone four-sample FMASK passed: " << width << 'x' << height << ", watched=" << watched << ", registration=" << registration << ", XOR=" << pipeXor << '\n';
 }
 
+void CheckStandalonePlaneRefusals(AgcDriver::VulkanDevice& device) {
+    for (const auto missing : {0u, 1u}) for (const bool registration : {false, true}) {
+        StandalonePlane fmask(65536u, registration || missing != 0u, !registration || missing != 0u);
+        StandalonePlane cmask(65536u, registration || missing != 1u, !registration || missing != 1u);
+        const auto base = fmask.Address() >> 8u;
+        const auto meta = cmask.Address() >> 8u;
+        const std::array<std::uint32_t, 8> image{
+            static_cast<std::uint32_t>(base), static_cast<std::uint32_t>(base >> 32u) | (161u << 20u) | (3u << 30u),
+            31u | (63u << 14u), 4u | (1u << 3u) | (4u << 6u) | (24u << 20u) | (9u << 28u),
+            0u, 0u, (1u << 19u) | (1u << 21u) | (static_cast<std::uint32_t>(meta) << 24u), static_cast<std::uint32_t>(meta >> 8u)};
+        std::string refusal;
+        try {
+            StandaloneFmaskTexture_nid_no_patch(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), DecodeTextureResource(image), {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A});
+        } catch (const std::runtime_error& error) { refusal = error.what(); }
+        Require(refusal.find(registration ? "registered guest planes" : "write-watched planes") != std::string::npos, "standalone FMASK accepted an unowned or unwatched plane: " + refusal);
+    }
+    std::cout << "standalone FMASK refused unregistered and unwatched input planes\n";
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -511,12 +533,16 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         if (argc == 2) {
             const std::string mode = argv[1];
-            Require(mode == "--standalone4-small" || mode == "--standalone4-tiled" || mode == "--standalone4-watched" || mode == "--standalone4-descriptor-reuse", "unknown FMASK test mode");
+            Require(mode == "--standalone4-small" || mode == "--standalone4-tiled" || mode == "--standalone4-watched" || mode == "--standalone4-descriptor-reuse" || mode == "--standalone4-unwatched", "unknown FMASK test mode");
+            if (mode == "--standalone4-unwatched") {
+                CheckStandalonePlaneRefusals(*device);
+                return 0;
+            }
             if (mode == "--standalone4-descriptor-reuse") {
                 for (const bool registration : {false, true}) for (const auto pipeXor : {0u, 0xcf00u}) RunStandalone(*device, true, true, registration, pipeXor, true);
                 return 0;
             }
-            for (const bool registration : {false, true}) for (const auto pipeXor : {0u, 0xcf00u}) RunStandalone(*device, mode != "--standalone4-small", mode == "--standalone4-watched", registration, pipeXor);
+            for (const bool registration : {false, true}) for (const auto pipeXor : {0u, 0xcf00u}) RunStandalone(*device, mode != "--standalone4-small", true, registration, pipeXor);
             return 0;
         }
         for (const bool registration : {false, true}) {
