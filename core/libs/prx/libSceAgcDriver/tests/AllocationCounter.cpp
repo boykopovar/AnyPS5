@@ -13,15 +13,28 @@ extern "C" void* APS5_WRAPPED_NEW(__real_)(std::size_t bytes);
 
 namespace {
 
+std::atomic<int> armedThreads{0};
+
 struct AllocationHooks {
     bool armed = false;
     bool counting = false;
     std::size_t counted = 0;
     std::size_t beforeFailure = SIZE_MAX;
+
+    AllocationHooks() = default;
+    AllocationHooks(const AllocationHooks&) = delete;
+    AllocationHooks& operator=(const AllocationHooks&) = delete;
+
+    ~AllocationHooks() {
+        counting = false;
+        beforeFailure = SIZE_MAX;
+        if (!armed) return;
+        armed = false;
+        armedThreads.fetch_sub(1, std::memory_order_relaxed);
+    }
 };
 
 thread_local AllocationHooks hooks;
-std::atomic<int> armedThreads{0};
 
 void rearm(AllocationHooks& state) noexcept {
     const bool armed = state.counting || state.beforeFailure != SIZE_MAX;
@@ -77,6 +90,10 @@ extern "C" void StopAllocationFailures_nid_no_patch() noexcept {
 
 extern "C" bool AllocationFailurePending_nid_no_patch() noexcept {
     return hooks.beforeFailure != SIZE_MAX;
+}
+
+extern "C" int ArmedAllocationThreads_nid_no_patch() noexcept {
+    return armedThreads.load(std::memory_order_relaxed);
 }
 
 extern "C" void* APS5_WRAPPED_NEW(__wrap_)(std::size_t bytes) {
