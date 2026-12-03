@@ -199,6 +199,8 @@ private:
             if (prev == cursor || _overlapsData(prev, cursor - prev))
                 return true;
             const auto info = _decoder.DecodeInstruction(_seg.data() + prev, cursor - prev);
+            if (prev + info.Length != cursor)
+                return true;
             if (_blocksFollowingInfo(info))
                 return true;
             if (!_paddingInfo(_seg, prev, info))
@@ -398,7 +400,8 @@ private:
         const std::vector<std::uint8_t>& fileBytes,
         const std::vector<Domain::ProgramHeader>& segments,
         const std::vector<Domain::CodeRange>& data,
-        const std::vector<ByteWindow>& windows
+        const std::vector<ByteWindow>& windows,
+        bool tolerantScan
     );
 };
 
@@ -409,7 +412,8 @@ SegmentAnalysis Amd64OnlyConverter::_analyzeTrampolineSegment(
     const std::vector<std::uint8_t>& fileBytes,
     const std::vector<Domain::ProgramHeader>& segments,
     const std::vector<Domain::CodeRange>& data,
-    const std::vector<ByteWindow>& windows
+    const std::vector<ByteWindow>& windows,
+    const bool tolerantScan
 ) {
     SegmentAnalysis analysis;
     std::vector<std::uint64_t> instrStarts((seg.size() + 63) / 64, 0);
@@ -439,7 +443,16 @@ SegmentAnalysis Amd64OnlyConverter::_analyzeTrampolineSegment(
     };
 
     for (std::size_t off = 0; off < decodedLimit;) {
-        const auto info = decoder.DecodeInstruction(seg.data() + off, seg.size() - off);
+        DecodedInstructionInfo info{};
+        try {
+            info = decoder.DecodeInstruction(seg.data() + off, seg.size() - off);
+        } catch (const CodegenException&) {
+            if (!tolerantScan)
+                throw;
+            mayBeEntered = true;
+            ++off;
+            continue;
+        }
         if (overlapsData(off, info.Length)) {
             mayBeEntered = true;
             off += info.Length;
@@ -665,7 +678,7 @@ void Amd64OnlyConverter::_convertSegment(
     }
 
     const auto analysis = needsBranchTargets
-        ? _analyzeTrampolineSegment(scanSeg, decodedLimit, ph, fileBytes, segments, data, windows)
+        ? _analyzeTrampolineSegment(scanSeg, decodedLimit, ph, fileBytes, segments, data, windows, _tolerantScan)
         : SegmentAnalysis{};
     const auto& branchTargets = analysis.BranchTargets;
     const auto& matches = analysis.LocalMatches;
@@ -735,6 +748,8 @@ void Amd64OnlyConverter::_convertSegment(
                 std::size_t siteLength = match.Length;
                 auto stub = substitution;
                 if (siteLength < Amd64OnlySubstitutionTable::kJmpRel32.Size) {
+                    if (item.Index == kNoMatchIndex)
+                        throw CodegenException("AMD-only instruction too short for a jump and not followed by an instruction", fileOffset);
                     std::vector<std::span<const std::uint8_t>> sequence{std::span<const std::uint8_t>(seg.data() + match.Offset, match.Length)};
                     std::size_t trailingBytes = 0;
                     for (auto next = item.Index + 1; siteLength < Amd64OnlySubstitutionTable::kJmpRel32.Size; ++next) {

@@ -2856,6 +2856,34 @@ void converterLongPaddingWindowBoundary() {
     require(!matcher->Match(rexBeforeVex3.data(), rexBeforeVex3.size()).has_value(), "REX before 3-byte VEX must not match");
 }
 
+void converterShortNonWindowTrampoline() {
+    const auto build = [](const Bytes& text) {
+        Bytes file(0x300 + text.size(), 0xCC);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return std::pair{std::move(file), text.size()};
+    };
+    const auto intel = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Intel);
+    const auto [rdpruFile, rdpruSize] = build({0x0F, 0x01, 0xFD, 0x90, 0x90, 0xC3});
+    const auto rdpru = intel->Convert(rdpruFile, {segmentHeader(rdpruSize)});
+    const Bytes expectedRdpru = {0x0F, 0x01, 0xFD, 0x90, 0x90};
+    require(rdpru.Trampolines.size() == 1 && rdpru.Trampolines[0].Offset == 0x200 && rdpru.Trampolines[0].Length == 5 && rdpru.Trampolines[0].OriginalBytes == expectedRdpru,
+        "Standalone 3-byte RDPRU short trampoline without a RelocatableWindow site was not lowered");
+    require(rdpru.Reports.size() == 1 && rdpru.Reports[0].InstructionName == "RDPRU" && rdpru.Reports[0].Lowering == Codegen::Amd64OnlyLowering::Trampoline,
+        "Standalone RDPRU report was recorded incorrectly");
+
+    const auto [extrqFile, extrqSize] = build({0x66, 0x0F, 0x79, 0xCA, 0x90, 0xC3});
+    const auto extrq = intel->Convert(extrqFile, {segmentHeader(extrqSize)});
+    const Bytes expectedExtrq = {0x66, 0x0F, 0x79, 0xCA, 0x90};
+    require(extrq.Trampolines.size() == 1 && extrq.Trampolines[0].Offset == 0x200 && extrq.Trampolines[0].Length == 5 && extrq.Trampolines[0].OriginalBytes == expectedExtrq,
+        "Standalone 4-byte EXTRQ short trampoline without a RelocatableWindow site was not lowered");
+
+    const auto flushOnly = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::FlushOnly);
+    const auto [flushFile, flushSize] = build({0x06, 0x0F, 0xAE, 0x38, 0xC3});
+    const auto flushed = flushOnly->Convert(flushFile, {segmentHeader(flushSize)});
+    require(flushed.ReplacedCount == 1 && flushed.Reports.size() == 1 && flushed.Reports[0].InstructionName == "CLFLUSH",
+        "FlushOnly tolerant scan did not skip undecodable bytes before CLFLUSH");
+}
+
 int main() {
     try {
         decoderLengths();
@@ -2926,6 +2954,7 @@ int main() {
         scannerZeroTail();
         scannerUnwindRanges();
         converterLongPaddingWindowBoundary();
+        converterShortNonWindowTrampoline();
         std::cout << "AMD64-only converter tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
