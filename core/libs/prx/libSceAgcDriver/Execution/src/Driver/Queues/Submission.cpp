@@ -327,7 +327,7 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
                 GuestMemory::CheckRange(target, targetWords * sizeof(std::uint32_t), alignof(std::uint32_t));
                 const auto start = submission.commands.size();
                 const auto copied = startSegmentCopy(submission, target, targetWords);
-                if (copySegment(submission, target, targetWords, budget, depth + 1)) {
+                if (copySegment(submission, copied.source != nullptr ? copied.source->data() : target, targetWords, budget, depth + 1, target)) {
                     require(guarded.empty(), "a REWIND inside a conditional execution range is not implemented");
                     return true;
                 }
@@ -364,7 +364,7 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
             }
             const auto start = submission.commands.size();
             const auto copied = startSegmentCopy(submission, target, targetWords);
-            if (copySegment(submission, target, targetWords, budget, depth + 1)) {
+            if (copySegment(submission, copied.source != nullptr ? copied.source->data() : target, targetWords, budget, depth + 1, target)) {
                 require(guarded.empty(), "a REWIND inside a conditional execution range is not implemented");
                 resumeAfter(cursor + count);
                 return true;
