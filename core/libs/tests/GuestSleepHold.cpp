@@ -14,71 +14,81 @@ static std::chrono::milliseconds Since(Clock::time_point start) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start);
 }
 
+static bool WaitFor(const std::atomic<bool>& flag, std::chrono::milliseconds limit) {
+    const auto start = Clock::now();
+    while (!flag.load()) {
+        if (Since(start) >= limit) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+}
+
+struct Sleeper {
+    std::atomic<bool> started{false};
+    std::atomic<bool> done{false};
+    std::thread thread;
+
+    explicit Sleeper(KernelUseconds microseconds) : thread([this, microseconds] {
+        started.store(true);
+        sceKernelUsleep_nid_postfix(microseconds);
+        done.store(true);
+    }) {
+        Require(WaitFor(started, std::chrono::milliseconds(5000)));
+    }
+
+    ~Sleeper() {
+        if (thread.joinable()) thread.join();
+    }
+};
+
 static void LongSleepWaitsForTheStall() {
     const auto stall = KernelBeginHostStall_nid_no_patch();
-    std::atomic<bool> done{false};
+    Sleeper sleeper(500000);
     const auto start = Clock::now();
-    std::thread sleeper([&] {
-        sceKernelUsleep_nid_postfix(500000);
-        done.store(true);
-    });
     std::this_thread::sleep_for(std::chrono::milliseconds(900));
-    Require(!done.load());
+    const bool held = !sleeper.done.load();
     KernelEndHostStall_nid_no_patch(stall);
-    sleeper.join();
-    Require(done.load() && Since(start) >= std::chrono::milliseconds(900));
+    const bool woke = WaitFor(sleeper.done, std::chrono::milliseconds(5000));
+    Require(held && woke && Since(start) >= std::chrono::milliseconds(900));
 }
 
 static void NestedStallsHoldUntilTheLastEnds() {
     const auto outer = KernelBeginHostStall_nid_no_patch();
     const auto inner = KernelBeginHostStall_nid_no_patch();
-    std::atomic<bool> done{false};
-    std::thread sleeper([&] {
-        sceKernelUsleep_nid_postfix(500000);
-        done.store(true);
-    });
+    Sleeper sleeper(500000);
     std::this_thread::sleep_for(std::chrono::milliseconds(700));
     KernelEndHostStall_nid_no_patch(inner);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    Require(!done.load());
+    const bool held = !sleeper.done.load();
     KernelEndHostStall_nid_no_patch(outer);
-    sleeper.join();
-    Require(done.load());
+    Require(held && WaitFor(sleeper.done, std::chrono::milliseconds(5000)));
 }
 
 static void SleepEndsWithTheStallOpenAtItsDeadline() {
     const auto first = KernelBeginHostStall_nid_no_patch();
-    std::atomic<bool> done{false};
-    std::thread sleeper([&] {
-        sceKernelUsleep_nid_postfix(500000);
-        done.store(true);
-    });
+    Sleeper sleeper(500000);
     std::this_thread::sleep_for(std::chrono::milliseconds(1500));
     std::atomic<bool> laterOpen{false};
     std::atomic<bool> endLater{false};
     std::thread owner([&] {
         const auto later = KernelBeginHostStall_nid_no_patch();
         laterOpen.store(true);
-        while (!endLater.load()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        WaitFor(endLater, std::chrono::milliseconds(10000));
         KernelEndHostStall_nid_no_patch(later);
     });
-    while (!laterOpen.load()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const bool opened = WaitFor(laterOpen, std::chrono::milliseconds(5000));
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    Require(!done.load());
+    const bool held = !sleeper.done.load();
     KernelEndHostStall_nid_no_patch(first);
-    sleeper.join();
-    Require(done.load());
+    const bool woke = WaitFor(sleeper.done, std::chrono::milliseconds(2000));
     endLater.store(true);
     owner.join();
+    Require(opened && held && woke);
 }
 
 static void SleepWaitsForTheStallOpenAtItsDeadlineWhenALaterOneEnds() {
     const auto first = KernelBeginHostStall_nid_no_patch();
-    std::atomic<bool> done{false};
-    std::thread sleeper([&] {
-        sceKernelUsleep_nid_postfix(500000);
-        done.store(true);
-    });
+    Sleeper sleeper(500000);
     std::this_thread::sleep_for(std::chrono::milliseconds(1500));
     std::thread owner([] {
         const auto later = KernelBeginHostStall_nid_no_patch();
@@ -86,25 +96,28 @@ static void SleepWaitsForTheStallOpenAtItsDeadlineWhenALaterOneEnds() {
     });
     owner.join();
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    Require(!done.load());
+    const bool held = !sleeper.done.load();
     KernelEndHostStall_nid_no_patch(first);
-    sleeper.join();
-    Require(done.load());
+    Require(held && WaitFor(sleeper.done, std::chrono::milliseconds(5000)));
 }
 
 static void NanosleepWaitsForTheStall() {
     const auto stall = KernelBeginHostStall_nid_no_patch();
+    std::atomic<bool> started{false};
     std::atomic<bool> done{false};
     std::thread sleeper([&] {
         const KernelTimespec request{0, 600000000};
+        started.store(true);
         Require(nanosleep_nid_postfix(&request, nullptr) == 0);
         done.store(true);
     });
+    const bool ready = WaitFor(started, std::chrono::milliseconds(5000));
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-    Require(!done.load());
+    const bool held = !done.load();
     KernelEndHostStall_nid_no_patch(stall);
+    const bool woke = WaitFor(done, std::chrono::milliseconds(5000));
     sleeper.join();
-    Require(done.load());
+    Require(ready && held && woke);
 }
 
 static void ShortSleepIsNotHeld() {
