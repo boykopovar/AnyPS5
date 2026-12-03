@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -28,6 +29,9 @@ void Require(bool condition, const std::string& message) {
 
 alignas(256) std::array<std::uint32_t, 12> ReaderCode{0xf4040100u, 0xfa000000u, 0xf4080201u, 0xfa000000u, 0xbf8cc07fu, 0xf4000182u, 0xfa000000u, 0xbf8cc07fu, 0x7e000206u, 0xe0700000u, 0x80020000u, 0xbf810000u};
 alignas(256) std::array<std::uint32_t, 14> NewReaderCode{0xf4040100u, 0xfa000000u, 0xf4080201u, 0xfa000000u, 0xbf8cc07fu, 0xf4000182u, 0xfa000000u, 0xbf8cc07fu, 0x7e000206u, 0xe0700000u, 0x80020000u, 0xe0700004u, 0x80020000u, 0xbf810000u};
+alignas(256) std::array<std::uint32_t, 16> ReusedCode{0xf4040100u, 0xfa000000u, 0xf4080201u, 0xfa000000u, 0xbf8cc07fu, 0xf4000182u, 0xfa000000u, 0xbf8cc07fu, 0x7e000206u, 0xe0700000u, 0x80020000u, 0xe0700004u, 0x80020000u, 0xbf810000u, 0u, 0u};
+constexpr std::array<std::uint32_t, 16> ThreeStoreCode{0xf4040100u, 0xfa000000u, 0xf4080201u, 0xfa000000u, 0xbf8cc07fu, 0xf4000182u, 0xfa000000u, 0xbf8cc07fu, 0x7e000206u, 0xe0700000u, 0x80020000u, 0xe0700004u, 0x80020000u, 0xe0700008u, 0x80020000u, 0xbf810000u};
+alignas(256) std::array<std::uint32_t, 18> FourStoreCode{0xf4040100u, 0xfa000000u, 0xf4080201u, 0xfa000000u, 0xbf8cc07fu, 0xf4000182u, 0xfa000000u, 0xbf8cc07fu, 0x7e000206u, 0xe0700000u, 0x80020000u, 0xe0700004u, 0x80020000u, 0xe0700008u, 0x80020000u, 0xe070000cu, 0x80020000u, 0xbf810000u};
 
 struct Slot {
     alignas(256) std::array<std::uint32_t, 4> value{};
@@ -147,7 +151,8 @@ int main(int argc, char** argv) {
         const bool eopFlip = argc == 2 && std::string_view(argv[1]) == "eop-flip";
         const bool refused = argc == 2 && std::string_view(argv[1]) == "refused";
         const bool registerList = argc == 2 && std::string_view(argv[1]) == "register-list";
-        Require(argc == 1 || renderingWait || eopFlip || refused || registerList, "unknown prebuild fixture mode");
+        const bool reused = argc == 2 && std::string_view(argv[1]) == "reused-address";
+        Require(argc == 1 || renderingWait || eopFlip || refused || registerList || reused, "unknown prebuild fixture mode");
         constexpr std::uint32_t Handle = 7;
         std::shared_ptr<ReadyOutput> output;
         if (renderingWait || eopFlip) {
@@ -178,7 +183,7 @@ int main(int argc, char** argv) {
         }
         DispatchSlot(words, Slots[0], ReaderCode.data());
         words.insert(words.end(), {0xc0053c00u, 0x13u, Low(&Gate), High(&Gate), 1u, 0xffffffffu, 0x19u});
-        DispatchSlot(words, Slots[1], NewReaderCode.data(), registerList);
+        DispatchSlot(words, Slots[1], reused ? ReusedCode.data() : NewReaderCode.data(), registerList);
         if (refused) Slots[1].outputDescriptor[3] = 0xffffffffu;
         const auto before = VulkanDevice::ComputePipelineCounts();
         const auto adopted = AgcDriverDispatchesAdoptedAhead_nid_postfix();
@@ -232,6 +237,45 @@ int main(int argc, char** argv) {
         const auto after = VulkanDevice::ComputePipelineCounts();
         Require(after.created == before.created + 1, "the dispatch of the new program created " + std::to_string(after.created - before.created) + " pipelines");
         Require(AgcDriverDispatchesAdoptedAhead_nid_postfix() == adopted, "queue 0 adopted a dispatch resolved ahead");
+        if (reused) {
+            AgcDriverWaitIdle_nid_postfix();
+            Gate = 0;
+            std::copy(ThreeStoreCode.begin(), ThreeStoreCode.end(), ReusedCode.begin());
+            for (auto* slot : {&Slots[0], &Slots[1]}) {
+                slot->done = 0;
+                slot->output = {};
+            }
+            Prepare(Slots[3], 0x4321u);
+            std::vector<std::uint32_t> opening;
+            DispatchSlot(opening, Slots[3], FourStoreCode.data());
+            Packet openingPacket{opening.data(), static_cast<std::uint32_t>(opening.size()), 0, {}};
+            Require(sceAgcDriverSubmitAcb(0x28, &openingPacket) == 0, "the submit of a new program on a compute queue failed");
+            WaitDone(Slots[3], "the new program on a compute queue did not finish");
+            Require(Slots[3].output[3] == 0x4321u, "the four-store program stored " + std::to_string(Slots[3].output[3]) + " in its fourth dword");
+            Prepare(Slots[0], 0x1111u);
+            Prepare(Slots[1], 0x2222u);
+            std::vector<std::uint32_t> again;
+            DispatchSlot(again, Slots[0], ReaderCode.data());
+            again.insert(again.end(), {0xc0053c00u, 0x13u, Low(&Gate), High(&Gate), 1u, 0xffffffffu, 0x19u});
+            DispatchSlot(again, Slots[1], ReusedCode.data());
+            const auto second = VulkanDevice::ComputePipelineCounts();
+            Packet againPacket{again.data(), static_cast<std::uint32_t>(again.size()), 0, {}};
+            Require(sceAgcDriverSubmitDcb(&againPacket) == 0, "the second graphics queue submit failed");
+            WaitDone(Slots[0], "the dispatch before the second wait did not finish");
+            const auto secondStart = std::chrono::steady_clock::now();
+            while (VulkanDevice::ComputePipelineCounts().created < second.created + 1 && std::chrono::steady_clock::now() - secondStart < limit) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const auto held = VulkanDevice::ComputePipelineCounts();
+            Require(Slots[1].done == 0, "the dispatch behind the second wait ran before the wait passed");
+            if (prebuild) {
+                Require(held.created == second.created + 1 && held.ahead > second.ahead, "queue 0 did not build ahead the pipeline of another program at an address it had walked before: " + std::to_string(held.created - second.created) + " pipelines created");
+            } else {
+                Require(held.created == second.created, "queue 0 built " + std::to_string(held.created - second.created) + " pipelines before the second wait passed with the prebuild turned off");
+            }
+            Gate = 1;
+            WaitDone(Slots[1], "the dispatch behind the second wait did not finish");
+            Require(Slots[1].output[0] == 0x2222u && Slots[1].output[1] == 0x2222u && Slots[1].output[2] == 0x2222u, "the program written over the walked address stored " + std::to_string(Slots[1].output[0]) + ", " + std::to_string(Slots[1].output[1]) + " and " + std::to_string(Slots[1].output[2]));
+            AgcDriverWaitIdle_nid_postfix();
+        }
         std::cout << "graphics queue pipeline prebuild test passed (prebuild " << (prebuild ? "on" : "off") << ")\n";
         AgcDriverWaitIdle_nid_postfix();
         if (eopFlip) Require(FlipLabel == 1u && FlipCalls.load(std::memory_order_acquire) == 1, "the EOP release or flip did not complete");
