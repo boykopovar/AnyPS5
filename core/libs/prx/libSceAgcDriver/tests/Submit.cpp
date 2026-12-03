@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
@@ -1182,6 +1183,36 @@ void testWorkerFailure() {
     check(expectFailure([&] { sceAgcDriverSubmitAcb(0x20, &packet); }) == messages[0], "subsequent ACB lost worker failure");
 }
 
+void testUnmapBeforeQueuedRead() {
+    alignas(64) static volatile std::uint32_t gate = 0, waiting = 0, done = 0;
+    constexpr std::size_t words = 16384;
+    constexpr auto bytes = static_cast<std::uint32_t>(words * 4);
+    std::int64_t physical = 0;
+    check(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, bytes, 0, 0, &physical) == 0, "direct allocation failed");
+    void* mapped = nullptr;
+    check(sceKernelMapDirectMemory(&mapped, bytes, 0x33, 0, physical, 0) == 0, "direct mapping failed");
+    auto* source = static_cast<std::uint32_t*>(mapped);
+    auto* destination = static_cast<std::uint32_t*>(GuestHeap::GuestHeapAlignForGpu_nid_postfix(65536, bytes));
+    for (std::size_t i = 0; i < words; ++i) {
+        source[i] = 0x96000000u | static_cast<std::uint32_t>(i);
+        destination[i] = 0;
+    }
+    submit(0, commands(writeData(&waiting, 1), waitEqual(&gate, 1)));
+    submit(0, commands(memoryCopy(destination, source, bytes), writeData(&done, 1)));
+    waitFor(&waiting, 1, "the submission ahead of the copy never started");
+    check(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), bytes) == 0, "unmap of the queued copy's source failed");
+    check(sceKernelReleaseDirectMemory(physical, bytes) == 0, "release of the queued copy's source failed");
+    check(GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(mapped), false) == nullptr, "the guest still sees the unmapped range");
+    check(done == 0, "the copy ran before its queue was released");
+    gate = 1;
+    waitFor(&done, 1, "the copy queued before the unmap never finished");
+    AgcDriverWaitIdle_nid_postfix();
+    bool same = true;
+    for (std::size_t i = 0; i < words; ++i) same = same && destination[i] == (0x96000000u | static_cast<std::uint32_t>(i));
+    check(same, "the copy queued before the unmap did not read what the range held");
+    GuestHeap::GuestHeapFree_nid_postfix(destination);
+}
+
 void testWaitProducerChain() {
     using AgcDriver::DriverDetail::DriverTestAccess;
     alignas(64) static volatile std::uint32_t gateFrozen = 0, gateA = 0, gateB = 0, gateC = 0;
@@ -1257,6 +1288,12 @@ int main(int argc, char** argv) {
             testReadOnlyResummarize();
             LibcRunShutdown_nid_postfix();
             std::puts("Read-only resummarize submission passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--unmap-before-queued-read") {
+            testUnmapBeforeQueuedRead();
+            LibcRunShutdown_nid_postfix();
+            std::puts("AGC unmap before a queued read test passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--wait-producer-chain") {

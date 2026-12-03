@@ -566,6 +566,9 @@ private:
     std::uint64_t accepted = 0;
     std::uint64_t completed = 0;
     std::set<std::uint64_t> completedOutOfOrder;
+    static inline std::atomic<std::uint64_t> acceptedSerial{0};
+    static inline std::atomic<std::uint64_t> completedSerial{0};
+    static void submissionProgress(std::uint64_t* acceptedOut, std::uint64_t* completedOut);
     std::exception_ptr failure;
 
     std::atomic<bool> failed{false};

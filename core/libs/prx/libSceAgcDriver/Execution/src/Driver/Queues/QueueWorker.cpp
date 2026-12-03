@@ -58,6 +58,12 @@ void Driver::markCompleted(std::uint64_t serial) {
         completed = *completedOutOfOrder.begin();
         completedOutOfOrder.erase(completedOutOfOrder.begin());
     }
+    completedSerial.store(completed, std::memory_order_release);
+}
+
+void Driver::submissionProgress(std::uint64_t* acceptedOut, std::uint64_t* completedOut) {
+    *completedOut = completedSerial.load(std::memory_order_acquire);
+    *acceptedOut = acceptedSerial.load(std::memory_order_acquire);
 }
 
 bool& Driver::completionDeferred() {

@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #if defined(__linux__)
@@ -1119,9 +1120,112 @@ void Unmap(void* addr, size_t len) {
 #endif
 }
 
+struct DeferredRelease {
+    std::uintptr_t begin;
+    std::uintptr_t end;
+    std::uint64_t mark;
+    std::vector<std::shared_ptr<PhysicalBacking>> backings;
+};
+
+std::mutex g_deferredLock;
+std::atomic<std::size_t> g_deferredCount{0};
+std::size_t g_deferredBytes = 0;
+
+std::vector<DeferredRelease>& Deferred() {
+    static auto* const list = new std::vector<DeferredRelease>;
+    return *list;
+}
+
+std::size_t DeferredReleaseLimit() {
+    static const std::size_t limit = [] {
+        unsigned long long mib = 4096;
+        if (const char* text = std::getenv("APS5_DEFERRED_UNMAP_MIB"); text != nullptr && *text != 0) {
+            char* end = nullptr;
+            mib = std::strtoull(text, &end, 10);
+            if (end == text || *end != 0 || mib > (1ull << 20)) throw std::invalid_argument("APS5_DEFERRED_UNMAP_MIB must be a number of MiB up to 1048576");
+        }
+        return static_cast<std::size_t>(mib << 20);
+    }();
+    return limit;
+}
+
+void ReleaseHostMapping(const DeferredRelease& entry, const char* why) {
+    auto* const addr = reinterpret_cast<void*>(entry.begin);
+    const auto len = static_cast<size_t>(entry.end - entry.begin);
+    Trace("release kept host mapping %p+0x%zx (%s; kept for submission %llu)", addr, len, why, static_cast<unsigned long long>(entry.mark));
+#if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
+    Unmap(addr, len);
+#else
+    static_cast<void>(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(addr, len));
+    munmap(addr, len);
+#endif
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(entry.begin, len);
+}
+
+template <typename Ready>
+void ReleaseDeferredWhere(const Ready& ready, const char* why) {
+    auto& list = Deferred();
+    for (std::size_t index = 0; index < list.size();) {
+        if (!ready(list[index])) {
+            ++index;
+            continue;
+        }
+        const auto entry = std::move(list[index]);
+        list.erase(list.begin() + static_cast<std::ptrdiff_t>(index));
+        g_deferredBytes -= entry.end - entry.begin;
+        g_deferredCount.store(list.size(), std::memory_order_release);
+        ReleaseHostMapping(entry, why);
+    }
+}
+
+void ReleaseFinishedDeferred() {
+    if (g_deferredCount.load(std::memory_order_acquire) == 0) return;
+    std::uint64_t accepted = 0;
+    std::uint64_t completed = 0;
+    const bool driver = GuestAllocations::GuestAllocationsSubmissionProgress_nid_no_patch(&accepted, &completed);
+    std::lock_guard lock(g_deferredLock);
+    ReleaseDeferredWhere([&](const DeferredRelease& entry) { return !driver || entry.mark <= completed; }, "its submissions finished");
+}
+
+void ReleaseDeferredOver(const void* addr, size_t len) {
+    if (g_deferredCount.load(std::memory_order_acquire) == 0) return;
+    const auto begin = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = begin + len;
+    std::lock_guard lock(g_deferredLock);
+    ReleaseDeferredWhere([&](const DeferredRelease& entry) { return entry.begin < end && begin < entry.end; }, "a fixed mapping takes the range");
+}
+
+bool DeferHostRelease(void* addr, size_t len, std::vector<std::shared_ptr<PhysicalBacking>> backings) {
+    const auto limit = DeferredReleaseLimit();
+    if (len == 0 || len > limit) return false;
+    std::uint64_t accepted = 0;
+    std::uint64_t completed = 0;
+    if (!GuestAllocations::GuestAllocationsSubmissionProgress_nid_no_patch(&accepted, &completed) || completed >= accepted) return false;
+    const auto begin = reinterpret_cast<std::uintptr_t>(addr);
+    std::lock_guard lock(g_deferredLock);
+    while (g_deferredBytes + len > limit && !Deferred().empty()) {
+        bool taken = false;
+        ReleaseDeferredWhere([&](const DeferredRelease&) { return !std::exchange(taken, true); }, "over APS5_DEFERRED_UNMAP_MIB");
+    }
+    Deferred().push_back(DeferredRelease{begin, begin + len, accepted, std::move(backings)});
+    g_deferredBytes += len;
+    g_deferredCount.store(Deferred().size(), std::memory_order_release);
+    Trace("keep host mapping %p+0x%zx until submission %llu finishes (finished up to %llu)", addr, len, static_cast<unsigned long long>(accepted), static_cast<unsigned long long>(completed));
+    return true;
+}
+
+std::vector<std::shared_ptr<PhysicalBacking>> DirectBackings(std::uintptr_t start, std::uintptr_t end) {
+    std::vector<std::shared_ptr<PhysicalBacking>> backings;
+    auto it = g_directMappings.lower_bound(start);
+    if (it != g_directMappings.begin() && std::prev(it)->second.end > start) --it;
+    for (; it != g_directMappings.end() && it->first < end; ++it) backings.push_back(it->second.backing);
+    return backings;
+}
+
 void* MapPlaced(void* addr, size_t len, int prot, int flags, size_t alignment) {
     ValidateLength(len);
     alignment = ValidateAlignment(alignment);
+    ReleaseFinishedDeferred();
     constexpr int GuestMapFixed = 0x10;
     constexpr int GuestMapNoOverwrite = 0x80;
     constexpr int GuestMapNoCoalesce = 0x400000;
@@ -1133,6 +1237,7 @@ void* MapPlaced(void* addr, size_t len, int prot, int flags, size_t alignment) {
     }
     if ((flags & GuestMapFixed) != 0) {
         ValidateRange(addr, len, PS5_PAGE_SIZE);
+        ReleaseDeferredOver(addr, len);
 #ifdef _WIN32
         if ((flags & GuestMapNoOverwrite) != 0) {
             const auto start = reinterpret_cast<std::uintptr_t>(addr);
@@ -1318,15 +1423,21 @@ bool Reserved(const void* addr, size_t len) {
 }
 
 void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len) {
+    ReleaseFinishedDeferred();
     RequireResidentUnpinned(mutation, reinterpret_cast<std::uintptr_t>(addr), len);
     mutation.Unmap(addr, len, [&](const void* piece, std::size_t pieceBytes, const void* allocation, bool last) {
         auto* pieceAddress = const_cast<void*>(piece);
         std::lock_guard lock(g_directLock);
+        auto backings = DirectBackings(reinterpret_cast<std::uintptr_t>(piece), reinterpret_cast<std::uintptr_t>(piece) + pieceBytes);
+        const bool direct = !backings.empty();
         EraseMappings(reinterpret_cast<std::uintptr_t>(piece), reinterpret_cast<std::uintptr_t>(piece) + pieceBytes);
 #if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
-        Unmap(pieceAddress, pieceBytes);
+        const bool arena = ArenaAvailable() && GuestArena::GuestArenaContains_nid_postfix(pieceAddress, pieceBytes);
+        if (!direct || !arena || !DeferHostRelease(pieceAddress, pieceBytes, std::move(backings))) Unmap(pieceAddress, pieceBytes);
 #else
-        if (KernelArena::Get().Contains(pieceAddress, pieceBytes)) munmap(pieceAddress, pieceBytes);
+        if (KernelArena::Get().Contains(pieceAddress, pieceBytes)) {
+            if (!direct || !DeferHostRelease(pieceAddress, pieceBytes, std::move(backings))) munmap(pieceAddress, pieceBytes);
+        }
         else if (last) munmap_release(const_cast<void*>(allocation));
         else munmap(pieceAddress, pieceBytes);
 #endif
@@ -1339,6 +1450,7 @@ void ReplaceFixedOverlap(GuestAllocations::Mutation& mutation, void* addr, size_
     constexpr int GuestMapNoOverwrite = 0x80;
     if (addr == nullptr || (flags & GuestMapFixedFlag) == 0) return;
     if ((flags & GuestMapNoOverwrite) == 0 && mutation.Overlaps(addr, len)) UnmapRegistered(mutation, addr, len);
+    ReleaseDeferredOver(addr, len);
     mutation.RequireAvailable(addr, len);
 }
 
@@ -1884,6 +1996,7 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
     const bool fixed = *addr != nullptr && (flags & GuestMapFixedFlag) != 0;
     if (fixed) {
         if (GuestArena::GuestArenaAvailable_nid_postfix() && !GuestArena::GuestArenaContains_nid_postfix(*addr, len)) return SCE_KERNEL_ERROR_EINVAL;
+        ReleaseDeferredOver(*addr, len);
         if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
         if (mutation.Covers(*addr, len)) {
             constexpr int GuestMapNoOverwrite = 0x80;

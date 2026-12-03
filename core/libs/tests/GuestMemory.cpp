@@ -5321,12 +5321,135 @@ static void CheckImagePagesAreNotCommitted() {
     }
 }
 
+static std::atomic<std::uint64_t> progressAccepted{0};
+static std::atomic<std::uint64_t> progressCompleted{0};
+
+static void ReportProgress(std::uint64_t* accepted, std::uint64_t* completed) {
+    *completed = progressCompleted.load();
+    *accepted = progressAccepted.load();
+}
+
+static bool HostReadable(const void* address) {
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(address, &info, sizeof(info)) != sizeof(info)) return false;
+    return info.State == MEM_COMMIT && (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
+#else
+    int ends[2];
+    Require(pipe(ends) == 0);
+    const bool readable = write(ends[1], address, 1) == 1;
+    close(ends[0]);
+    close(ends[1]);
+    return readable;
+#endif
+}
+
+static bool GuestMapped(const void* address) {
+    return GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(address), false) != nullptr;
+}
+
+static void CheckDirectUnmapKeepsTheHostMappingForQueuedSubmissions() {
+    constexpr std::size_t length = 0x10000;
+    constexpr std::size_t half = 0x80000;
+    const auto mapDirect = [](std::size_t bytes, std::int64_t* physical, void* at = nullptr) {
+        Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, bytes, 0, 0, physical) == 0);
+        void* mapping = at;
+        Require(sceKernelMapDirectMemory(&mapping, bytes, 0x33, at != nullptr ? 0x10 : 0, *physical, 0) == 0);
+        Require(at == nullptr || mapping == at);
+        std::memset(mapping, 0xa5, bytes);
+        return static_cast<unsigned char*>(mapping);
+    };
+    const auto unmap = [](void* mapping, std::size_t bytes) { Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), bytes) == 0); };
+    const auto touchKernel = [] {
+        void* page = nullptr;
+        Require(sceKernelMmap(nullptr, 0x4000, 3, 0x1002, -1, 0, &page) == 0);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(page), 0x4000) == 0);
+    };
+    std::int64_t physical = 0;
+
+    auto* first = mapDirect(length, &physical);
+    unmap(first, length);
+    Require(!GuestMapped(first) && !HostReadable(first));
+    Require(sceKernelReleaseDirectMemory(physical, length) == 0);
+
+    GuestAllocations::GuestAllocationsSetSubmissionProgress_nid_no_patch(&ReportProgress);
+    progressAccepted = 4;
+    progressCompleted = 4;
+    auto* idle = mapDirect(length, &physical);
+    unmap(idle, length);
+    Require(!GuestMapped(idle) && !HostReadable(idle));
+    Require(sceKernelReleaseDirectMemory(physical, length) == 0);
+
+    progressAccepted = 5;
+    auto* kept = mapDirect(length, &physical);
+    unmap(kept, length);
+    Require(!GuestMapped(kept));
+    Require(HostReadable(kept) && kept[0] == 0xa5 && kept[length - 1] == 0xa5);
+    Require(sceKernelReleaseDirectMemory(physical, length) == 0);
+    Require(HostReadable(kept));
+    std::int64_t otherPhysical = 0;
+    auto* other = mapDirect(length, &otherPhysical);
+    Require(other + length <= kept || kept + length <= other);
+    Require(HostReadable(kept));
+    progressCompleted = 5;
+    touchKernel();
+    Require(!HostReadable(kept));
+    Require(HostReadable(other) && GuestMapped(other));
+    unmap(other, length);
+    Require(!HostReadable(other));
+    Require(sceKernelReleaseDirectMemory(otherPhysical, length) == 0);
+
+    progressAccepted = 7;
+    auto* reused = mapDirect(length, &physical);
+    unmap(reused, length);
+    Require(!GuestMapped(reused) && HostReadable(reused));
+    Require(sceKernelReleaseDirectMemory(physical, length) == 0);
+    Require(mapDirect(length, &physical, reused) == reused);
+    std::memset(reused, 0x5a, length);
+    progressCompleted = 7;
+    touchKernel();
+    Require(GuestMapped(reused) && HostReadable(reused) && reused[0] == 0x5a && reused[length - 1] == 0x5a);
+    unmap(reused, length);
+    Require(!HostReadable(reused));
+    Require(sceKernelReleaseDirectMemory(physical, length) == 0);
+
+    progressAccepted = 9;
+    std::int64_t physicals[3] = {};
+    unsigned char* blocks[3] = {};
+    for (int index = 0; index < 3; ++index) blocks[index] = mapDirect(half, &physicals[index]);
+    unmap(blocks[0], half);
+    unmap(blocks[1], half);
+    Require(HostReadable(blocks[0]) && HostReadable(blocks[1]));
+    unmap(blocks[2], half);
+    Require(!HostReadable(blocks[0]) && HostReadable(blocks[1]) && HostReadable(blocks[2]));
+    std::int64_t largePhysical = 0;
+    auto* large = mapDirect(0x200000, &largePhysical);
+    unmap(large, 0x200000);
+    Require(!HostReadable(large));
+    Require(HostReadable(blocks[1]) && HostReadable(blocks[2]));
+
+    GuestAllocations::GuestAllocationsSetSubmissionProgress_nid_no_patch(nullptr);
+    touchKernel();
+    Require(!HostReadable(blocks[1]) && !HostReadable(blocks[2]));
+    for (const auto block : physicals) Require(sceKernelReleaseDirectMemory(block, half) == 0);
+    Require(sceKernelReleaseDirectMemory(largePhysical, 0x200000) == 0);
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_PIN_WAIT_MS", "1000");
 #else
     setenv("APS5_PIN_WAIT_MS", "1000", 1);
 #endif
+    if (argc == 2 && std::strcmp(argv[1], "deferred-direct-release") == 0) {
+#ifdef _WIN32
+        _putenv_s("APS5_DEFERRED_UNMAP_MIB", "1");
+#else
+        setenv("APS5_DEFERRED_UNMAP_MIB", "1", 1);
+#endif
+        CheckDirectUnmapKeepsTheHostMappingForQueuedSubmissions();
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "fixed-anonymous") == 0) {
         CheckPosixFixedAnonymousMapping();
         CheckPosixFixedAnonymousReleasesFlexibleAccounting();

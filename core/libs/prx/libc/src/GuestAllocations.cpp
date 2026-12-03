@@ -147,6 +147,7 @@ std::uint64_t logChanges(std::span<const std::pair<std::uint64_t, std::uint64_t>
 
 std::atomic<void (*)(std::uintptr_t, std::size_t)> invalidator{nullptr};
 std::atomic<bool (*)(std::uintptr_t, std::size_t)> pinWaiter{nullptr};
+std::atomic<void (*)(std::uint64_t*, std::uint64_t*)> submissionProgress{nullptr};
 std::atomic<void (*)(const Mapped&, std::uint64_t)> gpuMapObserver{nullptr};
 std::atomic<void (*)(std::uintptr_t, std::size_t)> unmapObserver{nullptr};
 std::atomic<std::uint32_t> gpuMapObserverCalls{0};
@@ -356,6 +357,17 @@ void GuestAllocationsNoteGpuMapping_nid_postfix(void* mutation, const void* poin
 
 void GuestAllocationsSetPinWaiter_nid_postfix(bool (*callback)(std::uintptr_t, std::size_t)) {
     pinWaiter.store(callback, std::memory_order_release);
+}
+
+void GuestAllocationsSetSubmissionProgress_nid_no_patch(void (*callback)(std::uint64_t*, std::uint64_t*)) {
+    submissionProgress.store(callback, std::memory_order_release);
+}
+
+bool GuestAllocationsSubmissionProgress_nid_no_patch(std::uint64_t* accepted, std::uint64_t* completed) {
+    const auto callback = submissionProgress.load(std::memory_order_acquire);
+    if (callback == nullptr) return false;
+    callback(accepted, completed);
+    return true;
 }
 
 #ifdef _WIN32

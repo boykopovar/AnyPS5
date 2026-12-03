@@ -1023,6 +1023,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
         if (submission.rewindTail != nullptr) noteTailRead(nullptr, queue, submission.rewindTail);
         enqueue(std::move(submission));
         ++accepted;
+        acceptedSerial.store(accepted, std::memory_order_release);
     }
     changed.notify_all();
     if (capture != nullptr) writeCaptured(*this, *capture, captured);
@@ -1071,6 +1072,7 @@ void Driver::SuspendPoint() {
     if (capture != nullptr) capture->Take(captured, boundary.serial, captureTime(), boundary.heldAtSubmit);
     enqueue(std::move(boundary));
     ++accepted;
+    acceptedSerial.store(accepted, std::memory_order_release);
 
     changed.notify_all();
     if (capture == nullptr) return;
