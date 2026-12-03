@@ -857,6 +857,37 @@ static void CheckSparseDirectMemoryBacking() {
     Require(sceKernelReleaseDirectMemory(physical, size) == 0);
 }
 
+#if defined(__linux__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+static void CheckReusedDirectMemoryIsZeroedWithoutFaultingAgain() {
+    constexpr std::size_t size = 16u << 20;
+    constexpr int rounds = 8;
+    const auto hostPage = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    const auto faults = [] {
+        rusage usage{};
+        Require(getrusage(RUSAGE_THREAD, &usage) == 0);
+        return usage.ru_minflt;
+    };
+    std::int64_t physical = 0;
+    long allocationFaults = 0;
+    for (int round = 0; round < rounds; ++round) {
+        std::int64_t current = 0;
+        const auto before = faults();
+        Require(sceKernelAllocateDirectMemory(0, DIRECT_MEMORY_SIZE, size, 0, 0, &current) == 0);
+        if (round > 1) allocationFaults += faults() - before;
+        if (round == 0) physical = current;
+        Require(current == physical);
+        void* mapped = nullptr;
+        Require(sceKernelMapDirectMemory(&mapped, size, 3, 0, current, 0) == 0);
+        auto* bytes = static_cast<unsigned char*>(mapped);
+        Require(std::all_of(bytes, bytes + size, [](unsigned char value) { return value == 0; }));
+        std::memset(bytes, 0xA5, size);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), size) == 0);
+        Require(sceKernelReleaseDirectMemory(current, size) == 0);
+    }
+    Require(allocationFaults < static_cast<long>(size / hostPage));
+}
+#endif
+
 static void CheckSavedDirectMemorySurvivesCachePressure() {
 #ifdef _WIN32
     constexpr std::size_t bytes = 0x200000;
@@ -5389,6 +5420,9 @@ int main(int argc, char** argv) {
 #endif
     CheckSparseDirectMemoryBacking();
     CheckSavedDirectMemorySurvivesCachePressure();
+#if defined(__linux__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+    CheckReusedDirectMemoryIsZeroedWithoutFaultingAgain();
+#endif
     CheckReusedDirectMemorySections();
     CheckAllocateMainDirectMemory();
     CheckAllocateDirectMemoryRejectsInvalidArguments();
