@@ -502,6 +502,21 @@ def _offline_report(directory):
             native["issues"].append(f"process exit {run['returncode']}")
         native["issues"].extend(run["io_errors"])
         run["assessment"] = native
+    if original["complete"]:
+        expected_run_paths = set()
+        for phase, key in (("warmup", "warmups"), ("trial", "trials")):
+            low, high, default = LIMITS[key]
+            count = original["recipe"].get(key, default)
+            if type(count) is not int or not low <= count <= high:
+                raise ValueError(f"invalid saved recipe {key}")
+            expected_run_paths.update(f"runs/{phase}-{iteration:02d}-{arm}"
+                                      for iteration in range(1, count + 1) for arm in ARMS)
+        missing = expected_run_paths - seen_run_paths
+        if missing:
+            raise ValueError("complete comparison is missing planned runs: " + ", ".join(sorted(missing)))
+        unexpected = seen_run_paths - expected_run_paths
+        if unexpected:
+            raise ValueError("complete comparison has unexpected runs: " + ", ".join(sorted(unexpected)))
     _comparison_checks(original)
     return evidence.replay_comparison_report(original)
 

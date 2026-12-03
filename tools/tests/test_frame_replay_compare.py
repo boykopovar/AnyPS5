@@ -478,6 +478,25 @@ class RunnerTests(ReplayFixture):
         self.assertEqual(report["runs"][0]["assessment"]["issues"], [])
         self.assertEqual(report["observations"]["baseline"]["healthy_trials"], 2)
 
+    def test_offline_complete_report_requires_all_planned_runs(self):
+        bundle = self.root / "evidence"
+        self.assertTrue(self.run_comparison(bundle)["complete"])
+        comparison_path = bundle / "comparison.json"
+        report_path = bundle / "report.json"
+        original = json.loads(comparison_path.read_text(encoding="utf-8"))
+        metadata = json.loads(report_path.read_text(encoding="utf-8"))
+
+        for prefix in ("runs/trial-02-", "runs/warmup-01-candidate"):
+            with self.subTest(missing=prefix):
+                runs = [run for run in original["runs"] if not run["path"].startswith(prefix)]
+                runner._write_json(comparison_path, {**original, "runs": runs})
+                metadata["artifacts"] = runner.evidence.replay_tree_manifest(
+                    bundle, exclude=("report.json", "report.md"))
+                runner._write_json(report_path, metadata)
+
+                with self.assertRaisesRegex(ValueError, "missing planned runs: " + prefix):
+                    runner._offline_report(bundle)
+
     def test_requested_validation_requires_loader_evidence_live_and_offline(self):
         self.recipe["warmups"] = 0
         self.recipe["trials"] = 1
