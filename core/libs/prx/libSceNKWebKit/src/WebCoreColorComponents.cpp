@@ -26,25 +26,20 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
 namespace {
 
 constexpr std::uint64_t InvalidInlineColor = 0x1;
+constexpr std::uint64_t UnusedInlineBits = 0xfffffff8;
 constexpr std::uint8_t SRGB = 0;
 
-void Require(bool copied, int savedErrno, const char* what) {
-    errno = savedErrno;
-    if (!copied) throw std::invalid_argument(std::string("Color::colorSpaceAndComponents: ") + what);
-}
-
-void Read(void* destination, const void* source, std::size_t bytes, const char* what) {
-    const int savedErrno = errno;
-    Require(GuestCopyIn_nid_no_patch(destination, source, bytes), savedErrno, what);
+void Require(bool condition, const char* what) {
+    if (!condition) throw std::invalid_argument(std::string("Color::colorSpaceAndComponents: ") + what);
 }
 
 float ComponentFloat(std::uint64_t colorAndFlags, unsigned shift) {
@@ -57,20 +52,21 @@ extern "C" {
 
 WebCore::ColorSpaceAndComponents* APS5_VABI _ZNK7WebCore5Color23colorSpaceAndComponentsEv(WebCore::ColorSpaceAndComponents* result, const WebCore::Color* self) {
     WebCore::Color color;
-    Read(&color, self, sizeof(color), "unreadable color");
-    WebCore::ColorSpaceAndComponents value{};
-    if (!(color.m_colorAndFlags & InvalidInlineColor)) {
+    Require(GuestCopyIn_nid_no_patch(&color, self, sizeof(color)), "unreadable color");
+    const auto bits = color.m_colorAndFlags;
+    WebCore::ColorSpaceAndComponents value;
+    std::memset(&value, 0, sizeof(value));
+    if (!(bits & InvalidInlineColor)) {
         WebCore::ExtendedColor extended;
-        Read(&extended, reinterpret_cast<const void*>(color.m_colorAndFlags), sizeof(extended), "unreadable extended color");
+        Require(GuestCopyIn_nid_no_patch(&extended, reinterpret_cast<const void*>(bits), sizeof(extended)), "unreadable extended color");
         value.colorSpace = extended.m_colorSpace;
         value.components = extended.m_components;
     } else {
-        const auto bits = color.m_colorAndFlags;
+        Require(!(bits & UnusedInlineBits), "not an inline color");
         value.colorSpace = SRGB;
         value.components = {ComponentFloat(bits, 56), ComponentFloat(bits, 48), ComponentFloat(bits, 40), ComponentFloat(bits, 32)};
     }
-    const int savedErrno = errno;
-    Require(GuestCopyOut_nid_no_patch(result, &value, sizeof(value)), savedErrno, "unwritable result");
+    Require(GuestCopyOut_nid_no_patch(result, &value, sizeof(value)), "unwritable result");
     return result;
 }
 
