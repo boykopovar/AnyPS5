@@ -15,6 +15,11 @@ void APS5_VABI FT_Add_Default_ModulesForward_nid_no_patch(FreeType::GuestLibrary
 }
 APS5_EXPORT("pSgOzwkzx4Y", FT_Add_Default_ModulesForward_nid_no_patch);
 
+std::int64_t APS5_VABI FT_Atan2Forward_nid_no_patch(std::int64_t x, std::int64_t y) {
+    return FT_Atan2_nid_postfix(x, y);
+}
+APS5_EXPORT("p90G4PB-rPc", FT_Atan2Forward_nid_no_patch);
+
 int APS5_VABI FT_Attach_FileForward_nid_no_patch(FreeType::GuestFaceRec* face, const char* filePath) {
     return FT_Attach_File_nid_postfix(face, filePath);
 }
@@ -35,6 +40,11 @@ int APS5_VABI FT_Bitmap_DoneForward_nid_no_patch(FreeType::GuestLibrary* library
 }
 APS5_EXPORT("Mu2upxmY2C8", FT_Bitmap_DoneForward_nid_no_patch);
 
+int APS5_VABI FT_Bitmap_EmboldenForward_nid_no_patch(FreeType::GuestLibrary* library, FreeType::GuestBitmap* bitmap, std::int64_t xStrength, std::int64_t yStrength) {
+    return FT_Bitmap_Embolden_nid_postfix(library, bitmap, xStrength, yStrength);
+}
+APS5_EXPORT("wcMdf-kMx7o", FT_Bitmap_EmboldenForward_nid_no_patch);
+
 void APS5_VABI FT_Bitmap_NewForward_nid_no_patch(FreeType::GuestBitmap* bitmap) {
     return FT_Bitmap_New_nid_postfix(bitmap);
 }
@@ -54,6 +64,16 @@ void APS5_VABI FT_Done_GlyphForward_nid_no_patch(FreeType::GuestGlyphRec* glyph)
     return FT_Done_Glyph_nid_postfix(glyph);
 }
 APS5_EXPORT("RdrrejUMiJ0", FT_Done_GlyphForward_nid_no_patch);
+
+std::uint8_t APS5_VABI FT_Face_CheckTrueTypePatentsForward_nid_no_patch(FreeType::GuestFaceRec* face) {
+    return FT_Face_CheckTrueTypePatents_nid_postfix(face);
+}
+APS5_EXPORT("+G9vZcqBAfY", FT_Face_CheckTrueTypePatentsForward_nid_no_patch);
+
+std::uint8_t APS5_VABI FT_Face_SetUnpatentedHintingForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint8_t value) {
+    return FT_Face_SetUnpatentedHinting_nid_postfix(face, value);
+}
+APS5_EXPORT("EruGr0TR1CU", FT_Face_SetUnpatentedHintingForward_nid_no_patch);
 
 int APS5_VABI FT_Face_GetCharVariantIsDefaultForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint64_t charcode, std::uint64_t variantSelector) {
     return FT_Face_GetCharVariantIsDefault_nid_postfix(face, charcode, variantSelector);
@@ -159,6 +179,11 @@ std::uint32_t APS5_VABI FT_Get_Name_IndexForward_nid_no_patch(FreeType::GuestFac
     return FT_Get_Name_Index_nid_postfix(face, glyphName);
 }
 APS5_EXPORT("sZzliEQrICM", FT_Get_Name_IndexForward_nid_no_patch);
+
+int APS5_VABI FT_Get_MM_VarForward_nid_no_patch(FreeType::GuestFaceRec* face, void** master) {
+    return FT_Get_MM_Var_nid_postfix(face, master);
+}
+APS5_EXPORT("qJFh32pZAJQ", FT_Get_MM_VarForward_nid_no_patch);
 
 void* APS5_VABI FT_Get_ModuleForward_nid_no_patch(FreeType::GuestLibrary* library, const char* moduleName) {
     return FT_Get_Module_nid_postfix(library, moduleName);

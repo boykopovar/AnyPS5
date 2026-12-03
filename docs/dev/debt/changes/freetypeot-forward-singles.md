@@ -1,0 +1,5 @@
+# libSceFreeTypeOt
+
+## change [Forwarded FreeType exports]
+
+- [Forwarded FreeType exports](../../../core/libs/prx/libSceFreeTypeOt/ForwardExports.cpp) use the typed guest wrappers in a single libSceFreeType dependency: Windows exports explicit thunks, macOS and Linux resolve them from the dependency, preserving the wrapper contracts but not equivalence with every firmware revision. `FT_Atan2`, `FT_Bitmap_Embolden`, `FT_Face_CheckTrueTypePatents`, `FT_Face_SetUnpatentedHinting` and `FT_Get_MM_Var` (`p90G4PB-rPc`, `wcMdf-kMx7o`, `+G9vZcqBAfY`, `EruGr0TR1CU`, `qJFh32pZAJQ`) are forwarded the same way, assuming FreeType's public prototypes. Results, limits and throws are [the libSceFreeType wrappers'](libSceFreeType.md) over bundled FreeType 2.15.0, not the provider's 2.4.11-2.4.12 code: the deprecated patent calls return false and ignore the value, where the provider's still answered whether patents applied and toggled the workaround, and `FT_Atan2` runs the bundled CORDIC, not the provider's constants.
