@@ -1,4 +1,5 @@
 #include "AllocationCounter.hpp"
+#include <atomic>
 #include <cstdint>
 #include <new>
 
@@ -21,9 +22,18 @@ struct AllocationHooks {
 };
 
 thread_local AllocationHooks hooks;
+std::atomic<int> armedThreads{0};
 
 void rearm(AllocationHooks& state) noexcept {
-    state.armed = state.counting || state.beforeFailure != SIZE_MAX;
+    const bool armed = state.counting || state.beforeFailure != SIZE_MAX;
+    if (armed == state.armed) return;
+    if (armed) {
+        armedThreads.fetch_add(1, std::memory_order_relaxed);
+        state.armed = true;
+    } else {
+        state.armed = false;
+        armedThreads.fetch_sub(1, std::memory_order_relaxed);
+    }
 }
 
 [[gnu::noinline]] void observe(AllocationHooks& state) {
@@ -81,6 +91,7 @@ extern "C" bool AllocationFailurePending_nid_no_patch() noexcept {
 }
 
 extern "C" void* APS5_WRAPPED_NEW(__wrap_)(std::size_t bytes) {
+    if (armedThreads.load(std::memory_order_relaxed) == 0) [[likely]] return APS5_WRAPPED_NEW(__real_)(bytes);
     auto& state = hooks;
     if (state.armed) [[unlikely]] observe(state);
     return APS5_WRAPPED_NEW(__real_)(bytes);
