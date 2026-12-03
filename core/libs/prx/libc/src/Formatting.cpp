@@ -930,12 +930,12 @@ int APS5_VABI sscanf_nid_postfix(const char* input, const char* format, ...) {
 }
 #endif
 
-#ifdef _WIN32
-
 extern "C" int ScanfStringSecureVaList_nid_no_patch(const char* buffer, const char* format, VaList* args) {
     LibcDetail::FormatArguments arguments(args);
     return ScanGuest(buffer, format, true, [&] { return arguments.Next<void*>(); }, [&] { return arguments.Next<unsigned int>(); });
 }
+
+#ifdef _WIN32
 
 int APS5_VABI sscanf_s_nid_postfix(const char* buffer, const char* format, ...) {
     __builtin_sysv_va_list args;
