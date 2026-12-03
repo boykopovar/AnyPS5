@@ -215,13 +215,15 @@ int APS5_VABI FT_Outline_Render_nid_postfix(GuestLibrary* library, GuestOutline*
         throw std::runtime_error("FT_Outline_Render: black spans and bit callbacks are not implemented");
     }
     if (!Writable(params, sizeof(*params))) return FT_Err_Invalid_Argument;
-    if (raster.graySpans && !IsExecutableAddress(raster.graySpans)) return FT_Err_Invalid_Argument;
+    const bool direct = (raster.flags & FT_RASTER_FLAG_DIRECT) != 0;
+    const bool usesGraySpans = direct && (raster.flags & FT_RASTER_FLAG_AA) != 0 && raster.graySpans != nullptr;
+    if (usesGraySpans && !IsExecutableAddress(raster.graySpans)) return FT_Err_Invalid_Argument;
     GuestBitmap guestTarget{};
     FT_Bitmap target{};
     FT_Raster_Params nativeParams{};
     nativeParams.flags = raster.flags;
     RasterTargetSpan written{};
-    if (raster.target) {
+    if (!direct && raster.target) {
         if (!CopyIn(&guestTarget, raster.target, sizeof(guestTarget))) return FT_Err_Invalid_Argument;
         if (!ComputeTargetSpan(guestTarget, written)) return FT_Err_Invalid_Argument;
         target = {guestTarget.rows, guestTarget.width, guestTarget.pitch, guestTarget.buffer, guestTarget.num_grays,
@@ -229,7 +231,7 @@ int APS5_VABI FT_Outline_Render_nid_postfix(GuestLibrary* library, GuestOutline*
         nativeParams.target = &target;
     }
     SpanContext context{reinterpret_cast<GuestSpanFunction>(raster.graySpans), raster.user};
-    if (raster.graySpans) {
+    if (usesGraySpans) {
         nativeParams.gray_spans = ForwardSpans;
         nativeParams.user = &context;
     } else {
