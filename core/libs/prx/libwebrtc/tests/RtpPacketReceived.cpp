@@ -254,11 +254,25 @@ void TestGuardedPointers() {
     valid.additionalData = nullptr;
 
     RefCounted sharedObj{badDtorVTable, 2};
+    auto* badBufEntries = static_cast<WebRtcRtpPacketExtensionInfo*>(_Znwm_nid_postfix(2 * sizeof(WebRtcRtpPacketExtensionInfo)));
     WebRtcRtpPacketReceived badBufPacket = valid;
     badBufPacket.buffer.buffer = reinterpret_cast<decltype(badBufPacket.buffer.buffer)>(pages.ReadOnly());
     badBufPacket.additionalData = &sharedObj;
+    badBufPacket.extensionEntriesBegin = badBufEntries;
+    badBufPacket.extensionEntriesEnd = badBufEntries + 2;
+    badBufPacket.extensionEntriesCapacity = badBufEntries + 2;
     Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket); }));
     Require(badBufPacket.additionalData == &sharedObj && sharedObj.refCount == 2);
+    Require(badBufPacket.extensionEntriesBegin == badBufEntries);
+
+    badBufPacket.buffer.buffer = reinterpret_cast<decltype(badBufPacket.buffer.buffer)>(pages.base + 1);
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket); }));
+    Require(badBufPacket.additionalData == &sharedObj && sharedObj.refCount == 2);
+    Require(badBufPacket.extensionEntriesBegin == badBufEntries);
+
+    badBufPacket.buffer.buffer = nullptr;
+    _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket);
+    Require(sharedObj.refCount == 1 && badBufPacket.additionalData == nullptr && badBufPacket.extensionEntriesBegin == nullptr);
 
     Require(allocations.size() == allocsBefore);
 

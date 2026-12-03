@@ -52,6 +52,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -134,7 +135,7 @@ bool IsExecutableAddress(const void* address) {
         return false;
     if (objectName != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), objectName);
     const auto target = reinterpret_cast<mach_vm_address_t>(address);
-    return target >= region && target < region + size && (info.protection & VM_PROT_EXECUTE) != 0;
+    return target >= region && (target - region) < size && (info.protection & VM_PROT_EXECUTE) != 0;
 #else
     const auto target = reinterpret_cast<std::uintptr_t>(address);
     std::ifstream maps("/proc/self/maps");
@@ -152,10 +153,19 @@ bool IsExecutableAddress(const void* address) {
 #endif
 }
 
-void ValidateRefCountAlignment(void* object, const char* message) {
-    const auto refCountAddr = reinterpret_cast<std::uintptr_t>(object) + RefCountOffset;
-    if (refCountAddr % alignof(std::int32_t) != 0)
+void* RefCountPointer(void* object, const char* message) {
+    const auto base = reinterpret_cast<std::uintptr_t>(object);
+    if (!object || RefCountOffset > std::numeric_limits<std::uintptr_t>::max() - base)
         throw std::invalid_argument(message);
+    const std::uintptr_t refCountAddr = base + RefCountOffset;
+    if (sizeof(std::int32_t) - 1 > std::numeric_limits<std::uintptr_t>::max() - refCountAddr ||
+        refCountAddr % alignof(std::int32_t) != 0)
+        throw std::invalid_argument(message);
+    return reinterpret_cast<void*>(refCountAddr);
+}
+
+void ValidateRefCountAlignment(void* object, const char* message) {
+    (void)RefCountPointer(object, message);
 }
 
 void RequireWritable(void* pointer, std::size_t bytes, const char* message) {
@@ -173,8 +183,32 @@ void CopyOut(void* destination, const void* source, std::size_t bytes, const cha
 using DeletingDestructor = void(APS5_VABI*)(void*);
 
 std::atomic_ref<std::int32_t> RefCount(void* object) {
-    return std::atomic_ref<std::int32_t>(*reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(object) + RefCountOffset));
+    const auto refCountAddr = reinterpret_cast<std::uintptr_t>(object) + RefCountOffset;
+    return std::atomic_ref<std::int32_t>(*reinterpret_cast<std::int32_t*>(refCountAddr));
 }
+
+void ValidateAdditionalDataDestructor(void* data, const void*& destructorEntry, const char* message) {
+    if (destructorEntry) return;
+    const void* const* vtable = nullptr;
+    CopyIn(&vtable, data, sizeof(vtable), message);
+    if (!vtable)
+        throw std::invalid_argument(message);
+    const auto vtableAddr = reinterpret_cast<std::uintptr_t>(vtable);
+    constexpr std::size_t slotOffset = DeletingDestructorSlot * sizeof(void*);
+    if (slotOffset > std::numeric_limits<std::uintptr_t>::max() - vtableAddr)
+        throw std::invalid_argument(message);
+    CopyIn(&destructorEntry, reinterpret_cast<const void*>(vtableAddr + slotOffset), sizeof(destructorEntry), message);
+    if (!IsExecutableAddress(destructorEntry))
+        throw std::invalid_argument(message);
+}
+
+struct BackingSnapshot {
+    std::size_t size;
+    std::size_t capacity;
+    std::uint8_t* data;
+    int refCount;
+};
+static_assert(sizeof(BackingSnapshot) == sizeof(WebRtcRefCountedBuffer));
 
 struct BufferGuard {
     WebRtcCopyOnWriteBuffer* buffer = nullptr;
@@ -286,29 +320,44 @@ void APS5_VABI _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(WebRtcRtpPacketRece
     CopyIn(&packetCopy, packet, sizeof(packetCopy), badPacket);
     GuestWriteScope packetWrite(packet, sizeof(*packet), badPacket);
     std::optional<GuestWriteScope> bufferWrite;
-    if (packetCopy.buffer.buffer)
-        bufferWrite.emplace(packetCopy.buffer.buffer, sizeof(*packetCopy.buffer.buffer), badPacket);
+    if (auto* backing = packetCopy.buffer.buffer) {
+        if (reinterpret_cast<std::uintptr_t>(backing) % alignof(WebRtcRefCountedBuffer) != 0)
+            throw std::invalid_argument(badPacket);
+        bufferWrite.emplace(backing, sizeof(*backing), badPacket);
+        BackingSnapshot snap{};
+        CopyIn(&snap, backing, sizeof(snap), badPacket);
+    }
+    const void* destructorEntry = nullptr;
     if (void* data = packetCopy.additionalData) {
-        ValidateRefCountAlignment(data, badPacket);
-        const void* destructorEntry = nullptr;
+        void* refPtr = RefCountPointer(data, badPacket);
+        GuestWriteScope refWrite(refPtr, sizeof(std::int32_t), badPacket);
+        const std::int32_t observed = RefCount(data).load(std::memory_order_acquire);
+        if (observed <= 0)
+            throw std::invalid_argument(badPacket);
+        if (observed == 1)
+            ValidateAdditionalDataDestructor(data, destructorEntry, badPacket);
+    }
+    _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&packetCopy.buffer);
+    bufferWrite.reset();
+    const WebRtcCopyOnWriteBuffer emptyBuffer{};
+    {
+        ErrnoGuard guard;
+        GuestCopyOut_nid_no_patch(
+            reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(packet) + offsetof(WebRtcRtpPacketReceived, buffer)),
+            &emptyBuffer, sizeof(emptyBuffer));
+    }
+    if (void* data = packetCopy.additionalData) {
+        void* refPtr = RefCountPointer(data, badPacket);
         bool shouldDelete = false;
         {
-            GuestWriteScope refWrite(static_cast<std::uint8_t*>(data) + RefCountOffset, sizeof(std::int32_t), badPacket);
+            GuestWriteScope refWrite(refPtr, sizeof(std::int32_t), badPacket);
             auto refCount = RefCount(data);
             std::int32_t expected = refCount.load(std::memory_order_acquire);
             for (;;) {
                 if (expected <= 0)
                     throw std::invalid_argument(badPacket);
                 if (expected == 1) {
-                    if (!destructorEntry) {
-                        const void* const* vtable = nullptr;
-                        CopyIn(&vtable, data, sizeof(vtable), badPacket);
-                        if (!vtable)
-                            throw std::invalid_argument(badPacket);
-                        CopyIn(&destructorEntry, vtable + DeletingDestructorSlot, sizeof(destructorEntry), badPacket);
-                        if (!IsExecutableAddress(destructorEntry))
-                            throw std::invalid_argument(badPacket);
-                    }
+                    ValidateAdditionalDataDestructor(data, destructorEntry, badPacket);
                     if (refCount.compare_exchange_weak(expected, 0, std::memory_order_acq_rel, std::memory_order_acquire)) {
                         shouldDelete = true;
                         break;
@@ -322,19 +371,29 @@ void APS5_VABI _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(WebRtcRtpPacketRece
         void* cleared = nullptr;
         {
             ErrnoGuard guard;
-            GuestCopyOut_nid_no_patch(reinterpret_cast<unsigned char*>(packet) + offsetof(WebRtcRtpPacketReceived, additionalData), &cleared, sizeof(cleared));
+            GuestCopyOut_nid_no_patch(
+                reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(packet) + offsetof(WebRtcRtpPacketReceived, additionalData)),
+                &cleared, sizeof(cleared));
         }
         if (shouldDelete)
             reinterpret_cast<DeletingDestructor>(const_cast<void*>(destructorEntry))(data);
     }
-    _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&packetCopy.buffer);
-    bufferWrite.reset();
-    {
-        ErrnoGuard guard;
-        GuestCopyOut_nid_no_patch(reinterpret_cast<unsigned char*>(packet) + offsetof(WebRtcRtpPacketReceived, buffer), &packetCopy.buffer, sizeof(packetCopy.buffer));
-    }
-    if (packetCopy.extensionEntriesBegin)
+    if (packetCopy.extensionEntriesBegin) {
+        WebRtcRtpPacketExtensionInfo* nullEntry = nullptr;
+        {
+            ErrnoGuard guard;
+            GuestCopyOut_nid_no_patch(
+                reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(packet) + offsetof(WebRtcRtpPacketReceived, extensionEntriesBegin)),
+                &nullEntry, sizeof(nullEntry));
+            GuestCopyOut_nid_no_patch(
+                reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(packet) + offsetof(WebRtcRtpPacketReceived, extensionEntriesEnd)),
+                &nullEntry, sizeof(nullEntry));
+            GuestCopyOut_nid_no_patch(
+                reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(packet) + offsetof(WebRtcRtpPacketReceived, extensionEntriesCapacity)),
+                &nullEntry, sizeof(nullEntry));
+        }
         _ZdlPv_nid_postfix(packetCopy.extensionEntriesBegin);
+    }
 }
 
 }
