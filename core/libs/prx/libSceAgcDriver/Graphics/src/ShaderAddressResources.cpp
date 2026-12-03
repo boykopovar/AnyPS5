@@ -448,7 +448,7 @@ std::optional<std::pair<std::uint64_t, std::uint64_t>> storeExtent(const std::ar
     const std::uint32_t mode = (words[3] >> 28u) & 3u;
     if (base == 0u || records == 0u) return std::nullopt;
     if (type != 0u) {
-        if (!table.direct && !table.scalar) return std::nullopt;
+        if (!table.scalar) return std::nullopt;
         unbounded = StoreWindowOutcome::InvalidType;
         return std::nullopt;
     }
