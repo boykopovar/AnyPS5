@@ -2,14 +2,23 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 extern "C" {
 extern GuestLocale::Implementation* _ZSt21_sceLibcClassicLocale_nid_postfix;
@@ -173,6 +182,145 @@ void CheckErrors() {
     Require(Throws([&] { WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &ios, u'*', nullptr, 1); }), "wide _Iput rejects null digits with positive count");
 }
 
+template <typename Function>
+bool ThrowsInvalidArgument(Function&& function) {
+    errno = 79;
+    try {
+        function();
+    } catch (const std::invalid_argument&) {
+        return errno == 79;
+    }
+    return false;
+}
+
+void CheckGuestPointers() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = static_cast<std::size_t>(info.dwPageSize);
+    auto* region = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(region != nullptr, "allocate test pages");
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* region = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(region != MAP_FAILED, "allocate test pages");
+#endif
+    auto* roPage = region;
+    auto* guard = region + page;
+
+    GuestLocale::Implementation** classic = &_ZSt21_sceLibcClassicLocale_nid_postfix;
+    GuestLocale::IosBase roIosInit{};
+    roIosInit.locale = classic;
+    roIosInit.width = 4;
+    std::memcpy(roPage, &roIosInit, sizeof(roIosInit));
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(roPage, page, PAGE_READONLY, &previous) != 0, "protect readonly page");
+    Require(VirtualProtect(guard, page, PAGE_NOACCESS, &previous) != 0, "protect guard page");
+#else
+    Require(mprotect(roPage, page, PROT_READ) == 0, "protect readonly page");
+    Require(mprotect(guard, page, PROT_NONE) == 0, "protect guard page");
+#endif
+
+    auto stream = MakeWide();
+    char digit = '7';
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, reinterpret_cast<GuestLocale::IosBase*>(guard), u'*', &digit, 1);
+    }), "rejects guard-page stream");
+    Require(stream.accepted.empty(), "guard-page stream emits no output");
+
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, reinterpret_cast<GuestLocale::IosBase*>(roPage), u'*', &digit, 1);
+    }), "rejects read-only stream");
+    Require(stream.accepted.empty(), "read-only stream emits no output");
+
+    GuestLocale::IosBase badLocalePtr{};
+    badLocalePtr.locale = reinterpret_cast<GuestLocale::Implementation**>(guard);
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &badLocalePtr, u'*', &digit, 1);
+    }), "rejects guard-page locale pointer");
+
+    GuestLocale::Implementation* guardImpl = reinterpret_cast<GuestLocale::Implementation*>(guard);
+    GuestLocale::IosBase badLocaleImpl{};
+    badLocaleImpl.locale = &guardImpl;
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &badLocaleImpl, u'*', &digit, 1);
+    }), "rejects guard-page locale implementation");
+
+    GuestLocale::Implementation badFacetsImpl{{nullptr, 1, 0}, reinterpret_cast<GuestLocale::Facet**>(guard), 64, 0, false, "C"};
+    GuestLocale::Implementation* badFacetsPtr = &badFacetsImpl;
+    GuestLocale::IosBase badFacetsIos{};
+    badFacetsIos.locale = &badFacetsPtr;
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &badFacetsIos, u'*', &digit, 1);
+    }), "rejects guard-page facets table");
+
+    GuestLocale::IosBase validIos{};
+    validIos.locale = classic;
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &validIos, u'*', reinterpret_cast<char*>(guard), 4);
+    }), "rejects guard-page digits");
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &validIos, u'*', reinterpret_cast<char*>(guard), std::size_t{1} << 40);
+    }), "rejects huge guard-page digit count without bad_alloc");
+
+    const std::uint64_t savedPunctId = _ZNSt8numpunctIwE2idE_nid_postfix;
+    const std::uint64_t savedCtypeId = _ZNSt5ctypeIwE2idE_nid_postfix;
+    if (_ZNSt8numpunctIwE2idE_nid_postfix == 0) _ZNSt8numpunctIwE2idE_nid_postfix = 1;
+    if (_ZNSt5ctypeIwE2idE_nid_postfix == 0) _ZNSt5ctypeIwE2idE_nid_postfix = 2;
+    const std::uint64_t punctId = _ZNSt8numpunctIwE2idE_nid_postfix;
+    const std::uint64_t ctypeId = _ZNSt5ctypeIwE2idE_nid_postfix;
+    const std::size_t maxId = punctId > ctypeId ? punctId : ctypeId;
+    std::vector<GuestLocale::Facet*> facets(maxId + 1, nullptr);
+    GuestLocale::Implementation customImpl{{nullptr, 1, 0}, facets.data(), facets.size(), 0, false, "C"};
+    GuestLocale::Implementation* customLocale = &customImpl;
+    GuestLocale::IosBase customIos{};
+    customIos.locale = &customLocale;
+
+    GuestLocale::WideCtypeVtable nonExecCtypeVtable{};
+    nonExecCtypeVtable.facet = {FacetNop, FacetDelete, FacetRetain, FacetRelease};
+    nonExecCtypeVtable.widenMethods[1] = roPage;
+    GuestLocale::Facet badCtypeFacet{&nonExecCtypeVtable.facet, 1, 0};
+    facets[ctypeId] = &badCtypeFacet;
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &customIos, u'*', &digit, 1);
+    }), "rejects non-executable ctype widenRange callback");
+
+    facets[ctypeId] = nullptr;
+    GuestLocale::WideNumpunctVtable nonExecGroupingVtable = g_wideGroupVtable;
+    nonExecGroupingVtable.grouping = reinterpret_cast<decltype(nonExecGroupingVtable.grouping)>(roPage);
+    GuestLocale::WideNumpunctFacet badGroupingPunct{{&nonExecGroupingVtable.facet, 1, 0}, nullptr, u'.', u'\'', nullptr, nullptr};
+    facets[punctId] = &badGroupingPunct.base;
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &customIos, u'*', &digit, 1);
+    }), "rejects non-executable numpunct grouping callback");
+
+    g_grouping = "\3";
+    GuestLocale::WideNumpunctVtable nonExecSepVtable = g_wideGroupVtable;
+    nonExecSepVtable.thousandsSep = reinterpret_cast<decltype(nonExecSepVtable.thousandsSep)>(roPage);
+    GuestLocale::WideNumpunctFacet badSepPunct{{&nonExecSepVtable.facet, 1, 0}, nullptr, u'.', u'\'', nullptr, nullptr};
+    facets[punctId] = &badSepPunct.base;
+    char fourDigits[] = "1234";
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &customIos, u'*', fourDigits, 4);
+    }), "rejects non-executable numpunct thousandsSep callback");
+    g_grouping.clear();
+
+    facets[punctId] = reinterpret_cast<GuestLocale::Facet*>(guard);
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &customIos, u'*', &digit, 1);
+    }), "rejects guard-page numpunct facet");
+
+    _ZNSt8numpunctIwE2idE_nid_postfix = savedPunctId;
+    _ZNSt5ctypeIwE2idE_nid_postfix = savedCtypeId;
+
+#ifdef _WIN32
+    Require(VirtualFree(region, 0, MEM_RELEASE) != 0, "release test pages");
+#else
+    Require(munmap(region, page * 2) == 0, "release test pages");
+#endif
+}
+
 void* APS5_VABI TestAllocate(std::size_t size) { return std::malloc(size); }
 void APS5_VABI TestFree(void* pointer) { std::free(pointer); }
 void* APS5_VABI TestCalloc(std::size_t count, std::size_t size) { return std::calloc(count, size); }
@@ -196,6 +344,7 @@ int main() {
     CheckAdjustment();
     CheckGroupingAndWiden();
     CheckErrors();
+    CheckGuestPointers();
     std::puts("libc internal wide num_put field checks passed");
     return 0;
 }
