@@ -1,4 +1,8 @@
 #include "prx/libc/include/GuestAllocations.hpp"
+#ifdef _WIN32
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -117,6 +121,7 @@ bool isRetiring(const Range& range) {
 }
 
 std::atomic<std::uint64_t> generation{1};
+std::atomic<std::uint64_t> mapGeneration{1};
 std::atomic<std::size_t> retiringRanges{0};
 
 struct ChangeEntry {
@@ -188,8 +193,56 @@ struct MutationState {
     std::vector<std::pair<std::uintptr_t, std::size_t>> unpinned;
     int syncedRounds = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> replaced;
+    std::vector<std::pair<std::uintptr_t, std::size_t>> untrapped;
     bool untracked = false;
+    bool mapChanged = false;
 };
+
+bool resolveTrapsUnlocked(MutationState* state, std::uintptr_t address, std::size_t bytes) {
+#ifdef _WIN32
+    if (state == nullptr || bytes == 0 || !state->lock.owns_lock()) return false;
+    for (const auto& [covered, coveredBytes] : state->untrapped) {
+        if (covered <= address && address + bytes <= covered + coveredBytes) return false;
+    }
+    auto begin = address;
+    auto end = address + bytes;
+    std::uintptr_t start = 0;
+    std::uintptr_t stop = 0;
+    if (GuestArena::GuestArenaResidentSpan_nid_postfix(address, bytes, &start, &stop)) {
+        begin = std::min(begin, start);
+        end = std::max(end, stop);
+    }
+    const auto pointer = reinterpret_cast<const void*>(begin);
+    const auto span = static_cast<std::size_t>(end - begin);
+    bool released = false;
+    if (!GuestWriteWatch::GuestWriteWatchBeginUntrappedAccess_nid_postfix(pointer, span)) {
+        released = true;
+        state->lock.unlock();
+        try {
+            GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, span);
+        } catch (...) {
+            state->lock.lock();
+            throw;
+        }
+        state->lock.lock();
+    }
+    state->untrapped.emplace_back(begin, span);
+    return released;
+#else
+    static_cast<void>(state);
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return false;
+#endif
+}
+
+void endUntrapped(MutationState* state) noexcept {
+#ifdef _WIN32
+    for (const auto& [address, bytes] : state->untrapped) GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(reinterpret_cast<const void*>(address), bytes);
+#else
+    static_cast<void>(state);
+#endif
+}
 
 void recordChange(void* mutation, const void* pointer, std::size_t bytes) {
     if (mutation != nullptr && bytes != 0) static_cast<MutationState*>(mutation)->changed.emplace_back(reinterpret_cast<std::uintptr_t>(pointer), bytes);
@@ -201,6 +254,10 @@ void recordReplaced(void* mutation, std::uint64_t begin, std::uint64_t end) {
 
 void markUntracked(void* mutation) {
     if (mutation != nullptr) static_cast<MutationState*>(mutation)->untracked = true;
+}
+
+void noteMapChange(void* mutation) {
+    if (mutation != nullptr) static_cast<MutationState*>(mutation)->mapChanged = true;
 }
 
 #if !defined(_WIN32) && !defined(__APPLE__) && !defined(__EMSCRIPTEN__)
@@ -269,6 +326,7 @@ void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
     } catch (...) {
         complete = false;
     }
+    if (state->mapChanged) mapGeneration.fetch_add(1, std::memory_order_release);
     const auto ended = logChanges(spans, complete);
     if (const auto callback = invalidator.load(std::memory_order_acquire)) {
         for (const auto& [address, bytes] : state->changed) callback(address, bytes);
@@ -294,6 +352,7 @@ void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
     const bool noted = !state->gpuMapped.empty();
     registry().readableLease.reset();
     registry().allLease.reset();
+    endUntrapped(state);
     delete state;
     if (!weak.empty()) observer(weak, ended);
     if (noted) gpuMapObserverCalls.fetch_sub(1);
@@ -303,11 +362,16 @@ std::uint64_t GuestAllocationsGeneration_nid_postfix() {
     return generation.load(std::memory_order_acquire);
 }
 
+std::uint64_t GuestAllocationsMapGeneration_nid_postfix() {
+    return mapGeneration.load(std::memory_order_acquire);
+}
+
 void GuestAllocationsSetInvalidator_nid_postfix(void (*callback)(std::uintptr_t, std::size_t)) {
     invalidator.store(callback, std::memory_order_release);
 }
 
 void GuestAllocationsInvalidate_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+    mapGeneration.fetch_add(1, std::memory_order_release);
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, address + bytes}}};
     logChanges(span, bytes <= std::numeric_limits<std::uint64_t>::max() - address);
     if (const auto callback = invalidator.load(std::memory_order_acquire)) callback(address, bytes);
@@ -379,14 +443,19 @@ void GuestAllocationsRegisterMainImage_nid_postfix(void* mutation) {
     if (state.mainImageRegistered) return;
     const auto image = GetModuleHandleW(nullptr);
     require(image != nullptr, "cannot locate the main guest image");
+    const bool registered = state.registeredImages.contains(reinterpret_cast<std::uintptr_t>(image));
     registerImage(image);
     state.mainImageRegistered = true;
+    if (!registered) noteMapChange(mutation);
 }
 
 void GuestAllocationsRegisterImage_nid_postfix(void* mutation, const void* image) {
     markUntracked(mutation);
     require(image != nullptr, "cannot register a guest image without a base");
+    auto& state = registry();
+    if (state.registeredImages.contains(reinterpret_cast<std::uintptr_t>(image))) return;
     registerImage(image);
+    noteMapChange(mutation);
 }
 
 #else
@@ -491,6 +560,7 @@ void GuestAllocationsRegisterMainImage_nid_postfix(void* mutation) {
     require(!collected.pages.empty(), "main guest image has no loadable segments");
     registerImagePages(collected);
     state.mainImageRegistered = true;
+    noteMapChange(mutation);
 }
 
 void GuestAllocationsRegisterImage_nid_postfix(void* mutation, const void* image) {
@@ -509,6 +579,7 @@ void GuestAllocationsRegisterImage_nid_postfix(void* mutation, const void* image
     require(!collected.pages.empty(), "guest image has no loadable segments");
     require(collected.pages.begin()->first == base, "guest image does not start at its base");
     state.registeredImages.emplace(base, registerImagePages(collected));
+    noteMapChange(mutation);
 }
 #endif
 
@@ -521,6 +592,7 @@ void GuestAllocationsUnregisterImage_nid_postfix(void* mutation, const void* ima
     recordChange(mutation, image, end - begin);
     std::erase_if(state.ranges, [&](const auto& entry) { return !entry.second->releasable && entry.second->allocationAddress >= begin && entry.second->allocationAddress < end; });
     state.registeredImages.erase(found);
+    noteMapChange(mutation);
 }
 
 void GuestAllocationsAddGpu_nid_no_patch(void* mutation, void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable) {
@@ -537,6 +609,7 @@ void GuestAllocationsAddGpu_nid_no_patch(void* mutation, void* pointer, std::siz
         require(previous.address + previous.bytes <= address, "overlapping guest allocation");
     }
     ranges.emplace(address, std::make_shared<const Range>(Range{address, bytes, readable, writable, address, bytes, true, gpu, freshBacking(), gpuWritable}));
+    noteMapChange(mutation);
 }
 
 void GuestAllocationsAdd_nid_postfix(void* mutation, void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu) {
@@ -576,6 +649,9 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
     // lock is retaken, since another mutation may have run meanwhile. Without a waiter the lease is
     // dropped by another thread (a synchronous draw or dispatch), so yielding suffices. A waiter
     auto* state = static_cast<MutationState*>(mutation);
+    bool resolved = false;
+    for (const auto& [spanAddress, spanBytes] : spans) resolved |= resolveTrapsUnlocked(state, spanAddress, spanBytes);
+    if (resolved) return true;
     registry().readableLease.reset();
     registry().allLease.reset();
     const auto pinned = std::find_if(spans.begin(), spans.end(), [&](const auto& span) {
@@ -793,6 +869,7 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
     } else {
         std::erase_if(ranges, [&](const auto& entry) { return entry.second->allocationAddress == range.address; });
     }
+    noteMapChange(mutation);
     if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(range.address, range.bytes);
 }
 
@@ -873,6 +950,7 @@ void GuestAllocationsProtectGpu_nid_no_patch(void* mutation, const void* pointer
     StagedPatch staged(patch);
     apply();
     staged.apply();
+    noteMapChange(mutation);
 }
 
 void GuestAllocationsProtect_nid_postfix(void* mutation, const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, const std::function<void()>& apply) {
@@ -906,6 +984,7 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
         StagedPatch staged(patch);
         apply(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, reinterpret_cast<const void*>(range.allocationAddress), last);
         staged.apply();
+        noteMapChange(mutation);
         if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(cursor, pieceEnd - cursor);
         any = true;
         cursor = pieceEnd;
