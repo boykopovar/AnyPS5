@@ -4415,6 +4415,12 @@ int CheckFillOverPendingImports() {
             std::printf("skipped, the device has no queue to settle host imports on, so they are compared and never wait for a settle: an HTILE fill over a pending import not tested\n");
             return VulkanTestSkipped;
         }
+#ifdef _WIN32
+        if (PrepareImportWatch(context) == ImportWatch::Unwatch) {
+            std::printf("skipped, host imports are compared here, not write-watched, so none waits for a settle: an HTILE fill over a pending import not tested\n");
+            return VulkanTestSkipped;
+        }
+#endif
         std::uint32_t checked = 0u, unavailable = 0u;
         for (const auto samples : {2u, 4u, 8u}) {
             if (!DepthSupported(context, VK_FORMAT_D32_SFLOAT, samples)) { ++unavailable; continue; }
