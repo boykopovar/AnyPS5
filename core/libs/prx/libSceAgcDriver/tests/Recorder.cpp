@@ -1456,6 +1456,14 @@ void unfinishedGuestTouchTests(const Device& device, Recorder& recorder) {
     Require(!ran && recorder.UnfinishedGuestTouch() == Touch::Completions, "a signaled batch's completion action that has not run is ignored");
     recorder.Sync();
     Require(ran && recorder.Idle() && recorder.UnfinishedGuestTouch() == Touch::None, "the completion action did not run or still counts");
+    bool validated = false;
+    recorder.OnValidated([&validated] { validated = true; });
+    Require(recorder.UnfinishedGuestTouch() == Touch::Completions, "an open validation is not reported");
+    recorder.Submit();
+    device.WaitQueue();
+    Require(!validated && recorder.UnfinishedGuestTouch() == Touch::Completions, "a signaled batch's pending validation is ignored");
+    recorder.Sync();
+    Require(validated && recorder.Idle() && recorder.UnfinishedGuestTouch() == Touch::None, "the validation did not run or still counts");
 }
 
 Recorder::WriteRanges expectedWriteUnion(Recorder::WriteRanges ranges) {
@@ -20459,6 +20467,10 @@ int main(int argc, char** argv) {
         }
         Recorder recorder(device.GetContext());
         recorder.Activate();
+        if (argc == 2 && std::string_view(argv[1]) == "--unfinished-guest-touch-only") {
+            unfinishedGuestTouchTests(device, recorder);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--command-reuse-only") {
             if (device.GetContext().hostImportAlignment == 0) return 77;
             const auto before = Recorder::StoreCounts().stores;

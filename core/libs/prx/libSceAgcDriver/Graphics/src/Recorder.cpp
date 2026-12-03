@@ -4668,7 +4668,7 @@ bool Recorder::PendingReadOverlaps(std::uint64_t address, std::size_t bytes, boo
 
 Recorder::GuestTouch Recorder::UnfinishedGuestTouch() const {
     const auto touch = [](const Batch& batch) {
-        if (!batch.completions.empty()) return GuestTouch::Completions;
+        if (!batch.completions.empty() || !batch.validations.empty()) return GuestTouch::Completions;
         if (!batch.writes.empty() || !batch.labelDwords.empty()) return GuestTouch::Writes;
         if (batch.run.open || !batch.run.queued.empty() || !batch.keyStores.empty() || batch.queuedDumps != 0) return GuestTouch::Stores;
         if (!batch.reads.empty() || !batch.readLists.empty()) return GuestTouch::Reads;
