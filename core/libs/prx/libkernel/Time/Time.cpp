@@ -136,6 +136,8 @@ struct HostStall {
     std::mutex mutex;
     TimedWait::Condition ended;
     unsigned depth = 0;
+    std::uint64_t begun = 0;
+    std::uint64_t finished = 0;
 };
 
 HostStall& Stall() {
@@ -183,12 +185,15 @@ extern "C" void KernelBeginHostStall_nid_no_patch() {
     auto& stall = Stall();
     std::lock_guard lock(stall.mutex);
     ++stall.depth;
+    ++stall.begun;
 }
 
 extern "C" void KernelEndHostStall_nid_no_patch() {
     auto& stall = Stall();
     std::lock_guard lock(stall.mutex);
-    if (stall.depth == 0 || --stall.depth != 0) return;
+    if (stall.depth == 0) return;
+    --stall.depth;
+    ++stall.finished;
     stall.ended.NotifyAll();
 }
 
@@ -438,7 +443,8 @@ static void HoldForHostStall(std::uint64_t nanos, bool cancellable) {
     if (nanos < HELD_SLEEP_NANOS || !HoldSleepsForHostStalls()) return;
     auto& stall = Stall();
     std::unique_lock lock(stall.mutex);
-    while (stall.depth != 0) {
+    const auto open = stall.begun;
+    while (stall.depth != 0 && stall.finished < open) {
         if (!cancellable) {
             stall.ended.Wait(lock);
             continue;

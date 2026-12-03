@@ -46,6 +46,23 @@ static void NestedStallsHoldUntilTheLastEnds() {
     Require(done.load());
 }
 
+static void SleepEndsWithTheStallOpenAtItsDeadline() {
+    KernelBeginHostStall_nid_no_patch();
+    std::atomic<bool> done{false};
+    std::thread sleeper([&] {
+        sceKernelUsleep_nid_postfix(500000);
+        done.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    KernelBeginHostStall_nid_no_patch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    Require(!done.load());
+    KernelEndHostStall_nid_no_patch();
+    sleeper.join();
+    Require(done.load());
+    KernelEndHostStall_nid_no_patch();
+}
+
 static void NanosleepWaitsForTheStall() {
     KernelBeginHostStall_nid_no_patch();
     std::atomic<bool> done{false};
@@ -93,6 +110,7 @@ int main() {
     }
     LongSleepWaitsForTheStall();
     NestedStallsHoldUntilTheLastEnds();
+    SleepEndsWithTheStallOpenAtItsDeadline();
     NanosleepWaitsForTheStall();
     ShortSleepIsNotHeld();
     LongSleepWithoutAStallReturnsOnTime();
