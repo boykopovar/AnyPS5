@@ -1,6 +1,7 @@
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "BacktraceInternal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -807,6 +808,10 @@ const char* DescriptorUsageName(int usage) {
 
 bool Matches(const std::string& text, const char* pattern) {
     return std::regex_match(text, std::regex(pattern));
+}
+
+bool ValidCaller(std::string_view caller) {
+    return Matches(std::string(caller), R"([A-Za-z0-9_.-]{1,64}\+0x[0-9a-f]{1,16})");
 }
 
 std::int64_t CountOf(const FunctionEntry& entry) { return entry.calls; }
@@ -1674,14 +1679,14 @@ void Collector::NoteMissingFunction(std::string_view library, std::string_view n
     });
     if (found != list.end()) {
         ++found->calls;
-        if (!caller.empty() && found->callers.size() < 8u) {
+        if (!caller.empty() && ValidCaller(caller) && found->callers.size() < 8u) {
             if (std::ranges::find(found->callers, caller) == found->callers.end()) {
                 found->callers.emplace_back(caller);
             }
         }
     } else if (list.size() < TrackedEntries) {
         std::vector<std::string> callers;
-        if (!caller.empty()) callers.emplace_back(caller);
+        if (!caller.empty() && ValidCaller(caller)) callers.emplace_back(caller);
         list.push_back({library.empty() ? std::nullopt : std::optional<std::string>(library), std::string(name), 1, std::move(callers)});
     } else if (tables->droppedFunctionKeys.size() < 4096u) {
         if (tables->droppedFunctionKeys.insert(std::string(library) + "|" + std::string(name)).second) ++tables->dropped.functions;
@@ -2036,72 +2041,17 @@ extern "C" void LibcRunReportSetFormatCounters_nid_no_patch(const std::atomic<un
 
 namespace {
 
-std::string CallerSiteFromAddress(void* address) {
-    if (address == nullptr) return {};
-#ifdef _WIN32
-    HMODULE handle = nullptr;
-    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            static_cast<LPCSTR>(address), &handle) || handle == nullptr) {
-        return {};
-    }
-    char path[MAX_PATH]{};
-    const DWORD length = GetModuleFileNameA(handle, path, sizeof(path));
-    if (length == 0 || length >= sizeof(path)) return {};
-    const char* name = path;
-    for (const char* cursor = path; *cursor; ++cursor) {
-        if (*cursor == '\\' || *cursor == '/') name = cursor + 1;
-    }
-    std::string moduleName(name);
-    constexpr std::string_view guestSuffix = ".guest.prx";
-    if (moduleName.size() > guestSuffix.size() &&
-        moduleName.compare(moduleName.size() - guestSuffix.size(), std::string::npos, guestSuffix) == 0) {
-        moduleName.resize(moduleName.size() - guestSuffix.size());
-    }
-    const auto offset = reinterpret_cast<std::uintptr_t>(address) - reinterpret_cast<std::uintptr_t>(handle);
-    char buffer[128];
-    std::snprintf(buffer, sizeof(buffer), "%s+0x%llx", moduleName.c_str(), static_cast<unsigned long long>(offset));
-    return buffer;
-#elif defined(__linux__) || defined(__APPLE__)
-    Dl_info info{};
-    if (dladdr(address, &info) == 0 || info.dli_fbase == nullptr || info.dli_fname == nullptr) return {};
-    const char* name = info.dli_fname;
-    for (const char* cursor = info.dli_fname; *cursor; ++cursor) {
-        if (*cursor == '/') name = cursor + 1;
-    }
-    std::string moduleName(name);
-    constexpr std::string_view guestSuffix = ".guest.prx";
-    if (moduleName.size() > guestSuffix.size() &&
-        moduleName.compare(moduleName.size() - guestSuffix.size(), std::string::npos, guestSuffix) == 0) {
-        moduleName.resize(moduleName.size() - guestSuffix.size());
-    }
-    const auto offset = reinterpret_cast<std::uintptr_t>(address) - reinterpret_cast<std::uintptr_t>(info.dli_fbase);
-    char buffer[128];
-    std::snprintf(buffer, sizeof(buffer), "%s+0x%llx", moduleName.c_str(), static_cast<unsigned long long>(offset));
-    return buffer;
-#else
-    return {};
-#endif
-}
-
 std::string CaptureCallerSite() {
-    void* frames[16]{};
-    int count = 0;
-#ifdef _WIN32
-    count = RtlCaptureStackBackTrace(1, 16, frames, nullptr);
-#elif defined(__linux__) || defined(__APPLE__)
-    count = backtrace(frames, 16);
-#endif
-    if (count <= 1) return {};
-
-    for (int index = 1; index < count; ++index) {
-        const auto site = CallerSiteFromAddress(frames[index]);
-        if (site.empty()) continue;
-        if (site.rfind("libc.", 0) == 0 || site.rfind("libc+0x", 0) == 0) continue;
-        if (site.rfind("libSce", 0) == 0 && site.find(".guest.prx") == std::string::npos && index + 1 < count) {
-            const auto caller = CallerSiteFromAddress(frames[index + 1]);
-            if (!caller.empty()) return caller;
-        }
-        return site;
+    const auto frames = LibcBacktrace::CaptureFrames(-1, __builtin_return_address(0));
+    constexpr std::string_view guestSuffix = ".guest.prx";
+    for (const auto& frame : frames) {
+        if (frame.module.size() <= guestSuffix.size() ||
+            frame.module.compare(frame.module.size() - guestSuffix.size(), guestSuffix.size(), guestSuffix) != 0) continue;
+        const auto module = frame.module.substr(0, frame.module.size() - guestSuffix.size());
+        if (module.empty()) return {};
+        char buffer[128];
+        std::snprintf(buffer, sizeof(buffer), "%s+0x%x", module.c_str(), static_cast<unsigned int>(frame.offset));
+        return buffer;
     }
     return {};
 }
