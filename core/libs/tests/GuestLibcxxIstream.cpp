@@ -48,6 +48,9 @@ struct Buffer {
     bool throws = false;
     std::array<char, 3> refill{'x', static_cast<char>(0xfe), 'z'};
     int refills = 1;
+    void* reentered{};
+    Buffer** installed{};
+    Buffer* successor{};
 };
 
 struct Failure {
@@ -86,6 +89,8 @@ int APS5_VABI Underflow(Buffer* buffer) {
 
 int APS5_VABI Uflow(Buffer* buffer) {
     Note(buffer, "U");
+    if (buffer->reentered != nullptr) _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE6ignoreEli_nid_postfix(buffer->reentered, 0, -1);
+    if (buffer->installed != nullptr) *buffer->installed = buffer->successor;
     return Refill(buffer) ? static_cast<unsigned char>(*buffer->getCurrent++) : -1;
 }
 
@@ -287,6 +292,26 @@ void TestIgnore() {
     Require(last.buffer.log == "UU");
 }
 
+void TestIgnoreCallbacks() {
+    Fixture reentered;
+    reentered.buffer.getCurrent = reentered.buffer.getEnd - 1;
+    reentered.buffer.reentered = &reentered.stream;
+    reentered.Ignore(3);
+    reentered.Expect(0, 3);
+    Require(reentered.buffer.getCurrent == reentered.buffer.getEnd && reentered.buffer.log == "U");
+
+    Fixture f;
+    Buffer second{.vtable = BufferMethods.data()};
+    second.getStart = second.getCurrent = f.bytes.data();
+    second.getEnd = f.bytes.data() + f.bytes.size();
+    f.buffer.getCurrent = f.buffer.getEnd;
+    f.buffer.installed = &f.stream.ios.buffer;
+    f.buffer.successor = &second;
+    f.Ignore(5, 'b');
+    f.Expect(0, 3);
+    Require(f.buffer.getCurrent == f.buffer.getStart + 1 && second.getCurrent == second.getStart + 2);
+}
+
 void TestTie() {
     Fixture f;
     Buffer output{.vtable = BufferMethods.data()};
@@ -432,6 +457,7 @@ int main() {
     TestUnget();
     TestPutBack();
     TestIgnore();
+    TestIgnoreCallbacks();
     TestTie();
     TestTieFailure();
     TestThrowingBuffers();

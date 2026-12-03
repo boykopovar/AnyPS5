@@ -276,18 +276,17 @@ void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE5ungetEv_nid_post
 void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE6ignoreEli_nid_postfix(void* self, std::int64_t count, int delimiter) {
     auto* const stream = static_cast<Istream*>(self);
     auto* const ios = IosOf(self);
-    std::int64_t ignored = 0;
-    Write(&stream->lastCount, ignored);
+    Write(&stream->lastCount, std::int64_t{0});
     if (!Enter(ios)) return self;
     std::uint32_t state = 0;
-    Transfer(ios, state, [&](Streambuf* buffer) {
-        while (count == std::numeric_limits<std::int64_t>::max() || ignored < count) {
-            const int value = Bump(buffer);
+    Transfer(ios, state, [&](Streambuf*) {
+        while (count == std::numeric_limits<std::int64_t>::max() || Read(&stream->lastCount) < count) {
+            const int value = Bump(Read(&ios->buffer));
             if (value == EndOfFile) {
                 state |= EofBit;
                 break;
             }
-            Write(&stream->lastCount, ++ignored);
+            Write(&stream->lastCount, Read(&stream->lastCount) + 1);
             if (value == delimiter) break;
         }
     });
