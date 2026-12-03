@@ -9,5 +9,6 @@ extern "C" void AllocateForCount_nid_no_patch(std::size_t bytes);
 extern "C" void FailAllocationsAfter_nid_no_patch(std::size_t allocations) noexcept;
 extern "C" void StopAllocationFailures_nid_no_patch() noexcept;
 extern "C" bool AllocationFailurePending_nid_no_patch() noexcept;
+extern "C" int ArmedAllocationThreads_nid_no_patch() noexcept;
 
 #endif
