@@ -1098,7 +1098,7 @@ target_include_directories(agc_pipeline_journal_replay PRIVATE
         ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
         ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
 )
-target_link_libraries(agc_pipeline_journal_replay PRIVATE libSceAgcDriver libc ${CMAKE_DL_LIBS})
+target_link_libraries(agc_pipeline_journal_replay PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_pipeline_journal_replay PROPERTIES CXX_EXTENSIONS OFF)
 if(MINGW)
     target_link_options(agc_pipeline_journal_replay PRIVATE -municode)

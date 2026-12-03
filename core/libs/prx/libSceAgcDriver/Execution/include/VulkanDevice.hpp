@@ -89,6 +89,7 @@ public:
     std::string DeviceName() const;
     std::string DriverInfo() const;
     VkDriverId DriverId() const;
+    std::uint64_t PipelineJournalFingerprint() const;
     bool SupportsImageFormat(VkFormat format, VkImageUsageFlags usage) const;
     bool BdaAtomicsUsable() const;
     bool RasterOrderGroupUsable() const;

@@ -4,14 +4,6 @@
 #include "RuntimeAbi.hpp"
 #include <charconv>
 #include <cstdlib>
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -44,16 +36,6 @@ std::string Quote(std::string_view text) {
     }
     result << '"';
     return result.str();
-}
-
-PFN_vkGetPhysicalDeviceProperties PhysicalPropertiesQuery() {
-#ifdef _WIN32
-    const auto loader = LoadLibraryW(L"vulkan-1.dll");
-    return loader ? reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(GetProcAddress(loader, "vkGetPhysicalDeviceProperties")) : nullptr;
-#else
-    const auto loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-    return loader ? reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(dlsym(loader, "vkGetPhysicalDeviceProperties")) : nullptr;
-#endif
 }
 
 void Environment(const char* name, const char* value) {
@@ -106,13 +88,9 @@ int run(int argc, TChar** argv) {
         Environment("APS5_PIPELINE_JOURNAL_ENTRIES", graphicsText.c_str());
         Environment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", computeText.c_str());
         Environment("APS5_PIPELINE_JOURNAL_THREADS", threadsText.c_str());
-        const auto properties = PhysicalPropertiesQuery();
         const auto begin = std::chrono::steady_clock::now();
         auto device = std::make_unique<AgcDriver::VulkanDevice>();
-        if (!properties) throw std::runtime_error("physical properties query unavailable");
-        VkPhysicalDeviceProperties physical{};
-        properties(device->graphicsContext().physical, &physical);
-        if (header.device != AgcDriver::Graphics::PipelineJournalDeviceFingerprint(physical)) throw std::runtime_error("journal device fingerprint mismatch");
+        if (header.device != device->PipelineJournalFingerprint()) throw std::runtime_error("journal device fingerprint mismatch");
         const auto directory = ShaderRecompiler::ShaderDiskCache::EntryDirectory();
         if (directory.empty()) throw std::runtime_error("private cache disabled");
         std::filesystem::create_directories(directory);
