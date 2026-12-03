@@ -15,7 +15,7 @@ static std::chrono::milliseconds Since(Clock::time_point start) {
 }
 
 static void LongSleepWaitsForTheStall() {
-    KernelBeginHostStall_nid_no_patch();
+    const auto stall = KernelBeginHostStall_nid_no_patch();
     std::atomic<bool> done{false};
     const auto start = Clock::now();
     std::thread sleeper([&] {
@@ -24,47 +24,76 @@ static void LongSleepWaitsForTheStall() {
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(900));
     Require(!done.load());
-    KernelEndHostStall_nid_no_patch();
+    KernelEndHostStall_nid_no_patch(stall);
     sleeper.join();
     Require(done.load() && Since(start) >= std::chrono::milliseconds(900));
 }
 
 static void NestedStallsHoldUntilTheLastEnds() {
-    KernelBeginHostStall_nid_no_patch();
-    KernelBeginHostStall_nid_no_patch();
+    const auto outer = KernelBeginHostStall_nid_no_patch();
+    const auto inner = KernelBeginHostStall_nid_no_patch();
     std::atomic<bool> done{false};
     std::thread sleeper([&] {
         sceKernelUsleep_nid_postfix(500000);
         done.store(true);
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(700));
-    KernelEndHostStall_nid_no_patch();
+    KernelEndHostStall_nid_no_patch(inner);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     Require(!done.load());
-    KernelEndHostStall_nid_no_patch();
+    KernelEndHostStall_nid_no_patch(outer);
     sleeper.join();
     Require(done.load());
 }
 
 static void SleepEndsWithTheStallOpenAtItsDeadline() {
-    KernelBeginHostStall_nid_no_patch();
+    const auto first = KernelBeginHostStall_nid_no_patch();
     std::atomic<bool> done{false};
     std::thread sleeper([&] {
         sceKernelUsleep_nid_postfix(500000);
         done.store(true);
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-    KernelBeginHostStall_nid_no_patch();
+    std::atomic<bool> laterOpen{false};
+    std::atomic<bool> endLater{false};
+    std::thread owner([&] {
+        const auto later = KernelBeginHostStall_nid_no_patch();
+        laterOpen.store(true);
+        while (!endLater.load()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        KernelEndHostStall_nid_no_patch(later);
+    });
+    while (!laterOpen.load()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     Require(!done.load());
-    KernelEndHostStall_nid_no_patch();
+    KernelEndHostStall_nid_no_patch(first);
     sleeper.join();
     Require(done.load());
-    KernelEndHostStall_nid_no_patch();
+    endLater.store(true);
+    owner.join();
+}
+
+static void SleepWaitsForTheStallOpenAtItsDeadlineWhenALaterOneEnds() {
+    const auto first = KernelBeginHostStall_nid_no_patch();
+    std::atomic<bool> done{false};
+    std::thread sleeper([&] {
+        sceKernelUsleep_nid_postfix(500000);
+        done.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    std::thread owner([] {
+        const auto later = KernelBeginHostStall_nid_no_patch();
+        KernelEndHostStall_nid_no_patch(later);
+    });
+    owner.join();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    Require(!done.load());
+    KernelEndHostStall_nid_no_patch(first);
+    sleeper.join();
+    Require(done.load());
 }
 
 static void NanosleepWaitsForTheStall() {
-    KernelBeginHostStall_nid_no_patch();
+    const auto stall = KernelBeginHostStall_nid_no_patch();
     std::atomic<bool> done{false};
     std::thread sleeper([&] {
         const KernelTimespec request{0, 600000000};
@@ -73,17 +102,17 @@ static void NanosleepWaitsForTheStall() {
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     Require(!done.load());
-    KernelEndHostStall_nid_no_patch();
+    KernelEndHostStall_nid_no_patch(stall);
     sleeper.join();
     Require(done.load());
 }
 
 static void ShortSleepIsNotHeld() {
-    KernelBeginHostStall_nid_no_patch();
+    const auto stall = KernelBeginHostStall_nid_no_patch();
     const auto start = Clock::now();
     sceKernelUsleep_nid_postfix(100000);
     const auto slept = Since(start);
-    KernelEndHostStall_nid_no_patch();
+    KernelEndHostStall_nid_no_patch(stall);
     Require(slept >= std::chrono::milliseconds(90) && slept < std::chrono::milliseconds(400));
 }
 
@@ -95,11 +124,11 @@ static void LongSleepWithoutAStallReturnsOnTime() {
 }
 
 static void SwitchedOffLongSleepReturnsDuringAStall() {
-    KernelBeginHostStall_nid_no_patch();
+    const auto stall = KernelBeginHostStall_nid_no_patch();
     const auto start = Clock::now();
     sceKernelUsleep_nid_postfix(500000);
     const auto slept = Since(start);
-    KernelEndHostStall_nid_no_patch();
+    KernelEndHostStall_nid_no_patch(stall);
     Require(slept >= std::chrono::milliseconds(490) && slept < std::chrono::milliseconds(900));
 }
 
@@ -111,6 +140,7 @@ int main() {
     LongSleepWaitsForTheStall();
     NestedStallsHoldUntilTheLastEnds();
     SleepEndsWithTheStallOpenAtItsDeadline();
+    SleepWaitsForTheStallOpenAtItsDeadlineWhenALaterOneEnds();
     NanosleepWaitsForTheStall();
     ShortSleepIsNotHeld();
     LongSleepWithoutAStallReturnsOnTime();

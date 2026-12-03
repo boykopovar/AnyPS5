@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_HOSTSTALL_HPP
 
 #include "prx/libkernel/Time/include/Time.hpp"
+#include <cstdint>
 
 namespace AgcDriver::HostStall {
 
@@ -13,17 +14,15 @@ inline void MarkGuestBlockingThread() {
 
 class Scope {
 public:
-    explicit Scope(bool enabled = true) : active(enabled && guestBlocking) {
-        if (active) KernelBeginHostStall_nid_no_patch();
-    }
+    explicit Scope(bool enabled = true) : stall(enabled && guestBlocking ? KernelBeginHostStall_nid_no_patch() : 0) {}
     ~Scope() {
-        if (active) KernelEndHostStall_nid_no_patch();
+        if (stall != 0) KernelEndHostStall_nid_no_patch(stall);
     }
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
 
 private:
-    const bool active;
+    const std::uint64_t stall;
 };
 
 }
