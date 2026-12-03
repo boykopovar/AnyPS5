@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -246,8 +247,12 @@ struct Skipped {
         bytes += chunk.bytes;
     }
 
+    bool Overlaps(std::uint64_t address, std::uint64_t bytes) const {
+        return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return address < range.second && range.first < address + bytes; });
+    }
+
     bool Overlaps(const FrameMemoryChunk& chunk) const {
-        return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return chunk.address < range.second && range.first < chunk.address + chunk.bytes; });
+        return Overlaps(chunk.address, chunk.bytes);
     }
 };
 
@@ -960,30 +965,39 @@ struct Replay {
         std::vector<bool> restored;
     };
 
-    static std::vector<AgcDriver::AwaitedWait> heldWaits() {
+    std::vector<AgcDriver::AwaitedWait> heldWaits() const {
         std::array<AgcDriver::AwaitedWait, 64> awaited{};
         const auto count = AgcDriverAwaitedWaits_nid_postfix(awaited.data(), awaited.size());
         std::vector<AgcDriver::AwaitedWait> held;
         for (std::size_t slot = 0; slot < count; ++slot) {
-            if (!rewindWait(awaited[slot]) && awaited[slot].bytes != 0) held.push_back(awaited[slot]);
+            const auto& wait = awaited[slot];
+            if (!rewindWait(wait) && wait.bytes != 0 && !skipped.Overlaps(wait.address, wait.bytes)) held.push_back(wait);
         }
         if (held.size() < 2) held.clear();
         return held;
     }
 
+    template<class Operand>
+    static void storeRestored(const StagedWord& word) {
+        std::array<std::byte, sizeof(Operand)> maskBytes{};
+        for (std::size_t byte = 0; byte < maskBytes.size(); ++byte) maskBytes[byte] = word.restored[byte] ? std::byte{0xff} : std::byte{0};
+        const auto mask = std::bit_cast<Operand>(maskBytes);
+        Operand restored = 0;
+        std::memcpy(&restored, word.value.data(), sizeof(restored));
+        std::atomic_ref<Operand> target(*reinterpret_cast<Operand*>(static_cast<std::uintptr_t>(word.address)));
+        auto current = target.load(std::memory_order_relaxed);
+        while (!target.compare_exchange_weak(current, (current & ~mask) | (restored & mask), std::memory_order_seq_cst, std::memory_order_relaxed)) {}
+    }
+
     void releaseStaged(const std::vector<StagedWord>& words) {
         for (const auto& word : words) {
+            if (std::ranges::none_of(word.restored, std::identity{})) continue;
             const bool settled = AgcDriverHoldSettled_nid_postfix(options.busyTimeout.count());
             const SettledHold hold{true};
             if (!settled) return;
             AgcDriverPrepareCommandWrite_nid_no_patch(word.address, word.value.size());
-            auto* const target = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(word.address));
-            auto value = word.value;
-            for (std::size_t byte = 0; byte < value.size(); ++byte) {
-                if (!word.restored[byte]) value[byte] = target[byte];
-            }
-            std::memcpy(target, value.data(), value.size());
-            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (word.value.size() == sizeof(std::uint64_t)) storeRestored<std::uint64_t>(word);
+            else storeRestored<std::uint32_t>(word);
         }
     }
 
