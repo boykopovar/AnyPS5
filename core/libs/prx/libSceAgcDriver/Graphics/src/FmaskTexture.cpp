@@ -122,6 +122,7 @@ std::shared_ptr<Texture> StandaloneFmaskTexture_nid_no_patch(const Context& cont
     }
     Require(holds(*planes), "guest writes raced standalone FMASK import");
     const auto bytes = decode(resource, snapshot, *planes);
+    for (auto& plane : *planes) std::vector<std::byte>().swap(plane.bytes);
     if (auto* recorder = Recorder::Active()) recorder->BoundKeptBytes();
     auto texture = std::make_shared<Texture>(context, *context.detiler, snapshot, components, bytes);
     Require(holds(*planes), "guest writes raced standalone FMASK import");
