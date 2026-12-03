@@ -1662,6 +1662,77 @@ private:
         return false;
     }
 
+    static IrValue* LaneBitWord(const IrValue* value) {
+        value = value->Resolve();
+        std::uint32_t immediate = 0;
+        if (value->Opcode() != IrOpcode::INotEqual32 || value->ArgumentCount() != 2u || !immediateU32(value->Argument(1), immediate) || immediate != 0u) return nullptr;
+        const IrValue* bit = value->Argument(0)->Resolve();
+        if (bit->Opcode() != IrOpcode::BitwiseAnd32 || bit->ArgumentCount() != 2u || !immediateU32(bit->Argument(1), immediate) || immediate != 1u) return nullptr;
+        const IrValue* shifted = bit->Argument(0)->Resolve();
+        if (shifted->Opcode() != IrOpcode::ShiftRightLogical32 || shifted->ArgumentCount() != 2u) return nullptr;
+        const IrValue* lane = shifted->Argument(1)->Resolve();
+        if (lane->Opcode() != IrOpcode::BitwiseAnd32 || lane->ArgumentCount() != 2u || lane->Argument(0)->Resolve()->Opcode() != IrOpcode::LaneId || !immediateU32(lane->Argument(1), immediate) || immediate != 31u) return nullptr;
+        return shifted->Argument(0)->Resolve();
+    }
+
+    struct LaneProof {
+        const IrValue* condition = nullptr;
+        const IrValue* consequence = nullptr;
+        bool word = false;
+        bool operator==(const LaneProof&) const = default;
+    };
+
+    struct LaneSearch {
+        std::vector<LaneProof> assumed;
+        std::vector<LaneProof> refuted;
+        std::uint32_t steps = 0;
+    };
+
+    bool LanesEntail(const IrValue* condition, const IrValue* consequence, bool word, LaneSearch& search) const {
+        condition = condition->Resolve();
+        if (++search.steps > 16384u) return false;
+        if (!word && (condition == consequence || EquivalentValue(m_program.Resources(), condition, consequence))) return true;
+        const LaneProof proof{condition, consequence, word};
+        if (std::ranges::find(search.assumed, proof) != search.assumed.end()) return true;
+        if (std::ranges::find(search.refuted, proof) != search.refuted.end()) return false;
+        const auto op = condition->Opcode();
+        const IrValue* bitWord = word ? nullptr : LaneBitWord(condition);
+        bool entailed = false;
+        if (!word && op == IrOpcode::LogicalAnd && condition->ArgumentCount() == 2u) {
+            entailed = LanesEntail(condition->Argument(0), consequence, false, search) || LanesEntail(condition->Argument(1), consequence, false, search);
+        } else if (word && op == IrOpcode::BitwiseAnd32 && condition->ArgumentCount() == 2u) {
+            entailed = LanesEntail(condition->Argument(0), consequence, true, search) || LanesEntail(condition->Argument(1), consequence, true, search);
+        } else if (bitWord != nullptr) {
+            entailed = LanesEntail(bitWord, consequence, true, search);
+        } else if (word && op == IrOpcode::CompositeExtractU32x4 && condition->ArgumentCount() == 2u && condition->Argument(0)->Resolve()->Opcode() == IrOpcode::Ballot) {
+            std::uint32_t component = 0;
+            const IrValue* ballot = condition->Argument(0)->Resolve();
+            entailed = immediateU32(condition->Argument(1), component) && component == 0u && ballot->ArgumentCount() == 1u && LanesImply(ballot->Argument(0), consequence, search);
+        } else if (condition->IsPhi() && condition->Parent() != nullptr && consequence->Parent() != nullptr && consequence->Parent() != condition->Parent() && Dominates(consequence->Parent(), condition->Parent())) {
+            search.assumed.push_back(proof);
+            entailed = condition->ArgumentCount() != 0u;
+            for (std::size_t edge = 0; entailed && edge < condition->ArgumentCount(); edge++) {
+                entailed = LanesEntail(condition->Argument(edge), consequence, word, search);
+            }
+            search.assumed.pop_back();
+        }
+        if (!entailed) search.refuted.push_back(proof);
+        return entailed;
+    }
+
+    bool LanesImply(const IrValue* condition, const IrValue* consequence, LaneSearch& search) const {
+        consequence = consequence->Resolve();
+        if (consequence->HasImmediate() && consequence->Type() == IrType::Bool && consequence->ImmediateBool()) return true;
+        if (LanesEntail(condition, consequence, false, search)) return true;
+        return consequence->Opcode() == IrOpcode::LogicalAnd && consequence->ArgumentCount() == 2u && LanesImply(condition, consequence->Argument(0), search) && LanesImply(condition, consequence->Argument(1), search);
+    }
+
+    bool ObservedLanesLoaded(const IrValue* observed, const IrValue* written) const {
+        if (observed == nullptr || written == nullptr || m_program.WaveSize() != 32u) return false;
+        LaneSearch search;
+        return LanesImply(observed, written, search);
+    }
+
     bool TryMakeLaneTableColumn(IrValue& handle, bool implicitDerivatives, IrValue* observed, TableColumnPlan& plan) {
         if (handle.Opcode() != IrOpcode::GetImageResource || handle.ArgumentCount() != 8u || handle.Parent() == nullptr) {
             return false;
@@ -1698,7 +1769,7 @@ private:
             std::array<IrValue*, 8> others {};
             std::ranges::transform(reads, others.begin(), &LaneTableRead::other);
             std::vector<std::array<IrValue*, 8>> visited;
-            if (MayHoldDescriptor(others, 0u, visited)) {
+            if (MayHoldDescriptor(others, 0u, visited) && !ObservedLanesLoaded(observed, reads[0].written)) {
                 return false;
             }
         }
@@ -1814,16 +1885,32 @@ private:
 
     using Equalities = std::vector<std::pair<const IrValue*, const IrValue*>>;
 
-    static Equalities ImpliedEqualities(IrValue* condition) {
+    static Equalities ImpliedEqualities(IrValue* condition, bool laneBits) {
         constexpr std::size_t limit = 1024u;
         Equalities equal;
         std::vector<std::pair<IrValue*, bool>> pending {{condition, true}};
-        for (std::size_t visited = 0; !pending.empty() && visited < limit; visited++) {
+        std::vector<IrValue*> words;
+        for (std::size_t visited = 0; (!pending.empty() || !words.empty()) && visited < limit; visited++) {
+            if (!words.empty()) {
+                IrValue* word = words.back()->Resolve();
+                words.pop_back();
+                if (word->Opcode() == IrOpcode::BitwiseAnd32 && word->ArgumentCount() == 2u) {
+                    words.push_back(word->Argument(0));
+                    words.push_back(word->Argument(1));
+                } else if (word->Opcode() == IrOpcode::CompositeExtractU32x4 && word->ArgumentCount() == 2u && word->Argument(0)->Resolve()->Opcode() == IrOpcode::Ballot && word->Argument(0)->Resolve()->ArgumentCount() == 1u) {
+                    std::uint32_t component = 0;
+                    if (immediateU32(word->Argument(1), component) && component == 0u) pending.emplace_back(word->Argument(0)->Resolve()->Argument(0), true);
+                }
+                continue;
+            }
             auto [value, holds] = pending.back();
             pending.pop_back();
             value = value->Resolve();
             const auto op = value->Opcode();
-            if (op == IrOpcode::LogicalNot && value->ArgumentCount() == 1u) {
+            IrValue* bitWord = laneBits && holds ? LaneBitWord(value) : nullptr;
+            if (bitWord != nullptr) {
+                words.push_back(bitWord);
+            } else if (op == IrOpcode::LogicalNot && value->ArgumentCount() == 1u) {
                 pending.emplace_back(value->Argument(0), !holds);
             } else if (((op == IrOpcode::LogicalAnd && holds) || (op == IrOpcode::LogicalOr && !holds)) && value->ArgumentCount() == 2u) {
                 pending.emplace_back(value->Argument(0), holds);
@@ -1910,7 +1997,7 @@ private:
             if (condition == nullptr) {
                 continue;
             }
-            const Equalities equal = ImpliedEqualities(condition);
+            const Equalities equal = ImpliedEqualities(condition, m_program.WaveSize() == 32u);
             if (equal.empty()) {
                 continue;
             }
