@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -236,6 +237,13 @@ int main() {
     Require(assigned.ptr()->isEmpty() && assigned.ptr()->m_shape == nullptr);
     Require(&_ZN7WebCore6RegionaSERKS0_(assigned.ptr(), *readOnlyShaped) == assigned.ptr());
     Require(_ZNK7WebCore6Region8containsERKS0_(assigned.ptr(), *readOnlyShaped) && assigned.ptr()->m_shape != shaped.ptr()->m_shape);
+
+    RegionHolder beforeOverflow;
+    _ZN7WebCore6RegionC1ERKS0_(beforeOverflow.ptr(), *shaped.ptr());
+    const WebCore::IntSize overflowDelta{std::numeric_limits<int>::max(), std::numeric_limits<int>::max()};
+    Require(FaultsAsNotImplemented([&] { _ZN7WebCore6Region5Shape9translateERKNS_7IntSizeE(shaped.ptr()->m_shape.get(), overflowDelta); return 0; }, "_ZN7WebCore6Region5Shape9translateERKNS_7IntSizeE"));
+    Require(_ZNK7WebCore6Region8containsERKS0_(shaped.ptr(), *beforeOverflow.ptr()) && _ZNK7WebCore6Region8containsERKS0_(beforeOverflow.ptr(), *shaped.ptr()));
+    _ZN7WebCore6RegionD1Ev(beforeOverflow.ptr());
 
     Require(FaultsAsNotImplemented([&] { _ZN7WebCore6RegionD2Ev(unreadable); return 0; }, "_ZN7WebCore6RegionD1Ev"));
     Require(FaultsAsNotImplemented([&] { _ZN7WebCore6RegionD1Ev(readOnlyShaped); return 0; }, "_ZN7WebCore6RegionD1Ev"));

@@ -526,7 +526,7 @@ static bool SetRegionShape(Region* self, const RegionFields& region, Region::Sha
     return StoreRegion(self, bounds, std::make_unique<Region::Shape>(std::move(shape)), region.shape);
 }
 
-static bool TranslateShapeGuest(Region::Shape* self, const IntSize& delta) {
+static bool TranslateShapeGuest(Region::Shape* self, std::int64_t deltaX, std::int64_t deltaY) {
     if (!IsReadableGuestBytes(self, sizeof(Region::Shape)))
         return false;
     const GuestArena::HostWrite shapeWrite(self, sizeof(Region::Shape));
@@ -580,9 +580,21 @@ static bool TranslateShapeGuest(Region::Shape* self, const IntSize& delta) {
             return false;
     }
 
+    constexpr std::int64_t minInt = std::numeric_limits<int>::min();
+    constexpr std::int64_t maxInt = std::numeric_limits<int>::max();
     std::vector<int> updatedSegments = origSegments;
-    for (int& value : updatedSegments) value += delta.m_width;
-    for (Region::Span& span : spans) span.y += delta.m_height;
+    for (int& value : updatedSegments) {
+        const std::int64_t moved = static_cast<std::int64_t>(value) + deltaX;
+        if (moved < minInt || moved > maxInt)
+            return false;
+        value = static_cast<int>(moved);
+    }
+    for (Region::Span& span : spans) {
+        const std::int64_t moved = static_cast<std::int64_t>(span.y) + deltaY;
+        if (moved < minInt || moved > maxInt)
+            return false;
+        span.y = static_cast<int>(moved);
+    }
 
     if (segBytes > 0 && !GuestCopyOut_nid_no_patch(segHeader.buffer, updatedSegments.data(), segBytes))
         return false;
@@ -709,7 +721,7 @@ void APS5_VABI _ZN7WebCore6Region5Shape9translateERKNS_7IntSizeE(WebCore::Region
     WebCore::IntSize delta;
     if (!WebCore::IsReadableGuestBytes(&offset, sizeof(delta)) ||
         !GuestCopyIn_nid_no_patch(&delta, &offset, sizeof(delta)) ||
-        !WebCore::TranslateShapeGuest(self, delta))
+        !WebCore::TranslateShapeGuest(self, delta.m_width, delta.m_height))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
@@ -811,16 +823,14 @@ void APS5_VABI _ZN7WebCore6Region9translateERKNS_7IntSizeE(WebCore::Region* self
         translatedY < minInt || translatedY > maxInt ||
         translatedY + region.bounds.m_size.m_height < minInt || translatedY + region.bounds.m_size.m_height > maxInt)
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    if (region.shape && !WebCore::TranslateShapeGuest(region.shape, delta))
+    if (region.shape && !WebCore::TranslateShapeGuest(region.shape, delta.m_width, delta.m_height))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     WebCore::RegionFields updated = region;
     updated.bounds.m_location.m_x = static_cast<int>(translatedX);
     updated.bounds.m_location.m_y = static_cast<int>(translatedY);
     if (!GuestCopyOut_nid_no_patch(self, &updated, sizeof(updated))) {
-        if (region.shape) {
-            const WebCore::IntSize inverse{-delta.m_width, -delta.m_height};
-            WebCore::TranslateShapeGuest(region.shape, inverse);
-        }
+        if (region.shape)
+            WebCore::TranslateShapeGuest(region.shape, -static_cast<std::int64_t>(delta.m_width), -static_cast<std::int64_t>(delta.m_height));
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     }
 }
