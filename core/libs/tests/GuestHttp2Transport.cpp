@@ -44,9 +44,11 @@
 #include <map>
 #include <mutex>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -58,6 +60,38 @@ constexpr int NullPointer = static_cast<int>(0x817B1225);
 void Require(bool condition, const char* message) {
     if (!condition) { std::fprintf(stderr, "HTTP2: %s\n", message); std::abort(); }
 }
+
+class Http2FixtureSandbox {
+public:
+    Http2FixtureSandbox()
+        : previous(std::filesystem::current_path()),
+          root(std::filesystem::temp_directory_path() / ("anyps5-http2-" + std::to_string(std::random_device{}()))) {
+        Require(std::filesystem::create_directory(root), "create the HTTP2 fixture sandbox");
+    }
+
+    Http2FixtureSandbox(const Http2FixtureSandbox&) = delete;
+    Http2FixtureSandbox& operator=(const Http2FixtureSandbox&) = delete;
+
+    ~Http2FixtureSandbox() {
+        std::error_code error;
+        std::filesystem::current_path(previous, error);
+        std::filesystem::remove_all(root, error);
+    }
+
+    void Enter(const char* systemCertificate) const {
+        const auto list = root / sceKernelGetFsSandboxRandomWord() / "common" / "cert" / "CA_LIST.cer";
+        std::filesystem::create_directories(list.parent_path());
+        std::ofstream file(list, std::ios::binary);
+        file << systemCertificate;
+        file.close();
+        Require(static_cast<bool>(file), "write the loopback system CA list");
+        std::filesystem::current_path(root);
+    }
+
+private:
+    std::filesystem::path previous;
+    std::filesystem::path root;
+};
 
 std::array<std::byte, 64> g_process{};
 
@@ -2876,6 +2910,9 @@ int main(int argc, char** argv) {
 #endif
     Require(ProcessParametersFixture::Install(g_process.data(), g_process.size()), "process parameters");
     SetCompiledSdk(0x13590001);
+    const bool useSystemRoots = argc == 2 && std::string_view(argv[1]) == "--system-roots";
+    const Http2FixtureSandbox sandbox;
+    sandbox.Enter(useSystemRoots ? RootPem : ClientPem);
     Require(sceNetInit_nid_postfix() == 0, "net init");
     const int ssl = sceSslInit_nid_postfix(8 * 1024 * 1024);
     Require(ssl > 0, "SSL context");
@@ -2884,10 +2921,7 @@ int main(int argc, char** argv) {
     Require(sceSslLoadCert(ssl, 1, authorities, nullptr, nullptr) == 0, "trust loopback CA");
     if (argc == 2 && std::string_view(argv[1]) == "--async-completed-zero") {
         Async(ssl, true);
-    } else if (argc == 2 && std::string_view(argv[1]) == "--system-roots") {
-        const auto list = std::filesystem::current_path() / sceKernelGetFsSandboxRandomWord() / "common" / "cert" / "CA_LIST.cer";
-        std::filesystem::create_directories(list.parent_path());
-        std::ofstream(list, std::ios::binary | std::ios::trunc) << RootPem;
+    } else if (useSystemRoots) {
         const int unloaded = sceSslInit_nid_postfix(8 * 1024 * 1024);
         Require(unloaded > 0, "SSL context without certificates");
         Success(unloaded, Mode::Normal);
