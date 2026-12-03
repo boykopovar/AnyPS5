@@ -1458,7 +1458,8 @@ ShaderStages DecodeShaderStages(const QueueState& queue, bool vertexWorkgroup) {
         }();
         const auto reusePrimitives = std::min(primitives, outputLimit);
         const bool restart = read(queue.userConfig, 0x24b, RegisterBank::UserConfig) != 0;
-        if (reuse && inputPrimitive == 4u && !fastLaunch && !vertexWorkgroup && !restart && vertices <= 256u && reusePrimitives > groupPrimitives) {
+        const bool reuseFits = vertices <= std::min(configuration.threadsPerGroup, 256u) && reusePrimitives <= configuration.threadsPerGroup;
+        if (reuse && inputPrimitive == 4u && !fastLaunch && !vertexWorkgroup && !restart && reuseFits && reusePrimitives > groupPrimitives) {
             configuration.reuseVertexLimit = vertices;
             configuration.reusePrimitiveLimit = reusePrimitives;
         }

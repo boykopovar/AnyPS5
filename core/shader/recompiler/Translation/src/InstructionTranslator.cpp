@@ -365,9 +365,10 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
             return entryIr.Emit(IrOpcode::MeshGroupWord, IrOpcodeType(IrOpcode::MeshGroupWord), {&index, &active});
         };
         IrValue& always = entryIr.ConstantBool(true);
+        IrValue& groupPresent = reuse ? entryIr.ULessThan(group, groupWord(u32(0u), always)) : always;
         IrValue& groupBase = reuse ? entryIr.IAdd(entryIr.IMul(group, u32(MeshGroupDwords)), u32(MeshGroupHeaderDwords)) : u32(0u);
-        IrValue& groupCounts = reuse ? groupWord(entryIr.IAdd(groupBase, u32(2u)), always) : u32(0u);
-        IrValue& firstPrimitive = reuse ? groupWord(groupBase, always) : entryIr.IMul(group, u32(mesh.primitivesPerGroup));
+        IrValue& groupCounts = reuse ? groupWord(entryIr.IAdd(groupBase, u32(2u)), groupPresent) : u32(0u);
+        IrValue& firstPrimitive = reuse ? groupWord(groupBase, groupPresent) : entryIr.IMul(group, u32(mesh.primitivesPerGroup));
         IrValue& step = u32(stepCount);
         IrValue& firstVertex = entryIr.IMul(firstPrimitive, step);
         IrValue& indirect = entryIr.INotEqual(entryIr.BitwiseOr(draw(MeshArgumentAddressDword), draw(MeshArgumentAddressDword + 1u)), u32(0u));
@@ -445,7 +446,7 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
             setVector(static_cast<VectorReg>(8), builtin(StageInputKind::WorkgroupId, 1u));
             return;
         }
-        IrValue& listedVertex = reuse ? groupWord(entryIr.IAdd(groupWord(u32(1u), always), entryIr.IAdd(groupWord(entryIr.IAdd(groupBase, u32(1u)), always), local)), entryIr.ULessThan(local, vertices)) : u32(0u);
+        IrValue& listedVertex = reuse ? groupWord(entryIr.IAdd(groupWord(u32(1u), always), entryIr.IAdd(groupWord(entryIr.IAdd(groupBase, u32(1u)), groupPresent), local)), entryIr.ULessThan(local, vertices)) : u32(0u);
         IrValue& inputVertex = reuse ? listedVertex : fan ? entryIr.Select(entryIr.IEqual(local, u32(0u)), entryIr.ISub(fanCenter, firstIndex), entryIr.IAdd(firstVertex, local)) : entryIr.IAdd(firstVertex, local);
         IrValue& indexBytes = entryIr.BitwiseAnd(indexWord, u32(0xffu));
         IrValue& indexed = entryIr.INotEqual(indexBytes, u32(0u));
