@@ -1314,12 +1314,12 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             if ((packet[3] >> 29u) == 6u) {
                 prepare();
                 const bool set = (packet[3] & 0x100000u) != 0;
-                std::uint64_t stored = 1;
                 GuestMemory::StoreOwnBytes(semaphore, sizeof(*word), [&] {
-                    if (set) shared.store(1, std::memory_order_release);
+                    std::uint64_t stored = 1;
+                    if (set) shared.store(stored, std::memory_order_release);
                     else stored = shared.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    FrameRecorder::NoteGpuStore(semaphore, std::as_bytes(std::span(&stored, 1)));
                 });
-                FrameRecorder::NoteGpuStore(semaphore, std::as_bytes(std::span(&stored, 1)));
                 return;
             }
             const auto start = std::chrono::steady_clock::now();
@@ -1334,10 +1334,11 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
                     bool taken = false;
                     GuestMemory::StoreOwnBytes(semaphore, sizeof(*word), [&] {
                         taken = shared.compare_exchange_strong(value, value - 1, std::memory_order_acq_rel);
+                        if (!taken) return;
+                        const auto stored = value - 1;
+                        FrameRecorder::NoteGpuStore(semaphore, std::as_bytes(std::span(&stored, 1)));
                     });
                     if (!taken) continue;
-                    const auto stored = value - 1;
-                    FrameRecorder::NoteGpuStore(semaphore, std::as_bytes(std::span(&stored, 1)));
                     return;
                 }
                 PreciseSleepUs(50);
