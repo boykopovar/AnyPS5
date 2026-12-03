@@ -125,7 +125,7 @@ int main() {
         if (!device) return VulkanTestSkipped;
         const auto target = device->Target();
         if (!TargetHasCapability(target, spv::CapabilityFloat16) || !TargetHasCapability(target, spv::CapabilityRoundingModeRTE) || !TargetHasCapability(target, spv::CapabilityDenormPreserve)) {
-            std::puts("f16 scalar arithmetic NaN tests skipped, the device lacks native f16 arithmetic");
+            std::puts("f16 scalar arithmetic NaN tests skipped, the device lacks f16 arithmetic (Float16) with round-to-nearest-even and preserved f16 denormals (RoundingModeRTE, DenormPreserve)");
             return VulkanTestSkipped;
         }
         Run(*device, false);
