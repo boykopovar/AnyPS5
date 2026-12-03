@@ -2746,36 +2746,66 @@ void RunPointerChaseDirectTests(AgcDriver::VulkanDevice& device) {
     std::puts("pointer table with a conditional direct pointer chase: a T# at a record pointer chased up to twice through the pointer whose low and high words are loaded at the pointer plus 0x60 and 0x68 checked for every taken and skipped step, a moved link and a link to a node outside the snapshot");
 }
 
+alignas(256) std::array<std::array<float, Width * Height>, 12> ChaseNodeTexels{};
+alignas(256) std::array<std::uint32_t, 47u + 6u * 5u> PointerChaseFiveCode{};
+alignas(256) std::array<std::uint32_t, 47u + 6u * 8u> PointerChaseEightCode{};
+alignas(256) std::array<std::uint32_t, 47u + 6u * 9u> PointerChaseNineCode{};
+
+// PointerChaseDeepCode with its step block (words 32-37: test bit `step` of s18, then load the next pointer
+// at the pointer plus 0x60) repeated once per step, and the waterfall loop's branch moved back over the added blocks.
+void BuildPointerChaseStepsCode(std::span<std::uint32_t> code, std::uint32_t steps) {
+    constexpr std::uint32_t head = 32u;
+    constexpr std::uint32_t block = 6u;
+    constexpr std::uint32_t tail = 62u;
+    constexpr std::uint32_t branch = 68u - tail;
+    std::copy_n(PointerChaseDeepCode.begin(), head, code.begin());
+    for (std::uint32_t step = 0; step < steps; ++step) {
+        std::copy_n(PointerChaseDeepCode.begin() + head, block, code.begin() + head + step * block);
+        code[head + step * block] = 0xbf0d0012u | ((0x80u + step) << 8u);
+    }
+    std::copy(PointerChaseDeepCode.begin() + tail, PointerChaseDeepCode.end(), code.begin() + head + steps * block);
+    const auto offset = static_cast<std::int32_t>(-45) - static_cast<std::int32_t>(block) * (static_cast<std::int32_t>(steps) - 5);
+    code[head + steps * block + branch] = 0xbf890000u | (static_cast<std::uint32_t>(offset) & 0xffffu);
+}
+
 void RunPointerChaseDeepTests(AgcDriver::VulkanDevice& device) {
     Fill();
-    alignas(256) std::array<std::array<std::uint32_t, 64>, 8> nodes{};
+    BuildPointerChaseStepsCode(PointerChaseFiveCode, 5u);
+    BuildPointerChaseStepsCode(PointerChaseEightCode, 8u);
+    BuildPointerChaseStepsCode(PointerChaseNineCode, 9u);
+    Require(std::equal(PointerChaseFiveCode.begin(), PointerChaseFiveCode.end(), PointerChaseDeepCode.begin()), "pointer chase steps: the generated five-step shader differs from the written one");
+    constexpr std::uint32_t Nodes = 12u;
+    alignas(256) std::array<std::array<std::uint32_t, 64>, Nodes> nodes{};
     Table = {};
     Keys = {};
-    const std::array images{Image(FloatTexels.data(), Format32Float), Image(OtherFloatTexels.data(), Format32Float)};
-    std::array<std::uint32_t, 8> next{};
+    // Every node holds its own image, so a chase that drops or repeats a step reads another node's texels.
+    for (std::uint32_t node = 0; node < Nodes; ++node) {
+        for (std::uint32_t index = 0; index < Width * Height; ++index) ChaseNodeTexels[node][index] = static_cast<float>(index % Width) + 1000.0f * static_cast<float>(node + 1u) + 0.25f;
+    }
+    std::array<std::uint32_t, Nodes> next{};
     const auto address = [](const void* data) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data)); };
     const auto chase = [&](std::uint32_t from, std::uint32_t to) {
         nodes[from][0x60u / 4u] = static_cast<std::uint32_t>(address(nodes[to].data()));
         nodes[from][0x64u / 4u] = static_cast<std::uint32_t>(address(nodes[to].data()) >> 32u);
         next[from] = to;
     };
-    for (std::uint32_t node = 0; node < 8u; ++node) {
-        std::copy(images[node % 2u].begin(), images[node % 2u].end(), nodes[node].begin());
-        chase(node, std::min(node + 1u, 7u));
+    for (std::uint32_t node = 0; node < Nodes; ++node) {
+        const auto image = Image(ChaseNodeTexels[node].data(), Format32Float);
+        std::copy(image.begin(), image.end(), nodes[node].begin());
+        chase(node, std::min(node + 1u, Nodes - 1u));
     }
     const std::array<std::uint32_t, 4> recordNode{2u, 0u, 1u, 2u};
     for (std::uint32_t record = 0; record < 4u; ++record) {
         Table[record * 4u + 2u] = static_cast<std::uint32_t>(address(nodes[recordNode[record]].data()));
         Table[record * 4u + 3u] = static_cast<std::uint32_t>(address(nodes[recordNode[record]].data()) >> 32u);
     }
-    const std::string name = "pointer table with five conditional direct pointer chase steps";
     struct Registration {
         void* data;
         Registration(void* data, std::size_t bytes) : data(data) { GuestAllocations::Mutation().Add(data, bytes, true, true, true); }
         ~Registration() { GuestAllocations::Mutation().Remove(data); }
     };
     const Registration registeredNodes(nodes.data(), sizeof(nodes));
-    const auto run = [&](std::span<const std::uint32_t> code) {
+    const auto run = [&](std::span<const std::uint32_t> code, const std::string& name) {
         const auto table = Buffer(Table.data(), 64u);
         const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
         const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
@@ -2799,30 +2829,45 @@ void RunPointerChaseDeepTests(AgcDriver::VulkanDevice& device) {
         return result;
     };
     const std::array<std::array<std::uint32_t, 2>, 4> keys{{{1u, 2u}, {2u, 1u}, {1u, 1u}, {2u, 2u}}};
-    const std::array<std::uint32_t, 4> steps{0x1fu, 0x15u, 0x00u, 0x0eu};
-    for (std::uint32_t group = 0; group < 4u; ++group) {
-        Keys[group * 4u] = keys[group][0];
-        Keys[group * 4u + 1u] = keys[group][1];
-        Keys[group * 4u + 2u] = steps[group];
-    }
-    const auto sampled = [&](std::uint32_t group) {
-        return std::function<std::uint32_t(std::uint32_t)>([&, group](std::uint32_t x) {
-            auto node = recordNode[keys[group][x < 32u ? 0u : 1u]];
-            for (std::uint32_t step = 0; step < 5u; ++step) {
-                if ((steps[group] >> step) & 1u) node = next[node];
-            }
-            return std::bit_cast<std::uint32_t>(node % 2u != 0u ? OtherFloatTexels[x] : FloatTexels[x]);
-        });
+    const auto check = [&](std::span<const std::uint32_t> code, std::uint32_t depth) {
+        const std::string name = "pointer table with " + std::to_string(depth) + " conditional direct pointer chase steps";
+        const std::uint32_t all = (1u << depth) - 1u;
+        const std::array<std::uint32_t, 4> steps{all, 0x55555555u & all, 0u, 0xaaaaaaaau & all};
+        for (std::uint32_t group = 0; group < 4u; ++group) {
+            Keys[group * 4u] = keys[group][0];
+            Keys[group * 4u + 1u] = keys[group][1];
+            Keys[group * 4u + 2u] = steps[group];
+        }
+        const auto sampled = [&](std::uint32_t group) {
+            return std::function<std::uint32_t(std::uint32_t)>([&, group, depth](std::uint32_t x) {
+                auto node = recordNode[keys[group][x < 32u ? 0u : 1u]];
+                for (std::uint32_t step = 0; step < depth; ++step) {
+                    if ((steps[group] >> step) & 1u) node = next[node];
+                }
+                return std::bit_cast<std::uint32_t>(ChaseNodeTexels[node][x]);
+            });
+        };
+        const auto taken = run(code, name);
+        Require(!Faulted(taken), name + ": the T# at the end of the chase faulted:\n" + taken.log);
+        for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(taken, group, Lanes, sampled(group), name + ": the T# at the pointer reached by the chase steps taken in group " + std::to_string(group));
+        chase(3u, 5u);
+        const auto moved = run(code, name);
+        Require(!Faulted(moved), name + ": the T# behind a moved chase link faulted:\n" + moved.log);
+        Require(moved.artifactId == taken.artifactId, name + ": moving a chased link recompiled the shader");
+        for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(moved, group, Lanes, sampled(group), name + ": the T# after node 3's link moved to node 5 in group " + std::to_string(group));
+        chase(3u, 4u);
     };
-    const auto taken = run(PointerChaseDeepCode);
-    Require(!Faulted(taken), name + ": the T# at the end of the chase faulted:\n" + taken.log);
-    for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(taken, group, Lanes, sampled(group), name + ": the T# at the pointer reached by the chase steps taken in group " + std::to_string(group));
-    chase(3u, 5u);
-    const auto moved = run(PointerChaseDeepCode);
-    Require(!Faulted(moved), name + ": the T# behind a moved chase link faulted:\n" + moved.log);
-    Require(moved.artifactId == taken.artifactId, name + ": moving a chased link recompiled the shader");
-    for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(moved, group, Lanes, sampled(group), name + ": the T# after node 3's link moved to node 5 in group " + std::to_string(group));
-    std::puts("pointer table with five conditional direct pointer chase steps: a T# at a record pointer chased up to five times through the pointer loaded at the pointer plus 0x60, checked for every taken and skipped step and a moved link");
+    check(PointerChaseFiveCode, 5u);
+    check(PointerChaseEightCode, 8u);
+    std::string refusal;
+    try {
+        static_cast<void>(run(PointerChaseNineCode, "pointer table with 9 conditional direct pointer chase steps"));
+    } catch (const std::exception& error) {
+        refusal = error.what();
+    }
+    Require(!refusal.empty(), "pointer table with 9 conditional direct pointer chase steps: a chase past the depth limit was not refused");
+    std::printf("pointer table with 9 conditional direct pointer chase steps: refused: %s\n", refusal.substr(0, refusal.find('\n')).c_str());
+    std::puts("pointer table with 5 and 8 conditional direct pointer chase steps: a T# at a record pointer chased through the pointer loaded at the pointer plus 0x60, every node holding its own image, checked for every taken and skipped step and a moved link; 9 steps are refused");
 }
 
 void RunPointerChaseSplitTests(AgcDriver::VulkanDevice& device) {
