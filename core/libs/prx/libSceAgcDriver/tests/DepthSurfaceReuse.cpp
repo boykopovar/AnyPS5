@@ -1515,6 +1515,34 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
     Require(lastImage == metadataReplacedImage, "binding a retired depth surface again after only its HTILE memory was replaced must reuse it");
     ClearDepthSurfaces(owned.device);
 
+    for (const bool newClear : {false, true}) {
+        const std::string what = newClear ? "with clear metadata" : "with metadata that is not a clear";
+        std::ranges::fill(htileWords, 0xffffffffu);
+        DepthSurfaceView(owned, metadataReplaced);
+        const auto queuedImage = lastImage;
+        RetireDepthSurfaces(owned.device, base, stride);
+        NoteHtileDepthClear(htileAddress, htileBytes);
+        if (newClear) std::ranges::fill(htileWords, 0xfffffff0u);
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(htileAddress), htileBytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+        DepthSurfaceView(owned, metadataReplaced);
+        Require(lastImage == queuedImage, "binding a retired depth surface again after only its HTILE memory was replaced " + what + " must reuse it");
+        Require((std::ranges::find(clearedImages, queuedImage) != clearedImages.end()) == newClear, newClear ? "a retired depth surface whose HTILE memory was replaced with clear metadata must fast-clear when bound again" : "a depth clear queued on a retired surface must not survive the replacement of its HTILE memory with metadata that is not a clear");
+        ClearDepthSurfaces(owned.device);
+    }
+    std::ranges::fill(htileWords, 0xffffffffu);
+    DepthSurfaceView(owned, metadataReplaced);
+    const auto laterClearImage = lastImage;
+    RetireDepthSurfaces(owned.device, base, stride);
+    RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(htileAddress), htileBytes);
+    NoteHtileDepthClear(htileAddress, htileBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    clearedImages.clear();
+    DepthSurfaceView(owned, metadataReplaced);
+    Require(lastImage == laterClearImage && std::ranges::find(clearedImages, laterClearImage) != clearedImages.end(), "a depth clear noted on a retired surface after only its HTILE memory was replaced must fast-clear it when bound again");
+    ClearDepthSurfaces(owned.device);
+
     const auto displacedByNonCovering = [&](const DepthTarget& alias, const std::string& what) {
         DepthTarget displaced{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
         displaced.htileAddress = htileAddress;

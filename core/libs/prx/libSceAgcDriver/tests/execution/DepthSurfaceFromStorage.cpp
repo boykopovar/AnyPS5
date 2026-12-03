@@ -348,7 +348,7 @@ void ConditionalStoreCase(AgcDriver::VulkanDevice& device, const DepthFastClearH
     RequireCount(DepthFastClearHarness::Draw(device, shaders, retired, {}), Covered, what + ", the retired surface");
 }
 
-void HtileOnlyReplacementCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, std::uint8_t* metadata, const std::string& what) {
+void HtileOnlyReplacementCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, std::uint8_t* metadata, bool queuedClear, const std::string& what) {
     Fill(plane, VK_FORMAT_D32_SFLOAT);
     std::memset(metadata, 0xff, DepthFastClearHarness::HtileBytes);
     const auto htile = Address(metadata);
@@ -357,6 +357,7 @@ void HtileOnlyReplacementCase(AgcDriver::VulkanDevice& device, const DepthFastCl
     RequireCount(DepthFastClearHarness::Draw(device, shaders, target, {}), 0, what + ", before the replacement");
     AgcDriver::Graphics::RetireDepthSurfaces(AgcDriver::VulkanDeviceTestAccess::ContextOf(device).device, Address(plane), PlaneBytes);
     Require(!AgcDriver::Graphics::DepthSurfaceAt(Address(plane)), what + ": the depth surface was not retired");
+    if (queuedClear) AgcDriver::Graphics::NoteHtileDepthClear(htile, DepthFastClearHarness::HtileBytes);
     static_cast<void>(AgcDriver::Graphics::RetireReplacedDepth_nid_no_patch(htile, DepthFastClearHarness::HtileBytes));
     RequireCount(DepthFastClearHarness::Draw(device, shaders, target, {}), 0, what);
 }
@@ -400,7 +401,8 @@ int main() {
                 CreationOrderCase(*device, shaders, block.Plane(first), block.Plane(first + 1u), block.Plane(first + 2u), retiredCreatedLast, independent, std::string("a retired D32 surface with HTILE created ") + (retiredCreatedLast ? "after" : "before") + " the D32S8 surface that took its plane back, a depth clear noted on it, then " + (independent ? "an independent R32F storage image" : "a storage write through the owner") + " over the whole plane, bound again");
             }
         }
-        HtileOnlyReplacementCase(*device, shaders, block.Plane(40), block.Plane(41), "a retired D32 surface with drawn depth whose HTILE memory alone was replaced with the same metadata, bound again");
+        HtileOnlyReplacementCase(*device, shaders, block.Plane(40), block.Plane(41), false, "a retired D32 surface with drawn depth whose HTILE memory alone was replaced with the same metadata, bound again");
+        HtileOnlyReplacementCase(*device, shaders, block.Plane(42), block.Plane(43), true, "a retired D32 surface with drawn depth and a depth clear queued on it, whose HTILE memory alone was then replaced with metadata that is not a clear, bound again");
         for (const std::uint32_t groups : {0u, 1u, 2u}) {
             const std::size_t first = 44u + 3u * groups;
             ConditionalStoreCase(*device, shaders, block.Plane(first), block.Plane(first + 1u), block.Plane(first + 2u), groups, std::string("a retired D32 surface with HTILE displaced by a D32S8 owner, a depth clear noted on it, then ") + (groups == 0u ? "no dispatch" : groups == 1u ? "a dispatch through the owner's plane storage whose only store is in a second workgroup it does not launch" : "a dispatch through the owner's plane storage that stores a row in its second workgroup") + ", bound again");

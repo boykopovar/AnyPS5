@@ -1405,6 +1405,11 @@ public:
         noteStalePlane(begin, end);
     }
 
+    void ForgetMetadataClear() {
+        ForgetClear(pendingClear & ((depthFill.has_value() ? 0u : VK_IMAGE_ASPECT_DEPTH_BIT) | (stencilFill.has_value() ? 0u : VK_IMAGE_ASPECT_STENCIL_BIT)));
+        expanded = false;
+    }
+
     void NoteHtileClear(VkImageAspectFlags aspects) {
         ForgetClear(aspects);
         pendingClear |= aspects;
@@ -4487,7 +4492,10 @@ RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_
     std::erase_if(clearedHtiles(), [&](const auto& cleared) { return cleared.first < end && address < cleared.first + cleared.second; });
     for (const auto& surface : surfaces()) {
         const bool keepsMetadata = surface->retired && surface->target.samples == 1u;
-        if (!surfaceFootprintOverlaps(*surface, address, end, !keepsMetadata)) continue;
+        if (!surfaceFootprintOverlaps(*surface, address, end, !keepsMetadata)) {
+            if (keepsMetadata && surfaceFootprintOverlaps(*surface, address, end)) surface->ForgetMetadataClear();
+            continue;
+        }
         surface->active->store(false, std::memory_order_release);
         surface->hostWritten->store(false, std::memory_order_release);
         if (surface->retired) continue;
