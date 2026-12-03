@@ -143,7 +143,7 @@ int main() {
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
         while (unregistered.Words()[2] != 0x5a5a0001u) {
-            Require(std::chrono::steady_clock::now() < deadline, "unregistered label: the label never landed while the device was busy");
+            Require(std::chrono::steady_clock::now() < deadline, "unregistered label: the label never landed before the explicit idle wait");
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
         device->WaitIdle();
