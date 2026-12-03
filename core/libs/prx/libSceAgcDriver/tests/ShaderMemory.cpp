@@ -6603,7 +6603,37 @@ void verifyStoreTables() {
     const auto& laneStores = laneCompiled.result->storeTables;
     require(laneStores.fallback == StoreTableFallback::Unmatched && laneStores.tables.empty(), "store table lane key: the dispatch did not fall back to the whole reach");
     require(laneStores.miss == StoreTableMiss::UnboundedKey && laneStores.missPc == lanePlan->storeMissPc && laneStores.shader != 0u, "store table lane key: the dispatch did not carry the miss and its program");
-    std::cout << "store tables: bit field 32 records, selected key records 1 and 3, counted loop 3 records, holder 4 records, cut holder 4 records, wrapping addend and scale fall back, bounded scale 2 records, unaligned offset unmatched, find-bit key falls back, lane bound only under the store's mask and through forward joins, format 16 bytes, live bound falls back, wide holder too many, planned atomic direct, unbounded lane key falls back at its store\n";
+
+    root.fill(0u);
+    for (std::uint32_t key = 0; key < 32u; ++key) std::copy(outputV.begin(), outputV.end(), root.begin() + 12 + key * 4);
+    const std::vector<std::uint32_t> phiKeyRangeCode{0xbf068001u, 0xbf840006u, 0x7e080500u, 0x87048304u, 0x9885b004u, 0xf4080200u, 0x0a000000u, 0xbf820005u, 0x7e080500u, 0x87049f04u, 0x9885b004u, 0xf4080200u, 0x0a000000u, 0xbf8cc07fu, 0xe0700000u, 0x80020000u, 0xbf810000u};
+    const auto phiKeyRangePlan = GetResourcePlan(request(phiKeyRangeCode));
+    require(phiKeyRangePlan->storesBounded && phiKeyRangePlan->storeTables.size() == 2u, "store table phi key range: leaves with different key ranges were not both kept");
+    const auto phiKeyMin = std::min(phiKeyRangePlan->storeTables[0].maxKey, phiKeyRangePlan->storeTables[1].maxKey);
+    const auto phiKeyMax = std::max(phiKeyRangePlan->storeTables[0].maxKey, phiKeyRangePlan->storeTables[1].maxKey);
+    require(phiKeyMin == 3u && phiKeyMax == 31u && phiKeyRangePlan->storeTables[0].offset == 48u && phiKeyRangePlan->storeTables[1].offset == 48u && phiKeyRangePlan->storeTables[0].stride == 16u && phiKeyRangePlan->storeTables[1].stride == 16u, "store table phi key range: the two leaf key ranges are wrong");
+    const auto phiKeyRangeCompiled = CompileTable(request(phiKeyRangeCode));
+    const auto& phiKeyRangeStores = phiKeyRangeCompiled.result->storeTables;
+    require(phiKeyRangeStores.fallback == StoreTableFallback::None && phiKeyRangeStores.tables.size() == 2u, "store table phi key range: the dispatch did not keep both leaf tables");
+    const auto phiKeysMin = std::min(phiKeyRangeStores.tables[0].keys, phiKeyRangeStores.tables[1].keys);
+    const auto phiKeysMax = std::max(phiKeyRangeStores.tables[0].keys, phiKeyRangeStores.tables[1].keys);
+    require(phiKeysMin == 4u && phiKeysMax == 32u, "store table phi key range: the dispatch did not cover the wider leaf key range");
+
+    const std::vector<std::uint32_t> shiftedIndexCode{0x7e080500u, 0x87048304u, 0x9885b004u, 0xf4080200u, 0x0a000000u, 0x2c06009cu, 0xbf8cc07fu, 0xe0702000u, 0x80020103u, 0xbf810000u};
+    const auto shiftedIndexPlan = GetResourcePlan(request(shiftedIndexCode));
+    const auto& shiftedIndex = onlyTable(*shiftedIndexPlan, "store table shifted index");
+    require(shiftedIndex.maxKey == 3u && shiftedIndex.maxIndex == 15u && shiftedIndex.maxOffset == 4u, "store table shifted index: a right-shifted index did not tighten maxIndex");
+
+    const std::vector<std::uint32_t> varShiftIndexCode{0x7e080500u, 0x87048304u, 0x9885b004u, 0xf4080200u, 0x0a000000u, 0x2c060101u, 0xbf8cc07fu, 0xe0702000u, 0x80020103u, 0xbf810000u};
+    const auto varShiftIndexPlan = GetResourcePlan(request(varShiftIndexCode));
+    const auto& varShiftIndex = onlyTable(*varShiftIndexPlan, "store table variable shift");
+    require(varShiftIndex.maxKey == 3u && varShiftIndex.maxIndex == StoreTableUnbounded, "store table variable shift: a non-immediate shift did not stay on the conservative unbounded index");
+
+    const std::vector<std::uint32_t> phiUnboundedLeafCode{0xbf068001u, 0xbf840006u, 0x7e080500u, 0x87048304u, 0x9885b004u, 0xf4080200u, 0x0a000000u, 0xbf820004u, 0x7e080500u, 0x9885b004u, 0xf4080200u, 0x0a000000u, 0xbf8cc07fu, 0xe0700000u, 0x80020000u, 0xbf810000u};
+    const auto phiUnboundedLeafPlan = GetResourcePlan(request(phiUnboundedLeafCode));
+    require(!phiUnboundedLeafPlan->storesBounded && phiUnboundedLeafPlan->storeTables.empty() && phiUnboundedLeafPlan->storeMiss == StoreTableMiss::UnboundedKey, "store table phi unbounded leaf: a phi with an unbounded leaf did not fall back to the conservative window");
+
+    std::cout << "store tables: bit field 32 records, selected key records 1 and 3, counted loop 3 records, holder 4 records, cut holder 4 records, wrapping addend and scale fall back, bounded scale 2 records, unaligned offset unmatched, find-bit key falls back, lane bound only under the store's mask and through forward joins, format 16 bytes, live bound falls back, wide holder too many, planned atomic direct, unbounded lane key falls back at its store, phi key ranges kept, shifted index bounded, variable shift and unbounded phi leaf stay conservative\n";
 }
 
 void verifyPointerTableUnwrittenReuse() {
