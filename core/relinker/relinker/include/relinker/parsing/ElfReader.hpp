@@ -29,6 +29,7 @@ private:
     std::uint32_t _readU32At(FileByteOffset offset) const;
     std::uint16_t _readU16At(FileByteOffset offset) const;
     std::uint8_t _readU8At(FileByteOffset offset) const;
+    std::vector<SectionHeader> _readSectionHeaders(bool resolveNames) const;
     std::string _resolveShdrName(std::uint32_t nameOffset, const ElfHeader& header, std::uint64_t stringIndex) const;
     std::string formatMagic() const;
 };

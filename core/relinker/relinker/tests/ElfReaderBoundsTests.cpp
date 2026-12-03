@@ -535,6 +535,25 @@ int main() {
             Write<std::uint64_t>(symbols, 248, 24);
             Require(Relinker::ElfReader(std::move(symbols)).ReadDynamicSymbolCount(0x240, 1) == 2);
         }},
+        {"dynamic symbol count does not resolve section names", [] {
+            auto symbols = Fixture();
+            Write<std::uint16_t>(symbols, 60, 0);
+            Write<std::uint64_t>(symbols, 160, 3);
+            Write<std::uint32_t>(symbols, 192, 0xffff);
+            Write<std::uint32_t>(symbols, 196, 11);
+            Write<std::uint64_t>(symbols, 224, 48);
+            Write<std::uint64_t>(symbols, 248, 24);
+            RejectSections(symbols, "Section name offset out of bounds", 0xffff);
+            Require(Relinker::ElfReader(symbols).ReadDynamicSymbolCount(0x240, 1) == 2);
+            Write<std::uint32_t>(symbols, 232, 3);
+            try {
+                Relinker::ElfReader(std::move(symbols)).ReadDynamicSymbolCount(0x240, 1);
+            } catch (const Relinker::RelinkerException& error) {
+                Require(std::string(error.what()) == "Section link index out of bounds" && error.FailureOffset == 232);
+                return;
+            }
+            throw std::runtime_error("Invalid section metadata was accepted");
+        }},
         {"extended section header count and name table index bounds", [] {
             for (const std::uint64_t count : {std::uint64_t{0x300 / 64 - 1}, std::uint64_t{0x300 / 64 + 1}, std::numeric_limits<std::uint64_t>::max()}) {
                 auto bytes = Fixture();

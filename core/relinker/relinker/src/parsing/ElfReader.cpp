@@ -226,6 +226,10 @@ std::vector<ProgramHeader> ElfReader::ReadProgramHeaders() const {
 }
 
 std::vector<SectionHeader> ElfReader::ReadSectionHeaders() const {
+    return _readSectionHeaders(true);
+}
+
+std::vector<SectionHeader> ElfReader::_readSectionHeaders(const bool resolveNames) const {
     const ElfHeader header = ReadHeader();
     std::uint64_t sectionCount = header.SectionHeaderCount;
     std::uint64_t stringIndex = header.SectionHeaderStringIndex;
@@ -302,7 +306,7 @@ std::vector<SectionHeader> ElfReader::ReadSectionHeaders() const {
             }
         }
 
-        sh.Name = sh.Type == SHT_NULL ? "" : _resolveShdrName(nameOffset, header, stringIndex);
+        if (resolveNames && sh.Type != SHT_NULL) sh.Name = _resolveShdrName(nameOffset, header, stringIndex);
 
         headers.push_back(sh);
         offset += header.SectionHeaderEntrySize;
@@ -312,7 +316,7 @@ std::vector<SectionHeader> ElfReader::ReadSectionHeaders() const {
 }
 
 std::uint64_t ElfReader::ReadDynamicSymbolCount(const FileByteOffset symbolOffset, const std::uint32_t minimum) const {
-    const auto sections = ReadSectionHeaders();
+    const auto sections = _readSectionHeaders(false);
     const auto symbols = std::find_if(sections.begin(), sections.end(), [&](const auto& section) {
         return section.Type == SHT_DYNSYM && section.Offset == symbolOffset;
     });
