@@ -956,6 +956,8 @@ jobs:
         run: python tools/build_mingw_host_only_tests.py build changed.txt
       - name: Build and run changed core/libs tests
         if: github.event_name == 'pull_request'
+        env:
+          ANYPS5_CTEST_BASE_SHA: ${{ needs.eligibility.outputs.sha }}
         shell: cmd
         run: python tools/build_changed_guest_tests.py build changed.txt --output-log ctest.log
       - id: libs
