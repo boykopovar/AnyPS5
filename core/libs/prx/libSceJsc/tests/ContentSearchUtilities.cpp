@@ -1,16 +1,25 @@
 #include "prx/libSceJsc/include/ContentSearchUtilitiesExports.hpp"
 #include "prx/libSceJsc/include/WtfSha1Exports.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace Jsc::WtfAbi;
 
@@ -175,6 +184,278 @@ void TestFailures() {
     RegisterPersistenceAllocator_nid_no_patch(&allocator);
 }
 
+std::size_t PageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return static_cast<std::size_t>(info.dwPageSize);
+#else
+    return static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+struct MappedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 0;
+    std::size_t totalBytes = 0;
+
+    explicit MappedPages(std::size_t count) : pageSize(PageSize()), totalBytes(pageSize * count) {
+#ifdef _WIN32
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, totalBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+#else
+        void* mapped = mmap(nullptr, totalBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+#endif
+    }
+
+    ~MappedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        Require(VirtualFree(base, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(base, totalBytes) == 0);
+#endif
+    }
+
+    unsigned char* Page(std::size_t index) const {
+        return base + index * pageSize;
+    }
+
+    void ProtectNoAccess(std::size_t index) const {
+        ProtectRange(Page(index), pageSize, false, false);
+    }
+
+    void ProtectReadOnly(std::size_t index) const {
+        ProtectRange(Page(index), pageSize, true, false);
+    }
+
+    void ProtectReadWrite(std::size_t index) const {
+        ProtectRange(Page(index), pageSize, true, true);
+    }
+
+    static void ProtectRange(void* address, std::size_t bytes, bool readable, bool writable) {
+#ifdef _WIN32
+        DWORD mode = PAGE_NOACCESS;
+        if (readable && writable) mode = PAGE_READWRITE;
+        else if (readable) mode = PAGE_READONLY;
+        DWORD previous = 0;
+        Require(VirtualProtect(address, bytes, mode, &previous) != 0);
+#else
+        int mode = PROT_NONE;
+        if (readable) mode |= PROT_READ;
+        if (writable) mode |= PROT_WRITE;
+        Require(mprotect(address, bytes, mode) == 0);
+#endif
+    }
+};
+
+struct ReadHookState {
+    std::uintptr_t targetStart = 0;
+    std::uintptr_t targetEnd = 0;
+    void* page = nullptr;
+    std::size_t pageSize = 0;
+    unsigned hits = 0;
+};
+
+ReadHookState* activeReadHook = nullptr;
+
+void TestReadHook(std::uintptr_t address, std::size_t bytes) {
+    if (!activeReadHook || bytes == 0) return;
+    if (address < activeReadHook->targetEnd && address + bytes > activeReadHook->targetStart) {
+        ++activeReadHook->hits;
+        MappedPages::ProtectRange(activeReadHook->page, activeReadHook->pageSize, true, true);
+    }
+}
+
+struct WriteHookState {
+    std::uintptr_t targetStart = 0;
+    std::uintptr_t targetEnd = 0;
+    void* page = nullptr;
+    std::size_t pageSize = 0;
+    unsigned hits = 0;
+};
+
+WriteHookState* activeWriteHook = nullptr;
+
+void TestWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (!activeWriteHook || bytes == 0) return;
+    if (address < activeWriteHook->targetEnd && address + bytes > activeWriteHook->targetStart) {
+        ++activeWriteHook->hits;
+        MappedPages::ProtectRange(activeWriteHook->page, activeWriteHook->pageSize, true, true);
+    }
+}
+
+void TestGuestPointers() {
+    MappedPages pages(4);
+    const std::size_t pageSize = pages.pageSize;
+
+    const std::string sample = "a\nb";
+    StringImpl validImpl{2, static_cast<unsigned>(sample.size()), sample.data(), StringImplFlag8Bit};
+    const String validString{&validImpl};
+
+    pages.ProtectNoAccess(1);
+
+    auto* guardResult = reinterpret_cast<SizeVector*>(pages.Page(1));
+    errno = ENOENT;
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(guardResult, &validString); }));
+    Require(errno == ENOENT);
+    Require(liveAllocations.empty());
+
+    auto* roResult = reinterpret_cast<SizeVector*>(pages.Page(2));
+    *roResult = Garbage();
+    pages.ProtectReadOnly(2);
+    errno = EAGAIN;
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(roResult, &validString); }));
+    Require(errno == EAGAIN);
+    Require(roResult->buffer == Garbage().buffer && roResult->capacity == 77 && roResult->size == 99);
+    Require(liveAllocations.empty());
+    pages.ProtectReadWrite(2);
+
+    auto* straddlingResult = reinterpret_cast<SizeVector*>(pages.Page(1) - sizeof(SizeVector) / 2);
+    errno = EACCES;
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(straddlingResult, &validString); }));
+    Require(errno == EACCES);
+    Require(liveAllocations.empty());
+
+    auto* wrapResult = reinterpret_cast<SizeVector*>(std::numeric_limits<std::uintptr_t>::max() - 4);
+    const unsigned allocBeforeWrap = allocateCalls;
+    errno = EINVAL;
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(wrapResult, &validString); }));
+    Require(errno == EINVAL);
+    Require(allocateCalls == allocBeforeWrap);
+
+    SizeVector vector = Garbage();
+    auto* guardString = reinterpret_cast<const String*>(pages.Page(1));
+    const unsigned allocBeforeReads = allocateCalls;
+    errno = ENOENT;
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, guardString); }));
+    Require(errno == ENOENT);
+    Require(allocateCalls == allocBeforeReads);
+    Require(vector.buffer == Garbage().buffer && vector.capacity == 77 && vector.size == 99);
+
+    auto* straddlingString = reinterpret_cast<String*>(pages.Page(1) - sizeof(String) / 2);
+    errno = EAGAIN;
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, straddlingString); }));
+    Require(errno == EAGAIN);
+    Require(allocateCalls == allocBeforeReads);
+
+    const String guardImplString{reinterpret_cast<StringImpl*>(pages.Page(1))};
+    errno = EACCES;
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &guardImplString); }));
+    Require(errno == EACCES);
+    Require(allocateCalls == allocBeforeReads);
+
+    auto* straddlingImpl = reinterpret_cast<StringImpl*>(pages.Page(1) - sizeof(StringImpl) / 2);
+    const String straddlingImplString{straddlingImpl};
+    errno = EPERM;
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &straddlingImplString); }));
+    Require(errno == EPERM);
+    Require(allocateCalls == allocBeforeReads);
+
+    StringImpl guardData8{2, 4, pages.Page(1), StringImplFlag8Bit};
+    const String guardData8String{&guardData8};
+    errno = ENOENT;
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &guardData8String); }));
+    Require(errno == ENOENT);
+    Require(allocateCalls == allocBeforeReads);
+
+    StringImpl guardData16{2, 2, pages.Page(1), 0};
+    const String guardData16String{&guardData16};
+    errno = EAGAIN;
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &guardData16String); }));
+    Require(errno == EAGAIN);
+    Require(allocateCalls == allocBeforeReads);
+
+    std::memset(pages.Page(0), '\n', pageSize);
+    StringImpl prefixThenGuard8{2, static_cast<unsigned>(pageSize + 1), pages.Page(0), StringImplFlag8Bit};
+    const String prefixThenGuard8String{&prefixThenGuard8};
+    errno = EACCES;
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &prefixThenGuard8String); }));
+    Require(errno == EACCES);
+    Require(allocateCalls == allocBeforeReads);
+
+    auto* utf16Prefix = reinterpret_cast<char16_t*>(pages.Page(0));
+    const std::size_t utf16UnitsPerPage = pageSize / sizeof(char16_t);
+    for (std::size_t i = 0; i < utf16UnitsPerPage; ++i) utf16Prefix[i] = u'\n';
+    StringImpl prefixThenGuard16{2, static_cast<unsigned>(utf16UnitsPerPage + 1), pages.Page(0), 0};
+    const String prefixThenGuard16String{&prefixThenGuard16};
+    errno = EPERM;
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &prefixThenGuard16String); }));
+    Require(errno == EPERM);
+    Require(allocateCalls == allocBeforeReads);
+
+    StringImpl wrapData16{2, 4, reinterpret_cast<const void*>(std::numeric_limits<std::uintptr_t>::max() - 3), 0};
+    const String wrapData16String{&wrapData16};
+    errno = EINVAL;
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &wrapData16String); }));
+    Require(errno == EINVAL);
+    Require(allocateCalls == allocBeforeReads);
+
+    const std::string longText = Lines(2500);
+    Require(longText.size() > pageSize);
+    MappedPages multiPage(3);
+    std::memcpy(multiPage.Page(0), longText.data(), longText.size());
+    StringImpl longImpl{2, static_cast<unsigned>(longText.size()), multiPage.Page(0), StringImplFlag8Bit};
+    const String longString{&longImpl};
+    const Result longResult = Call(longString);
+    Require(longResult.values.size() == 2502);
+    for (unsigned index = 0; index < 2500; ++index) Require(longResult.values[index] == 2 * (index + 1));
+    Require(longResult.values[2500] == longText.size() && longResult.values[2501] == longText.size());
+
+    std::u16string longText16;
+    for (unsigned index = 0; index < 1500; ++index) longText16 += u"α\n";
+    longText16 += u"β";
+    Require(longText16.size() * sizeof(char16_t) > pageSize);
+    std::memcpy(multiPage.Page(0), longText16.data(), longText16.size() * sizeof(char16_t));
+    StringImpl longImpl16{2, static_cast<unsigned>(longText16.size()), multiPage.Page(0), 0};
+    const String longString16{&longImpl16};
+    const Result longResult16 = Call(longString16);
+    Require(longResult16.values.size() == 1502);
+    for (unsigned index = 0; index < 1500; ++index) Require(longResult16.values[index] == 2 * (index + 1));
+    Require(longResult16.values[1500] == longText16.size() && longResult16.values[1501] == longText16.size());
+
+    std::memcpy(pages.Page(2), "x\ny\nz", 5);
+    pages.ProtectNoAccess(2);
+    ReadHookState readState{
+        reinterpret_cast<std::uintptr_t>(pages.Page(2)),
+        reinterpret_cast<std::uintptr_t>(pages.Page(2)) + 5,
+        pages.Page(2),
+        pageSize,
+        0,
+    };
+    activeReadHook = &readState;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&TestReadHook);
+    StringImpl trappedImpl{2, 5, pages.Page(2), StringImplFlag8Bit};
+    const String trappedString{&trappedImpl};
+    const Result trappedResult = Call(trappedString);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    activeReadHook = nullptr;
+    Require(readState.hits == 1);
+    Require(trappedResult.values == Endings({2, 4, 5, 5}));
+
+    auto* watchedResult = reinterpret_cast<SizeVector*>(pages.Page(3));
+    *watchedResult = Garbage();
+    pages.ProtectReadOnly(3);
+    WriteHookState writeState{
+        reinterpret_cast<std::uintptr_t>(watchedResult),
+        reinterpret_cast<std::uintptr_t>(watchedResult) + sizeof(SizeVector),
+        pages.Page(3),
+        pageSize,
+        0,
+    };
+    activeWriteHook = &writeState;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&TestWriteHook);
+    Require(_ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(watchedResult, &validString) == watchedResult);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    activeWriteHook = nullptr;
+    Require(writeState.hits == 1);
+    Require(watchedResult->buffer != nullptr && watchedResult->size == 3);
+    Require(Endings(watchedResult->buffer, watchedResult->buffer + watchedResult->size) == Endings({2, 3, 3}));
+    TestDeallocate(watchedResult->buffer);
+}
+
 }
 
 int main() {
@@ -182,6 +463,7 @@ int main() {
     TestEndings();
     TestCapacity();
     TestFailures();
+    TestGuestPointers();
     RegisterPersistenceAllocator_nid_no_patch(nullptr);
     Require(liveAllocations.empty());
     return 0;

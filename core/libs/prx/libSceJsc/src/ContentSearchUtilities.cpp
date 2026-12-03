@@ -49,10 +49,14 @@
 
 #include "prx/libSceJsc/include/ContentSearchUtilitiesExports.hpp"
 #include "prx/libSceJsc/src/WtfFastMalloc.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <cstddef>
-#include <cstring>
+#include <cstdint>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -65,9 +69,14 @@ using Jsc::WtfAbi::String;
 using Jsc::WtfAbi::StringImpl;
 using Jsc::WtfAbi::StringImplFlag8Bit;
 
-constexpr std::size_t NotFound = static_cast<std::size_t>(-1);
 constexpr std::size_t VectorMinCapacity = 16;
 constexpr std::size_t VectorMaxCapacity = std::numeric_limits<unsigned>::max() / sizeof(std::size_t);
+constexpr std::size_t ScanChunkUnits = 2048;
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
 
 struct Text {
     const void* characters;
@@ -75,13 +84,32 @@ struct Text {
     bool is8Bit;
 };
 
-std::size_t FindLineFeed(const Text& text, unsigned start) {
-    for (unsigned index = start; index < text.length; ++index) {
-        const char16_t unit = text.is8Bit ? static_cast<const unsigned char*>(text.characters)[index]
-                                          : static_cast<const char16_t*>(text.characters)[index];
-        if (unit == u'\n') return index;
-    }
-    return NotFound;
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
+}
+
+void CopyIn(void* destination, const void* source, std::size_t bytes, const char* message) {
+    if (bytes == 0) return;
+    if (!ValidSpan(source, bytes)) throw std::invalid_argument(message);
+    const ErrnoGuard savedErrno;
+    if (!GuestCopyIn_nid_no_patch(destination, source, bytes)) throw std::invalid_argument(message);
+}
+
+void CopyInUnsynced(void* destination, const void* source, std::size_t bytes, const char* message) {
+    if (bytes == 0) return;
+    if (!ValidSpan(source, bytes)) throw std::invalid_argument(message);
+    const ErrnoGuard savedErrno;
+    if (!GuestCopyInUnsynced_nid_no_patch(destination, source, bytes)) throw std::invalid_argument(message);
+}
+
+bool CopyOut(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(destination, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    return GuestCopyOut_nid_no_patch(destination, source, bytes);
 }
 
 void Append(std::vector<std::size_t>& values, std::size_t& capacity, std::size_t value) {
@@ -94,41 +122,90 @@ void Append(std::vector<std::size_t>& values, std::size_t& capacity, std::size_t
     values.push_back(value);
 }
 
+void ScanLineEndings(const Text& text, std::vector<std::size_t>& endings, std::size_t& capacity) {
+    if (text.length == 0) {
+        Append(endings, capacity, 0);
+        return;
+    }
+    const std::size_t unitSize = text.is8Bit ? 1u : sizeof(char16_t);
+    const std::size_t totalBytes = static_cast<std::size_t>(text.length) * unitSize;
+    if (!ValidSpan(text.characters, totalBytes))
+        throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: string characters are not readable");
+    {
+        const ErrnoGuard savedErrno;
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(text.characters, totalBytes);
+        if (!GuestReadable_nid_no_patch(text.characters, totalBytes))
+            throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: string characters are not readable");
+    }
+    const auto* cursor = static_cast<const std::byte*>(text.characters);
+    std::size_t offset = 0;
+    if (text.is8Bit) {
+        std::array<unsigned char, ScanChunkUnits> chunk{};
+        while (offset < text.length) {
+            const std::size_t count = std::min<std::size_t>(ScanChunkUnits, text.length - offset);
+            CopyInUnsynced(chunk.data(), cursor + offset, count,
+                           "Inspector::ContentSearchUtilities::lineEndings: string characters are not readable");
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t index = offset + i;
+                if (chunk[i] == '\n' && index + 1 < text.length) Append(endings, capacity, index + 1);
+            }
+            offset += count;
+        }
+    } else {
+        std::array<char16_t, ScanChunkUnits> chunk{};
+        while (offset < text.length) {
+            const std::size_t count = std::min<std::size_t>(ScanChunkUnits, text.length - offset);
+            CopyInUnsynced(chunk.data(), cursor + offset * sizeof(char16_t), count * sizeof(char16_t),
+                           "Inspector::ContentSearchUtilities::lineEndings: string characters are not readable");
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t index = offset + i;
+                if (chunk[i] == u'\n' && index + 1 < text.length) Append(endings, capacity, index + 1);
+            }
+            offset += count;
+        }
+    }
+    Append(endings, capacity, text.length);
+    Append(endings, capacity, text.length);
+}
+
 }
 
 extern "C" {
 
 SizeVector* APS5_VABI _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(SizeVector* result, const String* text) {
     if (!result) throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: null return storage");
+    if (!ValidSpan(result, sizeof(SizeVector)))
+        throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: return storage is not writable");
     if (!text) throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings requires a string");
 
-    const StringImpl* impl = text->impl;
-    const Text view{impl ? impl->data : nullptr, impl ? impl->length : 0, !impl || (impl->hashAndFlags & StringImplFlag8Bit)};
+    String guestString{};
+    CopyIn(&guestString, text, sizeof(guestString),
+           "Inspector::ContentSearchUtilities::lineEndings: string is not readable");
+    StringImpl guestImpl{};
+    Text view{nullptr, 0, true};
+    if (guestString.impl) {
+        CopyIn(&guestImpl, guestString.impl, sizeof(guestImpl),
+               "Inspector::ContentSearchUtilities::lineEndings: string impl is not readable");
+        view = {guestImpl.data, guestImpl.length, (guestImpl.hashAndFlags & StringImplFlag8Bit) != 0};
+    }
     if (view.length && !view.characters)
         throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: string has no characters");
 
     std::vector<std::size_t> endings;
     std::size_t capacity = 0;
-    std::size_t start = 0;
-    while (start < view.length) {
-        std::size_t nextStart = FindLineFeed(view, static_cast<unsigned>(start));
-        if (nextStart == NotFound || nextStart == view.length - 1) {
-            Append(endings, capacity, view.length);
-            break;
-        }
-        nextStart += 1;
-        Append(endings, capacity, nextStart);
-        start = nextStart;
-    }
-    Append(endings, capacity, view.length);
+    ScanLineEndings(view, endings, capacity);
 
     const auto* allocator = Jsc::WtfAbi::RegisteredFastMalloc();
     if (!allocator || !allocator->allocate || !allocator->deallocate)
         throw std::runtime_error("Inspector::ContentSearchUtilities::lineEndings: Vector storage requires libSceNKWebKit fastMalloc");
     auto* buffer = static_cast<std::size_t*>(allocator->allocate(capacity * sizeof(std::size_t)));
     if (!buffer) throw std::bad_alloc();
-    std::memcpy(buffer, endings.data(), endings.size() * sizeof(std::size_t));
-    *result = SizeVector{buffer, static_cast<unsigned>(capacity), static_cast<unsigned>(endings.size())};
+    const std::size_t payloadBytes = endings.size() * sizeof(std::size_t);
+    const SizeVector output{buffer, static_cast<unsigned>(capacity), static_cast<unsigned>(endings.size())};
+    if (!CopyOut(buffer, endings.data(), payloadBytes) || !CopyOut(result, &output, sizeof(output))) {
+        allocator->deallocate(buffer);
+        throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: return storage is not writable");
+    }
     return result;
 }
 
