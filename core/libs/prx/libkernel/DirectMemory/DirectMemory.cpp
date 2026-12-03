@@ -355,13 +355,28 @@ int PhysicalFile() {
 }
 
 std::byte* PhysicalView() {
-    static std::byte* const view = [] {
+    static std::byte* const view = []() -> std::byte* {
+        const int previousErrno = errno;
         void* mapped = ::mmap(nullptr, DIRECT_MEMORY_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, PhysicalFile(), 0);
-        if (mapped == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "map reused direct memory");
+        if (mapped == MAP_FAILED) {
+            errno = previousErrno;
+            return nullptr;
+        }
         ::madvise(mapped, DIRECT_MEMORY_SIZE, MADV_DONTDUMP);
         return static_cast<std::byte*>(mapped);
     }();
     return view;
+}
+
+void ZeroPhysicalRun(std::uint64_t offset, std::size_t bytes) {
+    if (auto* view = PhysicalView()) {
+        std::memset(view + offset, 0, bytes);
+        return;
+    }
+    void* mapped = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, PhysicalFile(), static_cast<off_t>(offset));
+    if (mapped == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "map reused direct memory");
+    std::memset(mapped, 0, bytes);
+    ::munmap(mapped, bytes);
 }
 
 std::vector<bool>& PhysicalUsed();
@@ -377,7 +392,7 @@ void ZeroReusedPhysical(std::uint64_t start, std::size_t bytes) {
         }
         std::size_t run = 0;
         while (page + run < count && PhysicalUsed()[first + page + run]) ++run;
-        std::memset(PhysicalView() + (first + page) * PS5_PAGE_SIZE, 0, run * PS5_PAGE_SIZE);
+        ZeroPhysicalRun((first + page) * PS5_PAGE_SIZE, run * PS5_PAGE_SIZE);
         page += run;
     }
 }
