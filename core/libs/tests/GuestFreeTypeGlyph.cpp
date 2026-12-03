@@ -757,25 +757,29 @@ static void GuardedGuestPointers() {
 
     errno = 59;
     GuestGlyphRec* outGlyph = validGlyph;
-    Require(FT_Get_Glyph_nid_postfix(guardSlot, &outGlyph) == FT_Err_Invalid_Slot_Handle);
+    Require(FT_Get_Glyph_nid_postfix(guardSlot, &outGlyph) == FT_Err_Invalid_Slot_Handle && outGlyph == validGlyph);
     Require(FT_Get_Glyph_nid_postfix(fixture.face->glyph, guardTarget) == FT_Err_Invalid_Argument);
     Require(FT_Get_Glyph_nid_postfix(fixture.face->glyph, readOnlyTarget) == FT_Err_Invalid_Argument);
 
     GuestGlyphSlotRec badLibSlot = *fixture.face->glyph;
     badLibSlot.library = pages.Guard();
-    Require(FT_Get_Glyph_nid_postfix(&badLibSlot, &outGlyph) == FT_Err_Invalid_Library_Handle);
+    outGlyph = validGlyph;
+    Require(FT_Get_Glyph_nid_postfix(&badLibSlot, &outGlyph) == FT_Err_Invalid_Library_Handle && outGlyph == validGlyph);
 
     GuestGlyphSlotRec badOutlineSlot = *fixture.face->glyph;
     badOutlineSlot.outline.points = reinterpret_cast<GuestVector*>(pages.Guard());
-    Require(FT_Get_Glyph_nid_postfix(&badOutlineSlot, &outGlyph) == FT_Err_Invalid_Argument);
+    outGlyph = validGlyph;
+    Require(FT_Get_Glyph_nid_postfix(&badOutlineSlot, &outGlyph) == FT_Err_Invalid_Argument && outGlyph == nullptr);
 
     GuestGlyphSlotRec nullTagsSlot = *fixture.face->glyph;
     nullTagsSlot.outline.tags = nullptr;
-    Require(FT_Get_Glyph_nid_postfix(&nullTagsSlot, &outGlyph) == FT_Err_Invalid_Argument);
+    outGlyph = validGlyph;
+    Require(FT_Get_Glyph_nid_postfix(&nullTagsSlot, &outGlyph) == FT_Err_Invalid_Argument && outGlyph == nullptr);
 
     GuestGlyphSlotRec nullContoursSlot = *fixture.face->glyph;
     nullContoursSlot.outline.contours = nullptr;
-    Require(FT_Get_Glyph_nid_postfix(&nullContoursSlot, &outGlyph) == FT_Err_Invalid_Argument);
+    outGlyph = validGlyph;
+    Require(FT_Get_Glyph_nid_postfix(&nullContoursSlot, &outGlyph) == FT_Err_Invalid_Argument && outGlyph == nullptr);
 
     GuestGlyphSlotRec invertedCountsSlot = *fixture.face->glyph;
     invertedCountsSlot.outline.n_contours = static_cast<std::uint16_t>(invertedCountsSlot.outline.n_points + 1);
