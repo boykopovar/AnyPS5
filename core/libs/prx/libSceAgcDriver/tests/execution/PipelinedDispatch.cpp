@@ -667,6 +667,60 @@ int main(int argc, char** argv) {
                 check(matched == 1u, "depth plane round " + std::to_string(round) + ": the inline path matched " + std::to_string(matched) + " depth plane clears, expected 1");
             }
         }
+        alignas(256) static constexpr std::array<std::uint32_t, 17> nativeHtileCode{0xd7460000u, 0x04010c06u, 0x34000084u, 0xdc388000u, 0x04020000u, 0xbf8c3f70u, 0xd7710008u, 0x00120805u, 0xd7710009u, 0x00120a05u, 0xd771000au, 0x00120c05u, 0xd771000bu, 0x00120e05u, 0xdc788000u, 0x00020800u, 0xbf810000u};
+        Shader nativeHtileShader = ComputeShader(nativeHtileCode.data(), sizeof(nativeHtileCode));
+        AgcDriverRegisterShader_nid_postfix(&nativeHtileShader);
+        constexpr auto clearBytes = static_cast<std::uint32_t>(DepthFastClearHarness::HtileBytes);
+        const auto expectDrawBeforeClear = [&](const std::string& branch, const auto& clearWords, std::uint64_t htileAddress, std::uint64_t depthAddress) {
+            const DepthFastClearHarness::Surface ordered{depthAddress, 0, htileAddress, false, VK_FORMAT_D32_SFLOAT};
+            for (std::size_t round = 0; round < 3; ++round) {
+                const auto what = branch + " round " + std::to_string(round);
+                AgcDriver::VulkanDeviceTestAccess::ContextOf(*depthDevice).recorder->Activate();
+                if (round == 0) check(DepthFastClearHarness::Draw(*depthDevice, depthShaders, ordered, {.depthWrite = true}) == DepthFastClearHarness::Covered, what + ": the new depth surface was not at the far plane");
+                check(DepthFastClearHarness::Draw(*depthDevice, depthShaders, ordered, {}) == 0u, what + ": the surface did not hold depth 0.5 before the clear");
+                driverRecorder->Activate();
+                WaitUntil([] { return DrawPipeline::QueuedItems() == 0; }, "the pipeline to empty before " + what);
+                const auto released = std::make_shared<std::atomic<bool>>(false);
+                struct Release {
+                    std::atomic<bool>& flag;
+                    ~Release() { flag.store(true, std::memory_order_release); }
+                } release{*released};
+                const auto queuedDraw = std::make_shared<std::atomic<std::uint32_t>>(~0u);
+                const auto drainsBefore = DrainRequests();
+                DrawPipeline::Queue0().Enqueue([released, queuedDraw, &depthShaders, &ordered, &depthDevice] {
+                    while (!released->load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    queuedDraw->store(DepthFastClearHarness::Draw(*depthDevice, depthShaders, ordered, {.depthWrite = true}), std::memory_order_release);
+                }, {});
+                auto words = clearWords();
+                Submit(words);
+                WaitUntil([&] { return DrainRequests() != drainsBefore || DrawPipeline::Queue0().Overlaps(htileAddress, clearBytes); }, what + ": the HTILE clear to drain the queued depth draw or queue behind it");
+                check(queuedDraw->load(std::memory_order_acquire) == ~0u, what + ": the queued depth draw committed while the committer was held");
+                released->store(true, std::memory_order_release);
+                AgcDriverWaitIdle_nid_postfix();
+                const auto atDraw = queuedDraw->load(std::memory_order_acquire);
+                check(atDraw != ~0u, what + ": the queued depth draw never committed");
+                check(atDraw == 0u, what + ": the queued depth draw ran after the HTILE clear was noted and saw " + std::to_string(atDraw) + " covered pixels instead of the depth it was recorded against");
+                AgcDriver::VulkanDeviceTestAccess::ContextOf(*depthDevice).recorder->Activate();
+                const auto afterClear = DepthFastClearHarness::Draw(*depthDevice, depthShaders, ordered, {.depthWrite = true});
+                driverRecorder->Activate();
+                check(afterClear == DepthFastClearHarness::Covered, what + ": the HTILE clear was lost after the queued depth draw committed");
+                std::printf("pipelined dispatch: %s: the queued depth draw committed before the clear was noted\n", what.c_str());
+            }
+        };
+        {
+            auto* maskHtile = NewBlock(true);
+            auto* maskDepth = NewBlock(true);
+            const auto maskAddress = reinterpret_cast<std::uintptr_t>(maskHtile);
+            const std::array<std::uint32_t, 12> maskData{static_cast<std::uint32_t>(maskAddress), (16u << 16u) | (static_cast<std::uint32_t>(maskAddress >> 32u) & 0xffffu), clearBytes / 16u, 0x0004bfacu, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+            expectDrawBeforeClear("HTILE buffer mask clear", [&] { return ComputeDispatch(HtileMaskCode.data(), {64u, 1u, 1u}, (12u << 1u) | 0x80u, maskData, {clearBytes / 1024u, 1u, 1u}); }, maskAddress, reinterpret_cast<std::uintptr_t>(maskDepth));
+        }
+        {
+            auto* nativeHtile = NewBlock(true);
+            auto* nativeDepth = NewBlock(true);
+            const auto nativeAddress = reinterpret_cast<std::uintptr_t>(nativeHtile);
+            const std::array<std::uint32_t, 6> nativeData{0u, 0u, static_cast<std::uint32_t>(nativeAddress), static_cast<std::uint32_t>(nativeAddress >> 32u), 0u, 0u};
+            expectDrawBeforeClear("HTILE native address clear", [&] { return ComputeDispatch(nativeHtileCode.data(), {64u, 1u, 1u}, (6u << 1u) | 0x80u, nativeData, {clearBytes / 1024u, 1u, 1u}); }, nativeAddress, reinterpret_cast<std::uintptr_t>(nativeDepth));
+        }
         LibcRunShutdown_nid_postfix();
         std::puts("pipelined dispatch tests passed");
         return 0;
