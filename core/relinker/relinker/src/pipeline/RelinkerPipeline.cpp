@@ -4,7 +4,6 @@
 #include <relinker/analysis/UnusedNidFilter/PltCompactor.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
 #include <relinker/analysis/SceCodeExtent.hpp>
-#include <relinker/analysis/RelativeJumpTables.hpp>
 #include <relinker/analysis/ReplacedPltStubs.hpp>
 #include <algorithm>
 #include <iterator>
@@ -47,7 +46,7 @@ const NidReference* FindPathconfImport(const std::vector<NidReference>& nidRefs)
 
 }
 
-RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots)
+RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, std::optional<std::vector<CodeRange>> dataTables)
     : elfReader(std::move(elfReader))
     , syscallScanner(std::move(syscallScanner))
     , callSiteResolver(std::move(callSiteResolver))
@@ -57,6 +56,7 @@ RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::s
     , unusedFilterLevel(unusedFilterLevel)
     , progress(progress)
     , functionSymbolRoots(functionSymbolRoots)
+    , knownDataTables(std::move(dataTables))
 {
     if (!this->elfReader || !this->syscallScanner || !this->callSiteResolver || !this->validationPolicy || !this->dynamicSectionBuilder || !this->unusedNidFilter) throw RelinkerException("Missing relinker pipeline dependency");
     if (unusedFilterLevel > 2) throw RelinkerException("Unused NID filter level must be 0, 1 or 2");
@@ -317,6 +317,47 @@ RelinkResult RelinkerPipeline::Relink() {
         if (!dynSymTabBound || sceSymTabSize < *dynSymTabBound)
             dynSymTabBound = sceSymTabSize;
     }
+    if (!dynSymTabBound && (hasTag(DT_HASH) || hasTag(DT_GNU_HASH))) {
+        const auto readHashWord = [&](const FileByteOffset offset) {
+            if (offset > raw.size() || raw.size() - offset < 4)
+                throw RelinkerException("Dynamic symbol table: unmapped address", offset);
+            std::uint32_t word = 0;
+            std::memcpy(&word, raw.data() + offset, sizeof(word));
+            return word;
+        };
+        std::uint64_t symbolCount = 0;
+        if (hasTag(DT_HASH)) {
+            const FileByteOffset table = elfReader->TranslateVirtualAddress(getTagValue(DT_HASH));
+            const auto bucketCount = readHashWord(table);
+            symbolCount = readHashWord(table + 4);
+            if (bucketCount == 0 || symbolCount == 0)
+                throw RelinkerException("Dynamic symbol table: invalid SysV hash header", table);
+        } else {
+            const FileByteOffset table = elfReader->TranslateVirtualAddress(getTagValue(DT_GNU_HASH));
+            const auto bucketCount = readHashWord(table);
+            const auto firstSymbol = readHashWord(table + 4);
+            const auto bloomCount = readHashWord(table + 8);
+            if (bucketCount == 0 || bloomCount == 0 || firstSymbol == 0)
+                throw RelinkerException("Dynamic symbol table: invalid GNU hash header", table);
+            const std::uint64_t buckets = table + 16 + static_cast<std::uint64_t>(bloomCount) * 8;
+            std::uint64_t lastBucket = 0;
+            for (std::uint64_t index = 0; index < bucketCount; ++index) {
+                const auto bucket = readHashWord(buckets + index * 4);
+                if (bucket != 0 && bucket < firstSymbol)
+                    throw RelinkerException("Dynamic symbol table: invalid GNU hash bucket", table);
+                lastBucket = std::max<std::uint64_t>(lastBucket, bucket);
+            }
+            symbolCount = firstSymbol;
+            if (lastBucket != 0) {
+                const std::uint64_t chains = buckets + static_cast<std::uint64_t>(bucketCount) * 4;
+                symbolCount = lastBucket;
+                while ((readHashWord(chains + (symbolCount - firstSymbol) * 4) & 1) == 0)
+                    ++symbolCount;
+                ++symbolCount;
+            }
+        }
+        dynSymTabBound = symbolCount * symEntSize;
+    }
     validateSceTableRange(DT_OS_SYMTAB, dynSymTabOffset, dynSymTabSize.value_or(0), "Dynamic symbol table");
 
     if (dynStrTabOffset > raw.size() || dynStrTabSize > raw.size() - dynStrTabOffset)
@@ -505,15 +546,14 @@ RelinkResult RelinkerPipeline::Relink() {
         progress.Message(message.str());
     }
 
-    std::vector<std::pair<VirtualAddress, VirtualAddress>> unwindRanges;
+    auto dataTables = knownDataTables.value_or(std::vector<CodeRange>{});
     std::vector<std::vector<CodeRange>> segmentUnwindRanges(executableSegments.size());
     const bool sceImage = std::any_of(programHeaders.begin(), programHeaders.end(), [](const ProgramHeader& ph) { return ph.Type == PT_SCE_DYNLIBDATA; });
     const bool hasEhFrame = sceImage || std::any_of(programHeaders.begin(), programHeaders.end(), [](const ProgramHeader& ph) { return ph.Type == PT_GNU_EH_FRAME; });
     std::vector<UnusedNidFilter::StrictCodeRegion> unwindFunctions;
     if (hasEhFrame) {
         unwindFunctions = UnusedNidFilter::ReadExceptionFunctions(raw, programHeaders, {}, {});
-        for (const auto& function : unwindFunctions) unwindRanges.emplace_back(function.Begin, function.End);
-        std::sort(unwindRanges.begin(), unwindRanges.end());
+        if (!knownDataTables) dataTables = DataTableRanges(raw, programHeaders, unwindFunctions, gotVAddr, dynJmpRelSize);
         if (sceImage)
             for (std::size_t index = 0; index < executableSegments.size(); ++index) {
                 auto& [segment, segmentVAddr, segmentFileOffset] = executableSegments[index];
@@ -538,8 +578,9 @@ RelinkResult RelinkerPipeline::Relink() {
     for (const auto& [segment, segmentVAddr, segmentFileOffset] : executableSegments) {
         static_cast<void>(segmentFileOffset);
         auto& scanSegment = scanSegments.emplace_back(segment);
-        for (const auto& table : FindRelativeJumpTables(segment, segmentVAddr, unwindRanges))
-            std::fill(scanSegment.begin() + static_cast<std::ptrdiff_t>(table.Begin - segmentVAddr), scanSegment.begin() + static_cast<std::ptrdiff_t>(table.End - segmentVAddr), std::uint8_t{0x90});
+        for (const auto& table : dataTables)
+            if (table.Begin >= segmentVAddr && table.End <= segmentVAddr + scanSegment.size())
+                std::fill(scanSegment.begin() + static_cast<std::ptrdiff_t>(table.Begin - segmentVAddr), scanSegment.begin() + static_cast<std::ptrdiff_t>(table.End - segmentVAddr), std::uint8_t{0x90});
     }
 
     std::vector<RelinkPatch> syscallPatches;
