@@ -202,8 +202,11 @@ StringView Substring(const StringView& view, unsigned start, unsigned length) {
     const std::size_t width = view.is8Bit ? 1 : 2;
     const std::size_t byteOffset = static_cast<std::size_t>(start) * width;
     const std::size_t byteLength = static_cast<std::size_t>(length) * width;
-    if (!ValidSpan(view.characters, byteOffset)) throw std::invalid_argument("WTF::StringView::substring: invalid character span");
-    const auto base = reinterpret_cast<std::uintptr_t>(view.characters) + byteOffset;
+    const auto address = reinterpret_cast<std::uintptr_t>(view.characters);
+    if (byteOffset > std::numeric_limits<std::uintptr_t>::max() - address) {
+        throw std::invalid_argument("WTF::StringView::substring: invalid character span");
+    }
+    const auto base = address + byteOffset;
     if (byteLength != 0 && !ValidSpan(reinterpret_cast<const void*>(base), byteLength)) {
         throw std::invalid_argument("WTF::StringView::substring: invalid character span");
     }

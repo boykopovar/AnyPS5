@@ -292,6 +292,9 @@ void TestGuestPointers() {
     checkInvalid([&] { (void)_ZNK3WTF3URL5queryEv(&nearMaxUrl); }, __LINE__);
     checkInvalid([&] { (void)_ZNK3WTF3URL38stringWithoutQueryOrFragmentIdentifierEv(&nearMaxUrl); }, __LINE__);
 
+    URL nearMaxEmptyQuery = MakeURL(&nearMaxChars, true, 4, 4, 0, 2, 3);
+    checkInvalid([&] { (void)_ZNK3WTF3URL5queryEv(&nearMaxEmptyQuery); }, __LINE__);
+
     URL invertedQuery = MakeURL(&guardedChars8, true, 4, 6, 0, 10, 8);
     checkInvalid([&] { (void)_ZNK3WTF3URL5queryEv(&invertedQuery); }, __LINE__);
 
