@@ -205,10 +205,8 @@ namespace {
 std::atomic<void (*)()> captureCheckHook{nullptr};
 std::atomic<void (*)()> drawEntryHook{nullptr};
 
-bool& recapturing() {
-    static thread_local bool active = false;
-    return active;
-}
+struct RecapturingTag {};
+using Recapturing = HostThreadSlot<bool, RecapturingTag>;
 
 }
 
@@ -229,7 +227,7 @@ void Driver::runDrawEntryHook() {
 }
 
 bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<Graphics::GuestMemorySnapshot> compared, const PreparedShaderState::UserDataLink* linking, bool required) {
-    if (recapturing()) return false;
+    if (Recapturing::Get()) return false;
     if (!required && !unsatisfiedWaitPending()) {
         ++captureChecksSkipped;
         return false;
@@ -252,12 +250,12 @@ bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegio
 }
 
 Driver::RecaptureScope::RecaptureScope() {
-    recapturing() = true;
+    Recapturing::Set(true);
     ++captureChangeRetries;
 }
 
 Driver::RecaptureScope::~RecaptureScope() {
-    recapturing() = false;
+    Recapturing::Set(false);
 }
 
 void Driver::noteQueuedLabels(std::uint32_t queue) {
