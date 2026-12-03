@@ -57,6 +57,14 @@ static_assert(sizeof(LibcxxFacet) == 0x10);
 static_assert(offsetof(LibcxxLocaleId, id) == 0x8);
 static_assert(sizeof(LibcxxLocaleId) == 0x10);
 
+struct LibcxxLocaleImp;
+
+struct LibcxxLocale {
+    LibcxxLocaleImp* imp;
+};
+
+static_assert(sizeof(LibcxxLocale) == 0x8);
+
 struct CtypeFacet {
     Facet base;
     const std::int16_t* classification;
