@@ -19,6 +19,7 @@ using GuestLocale::LibcxxIosBase;
 using GuestLocale::LibcxxLocale;
 
 constexpr std::uint32_t BadBit = 0x1;
+constexpr std::uint32_t FailBit = 0x4;
 constexpr std::uint32_t BoolAlpha = 0x1;
 constexpr std::uint32_t Fixed = 0x4;
 constexpr std::uint32_t Hex = 0x8;
@@ -570,6 +571,48 @@ void* Flush(void* stream) {
     return stream;
 }
 
+char Fill(BasicIos* ios) {
+    auto fill = Read(&ios->fill);
+    if (fill == Eof) {
+        fill = Widen(Ctype(LocaleOf(&ios->base)), ' ');
+        Write(&ios->fill, fill);
+    }
+    return static_cast<char>(fill);
+}
+
+template <typename TValue, typename TConvert>
+void* Insert(void* stream, PutMethod<TValue> NumPutVtable::*slot, TConvert convert) {
+    auto* const ios = IosOf(stream);
+    try {
+        if (Prefix(ios)) {
+            const TValue value = convert(Read(&ios->base.flags) & BaseField);
+            const auto locale = LocaleOf(&ios->base);
+            const auto* const facet = _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(
+                &locale, &_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix);
+            const auto put = FacetVirtual(facet, slot);
+            if (put(facet, BufferOf(ios), &ios->base, Fill(ios), value) == nullptr) SetState(ios, BadBit | FailBit);
+        }
+        Suffix(ios);
+    } catch (const InaccessibleObject&) {
+        throw;
+    } catch (...) {
+        SetBadBitAndConsiderRethrow(ios);
+    }
+    return stream;
+}
+
+template <typename TValue>
+auto Unchanged(TValue value) {
+    return [value](std::uint32_t) { return value; };
+}
+
+template <typename TUnsigned, typename TValue>
+auto UnsignedInOctOrHex(TValue value) {
+    return [value](std::uint32_t base) -> std::int64_t {
+        return base == Oct || base == Hex ? static_cast<std::int64_t>(static_cast<TUnsigned>(value)) : value;
+    };
+}
+
 }
 
 extern "C" GuestLocale::LibcxxFacet* LibcxxNumPutFacet_nid_no_patch() {
@@ -633,5 +676,41 @@ void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(v
 }
 
 void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED2Ev_nid_postfix(void*, const void* const*) {}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEb_nid_postfix(void* self, bool value) {
+    return Insert(self, &NumPutVtable::putBool, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEs_nid_postfix(void* self, short value) {
+    return Insert(self, &NumPutVtable::putLong, UnsignedInOctOrHex<unsigned short>(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEt_nid_postfix(void* self, unsigned short value) {
+    return Insert(self, &NumPutVtable::putUnsignedLong, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEi_nid_postfix(void* self, int value) {
+    return Insert(self, &NumPutVtable::putLong, UnsignedInOctOrHex<unsigned int>(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEj_nid_postfix(void* self, unsigned int value) {
+    return Insert(self, &NumPutVtable::putUnsignedLong, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEl_nid_postfix(void* self, std::int64_t value) {
+    return Insert(self, &NumPutVtable::putLong, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm_nid_postfix(void* self, std::uint64_t value) {
+    return Insert(self, &NumPutVtable::putUnsignedLong, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEf_nid_postfix(void* self, float value) {
+    return Insert(self, &NumPutVtable::putDouble, Unchanged(static_cast<double>(value)));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEd_nid_postfix(void* self, double value) {
+    return Insert(self, &NumPutVtable::putDouble, Unchanged(value));
+}
 
 }

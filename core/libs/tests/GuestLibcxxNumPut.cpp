@@ -3,6 +3,7 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/LibcxxIosInit.hpp"
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <typeinfo>
 
 namespace {
 
@@ -490,6 +492,347 @@ void TestFacetObject() {
     }
 }
 
+constexpr std::uint32_t BadBit = 0x1;
+constexpr std::uint32_t FailBit = 0x4;
+constexpr std::uint32_t UnitBuffered = 0x2000;
+
+struct BasicIos {
+    LibcxxIosBase base;
+    void* tie;
+    int fill;
+};
+
+static_assert(offsetof(BasicIos, fill) == 0x90 && sizeof(BasicIos) == 0x98);
+
+struct Stream {
+    const std::intptr_t* vptr{};
+    unsigned char gap[0x18]{};
+    BasicIos ios{};
+    std::intptr_t vtable[3]{};
+};
+
+void InitStream(Stream& stream, Buffer* buffer, const LibcxxLocale& locale) {
+    std::memset(&stream.ios, 0, sizeof(stream.ios));
+    stream.vtable[0] = offsetof(Stream, ios);
+    stream.vptr = stream.vtable + 3;
+    stream.ios.base.flags = Dec;
+    stream.ios.base.precision = 6;
+    stream.ios.base.buffer = buffer;
+    stream.ios.base.locale = locale;
+    stream.ios.fill = Eof;
+}
+
+struct StreamLocale {
+    PunctuatedLocale punctuated;
+    LibcxxLocale locale{};
+
+    explicit StreamLocale(LibcxxFacet* numPut) {
+        punctuated.numpunct.decimalPoint = '.';
+        punctuated.numpunct.thousandsSep = ',';
+        punctuated.numpunct.grouping.clear();
+        punctuated.numpunct.truename = "true";
+        punctuated.numpunct.falsename = "false";
+        punctuated.ctype.from = ' ';
+        punctuated.ctype.to = '_';
+        locale = Install(punctuated.locale, numPut, _ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix);
+    }
+
+    ~StreamLocale() {
+        _ZNSt3__16localeD1Ev_nid_postfix(&locale);
+    }
+
+    StreamLocale(const StreamLocale&) = delete;
+    StreamLocale& operator=(const StreamLocale&) = delete;
+};
+
+using What = const char* (APS5_VABI*)(const LibcException::ExceptionObject*);
+
+const std::type_info* TypeOf(const LibcException::TypeRecord& record) {
+    return reinterpret_cast<const std::type_info*>(&record);
+}
+
+template <typename TAction>
+void RequireFailure(TAction&& action, std::source_location location = std::source_location::current()) {
+    bool thrown = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        Require(__cxa_current_exception_type_nid_postfix() == TypeOf(_ZTINSt3__18ios_base7failureE_nid_postfix), location);
+        const auto* object = reinterpret_cast<const LibcException::LibcxxSystemErrorObject*>(&error);
+        const auto what = std::bit_cast<What>(static_cast<const void* const*>(object->base.vtable)[2]);
+        Require(std::string(what(&object->base)) == "ios_base::clear: unspecified iostream_category error", location);
+        thrown = true;
+    }
+    Require(thrown, location);
+}
+
+template <typename TAction>
+void RequireGuestError(TAction&& action, std::source_location location = std::source_location::current()) {
+    bool thrown = false;
+    try {
+        action();
+    } catch (const std::runtime_error&) {
+        Require(__cxa_current_exception_type_nid_postfix() == TypeOf(_ZTINSt3__112system_errorE_nid_postfix), location);
+        thrown = true;
+    }
+    Require(thrown, location);
+}
+
+template <typename TAction>
+void RequireInvalid(TAction&& action, std::source_location location = std::source_location::current()) {
+    bool thrown = false;
+    try {
+        action();
+    } catch (const std::invalid_argument&) {
+        thrown = true;
+    }
+    Require(thrown, location);
+}
+
+void* InsertBool(Stream& stream, bool value) {
+    return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEb_nid_postfix(&stream, value);
+}
+
+void* InsertShort(Stream& stream, short value) {
+    return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEs_nid_postfix(&stream, value);
+}
+
+void* InsertUnsignedShort(Stream& stream, unsigned short value) {
+    return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEt_nid_postfix(&stream, value);
+}
+
+void* InsertInt(Stream& stream, int value) {
+    return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEi_nid_postfix(&stream, value);
+}
+
+void* InsertUnsigned(Stream& stream, unsigned int value) {
+    return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEj_nid_postfix(&stream, value);
+}
+
+void* InsertLong(Stream& stream, std::int64_t value) {
+    return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEl_nid_postfix(&stream, value);
+}
+
+void* InsertUnsignedLong(Stream& stream, std::uint64_t value) {
+    return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm_nid_postfix(&stream, value);
+}
+
+void* InsertFloat(Stream& stream, float value) {
+    return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEf_nid_postfix(&stream, value);
+}
+
+void* InsertDouble(Stream& stream, double value) {
+    return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEd_nid_postfix(&stream, value);
+}
+
+template <typename TInsert, typename TValue>
+std::string Inserted(TInsert insert, TValue value, std::uint32_t flags, std::int64_t width = 0, int fill = Eof, std::int64_t precision = 6) {
+    StreamLocale locale(LibcxxNumPutFacet_nid_no_patch());
+    Buffer buffer;
+    InitBuffer(buffer);
+    Stream stream;
+    InitStream(stream, &buffer, locale.locale);
+    stream.ios.base.flags = flags;
+    stream.ios.base.width = width;
+    stream.ios.base.precision = precision;
+    stream.ios.fill = fill;
+    Require(insert(stream, value) == &stream);
+    Require(stream.ios.base.state == 0 && stream.ios.base.width == 0);
+    Require(fill != Eof || stream.ios.fill == '_');
+    return buffer.sent;
+}
+
+void TestInserters() {
+    RequireText(Inserted(InsertBool, true, Dec), "1");
+    RequireText(Inserted(InsertBool, false, Dec | BoolAlpha), "false");
+    RequireText(Inserted(InsertShort, short{-5}, Dec), "-5");
+    RequireText(Inserted(InsertUnsignedShort, std::uint16_t{65535}, Dec), "65535");
+    RequireText(Inserted(InsertInt, -7, Dec), "-7");
+    RequireText(Inserted(InsertUnsigned, 4000000000u, Dec), "4000000000");
+    RequireText(Inserted(InsertLong, std::numeric_limits<std::int64_t>::min(), Dec), "-9223372036854775808");
+    RequireText(Inserted(InsertUnsignedLong, std::numeric_limits<std::uint64_t>::max(), Dec), "18446744073709551615");
+    RequireText(Inserted(InsertFloat, 0.1f, Dec), "0.1");
+    RequireText(Inserted(InsertFloat, 0.1f, Dec, 0, Eof, 9), "0.100000001");
+    RequireText(Inserted(InsertDouble, 2.5, Dec), "2.5");
+
+    RequireText(Inserted(InsertShort, short{-1}, Hex), "ffff");
+    RequireText(Inserted(InsertShort, short{-1}, Oct), "177777");
+    RequireText(Inserted(InsertShort, short{-1}, Hex | Dec), "-1");
+    RequireText(Inserted(InsertShort, short{-1}, Hex | ShowBase | Uppercase), "0XFFFF");
+    RequireText(Inserted(InsertInt, -1, Hex), "ffffffff");
+    RequireText(Inserted(InsertInt, -1, Oct | ShowBase), "037777777777");
+    RequireText(Inserted(InsertInt, -1, 0), "-1");
+    RequireText(Inserted(InsertInt, 255, Hex | ShowBase | Uppercase), "0XFF");
+    RequireText(Inserted(InsertInt, 5, Dec | ShowPos), "+5");
+    RequireText(Inserted(InsertUnsigned, 5u, Dec | ShowPos), "5");
+    RequireText(Inserted(InsertLong, std::int64_t{-1}, Hex), "ffffffffffffffff");
+    RequireText(Inserted(InsertUnsignedShort, std::uint16_t{8}, Oct | ShowBase), "010");
+
+    RequireText(Inserted(InsertInt, 42, Dec, 6), "____42");
+    RequireText(Inserted(InsertInt, -42, Dec | Internal, 6, '*'), "-***42");
+    RequireText(Inserted(InsertInt, 42, Dec | Left, 6, '*'), "42****");
+    RequireText(Inserted(InsertInt, 42, Dec | Right, 2, '*'), "42");
+    RequireText(Inserted(InsertDouble, 3.14159, Fixed, 0, Eof, 2), "3.14");
+    RequireText(Inserted(InsertFloat, 1.5f, Scientific, 0, Eof, 2), "1.50e+00");
+    RequireText(Inserted(InsertDouble, 1234.56, Scientific | Uppercase, 10, '0', 3), "01.235E+03");
+    RequireText(Inserted(InsertDouble, 2.0, ShowPoint), "2.00000");
+    RequireText(Inserted(InsertDouble, 1.0, Fixed | Scientific), "0x1p+0");
+}
+
+struct RecordingNumPut {
+    LibcxxFacet base;
+    int calls;
+    int slot;
+    std::uint64_t integer;
+    double floating;
+    char fill;
+    void* out;
+    void* ios;
+    bool fail;
+    bool throwGuest;
+};
+
+void* Record(const LibcxxFacet* self, int slot, void* out, LibcxxIosBase* ios, char fill, std::uint64_t integer, double floating) {
+    auto* const recording = const_cast<RecordingNumPut*>(reinterpret_cast<const RecordingNumPut*>(self));
+    ++recording->calls;
+    recording->slot = slot;
+    recording->out = out;
+    recording->ios = ios;
+    recording->fill = fill;
+    recording->integer = integer;
+    recording->floating = floating;
+    if (recording->throwGuest) _ZNSt3__120__throw_system_errorEiPKc_nid_postfix(5, "num_put");
+    return recording->fail ? nullptr : out;
+}
+
+void* APS5_VABI RecordBool(const LibcxxFacet* self, void* out, LibcxxIosBase* ios, char fill, bool value) {
+    return Record(self, 3, out, ios, fill, value, 0);
+}
+
+void* APS5_VABI RecordLong(const LibcxxFacet* self, void* out, LibcxxIosBase* ios, char fill, std::int64_t value) {
+    return Record(self, 4, out, ios, fill, static_cast<std::uint64_t>(value), 0);
+}
+
+void* APS5_VABI RecordUnsigned(const LibcxxFacet* self, void* out, LibcxxIosBase* ios, char fill, std::uint64_t value) {
+    return Record(self, 6, out, ios, fill, value, 0);
+}
+
+void* APS5_VABI RecordDouble(const LibcxxFacet* self, void* out, LibcxxIosBase* ios, char fill, double value) {
+    return Record(self, 8, out, ios, fill, 0, value);
+}
+
+const void* const recordingVtable[11]{
+    reinterpret_cast<const void*>(&FailFacetCall), reinterpret_cast<const void*>(&FailFacetCall), reinterpret_cast<const void*>(&KeepFacet),
+    reinterpret_cast<const void*>(&RecordBool), reinterpret_cast<const void*>(&RecordLong), nullptr,
+    reinterpret_cast<const void*>(&RecordUnsigned), nullptr, reinterpret_cast<const void*>(&RecordDouble), nullptr, nullptr,
+};
+
+void TestGuestFacet() {
+    RecordingNumPut recording{{reinterpret_cast<const GuestLocale::LibcxxFacetVtable*>(recordingVtable), -1}, 0, 0, 0, 0, 0, nullptr, nullptr, false, false};
+    StreamLocale locale(&recording.base);
+    Buffer buffer;
+    InitBuffer(buffer);
+    Stream stream;
+    InitStream(stream, &buffer, locale.locale);
+
+    stream.ios.base.flags = Hex;
+    InsertShort(stream, -1);
+    Require(recording.calls == 1 && recording.slot == 4 && recording.integer == 0xffff && recording.fill == '_');
+    Require(recording.out == &buffer && recording.ios == &stream.ios.base && stream.ios.fill == '_');
+    stream.ios.fill = '#';
+    InsertInt(stream, -2);
+    Require(recording.calls == 2 && recording.slot == 4 && recording.integer == 0xfffffffe && recording.fill == '#');
+    stream.ios.base.flags = Dec;
+    InsertInt(stream, -2);
+    Require(recording.slot == 4 && recording.integer == static_cast<std::uint64_t>(std::int64_t{-2}));
+    InsertUnsignedShort(stream, 7);
+    Require(recording.slot == 6 && recording.integer == 7);
+    InsertUnsigned(stream, 4000000000u);
+    Require(recording.slot == 6 && recording.integer == 4000000000u);
+    InsertLong(stream, -3);
+    Require(recording.slot == 4 && recording.integer == static_cast<std::uint64_t>(std::int64_t{-3}));
+    InsertUnsignedLong(stream, 9);
+    Require(recording.slot == 6 && recording.integer == 9);
+    InsertBool(stream, true);
+    Require(recording.slot == 3 && recording.integer == 1);
+    InsertFloat(stream, 1.5f);
+    Require(recording.slot == 8 && recording.floating == 1.5);
+    InsertDouble(stream, 0.25);
+    Require(recording.slot == 8 && recording.floating == 0.25 && recording.calls == 10);
+    Require(stream.ios.base.state == 0 && buffer.sent.empty());
+
+    recording.fail = true;
+    InsertInt(stream, 1);
+    Require(stream.ios.base.state == (BadBit | FailBit));
+    stream.ios.base.state = 0;
+    stream.ios.base.exceptions = FailBit;
+    InsertInt(stream, 1);
+    Require(stream.ios.base.state == (BadBit | FailBit));
+    stream.ios.base.state = 0;
+    stream.ios.base.exceptions = BadBit;
+    RequireFailure([&] { InsertInt(stream, 1); });
+    Require(stream.ios.base.state == (BadBit | FailBit));
+    recording.fail = false;
+
+    stream.ios.base.state = 0;
+    stream.ios.base.exceptions = 0;
+    recording.throwGuest = true;
+    InsertInt(stream, 1);
+    Require(stream.ios.base.state == BadBit);
+    stream.ios.base.state = 0;
+    stream.ios.base.exceptions = BadBit;
+    RequireGuestError([&] { InsertInt(stream, 1); });
+    Require(stream.ios.base.state == BadBit);
+    recording.throwGuest = false;
+
+    const auto calls = recording.calls;
+    stream.ios.base.exceptions = 0;
+    stream.ios.base.state = FailBit;
+    stream.ios.fill = Eof;
+    InsertInt(stream, 1);
+    InsertDouble(stream, 1);
+    Require(recording.calls == calls && stream.ios.base.state == FailBit && stream.ios.fill == Eof);
+
+    stream.ios.base.state = 0;
+    stream.ios.base.flags = Dec | UnitBuffered;
+    InsertInt(stream, 1);
+    Require(recording.calls == calls + 1 && buffer.syncCalls == 1);
+}
+
+void TestStreamFailures() {
+    StreamLocale locale(LibcxxNumPutFacet_nid_no_patch());
+    Buffer buffer;
+    InitBuffer(buffer);
+    buffer.budget = 0;
+    Stream stream;
+    InitStream(stream, &buffer, locale.locale);
+    stream.ios.base.width = 4;
+    InsertInt(stream, 42);
+    Require(stream.ios.base.state == (BadBit | FailBit) && stream.ios.base.width == 4);
+
+    stream.ios.base.state = 0;
+    stream.ios.base.flags = BoolAlpha;
+    InsertBool(stream, true);
+    Require(stream.ios.base.state == (BadBit | FailBit) && buffer.overflowCalls == 1);
+
+    stream.ios.base.state = 0;
+    stream.ios.base.exceptions = BadBit;
+    RequireFailure([&] { InsertDouble(stream, 1.0); });
+    Require(stream.ios.base.state == (BadBit | FailBit));
+
+    stream.ios.base.state = 0;
+    stream.ios.base.exceptions = 0;
+    stream.ios.base.locale = Classic();
+    InsertInt(stream, 42);
+    Require(stream.ios.base.state == BadBit);
+
+    stream.ios.base.state = 0;
+    stream.ios.base.locale.imp = nullptr;
+    RequireInvalid([&] { InsertInt(stream, 42); });
+    Require(stream.ios.base.state == 0);
+    RequireInvalid([] { _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEi_nid_postfix(nullptr, 1); });
+}
+
 }
 
 int main() {
@@ -501,6 +844,9 @@ int main() {
     TestPunctuation();
     TestFailures();
     TestFacetObject();
+    TestInserters();
+    TestGuestFacet();
+    TestStreamFailures();
     std::puts("libc++ num_put tests passed");
     return 0;
 }
