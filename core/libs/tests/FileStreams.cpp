@@ -762,6 +762,69 @@ static int APS5_VABI ScanShortCharacterList(FileStream* stream, const char* form
     return result;
 }
 
+struct FilebufCloseFixture {
+    struct Vtable {
+        std::array<const void*, 3> beforeSetBuffer{};
+        void* (APS5_VABI *setBuffer)(void*, char*, std::int64_t);
+        std::array<const void*, 2> beforeSync{};
+        int (APS5_VABI *sync)(void*);
+    };
+
+    const Vtable* vtable;
+    std::array<std::byte, 0x70> storage{};
+    FileStream* file{};
+    int syncResult{};
+    int calls{};
+    bool throwFromSync{};
+
+    static int APS5_VABI Sync(void* self) {
+        auto& buffer = *static_cast<FilebufCloseFixture*>(self);
+        Require(buffer.calls++ == 0 && buffer.file != nullptr);
+        if (buffer.throwFromSync)
+            throw std::runtime_error("filebuf sync fixture");
+        return buffer.syncResult;
+    }
+
+    static void* APS5_VABI SetBuffer(void* self, char* data, std::int64_t count) {
+        auto& buffer = *static_cast<FilebufCloseFixture*>(self);
+        Require(buffer.calls++ == 1 && buffer.file == nullptr);
+        Require(data == nullptr && count == 0);
+        return self;
+    }
+};
+
+static_assert(offsetof(FilebufCloseFixture, file) == 0x78);
+
+static void CheckLibcxxFilebufClose(const std::string& base) {
+    constexpr auto close = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5closeEv_nid_postfix;
+    const FilebufCloseFixture::Vtable table{{}, FilebufCloseFixture::SetBuffer, {}, FilebufCloseFixture::Sync};
+    FilebufCloseFixture empty{&table};
+    Require(close(&empty) == nullptr && empty.calls == 0);
+    const auto path = base + ".libcxx-filebuf-close";
+    for (const int syncResult : {0, -1}) {
+        FilebufCloseFixture buffer{&table};
+        buffer.file = fopen_nid_postfix(path.c_str(), "wb");
+        Require(buffer.file != nullptr);
+        buffer.syncResult = syncResult;
+        Require(close(&buffer) == (syncResult == 0 ? &buffer : nullptr));
+        Require(buffer.file == nullptr && buffer.calls == 2);
+        Require(close(&buffer) == nullptr && buffer.calls == 2);
+    }
+
+    FilebufCloseFixture buffer{&table};
+    buffer.file = fopen_nid_postfix(path.c_str(), "wb");
+    Require(buffer.file != nullptr);
+    buffer.throwFromSync = true;
+    bool rethrown = false;
+    try {
+        close(&buffer);
+    } catch (const std::runtime_error& error) {
+        rethrown = std::strcmp(error.what(), "filebuf sync fixture") == 0;
+    }
+    Require(rethrown && buffer.file == nullptr && buffer.calls == 1);
+    Require(std::remove(path.c_str()) == 0);
+}
+
 static void CheckShortCharacterScanLocking(bool secure, int (APS5_VABI* scanner)(FileStream*, const char*, ...)) {
     constexpr std::size_t bytes = 1u << 20;
     auto* native = TemporaryFile::Open();
@@ -2408,6 +2471,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[2], "--reopen-snapshot-child") == 0) return ReopenSnapshotChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--freopen-exception-child") == 0) return FreopenExceptionCleanupChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--closed-alias-reopen-child") == 0) return ClosedAliasReopenChild(argv[1]);
+    if (argc == 3 && std::strcmp(argv[2], "--libcxx-filebuf-close") == 0) {
+        CheckLibcxxFilebufClose(argv[1]);
+        return 0;
+    }
     if (argc == 3 && std::strcmp(argv[2], "--freopen-exhausted-slots-child") == 0) return FreopenExhaustedSlotsChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--freopen-failed-lock-child") == 0) return FreopenFailedLockChild(argv[1]);
     Require(argc == 2);
