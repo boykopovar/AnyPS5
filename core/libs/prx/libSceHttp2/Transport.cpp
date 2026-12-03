@@ -1298,30 +1298,11 @@ int Request::Read(void* data, std::size_t size) {
             const auto deadline = state->Deadline(state->settings.recvTimeout, ReceiveTimedOut);
             std::array<std::uint8_t, 16384> staging;
             const auto limit = std::min(size, static_cast<std::size_t>(std::numeric_limits<int>::max()));
-            std::size_t total = 0;
-            while (total < limit) {
-                const auto chunk = std::min<std::size_t>(limit - total, staging.size());
-                int count = 0;
-                try {
-                    count = state->ReadHttp1(staging.data(), chunk, deadline);
-                } catch (const RequestFailure& failure) {
-                    if (!total) throw;
-                    state->readResult = failure.code;
-                    state->Close();
-                    break;
-                }
-                if (count <= 0) break;
-                if (!Http2Guest::CopyOut(static_cast<std::uint8_t*>(data) + total, staging.data(), static_cast<std::size_t>(count))) {
-                    if (!total) throw RequestFailure{InvalidValue};
-                    state->readResult = InvalidValue;
-                    state->Close();
-                    break;
-                }
-                total += static_cast<std::size_t>(count);
-                if (static_cast<std::size_t>(count) < chunk) break;
-            }
+            const auto chunk = std::min<std::size_t>(limit, staging.size());
+            const int count = state->ReadHttp1(staging.data(), chunk, deadline);
+            if (count > 0 && !Http2Guest::CopyOut(data, staging.data(), static_cast<std::size_t>(count))) throw RequestFailure{InvalidValue};
             if (state->ended) state->Close();
-            return static_cast<int>(total);
+            return count;
         }
         const auto deadline = state->Deadline(state->settings.recvTimeout, ReceiveTimedOut);
         state->Check(deadline);
