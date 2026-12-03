@@ -299,6 +299,7 @@ float GuestTgammaf(float x) {
     errno = std::isfinite(x) && x < 0.0f && std::trunc(x) == x ? EDOM : savedErrno;
     if (std::isnan(result) && !std::isnan(x)) return std::bit_cast<float>(0xffc00000u);
     if (result != 0.0f || !std::isfinite(x) || x >= 0.0f || std::trunc(x) == x) return result;
+    std::feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
     const double interval = std::floor(-static_cast<double>(x));
     const bool negative = std::fmod(interval, 2.0) == 0.0;
     return std::copysign(0.0f, negative ? -1.0f : 1.0f);
@@ -1163,10 +1164,7 @@ double APS5_VABI scalbn_nid_postfix(double x, int exponent) {
     return result;
 }
 float APS5_VABI scalbnf_nid_postfix(float x, int exponent) {
-    const int saved_errno = errno;
-    const float result = std::scalbn(x, exponent);
-    errno = saved_errno;
-    return result;
+    return GuestCpu::X87Scale(x, exponent);
 }
 long double APS5_VABI scalbnl_nid_postfix(long double x, int exponent) {
     const int saved_errno = errno;
@@ -1577,14 +1575,6 @@ long double APS5_VABI log1pl_nid_postfix(long double x) {
     return _LLog_nid_postfix(u, 0) + correction;
 }
 long double APS5_VABI log2l_nid_postfix(long double x) { return _LLog_nid_postfix(x, -1); }
-long double APS5_VABI lgammal_nid_postfix(long double x) {
-    long double integral = x;
-    if (_LDint_nid_postfix(&integral, 0) == 0 && x <= 0.0L) {
-        _Feraise_nid_postfix(0x04);
-        return std::numeric_limits<long double>::infinity();
-    }
-    return std::lgamma(x);
-}
 long double APS5_VABI tgammal_nid_postfix(long double x) { return std::tgamma(x); }
 float APS5_VABI tgammaf_nid_postfix(float x) { return GuestTgammaf(x); }
 long double APS5_VABI hypotl_nid_postfix(long double x, long double y) {
@@ -2314,7 +2304,11 @@ static float LogfMsun(float x, bool fused);
 double APS5_VABI lgamma_r_nid_postfix(double x, int* signgamp) {
     if (signgamp == nullptr) throw std::invalid_argument("lgamma_r: null signgamp");
     const double whole = std::floor(x);
-    *signgamp = x < 0 && whole != x && std::fmod(whole, 2.0) != 0 ? -1 : 1;
+    const int sign = x < 0 && whole != x && std::fmod(whole, 2.0) != 0 ? -1 : 1;
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(signgamp, &sign, sizeof(sign));
+    errno = savedErrno;
+    if (!written) throw std::invalid_argument("lgamma_r: unwritable signgamp");
     const double result = LgammaMsun(x);
     if (std::isinf(result) && std::isfinite(x) && x <= 0 && std::floor(x) == x) errno = ERANGE;
     return result;
@@ -4629,7 +4623,11 @@ double APS5_VABI __powidf2_nid_postfix(double base, int exponent) {
     }
     return reciprocal ? 1.0 / result : result;
 }
-float APS5_VABI expf_nid_postfix(float x) { return std::exp(x); }
+float APS5_VABI expf_nid_postfix(float x) {
+    const float result = std::exp(x);
+    if (std::isfinite(x) && (std::isinf(result) || result == 0.0f)) errno = ERANGE;
+    return result;
+}
 static float LogfMsun(float x, bool fused) {
     const float ln2_hi = static_cast<float>(6.9313812256e-01);
     const float ln2_lo = static_cast<float>(9.0580006145e-06);
@@ -4839,10 +4837,7 @@ double APS5_VABI log2_nid_postfix(double x) {
     return (x + f) * ivln2lo + (lo + f) * ivln2hi + hi * ivln2hi + k;
 }
 float APS5_VABI ldexpf_nid_postfix(float x, int exp) {
-    const int saved_errno = errno;
-    const float result = std::scalbn(x, exp);
-    errno = saved_errno;
-    return result;
+    return scalbnf_nid_postfix(x, exp);
 }
 /* Adapted from FreeBSD release/11.4.0 lib/msun/ld80/s_expl.c and k_expl.h: https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/ld80/s_expl.c */
 /*-
