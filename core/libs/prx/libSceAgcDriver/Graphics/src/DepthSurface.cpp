@@ -4496,7 +4496,8 @@ VkFormat HostDepthFormat(const Context& context, VkFormat format) {
 DepthBiasConstant HostDepthBiasConstant(const Context& context, VkFormat format, DepthBiasUnits units, float constant) {
     constexpr auto formatUnits = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
     const auto isFloat = [](VkFormat depth) { return depth == VK_FORMAT_D32_SFLOAT || depth == VK_FORMAT_D32_SFLOAT_S8_UINT; };
-    const bool floatUnits = units == DepthBiasUnits::Float || (units == DepthBiasUnits::Target && isFloat(format));
+    const bool d16 = format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D16_UNORM_S8_UINT;
+    const bool floatUnits = units == DepthBiasUnits::Float || (units == DepthBiasUnits::Target && !d16);
     if (constant == 0.0f) return {constant, formatUnits};
     const auto host = HostDepthFormat(context, format);
     if (!isFloat(host)) return {std::ldexp(constant, (host == VK_FORMAT_D24_UNORM_S8_UINT ? 24 : 16) - (floatUnits ? 24 : 16)), formatUnits};

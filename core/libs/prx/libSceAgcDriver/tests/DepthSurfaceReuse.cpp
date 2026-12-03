@@ -462,6 +462,7 @@ void TestD16StencilFallback(const Context& context) {
     Require(HostDepthFormat(context, VK_FORMAT_D16_UNORM_S8_UINT) == VK_FORMAT_D16_UNORM_S8_UINT && HostBiasIs(context, VK_FORMAT_D16_UNORM_S8_UINT, DepthBiasUnits::Target, 2.0f, 2.0f, formatUnits), "a device with D16_UNORM_S8_UINT must keep it and its depth bias");
     Require(HostBiasIs(context, VK_FORMAT_D16_UNORM, DepthBiasUnits::Float, 2.0f, 2.0f / 256.0f, formatUnits) && HostBiasIs(context, VK_FORMAT_D16_UNORM, DepthBiasUnits::Unorm16, 2.0f, 2.0f, formatUnits), "a D16 target must take float bias units at 2^-24 and 16-bit units unchanged");
     Require(HostBiasIs(context, VK_FORMAT_D32_SFLOAT, DepthBiasUnits::Target, 2.0f, 2.0f, formatUnits) && HostBiasIs(context, VK_FORMAT_D32_SFLOAT, DepthBiasUnits::Float, 2.0f, 2.0f, formatUnits), "float bias units on a D32 target must not be scaled");
+    Require(HostBiasIs(context, VK_FORMAT_D24_UNORM_S8_UINT, DepthBiasUnits::Target, 2.0f, 2.0f, formatUnits), "a D24 target's own bias units are the float units of every depth format but D16, so its constant must not be scaled");
     Require(HostBiasIs(context, VK_FORMAT_D32_SFLOAT, DepthBiasUnits::Unorm16, 2.0f, 512.0f, formatUnits), "without VK_EXT_depth_bias_control 16-bit bias units on a D32 target must keep the factor of 256 exact for a largest depth in [0.5, 1)");
     Context forced = context;
     forced.depthBiasControl = true;
