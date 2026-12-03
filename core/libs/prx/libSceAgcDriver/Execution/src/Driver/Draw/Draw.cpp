@@ -1084,7 +1084,10 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     std::vector<std::size_t> resultIndex(programs.size(), 0);
     const bool fixedSlots = localDevice->GraphicsPipelineLibraries();
     const bool hasFragment = std::ranges::any_of(programs, [](const DrawProgram& program) { return program.binary.stage == ShaderRecompiler::ShaderStage::Fragment; });
-    static const bool replayEnabled = std::getenv("APS5_DRAW_STAGE_REPLAY") != nullptr;
+    static const bool replayEnabled = [] {
+        const auto* value = std::getenv("APS5_DRAW_STAGE_REPLAY");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
     static const bool dumpShaders = std::getenv("APS5_DUMP_GRAPHICS_SHADERS") != nullptr;
     const bool stageReplay = replayEnabled && drawEntries() && drawDataHits() && !ShaderRecompiler::DebugProbeActive() &&
         !drawParameters.indirect && !graphics.rectList && graphics.stages.path == Graphics::ShaderPath::Vertex &&

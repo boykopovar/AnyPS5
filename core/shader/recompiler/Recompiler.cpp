@@ -1526,7 +1526,10 @@ const ResourceSnapshot& mergeTargetImage(const CompiledVariant& variant, const R
 }
 
 bool patchReplayImages() {
-    static const bool enabled = std::getenv("APS5_DRAW_STAGE_REPLAY_IMAGES") != nullptr;
+    static const bool enabled = [] {
+        const auto* value = std::getenv("APS5_DRAW_STAGE_REPLAY_IMAGES");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
     return enabled;
 }
 
@@ -2688,7 +2691,7 @@ void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime, boo
         else {
             static const bool fragmentReplay = [] {
                 const auto* value = std::getenv("APS5_DRAW_STAGE_REPLAY_FRAGMENT");
-                return value != nullptr && std::string_view(value) == "1";
+                return value == nullptr || std::string_view(value) == "1";
             }();
             replay = std::make_shared<Detail::SrtReplay>();
             replay->allowFailedSteps = fragmentReplay && plan.stage == IrShaderStage::Pixel;

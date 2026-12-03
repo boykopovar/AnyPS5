@@ -174,8 +174,7 @@ unsigned MoveExistingThreads(DIR* tasks, const CpuMask& guest) {
 
 Partition Initialize() {
     const auto* configured = std::getenv("APS5_CPU_PARTITION");
-    if (configured == nullptr) return {};
-    const std::string_view text{configured};
+    const std::string_view text = configured == nullptr ? "auto" : configured;
     Mode mode = Mode::Auto;
     if (text == "off") return Disable("requested");
     if (text == "ccd") mode = Mode::Ccd;

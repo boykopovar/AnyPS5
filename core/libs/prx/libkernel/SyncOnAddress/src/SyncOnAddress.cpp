@@ -132,7 +132,7 @@ constexpr std::uint64_t UNBOUNDED_WAIT_NANOS = 1ULL << 62;
 
 const bool umtxSizeZeroTimespec = [] {
     const char* setting = std::getenv("APS5_UMTX_SIZE_ZERO_TIMESPEC");
-    return setting != nullptr && std::string_view(setting) == "1";
+    return setting == nullptr || std::string_view(setting) == "1";
 }();
 
 #ifdef __linux__
@@ -1382,7 +1382,7 @@ int UmtxOp(void* object, int operation, std::uint64_t value, void* sizeArgument,
 extern "C" {
 extern const bool UmtxPreserveArguments_nid_no_patch = [] {
     const char* setting = std::getenv("APS5_UMTX_PRESERVE_ARGUMENTS");
-    return setting != nullptr && setting[0] == '1' && setting[1] == '\0';
+    return setting == nullptr || std::string_view(setting) == "1";
 }();
 
 int UmtxOp_nid_no_patch(void* object, int operation, std::uint64_t value, void* sizeArgument, void* timeArgument, const void* caller) {

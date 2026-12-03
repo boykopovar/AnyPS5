@@ -409,7 +409,7 @@ std::size_t DrawPipeline::Depth() {
     static const std::size_t depth = [] {
         const char* text = std::getenv("APS5_PIPELINED_DRAWS");
         if (std::getenv("APS5_LOCKED_DRAW_PREPARE") != nullptr || std::getenv("APS5_DRAW_DRAIN") != nullptr || std::getenv("APS5_DRAIN_ALL") != nullptr || std::getenv("APS5_NO_WORDWISE_CAPTURE") != nullptr) return std::size_t{0};
-        if (text == nullptr) return std::size_t{128};
+        if (text == nullptr) return std::size_t{256};
         const auto value = std::strtoull(text, nullptr, 10);
         return value == 0 ? std::size_t{0} : value == 1 ? std::size_t{8} : static_cast<std::size_t>(std::min<unsigned long long>(value, 256));
     }();
@@ -420,7 +420,8 @@ std::size_t DrawPipeline::ResumeDepth() {
     static const auto resume = [] {
         const auto depth = Depth();
         const auto* text = std::getenv("APS5_DRAW_PIPELINE_RESUME");
-        if (depth == 0 || text == nullptr) return depth / 2;
+        if (depth == 0) return std::size_t{0};
+        if (text == nullptr) return depth > 224 ? std::size_t{224} : depth / 2;
         char* end = nullptr;
         const auto value = std::strtoull(text, &end, 10);
         if (*text < '0' || *text > '9' || *end != '\0' || value >= depth) return depth / 2;

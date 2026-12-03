@@ -199,7 +199,7 @@ static void RejectsAnInvalidTimeout() {
         Require(FailsWith(Umtx(&word, operation, 1, SizeOf(sizeof(tooManyNanos)), &tooManyNanos), GUEST_EINVAL));
     }
     const char* setting = std::getenv("APS5_UMTX_SIZE_ZERO_TIMESPEC");
-    const bool useTimespec = setting != nullptr && std::strcmp(setting, "1") == 0;
+    const bool useTimespec = setting == nullptr || std::strcmp(setting, "1") == 0;
     std::uint64_t wideWord = 1;
     KernelTimespec subSecond{0, 20000000};
     std::uint32_t usecs = 20000;
@@ -1279,7 +1279,7 @@ int main(int argc, char** argv) {
     TimesOutWhileTheValueMatches();
     RejectsAnInvalidTimeout();
     const char* timespec = std::getenv("APS5_UMTX_SIZE_ZERO_TIMESPEC");
-    if (timespec != nullptr && std::strcmp(timespec, "1") == 0) TimeoutCopiesDoNotInvokeHostReadHooks();
+    if (timespec == nullptr || std::strcmp(timespec, "1") == 0) TimeoutCopiesDoNotInvokeHostReadHooks();
     WakeReleasesAWaiterWithoutAValueChange();
     WakeHonoursTheCountAndTheAddress();
     WakeWithoutWaitersSucceeds();

@@ -3547,9 +3547,10 @@ void verifyFragmentStageReplay(bool registrationModules = false, std::uint32_t p
     std::shared_ptr<const DrawStageReplay> recording;
     auto first = prepared->RecordReplay(*capture, recording, miss);
     require(first != nullptr, "fragment replay: fixture did not materialize");
-    if (std::getenv("APS5_DRAW_STAGE_REPLAY_FRAGMENT") == nullptr) {
+    const auto* fragmentSetting = std::getenv("APS5_DRAW_STAGE_REPLAY_FRAGMENT");
+    if (fragmentSetting != nullptr && std::string_view(fragmentSetting) != "1") {
         require(recording == nullptr && miss == DrawReplayMiss::PlanCondition,
-            "fragment replay: default should refuse the undecided condition");
+            "fragment replay: disabling fragment replay should refuse the undecided condition");
         return;
     }
     require(recording != nullptr && capture->replay != nullptr && capture->replay->hasFailedSteps,
@@ -3573,7 +3574,8 @@ void verifyFragmentStageReplay(bool registrationModules = false, std::uint32_t p
     memory.words[2] ^= 1u | (1u << 14u);
     bool imagesPatched = false;
     auto movedImage = prepared->TryReplay(*recording, runtime, miss, &replayedSnapshot, &imagesPatched);
-    if (std::getenv("APS5_DRAW_STAGE_REPLAY_IMAGES") != nullptr) {
+    const auto* imageSetting = std::getenv("APS5_DRAW_STAGE_REPLAY_IMAGES");
+    if (imageSetting == nullptr || std::string_view(imageSetting) != "0") {
         require(movedImage != nullptr && imagesPatched && miss == DrawReplayMiss::None,
             "fragment replay: a moved or resized sampled image was not patched");
         const auto movedCapture = prepared->Capture(runtime);
@@ -14194,7 +14196,8 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--fragment-stage-replay") {
             verifyFragmentStageReplay();
-            if (std::getenv("APS5_DRAW_STAGE_REPLAY_IMAGES") != nullptr) {
+            const auto* imageSetting = std::getenv("APS5_DRAW_STAGE_REPLAY_IMAGES");
+            if (imageSetting == nullptr || std::string_view(imageSetting) != "0") {
                 verifyFragmentStageReplay(true);
                 verifyFragmentStageReplay(true, 0u);
             }

@@ -1896,8 +1896,11 @@ if(BUILD_TESTING)
     add_test(NAME guest_umtx_op_timespec COMMAND guest_umtx_op_tests)
     set_tests_properties(guest_umtx_op_timespec PROPERTIES TIMEOUT 20
         ENVIRONMENT "APS5_UMTX_SIZE_ZERO_TIMESPEC=1")
+    add_test(NAME guest_umtx_op_legacy COMMAND guest_umtx_op_tests)
+    set_tests_properties(guest_umtx_op_legacy PROPERTIES TIMEOUT 20
+        ENVIRONMENT "APS5_UMTX_SIZE_ZERO_TIMESPEC=0;APS5_UMTX_PRESERVE_ARGUMENTS=0")
     if(WIN32)
-        set_tests_properties(guest_umtx_op guest_umtx_op_timespec PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_umtx_op guest_umtx_op_timespec guest_umtx_op_legacy PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME guest_umtx_op_preserved_arguments COMMAND guest_umtx_op_tests preserve-arguments)
