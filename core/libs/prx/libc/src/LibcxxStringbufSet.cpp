@@ -63,6 +63,12 @@ T Read(const T* address) {
     return value;
 }
 
+void Store(Stringbuf* guest, const Stringbuf& stream) {
+    constexpr auto First = offsetof(Stringbuf, getStart);
+    constexpr auto Last = offsetof(Stringbuf, mode);
+    if (!GuestBytes(reinterpret_cast<std::byte*>(guest) + First).CopyOut(reinterpret_cast<const std::byte*>(&stream) + First, Last - First)) Inaccessible();
+}
+
 struct String {
     std::uint64_t allocation;
     std::uint64_t size;
@@ -81,6 +87,15 @@ String Decode(const Representation& representation, char* guest) {
     const String result{fields.flaggedAllocation & ~LongFlag, fields.size, fields.data, true};
     if (result.size >= result.allocation || result.data == nullptr) throw std::invalid_argument("libc++ stringbuf: invalid long string");
     return result;
+}
+
+void RequireReadable(const char* source, std::uint64_t size) {
+    std::array<char, 4096> block;
+    for (std::uint64_t read = 0; read < size;) {
+        const auto count = std::min<std::uint64_t>(block.size(), size - read);
+        if (!GuestBytes(source + read).CopyIn(block.data(), count)) Inaccessible();
+        read += count;
+    }
 }
 
 void Copy(char* destination, const char* source, std::uint64_t size) {
@@ -122,6 +137,9 @@ extern "C" void APS5_VABI _ZNSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9al
     std::unique_ptr<char, decltype(&_ZdlPv_nid_postfix)> grown{nullptr, &_ZdlPv_nid_postfix};
     char* replaced = nullptr;
 
+    RequireReadable(source.data, size);
+    Store(guest, stream);
+
     if (string != guestStorage) {
         if (size >= target.allocation) {
             const auto allocation = GrownAllocation(target.allocation, size);
@@ -159,9 +177,7 @@ extern "C" void APS5_VABI _ZNSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9al
         if ((stream.mode & (Append | AtEnd)) != 0) stream.putCurrent += size;
     }
 
-    constexpr auto First = offsetof(Stringbuf, getStart);
-    constexpr auto Last = offsetof(Stringbuf, mode);
-    if (!GuestBytes(static_cast<std::byte*>(self) + First).CopyOut(reinterpret_cast<const std::byte*>(&stream) + First, Last - First)) Inaccessible();
+    Store(guest, stream);
     grown.release();
     if (replaced != nullptr) _ZdlPv_nid_postfix(replaced);
 }

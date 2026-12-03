@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -200,6 +201,89 @@ void RequireUnchanged(Stringbuf& stream, const void* string, std::source_locatio
     Require(std::memcmp(&before, &stream, sizeof(stream)) == 0, location);
 }
 
+class Pages {
+public:
+    static constexpr std::size_t Size = 0x4000;
+
+    Pages() {
+#ifdef _WIN32
+        data = static_cast<char*>(VirtualAlloc(nullptr, Size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(data != nullptr);
+#else
+        data = static_cast<char*>(mmap(nullptr, Size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(data != MAP_FAILED);
+#endif
+    }
+    ~Pages() {
+#ifdef _WIN32
+        Require(VirtualFree(data, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(data, Size * 2) == 0);
+#endif
+    }
+    Pages(const Pages&) = delete;
+    Pages& operator=(const Pages&) = delete;
+
+    char* Data() { return data; }
+
+    void MakeFirstReadOnly() {
+#ifdef _WIN32
+        DWORD previous;
+        Require(VirtualProtect(data, Size, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(data, Size, PROT_READ) == 0);
+#endif
+    }
+
+    void MakeSecondInaccessible() {
+#ifdef _WIN32
+        DWORD previous;
+        Require(VirtualProtect(data + Size, Size, PAGE_NOACCESS, &previous) != 0);
+#else
+        Require(mprotect(data + Size, Size, PROT_NONE) == 0);
+#endif
+    }
+
+private:
+    char* data;
+};
+
+void TestRefusedReuse() {
+    Pages object;
+    auto& stream = *new (object.Data()) Stringbuf;
+    stream.mode = Input | Output;
+    stream.storage = String("old payload", 64);
+    auto* const data = stream.storage.Data();
+    const std::string payload(data, 64);
+    object.MakeFirstReadOnly();
+    String shorter("new");
+    RequireUnchanged(stream, &shorter);
+    RequireUnchanged(stream, &stream.storage);
+    String longer(std::string(100, 'q'), 112);
+    RequireUnchanged(stream, &longer);
+    Require(std::string_view(data, payload.size()) == payload);
+    _ZdlPv_nid_postfix(data);
+    longer.Free();
+
+    Pages text;
+    std::memset(text.Data(), 't', Pages::Size);
+    text.MakeSecondInaccessible();
+    String unreadable;
+    const std::uint64_t flagged = (Pages::Size * 2) | 1;
+    const std::uint64_t size = Pages::Size + 1;
+    auto* const source = text.Data();
+    std::memcpy(unreadable.bytes.data(), &flagged, sizeof(flagged));
+    std::memcpy(unreadable.bytes.data() + 8, &size, sizeof(size));
+    std::memcpy(unreadable.bytes.data() + 16, &source, sizeof(source));
+    Stringbuf reused;
+    reused.mode = Output;
+    reused.storage = String(std::string(size, 'k'), Pages::Size * 2);
+    const std::string kept(reused.storage.Data(), Pages::Size * 2);
+    RequireUnchanged(reused, &unreadable);
+    Require(std::string_view(reused.storage.Data(), kept.size()) == kept);
+    reused.storage.Free();
+}
+
 void TestInvalid() {
     Stringbuf stream;
     stream.mode = Input | Output;
@@ -250,6 +334,7 @@ int main() {
     TestModes();
     TestReplacing();
     TestOwnStorage();
+    TestRefusedReuse();
     TestInvalid();
     std::puts("libc++ stringbuf setter tests passed");
     return 0;
