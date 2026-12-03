@@ -824,13 +824,35 @@ void TestStreamFailures() {
     stream.ios.base.exceptions = 0;
     stream.ios.base.locale = Classic();
     InsertInt(stream, 42);
-    Require(stream.ios.base.state == BadBit);
+    Require(stream.ios.base.state == (BadBit | FailBit));
 
     stream.ios.base.state = 0;
     stream.ios.base.locale.imp = nullptr;
     RequireInvalid([&] { InsertInt(stream, 42); });
     Require(stream.ios.base.state == 0);
     RequireInvalid([] { _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEi_nid_postfix(nullptr, 1); });
+}
+
+void TestClassicLocale() {
+    Require(_ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(&Classic(),
+        &_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix) == LibcxxNumPutFacet_nid_no_patch());
+    Buffer buffer;
+    InitBuffer(buffer);
+    Stream stream;
+    InitStream(stream, &buffer, Classic());
+    _ZNSt3__18ios_base4initEPv_nid_postfix(&stream.ios, &buffer);
+    stream.ios.fill = Eof;
+    stream.ios.base.width = 5;
+    InsertInt(stream, -42);
+    Require(stream.ios.fill == ' ' && stream.ios.base.width == 0);
+    stream.ios.base.flags |= BoolAlpha;
+    InsertBool(stream, false);
+    stream.ios.base.flags = Fixed;
+    stream.ios.base.precision = 2;
+    InsertDouble(stream, 1234.5);
+    RequireText(buffer.sent, "  -42false1234.50");
+    Require(stream.ios.base.state == 0);
+    _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(&stream.ios);
 }
 
 }
@@ -847,6 +869,7 @@ int main() {
     TestInserters();
     TestGuestFacet();
     TestStreamFailures();
+    TestClassicLocale();
     std::puts("libc++ num_put tests passed");
     return 0;
 }

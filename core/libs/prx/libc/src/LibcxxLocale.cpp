@@ -37,6 +37,7 @@ LibcxxLocaleId* const classicFacetIds[] {
     &_ZNSt3__18numpunctIcE2idE_nid_postfix,
     &_ZNSt3__18numpunctIwE2idE_nid_postfix,
     &_ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix,
+    &_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix,
 };
 
 bool IsInstallableFacet(const LibcxxFacet* facet) {
@@ -71,7 +72,8 @@ LibcxxLocaleImp* MakeClassic() {
     for (LibcxxLocaleId* id : classicFacetIds) {
         const auto index = static_cast<std::size_t>(_ZNSt3__16locale2id5__getEv_nid_postfix(id));
         if (index >= imp->facets.size()) imp->facets.resize(index + 1);
-        imp->facets[index] = &unprovidedFacet;
+        imp->facets[index] = id == &_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix
+            ? LibcxxNumPutFacet_nid_no_patch() : &unprovidedFacet;
     }
     return imp.release();
 }
