@@ -2,6 +2,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "ShaderDiskCache.hpp"
 #include "RuntimeAbi.hpp"
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdlib>
 #include <fstream>
@@ -17,6 +19,30 @@ struct Header {
     std::uint64_t source, device;
 };
 static_assert(sizeof(Header) == 32);
+constexpr std::streamoff MaxJournalBytes = 1024ll * 1024 * 1024;
+
+void StageJournal(std::istream& input, const Header& header, std::streamoff size, const std::filesystem::path& directory) {
+    const auto staging = directory / "pipelines.journal.tmp";
+    try {
+        std::ofstream output(staging, std::ios::binary);
+        if (!output.write(reinterpret_cast<const char*>(&header), sizeof(header))) throw std::runtime_error("could not write staged journal");
+        std::array<char, 64 * 1024> buffer;
+        for (auto remaining = size - static_cast<std::streamoff>(sizeof(header)); remaining > 0;) {
+            const auto count = std::min(remaining, static_cast<std::streamoff>(buffer.size()));
+            if (!input.read(buffer.data(), count)) throw std::runtime_error("journal size changed or read failed");
+            if (!output.write(buffer.data(), count)) throw std::runtime_error("could not write staged journal");
+            remaining -= count;
+        }
+        if (input.peek() != std::char_traits<char>::eof() || !input.eof() || input.bad()) throw std::runtime_error("journal size changed or read failed");
+        output.close();
+        if (!output) throw std::runtime_error("could not write staged journal");
+        std::filesystem::rename(staging, directory / "pipelines.journal");
+    } catch (...) {
+        std::error_code error;
+        std::filesystem::remove(staging, error);
+        throw;
+    }
+}
 
 unsigned Bound(const char* value) {
     unsigned result{};
@@ -61,7 +87,7 @@ std::string Ascii(const TChar* text) {
 template <typename TChar>
 int run(int argc, TChar** argv) {
     try {
-        if (argc != 6) throw std::runtime_error("usage: agc_pipeline_journal_replay JOURNAL NEW_CACHE_ROOT GRAPHICS COMPUTE THREADS");
+        if (argc != 6) throw std::runtime_error("usage: agc_pipeline_journal_replay JOURNAL NEW_CACHE_ROOT GRAPHICS COMPUTE THREADS\nChoose a cache root under a directory you control.");
         const auto graphicsText = Ascii(argv[3]);
         const auto computeText = Ascii(argv[4]);
         const auto threadsText = Ascii(argv[5]);
@@ -71,9 +97,14 @@ int run(int argc, TChar** argv) {
         if (threads == 0 || threads > 32) throw std::runtime_error("threads must be 1 to 32");
         const std::filesystem::path source(argv[1]), root(argv[2]);
         if (std::filesystem::exists(root)) throw std::runtime_error("private cache root already exists");
-        if (std::filesystem::file_size(source) > 1024ull * 1024ull * 1024ull) throw std::runtime_error("journal exceeds 1 GiB input limit");
+        if (!std::filesystem::is_regular_file(source)) throw std::runtime_error("journal must be a regular file");
+        std::ifstream input(source, std::ios::binary | std::ios::ate);
+        if (!input) throw std::runtime_error("could not open journal");
+        const std::streamoff size = input.tellg();
+        if (size > MaxJournalBytes) throw std::runtime_error("journal exceeds 1 GiB input limit");
         Header header{};
-        std::ifstream input(source, std::ios::binary);
+        if (size < static_cast<std::streamoff>(sizeof(header))) throw std::runtime_error("journal header/runtime ABI mismatch");
+        input.seekg(0);
         input.read(reinterpret_cast<char*>(&header), sizeof(header));
         if (!input || header.magic != 0x4c4a5041u || header.abi != ShaderRecompiler::RuntimeAbi::Version) throw std::runtime_error("journal header/runtime ABI mismatch");
         if (header.source != ShaderRecompiler::ShaderDiskCache::SourceVersion()) throw std::runtime_error("journal source version mismatch");
@@ -94,7 +125,7 @@ int run(int argc, TChar** argv) {
         const auto directory = ShaderRecompiler::ShaderDiskCache::EntryDirectory();
         if (directory.empty()) throw std::runtime_error("private cache disabled");
         std::filesystem::create_directories(directory);
-        std::filesystem::copy_file(source, directory / "pipelines.journal");
+        StageJournal(input, header, size, directory);
         {
             auto replay = AgcDriver::Graphics::StartPipelineJournalReplay(device->graphicsContext(), header.device,
                 {[&](const ShaderRecompiler::RecompileResult& shader, bool push) {
