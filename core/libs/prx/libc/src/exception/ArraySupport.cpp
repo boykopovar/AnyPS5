@@ -97,7 +97,7 @@ bool IsExecutableAddress(const void* address) {
         "__cxa_vec::IsExecutableAddress");
     return mapping && mapping->executable;
 #else
-    NotImplemented_nid_no_patch("__cxa_vec::IsExecutableAddress");
+    throw std::runtime_error("__cxa_vec::IsExecutableAddress: no checked executable probe is available on this host");
 #endif
 }
 
@@ -191,15 +191,19 @@ void* NewArray(std::size_t count, std::size_t size, std::size_t padding, void (A
     std::size_t total = ArraySize(count, size, padding);
     auto* storage = static_cast<unsigned char*>(allocate(total));
     if (!storage) return nullptr;
-    if (padding && !Writable(storage, padding)) {
-        deallocate(storage, total);
+    struct StorageGuard {
+        unsigned char* ptr;
+        std::size_t bytes;
+        TDeallocate& release;
+        bool active = true;
+        ~StorageGuard() { if (active) release(ptr, bytes); }
+    } guard{storage, total, deallocate};
+    if (padding && !Writable(storage, padding))
         throw std::invalid_argument("__cxa_vec_new: unwritable array cookie");
-    }
     auto* array = storage + padding;
-    if (padding && !CopyOut(array - sizeof(count), count)) {
-        deallocate(storage, total);
+    if (padding && !CopyOut(array - sizeof(count), count))
         throw std::invalid_argument("__cxa_vec_new: unwritable array cookie");
-    }
+    guard.active = false;
     try { __cxa_vec_ctor_nid_postfix(array, count, size, construct, destroy); }
     catch (...) { deallocate(storage, total); throw; }
     return array;
@@ -213,8 +217,8 @@ void DeleteArray(void* array, std::size_t size, std::size_t padding, void (APS5_
         if (arrayAddr < padding)
             throw std::invalid_argument("__cxa_vec_delete: invalid array cookie address");
         auto* storage = reinterpret_cast<unsigned char*>(arrayAddr - padding);
-        if (!Writable(storage, padding))
-            throw std::invalid_argument("__cxa_vec_delete: unwritable array cookie");
+        if (!CheckReadable(storage, padding))
+            throw std::invalid_argument("__cxa_vec_delete: unreadable array cookie");
         std::size_t count = 0;
         if (!CopyIn(reinterpret_cast<const void*>(arrayAddr - sizeof(count)), count))
             throw std::invalid_argument("__cxa_vec_delete: unreadable array cookie");
