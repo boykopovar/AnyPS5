@@ -81,7 +81,7 @@ std::array<std::uint32_t, 5> Driver::readDispatchArguments(std::uint32_t queue, 
     return Pm4::ReadDispatchArguments(arguments, initiator);
 }
 
-void Driver::dispatchIndirect(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission) {
+Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission) {
     const auto arguments = Pm4::DispatchArgumentAddress(packet, queue);
     const auto initiator = packet.back();
     const int path = indirectArgumentsPath(packet, arguments);
@@ -112,18 +112,14 @@ void Driver::dispatchIndirect(QueueState& queue, std::span<const std::uint32_t> 
                 if (resolved.empty()) gateOpened() = true;
             }
         }
-        if (empty) {
-            if ((initiator & 0x2u) != 0) {
-                Pm4::PartialGroupThreads({direct[1], direct[2], direct[3]}, {readRegister(queue.shader, 0x207), readRegister(queue.shader, 0x208), readRegister(queue.shader, 0x209)});
-            }
-            return;
-        }
+        if (empty) return IndirectDispatchResult::SkippedEmpty;
         dispatch(queue, direct, submission);
-        return;
+        return IndirectDispatchResult::DispatchPath;
     }
 
     const std::array<std::uint32_t, 5> unresolved{0xc0031500u, 0, 0, 0, initiator};
     dispatch(queue, unresolved, submission, arguments);
+    return IndirectDispatchResult::DispatchPath;
 }
 
 }

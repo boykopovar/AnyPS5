@@ -281,9 +281,14 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
             }
             currentPacketOffset() = cursor;
             try {
+                bool skippedEmpty = false;
                 if (opcode == 0x15) dispatch(scratch, packet, submission);
-                else dispatchIndirect(scratch, packet, submission);
+                else skippedEmpty = dispatchIndirect(scratch, packet, submission) == IndirectDispatchResult::SkippedEmpty;
                 Pm4::NoteDispatchRegisters(packet, scratch);
+                if (skippedEmpty) {
+                    cursor = next;
+                    continue;
+                }
             } catch (const std::exception&) {
                 ++stats.failures;
                 break;
