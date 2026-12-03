@@ -41,6 +41,18 @@ constinit const StreambufVtable BaseVtable{
 
 }
 
+extern "C" void APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEEC2Ev_nid_postfix(LibcxxStreambuf* self) {
+    if (self == nullptr) APS5_INVALID_ARG_EX;
+    self->vtable = &BaseVtable.methods;
+    _ZNSt3__16localeC1Ev_nid_postfix(&self->locale);
+    self->getStart = nullptr;
+    self->getCurrent = nullptr;
+    self->getEnd = nullptr;
+    self->putStart = nullptr;
+    self->putCurrent = nullptr;
+    self->putEnd = nullptr;
+}
+
 extern "C" void APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix(LibcxxStreambuf* self) {
     if (self == nullptr) APS5_INVALID_ARG_EX;
     self->vtable = &BaseVtable.methods;

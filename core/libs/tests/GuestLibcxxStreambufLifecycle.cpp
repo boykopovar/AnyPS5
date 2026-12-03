@@ -76,9 +76,39 @@ const LibcxxStreambufVtable* TestDestruction(void (APS5_VABI* destroy)(LibcxxStr
     return stream.vtable;
 }
 
+void TestConstruction() {
+    Fixture fixture;
+    auto& stream = fixture.stream;
+    const LibcxxStreambufVtable originalVtable{};
+    stream.vtable = &originalVtable;
+    char sentinel = 'x';
+    stream.getStart = stream.getCurrent = stream.getEnd = &sentinel;
+    stream.putStart = stream.putCurrent = stream.putEnd = &sentinel;
+
+    _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEEC2Ev_nid_postfix(&stream);
+
+    Require(stream.vtable && stream.vtable != &originalVtable);
+    Require(stream.getStart == nullptr && stream.getCurrent == nullptr && stream.getEnd == nullptr);
+    Require(stream.putStart == nullptr && stream.putCurrent == nullptr && stream.putEnd == nullptr);
+    const auto* classic = _ZNSt3__16locale7classicEv_nid_postfix();
+    Require(stream.locale.imp != nullptr && stream.locale.imp == classic->imp);
+    Require(_ZNSt3__16localeeqERKS0__nid_postfix(&stream.locale, classic));
+    Require(stream.vtable->sync(&stream) == 0 && stream.vtable->showmanyc(&stream) == 0);
+    Require(stream.vtable->uflow(&stream) == -1);
+    Require(stream.vtable->xsgetn(&stream, &sentinel, 1) == 0);
+    Require(stream.vtable->xsputn(&stream, &sentinel, 1) == 0);
+    Require(sentinel == 'x');
+
+    const auto* methods = stream.vtable;
+    methods->destroy(&stream);
+    Require(stream.vtable == methods);
+    Require(fixture.before == 0x0123456789abcdef && fixture.after == 0xfedcba9876543210);
+}
+
 }
 
 int main() {
     const auto* methods = TestDestruction(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix);
     TestDestruction(methods->destroy);
+    TestConstruction();
 }
