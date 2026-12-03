@@ -285,7 +285,7 @@ static void TestUpdateFromDelegate() {
     Require(oldBody->refCount == 1 && newBody->refCount == 1);
 
     const auto& headers = *reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields);
-    Require(headers.common.size == 1);
+    Require(headers.common.size == 1 && headers.common.capacity == headers.common.size);
     Require(headers.common.buffer[0].key == NKWebKit::HttpAbi::HTTPHeaderName::UserAgent);
     Require(headers.common.buffer[0].value.impl == &newHeaderText);
     Require(headers.uncommon.size == 0);
@@ -401,6 +401,37 @@ static void TestUpdateFromDelegateFailure() {
     Require(oldURLText.refCount == 2 && oldInitiatorText.refCount == 4);
 }
 
+static void TestUpdateFromDelegateReservedCapacity() {
+    ResourceRequestBase request{};
+    request.resourceRequestUpdated = true;
+    request.resourceRequestBodyUpdated = true;
+
+    ResourceRequestBase delegate{};
+    delegate.resourceRequestUpdated = true;
+    delegate.resourceRequestBodyUpdated = true;
+    auto& delegateHeaders = *reinterpret_cast<NKWebKit::HttpAbi::HTTPHeaderMap*>(&delegate.httpHeaderFields);
+    delegateHeaders.common.buffer = static_cast<NKWebKit::HttpAbi::CommonHeader*>(
+        _ZN3WTF10fastMallocEm(3 * sizeof(NKWebKit::HttpAbi::CommonHeader)));
+    delegateHeaders.common.capacity = 3;
+    delegateHeaders.uncommon.buffer = static_cast<NKWebKit::HttpAbi::UncommonHeader*>(
+        _ZN3WTF10fastMallocEm(2 * sizeof(NKWebKit::HttpAbi::UncommonHeader)));
+    delegateHeaders.uncommon.capacity = 2;
+    delegate.responseContentDispositionEncodingFallbackArray = {
+        _ZN3WTF10fastMallocEm(4 * sizeof(NKWebKit::WtfAbi::String)), 4, 0};
+
+    _ZN7WebCore15ResourceRequest41updateFromDelegatePreservingOldPropertiesERKS0_(&request, &delegate);
+
+    const auto& headers = *reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields);
+    Require(headers.common.buffer == nullptr && headers.common.capacity == 0 && headers.common.size == 0);
+    Require(headers.uncommon.buffer == nullptr && headers.uncommon.capacity == 0 && headers.uncommon.size == 0);
+    const auto& fallback = request.responseContentDispositionEncodingFallbackArray;
+    Require(fallback.buffer == nullptr && fallback.capacity == 0 && fallback.size == 0);
+
+    _ZN3WTF8fastFreeEPv(delegateHeaders.common.buffer);
+    _ZN3WTF8fastFreeEPv(delegateHeaders.uncommon.buffer);
+    _ZN3WTF8fastFreeEPv(delegate.responseContentDispositionEncodingFallbackArray.buffer);
+}
+
 static void TestUpdateFromDelegateInvalidDestination() {
     ResourceRequestBase request{};
     request.resourceRequestUpdated = true;
@@ -445,6 +476,7 @@ int main() {
     TestUpdateFromDelegate();
     TestUpdateFromDelegateInspectorFallback();
     TestUpdateFromDelegateFailure();
+    TestUpdateFromDelegateReservedCapacity();
     TestUpdateFromDelegateInvalidDestination();
     TestDefaultTimeout();
     return 0;

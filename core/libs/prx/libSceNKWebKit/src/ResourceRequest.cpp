@@ -838,14 +838,14 @@ void ValidateCopySource(const TVector& source) {
 }
 
 template<class TEntry, class TVector>
-void CopyVector(TVector& target, const TVector& source) {
+void CopyVector(TVector& target, const TVector& source, unsigned capacity) {
     target = {};
-    if (!source.capacity) return;
-    auto* buffer = static_cast<TEntry*>(_ZN3WTF10fastMallocEm(std::size_t{source.capacity} * sizeof(TEntry)));
+    if (!capacity) return;
+    auto* buffer = static_cast<TEntry*>(_ZN3WTF10fastMallocEm(std::size_t{capacity} * sizeof(TEntry)));
     const auto* entries = static_cast<const TEntry*>(source.buffer);
     for (unsigned index = 0; index < source.size; ++index) new (&buffer[index]) TEntry(entries[index]);
     target.buffer = buffer;
-    target.capacity = source.capacity;
+    target.capacity = capacity;
     target.size = source.size;
 }
 
@@ -890,9 +890,11 @@ void AssignRequest(ResourceRequestBase& target, const ResourceRequestBase& sourc
     copy.timeoutInterval = source.timeoutInterval;
     Assign(copy.httpMethod, source.httpMethod);
     auto& copyHeaders = HeaderFields(copy);
-    CopyVector<NKWebKit::HttpAbi::CommonHeader>(copyHeaders.common, sourceHeaders.common);
-    CopyVector<NKWebKit::HttpAbi::UncommonHeader>(copyHeaders.uncommon, sourceHeaders.uncommon);
-    CopyVector<String>(copy.responseContentDispositionEncodingFallbackArray, source.responseContentDispositionEncodingFallbackArray);
+    // Assignment copies live entries; reserved vector capacity belongs to the source request.
+    CopyVector<NKWebKit::HttpAbi::CommonHeader>(copyHeaders.common, sourceHeaders.common, sourceHeaders.common.size);
+    CopyVector<NKWebKit::HttpAbi::UncommonHeader>(copyHeaders.uncommon, sourceHeaders.uncommon, sourceHeaders.uncommon.size);
+    CopyVector<String>(copy.responseContentDispositionEncodingFallbackArray, source.responseContentDispositionEncodingFallbackArray,
+                       source.responseContentDispositionEncodingFallbackArray.size);
     copy.cachePolicy = source.cachePolicy;
     copy.sameSiteDisposition = source.sameSiteDisposition;
     copy.priority = source.priority;
@@ -928,9 +930,10 @@ LegacyResourceRequestBase CopyRequest(const LegacyResourceRequestBase& source) {
     copy.initiatorIdentifier = source.initiatorIdentifier;
     copy.cachePartition = source.cachePartition;
     auto& headers = HeaderFields(copy);
-    CopyVector<NKWebKit::HttpAbi::CommonHeader>(headers.common, sourceHeaders.common);
-    CopyVector<NKWebKit::HttpAbi::UncommonHeader>(headers.uncommon, sourceHeaders.uncommon);
-    CopyVector<String>(copy.responseContentDispositionEncodingFallbackArray, source.responseContentDispositionEncodingFallbackArray);
+    CopyVector<NKWebKit::HttpAbi::CommonHeader>(headers.common, sourceHeaders.common, sourceHeaders.common.capacity);
+    CopyVector<NKWebKit::HttpAbi::UncommonHeader>(headers.uncommon, sourceHeaders.uncommon, sourceHeaders.uncommon.capacity);
+    CopyVector<String>(copy.responseContentDispositionEncodingFallbackArray, source.responseContentDispositionEncodingFallbackArray,
+                       source.responseContentDispositionEncodingFallbackArray.capacity);
     copy.httpBody = source.httpBody;
     if (copy.httpBody) static_cast<NKWebKit::WebCoreAbi::FormData*>(copy.httpBody)->ref();
     copy.cachePolicy = source.cachePolicy;
