@@ -35,6 +35,10 @@ void RequireChecks(int handle, bool open) {
 
 int main() {
     VideoOutTestEnvironment environment;
+    for (const int unknown : {-1, 0, 0x7fffffff}) {
+        Require(sceVideoOutGetFlipStatusNative(unknown, nullptr) == InvalidAddress, "GetFlipStatusNative did not refuse a null status before opening any port");
+        Require(sceVideoOutGetOutputStatusEx(unknown, nullptr) == InvalidAddress, "GetOutputStatusEx did not refuse a null status before opening any port");
+    }
 
     int handle = 0;
     try {
