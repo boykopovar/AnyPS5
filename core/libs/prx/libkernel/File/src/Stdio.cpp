@@ -1647,20 +1647,21 @@ int APS5_VABI _open_nid_no_patch(const char* path, int flags, std::uint64_t v0, 
     return open_nid_postfix(path, flags, mode);
 }
 int APS5_VABI _open_nid_postfix(const char* path, int flags, ...) {
+    std::uint64_t v0 = 0;
+    if (flags & SCE_KERNEL_O_CREAT) {
 #ifdef _WIN32
-    __builtin_sysv_va_list arguments;
-    __builtin_sysv_va_start(arguments, flags);
-    const std::uint64_t v0 = __builtin_va_arg(arguments, std::uint64_t);
-    const std::uint64_t v1 = __builtin_va_arg(arguments, std::uint64_t);
-    __builtin_sysv_va_end(arguments);
+        __builtin_sysv_va_list arguments;
+        __builtin_sysv_va_start(arguments, flags);
+        v0 = __builtin_va_arg(arguments, std::uint64_t);
+        __builtin_sysv_va_end(arguments);
 #else
-    std::va_list arguments;
-    va_start(arguments, flags);
-    const std::uint64_t v0 = va_arg(arguments, std::uint64_t);
-    const std::uint64_t v1 = va_arg(arguments, std::uint64_t);
-    va_end(arguments);
+        std::va_list arguments;
+        va_start(arguments, flags);
+        v0 = va_arg(arguments, std::uint64_t);
+        va_end(arguments);
 #endif
-    return _open_nid_no_patch(path, flags, v0, v1);
+    }
+    return _open_nid_no_patch(path, flags, v0, 0);
 }
 
 
@@ -1753,7 +1754,6 @@ std::int64_t APS5_VABI _write_nid_postfix(int descriptor, const void* buffer, st
 const bool g_libcWriteHookRegistered = (LibcSetGuestWriteHook_nid_no_patch(&_write_nid_postfix), true);
 
 int APS5_VABI stat_nid_no_patch(const char* path, FileStat* sb) {
-    if (sb == nullptr) return PosixFailure(GUEST_EFAULT);
     std::string copy;
     if (const int error = PathError(path, copy)) return PosixFailure(error);
     path = copy.c_str();
@@ -1764,7 +1764,6 @@ int APS5_VABI stat_nid_postfix(const char* path, FileStat* sb) {
 }
 
 int APS5_VABI lstat_nid_no_patch(const char* path, FileStat* sb) {
-    if (sb == nullptr) return PosixFailure(GUEST_EFAULT);
     std::string copy;
     if (const int error = PathError(path, copy)) return PosixFailure(error);
     path = copy.c_str();
