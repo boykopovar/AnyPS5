@@ -6011,8 +6011,9 @@ std::uint64_t ShaderResources::guestBufferBytes(std::span<const std::uint32_t> w
     const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
     const auto address = descriptor.Base48();
     auto byteSize = descriptor.GetSize();
+    std::uint64_t runEnd = 0;
     if (ShaderRecompiler::GcnGuestShaders() && byteSize >= context.limits.maxStorageBufferRange) {
-        const auto runEnd = RegisteredReadableRunEnd(address);
+        runEnd = RegisteredReadableRunEnd(address);
         byteSize = runEnd <= address ? 0 : std::min({byteSize, runEnd - address, static_cast<std::uint64_t>(context.limits.maxStorageBufferRange)});
     } else if (byteSize > context.limits.maxStorageBufferRange) {
         const auto mappedEnd = RegisteredReadableEnd(address);
@@ -6025,7 +6026,7 @@ std::uint64_t ShaderResources::guestBufferBytes(std::span<const std::uint32_t> w
         const auto end = address + byteSize;
         const auto overhang = end % GuestPageBytes;
         if (overhang != 0 && overhang < stride) {
-            const auto allocationEnd = RegisteredReadableEnd(address);
+            const auto allocationEnd = runEnd != 0 ? runEnd : RegisteredReadableEnd(address);
             if (allocationEnd > address && allocationEnd < end && end - allocationEnd < stride) byteSize = allocationEnd - address;
         }
     }

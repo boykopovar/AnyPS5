@@ -7495,7 +7495,7 @@ void limitDescriptorRunTests() {
     }
     const auto* base = second + secondBytes - runTailBytes;
     const auto color = AgcDriver::Graphics::DecodeState(makeState()).color;
-    const auto bound = [&](bool ps4, const std::byte* at, std::uint32_t bytes) {
+    const auto bound = [&](bool ps4, const std::byte* at, std::uint32_t bytes, std::uint32_t stride = 0) {
         ShaderRecompiler::SetGcnGuestShaders(ps4);
         struct Restore {
             ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
@@ -7504,7 +7504,9 @@ void limitDescriptorRunTests() {
         ShaderRecompiler::RecompileResult fragment;
         mock = MockVulkan{};
         const auto context = mockContext();
-        vertex.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, vsharp(at, bytes)));
+        auto words = vsharp(at, bytes);
+        words[1] |= stride << 16u;
+        vertex.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, words));
         VkDeviceSize range = 0;
         bool same = false;
         {
@@ -7522,6 +7524,9 @@ void limitDescriptorRunTests() {
     Require(ps4.first == runTailBytes && ps4.second, "a PS4 title's V# of the range limit was not bound up to the end of the registered run holding its base");
     const auto longRun = bound(true, block, 0xffffffffu);
     Require(longRun.first == limit && longRun.second, "a PS4 title's V# past the range limit at the start of a longer registered run was not bound by the limit");
+    constexpr std::uint32_t stride = 0x200;
+    const auto strided = bound(true, block + firstBytes + 0x100 - limit, limit / stride, stride);
+    Require(strided.first == limit && strided.second, "a PS4 title's strided V# of the range limit that ends in the second allocation of its run was cut at the end of the first");
     const auto ps5 = bound(false, base, limit);
     Require(ps5.first == limit, "a PS5 title's V# of exactly the range limit was not bound by the limit as before");
     {
