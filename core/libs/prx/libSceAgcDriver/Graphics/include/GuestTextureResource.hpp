@@ -169,6 +169,7 @@ bool FirstLayerDescriptor(std::span<const std::uint32_t> words, std::array<std::
 void FlattenLargeOneDimensionalArray(GuestTextureResource& resource);
 bool MatchesGuestDimension(ShaderRecompiler::DescriptorImageShape shape, TextureDimension dimension);
 bool ArrayLayersServeView(const GuestTextureResource& surface, const GuestTextureResource& view);
+TextureDimension StorageDimension(const GuestTextureResource& resource);
 
 }
 

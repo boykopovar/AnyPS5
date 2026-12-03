@@ -35,6 +35,36 @@ struct Facet {
     std::uint32_t reserved;
 };
 
+struct LibcxxFacet;
+
+struct LibcxxFacetVtable {
+    void (APS5_VABI *destroy)(LibcxxFacet* self);
+    void (APS5_VABI *deleteObject)(LibcxxFacet* self);
+    void (APS5_VABI *onZeroShared)(LibcxxFacet* self);
+};
+
+struct LibcxxFacet {
+    const LibcxxFacetVtable* vtable;
+    std::int64_t sharedOwners;
+};
+
+struct LibcxxLocaleId {
+    std::uint64_t flag;
+    std::int32_t id;
+};
+
+static_assert(sizeof(LibcxxFacet) == 0x10);
+static_assert(offsetof(LibcxxLocaleId, id) == 0x8);
+static_assert(sizeof(LibcxxLocaleId) == 0x10);
+
+struct LibcxxLocaleImp;
+
+struct LibcxxLocale {
+    LibcxxLocaleImp* imp;
+};
+
+static_assert(sizeof(LibcxxLocale) == 0x8);
+
 struct CtypeFacet {
     Facet base;
     const std::int16_t* classification;
@@ -412,6 +442,7 @@ extern "C" GuestLocale::OutputIterator LibcNumPutInteger_nid_no_patch(GuestLocal
 extern "C" GuestLocale::OutputIterator LibcTimePutDoPut_nid_no_patch(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const GuestTm* time, char format, char modifier);
 extern "C" GuestLocale::String* LibcAssignCString_nid_no_patch(GuestLocale::String* result, const char* source);
 extern "C" GuestLocale::String* LibcAssignWideCString_nid_no_patch(GuestLocale::String* result, const std::uint16_t* source);
+extern "C" void LibcReleaseStringStorage_nid_no_patch(GuestLocale::String* value);
 
 inline constexpr std::size_t kNumPutCharVtableSlots = 14;
 static_assert(kNumPutCharVtableSlots * sizeof(std::uintptr_t) == 112);
