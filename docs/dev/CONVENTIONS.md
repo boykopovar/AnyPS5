@@ -24,6 +24,7 @@ The write watch can leave guest pages read-only between collections: every watch
 
 - A write that completes later on another thread (overlapped I/O, completion ports, asynchronous reads) is bracketed where the bytes land, not where the request was issued.
 - Ordinary CPU stores from host C++ code need no bracket: the write watch records them (through a fault where the page is protected).
+- `GuestWritable_nid_no_patch` answers with the guest's protection, so it accepts a page that only the write watch or a read trap keeps from being written. It opens no bracket: a kernel or library write that follows it still needs one.
 - A GPU import of guest memory uses `HostImportAccess`, not `HostWrite`.
 - Third-party code that writes guest memory on its own (driver threads, library worker threads) can't be bracketed. List it in that library's debt file.
 
