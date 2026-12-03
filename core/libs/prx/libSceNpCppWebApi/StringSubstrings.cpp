@@ -130,26 +130,26 @@ int APS5_VABI _ZN3sce2Np9CppWebApi6Common6String7replaceEmmRS3_(CommonString* se
     if (!self || !CopyIn(self, selfState) || !Writable(self, sizeof(*self)) ||
         !replacement || !CopyIn(replacement, replacementState))
         throw std::invalid_argument("Common::String::replace requires valid string objects");
-    std::string source;
-    if (!CopyInCString(selfState.buffer, source))
-        throw std::invalid_argument("Common::String::replace requires a readable source buffer");
-    if (position > source.size()) return StringPositionError;
-    if (!selfState.buffer && !replacementState.buffer) return 0;
-    if (!selfState.libContext) return StringOutOfMemory;
-    std::uint64_t contextValue = 0;
-    if (!CopyIn(selfState.libContext, contextValue))
-        throw std::invalid_argument("Common::String::replace requires a readable library context");
-    if (!contextValue) return StringOutOfMemory;
-    std::string inserted;
-    if (!CopyInCString(replacementState.buffer, inserted))
-        throw std::invalid_argument("Common::String::replace requires a readable replacement buffer");
-    if (selfState.buffer && !Writable(selfState.buffer, source.size() + 1))
-        throw std::invalid_argument("Common::String::replace requires a writable source buffer");
-    const auto removed = std::min(count, source.size() - position);
-    const auto retained = source.size() - removed;
-    if (retained == 0) return _ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(self, inserted.c_str());
-    if (inserted.size() >= std::numeric_limits<std::size_t>::max() - retained) return StringLengthError;
     try {
+        std::string source;
+        if (!CopyInCString(selfState.buffer, source))
+            throw std::invalid_argument("Common::String::replace requires a readable source buffer");
+        if (position > source.size()) return StringPositionError;
+        if (!selfState.buffer && !replacementState.buffer) return 0;
+        if (!selfState.libContext) return StringOutOfMemory;
+        std::uint64_t contextValue = 0;
+        if (!CopyIn(selfState.libContext, contextValue))
+            throw std::invalid_argument("Common::String::replace requires a readable library context");
+        if (!contextValue) return StringOutOfMemory;
+        std::string inserted;
+        if (!CopyInCString(replacementState.buffer, inserted))
+            throw std::invalid_argument("Common::String::replace requires a readable replacement buffer");
+        if (selfState.buffer && !Writable(selfState.buffer, source.size() + 1))
+            throw std::invalid_argument("Common::String::replace requires a writable source buffer");
+        const auto removed = std::min(count, source.size() - position);
+        const auto retained = source.size() - removed;
+        if (retained == 0) return _ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(self, inserted.c_str());
+        if (inserted.size() >= std::numeric_limits<std::size_t>::max() - retained) return StringLengthError;
         std::string result;
         result.reserve(retained + inserted.size());
         result.append(source, 0, position);
