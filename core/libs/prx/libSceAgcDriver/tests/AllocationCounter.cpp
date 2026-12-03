@@ -1,4 +1,5 @@
 #include "AllocationCounter.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include <atomic>
 #include <cstdint>
 #include <new>
@@ -21,20 +22,16 @@ struct AllocationHooks {
     std::size_t counted = 0;
     std::size_t beforeFailure = SIZE_MAX;
 
-    AllocationHooks() = default;
-    AllocationHooks(const AllocationHooks&) = delete;
-    AllocationHooks& operator=(const AllocationHooks&) = delete;
-
     ~AllocationHooks() {
-        counting = false;
-        beforeFailure = SIZE_MAX;
-        if (!armed) return;
-        armed = false;
-        armedThreads.fetch_sub(1, std::memory_order_relaxed);
+        if (armed) armedThreads.fetch_sub(1, std::memory_order_relaxed);
     }
 };
 
-thread_local AllocationHooks hooks;
+struct HooksStorage;
+
+AllocationHooks& threadHooks() {
+    return HostThreadLocal<AllocationHooks, HooksStorage>();
+}
 
 void rearm(AllocationHooks& state) noexcept {
     const bool armed = state.counting || state.beforeFailure != SIZE_MAX;
@@ -61,15 +58,15 @@ void rearm(AllocationHooks& state) noexcept {
 }
 
 extern "C" void BeginAllocationCount_nid_no_patch() noexcept {
-    hooks.counted = 0;
-    hooks.counting = true;
-    rearm(hooks);
+    threadHooks().counted = 0;
+    threadHooks().counting = true;
+    rearm(threadHooks());
 }
 
 extern "C" std::size_t EndAllocationCount_nid_no_patch() noexcept {
-    hooks.counting = false;
-    rearm(hooks);
-    return hooks.counted;
+    threadHooks().counting = false;
+    rearm(threadHooks());
+    return threadHooks().counted;
 }
 
 extern "C" void AllocateForCount_nid_no_patch(std::size_t bytes) {
@@ -79,17 +76,17 @@ extern "C" void AllocateForCount_nid_no_patch(std::size_t bytes) {
 }
 
 extern "C" void FailAllocationsAfter_nid_no_patch(std::size_t allocations) noexcept {
-    hooks.beforeFailure = allocations;
-    rearm(hooks);
+    threadHooks().beforeFailure = allocations;
+    rearm(threadHooks());
 }
 
 extern "C" void StopAllocationFailures_nid_no_patch() noexcept {
-    hooks.beforeFailure = SIZE_MAX;
-    rearm(hooks);
+    threadHooks().beforeFailure = SIZE_MAX;
+    rearm(threadHooks());
 }
 
 extern "C" bool AllocationFailurePending_nid_no_patch() noexcept {
-    return hooks.beforeFailure != SIZE_MAX;
+    return threadHooks().beforeFailure != SIZE_MAX;
 }
 
 extern "C" int ArmedAllocationThreads_nid_no_patch() noexcept {
@@ -98,7 +95,7 @@ extern "C" int ArmedAllocationThreads_nid_no_patch() noexcept {
 
 extern "C" void* APS5_WRAPPED_NEW(__wrap_)(std::size_t bytes) {
     if (armedThreads.load(std::memory_order_relaxed) == 0) [[likely]] return APS5_WRAPPED_NEW(__real_)(bytes);
-    auto& state = hooks;
-    if (state.armed) [[unlikely]] observe(state);
+    auto* state = HostThreadLocalIfPresent<AllocationHooks, HooksStorage>();
+    if (state != nullptr && state->armed) [[unlikely]] observe(*state);
     return APS5_WRAPPED_NEW(__real_)(bytes);
 }
