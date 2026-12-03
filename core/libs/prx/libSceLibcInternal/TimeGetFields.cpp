@@ -105,22 +105,14 @@ TSlot LoadTimeGetSlot(const GuestLocale::TimeGetVtable* vtable, TSlot GuestLocal
 }
 
 template<typename TChar>
-std::vector<TChar> CopyGuestTable(const TChar* table, std::size_t nulMarkedFields, const char* caller) {
-    GuestFormat<TChar> source(table, SIZE_MAX, caller, "facet table");
-    std::vector<TChar> copy;
-    const bool nulMarked = source[0] == TChar{};
-    std::size_t terminators = 0;
-    for (std::size_t index = 0;; ++index) {
-        const TChar character = source[index];
-        copy.push_back(character);
-        if (character == TChar{} && (!nulMarked || terminators++ == nulMarkedFields)) return copy;
-    }
-}
-
-template<typename TChar>
 std::vector<TChar> CopyFacetTable(const TChar* table, const char* caller) {
     RequireArgument(table != nullptr, caller);
-    return CopyGuestTable(table, 0, caller);
+    GuestFormat<TChar> source(table, SIZE_MAX, caller, "facet table");
+    std::vector<TChar> copy;
+    for (std::size_t index = 0;; ++index) {
+        copy.push_back(source[index]);
+        if (copy.back() == TChar{}) return copy;
+    }
 }
 
 static_assert(sizeof(char16_t) == sizeof(std::uint16_t));
@@ -450,9 +442,9 @@ int GuestCharValue(TChar ch) {
     }
 }
 
-template<typename TTable, typename TInput = TTable>
-int GetLocaleText(GuestLocale::InputIterator& first, const GuestLocale::InputIterator* last, std::size_t numFields, const TTable* ptr) {
-    if (IteratorBuffer(first) == nullptr || ptr == nullptr) {
+template<typename TTable, typename TInput, typename TSource>
+int GetLocaleTextFrom(GuestLocale::InputIterator& first, const GuestLocale::InputIterator* last, std::size_t numFields, TSource& ptr) {
+    if (IteratorBuffer(first) == nullptr) {
         return -2;
     }
     const TTable sep = ptr[0];
@@ -515,7 +507,21 @@ int GetLocaleText(GuestLocale::InputIterator& first, const GuestLocale::InputIte
 
 template<typename TChar>
 int GetLocaleText(GuestLocale::InputIterator& first, GuestLocale::InputIterator& last, std::size_t numFields, const TChar* ptr) {
-    return GetLocaleText<TChar>(first, &last, numFields, ptr);
+    return GetLocaleTextFrom<TChar, TChar>(first, &last, numFields, ptr);
+}
+
+template<typename TTable, typename TInput>
+int GetGuestLocaleText(GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, std::size_t numFields, const TTable* ptr, const char* caller) {
+    if (first == nullptr || last == nullptr || ptr == nullptr) {
+        return -2;
+    }
+    GuestLocale::InputIterator current = Load<GuestLocale::InputIterator>(first, caller, "iterator");
+    GuestLocale::InputIterator end = Load<GuestLocale::InputIterator>(last, caller, "iterator");
+    GuestFormat<TTable> table(ptr, SIZE_MAX, caller, "facet table");
+    const int result = GetLocaleTextFrom<TTable, TInput>(current, &end, numFields, table);
+    Store(first, current, caller, "iterator");
+    Store(last, end, caller, "iterator");
+    return result;
 }
 
 template<typename TChar>
@@ -1181,30 +1187,15 @@ GuestLocale::InputIterator APS5_VABI _ZNKSt8time_getIwSt19istreambuf_iteratorIwS
 }
 
 int APS5_VABI _ZSt10_GetloctxtIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEiRT0_S5_mPKT__nid_postfix(GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, std::size_t numFields, const char* ptr) {
-    if (first == nullptr || last == nullptr || ptr == nullptr) {
-        return -2;
-    }
-    const std::vector<char> table = CopyGuestTable(ptr, numFields, __func__);
-    GuestLocale::InputIterator current = Load<GuestLocale::InputIterator>(first, __func__, "iterator");
-    GuestLocale::InputIterator end = Load<GuestLocale::InputIterator>(last, __func__, "iterator");
-    const int result = GetLocaleText<char>(current, &end, numFields, table.data());
-    Store(first, current, __func__, "iterator");
-    Store(last, end, __func__, "iterator");
-    return result;
+    return GetGuestLocaleText<char, char>(first, last, numFields, ptr, __func__);
 }
 
 int APS5_VABI _ZSt10_GetloctxtIcSt19istreambuf_iteratorIwSt11char_traitsIwEEEiRT0_S5_mPKT__nid_postfix(GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, std::size_t numFields, const char* ptr) {
-    if (first == nullptr || last == nullptr || ptr == nullptr) {
-        return -2;
-    }
-    return GetLocaleText<char, std::uint16_t>(*first, last, numFields, ptr);
+    return GetGuestLocaleText<char, std::uint16_t>(first, last, numFields, ptr, __func__);
 }
 
 int APS5_VABI _ZSt10_GetloctxtIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEiRT0_S5_mPKT__nid_postfix(GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, std::size_t numFields, const std::uint16_t* ptr) {
-    if (first == nullptr || last == nullptr || ptr == nullptr) {
-        return -2;
-    }
-    return GetLocaleText<std::uint16_t>(*first, last, numFields, ptr);
+    return GetGuestLocaleText<std::uint16_t, std::uint16_t>(first, last, numFields, ptr, __func__);
 }
 
 }

@@ -1818,6 +1818,13 @@ void CheckGroup7Getloctxt(bool hasLibrary) {
         sb.Setup("true", true);
         first = sb.Begin();
         RequireInvalid([&] { fn(&first, &endIter, 2, unterminatedMarked); }, "unreadable facet table");
+        GuestLocale::InputIterator nullIter{{0, 0}};
+        Require(fn(&nullIter, &endIter, 0, Inaccessible<const char*>()) == -2, "_Getloctxt null buffer does not read the table");
+        Require(fn(&nullIter, &endIter, 0, unterminatedTable) == -2, "_Getloctxt null buffer does not read past the table");
+        sb.Setup("Jan", true);
+        first = sb.Begin();
+        RequireInvalid([&] { fn(&first, &endIter, 0, Inaccessible<const char*>()); }, "unreadable facet table");
+        Require(sb.RemainingFirst() == 'J', "_Getloctxt unreadable table consumes nothing");
     }
 }
 
@@ -1898,6 +1905,45 @@ void CheckGroup6WideGetloctxt(bool hasLibrary) {
         Require(sb.RemainingFirst() == u'J', "null arguments consume nothing");
         Require(Throws([&] { wide(&first, &endIter, SIZE_MAX, units(u":Jan")); }), "wide SIZE_MAX throws length_error");
         Require(Throws([&] { mixed(&first, &endIter, SIZE_MAX, ":Jan"); }), "mixed SIZE_MAX throws length_error");
+    }
+
+    {
+        GuestLocale::InputIterator nullIter{{0, 0}};
+        Require(wide(&nullIter, &endIter, 0, Inaccessible<const std::uint16_t*>()) == -2, "wide null buffer does not read the table");
+        Require(mixed(&nullIter, &endIter, 0, Inaccessible<const char*>()) == -2, "mixed null buffer does not read the table");
+        InputStreambuf<char16_t> sb{};
+        sb.Setup(u"Jan", true);
+        GuestLocale::InputIterator first = sb.Begin();
+        RequireInvalid([&] { wide(&first, &endIter, 0, Inaccessible<const std::uint16_t*>()); }, "unreadable facet table");
+        RequireInvalid([&] { mixed(&first, &endIter, 0, Inaccessible<const char*>()); }, "unreadable facet table");
+        RequireInvalid([&] { wide(Inaccessible<GuestLocale::InputIterator*>(), &endIter, 0, units(u":Jan")); }, "unreadable iterator");
+        RequireInvalid([&] { mixed(&first, Inaccessible<GuestLocale::InputIterator*>(), 0, ":Jan"); }, "unreadable iterator");
+        Require(sb.RemainingFirst() == u'J', "unreadable wide and mixed arguments consume nothing");
+
+        GuardedPages tablePages;
+        constexpr std::u16string_view wideTable{u":Jan:Feb", 9};
+        auto* wideAtGuard = tablePages.Last<std::uint16_t>(wideTable.size());
+        std::memcpy(wideAtGuard, wideTable.data(), wideTable.size() * sizeof(char16_t));
+        sb.Setup(u"Feb", true);
+        first = sb.Begin();
+        Require(wide(&first, &endIter, 0, wideAtGuard) == 1, "wide _Getloctxt reads a table that ends at a guard page");
+        auto* wideUnterminated = tablePages.Last<std::uint16_t>(4);
+        std::memcpy(wideUnterminated, u":Jan", 4 * sizeof(char16_t));
+        sb.Setup(u"Jan", true);
+        first = sb.Begin();
+        RequireInvalid([&] { wide(&first, &endIter, 0, wideUnterminated); }, "unreadable facet table");
+
+        constexpr std::string_view mixedTable{":Jan:Feb", 9};
+        char* mixedAtGuard = tablePages.Last<char>(mixedTable.size());
+        std::memcpy(mixedAtGuard, mixedTable.data(), mixedTable.size());
+        sb.Setup(u"Feb", true);
+        first = sb.Begin();
+        Require(mixed(&first, &endIter, 0, mixedAtGuard) == 1, "mixed _Getloctxt reads a table that ends at a guard page");
+        char* mixedUnterminated = tablePages.Last<char>(4);
+        std::memcpy(mixedUnterminated, ":Jan", 4);
+        sb.Setup(u"Jan", true);
+        first = sb.Begin();
+        RequireInvalid([&] { mixed(&first, &endIter, 0, mixedUnterminated); }, "unreadable facet table");
     }
 }
 
