@@ -14,18 +14,6 @@
 
 using namespace FreeType;
 
-bool FreeType::GuestReadable_nid_no_patch(const void* source, std::size_t bytes) {
-    if (bytes == 0) return true;
-    const auto start = reinterpret_cast<std::uintptr_t>(source);
-    if (start == 0 || bytes > UINTPTR_MAX - start) return false;
-    constexpr std::size_t page = 4096;
-    unsigned char value;
-    for (std::size_t offset = 0; offset < bytes; offset += page) {
-        if (!GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const void*>(start + offset), 1)) return false;
-    }
-    return GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const void*>(start + bytes - 1), 1);
-}
-
 namespace {
 
 struct OutlineArrays {
