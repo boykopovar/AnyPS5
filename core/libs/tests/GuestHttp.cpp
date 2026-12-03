@@ -566,6 +566,14 @@ int main() {
     required = 123;
     Require(sceHttpUriEscape(escaped, &required, 4, "hello world") == outOfMemory && required == 123);
     Require(std::memcmp(escaped, "hellZ", 5) == 0);
+    const char* const partial[] = {"", "a", "a", "a", "a%20", "a%20b"};
+    for (std::size_t prepare = 0; prepare < 6; ++prepare) {
+        std::memset(escaped, 'Z', sizeof(escaped));
+        required = 123;
+        Require(sceHttpUriEscape(escaped, &required, prepare, "a b") == outOfMemory && required == 123);
+        const std::size_t length = std::strlen(partial[prepare]);
+        Require(std::memcmp(escaped, partial[prepare], length) == 0 && escaped[length] == 'Z');
+    }
     const std::string previousCtype = std::setlocale(LC_CTYPE, nullptr);
     Require(std::setlocale(LC_CTYPE, "C") != nullptr);
     CheckUriEscapeBytes();

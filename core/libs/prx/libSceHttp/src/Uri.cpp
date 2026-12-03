@@ -166,7 +166,13 @@ size_t poolSize(const UriParts& parts) {
 
 int copyOut(const std::string& value, char* out, size_t* require, size_t prepare) {
     if (out && prepare < value.size() + 1) {
-        std::memcpy(out, value.data(), prepare);
+        size_t written = 0;
+        while (written < value.size()) {
+            const size_t unit = value[written] == '%' ? 3 : 1;
+            if (written + unit > prepare) break;
+            written += unit;
+        }
+        std::memcpy(out, value.data(), written);
         return ERROR_OUT_OF_MEMORY;
     }
     if (require) *require = value.size() + 1;
