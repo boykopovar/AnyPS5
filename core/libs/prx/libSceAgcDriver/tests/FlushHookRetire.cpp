@@ -56,6 +56,32 @@ int main() {
     std::thread again([] { GuestMemory::FlushGpuWrites(0x2000, 0x40); });
     again.join();
     Require(calls.load() == 1, "installing a hook ends the retirement");
+    std::atomic<int> step{0};
+    std::thread earlier([&] {
+        GuestMemory::RetireFlushHook();
+        step.store(1);
+        while (step.load() != 2) std::this_thread::yield();
+        GuestMemory::FlushGpuWrites(0x4000, 0x40);
+    });
+    while (step.load() != 1) std::this_thread::yield();
+    calls.store(0);
+    entered.store(false);
+    release.store(false);
+    std::thread installer([] { GuestMemory::SetFlushHook(&BlockingHook); });
+    installer.join();
+    step.store(2);
+    while (!entered.load()) std::this_thread::yield();
+    std::atomic<bool> retiredAgain{false};
+    std::thread later([&] {
+        GuestMemory::RetireFlushHook();
+        retiredAgain.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    Require(!retiredAgain.load(), "retiring waits for a call from a thread that retired the previous hook");
+    release.store(true);
+    earlier.join();
+    later.join();
+    Require(retiredAgain.load() && calls.load() == 1, "the replacement hook ran once and its retirement returned");
     GuestMemory::SetFlushHook(nullptr);
     std::puts("flush hook retire: ok");
 }

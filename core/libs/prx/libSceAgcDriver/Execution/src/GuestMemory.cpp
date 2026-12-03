@@ -3984,7 +3984,8 @@ namespace {
 std::atomic<void (*)(std::uint64_t, std::size_t)> flushHook{nullptr};
 std::atomic<bool> flushHookRetired{false};
 std::atomic<std::uint32_t> flushHooksRunning{0};
-thread_local bool flushHookRetiring = false;
+std::atomic<std::uint64_t> flushHookGeneration{0};
+thread_local std::uint64_t flushHookRetiringGeneration = 0;
 std::atomic<void (*)(std::uint64_t, std::size_t)> readGuard{nullptr};
 
 void PrepareHostRead(std::uintptr_t address, std::size_t bytes) {
@@ -3994,9 +3995,9 @@ void PrepareHostRead(std::uintptr_t address, std::size_t bytes) {
 }
 
 void SetFlushHook(void (*hook)(std::uint64_t, std::size_t)) {
+    flushHookGeneration.fetch_add(1, std::memory_order_seq_cst);
     flushHook.store(hook, std::memory_order_release);
     flushHookRetired.store(false, std::memory_order_seq_cst);
-    flushHookRetiring = false;
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&PrepareHostRead);
 }
 
@@ -4042,10 +4043,9 @@ void MaterializeKnownZero(std::uint64_t address, std::size_t bytes) {
 }
 
 void FlushGpuWrites(std::uint64_t address, std::size_t bytes) {
-    const auto hook = flushHook.load(std::memory_order_acquire);
-    if (hook == nullptr) return;
-    if (flushHookRetiring) {
-        hook(address, bytes);
+    if (flushHook.load(std::memory_order_relaxed) == nullptr) return;
+    if (flushHookRetiringGeneration != 0 && flushHookRetiringGeneration == flushHookGeneration.load(std::memory_order_seq_cst)) {
+        if (const auto hook = flushHook.load(std::memory_order_acquire)) hook(address, bytes);
         return;
     }
     flushHooksRunning.fetch_add(1, std::memory_order_seq_cst);
@@ -4053,11 +4053,11 @@ void FlushGpuWrites(std::uint64_t address, std::size_t bytes) {
         ~Leave() { flushHooksRunning.fetch_sub(1, std::memory_order_release); }
     } leave;
     if (flushHookRetired.load(std::memory_order_seq_cst)) return;
-    hook(address, bytes);
+    if (const auto hook = flushHook.load(std::memory_order_acquire)) hook(address, bytes);
 }
 
 void RetireFlushHook() {
-    flushHookRetiring = true;
+    flushHookRetiringGeneration = flushHookGeneration.load(std::memory_order_seq_cst);
     flushHookRetired.store(true, std::memory_order_seq_cst);
     while (flushHooksRunning.load(std::memory_order_acquire) != 0) std::this_thread::yield();
 }
