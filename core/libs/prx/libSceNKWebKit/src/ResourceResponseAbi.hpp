@@ -4,6 +4,7 @@
 #include "prx/libSceNKWebKit/src/HttpHeaderMapAbi.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <type_traits>
 
 namespace NKWebKit::WebCoreAbi {
@@ -23,6 +24,23 @@ struct ResponseOptionalTime {
     ResponseOptionalTime(const ResponseOptionalTime& other) : hasValue(other.hasValue), seconds(other.seconds) {}
     ResponseOptionalTime(ResponseOptionalTime&& other) noexcept : ResponseOptionalTime(other) {}
 };
+
+enum class ResponseType : std::uint8_t { Basic, Cors, Default, Error, Opaque, Opaqueredirect };
+enum class ResponseTainting : std::uint8_t { Basic, Cors, Opaque, Opaqueredirect };
+enum class ResponseSource : std::uint8_t {
+    Unknown, Network, DiskCache, DiskCacheAfterValidation, MemoryCache,
+    MemoryCacheAfterValidation, ServiceWorker, ApplicationCache, DOMCache, InspectorOverride
+};
+enum class ResponseSanitizationType { Redirection, RemoveCookies, CrossOriginSafe };
+enum ResponseInitLevel { Uninitialized, CommonFieldsOnly, AllFields };
+
+inline constexpr std::uint8_t responseNullMask = 0x01;
+inline constexpr unsigned responseTaintingShift = 0;
+inline constexpr std::uint8_t responseTaintingMask = 0x03;
+inline constexpr unsigned responseSourceShift = 2;
+inline constexpr std::uint8_t responseSourceMask = 0x0f;
+inline constexpr unsigned responseTypeShift = 0;
+inline constexpr std::uint8_t responseTypeMask = 0x07;
 
 struct ResourceResponseBase {
     WtfAbi::URL url;
