@@ -1115,7 +1115,10 @@ def library_status(ref, library):
         archive = Path(root, "library.tar")
         git("archive", "--format=tar", "-o", str(archive), ref, "--", library)
         with tarfile.open(archive) as tar:
-            tar.extractall(root, filter="data")
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(root, filter="data")
+            else:
+                tar.extractall(root)
         group = scanner.scan_library(Path(root, library))
     status = {canonical(name): "stub" for name in group["todo_names"]}
     status.update({canonical(name): "implemented" for name in group["done_names"]})
