@@ -364,10 +364,11 @@ jobs:
           [ -f ctest.log ] || exit 0
           awk '{ sub(/\r$/, "") }
             /^The following tests FAILED:/ { listing = 1; next }
-            listing && /^[ \t]+[0-9]+ - / { why = $0; sub(/^[ \t]+[0-9]+ - [^ ]+ \(/, "", why); sub(/\)[^)]*$/, "", why)
+            listing && /^[ \t]+[0-9]+ - / { name = $0; sub(/^[ \t]+[0-9]+ - /, "", name); sub(/\)[^)]*$/, "", name)
+              match(name, /.* \(/); why = substr(name, RLENGTH + 1); name = substr(name, 1, RLENGTH - 2)
               if (!count++) printf "### Failed tests on %s\n\n", ENVIRON["RUNNER_OS"] >> ENVIRON["GITHUB_STEP_SUMMARY"]
-              printf "- `%s` (%s)\n", $3, why >> ENVIRON["GITHUB_STEP_SUMMARY"]
-              printf "::error title=Failed test::%s (%s) on %s\n", $3, why, ENVIRON["RUNNER_OS"]; next }
+              printf "- `%s` (%s)\n", name, why >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "::error title=Failed test::%s (%s) on %s\n", name, why, ENVIRON["RUNNER_OS"]; next }
             { listing = 0 }' ctest.log
       - name: Report slow and flaky tests
         if: ${{ !cancelled() }}
@@ -775,10 +776,11 @@ jobs:
           [ -f ctest.log ] || exit 0
           awk '{ sub(/\r$/, "") }
             /^The following tests FAILED:/ { listing = 1; next }
-            listing && /^[ \t]+[0-9]+ - / { why = $0; sub(/^[ \t]+[0-9]+ - [^ ]+ \(/, "", why); sub(/\)[^)]*$/, "", why)
+            listing && /^[ \t]+[0-9]+ - / { name = $0; sub(/^[ \t]+[0-9]+ - /, "", name); sub(/\)[^)]*$/, "", name)
+              match(name, /.* \(/); why = substr(name, RLENGTH + 1); name = substr(name, 1, RLENGTH - 2)
               if (!count++) printf "### Failed tests on %s\n\n", ENVIRON["RUNNER_OS"] >> ENVIRON["GITHUB_STEP_SUMMARY"]
-              printf "- `%s` (%s)\n", $3, why >> ENVIRON["GITHUB_STEP_SUMMARY"]
-              printf "::error title=Failed test::%s (%s) on %s\n", $3, why, ENVIRON["RUNNER_OS"]; next }
+              printf "- `%s` (%s)\n", name, why >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "::error title=Failed test::%s (%s) on %s\n", name, why, ENVIRON["RUNNER_OS"]; next }
             { listing = 0 }' ctest.log
       - name: Report tests slower than 30 s
         if: ${{ !cancelled() }}
@@ -1046,10 +1048,11 @@ jobs:
           [ -f ctest.log ] || exit 0
           awk '{ sub(/\r$/, "") }
             /^The following tests FAILED:/ { listing = 1; next }
-            listing && /^[ \t]+[0-9]+ - / { why = $0; sub(/^[ \t]+[0-9]+ - [^ ]+ \(/, "", why); sub(/\)[^)]*$/, "", why)
+            listing && /^[ \t]+[0-9]+ - / { name = $0; sub(/^[ \t]+[0-9]+ - /, "", name); sub(/\)[^)]*$/, "", name)
+              match(name, /.* \(/); why = substr(name, RLENGTH + 1); name = substr(name, 1, RLENGTH - 2)
               if (!count++) printf "### Failed tests on %s\n\n", ENVIRON["RUNNER_OS"] >> ENVIRON["GITHUB_STEP_SUMMARY"]
-              printf "- `%s` (%s)\n", $3, why >> ENVIRON["GITHUB_STEP_SUMMARY"]
-              printf "::error title=Failed test::%s (%s) on %s\n", $3, why, ENVIRON["RUNNER_OS"]; next }
+              printf "- `%s` (%s)\n", name, why >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "::error title=Failed test::%s (%s) on %s\n", name, why, ENVIRON["RUNNER_OS"]; next }
             { listing = 0 }' ctest.log
       - name: Report slow and flaky tests
         if: ${{ !cancelled() }}
