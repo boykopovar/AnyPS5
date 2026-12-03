@@ -156,6 +156,16 @@ void TestAppendAndDooffs() {
     Require(offset.pathv[0] == nullptr && offset.pathv[1] == nullptr);
     Require(std::strcmp(offset.pathv[2], "/anyps5-glob-test/a1.txt") == 0);
     globfree_nid_postfix(&offset);
+
+    TestGlob appendOffset{};
+    appendOffset.offs = 2;
+    Require(glob_nid_postfix("/anyps5-glob-test/a*.txt", GlobDooffs, nullptr, &appendOffset) == 0);
+    Require(glob_nid_postfix("/anyps5-glob-test/b*.log", GlobAppend, nullptr, &appendOffset) == 0);
+    Require(appendOffset.offs == 2 && appendOffset.pathc == 3);
+    Require(appendOffset.pathv[0] == nullptr && appendOffset.pathv[1] == nullptr);
+    const std::vector<std::string> appendOffsetExpected = {"/anyps5-glob-test/a1.txt", "/anyps5-glob-test/a2.txt", "/anyps5-glob-test/b.log"};
+    Require(Paths(appendOffset) == appendOffsetExpected);
+    globfree_nid_postfix(&appendOffset);
 }
 
 void TestFailedPublishKeepsPreviousResults() {
