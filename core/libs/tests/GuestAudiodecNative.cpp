@@ -1,6 +1,7 @@
 #include "prx/libSceAudiodec.native/include/Api.hpp"
 #include "prx/libSceAudiodec/include/Api.hpp"
 #include "SceTypes.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAjm.native/include/Api.hpp"
 #include "prx/libSceAjmi/include/InventoryExports.hpp"
 #include "prx/libkernel/Pthread/include/Rwlock.hpp"
@@ -17,6 +18,12 @@
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -81,6 +88,119 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "GuestAudiodecNative: %s\n", message);
     std::abort();
+}
+
+std::uintptr_t g_expectedAddressA = 0;
+std::size_t g_expectedSizeA = 0;
+std::size_t g_hitsA = 0;
+std::uintptr_t g_expectedAddressB = 0;
+std::size_t g_expectedSizeB = 0;
+std::size_t g_hitsB = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (g_expectedSizeA != 0 && address == g_expectedAddressA && bytes == g_expectedSizeA) ++g_hitsA;
+    if (g_expectedSizeB != 0 && address == g_expectedAddressB && bytes == g_expectedSizeB) ++g_hitsB;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+void CheckHostWriteGuards(const std::array<unsigned char, 32>& reference) {
+    const ScopedHostWriteHook hook;
+
+    auto* const unmapped = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    g_expectedAddressA = reinterpret_cast<std::uintptr_t>(unmapped);
+    g_expectedSizeA = 32;
+    g_hitsA = 0;
+    g_expectedAddressB = 0;
+    g_expectedSizeB = 0;
+    g_hitsB = 0;
+    errno = 37;
+    Require(sceAudiodecGetContext(unmapped) == ErrorArgument, "GetContext unmapped rejects");
+    Require(g_hitsA == 1, "GetContext unmapped opens HostWrite");
+    Require(errno == 37, "GetContext unmapped preserves errno");
+
+    g_expectedAddressA = 0;
+    g_expectedSizeA = 32;
+    g_hitsA = 0;
+    errno = 38;
+    Require(sceAudiodecGetContext(nullptr) == ErrorArgument, "GetContext null rejects");
+    Require(g_hitsA == 0, "GetContext null skips HostWrite");
+    Require(errno == 38, "GetContext null preserves errno");
+
+    std::array<unsigned char, 32> output{};
+    g_expectedAddressA = reinterpret_cast<std::uintptr_t>(output.data());
+    g_expectedSizeA = 32;
+    g_hitsA = 0;
+    errno = 39;
+    Require(sceAudiodecGetContext(output.data()) == 0, "GetContext valid succeeds");
+    Require(g_hitsA >= 2, "GetContext valid opens HostWrite for check and copy");
+    Require(errno == 39, "GetContext valid preserves errno");
+    Require(std::memcmp(output.data(), reference.data(), 32) == 0, "GetContext valid copies module data");
+
+    alignas(8) unsigned char context[64]{};
+    auto* const lock = reinterpret_cast<unsigned char*>((reinterpret_cast<std::uintptr_t>(context) + 0xFu) & ~static_cast<std::uintptr_t>(7u));
+    std::uint32_t flagVal = 1;
+    std::memcpy(lock + 0xC, &flagVal, sizeof(flagVal));
+    g_expectedAddressA = reinterpret_cast<std::uintptr_t>(lock);
+    g_expectedSizeA = sizeof(PthreadRwlock);
+    g_hitsA = 0;
+    g_expectedAddressB = reinterpret_cast<std::uintptr_t>(lock + 8);
+    g_expectedSizeB = sizeof(std::uint32_t);
+    g_hitsB = 0;
+    errno = 41;
+    Require(sceAudiodecRegisterCodec(context, 11) == 0, "RegisterCodec 11 writable succeeds");
+    Require(g_hitsA >= 1, "RegisterCodec 11 opens HostWrite for lock check");
+    Require(g_hitsB >= 2, "RegisterCodec 11 opens HostWrite for flag check and write");
+    Require(errno == 41, "RegisterCodec 11 writable preserves errno");
+
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t pageSize = sysInfo.dwPageSize;
+    void* const roPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(roPage != nullptr, "allocate readonly page");
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+    Require(page > 0, "page size");
+    const std::size_t pageSize = static_cast<std::size_t>(page);
+    void* const roPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(roPage != MAP_FAILED, "allocate readonly page");
+#endif
+    std::memset(roPage, 0, 64);
+    auto* const roLock = reinterpret_cast<unsigned char*>((reinterpret_cast<std::uintptr_t>(roPage) + 0xFu) & ~static_cast<std::uintptr_t>(7u));
+    std::memcpy(roLock + 0xC, &flagVal, sizeof(flagVal));
+#ifdef _WIN32
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect readonly page");
+#else
+    Require(mprotect(roPage, pageSize, PROT_READ) == 0, "protect readonly page");
+#endif
+
+    g_expectedAddressA = reinterpret_cast<std::uintptr_t>(roLock);
+    g_expectedSizeA = sizeof(PthreadRwlock);
+    g_hitsA = 0;
+    g_expectedAddressB = reinterpret_cast<std::uintptr_t>(roLock + 8);
+    g_expectedSizeB = sizeof(std::uint32_t);
+    g_hitsB = 0;
+    errno = 42;
+    Require(sceAudiodecRegisterCodec(roPage, 11) == ErrorArgument, "RegisterCodec 11 readonly rejects");
+    Require(g_hitsA == 1, "RegisterCodec 11 readonly opens HostWrite for lock check");
+    Require(g_hitsB == 0, "RegisterCodec 11 readonly stops after lock check");
+    Require(errno == 42, "RegisterCodec 11 readonly preserves errno");
+
+#ifdef _WIN32
+    Require(VirtualFree(roPage, 0, MEM_RELEASE) != 0, "release readonly page");
+#else
+    Require(munmap(roPage, pageSize) == 0, "release readonly page");
+#endif
 }
 
 void CheckDecoderRelease(void* context, std::uint32_t ajmi, std::uint32_t ajm) {
@@ -503,6 +623,8 @@ int main(int argc, char** argv) {
     std::memset(lock, 0, 16);
     Require(sceAudiodecRegisterCodec(context, 1) == 0, "RegisterCodec succeeds");
     Require(sceAudiodecUnregisterCodec(context, 1) == 0, "UnregisterCodec succeeds");
+
+    CheckHostWriteGuards(reference);
 
     std::puts("libSceAudiodec.native tests passed");
     return 0;

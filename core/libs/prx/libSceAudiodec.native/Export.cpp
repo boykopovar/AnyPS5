@@ -16,6 +16,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAjm.native/include/Api.hpp"
 #include "prx/libSceAjmi/include/InventoryExports.hpp"
 #include "prx/libkernel/Pthread/include/Rwlock.hpp"
@@ -168,8 +169,13 @@ bool WriteGuest(T* destination, const T& value) {
 }
 
 bool WritableGuest(void* destination, std::size_t size) {
+    if (destination == nullptr) return false;
     const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(destination, size);
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(destination, size);
+        writable = guard.Open() && GuestWritable_nid_no_patch(destination, size);
+    }
     errno = savedErrno;
     return writable;
 }
@@ -654,7 +660,7 @@ int APS5_VABI sceAudiodecGetAjmContext(const void* context, std::uint32_t* ajmiC
 }
 
 int APS5_VABI sceAudiodecGetContext(void* out) {
-    if (!GuestWritable_nid_no_patch(out, 32)) return AudiodecErrorArgument;
+    if (!WritableGuest(out, 32)) return AudiodecErrorArgument;
     auto& module = Module();
     if (module.status < 0) return module.status;
     const int savedErrno = errno;
