@@ -8,6 +8,7 @@
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -166,6 +167,86 @@ void ViewWindow(AgcDriver::VulkanDevice& device, std::uint64_t base, std::size_t
     Require(CachedStorageSurface(context, tail) == viewed, "the view of slices 4..5 took another image after the whole array was looked up");
 }
 
+void ViewWindowWriteBack(AgcDriver::VulkanDevice& device, std::uint32_t* texels, std::size_t blockBytes) {
+    constexpr std::uint32_t Size = 128;
+    constexpr std::uint32_t Slices = 6;
+    constexpr std::uint32_t First = 4;
+    constexpr std::uint32_t Threads = 32;
+    constexpr std::uint32_t Type2DArray = 13;
+    constexpr std::uint32_t Format32Float = 22;
+    constexpr auto Tile = AgcDriver::Graphics::TextureTileMode::kStandard64KB;
+    alignas(256) constexpr std::array<std::uint32_t, 10> StoreLayerCode{
+        0x7e280d00u, 0x1028280eu, 0x7e3c0300u, 0x7e3e0280u, 0x7e40020cu,
+        0x7e42020du, 0xf0241128u, 0x0001141eu, 0xbf810000u, 0xbf810000u,
+    };
+    const auto base = reinterpret_cast<std::uintptr_t>(texels);
+    const auto descriptor = [](std::uint64_t address, std::uint32_t first, std::uint32_t layers) {
+        return std::array<std::uint32_t, 8>{
+            static_cast<std::uint32_t>(address >> 8u),
+            static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Size - 1u) & 3u) << 30u),
+            ((Size - 1u) >> 2u) | ((Size - 1u) << 14u),
+            0xfacu | (static_cast<std::uint32_t>(Tile) << 20u) | (Type2DArray << 28u),
+            (layers - 1u) | (first << 16u), 0u, 0u, 0u,
+        };
+    };
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(descriptor(base, 0, Slices)));
+    Require(geometry.layers == Slices && geometry.layerBytes == Stride && geometry.guestBytes < blockBytes,
+            "expected six 64 KiB slices and room for a guard word");
+    const auto wordsPerLayer = static_cast<std::size_t>(geometry.layerBytes / sizeof(std::uint32_t));
+    const auto data = std::span(texels, blockBytes / sizeof(std::uint32_t));
+    constexpr std::uint32_t Guard = 0xabcdef12;
+    const auto initial = [](std::uint32_t layer) { return std::bit_cast<std::uint32_t>(1.25f + static_cast<float>(layer)); };
+    std::ranges::fill(data, Guard);
+    for (std::uint32_t layer = 0; layer < Slices; ++layer) {
+        std::ranges::fill(data.subspan(layer * wordsPerLayer, wordsPerLayer), initial(layer));
+    }
+    const auto dispatch = [&](const std::array<std::uint32_t, 8>& texture, std::uint32_t layer, float factor) {
+        std::array<std::uint32_t, 16> userData{};
+        std::copy(texture.begin(), texture.end(), userData.begin() + 4);
+        userData[12] = layer;
+        userData[14] = std::bit_cast<std::uint32_t>(factor);
+        const std::span<const std::uint32_t> code(StoreLayerCode);
+        const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+        const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+        ShaderRecompiler::RecompileRequest request{
+            {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+            {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+            device.Target(),
+            {0, 0, 0, 128}
+        };
+        request.useCache = false;
+        const auto result = ShaderRecompiler::Recompile(request);
+        device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device.WaitIdle();
+        Require(StorageTexture::FlushPending(base, static_cast<std::size_t>(geometry.guestBytes), nullptr, "test"),
+                "the array store left no pending image data");
+        device.WaitIdle();
+    };
+    const auto check = [&](std::uint32_t layersWritten) {
+        for (std::uint32_t layer = 0; layer < Slices; ++layer) {
+            const auto slice = data.subspan(layer * wordsPerLayer, wordsPerLayer);
+            const bool written = layer >= First && layer < First + layersWritten;
+            const auto initialValue = initial(layer);
+            const auto stillInitial = std::ranges::count(slice, initialValue);
+            Require(static_cast<std::size_t>(stillInitial) == wordsPerLayer - (written ? Threads : 0u),
+                    "unexpected number of modified words in guest slice " + std::to_string(layer));
+            if (written) {
+                const float factor = layer == First ? 1.0f / 128.0f : 1.0f / 64.0f;
+                for (std::uint32_t lane = 0; lane < Threads; ++lane) {
+                    Require(std::ranges::count(slice, std::bit_cast<std::uint32_t>(lane * factor)) == 1,
+                            "guest slice " + std::to_string(layer) + " lost lane " + std::to_string(lane));
+                }
+            }
+        }
+        Require(std::ranges::all_of(data.subspan(Slices * wordsPerLayer), [](std::uint32_t word) { return word == Guard; }),
+                "the write-back changed bytes beyond the guest array");
+    };
+    dispatch(descriptor(base, First, Slices), 0, 1.0f / 128.0f);
+    check(1);
+    dispatch(descriptor(base + First * geometry.layerBytes, 0, Slices - First), 1, 1.0f / 64.0f);
+    check(2);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -195,9 +276,10 @@ int main(int argc, char** argv) {
             GuestAllocations::Mutation mutation;
             mutation.Remove(texels);
         };
-        if (mode == "--view-window") {
+        if (mode == "--view-window" || mode == "--view-window-write-back") {
             try {
-                ViewWindow(*device, base, blockBytes);
+                if (mode == "--view-window") ViewWindow(*device, base, blockBytes);
+                else ViewWindowWriteBack(*device, texels, blockBytes);
             } catch (...) {
                 release();
                 throw;
