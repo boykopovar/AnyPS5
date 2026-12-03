@@ -2193,6 +2193,12 @@ void growResultMemoBudget() {
     }
 }
 
+void forgetTrimmedResult(const ResultMemoGhostKey& key) {
+    auto& ghosts = resultMemoGhosts();
+    std::lock_guard lock(ghosts.mutex);
+    ghosts.keys.erase(key);
+}
+
 void noteResultMemoMiss(std::span<const ResultMemoGhostKey> keys) {
     auto& ghosts = resultMemoGhosts();
     bool ghost = false;
@@ -2587,6 +2593,8 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         shared = insert(source.memo, index, hash, nullptr, true);
         if (patch != nullptr && patch->valid) static_cast<void>(insert(source.maskedMemo, maskedIndex, maskedHash, patch, false));
     }
+    forgetTrimmedResult({variantId, hash, false});
+    if (patch != nullptr && patch->valid) forgetTrimmedResult({variantId, maskedHash, true});
     if (const auto budget = resultMemoBudget(); budget != 0 && counters.heldBytes.load(std::memory_order_relaxed) > budget) trimResultMemo();
     reportResultMemo();
     return shared;
