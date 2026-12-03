@@ -325,6 +325,7 @@ ShaderMemory::Page& ShaderMemory::addPage(std::size_t position, std::uint64_t ba
     owned->wordwise = false;
     owned->lazy = false;
     owned->backing = PageBacking(base, PageBytes);
+    if (pages.capacity() == 0u) pages.reserve(4u);
     pages.insert(pages.begin() + static_cast<std::ptrdiff_t>(position), {base, owned.get()});
     lastBase = base;
     lastPage = owned.release();

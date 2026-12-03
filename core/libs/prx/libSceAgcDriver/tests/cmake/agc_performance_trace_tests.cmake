@@ -1,5 +1,5 @@
 if(BUILD_TESTING)
-    add_test_executable(agc_performance_trace_tests tests/PerformanceTrace.cpp Execution/src/TraceFile.cpp)
+    add_test_executable(agc_performance_trace_tests tests/PerformanceTrace.cpp Execution/src/TraceFile.cpp Execution/src/PerformanceTraceThread.cpp)
     target_include_directories(agc_performance_trace_tests PRIVATE ${LIBS_INCLUDE_DIR} ${agcZlibIncludeDir})
     target_link_libraries(agc_performance_trace_tests PRIVATE libc jpeg_turbo)
     configure_windows_unwind(agc_performance_trace_tests)
