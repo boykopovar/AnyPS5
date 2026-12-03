@@ -1118,10 +1118,11 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
 
     set(journalReplayTestScript ${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineJournalReplayCli.py)
     add_test(NAME agc_pipeline_journal_replay_existing_root
-            COMMAND "${Python3_EXECUTABLE}" "${journalReplayTestScript}" $<TARGET_FILE:agc_pipeline_journal_replay>)
+            COMMAND "${Python3_EXECUTABLE}" "${journalReplayTestScript}" existing-root --
+                    $<TARGET_FILE:agc_pipeline_journal_replay_fixture> $<TARGET_FILE:agc_pipeline_journal_replay>)
     add_test(NAME agc_pipeline_journal_replay_cache_lifecycle
-            COMMAND "${Python3_EXECUTABLE}" "${journalReplayTestScript}" $<TARGET_FILE:agc_pipeline_journal_replay>
-                    $<TARGET_FILE:agc_pipeline_journal_replay_fixture>)
+            COMMAND "${Python3_EXECUTABLE}" "${journalReplayTestScript}" cache-lifecycle --
+                    $<TARGET_FILE:agc_pipeline_journal_replay_fixture> $<TARGET_FILE:agc_pipeline_journal_replay>)
     set_tests_properties(agc_pipeline_journal_replay_existing_root PROPERTIES TIMEOUT 30)
     set_tests_properties(agc_pipeline_journal_replay_cache_lifecycle PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     if(WIN32)

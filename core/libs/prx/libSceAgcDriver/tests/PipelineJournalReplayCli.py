@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 from pathlib import Path
@@ -98,13 +99,18 @@ def check_cache_lifecycle(tool, fixture, work):
 
 
 def main():
-    tool = Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=("existing-root", "cache-lifecycle"))
+    parser.add_argument("fixture", type=Path)
+    parser.add_argument("tool", type=Path)
+    args = parser.parse_args()
+    tool = args.tool.resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-journal-replay-") as temporary:
         work = Path(temporary)
-        if len(sys.argv) == 2:
+        if args.mode == "existing-root":
             check_existing_root(tool, work)
             return 0
-        return check_cache_lifecycle(tool, Path(sys.argv[2]).resolve(), work)
+        return check_cache_lifecycle(tool, args.fixture.resolve(), work)
 
 
 if __name__ == "__main__":
