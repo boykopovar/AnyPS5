@@ -27,6 +27,12 @@ constexpr std::uint32_t MainContext = 0;
 constexpr std::uint32_t CleanContext = 1;
 constexpr std::uint32_t MaxDepth = 512;
 
+template<typename T>
+void ReserveMore(std::vector<T>& values, std::size_t extra) {
+    const auto needed = values.size() + extra;
+    if (needed > values.capacity()) values.reserve(std::max(needed, values.capacity() * 2u));
+}
+
 }
 
 class SrtTapeCompiler {
@@ -304,6 +310,9 @@ std::shared_ptr<const SrtTape> SrtTape::Compile(const IrResourcePlan& plan) {
     if (!compiler.Build()) return nullptr;
     static std::atomic<std::uint64_t> nextReplayId{0};
     tape->replayId = nextReplayId.fetch_add(1, std::memory_order_relaxed);
+    for (const auto& node : tape->nodes) {
+        if (node.op == Op::Read || node.op == Op::ReadConstBuffer) ++tape->readNodes;
+    }
     return tape;
 }
 
@@ -418,6 +427,16 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
             origin = node.baseWord;
             operand[0] = frame.runtime.userData[static_cast<std::size_t>(origin)];
             if (frame.runtime.userDataUse != nullptr) frame.runtime.userDataUse->asBase |= std::uint64_t {1} << origin;
+            continue;
+        }
+        const auto argument = node.arguments[index];
+        const auto& child = nodes[argument];
+        if (child.op == Op::Const && frame.recording == nullptr) {
+            operand[index] = child.immediate;
+            continue;
+        }
+        if (frame.states != nullptr && frame.states[argument] == 1 && child.op != Op::Read && child.op != Op::ReadConstBuffer) {
+            operand[index] = frame.values[argument];
             continue;
         }
         const bool nestedAddress = addressCone || (node.op == Op::Select && index == 0u);
@@ -593,6 +612,8 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
     const auto baseBefore = use != nullptr ? use->asBase : 0;
     const auto valueBefore = use != nullptr ? use->asValue : 0;
     const auto useReadsBefore = use != nullptr ? use->reads.size() : 0;
+    if (use != nullptr) ReserveMore(use->reads, readNodes);
+    if (trace != nullptr) ReserveMore(trace->otherReads, readNodes);
     const auto refuse = [&] {
         if (runtime.replay != nullptr) {
             runtime.replay->valid = false;
