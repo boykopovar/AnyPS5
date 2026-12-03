@@ -2315,7 +2315,6 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
 }
 
 int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint32_t* optlen) {
-    if (optval == nullptr || optlen == nullptr) return fail(NET_EINVAL);
     Sock socket;
     bool found = false;
     {
@@ -2330,6 +2329,7 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
         if (!GuestSocketIsOpen_nid_no_patch(s)) return fail(NET_EBADF);
         return getsockopt_nid_postfix(s, level, optname, optval, optlen) == 0 ? 0 : fail(*__error_nid_postfix());
     }
+    if (optval == nullptr || optlen == nullptr) return fail(NET_EINVAL);
     if (level == NET_SOL_SOCKET && optname == NET_SO_LINGER) {
 #ifdef _WIN32
         if (socket.type == NET_SOCK_DGRAM) {
