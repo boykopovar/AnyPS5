@@ -1836,7 +1836,8 @@ static void claimStoredMultisampleMemory(const Context& context, const GuestText
 
 // `guestBytes` is the surface size when the caller described the surface already (0: described here).
 std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, std::uint32_t mip, std::uint64_t guestBytes, bool written, std::optional<std::pair<std::uint32_t, std::uint32_t>> layers, bool allowDepthStorage) {
-    const auto viewed = ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
+    static const bool wholeArray = std::getenv("APS5_NO_STORAGE_VIEW_WINDOW") != nullptr;
+    const auto viewed = ArrayLayerWindow(wholeArray || layers ? requested : ViewedArrayWindow(requested, false), context.limits.maxImageArrayLayers);
     if (viewed.baseAddress != requested.baseAddress) guestBytes = 0;
     Require(viewed.dimension != TextureDimension::k2DMsaa, "storage image access to a multisampled texture is not implemented");
     const auto viewedBytes = guestBytes != 0 ? guestBytes : SurfaceGuestBytes(viewed);

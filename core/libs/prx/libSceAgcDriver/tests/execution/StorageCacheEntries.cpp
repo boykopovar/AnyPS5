@@ -1,6 +1,8 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -12,10 +14,19 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
 
 namespace {
 
@@ -114,6 +125,47 @@ void InUse(AgcDriver::VulkanDevice& device, std::uint64_t base, bool budget) {
     }
 }
 
+void ViewWindow(AgcDriver::VulkanDevice& device, std::uint64_t base, std::size_t blockBytes) {
+    using AgcDriver::Graphics::CachedStorageSurface;
+    constexpr std::uint32_t Slices = 6;
+    constexpr std::uint32_t First = 4;
+    const bool whole = std::getenv("APS5_NO_STORAGE_VIEW_WINDOW") != nullptr;
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    AgcDriver::Graphics::GuestTextureResource array{};
+    array.baseAddress = base;
+    array.width = 128;
+    array.height = 128;
+    array.mipCount = 1;
+    array.depthOrLastArray = Slices - 1u;
+    array.tileMode = AgcDriver::Graphics::TextureTileMode::kStandard64KB;
+    array.dimension = AgcDriver::Graphics::TextureDimension::k2DArray;
+    array.format = 71;
+    array.dstSelX = 4;
+    array.dstSelY = 5;
+    array.dstSelZ = 6;
+    array.dstSelW = 7;
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(array);
+    Require(!geometry.thick && geometry.layers == Slices && geometry.guestBytes <= blockBytes && geometry.GuestLayerOffset(First) == First * geometry.layerBytes, "the test array is not a thin array of six slices inside the block");
+    auto tail = array;
+    tail.baseArray = First;
+    auto moved = array;
+    moved.baseAddress = base + First * geometry.layerBytes;
+    moved.depthOrLastArray = Slices - 1u - First;
+    const auto viewed = CachedStorageSurface(context, tail);
+    const auto described = "a storage view of slices 4..5 of six got an image at +" + std::to_string(viewed->Descriptor().baseAddress - base) + " of " + std::to_string(viewed->GuestBytes()) + " bytes, slices " + std::to_string(viewed->Descriptor().baseArray) + ".." + std::to_string(viewed->Descriptor().depthOrLastArray);
+    if (whole) {
+        Require(viewed->Descriptor().baseAddress == base && viewed->Descriptor().baseArray == First && viewed->GuestBytes() == Slices * geometry.layerBytes, described + " with APS5_NO_STORAGE_VIEW_WINDOW set, not the whole array");
+        Require(CachedStorageSurface(context, moved) != viewed, "with APS5_NO_STORAGE_VIEW_WINDOW set the same slices described from their own address shared the whole array's image");
+        return;
+    }
+    Require(viewed->Descriptor().baseAddress == moved.baseAddress && viewed->Descriptor().baseArray == 0 && viewed->Descriptor().depthOrLastArray == moved.depthOrLastArray && viewed->GuestBytes() == (Slices - First) * geometry.layerBytes, described + ", not one of its two slices");
+    Require(CachedStorageSurface(context, moved) == viewed, "the same two slices described from their own address took another image");
+    const auto all = CachedStorageSurface(context, array);
+    Require(all != viewed && all->Descriptor().baseAddress == base && all->GuestBytes() == Slices * geometry.layerBytes, "a view from slice 0 did not keep the whole array's image");
+    Require(CachedStorageSurface(context, tail) == viewed, "the view of slices 4..5 took another image after the whole array was looked up");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -143,6 +195,17 @@ int main(int argc, char** argv) {
             GuestAllocations::Mutation mutation;
             mutation.Remove(texels);
         };
+        if (mode == "--view-window") {
+            try {
+                ViewWindow(*device, base, blockBytes);
+            } catch (...) {
+                release();
+                throw;
+            }
+            release();
+            std::puts("storage view window tests passed");
+            return 0;
+        }
         if (inUse) {
             try {
                 InUse(*device, base, inUseBudget);
