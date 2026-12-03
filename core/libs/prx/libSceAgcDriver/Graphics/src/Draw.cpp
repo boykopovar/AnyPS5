@@ -875,7 +875,7 @@ struct DrawProfile {
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
 };
 constexpr std::array<const char*, static_cast<std::size_t>(DrawSkip::Count)> DrawSkipNames{"nothing to draw", "prechecked", "thrown"};
-constexpr std::array<const char*, static_cast<std::size_t>(AddressDrawReuse::Count)> AddressDrawReuseNames{"reused", "built", "not read-only", "not space-only", "snapshot outside the space (copied)", "partial overlap", "snapshot changed", "moved GuestBuffers element", "patched data word", "space or epoch change", "in use", "revalidation"};
+constexpr std::array<const char*, static_cast<std::size_t>(AddressDrawReuse::Count)> AddressDrawReuseNames{"reused", "built", "not read-only", "not space-only", "snapshot outside the space (copied)", "partial overlap", "snapshot changed", "moved GuestBuffers element", "space or epoch change", "in use", "revalidation"};
 
 std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(AddressDrawReuse::Count)>& addressDrawReuses() {
     static std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(AddressDrawReuse::Count)> counts{};
@@ -1166,9 +1166,10 @@ std::map<std::vector<std::uint64_t>, std::string>& validationFailures() {
     return failures;
 }
 
+struct ValidationKeyTag {};
+
 std::vector<std::uint64_t>& validationKeyScratch() {
-    thread_local std::vector<std::uint64_t>* keySlot = nullptr;
-    auto& key = ShaderRecompiler::ThreadOwned(keySlot);
+    auto& key = ThreadScratch<std::vector<std::uint64_t>, ValidationKeyTag>();
     key.clear();
     return key;
 }
@@ -2539,8 +2540,7 @@ ResolvedResources resolveDrawResources(const Context& context, const State& stat
             }
             auto* recorder = Recorder::Active();
             std::optional<std::vector<ShaderResources::MovedBuffer>> moved;
-            bool patched = false;
-            if (spaceHeld && recorder != nullptr) moved = cached->MovedReadOnlyBuffers(shaders, *recorder, &state.color, &patched);
+            if (spaceHeld && recorder != nullptr) moved = cached->MovedReadOnlyBuffers(shaders, *recorder, &state.color);
             const bool moveRefused = spaceHeld && recorder != nullptr && !moved.has_value();
             const bool valid = spaceHeld && !moveRefused && cached->Revalidate(shaders, nullptr, moved ? std::span<const ShaderResources::MovedBuffer>(*moved) : std::span<const ShaderResources::MovedBuffer>{});
             if (counted && spaceHeld && !valid && !moveRefused) reuse = AddressDrawReuse::Revalidation;
@@ -2555,7 +2555,7 @@ ResolvedResources resolveDrawResources(const Context& context, const State& stat
                 if (counted) reuse = AddressDrawReuse::Reused;
             } else if (valid || moveRefused || inUse) {
                 if ((valid || moveRefused) && cached->SpaceReuse()) static_cast<void>(cached->ReleaseSpace());
-                if ((valid || moveRefused) && counted) reuse = patched ? AddressDrawReuse::PatchedData : AddressDrawReuse::MovedBuffer;
+                if ((valid || moveRefused) && counted) reuse = AddressDrawReuse::MovedBuffer;
                 countCache(&DrawProfile::cacheMisses);
             } else {
                 if (cached->SpaceReuse()) static_cast<void>(cached->ReleaseSpace());
