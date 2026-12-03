@@ -777,6 +777,13 @@ static void GuardedGuestPointers() {
     nullContoursSlot.outline.contours = nullptr;
     Require(FT_Get_Glyph_nid_postfix(&nullContoursSlot, &outGlyph) == FT_Err_Invalid_Argument);
 
+    GuestGlyphSlotRec invertedCountsSlot = *fixture.face->glyph;
+    invertedCountsSlot.outline.n_contours = static_cast<std::uint16_t>(invertedCountsSlot.outline.n_points + 1);
+    invertedCountsSlot.outline.tags = pages.Guard();
+    invertedCountsSlot.outline.contours = reinterpret_cast<std::uint16_t*>(pages.Guard());
+    outGlyph = validGlyph;
+    Require(FT_Get_Glyph_nid_postfix(&invertedCountsSlot, &outGlyph) == FT_Err_Invalid_Argument && outGlyph == nullptr);
+
     Require(FT_Glyph_Copy_nid_postfix(guardGlyph, &outGlyph) == FT_Err_Invalid_Argument);
     Require(FT_Glyph_Copy_nid_postfix(validGlyph, guardTarget) == FT_Err_Invalid_Argument);
     Require(FT_Glyph_Copy_nid_postfix(validGlyph, readOnlyTarget) == FT_Err_Invalid_Argument);
