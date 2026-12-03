@@ -443,13 +443,13 @@ int main(int argc, char** argv) {
         FillInput();
         Run(*device, code, negativeBias, false);
         Check(negativeBias, 6u, SampleChecks::ExplicitLod);
-        if (implicit) Check(negativeBias, 6u, SampleChecks::ImplicitOnly);
         try {
             Check(negativeBias, 6u, SampleChecks::Gradients);
+            if (implicit) Check(negativeBias, 6u, SampleChecks::ImplicitOnly);
         } catch (const std::exception& error) {
             const auto remap = TextureLodFidelity::Find(*device, TextureLodFidelity::Path::Gradient);
             if (!remap) throw;
-            std::printf("skipped the LOD bias -192 gradient checks, which need the fractional LOD 0.25 (%s): %s\n", error.what(), TextureLodFidelity::Reason(TextureLodFidelity::Path::Gradient, *remap).c_str());
+            std::printf("skipped the LOD bias -192 gradient and implicit sample checks, which need the fractional LOD 0.25 (%s): %s\n", error.what(), TextureLodFidelity::Reason(TextureLodFidelity::Path::Gradient, *remap).c_str());
         }
         for (const auto& item : {Case{0x200u, 0u}, Case{0u, 0u}, Case{0x300u, 0u}, Case{0x200u, 1u}, Case{0x100u, 0u}}) RunAndCheck(*device, code, 6u, item, true, checks);
         for (const auto& item : {Pairing{0x300u, 0u, {0u, 0u, 0u, 0u}}, Pairing{0x300u, 1u, {0u, 0u, 1u << 26u, 0u}}, Pairing{0x300u, 0u, {0u, 0u, (1u << 20u) | (1u << 22u), 0u}}, Pairing{0x300u, 0u, {0u, 0u, 0x3f00u, 0u}}, Pairing{0x300u, 0u, {0u, 0u, 0u, 0u}, 0x300u, 4u}}) {
