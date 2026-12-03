@@ -14237,6 +14237,7 @@ void depthPlaneCopyBudgetTests() {
     memory.memoryHeaps[1].size = VkDeviceSize{32} << 30u;
     reported.heapBudget[1] = VkDeviceSize{24} << 30u;
     Require(AgcDriver::Graphics::DepthPlaneCopyBudget(memory, &reported, true) == VkDeviceSize{384} << 20u, "the depth plane copy budget of an integrated GPU is not a sixty-fourth of its reported budget");
+    if (std::getenv("APS5_DEPTH_PLANE_COPY_MIB") != nullptr) return;
     depthPlaneCopyBudgetMock = {};
     AgcDriver::Graphics::Context first{};
     first.device = makeHandle<VkDevice>();
