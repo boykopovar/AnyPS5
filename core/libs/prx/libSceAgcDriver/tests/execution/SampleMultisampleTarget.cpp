@@ -2510,6 +2510,11 @@ void ImportedRunTextureDcc(AgcDriver::VulkanDevice& device) {
 #endif
 }
 
+void FailDccMaterialization() {
+    AgcDriver::Graphics::SetMultisampleDccMaterializeHookForTest(nullptr);
+    throw std::runtime_error("injected DCC color materialization failure");
+}
+
 void TextureDccTarget(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
     using namespace AgcDriver::Graphics;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -2586,6 +2591,33 @@ void TextureDccTarget(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
         }
         clear();
     }
+#ifdef _WIN32
+    {
+        Block color(8u * BlockBytes, true), dcc(BlockBytes, true);
+        std::memset(dcc.data, 0x40, dcc.bytes);
+        auto target = DecodeTarget(color.Address(), shift);
+        target.dccAddress = dcc.Address();
+        target.dccPipeAligned = true;
+        target.dccAlphaOnMsb = true;
+        bind(target);
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> metadata{{{dcc.Address(), dcc.Address() + dcc.bytes}}};
+        Require(MultisampleDccUnwatchLocksGpu(metadata), "the original DCC target has no guard");
+        auto recreated = target;
+        recreated.pipeBankXor ^= 0x4000u;
+        SetMultisampleDccMaterializeHookForTest(&FailDccMaterialization);
+        std::string failure;
+        try {
+            bind(recreated);
+        } catch (const std::exception& error) {
+            failure = error.what();
+        }
+        SetMultisampleDccMaterializeHookForTest(nullptr);
+        Require(failure == "injected DCC color materialization failure", "recreation did not propagate the materialization failure: " + failure);
+        bind(recreated);
+        Require(MultisampleDccUnwatchLocksGpu(metadata), "recreation retry left the DCC target without guards");
+        clear();
+    }
+#endif
     std::printf("Texture DCC owner as color target: samples=%u, CMASK, FMASK and DCC control taken; alpha placement, stores, drawn owners and later changes refused\n", samples);
 }
 
