@@ -1,5 +1,7 @@
 #include "prx/libSceHttp/include/Http.hpp"
 #include <cerrno>
+#include <cinttypes>
+#include <cstdio>
 #include <cstdint>
 #include <cstddef>
 #ifdef _WIN32
@@ -699,9 +701,20 @@ int APS5_VABI sceHttpDbgShowRequestStat(void) {
     return 0;
 }
 
-int APS5_VABI sceHttpDbgShowMemoryPoolStat(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI sceHttpDbgShowMemoryPoolStat(void) {
+    constexpr auto maxCapacity = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t capacity = 0;
+    {
+        std::lock_guard lock(g_stateMutex);
+        for (const auto& entry : g_contextPoolSizes) {
+            if (entry.second > maxCapacity - capacity) {
+                capacity = maxCapacity;
+                break;
+            }
+            capacity += entry.second;
+        }
+    }
+    std::printf(" current      max\n00000000 %08" PRIx64 "\n", capacity);
 }
 
 int APS5_VABI sceHttpDbgGetConnectionStat(std::int32_t connectionId, HttpConnectionStat* stat) {
