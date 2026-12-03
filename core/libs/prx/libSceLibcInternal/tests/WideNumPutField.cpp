@@ -11,6 +11,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -185,6 +186,7 @@ void CheckErrors() {
 
 GuestLocale::String g_malformedGrouping{};
 unsigned g_freeCalls = 0;
+std::set<void*> g_live;
 
 GuestLocale::String* APS5_VABI MalformedGrouping(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) {
     *result = g_malformedGrouping;
@@ -222,6 +224,11 @@ void CheckGuestPointers() {
     roIosInit.locale = classic;
     roIosInit.width = 4;
     std::memcpy(roPage, &roIosInit, sizeof(roIosInit));
+    auto* roLargePtr = roPage + 256;
+    void* roLargeRaw = roPage + 256 - GuestStringStorage::AllocationAlignment;
+    std::memcpy(roLargePtr - sizeof(void*), &roLargeRaw, sizeof(roLargeRaw));
+    roLargePtr[0] = 3;
+    roLargePtr[1] = 0;
 #ifdef _WIN32
     DWORD previous = 0;
     Require(VirtualProtect(roPage, page, PAGE_READONLY, &previous) != 0, "protect readonly page");
@@ -353,6 +360,54 @@ void CheckGuestPointers() {
     }), "rejects oversized grouping string without releasing");
     Require(g_freeCalls == 0, "oversized grouping string did not invoke free");
 
+    alignas(GuestStringStorage::AllocationAlignment) std::array<std::byte, 256> fakeLarge{};
+    auto* alignedBase = fakeLarge.data() + GuestStringStorage::AllocationAlignment;
+    void* bogusRaw = reinterpret_cast<void*>(guard);
+    std::memcpy(alignedBase - sizeof(void*), &bogusRaw, sizeof(bogusRaw));
+    alignedBase[0] = std::byte{3};
+    alignedBase[1] = std::byte{0};
+    g_malformedGrouping = {};
+    g_malformedGrouping.pointer = reinterpret_cast<char*>(alignedBase);
+    g_malformedGrouping.size = 1;
+    g_malformedGrouping.capacity = GuestStringStorage::LargeAllocation;
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &customIos, u'*', &digit, 1);
+    }), "rejects forged large-allocation header without releasing");
+    Require(g_freeCalls == 0, "forged large-allocation header did not invoke free");
+
+    g_malformedGrouping = {};
+    g_malformedGrouping.pointer = reinterpret_cast<char*>(roLargePtr);
+    g_malformedGrouping.size = 1;
+    g_malformedGrouping.capacity = GuestStringStorage::LargeAllocation - 1;
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &customIos, u'*', &digit, 1);
+    }), "rejects read-only large-allocation grouping string with matching header without releasing");
+    Require(g_freeCalls == 0, "read-only large-allocation grouping string did not invoke free");
+
+    g_malformedGrouping = {};
+    g_malformedGrouping.pointer = reinterpret_cast<char*>(roPage + page - 1);
+    g_malformedGrouping.size = 1;
+    g_malformedGrouping.capacity = 32;
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &customIos, u'*', &digit, 1);
+    }), "rejects heap grouping string with unreadable terminator or read-only storage without releasing");
+    Require(g_freeCalls == 0, "read-only or terminator-straddling grouping string did not invoke free");
+
+    const std::size_t liveBeforeLarge = g_live.size();
+    char* genuineLarge = static_cast<char*>(GuestStringStorage::Allocate(GuestStringStorage::LargeAllocation));
+    genuineLarge[0] = 3;
+    genuineLarge[1] = '\0';
+    g_malformedGrouping = {};
+    g_malformedGrouping.pointer = genuineLarge;
+    g_malformedGrouping.size = 1;
+    g_malformedGrouping.capacity = GuestStringStorage::LargeAllocation - 1;
+    stream = MakeWide();
+    char groupedDigits[] = "1234";
+    const GuestLocale::OutputIterator largeOut = WideIntegerPut(
+        nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &customIos, u'*', groupedDigits, 4);
+    Require(!largeOut.failed && stream.accepted == u"1'234", "genuine large-allocation grouping formats and releases cleanly");
+    Require(g_freeCalls == 1 && g_live.size() == liveBeforeLarge, "genuine large-allocation grouping freed exact raw base once");
+
     _ZNSt8numpunctIwE2idE_nid_postfix = savedPunctId;
     _ZNSt5ctypeIwE2idE_nid_postfix = savedCtypeId;
 
@@ -363,17 +418,32 @@ void CheckGuestPointers() {
 #endif
 }
 
-void* APS5_VABI TestAllocate(std::size_t size) { return std::malloc(size); }
+void* APS5_VABI TestAllocate(std::size_t size) {
+    void* pointer = std::malloc(size ? size : 1);
+    if (pointer) g_live.insert(pointer);
+    return pointer;
+}
 void APS5_VABI TestFree(void* pointer) {
-    if (pointer) ++g_freeCalls;
+    if (!pointer) return;
+    ++g_freeCalls;
+    if (g_live.erase(pointer) != 1) std::abort();
     std::free(pointer);
 }
-void* APS5_VABI TestCalloc(std::size_t count, std::size_t size) { return std::calloc(count, size); }
-void* APS5_VABI TestReallocate(void* pointer, std::size_t size) { return std::realloc(pointer, size); }
-void* APS5_VABI TestAlign(std::size_t, std::size_t size) { return std::malloc(size); }
-void* APS5_VABI TestRealign(void* pointer, std::size_t size, std::size_t) { return std::realloc(pointer, size); }
+void* APS5_VABI TestCalloc(std::size_t count, std::size_t size) {
+    void* pointer = std::calloc(count, size);
+    if (pointer) g_live.insert(pointer);
+    return pointer;
+}
+void* APS5_VABI TestReallocate(void* pointer, std::size_t size) {
+    if (pointer) g_live.erase(pointer);
+    void* next = std::realloc(pointer, size);
+    if (next) g_live.insert(next);
+    return next;
+}
+void* APS5_VABI TestAlign(std::size_t, std::size_t size) { return TestAllocate(size); }
+void* APS5_VABI TestRealign(void* pointer, std::size_t size, std::size_t) { return TestReallocate(pointer, size); }
 int APS5_VABI TestPosixAlign(void** pointer, std::size_t, std::size_t size) {
-    *pointer = std::malloc(size);
+    *pointer = TestAllocate(size);
     return *pointer ? 0 : 12;
 }
 
