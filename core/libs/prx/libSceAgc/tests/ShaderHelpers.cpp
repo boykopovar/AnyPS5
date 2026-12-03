@@ -129,6 +129,15 @@ void UnmappedPrimStatePointers(const Shader& vertex) {
     RequireRejected([&] { sceAgcUpdatePrimState(readOnlyContextRegs, nullptr, static_cast<std::uint32_t>(PrimitiveType::LineStrip)); });
     RequireRejected([&] { sceAgcUpdatePrimState(nullptr, readOnlyPrimitiveRegs, static_cast<std::uint32_t>(PrimitiveType::LineStrip)); });
     Require(readOnlyContext[1].value == 0 && readOnlyPrimitive[2].value == 0);
+    preparations = 0;
+    RequireRejected([&] { sceAgcCreatePrimState(context.data(), readOnlyPrimitiveRegs, nullptr, &vertex, 7); });
+    RequireRejected([&] { sceAgcCreatePrimState(context.data(), unmappedRegs, nullptr, &vertex, 7); });
+    RequireRejected([&] { sceAgcCreatePrimState(readOnlyContextRegs, primitive.data(), nullptr, &vertex, 7); });
+    RequireRejected([&] { sceAgcCreatePrimState(unmappedRegs, primitive.data(), nullptr, &vertex, 7); });
+    Require(preparations == 0);
+    for (const auto value : context) Require(value.value == 0xdeadbeef);
+    for (const auto value : primitive) Require(value.value == 0xdeadbeef);
+    Require(readOnlyContext[1].value == 0 && readOnlyPrimitive[2].value == 0);
 }
 }
 

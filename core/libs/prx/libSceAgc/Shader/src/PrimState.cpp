@@ -3,8 +3,10 @@
 #include <cstdio>
 #include <array>
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <prx/libc/include/General.hpp>
+#include <prx/libc/include/GuestArena.hpp>
 
 #include "SceShaders.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
@@ -20,6 +22,11 @@ void RequireSpecialOffset(const ShaderRegister& reg, std::uint32_t expected, con
         std::snprintf(message, sizeof(message), "sceAgcCreatePrimState: %s special register at offset 0x%x, expected 0x%x", name, static_cast<unsigned>(reg.offset), static_cast<unsigned>(expected));
         throw std::runtime_error(message);
     }
+}
+
+bool OpenHostWrite(std::optional<GuestArena::HostWrite>& scope, void* pointer, std::size_t bytes) {
+    scope.emplace(pointer, bytes);
+    return scope->Open() && GuestWritable_nid_no_patch(pointer, bytes);
 }
 
 }
@@ -64,6 +71,14 @@ int APS5_VABI sceAgcCreatePrimState(ShaderRegister* cx_regs, ShaderRegister* uc_
         contextValues[1] = {ShaderRegs::VGT_GS_OUT_PRIM_TYPE, GraphicsPrimTypeToGsOut(prim_type)};
     }
     std::array<ShaderRegister, 3> primitiveValues{gsSpecials.ge_cntl, hs != nullptr ? hsSpecials.ge_user_vgpr_en : gsSpecials.ge_user_vgpr_en, ShaderRegister{ShaderRegs::VGT_PRIMITIVE_TYPE, prim_type}};
+    std::optional<GuestArena::HostWrite> contextWrite;
+    std::optional<GuestArena::HostWrite> primitiveWrite;
+    if (cx_regs != nullptr && !OpenHostWrite(contextWrite, cx_regs, sizeof(contextValues))) {
+        throw std::runtime_error(std::string(__func__) + ": cx_regs is not writable");
+    }
+    if (uc_regs != nullptr && !OpenHostWrite(primitiveWrite, uc_regs, sizeof(primitiveValues))) {
+        throw std::runtime_error(std::string(__func__) + ": uc_regs is not writable");
+    }
     const std::array<const Shader*, 2> stages{hs, gs};
     const bool patch = prim_type == static_cast<std::uint32_t>(ShaderRegs::PrimitiveType::Patch);
     if (patch == ((contextValues[0].value & ShaderRegs::VGT_SHADER_STAGES_HS_BIT) != 0)) {
