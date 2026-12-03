@@ -8,7 +8,6 @@
 #include FT_MULTIPLE_MASTERS_H
 
 #include <array>
-#include <cerrno>
 #include <cstddef>
 #include <utility>
 
@@ -17,18 +16,10 @@ static_assert(sizeof(FT_UInt) == sizeof(std::uint32_t) && sizeof(FreeType::Guest
 
 namespace {
 
-bool CopyIn(void* destination, const void* source, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    return copied;
-}
-
-bool CopyOut(void* destination, const void* source, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    return copied;
+FT_Library ReadLibraryHost(const FreeType::GuestLibrary* library) {
+    FT_Library host = nullptr;
+    if (!library || !GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host))) return nullptr;
+    return host;
 }
 
 }
@@ -36,10 +27,10 @@ bool CopyOut(void* destination, const void* source, std::size_t bytes) {
 extern "C" {
 
 int APS5_VABI freetypeLegacyLibrarySetLcdGeometry_nid_no_patch(FreeType::GuestLibrary* library, const FreeType::GuestVector* sub) {
-    const FT_Library host = library ? library->host : nullptr;
+    const FT_Library host = ReadLibraryHost(library);
     if (!host || !sub) return FT_Library_SetLcdGeometry(host, nullptr);
     std::array<FreeType::GuestVector, 3> guest{};
-    if (!CopyIn(guest.data(), sub, sizeof(guest))) return FT_Library_SetLcdGeometry(host, nullptr);
+    if (!GuestCopyIn_nid_no_patch(guest.data(), sub, sizeof(guest))) return FT_Library_SetLcdGeometry(host, nullptr);
     std::array<FT_Vector, 3> native{};
     for (std::size_t index = 0; index < native.size(); ++index) {
         if (!std::in_range<FT_Pos>(guest[index].x) || !std::in_range<FT_Pos>(guest[index].y)) NotImplemented_nid_no_patch(__func__);
@@ -60,7 +51,7 @@ int APS5_VABI libfreetypeGetVarAxisFlags_nid_no_patch(void* master, std::uint32_
     const FT_Error error = FT_Get_Var_Axis_Flags(native, axisIndex, &value);
     if (error) return error;
     GuestArena::HostWrite write(flags, sizeof(value));
-    if (!write.Open() || !GuestWritable_nid_no_patch(flags, sizeof(value)) || !CopyOut(flags, &value, sizeof(value))) return FT_Err_Invalid_Argument;
+    if (!write.Open() || !GuestWritable_nid_no_patch(flags, sizeof(value)) || !GuestCopyOut_nid_no_patch(flags, &value, sizeof(value))) return FT_Err_Invalid_Argument;
     return 0;
 }
 APS5_EXPORT("+sDVkl3aAR8", libfreetypeGetVarAxisFlags_nid_no_patch);
