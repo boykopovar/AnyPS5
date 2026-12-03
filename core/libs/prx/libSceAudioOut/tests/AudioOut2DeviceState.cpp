@@ -111,6 +111,10 @@ void ContextSetAttributesChecksArguments(AudioOut2ContextHandle context) {
         const AudioOut2Attribute refused{id, 0, &one, sizeof(one)};
         Require(sceAudioOut2ContextSetAttributes(context, &refused, 1) == errorInvalidParam);
     }
+    for (const std::uint32_t id : {5u, 6u, 0x101u}) {
+        const AudioOut2Attribute unmeasured{id, 0, &one, sizeof(one)};
+        Require(sceAudioOut2ContextSetAttributes(context, &unmeasured, 1) == 0);
+    }
     const AudioOut2Attribute nullValue{2, 0, nullptr, sizeof(one)};
     Require(sceAudioOut2ContextSetAttributes(context, &nullValue, 1) == errorInvalidParam);
     const AudioOut2Attribute emptyValue{2, 0, &one, 0};
