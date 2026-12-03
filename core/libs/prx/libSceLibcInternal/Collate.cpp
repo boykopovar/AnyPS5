@@ -163,6 +163,8 @@ void CopyGuestRange(const char* first, const char* last, std::string& destinatio
     if (endAddr < beginAddr)
         throw std::invalid_argument(std::string(function) + ": invalid character range");
     const std::size_t length = endAddr - beginAddr;
+    if (length != 0 && !CheckReadable(first, length))
+        throw std::invalid_argument(std::string(function) + ": unreadable character range");
     destination.resize(length);
     if (length != 0 && !CopyInBytes(destination.data(), first, length))
         throw std::invalid_argument(std::string(function) + ": unreadable character range");
