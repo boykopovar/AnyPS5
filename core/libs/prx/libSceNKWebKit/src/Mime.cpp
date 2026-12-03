@@ -51,7 +51,35 @@
  * THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+// Derived from WebKit/WebKit/Source/WebCore/platform/LegacySchemeRegistry.cpp@7dba47c0816064cba98c0aae6bb92ffd683eac85
+/*
+ * Copyright (C) 2010 Apple Inc. All Rights Reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE, INC. ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ */
+
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/MimeExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/SecurityOriginAbi.hpp"
@@ -85,38 +113,17 @@ char16_t GetChar(const NKWebKit::WtfAbi::StringView& view, unsigned index) {
     return static_cast<const char16_t*>(view.data)[index];
 }
 
+char16_t ToASCIILower(char16_t c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char16_t>(c | 0x20) : c;
+}
+
 bool EqualIgnoringASCIICase(const NKWebKit::WtfAbi::StringImpl* impl, std::string_view s) {
     if (!impl) return s.empty();
     if (impl->length != s.length()) return false;
     for (unsigned i = 0; i < impl->length; ++i) {
         char16_t c1 = GetChar(impl, i);
         char c2 = s[i];
-        if (std::tolower(static_cast<unsigned char>(c1)) != std::tolower(static_cast<unsigned char>(c2))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool EqualIgnoringASCIICase(const NKWebKit::WtfAbi::StringView& view, std::string_view s) {
-    if (view.length != s.length()) return false;
-    for (unsigned i = 0; i < view.length; ++i) {
-        char16_t c1 = GetChar(view, i);
-        char c2 = s[i];
-        if (std::tolower(static_cast<unsigned char>(c1)) != std::tolower(static_cast<unsigned char>(c2))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool StartsWithIgnoringASCIICase(const NKWebKit::WtfAbi::StringImpl* impl, std::string_view prefix) {
-    if (!impl) return prefix.empty();
-    if (impl->length < prefix.length()) return false;
-    for (unsigned i = 0; i < prefix.length(); ++i) {
-        char16_t c1 = GetChar(impl, i);
-        char c2 = prefix[i];
-        if (std::tolower(static_cast<unsigned char>(c1)) != std::tolower(static_cast<unsigned char>(c2))) {
+        if (ToASCIILower(c1) != ToASCIILower(static_cast<char16_t>(static_cast<unsigned char>(c2)))) {
             return false;
         }
     }
@@ -139,19 +146,12 @@ bool EqualLettersIgnoringASCIICase(const NKWebKit::WtfAbi::StringImpl* impl, std
     return length == lowercaseLetters.length() && StartsWithLettersIgnoringASCIICase(impl, lowercaseLetters);
 }
 
-char16_t ToASCIILower(char16_t c) {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char16_t>(c | 0x20) : c;
-}
-
-bool LiteralLessThanASCIICaseFolding(std::string_view lowercaseLiteral, const NKWebKit::WtfAbi::StringImpl* impl) {
-    unsigned length = impl ? impl->length : 0;
-    for (unsigned i = 0; i < length; ++i) {
-        if (i >= lowercaseLiteral.length()) return true;
-        char16_t c = ToASCIILower(GetChar(impl, i));
-        char16_t literal = static_cast<char16_t>(lowercaseLiteral[i]);
-        if (c != literal) return literal < c;
+bool EqualLettersIgnoringASCIICase(const NKWebKit::WtfAbi::StringView& view, std::string_view lowercaseLetters) {
+    if (view.length != lowercaseLetters.length()) return false;
+    for (unsigned i = 0; i < view.length; ++i) {
+        if ((GetChar(view, i) | 0x20) != static_cast<char16_t>(lowercaseLetters[i])) return false;
     }
-    return false;
+    return true;
 }
 
 bool EqualIgnoringASCIICase(std::string_view a, std::string_view b) {
@@ -171,7 +171,7 @@ bool EndsWithIgnoringASCIICase(const NKWebKit::WtfAbi::StringImpl* impl, std::st
     for (unsigned i = 0; i < suffix.length(); ++i) {
         char16_t c1 = GetChar(impl, offset + i);
         char c2 = suffix[i];
-        if (std::tolower(static_cast<unsigned char>(c1)) != std::tolower(static_cast<unsigned char>(c2))) {
+        if (ToASCIILower(c1) != ToASCIILower(static_cast<char16_t>(static_cast<unsigned char>(c2)))) {
             return false;
         }
     }
@@ -297,7 +297,7 @@ static const char* const kJavaScriptTypes[] = {
 bool IsSupportedJavaScriptMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (!impl) return false;
     for (const char* t : kJavaScriptTypes) {
-        if (EqualIgnoringASCIICase(impl, t)) return true;
+        if (EqualLettersIgnoringASCIICase(impl, t)) return true;
     }
     return false;
 }
@@ -323,7 +323,10 @@ bool IsSupportedNonImageMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     for (const char* t : kNonImageTypes) {
         if (EqualIgnoringASCIICase(impl, t)) return true;
     }
-    return IsSupportedJavaScriptMIMEType(impl);
+    for (const char* t : kJavaScriptTypes) {
+        if (EqualIgnoringASCIICase(impl, t)) return true;
+    }
+    return false;
 }
 
 static const char* const kImageTypes[] = {
@@ -391,14 +394,14 @@ static const char* const kUnsupportedTextTypes[] = {
 bool IsUnsupportedTextMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (!impl) return false;
     for (const char* t : kUnsupportedTextTypes) {
-        if (EqualIgnoringASCIICase(impl, t)) return true;
+        if (EqualLettersIgnoringASCIICase(impl, t)) return true;
     }
     return false;
 }
 
 bool IsSupportedJSONMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (!impl || impl->length == 0) return false;
-    if (EqualIgnoringASCIICase(impl, "application/json") || EqualIgnoringASCIICase(impl, "text/json")) {
+    if (EqualLettersIgnoringASCIICase(impl, "application/json") || EqualLettersIgnoringASCIICase(impl, "text/json")) {
         return true;
     }
     if (EndsWithIgnoringASCIICase(impl, "+json") && impl->length >= 8) {
@@ -418,7 +421,7 @@ bool IsSupportedJSONMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
 
 bool IsXMLMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (!impl) return false;
-    if (EqualIgnoringASCIICase(impl, "text/xml") || EqualIgnoringASCIICase(impl, "application/xml")) {
+    if (EqualLettersIgnoringASCIICase(impl, "text/xml") || EqualLettersIgnoringASCIICase(impl, "application/xml")) {
         return true;
     }
     if (!EndsWithIgnoringASCIICase(impl, "+xml")) {
@@ -577,9 +580,24 @@ constexpr std::string_view kSystemPreviewMIMETypes[] = {
 };
 
 bool IsSystemPreviewMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
-    auto it = std::lower_bound(std::begin(kSystemPreviewMIMETypes), std::end(kSystemPreviewMIMETypes), impl,
-        [](std::string_view literal, const NKWebKit::WtfAbi::StringImpl* key) { return LiteralLessThanASCIICaseFolding(literal, key); });
-    return it != std::end(kSystemPreviewMIMETypes) && EqualLettersIgnoringASCIICase(impl, *it);
+    for (std::string_view literal : kSystemPreviewMIMETypes) {
+        if (EqualLettersIgnoringASCIICase(impl, literal)) return true;
+    }
+    return false;
+}
+
+void AppendIfNotContains(NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String>& vector, const NKWebKit::WtfAbi::String& value) {
+    for (unsigned i = 0; i < vector.size; ++i) {
+        if (_ZN3WTF5equalEPKNS_10StringImplES2_(vector.buffer[i].impl, value.impl)) return;
+    }
+    vector.append(value);
+}
+
+NKWebKit::WtfAbi::String TrimmedExtension(const NKWebKit::WtfAbi::String& extension) {
+    if (extension.impl && _ZNK3WTF10StringImpl10startsWithEDs(extension.impl, u'.')) {
+        return _ZN3WTF10StringImpl9substringEjj(extension.impl, 1, extension.impl->length - 1);
+    }
+    return extension;
 }
 
 }  // namespace
@@ -696,10 +714,10 @@ bool APS5_VABI _ZN7WebCore16MIMETypeRegistry14isTextMIMETypeERKN3WTF6StringE(con
     if (!mimeType.impl) return false;
     if (IsSupportedJavaScriptMIMEType(mimeType.impl)) return true;
     if (IsSupportedJSONMIMEType(mimeType.impl)) return true;
-    if (StartsWithIgnoringASCIICase(mimeType.impl, "text/")) {
-        if (!EqualIgnoringASCIICase(mimeType.impl, "text/html")
-            && !EqualIgnoringASCIICase(mimeType.impl, "text/xml")
-            && !EqualIgnoringASCIICase(mimeType.impl, "text/xsl")) {
+    if (StartsWithLettersIgnoringASCIICase(mimeType.impl, "text/")) {
+        if (!EqualLettersIgnoringASCIICase(mimeType.impl, "text/html")
+            && !EqualLettersIgnoringASCIICase(mimeType.impl, "text/xml")
+            && !EqualLettersIgnoringASCIICase(mimeType.impl, "text/xsl")) {
             return true;
         }
     }
@@ -709,18 +727,24 @@ bool APS5_VABI _ZN7WebCore16MIMETypeRegistry14isTextMIMETypeERKN3WTF6StringE(con
 NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String> APS5_VABI _ZN7WebCore16MIMETypeRegistry16allowedMIMETypesERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEES8_(
     const NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String>& mimeTypes,
     const NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String>& extensions) {
-    std::vector<std::optional<std::string>> collected;
-    for (unsigned i = 0; i < mimeTypes.size; ++i) {
-        if (!mimeTypes.buffer[i].impl) {
-            if (std::find(collected.begin(), collected.end(), std::nullopt) == collected.end()) {
-                collected.push_back(std::nullopt);
+    NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String> result(mimeTypes.size + extensions.size);
+    const auto appendIfNotContains = [&result](const NKWebKit::WtfAbi::String& candidate) {
+        for (unsigned i = 0; i < result.size; ++i) {
+            const auto* present = result.buffer[i].impl;
+            if (!present || !candidate.impl) {
+                if (present == candidate.impl) return;
+                continue;
             }
-        } else {
-            std::string s = ToStdStringLower(mimeTypes.buffer[i].impl);
-            if (std::find_if(collected.begin(), collected.end(), [&](const auto& opt) { return opt && *opt == s; }) == collected.end()) {
-                collected.push_back(std::move(s));
-            }
+            if (present->length != candidate.impl->length) continue;
+            unsigned index = 0;
+            while (index < present->length && GetChar(present, index) == GetChar(candidate.impl, index)) ++index;
+            if (index == present->length) return;
         }
+        result.append(candidate);
+    };
+    for (unsigned i = 0; i < mimeTypes.size; ++i) {
+        const auto& mimeType = mimeTypes.buffer[i];
+        appendIfNotContains(mimeType.impl ? _ZNK3WTF6String23convertToASCIILowercaseEv(&mimeType) : MakeStringNull());
     }
     for (unsigned i = 0; i < extensions.size; ++i) {
         if (extensions.buffer[i].impl) {
@@ -735,26 +759,16 @@ NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String> APS5_VABI _ZN7WebCore16MIMETy
                 for (std::size_t j = 0; mime[j] != '\0'; ++j) {
                     s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(mime[j]))));
                 }
-                if (std::find_if(collected.begin(), collected.end(), [&](const auto& opt) { return opt && *opt == s; }) == collected.end()) {
-                    collected.push_back(std::move(s));
-                }
+                appendIfNotContains(MakeString(s));
             }
-        }
-    }
-    NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String> result(static_cast<unsigned>(collected.size()));
-    for (const auto& item : collected) {
-        if (!item) {
-            result.append(MakeStringNull());
-        } else {
-            result.append(MakeString(*item));
         }
     }
     return result;
 }
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry19isXMLEntityMIMETypeEN3WTF10StringViewE(NKWebKit::WtfAbi::StringView mimeType) {
-    return EqualIgnoringASCIICase(mimeType, "text/xml-external-parsed-entity")
-        || EqualIgnoringASCIICase(mimeType, "application/xml-external-parsed-entity");
+    return EqualLettersIgnoringASCIICase(mimeType, "text/xml-external-parsed-entity")
+        || EqualLettersIgnoringASCIICase(mimeType, "application/xml-external-parsed-entity");
 }
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
@@ -800,9 +814,9 @@ NKWebKit::WtfAbi::FixedVector<NKWebKit::WtfAbi::ASCIILiteral> APS5_VABI _ZN7WebC
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry25isPDFOrPostScriptMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
     if (!mimeType.impl) return false;
-    return EqualIgnoringASCIICase(mimeType.impl, "application/pdf")
-        || EqualIgnoringASCIICase(mimeType.impl, "text/pdf")
-        || EqualIgnoringASCIICase(mimeType.impl, "application/postscript");
+    return EqualLettersIgnoringASCIICase(mimeType.impl, "application/pdf")
+        || EqualLettersIgnoringASCIICase(mimeType.impl, "text/pdf")
+        || EqualLettersIgnoringASCIICase(mimeType.impl, "application/postscript");
 }
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
@@ -811,7 +825,7 @@ bool APS5_VABI _ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WT
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry28isSupportedTextTrackMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
     if (!mimeType.impl) return false;
-    return EqualIgnoringASCIICase(mimeType.impl, "text/vtt");
+    return EqualLettersIgnoringASCIICase(mimeType.impl, "text/vtt");
 }
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry29isSupportedJavaScriptMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
@@ -844,10 +858,20 @@ NKWebKit::WtfAbi::String APS5_VABI _ZN7WebCore16MIMETypeRegistry30appendFileExte
     if (ext[0] == '\0') {
         return filename;
     }
-    std::string base = ToString(filename.impl);
-    base.push_back('.');
-    base.append(ext);
-    return MakeString(base);
+    const std::string_view extension(ext);
+    const unsigned length = filename.impl->length;
+    if (filename.impl->hashAndFlags & 4) {
+        const auto* characters = static_cast<const unsigned char*>(filename.impl->data);
+        std::vector<unsigned char> name(characters, characters + length);
+        name.push_back('.');
+        name.insert(name.end(), extension.begin(), extension.end());
+        return _ZN3WTF10StringImpl6createEPKhj(name.data(), static_cast<unsigned>(name.size()));
+    }
+    const auto* characters = static_cast<const char16_t*>(filename.impl->data);
+    std::u16string name(characters, characters + length);
+    name.push_back(u'.');
+    name.insert(name.end(), extension.begin(), extension.end());
+    return _ZN3WTF10StringImpl6createEPKDsj(name.data(), static_cast<unsigned>(name.size()));
 }
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry32containsImageMIMETypeForEncodingERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEES8_(
@@ -871,7 +895,7 @@ NKWebKit::WtfAbi::String APS5_VABI _ZN7WebCore16MIMETypeRegistry33preferredImage
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry34isSupportedImageVideoOrSVGMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
     if (!mimeType.impl) return false;
-    return IsSupportedImageMIMEType(mimeType.impl) || EqualIgnoringASCIICase(mimeType.impl, "image/svg+xml");
+    return IsSupportedImageMIMEType(mimeType.impl) || EqualLettersIgnoringASCIICase(mimeType.impl, "image/svg+xml");
 }
 
 NKWebKit::WtfAbi::String APS5_VABI _ZN7WebCore16MIMETypeRegistry15mimeTypeForPathERKN3WTF6StringE(const NKWebKit::WtfAbi::String& path) {
@@ -904,6 +928,42 @@ NKWebKit::WtfAbi::String APS5_VABI _ZN7WebCore16MIMETypeRegistry25mediaMIMETypeF
     return MakeString(MediaMIMETypeForExtension(ToString(extension.impl)));
 }
 
+bool APS5_VABI _ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
+    if (IsSupportedImageMIMEType(mimeType.impl)) return true;
+    if (IsSupportedNonImageMIMEType(mimeType.impl)) return true;
+    if (!mimeType.impl || mimeType.impl->length == 0) return false;
+    if (IsSupportedJavaScriptMIMEType(mimeType.impl)) return true;
+    if (IsSupportedJSONMIMEType(mimeType.impl)) return true;
+    if (StartsWithLettersIgnoringASCIICase(mimeType.impl, "text/")) return !IsUnsupportedTextMIMEType(mimeType.impl);
+    NotImplemented_nid_no_patch(__func__);
+}
+
+NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String> APS5_VABI _ZN7WebCore16MIMETypeRegistry21extensionsForMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String&) {
+    return {};
+}
+
+NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String> APS5_VABI _ZN7WebCore16MIMETypeRegistry21allowedFileExtensionsERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEES8_(
+    const NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String>& mimeTypes,
+    const NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String>& extensions) {
+    NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String> result;
+    for (unsigned i = 0; i < mimeTypes.size; ++i) {
+        auto perType = _ZN7WebCore16MIMETypeRegistry21extensionsForMIMETypeERKN3WTF6StringE(mimeTypes.buffer[i]);
+        for (unsigned j = 0; j < perType.size; ++j) {
+            AppendIfNotContains(result, perType.buffer[j]);
+        }
+    }
+    for (unsigned i = 0; i < extensions.size; ++i) {
+        auto trimmed = TrimmedExtension(extensions.buffer[i]);
+        AppendIfNotContains(result, trimmed);
+    }
+    return result;
+}
+
+bool APS5_VABI _ZN7WebCore16MIMETypeRegistry24isSupportedMediaMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
+    if (!mimeType.impl || mimeType.impl->length == 0) return false;
+    NotImplemented_nid_no_patch(__func__);
+}
+
 }
 
 namespace NKWebKit::WebCoreAbi {
@@ -916,6 +976,16 @@ bool ShouldTreatURLSchemeAsNoAccess(const WtfAbi::StringImpl* scheme) {
 bool ShouldPartitionCacheForURLScheme(const WtfAbi::StringImpl* scheme) {
     std::lock_guard lock(g_schemeMutex);
     return HasScheme(g_cachePartitionedSchemes, scheme);
+}
+
+bool CanDisplayOnlyIfCanRequest(const WtfAbi::StringImpl* scheme) {
+    std::lock_guard lock(g_schemeMutex);
+    return HasScheme(g_canDisplayOnlySchemes, scheme);
+}
+
+bool ShouldTreatURLSchemeAsDisplayIsolated(const WtfAbi::StringImpl* scheme) {
+    std::lock_guard lock(g_schemeMutex);
+    return HasScheme(g_displayIsolatedSchemes, scheme);
 }
 
 }  // namespace NKWebKit::WebCoreAbi

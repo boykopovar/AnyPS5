@@ -1,9 +1,11 @@
 #include "prx/libSceNKWebKitRequirements/libSceNKWebKitRequirements.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <libpsl.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <chrono>
 #include <cstdio>
@@ -14,6 +16,23 @@
 #include <string>
 
 namespace {
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == sizeof(FileStream)) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
 
 void AssertTrue(bool condition, const char* message) {
     if (!condition) {
@@ -82,6 +101,24 @@ void TestSuffixAndRegistrableDomain() {
     AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "www.example.com", "example.com") == 1, "cookie domain example.com should be acceptable");
     AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "www.example.com", "com") == 0, "cookie domain com should not be acceptable");
     AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "www.example.com", "other.com") == 0, "cookie domain other.com should not be acceptable");
+
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "192.168.0.1", "192.168.0.1") == 1, "an IPv4 host should accept its own address");
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "192.168.0.1", "0.1") == 0, "an IPv4 host should reject a cookie domain that only ends it");
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "1.2.3", "2.3") == 1, "1.2.3 is a host name for inet_pton");
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "0x7f.0.0.1", "0.0.1") == 1, "0x7f.0.0.1 is a host name for inet_pton");
+
+    const char* const names[][2]{{"WWW.Example.COM", "example.com"}, {"www.example.com", "EXAMPLE.COM"},
+        {"www.example.com", "..example.com"}, {"remember.his.name", "his.name"}, {"forgot.his.name", "his.name"},
+        {"sub.domain.co.uk", "domain.co.uk"}, {"example.com", "www.example.com"}, {"wwwexample.com", "example.com"}};
+    for (const auto& name : names) {
+        AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, name[0], name[1]) == psl_is_cookie_domain_acceptable(psl_builtin(), name[0], name[1]),
+            "psl_is_cookie_domain_acceptable should answer as libpsl for host names");
+    }
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "WWW.Example.COM", "example.com") == 0, "libpsl compares names case-sensitively, as it expects lowercase input");
+    errno = 37;
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, reinterpret_cast<const char*>(0x10), "example.com") == 0, "an unreadable host should be rejected");
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "www.example.com", reinterpret_cast<const char*>(0x10)) == 0, "an unreadable cookie domain should be rejected");
+    AssertTrue(errno == 37, "cookie domain checks should preserve errno");
 }
 
 void TestStringConversionAndFileLoading() {
@@ -108,15 +145,31 @@ void TestStringConversionAndFileLoading() {
     AssertTrue(psl_suffix_wildcard_count_nid_postfix(loadedPsl) == 1, "loaded psl wildcard count mismatch");
     psl_free_nid_postfix(loadedPsl);
 
-    FileStream* fp = fopen_nid_postfix(datPath, "r");
-    AssertTrue(fp != nullptr, "cannot reopen the test list through the guest stdio");
-    NKWebKit::GuestPslCtx* fpPsl = psl_load_fp_nid_postfix(fp);
-    AssertTrue(feof_nid_postfix(fp) != 0, "psl_load_fp should read the guest stream to its end");
-    AssertTrue(fclose_nid_postfix(fp) == 0, "guest fclose failed");
-    AssertTrue(psl_load_fp_nid_postfix(nullptr) == nullptr, "psl_load_fp of a null stream should fail");
-    AssertTrue(fpPsl != nullptr, "psl_load_fp failed");
-    AssertTrue(psl_is_public_suffix_nid_postfix(fpPsl, "org") == 1, "fp psl 'org' failed");
-    psl_free_nid_postfix(fpPsl);
+    {
+        const ScopedHostWriteHook hostWriteHook;
+        auto* unmapped = reinterpret_cast<FileStream*>(std::uintptr_t{0x10});
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(unmapped);
+        g_expectedHostWriteHits = 0;
+        errno = 37;
+        AssertTrue(psl_load_fp_nid_postfix(unmapped) == nullptr, "psl_load_fp of an unmapped stream should fail");
+        AssertTrue(g_expectedHostWriteHits == 1, "unmapped psl_load_fp check should open HostWrite");
+        AssertTrue(errno == 37, "rejected psl_load_fp should preserve errno");
+
+        FileStream* fp = fopen_nid_postfix(datPath, "r");
+        AssertTrue(fp != nullptr, "cannot reopen the test list through the guest stdio");
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(fp);
+        g_expectedHostWriteHits = 0;
+        errno = EBUSY;
+        NKWebKit::GuestPslCtx* fpPsl = psl_load_fp_nid_postfix(fp);
+        AssertTrue(errno == EBUSY, "psl_load_fp should preserve host errno");
+        AssertTrue(g_expectedHostWriteHits == 1, "psl_load_fp should open HostWrite for the guest stream");
+        AssertTrue(feof_nid_postfix(fp) != 0, "psl_load_fp should read the guest stream to its end");
+        AssertTrue(fclose_nid_postfix(fp) == 0, "guest fclose failed");
+        AssertTrue(psl_load_fp_nid_postfix(nullptr) == nullptr, "psl_load_fp of a null stream should fail");
+        AssertTrue(fpPsl != nullptr, "psl_load_fp failed");
+        AssertTrue(psl_is_public_suffix_nid_postfix(fpPsl, "org") == 1, "fp psl 'org' failed");
+        psl_free_nid_postfix(fpPsl);
+    }
 
     NKWebKit::GuestPslCtx* latestPsl = psl_latest_nid_postfix(datPath);
     AssertTrue(latestPsl != nullptr, "psl_latest failed");
