@@ -658,6 +658,21 @@ void TestMultisampleStencilAliases(Context context) {
 
 }
 
+void TestRetiredMultisampleHtileReplacement(Context context) {
+    context.imageFormatProperties = sampledDepthProperties;
+    ClearDepthSurfaces(context.device);
+    std::vector<std::uint32_t> htileWords(static_cast<std::size_t>(HtileMetadataBytes({256, 256})) / 4u, 0xffffffffu);
+    DepthTarget target{0x74000000, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0, false, 4};
+    target.htileAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(htileWords.data()));
+    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a multisampled depth target with HTILE must retain attachment rendering");
+    const auto image = lastImage;
+    RetireDepthSurfaces(context.device, target.address, MultisampledDepthBytes_nid_no_patch(target.extent, 4u, target.samples));
+    RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(target.htileAddress), htileWords.size() * sizeof(std::uint32_t));
+    DepthSurfaceView(context, target);
+    Require(lastImage != image, "binding a retired multisampled depth surface again after only its HTILE memory was replaced must create a new surface");
+    ClearDepthSurfaces(context.device);
+}
+
 void TestRetiredSurfaceRelease(const Context& context) {
     ClearDepthSurfaces(context.device);
     constexpr VkExtent2D extent{256, 256};
@@ -1569,6 +1584,7 @@ void RunDepthSurfaceReuseTests() {
     TestFilledHtileAfterCopyClears(context);
     TestMultisampleDepthOwnership(context);
     TestMultisampleStencilAliases(context);
+    TestRetiredMultisampleHtileReplacement(context);
     TestStencilUnormView(context);
     TestUntrackedHtileScan(context);
     TestUntrackedHtileStencilScan(context);

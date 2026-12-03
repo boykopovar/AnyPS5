@@ -4486,7 +4486,8 @@ RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_
     forgetHtileReads(address, bytes);
     std::erase_if(clearedHtiles(), [&](const auto& cleared) { return cleared.first < end && address < cleared.first + cleared.second; });
     for (const auto& surface : surfaces()) {
-        if (!surfaceFootprintOverlaps(*surface, address, end, !surface->retired)) continue;
+        const bool keepsMetadata = surface->retired && surface->target.samples == 1u;
+        if (!surfaceFootprintOverlaps(*surface, address, end, !keepsMetadata)) continue;
         surface->active->store(false, std::memory_order_release);
         surface->hostWritten->store(false, std::memory_order_release);
         if (surface->retired) continue;
