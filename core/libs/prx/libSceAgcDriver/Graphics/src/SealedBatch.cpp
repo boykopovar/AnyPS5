@@ -25,7 +25,7 @@ bool FailureLatch::Fail(std::uint64_t serial, std::exception_ptr reason) noexcep
     std::lock_guard lock(mutex);
     const auto current = failedSerial.load(std::memory_order_relaxed);
     if (serial >= current) return false;
-    if (current == NoSerial || error == nullptr) error = reason;
+    if (!deviceLost.load(std::memory_order_relaxed) || error == nullptr) error = reason;
     failedSerial.store(serial, std::memory_order_release);
     return true;
 }

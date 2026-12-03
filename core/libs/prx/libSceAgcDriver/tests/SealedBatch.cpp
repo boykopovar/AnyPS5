@@ -228,6 +228,16 @@ void InlineReplayFailureReachesTheLatch() {
     retireUnsubmitted(*fourth);
 }
 
+void LowerSerialFailureKeepsItsOwnReason() {
+    FailureLatch latch;
+    Require(latch.Fail(2, std::make_exception_ptr(std::invalid_argument("replay failed at serial 2"))), "the first failure was not recorded");
+    Require(latch.Fail(1, std::make_exception_ptr(std::runtime_error("submit failed at serial 1"))), "a failure at a lower serial was not recorded");
+    Require(latch.FailedSerial() == 1, "the latch did not lower to the earlier serial");
+    Require(Throws<std::runtime_error>([&] { latch.ThrowFor(1); }), "a waiter on the lower serial got another serial's reason");
+    Require(!latch.Fail(3, std::make_exception_ptr(std::logic_error("late"))), "a failure after a lower serial was recorded");
+    Require(Throws<std::runtime_error>([&] { latch.ThrowFor(2); }), "a later failure replaced the reason of the lowest serial");
+}
+
 void CancelDoesNotImpersonateTheWorker() {
     FailureLatch latch;
     auto shared = std::make_shared<FakePool::Shared>();
@@ -765,6 +775,7 @@ int main(int argc, char** argv) {
         StreamsReplayInOrderAcrossChunks();
         SealedAndFailedAppendsPoison();
         InlineReplayFailureReachesTheLatch();
+        LowerSerialFailureKeepsItsOwnReason();
         CancelDoesNotImpersonateTheWorker();
         RefusedBatchWaitsForItsReplay();
         FailureReachesSerialWaiters();
