@@ -243,6 +243,49 @@ int main() {
     Audio3dInternal::SpatializeObject(5.0f, 0.0f, 0.0f, 0.6f, 0.0f, 1.0f, false, true, g, p);
     Require(std::fabs(g - 0.6f) < 1e-4f && std::fabs(p) < 1e-4f, "passthrough bypasses spatialization");
 
+    float g_far = 0.0f;
+    float p_far = 0.0f;
+    Audio3dInternal::SpatializeObject(1e20f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, false, false, g_far, p_far);
+    Require(std::isfinite(g_far) && g_far > 0.0f && g_far < 1e-19f && std::fabs(p_far - 1.0f) < 1e-4f,
+            "large finite position attenuates monotonically and preserves pan");
+
+    const float flt_max = std::numeric_limits<float>::max();
+    float g_max_axis = 0.0f;
+    float p_max_axis = 0.0f;
+    Audio3dInternal::SpatializeObject(flt_max, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, false, false, g_max_axis, p_max_axis);
+    Require(std::isfinite(g_max_axis) && g_max_axis >= 0.0f && g_max_axis < g_far && std::fabs(p_max_axis - 1.0f) < 1e-4f,
+            "FLT_MAX axis position attenuates monotonically without overflow jump");
+
+    float g_max_diag = 0.0f;
+    float p_max_diag = 0.0f;
+    Audio3dInternal::SpatializeObject(flt_max, flt_max, flt_max, 1.0f, 0.0f, 1.0f, false, false, g_max_diag, p_max_diag);
+    Require(std::isfinite(g_max_diag) && g_max_diag >= 0.0f && g_max_diag <= g_max_axis && std::fabs(p_max_diag - 0.70710678f) < 1e-4f,
+            "FLT_MAX diagonal position avoids intermediate norm and horiz overflow");
+
+    float g_max_diag_height = 0.0f;
+    float p_max_diag_height = 0.0f;
+    Audio3dInternal::SpatializeObject(flt_max, flt_max, -flt_max, 1.0f, 0.0f, 1.0f, true, false, g_max_diag_height, p_max_diag_height);
+    Require(std::isfinite(g_max_diag_height) && g_max_diag_height >= 0.0f && g_max_diag_height <= g_max_diag && std::fabs(p_max_diag_height - 0.57735027f) < 1e-4f,
+            "FLT_MAX rear height-aware position attenuates cleanly without NaN");
+
+    float g_nan = 0.0f;
+    float p_nan = 1.0f;
+    Audio3dInternal::SpatializeObject(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 0.75f, 0.0f, 1.0f, false, false, g_nan, p_nan);
+    Require(std::fabs(g_nan - 0.75f) < 1e-4f && std::fabs(p_nan) < 1e-4f,
+            "NaN coordinate safely falls back without NaN propagation");
+
+    float g_inf = 1.0f;
+    float p_inf = 1.0f;
+    Audio3dInternal::SpatializeObject(std::numeric_limits<float>::infinity(), 0.0f, 0.0f, 0.75f, 0.0f, 1.0f, false, false, g_inf, p_inf);
+    Require(g_inf == 0.0f && p_inf == 0.0f,
+            "infinite coordinate attenuates to silence without NaN");
+
+    float g_tiny = 0.0f;
+    float p_tiny = 1.0f;
+    Audio3dInternal::SpatializeObject(1e-7f, 0.0f, 0.0f, 0.75f, 0.0f, 1.0f, false, false, g_tiny, p_tiny);
+    Require(std::fabs(g_tiny - 0.75f) < 1e-4f && std::fabs(p_tiny) < 1e-4f,
+            "tiny distance safely falls back to full gain and center pan");
+
     std::int16_t bed_samples[2] = {4000, 4000};
     std::int16_t obj_samples[1] = {8000};
     Audio3dInternal::SpatializeObject(1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, false, false, g, p);
