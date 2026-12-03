@@ -465,17 +465,24 @@ def _offline_report(directory):
     environment = _environment(original["recipe"].get("environment", {}), shared=True)
     requires_validation = _requires_validation(environment)
     original["artifacts"] = report["artifacts"]
+    seen_run_paths = set()
     for run in original["runs"]:
         if not isinstance(run, dict) or run.get("arm") not in ARMS or run.get("phase") not in ("warmup", "trial"):
             raise ValueError("invalid run identity")
         if type(run.get("iteration")) is not int or not 1 <= run["iteration"] <= 20:
             raise ValueError("invalid run iteration")
-        if run.get("path") != f"runs/{run['phase']}-{run['iteration']:02d}-{run['arm']}":
+        run_path = f"runs/{run['phase']}-{run['iteration']:02d}-{run['arm']}"
+        if run.get("path") != run_path:
             raise ValueError("invalid run evidence path")
-        root = directory / run["path"]
+        if run_path in seen_run_paths:
+            raise ValueError(f"duplicate run evidence path: {run_path}")
+        seen_run_paths.add(run_path)
+        root = directory / run_path
         process = _read_json(root / "process.json")
         if not isinstance(process, dict) or type(process.get("timed_out")) is not bool or type(process.get("log_limit")) is not bool:
             raise ValueError("invalid process evidence")
+        if process.keys() & {"arm", "phase", "iteration", "path"}:
+            raise ValueError(f"process evidence contains run identity: {run_path}")
         if process.get("returncode") is not None and type(process["returncode"]) is not int:
             raise ValueError("invalid process return code")
         if not isinstance(process.get("io_errors"), list) or any(not isinstance(error, str) for error in process["io_errors"]):
