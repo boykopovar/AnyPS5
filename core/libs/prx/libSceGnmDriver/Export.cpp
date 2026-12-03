@@ -610,9 +610,12 @@ std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState350_nid_disambig1(std:
 std::uint32_t APS5_VABI sceGnmDrawInitToDefaultContextState_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
     if (!cmd) return static_cast<std::uint32_t>(-1);
     if (size != 0x20u) return 0;
-    if (sceKernelIsNeoMode()) std::copy(GnmNeo::ContextState.begin(), GnmNeo::ContextState.end(), cmd);
-    else std::copy(BaseContextState.begin(), BaseContextState.end(), cmd);
-    return 0x20u;
+    const bool neo = sceKernelIsNeoMode() != 0;
+    const void* state = neo ? static_cast<const void*>(GnmNeo::ContextState.data()) : BaseContextState.data();
+    const std::size_t bytes = neo ? sizeof(GnmNeo::ContextState) : sizeof(BaseContextState);
+    const GuestArena::HostWrite scope(cmd, bytes);
+    if (!scope.Open() || !GuestWritable_nid_no_patch(cmd, bytes)) return static_cast<std::uint32_t>(-1);
+    return GuestCopyOut_nid_no_patch(cmd, state, bytes) ? 0x20u : static_cast<std::uint32_t>(-1);
 }
 
 std::uint32_t APS5_VABI sceGnmDrawInitToDefaultContextState400_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
