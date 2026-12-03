@@ -165,6 +165,10 @@ struct Outline {
         }
         if (outline.n_points && !outline.points) NotImplemented_nid_no_patch(function);
         if (outline.n_points) {
+            if (!outline.tags) {
+                valid = false;
+                return;
+            }
             guestPoints.resize(outline.n_points);
             if (!TryCopyIn(guestPoints.data(), outline.points, guestPoints.size() * sizeof(GuestVector))) {
                 valid = false;
@@ -175,16 +179,18 @@ struct Outline {
                 points[index] = {static_cast<FT_Pos>(guestPoints[index].x), static_cast<FT_Pos>(guestPoints[index].y)};
             }
             native.points = points.data();
-            if (outline.tags) {
-                tags.resize(outline.n_points);
-                if (!TryCopyIn(tags.data(), outline.tags, tags.size())) {
-                    valid = false;
-                    return;
-                }
-                native.tags = reinterpret_cast<decltype(native.tags)>(tags.data());
+            tags.resize(outline.n_points);
+            if (!TryCopyIn(tags.data(), outline.tags, tags.size())) {
+                valid = false;
+                return;
             }
+            native.tags = reinterpret_cast<decltype(native.tags)>(tags.data());
         }
-        if (outline.n_contours && outline.contours) {
+        if (outline.n_contours) {
+            if (!outline.contours) {
+                valid = false;
+                return;
+            }
             contours.resize(outline.n_contours);
             if (!TryCopyIn(contours.data(), outline.contours, contours.size() * sizeof(std::uint16_t))) {
                 valid = false;
