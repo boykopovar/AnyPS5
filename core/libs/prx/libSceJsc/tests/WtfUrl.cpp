@@ -1,13 +1,21 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceJsc/libSceJsc.hpp"
 
+#include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace Jsc::WtfAbi;
 
@@ -222,6 +230,95 @@ void TestStringBuilderASCII() {
     Require(ThrowsInvalidArgument([] { _ZNK3WTF13StringBuilder10isAllASCIIEv(nullptr); }));
 }
 
+void TestGuestPointers() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = static_cast<std::size_t>(info.dwPageSize);
+    auto* region = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(region != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(region + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* region = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(region != MAP_FAILED);
+    Require(mprotect(region + page, page, PROT_NONE) == 0);
+#endif
+    auto* guard = region + page;
+    auto checkInvalid = [](auto call, int line) {
+        errno = 67;
+        Check(ThrowsInvalidArgument(call), line);
+        Check(errno == 67, line);
+    };
+
+    auto* badUrl = reinterpret_cast<const URL*>(guard);
+    auto* straddlingUrl = reinterpret_cast<const URL*>(guard - 8);
+    checkInvalid([&] { (void)_ZNK3WTF3URL4portEv(badUrl); }, __LINE__);
+    checkInvalid([&] { (void)_ZNK3WTF3URL5queryEv(badUrl); }, __LINE__);
+    checkInvalid([&] { (void)_ZNK3WTF3URL11isLocalFileEv(badUrl); }, __LINE__);
+    checkInvalid([&] { (void)_ZNK3WTF3URL15protocolIsAboutEv(badUrl); }, __LINE__);
+    checkInvalid([&] { (void)_ZNK3WTF3URL38stringWithoutQueryOrFragmentIdentifierEv(badUrl); }, __LINE__);
+    checkInvalid([&] { (void)_ZNK3WTF3URL4portEv(straddlingUrl); }, __LINE__);
+
+    URL badStringUrl = MakeURL(reinterpret_cast<const StringImpl*>(guard), true, 4, 6, 5, 11, 14);
+    checkInvalid([&] { (void)_ZNK3WTF3URL4portEv(&badStringUrl); }, __LINE__);
+    checkInvalid([&] { (void)_ZNK3WTF3URL5queryEv(&badStringUrl); }, __LINE__);
+    checkInvalid([&] { (void)_ZNK3WTF3URL11isLocalFileEv(&badStringUrl); }, __LINE__);
+    checkInvalid([&] { (void)_ZNK3WTF3URL15protocolIsAboutEv(&badStringUrl); }, __LINE__);
+    checkInvalid([&] { (void)_ZNK3WTF3URL38stringWithoutQueryOrFragmentIdentifierEv(&badStringUrl); }, __LINE__);
+
+    StringImpl guardedChars8{2, 16, guard, StringImplFlag8Bit};
+    URL guardedCharsUrl = MakeURL(&guardedChars8, true, 4, 6, 5, 11, 14);
+    checkInvalid([&] { (void)_ZNK3WTF3URL4portEv(&guardedCharsUrl); }, __LINE__);
+    checkInvalid([&] { (void)_ZNK3WTF3URL11isLocalFileEv(&guardedCharsUrl); }, __LINE__);
+    checkInvalid([&] { (void)_ZNK3WTF3URL15protocolIsAboutEv(&guardedCharsUrl); }, __LINE__);
+
+    std::memcpy(guard - 2, "ht", 2);
+    StringView straddlingScheme{guard - 2, 4, true};
+    checkInvalid([&] { (void)_ZN3WTF22defaultPortForProtocolENS_10StringViewE(straddlingScheme); }, __LINE__);
+    checkInvalid([&] { (void)_ZN3WTF22defaultPortForProtocolENS_10StringViewE({guard, 4, true}); }, __LINE__);
+    const char16_t widePrefix = u'h';
+    std::memcpy(guard - 2, &widePrefix, sizeof(widePrefix));
+    checkInvalid([&] { (void)_ZN3WTF22defaultPortForProtocolENS_10StringViewE({guard - 2, 5, false}); }, __LINE__);
+
+    StringImpl straddlingPort{2, 10, guard - 8, StringImplFlag8Bit};
+    std::memcpy(guard - 8, "http:x:8", 8);
+    URL straddlingPortUrl = MakeURL(&straddlingPort, true, 4, 6, 4, 10, 10);
+    checkInvalid([&] { (void)_ZNK3WTF3URL4portEv(&straddlingPortUrl); }, __LINE__);
+
+    StringImpl nearMaxChars{2, 8, reinterpret_cast<const void*>(std::numeric_limits<std::uintptr_t>::max() - 2), StringImplFlag8Bit};
+    URL nearMaxUrl = MakeURL(&nearMaxChars, true, 4, 4, 0, 5, 7);
+    checkInvalid([&] { (void)_ZNK3WTF3URL5queryEv(&nearMaxUrl); }, __LINE__);
+    checkInvalid([&] { (void)_ZNK3WTF3URL38stringWithoutQueryOrFragmentIdentifierEv(&nearMaxUrl); }, __LINE__);
+
+    URL invertedQuery = MakeURL(&guardedChars8, true, 4, 6, 0, 10, 8);
+    checkInvalid([&] { (void)_ZNK3WTF3URL5queryEv(&invertedQuery); }, __LINE__);
+
+    StringBuilder guardedStringBuilder{reinterpret_cast<const StringImpl*>(guard), nullptr, nullptr, false, false, 3, true};
+    checkInvalid([&] { (void)_ZNK3WTF13StringBuilder10isAllASCIIEv(&guardedStringBuilder); }, __LINE__);
+
+    StringBuilder guardedBufferBuilder{nullptr, reinterpret_cast<const StringImpl*>(guard), nullptr, false, false, 3, true};
+    checkInvalid([&] { (void)_ZNK3WTF13StringBuilder10isAllASCIIEv(&guardedBufferBuilder); }, __LINE__);
+
+    StringBuilder guardedDataBuilder{&guardedChars8, nullptr, nullptr, false, false, 3, true};
+    checkInvalid([&] { (void)_ZNK3WTF13StringBuilder10isAllASCIIEv(&guardedDataBuilder); }, __LINE__);
+
+    std::memcpy(guard - 2, "ab", 2);
+    StringImpl straddlingAscii{2, 4, guard - 2, StringImplFlag8Bit};
+    StringBuilder straddlingBuilder{&straddlingAscii, nullptr, nullptr, false, false, 4, true};
+    checkInvalid([&] { (void)_ZNK3WTF13StringBuilder10isAllASCIIEv(&straddlingBuilder); }, __LINE__);
+
+    StringBuilder hugeLengthBuilder{&guardedChars8, nullptr, nullptr, false, false, std::numeric_limits<std::int32_t>::max(), true};
+    checkInvalid([&] { (void)_ZNK3WTF13StringBuilder10isAllASCIIEv(&hugeLengthBuilder); }, __LINE__);
+
+#ifdef _WIN32
+    Require(VirtualFree(region, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(region, page * 2) == 0);
+#endif
+}
+
 }
 
 int main() {
@@ -231,5 +328,6 @@ int main() {
     TestDefaultPorts();
     TestTime();
     TestStringBuilderASCII();
+    TestGuestPointers();
     return 0;
 }
