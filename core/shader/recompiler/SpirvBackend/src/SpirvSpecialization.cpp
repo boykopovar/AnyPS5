@@ -765,6 +765,7 @@ private:
                 }
                 nextTargets.clear();
                 appendBranchTargets(instructions[indices.back()], nextTargets);
+                if (nextTargets.empty()) return false;
                 queue.insert(queue.end(), nextTargets.begin(), nextTargets.end());
             }
             return true;
