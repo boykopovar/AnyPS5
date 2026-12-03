@@ -48,6 +48,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -97,18 +98,6 @@ private:
     GuestArena::HostWrite guard;
 };
 
-void RequireWritable(void* pointer, std::size_t bytes, const std::string& message) {
-    GuestWriteScope scope(pointer, bytes, message);
-}
-
-void CopyOut(void* destination, const void* source, std::size_t bytes, const std::string& message) {
-    if (!bytes) return;
-    GuestWriteScope scope(destination, bytes, message);
-    ErrnoGuard guard;
-    if (!GuestCopyOut_nid_no_patch(destination, source, bytes))
-        throw std::invalid_argument(message);
-}
-
 template <typename T>
 std::vector<T> CopyRange(const T* begin, const T* end, const std::string& message) {
     if (begin == end)
@@ -141,17 +130,38 @@ WebRtcIpAddress ReadIp(const WebRtcIpAddress* ip, const char* message) {
     return copy;
 }
 
-void RequireAddressWritable(void* base, std::size_t addressOffset, const char* message) {
-    auto* bytes = static_cast<unsigned char*>(base) + addressOffset;
-    RequireWritable(bytes + offsetof(WebRtcIpAddress, family), sizeof(std::int32_t), message);
-    RequireWritable(bytes + offsetof(WebRtcIpAddress, address), sizeof(WebRtcIn6Addr), message);
+void* OffsetAddress(void* base, std::size_t offset, std::size_t size, const std::string& message) {
+    if (!base)
+        throw std::invalid_argument(message);
+    const auto start = reinterpret_cast<std::uintptr_t>(base);
+    if (offset > std::numeric_limits<std::uintptr_t>::max() - start)
+        throw std::invalid_argument(message);
+    const std::uintptr_t field = start + offset;
+    if (size != 0 && size - 1 > std::numeric_limits<std::uintptr_t>::max() - field)
+        throw std::invalid_argument(message);
+    return reinterpret_cast<void*>(field);
 }
 
-void WriteAddress(void* base, std::size_t addressOffset, std::int32_t family, const WebRtcIn6Addr& address, const char* message) {
-    auto* bytes = static_cast<unsigned char*>(base) + addressOffset;
-    CopyOut(bytes + offsetof(WebRtcIpAddress, family), &family, sizeof(family), message);
-    CopyOut(bytes + offsetof(WebRtcIpAddress, address), &address, sizeof(address), message);
-}
+class AddressWriteScope {
+public:
+    AddressWriteScope(void* base, std::size_t addressOffset, const char* message)
+        : familyPtr(OffsetAddress(base, addressOffset + offsetof(WebRtcIpAddress, family), sizeof(std::int32_t), message)),
+          addressPtr(OffsetAddress(base, addressOffset + offsetof(WebRtcIpAddress, address), sizeof(WebRtcIn6Addr), message)),
+          familyScope(familyPtr, sizeof(std::int32_t), message),
+          addressScope(addressPtr, sizeof(WebRtcIn6Addr), message) {}
+
+    bool Write(std::int32_t family, const WebRtcIn6Addr& address) const noexcept {
+        const ErrnoGuard guard;
+        return GuestCopyOut_nid_no_patch(familyPtr, &family, sizeof(family)) &&
+            GuestCopyOut_nid_no_patch(addressPtr, &address, sizeof(address));
+    }
+
+private:
+    void* familyPtr;
+    void* addressPtr;
+    GuestWriteScope familyScope;
+    GuestWriteScope addressScope;
+};
 
 bool IsLinkLocal(const WebRtcInterfaceAddress& ip) {
     if (ip.family == WebRtcAfInet)
@@ -232,20 +242,28 @@ std::int32_t APS5_VABI _ZNK3rtc18NetworkManagerBase22enumeration_permissionEv_ni
 
 void APS5_VABI _ZN3rtc18NetworkManagerBase27set_default_local_addressesERKNS_9IPAddressES3__nid_postfix(
     WebRtcNetworkManagerBase* manager, const WebRtcIpAddress* ipv4, const WebRtcIpAddress* ipv6) {
-    ReadManager(manager, "NetworkManagerBase::set_default_local_addresses");
+    const auto oldManager = ReadManager(manager, "NetworkManagerBase::set_default_local_addresses");
     if (!ipv4 || !ipv6)
         throw std::invalid_argument("NetworkManagerBase::set_default_local_addresses requires addresses");
     const auto ipv4Copy = ReadIp(ipv4, "NetworkManagerBase::set_default_local_addresses requires addresses");
     const auto ipv6Copy = ReadIp(ipv6, "NetworkManagerBase::set_default_local_addresses requires addresses");
     const char* unwritable = "NetworkManagerBase::set_default_local_addresses requires a writable network manager";
+    std::optional<AddressWriteScope> ipv4Scope;
+    std::optional<AddressWriteScope> ipv6Scope;
     if (ipv4Copy.family == WebRtcAfInet)
-        RequireAddressWritable(manager, offsetof(WebRtcNetworkManagerBase, defaultLocalIpv4Address), unwritable);
+        ipv4Scope.emplace(manager, offsetof(WebRtcNetworkManagerBase, defaultLocalIpv4Address), unwritable);
     if (ipv6Copy.family == WebRtcAfInet6)
-        RequireAddressWritable(manager, offsetof(WebRtcNetworkManagerBase, defaultLocalIpv6Address), unwritable);
-    if (ipv4Copy.family == WebRtcAfInet)
-        WriteAddress(manager, offsetof(WebRtcNetworkManagerBase, defaultLocalIpv4Address), ipv4Copy.family, ipv4Copy.address.ip6, unwritable);
-    if (ipv6Copy.family == WebRtcAfInet6)
-        WriteAddress(manager, offsetof(WebRtcNetworkManagerBase, defaultLocalIpv6Address), ipv6Copy.family, ipv6Copy.address.ip6, unwritable);
+        ipv6Scope.emplace(manager, offsetof(WebRtcNetworkManagerBase, defaultLocalIpv6Address), unwritable);
+    if (ipv4Scope && !ipv4Scope->Write(ipv4Copy.family, ipv4Copy.address.ip6)) {
+        ipv4Scope->Write(oldManager.defaultLocalIpv4Address.family, oldManager.defaultLocalIpv4Address.address.ip6);
+        throw std::invalid_argument(unwritable);
+    }
+    if (ipv6Scope && !ipv6Scope->Write(ipv6Copy.family, ipv6Copy.address.ip6)) {
+        ipv6Scope->Write(oldManager.defaultLocalIpv6Address.family, oldManager.defaultLocalIpv6Address.address.ip6);
+        if (ipv4Scope)
+            ipv4Scope->Write(oldManager.defaultLocalIpv4Address.family, oldManager.defaultLocalIpv4Address.address.ip6);
+        throw std::invalid_argument(unwritable);
+    }
 }
 
 bool APS5_VABI _ZNK3rtc18NetworkManagerBase22GetDefaultLocalAddressEiPNS_9IPAddressE_nid_postfix(
@@ -259,17 +277,17 @@ bool APS5_VABI _ZNK3rtc18NetworkManagerBase22GetDefaultLocalAddressEiPNS_9IPAddr
     if (!source)
         return false;
     const char* badAddress = "NetworkManagerBase::GetDefaultLocalAddress requires an address";
-    if (!address)
-        throw std::invalid_argument(badAddress);
-    RequireAddressWritable(address, 0, badAddress);
+    const AddressWriteScope writeScope(address, 0, badAddress);
     if (family == WebRtcAfInet6) {
         if (const auto network = NetworkFromAddress(checked, *source, "NetworkManagerBase::GetDefaultLocalAddress")) {
             const auto best = BestIp(network->copy, network->ips);
-            WriteAddress(address, 0, best ? best->family : WebRtcAfUnspec, best ? best->address.ip6 : WebRtcIn6Addr{}, badAddress);
+            if (!writeScope.Write(best ? best->family : WebRtcAfUnspec, best ? best->address.ip6 : WebRtcIn6Addr{}))
+                throw std::invalid_argument(badAddress);
             return true;
         }
     }
-    WriteAddress(address, 0, source->family, source->address.ip6, badAddress);
+    if (!writeScope.Write(source->family, source->address.ip6))
+        throw std::invalid_argument(badAddress);
     return true;
 }
 

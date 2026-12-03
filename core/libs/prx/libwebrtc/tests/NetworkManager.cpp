@@ -217,6 +217,16 @@ void TestGuardedPointers() {
     Require(Throws([&] { _ZN3rtc18NetworkManagerBase27set_default_local_addressesERKNS_9IPAddressES3__nid_postfix(&manager, guardIp, &AsIp(ipv6)); }));
     Require(Throws([&] { _ZN3rtc18NetworkManagerBase27set_default_local_addressesERKNS_9IPAddressES3__nid_postfix(&manager, &ipv4, guardIp); }));
 
+    auto* splitManager = reinterpret_cast<WebRtcNetworkManagerBase*>(
+        pages.ReadOnly() - offsetof(WebRtcNetworkManagerBase, defaultLocalIpv6Address));
+    splitManager->defaultLocalIpv4Address.family = WebRtcAfInet;
+    splitManager->defaultLocalIpv4Address.address.ip6.bytes[0] = 10;
+    splitManager->defaultLocalIpv4Address.address.ip6.bytes[3] = 42;
+    Require(Throws([&] { _ZN3rtc18NetworkManagerBase27set_default_local_addressesERKNS_9IPAddressES3__nid_postfix(splitManager, &ipv4, &AsIp(ipv6)); }));
+    Require(splitManager->defaultLocalIpv4Address.family == WebRtcAfInet &&
+        splitManager->defaultLocalIpv4Address.address.ip6.bytes[0] == 10 &&
+        splitManager->defaultLocalIpv4Address.address.ip6.bytes[3] == 42);
+
     _ZN3rtc18NetworkManagerBase27set_default_local_addressesERKNS_9IPAddressES3__nid_postfix(&manager, &ipv4, &AsIp(ipv6));
     Require(Throws([&] { _ZNK3rtc18NetworkManagerBase22GetDefaultLocalAddressEiPNS_9IPAddressE_nid_postfix(guardManager, WebRtcAfInet, &out); }));
     Require(Throws([&] { _ZNK3rtc18NetworkManagerBase22GetDefaultLocalAddressEiPNS_9IPAddressE_nid_postfix(&manager, WebRtcAfInet, guardIp); }));
