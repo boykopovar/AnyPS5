@@ -43,6 +43,15 @@ void ClobberErrno(std::uintptr_t, std::size_t) {
     errno = 99;
 }
 
+std::uintptr_t gLastHostWriteAddress = 0;
+std::size_t gHostWriteCalls = 0;
+
+void RecordHostWrite(std::uintptr_t address, std::size_t) {
+    gLastHostWriteAddress = address;
+    ++gHostWriteCalls;
+    errno = 99;
+}
+
 template <typename Operation>
 void RequireThrows(Operation operation, const char* message) {
     try {
@@ -217,6 +226,12 @@ int main() {
     auto* readOnlyBsi = guarded.address;
     checkBadDecode({lpcmParam.data(), readOnlyBsi, &auInfo, &pcmItem}, validMem, "read-only decode pBsiInfo");
     Require(lpcmParam[1] == 0 && errno == 71, "failed Decode mutated pParam");
+
+    gLastHostWriteAddress = 0;
+    gHostWriteCalls = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RecordHostWrite);
+    checkBadDecode({lpcmParam.data(), readOnlyBsi, &auInfo, &pcmItem}, validMem, "read-only decode pBsiInfo host-write");
+    Require(gHostWriteCalls >= 1 && gLastHostWriteAddress == reinterpret_cast<std::uintptr_t>(readOnlyBsi), "EnsureWritable did not open HostWrite");
 
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
