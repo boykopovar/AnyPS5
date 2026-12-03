@@ -464,15 +464,22 @@ void CheckTimePutGuestMemory() {
     const GuestLocale::Facet broken{reinterpret_cast<const GuestLocale::FacetVtable*>(std::uintptr_t{0x10}), 1, 0};
     GuestLocale::IosBase ios{};
     GuestTm time{};
-    const auto rejects = [](auto call) {
+    const auto rejectsWith = [](const char* message, auto call) {
         errno = 71;
         try {
             call();
         } catch (const std::invalid_argument& error) {
-            return std::strstr(error.what(), "unreadable facet vtable") != nullptr && errno == 71;
+            return std::strstr(error.what(), message) != nullptr && errno == 71;
         }
         return false;
     };
+    const auto rejects = [&](auto call) { return rejectsWith("unreadable facet vtable", call); };
+    const GuestLocale::TimePutVtable emptyVtable{g_testFacet, nullptr};
+    const GuestLocale::WideTimePutVtable emptyWideVtable{g_testFacet, nullptr};
+    const GuestLocale::Facet empty{&emptyVtable.facet, 1, 0};
+    const GuestLocale::Facet emptyWide{&emptyWideVtable.facet, 1, 0};
+    Require(rejectsWith("null time_put::put entry", [&] { put(&empty, GuestLocale::OutputIterator{}, &ios, ' ', &time, 'Y', '\0'); }), "time_put<char>::put rejects a null put entry without changing errno");
+    Require(rejectsWith("null time_put::put entry", [&] { widePut(&emptyWide, GuestLocale::OutputIterator{}, &ios, g_wideFill, &time, 'Y', '\0'); }), "time_put<wchar_t>::put rejects a null put entry without changing errno");
     Require(rejects([&] { put(unmapped, GuestLocale::OutputIterator{}, &ios, ' ', &time, 'Y', '\0'); }), "time_put<char>::put rejects an unreadable facet without changing errno");
     Require(rejects([&] { put(&broken, GuestLocale::OutputIterator{}, &ios, ' ', &time, 'Y', '\0'); }), "time_put<char>::put rejects an unreadable vtable without changing errno");
     Require(rejects([&] { widePut(unmapped, GuestLocale::OutputIterator{}, &ios, g_wideFill, &time, 'Y', '\0'); }), "time_put<wchar_t>::put rejects an unreadable facet without changing errno");

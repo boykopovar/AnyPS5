@@ -23,7 +23,9 @@ std::uintptr_t ReadWord(std::uintptr_t address, std::size_t offset, const char* 
 template<typename TVtable>
 decltype(TVtable::put) TimePutSlot(const GuestLocale::Facet* self, const char* function) {
     const std::uintptr_t vtable = ReadWord(reinterpret_cast<std::uintptr_t>(self), 0, function);
-    return reinterpret_cast<decltype(TVtable::put)>(ReadWord(vtable, offsetof(TVtable, put), function));
+    const std::uintptr_t slot = ReadWord(vtable, offsetof(TVtable, put), function);
+    if (slot == 0) throw std::invalid_argument(std::string(function) + ": null time_put::put entry");
+    return reinterpret_cast<decltype(TVtable::put)>(slot);
 }
 
 const GuestLocale::NumPutVtable& NumPut(const GuestLocale::Facet* self) {
