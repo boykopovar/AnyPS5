@@ -228,6 +228,10 @@ void APS5_VABI FT_GlyphLoader_Add_nid_postfix(GuestGlyphLoaderRec* loader) {
 std::int32_t APS5_VABI FT_GlyphLoader_CopyPoints_nid_postfix(GuestGlyphLoaderRec* target, GuestGlyphLoaderRec* source) {
     Require(target, __func__);
     Require(source, __func__);
+    if (target == source && Count(source->base.outline.n_points) >= 0 && Count(source->base.outline.n_contours) >= 0) {
+        AdjustPoints(target);
+        return 0;
+    }
     const auto numPoints = static_cast<std::uint32_t>(Count(source->base.outline.n_points));
     const auto numContours = static_cast<std::uint32_t>(Count(source->base.outline.n_contours));
     const std::int32_t error = FT_GlyphLoader_CheckPoints_nid_postfix(target, numPoints, numContours);

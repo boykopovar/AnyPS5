@@ -308,14 +308,36 @@ void PartialFailures() {
     Require(!target->base.outline.points && target->max_points == 0 && target->base.outline.n_points == 0 && recorder.live == targetLive, "a failed CopyPoints leaves the target empty");
     FT_GlyphLoader_Done_nid_postfix(target);
 
-    Require(FT_GlyphLoader_CopyPoints_nid_postfix(loader, loader) == 0 && loader->base.outline.n_points == 5 && loader->base.outline.points[4].x == 40, "CopyPoints onto itself keeps the outline");
-    Require(loader->max_points == 16 && loader->base.extra_points[4].x == 50 && loader->base.extra_points2[4].x == 60, "CopyPoints onto itself keeps the extra tables");
+    const int selfAllocs = recorder.allocs;
+    const int selfReallocs = recorder.reallocs;
+    loader->current.outline.points = nullptr;
+    Require(FT_GlyphLoader_CopyPoints_nid_postfix(loader, loader) == 0 && loader->base.outline.n_points == 5 && loader->base.outline.n_contours == 2 && loader->base.outline.points[4].x == 40, "CopyPoints onto itself keeps the outline");
+    Require(recorder.allocs == selfAllocs && recorder.reallocs == selfReallocs && loader->max_points == 8 && loader->max_contours == 4, "CopyPoints onto itself does not allocate");
+    Require(loader->base.extra_points[4].x == 50 && loader->base.extra_points2[4].x == 60, "CopyPoints onto itself keeps the extra tables");
+    Require(loader->current.outline.points == loader->base.outline.points + 5, "CopyPoints onto itself adjusts the current points");
 
     Require(FT_GlyphLoader_CheckPoints_nid_postfix(loader, 12, 3) == 0 && loader->max_points == 24 && loader->max_contours == 8, "CheckPoints succeeds after the failures");
     Require(loader->base.outline.points[4].x == 40 && loader->base.outline.tags[4] == 1 && loader->base.outline.contours[1] == 4, "CheckPoints keeps points, tags and contours");
     Require(loader->base.extra_points2 == loader->base.extra_points + 24 && loader->base.extra_points[4].x == 50 && loader->base.extra_points2[4].x == 60, "CheckPoints keeps both extra tables");
     Require(Zero(loader->base.outline.points + 8, 16 * sizeof(GuestVector)) && Zero(loader->base.extra_points2 + 8, 16 * sizeof(GuestVector)), "CheckPoints zeroes the grown entries");
     Require(loader->current.outline.points == loader->base.outline.points + 5 && loader->current.extra_points2 == loader->base.extra_points2 + 5, "CheckPoints adjusts the current tables");
+    FT_GlyphLoader_Done_nid_postfix(loader);
+    Require(recorder.live == 0, "Done frees every table once");
+}
+
+void SelfCopy() {
+    Recorder recorder;
+    Reset(recorder);
+    GuestGlyphLoaderRec* loader = Create(recorder);
+    Require(FT_GlyphLoader_CheckPoints_nid_postfix(loader, 0x4000, 1) == 0 && loader->max_points == 0x4000, "CheckPoints sets 0x4000 points");
+    loader->base.outline.n_points = 0x4000;
+    loader->base.outline.n_contours = 1;
+    FT_GlyphLoader_Prepare_nid_postfix(loader);
+    const int allocs = recorder.allocs;
+    Require(FT_GlyphLoader_CopyPoints_nid_postfix(loader, loader) == 0 && recorder.allocs == allocs && loader->max_points == 0x4000, "CopyPoints onto itself succeeds for an outline that fits but could not be appended");
+    loader->base.outline.n_points = 0x8000;
+    Require(FT_GlyphLoader_CopyPoints_nid_postfix(loader, loader) == 0x0A && loader->max_points == 0x4000, "CopyPoints onto itself rejects a negative point count like other copies");
+    loader->base.outline.n_points = 0;
     FT_GlyphLoader_Done_nid_postfix(loader);
     Require(recorder.live == 0, "Done frees every table once");
 }
@@ -358,6 +380,7 @@ int main() {
     PointsAndContours();
     ExtraPoints();
     PartialFailures();
+    SelfCopy();
     Subglyphs();
     std::puts("Guest FreeType Ot glyph loader tests passed");
     return 0;
