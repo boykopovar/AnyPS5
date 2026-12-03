@@ -26,17 +26,22 @@ struct SceDepth2Memory {
     uint64_t alignment;
 };
 
+struct SceDepth2MemoryBlock {
+    void* base;
+    uint64_t size;
+};
+
 extern "C" {
 
 int APS5_VABI sceDepth2GetImage(int32_t handle, uint32_t argument1, void* image, uint32_t argument3);
-int APS5_VABI sceDepth2Initialize(void);
+int APS5_VABI sceDepth2Initialize(const SceDepth2Param* param, const SceDepth2MemoryBlock* mem);
 int APS5_VABI sceDepth2QueryMemory(const SceDepth2Param* param, SceDepth2Memory* mem);
 int APS5_VABI sceDepth2SaveInternalBuffers(int32_t handle);
 int APS5_VABI sceDepth2SetCameraFactoryCalibrationData(int32_t handle);
-int APS5_VABI sceDepth2SetCommand(void);
-int APS5_VABI sceDepth2SetRoi(void);
+int APS5_VABI sceDepth2SetCommand(int32_t handle, const void* cmd);
+int APS5_VABI sceDepth2SetRoi(int32_t handle, float x0, float y0, float x1, float y1);
 int APS5_VABI sceDepth2Submit(int32_t handle);
-int APS5_VABI sceDepth2Terminate(void);
+int APS5_VABI sceDepth2Terminate(int32_t handle);
 int APS5_VABI sceDepth2WaitAndExecutePostProcess(int32_t handle);
 
 }
