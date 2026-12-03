@@ -2,11 +2,15 @@
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <set>
 #include <source_location>
@@ -177,10 +181,77 @@ private:
     void* address = nullptr;
 };
 
+std::uintptr_t hostWriteAddress = 0;
+std::size_t hostWriteBytes = 0;
+unsigned hostWriteCalls = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    hostWriteAddress = address;
+    hostWriteBytes = bytes;
+    ++hostWriteCalls;
+    errno = 97;
+}
+
 void TestGuardedObjectThrows() {
     GuardedPage page;
+    errno = 61;
     Require(ThrowsInvalid([&] { _ZN6webrtc18RtpTransceiverInitD1Ev_nid_postfix(page.As<WebRtcRtpTransceiverInit>()); }));
+    Require(errno == 61);
     Require(ThrowsInvalid([&] { _ZN6webrtc18RtpTransceiverInitC1Ev_nid_postfix(page.As<WebRtcRtpTransceiverInit>()); }));
+    Require(errno == 61);
+
+    hostWriteAddress = 0;
+    hostWriteBytes = 0;
+    hostWriteCalls = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrnoHostWriteHook);
+    WebRtcRtpTransceiverInit hooked{};
+    errno = 62;
+    _ZN6webrtc18RtpTransceiverInitC1Ev_nid_postfix(&hooked);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(errno == 62);
+    Require(hostWriteCalls >= 1 && hostWriteAddress == reinterpret_cast<std::uintptr_t>(&hooked) && hostWriteBytes == sizeof(hooked));
+    Require(hooked.direction == WebRtcRtpTransceiverDirectionSendRecv);
+
+    WebRtcRtpTransceiverInit hugeStreams{};
+    const auto guardAddr = reinterpret_cast<std::uintptr_t>(page.As<void>());
+    hugeStreams.streamIds.begin = reinterpret_cast<WebRtcGuestString*>(guardAddr);
+    hugeStreams.streamIds.end = reinterpret_cast<WebRtcGuestString*>(guardAddr + (std::size_t{1} << 40) * sizeof(WebRtcGuestString));
+    hugeStreams.streamIds.capacityEnd = hugeStreams.streamIds.end;
+    errno = 63;
+    Require(ThrowsInvalid([&] { _ZN6webrtc18RtpTransceiverInitD1Ev_nid_postfix(&hugeStreams); }));
+    Require(errno == 63);
+
+    WebRtcRtpTransceiverInit hugeEncodings{};
+    hugeEncodings.sendEncodings.begin = reinterpret_cast<WebRtcRtpEncodingParameters*>(guardAddr);
+    hugeEncodings.sendEncodings.end = reinterpret_cast<WebRtcRtpEncodingParameters*>(guardAddr + (std::size_t{1} << 38) * sizeof(WebRtcRtpEncodingParameters));
+    hugeEncodings.sendEncodings.capacityEnd = hugeEncodings.sendEncodings.end;
+    errno = 64;
+    Require(ThrowsInvalid([&] { _ZN6webrtc18RtpTransceiverInitD1Ev_nid_postfix(&hugeEncodings); }));
+    Require(errno == 64);
+
+    WebRtcRtpTransceiverInit badCapacity{};
+    badCapacity.streamIds.begin = Allocate<WebRtcGuestString>(1);
+    badCapacity.streamIds.end = badCapacity.streamIds.begin + 1;
+    badCapacity.streamIds.capacityEnd = badCapacity.streamIds.end;
+    badCapacity.streamIds.begin[0].pointer = reinterpret_cast<char*>(std::uintptr_t{4});
+    badCapacity.streamIds.begin[0].size = 1;
+    badCapacity.streamIds.begin[0].capacity = std::numeric_limits<std::size_t>::max();
+    errno = 65;
+    Require(ThrowsInvalid([&] { _ZN6webrtc18RtpTransceiverInitD1Ev_nid_postfix(&badCapacity); }));
+    Require(errno == 65);
+    _ZdlPv_nid_postfix(badCapacity.streamIds.begin);
+
+    WebRtcRtpTransceiverInit lowPtrLargeCap{};
+    lowPtrLargeCap.streamIds.begin = Allocate<WebRtcGuestString>(1);
+    lowPtrLargeCap.streamIds.end = lowPtrLargeCap.streamIds.begin + 1;
+    lowPtrLargeCap.streamIds.capacityEnd = lowPtrLargeCap.streamIds.end;
+    lowPtrLargeCap.streamIds.begin[0].pointer = reinterpret_cast<char*>(std::uintptr_t{4});
+    lowPtrLargeCap.streamIds.begin[0].size = 1;
+    lowPtrLargeCap.streamIds.begin[0].capacity = GuestStringStorage::LargeAllocation;
+    errno = 66;
+    Require(ThrowsInvalid([&] { _ZN6webrtc18RtpTransceiverInitD1Ev_nid_postfix(&lowPtrLargeCap); }));
+    Require(errno == 66);
+    _ZdlPv_nid_postfix(lowPtrLargeCap.streamIds.begin);
 }
 
 }

@@ -44,6 +44,7 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/libc.hpp"
 
 #include <algorithm>
@@ -57,14 +58,40 @@
 
 namespace {
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
+}
+
+bool CheckReadable(const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes);
+}
+
 void CopyInChecked(void* destination, const void* source, std::size_t bytes, const char* message) {
-    if (!source)
+    if (bytes == 0)
+        return;
+    if (!ValidSpan(source, bytes))
         throw std::invalid_argument(message);
-    if (!GuestCopyIn_nid_no_patch(destination, source, bytes))
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    if (!GuestReadable_nid_no_patch(source, bytes) || !GuestCopyIn_nid_no_patch(destination, source, bytes))
         throw std::invalid_argument(message);
 }
 
 void ProbeReadableChunks(const void* address, std::size_t bytes, const char* message) {
+    if (!ValidSpan(address, bytes))
+        throw std::invalid_argument(message);
     std::array<std::byte, 4096> scratch{};
     auto* cursor = static_cast<const std::byte*>(address);
     while (bytes > 0) {
@@ -76,15 +103,19 @@ void ProbeReadableChunks(const void* address, std::size_t bytes, const char* mes
 }
 
 void ValidateString(const WebRtcGuestString& string, const char* message) {
-    if (string.capacity < WebRtcGuestStringInlineCapacity || string.size > string.capacity)
+    if (string.capacity < WebRtcGuestStringInlineCapacity || string.size > string.capacity ||
+        string.capacity == std::numeric_limits<std::size_t>::max())
         throw std::invalid_argument(message);
     if (string.capacity <= WebRtcGuestStringInlineCapacity)
         return;
     if (!string.pointer || string.size == std::numeric_limits<std::size_t>::max())
         throw std::invalid_argument(message);
+    const auto pointerAddress = reinterpret_cast<std::uintptr_t>(string.pointer);
     if (string.capacity + 1 >= GuestStringStorage::LargeAllocation) {
+        if (pointerAddress < sizeof(void*))
+            throw std::invalid_argument(message);
         void* raw = nullptr;
-        CopyInChecked(&raw, static_cast<const void* const*>(static_cast<const void*>(string.pointer)) - 1, sizeof(raw), message);
+        CopyInChecked(&raw, reinterpret_cast<const void*>(pointerAddress - sizeof(void*)), sizeof(raw), message);
     }
     ProbeReadableChunks(string.pointer, string.size + 1, message);
 }
@@ -101,6 +132,8 @@ std::size_t VectorCount(TValue* begin, TValue* end, TValue* capacityEnd, const c
     const auto capacity = reinterpret_cast<std::uintptr_t>(capacityEnd);
     if (last < first || capacity < last || (!first && capacity) || first % alignof(TValue) ||
         (last - first) % sizeof(TValue) || (capacity - first) % sizeof(TValue))
+        throw std::invalid_argument(message);
+    if (last > first && !CheckReadable(begin, last - first))
         throw std::invalid_argument(message);
     return (last - first) / sizeof(TValue);
 }
@@ -226,10 +259,15 @@ void ReleaseEncoding(const EncodingResources& resources) {
 extern "C" {
 
 void APS5_VABI _ZN6webrtc18RtpTransceiverInitC1Ev_nid_postfix(WebRtcRtpTransceiverInit* init) {
-    if (!init || !GuestWritable_nid_no_patch(init, sizeof(*init)))
+    if (!ValidSpan(init, sizeof(*init)))
         throw std::invalid_argument("RtpTransceiverInit requires an object");
-    *init = WebRtcRtpTransceiverInit{};
-    init->direction = WebRtcRtpTransceiverDirectionSendRecv;
+    WebRtcRtpTransceiverInit value{};
+    value.direction = WebRtcRtpTransceiverDirectionSendRecv;
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(init, sizeof(*init));
+    if (!write.Open() || !GuestWritable_nid_no_patch(init, sizeof(*init)) ||
+        !GuestCopyOut_nid_no_patch(init, &value, sizeof(value)))
+        throw std::invalid_argument("RtpTransceiverInit requires an object");
 }
 
 void APS5_VABI _ZN6webrtc18RtpTransceiverInitD1Ev_nid_postfix(WebRtcRtpTransceiverInit* init) {
@@ -240,7 +278,6 @@ void APS5_VABI _ZN6webrtc18RtpTransceiverInitD1Ev_nid_postfix(WebRtcRtpTransceiv
     const auto encodingCount = VectorCount(value.sendEncodings.begin, value.sendEncodings.end, value.sendEncodings.capacityEnd,
                                            "RtpTransceiverInit destructor requires valid send encodings");
     std::vector<WebRtcGuestString> streamIds;
-    streamIds.reserve(streamCount);
     for (std::size_t index = 0; index < streamCount; ++index) {
         WebRtcGuestString string{};
         CopyInChecked(&string, ElementAt(value.streamIds.begin, index), sizeof(string),
@@ -249,7 +286,6 @@ void APS5_VABI _ZN6webrtc18RtpTransceiverInitD1Ev_nid_postfix(WebRtcRtpTransceiv
         streamIds.push_back(string);
     }
     std::vector<EncodingResources> encodings;
-    encodings.reserve(encodingCount);
     for (std::size_t index = 0; index < encodingCount; ++index)
         encodings.push_back(ValidateEncoding(ElementAt(value.sendEncodings.begin, index),
                                              "RtpTransceiverInit destructor requires valid send encodings"));
