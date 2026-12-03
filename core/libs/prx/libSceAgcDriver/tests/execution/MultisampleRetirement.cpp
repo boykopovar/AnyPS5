@@ -493,6 +493,36 @@ public:
         AwaitImages(0, "reordered MSAA targets were not fully released");
     }
 
+    void PromotedResident() {
+        GuestBlock block;
+        const auto target = Target(block);
+        if (MayReorderSamples(context, target.samples) && SampleOrderStorageFormat(context, target.format, target.elementBytes, target.samples) != VK_FORMAT_UNDEFINED) {
+            std::puts("the device stores a multisampled color target in the guest sample order, so it is born storable; the promoted-resident budget case is skipped");
+            return;
+        }
+        const auto resource = Resource(block);
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            MultisampleTargetView(context, target);
+        }
+        Sync();
+        VkImageView storageView = VK_NULL_HANDLE;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            storageView = MultisampleTargetStorageView(context, resource);
+        }
+        Sync();
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            const auto keptBefore = context.recorder->OpenKeptBytes();
+            Require(MultisampleTargetStorageView(context, resource) == storageView, "a resident promoted MSAA target changed its storage view");
+            Require(context.recorder->OpenKeptBytes() == keptBefore, "a promoted MSAA target is charged again in the batch after its promotion");
+        }
+        block.Unmap();
+        Clear();
+        AwaitImages(0, "a promoted resident MSAA target was not released");
+    }
+
     void StorageRemap() {
         GuestBlock block;
         const auto target = Target(block);
@@ -742,7 +772,10 @@ int main() {
         run.ReplacedCmask();
         run.SampledReinterpretation();
         const bool storage = context.storageImageMultisample;
-        if (storage) run.StorageRemap();
+        if (storage) {
+            run.StorageRemap();
+            run.PromotedResident();
+        }
         run.StorageSrgbTwin();
         run.OrderRemap();
         if (context.storageImageMultisample) run.StorageTwin();
