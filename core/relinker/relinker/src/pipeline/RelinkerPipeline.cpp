@@ -942,9 +942,17 @@ RelinkResult RelinkerPipeline::Relink() {
         for (const auto* table : {&dynSection.RelaData, &dynSection.RelaPltData}) {
             for (std::size_t entry = 0; entry + 24 <= table->size(); entry += 24) {
                 std::uint64_t target = 0;
+                std::uint64_t info = 0;
                 std::memcpy(&target, table->data() + entry, sizeof(target));
-                if (target <= std::numeric_limits<std::uint64_t>::max() - 8)
-                    relocatedRanges.emplace(target, target + 8);
+                std::memcpy(&info, table->data() + entry + 8, sizeof(info));
+                const auto type = static_cast<std::uint32_t>(info);
+                if (type == R_X86_64_NONE) continue;
+                const std::uint64_t width = (type == R_X86_64_PC32 || type == R_X86_64_32) ? 4 : 8;
+                if (target <= std::numeric_limits<std::uint64_t>::max() - width) {
+                    const auto end = target + width;
+                    const auto [it, inserted] = relocatedRanges.emplace(target, end);
+                    if (!inserted && it->second < end) it->second = end;
+                }
             }
         }
         for (const auto& relocation : localAbsoluteRelocations) {
