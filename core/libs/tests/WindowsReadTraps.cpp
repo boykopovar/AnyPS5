@@ -1,6 +1,8 @@
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -231,6 +233,57 @@ void CheckHolder() {
     Require(resolved.load() == 1, "the trap was not resolved exactly once");
 }
 
+void CheckUnmapLock() {
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveHeld), "cannot set the read trap resolver");
+    Region region(Block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(region.base, region.bytes, true, true, false);
+    }
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(1), Page), "a read-write page was not trapped");
+    std::atomic<bool> held{false};
+    std::atomic<bool> mutating{false};
+    std::atomic<bool> leased{false};
+    std::atomic<bool> finished{false};
+    std::thread device([&] {
+        AcquireSRWLockExclusive(&holderLock);
+        held.store(true, std::memory_order_release);
+        while (!mutating.load(std::memory_order_acquire)) std::this_thread::yield();
+        static_cast<void>(GuestAllocations::GuestAllocationsAcquire_nid_postfix());
+        leased.store(true, std::memory_order_release);
+        ReleaseSRWLockExclusive(&holderLock);
+    });
+    std::thread watchdog([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!finished.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                std::fprintf(stderr, "an unmap over a trapped range waited for the resolver's lock inside the allocations lock\n");
+                std::fflush(stderr);
+                TerminateProcess(GetCurrentProcess(), 1);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    });
+    while (!held.load(std::memory_order_acquire)) std::this_thread::yield();
+    {
+        GuestAllocations::Mutation mutation;
+        mutating.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        mutation.Unmap(region.base, region.bytes, [&](const void* piece, std::size_t bytes, const void*, bool) {
+            GuestArena::GuestArenaReset_nid_postfix(const_cast<void*>(piece), bytes);
+        });
+    }
+    finished.store(true, std::memory_order_release);
+    device.join();
+    watchdog.join();
+    Require(leased.load() && resolved.load() == 1, "the unmap did not resolve the trap before the range went away");
+    GuestArena::GuestArenaCommit_nid_postfix(region.base, region.bytes, PAGE_READWRITE, region.bytes);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(1), Page), "the unmap left its host write open");
+    GuestWriteWatchReleaseReads_nid_postfix(region.Address(1), Page);
+    GuestArena::GuestArenaRelease_nid_postfix(region.base, region.bytes);
+    region.base = nullptr;
+}
+
 void CheckThreads() {
     constexpr unsigned Rounds = 200;
     constexpr unsigned Readers = 8;
@@ -260,10 +313,14 @@ void CheckThreads() {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder or threads");
+        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder, unmaplock or threads");
         const std::string mode = argv[1];
         if (mode == "holder") {
             CheckHolder();
+            return 0;
+        }
+        if (mode == "unmaplock") {
+            CheckUnmapLock();
             return 0;
         }
         if (mode == "threads") {
