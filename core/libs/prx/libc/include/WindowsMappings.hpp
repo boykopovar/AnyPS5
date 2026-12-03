@@ -601,6 +601,7 @@ public:
 
     void KnownZero(std::uintptr_t address, std::size_t bytes, void (*zero)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
         if (bytes == 0 || bytes > UINTPTR_MAX - address) return;
+        if (zeroChunks.load(std::memory_order_acquire) == 0) return;
         const auto end = address + bytes;
         std::uintptr_t reportStart = 0;
         std::uintptr_t reportEnd = 0;
@@ -960,6 +961,7 @@ private:
             const auto chunk = start & ~(chunkBytes - 1);
             const auto stop = std::min(end, chunk + chunkBytes);
             auto& bits = zeroPages[chunk];
+            zeroChunks.store(zeroPages.size(), std::memory_order_release);
             for (auto bit = (start - chunk) >> 12; bit < (stop - chunk) >> 12; ++bit) bits[bit >> 6] |= std::uint64_t{1} << (bit & 63);
             start = stop;
         }
@@ -989,6 +991,7 @@ private:
                 if (noZeroBits(it->second)) it = zeroPages.erase(it);
                 else ++it;
             }
+            zeroChunks.store(zeroPages.size(), std::memory_order_release);
             return;
         }
         while (start < end) {
@@ -1000,6 +1003,7 @@ private:
             }
             start = stop;
         }
+        zeroChunks.store(zeroPages.size(), std::memory_order_release);
     }
 
     bool anyZero(std::uintptr_t start, std::uintptr_t end) const {
@@ -1824,6 +1828,7 @@ private:
 #endif
     Ranges freshRanges;
     std::unordered_map<std::uintptr_t, std::array<std::uint64_t, chunkBytes / 4096 / 64>> zeroPages;
+    std::atomic<std::size_t> zeroChunks{0};
     std::atomic<std::uint64_t> zeroMarks{0};
     std::map<std::uintptr_t, View> views;
 
