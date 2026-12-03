@@ -110,6 +110,8 @@ struct WriteIndexStats {
     std::array<std::uint64_t, static_cast<std::size_t>(WriteBumpSource::Count)> bySource{};
 };
 WriteIndexStats WriteIndexCounted();
+using WriteNoticeListener = void (*)(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source);
+void SetWriteNoticeListener(WriteNoticeListener listener);
 void ResetWriteIndexCounts();
 bool UnchangedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 // UnchangedSince for several ranges under one tracker lock: true only when every one holds.

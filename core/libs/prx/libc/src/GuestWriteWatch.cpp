@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
@@ -1830,6 +1831,8 @@ const bool g_opened = (Watch::Get(), true);
 #elif defined(APS5_WINDOWS_READ_TRAPS)
 constexpr std::uintptr_t PageBytes = 4096;
 
+void OpenWriteTraps(std::uintptr_t begin, std::uintptr_t end);
+
 class TrapLock {
 public:
     void lock() {
@@ -1903,6 +1906,7 @@ public:
             if (held()) return true;
         }
         if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first) || GuestArena::WindowsMappings::Get().ProtectsItself(first, last - first)) return false;
+        OpenWriteTraps(first, last);
         Trap trap{begin, end, first, last, 0, 0, std::vector<std::uint8_t>((last - first) / PageBytes, 0)};
         const std::lock_guard lock(_lock);
         if (held()) return true;
@@ -2236,6 +2240,244 @@ private:
     HANDLE _wake = nullptr;
     std::array<Slot, ResolveSlots> _slots;
 };
+
+class WriteTraps {
+public:
+    static WriteTraps& Get() {
+        static auto* traps = new WriteTraps;
+        return *traps;
+    }
+
+    bool Available() {
+        std::call_once(_started, [this] { _running.store(AddVectoredExceptionHandler(1, &WriteTraps::fault) != nullptr, std::memory_order_release); });
+        return _running.load(std::memory_order_acquire);
+    }
+
+    void SetSink(void (*sink)(std::uintptr_t, std::uintptr_t, unsigned)) {
+        _sink.store(sink, std::memory_order_release);
+    }
+
+    std::size_t Arm(std::uintptr_t begin, std::uintptr_t end) {
+        if (end <= begin || !Available()) return 0;
+        const auto first = pageStart(begin);
+        const auto last = pageEnd(end);
+        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first) || GuestArena::WindowsMappings::Get().ProtectsItself(first, last - first)) return 0;
+        std::size_t armed = 0;
+        _everArmed.store(true, std::memory_order_release);
+        const std::lock_guard lock(_lock);
+        for (const auto& [hostBegin, hostEnd] : _hostWrites)
+            if (hostBegin < last && first < hostEnd) return 0;
+        if (armedLocked(first, last)) {
+            _alreadyArmed.fetch_add(1, std::memory_order_relaxed);
+            return (last - first) / PageBytes;
+        }
+        static_cast<void>(open(first, last));
+        for (auto cursor = first; cursor < last;) {
+            MEMORY_BASIC_INFORMATION memory{};
+            if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) break;
+            const auto stop = std::min<std::uintptr_t>(last, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+            DWORD previous = 0;
+            if (memory.State == MEM_COMMIT && memory.Protect == PAGE_READWRITE) {
+                const auto pages = (stop - cursor) / PageBytes;
+                _pages.fetch_add(pages, std::memory_order_acq_rel);
+                if (VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, PAGE_READONLY, &previous)) {
+                    _armed.emplace(cursor, Run{stop, false});
+                    _changes.fetch_add(1, std::memory_order_acq_rel);
+                    armed += pages;
+                    _rearms.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    _pages.fetch_sub(pages, std::memory_order_acq_rel);
+                }
+            }
+            cursor = stop;
+        }
+        return armed;
+    }
+
+    bool Armed(std::uintptr_t begin, std::uintptr_t end) {
+        const std::lock_guard lock(_lock);
+        return armedLocked(pageStart(begin), pageEnd(end));
+    }
+
+    bool armedLocked(std::uintptr_t first, std::uintptr_t last) const {
+        auto cursor = first;
+        auto run = _armed.upper_bound(cursor);
+        if (run == _armed.begin()) return false;
+        --run;
+        while (cursor < last) {
+            if (run == _armed.end() || run->first > cursor || run->second.end <= cursor || run->second.open) return false;
+            cursor = run->second.end;
+            ++run;
+        }
+        return true;
+    }
+
+    void Disarm(std::uintptr_t begin, std::uintptr_t end) {
+        if (end <= begin) return;
+        const std::lock_guard lock(_lock);
+        static_cast<void>(open(pageStart(begin), pageEnd(end)));
+    }
+
+    void OpenForHost(std::uintptr_t begin, std::uintptr_t end, unsigned reason) {
+        if (end <= begin || _pages.load(std::memory_order_acquire) == 0) return;
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> opened;
+        {
+            const std::lock_guard lock(_lock);
+            opened = open(pageStart(begin), pageEnd(end));
+        }
+        const auto sink = _sink.load(std::memory_order_acquire);
+        for (const auto& [runBegin, runEnd] : opened) {
+            _hostOpened.fetch_add((runEnd - runBegin) / PageBytes, std::memory_order_relaxed);
+            if (sink != nullptr) sink(runBegin, runEnd, reason);
+        }
+    }
+
+    void BeginHostWrite(std::uintptr_t begin, std::uintptr_t end) {
+        if (end <= begin) return;
+        {
+            const std::lock_guard lock(_lock);
+            _hostWrites.emplace_back(pageStart(begin), pageEnd(end));
+        }
+        OpenForHost(begin, end, GuestWriteTrapHost);
+    }
+
+    void EndHostWrite(std::uintptr_t begin, std::uintptr_t end) {
+        if (end <= begin) return;
+        const std::lock_guard lock(_lock);
+        const auto found = std::find(_hostWrites.begin(), _hostWrites.end(), std::pair{pageStart(begin), pageEnd(end)});
+        if (found != _hostWrites.end()) _hostWrites.erase(found);
+    }
+
+    void Counts(std::uint64_t* fired, std::uint64_t* nanoseconds, std::uint64_t* pages, std::uint64_t* hostOpened, std::uint64_t* rearms) const {
+        if (fired != nullptr) *fired = _fired.load(std::memory_order_relaxed);
+        if (nanoseconds != nullptr) *nanoseconds = _nanoseconds.load(std::memory_order_relaxed);
+        if (pages != nullptr) *pages = _pages.load(std::memory_order_relaxed);
+        if (hostOpened != nullptr) *hostOpened = _hostOpened.load(std::memory_order_relaxed);
+        if (rearms != nullptr) *rearms = _rearms.load(std::memory_order_relaxed);
+    }
+
+private:
+    static constexpr unsigned WritableRetries = 16;
+
+    struct Run {
+        std::uintptr_t end;
+        bool open;
+    };
+
+    static std::uintptr_t pageStart(std::uintptr_t address) {
+        return address & ~(PageBytes - 1);
+    }
+
+    static std::uintptr_t pageEnd(std::uintptr_t address) {
+        return (address + PageBytes - 1) & ~(PageBytes - 1);
+    }
+
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> open(std::uintptr_t first, std::uintptr_t last) {
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> opened;
+        auto run = _armed.upper_bound(first);
+        if (run != _armed.begin()) --run;
+        while (run != _armed.end() && run->first < last) {
+            const auto runBegin = run->first;
+            const auto [runEnd, wasOpen] = run->second;
+            if (runEnd <= first) {
+                ++run;
+                continue;
+            }
+            run = _armed.erase(run);
+            if (wasOpen) continue;
+            _pages.fetch_sub((runEnd - runBegin) / PageBytes, std::memory_order_relaxed);
+            const auto from = std::max(first, runBegin);
+            const auto to = std::min(last, runEnd);
+            if (runBegin < from) {
+                _armed.emplace(runBegin, Run{from, false});
+                _pages.fetch_add((from - runBegin) / PageBytes, std::memory_order_relaxed);
+            }
+            if (to < runEnd) {
+                run = _armed.emplace(to, Run{runEnd, false}).first;
+                _pages.fetch_add((runEnd - to) / PageBytes, std::memory_order_relaxed);
+            }
+            DWORD previous = 0;
+            if (!VirtualProtect(reinterpret_cast<void*>(from), to - from, PAGE_READWRITE, &previous)) {
+                _armed.emplace(from, Run{to, false});
+                _pages.fetch_add((to - from) / PageBytes, std::memory_order_relaxed);
+                continue;
+            }
+            _changes.fetch_add(1, std::memory_order_acq_rel);
+            opened.emplace_back(from, to);
+        }
+        return opened;
+    }
+
+    bool handle(std::uintptr_t address) {
+        if (!_everArmed.load(std::memory_order_acquire)) return false;
+        const auto page = pageStart(address);
+        if (_pages.load(std::memory_order_acquire) == 0 && writable(page)) return true;
+        const auto started = std::chrono::steady_clock::now();
+        std::uintptr_t first = 0;
+        std::uintptr_t last = 0;
+        {
+            const std::lock_guard lock(_lock);
+            auto run = _armed.upper_bound(page);
+            if (run == _armed.begin()) return writable(page);
+            --run;
+            if (run->second.end <= page || run->second.open) return writable(page);
+            first = run->first;
+            last = run->second.end;
+            DWORD previous = 0;
+            if (!VirtualProtect(reinterpret_cast<void*>(first), last - first, PAGE_READWRITE, &previous)) return false;
+            run->second.open = true;
+            _changes.fetch_add(1, std::memory_order_acq_rel);
+            _pages.fetch_sub((last - first) / PageBytes, std::memory_order_relaxed);
+        }
+        if (const auto sink = _sink.load(std::memory_order_acquire); sink != nullptr) sink(first, last, GuestWriteTrapTitle);
+        _fired.fetch_add(1, std::memory_order_relaxed);
+        _nanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+        return true;
+    }
+
+    bool writable(std::uintptr_t page) {
+        thread_local std::uintptr_t retryPage = 0;
+        thread_local std::uint64_t retryChanges = 0;
+        thread_local unsigned retries = 0;
+        const auto changes = _changes.load(std::memory_order_acquire);
+        if (retryPage != page || retryChanges != changes) {
+            retryPage = page;
+            retryChanges = changes;
+            retries = 0;
+        }
+        if (++retries > WritableRetries) return false;
+        MEMORY_BASIC_INFORMATION memory{};
+        return VirtualQuery(reinterpret_cast<const void*>(page), &memory, sizeof(memory)) == sizeof(memory) && memory.State == MEM_COMMIT && (memory.Protect == PAGE_READWRITE || memory.Protect == PAGE_EXECUTE_READWRITE);
+    }
+
+    static LONG CALLBACK fault(EXCEPTION_POINTERS* info) {
+        const auto* record = info->ExceptionRecord;
+        if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2 || record->ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
+        const DWORD saved = GetLastError();
+        const bool handled = Get().handle(static_cast<std::uintptr_t>(record->ExceptionInformation[1]));
+        SetLastError(saved);
+        return handled ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    TrapLock _lock;
+    std::map<std::uintptr_t, Run> _armed;
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostWrites;
+    std::atomic<void (*)(std::uintptr_t, std::uintptr_t, unsigned)> _sink{nullptr};
+    std::atomic<std::uint64_t> _pages{0};
+    std::atomic<std::uint64_t> _changes{0};
+    std::atomic<std::uint64_t> _fired{0};
+    std::atomic<std::uint64_t> _nanoseconds{0};
+    std::atomic<std::uint64_t> _hostOpened{0};
+    std::atomic<std::uint64_t> _rearms{0};
+    std::atomic<std::uint64_t> _alreadyArmed{0};
+    std::atomic<bool> _everArmed{false};
+    std::once_flag _started;
+    std::atomic<bool> _running{false};
+};
+
+void OpenWriteTraps(std::uintptr_t begin, std::uintptr_t end) {
+    WriteTraps::Get().OpenForHost(begin, end, GuestWriteTrapHost);
+}
 #endif
 
 }
@@ -2351,6 +2593,9 @@ void GuestWriteWatchBeginHostWrite_nid_postfix(const void* pointer, std::size_t 
 #elif defined(APS5_LINUX_READ_TRAPS) || defined(APS5_WINDOWS_READ_TRAPS)
     const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
     ReadTraps::Get().BeginHostWrite(begin, begin + bytes);
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    WriteTraps::Get().BeginHostWrite(begin, begin + bytes);
+#endif
 #else
     static_cast<void>(pointer);
     static_cast<void>(bytes);
@@ -2375,6 +2620,9 @@ void GuestWriteWatchEndHostWrite_nid_postfix(const void* pointer, std::size_t by
 #elif defined(APS5_LINUX_READ_TRAPS) || defined(APS5_WINDOWS_READ_TRAPS)
     const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
     ReadTraps::Get().EndHostWrite(begin, begin + bytes);
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    WriteTraps::Get().EndHostWrite(begin, begin + bytes);
+#endif
 #else
     static_cast<void>(pointer);
     static_cast<void>(bytes);
@@ -2549,6 +2797,70 @@ bool GuestWriteWatchAwaitsReadTrap_nid_postfix(std::uint64_t thread) {
 #else
     static_cast<void>(thread);
     return false;
+#endif
+}
+
+
+bool GuestWriteWatchWriteTrapsAvailable_nid_postfix() {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    return WriteTraps::Get().Available();
+#else
+    return false;
+#endif
+}
+
+std::size_t GuestWriteWatchArmWrites_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    return bytes != 0 && address + bytes > address ? WriteTraps::Get().Arm(address, address + bytes) : 0u;
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return 0u;
+#endif
+}
+
+bool GuestWriteWatchWritesArmed_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    return bytes != 0 && address + bytes > address && WriteTraps::Get().Armed(address, address + bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return false;
+#endif
+}
+
+void GuestWriteWatchDisarmWrites_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    if (bytes != 0 && address + bytes > address) WriteTraps::Get().Disarm(address, address + bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+#endif
+}
+
+void GuestWriteWatchOpenWriteTraps_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    if (bytes != 0 && address + bytes > address) WriteTraps::Get().OpenForHost(address, address + bytes, GuestWriteTrapHost);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+#endif
+}
+
+void GuestWriteWatchSetWriteTrapSink_nid_postfix(void (*sink)(std::uintptr_t begin, std::uintptr_t end, unsigned reason)) {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    WriteTraps::Get().SetSink(sink);
+#else
+    static_cast<void>(sink);
+#endif
+}
+
+void GuestWriteWatchWriteTrapCounts_nid_postfix(std::uint64_t* fired, std::uint64_t* nanoseconds, std::uint64_t* armedPages, std::uint64_t* hostOpened, std::uint64_t* rearms) {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    WriteTraps::Get().Counts(fired, nanoseconds, armedPages, hostOpened, rearms);
+#else
+    for (auto* value : {fired, nanoseconds, armedPages, hostOpened, rearms})
+        if (value != nullptr) *value = 0;
 #endif
 }
 

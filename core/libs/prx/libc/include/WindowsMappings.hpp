@@ -334,6 +334,29 @@ public:
         }
     }
 
+    void SetWriteNotice(void (*notice)(std::uintptr_t begin, std::uintptr_t end)) {
+        writeNotice.store(notice, std::memory_order_release);
+    }
+
+    bool NoticeArmed(std::uintptr_t address, std::size_t bytes) {
+        if (bytes == 0) return false;
+        std::lock_guard lock(mutex);
+        const auto end = address + bytes;
+        for (auto base = address & ~(pageBytes - 1); base < end; base += pageBytes) {
+            const auto found = views.find(base);
+            if (found == views.end() || found->second.resident || !found->second.page) return false;
+            const auto& page = *found->second.page;
+            if (page.comparedWhenShared || page.pins != 0 || found->second.hostWrites != 0) return false;
+            const auto mask = subpagesOf(base, address, end);
+            for (const auto alias : page.aliases) {
+                const auto& other = views.at(alias);
+                if (other.resident || other.hostWrites != 0) return false;
+                if (writable(other.protection) && (other.armed & mask) != mask) return false;
+            }
+        }
+        return true;
+    }
+
     bool HandleWrite(std::uintptr_t address) {
         std::lock_guard lock(mutex);
         const auto base = address & ~(pageBytes - 1);
@@ -345,6 +368,7 @@ public:
             return memory.State == MEM_COMMIT && writable(memory.Protect & 0xffu);
         }
         const auto written = subpagesOf(base, address, address + 1);
+        notifyAliases(*view.page, written);
         invalidate(*view.page, written);
         protectSubpages(base, written, view.protection, "resume shared memory write", view.viewBytes);
         view.armed &= static_cast<std::uint8_t>(~written);
@@ -395,6 +419,7 @@ public:
             if (store) ++view.hostWrites;
             else ++view.hostImports;
             const auto written = subpagesOf(it->first, address, end);
+            if (store && view.page) notifyAliases(*view.page, written);
             if (store) invalidate(it->first, view, written);
             else if (view.resident) {
                 forgetClean(it->first, it->first + pageBytes);
@@ -417,7 +442,9 @@ public:
         for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
             if (store) --it->second.hostWrites;
             else --it->second.hostImports;
-            if (store) invalidate(it->first, it->second, subpagesOf(it->first, address, end));
+            const auto written = subpagesOf(it->first, address, end);
+            if (store && it->second.page) notifyAliases(*it->second.page, written);
+            if (store) invalidate(it->first, it->second, written);
             else if (it->second.resident) forgetClean(it->first, it->first + pageBytes);
         }
     }
@@ -1616,6 +1643,23 @@ private:
         remember(cleanRanges, start, end);
     }
 
+    void notifyAliases(const SharedPage& page, std::uint8_t mask) {
+        const auto notice = writeNotice.load(std::memory_order_acquire);
+        if (notice == nullptr || mask == 0) return;
+        for (const auto alias : page.aliases) {
+            for (std::size_t sub = 0; sub < subpages;) {
+                if ((mask & (1u << sub)) == 0) {
+                    ++sub;
+                    continue;
+                }
+                auto stop = sub + 1;
+                while (stop < subpages && (mask & (1u << stop)) != 0) ++stop;
+                notice(alias + sub * subpageBytes, alias + stop * subpageBytes);
+                sub = stop;
+            }
+        }
+    }
+
     void invalidate(SharedPage& page, std::uint8_t mask = allSubpages) {
         for (std::size_t sub = 0; sub < subpages; ++sub) {
             if ((mask & (1u << sub)) == 0) continue;
@@ -1848,6 +1892,7 @@ private:
     static inline std::atomic<std::uint64_t> queries{0};
 #endif
     Lock mutex;
+    std::atomic<void (*)(std::uintptr_t, std::uintptr_t)> writeNotice{nullptr};
     HANDLE zeroSection = nullptr;
     AllocateFunction allocate = nullptr;
     MapFunction map = nullptr;
