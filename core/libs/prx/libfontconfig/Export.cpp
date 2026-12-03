@@ -12,6 +12,9 @@
 #include <bit>
 #include <map>
 #include <new>
+#include <stdexcept>
+#include <string>
+#include <utility>
 
 static bool CopyGuestIn(void* dst, const void* src, std::size_t size) {
     const auto preserved = errno;
@@ -185,8 +188,60 @@ void APS5_VABI FcMatrixMultiply(FcMatrix* result, const FcMatrix* first, const F
     CopyGuestOut(result, &product, sizeof(product));
 }
 
-int APS5_VABI FcDefaultSubstitute() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI FcDefaultSubstitute(FcPattern* pattern) {
+    if (!pattern) NotImplemented_nid_no_patch(__func__);
+    FcValue value{};
+    const auto absent = [&](const char* object) {
+        return FcPatternGet_nid_postfix(pattern, object, 0, &value) == FcResultNoMatch;
+    };
+    const auto number = [&](const char* object, double fallback) {
+        if (FcPatternGet_nid_postfix(pattern, object, 0, &value) != FcResultMatch) return fallback;
+        if (value.type == FcTypeInteger) return static_cast<double>(value.u.i);
+        if (value.type == FcTypeDouble) return value.u.d;
+        return fallback;
+    };
+    const auto check = [](bool added, const char* object) {
+        if (!added) throw std::runtime_error(std::string("FcDefaultSubstitute: cannot add ") + object);
+    };
+    if (absent("weight")) check(FcPatternAddInteger_nid_postfix(pattern, "weight", 80), "weight");
+    if (absent("slant")) check(FcPatternAddInteger_nid_postfix(pattern, "slant", 0), "slant");
+    if (absent("width")) check(FcPatternAddInteger_nid_postfix(pattern, "width", 100), "width");
+    static constexpr std::array<std::pair<const char*, FcBool>, 8> booleans{{
+        {"hinting", 1}, {"verticallayout", 0}, {"autohint", 0}, {"globaladvance", 1},
+        {"embeddedbitmap", 1}, {"decorative", 0}, {"symbol", 0}, {"variable", 0},
+    }};
+    for (const auto& [object, fallback] : booleans)
+        if (absent(object)) check(FcPatternAddBool_nid_postfix(pattern, object, fallback), object);
+    double size = number("size", 12.0);
+    const double scale = number("scale", 1.0);
+    const double dpi = number("dpi", 75.0);
+    const auto require = [&](const char* object, double number) {
+        check(FcPatternAddDouble(pattern, object, number), object);
+    };
+    if (FcPatternGet_nid_postfix(pattern, "pixelsize", 0, &value) != FcResultMatch) {
+        FcPatternDel_nid_postfix(pattern, "scale");
+        require("scale", scale);
+        FcPatternDel_nid_postfix(pattern, "dpi");
+        require("dpi", dpi);
+        require("pixelsize", size * scale * (dpi / 72.0));
+    } else {
+        size = number("pixelsize", 0.0) / dpi * 72.0 / scale;
+    }
+    FcPatternDel_nid_postfix(pattern, "size");
+    require("size", size);
+    if (absent("fontversion")) check(FcPatternAddInteger_nid_postfix(pattern, "fontversion", 0x7fffffff), "fontversion");
+    if (absent("hintstyle")) check(FcPatternAddInteger_nid_postfix(pattern, "hintstyle", 3), "hintstyle");
+    if (absent("namelang")) check(FcPatternAddString(pattern, "namelang", reinterpret_cast<const FcChar8*>("en")), "namelang");
+    FcChar8* found = nullptr;
+    if (FcPatternGetString_nid_postfix(pattern, "namelang", 0, &found) == FcResultMatch) {
+        const std::string namelang(reinterpret_cast<const char*>(found));
+        for (const char* object : {"familylang", "stylelang", "fullnamelang"}) {
+            if (!absent(object)) continue;
+            check(FcPatternAddString(pattern, object, reinterpret_cast<const FcChar8*>(namelang.c_str())), object);
+            check(FcPatternAddString(pattern, object, reinterpret_cast<const FcChar8*>("en-us")), object);
+        }
+    }
+    if (absent("order")) check(FcPatternAddInteger_nid_postfix(pattern, "order", 0), "order");
 }
 
 
