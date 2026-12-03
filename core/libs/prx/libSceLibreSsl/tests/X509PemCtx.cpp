@@ -408,6 +408,7 @@ constexpr int PointConversionCompressed = 2;
 constexpr int FieldMissing = 121;
 constexpr int RsaLibraryError = 4;
 constexpr int EcLibraryError = 16;
+constexpr int EcUnknownGroup = 129;
 constexpr int EcDecodeError = 142;
 constexpr int ExpectingAnRsaKey = 127;
 constexpr int ExpectingAnEcKey = 142;
@@ -745,7 +746,7 @@ void PubkeyErrors() {
         {curve, shortPoint, {Code(EcLibrary, EcLibraryError), Code(EcLibrary, EcDecodeError), Code(X509Library, PublicKeyDecodeError)}},
         {curve, offCurve, {Code(EcLibrary, EcLibraryError), Code(EcLibrary, EcDecodeError), Code(X509Library, PublicKeyDecodeError)}},
         {Tlv(0x05, {}), EcPoint, {Code(EcLibrary, EcDecodeError), Code(EcLibrary, EcLibraryError), Code(X509Library, PublicKeyDecodeError)}},
-        {Tlv(0x06, Bytes{0x2a}), EcPoint, {Code(EcLibrary, EcLibraryError), Code(X509Library, PublicKeyDecodeError)}},
+        {Tlv(0x06, Bytes{0x2a}), EcPoint, {Code(EcLibrary, EcUnknownGroup), Code(EcLibrary, EcLibraryError), Code(X509Library, PublicKeyDecodeError)}},
         {explicitCurves, EcPoint, {}},
     }};
     for (const EcFailure& failure : ecFailures) {
