@@ -8730,6 +8730,63 @@ void samplerTableNonSeamlessCubeTests() {
     }
 }
 
+void samplerTableCapabilityTests() {
+    namespace Abi = ShaderRecompiler::ImageTableAbi;
+    constexpr auto count = Abi::SamplerEntryElements;
+    struct Case {
+        std::array<std::uint32_t, 4> words;
+        void (*support)(AgcDriver::Graphics::Context&, bool);
+        const char* failure;
+    };
+    const std::array<std::uint32_t, 4> anisotropic{0x92u | (2u << 9u), (4u * 256u) << 12u, (2u << 20u) | (2u << 22u), 0u};
+    const std::array<Case, 5> cases{{
+        {{0x92u | (1u << 29u), (4u * 256u) << 12u, 0u, 0u}, [](AgcDriver::Graphics::Context& context, bool supported) { context.samplerFilterMinmax = supported; }, "a sampler table verdict ignored whether the device supports min or max reduction"},
+        {anisotropic, [](AgcDriver::Graphics::Context& context, bool supported) { context.samplerAnisotropy = supported; }, "a sampler table verdict ignored whether the device supports anisotropic filtering"},
+        {anisotropic, [](AgcDriver::Graphics::Context& context, bool supported) { context.limits.maxSamplerAnisotropy = supported ? 16.0f : 2.0f; }, "a sampler table verdict ignored the device's anisotropy limit"},
+        {{0x92u, (4u * 256u) << 12u, 256u, 0u}, [](AgcDriver::Graphics::Context& context, bool supported) { context.limits.maxSamplerLodBias = supported ? 16.0f : 0.5f; }, "a sampler table verdict ignored the device's LOD bias limit"},
+        {{0x93u, (4u * 256u) << 12u, 0u, 0u}, [](AgcDriver::Graphics::Context& context, bool supported) { context.samplerMirrorClampToEdge = supported; }, "a sampler table verdict ignored whether the device supports mirror-once clamping"}
+    }};
+    for (const auto& item : cases) {
+        ShaderRecompiler::RecompileResult program;
+        auto map = makeBinding(Role::ImageTableMap, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ImageTableMap), 1, std::vector<std::uint32_t>(Abi::HeaderWords + 1u));
+        map.guestDescriptor[Abi::HeaderVersion] = Abi::Version;
+        map.guestDescriptor[Abi::HeaderSamplerCount] = count;
+        map.guestDescriptor[Abi::HeaderElementFaults] = Abi::HeaderWords;
+        map.guestDescriptor[Abi::HeaderSamplerFaults] = Abi::HeaderWords;
+        program.bindings.push_back(map);
+        auto samplers = makeBinding(Role::SamplerTable, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::SamplerTable), count, {});
+        samplers.kind = Kind::Sampler;
+        for (std::uint32_t variant = 0; variant < Abi::SamplerEntryElements; ++variant) {
+            samplers.guestDescriptor.insert(samplers.guestDescriptor.end(), item.words.begin(), item.words.end());
+            samplers.samplerDepthCompare.push_back(false);
+        }
+        program.bindings.push_back(std::move(samplers));
+        const AgcDriver::Graphics::CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+        for (const bool supported : {true, false, true}) {
+            mock = MockVulkan{};
+            auto context = mockContext();
+            context.samplerTableCapacity = count;
+            context.limits.maxDescriptorSetSamplers = count;
+            context.limits.maxPerStageDescriptorSamplers = count;
+            context.samplerAnisotropy = true;
+            context.samplerFilterMinmax = true;
+            context.samplerMirrorClampToEdge = true;
+            context.limits.maxSamplerAnisotropy = 16.0f;
+            context.limits.maxSamplerLodBias = 16.0f;
+            item.support(context, supported);
+            {
+                AgcDriver::Graphics::ShaderResources resources(context, shader, {}, true);
+                resources.Complete();
+                const auto& bytes = bufferBytes(findWrite(map.binding).buffers.at(0).buffer);
+                std::vector<std::uint32_t> actual(bytes.size() / sizeof(std::uint32_t));
+                std::memcpy(actual.data(), bytes.data(), bytes.size());
+                Require(actual[Abi::HeaderPoisonCount] == (supported ? 0u : 1u), item.failure);
+            }
+            Require(mock.live == 0, "the sampler table capability checks leaked Vulkan objects");
+        }
+    }
+}
+
 void samplerTableDeviceLimitTests(std::optional<std::uint32_t> selected = std::nullopt) {
     namespace Abi = ShaderRecompiler::ImageTableAbi;
     constexpr auto count = 2u * Abi::SamplerEntryElements;
@@ -12884,6 +12941,7 @@ void unorm4_4_4_4TargetTests() {
         depthQueue.context[0x01e] = 0x1;
         depthQueue.context[0x008] = std::bit_cast<std::uint32_t>(0.25f);
         depthQueue.context[0x009] = std::bit_cast<std::uint32_t>(0.75f);
+        constexpr std::array<std::uint32_t, 2> mergeCapabilities{spv::CapabilityFragmentShaderPixelInterlockEXT, spv::CapabilityStorageImageReadWithoutFormat};
         struct DepthStencilCase {
             std::uint32_t control;
             std::uint32_t ops;
@@ -12899,7 +12957,51 @@ void unorm4_4_4_4TargetTests() {
             const auto partial = AgcDriver::Graphics::DecodeState(depthQueue);
             const auto merge = AgcDriver::Graphics::ExportTargetMerges(partial).at(0);
             Require(partial.depth.has_value() == ((control & 0xbu) != 0u) && partial.depthBoundsTest == ((control & 8u) != 0u) && merge.mask == 0xf000u && AgcDriver::Graphics::DepthStencilWrites(partial) == writes && merge.depthStencilWrites == writes && merge.depthStencilTests == ((control & 0xbu) != 0u), "a partial 4_4_4_4 write under " + what + (writes ? " did not report" : " reported") + " depth or stencil writes");
+            auto killing = depthQueue;
+            killing.context[0x203] = 0x40u;
+            const bool split = (control & 0x7u) == 0x6u;
+            auto lessEqual = killing;
+            lessEqual.context[0x200] = (control & ~0x70u) | 0x30u;
+            Require(AgcDriver::Graphics::LateTestMergeSplitTargets(depthQueue.context, partial, ShaderRecompiler::ShaderPixelStageInfo{}, mergeCapabilities) == 0u && AgcDriver::Graphics::LateTestMergeSplitTargets(killing.context, AgcDriver::Graphics::DecodeState(killing), ShaderRecompiler::ShaderPixelStageInfo{}, mergeCapabilities) == 0u && AgcDriver::Graphics::LateTestMergeSplitTargets(lessEqual.context, AgcDriver::Graphics::DecodeState(lessEqual), ShaderRecompiler::ShaderPixelStageInfo{}, mergeCapabilities) == (split ? 0xfu : 0u), "a partial 4_4_4_4 write that kills under late tests and " + what + (split ? " did not split under LEQUAL or split under LESS" : " split"));
         }
+        auto killing = depthQueue;
+        killing.context[0x203] = 0x40u;
+        killing.context[0x10b] = 0x00050050u;
+        killing.context[0x10c] = killing.context[0x10d] = 0x01ffff01u;
+        for (const auto& [control, shaderControl, what] : {std::tuple{0x00700737u, 0x40u, "a stencil write"}, std::tuple{0x00700706u, 0x40u, "ZFUNC NEVER"}, std::tuple{0x00700716u, 0x40u, "ZFUNC LESS, which fails at the stored depth the EQUAL merge pass passes"}, std::tuple{0x00700746u, 0x40u, "ZFUNC GREATER, which fails at the stored depth the EQUAL merge pass passes"}, std::tuple{0x00700756u, 0x40u, "ZFUNC NOTEQUAL, which fails at the stored depth the EQUAL merge pass passes"}, std::tuple{0x00700736u, 0x1040u, "DEPTH_BEFORE_SHADER"}, std::tuple{0x0070073eu, 0x40u, "a depth-bounds test, which the merge pass would run against the depth the depth pass wrote"}}) {
+            auto refused = killing;
+            refused.context[0x200] = control;
+            refused.context[0x203] = shaderControl;
+            Require(AgcDriver::Graphics::LateTestMergeSplitTargets(refused.context, AgcDriver::Graphics::DecodeState(refused), ShaderRecompiler::ShaderPixelStageInfo{}, mergeCapabilities) == 0u, std::string("a partial 4_4_4_4 write that writes depth under late tests split despite ") + what);
+        }
+        for (const auto control : {0x00700726u, 0x00700766u, 0x00700776u}) {
+            auto passing = killing;
+            passing.context[0x200] = control;
+            Require(AgcDriver::Graphics::LateTestMergeSplitTargets(passing.context, AgcDriver::Graphics::DecodeState(passing), ShaderRecompiler::ShaderPixelStageInfo{}, mergeCapabilities) == 0xfu, "a partial 4_4_4_4 write that kills under late tests did not split under DB_DEPTH_CONTROL " + std::to_string(control) + ", whose compare passes at equal depth");
+        }
+        killing.context[0x200] = 0x00700736u;
+        auto second = AgcDriver::Graphics::DecodeState(killing);
+        Require(second.colors.size() == 1u && second.colors[0].slot == 0u, "the merged target did not decode in slot 0");
+        second.colors[0].slot = 1u;
+        Require(AgcDriver::Graphics::LateTestMergeSplitTargets(killing.context, second, ShaderRecompiler::ShaderPixelStageInfo{}, mergeCapabilities) == 0xf0u, "a merged target in slot 1 did not split on CB_TARGET_MASK bits 4..7");
+        const auto splitting = AgcDriver::Graphics::DecodeState(killing);
+        Require(AgcDriver::Graphics::LateTestMergeSplitTargets(killing.context, splitting, ShaderRecompiler::ShaderPixelStageInfo{}, mergeCapabilities) == 0xfu, "a partial 4_4_4_4 write that kills under late tests and writes depth did not split");
+        for (const auto& [field, what] : {std::pair{0, "a depth export"}, std::pair{1, "a stencil reference export"}, std::pair{2, "a sample mask export"}, std::pair{3, "a quad pixel mask"}, std::pair{4, "a partial quad sample mask"}}) {
+            ShaderRecompiler::ShaderPixelStageInfo pixel{};
+            if (field == 0) pixel.depthExportEnable = true;
+            if (field == 1) pixel.stencilRefExportEnable = true;
+            if (field == 2) pixel.sampleMaskExportEnable = true;
+            if (field == 3) pixel.quadPixelMask = 0x3u;
+            if (field == 4) pixel.quadSampleMask[2] = 0x7fffu;
+            Require(AgcDriver::Graphics::LateTestMergeSplitTargets(killing.context, splitting, pixel, mergeCapabilities) == 0u, std::string("a partial 4_4_4_4 write that kills under late tests split despite ") + what + ", which the merge pass would refuse after the depth pass drew");
+        }
+        for (std::size_t missing = 0; missing < mergeCapabilities.size(); ++missing) {
+            const std::array<std::uint32_t, 1> capabilities{mergeCapabilities[1u - missing]};
+            Require(AgcDriver::Graphics::LateTestMergeSplitTargets(killing.context, splitting, ShaderRecompiler::ShaderPixelStageInfo{}, capabilities) == 0u, std::string("a partial 4_4_4_4 write that kills under late tests split on a device without ") + (missing == 0u ? "fragmentShaderPixelInterlock" : "shaderStorageImageReadWithoutFormat") + ", which the merge pass needs after the depth pass drew");
+        }
+        auto cleared = killing;
+        cleared.context[0x000] = 1u;
+        Require(AgcDriver::Graphics::LateTestMergeSplitTargets(cleared.context, AgcDriver::Graphics::DecodeState(cleared), ShaderRecompiler::ShaderPixelStageInfo{}, mergeCapabilities) == 0u, "a partial 4_4_4_4 write that kills under late tests split while DB_RENDER_CONTROL clears depth, which forces the depth write and ZFUNC ALWAYS the merge pass would patch");
         auto truncated = depthQueue;
         truncated.context[0x200] = 0x00700712u;
         truncated.context[0x010] = 0x22900987u;
@@ -16571,6 +16673,7 @@ int main(int argc, char** argv) {
         imageTableAllocationTests();
         imageTableSnapshotAllocationTests();
         samplerTableNonSeamlessCubeTests();
+        samplerTableCapabilityTests();
         samplerLodBiasTests();
         samplerTableDeviceLimitTests();
         tableUpdateAfterBindTests();
