@@ -601,8 +601,8 @@ public:
 
     void KnownZero(std::uintptr_t address, std::size_t bytes, void (*zero)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
         if (bytes == 0 || bytes > UINTPTR_MAX - address) return;
-        if (zeroChunks.load(std::memory_order_acquire) == 0) return;
         const auto end = address + bytes;
+        if (!maybeZero(address, end)) return;
         std::uintptr_t reportStart = 0;
         std::uintptr_t reportEnd = 0;
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> found;
@@ -961,15 +961,36 @@ private:
             const auto chunk = start & ~(chunkBytes - 1);
             const auto stop = std::min(end, chunk + chunkBytes);
             auto& bits = zeroPages[chunk];
-            zeroChunks.store(zeroPages.size(), std::memory_order_release);
-            for (auto bit = (start - chunk) >> 12; bit < (stop - chunk) >> 12; ++bit) bits[bit >> 6] |= std::uint64_t{1} << (bit & 63);
+            for (auto bit = (start - chunk) >> 12; bit < (stop - chunk) >> 12; ++bit) {
+                const auto mask = std::uint64_t{1} << (bit & 63);
+                if ((bits[bit >> 6] & mask) != 0) continue;
+                bits[bit >> 6] |= mask;
+                zeroFilter[zeroFilterSlot(chunk + (bit << 12))].fetch_add(1, std::memory_order_release);
+            }
             start = stop;
         }
         zeroMarks.fetch_add(1, std::memory_order_release);
     }
 
-    static void clearZeroBits(auto& bits, std::uintptr_t chunk, std::uintptr_t from, std::uintptr_t to) {
-        for (auto bit = (from - chunk) >> 12; bit < (to - chunk) >> 12; ++bit) bits[bit >> 6] &= ~(std::uint64_t{1} << (bit & 63));
+    void clearZeroBits(auto& bits, std::uintptr_t chunk, std::uintptr_t from, std::uintptr_t to) {
+        for (auto bit = (from - chunk) >> 12; bit < (to - chunk) >> 12; ++bit) {
+            const auto mask = std::uint64_t{1} << (bit & 63);
+            if ((bits[bit >> 6] & mask) == 0) continue;
+            bits[bit >> 6] &= ~mask;
+            zeroFilter[zeroFilterSlot(chunk + (bit << 12))].fetch_sub(1, std::memory_order_release);
+        }
+    }
+
+    static std::size_t zeroFilterSlot(std::uintptr_t page) {
+        return (page >> 12) & (zeroFilterSlots - 1);
+    }
+
+    bool maybeZero(std::uintptr_t start, std::uintptr_t end) const {
+        for (auto page = start & ~std::uintptr_t{4095}; page < end; page += 4096) {
+            if (zeroFilter[zeroFilterSlot(page)].load(std::memory_order_acquire) != 0) return true;
+            if (page > UINTPTR_MAX - 4096) break;
+        }
+        return false;
     }
 
     static bool noZeroBits(const auto& bits) {
@@ -991,7 +1012,6 @@ private:
                 if (noZeroBits(it->second)) it = zeroPages.erase(it);
                 else ++it;
             }
-            zeroChunks.store(zeroPages.size(), std::memory_order_release);
             return;
         }
         while (start < end) {
@@ -1003,7 +1023,6 @@ private:
             }
             start = stop;
         }
-        zeroChunks.store(zeroPages.size(), std::memory_order_release);
     }
 
     bool anyZero(std::uintptr_t start, std::uintptr_t end) const {
@@ -1828,7 +1847,8 @@ private:
 #endif
     Ranges freshRanges;
     std::unordered_map<std::uintptr_t, std::array<std::uint64_t, chunkBytes / 4096 / 64>> zeroPages;
-    std::atomic<std::size_t> zeroChunks{0};
+    static constexpr std::size_t zeroFilterSlots = std::size_t{1} << 20;
+    std::unique_ptr<std::atomic<std::uint32_t>[]> zeroFilter = std::make_unique<std::atomic<std::uint32_t>[]>(zeroFilterSlots);
     std::atomic<std::uint64_t> zeroMarks{0};
     std::map<std::uintptr_t, View> views;
 

@@ -980,6 +980,32 @@ void CheckKnownZeroPrivate() {
     VirtualFree(unwatched, 0, MEM_RELEASE);
 }
 
+void CheckKnownZeroReadsBesideZeroPages() {
+    auto& mappings = Mappings::Get();
+    auto* memory = static_cast<unsigned char*>(mappings.Reserve(nullptr, Bytes));
+    Require(memory != nullptr, "known zero neighbour reservation failed");
+    mappings.Commit(memory, Bytes, PAGE_READWRITE, Bytes, true);
+    const auto address = reinterpret_cast<std::uintptr_t>(memory);
+    const auto pages = Bytes / Small;
+    static_cast<volatile unsigned char*>(memory)[Small] = 1;
+    Require(KnownZeroPages(memory, Bytes) == PagesBelow(pages, {1}), "a written page among known zero pages stayed known zero");
+    Require(KnownZeroPages(memory + Small, Small).empty(), "a read of a written page beside known zero pages reported a zero page");
+    Require(KnownZeroPages(memory, Small) == std::set<std::size_t>{0}, "the page before a written page is no longer known zero");
+    Require(KnownZeroPages(memory + 2 * Small, Small) == std::set<std::size_t>{0}, "the page after a written page is no longer known zero");
+    mappings.ForgetKnownZero(address + 4 * Small, 4 * Small);
+    Require(KnownZeroPages(memory + 4 * Small, 4 * Small).empty(), "a forgotten span beside known zero pages stayed known zero");
+    Require(KnownZeroPages(memory, Bytes) == PagesBelow(pages, {1, 4, 5, 6, 7}), "forgetting a span changed its neighbours");
+    mappings.ForgetKnownZero(address, Bytes);
+    mappings.ForgetKnownZero(address, Bytes);
+    Require(KnownZeroPages(memory, Bytes).empty(), "a range forgotten twice stayed known zero");
+    mappings.Reset(memory, Bytes);
+    mappings.Commit(memory, Bytes, PAGE_READWRITE, Bytes, true);
+    Require(KnownZeroPages(memory, Bytes) == PagesBelow(pages), "a range committed again after a forget is not known zero");
+    mappings.Reset(memory, Bytes);
+    Require(KnownZeroPages(memory, Bytes).empty(), "a reset range stayed known zero after a second commit");
+    VirtualFree(memory, 0, MEM_RELEASE);
+}
+
 void CheckKnownZeroResident() {
     constexpr std::size_t Large = 0x40000;
     auto& mappings = Mappings::Get();
@@ -1231,6 +1257,7 @@ int main(int argc, char** argv) {
         CheckPrivateCommitTails();
         CheckCommitResetsEveryPageOfARunView();
         CheckKnownZeroPrivate();
+        CheckKnownZeroReadsBesideZeroPages();
         CheckKnownZeroResident();
         CheckKnownZeroShared();
         CheckKnownZeroFirstReads();
