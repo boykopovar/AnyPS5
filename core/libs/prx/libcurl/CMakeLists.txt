@@ -53,7 +53,8 @@ if(CMAKE_TOOLCHAIN_FILE)
     list(APPEND curlBackendOptions -DCMAKE_TOOLCHAIN_FILE:FILEPATH=${CMAKE_TOOLCHAIN_FILE})
 endif()
 if(APPLE)
-    list(APPEND curlBackendOptions -DCMAKE_OSX_ARCHITECTURES:STRING=${CMAKE_OSX_ARCHITECTURES})
+    string(REPLACE ";" "|" curlBackendArchitectures "${CMAKE_OSX_ARCHITECTURES}")
+    list(APPEND curlBackendOptions -DCMAKE_OSX_ARCHITECTURES:STRING=${curlBackendArchitectures})
 endif()
 
 ExternalProject_Add(anyps5_curl_build
@@ -63,6 +64,7 @@ ExternalProject_Add(anyps5_curl_build
     UPDATE_COMMAND ""
     PATCH_COMMAND ""
     INSTALL_COMMAND ""
+    LIST_SEPARATOR |
     CMAKE_ARGS ${curlBackendOptions}
     BUILD_ALWAYS TRUE
     BUILD_BYPRODUCTS ${curlBackendArchive}
