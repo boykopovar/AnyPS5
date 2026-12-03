@@ -172,7 +172,6 @@ void ViewWindowWriteBack(AgcDriver::VulkanDevice& device, std::uint32_t* texels,
     constexpr std::uint32_t Slices = 6;
     constexpr std::uint32_t First = 4;
     constexpr std::uint32_t Threads = 32;
-    constexpr std::uint32_t Type2DArray = 13;
     constexpr std::uint32_t Format32Float = 22;
     constexpr auto Tile = AgcDriver::Graphics::TextureTileMode::kStandard64KB;
     alignas(256) constexpr std::array<std::uint32_t, 10> StoreLayerCode{
@@ -181,13 +180,21 @@ void ViewWindowWriteBack(AgcDriver::VulkanDevice& device, std::uint32_t* texels,
     };
     const auto base = reinterpret_cast<std::uintptr_t>(texels);
     const auto descriptor = [](std::uint64_t address, std::uint32_t first, std::uint32_t layers) {
-        return std::array<std::uint32_t, 8>{
-            static_cast<std::uint32_t>(address >> 8u),
-            static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Size - 1u) & 3u) << 30u),
-            ((Size - 1u) >> 2u) | ((Size - 1u) << 14u),
-            0xfacu | (static_cast<std::uint32_t>(Tile) << 20u) | (Type2DArray << 28u),
-            (layers - 1u) | (first << 16u), 0u, 0u, 0u,
-        };
+        AgcDriver::Graphics::GuestTextureResource resource{};
+        resource.baseAddress = address;
+        resource.width = Size;
+        resource.height = Size;
+        resource.mipCount = 1;
+        resource.depthOrLastArray = layers - 1u;
+        resource.baseArray = first;
+        resource.tileMode = Tile;
+        resource.dimension = AgcDriver::Graphics::TextureDimension::k2DArray;
+        resource.format = Format32Float;
+        resource.dstSelX = 4;
+        resource.dstSelY = 5;
+        resource.dstSelZ = 6;
+        resource.dstSelW = 7;
+        return AgcDriver::Graphics::EncodeTextureResource(resource);
     };
     const auto geometry = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(descriptor(base, 0, Slices)));
     Require(geometry.layers == Slices && geometry.layerBytes == Stride && geometry.guestBytes < blockBytes,
@@ -233,7 +240,7 @@ void ViewWindowWriteBack(AgcDriver::VulkanDevice& device, std::uint32_t* texels,
             if (written) {
                 const float factor = layer == First ? 1.0f / 128.0f : 1.0f / 64.0f;
                 for (std::uint32_t lane = 0; lane < Threads; ++lane) {
-                    Require(std::ranges::count(slice, std::bit_cast<std::uint32_t>(lane * factor)) == 1,
+                    Require(std::ranges::count(slice, std::bit_cast<std::uint32_t>(static_cast<float>(lane) * factor)) == 1,
                             "guest slice " + std::to_string(layer) + " lost lane " + std::to_string(lane));
                 }
             }
