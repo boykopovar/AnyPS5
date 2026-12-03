@@ -281,11 +281,11 @@ GuestLocale::String* APS5_VABI sceLibcInternalCollateDoTransform_nid_no_patch(Gu
     try {
         published = CopyOut(result, localResult);
     } catch (...) {
-        GuestLocale::ReleaseStringStorage(localResult);
+        LibcReleaseStringStorage_nid_no_patch(&localResult);
         throw;
     }
     if (!published) {
-        GuestLocale::ReleaseStringStorage(localResult);
+        LibcReleaseStringStorage_nid_no_patch(&localResult);
         throw std::invalid_argument("collate::do_transform: unwritable result");
     }
     return result;
