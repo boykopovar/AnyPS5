@@ -7,6 +7,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -16,6 +17,11 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __linux__
+#include "prx/libc/include/specifics/linux/HostMapping.hpp"
+#include <fcntl.h>
+#include <sys/resource.h>
+#endif
 #endif
 
 namespace {
@@ -179,11 +185,44 @@ void TestGuardedPointers() {
     Require(errno == EAGAIN);
 }
 
+#ifdef __linux__
+void TestDescriptorExhaustion() {
+    if (HostMapping::QueryFd() < 0) return;
+    rlimit saved{};
+    Require(getrlimit(RLIMIT_NOFILE, &saved) == 0);
+    rlimit tightened = saved;
+    if (tightened.rlim_cur > 64) tightened.rlim_cur = 64;
+    if (setrlimit(RLIMIT_NOFILE, &tightened) != 0) return;
+    std::vector<int> opened;
+    while (true) {
+        const int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) break;
+        opened.push_back(fd);
+    }
+    const bool exhausted = errno == EMFILE;
+    FakeReference factory{FakeVtable, 'f'};
+    WebRtcAudioStateConfig config{nullptr, nullptr, nullptr, &factory};
+    callCount = 0;
+    bool threw = false;
+    try {
+        _ZN6webrtc10AudioState6ConfigD1Ev_nid_postfix(&config);
+    } catch (...) {
+        threw = true;
+    }
+    for (int fd : opened) close(fd);
+    Require(setrlimit(RLIMIT_NOFILE, &saved) == 0);
+    Require(exhausted && !threw && callCount == 1 && calls[0] == 'f');
+}
+#endif
+
 int main() {
     TestConstructorClearsEveryReference();
     TestNullConfigThrows();
     TestDestructorReleasesInReverseOrder();
     TestDestructorSkipsNullReferences();
     TestGuardedPointers();
+#ifdef __linux__
+    TestDescriptorExhaustion();
+#endif
     return 0;
 }

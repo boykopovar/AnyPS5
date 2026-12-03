@@ -63,7 +63,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #elif defined(__linux__)
-#include <fstream>
+#include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #endif
 
 namespace {
@@ -135,24 +135,10 @@ bool IsExecutableAddress(const void* address) {
     if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
     return target >= region && (target - region) < size && (info.protection & VM_PROT_EXECUTE) != 0;
 #elif defined(__linux__)
-    const auto target = reinterpret_cast<std::uintptr_t>(address);
-    std::ifstream maps("/proc/self/maps");
-    std::string line;
-    while (std::getline(maps, line)) {
-        const auto dash = line.find('-');
-        const auto space = line.find(' ');
-        if (dash == std::string::npos || space == std::string::npos || space <= dash + 1) continue;
-        char* endFirst = nullptr;
-        char* endSecond = nullptr;
-        const auto start = std::strtoull(line.c_str(), &endFirst, 16);
-        const auto end = std::strtoull(line.c_str() + dash + 1, &endSecond, 16);
-        if (endFirst != line.c_str() + dash || endSecond != line.c_str() + space) continue;
-        if (target < start || target >= end) continue;
-        return space + 3 < line.size() && line[space + 3] == 'x';
-    }
-    return false;
-#elif defined(__EMSCRIPTEN__)
-    return true;
+    const auto mapping = HostMapping::Find(
+        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(address)),
+        "AudioState::Config::IsExecutableAddress");
+    return mapping && mapping->executable;
 #else
     NotImplemented_nid_no_patch("AudioState::Config::IsExecutableAddress");
 #endif
