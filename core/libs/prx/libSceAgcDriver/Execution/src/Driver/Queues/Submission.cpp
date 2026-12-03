@@ -431,7 +431,7 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
     if (finisherWrites) DrawFinisher::Get().Drain();
     std::vector<std::uint32_t> words(segment.words);
     GuestMemory::Read(address, std::as_writable_bytes(std::span(words)), alignof(std::uint32_t));
-    const auto copiedWords = segment.copiedWords != 0 ? segment.copiedWords : segment.words;
+    const auto copiedWords = segment.copiedWords;
     const auto end = segment.start + copiedWords;
     if (segment.source != nullptr ? std::ranges::equal(words, *segment.source) : std::equal(words.begin(), words.end(), submission.commands.begin() + static_cast<std::ptrdiff_t>(segment.start))) return false;
     Submission expanded{};
