@@ -143,6 +143,8 @@ enum class ObjectType : std::uint32_t {
     View,
     PopupMenuItem,
     AccessibilityObject,
+    MediaSessionMetadata,
+    BundlePageGroup,
 };
 
 class Object {
