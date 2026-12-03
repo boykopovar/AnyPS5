@@ -736,6 +736,19 @@ class ProgressTests(unittest.TestCase):
             self.assertEqual(group["done_names"], ["A", "B", "C", "D", "E", "F", "H", "I", "J"])
             self.assertEqual(group["todo_names"], ["G"])
 
+    def test_guest_fault_only_bodies_are_marked_inert(self):
+        with tempfile.TemporaryDirectory() as directory:
+            library = Path(directory) / "libSceExample"
+            library.mkdir()
+            (library / "Export.cpp").write_text(
+                "int APS5_VABI A() { GuestFault_nid_no_patch(__func__); }\n"
+                "int APS5_VABI B() { ::GuestFault_nid_no_patch(__func__); }\n"
+                "int APS5_VABI C(int* p) { if (p == nullptr) GuestFault_nid_no_patch(__func__); return *p; }\n")
+            group = progress.scan_library(library)
+            self.assertEqual(group["inert_names"], ["A", "B"])
+            self.assertEqual(group["done_names"], ["A", "B", "C"])
+            self.assertEqual(group["todo_names"], [])
+
     def test_compare_marks_behaviourally_empty_implementations(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
