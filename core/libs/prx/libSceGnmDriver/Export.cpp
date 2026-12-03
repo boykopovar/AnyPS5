@@ -195,6 +195,7 @@ std::uint32_t WriteHardwareState(std::uint32_t* cmd, const std::array<std::uint3
     auto* at = std::copy(GnmNeo::ClearState.begin(), GnmNeo::ClearState.end(), local.data());
     at = std::copy(state.begin(), state.end(), at);
     Nop(at, static_cast<std::uint32_t>(local.data() + local.size() - at) - 1);
+    if (!GuestWritable_nid_no_patch(cmd, sizeof(local))) return static_cast<std::uint32_t>(-1);
     return GuestCopyOut_nid_no_patch(cmd, local.data(), sizeof(local)) ? HwInitPacketWords : static_cast<std::uint32_t>(-1);
 }
 
@@ -549,9 +550,11 @@ std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState350_nid_disambig1(std:
 std::uint32_t APS5_VABI sceGnmDrawInitToDefaultContextState400_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
     if (!cmd) return static_cast<std::uint32_t>(-1);
     if (size != HwInitPacketWords) return 0;
-    const bool written = sceKernelIsNeoMode() ? GuestCopyOut_nid_no_patch(cmd, GnmNeo::ContextState400.data(), sizeof(GnmNeo::ContextState400))
-                                              : GuestCopyOut_nid_no_patch(cmd, BaseContextState400.data(), sizeof(BaseContextState400));
-    return written ? HwInitPacketWords : static_cast<std::uint32_t>(-1);
+    const bool neo = sceKernelIsNeoMode() != 0;
+    const void* state = neo ? static_cast<const void*>(GnmNeo::ContextState400.data()) : BaseContextState400.data();
+    const std::size_t bytes = neo ? sizeof(GnmNeo::ContextState400) : sizeof(BaseContextState400);
+    if (!GuestWritable_nid_no_patch(cmd, bytes)) return static_cast<std::uint32_t>(-1);
+    return GuestCopyOut_nid_no_patch(cmd, state, bytes) ? HwInitPacketWords : static_cast<std::uint32_t>(-1);
 }
 
 std::uint32_t APS5_VABI sceGnmDispatchInitDefaultHardwareState(std::uint32_t* cmd, std::uint32_t size) {
