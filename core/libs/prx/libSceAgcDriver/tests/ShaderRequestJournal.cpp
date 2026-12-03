@@ -16,6 +16,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 #ifdef _WIN32
@@ -473,6 +474,126 @@ void TestDedupAndTornTail(const std::filesystem::path& dir) {
     }
 }
 
+struct ReadOnlyFileGuard {
+    std::filesystem::path target;
+    explicit ReadOnlyFileGuard(std::filesystem::path file) : target(std::move(file)) {
+        std::error_code error;
+        std::filesystem::permissions(
+            target,
+            std::filesystem::perms::owner_write | std::filesystem::perms::group_write | std::filesystem::perms::others_write,
+            std::filesystem::perm_options::remove,
+            error);
+    }
+    ~ReadOnlyFileGuard() {
+        Release();
+    }
+    ReadOnlyFileGuard(const ReadOnlyFileGuard&) = delete;
+    ReadOnlyFileGuard& operator=(const ReadOnlyFileGuard&) = delete;
+    void Release() {
+        if (target.empty()) return;
+        std::error_code error;
+        std::filesystem::permissions(target, std::filesystem::perms::owner_write, std::filesystem::perm_options::add, error);
+        target.clear();
+    }
+};
+
+void TestTornTailResizeFailureAndReinitIndexReset(const std::filesystem::path& dir) {
+    using namespace AgcDriver::Graphics;
+    using namespace ShaderRecompiler;
+
+    const std::vector<std::uint32_t> sharedCode{0xbf810000u, 0xbf800000u, 0x7e000001u, 0xbf810000u};
+
+    RecompileRequest reqA{};
+    reqA.shader = {ShaderStage::Compute, 0x3000u, sharedCode, 0u, {}};
+    reqA.context.waveSize = 64u;
+    reqA.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {}, false, 1u, {}};
+    reqA.layout = {0u, 0u, 0u, 128u};
+
+    RecompileRequest reqB = reqA;
+    reqB.context.compute->ldsSizeDwords = 128u;
+
+    RecompileRequest reqC = reqA;
+    reqC.context.compute->ldsSizeDwords = 256u;
+
+    const auto resizeFailPath = dir / "resize_fail_tail.journal";
+    ShaderRequestJournalWriter writer(resizeFailPath, 16ull << 20u);
+    Require(writer.Record(reqA), "initial request before external append should record");
+
+    {
+        ShaderRequestJournalWriter secondWriter(resizeFailPath, 16ull << 20u);
+        Require(secondWriter.Record(reqB), "second writer append should record");
+    }
+
+    const auto validSizeBeforeTear = std::filesystem::file_size(resizeFailPath);
+    {
+        std::ofstream append(resizeFailPath, std::ios::binary | std::ios::app);
+        const std::array<char, 19> garbage{'t', 'o', 'r', 'n', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        append.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+        Require(!append.fail(), "failed injecting torn tail for resize failure test");
+    }
+    const auto tornSize = std::filesystem::file_size(resizeFailPath);
+
+    bool resizeBlocked = false;
+    {
+        ReadOnlyFileGuard guard(resizeFailPath);
+        std::error_code probeError;
+        std::filesystem::resize_file(resizeFailPath, tornSize, probeError);
+        if (probeError) {
+            resizeBlocked = true;
+            const auto failuresBefore = writer.Totals().writeFailures;
+            Require(!writer.Record(reqC), "append must fail when torn-tail resize fails");
+            Require(writer.Totals().writeFailures == failuresBefore + 1u, "failed torn-tail resize must increment writeFailures");
+        }
+        guard.Release();
+    }
+
+    if (resizeBlocked) {
+        Require(std::filesystem::file_size(resizeFailPath) == tornSize, "failed torn-tail resize modified journal file size");
+        std::vector<JournaledShaderRequest> loaded;
+        ShaderRequestJournalLoadStats stats{};
+        Require(LoadShaderRequestJournal(resizeFailPath, loaded, &stats), "journal prefix should remain readable after failed resize");
+        Require(loaded.size() == 2u && stats.codeRecords == 1u && stats.validBytes == validSizeBeforeTear && stats.droppedRecords == 1u, "journal prefix altered by failed resize");
+    }
+
+    Require(writer.Record(reqC), "retry append after restoring write permission failed");
+    {
+        std::vector<JournaledShaderRequest> loaded;
+        ShaderRequestJournalLoadStats stats{};
+        Require(LoadShaderRequestJournal(resizeFailPath, loaded, &stats), "repaired journal failed to load");
+        Require(loaded.size() == 3u && stats.codeRecords == 1u && stats.droppedRecords == 0u && stats.validBytes == stats.fileBytes, "repaired journal counts mismatch");
+    }
+
+    const auto reinitPath = dir / "reinit_index.journal";
+    ShaderRequestJournalWriter reinitWriter(reinitPath, 16ull << 20u);
+    Require(reinitWriter.Record(reqA), "initial request on reinit journal should record");
+
+    WriteRawJournal(reinitPath, FileHeaderRaw{0x12345678u, ShaderRequestJournalFormat, 0u, 0u, {0u, 0u}}, {});
+    Require(reinitWriter.Record(reqB), "request sharing old codeId should record after invalid-header replacement");
+    Require(reinitWriter.Record(reqA), "previously recorded request should record again after invalid-header replacement");
+    {
+        std::vector<JournaledShaderRequest> loaded;
+        ShaderRequestJournalLoadStats stats{};
+        Require(LoadShaderRequestJournal(reinitPath, loaded, &stats), "reinitialized journal failed to load");
+        Require(stats.headerValid && stats.codeRecords == 1u && stats.requestRecords == 2u && stats.droppedRecords == 0u, "reinitialized journal did not re-emit shared code record");
+        Require(loaded.size() == 2u && *loaded[0].code == sharedCode && loaded[0].code == loaded[1].code, "reinitialized journal code mismatch");
+    }
+
+    {
+        std::ofstream truncShort(reinitPath, std::ios::binary | std::ios::trunc);
+        const std::array<char, 12> shortBytes{'s', 'h', 'o', 'r', 't', 1, 2, 3, 4, 5, 6, 7};
+        truncShort.write(shortBytes.data(), static_cast<std::streamsize>(shortBytes.size()));
+        Require(!truncShort.fail(), "failed writing short header fixture");
+    }
+    Require(reinitWriter.Record(reqC), "request sharing old codeId should record after short-file truncation");
+    {
+        std::vector<JournaledShaderRequest> loaded;
+        ShaderRequestJournalLoadStats stats{};
+        Require(LoadShaderRequestJournal(reinitPath, loaded, &stats), "short-truncated journal failed to load after reinit");
+        Require(stats.headerValid && stats.codeRecords == 1u && stats.requestRecords == 1u && stats.droppedRecords == 0u, "short-truncated reinit journal stats mismatch");
+        Require(loaded.size() == 1u && *loaded[0].code == sharedCode, "short-truncated reinit journal code mismatch");
+    }
+}
+
 void TestAddressSensitiveSuppressionVariants(const std::filesystem::path& dir) {
     using namespace AgcDriver::Graphics;
     using namespace ShaderRecompiler;
@@ -812,6 +933,7 @@ int main() {
         TempDir root("agc_shader_request_journal_test");
         TestAllStageRoundtrip(root.path);
         TestDedupAndTornTail(root.path);
+        TestTornTailResizeFailureAndReinitIndexReset(root.path);
         TestAddressSensitiveSuppressionVariants(root.path);
         TestCorruptAndOutOfRangeRejection(root.path);
         TestMaxBytesLimit(root.path);
