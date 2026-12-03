@@ -2614,7 +2614,7 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
             modes.push_back(mode);
         }
     }
-    if (image.byElements != 0u && !image.packed) {
+    if ((image.byElements == 2u || image.byElements == 4u) && !image.packed) {
         std::vector<ImageResource> split;
         for (const auto& mode : modes) {
             for (const auto bytes : {1u, 2u}) {
