@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -57,7 +58,7 @@ std::uint64_t Fnv(std::span<const std::uint32_t> words) {
     return hash;
 }
 
-std::uint64_t Compile(AgcDriver::VulkanDevice& device, const Case& item, bool window, bool* selects) {
+ShaderRecompiler::RecompileResult CompileResult(AgcDriver::VulkanDevice& device, const Case& item, bool window) {
     constexpr std::array<std::uint32_t, 4> userData{0x200000u, 4u << 16u, 1024u, StoredFormat};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{item.threads, 1, 1}, 0, {true, false, false}, false, 1, {}, 0};
     ShaderRecompiler::RecompileRequest request{
@@ -66,9 +67,23 @@ std::uint64_t Compile(AgcDriver::VulkanDevice& device, const Case& item, bool wi
         device.ComputeTarget(item.wave),
         {0, 0, 0, 128}};
     request.target.windowSelects = window;
-    const auto result = ShaderRecompiler::Recompile(request);
+    return ShaderRecompiler::Recompile(request);
+}
+
+std::uint64_t Compile(AgcDriver::VulkanDevice& device, const Case& item, bool window, bool* selects) {
+    const auto result = CompileResult(device, item, window);
     *selects = result.windowSelects;
     return Fnv(std::span<const std::uint32_t>(result.spirv.data(), result.spirv.size()));
+}
+
+void CheckStagedDeviceLifetime(AgcDriver::VulkanDevice& device) {
+    using Ahead = AgcDriver::VulkanDevice::PipelineAhead;
+    const auto staged = CompileResult(device, Case{"window", WindowCode, 128, 64}, true);
+    Require(staged.windowSelects, "the staged lifetime fixture did not compile the window-select form");
+    Require(device.ComputePipelineAhead(staged) == Ahead::Start, "a fresh device did not start the window-select ahead build");
+    Require(device.ComputePipelineAhead(staged) == Ahead::Building, "an in-flight window-select ahead build was started twice on the same device");
+    device.AbandonComputePipelineAhead(staged);
+    Require(device.ComputePipelineAhead(staged) == Ahead::Unavailable, "a failed window-select ahead build remained restartable on the same device");
 }
 
 void Forms(AgcDriver::VulkanDevice& device) {
@@ -200,11 +215,15 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc == 2 ? argv[1] : "";
         Require(argc == 1 || mode == "--forms" || mode == "--dispatch", "usage: agc_driver_window_selects_tests [--forms|--dispatch]");
+        std::weak_ptr<AgcDriver::VulkanDevice> expiredDevice;
         {
-            auto device = OpenVulkanTestDevice();
+            std::shared_ptr<AgcDriver::VulkanDevice> device(OpenVulkanTestDevice());
             if (!device) return VulkanTestSkipped;
+            expiredDevice = device;
+            CheckStagedDeviceLifetime(*device);
             if (argc == 1 || mode == "--forms") Forms(*device);
         }
+        Require(expiredDevice.expired(), "the temporary VulkanDevice stayed alive past its scope");
         if (argc == 1 || mode == "--dispatch") Dispatches();
         AgcDriverShutdown_nid_postfix();
         std::puts("window select tests passed");

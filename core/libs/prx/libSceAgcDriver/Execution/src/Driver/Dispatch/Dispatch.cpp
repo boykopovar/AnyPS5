@@ -101,26 +101,24 @@ bool DispatchMissItemsEnabled() {
 }
 
 void StartStagedBuild(const std::shared_ptr<VulkanDevice>& device, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& staged, std::uint64_t address) {
-    static std::mutex mutex;
-    static std::map<std::weak_ptr<VulkanDevice>, std::set<ShaderRecompiler::PipelineIdentity>, std::owner_less<std::weak_ptr<VulkanDevice>>> started;
-    const auto identity = staged->Identity();
-    if (identity.Empty()) return;
-    {
-        std::lock_guard lock(mutex);
-        if (!started[std::weak_ptr<VulkanDevice>(device)].insert(identity).second) return;
-    }
+    if (device == nullptr || device->ComputePipelineAhead(*staged) != VulkanDevice::PipelineAhead::Start) return;
     std::fprintf(stderr, "[staged-form] 0x%llx: building the window-select form in the background; its dispatches run the array form until it is built\n", static_cast<unsigned long long>(address));
-    SubmitComputePrebuild([device, staged, address] {
-        const auto started = std::chrono::steady_clock::now();
-        try {
-            device->PrebuildComputePipeline(*staged, address);
-            const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-            if (device->ComputePipelineReady(*staged)) std::fprintf(stderr, "[staged-form] 0x%llx: the window-select form was built in %.0f ms; its dispatches switch to it\n", static_cast<unsigned long long>(address), ms);
-            else std::fprintf(stderr, "[staged-form] 0x%llx: the window-select form was not built after %.0f ms; its dispatches keep the array form\n", static_cast<unsigned long long>(address), ms);
-        } catch (const std::exception& error) {
-            std::fprintf(stderr, "[staged-form] 0x%llx: the window-select form could not be built (%s); its dispatches keep the array form\n", static_cast<unsigned long long>(address), error.what());
-        }
-    });
+    try {
+        SubmitComputePrebuild([device, staged, address] {
+            const auto started = std::chrono::steady_clock::now();
+            try {
+                device->PrebuildComputePipeline(*staged, address);
+                const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+                if (device->ComputePipelineReady(*staged)) std::fprintf(stderr, "[staged-form] 0x%llx: the window-select form was built in %.0f ms; its dispatches switch to it\n", static_cast<unsigned long long>(address), ms);
+                else std::fprintf(stderr, "[staged-form] 0x%llx: the window-select form was not built after %.0f ms; its dispatches keep the array form\n", static_cast<unsigned long long>(address), ms);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "[staged-form] 0x%llx: the window-select form could not be built (%s); its dispatches keep the array form\n", static_cast<unsigned long long>(address), error.what());
+            }
+        });
+    } catch (...) {
+        device->AbandonComputePipelineAhead(*staged);
+        throw;
+    }
 }
 
 void NoteItemFallback(ItemFallback reason) {
