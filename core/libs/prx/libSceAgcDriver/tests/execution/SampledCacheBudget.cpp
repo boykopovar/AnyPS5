@@ -1,6 +1,7 @@
 #include "../PortabilitySubset.hpp"
 #include "prx/libSceAgcDriver/Execution/include/BdaFeatures.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
@@ -842,6 +843,192 @@ void recycleTests(const Context& context) {
     Require(TextureCacheUsage().spareEntries == 1 && TextureCacheUsage().spareBytes == BigBytes, "the first big fast-cleared snapshot did not park its dropped " + std::to_string(BigBytes) + "-byte buffer in the spare pool");
     const auto bigSecond = SampledFastCleared(context, watchedSecond.Address(), keys, BigBytes);
     Require(TextureCacheUsage().spareEntries == 1 && TextureCacheUsage().spareBytes == BigBytes, "the second big fast-cleared snapshot did not take the parked spare of its size");
+}
+
+void digestTests(const Context& context) {
+    Block block(context);
+    ClearCachedTextures(context.device);
+    const bool off = RuntimeSwitches::Set(RuntimeSwitch::NoSnapshotDigest);
+    constexpr std::uint64_t DigestBytes = SurfaceBytes / 4096u * sizeof(std::uint64_t);
+    const auto form = [](bool digests, const char* when) {
+        const auto use = TextureCacheUsage();
+        const std::string held = std::to_string(use.snapshotEntries) + " entries with " + std::to_string(use.snapshotBytes) + " copied bytes and " + std::to_string(use.digestEntries) + " entries with " + std::to_string(use.digestBytes) + " digest bytes";
+        if (digests) Require(use.sampledEntries == 1 && use.digestEntries == 1 && use.digestBytes == DigestBytes && use.snapshotEntries == 0 && use.snapshotBytes == 0, std::string(when) + ": the snapshot outside the write watch does not keep page digests alone, the cache holds " + held);
+        else Require(use.sampledEntries == 1 && use.digestEntries == 0 && use.digestBytes == 0 && use.snapshotEntries == 1 && use.snapshotBytes == SurfaceBytes, std::string(when) + ": the snapshot does not keep its guest bytes alone, the cache holds " + held);
+        Require(use.spareEntries == 0 && use.spareBytes == 0, std::string(when) + ": a 256 KiB snapshot left a buffer in the spare pool");
+    };
+    const auto address = block.Surface(0);
+    auto* guest = reinterpret_cast<std::uint8_t*>(address);
+    const auto changes = [&](bool digests, const char* when) {
+        for (const std::size_t offset : {std::size_t{0}, std::size_t{4095}, std::size_t{4096}, SurfaceBytes / 2u + 3u, SurfaceBytes - 1u}) {
+            const auto before = Sampled(context, address);
+            Require(Sampled(context, address) == before, std::string(when) + ": an unchanged surface did not serve its snapshot");
+            guest[offset] ^= 0x40u;
+            const auto after = Sampled(context, address);
+            Require(after != before, std::string(when) + ": one guest byte changed at offset " + std::to_string(offset) + " still served the old snapshot");
+            Require(Sampled(context, address) == after, std::string(when) + ": the remade snapshot was not served again");
+            form(digests, when);
+        }
+    };
+    std::memset(guest, 0xa1, SurfaceBytes);
+    const auto first = Sampled(context, address);
+    Require(!first->ViewsStorageImage(), "the digest fixture is not a snapshot");
+    form(!off, "first lookup");
+    changes(!off, "as started");
+    RuntimeSwitches::Assign(RuntimeSwitch::NoSnapshotDigest, !off);
+    const auto kept = Sampled(context, address);
+    form(!off, "after the switch moved");
+    Require(Sampled(context, address) == kept, "an entry made before APS5_NO_SNAPSHOT_DIGEST moved was not served unchanged");
+    changes(off, "with the switch moved");
+    RuntimeSwitches::Assign(RuntimeSwitch::NoSnapshotDigest, false);
+    ClearCachedTextures(context.device);
+    {
+        const WatchedSurface watched(context);
+        const auto tracked = Sampled(context, watched.Address());
+        const auto use = TextureCacheUsage();
+        if (tracked->ViewsStorageImage() || AgcDriver::GuestMemory::CollectWrites(watched.Address(), SurfaceBytes) == 0) std::puts("the write-watched surface is viewed through a storage image or its collect is refused: a write-watched snapshot keeping its bytes not tested");
+        else Require(use.digestEntries == 0 && use.snapshotEntries == 1 && use.snapshotBytes == SurfaceBytes, "a write-watched 256 KiB snapshot kept " + std::to_string(use.digestEntries) + " digest entries and " + std::to_string(use.snapshotBytes) + " copied bytes, not its bytes alone");
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::NoSnapshotDigest, off);
+    ClearCachedTextures(context.device);
+}
+
+std::array<std::uint32_t, 8> LinearDescriptor(std::uint64_t address, std::uint32_t side) {
+    auto words = Descriptor(address, side);
+    words[3] = 0xfacu | (Type2D << 28u);
+    return words;
+}
+
+void digestSizeTests(const Context& context) {
+    Block block(context);
+    const bool off = RuntimeSwitches::Set(RuntimeSwitch::NoSnapshotDigest);
+    RuntimeSwitches::Assign(RuntimeSwitch::NoSnapshotDigest, false);
+    const auto address = block.Surface(1);
+    const auto surfaceBytes = [&](std::uint32_t side) { return static_cast<std::size_t>(DescribeSurface(DecodeTextureResource(LinearDescriptor(address, side))).guestBytes); };
+    std::uint32_t exact = 0;
+    std::uint32_t under = 0;
+    for (std::uint32_t side = 1; side <= Side; ++side) {
+        const auto bytes = surfaceBytes(side);
+        if (bytes == 16384u && exact == 0) exact = side;
+        if (bytes < 16384u && (under == 0 || bytes > surfaceBytes(under))) under = side;
+    }
+    Require(exact != 0 && under != 0 && surfaceBytes(under) > 12288u, "no linear 32-bit square surface takes exactly 16 KiB, or none takes between 12 and 16 KiB");
+    struct Case {
+        std::uint32_t side;
+        bool digested;
+    };
+    for (const auto [side, digested] : {Case{exact, true}, Case{under, false}}) {
+        ClearCachedTextures(context.device);
+        const auto bytes = surfaceBytes(side);
+        const auto words = LinearDescriptor(address, side);
+        const std::string what = "a " + std::to_string(bytes) + "-byte linear snapshot";
+        auto* guest = reinterpret_cast<std::uint8_t*>(address);
+        std::memset(guest, 0x3c, bytes);
+        const auto first = CachedSampledTexture(context, words);
+        Require(!first->ViewsStorageImage(), what + " is viewed through a storage image, not a snapshot");
+        const auto use = TextureCacheUsage();
+        const std::string held = std::to_string(use.snapshotEntries) + " entries with " + std::to_string(use.snapshotBytes) + " copied bytes and " + std::to_string(use.digestEntries) + " entries with " + std::to_string(use.digestBytes) + " digest bytes";
+        if (digested) Require(use.sampledEntries == 1 && use.digestEntries == 1 && use.digestBytes == AgcDriver::GuestMemory::DigestPages(address, bytes) * sizeof(std::uint64_t) && use.snapshotEntries == 0 && use.snapshotBytes == 0, what + " (16 KiB) does not keep page digests alone, the cache holds " + held);
+        else Require(use.sampledEntries == 1 && use.digestEntries == 0 && use.snapshotEntries == 1 && use.snapshotBytes == bytes, what + " (under 16 KiB) does not keep its guest bytes alone, the cache holds " + held);
+        Require(CachedSampledTexture(context, words) == first, what + " that did not change was not served from its entry");
+        guest[bytes - 1u] ^= 0x01u;
+        const auto changed = CachedSampledTexture(context, words);
+        Require(changed != first, what + " whose last byte changed still served the old snapshot");
+        Require(CachedSampledTexture(context, words) == changed, what + " remade after a change was not served again");
+    }
+    std::printf("linear snapshots of %zu bytes keep page digests and of %zu bytes keep their guest bytes\n", surfaceBytes(exact), surfaceBytes(under));
+    ClearCachedTextures(context.device);
+    constexpr std::uint32_t BigSide = Side * 2u;
+    const auto bigAddress = block.Surface(0);
+    const auto bigBytes = static_cast<std::size_t>(DescribeSurface(Resource(bigAddress, BigSide)).guestBytes);
+    Require(bigBytes > 256u * 1024u && bigBytes <= 4u * SurfaceBytes, "the big untracked surface takes " + std::to_string(bigBytes) + " bytes, not more than 256 KiB within the block");
+    const auto before = TextureCacheUsage();
+    const auto big = Sampled(context, bigAddress, BigSide);
+    const auto parked = TextureCacheUsage();
+    if (parked.digestEntries == 0) {
+        Require(parked.snapshotEntries == 0, "a " + std::to_string(bigBytes) + "-byte untracked snapshot kept its guest bytes");
+        std::puts("the big untracked snapshot was read into a staging buffer for its untracked hint: parking a digested snapshot's buffer not tested");
+    } else {
+        Require(parked.digestEntries == 1 && parked.snapshotEntries == 0 && parked.spareEntries == before.spareEntries + 1u && parked.spareBytes == before.spareBytes + bigBytes, "a digested " + std::to_string(bigBytes) + "-byte snapshot did not park its buffer in the spare pool: " + std::to_string(parked.spareEntries) + " spare buffers of " + std::to_string(parked.spareBytes) + " bytes, " + std::to_string(before.spareEntries) + " before");
+        Require(Sampled(context, bigAddress, BigSide) == big, "an unchanged big untracked surface was not served from its page digests");
+        reinterpret_cast<std::uint8_t*>(bigAddress)[bigBytes - 1u] ^= 0x10u;
+        const auto remade = Sampled(context, bigAddress, BigSide);
+        const auto again = TextureCacheUsage();
+        Require(remade != big && again.digestEntries == 1 && again.snapshotEntries == 0 && again.spareEntries == parked.spareEntries && again.spareBytes == parked.spareBytes, "the big untracked surface remade after a change did not take the parked buffer and park it again");
+        reinterpret_cast<std::uint8_t*>(bigAddress)[bigBytes - 1u] ^= 0x10u;
+        std::printf("a digested %zu-byte snapshot parks its buffer, and its remake takes it back\n", bigBytes);
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::NoSnapshotDigest, off);
+    ClearCachedTextures(context.device);
+}
+
+void digestEvictionTests(const Context& context) {
+    Block block(context);
+    const bool off = RuntimeSwitches::Set(RuntimeSwitch::NoSnapshotDigest);
+    constexpr std::uint64_t SurfaceDigestBytes = SurfaceBytes / 4096u * sizeof(std::uint64_t);
+    for (const bool copies : {false, true}) {
+        ClearCachedTextures(context.device);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoSnapshotDigest, copies);
+        const std::string form = copies ? "with APS5_NO_SNAPSHOT_DIGEST" : "with page digests";
+        Recorder::CountPresent();
+        const auto digestedBefore = SampledSnapshotsDigested();
+        const auto bytes = Sampled(context, block.Surface(0))->AllocationBytes();
+        const auto capacity = static_cast<std::size_t>(Budget / bytes);
+        Require(capacity >= 2u && 2u * capacity + 1u <= Surfaces, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB budget does not fit as planned");
+        const auto held = [&](const char* when) {
+            const auto use = TextureCacheUsage();
+            const auto entries = use.sampledEntries;
+            const bool kept = copies ? use.snapshotEntries == entries && use.snapshotBytes == entries * SurfaceBytes && use.digestEntries == 0 && use.digestBytes == 0 : use.digestEntries == entries && use.digestBytes == entries * SurfaceDigestBytes && use.snapshotEntries == 0 && use.snapshotBytes == 0;
+            Require(entries == capacity && kept && use.spareEntries == 0 && use.spareBytes == 0, form + ", " + when + ": " + std::to_string(entries) + " entries of " + std::to_string(capacity) + " hold " + std::to_string(use.snapshotBytes) + " copied bytes in " + std::to_string(use.snapshotEntries) + " entries, " + std::to_string(use.digestBytes) + " digest bytes in " + std::to_string(use.digestEntries) + " entries and " + std::to_string(use.spareBytes) + " spare bytes");
+        };
+        std::vector<std::weak_ptr<Texture>> first(capacity);
+        for (std::size_t surface = 0; surface < capacity; ++surface) first[surface] = Sampled(context, block.Surface(surface));
+        held("a frame that fills the budget");
+        Require(SampledSnapshotsDigested() - digestedBefore == (copies ? 0u : capacity), form + ": " + std::to_string(SampledSnapshotsDigested() - digestedBefore) + " snapshots were counted as made with page digests for the " + std::to_string(capacity) + " entries the budget took");
+        const auto digestedCached = SampledSnapshotsDigested();
+        const std::weak_ptr<Texture> uncached = Sampled(context, block.Surface(2u * capacity));
+        Require(uncached.expired(), form + ": a first use in a frame whose textures fill the budget was cached");
+        Require(SampledSnapshotsDigested() == digestedCached, form + ": a snapshot the cache did not keep was counted as made with page digests");
+        held("after a first use the cache did not keep");
+        Recorder::CountPresent();
+        Recorder::CountPresent();
+        for (std::size_t surface = capacity; surface < 2u * capacity; ++surface) Sampled(context, block.Surface(surface));
+        for (std::size_t surface = 0; surface < capacity; ++surface) Require(first[surface].expired(), form + ": surface " + std::to_string(surface) + " of a frame two presents back was not evicted for a new one");
+        held("after a later frame evicted every entry of the first");
+        Recorder::CountPresent();
+        Recorder::CountPresent();
+        auto* guest = reinterpret_cast<std::uint8_t*>(block.Surface(0));
+        guest[SurfaceBytes - 1u] ^= 0x20u;
+        const auto remade = Sampled(context, block.Surface(0));
+        Require(Sampled(context, block.Surface(0)) == remade, form + ": an evicted surface made again after a change was not served from its new entry");
+        held("after an evicted surface was made again");
+        guest[SurfaceBytes - 1u] ^= 0x20u;
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::NoSnapshotDigest, off);
+    ClearCachedTextures(context.device);
+}
+
+void digestFootprintTests(const Context& context) {
+    Block block(context);
+    const bool off = RuntimeSwitches::Set(RuntimeSwitch::NoSnapshotDigest);
+    constexpr std::size_t Kept = 3;
+    const auto held = [&](bool copies) {
+        ClearCachedTextures(context.device);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoSnapshotDigest, copies);
+        std::vector<std::shared_ptr<Texture>> textures;
+        for (std::size_t surface = 0; surface < Kept; ++surface) textures.push_back(Sampled(context, block.Surface(surface)));
+        for (const auto& texture : textures) Require(!texture->ViewsStorageImage(), "a digest footprint fixture is not a snapshot");
+        return TextureCacheUsage();
+    };
+    const auto copies = held(true);
+    const auto digests = held(false);
+    RuntimeSwitches::Assign(RuntimeSwitch::NoSnapshotDigest, off);
+    ClearCachedTextures(context.device);
+    constexpr std::uint64_t CopyBytes = Kept * SurfaceBytes;
+    constexpr std::uint64_t DigestBytes = Kept * (SurfaceBytes / 4096u) * sizeof(std::uint64_t);
+    Require(copies.sampledEntries == Kept && copies.snapshotEntries == Kept && copies.snapshotBytes == CopyBytes && copies.digestEntries == 0 && copies.digestBytes == 0, "with APS5_NO_SNAPSHOT_DIGEST, " + std::to_string(Kept) + " untracked snapshots kept " + std::to_string(copies.snapshotBytes) + " copied bytes in " + std::to_string(copies.snapshotEntries) + " entries and " + std::to_string(copies.digestBytes) + " digest bytes");
+    Require(digests.sampledEntries == Kept && digests.digestEntries == Kept && digests.digestBytes == DigestBytes && digests.snapshotEntries == 0 && digests.snapshotBytes == 0, "without APS5_NO_SNAPSHOT_DIGEST, " + std::to_string(Kept) + " untracked snapshots kept " + std::to_string(digests.digestBytes) + " digest bytes in " + std::to_string(digests.digestEntries) + " entries and " + std::to_string(digests.snapshotBytes) + " copied bytes");
+    std::printf("%zu untracked %zu KiB snapshots keep %llu bytes of guest copies with APS5_NO_SNAPSHOT_DIGEST and %llu bytes of page digests without it\n", Kept, SurfaceBytes >> 10u, static_cast<unsigned long long>(copies.snapshotBytes), static_cast<unsigned long long>(digests.digestBytes));
 }
 
 void spareAgeTests(const Context& context) {
@@ -1928,6 +2115,9 @@ int main(int argc, char** argv) {
             reportedBudgetTests(context);
             snapshotTests(context);
             recycleTests(context);
+            digestTests(context);
+            digestSizeTests(context);
+            digestFootprintTests(context);
             heldTests(context);
             releasedTests(context);
             rescanTests(context);
@@ -1942,6 +2132,7 @@ int main(int argc, char** argv) {
             collidingKeyTests(context);
             allocationIdentityTests(context);
             spareAgeTests(context);
+            digestEvictionTests(context);
             ClearCachedTextures(context.device);
         }
         std::puts("sampled texture cache budget tests passed");
