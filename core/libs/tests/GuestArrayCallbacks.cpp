@@ -395,6 +395,38 @@ void checkGuestPointers() {
     require(errno == 48, "wrapped range preserves errno");
     require(copied == 0 && destroyed == 0, "wrapped range invoked callbacks");
 
+    using UnaryCallback = void (APS5_VABI*)(void*);
+    using CopyCallback = void (APS5_VABI*)(void*, void*);
+    using AllocCallback = void* (APS5_VABI*)(std::size_t);
+    using DeallocSizedCallback = void (APS5_VABI*)(void*, std::size_t);
+    auto* nonExecUnary = reinterpret_cast<UnaryCallback>(roPage);
+    auto* nonExecCopy = reinterpret_cast<CopyCallback>(roPage);
+    auto* nonExecAlloc = reinterpret_cast<AllocCallback>(roPage);
+    auto* nonExecDeallocSized = reinterpret_cast<DeallocSizedCallback>(roPage);
+
+    reset(storage.data());
+    errno = 51;
+    requireInvalidArgument([&] { __cxa_vec_delete_nid_postfix(roPage + page + Padding, ElementBytes, Padding, destroy); }, "delete guarded cookie");
+    requireInvalidArgument([&] { __cxa_vec_delete_nid_postfix(reinterpret_cast<void*>(std::uintptr_t{4}), ElementBytes, Padding, destroy); }, "delete underflow cookie");
+    requireInvalidArgument([&] { __cxa_vec_delete2_nid_postfix(roPage + page + Padding, ElementBytes, Padding, destroy, release); }, "delete2 guarded cookie");
+    requireInvalidArgument([&] { __cxa_vec_delete2_nid_postfix(storage.data() + Padding, ElementBytes, Padding, destroy, nonExecUnary); }, "delete2 non-exec dealloc");
+    requireInvalidArgument([&] { __cxa_vec_delete3_nid_postfix(storage.data() + Padding, ElementBytes, Padding, destroy, nonExecDeallocSized); }, "delete3 non-exec dealloc");
+    requireInvalidArgument([&] { __cxa_vec_ctor_nid_postfix(roPage + page, Count, ElementBytes, construct, destroy); }, "ctor no-access array");
+    requireInvalidArgument([&] { __cxa_vec_ctor_nid_postfix(roDestination, Count, ElementBytes, construct, destroy); }, "ctor read-only array");
+    requireInvalidArgument([&] { __cxa_vec_ctor_nid_postfix(storage.data(), Count, ElementBytes, nonExecUnary, destroy); }, "ctor non-exec construct");
+    requireInvalidArgument([&] { __cxa_vec_ctor_nid_postfix(storage.data(), Count, ElementBytes, construct, nonExecUnary); }, "ctor non-exec destroy");
+    requireInvalidArgument([&] { __cxa_vec_cctor_nid_postfix(storage.data(), source.data(), Count, ElementBytes, nonExecCopy, destroy); }, "cctor non-exec copy");
+    requireInvalidArgument([&] { __cxa_vec_cctor_nid_postfix(storage.data(), source.data(), Count, ElementBytes, copy, nonExecUnary); }, "cctor non-exec destroy");
+    requireInvalidArgument([&] { __cxa_vec_dtor_nid_postfix(roPage + page, Count, ElementBytes, destroy); }, "dtor no-access array");
+    requireInvalidArgument([&] { __cxa_vec_dtor_nid_postfix(roDestination, Count, ElementBytes, destroy); }, "dtor read-only array");
+    requireInvalidArgument([&] { __cxa_vec_dtor_nid_postfix(storage.data(), Count, ElementBytes, nonExecUnary); }, "dtor non-exec destroy");
+    requireInvalidArgument([&] { __cxa_vec_cleanup_nid_postfix(roPage + page, Count, ElementBytes, destroy); }, "cleanup no-access array");
+    requireInvalidArgument([&] { __cxa_vec_cleanup_nid_postfix(storage.data(), Count, ElementBytes, nonExecUnary); }, "cleanup non-exec destroy");
+    requireInvalidArgument([&] { (void)__cxa_vec_new2_nid_postfix(Count, ElementBytes, Padding, construct, destroy, nonExecAlloc, release); }, "new2 non-exec alloc");
+    requireInvalidArgument([&] { (void)__cxa_vec_new2_nid_postfix(Count, ElementBytes, Padding, construct, destroy, allocate, nonExecUnary); }, "new2 non-exec dealloc");
+    requireInvalidArgument([&] { (void)__cxa_vec_new3_nid_postfix(Count, ElementBytes, Padding, construct, destroy, allocate, nonExecDeallocSized); }, "new3 non-exec dealloc");
+    require(errno == 51 && constructed == 0 && copied == 0 && destroyed == 0 && allocated == 0 && freed == 0, "callback and delete pointer rejections preserve state and errno");
+
 #ifdef _WIN32
     require(VirtualFree(roPage, 0, MEM_RELEASE) != 0, "readonly release");
 #else
