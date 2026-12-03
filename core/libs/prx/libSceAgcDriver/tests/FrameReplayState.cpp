@@ -840,6 +840,47 @@ void testComparedUnwatchRace() {
     if (changed.empty()) throw std::runtime_error("the CPU store to a page that left the write watch while its compare entry was being checked was not reported");
 }
 
+void testComparedSharedPage() {
+    constexpr std::size_t Size = 1u << 20;
+    auto* bytes = allocate(Size);
+    std::fill_n(bytes, Size, std::byte{0});
+    auto* const page = bytes + 2 * FrameCaptureWriter::BlockBytes;
+    AgcDriver::GuestMemory::Unwatch(address(page), 4096);
+    check(!AgcDriver::GuestMemory::Watched(address(page), 4096), "the page is write-watched");
+    struct ComparedReset {
+        ~ComparedReset() { AgcDriver::GuestMemory::SetLeftWatchCompare(false); }
+    } reset;
+    AgcDriver::GuestMemory::SetLeftWatchCompare(true);
+    const std::span<std::byte> late(page + 64, 960);
+    const std::span<std::byte> early(page + 2048, 1024);
+    AgcDriver::GuestMemory::SeedComparedPages(address(late.data()), late);
+    AgcDriver::GuestMemory::SeedComparedPages(address(early.data()), early);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> changed;
+    const auto unchanged = [&](std::span<std::byte> range, const char* when) {
+        AgcDriver::GuestMemory::ChangedComparedPages(address(range.data()), range.size(), changed);
+        if (!changed.empty()) throw std::runtime_error(std::string("an unchanged range of a shared page was reported ") + when);
+    };
+    unchanged(late, "after seeding");
+    early[8] = std::byte{0x41};
+    late[8] = std::byte{0x42};
+    AgcDriver::GuestMemory::ChangedComparedPages(address(early.data()), early.size(), changed);
+    check(!changed.empty(), "the store to the second range of a shared page was not reported");
+    AgcDriver::GuestMemory::UpdateComparedPages(address(early.data()), early);
+    AgcDriver::GuestMemory::ChangedComparedPages(address(late.data()), late.size(), changed);
+    if (changed.empty()) throw std::runtime_error("the store to a range made after its check was lost: recording the other range of the shared page took it into the compared copy");
+    AgcDriver::GuestMemory::UpdateComparedPages(address(late.data()), late);
+    unchanged(early, "after the other range was recorded");
+    unchanged(late, "after it was recorded");
+    auto* const whole = page + 4096;
+    AgcDriver::GuestMemory::Unwatch(address(whole), 4096);
+    AgcDriver::GuestMemory::SeedComparedPages(address(whole), std::span<const std::byte>(whole, 4096));
+    whole[8] = std::byte{0x43};
+    AgcDriver::GuestMemory::UpdateComparedPages(address(whole), std::span<const std::byte>(whole, 64));
+    whole[8] = std::byte{0};
+    AgcDriver::GuestMemory::ChangedComparedPages(address(whole), 4096, changed);
+    if (changed.empty()) throw std::runtime_error("a page recorded in part and then stored back to its seeded bytes was not reported, so the replay keeps the recorded part");
+}
+
 #ifdef _WIN32
 bool consumeWrites(std::uintptr_t begin, std::size_t bytes, void (*written)(void*, std::uintptr_t, std::uintptr_t), void* context) {
     std::vector<void*> pages(256);
@@ -2014,6 +2055,7 @@ int main(int argc, char** argv) {
         else if (mode == "store_between_walks") testStoreBetweenWalks(directory);
         else if (mode == "store_after_unwatch") testStoreAfterUnwatch(directory);
         else if (mode == "compared_unwatch_race") testComparedUnwatchRace();
+        else if (mode == "compared_shared_page") testComparedSharedPage();
         else if (mode == "gpu_store_restored") testGpuStoreRestoredUnwatched(directory);
         else if (mode == "unaligned_unwatched") testUnalignedUnwatchedRange(directory);
         else if (mode == "store_window") testStoreWindow(directory);

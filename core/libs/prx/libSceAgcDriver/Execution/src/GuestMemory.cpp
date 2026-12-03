@@ -2734,10 +2734,19 @@ std::uint64_t CollectEpoch() {
 
 namespace {
 
+struct ComparedSlice {
+    std::uint16_t begin = 0;
+    std::uint16_t end = 0;
+    std::uint64_t hash = 0;
+};
+
 struct ComparedPage {
     std::uint64_t hash = 0;
     bool known = false;
+    std::vector<ComparedSlice> slices;
 };
+
+void copyCommitted(std::uint64_t address, std::span<std::byte> destination);
 
 std::atomic<bool> leftWatchCompare{false};
 std::mutex comparedMutex;
@@ -2882,39 +2891,52 @@ void SetLeftWatchCompare(bool compare) {
     comparedPages.clear();
 }
 
-static std::optional<std::uint64_t> hashComparedPage(std::uint64_t page, std::uint64_t address, std::span<const std::byte> bytes) {
-    if (page >= address && page + WritePageBytes <= address + bytes.size()) return HashPage(bytes.data() + (page - address));
-    const auto* guest = reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(page));
-    if (!Accessible(guest, WritePageBytes)) return std::nullopt;
-    std::array<std::byte, WritePageBytes> merged;
-    std::memcpy(merged.data(), guest, WritePageBytes);
+static std::uint64_t hashComparedSlice(std::size_t begin, std::span<const std::byte> bytes) {
+    std::array<std::byte, WritePageBytes> padded{};
+    std::memcpy(padded.data() + begin, bytes.data(), bytes.size());
+    return HashPage(padded.data());
+}
+
+static void recordComparedPage(ComparedPage& compared, std::uint64_t page, std::uint64_t address, std::span<const std::byte> bytes) {
     const auto from = std::max(page, address);
-    const auto to = std::min(page + WritePageBytes, address + bytes.size());
-    std::memcpy(merged.data() + (from - page), bytes.data() + (from - address), static_cast<std::size_t>(to - from));
-    return HashPage(merged.data());
+    const auto begin = static_cast<std::size_t>(from - page);
+    const auto end = static_cast<std::size_t>(std::min(page + WritePageBytes, address + bytes.size()) - page);
+    const auto read = bytes.subspan(static_cast<std::size_t>(from - address), end - begin);
+    if (end - begin == WritePageBytes) {
+        compared.hash = HashPage(read.data());
+        compared.known = true;
+    } else {
+        compared.known = false;
+        std::erase_if(compared.slices, [&](const ComparedSlice& slice) { return slice.begin < end && begin < slice.end && (slice.begin < begin || slice.end > end); });
+    }
+    bool exact = end - begin == WritePageBytes;
+    for (auto& slice : compared.slices) {
+        if (slice.begin < begin || slice.end > end) continue;
+        slice.hash = hashComparedSlice(slice.begin, read.subspan(slice.begin - begin, slice.end - slice.begin));
+        exact = exact || (slice.begin == begin && slice.end == end);
+    }
+    if (!exact) compared.slices.push_back({static_cast<std::uint16_t>(begin), static_cast<std::uint16_t>(end), hashComparedSlice(begin, read)});
 }
 
 void SeedComparedPages(std::uint64_t address, std::span<const std::byte> bytes) {
     if (!leftWatchCompare.load(std::memory_order_acquire) || bytes.empty()) return;
     const std::lock_guard lock(comparedMutex);
-    eachPage(address, bytes.size(), [&](std::uint64_t page) {
-        if (const auto hash = hashComparedPage(page, address, bytes)) comparedPages[page] = {*hash, true};
-    });
+    eachPage(address, bytes.size(), [&](std::uint64_t page) { recordComparedPage(comparedPages[page], page, address, bytes); });
 }
 
 void UpdateComparedPages(std::uint64_t address, std::span<const std::byte> bytes) {
     if (bytes.empty()) return;
     const std::lock_guard lock(comparedMutex);
-    for (auto found = comparedPages.lower_bound(address & ~std::uint64_t{WritePageBytes - 1}); found != comparedPages.end() && found->first < address + bytes.size(); ++found) {
-        const auto hash = hashComparedPage(found->first, address, bytes);
-        found->second = {hash.value_or(0), hash.has_value()};
-    }
+    for (auto found = comparedPages.lower_bound(address & ~std::uint64_t{WritePageBytes - 1}); found != comparedPages.end() && found->first < address + bytes.size(); ++found) recordComparedPage(found->second, found->first, address, bytes);
 }
 
 void ForgetComparedPages(std::uint64_t address, std::size_t bytes) {
     if (!leftWatchCompare.load(std::memory_order_acquire) || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return;
     const std::lock_guard lock(comparedMutex);
-    for (auto found = comparedPages.lower_bound(address & ~std::uint64_t{WritePageBytes - 1}); found != comparedPages.end() && found->first < address + bytes; ++found) found->second.known = false;
+    for (auto found = comparedPages.lower_bound(address & ~std::uint64_t{WritePageBytes - 1}); found != comparedPages.end() && found->first < address + bytes; ++found) {
+        found->second.known = false;
+        found->second.slices.clear();
+    }
 }
 
 void ChangedComparedPages(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& changed) {
@@ -2927,14 +2949,29 @@ void ChangedComparedPages(std::uint64_t address, std::size_t bytes, std::vector<
         for (auto found = comparedPages.lower_bound(address & ~std::uint64_t{WritePageBytes - 1}); found != comparedPages.end() && found->first < end; ++found) pages.push_back(*found);
     }
     std::vector<std::uint64_t> addresses;
-    for (const auto& [page, compared] : pages) addresses.push_back(page);
-    const auto hashes = hashGuestPages(addresses);
-    for (std::size_t index = 0; index < pages.size(); ++index) {
-        const auto& [page, compared] = pages[index];
-        const auto& hash = hashes[index];
-        if (!hash || (compared.known && *hash == compared.hash)) continue;
+    std::vector<std::uint64_t> whole;
+    for (const auto& [page, compared] : pages) {
+        addresses.push_back(page);
+        if (page >= address && page + WritePageBytes <= end) whole.push_back(page);
+    }
+    const auto hashes = hashGuestPages(whole);
+    std::size_t next = 0;
+    std::array<std::byte, WritePageBytes> live;
+    for (const auto& [page, compared] : pages) {
         const auto begin = std::max(address, page);
         const auto stop = std::min(end, page + WritePageBytes);
+        const auto length = static_cast<std::size_t>(stop - begin);
+        if (length == WritePageBytes) {
+            const auto& hash = hashes[next++];
+            if (!hash || (compared.known && *hash == compared.hash)) continue;
+        } else {
+            if (!Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(begin)), length)) continue;
+            const auto slice = std::ranges::find_if(compared.slices, [&](const ComparedSlice& kept) { return kept.begin == begin - page && kept.end == stop - page; });
+            if (slice != compared.slices.end()) {
+                copyCommitted(begin, std::span(live).first(length));
+                if (hashComparedSlice(slice->begin, std::span(live).first(length)) == slice->hash) continue;
+            }
+        }
         if (!changed.empty() && changed.back().second == begin) changed.back().second = stop;
         else changed.emplace_back(begin, stop);
     }
