@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <span>
 #include <string>
@@ -215,6 +216,32 @@ void RunScalarTests(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bo
     if (templates) Require(moved.checked == 1 && moved.moved == 0 && moved.refused == 1, "dispatch move: the copy of a template onto a base with other low two bits was not refused");
 }
 
+void RunUnalignedVectorTests(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bool templates) {
+    for (std::uint32_t index = 0; index < Words; ++index) guest.InputC()[index] = 0x9e3779b9u * (index + 1u);
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(guest.InputC());
+    const auto expect = [&](std::uint32_t shift, const std::string& what) {
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            std::uint32_t value = 0;
+            std::memcpy(&value, bytes + shift + tid * 4u, sizeof(value));
+            Require(guest.OutputO()[tid] == value + Constant, "dispatch move: " + what + ": lane " + std::to_string(tid) + " is " + Hex(guest.OutputO()[tid]) + ", expected " + Hex(value + Constant));
+        }
+    };
+    const auto compiled = Compile(device, bytes + 2, Bytes - 4u, guest.OutputO());
+    Reset(guest.OutputO());
+    Run(device, compiled, bytes + 2, Bytes - 4u, guest.OutputO(), true);
+    expect(2, "a vector load through a V# two bytes past a DWORD");
+    const auto start = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    Reset(guest.OutputO());
+    Run(device, compiled, bytes + 1, Bytes - 4u, guest.OutputO(), true);
+    expect(1, "a vector load after its buffer moved from two bytes to one byte past a DWORD");
+    const auto moved = Since(start);
+    Print("a vector input moved between two unaligned bases", moved);
+    if (templates) Require(moved.checked == 1 && moved.moved == 0 && moved.refused == 1, "dispatch move: the copy of a template from a base two bytes past a DWORD onto one a byte past it was not refused");
+    Reset(guest.OutputO());
+    Run(device, compiled, bytes + 2, Bytes - 4u, guest.OutputO(), true);
+    expect(2, "a vector load back at the base two bytes past a DWORD");
+}
+
 bool RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& guest) {
     Fill(guest.InputA(), 0xa000u);
     Fill(guest.InputB(), 0xb000u);
@@ -300,6 +327,7 @@ bool RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& guest) {
     const auto total = AgcDriver::VulkanDevice::DispatchMoveCounts();
     std::printf("dispatch move: in total: checked %llu, exact %llu, moved %llu, refused %llu, dropped by stage A %llu\n", static_cast<unsigned long long>(total.checked), static_cast<unsigned long long>(total.exact), static_cast<unsigned long long>(total.moved), static_cast<unsigned long long>(total.refused), static_cast<unsigned long long>(total.filtered));
     RunScalarTests(device, guest, templates);
+    RunUnalignedVectorTests(device, guest, templates);
     return templates;
 }
 
