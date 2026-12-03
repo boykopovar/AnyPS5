@@ -254,6 +254,28 @@ static void CheckConfigurationQueries() {
     FcPatternDestroy_nid_postfix(pattern);
 }
 
+static void CheckFaultedCharSets() {
+    FcCharSet* valid = FcCharSetCreate();
+    Check(valid != nullptr);
+    Check(FcCharSetAddChar(valid, 'a') == 1);
+    auto* bad = reinterpret_cast<FcCharSet*>(0x10);
+    int changed = 7;
+    errno = 71;
+    FcCharSetDestroy(bad);
+    Check(FcCharSetAddChar(bad, 'a') == 0);
+    Check(FcCharSetSubtractCount(bad, valid) == 0);
+    Check(FcCharSetSubtractCount(valid, bad) == 0);
+    Check(FcCharSetMerge(bad, valid, &changed) == 0 && changed == 7);
+    Check(FcCharSetMerge(valid, bad, &changed) == 0 && changed == 7);
+    Check(FcCharSetMerge(valid, valid, reinterpret_cast<int*>(0x10)) == 0);
+    Check(errno == 71);
+    FcCharSetDestroy(valid);
+    errno = 71;
+    FcCharSetDestroy(valid);
+    Check(FcCharSetAddChar(valid, 'b') == 0);
+    Check(errno == 71);
+}
+
 int main() {
     CheckMatrix();
     CheckNullSets();
@@ -262,5 +284,6 @@ int main() {
     CheckCharacterAliasesExistingLeaf();
     CheckMerge();
     CheckConfigurationQueries();
+    CheckFaultedCharSets();
     return 0;
 }
