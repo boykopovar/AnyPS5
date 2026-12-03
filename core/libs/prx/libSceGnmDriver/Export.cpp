@@ -18,6 +18,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -94,6 +95,7 @@ constexpr int GNM_ERROR_CAPTURE_FAILED_INTERNAL = static_cast<int>(0x80d1500fu);
 using RegisterValue = std::pair<std::uint32_t, std::uint32_t>;
 
 constexpr int Failure = static_cast<int>(0x8EEE00FFu);
+constexpr std::uint32_t TcaUnitMap = 0x10;
 
 std::uint32_t AddressLo(const void* code) {
     return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(code) >> 8);
@@ -202,6 +204,18 @@ constexpr std::array<std::uint32_t, 118> BaseHardwareState200 = [] {
     for (std::size_t i = 120; i < 128; ++i) base[out++] = neo[i];
     return base;
 }();
+
+template <std::size_t Words>
+std::uint32_t WriteHardwareState(std::uint32_t* cmd, const std::array<std::uint32_t, Words>& state) {
+    std::array<std::uint32_t, HwInitPacketWords> local{};
+    auto* at = std::copy(GnmNeo::ClearState.begin(), GnmNeo::ClearState.end(), local.data());
+    at = std::copy(state.begin(), state.end(), at);
+    Nop(at, static_cast<std::uint32_t>(local.data() + local.size() - at) - 1);
+    if (cmd == nullptr) return static_cast<std::uint32_t>(-1);
+    const GuestArena::HostWrite scope(cmd, sizeof(local));
+    if (!scope.Open() || !GuestWritable_nid_no_patch(cmd, sizeof(local))) return static_cast<std::uint32_t>(-1);
+    return GuestCopyOut_nid_no_patch(cmd, local.data(), sizeof(local)) ? HwInitPacketWords : static_cast<std::uint32_t>(-1);
+}
 
 std::mutex g_submitMutex;
 bool g_frameStarted = false;
@@ -352,6 +366,8 @@ std::vector<std::uint32_t> MergeEngines(std::span<const std::uint32_t> dcb, std:
             case OpIncrementDeCounter:
                 ++g_drawCounter;
                 break;
+            case OpRewind:
+                NotImplemented_nid_no_patch("a REWIND packet in a submitted draw command buffer");
             default:
                 Lower(out, packet);
         }
@@ -561,30 +577,26 @@ std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState175(std::uint32_t* cmd
 
 std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState200_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
     if (size < HwInitPacketWords) return 0;
-    const bool neo = sceKernelIsNeoMode() != 0;
-    auto* at = std::copy(GnmNeo::ClearState.begin(), GnmNeo::ClearState.end(), cmd);
-    if (neo) at = std::copy(GnmNeo::HardwareState200.begin(), GnmNeo::HardwareState200.end(), at);
-    else at = std::copy(BaseHardwareState200.begin(), BaseHardwareState200.end(), at);
-    Nop(at, static_cast<std::uint32_t>(cmd + HwInitPacketWords - at) - 1);
-    return HwInitPacketWords;
+    if (sceKernelIsNeoMode() != 0) return WriteHardwareState(cmd, GnmNeo::HardwareState200);
+    return WriteHardwareState(cmd, BaseHardwareState200);
 }
 
 std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState350_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
     if (!cmd) return static_cast<std::uint32_t>(-1);
     if (size < HwInitPacketWords) return 0;
-    auto* at = std::copy(GnmNeo::ClearState.begin(), GnmNeo::ClearState.end(), cmd);
-    if (sceKernelIsNeoMode()) at = std::copy(GnmNeo::HardwareState350.begin(), GnmNeo::HardwareState350.end(), at);
-    else at = std::copy(BaseHardwareState350.begin(), BaseHardwareState350.end(), at);
-    Nop(at, static_cast<std::uint32_t>(cmd + HwInitPacketWords - at) - 1);
-    return HwInitPacketWords;
+    if (sceKernelIsNeoMode()) return WriteHardwareState(cmd, GnmNeo::HardwareState350);
+    return WriteHardwareState(cmd, BaseHardwareState350);
 }
 
 std::uint32_t APS5_VABI sceGnmDrawInitToDefaultContextState400_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
     if (!cmd) return static_cast<std::uint32_t>(-1);
     if (size != HwInitPacketWords) return 0;
-    if (sceKernelIsNeoMode()) std::copy(GnmNeo::ContextState400.begin(), GnmNeo::ContextState400.end(), cmd);
-    else std::copy(BaseContextState400.begin(), BaseContextState400.end(), cmd);
-    return HwInitPacketWords;
+    const bool neo = sceKernelIsNeoMode() != 0;
+    const void* state = neo ? static_cast<const void*>(GnmNeo::ContextState400.data()) : BaseContextState400.data();
+    const std::size_t bytes = neo ? sizeof(GnmNeo::ContextState400) : sizeof(BaseContextState400);
+    const GuestArena::HostWrite scope(cmd, bytes);
+    if (!scope.Open() || !GuestWritable_nid_no_patch(cmd, bytes)) return static_cast<std::uint32_t>(-1);
+    return GuestCopyOut_nid_no_patch(cmd, state, bytes) ? HwInitPacketWords : static_cast<std::uint32_t>(-1);
 }
 
 std::uint32_t APS5_VABI sceGnmDispatchInitDefaultHardwareState(std::uint32_t* cmd, std::uint32_t size) {
@@ -697,7 +709,9 @@ void APS5_VABI sceGnmFlushGarlic() {
 }
 
 int APS5_VABI sceGnmAddEqEvent(KernelEqueue eq, std::uint64_t id, void* udata) {
-    if (id != GfxEndOfPipeEvent) NotImplemented_nid_no_patch("sceGnmAddEqEvent for a compute queue event");
+    if (id < ComputePipes)
+        return AgcDriverAddQueueRangeEqEvent_nid_postfix(eq, FirstComputeQueue + static_cast<std::uint32_t>(id) * QueuesPerPipe, QueuesPerPipe, static_cast<std::uintptr_t>(id), udata);
+    if (id != GfxEndOfPipeEvent) NotImplemented_nid_no_patch("sceGnmAddEqEvent for an event other than the graphics end of pipe and the releases of the seven compute pipes");
     return AgcDriverAddQueueEqEvent_nid_postfix(eq, 0, static_cast<std::uintptr_t>(id), udata);
 }
 
@@ -853,8 +867,13 @@ int APS5_VABI sceGnmRequestMipStatsReportAndReset() {
     return 0;
 }
 
-int APS5_VABI sceGnmSetGsRingSizes() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceGnmSetGsRingSizes(std::uint32_t esgsRingSize, std::uint32_t gsvsRingSize) {
+    constexpr std::uint32_t MinRingSize = 0x400000;
+    constexpr std::uint32_t MaxRingSize = 0x800000;
+    constexpr std::uint32_t RingAlignment = 0x100000;
+    for (const auto size : {esgsRingSize, gsvsRingSize})
+        if (size < MinRingSize || size > MaxRingSize || size % RingAlignment != 0)
+            NotImplemented_nid_no_patch("sceGnmSetGsRingSizes for an ES-GS or GS-VS ring size below 4 MB, above 8 MB or not 1 MB aligned");
     return 0;
 }
 
@@ -927,6 +946,10 @@ int APS5_VABI sceGnmGetGpuBlockStatus_nid_disambig1(void) {
     return 0;
 }
 
+int APS5_VABI sceGnmGetGpuCoreClockFrequency_nid_disambig1(void) {
+    return sceKernelIsNeoMode() != 0 ? 911000000 : 800000000;
+}
+
 int APS5_VABI sceGnmGetGpuInfoStatus_nid_disambig1(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -940,6 +963,10 @@ int APS5_VABI sceGnmGetLastWaitedAddress_nid_disambig1(void) {
 int APS5_VABI sceGnmGetNumTcaUnits_nid_disambig1(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
+}
+
+int APS5_VABI sceGnmGetPhysicalCounterFromVirtualized_nid_disambig1(void) {
+    return Failure;
 }
 
 int APS5_VABI sceGnmGetProtectionFaultTimeStamp_nid_disambig1(void) {
@@ -960,6 +987,10 @@ int APS5_VABI sceGnmGetShaderStatus_nid_disambig1(void) {
 int APS5_VABI sceGnmInsertThreadTraceMarker_nid_disambig1(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
+}
+
+int APS5_VABI sceGnmLogicalTcaUnitToPhysical_nid_disambig1(std::uint32_t unit) {
+    return static_cast<int>((TcaUnitMap >> ((unit * 4) & 31)) & 0xf);
 }
 
 int APS5_VABI sceGnmMapComputeQueueWithPriority_nid_disambig1(std::uint32_t pipe, std::uint32_t queue, void* ring, std::uint32_t ringSizeInDwords, void* readOffset, std::uint32_t priority) {
@@ -1012,6 +1043,16 @@ bool ReadSharedShaderRegs(const std::uint32_t* regs, std::array<std::uint32_t, W
 }
 
 extern "C" {
+
+int APS5_VABI sceGnmComputeWaitOnAddress_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint64_t address, std::uint32_t mask, std::uint32_t compare, std::uint32_t reference) {
+    if (!cmdbuf || size != 14) return -1;
+    return WriteSharedCommandBuffer<14>(cmdbuf, [&](std::uint32_t* buffer) { return GnmCommandWriters::ComputeWaitOnAddress(buffer, size, address, mask, compare, reference); });
+}
+
+int APS5_VABI sceGnmComputeWaitSemaphore_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint64_t semaphoreAddress, std::uint32_t flags) {
+    if (!cmdbuf || size != 10) return -1;
+    return WriteSharedCommandBuffer<10>(cmdbuf, [&](std::uint32_t* buffer) { return GnmCommandWriters::ComputeWaitSemaphore(buffer, size, semaphoreAddress, flags); });
+}
 
 int APS5_VABI sceGnmDispatchDirect_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t threadsX, std::uint32_t threadsY, std::uint32_t threadsZ, std::uint32_t flags) {
     if (!cmdbuf || size != 9 || static_cast<std::int32_t>(threadsX | threadsY | threadsZ) < 0) return -1;
