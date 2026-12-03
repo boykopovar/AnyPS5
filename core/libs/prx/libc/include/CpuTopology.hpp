@@ -12,6 +12,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #elif defined(__linux__)
+#include "prx/libc/include/CpuPartition.hpp"
 #include <fstream>
 #include <pthread.h>
 #include <sched.h>
@@ -321,6 +322,7 @@ inline std::atomic<std::uint64_t>& UnreservedMask() {
 
 inline void PinHelperThread(const char* role) {
 #ifdef __linux__
+    if (CpuPartition::CpuPartitionEnabled_nid_no_patch()) return;
     if (const auto unreserved = UnreservedMask().load(std::memory_order_acquire); unreserved != 0) Pin(nullptr, unreserved);
 #endif
     static const std::uint64_t mask = MaskFromEnvironment("APS5_HELPER_AFFINITY_MASK");

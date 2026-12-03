@@ -856,7 +856,11 @@ private:
         sigemptyset(&action.sa_mask);
         pthread_t thread{};
         pthread_attr_t attributes;
-        pthread_attr_init(&attributes);
+#ifdef __GLIBC__
+        if (pthread_getattr_default_np(&attributes) != 0) return;
+#else
+        if (pthread_attr_init(&attributes) != 0) return;
+#endif
         pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
         const bool created = pthread_create(&thread, &attributes, [](void* traps) -> void* {
             static_cast<ReadTraps*>(traps)->resolveLoop();

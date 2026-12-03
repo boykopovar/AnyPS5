@@ -267,6 +267,7 @@ asm(".text\n"
 extern "C" [[noreturn]] void APS5_VABI EnterGuestMainStack_nid_no_patch(void* arguments, void (APS5_VABI* entry)(void*)) {
     if (entry == nullptr) throw std::invalid_argument("EnterGuestMainStack: null entry point");
     if (guestMainStackLow.load(std::memory_order_acquire) != 0) throw std::runtime_error("EnterGuestMainStack: the guest main stack was already entered");
+    CpuPartition::CpuPartitionEnabled_nid_no_patch();
     std::uintptr_t arenaBase = 0;
     std::size_t arenaBytes = 0;
     GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
@@ -597,6 +598,30 @@ static bool GuestThreadEnded(const PthreadPrivate* thread) {
 #endif
 }
 
+#ifdef __linux__
+static int ApplyHostGuestAffinity(int tid, KernelCpumask mask) {
+    return CpuPartition::CpuPartitionApplyGuest_nid_no_patch(tid, mask, std::bit_width(DEFAULT_THREAD_AFFINITY));
+}
+
+template<class TMask>
+static bool ApplyLiveHostGuestAffinities(const CpuClockRegistry& registry, TMask mask) {
+    if (!CpuPartition::CpuPartitionEnabled_nid_no_patch()) return true;
+    for (auto it = registry.threads.begin(); it != registry.threads.end(); ++it) {
+        const auto* thread = it->second;
+        if (GuestThreadEnded(thread)) continue;
+        const int error = ApplyHostGuestAffinity(thread->hostTid, mask(*thread));
+        if (error == 0 || error == ESRCH) continue;
+        for (auto done = registry.threads.begin(); done != it; ++done) {
+            const auto* previous = done->second;
+            if (!GuestThreadEnded(previous))
+                ApplyHostGuestAffinity(previous->hostTid, previous->affinity.load(std::memory_order_relaxed));
+        }
+        return false;
+    }
+    return true;
+}
+#endif
+
 PthreadPrivate::PthreadPrivate(const PthreadAttrPrivate* attr) : _finished(false), _retval(nullptr), _detached(false), _adopted(false), _handleStorage(nullptr), _joined(false) {
     auto& registry = CpuClocks();
     std::lock_guard lock(registry.lock);
@@ -666,6 +691,9 @@ static void BindHostCpuClock(PthreadPrivate* self) {
         throw std::system_error(error, std::generic_category(), "Querying the guest thread CPU clock");
     auto& registry = CpuClocks();
     std::lock_guard lock(registry.lock);
+#ifdef __linux__
+    if (self->initialThread.load(std::memory_order_relaxed)) self->hostTid = gettid();
+#endif
     self->hostCpuClock = clock;
     self->hostCpuClockBound = true;
 #endif
@@ -680,6 +708,9 @@ bool SetLiveGuestThreadsAffinity(KernelCpumask mask) {
     std::lock_guard lock(registry.lock);
     const KernelCpumask clipped = mask & registry.processAffinity;
     if (clipped == 0) return false;
+#ifdef __linux__
+    if (!ApplyLiveHostGuestAffinities(registry, [&](const PthreadPrivate&) { return clipped; })) return false;
+#endif
     for (const auto& [id, thread] : registry.threads) {
         if (!GuestThreadEnded(thread)) {
             thread->affinity.store(clipped, std::memory_order_relaxed);
@@ -698,6 +729,11 @@ bool SetLiveGuestProcessCpuset(KernelCpumask mask) {
             if ((thread->affinity.load(std::memory_order_relaxed) & mask) == 0) return false;
         }
     }
+#ifdef __linux__
+    if (!ApplyLiveHostGuestAffinities(registry, [&](const PthreadPrivate& thread) {
+        return thread.explicitAffinity.load(std::memory_order_relaxed) ? thread.affinity.load(std::memory_order_relaxed) & mask : mask;
+    })) return false;
+#endif
     registry.processAffinity = mask;
     for (const auto& [id, thread] : registry.threads) {
         if (GuestThreadEnded(thread)) continue;
@@ -800,6 +836,9 @@ int SetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask mask
         if (thread->tid != tid || GuestThreadEnded(thread)) continue;
         const KernelCpumask clipped = mask & registry.processAffinity;
         if (clipped == 0) return GuestEdeadlk;
+#ifdef __linux__
+        if (const int error = ApplyHostGuestAffinity(thread->hostTid, clipped); error != 0) return error;
+#endif
         thread->affinity.store(clipped, std::memory_order_relaxed);
         thread->explicitAffinity.store(true, std::memory_order_relaxed);
         return 0;
@@ -1235,7 +1274,14 @@ static void* StartNativeThread(void* opaque) {
         self->stackAddress = reinterpret_cast<void*>((high - reserve - self->stackSize) & ~std::uintptr_t{PS5_PAGE_SIZE - 1});
         self->threadId = std::this_thread::get_id();
 #if defined(__linux__)
-        self->hostTid = static_cast<int>(gettid());
+        {
+            auto& registry = CpuClocks();
+            std::lock_guard lock(registry.lock);
+            const int tid = gettid();
+            const int error = ApplyHostGuestAffinity(tid, self->affinity.load(std::memory_order_relaxed));
+            if (error != 0) throw std::system_error(error, std::generic_category(), "Setting guest pthread affinity");
+            self->hostTid = tid;
+        }
         RegisterGuestStackMapping(self);
 #endif
         args->initialized.set_value();
@@ -1361,6 +1407,7 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
     }
 #if defined(__linux__)
     int created = pthread_attr_setstack(&nativeAttr, static_cast<char*>(p->guestStack) + GUEST_STACK_GUARD, p->guestStackBytes - GUEST_STACK_GUARD);
+    if (created == 0) created = CpuPartition::CpuPartitionSetGuestAttributes_nid_no_patch(nativeAttr);
 #else
     int created = pthread_attr_setstacksize(&nativeAttr, nativeStack);
 #endif
@@ -1702,6 +1749,11 @@ int APS5_VABI scePthreadSetaffinity(Pthread thread, KernelCpumask mask) {
     if (!found) return SCE_KERNEL_ERROR_ESRCH;
     const KernelCpumask clipped = mask & registry.processAffinity;
     if (clipped == 0) return SCE_KERNEL_ERROR_EINVAL;
+#ifdef __linux__
+    if (!GuestThreadEnded(thread)) {
+        if (const int error = ApplyHostGuestAffinity(thread->hostTid, clipped); error != 0) return SceKernelError(error);
+    }
+#endif
     thread->affinity.store(clipped, std::memory_order_relaxed);
     thread->explicitAffinity.store(true, std::memory_order_relaxed);
     return SCE_OK;

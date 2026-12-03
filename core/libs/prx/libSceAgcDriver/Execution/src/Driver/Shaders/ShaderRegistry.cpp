@@ -1,4 +1,5 @@
 #include "prx/libc/include/general/LogMacros.hpp"
+#include "prx/libc/include/CpuPartition.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
@@ -28,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <system_error>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -1638,6 +1640,12 @@ void RunParallel(std::size_t count, const std::function<void(std::size_t)>& work
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
     pthread_attr_setstacksize(&attributes, ParallelStackBytes);
+#ifdef __linux__
+    if (const int error = CpuPartition::CpuPartitionSetGuestAttributes_nid_no_patch(attributes); error != 0) {
+        pthread_attr_destroy(&attributes);
+        throw std::system_error(error, std::generic_category(), "Setting shader worker affinity");
+    }
+#endif
     for (std::size_t index = 0; index < helpers; ++index) {
         pthread_t thread;
         if (pthread_create(&thread, &attributes, &RunParallelWorker, &run) == 0) threads.push_back(thread);
@@ -2498,6 +2506,12 @@ private:
         pthread_attr_t attributes;
         pthread_attr_init(&attributes);
         pthread_attr_setstacksize(&attributes, StackBytes);
+#ifdef __linux__
+        if (const int error = CpuPartition::CpuPartitionSetGuestAttributes_nid_no_patch(attributes); error != 0) {
+            pthread_attr_destroy(&attributes);
+            throw std::system_error(error, std::generic_category(), "Setting shader prepare worker affinity");
+        }
+#endif
         for (unsigned index = 0; index < count; ++index) {
             pthread_t thread;
             if (pthread_create(&thread, &attributes, &RegistrationPreparePool::Main, this) == 0) {
