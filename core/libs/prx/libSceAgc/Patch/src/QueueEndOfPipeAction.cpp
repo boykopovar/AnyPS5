@@ -37,7 +37,8 @@ extern "C" {
 
 int APS5_VABI sceAgcQueueEndOfPipeActionPatchAddress(std::uint32_t* cmd, const volatile Label* address) {
     const auto guestAddress = reinterpret_cast<std::uintptr_t>(address);
-    const auto opcode = (readHeader(cmd, __func__) >> 8u) & 0xffu;
+    const auto header = readHeader(cmd, __func__);
+    const auto opcode = (header >> 8u) & 0xffu;
     if (opcode == 0x49u) {
         auto packet = readPacket<8>(cmd, opcode, __func__);
         const auto dataSelect = packet[2] >> 29u;
@@ -54,7 +55,7 @@ int APS5_VABI sceAgcQueueEndOfPipeActionPatchAddress(std::uint32_t* cmd, const v
         packet[3] = (packet[3] & 0xffff0000u) | static_cast<std::uint32_t>(guestAddress >> 32u);
         writeWords(cmd, packet, 2, 2, __func__);
     } else {
-        return static_cast<int>(0x8a6c000c);
+        Agc::Command::ValidatePacket(&header, 0x47u, 6, __func__);
     }
     return 0;
 }
