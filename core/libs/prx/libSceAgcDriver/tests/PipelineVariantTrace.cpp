@@ -8,6 +8,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -288,6 +289,7 @@ public:
     ~TemporaryFile() {
         std::error_code error;
         std::filesystem::remove(path, error);
+        std::filesystem::remove(std::filesystem::path(path).concat(".lock"), error);
     }
 
     const std::filesystem::path path;
@@ -436,6 +438,82 @@ void CheckBootFile() {
     }
 }
 
+void CheckBootLock() {
+    const TemporaryFile file(BootFilePath("lock"));
+    const auto& path = file.path;
+    const auto name = "the boot file " + path.string();
+    const std::uint64_t program = 0x5000a000u;
+    const Images images{{2u, 26u, "uint 2d", 3u, 41u, 12345u}};
+    const auto constants = [](std::uint32_t w) { return Constants{{Mode(2u), 0x18u}, {Mode(2u, 4u), w}}; };
+    const ShaderRecompiler::SpirvContentHash seven{0x7au, 0x7bu};
+    const ShaderRecompiler::SpirvContentHash one{0x1au, 0x1bu};
+    const std::string recorded = "; this boot's modules are recorded in it";
+    const std::string busy = "; another boot is recording in it, so this boot's modules are not recorded";
+    const std::string unwritable = "; it cannot be written, so this boot's modules are not recorded";
+    const std::string header = std::string(Tracker::BootFileHeader) + "\n";
+    const std::string differs = "differs from the previous boot's module in 1 of 2 values: image[2].w 0x7->0x1;";
+    const std::map<std::uint32_t, Constants> values{{1u, constants(1u)}, {2u, constants(2u)}, {3u, constants(3u)}, {5u, constants(5u)}, {7u, constants(7u)}};
+    const auto variant = [&](std::uint32_t w) { return Tracker::Module{1u, 1500000u + w, values.at(w), 1900000u, images, w == 7u ? seven : one}; };
+    {
+        Tracker holder;
+        RequireLine(holder.OpenBootFile(path), name + " does not exist: nothing to compare this boot with" + recorded, "the first writer");
+        Require(holder.NextBoot(program, variant(7u)).empty(), "the first writer printed a line for its first module");
+        const auto written = ReadFile(path);
+        Require(written.starts_with(header) && Count(written, "\n") == 2u, "the first writer did not write its header and one record: " + written);
+        Tracker rival;
+        RequireLine(rival.OpenBootFile(path), name + " holds 1 module of 1 program from the previous boot" + busy, "a second writer while the first holds the file");
+        Require(ReadFile(path) == written, "a second writer changed the file while the first holds it");
+        const auto line = Only(rival.NextBoot(program, variant(1u)), "a module of a second writer while the first holds the file");
+        Require(line.find(differs) != std::string::npos, "a second writer did not compare against the first writer's module: " + line);
+        Require(ReadFile(path) == written, "a module of a second writer reached the file while the first holds it");
+        Require(rival.NextBoot(program, variant(1u)).empty(), "a second writer printed the same module twice");
+        Require(holder.NextBoot(program, variant(3u)).empty(), "the first writer printed a line for its second module");
+        const auto grown = ReadFile(path);
+        Require(grown.starts_with(written) && Count(grown, "\n") == 3u, "the first writer could not add a record after a second writer opened the file: " + grown);
+        static_cast<void>(rival.NextBoot(program, variant(2u)));
+        Require(ReadFile(path) == grown, "a later module of a second writer reached the file");
+        Tracker again;
+        Require(again.OpenBootFile(path).ends_with(busy), "a third writer was not refused while the first holds the file");
+        RequireLine(holder.OpenBootFile(path), name + " holds 2 modules of 1 program from the previous boot" + recorded, "the first writer opening the file again");
+        Require(Only(holder.NextBoot(program, variant(5u)), "the first writer after opening the file again").find("against the previous boot") != std::string::npos, "the first writer did not compare after opening the file again");
+        Require(ReadFile(path).starts_with(header) && Count(ReadFile(path), "\n") == 2u, "the first writer did not start the file again after opening it again: " + ReadFile(path));
+        Require(rival.OpenBootFile(path).ends_with(busy), "a second writer was not refused after the first opened the file again");
+    }
+    {
+        Tracker next;
+        RequireLine(next.OpenBootFile(path), name + " holds 1 module of 1 program from the previous boot" + recorded, "a writer after the first one ended");
+    }
+    std::filesystem::remove(path);
+    const auto limit = header.size() + 20u;
+    {
+        Tracker limited;
+        static_cast<void>(limited.OpenBootFile(path, limit));
+        RequireLine(Only(limited.NextBoot(program, variant(7u)), "a record over the limit"), "the boot file reached its limit of " + std::to_string(limit) + " bytes: this boot's later modules are not recorded", "a record over the limit");
+        Tracker next;
+        Require(next.OpenBootFile(path).ends_with(recorded), "a writer was refused after the first reached the limit of the file");
+    }
+    {
+        Tracker failing;
+        static_cast<void>(failing.OpenBootFile(path));
+        failing.SetBootFileFailureForTest();
+        RequireLine(Only(failing.NextBoot(program, variant(7u)), "a record the file could not take"), "the boot file could not be written: this boot's later modules are not recorded", "a record the file could not take");
+        Tracker next;
+        Require(next.OpenBootFile(path).ends_with(recorded), "a writer was refused after the first could not write the file");
+    }
+    WriteFile(path, header + "5000a000 1500007 1900000 7a,7b 2 40a=18 40e=7 1 2,26,3,41,12345,uint+2d\n");
+    const auto content = ReadFile(path);
+    std::error_code error;
+    std::filesystem::remove(std::filesystem::path(path).concat(".lock"), error);
+    Require(std::filesystem::create_directory(std::filesystem::path(path).concat(".lock"), error) && !error, "cannot make a folder in the lock file's place");
+    {
+        Tracker blocked;
+        RequireLine(blocked.OpenBootFile(path), name + " holds 1 module of 1 program from the previous boot" + unwritable, "a boot file whose lock file cannot be created");
+        const auto line = Only(blocked.NextBoot(program, variant(1u)), "a module with no lock file");
+        Require(line.find(differs) != std::string::npos, "a module with no lock file was not compared: " + line);
+        Require(ReadFile(path) == content, "a boot file whose lock file cannot be created was changed");
+    }
+}
+
 void CheckBootLineCap() {
     const TemporaryFile file(BootFilePath("cap"));
     const Constants before{{S::BufferBase, 1u}};
@@ -546,6 +624,7 @@ int main() {
         CheckImageCap();
         CheckRawDescriptors();
         CheckBootFile();
+        CheckBootLock();
         CheckBootLineCap();
         CheckNamedValuesCap();
         CheckLineCaps();
