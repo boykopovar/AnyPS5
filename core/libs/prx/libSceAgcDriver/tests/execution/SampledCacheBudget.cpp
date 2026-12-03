@@ -1477,6 +1477,54 @@ void storageMemoryTests(Context context) {
     std::printf("reported heap budget %llu MiB with %llu MiB in use: storage image cache budget %llu MiB\n", static_cast<unsigned long long>(ReportedBudget >> 20u), static_cast<unsigned long long>(PressedUsage >> 20u), static_cast<unsigned long long>(pressed >> 20u));
 }
 
+std::uint64_t usageBesideSampled = 0;
+
+void VKAPI_PTR ReportSampledUse(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
+    auto* reported = static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(properties->pNext);
+    for (std::uint32_t heap = 0; heap < VK_MAX_MEMORY_HEAPS; ++heap) {
+        reported->heapBudget[heap] = ReportedBudget;
+        reported->heapUsage[heap] = usageBesideSampled + SampledTextureMemory();
+    }
+}
+
+void storageReclaimTests(Context context) {
+    constexpr std::size_t Count = 8;
+    constexpr std::uint64_t Left = (512ull << 20u) + (1ull << 20u);
+    ClearCachedTextures(context.device);
+    const auto heap = LargestDeviceLocalHeap(context.memory);
+    Require(heap.has_value(), "the device has no device-local heap");
+    context.memory.memoryHeaps[*heap].size = std::max<VkDeviceSize>(context.memory.memoryHeaps[*heap].size, ReportedBudget);
+    Block block(context);
+    Recorder::CountPresent();
+    std::vector<std::weak_ptr<Texture>> made;
+    for (std::size_t surface = 0; surface < Count; ++surface) made.push_back(Sampled(context, block.Surface(surface)));
+    const auto use = TextureCacheUsage();
+    Require(use.sampledEntries == Count && use.sampledBytes != 0 && use.sampledBytes % Count == 0, "the eight test textures are not eight snapshots of one size in the sampled cache");
+    const auto each = use.sampledBytes / Count;
+    const auto alive = [&] {
+        std::string text;
+        for (const auto& texture : made) text += texture.expired() ? '-' : 'x';
+        return text;
+    };
+    usageBesideSampled = ReportedBudget - ReportedBudget / (demandBudgetForTest() ? 16u : 8u) - SampledTextureMemory() - Left;
+    context.memoryProperties2 = &ReportSampledUse;
+    const auto before = ReadStorageBudget(context);
+    Require(before == Left + use.storageBytes, "the storage image cache budget is " + std::to_string(before >> 10u) + " KiB, not the " + std::to_string((Left + use.storageBytes) >> 10u) + " KiB the reported use leaves it");
+    Require(StorageTextureCacheBudget(context, before + 2u * each) == before && alive() == "xxxxxxxx", "a storage image that evicts no image of the last two presents released sampled textures (" + alive() + ")");
+    Require(StorageTextureCacheBudget(context, before + 2u * each, true) == before && alive() == "xxxxxxxx", "sampled textures used in this present were released for a storage image (" + alive() + ")");
+    Recorder::CountPresent();
+    Recorder::CountPresent();
+    const auto heldOldest = made[0].lock();
+    Sampled(context, block.Surface(Count - 1u));
+    const auto grown = StorageTextureCacheBudget(context, before + 2u * each, true);
+    Require(alive() == "x--xxxxx", "a storage image two textures short did not release exactly the two least recently used idle textures nobody else holds (" + alive() + ")");
+    Require(grown == before + 2u * each, "the storage image cache budget is " + std::to_string(grown >> 10u) + " KiB after the release, not the " + std::to_string((before + 2u * each) >> 10u) + " KiB it was short of");
+    const auto last = StorageTextureCacheBudget(context, grown + 100u * each, true);
+    Require(alive() == "x------x", "a shortfall larger than the idle textures released a held texture or one used in this present, or kept an idle one (" + alive() + ")");
+    Require(last == grown + 4u * each && TextureCacheUsage().sampledEntries == 2, "the storage image cache budget did not grow by the four idle textures released");
+    std::printf("storage image cache budget %llu KiB: +%llu KiB for a 2-texture shortfall, +%llu KiB when every idle texture is released; held and current textures stayed\n", static_cast<unsigned long long>(before >> 10u), static_cast<unsigned long long>((grown - before) >> 10u), static_cast<unsigned long long>((last - grown) >> 10u));
+}
+
 struct RecoveryProbe {
     PFN_vkGetDeviceProcAddr deviceProc = nullptr;
     std::uint64_t released = 0;
@@ -2101,6 +2149,7 @@ int main(int argc, char** argv) {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             memoryTests(context);
             storageMemoryTests(context);
+            storageReclaimTests(context);
             ClearCachedTextures(context.device);
             std::puts("sampled texture memory budget tests passed");
             return 0;
