@@ -1721,6 +1721,10 @@ class CheckCompileCompilationOutputTests(unittest.TestCase):
             (build / "flags.rsp").write_text("-c unit.c --output=from_rsp.o", encoding="utf-8")
             cases = (
                 (["gcc", "-c", "unit.c", "-ounit.o"], "unit.o"),
+                (["gcc", "-c", "unit.c", "-object"], "bject"),
+                (["gcc", "-c", "unit.c", "-object-file-name"], "bject-file-name"),
+                (["gcc", "-c", "unit.c", "-object-file-name=debug.obj"], "bject-file-name=debug.obj"),
+                (["C:\\clang-tools\\bin\\gcc.exe", "-c", "unit.c", "-object"], "bject"),
                 (["gcc", "-c", "unit.c", "--output", "long.o"], "long.o"),
                 (["gcc", "-c", "unit.c", "--output=eq.o"], "eq.o"),
                 (["cmake", "-E", "env", "FOO=1", "ccache", "gcc", "-c", "unit.c", "-onested.o"], "nested.o"),
@@ -1728,6 +1732,8 @@ class CheckCompileCompilationOutputTests(unittest.TestCase):
                 (["gcc", "-I", "-onot_output", "-c", "unit.c", "--output", "-E"], "-E"),
                 (["clang", "-c", "unit.c", "-o", "unit.o", "-object"], "unit.o"),
                 (["clang", "-c", "unit.c", "-object"], None),
+                (["ccache", "clang++-18", "-c", "unit.c", "-o", "unit.o", "-object"], "unit.o"),
+                (["clang++", "-c", "unit.c", "-ounit.o"], "unit.o"),
                 (["clang", "-c", "unit.c", "-o", "unit.o", "-object-file-name", "debug.obj"], "unit.o"),
                 (["clang", "-c", "unit.c", "-o", "unit.o", "-object-file-name=debug.obj"], "unit.o"),
                 (["gcc", "-c", "unit.c", "--output="], None),
@@ -1749,6 +1755,10 @@ class CheckCompileCompilationOutputTests(unittest.TestCase):
         source = Path("unit.c").resolve()
         cases = (
             (["gcc", "-c", "-ounit.o", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "-object", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "-object-file-name", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "-object-file-name=debug.obj", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["clang++", "-c", "-ounit.o", str(source)], ["clang++", "-fsyntax-only", str(source)]),
             (["gcc", "-c", "--output", "unit.o", str(source)], ["gcc", "-fsyntax-only", str(source)]),
             (["gcc", "-c", "--output=unit.o", str(source)], ["gcc", "-fsyntax-only", str(source)]),
             (["gcc", "-c", "--output", "-E", str(source)], ["gcc", "-fsyntax-only", str(source)]),

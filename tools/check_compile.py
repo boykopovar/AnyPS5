@@ -37,10 +37,9 @@ WITH_VALUE = ("-I", "-L", "-F", "-B", "-D", "-U", "-x", "-include", "--include",
               "-arch", "-std", "-T", "-u", "-e", "--param", "-Xclang", "-Xpreprocessor", "-Xassembler", "-Xlinker",
               "-fdebug-compilation-dir", "-fcoverage-compilation-dir", "-resource-dir", "-working-directory",
               "-include-pch", "-mllvm", "-fprofile-list", "-fprofile-remapping-file", "-fcrash-diagnostics-dir",
-              "-fpass-plugin", "-fplugin", "-load", "-fprofile-use", "-fprofile-sample-use", "-fprofile-instr-use",
-              "-object-file-name")
+              "-fpass-plugin", "-fplugin", "-load", "-fprofile-use", "-fprofile-sample-use", "-fprofile-instr-use")
 WITHOUT_VALUE = (*DROP, *PREPROCESSING, "-S", "-fsyntax-only", "-Werror", "-Wall", "-Wextra",
-                 "-pedantic", "-pedantic-errors", "-pthread", "-pipe", "-v", "-object")
+                 "-pedantic", "-pedantic-errors", "-pthread", "-pipe", "-v")
 JOINED_OPTIONS = ("-I", "-L", "-F", "-B", "-D", "-U", "-O", "-g", "-W")
 FORWARDED_SAFE = ("-fno-spell-checking", "-fno-caret-diagnostics", "-fno-color-diagnostics",
                   "-fno-diagnostics-show-option")
@@ -415,10 +414,19 @@ def launcher_prefix(arguments):
     return arguments[:1]
 
 
-def is_joined_output_option(argument):
-    return (argument.startswith("-o") and len(argument) > 2
-            and argument not in ("-object", "-object-file-name")
-            and not argument.startswith("-object-file-name="))
+def is_clang_compiler(compiler):
+    name = PureWindowsPath(compiler).name.lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        name = name.removesuffix(suffix)
+    return "clang" in name
+
+
+def is_joined_output_option(argument, clang=False):
+    if not (argument.startswith("-o") and len(argument) > 2):
+        return False
+    if clang and (argument in ("-object", "-object-file-name") or argument.startswith("-object-file-name=")):
+        return False
+    return True
 
 
 def expand_compiler_arguments(arguments, directory):
@@ -436,6 +444,9 @@ def syntax_arguments(arguments, directory, source):
     if prefix := launcher_prefix(arguments):
         return [*prefix, *syntax_arguments(arguments[len(prefix):], directory, source)]
     arguments = expand_compiler_arguments(arguments, directory)
+    clang = is_clang_compiler(arguments[0])
+    with_value = (*WITH_VALUE, "-object-file-name") if clang else WITH_VALUE
+    without_value = (*WITHOUT_VALUE, "-object") if clang else WITHOUT_VALUE
     wanted = real(source)
     trimmed = [arguments[0]]
     index = 1
@@ -468,10 +479,10 @@ def syntax_arguments(arguments, directory, source):
             trimmed.extend([argument, forwarded] if not separator else [argument])
             index += step
             continue
-        if not positional and argument in (*DROP_WITH_VALUE, *WITH_VALUE):
+        if not positional and argument in (*DROP_WITH_VALUE, *with_value):
             if index + 1 == len(arguments):
                 raise ValueError(f"missing operand for {argument}")
-            if argument in WITH_VALUE:
+            if argument in with_value:
                 trimmed.extend(arguments[index:index + 2])
             index += 2
             continue
@@ -486,7 +497,7 @@ def syntax_arguments(arguments, directory, source):
         if not positional and argument == "--output=":
             raise ValueError(f"missing operand for {argument}")
         if not positional and (argument in (*DROP, *PREPROCESSING)
-                               or is_joined_output_option(argument)
+                               or is_joined_output_option(argument, clang=clang)
                                or argument.startswith(("--output=", "-MT", "-MF", "-MQ", "-MJ"))):
             index += 1
             continue
@@ -515,7 +526,7 @@ def syntax_arguments(arguments, directory, source):
                 trimmed.append(str(candidate))
                 index += 1
                 continue
-        elif (argument not in WITHOUT_VALUE and not argument.startswith(JOINED_OPTIONS) and "=" not in argument and index + 1 < len(arguments)
+        elif (argument not in without_value and not argument.startswith(JOINED_OPTIONS) and "=" not in argument and index + 1 < len(arguments)
               and arguments[index + 1] in PREPROCESSING):
             raise ValueError(f"unknown operand count for {argument} before {arguments[index + 1]}")
         trimmed.append(argument)
@@ -572,6 +583,8 @@ def compilation_output(entry):
         arguments = expand_compiler_arguments(arguments, Path(entry.get("directory", ".")))
     except (OSError, ValueError):
         return None
+    clang = is_clang_compiler(arguments[0])
+    with_value = (*WITH_VALUE, "-object-file-name") if clang else WITH_VALUE
     operands = iter(arguments[1:])
     for argument in operands:
         if argument == "--":
@@ -580,9 +593,9 @@ def compilation_output(entry):
             output = next(operands, None)
         elif argument.startswith("--output="):
             output = argument.partition("=")[2]
-        elif argument in (*WITH_VALUE, *DROP_WITH_VALUE):
+        elif argument in (*with_value, *DROP_WITH_VALUE):
             next(operands, None)
-        elif is_joined_output_option(argument):
+        elif is_joined_output_option(argument, clang=clang):
             output = argument[2:]
     return output if output and "\0" not in output else None
 
