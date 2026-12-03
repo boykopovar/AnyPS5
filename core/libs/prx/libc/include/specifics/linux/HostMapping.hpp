@@ -61,6 +61,16 @@ struct Mapping {
     std::uint64_t inode = 0;
 };
 
+inline void CloseInheritedMaps(std::uint32_t opener, int fd) {
+    char link[32];
+    char expected[32];
+    char target[32];
+    std::snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    const auto bytes = static_cast<std::size_t>(std::snprintf(expected, sizeof(expected), "/proc/%u/maps", opener));
+    const ssize_t got = readlink(link, target, sizeof(target));
+    if (got >= 0 && static_cast<std::size_t>(got) >= bytes && std::memcmp(target, expected, bytes) == 0) close(fd);
+}
+
 inline int MapsFd() {
     static std::atomic<std::uint64_t> held{0};
     const auto self = static_cast<std::uint32_t>(getpid());
@@ -69,7 +79,10 @@ inline int MapsFd() {
         const int opened = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
         if (opened < 0) return -1;
         const auto mine = (std::uint64_t{self} << 32) | static_cast<std::uint32_t>(opened);
-        if (held.compare_exchange_strong(current, mine, std::memory_order_acq_rel, std::memory_order_acquire)) return opened;
+        if (held.compare_exchange_strong(current, mine, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (current != 0) CloseInheritedMaps(static_cast<std::uint32_t>(current >> 32), static_cast<int>(static_cast<std::uint32_t>(current)));
+            return opened;
+        }
         close(opened);
     }
     return static_cast<int>(static_cast<std::uint32_t>(current));

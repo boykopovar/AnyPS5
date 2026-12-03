@@ -3679,6 +3679,44 @@ static void CheckFlexibleMemorySharedBacking() {
     Require(!GuestArena::GuestArenaSharedBacking_nid_postfix(address + page * 2, page, &file, &offset) && file == -1);
 }
 
+template <typename Visit>
+static int VisitMapsDescriptors(Visit&& visit) {
+    int count = 0;
+    for (int fd = 0; fd < 1024; ++fd) {
+        char link[32];
+        char target[64];
+        std::snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        const ssize_t bytes = readlink(link, target, sizeof(target));
+        if (bytes < 5 || std::memcmp(target + bytes - 5, "/maps", 5) != 0) continue;
+        visit(fd);
+        ++count;
+    }
+    return count;
+}
+
+static bool HostMappingKeepsMapsDescriptors(int generations) {
+    const int held = VisitMapsDescriptors([](int) {});
+    int local = 0;
+    if (held == 0 || !GuestWritable_nid_no_patch(&local, sizeof(local)) || VisitMapsDescriptors([](int) {}) != held) return false;
+    if (generations == 0) return true;
+    const pid_t child = fork();
+    if (child == 0) _exit(HostMappingKeepsMapsDescriptors(generations - 1) ? 0 : 1);
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool HostMappingLeavesReusedDescriptors() {
+    std::array<int, 16> reused{};
+    const int other = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    std::size_t count = 0;
+    VisitMapsDescriptors([&](int fd) {
+        if (count < reused.size() && dup2(other, fd) == fd) reused[count++] = fd;
+    });
+    int local = 0;
+    if (other < 0 || count == 0 || !GuestWritable_nid_no_patch(&local, sizeof(local))) return false;
+    return std::all_of(reused.begin(), reused.begin() + count, [](int fd) { return fcntl(fd, F_GETFD) >= 0; });
+}
+
 static void CheckHostMappingInForkedChild() {
     constexpr std::size_t page = 0x4000;
     void* inherited = ::mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -3696,6 +3734,11 @@ static void CheckHostMappingInForkedChild() {
     Require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     Require(GuestWritable_nid_no_patch(inherited, page));
     Require(::munmap(inherited, page) == 0);
+    Require(HostMappingKeepsMapsDescriptors(3));
+    const pid_t reusing = fork();
+    Require(reusing >= 0);
+    if (reusing == 0) _exit(HostMappingLeavesReusedDescriptors() ? 0 : 1);
+    Require(waitpid(reusing, &status, 0) == reusing && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 static void CheckFlexibleMemoryFallbacks() {
