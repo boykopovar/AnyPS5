@@ -34,7 +34,40 @@ void Require(bool condition, const std::string& message) {
 }
 
 alignas(256) std::array<std::uint32_t, 7> AddressWriterCode{0x7e000202u, 0x7e020203u, 0x7e040204u, 0x7e060280u, 0xdc7c8000u, 0x00000003u, 0xbf810000u};
+alignas(256) std::array<std::uint32_t, 9> ArgumentBufferWriterCode{0xf4080200u, 0xfa000000u, 0xbf8cc07fu, 0x7e000202u, 0x7e020203u, 0x7e040204u, 0xe07c0000u, 0x80020000u, 0xbf810000u};
 alignas(256) std::array<std::uint32_t, 7> CounterCode{0xf4080200u, 0xfa000000u, 0xbf8cc07fu, 0x7e000281u, 0xe0c80000u, 0x80020000u, 0xbf810000u};
+
+void SetEnvironment(const char* name, const char* value) {
+#ifdef _WIN32
+    if (_putenv_s(name, value != nullptr ? value : "") != 0) throw std::runtime_error(std::string("cannot set ") + name);
+#else
+    if ((value == nullptr ? unsetenv(name) : setenv(name, value, 1)) != 0) throw std::runtime_error(std::string("cannot set ") + name);
+#endif
+}
+
+class ScopedEnvironment {
+public:
+    ScopedEnvironment(const char* variable, const char* value) : name(variable) {
+        if (const char* current = std::getenv(name)) {
+            hadValue = true;
+            previous = current;
+        }
+        SetEnvironment(name, value);
+    }
+    ScopedEnvironment(const ScopedEnvironment&) = delete;
+    ScopedEnvironment& operator=(const ScopedEnvironment&) = delete;
+    ~ScopedEnvironment() {
+        try {
+            SetEnvironment(name, hadValue ? previous.c_str() : nullptr);
+        } catch (...) {
+        }
+    }
+
+private:
+    const char* name;
+    bool hadValue = false;
+    std::string previous;
+};
 
 constexpr std::uint32_t ThreadDimensions = 0x8061u;
 constexpr std::uint32_t GroupCounts = 0x8041u;
@@ -43,6 +76,7 @@ constexpr std::size_t GuestBytes = 1u << 20u;
 
 struct Slot {
     alignas(256) std::array<std::uint32_t, 4> arguments{};
+    alignas(256) std::array<std::uint32_t, 4> argumentsDescriptor{};
     alignas(256) std::array<std::uint32_t, 4> counter{};
     alignas(256) std::array<std::uint32_t, 4> counterDescriptor{};
     alignas(256) std::uint32_t done = 0;
@@ -100,6 +134,7 @@ void Program(std::vector<std::uint32_t>& words, const void* code, std::array<std
 
 void Reset(Slot& slot, std::array<std::uint32_t, 3> initialArguments = {0xffffffffu, 0xffffffffu, 0xffffffffu}) {
     slot.arguments = {initialArguments[0], initialArguments[1], initialArguments[2], 0};
+    slot.argumentsDescriptor = Descriptor(slot.arguments.data(), sizeof(slot.arguments));
     slot.counter = {};
     slot.counterDescriptor = Descriptor(slot.counter.data(), sizeof(slot.counter));
     slot.done = 0;
@@ -191,6 +226,72 @@ void RunEmptyAhead(Slot& first, Slot& last, bool activate) {
     else Require(adopted == 2, "look-ahead did not continue past a stable empty indirect dispatch");
 }
 
+void WarmArgumentBufferWriter(Slot& slot) {
+    Reset(slot, {0u, 0u, 0u});
+    std::vector<std::uint32_t> words;
+    Program(words, ArgumentBufferWriterCode.data(), {1u, 1u, 1u}, {Low(slot.argumentsDescriptor.data()), High(slot.argumentsDescriptor.data()), 1u, 1u, 1u});
+    words.insert(words.end(), {0xc0031500u, 1, 1, 1, GroupCounts});
+    words.insert(words.end(), {0xc0033700u, 0x00100200u, Low(&slot.done), High(&slot.done), 1u});
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    Require(sceAgcDriverSubmitAcb(Compute, &packet) == 0, "argument buffer writer warmup submit failed");
+    AgcDriverWaitIdle_nid_postfix();
+    const auto start = std::chrono::steady_clock::now();
+    while (Load(slot.done) == 0) {
+        Require(std::chrono::steady_clock::now() - start < std::chrono::seconds(10), "argument buffer writer warmup completion label did not land");
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    Require(Load(slot.arguments[0]) == 1u && Load(slot.arguments[1]) == 1u && Load(slot.arguments[2]) == 1u, "argument buffer writer warmup did not write expected arguments");
+}
+
+void RunSmallBelowDefaultThreshold(Slot& slot) {
+    ScopedEnvironment defaultThreshold("APS5_COLD_INDIRECT_CHECK_WORDS", nullptr);
+    WarmArgumentBufferWriter(slot);
+
+    const Shape aheadEmpty{"small cold empty GPU indirect with look-ahead", {0u, 1u, 1u}, {2u, 1u, 1u}};
+    Reset(slot);
+    std::vector<std::uint32_t> aheadWords;
+    Program(aheadWords, ArgumentBufferWriterCode.data(), {1u, 1u, 1u}, {Low(slot.argumentsDescriptor.data()), High(slot.argumentsDescriptor.data()), aheadEmpty.threads[0], aheadEmpty.threads[1], aheadEmpty.threads[2]});
+    aheadWords.insert(aheadWords.end(), {0xc0031500u, 1, 1, 1, GroupCounts});
+    Program(aheadWords, CounterCode.data(), aheadEmpty.group, {Low(slot.counterDescriptor.data()), High(slot.counterDescriptor.data())});
+    aheadWords.insert(aheadWords.end(), {0xc0021102u, 1u, Low(slot.arguments.data()), High(slot.arguments.data())});
+    aheadWords.insert(aheadWords.end(), {0xc0011600u, 0u, ThreadDimensions});
+    aheadWords.insert(aheadWords.end(), {0xc0033700u, 0x00100200u, Low(&slot.done), High(&slot.done), 1u});
+    const auto beforeAheadPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    const auto beforeAheadCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+    const auto beforeAdopted = AgcDriverDispatchesAdoptedAhead_nid_postfix();
+    {
+        std::unique_lock gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        Packet packet{aheadWords.data(), static_cast<std::uint32_t>(aheadWords.size()), 0, {}};
+        Require(sceAgcDriverSubmitAcb(Compute, &packet) == 0, "small cold look-ahead submit failed");
+        const auto start = std::chrono::steady_clock::now();
+        while (AgcDriver::VulkanDevice::ComputePipelineCounts().ahead == beforeAheadPipelines.ahead) {
+            Require(std::chrono::steady_clock::now() - start < std::chrono::seconds(10), "small cold indirect dispatch below threshold did not prebuild its compute pipeline ahead");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(Load(slot.done) == 0, "small cold look-ahead submission finished while another thread held the GPU mutex");
+    }
+    AgcDriverWaitIdle_nid_postfix();
+    Check(slot, aheadEmpty, aheadEmpty.name, ThreadDimensions);
+    const auto afterAheadPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    const auto afterAheadCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+    const auto adopted = AgcDriverDispatchesAdoptedAhead_nid_postfix() - beforeAdopted;
+    Require(afterAheadPipelines.created - beforeAheadPipelines.created == 1u && afterAheadPipelines.ahead - beforeAheadPipelines.ahead == 1u, "small cold indirect look-ahead created " + std::to_string(afterAheadPipelines.created - beforeAheadPipelines.created) + " pipelines (" + std::to_string(afterAheadPipelines.ahead - beforeAheadPipelines.ahead) + " ahead), expected 1 ahead");
+    Require(afterAheadCold.checked == beforeAheadCold.checked, "small cold indirect look-ahead ran " + std::to_string(afterAheadCold.checked - beforeAheadCold.checked) + " cold indirect checks below threshold");
+    Require(adopted == 2u, "small cold indirect look-ahead adopted " + std::to_string(adopted) + " dispatches, expected 2");
+
+    const auto beforeSmallPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts().created;
+    const auto beforeSmallCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+    RunSubmitted(slot, Shape{"small cold empty GPU indirect below threshold", {0u, 1u, 1u}, {16u, 1u, 1u}}, true, ThreadDimensions, {0xffffffffu, 0xffffffffu, 0xffffffffu});
+    const auto smallEmptyCreated = AgcDriver::VulkanDevice::ComputePipelineCounts().created - beforeSmallPipelines;
+    const auto afterSmallEmptyCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+    Require(smallEmptyCreated == 1u, "small cold empty GPU indirect below threshold created " + std::to_string(smallEmptyCreated) + " compute pipelines, expected 1");
+    Require(afterSmallEmptyCold.checked == beforeSmallCold.checked && afterSmallEmptyCold.emptySkipped == beforeSmallCold.emptySkipped, "small cold empty GPU indirect below threshold ran the cold indirect check");
+
+    RunSubmitted(slot, Shape{"small warm non-empty GPU indirect below threshold", {3u, 1u, 1u}, {16u, 1u, 1u}}, true, ThreadDimensions, {0u, 0u, 0u});
+    Require(AgcDriver::VulkanDevice::ComputePipelineCounts().created - beforeSmallPipelines == 1u, "small warm non-empty GPU indirect below threshold created a second compute pipeline");
+    std::cout << "small cold GPU indirect below default threshold: passed\n";
+}
+
 ShaderRecompiler::RecompileResult Recompile(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, std::span<const ShaderRecompiler::MemoryRegion> memory, std::array<std::uint32_t, 3> group, std::array<std::uint32_t, 3> partialThreads, std::uint32_t pushBytes) {
     const ShaderRecompiler::ShaderComputeStageInfo compute{group, 0, {false, false, false}, false, 1, partialThreads};
     ShaderRecompiler::RecompileRequest request{
@@ -267,6 +368,29 @@ int main() {
         if (gpuThreadDimensions) {
             if (gpuIndirect) {
                 WarmAddressWriter(*slot);
+                RunSmallBelowDefaultThreshold(*slot);
+                ScopedEnvironment zeroThreshold("APS5_COLD_INDIRECT_CHECK_WORDS", "0");
+                {
+                    const Shape heldBack{"cold empty GPU indirect held back at zero threshold", {0u, 1u, 1u}, {12u, 1u, 1u}};
+                    Reset(*slot);
+                    std::vector<std::uint32_t> heldWords;
+                    Program(heldWords, ArgumentBufferWriterCode.data(), {1u, 1u, 1u}, {Low(slot->argumentsDescriptor.data()), High(slot->argumentsDescriptor.data()), heldBack.threads[0], heldBack.threads[1], heldBack.threads[2]});
+                    heldWords.insert(heldWords.end(), {0xc0031500u, 1, 1, 1, GroupCounts});
+                    Program(heldWords, CounterCode.data(), heldBack.group, {Low(slot->counterDescriptor.data()), High(slot->counterDescriptor.data())});
+                    heldWords.insert(heldWords.end(), {0xc0021102u, 1u, Low(slot->arguments.data()), High(slot->arguments.data())});
+                    heldWords.insert(heldWords.end(), {0xc0011600u, 0u, ThreadDimensions});
+                    heldWords.insert(heldWords.end(), {0xc0033700u, 0x00100200u, Low(&slot->done), High(&slot->done), 1u});
+                    const auto beforeHeldPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts();
+                    const auto beforeHeldCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+                    Packet heldPacket{heldWords.data(), static_cast<std::uint32_t>(heldWords.size()), 0, {}};
+                    Require(sceAgcDriverSubmitAcb(Compute, &heldPacket) == 0, "zero-threshold look-ahead submit failed");
+                    AgcDriverWaitIdle_nid_postfix();
+                    Check(*slot, heldBack, heldBack.name, ThreadDimensions);
+                    const auto afterHeldPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts();
+                    const auto afterHeldCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
+                    Require(afterHeldPipelines.created == beforeHeldPipelines.created && afterHeldPipelines.ahead == beforeHeldPipelines.ahead, "zero-threshold empty GPU indirect built a compute pipeline ahead");
+                    Require(afterHeldCold.checked - beforeHeldCold.checked == 1u && afterHeldCold.emptySkipped - beforeHeldCold.emptySkipped == 1u, "zero-threshold empty GPU indirect did not skip at the cold check");
+                }
                 for (const auto initiator : {GroupCounts, ThreadDimensions}) {
                     const std::string mode = (initiator & 0x20u) != 0 ? "thread dimensions" : "group counts";
                     const auto beforeEmptyPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts().created;

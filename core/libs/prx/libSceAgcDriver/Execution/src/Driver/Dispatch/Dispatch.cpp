@@ -84,6 +84,11 @@ bool DispatchItemsEnabled() {
     return enabled;
 }
 
+std::size_t ColdIndirectCheckWords() {
+    const char* text = std::getenv("APS5_COLD_INDIRECT_CHECK_WORDS");
+    return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{32768};
+}
+
 enum class ItemFallback : std::size_t { Miss, Reads, NoRecipe, Writes, Verify, Count };
 std::atomic<void (*)(std::span<const Graphics::GuestMemorySnapshot>)> dispatchItemHook{nullptr};
 
@@ -812,7 +817,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         parked.resolvedAt = std::chrono::steady_clock::now();
         ++groupStats.resolved;
         if (cached) ++groupStats.resolvedHits;
-        if (!cached && indirectArguments == 0 && compiledResult != nullptr && !localDevice->HasComputePipeline(*compiledResult)) {
+        if (!cached && compiledResult != nullptr && (indirectArguments == 0 || compiledResult->spirv.size() < ColdIndirectCheckWords()) && !localDevice->HasComputePipeline(*compiledResult)) {
             SubmitComputePrebuild([localDevice, compiledResult, address] {
                 try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (const std::exception&) {}
             });
@@ -820,7 +825,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         return;
     }
     if (verifyDataHits() && dataHit) verifyDataHit(snapshot, codeOffset, request, memory, address, *keepVariant, liveWords, *compiledResult);
-    if (indirectArguments != 0 && compiledResult != nullptr && localDevice != nullptr && !localDevice->HasReadyComputePipeline(*compiledResult)) {
+    if (indirectArguments != 0 && compiledResult != nullptr && localDevice != nullptr && !localDevice->HasReadyComputePipeline(*compiledResult) && compiledResult->spirv.size() >= ColdIndirectCheckWords()) {
         if (recordQueuedLabelsAfterCapture(submission.queue, captured)) {
             dispatch(queue, packet, submission, indirectArguments);
             return;
@@ -832,9 +837,6 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             auto& resolved = resolvedAhead();
             resolved.erase(currentPacketOffset());
             if (resolved.empty()) gateOpened() = true;
-            if ((packet[4] & 0x2u) != 0) {
-                Pm4::PartialGroupThreads(counts, {readRegister(queue.shader, 0x207), readRegister(queue.shader, 0x208), readRegister(queue.shader, 0x209)});
-            }
             return;
         }
     }
