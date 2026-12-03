@@ -1,5 +1,6 @@
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <windows.h>
 
 int main(int argc, char** argv) {
@@ -13,6 +14,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::signal(SIGABRT, SIG_DFL);
+    // abort() in the UCRT fast-fails with 0xC0000409 by default, which CTest counts as a crash; exit with code 3 so the output regex decides.
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     HANDLE worker = CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
         Sleep(INFINITE);
         return 0;
