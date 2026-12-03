@@ -293,7 +293,11 @@ void CheckContention(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& que
     Dispatch(device, code, wave, Threads, groups);
     Dma(queue, false);
     if (opcode == 0x60) Expect(Readback[0], start + step * count, "cross-workgroup add conservation");
-    else Expect(Readback[0], count - 1u, "cross-workgroup inc conservation");
+    else {
+        std::uint64_t expected = start;
+        for (std::uint32_t i = 0; i < count; ++i) expected = Reference(opcode, Row{expected, step, 0});
+        Expect(Readback[0], expected, opcode == 0x63 ? "cross-workgroup inc conservation" : "cross-workgroup dec conservation");
+    }
     for (std::uint32_t i = 1; i < Gds.size(); ++i) Expect(Readback[i], Untouched, "contention guard");
 }
 
@@ -720,6 +724,7 @@ int main(int argc, char** argv) {
             if (mode == "contention") {
                 CheckContention(*device, queue, wave, 0x60);
                 CheckContention(*device, queue, wave, 0x63);
+                CheckContention(*device, queue, wave, 0x64);
                 CheckPermutation(*device, queue, wave, false);
                 CheckPermutation(*device, queue, wave, true);
             }
