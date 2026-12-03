@@ -69,30 +69,6 @@ int APS5_VABI FT_Done_SizeForward_nid_no_patch(FreeType::GuestSizeRec* size) {
     return FT_Done_Size_nid_postfix(size);
 }
 APS5_EXPORT("-2rnxRCeHMs", FT_Done_SizeForward_nid_no_patch);
-std::uint32_t APS5_VABI FT_Face_GetCharVariantIndexForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint64_t charcode, std::uint64_t variantSelector) {
-    return FT_Face_GetCharVariantIndex_nid_postfix(face, charcode, variantSelector);
-}
-APS5_EXPORT("dPcZ76eZb64", FT_Face_GetCharVariantIndexForward_nid_no_patch);
-
-int APS5_VABI FT_Face_GetCharVariantIsDefaultForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint64_t charcode, std::uint64_t variantSelector) {
-    return FT_Face_GetCharVariantIsDefault_nid_postfix(face, charcode, variantSelector);
-}
-APS5_EXPORT("Vrab2WK1mgk", FT_Face_GetCharVariantIsDefaultForward_nid_no_patch);
-
-std::uint32_t* APS5_VABI FT_Face_GetVariantSelectorsForward_nid_no_patch(FreeType::GuestFaceRec* face) {
-    return FT_Face_GetVariantSelectors_nid_postfix(face);
-}
-APS5_EXPORT("9Lm2mfsSmws", FT_Face_GetVariantSelectorsForward_nid_no_patch);
-
-std::uint32_t* APS5_VABI FT_Face_GetVariantsOfCharForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint64_t charcode) {
-    return FT_Face_GetVariantsOfChar_nid_postfix(face, charcode);
-}
-APS5_EXPORT("mGMeRKWGTL4", FT_Face_GetVariantsOfCharForward_nid_no_patch);
-
-std::uint32_t* APS5_VABI FT_Face_GetCharsOfVariantForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint64_t variantSelector) {
-    return FT_Face_GetCharsOfVariant_nid_postfix(face, variantSelector);
-}
-APS5_EXPORT("tl72PmqhXww", FT_Face_GetCharsOfVariantForward_nid_no_patch);
 
 void APS5_VABI FT_FreeForward_nid_no_patch(FreeType::GuestMemoryRec* memory, void** block) {
     return FT_Free_nid_postfix(memory, block);
