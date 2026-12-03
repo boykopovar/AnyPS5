@@ -130,6 +130,21 @@ int Cleanup(LibreSslCipherContext& context) {
     return 1;
 }
 
+void ForceCleanup(LibreSslCipherContext& context) {
+    if (!Cleanup(context) && context.cipherData != nullptr) {
+        if (context.cipher != nullptr) {
+            const auto method = ReadCipher(context.cipher, "CMAC: unreadable cipher");
+            if (method.contextSize > 0) {
+                const auto size = static_cast<std::size_t>(method.contextSize);
+                GuestWriteScope dataWrite(context.cipherData, size, "CMAC: unwritable cipher data");
+                Cleanse(context.cipherData, size);
+            }
+        }
+        free_nid_postfix(context.cipherData);
+        Cleanse(&context, sizeof(context));
+    }
+}
+
 int Control(LibreSslCipherContext& context, int command, int argument) {
     if (context.cipher == nullptr) return Error(131);
     const auto method = ReadCipher(context.cipher, "CMAC: unreadable cipher");
@@ -299,7 +314,7 @@ void APS5_VABI CMAC_CTX_free_nid_postfix(LibreSslCmac* context) {
     Cleansed<LibreSslCmac> local;
     CopyIn(&local.value, context, sizeof(local.value), "CMAC_CTX_free: unreadable context");
     RequireWritable(context, sizeof(local.value), "CMAC_CTX_free: unwritable context");
-    Cleanup(local.value.cipherContext);
+    ForceCleanup(local.value.cipherContext);
     Cleanse(&local.value, sizeof(local.value));
     CopyOut(context, &local.value, sizeof(local.value), "CMAC_CTX_free: unwritable context");
     free_nid_postfix(context);
@@ -368,18 +383,7 @@ int APS5_VABI CMAC_Init_nid_postfix(LibreSslCmac* context, const void* key, std:
             ~StagedGuard() noexcept {
                 if (!armed) return;
                 try {
-                    if (!Cleanup(*ctx) && ctx->cipherData != nullptr) {
-                        if (ctx->cipher != nullptr) {
-                            const auto method = ReadCipher(ctx->cipher, "CMAC: unreadable cipher");
-                            if (method.contextSize > 0) {
-                                const auto size = static_cast<std::size_t>(method.contextSize);
-                                GuestWriteScope dataWrite(ctx->cipherData, size, "CMAC: unwritable cipher data");
-                                Cleanse(ctx->cipherData, size);
-                            }
-                        }
-                        free_nid_postfix(ctx->cipherData);
-                        ctx->cipherData = nullptr;
-                    }
+                    ForceCleanup(*ctx);
                 } catch (...) {
                 }
             }

@@ -388,6 +388,13 @@ int APS5_VABI GuestCleanup(LibreSslCipherContext*) {
     return 1;
 }
 
+int failingCleanupCalls = 0;
+
+int APS5_VABI FailingCleanup(LibreSslCipherContext*) {
+    ++failingCleanupCalls;
+    return 0;
+}
+
 int APS5_VABI GuestControl(LibreSslCipherContext* context, int command, int argument, void*) {
     if (command == 0) return 1;
     if (command == 1 && argument == 16) {
@@ -560,6 +567,18 @@ void GuestPointerProbes() {
     Require(mprotect(pages.base, pages.pageSize, PROT_READ | PROT_WRITE) == 0, "restore writable page");
 #endif
     Require(Final(flipContext.get()) == expectedTag, "failed tag publication preserves CMAC context");
+
+    const std::size_t allocsBeforeFailedCleanup = allocations.size();
+    auto failingCleanupMethod = *Methods[0];
+    failingCleanupMethod.cleanup = FailingCleanup;
+    failingCleanupCalls = 0;
+    LibreSslCmac* failingCtx = CMAC_CTX_new_nid_postfix();
+    Require(failingCtx != nullptr, "allocate failing cleanup context");
+    Require(CMAC_Init_nid_postfix(failingCtx, key.data(), key.size(), &failingCleanupMethod, nullptr) == 1, "init failing cleanup context");
+    Require(allocations.size() == allocsBeforeFailedCleanup + 2, "failing cleanup context allocated cipherData");
+    CMAC_CTX_free_nid_postfix(failingCtx);
+    Require(failingCleanupCalls == 1, "failing cleanup callback invoked");
+    Require(allocations.size() == allocsBeforeFailedCleanup, "CMAC_CTX_free releases cipherData even when cleanup returns 0");
 }
 
 int main(int argc, char** argv) {
