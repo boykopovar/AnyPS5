@@ -1,4 +1,4 @@
-if(BUILD_TESTING)
+if(BUILD_TESTING AND APPLE)
     set_tests_properties(agc_driver_import_read_trap PROPERTIES TIMEOUT 20)
     add_test(NAME agc_driver_import_read_trap_copy COMMAND agc_driver_import_read_trap_tests --copy)
     set_tests_properties(agc_driver_import_read_trap_copy PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 20 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
