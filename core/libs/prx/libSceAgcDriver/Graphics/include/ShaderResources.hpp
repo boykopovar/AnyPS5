@@ -55,6 +55,7 @@ struct StorageTextureBudgetSnapshot {
     std::uint64_t available = 0;
     std::uint64_t ceiling = 0;
     std::uint64_t selectedBudget = 0;
+    std::uint64_t deficit = 0;
 };
 
 StorageTextureBudgetSnapshot CalculateStorageTextureBudget(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported, std::uint64_t sampledBytes, std::uint64_t storageBytes, bool demand = false);

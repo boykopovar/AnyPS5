@@ -1506,6 +1506,20 @@ void storageReclaimTests(Context context) {
     Require(release(1000 * MiB, 3072 * MiB, 1384 * MiB, false) == std::pair<std::uint64_t, std::uint64_t>{0, 384}, "without the demand budget the sampled floor changed the release");
     Require(release(900 * MiB, 0, 800 * MiB, false) == std::pair<std::uint64_t, std::uint64_t>{0, 0}, "a request inside the budget asked for a release");
     Require(release(4000 * MiB, 0, 8192 * MiB, false) == std::pair<std::uint64_t, std::uint64_t>{0, 96}, "a request past the ceiling was not cut at the ceiling");
+    {
+        auto memory = context.memory;
+        const auto local = LargestDeviceLocalHeap(memory);
+        Require(local.has_value(), "the device has no device-local heap");
+        memory.memoryHeaps[*local].size = 8192 * MiB;
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        for (std::uint32_t index = 0; index < VK_MAX_MEMORY_HEAPS; ++index) {
+            reported.heapBudget[index] = 4096 * MiB;
+            reported.heapUsage[index] = 3712 * MiB;
+        }
+        const auto over = CalculateStorageTextureBudget(memory, &reported, 1024 * MiB, 0);
+        const auto amounts = SampledReleaseForStorage(over, 600 * MiB, false);
+        Require(over.available == 0 && over.deficit == 128 * MiB && amounts.unmoved == 640 * MiB && amounts.whole == 728 * MiB, "a reservation 128 MiB over the heap budget does not need 640 MiB released before the 512 MiB floor moves and 728 MiB to reach 600 MiB, but " + std::to_string(amounts.unmoved / MiB) + " and " + std::to_string(amounts.whole / MiB) + " MiB");
+    }
     ClearCachedTextures(context.device);
     const auto heap = LargestDeviceLocalHeap(context.memory);
     Require(heap.has_value(), "the device has no device-local heap");
