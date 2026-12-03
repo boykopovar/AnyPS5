@@ -571,6 +571,14 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 const auto queuedLabel = DrawPipeline::Queue0().PendingLabel(awaited, awaitedBytes);
                 std::fprintf(stderr, "[gpu]   draw pipeline: %zu outstanding, writes it %d, queued label %s 0x%llx; draw finisher busy %d; this worker holds %zu deferred labels\n", DrawPipeline::Queue0().Outstanding(),
                              DrawPipeline::Queue0().Overlaps(awaited, awaitedBytes) ? 1 : 0, queuedLabel.has_value() ? "value" : "none", static_cast<unsigned long long>(queuedLabel.value_or(0)), DrawFinisher::Busy() ? 1 : 0, deferredLabels().labels.size());
+                std::array<UnacceptedSubmit, MaximumUnacceptedSubmits> unaccepted;
+                const auto waiting = UnacceptedSubmits(unaccepted);
+                for (std::size_t index = 0; index < waiting; ++index) {
+                    char text[200];
+                    DescribeUnacceptedSubmit(unaccepted[index], text);
+                    std::fprintf(stderr, "[gpu]   %s\n", text);
+                }
+                if (waiting == 0) std::fprintf(stderr, "[gpu]   %s\n", NoUnacceptedSubmitText);
                 context.Print(stderr, "[gpu]   preceding packet %s\n");
             }
         }

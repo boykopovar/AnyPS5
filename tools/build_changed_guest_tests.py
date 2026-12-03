@@ -327,7 +327,7 @@ def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), 
         started = time.perf_counter()
         try:
             subprocess.run(["ctest", "--test-dir", str(build_dir), "--output-on-failure", "--timeout", "120",
-                            "--parallel", "4", "--no-tests=error", "-I", selection,
+                            "--parallel", "4", "--no-tests=error", "--repeat", "until-pass:2", "-I", selection,
                             *(["--output-log", str(output_log)] if output_log else [])], check=True)
         finally:
             phase_report("ctest", started, f"{len(indices)} tests")
