@@ -315,11 +315,12 @@ PFN_vkVoidFunction VKAPI_CALL mockProc(VkDevice, const char* name) {
     return it == table.end() ? nullptr : it->second;
 }
 
-Context mockContext() {
+Context mockContext(VkDriverId driver) {
     Context context{};
     context.device = reinterpret_cast<VkDevice>(mock.next++);
     context.queue = reinterpret_cast<VkQueue>(mock.next++);
     context.deviceProc = mockProc;
+    context.queryBatchesNeedFence = QueryBatchesNeedFence(driver);
     return context;
 }
 
@@ -356,8 +357,8 @@ void Begin(Mode mode) {
     SetBatchFences(mode == Mode::Fenced);
 }
 
-std::unique_ptr<Recorder> Make(Mode mode) {
-    auto recorder = std::make_unique<Recorder>(mockContext(), mode != Mode::NoTimeline);
+std::unique_ptr<Recorder> Make(Mode mode, VkDriverId driver = VK_DRIVER_ID_MOLTENVK) {
+    auto recorder = std::make_unique<Recorder>(mockContext(driver), mode != Mode::NoTimeline);
     SetBatchFences(false);
     Expect(mode, recorder->HasTimeline() == (mode != Mode::NoTimeline), "the recorder's timeline does not match its configuration");
     return recorder;
@@ -586,7 +587,7 @@ void TimelineCreationFails() {
     mock.createSemaphoreResult = VK_ERROR_OUT_OF_HOST_MEMORY;
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     {
-        Recorder recorder(mockContext(), true);
+        Recorder recorder(mockContext(VK_DRIVER_ID_MOLTENVK), true);
         Expect(mode, !recorder.HasTimeline(), "a recorder whose timeline failed to create still reports one");
         for (int index = 0; index < 3; ++index) Batch(recorder, index);
         Expect(mode, mock.fenceCreates != 0 && mock.submitsWithFence == mock.submits, "batches without a timeline were submitted without a fence");
@@ -711,6 +712,26 @@ void FailedFenceWaitAfterTimeline() {
     ExpectNoLeaks(mode);
 }
 
+void QueryBatchesNeedNoFenceOffMoltenVk() {
+    const auto mode = Mode::Fenceless;
+    Begin(mode);
+    Recorder::RequestBatchStamps();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode, VK_DRIVER_ID_MESA_RADV);
+        Batch(*recorder, 0);
+        CompleteAll();
+        recorder->Reap();
+        Expect(mode, Settled(*recorder, 0), "the timeline alone did not retire a batch with timestamps on a driver other than MoltenVK");
+        recorder->Sync();
+        Expect(mode, recorder->Idle(), "the sync left a batch with timestamps in flight on a driver other than MoltenVK");
+    }
+    Expect(mode, mock.poolsCreated != 0, "the batches with timestamps made no query pool");
+    Expect(mode, mock.fenceCreates == 0 && mock.submitsWithFence == 0, "a batch with timestamps made " + Count(mock.fenceCreates) + " fences and was submitted " + Count(mock.submitsWithFence) + " times with one on a driver other than MoltenVK");
+    Expect(mode, mock.fenceStatusCalls == 0 && mock.fenceWaits == 0, "a batch with timestamps polled or waited on a fence on a driver other than MoltenVK");
+    ExpectNoLeaks(mode);
+}
+
 }
 
 int main() {
@@ -731,6 +752,7 @@ int main() {
         WalksAgree();
         TimestampPoolsOutliveLateHandlers();
         FailedFenceWaitAfterTimeline();
+        QueryBatchesNeedNoFenceOffMoltenVk();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

@@ -30,6 +30,10 @@
 
 namespace AgcDriver::Graphics {
 
+inline bool QueryBatchesNeedFence(VkDriverId driver) {
+    return driver == VK_DRIVER_ID_MOLTENVK;
+}
+
 class Buffer;
 class DeviceBuffer;
 
