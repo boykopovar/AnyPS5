@@ -33,9 +33,9 @@ std::size_t BufferedBytes(const char* current, const char* end, std::int64_t cou
 }
 
 bool CopyBuffered(char* destination, const char* source, std::size_t bytes, char** cursor, char* next) {
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
     if (!GuestReadable_nid_no_patch(source, bytes))
         return false;
-    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
     const GuestArena::HostWrite write(destination, bytes);
     if (!write.Open() || !GuestWritable_nid_no_patch(destination, bytes))
         return false;
