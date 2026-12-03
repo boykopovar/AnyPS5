@@ -171,6 +171,14 @@ std::int64_t APS5_VABI _ZNSt3__16locale2id5__getEv_nid_postfix(GuestLocale::Libc
             if (!writeScope.has_value())
                 writeScope.emplace(self, sizeof(GuestLocale::LibcxxLocaleId));
             if (!FlagRef(base).compare_exchange_weak(state, OnceRunning, std::memory_order_acquire)) continue;
+            struct OnceGuard {
+                std::uintptr_t address;
+                bool active = true;
+                ~OnceGuard() noexcept {
+                    if (active)
+                        FlagRef(address).store(OnceUnset, std::memory_order_release);
+                }
+            } onceGuard{base};
             const auto assigned = static_cast<std::int32_t>(nextLocaleId.fetch_add(1) + 1u);
             bool wroteId = false;
             {
@@ -179,11 +187,10 @@ std::int64_t APS5_VABI _ZNSt3__16locale2id5__getEv_nid_postfix(GuestLocale::Libc
                     reinterpret_cast<void*>(base + offsetof(GuestLocale::LibcxxLocaleId, id)),
                     &assigned, sizeof(assigned));
             }
-            if (!wroteId) {
-                FlagRef(base).store(OnceUnset, std::memory_order_release);
+            if (!wroteId)
                 APS5_INVALID_ARG_EX;
-            }
             FlagRef(base).store(OnceComplete, std::memory_order_release);
+            onceGuard.active = false;
             return static_cast<std::int64_t>(assigned) - 1;
         }
         if (state != OnceRunning)
