@@ -1,6 +1,7 @@
 #include "GuardedBuffer.hpp"
 #include "prx/libc/include/LibcxxIstream.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +10,12 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -446,6 +453,84 @@ void TestInaccessible() {
     missing.stream.ios.buffer = nullptr;
     RequireInaccessible([&] { missing.Get(); });
     missing.Expect(0, 0);
+
+    Fixture lowVtable;
+    lowVtable.stream.vtable = reinterpret_cast<const std::int64_t*>(std::uintptr_t{8});
+    errno = 71;
+    RequireInaccessible([&] { lowVtable.Peek(); });
+    Require(errno == 71);
+
+    Fixture wrapOffset;
+    const std::array<std::int64_t, 5> negativeTable{-std::numeric_limits<std::int64_t>::max(), 0, 0, 0, 0};
+    wrapOffset.stream.vtable = negativeTable.data() + 3;
+    errno = 72;
+    RequireInaccessible([&] { wrapOffset.Peek(); });
+    Require(errno == 72);
+
+    const auto nearMax = std::numeric_limits<std::uintptr_t>::max() - 4;
+    errno = 73;
+    RequireInaccessible([&] { _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE4peekEv_nid_postfix(reinterpret_cast<void*>(nearMax)); });
+    Require(errno == 73);
+
+    Fixture selfTied;
+    selfTied.stream.ios.tie = &selfTied.stream;
+    errno = 74;
+    RequireInaccessible([&] { selfTied.Peek(); });
+    Require(errno == 74);
+
+    Fixture cycleA;
+    Fixture cycleB;
+    cycleA.stream.ios.tie = &cycleB.stream;
+    cycleB.stream.ios.tie = &cycleA.stream;
+    errno = 75;
+    RequireInaccessible([&] { cycleA.Get(); });
+    Require(errno == 75);
+
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = static_cast<std::size_t>(info.dwPageSize);
+    void* roPage = VirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(roPage != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(roPage, page, PAGE_READONLY, &previous) != 0);
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* roPage = mmap(nullptr, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(roPage != MAP_FAILED);
+#endif
+    std::array<const void*, 14> nonExecMethods = BufferMethods;
+    nonExecMethods[9] = roPage;
+    nonExecMethods[10] = roPage;
+    nonExecMethods[11] = roPage;
+    nonExecMethods[8] = roPage;
+    nonExecMethods[6] = roPage;
+
+    Fixture badMethod;
+    badMethod.buffer.vtable = nonExecMethods.data();
+    badMethod.buffer.getCurrent = badMethod.buffer.getEnd;
+    errno = 76;
+    RequireInaccessible([&] { badMethod.Peek(); });
+    RequireInaccessible([&] { badMethod.Get(); });
+    char outByte = 0;
+    RequireInaccessible([&] { badMethod.Read(&outByte, 1); });
+    badMethod.buffer.getStart = badMethod.buffer.getCurrent;
+    RequireInaccessible([&] { badMethod.Unget(); });
+    Require(errno == 76);
+
+    Fixture badUngetPtr;
+    badUngetPtr.buffer.getStart = reinterpret_cast<char*>(std::uintptr_t{1});
+    badUngetPtr.buffer.getCurrent = nullptr;
+    errno = 77;
+    RequireInaccessible([&] { badUngetPtr.Unget(); });
+    RequireInaccessible([&] { badUngetPtr.PutBack('a'); });
+    Require(errno == 77);
+
+#ifdef _WIN32
+    Require(VirtualFree(roPage, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(roPage, page) == 0);
+#endif
 }
 
 }
