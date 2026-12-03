@@ -769,6 +769,14 @@ static void GuardedGuestPointers() {
     badOutlineSlot.outline.points = reinterpret_cast<GuestVector*>(pages.Guard());
     Require(FT_Get_Glyph_nid_postfix(&badOutlineSlot, &outGlyph) == FT_Err_Invalid_Argument);
 
+    GuestGlyphSlotRec nullTagsSlot = *fixture.face->glyph;
+    nullTagsSlot.outline.tags = nullptr;
+    Require(FT_Get_Glyph_nid_postfix(&nullTagsSlot, &outGlyph) == FT_Err_Invalid_Argument);
+
+    GuestGlyphSlotRec nullContoursSlot = *fixture.face->glyph;
+    nullContoursSlot.outline.contours = nullptr;
+    Require(FT_Get_Glyph_nid_postfix(&nullContoursSlot, &outGlyph) == FT_Err_Invalid_Argument);
+
     Require(FT_Glyph_Copy_nid_postfix(guardGlyph, &outGlyph) == FT_Err_Invalid_Argument);
     Require(FT_Glyph_Copy_nid_postfix(validGlyph, guardTarget) == FT_Err_Invalid_Argument);
     Require(FT_Glyph_Copy_nid_postfix(validGlyph, readOnlyTarget) == FT_Err_Invalid_Argument);
