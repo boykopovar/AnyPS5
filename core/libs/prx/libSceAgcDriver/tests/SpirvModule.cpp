@@ -338,7 +338,8 @@ void checkFoldedSwitch(const std::vector<std::uint32_t>& words, std::uint32_t de
     }
     const std::string context = std::string(" (") + what + ")";
     check(!counts.contains(spv::OpUnreachable), ("blocks the folded switch left unreachable were kept" + context).c_str());
-    check(counts.at(spv::OpLabel) == 3u, ("the specialized function does not have exactly its three live blocks" + context).c_str());
+    check(counts.at(spv::OpLabel) == 1u && !counts.contains(spv::OpBranch),
+          ("the folded switch did not collapse into one straight-line block" + context).c_str());
     check(storesFolded && constants.contains(14u), ("the folded product the live case stores is missing" + context).c_str());
     check(!constants.contains(deadSum), ("a folded constant without uses was kept" + context).c_str());
 }
