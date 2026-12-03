@@ -110,6 +110,7 @@ struct Submission {
         std::shared_ptr<const std::vector<std::uint32_t>> source{};
     };
     std::vector<IndirectSegment> indirectSegments;
+    std::size_t loweredPackets = 0;
 };
 
 struct QueueWorker {

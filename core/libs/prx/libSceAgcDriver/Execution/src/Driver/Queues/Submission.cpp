@@ -41,11 +41,12 @@ bool pendingWriteOver(const std::uint32_t* target, std::size_t words) {
 struct SegmentCopyStart {
     std::uint64_t generation;
     bool underWrite;
+    std::size_t lowered;
     std::shared_ptr<const std::vector<std::uint32_t>> source;
 };
 
-SegmentCopyStart startSegmentCopy(const std::uint32_t* target, std::size_t words) {
-    SegmentCopyStart copied{GuestMemory::TrackerGeneration(), pendingWriteOver(target, words), nullptr};
+SegmentCopyStart startSegmentCopy(const Submission& submission, const std::uint32_t* target, std::size_t words) {
+    SegmentCopyStart copied{GuestMemory::TrackerGeneration(), pendingWriteOver(target, words), submission.loweredPackets, nullptr};
     if (ShaderRecompiler::GcnGuestShaders()) copied.source = std::make_shared<const std::vector<std::uint32_t>>(target, target + words);
     return copied;
 }
@@ -53,12 +54,14 @@ SegmentCopyStart startSegmentCopy(const std::uint32_t* target, std::size_t words
 bool lowerGcnPacket(Submission& submission, std::span<const std::uint32_t> packet) {
     if (!ShaderRecompiler::GcnGuestShaders() || Pm4::Predicated(packet[0])) return false;
     if (((packet[0] >> 8u) & 0xffu) == GcnPackets::OpReleaseMem && (packet.size() != 7 || Pm4::GcnReleaseRunsAsWritten(packet))) return false;
-    return GcnPackets::Lower(submission.commands, packet);
+    if (!GcnPackets::Lower(submission.commands, packet)) return false;
+    ++submission.loweredPackets;
+    return true;
 }
 
 void noteIndirectSegment(Submission& submission, std::size_t start, const std::uint32_t* target, std::size_t words, const SegmentCopyStart& copied) {
     const bool same = submission.commands.size() - start == words && std::equal(submission.commands.begin() + static_cast<std::ptrdiff_t>(start), submission.commands.end(), target);
-    const bool lowered = !same && copied.source != nullptr && std::ranges::none_of(submission.indirectSegments, [&](const Submission::IndirectSegment& nested) { return nested.start >= start; });
+    const bool lowered = !same && copied.source != nullptr && submission.loweredPackets != copied.lowered && std::ranges::none_of(submission.indirectSegments, [&](const Submission::IndirectSegment& nested) { return nested.start >= start; });
     if (!same && !lowered) return;
     submission.indirectSegments.push_back({start, target, words, nullptr, copied.generation, copied.underWrite || pendingWriteOver(target, words), submission.commands.size() - start, lowered ? copied.source : nullptr});
 }
@@ -323,7 +326,7 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
             if (targetWords != 0) {
                 GuestMemory::CheckRange(target, targetWords * sizeof(std::uint32_t), alignof(std::uint32_t));
                 const auto start = submission.commands.size();
-                const auto copied = startSegmentCopy(target, targetWords);
+                const auto copied = startSegmentCopy(submission, target, targetWords);
                 if (copySegment(submission, target, targetWords, budget, depth + 1)) {
                     require(guarded.empty(), "a REWIND inside a conditional execution range is not implemented");
                     return true;
@@ -360,7 +363,7 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
                 return false;
             }
             const auto start = submission.commands.size();
-            const auto copied = startSegmentCopy(target, targetWords);
+            const auto copied = startSegmentCopy(submission, target, targetWords);
             if (copySegment(submission, target, targetWords, budget, depth + 1)) {
                 require(guarded.empty(), "a REWIND inside a conditional execution range is not implemented");
                 resumeAfter(cursor + count);
