@@ -218,6 +218,14 @@ int main() {
         const int udmabuf = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
         if (udmabuf < 0) return Skip("host imports are unavailable: /dev/udmabuf is not accessible");
         close(udmabuf);
+        struct ProbeAllocation {
+            std::uint8_t* bytes = nullptr;
+            ~ProbeAllocation() {
+                if (bytes == nullptr) return;
+                GuestAllocations::Mutation().Remove(bytes);
+                std::free(bytes);
+            }
+        } probeAllocation;
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (!UnitShadowEnabled()) return Skip("unit shadows are off");
@@ -225,6 +233,7 @@ int main() {
         auto* probe = static_cast<std::uint8_t*>(std::aligned_alloc(ProbeBytes, ProbeBytes));
         Require(probe != nullptr, "host write over a shadowed unit: cannot allocate the device probe");
         GuestAllocations::Mutation().Add(probe, ProbeBytes, true, true, true);
+        probeAllocation.bytes = probe;
         bool adopted = false;
         {
             std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
