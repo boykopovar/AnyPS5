@@ -40,18 +40,58 @@
 #include "prx/libc/include/WindowsDescriptor.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/File/include/WindowsSymbolicLink.hpp"
+#include "prx/libkernel/File/include/WindowsPermissions.hpp"
+#include "prx/libc/include/CreationMask.hpp"
+static HANDLE OpenNativeHandle(const std::filesystem::path& p, int nativeFlags, DWORD desired, SECURITY_ATTRIBUTES& security,
+    DWORD attributes, bool& created) {
+    constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const DWORD existing = (nativeFlags & _O_TRUNC) ? TRUNCATE_EXISTING : OPEN_EXISTING;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (nativeFlags & _O_CREAT) {
+            const auto handle = CreateFileW(p.c_str(), desired, share, &security, CREATE_NEW, attributes, nullptr);
+            if (handle != INVALID_HANDLE_VALUE) {
+                created = true;
+                return handle;
+            }
+            if (GetLastError() != ERROR_FILE_EXISTS || (nativeFlags & _O_EXCL)) return INVALID_HANDLE_VALUE;
+        }
+        const auto handle = CreateFileW(p.c_str(), desired, share, &security, existing, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle != INVALID_HANDLE_VALUE || !(nativeFlags & _O_CREAT) || GetLastError() != ERROR_FILE_NOT_FOUND) return handle;
+    }
+    return INVALID_HANDLE_VALUE;
+}
+static void DeleteCreatedFile(HANDLE handle) {
+    const HANDLE deleter = File::WindowsPermissions::Reopen(handle, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES);
+    if (deleter == INVALID_HANDLE_VALUE) return;
+    FILE_BASIC_INFO basic{};
+    if (GetFileInformationByHandleEx(deleter, FileBasicInfo, &basic, sizeof(basic)) && (basic.FileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+        basic.FileAttributes &= ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY);
+        if (basic.FileAttributes == 0) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        SetFileInformationByHandle(deleter, FileBasicInfo, &basic, sizeof(basic));
+    }
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    SetFileInformationByHandle(deleter, FileDispositionInfo, &disposition, sizeof(disposition));
+    CloseHandle(deleter);
+}
 static int NativeOpen(const std::filesystem::path& p, int nativeFlags, std::uint16_t mode) {
     const int access = nativeFlags & (_O_RDONLY | _O_WRONLY | _O_RDWR);
     const DWORD desired = access == _O_RDONLY ? GENERIC_READ : access == _O_WRONLY ? GENERIC_WRITE : GENERIC_READ | GENERIC_WRITE;
-    DWORD disposition = OPEN_EXISTING;
-    if (nativeFlags & _O_CREAT) disposition = (nativeFlags & _O_EXCL) ? CREATE_NEW : (nativeFlags & _O_TRUNC) ? CREATE_ALWAYS : OPEN_ALWAYS;
-    else if (nativeFlags & _O_TRUNC) disposition = TRUNCATE_EXISTING;
-    const DWORD attributes = (nativeFlags & _O_CREAT) && !(mode & _S_IWRITE) ? FILE_ATTRIBUTE_READONLY : FILE_ATTRIBUTE_NORMAL;
+    const auto requested = static_cast<std::uint16_t>((mode & ~File::GetCreationMask_nid_no_patch()) & 06777);
+    const DWORD attributes = (requested & _S_IWRITE) ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, (nativeFlags & _O_NOINHERIT) == 0};
-    const auto handle = CreateFileW(p.c_str(), desired, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &security, disposition, attributes, nullptr);
+    bool created = false;
+    const auto handle = OpenNativeHandle(p, nativeFlags, desired, security, attributes, created);
     if (handle == INVALID_HANDLE_VALUE) {
         errno = WindowsOpenError_nid_no_patch(GetLastError());
         return -1;
+    }
+    if (created) {
+        if (const DWORD error = File::WindowsPermissions::Store(handle, requested); error != ERROR_SUCCESS) {
+            DeleteCreatedFile(handle);
+            CloseHandle(handle);
+            errno = WindowsOpenError_nid_no_patch(error);
+            return -1;
+        }
     }
     const int descriptor = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), nativeFlags & (_O_APPEND | _O_RDONLY | _O_BINARY | _O_NOINHERIT));
     if (descriptor < 0) CloseHandle(handle);
@@ -307,6 +347,8 @@ static int OpenNative(const std::filesystem::path& native, int flags, std::uint1
         File::RememberDescriptor(*archived, flags);
         return *archived;
     }
+    if ((flags & SCE_KERNEL_O_CREAT) != 0)
+        if (const int error = AppArchiveCreateError_nid_no_patch(native)) return SceErrorFromErrno(error);
 #ifdef _WIN32
     std::error_code pathError;
     const auto metadataOpenPath = NativeMetadataPath(native, pathError);
@@ -393,6 +435,36 @@ static int OpenNative(const std::filesystem::path& native, int flags, std::uint1
     return fd;
 }
 
+static int OpenNativeLocked(const std::filesystem::path& native, int flags, std::uint16_t mode) {
+    if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) == 0) return OpenNative(native, flags, mode);
+    constexpr int GuestEisdir = 21;
+    const bool truncate = (flags & SCE_KERNEL_O_TRUNC) != 0;
+    const int fd = OpenNative(native, flags & ~SCE_KERNEL_O_TRUNC, mode);
+    if (fd < 0) return fd;
+    const int operation = ((flags & SCE_KERNEL_O_EXLOCK) != 0 ? 2 : 1) | ((flags & SCE_KERNEL_O_NONBLOCK) != 0 ? 4 : 0);
+    int error = 0;
+    try {
+        if (truncate && (flags & SCE_KERNEL_O_ACCMODE) == SCE_KERNEL_O_RDONLY) {
+            FileStat opened{};
+            if (File::IsDirectoryDescriptor(fd) || (sceKernelFstat(fd, &opened) == 0 && (opened.st_mode & 0170000) == 0040000))
+                error = GuestEisdir;
+            else if (flock_nid_postfix(fd, operation) != 0)
+                error = *__error_nid_postfix();
+            else
+                NotImplemented_nid_no_patch("open with O_RDONLY, O_TRUNC and O_SHLOCK or O_EXLOCK");
+        } else {
+            if (File::IsVirtualDirectoryDescriptor(fd)) NotImplemented_nid_no_patch("open with O_SHLOCK or O_EXLOCK on a directory read from app0.zar");
+            if (flock_nid_postfix(fd, operation) != 0 || (truncate && ftruncate_nid_postfix(fd, 0) != 0)) error = *__error_nid_postfix();
+        }
+    } catch (...) {
+        sceKernelClose(fd);
+        throw;
+    }
+    if (error == 0) return fd;
+    sceKernelClose(fd);
+    return SceKernelError(error);
+}
+
 void File::ForgetClosedDescriptor(int descriptor) {
     File::ForgetRandomDevice(descriptor);
     File::ForgetDescriptor(descriptor);
@@ -442,8 +514,15 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
     path = copy.c_str();
     if (copy.empty()) return File::KernelFileResult(savedErrno, SCE_KERNEL_ERROR_ENOENT);
     APS5_LOG_OUT("path=%s flags=0x%X nativeFlags=0x%X mode=0%o", path, flags, MapFlags(flags), mode);
+    if (std::string_view(path) == "/dev/null") {
+        const int fd = File::OpenNullDevice(flags);
+        if (fd < 0) return SceErrorFromErrno(errno);
+        File::RememberDescriptor(fd, flags);
+        return fd;
+    }
     if (path != nullptr && File::IsRandomDevicePath(path)) {
         if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY) throw std::runtime_error(std::string(__func__) + ": writing to " + path + " is not implemented");
+        if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) != 0) NotImplemented_nid_no_patch("sceKernelOpen with O_SHLOCK or O_EXLOCK on the random device");
         const int fd = File::OpenRandomDevice();
         if (fd < 0) return File::KernelFileResult(savedErrno, SceErrorFromErrno(errno));
         File::RememberDescriptor(fd, flags);
@@ -456,7 +535,7 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
         APS5_LOG_ERR("open failed path=%s resolveError=%d result=0x%08X", path != nullptr ? path : "<null>", error, static_cast<unsigned>(result));
         return File::KernelFileResult(savedErrno, result);
     }
-    const int result = OpenNative(native, flags, mode);
+    const int result = OpenNativeLocked(native, flags, mode);
     if (result < 0) {
         const auto resolved = native.u8string();
         APS5_LOG_ERR("open failed path=%s resolvedPath=%s result=0x%08X", path != nullptr ? path : "<null>", reinterpret_cast<const char*>(resolved.c_str()), static_cast<unsigned>(result));
@@ -469,7 +548,7 @@ int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std
     int error = 0;
     const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
     if (base == nullptr) return SceErrorFromErrno(error);
-    return OpenNative(std::filesystem::path(reinterpret_cast<const char8_t*>(base)) / std::filesystem::path(reinterpret_cast<const char8_t*>(path)), flags, mode);
+    return OpenNativeLocked(std::filesystem::path(reinterpret_cast<const char8_t*>(base)) / std::filesystem::path(reinterpret_cast<const char8_t*>(path)), flags, mode);
 }
 
 int APS5_VABI sceKernelClose(int d) {
@@ -573,6 +652,8 @@ std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence) {
 }
 
 constexpr int GuestEfault = 14;
+constexpr int GuestEperm = 1;
+constexpr int GuestEinval = 22;
 
 static int StatNative(const std::filesystem::path& native, bool directory, FileStat* sb) {
     std::error_code error;
@@ -634,7 +715,7 @@ static int KernelUnlink(const char* path) {
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceKernelError(error);
     path = copy.c_str();
     if (copy.empty()) return SceErrorFromErrno(2);
-    if (const int dot = RenameDotError_nid_no_patch(path)) return SceKernelError(dot);
+    if (const int dot = RenameDotError_nid_no_patch(path)) return SceKernelError(dot == GuestEinval ? GuestEperm : dot);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return SceKernelError(error);
 #ifdef _WIN32

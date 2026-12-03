@@ -6,7 +6,10 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,9 +44,16 @@ class Page : public ObjectOf<ObjectType::Page> {
 public:
     bool canGoBack = false;
     bool canGoForward = false;
+    bool isSuspended = false;
+    bool isControlledByAutomation = false;
+    bool mediaCaptureEnabled = true;
+    bool isContentEditable = false;
+    bool selectionIsRange = false;
+    bool isPlayingAudio = false;
     bool navigatedBack = false;
     bool navigatedForward = false;
     Retained<Object> currentBackForwardListItem;
+    Retained<Frame> mainFrame;
     mutable Retained<Inspector> inspector;
     bool suppressScrollbarAnimations = false;
     bool hasHorizontalScrollbar = false;
@@ -111,7 +121,26 @@ public:
     std::vector<std::string> thirdPartyCNAMEDomains;
     std::vector<std::string> sameSiteStrictCookiesHosts;
     bool firstPartyWebsiteDataRemovalMode = false;
+    double minimumTimeBetweenDataRecordsRemoval = 0.0;
+    bool notifyPagesWhenDataRecordsWereScanned = false;
+    std::unordered_set<std::string> prevalentResourceHosts;
+    unsigned pruneEntriesDownTo = 0;
+    bool shouldClassifyResourcesBeforeDataRecordsRemoval = false;
+    std::set<std::pair<std::string, std::string>> subframeUnderTopFrameOriginPairs;
+    std::set<std::pair<std::string, std::string>> subresourceUnderTopFrameOriginPairs;
+    std::set<std::pair<std::string, std::string>> subresourceUniqueRedirectFromPairs;
+    std::set<std::pair<std::string, std::string>> subresourceUniqueRedirectToPairs;
+    double timeToLiveUserInteraction = 0.0;
+    std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectFromPairs;
+    std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectToPairs;
+    std::unordered_set<std::string> veryPrevalentResourceHosts;
 };
+inline Page* MutablePage(const void* pageRef, const char* function) {
+    auto* page = Cast<Page>(pageRef, function);
+    if (page->isSuspended) throw std::logic_error(std::string(function) + ": WKPageRef API called on a suspended page");
+    return page;
+}
+
 class ContentRuleList : public ObjectOf<ObjectType::ContentRuleList> {};
 
 inline std::optional<std::u16string> OptionalString(const void* ref, const char* function) {
@@ -169,6 +198,7 @@ public:
     explicit ProcessPool(Retained<ProcessPoolConfiguration> config) : configuration(std::move(config)) {}
 
     Retained<ProcessPoolConfiguration> configuration;
+    mutable Retained<GeolocationManager> geolocationManager;
     bool usesSingleWebProcess = false;
     bool accessibilityEnabled = false;
     bool processTerminationEnabled = true;
