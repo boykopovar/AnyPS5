@@ -21,7 +21,8 @@ void Require(bool condition) {
         std::abort();
 }
 
-int APS5_VABI Underflow(LibcxxStreambuf* stream) {
+int APS5_VABI Underflow(void* self) {
+    auto* const stream = static_cast<LibcxxStreambuf*>(self);
     auto& fixture = *reinterpret_cast<Fixture*>(stream);
     if (++fixture.underflowCalls != 1)
         return -1;
@@ -40,7 +41,8 @@ int APS5_VABI Uflow(LibcxxStreambuf* stream) {
     return static_cast<unsigned char>(fixture.refillInput.front());
 }
 
-int APS5_VABI Overflow(LibcxxStreambuf* stream, int value) {
+int APS5_VABI Overflow(void* self, int value) {
+    auto* const stream = static_cast<LibcxxStreambuf*>(self);
     auto& fixture = *reinterpret_cast<Fixture*>(stream);
     Require(fixture.overflowCalls < fixture.overflowValues.size());
     fixture.overflowValues[fixture.overflowCalls++] = value;
@@ -51,13 +53,13 @@ int APS5_VABI Overflow(LibcxxStreambuf* stream, int value) {
     return value;
 }
 
-const LibcxxStreambufVtable Methods{
-    .beforeUnderflow = {},
-    .underflow = Underflow,
-    .uflow = Uflow,
-    .beforeOverflow = {},
-    .overflow = Overflow,
-};
+const LibcxxStreambufVtable Methods = [] {
+    LibcxxStreambufVtable methods{};
+    methods.underflow = Underflow;
+    methods.uflow = Uflow;
+    methods.overflow = Overflow;
+    return methods;
+}();
 
 void TestUflow() {
     Fixture fixture{};
@@ -121,7 +123,7 @@ void TestOverlappingBuffers() {
     Require(stream.putCurrent == bytes.data() + 3);
 }
 
-int APS5_VABI UnderflowWithoutBuffer(LibcxxStreambuf*) {
+int APS5_VABI UnderflowWithoutBuffer(void*) {
     return 0xfe;
 }
 
