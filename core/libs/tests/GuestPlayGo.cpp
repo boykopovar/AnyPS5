@@ -261,6 +261,9 @@ static int CheckNoPlayGoFile(const char* root) {
     Require(errno == 71);
     Require(scePlayGoSetInstallSpeed(handle + 1, 2) == badHandle);
     Require(scePlayGoSetInstallSpeed(handle, 2) == 0);
+    Require(scePlayGoSetInstallSpeed(handle, 3) == badSpeed);
+    Require(scePlayGoSetInstallSpeed(handle, -1) == badSpeed);
+    Require(scePlayGoSetInstallSpeed(handle, 0x7FFFFFFF) == badSpeed);
     std::int32_t speed = 0;
     Require(scePlayGoGetInstallSpeed(handle + 1, &speed) == badHandle);
     Require(scePlayGoGetInstallSpeed(handle, nullptr) == badPointer);

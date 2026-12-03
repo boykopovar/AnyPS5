@@ -346,6 +346,7 @@ int APS5_VABI scePlayGoPrefetchOptionalChunk(int handle, int32_t type, const Pla
 
 int APS5_VABI scePlayGoSetInstallSpeed(int handle, int32_t speed) {
     if (handle != PLAYGO_HANDLE) return SCE_PLAYGO_ERROR_BAD_HANDLE;
+    if (speed < 0 || speed > PLAYGO_INSTALL_SPEED_FULL) return SCE_PLAYGO_ERROR_BAD_SPEED;
     std::lock_guard lock(g_settingsMutex);
     g_installSpeed = speed;
     return 0;
