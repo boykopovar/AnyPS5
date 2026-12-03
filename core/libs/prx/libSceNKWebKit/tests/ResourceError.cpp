@@ -2,7 +2,6 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <exception>
 #include <source_location>
 #include <stdexcept>
@@ -110,22 +109,6 @@ void CheckSetType() {
     Require(Throws([] { _ZN7WebCore17ResourceErrorBase7setTypeENS0_4TypeE(nullptr, ResourceErrorType::General); }));
 }
 
-void CheckLazyInit() {
-    ResourceError error{};
-    error.type = ResourceErrorType::Cancellation;
-    error.isSanitized = 1;
-    error.errorCode = -3;
-    unsigned char before[sizeof(ResourceError)];
-    std::memcpy(before, &error, sizeof(before));
-    _ZNK7WebCore17ResourceErrorBase8lazyInitEv(&error);
-    Require(std::memcmp(before, &error, sizeof(before)) == 0);
-    error.type = ResourceErrorType::General;
-    std::memcpy(before, &error, sizeof(before));
-    _ZNK7WebCore17ResourceErrorBase8lazyInitEv(&error);
-    Require(std::memcmp(before, &error, sizeof(before)) == 0);
-    Require(Throws([] { _ZNK7WebCore17ResourceErrorBase8lazyInitEv(nullptr); }));
-}
-
 void CheckCopyOfPopulatedError() {
     String domain = Narrow("CurlErrorDomain");
     String description = Wide(u"SSL peer failed verification");
@@ -229,7 +212,6 @@ void CheckCopyOfEmptyStrings() {
 
 void Run() {
     CheckSetType();
-    CheckLazyInit();
     CheckCopyOfPopulatedError();
     CheckCopyOfNullError();
     CheckCopyOfEmptyStrings();

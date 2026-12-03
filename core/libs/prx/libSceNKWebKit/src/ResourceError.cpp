@@ -86,7 +86,6 @@ void APS5_VABI _ZN7WebCore17ResourceErrorBase7setTypeENS0_4TypeE(ResourceError* 
 
 ResourceError APS5_VABI _ZNK7WebCore17ResourceErrorBase12isolatedCopyEv(const ResourceError* self) {
     if (!self) throw std::invalid_argument("ResourceErrorBase::isolatedCopy: null this");
-    _ZNK7WebCore17ResourceErrorBase8lazyInitEv(self);
     String domain = IsolatedCopyString(self->domain);
     String failingURL = IsolatedCopyString(self->failingURL.impl);
     String localizedDescription = IsolatedCopyString(self->localizedDescription);
@@ -101,10 +100,6 @@ ResourceError APS5_VABI _ZNK7WebCore17ResourceErrorBase12isolatedCopyEv(const Re
     copy.tlsVerificationError = self->tlsVerificationError;
     copy.tlsVerificationErrorDescription = std::exchange(tlsVerificationErrorDescription.impl, nullptr);
     return copy;
-}
-
-void APS5_VABI _ZNK7WebCore17ResourceErrorBase8lazyInitEv(const ResourceError* self) {
-    if (!self) throw std::invalid_argument("ResourceErrorBase::lazyInit: null this");
 }
 
 }
