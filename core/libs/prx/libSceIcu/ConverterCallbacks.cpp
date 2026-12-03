@@ -182,7 +182,11 @@ void WriteOutput(void* destination, const void* source, std::size_t bytes, const
 
 void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
     const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(destination, bytes);
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(destination, bytes);
+        writable = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
     errno = savedErrno;
     if (!writable) NotImplemented_nid_no_patch(caller);
 }
