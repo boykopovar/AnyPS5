@@ -1375,10 +1375,12 @@ std::shared_ptr<OwnedRecompileRequest> OwnRecompileRequest(const ShaderRecompile
 }
 
 struct SplitTableCallParts {
-    std::vector<ShaderRecompiler::SplitTableCallProgram> programs;
+    std::vector<std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram>> programs;
     std::uint32_t vectorCount = 0;
     bool continuation = false;
-    std::vector<std::uint64_t> targets;
+    std::shared_ptr<const ShaderRecompiler::TableCallContinuationFrame> frame;
+    std::vector<ShaderRecompiler::TableCallee> callees;
+    std::unordered_map<std::uint64_t, std::size_t> partOf;
     std::mutex mutex;
     std::vector<std::shared_ptr<const ShaderRecompiler::SourceHandle>> handles;
     std::vector<std::pair<bool, bool>> samples;
@@ -1436,6 +1438,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
 #ifdef __APPLE__
     if (call.constantPointer && DriverDetail::RetargetPs5DriverMemory(*call.constantPointer) != *call.constantPointer) return nullptr;
 #endif
+    PerformanceTimer reading("Shader.SplitTableCallRead");
     std::vector<ShaderRecompiler::TableCallee> callees;
     try {
         std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> dependencies;
@@ -1449,6 +1452,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
         key.push_back(callee.target);
         key.push_back(HashWords(0xcbf29ce484222325ull, callee.code));
     }
+    reading.Finish();
     static std::mutex mutex;
     static std::map<std::vector<std::uint64_t>, std::shared_ptr<SplitTableCallParts>> known;
     {
@@ -1465,9 +1469,15 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     }
     std::string refusal;
     const auto split = ShaderRecompiler::SplitTableCall(program, call, callees, request.context.waveSize, refusal);
-    ShaderRecompiler::SplitTableCallPrograms built;
+    auto parts = std::make_shared<SplitTableCallParts>();
+    for (std::size_t index = 0; index < callees.size(); ++index) parts->partOf.emplace(callees[index].target, index + 1u);
     if (split) {
-        built = ShaderRecompiler::BuildSplitTableCallPrograms(program, call, callees, *split, vectorCount);
+        auto built = ShaderRecompiler::BuildSplitTableCallPrograms(program, call, callees, *split, vectorCount);
+        parts->programs.push_back(std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(std::move(built.entry)));
+        for (auto& callee : built.callees) parts->programs.push_back(std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(std::move(callee)));
+        parts->programs.push_back(std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(std::move(built.resume)));
+        parts->vectorCount = built.stateVectors;
+        parts->continuation = built.continuation;
     } else {
         std::string continuationRefusal;
         const auto continuation = ShaderRecompiler::ContinueTableCall(program, call, callees, vectorCount, continuationRefusal);
@@ -1489,15 +1499,15 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
                 " distinct targets, more than the " + std::to_string(LinkedTableCallees) + " that are linked, and the call neither splits (" + refusal + ") nor continues (" + continuationRefusal + ")");
         }
         if (!continuation) return nullptr;
-        built = ShaderRecompiler::BuildTableCallContinuation(program, call, callees, *continuation);
+        auto frame = ShaderRecompiler::PrepareTableCallContinuation(program, call, *continuation);
+        parts->programs.push_back(std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(std::move(frame.entry)));
+        parts->programs.resize(callees.size() + 1u);
+        parts->programs.push_back(std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(std::move(frame.resume)));
+        parts->vectorCount = frame.slots;
+        parts->continuation = true;
+        parts->frame = std::make_shared<const ShaderRecompiler::TableCallContinuationFrame>(std::move(frame));
+        parts->callees = std::move(callees);
     }
-    auto parts = std::make_shared<SplitTableCallParts>();
-    parts->continuation = built.continuation;
-    for (const auto& callee : callees) parts->targets.push_back(callee.target);
-    parts->programs.push_back(std::move(built.entry));
-    for (auto& callee : built.callees) parts->programs.push_back(std::move(callee));
-    parts->programs.push_back(std::move(built.resume));
-    parts->vectorCount = built.stateVectors;
     parts->handles.resize(parts->programs.size());
     parts->samples.resize(parts->programs.size());
     std::lock_guard lock(mutex);
@@ -1514,9 +1524,9 @@ bool SplitTableCallContinues(const SplitTableCallParts& parts) {
 }
 
 std::optional<std::size_t> SplitTableCallPartOf(const SplitTableCallParts& parts, std::uint64_t target) {
-    const auto found = std::ranges::find(parts.targets, target);
-    if (found == parts.targets.end()) return std::nullopt;
-    return static_cast<std::size_t>(found - parts.targets.begin()) + 1u;
+    const auto found = parts.partOf.find(target);
+    if (found == parts.partOf.end()) return std::nullopt;
+    return found->second;
 }
 
 std::uint32_t SplitTableCallTargetSlot(const SplitTableCallParts& parts) {
@@ -1531,9 +1541,21 @@ namespace {
 
 ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTableCallParts& parts, std::size_t part, const ShaderRecompiler::RecompileRequest& request) {
     require(part < parts.programs.size(), "split table call part is out of range");
+    std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram> program;
+    {
+        std::lock_guard lock(parts.mutex);
+        program = parts.programs[part];
+    }
+    if (program == nullptr) {
+        require(parts.frame != nullptr && part - 1u < parts.callees.size(), "split table call part has no program");
+        auto built = std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(ShaderRecompiler::BuildTableCallContinuationCallee(*parts.frame, parts.callees[part - 1u]));
+        std::lock_guard lock(parts.mutex);
+        if (parts.programs[part] == nullptr) parts.programs[part] = std::move(built);
+        program = parts.programs[part];
+    }
     auto source = request;
-    source.shader.code = parts.programs[part].code;
-    source.context.splitState = parts.programs[part].plan;
+    source.shader.code = program->code;
+    source.context.splitState = program->plan;
     source.context.linkedCallFallbacks = {};
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
     {
