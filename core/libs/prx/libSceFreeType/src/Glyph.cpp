@@ -61,7 +61,7 @@ bool TryReadLibraryHost(const GuestLibrary* library, FT_Library& host) {
 }
 
 const GuestFace* FindRegisteredFace(const GuestLibrary* library, const GuestGlyphSlotRec* slot, const void* internal) {
-    if (!library || !slot || !internal) return nullptr;
+    if (!library || !slot || !internal || !FreeTypeIsRegisteredLibrary_nid_no_patch(library)) return nullptr;
     for (const auto& candidate : library->faces) {
         if (!candidate || candidate->finalized || !candidate->host) continue;
         if (candidate.get() == internal && &candidate->slot == slot && candidate->library == library) return candidate.get();
@@ -284,7 +284,7 @@ template <typename TOperation> FT_Error Replace(GuestGlyphRec** glyph, bool dest
 int FreeType::FreeTypeNewGlyph_nid_no_patch(GuestLibrary* library, std::uint32_t format, GuestGlyphRec** target) {
     if (!library || !target) return FT_Err_Invalid_Argument;
     FT_Library hostLib = nullptr;
-    if (!TryReadLibraryHost(library, hostLib) || !hostLib) return FT_Err_Invalid_Argument;
+    if (!FreeTypeIsRegisteredLibrary_nid_no_patch(library) || !TryReadLibraryHost(library, hostLib) || !hostLib) return FT_Err_Invalid_Argument;
     if (!InGlyphFormatRange(format)) return FT_Err_Invalid_Glyph_Format;
     const auto nativeFormat = static_cast<FT_Glyph_Format>(format);
     if (nativeFormat != FT_GLYPH_FORMAT_BITMAP && nativeFormat != FT_GLYPH_FORMAT_OUTLINE) {
@@ -327,7 +327,7 @@ int APS5_VABI FT_Get_Glyph_nid_postfix(GuestGlyphSlotRec* slot, GuestGlyphRec** 
     if (!targetWrite.Valid()) return FT_Err_Invalid_Argument;
     auto* library = static_cast<GuestLibrary*>(slotCopy.library);
     FT_Library hostLib = nullptr;
-    if (library && !TryReadLibraryHost(library, hostLib)) return FT_Err_Invalid_Library_Handle;
+    if (library && (!FreeTypeIsRegisteredLibrary_nid_no_patch(library) || !TryReadLibraryHost(library, hostLib))) return FT_Err_Invalid_Library_Handle;
     FT_GlyphSlotRec native{};
     native.library = hostLib;
     native.format = static_cast<FT_Glyph_Format>(slotCopy.format);
