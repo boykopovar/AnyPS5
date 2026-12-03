@@ -2620,6 +2620,8 @@ void TextureDccTarget(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
         Require(failure == "injected DCC color materialization failure", "recreation did not propagate the materialization failure: " + failure);
         bind(recreated);
         Require(MultisampleDccUnwatchLocksGpu(metadata), "recreation retry left the DCC target without guards");
+        device.SubmitRecorded(true);
+        device.WaitIdle();
         SetMultisampleDccRecreateHookForTest(&FailDccAfterRecreate);
         failure.clear();
         try {
