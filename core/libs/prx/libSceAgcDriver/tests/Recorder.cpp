@@ -5227,7 +5227,8 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
         recorder.Sync();
         return direct;
     };
-    static const bool boundReads = std::getenv("APS5_NO_BUFFER_READ_BOUND") == nullptr;
+    static const bool allWritten = std::getenv("APS5_ALL_BUFFERS_WRITTEN") != nullptr;
+    static const bool boundReads = std::getenv("APS5_NO_BUFFER_READ_BOUND") == nullptr && !allWritten;
     const auto readOnlyBytes = [&](std::uint32_t readBound) {
         const auto element = address + 4096;
         ShaderRecompiler::RecompileResult program;
@@ -5247,6 +5248,11 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
         ShaderResources resources(context, compute, {}, false, 0);
         std::uint64_t bytes = resources.CopiedBytes();
         for (const auto& [begin, end] : resources.InPlaceReads()) bytes += end - begin;
+        if (allWritten) {
+            bytes = 0;
+            for (const auto& [begin, end] : resources.GpuWrites()) bytes += end - begin;
+            resources.MarkGpuWrites(recorder);
+        }
         if (readBound == 66u && boundReads) {
             constexpr std::uint64_t expected = 68u;
             ShaderResources::MoveProof proof;
@@ -5266,7 +5272,7 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
         return bytes;
     };
     Require(readOnlyBytes(0) >= (12u << 20u), "a read-only 12 MiB element without a read bound was not bound whole");
-    Require(boundReads ? readOnlyBytes(66) == 68u : readOnlyBytes(66) >= (12u << 20u), boundReads ? "a read-only 12 MiB element the shader reads 66 bytes of was not bound for 68 bytes" : "a read-only element was not bound whole with the read bound turned off");
+    Require(boundReads ? readOnlyBytes(66) == 68u : readOnlyBytes(66) >= (12u << 20u), boundReads ? "a read-only 12 MiB element the shader reads 66 bytes of was not bound for 68 bytes" : allWritten ? "an element with a read bound that APS5_ALL_BUFFERS_WRITTEN notes as written was not bound at its declared size" : "a read-only element was not bound whole with the read bound turned off");
     Require(readOnlyBytes(16u << 20u) >= (12u << 20u), "a read bound past the end of a read-only element changed what is bound");
     Require(!buildInPlace((12u << 20u) / 16u, true, 16, 0), "a dispatch sweeping a read and written 12 MiB element bound it in place");
     Require(buildInPlace(1024, true, 16, 0), "a dispatch touching 16 KiB of a read and written 12 MiB element staged all of it");
