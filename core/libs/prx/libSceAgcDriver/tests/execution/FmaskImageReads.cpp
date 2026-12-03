@@ -393,11 +393,24 @@ void CheckStandaloneDescriptorChanges(AgcDriver::VulkanDevice& device, const std
     std::cout << "standalone FMASK descriptor changes passed: width, height, selectors and combined views use distinct resource keys and textures; callbacks retain their own view; snapshots remain per-use; both source planes unchanged\n";
 }
 
-void RunStandalone(AgcDriver::VulkanDevice& device, bool tiled, bool watched, bool registration, std::uint32_t pipeXor, bool descriptorChanges = false) {
+void RunStandalone(AgcDriver::VulkanDevice& device, bool tiled, bool watched, bool registration, std::uint32_t pipeXor, bool descriptorChanges = false, bool split = false) {
     const std::uint32_t width = tiled ? 1152u : 128u;
     const std::uint32_t height = tiled ? 576u : 64u;
     StandalonePlane fmask(2u * 1024u * 1024u, watched);
     StandalonePlane cmask(65536u, watched);
+    if (split) {
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Protect(fmask.data + 4096u, 4096u, true, true, true, [] {});
+            mutation.Protect(cmask.data + 4096u, 4096u, true, true, true, [] {});
+        }
+        StandalonePlane unrelated(65536u, true);
+        const std::array<std::pair<std::uint64_t, std::size_t>, 2> spans{{{fmask.Address(), fmask.bytes}, {cmask.Address(), cmask.bytes}}};
+        const auto lease = GuestAllocations::GuestAllocationsAcquireReadableSpans_nid_no_patch(spans);
+        Require(lease.size() == 6u, "standalone FMASK split planes did not pin only their own registered entries");
+        GuestAllocations::Mutation mutation;
+        mutation.RequireUnpinned(unrelated.data, unrelated.bytes);
+    }
     const auto base = (fmask.Address() | pipeXor) >> 8u;
     const auto meta = cmask.Address() >> 8u;
     const std::array<std::uint32_t, 8> image{
@@ -533,9 +546,13 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         if (argc == 2) {
             const std::string mode = argv[1];
-            Require(mode == "--standalone4-small" || mode == "--standalone4-tiled" || mode == "--standalone4-watched" || mode == "--standalone4-descriptor-reuse" || mode == "--standalone4-unwatched", "unknown FMASK test mode");
+            Require(mode == "--standalone4-small" || mode == "--standalone4-tiled" || mode == "--standalone4-watched" || mode == "--standalone4-descriptor-reuse" || mode == "--standalone4-unwatched" || mode == "--standalone4-split", "unknown FMASK test mode");
             if (mode == "--standalone4-unwatched") {
                 CheckStandalonePlaneRefusals(*device);
+                return 0;
+            }
+            if (mode == "--standalone4-split") {
+                RunStandalone(*device, false, true, true, 0u, false, true);
                 return 0;
             }
             if (mode == "--standalone4-descriptor-reuse") {

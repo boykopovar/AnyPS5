@@ -6,9 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "IntermediateRepresentation/IrMetadata/BufferFormat.hpp"
-#include <algorithm>
 #include <bit>
-#include <iterator>
 #include <limits>
 
 namespace AgcDriver::Graphics {
@@ -19,13 +17,20 @@ struct Plane {
     std::vector<std::byte> bytes;
 };
 
-void settle(Plane& plane, const GuestAllocations::Lease& ownership) {
+GuestAllocations::Lease pinPlanes(const std::array<Plane, 2>& planes) {
+    std::array<std::pair<std::uint64_t, std::size_t>, 2> spans;
+    for (std::size_t index = 0; index < planes.size(); ++index) {
+        const auto [address, bytes, generation] = planes[index].query;
+        Require(address != 0u && bytes != 0u && address <= std::numeric_limits<std::uint64_t>::max() - bytes, "standalone FMASK plane range overflows");
+        spans[index] = {address, bytes};
+    }
+    auto ownership = GuestAllocations::GuestAllocationsAcquireReadableSpans_nid_no_patch(spans);
+    Require(!ownership.empty(), "standalone FMASK requires registered guest planes");
+    return ownership;
+}
+
+void settle(Plane& plane) {
     const auto [address, bytes, generation] = plane.query;
-    Require(address != 0u && bytes != 0u && address <= std::numeric_limits<std::uint64_t>::max() - bytes, "standalone FMASK plane range overflows");
-    const auto found = std::upper_bound(ownership.begin(), ownership.end(), address, [](std::uint64_t value, const auto& range) { return value < range->address; });
-    Require(found != ownership.begin(), "standalone FMASK requires registered guest planes");
-    const auto& owner = *std::prev(found);
-    Require(address >= owner->address && address - owner->address <= owner->bytes && bytes <= owner->bytes - (address - owner->address), "standalone FMASK requires registered guest planes");
     RequireNoMultisampleTarget(address, bytes, "a standalone FMASK read");
     if (auto* recorder = Recorder::Active()) recorder->SyncThrough(address, bytes);
     StorageTexture::FlushPending(address, bytes);
@@ -105,8 +110,8 @@ std::shared_ptr<Texture> StandaloneFmaskTexture_nid_no_patch(const Context& cont
     auto planes = std::make_shared<std::array<Plane, 2>>();
     (*planes)[0].query = {resource.baseAddress, static_cast<std::size_t>(SurfaceGuestBytes(resource)), 0u};
     (*planes)[1].query = {resource.fmaskCmaskAddress, CmaskLayout(resource.width, resource.height).Bytes(), 0u};
-    const auto ownership = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
-    for (auto& plane : *planes) settle(plane, ownership);
+    const auto ownership = pinPlanes(*planes);
+    for (auto& plane : *planes) settle(plane);
     const auto& fmask = (*planes)[0].query;
     const auto& cmask = (*planes)[1].query;
     Require(fmask.address + fmask.bytes <= cmask.address || cmask.address + cmask.bytes <= fmask.address, "standalone FMASK planes overlap");
@@ -123,8 +128,8 @@ std::shared_ptr<Texture> StandaloneFmaskTexture_nid_no_patch(const Context& cont
     texture->MarkRefreshedPerUse();
     texture->SetReuseLookup([context, resource, components, planes, weak = std::weak_ptr<Texture>(texture)] {
         if (auto native = MultisampleTargetFmaskTexture_nid_no_patch(context, resource, components, 4u)) return native;
-        const auto ownership = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
-        for (auto& plane : *planes) settle(plane, ownership);
+        const auto ownership = pinPlanes(*planes);
+        for (auto& plane : *planes) settle(plane);
         return holds(*planes) ? weak.lock() : nullptr;
     });
     return texture;

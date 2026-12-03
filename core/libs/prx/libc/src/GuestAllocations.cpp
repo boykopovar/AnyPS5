@@ -953,6 +953,23 @@ Lease GuestAllocationsAcquire_nid_postfix() {
     return Lease(std::move(ranges));
 }
 
+Lease GuestAllocationsAcquireReadableSpans_nid_no_patch(std::span<const std::pair<std::uint64_t, std::size_t>> spans) {
+    std::lock_guard lock(registry().mutex);
+    if (spans.empty()) return {};
+    auto ranges = std::make_shared<Lease::Ranges>();
+    for (const auto [address, bytes] : spans) {
+        if (address == 0u || bytes == 0u || bytes > std::numeric_limits<std::uint64_t>::max() - address) return {};
+        const auto end = address + bytes;
+        for (auto cursor = address; cursor < end;) {
+            const auto range = lookupLocked(cursor, false);
+            if (range == nullptr || !range->HostReadable() || isRetiring(*range)) return {};
+            ranges->push_back(range);
+            cursor = std::min(end, range->address + range->bytes);
+        }
+    }
+    return Lease(std::move(ranges));
+}
+
 Lease GuestAllocationsAcquireMapped_nid_no_patch(const Mapped& mapped) {
     std::lock_guard lock(registry().mutex);
     auto& registered = registry().ranges;
