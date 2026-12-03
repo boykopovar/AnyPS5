@@ -45,6 +45,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <cerrno>
 #include <sys/mman.h>
 #endif
 #ifdef __APPLE__
@@ -4010,9 +4011,14 @@ void gcnColorSliceTests() {
     using AgcDriver::Graphics::DecodeColorBuffer;
 #ifdef ANYPS5_ENABLE_ASAN
     void* block = MAP_FAILED;
-    for (std::uintptr_t hint = 0x60000000; hint < (std::uintptr_t{1} << 40u) && block == MAP_FAILED; hint += std::uintptr_t{1} << 12u)
+    int mapError = 0;
+    for (std::uintptr_t hint = 0x60000000; hint < (std::uintptr_t{1} << 40u); hint += std::uintptr_t{1} << 12u) {
         block = mmap(reinterpret_cast<void*>(hint), GcnSlicesBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    Require(block != MAP_FAILED, "cannot map the GCN color slices below the 40-bit PS4 GPU address space");
+        if (block != MAP_FAILED) break;
+        mapError = errno;
+        if (mapError != EEXIST) break;
+    }
+    Require(block != MAP_FAILED, mapError == EEXIST ? "cannot map the GCN color slices below the 40-bit PS4 GPU address space" : "mmap of the GCN color slices failed with an error other than an occupied address");
     struct Release {
         void* block;
         ~Release() { munmap(block, GcnSlicesBytes); }
