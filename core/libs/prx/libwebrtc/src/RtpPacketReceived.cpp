@@ -172,6 +172,27 @@ void RequireWritable(void* pointer, std::size_t bytes, const char* message) {
     GuestWriteScope scope(pointer, bytes, message);
 }
 
+void ValidateExtensionEntriesForDestroy(const WebRtcRtpPacketReceived& packetCopy, const char* message) {
+    if (!packetCopy.extensionEntriesBegin) {
+        if (packetCopy.extensionEntriesEnd || packetCopy.extensionEntriesCapacity)
+            throw std::invalid_argument(message);
+        return;
+    }
+    if (!packetCopy.extensionEntriesEnd || !packetCopy.extensionEntriesCapacity)
+        throw std::invalid_argument(message);
+    const auto beginAddr = reinterpret_cast<std::uintptr_t>(packetCopy.extensionEntriesBegin);
+    const auto endAddr = reinterpret_cast<std::uintptr_t>(packetCopy.extensionEntriesEnd);
+    const auto capAddr = reinterpret_cast<std::uintptr_t>(packetCopy.extensionEntriesCapacity);
+    if (beginAddr % alignof(WebRtcRtpPacketExtensionInfo) != 0 ||
+        endAddr < beginAddr || capAddr < endAddr || capAddr == beginAddr ||
+        (endAddr - beginAddr) % sizeof(WebRtcRtpPacketExtensionInfo) != 0 ||
+        (capAddr - beginAddr) % sizeof(WebRtcRtpPacketExtensionInfo) != 0)
+        throw std::invalid_argument(message);
+    const std::size_t capBytes = capAddr - beginAddr;
+    RequireReadable(packetCopy.extensionEntriesBegin, capBytes, message);
+    RequireWritable(packetCopy.extensionEntriesBegin, capBytes, message);
+}
+
 void CopyOut(void* destination, const void* source, std::size_t bytes, const char* message) {
     if (!bytes) return;
     GuestWriteScope scope(destination, bytes, message);
@@ -337,6 +358,7 @@ void APS5_VABI _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(WebRtcRtpPacketRece
         if (observed == 1)
             ValidateAdditionalDataDestructor(data, destructorEntry, badPacket);
     }
+    ValidateExtensionEntriesForDestroy(packetCopy, badPacket);
     _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&packetCopy.buffer);
     bufferWrite.reset();
     const WebRtcCopyOnWriteBuffer emptyBuffer{};
@@ -380,18 +402,22 @@ void APS5_VABI _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(WebRtcRtpPacketRece
     }
     if (packetCopy.extensionEntriesBegin) {
         WebRtcRtpPacketExtensionInfo* nullEntry = nullptr;
+        bool clearedEntries = false;
         {
             ErrnoGuard guard;
-            GuestCopyOut_nid_no_patch(
-                reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(packet) + offsetof(WebRtcRtpPacketReceived, extensionEntriesBegin)),
-                &nullEntry, sizeof(nullEntry));
-            GuestCopyOut_nid_no_patch(
-                reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(packet) + offsetof(WebRtcRtpPacketReceived, extensionEntriesEnd)),
-                &nullEntry, sizeof(nullEntry));
-            GuestCopyOut_nid_no_patch(
-                reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(packet) + offsetof(WebRtcRtpPacketReceived, extensionEntriesCapacity)),
-                &nullEntry, sizeof(nullEntry));
+            clearedEntries =
+                GuestCopyOut_nid_no_patch(
+                    reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(packet) + offsetof(WebRtcRtpPacketReceived, extensionEntriesBegin)),
+                    &nullEntry, sizeof(nullEntry)) &&
+                GuestCopyOut_nid_no_patch(
+                    reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(packet) + offsetof(WebRtcRtpPacketReceived, extensionEntriesEnd)),
+                    &nullEntry, sizeof(nullEntry)) &&
+                GuestCopyOut_nid_no_patch(
+                    reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(packet) + offsetof(WebRtcRtpPacketReceived, extensionEntriesCapacity)),
+                    &nullEntry, sizeof(nullEntry));
         }
+        if (!clearedEntries)
+            throw std::invalid_argument(badPacket);
         _ZdlPv_nid_postfix(packetCopy.extensionEntriesBegin);
     }
 }

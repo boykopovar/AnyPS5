@@ -274,6 +274,41 @@ void TestGuardedPointers() {
     _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket);
     Require(sharedObj.refCount == 1 && badBufPacket.additionalData == nullptr && badBufPacket.extensionEntriesBegin == nullptr);
 
+    RefCounted entriesGuardObj{badDtorVTable, 2};
+    WebRtcRtpPacketReceived badDtorEntries = valid;
+    badDtorEntries.buffer.buffer = nullptr;
+    badDtorEntries.additionalData = &entriesGuardObj;
+    badDtorEntries.extensionEntriesBegin = reinterpret_cast<WebRtcRtpPacketExtensionInfo*>(pages.Guard());
+    badDtorEntries.extensionEntriesEnd = badDtorEntries.extensionEntriesBegin + 1;
+    badDtorEntries.extensionEntriesCapacity = badDtorEntries.extensionEntriesBegin + 1;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badDtorEntries); }));
+    Require(entriesGuardObj.refCount == 2 && badDtorEntries.additionalData == &entriesGuardObj);
+
+    badDtorEntries.extensionEntriesBegin = reinterpret_cast<WebRtcRtpPacketExtensionInfo*>(pages.ReadOnly());
+    badDtorEntries.extensionEntriesEnd = badDtorEntries.extensionEntriesBegin + 1;
+    badDtorEntries.extensionEntriesCapacity = badDtorEntries.extensionEntriesBegin + 1;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badDtorEntries); }));
+    Require(entriesGuardObj.refCount == 2 && badDtorEntries.additionalData == &entriesGuardObj);
+
+    badDtorEntries.extensionEntriesBegin = reinterpret_cast<WebRtcRtpPacketExtensionInfo*>(pages.base + 1);
+    badDtorEntries.extensionEntriesEnd = badDtorEntries.extensionEntriesBegin + 1;
+    badDtorEntries.extensionEntriesCapacity = badDtorEntries.extensionEntriesBegin + 1;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badDtorEntries); }));
+    Require(entriesGuardObj.refCount == 2 && badDtorEntries.additionalData == &entriesGuardObj);
+
+    auto* writableEntries = reinterpret_cast<WebRtcRtpPacketExtensionInfo*>(pages.base);
+    badDtorEntries.extensionEntriesBegin = writableEntries + 2;
+    badDtorEntries.extensionEntriesEnd = writableEntries + 1;
+    badDtorEntries.extensionEntriesCapacity = writableEntries + 2;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badDtorEntries); }));
+    Require(entriesGuardObj.refCount == 2 && badDtorEntries.additionalData == &entriesGuardObj);
+
+    badDtorEntries.extensionEntriesBegin = nullptr;
+    badDtorEntries.extensionEntriesEnd = writableEntries + 1;
+    badDtorEntries.extensionEntriesCapacity = nullptr;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badDtorEntries); }));
+    Require(entriesGuardObj.refCount == 2 && badDtorEntries.additionalData == &entriesGuardObj);
+
     Require(allocations.size() == allocsBefore);
 
     _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&valid);
