@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
@@ -798,6 +799,9 @@ static_assert(offsetof(FilebufCloseFixture, file) == 0x78);
 static void CheckLibcxxFilebufClose(const std::string& base) {
     constexpr auto close = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5closeEv_nid_postfix;
     const FilebufCloseFixture::Vtable table{{}, FilebufCloseFixture::SetBuffer, {}, FilebufCloseFixture::Sync};
+    Require(GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(table.sync)));
+    Require(GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(table.setBuffer)));
+    Require(!GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(&table)));
     FilebufCloseFixture empty{&table};
     Require(close(&empty) == nullptr && empty.calls == 0);
     const auto path = base + ".libcxx-filebuf-close";
@@ -810,6 +814,21 @@ static void CheckLibcxxFilebufClose(const std::string& base) {
         Require(buffer.file == nullptr && buffer.calls == 2);
         Require(close(&buffer) == nullptr && buffer.calls == 2);
     }
+
+    const FilebufCloseFixture::Vtable missingReset{{}, nullptr, {}, FilebufCloseFixture::Sync};
+    FilebufCloseFixture missing{&missingReset};
+    auto* const openFile = fopen_nid_postfix(path.c_str(), "wb");
+    Require(openFile != nullptr);
+    missing.file = openFile;
+    bool rejected = false;
+    try {
+        close(&missing);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    Require(rejected && missing.file == openFile && missing.calls == 0);
+    missing.vtable = &table;
+    Require(close(&missing) == &missing && missing.file == nullptr && missing.calls == 2);
 
     FilebufCloseFixture buffer{&table};
     buffer.file = fopen_nid_postfix(path.c_str(), "wb");
