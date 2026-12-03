@@ -5407,6 +5407,31 @@ void verifySrtTapeWalkGrowth() {
         require(!traced || trace.otherReads.size() + trace.leaves.size() > 8u, "SRT tape growth: the walk did not trace its reads");
         require(allocations <= (traced ? 6u : 4u), ("SRT tape growth: a walk of " + std::to_string(use.reads.size()) + " reads required " + std::to_string(allocations) + " allocations, expected one per recorded array").c_str());
     }
+
+    Detail::SrtReplay recording;
+    SrtUserDataUse recordedUse;
+    runtime.readTrace = nullptr;
+    runtime.userDataUse = &recordedUse;
+    runtime.descriptorScope = [](void*, std::size_t) -> std::uint64_t { return 0; };
+    runtime.replay = &recording;
+    require(tape->Run(*plan, runtime, results, flat, active) && recording.valid, "SRT tape replay: recording was refused");
+    require(recording.program != nullptr, "SRT tape replay: recording had no instructions");
+
+    Guest moved = guest;
+    const auto movedOutput = TableV(moved.output.data(), 0u, 16u);
+    std::copy(movedOutput.begin(), movedOutput.end(), moved.srt.begin() + 16);
+    const auto movedAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(moved.srt.data()));
+    const std::array<std::uint32_t, 2> movedUserData{static_cast<std::uint32_t>(movedAddress), static_cast<std::uint32_t>(movedAddress >> 32u)};
+    runtime.userData = movedUserData;
+    runtime.replay = nullptr;
+    runtime.userDataUse = nullptr;
+    std::vector<DescriptorValue> replayedResults(results.size());
+    std::vector<std::uint32_t> replayedFlat(flat.size());
+    const auto replay = Detail::SrtTape::RunReplay(recording, runtime, replayedResults, 0u, replayedFlat);
+    require(replay == Detail::SrtTape::ReplayResult::Matched, "SRT tape replay: moved capture was refused");
+    require(replayedResults != results || replayedFlat != flat, "SRT tape replay: fixture did not change the recorded values");
+    require(tape->Run(*plan, runtime, results, flat, active), "SRT tape replay: full capture of the moved table was refused");
+    require(replayedResults == results && replayedFlat == flat, "SRT tape replay: replay differed from the full capture");
 }
 
 void verifyImageTableBindingGrowth() {
@@ -14004,7 +14029,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--srt-tape-walk-growth") {
             verifySrtTapeWalkGrowth();
-            std::cout << "SRT tape walks bound their allocations by recorded array\n";
+            std::cout << "SRT tape allocations stayed within the bound and replay matched the moved table\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-binding-growth") {
