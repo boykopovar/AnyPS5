@@ -957,6 +957,7 @@ struct Replay {
     struct StagedWord {
         std::uint64_t address;
         std::vector<std::byte> value;
+        std::vector<bool> restored;
     };
 
     static std::vector<AgcDriver::AwaitedWait> heldWaits() {
@@ -976,7 +977,12 @@ struct Replay {
             const SettledHold hold{true};
             if (!settled) return;
             AgcDriverPrepareCommandWrite_nid_no_patch(word.address, word.value.size());
-            std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(word.address)), word.value.data(), word.value.size());
+            auto* const target = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(word.address));
+            auto value = word.value;
+            for (std::size_t byte = 0; byte < value.size(); ++byte) {
+                if (!word.restored[byte]) value[byte] = target[byte];
+            }
+            std::memcpy(target, value.data(), value.size());
             std::atomic_thread_fence(std::memory_order_seq_cst);
         }
     }
@@ -1011,6 +1017,8 @@ struct Replay {
         std::vector<StagedWord> staged;
         const auto found = groups.find(group);
         if (found == groups.end()) return staged;
+        std::vector<StagedWord> operands(held.size());
+        std::vector<std::size_t> order;
         awaitTailsRead();
         std::array<AgcDriver::AwaitedWait, 64> awaited{};
         const auto count = AgcDriverAwaitedWaits_nid_postfix(awaited.data(), awaited.size());
@@ -1045,11 +1053,24 @@ struct Replay {
                     candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
                 }
             }
+            const auto overlap = [&](const AgcDriver::AwaitedWait& wait) {
+                return std::pair{std::max(wait.address, chunk->address), std::min(wait.address + wait.bytes, chunk->address + size)};
+            };
+            for (std::size_t index = 0; index < held.size(); ++index) {
+                const auto& wait = held[index];
+                const auto [from, to] = overlap(wait);
+                if (from >= to) continue;
+                auto& operand = operands[index];
+                if (operand.value.empty()) {
+                    operand = {wait.address, std::vector<std::byte>(wait.bytes), std::vector<bool>(wait.bytes)};
+                    order.push_back(index);
+                }
+                std::memcpy(operand.value.data() + (from - wait.address), bytes.data() + (from - chunk->address), static_cast<std::size_t>(to - from));
+                std::fill_n(operand.restored.begin() + static_cast<std::ptrdiff_t>(from - wait.address), to - from, true);
+            }
             for (const auto& wait : held) {
-                if (wait.address < chunk->address || wait.address + wait.bytes > chunk->address + size) continue;
-                const auto offset = static_cast<std::size_t>(wait.address - chunk->address);
-                staged.push_back({wait.address, {bytes.begin() + static_cast<std::ptrdiff_t>(offset), bytes.begin() + static_cast<std::ptrdiff_t>(offset + wait.bytes)}});
-                std::memcpy(bytes.data() + offset, target + offset, wait.bytes);
+                const auto [from, to] = overlap(wait);
+                if (from < to) std::memcpy(bytes.data() + (from - chunk->address), target + (from - chunk->address), static_cast<std::size_t>(to - from));
             }
             std::size_t from = 0;
             for (const auto at : candidates) {
@@ -1065,6 +1086,7 @@ struct Replay {
             std::memcpy(target + from, bytes.data() + from, size - from);
             deltaBytes += chunk->bytes;
         }
+        for (const auto index : order) staged.push_back(std::move(operands[index]));
         for (const auto& [control, value] : controls) std::atomic_ref<std::uint32_t>(*control).store(value, std::memory_order_release);
         for (const auto& [control, value] : releases) std::atomic_ref<std::uint32_t>(*control).store(value, std::memory_order_release);
         return staged;
