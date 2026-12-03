@@ -64,7 +64,6 @@ std::chrono::steady_clock::time_point commitClock(bool timed) {
 }
 
 ProfileCounter heldReadRanges;
-ProfileCounter deferredReadItems;
 ProfileCounter heldReadQueries;
 ProfileCounter heldReadHits;
 
@@ -576,13 +575,11 @@ void DrawPipeline::enqueue(Item item) {
         fullWaitNs += elapsedNs(start);
         rethrowFailure();
     }
-    depthSum += items.size();
-    ++enqueued;
-    heldReadRanges.Add(item.reads.size());
-    if (item.queuedDraw != nullptr) deferredReadItems.Add(1);
-    countWrites(item.writes, true);
-    items.push_back(std::move(item));
-    outstanding.fetch_add(1, std::memory_order_release);
+    static const bool stats = std::getenv("APS5_PIPELINE_STATS") != nullptr;
+    if (profile || stats) {
+        const auto now = PerformanceTimer::ProfileNow();
+        if (now - lastReport >= std::chrono::seconds(10)) report(now);
+    }
     if (!thread.joinable()) {
         thread = Libc::StartHostThread([this] {
             GuestMemory::MarkProofThread();
@@ -590,14 +587,20 @@ void DrawPipeline::enqueue(Item item) {
         });
         runningCommitters.fetch_add(1, std::memory_order_acq_rel);
     }
-    if (committerWaiting) {
-        ++wakes;
-        wake.notify_one();
-    }
-    static const bool stats = std::getenv("APS5_PIPELINE_STATS") != nullptr;
-    if (!profile && !stats) return;
-    const auto now = PerformanceTimer::ProfileNow();
-    if (now - lastReport >= std::chrono::seconds(10)) report(now);
+    const auto count = queuedWrites.size() + item.writes.size();
+    if (count > queuedWrites.capacity()) queuedWrites.reserve(std::max(count, queuedWrites.capacity() * 2u));
+    const auto queued = items.size();
+    items.push_back(std::move(item));
+    depthSum += queued;
+    ++enqueued;
+    heldReadRanges.Add(items.back().reads.size());
+    if (items.back().queuedDraw != nullptr) ++deferredReadItems;
+    countWrites(items.back().writes, true);
+    outstanding.fetch_add(1, std::memory_order_release);
+    const bool wakeCommitter = committerWaiting;
+    if (wakeCommitter) ++wakes;
+    lock.unlock();
+    if (wakeCommitter) wake.notify_one();
 }
 
 void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
@@ -627,7 +630,7 @@ void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
     std::snprintf(reads, sizeof(reads), " %llu read ranges, %llu stores held, %llu decode drains (%llu skipped)", static_cast<unsigned long long>(heldReadRanges.Take()), static_cast<unsigned long long>(heldReadHits.Take()), static_cast<unsigned long long>(decodeDrainCount - reportedDecodeDrains), static_cast<unsigned long long>(decodeSkipCount - reportedDecodeDrainSkips));
     reportedDecodeDrains = decodeDrainCount;
     reportedDecodeDrainSkips = decodeSkipCount;
-    AgcDriver::ProfilePrint_nid_no_patch("[draw] pipelined (10 s, depth %zu): %llu commits at %.1f us each on the committer, %llu failed; %llu enqueued behind %.2f on average, waiting %.1f us per draw for room, %.2f us for the lock; %llu committer wakes; %llu full waits (%.2f ms);%s; drains:%s\n", Depth(), static_cast<unsigned long long>(commits), perCommit, static_cast<unsigned long long>(commitErrors), static_cast<unsigned long long>(enqueued), queued, perDraw, enqueued == 0 ? 0.0 : static_cast<double>(lockWaitNs) / 1e3 / static_cast<double>(enqueued), static_cast<unsigned long long>(wakes), static_cast<unsigned long long>(fullWaits), static_cast<double>(fullWaitNs) / 1e6, reads, drainText.c_str());
+    AgcDriver::ProfilePrint_nid_no_patch("[draw] pipelined (10 s, depth %zu, resume %zu): %llu commits at %.1f us each on the committer, %llu failed; %llu enqueued behind %.2f on average, waiting %.1f us per draw for room, %.2f us for the lock; %llu committer wakes; %llu full waits (%.2f ms);%s; drains:%s\n", Depth(), ResumeDepth(), static_cast<unsigned long long>(commits), perCommit, static_cast<unsigned long long>(commitErrors), static_cast<unsigned long long>(enqueued), queued, perDraw, enqueued == 0 ? 0.0 : static_cast<double>(lockWaitNs) / 1e3 / static_cast<double>(enqueued), static_cast<unsigned long long>(wakes), static_cast<unsigned long long>(fullWaits), static_cast<double>(fullWaitNs) / 1e6, reads, drainText.c_str());
     std::string kindText;
     for (std::size_t i = 0; i < kindCommits.size(); ++i) {
         const auto count = kindCommits[i].exchange(0, std::memory_order_relaxed);
@@ -640,7 +643,7 @@ void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
     AgcDriver::ProfilePrint_nid_no_patch("[commits] by kind (10 s):%s\n", kindText.c_str());
     const auto vk = Graphics::TakeVkDrawCounts();
     AgcDriver::ProfilePrint_nid_no_patch("[vkdraw] (10 s): %llu vkCmdDraw, %llu vkCmdDrawIndexed, %llu vkCmdDrawIndirect calls, %llu mesh; draw keys %llu, same as the previous draw %llu, seen within the last 4096 draws %llu; draw shapes (state without per-draw user words) same as the previous %llu, seen within the last 4096 %llu\n", static_cast<unsigned long long>(vk.direct), static_cast<unsigned long long>(vk.indexed), static_cast<unsigned long long>(vk.indirect), static_cast<unsigned long long>(vk.mesh), static_cast<unsigned long long>(drawKeys.Take()), static_cast<unsigned long long>(drawKeysSameAsPrevious.Take()), static_cast<unsigned long long>(drawKeysSeenRecently.Take()), static_cast<unsigned long long>(drawShapesSameAsPrevious.Take()), static_cast<unsigned long long>(drawShapesSeenRecently.Take()));
-    commits = commitNs = commitErrors = enqueued = fullWaits = fullWaitNs = depthSum = wakes = lockWaitNs = 0;
+    commits = commitNs = commitErrors = enqueued = deferredReadItems = fullWaits = fullWaitNs = depthSum = wakes = lockWaitNs = 0;
     drains = {};
     drainWaitNs = {};
 }
@@ -691,7 +694,7 @@ void DrawPipeline::run() {
             stopped = true;
             if (!shutdown) Driver::Get().ReportFailure(fatal);
         }
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
         countWrites(items.front().writes, false);
         const auto kindIndex = static_cast<std::size_t>(items.front().kind);
         kindCommits[kindIndex].fetch_add(1, std::memory_order_relaxed);
@@ -704,11 +707,13 @@ void DrawPipeline::run() {
         if (failed) ++commitErrors;
         if (fatal != nullptr && failure == nullptr) failure = fatal;
         outstanding.fetch_sub(1, std::memory_order_release);
-        if ((producersWaiting != 0 && items.size() <= ResumeDepth()) || (drainersWaiting != 0 && items.empty())) {
+        const bool wakeWaiters = (producersWaiting != 0 && items.size() <= ResumeDepth()) || (drainersWaiting != 0 && items.empty());
+        if (wakeWaiters) {
             producersWaiting = 0;
             drainersWaiting = 0;
-            idle.notify_all();
         }
+        lock.unlock();
+        if (wakeWaiters) idle.notify_all();
     }
     runningCommitters.fetch_sub(1, std::memory_order_acq_rel);
 }

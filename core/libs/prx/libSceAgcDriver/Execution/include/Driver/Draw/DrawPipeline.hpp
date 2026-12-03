@@ -162,6 +162,8 @@ private:
     std::uint64_t commitNs = 0;
     std::uint64_t commitErrors = 0;
     std::uint64_t enqueued = 0;
+    std::uint64_t reportedHeldReadQueries = 0;
+    std::uint64_t deferredReadItems = 0;
     std::uint64_t fullWaits = 0;
     std::uint64_t fullWaitNs = 0;
     std::array<std::uint64_t, static_cast<std::size_t>(DrainReason::Count)> drains{};
