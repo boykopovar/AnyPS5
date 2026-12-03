@@ -26,6 +26,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -185,9 +186,14 @@ extern "C" void KernelPauseGuestClock_nid_no_patch() {
 extern "C" std::uint64_t KernelBeginHostStall_nid_no_patch() {
     auto& stall = Stall();
     std::lock_guard lock(stall.mutex);
-    const auto id = stall.next++;
-    stall.open.emplace(id, TimedWait::NowNanos());
-    return id;
+    try {
+        const auto id = stall.next;
+        stall.open.emplace(id, TimedWait::NowNanos());
+        ++stall.next;
+        return id;
+    } catch (const std::bad_alloc&) {
+        return 0;
+    }
 }
 
 extern "C" void KernelEndHostStall_nid_no_patch(std::uint64_t id) {
