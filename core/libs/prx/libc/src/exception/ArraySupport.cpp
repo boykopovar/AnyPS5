@@ -198,7 +198,7 @@ void* NewArray(std::size_t count, std::size_t size, std::size_t padding, void (A
         bool active = true;
         ~StorageGuard() { if (active) release(ptr, bytes); }
     } guard{storage, total, deallocate};
-    if (padding && !Writable(storage, padding))
+    if (padding && !ValidSpan(storage, padding))
         throw std::invalid_argument("__cxa_vec_new: unwritable array cookie");
     auto* array = storage + padding;
     if (padding && !CopyOut(array - sizeof(count), count))
@@ -217,8 +217,6 @@ void DeleteArray(void* array, std::size_t size, std::size_t padding, void (APS5_
         if (arrayAddr < padding)
             throw std::invalid_argument("__cxa_vec_delete: invalid array cookie address");
         auto* storage = reinterpret_cast<unsigned char*>(arrayAddr - padding);
-        if (!CheckReadable(storage, padding))
-            throw std::invalid_argument("__cxa_vec_delete: unreadable array cookie");
         std::size_t count = 0;
         if (!CopyIn(reinterpret_cast<const void*>(arrayAddr - sizeof(count)), count))
             throw std::invalid_argument("__cxa_vec_delete: unreadable array cookie");

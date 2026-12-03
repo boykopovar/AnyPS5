@@ -151,6 +151,13 @@ void APS5_VABI releaseSized(void* pointer, std::size_t bytes) {
     release(pointer);
 }
 
+void* splitReleased = nullptr;
+
+void APS5_VABI releaseSplit(void* pointer) {
+    splitReleased = pointer;
+    ++freed;
+}
+
 void checkCookie(const void* array) {
     std::size_t count = 0;
     std::memcpy(&count, static_cast<const std::byte*>(array) - sizeof(count), sizeof(count));
@@ -431,6 +438,30 @@ void checkGuestPointers() {
     require(VirtualFree(roPage, 0, MEM_RELEASE) != 0, "readonly release");
 #else
     require(munmap(roPage, page * 2) == 0, "readonly release");
+#endif
+
+#ifdef _WIN32
+    auto* splitPadding = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(splitPadding != nullptr, "split padding allocation");
+    require(VirtualProtect(splitPadding, page, PAGE_NOACCESS, &previous) != 0, "split padding guard");
+#else
+    auto* splitPadding = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(splitPadding != MAP_FAILED, "split padding allocation");
+    require(mprotect(splitPadding, page, PROT_NONE) == 0, "split padding guard");
+#endif
+    const std::size_t largePadding = page + Padding;
+    unsigned char* splitArray = splitPadding + largePadding;
+    std::size_t splitCount = Count;
+    std::memcpy(splitArray - sizeof(splitCount), &splitCount, sizeof(splitCount));
+    splitReleased = nullptr;
+    reset(reinterpret_cast<std::byte*>(splitArray));
+    __cxa_vec_ctor_nid_postfix(splitArray, Count, ElementBytes, construct, destroy);
+    __cxa_vec_delete2_nid_postfix(splitArray, ElementBytes, largePadding, destroy, releaseSplit);
+    require(destroyed == Count && freed == 1 && splitReleased == splitPadding, "delete allows guarded unused padding before readable count cookie");
+#ifdef _WIN32
+    require(VirtualFree(splitPadding, 0, MEM_RELEASE) != 0, "split padding release");
+#else
+    require(munmap(splitPadding, page * 2) == 0, "split padding release");
 #endif
 
     reset(storage.data());
