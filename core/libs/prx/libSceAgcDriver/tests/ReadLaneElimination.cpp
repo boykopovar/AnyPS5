@@ -92,6 +92,62 @@ bool run(const char* name, const std::function<bool()>& test) {
     }
 }
 
+
+struct Election {
+    Builder b;
+    IrValue* read = nullptr;
+    IrValue* value = nullptr;
+};
+
+Election electionRead(bool withPhi, bool perLane) {
+    Election el;
+    auto& b = el.b;
+    IrBlock& entry = *b.block;
+    IrBlock& loop = b.newBlock();
+    IrBlock& exit = b.newBlock();
+    entry.AddBranch(&loop);
+    loop.AddBranch(&loop);
+    loop.AddBranch(&exit);
+    el.value = &b.unknown();
+    auto& truthy = b.emit(IrOpcode::INotEqual32, IrType::Bool, {el.value, &b.constant(0u)});
+    auto& ballotEntry = b.emit(IrOpcode::Ballot, IrType::Vec4U32, {&truthy});
+    auto& maskEntryLo = b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&ballotEntry, &b.constant(0u)});
+    auto& maskEntryHi = b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&ballotEntry, &b.constant(1u)});
+    b.block = &loop;
+    IrValue* maskLo = &maskEntryLo;
+    IrValue* maskHi = &maskEntryHi;
+    if (withPhi) {
+        auto& phiLo = b.emit(IrOpcode::Phi, IrType::U32, {});
+        auto& phiHi = b.emit(IrOpcode::Phi, IrType::U32, {});
+        auto& ballotLoop = b.emit(IrOpcode::Ballot, IrType::Vec4U32, {&truthy});
+        auto& clearedLo = b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&ballotLoop, &b.constant(0u)});
+        auto& clearedHi = b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&ballotLoop, &b.constant(1u)});
+        auto& feedLo = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&phiLo, &clearedLo});
+        auto& feedHi = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&phiHi, &clearedHi});
+        phiLo.AddPhiOperand(&entry, &maskEntryLo);
+        phiLo.AddPhiOperand(&loop, &feedLo);
+        phiHi.AddPhiOperand(&entry, &maskEntryHi);
+        phiHi.AddPhiOperand(&loop, &feedHi);
+        maskLo = &phiLo;
+        maskHi = &phiHi;
+    }
+    if (perLane) {
+        auto& contaminated = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {maskLo, &b.unknown()});
+        maskLo = &contaminated;
+    }
+    auto& lsbLo = b.emit(IrOpcode::FindILsb32, IrType::U32, {maskLo});
+    auto& lsbHi = b.emit(IrOpcode::FindILsb32, IrType::U32, {maskHi});
+    auto& anyLo = b.emit(IrOpcode::INotEqual32, IrType::Bool, {maskLo, &b.constant(0u)});
+    auto& anyHi = b.emit(IrOpcode::INotEqual32, IrType::Bool, {maskHi, &b.constant(0u)});
+    auto& hiPlus = b.emit(IrOpcode::IAdd32, IrType::U32, {&lsbHi, &b.constant(32u)});
+    auto& inner = b.emit(IrOpcode::SelectU32, IrType::U32, {&anyHi, &hiPlus, &b.constant(0xffffffffu)});
+    auto& elect = b.emit(IrOpcode::SelectU32, IrType::U32, {&anyLo, &lsbLo, &inner});
+    el.read = &b.emit(IrOpcode::ReadLane, IrType::U32, {el.value, &elect});
+    b.keep(*el.read);
+    b.block = &exit;
+    return el;
+}
+
 }
 
 int main() {
@@ -159,6 +215,81 @@ int main() {
             backedgeStore = backedgeStore || (reaching->PhiBlock(index) == &loop && operand == &stored);
         }
         return entryUndefined && backedgeStore;
+    });
+
+    passed &= run("an election readlane over ballot masks rewrites to readfirstlane of the participation mask", [] {
+        auto el = electionRead(false, false);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u);
+        if (stats.rewrittenReads != 1u || el.read->Opcode() != IrOpcode::Identity) return false;
+        const IrValue* rfl = el.read->Argument(0)->Resolve();
+        if (rfl->Opcode() != IrOpcode::ReadFirstLane || rfl->ArgumentCount() != 2u) return false;
+        if (rfl->Argument(0)->Resolve() != el.value->Resolve()) return false;
+        return rfl->Argument(1)->Resolve()->Type() == IrType::Bool;
+    });
+
+    passed &= run("an election readlane over phi-accumulated ballot masks rewrites to readfirstlane", [] {
+        auto el = electionRead(true, false);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u);
+        if (stats.rewrittenReads != 1u || el.read->Opcode() != IrOpcode::Identity) return false;
+        return el.read->Argument(0)->Resolve()->Opcode() == IrOpcode::ReadFirstLane;
+    });
+
+    passed &= run("an election readlane with a per-lane contaminated mask is not rewritten", [] {
+        auto el = electionRead(false, true);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u);
+        return stats.rewrittenReads == 0u && el.read->Opcode() == IrOpcode::ReadLane;
+    });
+
+    passed &= run("a computed selector that is not an election is not rewritten", [] {
+        Builder b;
+        auto& value = b.unknown();
+        auto& lane = b.unknown();
+        auto& selector = b.emit(IrOpcode::IAdd32, IrType::U32, {&lane, &b.constant(1u)});
+        auto& read = b.emit(IrOpcode::ReadLane, IrType::U32, {&value, &selector});
+        b.keep(read);
+        const auto stats = ReadLaneEliminator{}.Eliminate(b.program, 64u);
+        return stats.rewrittenReads == 0u && read.Opcode() == IrOpcode::ReadLane;
+    });
+
+    passed &= run("an election readlane use in the memory read offset two levels below the descriptor is rewritten", [] {
+        auto el = electionRead(true, false);
+        auto& b = el.b;
+        auto& scaled = b.emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {el.read, &b.constant(4u)});
+        auto& base = b.unknown();
+        auto& offset = b.emit(IrOpcode::IAdd32, IrType::U32, {&scaled, &base});
+        auto& heap = b.unknown();
+        auto& memoryRead = b.emit(IrOpcode::ReadConstBuffer, IrType::U32, {&heap, &offset});
+        auto& descriptorIndex = b.emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {&memoryRead, &b.constant(5u)});
+        auto& descriptorOffset = b.emit(IrOpcode::IAdd32, IrType::U32, {&descriptorIndex, &base});
+        auto& descriptorRead = b.emit(IrOpcode::ReadConstBuffer, IrType::U32, {&heap, &descriptorOffset});
+        b.keep(descriptorRead);
+        const auto stats = ReadLaneEliminator{}.Eliminate(b.program, 64u);
+        if (stats.rewrittenReads != 1u || el.read->Opcode() != IrOpcode::Identity) return false;
+        const IrValue* rfl = el.read->Argument(0)->Resolve();
+        if (rfl->Opcode() != IrOpcode::ReadFirstLane) return false;
+        return scaled.Argument(0)->Resolve() == rfl && scaled.Argument(0)->Resolve()->Opcode() == IrOpcode::ReadFirstLane;
+    });
+
+    passed &= run("an election readlane rewrite preserves the empty-mask sentinel lane", [] {
+        auto el = electionRead(true, false);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u);
+        if (stats.rewrittenReads != 1u || el.read->Opcode() != IrOpcode::Identity) return false;
+        const IrValue* rfl = el.read->Argument(0)->Resolve();
+        if (rfl->Opcode() != IrOpcode::ReadFirstLane) return false;
+        const IrValue* participation = rfl->Argument(1)->Resolve();
+        if (participation->Opcode() != IrOpcode::INotEqual32) return false;
+        const IrValue* combined = participation->Argument(0)->Resolve();
+        if (combined->Opcode() != IrOpcode::BitwiseOr32) return false;
+        const IrValue* sentinel = combined->Argument(1)->Resolve();
+        if (sentinel->Opcode() != IrOpcode::SelectU32) return false;
+        const IrValue* maskEmpty = sentinel->Argument(0)->Resolve();
+        if (maskEmpty->Opcode() != IrOpcode::IEqual32) return false;
+        const IrValue* isLastLane = sentinel->Argument(1)->Resolve();
+        if (isLastLane->Opcode() != IrOpcode::SelectU32) return false;
+        const IrValue* laneCmp = isLastLane->Argument(0)->Resolve();
+        if (laneCmp->Opcode() != IrOpcode::IEqual32) return false;
+        const IrValue* lastLane = laneCmp->Argument(1)->Resolve();
+        return lastLane != nullptr && lastLane->HasImmediate() && lastLane->ImmediateU32() == 63u;
     });
 
     if (!passed) return 1;
