@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <png.h>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,10 @@ png_voidp APS5_VABI Allocate(png_structp, png_alloc_size_t size) {
 
 void APS5_VABI Release(png_structp, png_voidp pointer) {
     std::free(pointer);
+}
+
+GuestPngImage* Public(png_image& image) {
+    return reinterpret_cast<GuestPngImage*>(&image);
 }
 
 Image Source() {
@@ -133,6 +138,9 @@ void DecodeTruncated(Stream stream) {
     png_set_read_fn_nid_postfix(png, &stream, ReadBytes);
     jmp_buf* environment = png_set_longjmp_fn_nid_postfix(png, Jump, GuestJumpWords * sizeof(std::uint64_t));
     Require(environment != nullptr, "jump buffer");
+    Require(png_set_longjmp_fn_nid_postfix(png, Jump, GuestJumpWords * sizeof(std::uint64_t)) == environment, "repeated jump registration");
+    Require(png_set_longjmp_fn_nid_postfix(png, Jump, 2 * GuestJumpWords * sizeof(std::uint64_t)) == nullptr, "changed jump size");
+    Require(GuestPngJumpCount_nid_no_patch() == 1, "one jump record");
     const int before = errors;
     const int jumped = setjmp_nid_postfix(reinterpret_cast<std::uint64_t*>(*environment));
     if (jumped == 0) {
@@ -141,6 +149,16 @@ void DecodeTruncated(Stream stream) {
     }
     Require(jumped == 7 && errors == before + 1, "error reached the guest jump");
     png_destroy_read_struct_nid_postfix(&png, &info, nullptr);
+    Require(GuestPngJumpCount_nid_no_patch() == 0, "read destroy releases the jump record");
+}
+
+void JumpRecordsAreReleased() {
+    for (int cycle = 0; cycle < 64; ++cycle) {
+        png_structp png = png_create_write_struct_nid_postfix(PNG_LIBPNG_VER_STRING, nullptr, OnError, OnWarning);
+        Require(png_set_longjmp_fn_nid_postfix(png, Jump, GuestJumpWords * sizeof(std::uint64_t)) != nullptr, "write jump buffer");
+        png_destroy_write_struct_nid_postfix(&png, nullptr);
+    }
+    Require(GuestPngJumpCount_nid_no_patch() == 0, "write destroy releases the jump record");
 }
 
 void GuestFiles() {
@@ -180,16 +198,26 @@ void SimplifiedFiles() {
     description.width = Width;
     description.height = Height;
     description.format = PNG_FORMAT_RGB;
-    Require(png_image_write_to_file_nid_postfix(&description, path, 0, image.data(), 0, nullptr) != 0, "simplified write");
+    Require(png_image_write_to_file_nid_postfix(Public(description), path, 0, image.data(), 0, nullptr) != 0, "simplified write");
     png_image loaded{};
     loaded.version = PNG_IMAGE_VERSION;
-    Require(png_image_begin_read_from_file_nid_postfix(&loaded, path) != 0, "simplified open");
+    Require(png_image_begin_read_from_file_nid_postfix(Public(loaded), path) != 0, "simplified open");
     Require(loaded.width == Width && loaded.height == Height, "simplified size");
     loaded.format = PNG_FORMAT_RGB;
     Image output{};
-    Require(png_image_finish_read_nid_postfix(&loaded, nullptr, output.data(), 0, nullptr) != 0, "simplified read");
+    Require(png_image_finish_read_nid_postfix(Public(loaded), nullptr, output.data(), 0, nullptr) != 0, "simplified read");
     Require(output == image, "simplified pixels");
     Require(remove_nid_postfix(path) == 0, "simplified cleanup");
+}
+
+void RejectedOpen() {
+    const Image image = Source();
+    png_image description{};
+    description.version = PNG_IMAGE_VERSION;
+    description.width = Width;
+    description.height = Height;
+    description.format = PNG_FORMAT_RGB;
+    Require(png_image_write_to_file_nid_postfix(Public(description), "/dev/random", 0, image.data(), 0, nullptr) == 0, "rejected open reports failure");
 }
 
 }
@@ -200,8 +228,10 @@ int main() {
     Require(stream.flushes > 0, "guest flush");
     Decode(stream);
     DecodeTruncated(stream);
+    JumpRecordsAreReleased();
     GuestFiles();
     Require(remove_nid_postfix("libpng16-guest-stream.png") == 0, "guest file cleanup");
     SimplifiedFiles();
+    RejectedOpen();
     return 0;
 }
