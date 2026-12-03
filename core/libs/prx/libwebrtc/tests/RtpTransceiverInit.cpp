@@ -184,12 +184,22 @@ private:
 std::uintptr_t hostWriteAddress = 0;
 std::size_t hostWriteBytes = 0;
 unsigned hostWriteCalls = 0;
+std::uintptr_t hostReadAddress = 0;
+std::size_t hostReadBytes = 0;
+unsigned hostReadCalls = 0;
 
 void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
     hostWriteAddress = address;
     hostWriteBytes = bytes;
     ++hostWriteCalls;
     errno = 97;
+}
+
+void ClobberErrnoHostReadHook(std::uintptr_t address, std::size_t bytes) {
+    hostReadAddress = address;
+    hostReadBytes = bytes;
+    ++hostReadCalls;
+    errno = 98;
 }
 
 void TestGuardedObjectThrows() {
@@ -209,8 +219,18 @@ void TestGuardedObjectThrows() {
     _ZN6webrtc18RtpTransceiverInitC1Ev_nid_postfix(&hooked);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     Require(errno == 62);
-    Require(hostWriteCalls >= 1 && hostWriteAddress == reinterpret_cast<std::uintptr_t>(&hooked) && hostWriteBytes == sizeof(hooked));
+    Require(hostWriteCalls == 1 && hostWriteAddress == reinterpret_cast<std::uintptr_t>(&hooked) && hostWriteBytes == sizeof(hooked));
     Require(hooked.direction == WebRtcRtpTransceiverDirectionSendRecv);
+
+    hostReadAddress = 0;
+    hostReadBytes = 0;
+    hostReadCalls = 0;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrnoHostReadHook);
+    errno = 68;
+    _ZN6webrtc18RtpTransceiverInitD1Ev_nid_postfix(&hooked);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(errno == 68);
+    Require(hostReadCalls == 1 && hostReadAddress == reinterpret_cast<std::uintptr_t>(&hooked) && hostReadBytes == sizeof(hooked));
 
     WebRtcRtpTransceiverInit hugeStreams{};
     const auto guardAddr = reinterpret_cast<std::uintptr_t>(page.As<void>());

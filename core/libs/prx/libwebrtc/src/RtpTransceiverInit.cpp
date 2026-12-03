@@ -44,7 +44,6 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/General.hpp"
-#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/libc.hpp"
 
 #include <algorithm>
@@ -74,7 +73,6 @@ bool CheckReadable(const void* source, std::size_t bytes) {
     if (bytes == 0) return true;
     if (!ValidSpan(source, bytes)) return false;
     const ErrnoGuard savedErrno;
-    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
     return GuestReadable_nid_no_patch(source, bytes);
 }
 
@@ -84,8 +82,7 @@ void CopyInChecked(void* destination, const void* source, std::size_t bytes, con
     if (!ValidSpan(source, bytes))
         throw std::invalid_argument(message);
     const ErrnoGuard savedErrno;
-    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
-    if (!GuestReadable_nid_no_patch(source, bytes) || !GuestCopyIn_nid_no_patch(destination, source, bytes))
+    if (!GuestCopyIn_nid_no_patch(destination, source, bytes))
         throw std::invalid_argument(message);
 }
 
@@ -264,9 +261,7 @@ void APS5_VABI _ZN6webrtc18RtpTransceiverInitC1Ev_nid_postfix(WebRtcRtpTransceiv
     WebRtcRtpTransceiverInit value{};
     value.direction = WebRtcRtpTransceiverDirectionSendRecv;
     const ErrnoGuard savedErrno;
-    const GuestArena::HostWrite write(init, sizeof(*init));
-    if (!write.Open() || !GuestWritable_nid_no_patch(init, sizeof(*init)) ||
-        !GuestCopyOut_nid_no_patch(init, &value, sizeof(value)))
+    if (!GuestCopyOut_nid_no_patch(init, &value, sizeof(value)))
         throw std::invalid_argument("RtpTransceiverInit requires an object");
 }
 
