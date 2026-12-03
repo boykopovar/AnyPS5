@@ -532,6 +532,7 @@ struct TableReuseTotals {
     std::atomic<std::uint64_t> decodes{0};
     std::atomic<std::uint64_t> decodesShared{0};
     std::atomic<std::uint64_t> columnHits{0};
+    std::atomic<std::uint64_t> columnInsertions{0};
 };
 
 TableReuseTotals& tableReuseTotals() {
@@ -2379,7 +2380,15 @@ std::shared_ptr<ColumnDecode> columnDecode(const SharedValues<DescriptorValue>& 
     auto found = std::ranges::find_if(candidates, [&](const auto& entry) { return entry->words == words; });
     auto chosen = found != candidates.end() ? *found : std::make_shared<ColumnDecode>(words, interfaceId);
     std::lock_guard lock(mutex);
-    std::erase(entries, chosen);
+    const auto installed = std::ranges::find_if(entries, [&](const auto& entry) {
+        return entry->interfaceId == interfaceId && entry->words.size() == words.size() && entry->words.Hash() == hash && entry->words == words;
+    });
+    if (installed != entries.end()) {
+        chosen = *installed;
+        entries.erase(installed);
+    } else {
+        tableReuseTotals().columnInsertions.fetch_add(1u, std::memory_order_relaxed);
+    }
     entries.insert(entries.begin(), chosen);
     std::size_t kept = 0;
     std::size_t total = 0;
@@ -4123,7 +4132,7 @@ std::uint64_t ResourceMaterializer::SpecializationNanoseconds() {
 
 ImageTableReuseCounts ResourceMaterializer::TableReuse() {
     auto& totals = tableReuseTotals();
-    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.resolutionCalls.load(std::memory_order_relaxed), totals.layoutShared.load(std::memory_order_relaxed), totals.decodes.load(std::memory_order_relaxed), totals.decodesShared.load(std::memory_order_relaxed), totals.columnHits.load(std::memory_order_relaxed)};
+    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.resolutionCalls.load(std::memory_order_relaxed), totals.layoutShared.load(std::memory_order_relaxed), totals.decodes.load(std::memory_order_relaxed), totals.decodesShared.load(std::memory_order_relaxed), totals.columnHits.load(std::memory_order_relaxed), totals.columnInsertions.load(std::memory_order_relaxed)};
 }
 
 std::uint64_t ResourceMaterializer::EvaluateNanoseconds() {
