@@ -69,6 +69,60 @@ bool LogicOpFormat(VkFormat format) {
 
 }
 
+bool PipelineBuildStartLogging() {
+    static const bool enabled = std::getenv("APS5_LOG_PIPELINE_BUILD_START") != nullptr;
+    return enabled && !PipelineJournalReplaying();
+}
+
+namespace {
+
+std::string buildStartStage(std::uint32_t stage, const ShaderRecompiler::RecompileResult& shader) {
+    std::uint64_t fingerprint = 0xcbf29ce484222325ull;
+    for (const auto byte : std::as_bytes(std::span<const std::uint32_t>(shader.spirv.data(), shader.spirv.size()))) {
+        fingerprint ^= static_cast<std::uint8_t>(byte);
+        fingerprint *= 0x100000001b3ull;
+    }
+    const auto identity = DescribedPipelineIdentity(shader);
+    char text[160];
+    std::snprintf(text, sizeof(text), " stage %u module %016llx%016llx spirv %zu words fnv %016llx", static_cast<unsigned>(stage), static_cast<unsigned long long>(identity.high), static_cast<unsigned long long>(identity.low), static_cast<std::size_t>(shader.spirv.size()), static_cast<unsigned long long>(fingerprint));
+    return text;
+}
+
+std::uint64_t currentThreadHash() {
+    return std::hash<std::thread::id>{}(std::this_thread::get_id());
+}
+
+std::string buildStartLine(std::uint64_t thread, std::string_view kind, const std::string& stages) {
+    char head[128];
+    std::snprintf(head, sizeof(head), "[pipecache] build start %.*s on thread %llu:", static_cast<int>(kind.size()), kind.data(), static_cast<unsigned long long>(thread));
+    return std::string(head) + stages + "\n";
+}
+
+void writeBuildStart(const std::string& line) {
+    std::fputs(line.c_str(), stderr);
+    std::fflush(stderr);
+}
+
+}
+
+std::string PipelineBuildStartLine(std::uint64_t thread, std::string_view kind, std::span<const CompiledShader> shaders) {
+    std::string stages;
+    for (const auto& shader : shaders) stages += buildStartStage(static_cast<std::uint32_t>(shader.stage), *shader.program);
+    return buildStartLine(thread, kind, stages);
+}
+
+std::string ComputePipelineBuildStartLine(std::uint64_t thread, const ShaderRecompiler::RecompileResult& shader) {
+    return buildStartLine(thread, "compute", buildStartStage(static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Compute), shader));
+}
+
+void LogPipelineBuildStart(std::string_view kind, std::span<const CompiledShader> shaders) {
+    writeBuildStart(PipelineBuildStartLine(currentThreadHash(), kind, shaders));
+}
+
+void LogComputePipelineBuildStart(const ShaderRecompiler::RecompileResult& shader) {
+    writeBuildStart(ComputePipelineBuildStartLine(currentThreadHash(), shader));
+}
+
 void LogPipelineStatistics_nid_no_patch(const Context& context, VkPipeline pipeline, std::span<const CompiledShader> shaders) {
     if (!context.pipelineExecutableInfo) return;
     const auto getProperties = context.Function<PFN_vkGetPipelineExecutablePropertiesKHR>("vkGetPipelineExecutablePropertiesKHR");
@@ -963,7 +1017,6 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             references.at(state.colors[index].exportIndex) = {static_cast<std::uint32_t>(colors.size()), attachmentLayout};
             colors.push_back(color);
         }
-        boundColorAttachments = static_cast<std::uint32_t>(colors.size());
         VkSubpassDescription subpass{};
         subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         subpass.colorAttachmentCount = static_cast<std::uint32_t>(references.size());
@@ -1163,6 +1216,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             return;
         }
         if (prebuilding) {
+            if (PipelineBuildStartLogging()) LogPipelineBuildStart("graphics prebuild libraries", shaders);
             static_cast<void>(LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, &optimized, true, _modules));
             for (const auto module : _modules) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
             _modules.clear();
@@ -1170,6 +1224,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             return;
         }
         const VkPipelineCache pipelineCache = (state.stages.tessellation || barycentricPatches || state.rectList) && !context.tessellationPipelineCache ? VK_NULL_HANDLE : context.pipelineCache;
+        if (PipelineBuildStartLogging()) LogPipelineBuildStart(libraries ? "graphics libraries" : "graphics", shaders);
         if (libraries) pipeline = LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, &optimized, false, _modules);
         else {
             auto pipelineCacheLock = context.LockPipelineCacheForUse();
@@ -1343,17 +1398,6 @@ void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, Vk
     begin.renderPass = renderPass;
     begin.framebuffer = framebuffer.Handle();
     begin.renderArea = {{0, 0}, extent};
-    const auto locations = SampleLocations(state);
-    const auto grid = sampleLocationGrid;
-    const VkSampleLocationsInfoEXT info{VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT, nullptr, static_cast<VkSampleCountFlagBits>(state.samples), grid, state.samples * grid.width * grid.height, locations.data()};
-    const VkAttachmentSampleLocationsEXT initial{boundColorAttachments, info};
-    const VkSubpassSampleLocationsEXT post{0, info};
-    VkRenderPassSampleLocationsBeginInfoEXT sampleLocations{VK_STRUCTURE_TYPE_RENDER_PASS_SAMPLE_LOCATIONS_BEGIN_INFO_EXT};
-    sampleLocations.attachmentInitialSampleLocationsCount = state.depth ? 1 : 0;
-    sampleLocations.pAttachmentInitialSampleLocations = state.depth ? &initial : nullptr;
-    sampleLocations.postSubpassSampleLocationsCount = 1;
-    sampleLocations.pPostSubpassSampleLocations = &post;
-    if (sampleLocationsEnabled) begin.pNext = &sampleLocations;
     context.Resolved(&DeviceFunctions::cmdBeginRenderPass, "vkCmdBeginRenderPass")(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
     Continue(recording, state, masked);
 }
