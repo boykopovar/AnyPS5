@@ -1,12 +1,36 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "unicode/ucnv.h"
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string_view>
+#include <type_traits>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#undef ucnv_setFromUCallBack
+#undef ucnv_setToUCallBack
 
 namespace {
+
+static_assert(std::is_same_v<decltype(&ucnv_setFromUCallBack),
+                             void (APS5_VABI*)(UConverter*, Icu::ConverterFromUCallback, const void*,
+                                               Icu::ConverterFromUCallback*, const void**, std::int32_t*)>);
+static_assert(std::is_same_v<decltype(&ucnv_setToUCallBack),
+                             void (APS5_VABI*)(UConverter*, Icu::ConverterToUCallback, const void*,
+                                               Icu::ConverterToUCallback*, const void**, std::int32_t*)>);
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -191,6 +215,207 @@ void ReplacementCallbacks() {
     Require(status == 10, "invalid replacement reasons preserve the error");
 }
 
+void SetterArguments() {
+    std::int32_t error = 0;
+    const void* context = reinterpret_cast<const void*>(std::uintptr_t{0x1234});
+    auto fromAction = UCNV_FROM_U_CALLBACK_SKIP_nid_postfix;
+    auto toAction = UCNV_TO_U_CALLBACK_SKIP_nid_postfix;
+    ucnv_setFromUCallBack(nullptr, UCNV_FROM_U_CALLBACK_STOP_nid_postfix, context, &fromAction, &context, &error);
+    Require(error == 1, "FROM setter rejects a null converter");
+    Require(fromAction == UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, "FROM setter leaves old action untouched on error");
+    Require(context == reinterpret_cast<const void*>(std::uintptr_t{0x1234}), "FROM setter leaves old context untouched on error");
+
+    error = 4;
+    ucnv_setToUCallBack(nullptr, UCNV_TO_U_CALLBACK_STOP_nid_postfix, context, &toAction, &context, &error);
+    Require(error == 4, "TO setter honors a pre-failed status");
+    Require(toAction == UCNV_TO_U_CALLBACK_SKIP_nid_postfix, "TO setter leaves old action untouched on pre-failed status");
+    Require(context == reinterpret_cast<const void*>(std::uintptr_t{0x1234}), "TO setter leaves old context untouched on pre-failed status");
+}
+
+int fromCalls = 0;
+
+void APS5_VABI CountingSkip(const void* context, Icu::ConverterFromUnicodeArgs*, const char16_t*, std::int32_t,
+                            std::int32_t codePoint, std::int32_t reason, std::int32_t* error) {
+    if (context != &fromCalls || reason > 2) return;
+    Require(codePoint == 0xd800 && reason == 1, "guest FROM callback sees the lone surrogate");
+    ++fromCalls;
+    *error = 0;
+}
+
+void SetterRoundTrip() {
+    std::int32_t error = 0;
+    UConverter* converter = u_getDefaultConverter_nid_postfix(&error);
+    Require(error == 0 && converter, "default converter opens");
+    Icu::ConverterFromUCallback fromAction = nullptr;
+    Icu::ConverterToUCallback toAction = nullptr;
+    const void* context = &error;
+    const char* first = "first";
+    const void* reset = &toAction;
+
+    ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, first, &fromAction, &context, &error);
+    Require(error == 0 && fromAction && !context, "FROM default pair");
+    ucnv_setFromUCallBack(converter, CountingSkip, &fromCalls, &fromAction, &context, &error);
+    Require(error == 0 && fromAction == UCNV_FROM_U_CALLBACK_SKIP_nid_postfix && context == first, "FROM replaced pair");
+    char output[8]{};
+    UErrorCode converted = U_ZERO_ERROR;
+    constexpr char16_t input[]{u'a', 0xd800, u'b'};
+    Require(ucnv_fromUChars(converter, output, sizeof(output), input, 3, &converted) == 2 && U_SUCCESS(converted),
+            "guest FROM callback skips");
+    Require(fromCalls == 1 && std::string_view(output) == "ab", "guest FROM callback runs once");
+    ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_STOP_nid_postfix, nullptr, &fromAction, &context, &error);
+    Require(error == 0 && fromAction == CountingSkip && context == &fromCalls, "FROM guest pair");
+    ucnv_setFromUCallBack(converter, nullptr, reset, &fromAction, &context, &error);
+    Require(error == 0 && fromAction == UCNV_FROM_U_CALLBACK_STOP_nid_postfix && !context, "FROM reset pair");
+    ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SUBSTITUTE_nid_postfix, nullptr, &fromAction, &context, &error);
+    Require(error == 0 && !fromAction && context == reset, "FROM reset context");
+
+    ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_SKIP_nid_postfix, first, &toAction, &context, &error);
+    Require(error == 0 && toAction && !context, "TO default pair");
+    ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_STOP_nid_postfix, nullptr, &toAction, &context, &error);
+    Require(error == 0 && toAction == UCNV_TO_U_CALLBACK_SKIP_nid_postfix && context == first, "TO replaced pair");
+    ucnv_setToUCallBack(converter, nullptr, reset, &toAction, &context, &error);
+    Require(error == 0 && toAction == UCNV_TO_U_CALLBACK_STOP_nid_postfix && !context, "TO reset pair");
+    ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_SUBSTITUTE_nid_postfix, nullptr, &toAction, &context, &error);
+    Require(error == 0 && !toAction && context == reset, "TO reset context");
+
+    u_releaseDefaultConverter_nid_postfix(converter);
+}
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteBytes = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteBytes) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+template<class TCall>
+void RequireRuntimeErrorKeepingErrno(TCall call, const char* message) {
+    errno = 71;
+    bool threw = false;
+    try {
+        call();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw && errno == 71, message);
+}
+
+void SetterHostWrite() {
+#ifdef _WIN32
+    const std::size_t pageSize = 4096;
+    auto* page = static_cast<char*>(VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(page != nullptr, "allocate read-only callback output page");
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(page, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect callback output page");
+#else
+    const long configuredPageSize = sysconf(_SC_PAGESIZE);
+    const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+    void* mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED, "allocate read-only callback output page");
+    auto* page = static_cast<char*>(mapping);
+    Require(mprotect(page, pageSize, PROT_READ) == 0, "protect callback output page");
+#endif
+
+    std::int32_t error = 0;
+    UConverter* converter = u_getDefaultConverter_nid_postfix(&error);
+    Require(error == 0 && converter, "default converter opens for HostWrite test");
+
+    auto* roFromAction = reinterpret_cast<Icu::ConverterFromUCallback*>(page);
+    auto* roToAction = reinterpret_cast<Icu::ConverterToUCallback*>(page);
+    auto* roContext = reinterpret_cast<const void**>(page + 32);
+    auto* badFromAction = reinterpret_cast<Icu::ConverterFromUCallback*>(std::uintptr_t{0x10});
+    auto* badContext = reinterpret_cast<const void**>(std::uintptr_t{0x10});
+    Icu::ConverterFromUCallback validFromAction = nullptr;
+    Icu::ConverterToUCallback validToAction = nullptr;
+    const void* validContext = nullptr;
+
+    {
+        const ScopedHostWriteHook hostWriteHook;
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roFromAction);
+        g_expectedHostWriteBytes = sizeof(*roFromAction);
+        g_expectedHostWriteHits = 0;
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, nullptr, roFromAction, &validContext, &error); },
+            "FROM setter rejects read-only oldAction and preserves errno");
+        Require(g_expectedHostWriteHits == 1, "FROM setter opens HostWrite for read-only oldAction");
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roContext);
+        g_expectedHostWriteBytes = sizeof(*roContext);
+        g_expectedHostWriteHits = 0;
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, nullptr, &validFromAction, roContext, &error); },
+            "FROM setter rejects read-only oldContext and preserves errno");
+        Require(g_expectedHostWriteHits == 1, "FROM setter opens HostWrite for read-only oldContext");
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(badFromAction);
+        g_expectedHostWriteBytes = sizeof(*badFromAction);
+        g_expectedHostWriteHits = 0;
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, nullptr, badFromAction, nullptr, &error); },
+            "FROM setter rejects unmapped oldAction and preserves errno");
+        Require(g_expectedHostWriteHits == 1, "FROM setter opens HostWrite for unmapped oldAction");
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roToAction);
+        g_expectedHostWriteBytes = sizeof(*roToAction);
+        g_expectedHostWriteHits = 0;
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_SKIP_nid_postfix, nullptr, roToAction, &validContext, &error); },
+            "TO setter rejects read-only oldAction and preserves errno");
+        Require(g_expectedHostWriteHits == 1, "TO setter opens HostWrite for read-only oldAction");
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roContext);
+        g_expectedHostWriteBytes = sizeof(*roContext);
+        g_expectedHostWriteHits = 0;
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_SKIP_nid_postfix, nullptr, &validToAction, roContext, &error); },
+            "TO setter rejects read-only oldContext and preserves errno");
+        Require(g_expectedHostWriteHits == 1, "TO setter opens HostWrite for read-only oldContext");
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(badContext);
+        g_expectedHostWriteBytes = sizeof(*badContext);
+        g_expectedHostWriteHits = 0;
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_SKIP_nid_postfix, nullptr, nullptr, badContext, &error); },
+            "TO setter rejects unmapped oldContext and preserves errno");
+        Require(g_expectedHostWriteHits == 1, "TO setter opens HostWrite for unmapped oldContext");
+
+        errno = EBUSY;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&validFromAction);
+        g_expectedHostWriteBytes = sizeof(validFromAction);
+        g_expectedHostWriteHits = 0;
+        ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, nullptr, &validFromAction, &validContext, &error);
+        Require(error == 0 && g_expectedHostWriteHits >= 2 && errno == EBUSY,
+                "FROM setter opens HostWrite on valid output and preserves host errno");
+
+        errno = EBUSY;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&validToAction);
+        g_expectedHostWriteBytes = sizeof(validToAction);
+        g_expectedHostWriteHits = 0;
+        ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_SKIP_nid_postfix, nullptr, &validToAction, &validContext, &error);
+        Require(error == 0 && g_expectedHostWriteHits >= 2 && errno == EBUSY,
+                "TO setter opens HostWrite on valid output and preserves host errno");
+    }
+
+    u_releaseDefaultConverter_nid_postfix(converter);
+#ifdef _WIN32
+    VirtualFree(page, 0, MEM_RELEASE);
+#else
+    munmap(page, pageSize);
+#endif
+}
+
 }
 
 int main() {
@@ -198,4 +423,7 @@ int main() {
     IgnoredPointers();
     InvalidReasons();
     ReplacementCallbacks();
+    SetterArguments();
+    SetterRoundTrip();
+    SetterHostWrite();
 }
