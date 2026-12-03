@@ -1,0 +1,9 @@
+add_test_executable(agc_table_callee_targets_tests EXCLUDE_FROM_ALL tests/TableCalleeTargets.cpp)
+target_link_libraries(agc_table_callee_targets_tests PRIVATE libc)
+set_target_properties(agc_table_callee_targets_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_table_callee_targets_tests)
+
+if(BUILD_TESTING)
+    agc_add_default_test(agc_table_callee_targets_tests)
+    set_tests_properties(agc_table_callee_targets PROPERTIES TIMEOUT 10)
+endif()

@@ -220,6 +220,24 @@ std::string SerializeVersion56(const ShaderRecompiler::RecompileRequest& request
     return EncodeBase64(bytes);
 }
 
+void VerifyLinkedTableLiterals() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest request{};
+    const std::array<std::uint32_t, 3> splitState{1u, 2u, 3u};
+    const std::array<std::uint32_t, 6> literals{13u, 4u, 0x10u, 16u, 4u, 0x14u};
+    request.context.splitState = splitState;
+    request.context.linkedTableLiterals = literals;
+    const auto encoded = serializer.Serialize(request);
+    Require(DecodeBase64(encoded)[4] == 65u);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(std::ranges::equal(replay.request.context.splitState, splitState));
+    Require(std::ranges::equal(replay.request.context.linkedTableLiterals, literals) && replay.linkedTableLiterals.size() == literals.size());
+    Require(serializer.Serialize(replay.request) == encoded);
+    request.context.splitState = {};
+    request.context.linkedTableLiterals = {};
+    Require(DecodeBase64(serializer.Serialize(request))[4] == 64u);
+}
+
 void VerifyTargetOptions() {
     const ShaderRecompiler::RequestSerializer serializer;
     for (const bool fixed : {true, false}) {
@@ -796,7 +814,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 65u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 66u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1248,8 +1266,9 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{65u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{65u, 5u}}) {
         auto invalid = first;
+        if (version >= 64u) invalid.insert(invalid.end(), 16u, 0u);
         invalid[4] = version;
         invalid[ditherByte] = dither;
         bool rejected = false;
@@ -1293,5 +1312,6 @@ int main() {
     VerifySplitState();
     VerifySingleSampleVersion63();
     VerifyTargetOptions();
+    VerifyLinkedTableLiterals();
     return VerifyVersion56Compatibility();
 }
