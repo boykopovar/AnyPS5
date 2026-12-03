@@ -207,7 +207,7 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t swap) {
+AgcDriver::Registers ColorRegisters(const Block& block, std::uint32_t swap) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
     cx[0x31b] = 0;
@@ -216,12 +216,16 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t 
     cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
     cx[0x3b8] = TiledAttrib3;
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
-    auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+    return cx;
+}
+
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t swap) {
+    auto color = AgcDriver::Graphics::DecodeColorBuffer(ColorRegisters(block, swap), 0);
     Require(color.format == VK_FORMAT_R16_UINT && color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && color.tileMode == ColorTileMode::RenderTarget && color.bytes == block.bytes, "the tiled 4_4_4_4 unorm target did not decode as a packed R16_UINT target");
     return color;
 }
 
-std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTarget color, std::uint32_t exportedMask, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, const DrawSetup& setup = {}) {
+std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::State state, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, const DrawSetup& setup = {}) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -239,13 +243,9 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     const auto vertexResult = ShaderRecompiler::Recompile(vertex);
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
 
-    const bool mergeTarget = exportedMask != 0xfu || color.mergeBlend != 0u;
-    color.partialWriteMask = mergeTarget ? AgcDriver::Graphics::PackedWriteMask(color.componentMapping, exportedMask) : 0u;
-    AgcDriver::Graphics::State state{};
+    const auto& color = state.color;
+    const bool mergeTarget = color.partialWriteMask != 0u;
     state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, waveSize, waveSize, std::nullopt, std::nullopt};
-    state.colors = {color};
-    state.color = color;
-    state.hasColorTarget = true;
     state.renderExtent = {Width, Height};
     state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     state.viewport = {0, static_cast<float>(Height), static_cast<float>(Width), -static_cast<float>(Height), 0, 1};
@@ -253,11 +253,6 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     state.scissor = {{0, 0}, {ScissorWidth, Height}};
     state.cullMode = VK_CULL_MODE_NONE;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    VkPipelineColorBlendAttachmentState blend{};
-    blend.colorWriteMask = mergeTarget ? 0u : VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    state.blends = {blend};
-    state.blend = blend;
-    state.blendConstants = {};
     state.pixelKill = (setup.shaderControl & LateKill) != 0u;
     if (setup.depth != 0) {
         state.depth = AgcDriver::Graphics::DepthTarget{setup.depth, 0, {Width, Height}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0, false};
@@ -300,6 +295,20 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     return color.partialWriteMask;
 }
 
+std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTarget color, std::uint32_t exportedMask, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, const DrawSetup& setup = {}) {
+    const bool mergeTarget = exportedMask != 0xfu || color.mergeBlend != 0u;
+    color.partialWriteMask = mergeTarget ? AgcDriver::Graphics::PackedWriteMask(color.componentMapping, exportedMask) : 0u;
+    VkPipelineColorBlendAttachmentState blend{};
+    blend.colorWriteMask = mergeTarget ? 0u : VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    AgcDriver::Graphics::State state{};
+    state.colors = {color};
+    state.color = color;
+    state.hasColorTarget = true;
+    state.blends = {blend};
+    state.blend = blend;
+    return Draw(device, std::move(state), exportFormat, pixelCode, setup);
+}
+
 std::vector<std::uint16_t> ReadBack(AgcDriver::VulkanDevice& device, const Block& block) {
     AgcDriver::Graphics::StorageTexture::FlushPending(block.Address(), block.bytes, nullptr, "test read-back");
     device.WaitIdle();
@@ -334,7 +343,6 @@ void BlendedWrites(AgcDriver::VulkanDevice& device, Block& block, const ColorTar
     namespace Packing = ShaderRecompiler::Packed4444Blend;
     const auto rgb = Packing::EncodeEquation(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD);
     const auto alphaAdd = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD);
-    const auto alphaSubtract = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_REVERSE_SUBTRACT);
     const auto pixelCode = Float32Program({1.25f, 0.8f, std::numeric_limits<float>::quiet_NaN(), 0.4f});
     auto color = DecodeTarget(block, 1u);
     color.mergeBlend = Packing::Encode(color.componentMapping, rgb, alphaAdd);
@@ -350,11 +358,35 @@ void BlendedWrites(AgcDriver::VulkanDevice& device, Block& block, const ColorTar
     Draw(device, color, 0xfu, Float32Export, pixelCode);
     ExpectSurface(device, block, layout, before, 0x2669u, 0xffffu, "scaled MIN/MAX with independent RGB and alpha factors");
 
-    color = DecodeTarget(block, 3u);
-    color.mergeBlend = Packing::Encode(color.componentMapping, rgb, alphaSubtract);
+    constexpr std::uint32_t SourceOverRgb = 4u | (5u << 8u);
+    constexpr std::uint32_t ReverseSubtractAlpha = 1u | (4u << 5u) | (1u << 8u);
+    constexpr std::uint32_t BlendControl = (1u << 30u) | (1u << 29u) | (ReverseSubtractAlpha << 16u) | SourceOverRgb;
+    AgcDriver::QueueState queue;
+    queue.userConfig[0x242] = 4;
+    queue.context = {
+        {0x2d5, 0x2000}, {0x1b6, 0}, {0x207, 0}, {0x200, 0}, {0x203, 0x800},
+        {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
+        {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
+        {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
+        {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
+        {0x8e, 0x9}, {0x8f, 0xf}, {0x202, 0xcc0010},
+        {0x1c4, 0}, {0x1c5, Float32Export}, {0x1c3, 4}, {0x1e0, BlendControl},
+        {0xc, 0}, {0xd, (Height << 16u) | Width},
+        {0x81, 0x80000000}, {0x82, (Height << 16u) | Width},
+        {0x90, 0x80000000}, {0x91, (Height << 16u) | Width},
+        {0x94, 0x80000000}, {0x95, (Height << 16u) | Width},
+        {0x10f, std::bit_cast<std::uint32_t>(static_cast<float>(Width) / 2.0f)}, {0x110, std::bit_cast<std::uint32_t>(static_cast<float>(Width) / 2.0f)},
+        {0x111, std::bit_cast<std::uint32_t>(-static_cast<float>(Height) / 2.0f)}, {0x112, std::bit_cast<std::uint32_t>(static_cast<float>(Height) / 2.0f)},
+        {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0},
+        {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)}
+    };
+    for (const auto& [offset, value] : ColorRegisters(block, 3u)) queue.context[offset] = value;
+    queue.shader[0x008] = 0x100;
+    queue.shader[0x009] = 0;
+    const auto reversed = AgcDriver::Graphics::DecodeState(queue);
     std::fill(before.begin(), before.end(), 0x963cu);
     std::memcpy(block.data, before.data(), block.bytes);
-    Require(Draw(device, color, 0x9u, Float32Export, pixelCode) == 0x00ffu, "the reversed packed blend must write only its red and alpha fields");
+    Require(Draw(device, reversed, Float32Export, pixelCode) == 0x00ffu, "the decoded reversed blend must write only its red and alpha fields");
     ExpectSurface(device, block, layout, before, 0x0086u, 0x00ffu, "a reversed-order partial blend with independent alpha subtraction");
 }
 
