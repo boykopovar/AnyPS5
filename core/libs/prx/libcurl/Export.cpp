@@ -14,6 +14,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -227,13 +228,7 @@ struct CallbackSlot {
     void* data = nullptr;
 };
 
-using HostForm = std::vector<curl_httppost>;
-
-size_t CountGuestForm(const guest_curl_httppost* guest) {
-    size_t count = 0;
-    for (; guest; guest = guest->next) count += 1 + CountGuestForm(guest->more);
-    return count;
-}
+using HostForm = std::deque<curl_httppost>;
 
 curl_httppost* CopyGuestForm(HostForm& nodes, const guest_curl_httppost* guest) {
     curl_httppost* head = nullptr;
@@ -597,12 +592,11 @@ CURLcode SetEasyPointer(CURL* easy, CURLoption option, void* value, EasyContext*
         try {
             const auto* guest = static_cast<const guest_curl_httppost*>(value);
             form = std::make_shared<HostForm>();
-            form->reserve(CountGuestForm(guest));
             CopyGuestForm(*form, guest);
         } catch (const std::bad_alloc&) {
             return CURLE_OUT_OF_MEMORY;
         }
-        auto result = ::curl_easy_setopt(easy, option, form->empty() ? nullptr : form->data());
+        auto result = ::curl_easy_setopt(easy, option, form->empty() ? nullptr : &form->front());
         if (result == CURLE_OK) context->form = std::move(form);
         return result;
     }
