@@ -763,6 +763,18 @@ jobs:
           [ -f ctest.log ] || exit 0
           awk '/Test +#[0-9]+: / && $NF == "sec" { for (i = 1; i <= NF; i++) if ($i ~ /^#[0-9]+:$/) name = $(i + 1); t = $(NF - 1) + 0; if (t > max[name]) max[name] = t }
             END { for (name in max) if (max[name] > 30) printf "::warning title=Slow test::%s took %.1f s on %s; tests must finish in 30 s (CONTRIBUTING.md)\n", name, max[name], ENVIRON["RUNNER_OS"] }' ctest.log
+      - name: Upload the Linux test log of main
+        if: ${{ always() && github.event_name == 'push' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-ctest-log
+          path: |
+            ctest.log*
+            build/ctest.xml
+            build/Testing/Temporary/LastTest.log
+          retention-days: 7
+          if-no-files-found: ignore
 
   windows:
     needs: eligibility
