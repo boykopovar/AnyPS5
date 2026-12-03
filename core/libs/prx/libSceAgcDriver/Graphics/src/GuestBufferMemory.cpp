@@ -5271,6 +5271,7 @@ ImportWatch PrepareImportWatch(const Context& context) {
     std::lock_guard lock(state.mutex);
     decideImportWatch(context, state);
 #ifndef _WIN32
+    state.sparseDmaBufDevice = VK_NULL_HANDLE;
     sparseDmaBufImports(context, state);
 #endif
     return state.unwatchImports ? ImportWatch::Unwatch : ImportWatch::Watch;
