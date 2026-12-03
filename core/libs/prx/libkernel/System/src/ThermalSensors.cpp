@@ -6,6 +6,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -207,7 +209,7 @@ int Fail(int error) {
     return SceKernelError(error);
 }
 
-void ReadHostSensors(int celsius[3]) {
+void ReadHostSensorsNow(int celsius[3]) {
 #ifdef _WIN32
     celsius[2] = ReadStorageTemperature();
     ReadAcpiThermalZones(celsius);
@@ -216,6 +218,18 @@ void ReadHostSensors(int celsius[3]) {
 #else
     celsius[0] = celsius[1] = celsius[2] = -1;
 #endif
+}
+
+void ReadHostSensors(int celsius[3]) {
+    static std::mutex mutex;
+    static std::optional<std::chrono::steady_clock::time_point> readAt;
+    static int cached[3] = {-1, -1, -1};
+    const std::lock_guard lock(mutex);
+    if (!readAt || std::chrono::steady_clock::now() - *readAt >= std::chrono::seconds(1)) {
+        ReadHostSensorsNow(cached);
+        readAt = std::chrono::steady_clock::now();
+    }
+    std::copy(cached, cached + 3, celsius);
 }
 
 }

@@ -276,6 +276,7 @@ if(BUILD_TESTING)
         if(downloadDataName STREQUAL "blocked")
             file(WRITE ${downloadDataRun}/download0 "")
             file(WRITE ${downloadDataRun}/data "")
+            file(WRITE ${downloadDataRun}/devlog "")
         endif()
         add_test(NAME download_data_mount_${downloadDataName} COMMAND download_data_mount_tests ${downloadDataName}
             WORKING_DIRECTORY ${downloadDataRun})
