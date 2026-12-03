@@ -138,6 +138,7 @@ struct HostStall {
     TimedWait::Condition ended;
     std::uint64_t next = 1;
     std::map<std::uint64_t, std::uint64_t> open;
+    std::uint64_t held = 0;
 };
 
 HostStall& Stall() {
@@ -446,7 +447,9 @@ static void HoldForHostStall(std::uint64_t nanos, std::uint64_t deadline, bool c
     if (nanos < HELD_SLEEP_NANOS || !HoldSleepsForHostStalls()) return;
     auto& stall = Stall();
     std::unique_lock lock(stall.mutex);
+    bool waited = false;
     while (!stall.open.empty() && stall.open.begin()->second <= deadline) {
+        waited = true;
         if (!cancellable) {
             stall.ended.Wait(lock);
             continue;
@@ -454,6 +457,7 @@ static void HoldForHostStall(std::uint64_t nanos, std::uint64_t deadline, bool c
         if (ThreadCancel::Requested()) return;
         ThreadCancel::Wait(stall.ended, lock, std::nullopt);
     }
+    if (waited) ++stall.held;
 }
 
 static void CancellableSleep(std::uint64_t nanos) {
@@ -613,6 +617,14 @@ static bool ProcessCpuTimeNanos(bool countSystem, std::uint64_t* nanos) {
 #endif
 
 static constexpr int SLOW_CLOCK_ID = 20;
+
+#ifdef APS5_SLEEP_HOLD_TESTING
+std::uint64_t HeldGuestSleepsForTesting() {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    return stall.held;
+}
+#endif
 
 #ifdef APS5_MQUEUE_TESTING
 static std::atomic<RealtimeClockHookForTesting> g_realtimeClockHookForTesting{nullptr};

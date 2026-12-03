@@ -32,6 +32,9 @@ extern "C" {
 #ifdef APS5_MQUEUE_TESTING
     void SetRealtimeClockHookForTesting(RealtimeClockHookForTesting hook);
 #endif
+#ifdef APS5_SLEEP_HOLD_TESTING
+    std::uint64_t HeldGuestSleepsForTesting();
+#endif
 
     void KernelPauseGuestClock_nid_no_patch();
     void KernelResumeGuestClock_nid_no_patch();
