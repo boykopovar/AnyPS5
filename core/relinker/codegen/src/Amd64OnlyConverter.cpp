@@ -283,7 +283,7 @@ private:
 
 class Amd64OnlyConverter : public IAmd64OnlyConverter {
 public:
-    Amd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses) : _matcher(MakeAmd64OnlyInstructionMatcher(target)), progress(std::move(progress)), _keepSegmentAccesses(keepSegmentAccesses) {}
+    Amd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses) : _matcher(MakeAmd64OnlyInstructionMatcher(target)), progress(std::move(progress)), _keepSegmentAccesses(keepSegmentAccesses), _tolerantScan(target == Amd64OnlyTarget::FlushOnly) {}
 
     [[nodiscard]] ConvertResult Convert(
         std::vector<std::uint8_t> fileBytes,
@@ -301,6 +301,7 @@ private:
     std::unique_ptr<IAmd64OnlyInstructionMatcher> _matcher;
     std::function<void(std::uint64_t, std::uint64_t)> progress;
     bool _keepSegmentAccesses = false;
+    bool _tolerantScan = false;
 
     void _convertSegment(
         std::vector<std::uint8_t>& fileBytes,
@@ -418,7 +419,7 @@ void Amd64OnlyConverter::_convertSegment(
         if (range.End > ph.MappedAddress && range.Begin < ph.MappedAddress + segSize)
             data.push_back({range.Begin > ph.MappedAddress ? range.Begin - ph.MappedAddress : 0, std::min<std::uint64_t>(range.End - ph.MappedAddress, segSize)});
     data = MergeCodeRanges(std::move(data));
-    const auto scanner = MakeInstructionScanner([&](auto offset, auto) { if (progress) progress(completed + offset, total); });
+    const auto scanner = MakeInstructionScanner([&](auto offset, auto) { if (progress) progress(completed + offset, total); }, {}, _tolerantScan);
     auto matches = _atFileOffset(ph.Offset, [&] {
         if (data.empty()) return scanner->ScanCodeSection(seg, 0, seg.size());
         auto masked = seg;
