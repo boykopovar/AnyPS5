@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <functional>
 #include <utility>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -979,6 +980,30 @@ struct ShaderInvocation {
     std::uint32_t imageTableFaults = 0;
 };
 
+struct SpecializationTraceImage {
+    std::uint32_t image = 0;
+    std::uint32_t modes = 0;
+    std::string modeName;
+    std::uint32_t sites = 0;
+    std::uint32_t bodies = 0;
+    std::size_t switchWords = 0;
+};
+
+struct SpecializationTraceDescriptor {
+    bool image = false;
+    std::uint32_t slot = 0;
+    bool null = false;
+    std::uint32_t dwordCount = 0;
+    std::array<std::uint32_t, 8> dwords{};
+};
+
+struct SpecializationTrace {
+    std::vector<PipelineSpecializationConstant> constants;
+    std::size_t unfoldedWords = 0;
+    std::vector<SpecializationTraceImage> images;
+    std::vector<SpecializationTraceDescriptor> descriptors;
+};
+
 // What a Vulkan pipeline built from a result depends on besides the fixed-function state and the
 // descriptor set layouts: the module words, the specialization constants handed to the driver, the
 // subgroup width the module was laid out for, the workgroup memory slice and the bindings' shape.
@@ -1010,6 +1035,7 @@ struct RecompileResult : CompiledShaderArtifact, ShaderInvocation {
     bool cacheHit = false;
     std::uint32_t workgroupMemoryDwords = 0;
     std::vector<std::uint32_t> shaderDataUserWords;
+    std::shared_ptr<const SpecializationTrace> specializationTrace;
     [[nodiscard]] std::uint64_t PipelineVariantId() const { return specializationId != 0 ? specializationId : variantId; }
     [[nodiscard]] PipelineIdentity Identity() const {
         const auto hash = spirv.ContentHash();
@@ -1054,6 +1080,7 @@ struct MeshOutputBudget {
 [[nodiscard]] MeshOutputBudget MeshBarycentricOutputBudget(const MeshConfiguration& mesh, const MeshTargetLimits& limits, const MeshOutputUse& use);
 
 [[nodiscard]] RecompileResult Recompile(const RecompileRequest& request);
+[[nodiscard]] std::string SpecializationConstantName(std::uint32_t id);
 
 struct ResourceCapture;
 [[nodiscard]] std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit = nullptr);

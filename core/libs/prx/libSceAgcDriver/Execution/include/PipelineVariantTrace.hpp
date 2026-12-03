@@ -1,0 +1,444 @@
+#ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_PIPELINEVARIANTTRACE_HPP
+#define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_PIPELINEVARIANTTRACE_HPP
+
+#include "Recompiler.hpp"
+#include <algorithm>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace AgcDriver {
+
+class PipelineVariantTrace {
+public:
+    static constexpr std::size_t DefaultMinimumWords = 100000;
+    static constexpr std::size_t NamedValues = 48;
+    static constexpr std::size_t NamedImages = 16;
+    static constexpr std::size_t NamedDescriptors = 16;
+    static constexpr std::uint32_t LinesPerProgram = 8;
+    static constexpr std::uint64_t LinesPerRun = 1500;
+    static constexpr std::size_t TrackedPrograms = 65536;
+    static constexpr std::uint64_t BootFileBytes = std::uint64_t{64} << 20u;
+    static constexpr std::string_view BootFileHeader = "aps5 specialization variants 1";
+
+    struct Module {
+        std::uint64_t variantId = 0;
+        std::size_t words = 0;
+        std::span<const ShaderRecompiler::PipelineSpecializationConstant> constants;
+        std::size_t unfoldedWords = 0;
+        std::span<const ShaderRecompiler::SpecializationTraceImage> images;
+        ShaderRecompiler::SpirvContentHash hash;
+        std::span<const ShaderRecompiler::SpecializationTraceDescriptor> descriptors;
+    };
+
+    [[nodiscard]] static std::optional<std::size_t> MinimumWords(const char* text) {
+        if (text == nullptr || *text == '\0') return DefaultMinimumWords;
+        std::size_t words = 0;
+        const char* end = text + std::strlen(text);
+        const auto parsed = std::from_chars(text, end, words);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
+        return words;
+    }
+
+    [[nodiscard]] std::string Next(std::uint64_t program, const Module& module, std::size_t minimumWords = 0) {
+        std::vector<ShaderRecompiler::PipelineSpecializationConstant> constants(module.constants.begin(), module.constants.end());
+        std::vector<ShaderRecompiler::SpecializationTraceImage> images(module.images.begin(), module.images.end());
+        std::vector<ShaderRecompiler::SpecializationTraceDescriptor> descriptors(module.descriptors.begin(), module.descriptors.end());
+        std::lock_guard lock(mutex);
+        if (programs.size() >= TrackedPrograms && !programs.contains(program)) programs.clear();
+        auto& previous = programs[program];
+        std::string line;
+        if (previous.pipelines++ != 0u && module.words > minimumWords && previous.lines < LinesPerProgram && printed < LinesPerRun) {
+            ++previous.lines;
+            ++printed;
+            line = describe(program, previous, module);
+        }
+        previous.variantId = module.variantId;
+        previous.words = module.words;
+        previous.unfoldedWords = module.unfoldedWords;
+        previous.constants = std::move(constants);
+        previous.images = std::move(images);
+        previous.descriptors = std::move(descriptors);
+        return line;
+    }
+
+    [[nodiscard]] std::string OpenBootFile(const std::filesystem::path& path, std::uint64_t limit = BootFileBytes) {
+        std::lock_guard lock(mutex);
+        bootModules.clear();
+        recordedThisBoot.clear();
+        bootLines.clear();
+        bootPrinted = 0;
+        bootLimit = limit;
+        bootOpen = true;
+        bootFile.close();
+        const auto name = "the boot file " + path.string();
+        const std::string untouched = ": it is left as it is, nothing is compared and this boot's modules are not recorded";
+        std::error_code error;
+        const bool exists = std::filesystem::exists(path, error);
+        if (error) return name + " cannot be read" + untouched;
+        std::string message;
+        if (!exists) {
+            message = name + " does not exist: nothing to compare this boot with";
+        } else {
+            std::ifstream input(path, std::ios::binary);
+            if (!input.is_open()) return name + " cannot be read" + untouched;
+            const auto header = std::string(BootFileHeader) + '\n';
+            std::string content(header.size(), '\0');
+            input.read(content.data(), static_cast<std::streamsize>(content.size()));
+            content.resize(static_cast<std::size_t>(input.gcount()));
+            if (!content.empty() && content != header) return name + " is not a list of specialization variants" + untouched;
+            std::string chunk(std::size_t{1} << 16u, '\0');
+            while (!content.empty() && input.read(chunk.data(), static_cast<std::streamsize>(chunk.size())).gcount() > 0) {
+                content.append(chunk.data(), static_cast<std::size_t>(input.gcount()));
+                if (content.size() > limit) return name + " holds more than " + std::to_string(limit) + " bytes, more than a boot writes" + untouched;
+            }
+            if (input.bad()) return name + " cannot be read" + untouched;
+            input.close();
+            bool unfinished = false;
+            if (content.empty()) {
+                message = name + " is empty: nothing to compare this boot with";
+            } else if (const auto bad = loadBootFile(content, unfinished); bad == 1u) {
+                bootModules.clear();
+                return name + " is not a list of specialization variants" + untouched;
+            } else if (bad != 0u) {
+                bootModules.clear();
+                message = name + " has a record it cannot read (line " + std::to_string(bad) + "): nothing to compare this boot with";
+            } else {
+                std::size_t modules = 0;
+                for (const auto& [program, list] : bootModules) modules += list.size();
+                message = name + " holds " + counted(modules, "module") + " of " + counted(bootModules.size(), "program") + " from the previous boot";
+                if (unfinished) message += " and an unfinished last record, which is left out";
+            }
+        }
+        bootFile = std::ofstream(path, std::ios::binary | std::ios::trunc);
+        if (bootFile.is_open()) {
+            bootFile << BootFileHeader << '\n';
+            bootFile.flush();
+        }
+        bootBytes = BootFileHeader.size() + 1u;
+        if (!bootFile.good()) {
+            bootFile.close();
+            return message + "; it cannot be written, so this boot's modules are not recorded";
+        }
+        return message + "; this boot's modules are recorded in it";
+    }
+
+    void SetBootFileFailureForTest() {
+        std::lock_guard lock(mutex);
+        bootFile.setstate(std::ios::badbit);
+    }
+
+    [[nodiscard]] std::vector<std::string> NextBoot(std::uint64_t program, const Module& module, std::size_t minimumWords = 0) {
+        if (module.words <= minimumWords) return {};
+        std::vector<ShaderRecompiler::PipelineSpecializationConstant> sorted(module.constants.begin(), module.constants.end());
+        std::ranges::sort(sorted, byIdAndValue);
+        std::uint64_t key = 0xcbf29ce484222325ull;
+        const auto mix = [&](std::uint64_t word) { key = (key ^ word) * 0x100000001b3ull; };
+        mix(module.hash.low);
+        mix(module.hash.high);
+        for (const auto& constant : sorted) {
+            mix(constant.id);
+            mix(constant.value);
+        }
+        std::lock_guard lock(mutex);
+        std::vector<std::string> lines;
+        if (!bootOpen) return lines;
+        if (recordedThisBoot.size() >= TrackedPrograms && !recordedThisBoot.contains(program)) recordedThisBoot.clear();
+        if (!recordedThisBoot[program].insert(key).second) return lines;
+        if (bootFile.is_open()) {
+            const auto record = bootRecord(program, module, sorted);
+            if (bootBytes + record.size() > bootLimit) {
+                bootFile.close();
+                lines.push_back("the boot file reached its limit of " + std::to_string(bootLimit) + " bytes: this boot's later modules are not recorded");
+            } else {
+                bootFile << record;
+                bootFile.flush();
+                if (bootFile) {
+                    bootBytes += record.size();
+                } else {
+                    bootFile.close();
+                    lines.push_back("the boot file could not be written: this boot's later modules are not recorded");
+                }
+            }
+        }
+        const auto found = bootModules.find(program);
+        if (found == bootModules.end()) return lines;
+        const BootModule* nearest = nullptr;
+        auto fewest = std::numeric_limits<std::size_t>::max();
+        for (const auto& candidate : found->second) {
+            const auto count = differenceCount(candidate.constants, sorted);
+            if (count == 0u && candidate.hash == module.hash) return lines;
+            if (count < fewest) {
+                fewest = count;
+                nearest = &candidate;
+            }
+        }
+        auto& programLines = bootLines[program];
+        if (programLines >= LinesPerProgram || bootPrinted >= LinesPerRun) return lines;
+        ++programLines;
+        ++bootPrinted;
+        lines.push_back("program " + hexText(program) + " against the previous boot: " + std::to_string(module.words) + " SPIR-V words (" + std::to_string(module.unfoldedWords) + " unfolded), the nearest module of " + std::to_string(found->second.size()) + " in the previous boot " + std::to_string(nearest->words) + " (" + std::to_string(nearest->unfoldedWords) + " unfolded, " + (nearest->hash == module.hash ? "the same SPIR-V" : "other SPIR-V") + "); " + differences(nearest->constants, nearest->images, sorted, module.images, "the previous boot's module"));
+        return lines;
+    }
+
+private:
+    using Values = std::map<std::uint32_t, std::pair<std::optional<std::uint32_t>, std::optional<std::uint32_t>>>;
+    using Constant = ShaderRecompiler::PipelineSpecializationConstant;
+    using Image = ShaderRecompiler::SpecializationTraceImage;
+    using Descriptor = ShaderRecompiler::SpecializationTraceDescriptor;
+
+    struct Program {
+        std::uint64_t variantId = 0;
+        std::size_t words = 0;
+        std::size_t unfoldedWords = 0;
+        std::uint32_t pipelines = 0;
+        std::uint32_t lines = 0;
+        std::vector<Constant> constants;
+        std::vector<Image> images;
+        std::vector<Descriptor> descriptors;
+    };
+
+    struct BootModule {
+        std::size_t words = 0;
+        std::size_t unfoldedWords = 0;
+        ShaderRecompiler::SpirvContentHash hash;
+        std::vector<Constant> constants;
+        std::vector<Image> images;
+    };
+
+    static bool byIdAndValue(const Constant& left, const Constant& right) {
+        return std::pair{left.id, left.value} < std::pair{right.id, right.value};
+    }
+
+    [[nodiscard]] static std::string text(const std::optional<std::uint32_t>& value) {
+        if (!value) return "absent";
+        char hex[16];
+        std::snprintf(hex, sizeof(hex), "%#x", *value);
+        return hex;
+    }
+
+    [[nodiscard]] static std::string hexText(std::uint64_t value) {
+        char hex[24];
+        std::snprintf(hex, sizeof(hex), "0x%llx", static_cast<unsigned long long>(value));
+        return hex;
+    }
+
+    [[nodiscard]] static std::string counted(std::size_t count, const char* noun) {
+        return std::to_string(count) + " " + noun + (count == 1u ? "" : "s");
+    }
+
+    [[nodiscard]] static const Image* find(std::span<const Image> images, std::uint32_t image) {
+        for (const auto& entry : images) {
+            if (entry.image == image) return &entry;
+        }
+        return nullptr;
+    }
+
+    template <typename TValue>
+    [[nodiscard]] static std::string counted(const Image* before, const Image* after, TValue Image::*field) {
+        if (before == nullptr) return std::to_string(after->*field);
+        if (after == nullptr || before->*field == after->*field) return std::to_string(before->*field);
+        return std::to_string(before->*field) + "->" + std::to_string(after->*field);
+    }
+
+    [[nodiscard]] static std::string describeImage(std::uint32_t image, const Values& values, std::span<const Image> previousImages, std::span<const Image> images) {
+        const auto* before = find(previousImages, image);
+        const auto* after = find(images, image);
+        std::optional<std::uint32_t> oldMode;
+        std::optional<std::uint32_t> newMode;
+        if (const auto found = values.find(ShaderRecompiler::PipelineSpecialization::ImageBase + image * ShaderRecompiler::PipelineSpecialization::ImageWords); found != values.end()) {
+            oldMode = found->second.first;
+            newMode = found->second.second;
+        }
+        const auto side = [](const std::optional<std::uint32_t>& value, const Image* entry) {
+            return text(value) + " (" + (entry != nullptr ? entry->modeName : std::string("no mode list")) + ")";
+        };
+        auto line = "image[" + std::to_string(image) + "] mode " + side(oldMode, before) + " -> " + side(newMode, after);
+        if (before == nullptr && after == nullptr) return line;
+        const auto counts = [&](auto field, const char* one, const char* many) {
+            const auto value = counted(before, after, field);
+            return value + (value == "1" ? one : many);
+        };
+        return line + ": " + counts(&Image::modes, " mode", " modes") + ", " + counts(&Image::sites, " access site", " access sites") + ", " + counts(&Image::bodies, " mode body", " mode bodies") + " in " + counts(&Image::switchWords, " unfolded word", " unfolded words");
+    }
+
+    [[nodiscard]] static std::string differences(std::span<const Constant> before, std::span<const Image> beforeImages, std::span<const Constant> after, std::span<const Image> afterImages, const char* whose) {
+        Values values;
+        for (const auto& constant : before) values[constant.id].first = constant.value;
+        for (const auto& constant : after) values[constant.id].second = constant.value;
+        std::string changes;
+        std::size_t count = 0;
+        std::vector<std::uint32_t> images;
+        for (const auto& [id, pair] : values) {
+            if (pair.first == pair.second) continue;
+            if (++count <= NamedValues) changes += " " + ShaderRecompiler::SpecializationConstantName(id) + " " + text(pair.first) + "->" + text(pair.second);
+            if (id < ShaderRecompiler::PipelineSpecialization::ImageBase || id >= ShaderRecompiler::PipelineSpecialization::VertexBase) continue;
+            const auto image = (id - ShaderRecompiler::PipelineSpecialization::ImageBase) / ShaderRecompiler::PipelineSpecialization::ImageWords;
+            if (images.empty() || images.back() != image) images.push_back(image);
+        }
+        if (count > NamedValues) changes += " ...";
+        auto line = std::string("differs from ") + whose + " in " + std::to_string(count) + " of " + std::to_string(values.size()) + " values:" + changes;
+        for (std::size_t index = 0; index < images.size() && index < NamedImages; ++index) line += "; " + describeImage(images[index], values, beforeImages, afterImages);
+        if (images.size() > NamedImages) line += "; ...";
+        return line;
+    }
+
+    [[nodiscard]] static std::string describe(std::uint64_t program, const Program& previous, const Module& module) {
+        char variants[96];
+        if (previous.variantId == module.variantId) std::snprintf(variants, sizeof(variants), "compiled variant %016llx, as before", static_cast<unsigned long long>(module.variantId));
+        else std::snprintf(variants, sizeof(variants), "compiled variant %016llx -> %016llx", static_cast<unsigned long long>(previous.variantId), static_cast<unsigned long long>(module.variantId));
+        char head[224];
+        std::snprintf(head, sizeof(head), "pipeline %u of program 0x%llx: %zu SPIR-V words (%zu unfolded), the previous one %zu (%zu unfolded); ", previous.pipelines, static_cast<unsigned long long>(program), module.words, module.unfoldedWords, previous.words, previous.unfoldedWords);
+        return std::string(head) + variants + "; " + differences(previous.constants, previous.images, module.constants, module.images, "the previous pipeline's module") + rawDescriptors(previous.descriptors, module.descriptors);
+    }
+
+    [[nodiscard]] static std::string rawDescriptor(const Descriptor& descriptor) {
+        std::string words;
+        char word[12];
+        for (std::uint32_t index = 0; index < descriptor.dwordCount && index < descriptor.dwords.size(); ++index) {
+            std::snprintf(word, sizeof(word), " %08x", descriptor.dwords[index]);
+            words += word;
+        }
+        return words + (descriptor.null ? " (null)" : " (bound)");
+    }
+
+    [[nodiscard]] static std::string rawDescriptors(std::span<const Descriptor> before, std::span<const Descriptor> after) {
+        std::string text;
+        std::size_t count = 0;
+        for (const auto& entry : after) {
+            const auto old = std::ranges::find_if(before, [&](const Descriptor& candidate) { return candidate.image == entry.image && candidate.slot == entry.slot; });
+            if (old == before.end() || old->null == entry.null) continue;
+            if (++count > NamedDescriptors) return text + "; ...";
+            text += std::string("; ") + (entry.image ? "image[" : "buffer[") + std::to_string(entry.slot) + "] raw" + rawDescriptor(*old) + " ->" + rawDescriptor(entry);
+        }
+        return text;
+    }
+
+    [[nodiscard]] static std::size_t differenceCount(std::span<const Constant> before, std::span<const Constant> after) {
+        std::size_t count = 0;
+        std::size_t left = 0;
+        std::size_t right = 0;
+        while (left < before.size() || right < after.size()) {
+            if (right == after.size() || (left < before.size() && before[left].id < after[right].id)) {
+                ++count;
+                ++left;
+            } else if (left == before.size() || after[right].id < before[left].id) {
+                ++count;
+                ++right;
+            } else {
+                count += before[left].value != after[right].value ? 1u : 0u;
+                ++left;
+                ++right;
+            }
+        }
+        return count;
+    }
+
+    [[nodiscard]] static std::vector<std::string_view> fields(std::string_view line, char separator) {
+        std::vector<std::string_view> parts;
+        for (std::size_t start = 0;;) {
+            const auto end = line.find(separator, start);
+            parts.push_back(line.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start));
+            if (end == std::string_view::npos) return parts;
+            start = end + 1u;
+        }
+    }
+
+    template <typename TValue>
+    [[nodiscard]] static bool number(std::string_view text, TValue& value, int base) {
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value, base);
+        return !text.empty() && parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
+    }
+
+    [[nodiscard]] static bool parseRecord(std::string_view line, std::uint64_t& program, BootModule& module) {
+        const auto tokens = fields(line, ' ');
+        std::size_t count = 0;
+        if (tokens.size() < 6u || !number(tokens[0], program, 16) || !number(tokens[1], module.words, 10) || !number(tokens[2], module.unfoldedWords, 10) || !number(tokens[4], count, 10) || count > tokens.size() - 6u) return false;
+        const auto hash = fields(tokens[3], ',');
+        if (hash.size() != 2u || !number(hash[0], module.hash.low, 16) || !number(hash[1], module.hash.high, 16)) return false;
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto pair = fields(tokens[5u + index], '=');
+            Constant constant{};
+            if (pair.size() != 2u || !number(pair[0], constant.id, 16) || !number(pair[1], constant.value, 16)) return false;
+            module.constants.push_back(constant);
+        }
+        std::size_t images = 0;
+        if (!number(tokens[5u + count], images, 10) || images != tokens.size() - 6u - count) return false;
+        for (std::size_t index = 0; index < images; ++index) {
+            const auto parts = fields(tokens[6u + count + index], ',');
+            Image image;
+            if (parts.size() != 6u || !number(parts[0], image.image, 10) || !number(parts[1], image.modes, 10) || !number(parts[2], image.sites, 10) || !number(parts[3], image.bodies, 10) || !number(parts[4], image.switchWords, 10)) return false;
+            image.modeName = std::string(parts[5]);
+            std::ranges::replace(image.modeName, '+', ' ');
+            module.images.push_back(std::move(image));
+        }
+        std::ranges::sort(module.constants, byIdAndValue);
+        return true;
+    }
+
+    [[nodiscard]] std::size_t loadBootFile(std::string_view content, bool& unfinished) {
+        const auto lines = fields(content, '\n');
+        if (lines.size() < 2u || lines.front() != BootFileHeader) return 1u;
+        for (std::size_t index = 1; index < lines.size(); ++index) {
+            if (index + 1u == lines.size()) {
+                unfinished = !lines[index].empty();
+                break;
+            }
+            std::uint64_t program = 0;
+            BootModule module;
+            if (!parseRecord(lines[index], program, module)) return index + 1u;
+            bootModules[program].push_back(std::move(module));
+        }
+        return 0u;
+    }
+
+    [[nodiscard]] static std::string bootRecord(std::uint64_t program, const Module& module, std::span<const Constant> sorted) {
+        char text[128];
+        std::snprintf(text, sizeof(text), "%llx %zu %zu %llx,%llx %zu", static_cast<unsigned long long>(program), module.words, module.unfoldedWords, static_cast<unsigned long long>(module.hash.low), static_cast<unsigned long long>(module.hash.high), sorted.size());
+        std::string record = text;
+        for (const auto& constant : sorted) {
+            std::snprintf(text, sizeof(text), " %x=%x", constant.id, constant.value);
+            record += text;
+        }
+        record += " " + std::to_string(module.images.size());
+        for (const auto& image : module.images) {
+            auto modeName = image.modeName;
+            std::ranges::replace(modeName, ' ', '+');
+            record += " " + std::to_string(image.image) + "," + std::to_string(image.modes) + "," + std::to_string(image.sites) + "," + std::to_string(image.bodies) + "," + std::to_string(image.switchWords) + "," + modeName;
+        }
+        return record + "\n";
+    }
+
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, Program> programs;
+    std::uint64_t printed = 0;
+    bool bootOpen = false;
+    std::ofstream bootFile;
+    std::uint64_t bootBytes = 0;
+    std::uint64_t bootLimit = BootFileBytes;
+    std::unordered_map<std::uint64_t, std::vector<BootModule>> bootModules;
+    std::unordered_map<std::uint64_t, std::unordered_set<std::uint64_t>> recordedThisBoot;
+    std::unordered_map<std::uint64_t, std::uint32_t> bootLines;
+    std::uint64_t bootPrinted = 0;
+};
+
+}
+
+#endif
