@@ -216,7 +216,12 @@ int APS5_VABI sceVideoOutDriverTriggerEvent() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceVideoOutGetBufferInformation() {
+int APS5_VABI sceVideoOutGetBufferInformation(int handle, int index, void* first, void* second, void* third, const void* reserved) {
+    (void)index;
+    (void)third;
+    if (first == nullptr || second == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (reserved != nullptr) return VIDEO_OUT_ERROR_INVALID_VALUE;
+    if (!OpenPort(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -301,7 +306,9 @@ int APS5_VABI sceVideoOutHdmiMonitorInfoIsSupportedVideoOutMode_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceVideoOutLockBuffer() {
+int APS5_VABI sceVideoOutLockBuffer(int handle, int index) {
+    (void)index;
+    if (!OpenPort(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -317,7 +324,10 @@ int APS5_VABI sceVideoOutRazorRemoveCallback() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceVideoOutRegisterBufferAttribute() {
+int APS5_VABI sceVideoOutRegisterBufferAttribute(int handle, int index, const void* attribute) {
+    (void)index;
+    if (attribute == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!OpenPort(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -611,11 +621,15 @@ int APS5_VABI sceVideoOutSysUpdateRenderingMode() {
     return 0;
 }
 
-int APS5_VABI sceVideoOutUnlockBuffer() {
+int APS5_VABI sceVideoOutUnlockBuffer(int handle, int index) {
+    (void)index;
+    if (!OpenPort(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceVideoOutUnregisterBufferAttribute() {
+int APS5_VABI sceVideoOutUnregisterBufferAttribute(int handle, int index) {
+    (void)index;
+    if (!OpenPort(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     NotImplemented_nid_no_patch(__func__);
 }
 
