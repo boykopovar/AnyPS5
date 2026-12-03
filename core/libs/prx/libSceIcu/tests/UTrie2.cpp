@@ -427,6 +427,206 @@ void TestIndexLayoutAndBlockValidation() {
     }
 }
 
+constexpr std::uint32_t FixtureInitial = 0x1111u;
+constexpr std::uint32_t FixtureError = 0x2222u;
+constexpr std::uint32_t FixtureSpecial = 0x3333u;
+constexpr std::uint32_t FixtureHigh = 0x4444u;
+constexpr std::size_t FixtureDataLength = 0x124u;
+constexpr std::size_t FixtureBmpIndexLength = 0x840u;
+constexpr std::size_t FixtureSuppIndexLength = 0x884u;
+constexpr std::size_t FixtureSuppBlock = 0x842u;
+constexpr std::size_t FixtureSharedNullBlock = 0x40u;
+
+struct TrieFixture {
+    std::vector<std::uint32_t> words;
+    std::int32_t length;
+    std::size_t indexLength;
+    std::size_t dataMove;
+};
+
+std::uint16_t* FixtureIndex(TrieFixture& fixture) {
+    return reinterpret_cast<std::uint16_t*>(reinterpret_cast<std::uint8_t*>(fixture.words.data()) + 16);
+}
+
+void SetHeaderField(TrieFixture& fixture, std::size_t offset, std::uint16_t value) {
+    std::memcpy(reinterpret_cast<std::uint8_t*>(fixture.words.data()) + offset, &value, 2);
+}
+
+void SetFixtureData(TrieFixture& fixture, std::int32_t valueBits, std::size_t dataIndex, std::uint32_t value) {
+    auto* data = reinterpret_cast<std::uint8_t*>(fixture.words.data()) + 16 + fixture.indexLength * 2u;
+    if (valueBits == ValueBits16) {
+        const auto narrow = static_cast<std::uint16_t>(value);
+        std::memcpy(data + dataIndex * 2u, &narrow, 2);
+    } else {
+        std::memcpy(data + dataIndex * 4u, &value, 4);
+    }
+}
+
+TrieFixture BuildFixture(std::int32_t valueBits, bool supplementary) {
+    const std::size_t indexLength = supplementary ? FixtureSuppIndexLength : FixtureBmpIndexLength;
+    const std::size_t dataMove = valueBits == ValueBits16 ? indexLength : 0u;
+    const std::size_t elementSize = valueBits == ValueBits16 ? 2u : 4u;
+    const std::size_t totalBytes = 16u + indexLength * 2u + FixtureDataLength * elementSize;
+    TrieFixture fixture{std::vector<std::uint32_t>((totalBytes + 3u) / 4u, 0u), static_cast<std::int32_t>(totalBytes),
+                        indexLength, dataMove};
+    WriteHeaderWithLayout(fixture.words, static_cast<std::uint16_t>(valueBits), static_cast<std::uint16_t>(indexLength),
+                          static_cast<std::uint16_t>(FixtureDataLength >> 2),
+                          supplementary ? static_cast<std::uint16_t>(FixtureSharedNullBlock) : static_cast<std::uint16_t>(0xFFFFu),
+                          static_cast<std::uint16_t>(dataMove + 0xC0u), supplementary ? 0x22u : 0x20u);
+
+    std::uint16_t* index = FixtureIndex(fixture);
+    for (std::size_t i = 0; i < 0x820u; ++i) {
+        const std::size_t block = i < 4u ? i * 32u : 0xC0u;
+        index[i] = static_cast<std::uint16_t>((dataMove + block) >> 2);
+    }
+    index[0x4E00u >> 5] = static_cast<std::uint16_t>((dataMove + 0x100u) >> 2);
+    index[0x820u] = static_cast<std::uint16_t>(dataMove + 0x80u);
+    index[0x821u] = static_cast<std::uint16_t>(dataMove + 0x80u);
+    for (std::size_t i = 0x822u; i < 0x840u; ++i) {
+        index[i] = static_cast<std::uint16_t>(dataMove + 0xC0u);
+    }
+    if (supplementary) {
+        index[0x840u] = static_cast<std::uint16_t>(FixtureSharedNullBlock);
+        index[0x841u] = static_cast<std::uint16_t>(FixtureSuppBlock);
+        for (std::size_t j = 0; j < 64u; ++j) {
+            index[FixtureSuppBlock + j] = static_cast<std::uint16_t>((dataMove + (j == 0 ? 0x100u : 0xC0u)) >> 2);
+        }
+        index[0x882u] = 0xFFFFu;
+        index[0x883u] = 0xFFFFu;
+    }
+
+    for (std::size_t i = 0; i < FixtureDataLength; ++i) {
+        std::uint32_t value = FixtureInitial;
+        if (i >= 0x80u && i < 0xC0u) value = FixtureError;
+        if (i >= 0x100u && i < 0x120u) value = FixtureSpecial;
+        if (i == 0x120u) value = FixtureHigh;
+        SetFixtureData(fixture, valueBits, i, value);
+    }
+    return fixture;
+}
+
+UTrie2* OpenFixture(std::int32_t valueBits, TrieFixture& fixture, std::int32_t& status) {
+    status = Success;
+    return utrie2_openFromSerialized_nid_postfix(valueBits, fixture.words.data(), fixture.length, nullptr, &status);
+}
+
+void ExpectFixtureRejected(std::int32_t valueBits, TrieFixture& fixture, const char* what) {
+    std::int32_t status = Success;
+    Expect(OpenFixture(valueBits, fixture, status) == nullptr && status == InvalidFormat, what);
+}
+
+void ExpectFixtureOpens(std::int32_t valueBits, TrieFixture& fixture, const char* what) {
+    std::int32_t status = Success;
+    UTrie2* trie = OpenFixture(valueBits, fixture, status);
+    Expect(trie != nullptr && status == Success, what);
+    utrie2_close_nid_postfix(trie);
+}
+
+bool HasRange(const EnumContext& state, std::int32_t start, std::int32_t end, std::uint32_t value) {
+    for (const EnumRangeRecord& range : state.ranges) {
+        if (range.start == start && range.end == end && range.value == value) return true;
+    }
+    return false;
+}
+
+void TestPopulatedLayoutsOpen() {
+    for (const std::int32_t valueBits : {ValueBits16, ValueBits32}) {
+        for (const bool supplementary : {false, true}) {
+            TrieFixture fixture = BuildFixture(valueBits, supplementary);
+            std::int32_t actualLength = 0;
+            std::int32_t status = Success;
+            UTrie2* trie =
+                utrie2_openFromSerialized_nid_postfix(valueBits, fixture.words.data(), fixture.length, &actualLength, &status);
+            Expect(trie != nullptr && status == Success && actualLength == fixture.length,
+                   supplementary ? "supplementary trie with shared index-2 block and padding opens"
+                                 : "BMP-only trie with index2NullOffset 0xffff opens");
+
+            Expect(utrie2_get32_nid_postfix(trie, 0x0041) == FixtureInitial, "fixture ASCII value");
+            Expect(utrie2_get32_nid_postfix(trie, 0x4E00) == FixtureSpecial, "fixture BMP block start");
+            Expect(utrie2_get32_nid_postfix(trie, 0x4E1F) == FixtureSpecial, "fixture BMP block end");
+            Expect(utrie2_get32_nid_postfix(trie, 0x4E20) == FixtureInitial, "fixture BMP after block");
+            Expect(utrie2_get32_nid_postfix(trie, 0x110000) == FixtureError, "fixture error value");
+
+            EnumContext state{0, 0, 0, {}};
+            utrie2_enum_nid_postfix(trie, nullptr, CollectRange_nid_no_patch, &state);
+            Expect(HasRange(state, 0x4E00, 0x4E1F, FixtureSpecial), "fixture enum BMP block range");
+
+            if (supplementary) {
+                Expect(utrie2_get32_nid_postfix(trie, 0x10000) == FixtureInitial, "fixture shared index-2 block lookup");
+                Expect(utrie2_get32_nid_postfix(trie, 0x10800) == FixtureSpecial, "fixture supplementary block start");
+                Expect(utrie2_get32_nid_postfix(trie, 0x1081F) == FixtureSpecial, "fixture supplementary block end");
+                Expect(utrie2_get32_nid_postfix(trie, 0x10820) == FixtureInitial, "fixture supplementary after block");
+                Expect(utrie2_get32_nid_postfix(trie, 0x11000) == FixtureHigh, "fixture supplementary highValue");
+                Expect(HasRange(state, 0x10800, 0x1081F, FixtureSpecial), "fixture enum supplementary block range");
+                Expect(HasRange(state, 0x11000, 0x10FFFF, FixtureHigh), "fixture enum supplementary highValue range");
+            } else {
+                Expect(utrie2_get32_nid_postfix(trie, 0x10000) == FixtureHigh, "fixture BMP-only highValue");
+                Expect(utrie2_get32_nid_postfix(trie, 0x10FFFF) == FixtureHigh, "fixture BMP-only max code point");
+                Expect(HasRange(state, 0x10000, 0x10FFFF, FixtureHigh), "fixture enum BMP-only highValue range");
+            }
+            utrie2_close_nid_postfix(trie);
+        }
+    }
+}
+
+void TestIndex1SharesBmpBlock() {
+    for (const std::int32_t valueBits : {ValueBits16, ValueBits32}) {
+        TrieFixture fixture = BuildFixture(valueBits, true);
+        FixtureIndex(fixture)[0x840u] = 0u;
+        std::int32_t status = Success;
+        UTrie2* trie = OpenFixture(valueBits, fixture, status);
+        Expect(trie != nullptr && status == Success, "index-1 entry sharing the first BMP index-2 block opens");
+        Expect(utrie2_get32_nid_postfix(trie, 0x10000) == FixtureInitial, "shared first BMP block lookup");
+        utrie2_close_nid_postfix(trie);
+    }
+}
+
+void TestDataNullBlockBounds() {
+    for (const std::int32_t valueBits : {ValueBits16, ValueBits32}) {
+        for (const bool supplementary : {false, true}) {
+            TrieFixture lastElement = BuildFixture(valueBits, supplementary);
+            SetHeaderField(lastElement, 12, static_cast<std::uint16_t>(lastElement.dataMove + FixtureDataLength - 1u));
+            ExpectFixtureRejected(valueBits, lastElement, "dataNullOffset at final data element is rejected");
+
+            TrieFixture oneShort = BuildFixture(valueBits, supplementary);
+            SetHeaderField(oneShort, 12, static_cast<std::uint16_t>(oneShort.dataMove + FixtureDataLength - 31u));
+            ExpectFixtureRejected(valueBits, oneShort, "dataNullOffset block one element past the data is rejected");
+
+            TrieFixture exactFit = BuildFixture(valueBits, supplementary);
+            SetHeaderField(exactFit, 12, static_cast<std::uint16_t>(exactFit.dataMove + FixtureDataLength - 32u));
+            ExpectFixtureOpens(valueBits, exactFit, "dataNullOffset block ending at the data end opens");
+        }
+    }
+
+    TrieFixture beforeData = BuildFixture(ValueBits16, false);
+    SetHeaderField(beforeData, 12, static_cast<std::uint16_t>(beforeData.indexLength - 1u));
+    ExpectFixtureRejected(ValueBits16, beforeData, "16-bit dataNullOffset inside the index table is rejected");
+}
+
+void TestIndex1BlockReferences() {
+    for (const std::int32_t valueBits : {ValueBits16, ValueBits32}) {
+        TrieFixture intoUtf8 = BuildFixture(valueBits, true);
+        FixtureIndex(intoUtf8)[0x841u] = 0x820u;
+        ExpectFixtureRejected(valueBits, intoUtf8, "index-1 entry pointing at UTF-8 2-byte entries is rejected");
+
+        TrieFixture intoPadding = BuildFixture(valueBits, true);
+        FixtureIndex(intoPadding)[0x841u] = static_cast<std::uint16_t>(FixtureSuppBlock + 1u);
+        ExpectFixtureRejected(valueBits, intoPadding, "index-1 block covering trailing padding is rejected");
+
+        TrieFixture pastEnd = BuildFixture(valueBits, true);
+        FixtureIndex(pastEnd)[0x841u] = static_cast<std::uint16_t>(FixtureSuppIndexLength - 63u);
+        ExpectFixtureRejected(valueBits, pastEnd, "index-1 block extending past indexLength is rejected");
+
+        TrieFixture badSuppEntry = BuildFixture(valueBits, true);
+        FixtureIndex(badSuppEntry)[FixtureSuppBlock + 5u] = 0xFFFEu;
+        ExpectFixtureRejected(valueBits, badSuppEntry, "out-of-range data block in a supplementary index-2 block is rejected");
+
+        TrieFixture badNullIndex2 = BuildFixture(valueBits, true);
+        SetHeaderField(badNullIndex2, 10, static_cast<std::uint16_t>(FixtureSuppIndexLength - 63u));
+        ExpectFixtureRejected(valueBits, badNullIndex2, "index2NullOffset block extending past indexLength is rejected");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -436,5 +636,9 @@ int main() {
     TestMalformedSerializedBounds();
     TestReentrantCloseDuringEnum();
     TestIndexLayoutAndBlockValidation();
+    TestPopulatedLayoutsOpen();
+    TestIndex1SharesBmpBlock();
+    TestDataNullBlockBounds();
+    TestIndex1BlockReferences();
     return 0;
 }
