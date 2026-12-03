@@ -7831,7 +7831,7 @@ void drawMovedInPlaceTests() {
 alignas(16) std::array<std::uint32_t, 8> guestMovedFirst{0x51515151, 0x52525252, 0x53535353, 0x54545454, 0x55555555, 0x56565656, 0x57575757, 0x58585858};
 alignas(16) std::array<std::uint32_t, 8> guestMovedSecond{0x61616161, 0x62626262, 0x63636363, 0x64646464, 0x65656565, 0x66666666, 0x67676767, 0x68686868};
 
-void bufferReadExtentTests(bool allWritten) {
+void bufferReadExtentTests() {
     using AgcDriver::Graphics::CompiledShader;
     using AgcDriver::Graphics::DescriptorCache;
     using AgcDriver::Graphics::Recorder;
@@ -7847,7 +7847,7 @@ void bufferReadExtentTests(bool allWritten) {
     input.bufferAtomic = {false};
     input.bufferRead = {true};
     input.bufferReadExtent = {12};
-    if (allWritten) {
+    if (std::getenv("APS5_ALL_BUFFERS_WRITTEN") != nullptr) {
         Require(ShaderResources::GuestBufferBytes(input, 0) == 1, "forced writable binding gained a read-only extent");
         return;
     }
@@ -16607,7 +16607,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && (std::string_view(argv[1]) == "--buffer-read-extents" || std::string_view(argv[1]) == "--buffer-read-extents-all-written")) {
-            bufferReadExtentTests(std::string_view(argv[1]) == "--buffer-read-extents-all-written");
+            bufferReadExtentTests();
             return 0;
         }
         if (argc == 2 && (std::string_view(argv[1]) == "--resource-content-key" || std::string_view(argv[1]) == "--benchmark-resource-content-key")) {
@@ -16714,7 +16714,7 @@ int main(int argc, char** argv) {
         }
         RunGuestLeaseWaitTests();
         ResourceContentKeyTests(false);
-        bufferReadExtentTests(false);
+        bufferReadExtentTests();
         stateTests();
         unitFlagsTests();
         pipelineStoreLazyBufferPoolTests();

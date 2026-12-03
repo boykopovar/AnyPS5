@@ -1796,8 +1796,7 @@ static bool OverwriteAliased(std::span<const CompiledShader> shaders, const Shad
                 for (std::uint32_t element = 0; element < binding.count; ++element) {
                     const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
                     const auto base = std::uint64_t{words[0]} | (std::uint64_t{words[1] & 0xffffu} << 32u);
-                    const auto stride = (words[1] >> 16u) & 0x3fffu;
-                    auto bytes = stride != 0u ? std::uint64_t{words[2]} * stride : std::uint64_t{words[2]};
+                    auto bytes = ShaderResources::GuestBufferBytes(binding, element);
                     if (element < binding.bufferExtent.size()) bytes = std::max<std::uint64_t>(bytes, binding.bufferExtent[element]);
                     if (touches(base, std::max<std::uint64_t>(bytes, 1u))) return true;
                 }
