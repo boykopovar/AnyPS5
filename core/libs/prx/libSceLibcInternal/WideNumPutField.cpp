@@ -6,8 +6,6 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
-#include <algorithm>
-#include <array>
 #include <atomic>
 #include <cerrno>
 #include <climits>
@@ -67,18 +65,13 @@ bool CopyGuestBytes(std::string& out, const char* source, std::size_t bytes) {
     out.clear();
     if (bytes == 0) return true;
     if (!ValidSpan(source, bytes)) return false;
-    std::array<char, 4096> chunk{};
-    const char* cursor = source;
-    std::size_t remaining = bytes;
-    while (remaining > 0) {
-        const std::size_t step = std::min(remaining, chunk.size());
-        if (!CopyInBytes(chunk.data(), cursor, step)) {
-            out.clear();
-            return false;
-        }
-        out.append(chunk.data(), step);
-        cursor += step;
-        remaining -= step;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    if (!GuestReadable_nid_no_patch(source, bytes)) return false;
+    out.resize(bytes);
+    if (!GuestCopyInUnsynced_nid_no_patch(out.data(), source, bytes)) {
+        out.clear();
+        return false;
     }
     return true;
 }

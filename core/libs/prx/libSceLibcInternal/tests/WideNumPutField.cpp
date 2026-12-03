@@ -2,6 +2,7 @@
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -187,6 +188,25 @@ void CheckErrors() {
 GuestLocale::String g_malformedGrouping{};
 unsigned g_freeCalls = 0;
 std::set<void*> g_live;
+void* g_trappedDigitsPage = nullptr;
+std::size_t g_trappedDigitsPageSize = 0;
+unsigned g_trappedDigitsReadCalls = 0;
+
+void ResolveTrappedDigitsHook(std::uintptr_t address, std::size_t) {
+    if (g_trappedDigitsPage) {
+        const auto base = reinterpret_cast<std::uintptr_t>(g_trappedDigitsPage);
+        if (address >= base && address < base + g_trappedDigitsPageSize) {
+            ++g_trappedDigitsReadCalls;
+#ifdef _WIN32
+            DWORD previous = 0;
+            Require(VirtualProtect(g_trappedDigitsPage, g_trappedDigitsPageSize, PAGE_READWRITE, &previous) != 0, "unprotect trapped digits");
+#else
+            Require(mprotect(g_trappedDigitsPage, g_trappedDigitsPageSize, PROT_READ | PROT_WRITE) == 0, "unprotect trapped digits");
+#endif
+        }
+    }
+    errno = 96;
+}
 
 GuestLocale::String* APS5_VABI MalformedGrouping(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) {
     *result = g_malformedGrouping;
@@ -279,6 +299,50 @@ void CheckGuestPointers() {
     Require(ThrowsInvalidArgument([&] {
         WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &validIos, u'*', reinterpret_cast<char*>(guard), std::size_t{1} << 40);
     }), "rejects huge guard-page digit count without bad_alloc");
+
+    const std::size_t prefixPages = 16;
+#ifdef _WIN32
+    auto* prefixRegion = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * (prefixPages + 1), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(prefixRegion != nullptr, "allocate prefix test pages");
+    std::memset(prefixRegion, '5', page * prefixPages);
+    Require(VirtualProtect(prefixRegion + page * prefixPages, page, PAGE_NOACCESS, &previous) != 0, "protect prefix guard page");
+#else
+    auto* prefixRegion = static_cast<unsigned char*>(mmap(nullptr, page * (prefixPages + 1), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(prefixRegion != MAP_FAILED, "allocate prefix test pages");
+    std::memset(prefixRegion, '5', page * prefixPages);
+    Require(mprotect(prefixRegion + page * prefixPages, page, PROT_NONE) == 0, "protect prefix guard page");
+#endif
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &validIos, u'*', reinterpret_cast<char*>(prefixRegion), page * prefixPages + 16);
+    }), "rejects large readable prefix followed by guard page before allocation");
+    Require(stream.accepted.empty(), "rejected prefix-plus-guard digits emit no output");
+
+    prefixRegion[0] = '4';
+    prefixRegion[1] = '2';
+#ifdef _WIN32
+    Require(VirtualProtect(prefixRegion, page, PAGE_NOACCESS, &previous) != 0, "arm trapped digits page");
+#else
+    Require(mprotect(prefixRegion, page, PROT_NONE) == 0, "arm trapped digits page");
+#endif
+    g_trappedDigitsPage = prefixRegion;
+    g_trappedDigitsPageSize = page;
+    g_trappedDigitsReadCalls = 0;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ResolveTrappedDigitsHook);
+    stream = MakeWide();
+    validIos.width = 4;
+    errno = 74;
+    const GuestLocale::OutputIterator trappedOut = WideIntegerPut(
+        nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &validIos, u'*', reinterpret_cast<char*>(prefixRegion), 2);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    g_trappedDigitsPage = nullptr;
+    Require(errno == 74 && g_trappedDigitsReadCalls == 1, "read-trapped digits prepared once and preserved errno");
+    Require(!trappedOut.failed && stream.accepted == u"**42" && validIos.width == 0, "read-trapped digits formatted cleanly");
+    stream = MakeWide();
+#ifdef _WIN32
+    Require(VirtualFree(prefixRegion, 0, MEM_RELEASE) != 0, "release prefix test pages");
+#else
+    Require(munmap(prefixRegion, page * (prefixPages + 1)) == 0, "release prefix test pages");
+#endif
 
     const std::uint64_t savedPunctId = _ZNSt8numpunctIwE2idE_nid_postfix;
     const std::uint64_t savedCtypeId = _ZNSt5ctypeIwE2idE_nid_postfix;
