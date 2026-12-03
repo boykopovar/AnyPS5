@@ -4529,6 +4529,27 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     const bool recordDraws = RecordDraws();
     auto* recorder = prepared.recorder = Recorder::Active();
     bool recordable = recordDraws && recorder != nullptr && dumpLimit == 0 && std::all_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.resident != nullptr || binding.multisampled; });
+    static const bool drawTransitions = std::getenv("APS5_DRAW_TRANSITIONS") != nullptr;
+    auto& masked = prepared.masked;
+    masked = maskedState(state, inputs.fragmentOutputs);
+    if (std::any_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.proxied || binding.stagedTemporary != nullptr || binding.dump != nullptr; })) recipeOut = nullptr;
+    for (std::size_t index = 0; index < targets.size(); ++index) {
+        if (!targets[index].proxied) continue;
+        if (!masked.has_value()) masked = state;
+        masked->colors[index].format = AttachmentProxyFormat(context, state.colors[index].format);
+        masked->blends.at(state.colors[index].exportIndex).colorWriteMask &= VK_COLOR_COMPONENT_R_BIT;
+    }
+    if (stencilReferences.empty() && context.descriptorCache != nullptr && UnlockedPipelineBuild::Open() && !DefersPipelineBuild(shaders)) {
+        const auto* known = findShape(context, prepared.shape);
+        if (known == nullptr || known->choices.empty()) {
+            const auto described = DescribeSetLayouts(context, shaders);
+            const auto earlyLayout = recordable && !drawTransitions ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            if (StartUnlockedPipelineBuild(context, masked.has_value() ? *masked : state, inputs.VertexLayout(), described.View(), shaders, earlyLayout)) {
+                report(" pipeline building outside the GPU mutex");
+                return false;
+            }
+        }
+    }
     auto& resolved = prepared.resolved;
     resolved = resolveDrawResources(context, state, draw, shaders, snapshots, indexBytes, recordable, plan, outcome, timer);
     if (stopAfterResolve.load(std::memory_order_relaxed) != 0) {
@@ -4706,7 +4727,6 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     // A recorded draw renders into its resident targets in the general layout (recordDraw). Debug
     // aid: APS5_DRAW_TRANSITIONS=1 keeps the per-draw upload and download barriers, the layout
     // transitions of every target and one pass per draw, as before.
-    static const bool drawTransitions = std::getenv("APS5_DRAW_TRANSITIONS") != nullptr;
     const bool lean = prepared.lean = recorded && !drawTransitions;
     const bool multisampled = prepared.multisampled = std::any_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.multisampled; });
     Require(lean || !multisampled, "multisampled draws are only rendered as recorded draws");
@@ -4728,16 +4748,6 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     }
     if (state.depth) RequireNoNativeDepthFeedback_nid_no_patch(context, *state.depth, resources->SampledTextures());
     APS5_LOG_CHARS_OUT_DEBUG("Creating Pipeline");
-    // The state is copied only when a mask must change.
-    auto& masked = prepared.masked;
-    masked = maskedState(state, inputs.fragmentOutputs);
-    if (std::any_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.proxied || binding.stagedTemporary != nullptr || binding.dump != nullptr; })) recipeOut = nullptr;
-    for (std::size_t index = 0; index < targets.size(); ++index) {
-        if (!targets[index].proxied) continue;
-        if (!masked.has_value()) masked = state;
-        masked->colors[index].format = AttachmentProxyFormat(context, state.colors[index].format);
-        masked->blends.at(state.colors[index].exportIndex).colorWriteMask &= VK_COLOR_COMPONENT_R_BIT;
-    }
     const State& pipelineState = masked.has_value() ? *masked : state;
     static const bool verifySetLayouts = std::getenv("APS5_VERIFY_SET_LAYOUTS") != nullptr;
     if (verifySetLayouts && context.descriptorCache != nullptr) {
@@ -4776,7 +4786,13 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                 return false;
             }
         }
-        if (!repeated && pipeline == nullptr) pipeline = CachedPipeline(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, nullptr, &storeHash);
+        if (!repeated && pipeline == nullptr) {
+            pipeline = ResidentPipelineOrUnlockedBuild(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, &storeHash);
+            if (pipeline == nullptr) {
+                report(" pipeline building outside the GPU mutex");
+                return false;
+            }
+        }
         if (memoized) rememberShape(context, prepared.shape, targets, repeated ? nullptr : &pipeline, storeHash, inputs.VertexLayout(), layouts, shaders, attachmentLayout, inputs.fragmentOutputs);
     }
     // Resident targets' views are stable while their storage image lives, so the framebuffer is
@@ -5291,6 +5307,7 @@ DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParam
             })) return DrawResult::NeedsIndividualRecords;
     }
     if (state.stages.tessellationGeometry) {
+        UnlockedPipelineBuild::Refuse();
         drawTessellationGeometry(context, state, draw, shaders, snapshots, trace);
         return DrawResult::Handled;
     }
@@ -5298,6 +5315,7 @@ DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParam
         const auto limit = context.meshLimits.maxMeshOutputLayers;
         Require(limit != 0u && !state.depth, "mesh layer windows require a nonzero output limit and color-only layered rendering");
         Require(std::ranges::all_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->layerReplaySafe; }), "mesh layer windows refuse shaders with guest memory writes, clocks or unproven side effects");
+        UnlockedPipelineBuild::Refuse();
         if (recipeOut != nullptr) recipeOut->reset();
         const auto makeWindow = [&](std::uint32_t base) {
             auto window = state;
