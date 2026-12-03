@@ -38,6 +38,11 @@ bool APS5_VABI JSObjectHasPropertyForKey(const void* context, const void* object
     return Bridge(__func__).hasPropertyForKey(context, object, key, exception);
 }
 
+void* APS5_VABI JSWeakObjectMapCreate(const void* context, void* privateData, Jsc::WeakMapDestroyedCallback callback) {
+    if (!context) throw std::invalid_argument("JSWeakObjectMapCreate: null context");
+    return Bridge(__func__).createWeakObjectMap(context, privateData, callback);
+}
+
 void APS5_VABI _ZN3WTF13StringBuilder6resizeEj(Jsc::WtfAbi::StringBuilder* self, unsigned newSize) {
     if (!self) throw std::invalid_argument(__func__);
     Bridge(__func__).resizeStringBuilder(self, newSize);
@@ -57,6 +62,16 @@ Jsc::WtfAbi::TextStream* APS5_VABI _ZN3WTF10TextStreamlsERKNS0_30FormatNumberRes
     if (!self || !number) throw std::invalid_argument(__func__);
     Bridged(&Jsc::ApiBridge::appendNumberRespectingIntegers, __func__)(self, number->value);
     return self;
+}
+
+void APS5_VABI _ZN3WTF3URLC1ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(Jsc::WtfAbi::URL* self, const Jsc::WtfAbi::URL* base, const Jsc::WtfAbi::String* relative, const void* encoding) {
+    if (!self || !base || !relative) throw std::invalid_argument(__func__);
+    Bridged(&Jsc::ApiBridge::constructUrl, __func__)(self, base, relative, encoding);
+}
+
+void APS5_VABI _ZN3WTF3URL11setPasswordENS_10StringViewE(Jsc::WtfAbi::URL* self, Jsc::WtfAbi::StringView password) {
+    if (!self) throw std::invalid_argument(__func__);
+    Bridged(&Jsc::ApiBridge::setUrlPassword, __func__)(self, password);
 }
 
 }
