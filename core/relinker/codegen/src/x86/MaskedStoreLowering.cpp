@@ -104,7 +104,7 @@ void EmitMaskedStore(StubBodyBuilder& body, const MaskedStoreOperands& operands)
 std::optional<ProbedStoreOperands> DecodeHalfFloatStore(const std::uint8_t* data, const std::size_t length) {
     std::size_t vex = 0;
     while (vex < length && _prefix(data[vex])) ++vex;
-    if (vex + 5 > length || data[vex] != 0xC4 || (data[vex + 1] & 0x1F) != kVexMap0F3A || (data[vex + 2] & 0x83) != kVexPp66 || data[vex + 3] != kVcvtps2ph || (data[vex + 4] >> 6) == 3)
+    if (vex + 5 > length || data[vex] != 0xC4 || (data[vex + 1] & 0x1F) != kVexMap0F3A || (data[vex + 2] & 0xFB) != (0x78 | kVexPp66) || data[vex + 3] != kVcvtps2ph || (data[vex + 4] >> 6) == 3)
         return std::nullopt;
     const auto extensions = static_cast<std::uint8_t>(~data[vex + 1]);
     const auto rex = static_cast<std::uint8_t>(((extensions & 0x20) >> 5) | ((extensions & 0x40) >> 5));
