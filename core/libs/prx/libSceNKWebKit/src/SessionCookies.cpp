@@ -127,6 +127,37 @@ struct OwnedUrl {
     URL url{};
 };
 
+void ValidateUrlOffsets(const URL& url, const char* message) {
+    const unsigned stringLength = url.impl ? url.impl->length : 0;
+    const unsigned schemeEnd = url.bits >> 6;
+    const unsigned portLength = (url.bits >> 3) & 7u;
+    if (schemeEnd > url.userStart ||
+        url.userStart > url.userEnd ||
+        url.userEnd > url.passwordEnd ||
+        url.passwordEnd > url.hostEnd ||
+        url.hostEnd > url.pathAfterLastSlash ||
+        portLength > url.pathAfterLastSlash - url.hostEnd ||
+        url.pathAfterLastSlash > url.pathEnd ||
+        url.pathEnd > url.queryEnd ||
+        url.queryEnd > stringLength)
+        throw std::invalid_argument(message);
+    if ((url.bits & 1u) != 0) {
+        if (url.passwordEnd != url.userStart && url.passwordEnd == url.hostEnd)
+            throw std::invalid_argument(message);
+        const unsigned basePathStart = url.hostEnd + portLength;
+        if (basePathStart == schemeEnd + 1 && url.impl && stringLength - basePathStart > 1) {
+            const auto view = NKWebKit::WtfAbi::ViewOf(url.impl);
+            const auto unitAt = [&](unsigned index) -> char16_t {
+                return view.is8Bit
+                    ? static_cast<char16_t>(static_cast<const unsigned char*>(view.data)[index])
+                    : static_cast<const char16_t*>(view.data)[index];
+            };
+            if (unitAt(basePathStart) == '/' && unitAt(basePathStart + 1) == '.' && basePathStart + 2 > url.pathEnd)
+                throw std::invalid_argument(message);
+        }
+    }
+}
+
 OwnedUrl ReadGuestUrl(const URL* guestUrl, const char* message) {
     URL rawUrl{};
     if (!CopyIn(guestUrl, rawUrl)) throw std::invalid_argument(message);
@@ -134,6 +165,7 @@ OwnedUrl ReadGuestUrl(const URL* guestUrl, const char* message) {
     owned.backing = CloneGuestString(rawUrl.impl, message);
     owned.url = rawUrl;
     owned.url.impl = owned.backing.impl;
+    ValidateUrlOffsets(owned.url, message);
     return owned;
 }
 

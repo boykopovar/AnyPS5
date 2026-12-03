@@ -409,6 +409,35 @@ void CheckGuardedPointers() {
         _ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(&isolatedSession, &badUrlData);
     });
 
+    URL badUrlQueryEnd = target.url;
+    badUrlQueryEnd.queryEnd = static_cast<unsigned>(target.text.size()) + 1;
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(&isolatedSession, &badUrlQueryEnd);
+    });
+
+    URL badUrlHostPastPath = target.url;
+    badUrlHostPastPath.hostEnd = badUrlHostPastPath.pathAfterLastSlash + 1;
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEERKNS1_3URLESB_(&isolatedSession, &emptyVec, &badUrlHostPastPath, &target.url);
+    });
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEERKNS1_3URLESB_(&isolatedSession, &emptyVec, &target.url, &badUrlHostPastPath);
+    });
+
+    URL badUrlPortOverflow = target.url;
+    badUrlPortOverflow.bits |= (7u << 3);
+    badUrlPortOverflow.pathAfterLastSlash = badUrlPortOverflow.hostEnd + 1;
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(&isolatedSession, &badUrlPortOverflow);
+    });
+
+    URL badUrlCredsAtHostEnd = target.url;
+    badUrlCredsAtHostEnd.userEnd = badUrlCredsAtHostEnd.hostEnd;
+    badUrlCredsAtHostEnd.passwordEnd = badUrlCredsAtHostEnd.hostEnd;
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(&isolatedSession, &badUrlCredsAtHostEnd);
+    });
+
     RequireThrowsInvalidArgument([&] {
         _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEERKNS1_3URLESB_(&isolatedSession, guardVector, &target.url, &target.url);
     });
