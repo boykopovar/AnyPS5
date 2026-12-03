@@ -128,6 +128,27 @@ void testReserveGrowthLock() {
     check(growth.calls == 1, "a command buffer grown by Reserve was grown again by a waiting Allocate");
 }
 
+void testResetGrowthLock() {
+    ConcurrentGrowth growth;
+    CommandBuffer buffer{nullptr, nullptr, nullptr, nullptr, growConcurrent, &growth, 0};
+    std::thread reserving([&] { Agc::Command::Reserve(&buffer, 4, __func__); });
+    while (!growth.entered) std::this_thread::yield();
+    const auto* reset = sceAgcAcbResetQueue(&buffer, 0x40, 0);
+    reserving.join();
+    check(growth.most == 1 && growth.calls == 1, "queue reset did not share the allocator growth lock");
+    check(reset == growth.words.data() && buffer.cursor_up == reset + 15, "waiting reset did not write a complete packet sequence");
+
+    ConcurrentGrowth resetGrowth;
+    CommandBuffer growingReset{nullptr, nullptr, nullptr, nullptr, growConcurrent, &resetGrowth, 0};
+    std::uint32_t* firstPacket = nullptr;
+    std::thread resetting([&] { firstPacket = sceAgcAcbResetQueue(&growingReset, 0x40, 0); });
+    while (!resetGrowth.entered) std::this_thread::yield();
+    const auto* nextPacket = Agc::Command::Allocate(&growingReset, 4, __func__);
+    resetting.join();
+    check(resetGrowth.most == 1 && resetGrowth.calls == 1, "allocation did not wait for queue reset growth");
+    check(firstPacket == resetGrowth.words.data() && nextPacket == firstPacket + 15, "allocation split the reset packet sequence");
+}
+
 void testPackets() {
     Storage storage;
     sceAgcDcbResetQueue(&storage.buffer, 0, 3);
@@ -1532,6 +1553,7 @@ int main(int argc, char** argv) {
         }
         testPackets();
         testReserveGrowthLock();
+        testResetGrowthLock();
         testEventWrite();
         testAcquireMem();
         testNop();
