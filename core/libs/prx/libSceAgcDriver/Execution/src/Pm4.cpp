@@ -1138,13 +1138,20 @@ DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueSta
     return {address, count, indexSize, queue.instanceCount, packet.back(), true, indexOffset->second, 0};
 }
 
-std::vector<std::uint32_t> ReadIndirectRegisters(std::span<const std::uint32_t> packet) {
+std::pair<std::uint64_t, std::size_t> IndirectRegisterRange(std::span<const std::uint32_t> packet) {
     require(packet.size() == 5 && IndirectRegisterOpcode((packet[0] >> 8u) & 0xffu), "expected indirect register packet");
+    const auto wordsPerRegister = packet[3] == 0x80000000u ? 2u : 1u;
+    return {address(packet[1], packet[2]), static_cast<std::size_t>(packet[4]) * wordsPerRegister * sizeof(std::uint32_t)};
+}
+
+std::vector<std::uint32_t> ReadIndirectRegisters(std::span<const std::uint32_t> packet) {
+    const auto [begin, bytes] = IndirectRegisterRange(packet);
+    const auto words = bytes / sizeof(std::uint32_t);
     // Named for the [hooksync] attribution (the read goes through the flush hook).
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Registers);
     if (packet[3] != 0x80000000u) {
-        std::vector<std::uint32_t> values(packet[4]);
-        GuestMemory::Read(address(packet[1], packet[2]), std::as_writable_bytes(std::span(values)), 4);
+        std::vector<std::uint32_t> values(words);
+        GuestMemory::Read(begin, std::as_writable_bytes(std::span(values)), 4);
         std::vector<std::uint32_t> pairs;
         pairs.reserve(values.size() * 2);
         for (std::size_t i = 0; i < values.size(); ++i) {
@@ -1153,8 +1160,8 @@ std::vector<std::uint32_t> ReadIndirectRegisters(std::span<const std::uint32_t> 
         }
         return pairs;
     }
-    std::vector<std::uint32_t> pairs(static_cast<std::size_t>(packet[4]) * 2);
-    GuestMemory::Read(address(packet[1], packet[2]), std::as_writable_bytes(std::span(pairs)), 4);
+    std::vector<std::uint32_t> pairs(words);
+    GuestMemory::Read(begin, std::as_writable_bytes(std::span(pairs)), 4);
     return pairs;
 }
 

@@ -150,7 +150,44 @@ void integers() {
     std::printf("atomic integer examples passed: %u\n", checks);
 }
 
+void registerListRuntimeReads() {
+    Storage storage;
+    AgcDriver::DriverDetail::RegisterLists lists;
+    std::vector<std::uint32_t> commands;
+    const auto appendTable = [&](const void* table, bool pairs) {
+        const auto cursor = commands.size();
+        const auto base = reinterpret_cast<std::uintptr_t>(table);
+        const std::array<std::uint32_t, 5> read{
+            0xc0036300u, static_cast<std::uint32_t>(base), static_cast<std::uint32_t>(base >> 32u),
+            pairs ? 0x80000000u : 0x10u, 1,
+        };
+        commands.insert(commands.end(), read.begin(), read.end());
+        lists.append(cursor, {0x10u, 1u});
+        return cursor;
+    };
+
+    const auto early = appendTable(&storage.words[1], true);
+    const auto write = packet(&storage.words[1], 0x67u, 1u, 0, 0x40000200u);
+    commands.insert(commands.end(), write.begin(), write.end());
+    const auto paired = appendTable(&storage.words[1], true);
+    const auto following = appendTable(&storage.words[2], false);
+
+    const auto destination = reinterpret_cast<std::uintptr_t>(&storage.words[3]);
+    const std::array<std::uint32_t, 5> dump{
+        0xc0038300u, 0, 1, static_cast<std::uint32_t>(destination), static_cast<std::uint32_t>(destination >> 32u),
+    };
+    commands.insert(commands.end(), dump.begin(), dump.end());
+    const auto contiguous = appendTable(&storage.words[3], false);
+
+    lists.markRuntimeReads(commands);
+    check(lists.find(early) != nullptr, "a table before its writer lost its submission snapshot");
+    check(lists.find(following) != nullptr, "an adjacent table lost its submission snapshot");
+    check(lists.find(paired) == nullptr, "an overlapping runtime store left a paired table cached");
+    check(lists.find(contiguous) == nullptr, "a constant-RAM dump left a contiguous table cached");
+}
+
 void protocol() {
+    registerListRuntimeReads();
     Storage storage;
     AgcDriver::QueueState queue;
     auto valid = packet(&storage.words[1], 0x67, 1, 0, 0x40000200u);
