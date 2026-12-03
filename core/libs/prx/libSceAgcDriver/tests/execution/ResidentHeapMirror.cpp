@@ -328,7 +328,7 @@ void StagingChunkTests(AgcDriver::VulkanDevice& device) {
     }
 }
 
-void StagingWaveTests(AgcDriver::VulkanDevice& device) {
+void StagingWaveTests(AgcDriver::VulkanDevice& device, std::uint64_t heldElsewhere) {
     constexpr std::uint64_t Chunk = 32u << 20u;
     constexpr std::uint64_t LargeBytes = 112u << 20u;
     constexpr std::uint64_t First = 3 * Chunk - Threads / 2 * ThreadStride;
@@ -338,14 +338,16 @@ void StagingWaveTests(AgcDriver::VulkanDevice& device) {
     for (std::uint64_t block = 0; block < LargeBytes; block += Block) read.Store(block + 8, 0x11u);
     for (std::uint32_t thread = 0; thread < Threads; ++thread) read.Store(First + thread * ThreadStride, Pattern(thread));
     const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    AgcDriver::Graphics::HoldHeapMirrorStagingForTests(heldElsewhere);
     AgcDriver::Graphics::SetHeapMirrorStagingWaveForTests(Chunk);
     Dispatch(device, read.Address() + First, written.Address(), output);
-    const auto peak = AgcDriver::Graphics::HeapMirrorStagingPeak();
+    const auto peak = AgcDriver::Graphics::HeapMirrorStagingPeak() - heldElsewhere;
     AgcDriver::Graphics::SetHeapMirrorStagingWaveForTests(0);
+    AgcDriver::Graphics::HoldHeapMirrorStagingForTests(0);
     for (std::uint32_t thread = 0; thread < Threads; ++thread) {
         Require(output.Data()[thread] == Pattern(thread), "resident heap mirror: an upload split into staging waves: thread " + std::to_string(thread) + " read " + Hex(output.Data()[thread]) + " at heap offset " + Hex(First + thread * ThreadStride) + ", expected " + Hex(Pattern(thread)));
     }
-    Require(peak <= Chunk, "resident heap mirror: the upload of a " + std::to_string(LargeBytes >> 20u) + " MiB heap mirror held " + std::to_string(peak >> 20u) + " MiB of staging buffers at once with a wave of " + std::to_string(Chunk >> 20u) + " MiB");
+    Require(peak <= Chunk, "resident heap mirror: the upload of a " + std::to_string(LargeBytes >> 20u) + " MiB heap mirror held " + std::to_string(peak >> 20u) + " MiB of staging buffers at once with a wave of " + std::to_string(Chunk >> 20u) + " MiB, beside " + std::to_string(heldElsewhere >> 20u) + " MiB counted as held by another recorder");
 }
 
 void StorageImageZeroStoreTests(AgcDriver::VulkanDevice& device) {
@@ -882,7 +884,8 @@ int main() {
         if (sparse) {
             ResidentTests(*device);
             StagingChunkTests(*device);
-            StagingWaveTests(*device);
+            StagingWaveTests(*device, 0);
+            StagingWaveTests(*device, 96u << 20u);
             ReusedAddressTests(*device);
             JoinedImportTests(*device);
         } else {

@@ -370,6 +370,13 @@ std::uint64_t HeapMirrorStagingPeak() {
     return stagingPeak.load(std::memory_order_relaxed);
 }
 
+void HoldHeapMirrorStagingForTests(std::uint64_t bytes) {
+    static std::uint64_t held = 0;
+    stagingLive.fetch_add(bytes - held, std::memory_order_relaxed);
+    held = bytes;
+    stagingPeak.store(stagingLive.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+
 void SetResidentAddressSpaceLimit(std::uint64_t bytes) {
     auto& devices = Devices();
     std::lock_guard lock(devices.mutex);
