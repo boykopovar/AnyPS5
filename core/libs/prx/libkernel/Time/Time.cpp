@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <map>
@@ -184,14 +185,14 @@ extern "C" void KernelPauseGuestClock_nid_no_patch() {
 }
 
 extern "C" std::uint64_t KernelBeginHostStall_nid_no_patch() {
-    auto& stall = Stall();
-    std::lock_guard lock(stall.mutex);
     try {
+        auto& stall = Stall();
+        std::lock_guard lock(stall.mutex);
         const auto id = stall.next;
         stall.open.emplace(id, TimedWait::NowNanos());
         ++stall.next;
         return id;
-    } catch (const std::bad_alloc&) {
+    } catch (const std::exception&) {
         return 0;
     }
 }
