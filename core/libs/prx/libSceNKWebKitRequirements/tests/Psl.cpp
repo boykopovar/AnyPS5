@@ -1,13 +1,38 @@
 #include "prx/libSceNKWebKitRequirements/libSceNKWebKitRequirements.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <libpsl.h>
+
+#include <cerrno>
 #include <cstdint>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
 
 namespace {
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == sizeof(FileStream)) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
 
 void AssertTrue(bool condition, const char* message) {
     if (!condition) {
@@ -76,6 +101,24 @@ void TestSuffixAndRegistrableDomain() {
     AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "www.example.com", "example.com") == 1, "cookie domain example.com should be acceptable");
     AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "www.example.com", "com") == 0, "cookie domain com should not be acceptable");
     AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "www.example.com", "other.com") == 0, "cookie domain other.com should not be acceptable");
+
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "192.168.0.1", "192.168.0.1") == 1, "an IPv4 host should accept its own address");
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "192.168.0.1", "0.1") == 0, "an IPv4 host should reject a cookie domain that only ends it");
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "1.2.3", "2.3") == 1, "1.2.3 is a host name for inet_pton");
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "0x7f.0.0.1", "0.0.1") == 1, "0x7f.0.0.1 is a host name for inet_pton");
+
+    const char* const names[][2]{{"WWW.Example.COM", "example.com"}, {"www.example.com", "EXAMPLE.COM"},
+        {"www.example.com", "..example.com"}, {"remember.his.name", "his.name"}, {"forgot.his.name", "his.name"},
+        {"sub.domain.co.uk", "domain.co.uk"}, {"example.com", "www.example.com"}, {"wwwexample.com", "example.com"}};
+    for (const auto& name : names) {
+        AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, name[0], name[1]) == psl_is_cookie_domain_acceptable(psl_builtin(), name[0], name[1]),
+            "psl_is_cookie_domain_acceptable should answer as libpsl for host names");
+    }
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "WWW.Example.COM", "example.com") == 0, "libpsl compares names case-sensitively, as it expects lowercase input");
+    errno = 37;
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, reinterpret_cast<const char*>(0x10), "example.com") == 0, "an unreadable host should be rejected");
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "www.example.com", reinterpret_cast<const char*>(0x10)) == 0, "an unreadable cookie domain should be rejected");
+    AssertTrue(errno == 37, "cookie domain checks should preserve errno");
 }
 
 void TestStringConversionAndFileLoading() {
@@ -102,15 +145,31 @@ void TestStringConversionAndFileLoading() {
     AssertTrue(psl_suffix_wildcard_count_nid_postfix(loadedPsl) == 1, "loaded psl wildcard count mismatch");
     psl_free_nid_postfix(loadedPsl);
 
-    FileStream* fp = fopen_nid_postfix(datPath, "r");
-    AssertTrue(fp != nullptr, "cannot reopen the test list through the guest stdio");
-    NKWebKit::GuestPslCtx* fpPsl = psl_load_fp_nid_postfix(fp);
-    AssertTrue(feof_nid_postfix(fp) != 0, "psl_load_fp should read the guest stream to its end");
-    AssertTrue(fclose_nid_postfix(fp) == 0, "guest fclose failed");
-    AssertTrue(psl_load_fp_nid_postfix(nullptr) == nullptr, "psl_load_fp of a null stream should fail");
-    AssertTrue(fpPsl != nullptr, "psl_load_fp failed");
-    AssertTrue(psl_is_public_suffix_nid_postfix(fpPsl, "org") == 1, "fp psl 'org' failed");
-    psl_free_nid_postfix(fpPsl);
+    {
+        const ScopedHostWriteHook hostWriteHook;
+        auto* unmapped = reinterpret_cast<FileStream*>(std::uintptr_t{0x10});
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(unmapped);
+        g_expectedHostWriteHits = 0;
+        errno = 37;
+        AssertTrue(psl_load_fp_nid_postfix(unmapped) == nullptr, "psl_load_fp of an unmapped stream should fail");
+        AssertTrue(g_expectedHostWriteHits == 1, "unmapped psl_load_fp check should open HostWrite");
+        AssertTrue(errno == 37, "rejected psl_load_fp should preserve errno");
+
+        FileStream* fp = fopen_nid_postfix(datPath, "r");
+        AssertTrue(fp != nullptr, "cannot reopen the test list through the guest stdio");
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(fp);
+        g_expectedHostWriteHits = 0;
+        errno = EBUSY;
+        NKWebKit::GuestPslCtx* fpPsl = psl_load_fp_nid_postfix(fp);
+        AssertTrue(errno == EBUSY, "psl_load_fp should preserve host errno");
+        AssertTrue(g_expectedHostWriteHits == 1, "psl_load_fp should open HostWrite for the guest stream");
+        AssertTrue(feof_nid_postfix(fp) != 0, "psl_load_fp should read the guest stream to its end");
+        AssertTrue(fclose_nid_postfix(fp) == 0, "guest fclose failed");
+        AssertTrue(psl_load_fp_nid_postfix(nullptr) == nullptr, "psl_load_fp of a null stream should fail");
+        AssertTrue(fpPsl != nullptr, "psl_load_fp failed");
+        AssertTrue(psl_is_public_suffix_nid_postfix(fpPsl, "org") == 1, "fp psl 'org' failed");
+        psl_free_nid_postfix(fpPsl);
+    }
 
     NKWebKit::GuestPslCtx* latestPsl = psl_latest_nid_postfix(datPath);
     AssertTrue(latestPsl != nullptr, "psl_latest failed");
@@ -119,9 +178,111 @@ void TestStringConversionAndFileLoading() {
     std::remove(datPath);
 }
 
+void SetListTime(const std::filesystem::path& path, int64_t seconds) {
+    using Clock = std::filesystem::file_time_type::clock;
+    std::filesystem::last_write_time(path, Clock::from_sys(std::chrono::sys_seconds{std::chrono::seconds{seconds}}));
+}
+
+bool TestGuestFilePaths() {
+    std::filesystem::create_directories("app0");
+    const std::string names[]{"guest-suffix-list.dat", "guest-suffix-\xC5\xBE-\xE6\xBC\xA2.dat"};
+    int matched = 0;
+    int checked = 0;
+    for (const auto& name : names) {
+        const auto disk = std::filesystem::path("app0") / std::filesystem::path(std::u8string(name.begin(), name.end()));
+        {
+            std::ofstream file(disk, std::ios::binary);
+            file << "// ===BEGIN ICANN DOMAINS===\ncom\norg\n*.ck\n!www.ck\n// ===END ICANN DOMAINS===\n";
+            AssertTrue(static_cast<bool>(file), "cannot create the guest PSL path fixture");
+        }
+        SetListTime(disk, psl_builtin_file_time_nid_postfix() + 3600);
+        const std::string guest = "/app0/" + name;
+        FileStream* stream = fopen_nid_postfix(guest.c_str(), "rb");
+        AssertTrue(stream != nullptr, "the guest filesystem cannot open the PSL control path");
+        auto* control = psl_load_fp_nid_postfix(stream);
+        AssertTrue(fclose_nid_postfix(stream) == 0 && control != nullptr, "the guest PSL stream control failed");
+        AssertTrue(psl_suffix_count_nid_postfix(control) == 3, "the guest PSL stream control loaded the wrong data");
+        psl_free_nid_postfix(control);
+
+        for (const bool latest : {false, true}) {
+            ++checked;
+            auto* loaded = latest ? psl_latest_nid_postfix(guest.c_str()) : psl_load_file_nid_postfix(guest.c_str());
+            const bool passed = loaded && psl_suffix_count_nid_postfix(loaded) == 3
+                && psl_suffix_wildcard_count_nid_postfix(loaded) == 1 && psl_suffix_exception_count_nid_postfix(loaded) == 1;
+            if (passed) ++matched;
+            else std::fprintf(stderr, "PSL %s failed for guest path %s\n", latest ? "latest" : "load_file", guest.c_str());
+            psl_free_nid_postfix(loaded);
+        }
+        std::filesystem::remove(disk);
+    }
+    std::printf("PSL guest file paths: %d/%d cases passed\n", matched, checked);
+    return matched == checked;
+}
+
+bool TestLatestSelection() {
+    const char* input = "app0/guest-psl-order.dat";
+    const char* guestInput = "/app0/guest-psl-order.dat";
+    const char* distribution = psl_dist_filename();
+    AssertTrue(std::strcmp(distribution, "public_suffix_list.dat") == 0, "unexpected configured PSL distribution path");
+    const auto write = [](const char* path, const char* data) {
+        std::ofstream file(path, std::ios::binary);
+        file << data;
+        AssertTrue(static_cast<bool>(file), "cannot write the PSL selection fixture");
+    };
+    const auto createInput = [&] { write(input, "com\norg\n*.ck\n!www.ck\n"); };
+    const auto createDistribution = [&] { write(distribution, "net\nedu\n"); };
+    int checked = 0;
+    int matched = 0;
+    const auto compare = [&](const char* name, const char* nativePath, const char* guestPath) {
+        ++checked;
+        auto* expected = psl_latest(nativePath);
+        auto* observed = psl_latest_nid_postfix(guestPath);
+        const bool passed = expected && observed
+            && psl_suffix_count(expected) == psl_suffix_count_nid_postfix(observed)
+            && psl_suffix_wildcard_count(expected) == psl_suffix_wildcard_count_nid_postfix(observed)
+            && psl_suffix_exception_count(expected) == psl_suffix_exception_count_nid_postfix(observed);
+        if (passed) ++matched;
+        else std::fprintf(stderr, "PSL latest source selection differs from bundled libpsl: %s\n", name);
+        psl_free(expected);
+        psl_free_nid_postfix(observed);
+    };
+    const int64_t baseline = psl_builtin_file_time();
+    createInput();
+    createDistribution();
+    SetListTime(input, baseline + 7200);
+    SetListTime(distribution, baseline + 3600);
+    compare("provided file is newest", input, guestInput);
+    SetListTime(input, baseline + 3600);
+    SetListTime(distribution, baseline + 7200);
+    compare("distribution file is newest", input, guestInput);
+    SetListTime(distribution, baseline + 3600);
+    compare("equal times prefer provided file", input, guestInput);
+    std::filesystem::remove(distribution);
+    SetListTime(input, baseline - 1);
+    compare("older file uses builtin", input, guestInput);
+    SetListTime(input, baseline);
+    compare("equal builtin time uses builtin", input, guestInput);
+    std::filesystem::remove(input);
+    compare("missing files use builtin", input, guestInput);
+    createDistribution();
+    SetListTime(distribution, baseline + 3600);
+    compare("null input uses available defaults", nullptr, nullptr);
+    compare("empty input uses available defaults", "", "");
+    compare("missing input uses available defaults", input, guestInput);
+    std::filesystem::remove(distribution);
+    AssertTrue(psl_load_file_nid_postfix(nullptr) == nullptr, "null PSL filename should fail");
+    AssertTrue(psl_load_file_nid_postfix("") == nullptr, "empty PSL filename should fail");
+    AssertTrue(psl_load_file_nid_postfix(guestInput) == nullptr, "missing PSL filename should fail");
+    std::printf("PSL latest source selection: %d/%d cases match bundled libpsl\n", matched, checked);
+    return matched == checked;
+}
+
 } // namespace
 
 int main() {
+    const bool paths = TestGuestFilePaths();
+    const bool selection = TestLatestSelection();
+    if (!paths || !selection) return 1;
     TestBuiltinMetadata();
     TestSuffixAndRegistrableDomain();
     TestStringConversionAndFileLoading();
