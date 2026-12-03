@@ -401,6 +401,30 @@ static void TestUpdateFromDelegateFailure() {
     Require(oldURLText.refCount == 2 && oldInitiatorText.refCount == 4);
 }
 
+static void TestUpdateFromDelegateInvalidDestination() {
+    ResourceRequestBase request{};
+    request.resourceRequestUpdated = true;
+    request.resourceRequestBodyUpdated = true;
+    request.responseContentDispositionEncodingFallbackArray = {nullptr, 0, 1};
+
+    ResourceRequestBase delegate{};
+    delegate.resourceRequestUpdated = true;
+    delegate.resourceRequestBodyUpdated = true;
+    auto delegateURLText = Make("https://new/");
+    SetOwnedURL(delegate.url, delegateURLText, 1);
+    delegate.httpBody = CreateForm();
+    auto* delegateBody = static_cast<NKWebKit::WebCoreAbi::FormData*>(delegate.httpBody);
+
+    Require(Throws<std::invalid_argument>([&] {
+        _ZN7WebCore15ResourceRequest41updateFromDelegatePreservingOldPropertiesERKS0_(&request, &delegate);
+    }));
+    Require(request.responseContentDispositionEncodingFallbackArray.buffer == nullptr);
+    Require(request.responseContentDispositionEncodingFallbackArray.capacity == 0);
+    Require(request.responseContentDispositionEncodingFallbackArray.size == 1);
+    Require(delegateURLText.refCount == 4);
+    Require(delegateBody->refCount == 1);
+}
+
 static void TestDefaultTimeout() {
     Require(_ZN7WebCore19ResourceRequestBase22defaultTimeoutIntervalEv() == 0);
     WKURLRequestSetDefaultTimeoutInterval(45.5);
@@ -421,6 +445,7 @@ int main() {
     TestUpdateFromDelegate();
     TestUpdateFromDelegateInspectorFallback();
     TestUpdateFromDelegateFailure();
+    TestUpdateFromDelegateInvalidDestination();
     TestDefaultTimeout();
     return 0;
 }

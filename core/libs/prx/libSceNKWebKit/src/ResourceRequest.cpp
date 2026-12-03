@@ -880,6 +880,10 @@ void AssignRequest(ResourceRequestBase& target, const ResourceRequestBase& sourc
     ValidateCopySource(sourceHeaders.common);
     ValidateCopySource(sourceHeaders.uncommon);
     ValidateCopySource(source.responseContentDispositionEncodingFallbackArray);
+    const auto& targetHeaders = HeaderFields(target);
+    ValidateVector(targetHeaders.common);
+    ValidateVector(targetHeaders.uncommon);
+    ValidateVector(target.responseContentDispositionEncodingFallbackArray);
     ResourceRequestBase copy{};
     Assign(copy.url, source.url);
     Assign(copy.firstPartyForCookies, source.firstPartyForCookies);
