@@ -815,8 +815,7 @@ std::uint64_t reclaimIdleSampled(std::uint64_t bytes) {
     std::uint64_t freed = 0;
     for (auto it = cache.entries.end(); it != cache.entries.begin() && freed < bytes;) {
         --it;
-        if (it->present + 1u >= present) break;
-        if (it->accounted == 0 || it->texture.use_count() != 1 || (it->source != nullptr && it->source->Dirty())) continue;
+        if (it->present + 1u >= present || it->accounted == 0 || it->texture.use_count() != 1 || (it->source != nullptr && it->source->Dirty())) continue;
         const auto next = std::next(it);
         freed += it->accounted;
         eraseTexture(cache, it);
@@ -1946,7 +1945,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             if (auto* recorder = Recorder::Active(); keepNew && recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread() && recorder->Recording()) recorder->Keep(entry.texture);
             entry.accounted = heldBytes(*entry.texture);
             const auto present = Recorder::Presents();
-            const bool evictsRecent = !cache.entries.empty() && present != 0u && cache.entries.back().lastPresent + 1u >= present;
+            const bool evictsRecent = !cache.entries.empty() && present != 0u && std::max(cache.entries.back().lastPresent, cache.entries.back().texture->ProvedPresent()) + 1u >= present;
             const auto budget = storageBudget(context, cache.bytes + entry.accounted, nullptr, evictsRecent);
             std::size_t capped = 0;
             while (!cache.entries.empty()) {
