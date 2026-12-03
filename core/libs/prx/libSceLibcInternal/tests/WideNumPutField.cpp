@@ -1,4 +1,5 @@
 #include "prx/libSceLibcInternal/include/ErrExports.hpp"
+#include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include <array>
@@ -182,6 +183,14 @@ void CheckErrors() {
     Require(Throws([&] { WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &ios, u'*', nullptr, 1); }), "wide _Iput rejects null digits with positive count");
 }
 
+GuestLocale::String g_malformedGrouping{};
+unsigned g_freeCalls = 0;
+
+GuestLocale::String* APS5_VABI MalformedGrouping(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) {
+    *result = g_malformedGrouping;
+    return result;
+}
+
 template <typename Function>
 bool ThrowsInvalidArgument(Function&& function) {
     errno = 79;
@@ -311,6 +320,39 @@ void CheckGuestPointers() {
         WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &customIos, u'*', &digit, 1);
     }), "rejects guard-page numpunct facet");
 
+    GuestLocale::WideNumpunctVtable malformedGroupingVtable = g_wideGroupVtable;
+    malformedGroupingVtable.grouping = MalformedGrouping;
+    GuestLocale::WideNumpunctFacet malformedPunct{{&malformedGroupingVtable.facet, 1, 0}, nullptr, u'.', u'\'', nullptr, nullptr};
+    facets[punctId] = &malformedPunct.base;
+
+    g_freeCalls = 0;
+    g_malformedGrouping = {};
+    g_malformedGrouping.pointer = reinterpret_cast<char*>(guard);
+    g_malformedGrouping.size = 4;
+    g_malformedGrouping.capacity = 32;
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &customIos, u'*', &digit, 1);
+    }), "rejects unreadable heap grouping string without releasing");
+    Require(g_freeCalls == 0, "unreadable heap grouping string did not invoke free");
+
+    g_malformedGrouping = {};
+    g_malformedGrouping.pointer = reinterpret_cast<char*>(guard);
+    g_malformedGrouping.size = 4;
+    g_malformedGrouping.capacity = GuestStringStorage::LargeAllocation;
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &customIos, u'*', &digit, 1);
+    }), "rejects unreadable large-allocation grouping string without releasing");
+    Require(g_freeCalls == 0, "unreadable large-allocation grouping string did not invoke free");
+
+    g_malformedGrouping = {};
+    g_malformedGrouping.pointer = reinterpret_cast<char*>(guard);
+    g_malformedGrouping.size = 64;
+    g_malformedGrouping.capacity = 32;
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &customIos, u'*', &digit, 1);
+    }), "rejects oversized grouping string without releasing");
+    Require(g_freeCalls == 0, "oversized grouping string did not invoke free");
+
     _ZNSt8numpunctIwE2idE_nid_postfix = savedPunctId;
     _ZNSt5ctypeIwE2idE_nid_postfix = savedCtypeId;
 
@@ -322,7 +364,10 @@ void CheckGuestPointers() {
 }
 
 void* APS5_VABI TestAllocate(std::size_t size) { return std::malloc(size); }
-void APS5_VABI TestFree(void* pointer) { std::free(pointer); }
+void APS5_VABI TestFree(void* pointer) {
+    if (pointer) ++g_freeCalls;
+    std::free(pointer);
+}
 void* APS5_VABI TestCalloc(std::size_t count, std::size_t size) { return std::calloc(count, size); }
 void* APS5_VABI TestReallocate(void* pointer, std::size_t size) { return std::realloc(pointer, size); }
 void* APS5_VABI TestAlign(std::size_t, std::size_t size) { return std::malloc(size); }

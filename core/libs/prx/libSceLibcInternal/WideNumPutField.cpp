@@ -1,4 +1,5 @@
 #include "prx/libSceLibcInternal/include/ErrExports.hpp"
+#include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -55,7 +56,6 @@ bool CheckReadable(const void* source, std::size_t bytes) {
     if (bytes == 0) return true;
     if (!ValidSpan(source, bytes)) return false;
     const ErrnoGuard savedErrno;
-    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
     return GuestReadable_nid_no_patch(source, bytes);
 }
 
@@ -63,8 +63,7 @@ bool CopyInBytes(void* destination, const void* source, std::size_t bytes) {
     if (bytes == 0) return true;
     if (!ValidSpan(source, bytes)) return false;
     const ErrnoGuard savedErrno;
-    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
-    return GuestReadable_nid_no_patch(source, bytes) && GuestCopyIn_nid_no_patch(destination, source, bytes);
+    return GuestCopyIn_nid_no_patch(destination, source, bytes);
 }
 
 template <typename T>
@@ -92,9 +91,7 @@ bool WriteFieldChecked(void* base, std::size_t offset, const TField& value) {
     auto* field = reinterpret_cast<void*>(baseAddress + offset);
     if (!ValidSpan(field, sizeof(TField))) return false;
     const ErrnoGuard savedErrno;
-    const GuestArena::HostWrite guard(field, sizeof(TField));
-    return guard.Open() && GuestWritable_nid_no_patch(field, sizeof(TField)) &&
-        GuestCopyOut_nid_no_patch(field, &value, sizeof(TField));
+    return GuestCopyOut_nid_no_patch(field, &value, sizeof(TField));
 }
 
 bool IsExecutableAddress(const void* address) {
@@ -182,21 +179,27 @@ std::string TakeGrouping(const GuestLocale::WideNumpunctFacet* punct, const Gues
     GuestLocale::String value{};
     vtable.grouping(&value, punct);
     const bool onHeap = value.capacity > GuestLocale::StringInlineCapacity;
-    struct ReleaseGuard {
-        GuestLocale::String* value;
-        bool onHeap;
-        ~ReleaseGuard() {
-            if (onHeap) LibcReleaseStringStorage_nid_no_patch(value);
-        }
-    } guard{&value, onHeap};
     if (value.size > value.capacity) throw std::invalid_argument("num_put<wchar_t>::_Iput: invalid grouping string");
     if (!onHeap) {
         if (value.size > GuestLocale::StringInlineCapacity) throw std::invalid_argument("num_put<wchar_t>::_Iput: invalid grouping string");
         return std::string(value.buffer, value.size);
     }
-    if (!value.pointer || !CheckReadable(value.pointer, value.size)) {
+    if (value.capacity == std::numeric_limits<std::size_t>::max() || !value.pointer || !CheckReadable(value.pointer, value.size)) {
         throw std::invalid_argument("num_put<wchar_t>::_Iput: unreadable grouping string");
     }
+    if (value.capacity + 1 >= GuestStringStorage::LargeAllocation) {
+        const auto pointerAddress = reinterpret_cast<std::uintptr_t>(value.pointer);
+        void* raw = nullptr;
+        if (pointerAddress < sizeof(void*) || !CopyInBytes(&raw, reinterpret_cast<const void*>(pointerAddress - sizeof(void*)), sizeof(raw))) {
+            throw std::invalid_argument("num_put<wchar_t>::_Iput: unreadable grouping string");
+        }
+    }
+    struct ReleaseGuard {
+        GuestLocale::String* value;
+        ~ReleaseGuard() {
+            LibcReleaseStringStorage_nid_no_patch(value);
+        }
+    } guard{&value};
     std::string text(value.size, '\0');
     if (value.size != 0 && !CopyInBytes(text.data(), value.pointer, value.size)) {
         throw std::invalid_argument("num_put<wchar_t>::_Iput: unreadable grouping string");
