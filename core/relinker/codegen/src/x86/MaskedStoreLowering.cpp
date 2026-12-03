@@ -121,7 +121,8 @@ void EmitProbedStore(StubBodyBuilder& body, const ProbedStoreOperands& operands)
     _address(body, memory);
     std::vector<std::uint8_t> probes;
     for (const auto offset : {0u, operands.Bytes - 1u}) {
-        probes.insert(probes.end(), memory.Prefixes.begin(), memory.Prefixes.end());
+        for (const auto prefix : memory.Prefixes)
+            if (prefix != 0x67) probes.push_back(prefix);
         probes.insert(probes.end(), {0xF0, 0x80, 0x48, static_cast<std::uint8_t>(offset), 0x00});
     }
     body.Raw(probes);

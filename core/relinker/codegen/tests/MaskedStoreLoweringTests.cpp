@@ -142,6 +142,14 @@ void halfFloatBody() {
         0x59, 0x58, 0x9D, 0x48, 0x8D, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00};
     expected.insert(expected.end(), site.begin(), site.end());
     require(Bytes(lowered.Bytes.begin(), lowered.Bytes.begin() + static_cast<std::ptrdiff_t>(lowered.ReturnBranchOffset)) == expected, "VCVTPS2PH stub does not probe the first and last byte before the store");
+    const auto address32 = halfFloatStore(false, 1, 0, {0x07}, 3, {0x64, 0x67});
+    Codegen::StubBodyBuilder address32Builder;
+    Codegen::EmitProbedStore(address32Builder, *Codegen::DecodeHalfFloatStore(address32.data(), address32.size()));
+    const auto address32Lowered = address32Builder.Finish();
+    Bytes address32Expected{0x48, 0x8D, 0x64, 0x24, 0x80, 0x9C, 0x50, 0x51, 0x64, 0x67, 0x48, 0x8D, 0x07, 0x64, 0xF0, 0x80, 0x48, 0x00, 0x00, 0x64, 0xF0, 0x80, 0x48, 0x07, 0x00,
+        0x59, 0x58, 0x9D, 0x48, 0x8D, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00};
+    address32Expected.insert(address32Expected.end(), address32.begin(), address32.end());
+    require(Bytes(address32Lowered.Bytes.begin(), address32Lowered.Bytes.begin() + static_cast<std::ptrdiff_t>(address32Lowered.ReturnBranchOffset)) == address32Expected, "VCVTPS2PH probes kept the address-size prefix or dropped the segment override");
     const auto intel = Codegen::MakeAmd64OnlyInstructionMatcher();
     const auto rosetta = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
     require(!intel->Match(site.data(), site.size()), "Intel mode lowered a VCVTPS2PH store");
