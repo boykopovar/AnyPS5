@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -26,28 +28,11 @@ public:
     }
 
     bool Run(std::span<const CompareSpan> spans, std::span<std::uint8_t> equal) {
-        std::unique_lock caller(callers, std::try_to_lock);
-        if (!caller.owns_lock()) return false;
-        const bool gpuHolder = GuestMemory::GpuMutex().HeldByThisThread();
-        {
-            std::unique_lock lock(mutex);
-            if (stopping) return false;
-            finished.wait(lock, [&] { return working == 0; });
-            jobSpans = spans;
-            jobEqual = equal;
-            jobGpuHolder = gpuHolder;
-            next.store(0, std::memory_order_relaxed);
-            done.store(0, std::memory_order_relaxed);
-            ++generation;
-        }
-        wake.notify_all();
-        drain(spans, equal);
-        std::unique_lock lock(mutex);
-        finished.wait(lock, [&] { return working == 0 && done.load(std::memory_order_acquire) == spans.size(); });
-        jobSpans = {};
-        jobEqual = {};
-        jobGpuHolder = false;
-        return true;
+        return Start(spans, equal, nullptr, spans.size());
+    }
+
+    bool RunTasks(std::size_t count, const std::function<void(std::size_t)>& task) {
+        return Start({}, {}, &task, count);
     }
 
     void Stop() {
@@ -66,11 +51,44 @@ public:
     }
 
 private:
-    void drain(std::span<const CompareSpan> spans, std::span<std::uint8_t> equal) {
+    bool Start(std::span<const CompareSpan> spans, std::span<std::uint8_t> equal, const std::function<void(std::size_t)>* task, std::size_t count) {
+        std::unique_lock caller(callers, std::try_to_lock);
+        if (!caller.owns_lock()) return false;
+        const bool gpuHolder = GuestMemory::GpuMutex().HeldByThisThread();
+        {
+            std::unique_lock lock(mutex);
+            if (stopping) return false;
+            finished.wait(lock, [&] { return working == 0; });
+            jobSpans = spans;
+            jobEqual = equal;
+            jobTask = task;
+            jobCount = count;
+            jobGpuHolder = gpuHolder;
+            next.store(0, std::memory_order_relaxed);
+            done.store(0, std::memory_order_relaxed);
+            ++generation;
+        }
+        wake.notify_all();
+        drain(spans, equal, task, count);
+        std::unique_lock lock(mutex);
+        finished.wait(lock, [&] { return working == 0 && done.load(std::memory_order_acquire) == count; });
+        jobSpans = {};
+        jobEqual = {};
+        jobTask = nullptr;
+        jobCount = 0;
+        jobGpuHolder = false;
+        return true;
+    }
+
+    void drain(std::span<const CompareSpan> spans, std::span<std::uint8_t> equal, const std::function<void(std::size_t)>* task, std::size_t count) {
         std::size_t compared = 0;
-        for (auto index = next.fetch_add(1, std::memory_order_relaxed); index < spans.size(); index = next.fetch_add(1, std::memory_order_relaxed)) {
-            const auto& span = spans[index];
-            equal[index] = std::memcmp(span.first, span.second, span.bytes) == 0 ? 1 : 0;
+        for (auto index = next.fetch_add(1, std::memory_order_relaxed); index < count; index = next.fetch_add(1, std::memory_order_relaxed)) {
+            if (task != nullptr) {
+                (*task)(index);
+            } else {
+                const auto& span = spans[index];
+                equal[index] = std::memcmp(span.first, span.second, span.bytes) == 0 ? 1 : 0;
+            }
             ++compared;
         }
         if (compared != 0) done.fetch_add(compared, std::memory_order_acq_rel);
@@ -85,11 +103,13 @@ private:
             seen = generation;
             const auto spans = jobSpans;
             const auto equal = jobEqual;
+            const auto* const task = jobTask;
+            const auto count = jobCount;
             const bool gpuHolder = jobGpuHolder;
             ++working;
             lock.unlock();
             servingGpuHolder = gpuHolder;
-            drain(spans, equal);
+            drain(spans, equal, task, count);
             servingGpuHolder = false;
             lock.lock();
             --working;
@@ -106,6 +126,8 @@ private:
     unsigned working = 0;
     std::span<const CompareSpan> jobSpans;
     std::span<std::uint8_t> jobEqual;
+    const std::function<void(std::size_t)>* jobTask = nullptr;
+    std::size_t jobCount = 0;
     bool jobGpuHolder = false;
     std::atomic<std::size_t> next{0};
     std::atomic<std::size_t> done{0};
@@ -140,8 +162,19 @@ ComparePool* sharedPool() {
 
 }
 
+bool ParallelRun(std::size_t count, const std::function<void(std::size_t)>& task) {
+    if (count == 0) return true;
+    return sharedPool()->RunTasks(count, task);
+}
+
 unsigned CompareHelpers() {
-    static const unsigned helpers = std::clamp(std::thread::hardware_concurrency() / 8u, 1u, 4u);
+    static const unsigned helpers = [] {
+        const auto automatic = std::clamp(std::thread::hardware_concurrency() / 8u, 1u, 4u);
+        const char* text = std::getenv("APS5_COMPARE_HELPERS");
+        if (text == nullptr) return automatic;
+        const auto requested = std::strtoul(text, nullptr, 10);
+        return requested == 0 ? automatic : static_cast<unsigned>(std::min<unsigned long>(requested, 32));
+    }();
     return helpers;
 }
 
