@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceNet/include/Net.hpp"
 #ifdef _WIN32
@@ -38,11 +39,6 @@ constexpr short In = 0x1;
 struct GuestTimeval {
     std::int64_t seconds;
     std::int64_t microseconds;
-};
-
-struct GuestTimespec {
-    std::int64_t seconds;
-    std::int64_t nanoseconds;
 };
 
 struct GuestDescriptorSet {
