@@ -217,6 +217,7 @@ std::uint64_t baselineDrawRegisterKey(const QueueState& queue, const ShaderRegis
     }
     const auto mix = [&](std::uint64_t value) { key = (key ^ value) * 0x100000001b3ull; shape = (shape ^ value) * 0x100000001b3ull; };
     mix(serial);
+    mix(queue.splitRenderExtent ? (static_cast<std::uint64_t>((*queue.splitRenderExtent)[0]) << 32u) | (*queue.splitRenderExtent)[1] : 0u);
     for (const auto base : {0x008u, 0x048u, 0x088u, 0x0c8u, 0x108u, 0x148u}) {
         const auto low = queue.shader.find(base);
         const auto high = queue.shader.find(base + 1);
@@ -252,6 +253,11 @@ void testDrawKeysMatchBaseImplementation() {
         queue.shader[0x08b] = random();
         queue.shader[0x10b] = random();
         queue.userConfig[random() % 0x100u] = random();
+        if ((random() & 3u) == 0) {
+            const std::uint32_t width = random() & 0xffffu;
+            const std::uint32_t height = random() & 0xffffu;
+            queue.splitRenderExtent = std::array<std::uint32_t, 2>{width, height};
+        }
         const auto serial = (static_cast<std::uint64_t>(random()) << 32u) | random();
         check(DriverTestAccess::identity(queue, registry) == baselineDrawIdentityKey(queue, registry), "draw identity key differs from the base implementation");
         std::uint64_t actualShape = 0, expectedShape = 0;
