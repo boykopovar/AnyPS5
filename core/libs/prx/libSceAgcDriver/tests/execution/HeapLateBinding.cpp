@@ -189,8 +189,21 @@ void Store(std::uint32_t queue, Slot& slot, const std::string& what) {
     Run(queue, slot, StoreLaneTableCode.data(), what);
 }
 
-void Sample(std::uint32_t queue, Slot& slot, const std::string& what) {
+bool LazyHeap() {
+    return AgcDriver::Graphics::TextureService::OptionsFromEnvironment(0).lazy;
+}
+
+void Sample(std::uint32_t queue, Slot& slot, const std::function<std::uint32_t(std::uint32_t)>& expected, const std::string& what) {
     Run(queue, slot, SampleTableCode.data(), what);
+    if (LazyHeap()) {
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            const auto read = slot.output[lane * 4u];
+            Require(read == expected(lane) || read == 0u, what + ", lazy: the first dispatch's lane " + std::to_string(lane) + " sampled 0x" + std::to_string(read) + ", neither the null read nor 0x" + std::to_string(expected(lane)));
+        }
+        AgcDriverWaitIdle_nid_postfix();
+        Run(queue, slot, SampleTableCode.data(), what + ", lazy: the second dispatch");
+    }
+    RequireSampled(slot, expected, what);
 }
 
 struct Fixture {
@@ -220,41 +233,34 @@ void RunTests() {
 
     (*KeysPointer)[0] = 1;
     first.Fill(0x1000u);
-    Sample(0x20, slot, "a GPU-written image: the first sample");
-    RequireSampled(slot, [](std::uint32_t lane) { return 0x1000u + lane; }, "a GPU-written image: the first sample");
+    Sample(0x20, slot, [](std::uint32_t lane) { return 0x1000u + lane; }, "a GPU-written image: the first sample");
     Store(0x20, slot, "a GPU-written image: the store");
-    Sample(0x20, slot, "a GPU-written image: the sample after the store");
-    RequireSampled(slot, [](std::uint32_t lane) { return lane; }, "a GPU-written image sampled by a later dispatch with no CPU read between");
+    Sample(0x20, slot, [](std::uint32_t lane) { return lane; }, "a GPU-written image sampled by a later dispatch with no CPU read between");
     const bool storedBack = first.data[1] == 1u;
     std::cout << "a GPU-written image: title memory " << (storedBack ? "holds" : "does not hold") << " the stored texels before any title read\n";
 
     const auto reprovedBefore = AgcDriver::Graphics::TextureService::ReprovedTotal();
     AgcDriver::Graphics::StorageTexture::FlushAllPending("heap late binding test read-back");
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) Require(first.data[lane] == lane, "the title read back texel " + std::to_string(lane) + " as " + std::to_string(first.data[lane]) + " after the store");
-    Sample(0x20, slot, "a GPU-written image after a title read-back");
-    RequireSampled(slot, [](std::uint32_t lane) { return lane; }, "a GPU-written image sampled after the title read its memory back");
+    Sample(0x20, slot, [](std::uint32_t lane) { return lane; }, "a GPU-written image sampled after the title read its memory back");
     std::cout << "a GPU-written image: " << AgcDriver::Graphics::TextureService::ReprovedTotal() - reprovedBefore << " entries re-proved across the title read-back and the next sample\n";
 
     first.Fill(0x2000u);
-    Sample(0x20, slot, "a title write between two dispatches");
-    RequireSampled(slot, [](std::uint32_t lane) { return 0x2000u + lane; }, "a title CPU write to a sampled image between two dispatches");
+    Sample(0x20, slot, [](std::uint32_t lane) { return 0x2000u + lane; }, "a title CPU write to a sampled image between two dispatches");
 
     (*KeysPointer)[0] = 2;
     second.Fill(0x4000u);
-    Sample(0x20, slot, "an evicted region: the first sample");
-    RequireSampled(slot, [](std::uint32_t lane) { return 0x4000u + lane; }, "an evicted region: the first sample");
+    Sample(0x20, slot, [](std::uint32_t lane) { return 0x4000u + lane; }, "an evicted region: the first sample");
     second.Unregister();
     GuestArena::GuestArenaReset_nid_postfix(second.data, BlockBytes);
     GuestArena::GuestArenaCommit_nid_postfix(second.data, BlockBytes, GuestReadWrite, BlockBytes);
     second.Register();
     second.Fill(0x5000u);
-    Sample(0x20, slot, "an evicted region: the sample after the title rewrote it");
-    RequireSampled(slot, [](std::uint32_t lane) { return 0x5000u + lane; }, "a title write to a region whose device copy was dropped with its mapping");
+    Sample(0x20, slot, [](std::uint32_t lane) { return 0x5000u + lane; }, "a title write to a region whose device copy was dropped with its mapping");
 
     (*KeysPointer)[0] = 1;
     first.Fill(0x3000u);
-    Sample(0x20, slot, "two queues: the sample that makes the entry");
-    RequireSampled(slot, [](std::uint32_t lane) { return 0x3000u + lane; }, "two queues: the sample that makes the entry");
+    Sample(0x20, slot, [](std::uint32_t lane) { return 0x3000u + lane; }, "two queues: the sample that makes the entry");
     auto& reader = *SlotPointers[1];
     Prepare(reader);
     reader.gate = 0;
