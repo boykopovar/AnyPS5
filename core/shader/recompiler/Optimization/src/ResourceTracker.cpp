@@ -3064,12 +3064,6 @@ private:
             miss = StoreTableMiss::NotTableRead;
             return false;
         }
-        const auto addUnique = [&out](StoreTable table) {
-            for (const auto& existing : out) {
-                if (existing.direct == table.direct && existing.source == table.source && existing.address == table.address && existing.offset == table.offset && existing.stride == table.stride) return;
-            }
-            out.push_back(std::move(table));
-        };
         for (const auto& leaf : leaves) {
             std::array<IrValue*, 8> sourceWords{};
             for (std::uint32_t dword = 0; dword < 4u; ++dword) sourceWords[dword] = leaf[dword];
@@ -3081,11 +3075,11 @@ private:
                 table.source = InternSource(descriptor);
                 table.direct = true;
                 table.maxKey = 0u;
-                addUnique(std::move(table));
+                out.push_back(std::move(table));
                 continue;
             }
             if (auto table = MatchStoreTableDwords(inst, storeMemory, leaf, miss); table.has_value()) {
-                addUnique(std::move(*table));
+                out.push_back(std::move(*table));
                 continue;
             }
             out.clear();
