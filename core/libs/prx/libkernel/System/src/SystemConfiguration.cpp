@@ -506,13 +506,8 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
             *__error_nid_postfix() = 22;
             return -1;
         }
-        const int pid = name[3];
-        if (pid != -1 && !CallingProcessId(pid)) {
-            *__error_nid_postfix() = 3;
-            return -1;
-        }
-        static constexpr char path[] = "/app0/eboot.bin";
-        return CopyOut(path, sizeof(path), oldValue, oldLength);
+        *__error_nid_postfix() = 2;
+        return -1;
     }
     if (nameLength >= 3 && name[0] == 1 && name[1] == 14 && name[2] == 8) {
         if (newValue != nullptr) {
@@ -694,14 +689,6 @@ int APS5_VABI sysctlbyname_nid_postfix(const char* name, void* oldValue, std::si
     if (std::strcmp(name, "kern.rng_pseudo") == 0) {
         static constexpr int mib[] = {1, 50};
         return sysctl_nid_postfix(mib, 2, oldValue, oldLength, newValue, newLength);
-    }
-    if (std::strcmp(name, "vm.overcommit") == 0) {
-        if (newValue != nullptr) {
-            *__error_nid_postfix() = 1;
-            return -1;
-        }
-        static constexpr int overcommit = 0;
-        return CopyOut(&overcommit, sizeof(overcommit), oldValue, oldLength);
     }
     if (std::strcmp(name, "machdep.tsc_freq") == 0) {
         if (newValue != nullptr) {
