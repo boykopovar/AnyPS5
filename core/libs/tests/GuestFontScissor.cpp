@@ -2,13 +2,22 @@
 #include "prx/libSceFont/include/Api.hpp"
 #include "prx/libSceFont/include/FontTypes.hpp"
 #include <algorithm>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -224,8 +233,63 @@ static void CheckRenderedSlant(FontHandle font) {
     Require(RenderGlyph(font, 40.25f, 80.5f, false).pixels == plain.pixels);
 }
 
+static void CheckGuestPointers() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = static_cast<std::size_t>(info.dwPageSize);
+    auto* region = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(region != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(region + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* region = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(region != MAP_FAILED);
+    Require(mprotect(region + page, page, PROT_NONE) == 0);
+#endif
+    auto* guard = region + page;
+
+    FontStyleFrame frame{};
+    Require(sceFontStyleFrameInit(&frame) == SCE_FONT_OK);
+
+    auto* straddlingStyleSurface = reinterpret_cast<FontRenderSurface*>(guard - offsetof(FontRenderSurface, reserved_q));
+    std::memset(straddlingStyleSurface, 0, offsetof(FontRenderSurface, reserved_q));
+    errno = 81;
+    Require(sceFontRenderSurfaceSetStyleFrame(straddlingStyleSurface, &frame) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(errno == 81);
+    Require(straddlingStyleSurface->styleFlag == 0);
+
+    auto* straddlingScissorSurface = reinterpret_cast<FontRenderSurface*>(guard - offsetof(FontRenderSurface, sc_x1));
+    std::memset(straddlingScissorSurface, 0, offsetof(FontRenderSurface, sc_x1));
+    straddlingScissorSurface->width = 64;
+    straddlingScissorSurface->height = 64;
+    straddlingScissorSurface->sc_x0 = 111;
+    straddlingScissorSurface->sc_y0 = 222;
+    errno = 82;
+    sceFontRenderSurfaceSetScissor(straddlingScissorSurface, 4, 8, 20, 30);
+    Require(errno == 82);
+    Require(straddlingScissorSurface->sc_x0 == 111 && straddlingScissorSurface->sc_y0 == 222);
+
+    const auto nearMax = std::numeric_limits<std::uintptr_t>::max() - 8;
+    errno = 83;
+    sceFontRenderSurfaceSetScissor(reinterpret_cast<FontRenderSurface*>(nearMax), 0, 0, 10, 10);
+    Require(sceFontRenderSurfaceSetStyleFrame(reinterpret_cast<FontRenderSurface*>(nearMax), &frame) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    FontRenderSurface validSurface{};
+    Require(sceFontRenderSurfaceSetStyleFrame(&validSurface, reinterpret_cast<FontStyleFrame*>(guard)) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(sceFontRenderSurfaceSetStyleFrame(&validSurface, reinterpret_cast<FontStyleFrame*>(nearMax)) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(errno == 83 && validSurface.styleFlag == 0);
+
+#ifdef _WIN32
+    Require(VirtualFree(region, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(region, page * 2) == 0);
+#endif
+}
+
 int main() {
     CheckScissorArithmetic();
+    CheckGuestPointers();
 
     const FontMemoryInterface iface{Allocate, Release, nullptr, nullptr, nullptr, nullptr};
     FontMemory memory{};
