@@ -105,6 +105,8 @@ int main() try {
     Reject([](auto& input) { input.SetWords({0x200, 0x206}); }, "Overlapping RELR targets");
     Reject([](auto& input) { input.SetWords({0x3000}); }, "target exceeds load");
     Reject([](auto& input) { input.SetWords({0x2ffc}); }, "target exceeds load");
+    Reject([](auto& input) { input.SetWords({0x4000}); }, "target exceeds load");
+    Reject([](auto& input) { input.SetWords({0x2ff8, 3}); }, "target exceeds load");
     Reject([](auto& input) { input.Tags[0].Value = 0x2000; }, "table exceeds file-backed");
     Reject([](auto& input) { input.Tags[0].Value = 0x1ffc; }, "table exceeds file-backed");
     Reject([](auto& input) { input.Tags[1].Value = 0xfffffffffffffff8ull; }, "table exceeds file-backed");
@@ -116,6 +118,16 @@ int main() try {
         input.Headers.push_back({1, 6, 0, address, 0, 0, 0x38, 1});
         input.SetWords({address, 1});
     }, "bitmap address overflow");
+    {
+        Fixture negativeAddendFixture;
+        Io::WriteU64(negativeAddendFixture.Bytes, 0x200, std::numeric_limits<std::uint64_t>::max());
+        try {
+            Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(negativeAddendFixture.Bytes);
+            throw std::runtime_error("Negative addend in relative relocation index was accepted");
+        } catch (const Domain::RelinkerException& error) {
+            Require(std::string_view(error.what()).find("Relative relocation target address is negative") != std::string_view::npos);
+        }
+    }
     std::cout << "RELR address, bitmap, bounds, addend and reachability tests passed\n";
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

@@ -3,6 +3,8 @@
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,17 +52,17 @@ std::optional<TParsed> loadTitleFile(const std::string& guestPath, const char* w
     try {
         bytes = readTitleFile(guestPath);
     } catch (const std::runtime_error& error) {
-        std::fprintf(stderr, "[trophy] %s is not used, so %s: %s\n", guestPath.c_str(), without, error.what());
+        WriteLogLine(stderr, "[trophy] %s is not used, so %s: %s\n", guestPath.c_str(), without, error.what());
         return std::nullopt;
     }
     if (!bytes) {
-        if (tracing()) std::fprintf(stderr, "[uds] %s does not exist, so %s\n", guestPath.c_str(), without);
+        if (tracing()) WriteLogLine(stderr, "[uds] %s does not exist, so %s\n", guestPath.c_str(), without);
         return std::nullopt;
     }
     try {
         return parse(*bytes);
     } catch (const std::runtime_error& error) {
-        std::fprintf(stderr, "[trophy] %s is malformed, so %s: %s\n", guestPath.c_str(), without, error.what());
+        WriteLogLine(stderr, "[trophy] %s is malformed, so %s: %s\n", guestPath.c_str(), without, error.what());
         return std::nullopt;
     }
 }
@@ -92,18 +94,18 @@ TitleTrophies LoadTitleTrophies(std::uint32_t serviceLabel, std::string_view lan
     title.package = loadTitleFile<TrophyPackage>(packagePath, "trophy queries report placeholders and stats unlock no trophies",
                                                  [language](std::string_view bytes) { return ParseTrophyPackage(bytes, language); });
     if (title.package) {
-        std::fprintf(stderr, "[trophy] %s: %s, %s, texts in %s\n", packagePath.c_str(), counted(title.package->trophies.size(), "trophy", "trophies").c_str(),
+        WriteLogLine(stderr, "[trophy] %s: %s, %s, texts in %s\n", packagePath.c_str(), counted(title.package->trophies.size(), "trophy", "trophies").c_str(),
                      counted(title.package->groups.size(), "group", "groups").c_str(), title.package->language.c_str());
-        for (const auto& skipped : title.package->skipped) std::fprintf(stderr, "[trophy] %s: %s\n", packagePath.c_str(), skipped.c_str());
+        for (const auto& skipped : title.package->skipped) WriteLogLine(stderr, "[trophy] %s: %s\n", packagePath.c_str(), skipped.c_str());
     }
     const auto rulesPath = StatRulesPath(serviceLabel);
     title.rules = loadTitleFile<StatRules>(rulesPath, "posted events update no stats", [](std::string_view bytes) { return ParseStatRules(bytes); });
     if (title.rules) {
         std::size_t count = 0;
         for (const auto& [name, rules] : title.rules->events) count += rules.size();
-        std::fprintf(stderr, "[trophy] %s: %s, %s for %s\n", rulesPath.c_str(), counted(title.rules->stats.size(), "stat", "stats").c_str(), counted(count, "rule", "rules").c_str(),
+        WriteLogLine(stderr, "[trophy] %s: %s, %s for %s\n", rulesPath.c_str(), counted(title.rules->stats.size(), "stat", "stats").c_str(), counted(count, "rule", "rules").c_str(),
                      counted(title.rules->events.size(), "event", "events").c_str());
-        for (const auto& skipped : title.rules->skipped) std::fprintf(stderr, "[trophy] %s: %s\n", rulesPath.c_str(), skipped.c_str());
+        for (const auto& skipped : title.rules->skipped) WriteLogLine(stderr, "[trophy] %s: %s\n", rulesPath.c_str(), skipped.c_str());
     }
     return title;
 }
@@ -134,6 +136,19 @@ UnlockedQuery UnlockedBy(std::int32_t userId, std::uint32_t serviceLabel) {
     return [userId, serviceLabel](std::int32_t trophyId) { return TitleStore().UnlockTick(userId, serviceLabel, trophyId).has_value(); };
 }
 
+namespace {
+
+bool Passes(const StatFilter& filter, const NpTrophy2EventProperty& property) {
+    if (!filter.greaterThan) return property.value == filter.value;
+    if (property.value) return *property.value > static_cast<std::uint64_t>(INT64_MAX) || static_cast<std::int64_t>(*property.value) > *filter.greaterThan;
+    std::int64_t value = 0;
+    const auto* end = property.text.data() + property.text.size();
+    const auto [stop, error] = std::from_chars(property.text.data(), end, value);
+    return error == std::errc{} && stop == end && value > *filter.greaterThan;
+}
+
+}
+
 StatChanges ApplyStatRules(const StatRules& rules, const NpTrophy2Event& event, StatStore& stats, std::int32_t userId, std::uint32_t serviceLabel) {
     StatChanges changes;
     const auto matching = rules.events.find(event.name);
@@ -141,7 +156,7 @@ StatChanges ApplyStatRules(const StatRules& rules, const NpTrophy2Event& event, 
     for (const auto& rule : matching->second) {
         if (rule.filter) {
             const auto filtered = std::find_if(event.properties.begin(), event.properties.end(), [&rule](const NpTrophy2EventProperty& candidate) { return candidate.path == rule.filter->path; });
-            if (filtered == event.properties.end() || filtered->value != rule.filter->value) continue;
+            if (filtered == event.properties.end() || !Passes(*rule.filter, *filtered)) continue;
         }
         const auto& definition = rules.stats.at(rule.statId);
         const auto property = std::find_if(event.properties.begin(), event.properties.end(), [&rule](const NpTrophy2EventProperty& candidate) { return candidate.path == rule.input; });
@@ -231,11 +246,11 @@ extern "C" void NpTrophy2ApplyEvent_nid_no_patch(std::int32_t userId, std::uint3
     if (!title.rules) return;
     const auto changes = NpTrophy2::ApplyStatRules(*title.rules, event, NpTrophy2::TitleStats(), userId, serviceLabel);
     for (const auto& problem : changes.problems) {
-        if (NpTrophy2::firstProblem(problem.rule)) std::fprintf(stderr, "[trophy] ignored %s: %s\n", problem.rule.c_str(), problem.reason.c_str());
+        if (NpTrophy2::firstProblem(problem.rule)) WriteLogLine(stderr, "[trophy] ignored %s: %s\n", problem.rule.c_str(), problem.reason.c_str());
     }
     if (NpTrophy2::tracing()) {
         for (const auto& update : changes.updates) {
-            std::fprintf(stderr, "[uds] stat %llu of user %d is %llu (%s $.%s)\n", static_cast<unsigned long long>(update.statId), userId,
+            WriteLogLine(stderr, "[uds] stat %llu of user %d is %llu (%s $.%s)\n", static_cast<unsigned long long>(update.statId), userId,
                          static_cast<unsigned long long>(update.value), event.name.c_str(), update.input.c_str());
         }
     }

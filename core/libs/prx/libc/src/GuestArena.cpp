@@ -1,5 +1,6 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libc/include/HostRegionIndex.hpp"
 #include "prx/libc/include/WindowsMappings.hpp"
 #include <algorithm>
 #include <atomic>
@@ -33,6 +34,8 @@
 
 namespace GuestArena {
 namespace {
+
+std::atomic<void (*)(std::uintptr_t, std::size_t)> hostWriteHook{nullptr};
 
 std::atomic<void (*)(std::uintptr_t, std::size_t)> hostReadHook{nullptr};
 
@@ -96,7 +99,7 @@ public:
     void* AllocateFromHint(std::uintptr_t hint, std::size_t bytes, std::size_t alignment) {
         RequireAllocatable(alignment);
         std::lock_guard lock(_lock);
-        auto candidate = hint < _end ? FindAtOrAbove(hint, bytes, alignment) : 0;
+        auto candidate = hint >= _end ? 0 : InsideSealedRegion(hint) ? HighestFreeLocked(bytes, alignment, hint) : FindAtOrAbove(hint, bytes, alignment);
         if (candidate == 0 && hint > _base) candidate = FindAtOrAbove(hint < DefaultAllocationStart ? _base : DefaultAllocationStart, bytes, alignment);
         return Claim(candidate, bytes);
     }
@@ -105,10 +108,19 @@ public:
         if (_base == 0) throw std::runtime_error("guest address space arena is unavailable");
         if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) throw std::invalid_argument("invalid guest arena window");
         std::lock_guard lock(_lock);
+        return HighestFreeLocked(bytes, alignment, _base);
+    }
+
+    bool InsideSealedRegion(std::uintptr_t address) const {
+        if (address >= SystemReservedStart && address < SystemReservedEnd) return false;
+        return std::any_of(_sealedRegions.begin(), _sealedRegions.end(), [&](const auto& region) { return address >= region.first && address < region.second; });
+    }
+
+    std::uintptr_t HighestFreeLocked(std::size_t bytes, std::size_t alignment, std::uintptr_t floor) const {
         auto limit = _end;
-        while (limit >= _base && bytes <= limit - _base) {
+        while (limit >= floor && bytes <= limit - floor) {
             const auto candidate = (limit - bytes) & ~(alignment - 1);
-            if (candidate < _base) break;
+            if (candidate < floor) break;
             const auto next = _used.lower_bound(candidate + bytes);
             if (next == _used.begin() || std::prev(next)->second <= candidate) return candidate;
             limit = std::prev(next)->first;
@@ -161,6 +173,8 @@ public:
 #ifdef __EMSCRIPTEN__
         NoteDirtyLocked(start, end);
 #endif
+        _occupiedPrefixEnd = std::min(_occupiedPrefixEnd, std::max(_base, start));
+        _occupiedDefaultPrefixEnd = std::min(_occupiedDefaultPrefixEnd, std::max(DefaultAllocationStart, start));
         auto it = _used.upper_bound(start);
         if (it != _used.begin()) --it;
         while (it != _used.end() && it->first < end) {
@@ -212,6 +226,7 @@ private:
             cursor = regionEnd;
         }
         _hostRegions = _holes;
+        if (std::getenv("APS5_NO_HOST_REGION_INDEX") == nullptr) _hostIndex.Build(_hostRegions);
         _holes.emplace_back(SystemReservedStart, SystemReservedEnd);
         for (const auto& [holeStart, holeEnd] : _holes) _used.emplace(holeStart, holeEnd);
         _base = ArenaStart;
@@ -244,7 +259,7 @@ private:
         return EINVAL;
     }
 #elif defined(__APPLE__)
-    static std::vector<std::pair<std::uintptr_t, std::uintptr_t>> HostMappings() {
+    static std::vector<std::pair<std::uintptr_t, std::uintptr_t>> HostMappings(std::vector<std::pair<std::uintptr_t, std::uintptr_t>>* sealed = nullptr) {
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> mappings;
         mach_vm_address_t address = ArenaStart;
         while (address < ApplicationAreaEnd) {
@@ -256,6 +271,7 @@ private:
             if (result == KERN_INVALID_ADDRESS) break;
             if (result != KERN_SUCCESS) throw std::runtime_error("guest arena: mach_vm_region failed");
             mappings.emplace_back(static_cast<std::uintptr_t>(address), static_cast<std::uintptr_t>(address + size));
+            if (sealed != nullptr && info.max_protection == VM_PROT_NONE) sealed->push_back(mappings.back());
             address += size;
         }
         return mappings;
@@ -271,7 +287,11 @@ private:
 
 #if defined(__linux__) || defined(__APPLE__)
     void SeedHostUsedRanges() {
+#ifdef __APPLE__
+        for (const auto& [begin, end] : HostMappings(&_sealedRegions)) {
+#else
         for (const auto& [begin, end] : HostMappings()) {
+#endif
             if (end <= ArenaStart || begin >= ApplicationAreaEnd) continue;
             const auto first = std::max(begin, ArenaStart);
             const auto last = std::min(end, ApplicationAreaEnd);
@@ -366,18 +386,23 @@ private:
     std::map<std::uintptr_t, std::uintptr_t> _used;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _holes;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostRegions;
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _sealedRegions;
+    HostRegionIndex _hostIndex;
     void RequireAllocatable(std::size_t alignment) const {
         if (_base == 0) throw std::runtime_error("guest address space arena is unavailable");
         if (alignment == 0 || (alignment & (alignment - 1)) != 0) throw std::invalid_argument("invalid guest arena alignment");
     }
 
-    std::uintptr_t FindAtOrAbove(std::uintptr_t hint, std::size_t bytes, std::size_t alignment) const {
-        std::uintptr_t candidate = alignUp(hint == 0 ? DefaultAllocationStart : std::max(_base, hint), alignment);
+    std::uintptr_t FindAtOrAbove(std::uintptr_t hint, std::size_t bytes, std::size_t alignment) {
+        const auto first = hint == 0 ? DefaultAllocationStart : std::max(_base, hint);
+        auto& prefixEnd = first >= DefaultAllocationStart ? _occupiedDefaultPrefixEnd : _occupiedPrefixEnd;
+        std::uintptr_t candidate = alignUp(bytes == 0 ? first : std::max(prefixEnd, first), alignment);
         auto it = _used.upper_bound(candidate);
         if (it != _used.begin() && std::prev(it)->second > candidate) --it;
         for (; it != _used.end(); ++it) {
             const auto& [start, end] = *it;
             if (candidate <= _end && bytes <= _end - candidate && candidate + bytes <= start) break;
+            if (start <= prefixEnd) prefixEnd = std::max(prefixEnd, end);
             candidate = std::max(candidate, alignUp(end, alignment));
         }
         if (candidate > _end || bytes > _end - candidate) return 0;
@@ -392,6 +417,8 @@ private:
 
     std::uintptr_t _base = 0;
     std::uintptr_t _end = 0;
+    std::uintptr_t _occupiedPrefixEnd = ArenaStart;
+    std::uintptr_t _occupiedDefaultPrefixEnd = DefaultAllocationStart;
     bool _writeWatched = false;
 
 public:
@@ -399,11 +426,10 @@ public:
     std::size_t Size() const { return _end - _base; }
     bool WriteWatched() const { return _writeWatched; }
     bool OverlapsHostRegion(std::uintptr_t start, std::size_t bytes) const {
-        for (const auto& [regionStart, regionEnd] : _hostRegions) {
-            if (regionStart < start + bytes && start < regionEnd) return true;
-        }
-        return false;
+        return _hostIndex.Overlaps(_hostRegions, start, bytes);
     }
+    const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& HostRegions() const { return _hostRegions; }
+    bool HostRegionIndexActive() const { return _hostIndex.Active(); }
 
 #ifndef _WIN32
     void ReleaseHostRegion(const void* pointer, std::size_t bytes) {
@@ -486,6 +512,220 @@ std::invalid_argument OutsideArena(const char* operation, const void* pointer, s
 }
 
 #ifdef _WIN32
+extern "C" {
+int GuardedCopy(std::uintptr_t source, void* destination, std::size_t bytes);
+int GuardedCompare(std::uintptr_t source, const void* expected, std::size_t bytes);
+int GuardedCopyAvx2(std::uintptr_t source, void* destination, std::size_t bytes);
+int GuardedCompareAvx2(std::uintptr_t source, const void* expected, std::size_t bytes);
+extern const char GuardedCopyAvx2Load[];
+extern const char GuardedCopyAvx2HighLoad[];
+extern const char GuardedCompareAvx2Load[];
+extern const char GuardedCompareAvx2HighLoad[];
+extern const char GuardedCopyWideLoad[];
+extern const char GuardedCopyByteLoad[];
+extern const char GuardedCompareWideLoad[];
+extern const char GuardedCompareByteLoad[];
+extern const char GuardedReadFailed[];
+extern const char GuardedReadFailedAvx2[];
+int GuardedStore(std::uintptr_t destination, const void* source, std::size_t bytes);
+extern const char GuardedStoreWideStore[];
+extern const char GuardedStoreByteStore[];
+extern const char GuardedWriteFailed[];
+}
+
+asm(".text\n"
+    ".seh_proc GuardedCopy\n"
+    "GuardedCopy:\n"
+    ".seh_endprologue\n"
+    "    leaq (%rcx,%r8), %r9\n"
+    "    subq %rcx, %rdx\n"
+    "    jmp 2f\n"
+    "GuardedCopyWideLoad:\n"
+    "1:  movdqu (%rcx), %xmm0\n"
+    "    movdqu %xmm0, (%rcx,%rdx)\n"
+    "    addq $16, %rcx\n"
+    "GuardedCopyTail:\n"
+    "2:  leaq 16(%rcx), %rax\n"
+    "    cmpq %r9, %rax\n"
+    "    jbe 1b\n"
+    "    jmp 4f\n"
+    "GuardedCopyByteLoad:\n"
+    "3:  movzbl (%rcx), %eax\n"
+    "    movb %al, (%rcx,%rdx)\n"
+    "    incq %rcx\n"
+    "4:  cmpq %r9, %rcx\n"
+    "    jb 3b\n"
+    "    xorl %eax, %eax\n"
+    "    ret\n"
+    ".seh_endproc\n"
+    ".seh_proc GuardedCompare\n"
+    "GuardedCompare:\n"
+    ".seh_endprologue\n"
+    "    leaq (%rcx,%r8), %r9\n"
+    "    subq %rcx, %rdx\n"
+    "    jmp 2f\n"
+    "GuardedCompareWideLoad:\n"
+    "1:  movdqu (%rcx), %xmm0\n"
+    "    movdqu (%rcx,%rdx), %xmm1\n"
+    "    pcmpeqb %xmm1, %xmm0\n"
+    "    pmovmskb %xmm0, %eax\n"
+    "    cmpl $0xffff, %eax\n"
+    "    jne 5f\n"
+    "    addq $16, %rcx\n"
+    "GuardedCompareTail:\n"
+    "2:  leaq 16(%rcx), %rax\n"
+    "    cmpq %r9, %rax\n"
+    "    jbe 1b\n"
+    "    jmp 4f\n"
+    "GuardedCompareByteLoad:\n"
+    "3:  movzbl (%rcx), %eax\n"
+    "    cmpb (%rcx,%rdx), %al\n"
+    "    jne 5f\n"
+    "    incq %rcx\n"
+    "4:  cmpq %r9, %rcx\n"
+    "    jb 3b\n"
+    "    xorl %eax, %eax\n"
+    "    ret\n"
+    "5:  movl $1, %eax\n"
+    "    ret\n"
+    "GuardedReadFailed:\n"
+    "    movl $-1, %eax\n"
+    "    ret\n"
+    ".seh_endproc\n"
+    ".seh_proc GuardedCopyAvx2\n"
+    "GuardedCopyAvx2:\n"
+    ".seh_endprologue\n"
+    "    leaq (%rcx,%r8), %r9\n"
+    "    subq %rcx, %rdx\n"
+    "    jmp 2f\n"
+    "GuardedCopyAvx2Load:\n"
+    "1:  vmovdqu (%rcx), %ymm0\n"
+    "GuardedCopyAvx2HighLoad:\n"
+    "    vmovdqu 32(%rcx), %ymm1\n"
+    "    vmovdqu %ymm0, (%rcx,%rdx)\n"
+    "    vmovdqu %ymm1, 32(%rcx,%rdx)\n"
+    "    addq $64, %rcx\n"
+    "2:  leaq 64(%rcx), %rax\n"
+    "    cmpq %r9, %rax\n"
+    "    jbe 1b\n"
+    "    vzeroupper\n"
+    "    jmp GuardedCopyTail\n"
+    ".seh_endproc\n"
+    ".seh_proc GuardedCompareAvx2\n"
+    "GuardedCompareAvx2:\n"
+    ".seh_endprologue\n"
+    "    leaq (%rcx,%r8), %r9\n"
+    "    subq %rcx, %rdx\n"
+    "    jmp 2f\n"
+    "GuardedCompareAvx2Load:\n"
+    "1:  vmovdqu (%rcx), %ymm0\n"
+    "GuardedCompareAvx2HighLoad:\n"
+    "    vmovdqu 32(%rcx), %ymm1\n"
+    "    vpcmpeqb (%rcx,%rdx), %ymm0, %ymm0\n"
+    "    vpcmpeqb 32(%rcx,%rdx), %ymm1, %ymm1\n"
+    "    vpand %ymm1, %ymm0, %ymm0\n"
+    "    vpmovmskb %ymm0, %eax\n"
+    "    cmpl $-1, %eax\n"
+    "    jne 3f\n"
+    "    addq $64, %rcx\n"
+    "2:  leaq 64(%rcx), %rax\n"
+    "    cmpq %r9, %rax\n"
+    "    jbe 1b\n"
+    "    vzeroupper\n"
+    "    jmp GuardedCompareTail\n"
+    "3:  vzeroupper\n"
+    "    movl $1, %eax\n"
+    "    ret\n"
+    "GuardedReadFailedAvx2:\n"
+    "    vzeroupper\n"
+    "    movl $-1, %eax\n"
+    "    ret\n"
+    ".seh_endproc\n");
+
+asm(".text\n"
+    ".seh_proc GuardedStore\n"
+    "GuardedStore:\n"
+    ".seh_endprologue\n"
+    "    leaq (%rcx,%r8), %r9\n"
+    "    subq %rcx, %rdx\n"
+    "    jmp 2f\n"
+    "1:  movdqu (%rcx,%rdx), %xmm0\n"
+    "GuardedStoreWideStore:\n"
+    "    movdqu %xmm0, (%rcx)\n"
+    "    addq $16, %rcx\n"
+    "2:  leaq 16(%rcx), %rax\n"
+    "    cmpq %r9, %rax\n"
+    "    jbe 1b\n"
+    "    jmp 4f\n"
+    "3:  movzbl (%rcx,%rdx), %eax\n"
+    "GuardedStoreByteStore:\n"
+    "    movb %al, (%rcx)\n"
+    "    incq %rcx\n"
+    "4:  cmpq %r9, %rcx\n"
+    "    jb 3b\n"
+    "    xorl %eax, %eax\n"
+    "    ret\n"
+    "GuardedWriteFailed:\n"
+    "    movl $-1, %eax\n"
+    "    ret\n"
+    ".seh_endproc\n");
+
+namespace {
+
+bool HasAvx2() {
+    static const bool avx2 = __builtin_cpu_supports("avx2");
+    return avx2;
+}
+
+bool OwnedByGuest(std::uintptr_t address, std::size_t bytes) {
+    const auto& arena = Arena::Get();
+    return arena.Contains(reinterpret_cast<const void*>(address), bytes) && !arena.OverlapsHostRegion(address, bytes);
+}
+
+}
+
+bool GuestArenaCopyOwned_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes) {
+    return OwnedByGuest(source, bytes) && (HasAvx2() ? GuardedCopyAvx2 : GuardedCopy)(source, destination, bytes) == 0;
+}
+
+bool GuestArenaCompareOwned_nid_no_patch(std::uintptr_t source, const void* expected, std::size_t bytes, bool* equal) {
+    if (!OwnedByGuest(source, bytes)) return false;
+    const auto result = (HasAvx2() ? GuardedCompareAvx2 : GuardedCompare)(source, expected, bytes);
+    *equal = result == 0;
+    return result >= 0;
+}
+
+bool GuestArenaStoreOwned_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes) {
+    return OwnedByGuest(destination, bytes) && GuardedStore(destination, source, bytes) == 0;
+}
+
+bool GuestArenaRecoverWrite_nid_no_patch(EXCEPTION_POINTERS* exception) {
+    const auto* record = exception->ExceptionRecord;
+    const auto code = record->ExceptionCode;
+    if ((code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_IN_PAGE_ERROR) || record->NumberParameters < 2 || record->ExceptionInformation[0] != 1) return false;
+    auto* context = exception->ContextRecord;
+    const auto at = reinterpret_cast<const char*>(context->Rip);
+    if (at != GuardedStoreWideStore && at != GuardedStoreByteStore) return false;
+    const auto address = static_cast<std::uintptr_t>(record->ExceptionInformation[1]);
+    if (address < context->Rcx || address >= context->R9) return false;
+    context->Rip = reinterpret_cast<DWORD64>(GuardedWriteFailed);
+    return true;
+}
+
+bool GuestArenaRecoverRead_nid_no_patch(EXCEPTION_POINTERS* exception) {
+    const auto* record = exception->ExceptionRecord;
+    const auto code = record->ExceptionCode;
+    if ((code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_IN_PAGE_ERROR) || record->NumberParameters < 2 || record->ExceptionInformation[0] != 0) return false;
+    auto* context = exception->ContextRecord;
+    const auto at = reinterpret_cast<const char*>(context->Rip);
+    const bool avx2 = at == GuardedCopyAvx2Load || at == GuardedCopyAvx2HighLoad || at == GuardedCompareAvx2Load || at == GuardedCompareAvx2HighLoad;
+    if (!avx2 && at != GuardedCopyWideLoad && at != GuardedCopyByteLoad && at != GuardedCompareWideLoad && at != GuardedCompareByteLoad) return false;
+    const auto address = static_cast<std::uintptr_t>(record->ExceptionInformation[1]);
+    if (address < context->Rcx || address >= context->R9) return false;
+    context->Rip = reinterpret_cast<DWORD64>(avx2 ? GuardedReadFailedAvx2 : GuardedReadFailed);
+    return true;
+}
+
 void GuestArenaSetProtection_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uint32_t protection) {
     WindowsMappings::Get().SetProtection(address, bytes, protection);
     noteAccess(reinterpret_cast<const void*>(address), bytes);
@@ -529,6 +769,19 @@ bool GuestArenaHostRegionOverlaps_nid_postfix(std::uintptr_t address, std::size_
     return Arena::Get().OverlapsHostRegion(address, bytes);
 }
 
+std::size_t GuestArenaHostRegions_nid_no_patch(std::uintptr_t* regions, std::size_t capacity) {
+    const auto& list = Arena::Get().HostRegions();
+    for (std::size_t index = 0; index < list.size() && index < capacity; ++index) {
+        regions[2 * index] = list[index].first;
+        regions[2 * index + 1] = list[index].second;
+    }
+    return list.size();
+}
+
+bool GuestArenaHostRegionIndexActive_nid_no_patch() {
+    return Arena::Get().HostRegionIndexActive();
+}
+
 std::uint64_t GuestArenaCommitGeneration_nid_postfix() {
     return commitGeneration.load(std::memory_order_acquire);
 }
@@ -537,8 +790,50 @@ void GuestArenaSetPrivateMappingObserver_nid_postfix(void (*callback)(std::uintp
     privateMappingObserver.store(callback, std::memory_order_release);
 }
 
+namespace {
+
+std::pair<std::uintptr_t, std::uintptr_t> WithResidentRuns(std::uintptr_t begin, std::size_t bytes) {
+    auto end = begin + bytes;
+    std::uintptr_t start = 0;
+    std::uintptr_t stop = 0;
+    if (WindowsMappings::Get().ResidentSpan(begin, bytes, &start, &stop)) {
+        begin = std::min(begin, start);
+        end = std::max(end, stop);
+    }
+    return {begin, end};
+}
+
+void ForgetTrapsOverResidentRuns(std::uintptr_t address, std::size_t bytes) {
+    const auto [begin, end] = WithResidentRuns(address, bytes);
+    static_cast<void>(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(end - begin)));
+}
+
+class TrapFence {
+public:
+    TrapFence(const void* pointer, std::size_t bytes) {
+        const auto [begin, end] = WithResidentRuns(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+        _pointer = reinterpret_cast<const void*>(begin);
+        _bytes = static_cast<std::size_t>(end - begin);
+        GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(_pointer, _bytes);
+    }
+
+    ~TrapFence() {
+        GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(_pointer, _bytes);
+    }
+
+    TrapFence(const TrapFence&) = delete;
+    TrapFence& operator=(const TrapFence&) = delete;
+
+private:
+    const void* _pointer = nullptr;
+    std::size_t _bytes = 0;
+};
+
+}
+
 void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_t protection, std::size_t granule) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("commit", pointer, bytes);
+    const TrapFence fence(pointer, bytes);
     const auto generation = commitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     const auto created = WindowsMappings::Get().Commit(pointer, bytes, protection, granule, Arena::Get().WriteWatched());
     if (const auto callback = privateMappingObserver.load(std::memory_order_acquire)) {
@@ -549,17 +844,29 @@ void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_
 
 void GuestArenaReset_nid_postfix(void* pointer, std::size_t bytes) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("reset", pointer, bytes);
+    const TrapFence fence(pointer, bytes);
     WindowsMappings::Get().Reset(pointer, bytes);
 }
 
 void GuestArenaMap_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("shared mapping", pointer, bytes);
+    const TrapFence fence(pointer, bytes);
     WindowsMappings::Get().Map(pointer, bytes, section, offset, protection, Arena::Get().WriteWatched(), false);
+    noteAccess(pointer, bytes);
+}
+
+void GuestArenaMapZero_nid_postfix(void* pointer, std::size_t bytes) {
+    if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("zero page mapping", pointer, bytes);
+    const TrapFence fence(pointer, bytes);
+    const auto generation = commitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    WindowsMappings::Get().MapZero(pointer, bytes);
+    if (const auto callback = privateMappingObserver.load(std::memory_order_acquire)) callback(reinterpret_cast<std::uintptr_t>(pointer), bytes, generation);
     noteAccess(pointer, bytes);
 }
 
 void GuestArenaMapDirect_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("direct memory mapping", pointer, bytes);
+    const TrapFence fence(pointer, bytes);
     const auto generation = commitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::vector<std::pair<std::uintptr_t, std::size_t>> created;
     std::exception_ptr failure;
@@ -582,11 +889,18 @@ void GuestArenaMapDirect_nid_postfix(void* pointer, std::size_t bytes, void* sec
 
 void GuestArenaMapFile_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection, std::uint32_t viewProtection, std::size_t sectionBytes) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("file mapping", pointer, bytes);
+    const TrapFence fence(pointer, bytes);
     WindowsMappings::Get().Map(pointer, bytes, section, offset, protection, Arena::Get().WriteWatched(), false, viewProtection, sectionBytes);
 }
 
 void* GuestArenaMapAlias_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+    ForgetTrapsOverResidentRuns(address, bytes);
     return WindowsMappings::Get().MapAlias(address, bytes);
+}
+
+void* GuestArenaMapAliasForImport_nid_no_patch(std::uintptr_t address, std::size_t bytes, bool* boundsRefused) {
+    ForgetTrapsOverResidentRuns(address, bytes);
+    return WindowsMappings::Get().MapAlias(address, bytes, boundsRefused);
 }
 
 void GuestArenaUnmapAlias_nid_postfix(void* alias) {
@@ -611,6 +925,18 @@ void GuestArenaComparedPages_nid_no_patch(std::uintptr_t address, std::size_t by
 
 void GuestArenaTakeUnreportedPages_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count) {
     WindowsMappings::Get().ComparedPages(address, bytes, pages, count, true);
+}
+
+void GuestArenaKnownZero_nid_no_patch(std::uintptr_t address, std::size_t bytes, void (*zero)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
+    WindowsMappings::Get().KnownZero(address, bytes, zero, context);
+}
+
+void GuestArenaForgetKnownZero_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    WindowsMappings::Get().ForgetKnownZero(address, bytes);
+}
+
+std::uint64_t GuestArenaKnownZeroMarks_nid_no_patch() {
+    return WindowsMappings::Get().KnownZeroMarks();
 }
 
 void GuestArenaForgetSection_nid_postfix(void* section) {
@@ -646,7 +972,7 @@ void* PlaceAt(void* pointer, std::size_t bytes, std::uint32_t protection) {
 #if defined(__linux__) || defined(__APPLE__)
 void GuestArenaSetProtection_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uint32_t protection) {
     if (!Arena::Get().Contains(reinterpret_cast<void*>(address), bytes)) throw OutsideArena("set protection", reinterpret_cast<void*>(address), bytes);
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     if (const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(reinterpret_cast<void*>(address), bytes, PosixProtection(protection)); error != 0)
         throw std::system_error(error, std::generic_category(), "guest arena protection failed");
 #else
@@ -693,8 +1019,41 @@ void GuestArenaReset_nid_postfix(void* pointer, std::size_t bytes) {
 }
 #endif
 
+bool GuestArenaArmOwned_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uint64_t* words, std::size_t count, unsigned flags) {
+#ifdef _WIN32
+    if (bytes == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address) return false;
+    const auto first = address & ~std::uintptr_t{65535};
+    const auto last = (address + bytes - 1) | std::uintptr_t{65535};
+    if (last == std::numeric_limits<std::uintptr_t>::max() || !Arena::Get().Contains(reinterpret_cast<void*>(first), last + 1 - first) || Arena::Get().OverlapsHostRegion(first, last + 1 - first)) return false;
+    return WindowsMappings::Get().ArmOwned(address, bytes, words, count, flags);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    static_cast<void>(words);
+    static_cast<void>(count);
+    static_cast<void>(flags);
+    return false;
+#endif
+}
+
+bool GuestArenaOwnedUnchanged_nid_no_patch(std::uintptr_t address, std::size_t bytes, const std::uint64_t* words, std::size_t count) {
+#ifdef _WIN32
+    return WindowsMappings::Get().OwnedUnchanged(address, bytes, words, count);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    static_cast<void>(words);
+    static_cast<void>(count);
+    return false;
+#endif
+}
+
 bool GuestArenaWriteWatched_nid_postfix() {
     return Arena::Get().WriteWatched();
+}
+
+void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t, std::size_t)) {
+    hostWriteHook.store(hook, std::memory_order_release);
 }
 
 void GuestArenaSetAccessObserver_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes)) {
@@ -712,11 +1071,23 @@ void GuestArenaPrepareHostRead_nid_no_patch(const void* pointer, std::size_t byt
 }
 
 bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
-#ifdef _WIN32
-    return WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
-#else
+    if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
     GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
+#ifdef _WIN32
+    if (WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes)) return true;
+    GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+    return false;
+#else
     return true;
+#endif
+}
+
+bool GuestArenaTryBeginHostWrite_nid_no_patch(void* pointer, std::size_t bytes) {
+#if defined(__APPLE__)
+    if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    return GuestWriteWatch::GuestWriteWatchTryBeginHostWrite_nid_postfix(pointer, bytes);
+#else
+    return GuestArenaBeginHostWrite_nid_postfix(pointer, bytes);
 #endif
 }
 
@@ -733,9 +1104,8 @@ void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes) {
 void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 #ifdef _WIN32
     WindowsMappings::Get().EndHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes);
-#else
-    GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
 #endif
+    GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
 }
 
 #ifndef _WIN32
@@ -743,6 +1113,8 @@ namespace {
 
 std::atomic<SharedBackingResolver> sharedBackingResolver{nullptr};
 std::atomic<SharedBackingWriter> sharedBackingWriter{nullptr};
+std::atomic<SharedBackingRunsResolver> sharedBackingRunsResolver{nullptr};
+std::atomic<SharedBackingHostFallback> sharedBackingHostFallback{nullptr};
 
 }
 
@@ -762,6 +1134,24 @@ bool GuestArenaWriteSharedBacking_nid_no_patch(std::uintptr_t address, const voi
 bool GuestArenaSharedBacking_nid_postfix(std::uintptr_t address, std::size_t bytes, int* file, std::uint64_t* offset) {
     const auto resolver = sharedBackingResolver.load(std::memory_order_acquire);
     return resolver != nullptr && resolver(address, bytes, file, offset);
+}
+
+void GuestArenaSetSharedBackingRuns_nid_postfix(SharedBackingRunsResolver resolver) {
+    sharedBackingRunsResolver.store(resolver, std::memory_order_release);
+}
+
+bool GuestArenaSharedBackingRuns_nid_postfix(std::uintptr_t address, std::size_t bytes, int* file, SharedBackingRun* runs, std::size_t capacity, std::size_t* count) {
+    const auto resolver = sharedBackingRunsResolver.load(std::memory_order_acquire);
+    return resolver != nullptr && resolver(address, bytes, file, runs, capacity, count);
+}
+
+void GuestArenaSetSharedBackingHostFallback_nid_no_patch(SharedBackingHostFallback fallback) {
+    sharedBackingHostFallback.store(fallback, std::memory_order_release);
+}
+
+bool GuestArenaSharedBackingHostFallback_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    const auto fallback = sharedBackingHostFallback.load(std::memory_order_acquire);
+    return fallback != nullptr && fallback(address, bytes);
 }
 
 bool GuestArenaOverlapsHostRegion_nid_no_patch(std::uintptr_t address, std::size_t bytes) {

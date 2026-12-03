@@ -30,6 +30,7 @@ struct GainGraph {
         custom.rack_option.max_matrices = 1;
         custom.rack_option.max_ports = 1;
         custom.num_buffers = 1;
+        custom.state_size = 16;
         custom.num_modules = 1;
         custom.module[0].module_id = SCE_NGS2_CUSTOM_MODULE_ID_GAIN;
         mixerOption.max_channels = channels;
@@ -218,7 +219,7 @@ static void TestIntegerOutput() {
         std::array<std::int16_t, Grain> out{};
         const Ngs2RenderBufferInfo info{out.data(), sizeof(out), SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 1};
         Require(sceNgs2SystemRender(graph.system, &info, 1) == SCE_NGS2_OK);
-        for (const auto sample : out) Require(sample == (gain > 0.0f ? 16384 : -16384));
+        for (const auto sample : out) Require(sample == (gain > 0.0f ? 16383 : -16383));
     }
 }
 

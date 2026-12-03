@@ -14,10 +14,16 @@
 #include <relinker/patching/GamePatch.hpp>
 #include <algorithm>
 #include <filesystem>
+#include <locale>
+#include <map>
 #include <iostream>
-#include <memory>
+#include <iterator>
 #include <random>
+#include <sstream>
+#include <streambuf>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -26,6 +32,12 @@
 #endif
 
 #include "RelinkerRevision.hpp"
+
+#if defined(_WIN32) && defined(__MINGW32__)
+extern "C" {
+int _dowildcard = 0;
+}
+#endif
 
 namespace {
 
@@ -39,6 +51,57 @@ struct ConvertedExecutable {
     std::vector<Relinker::GamePatch::AppliedPatch> AppliedPatches;
     std::optional<std::uint64_t> LinuxBase;
 };
+
+struct RegistryContents {
+    std::string Registry;
+    std::string Needed;
+};
+
+class ConversionOutput {
+public:
+    explicit ConversionOutput(const bool json)
+        : standardOutput(json ? std::cout.rdbuf(std::cerr.rdbuf()) : nullptr) {}
+
+    ConversionOutput(const ConversionOutput&) = delete;
+    ConversionOutput& operator=(const ConversionOutput&) = delete;
+
+    ~ConversionOutput() {
+        if (standardOutput) std::cout.rdbuf(standardOutput);
+    }
+
+    void WriteJson(std::string_view document) const {
+        std::ostream output(standardOutput);
+        output << document << std::flush;
+        if (!output) throw Domain::RelinkerException("Could not write dry-run JSON to stdout");
+    }
+
+private:
+    std::streambuf* standardOutput;
+};
+
+using OutputKinds = std::map<std::filesystem::path, std::string_view>;
+
+std::string DryRunJson(const Cli::Args& args, const std::vector<ConvertedExecutable>& executables, const std::vector<std::filesystem::path>& paths, const OutputKinds& kinds) {
+    const auto& main = executables.front();
+    const auto platform = args.toWindows ? "windows" : args.toMacos ? "macos" : "linux";
+    std::ostringstream json;
+    json.imbue(std::locale::classic());
+    json << "{\n  \"schemaVersion\": 1,\n"
+         << "  \"target\": \"" << platform << "\",\n"
+         << "  \"convertedExecutables\": " << executables.size() << ",\n"
+         << "  \"convertedModules\": " << main.GuestArtifacts.size() << ",\n"
+         << "  \"externalPrxReferences\": " << main.Result.RegistryEntries.size() << ",\n"
+         << "  \"outputs\": [\n";
+    for (std::size_t index = 0; index < paths.size(); ++index) {
+        const auto& path = paths[index];
+        const auto kind = kinds.find(path);
+        if (index != 0) json << ",\n";
+        json << "    {\"kind\": \"" << (kind == kinds.end() ? "other" : kind->second) << "\", \"path\": "
+             << Relinker::EncodeJsonString(Io::Utf8Path(path), "dry run output path") << '}';
+    }
+    json << "\n  ]\n}\n";
+    return json.str();
+}
 
 ConvertedExecutable Convert(const Cli::Args& args, const std::string& inputPath, const std::string& absPath, const bool mainExecutable, const std::string& targetName, const std::vector<Relinker::GamePatch::PatchEntry>& patches, Cli::ConsoleProgress& progress) {
     Io::FileReader fileReader;
@@ -60,11 +123,14 @@ ConvertedExecutable Convert(const Cli::Args& args, const std::string& inputPath,
     options.Target = args.toWindows ? Relinker::TargetSystem::Windows : args.toMacos ? Relinker::TargetSystem::MacOs : Relinker::TargetSystem::Linux;
     options.ToIntel = args.toIntel;
     options.ToRosetta = args.toRosetta;
+    options.ToAvx = args.toAvx;
     options.FrameRedZone = args.frameRedZone;
     options.SkipSyscallCheck = args.skipSyscallCheck;
     options.TrapSdkSyscallStubs = args.trapSdkSyscallStubs;
+    options.FunctionSymbolRoots = args.functionSymbolRoots;
     options.UnusedFilterLevel = args.unusedFilterLevel;
     options.LazyBinding = args.lazyBinding;
+    options.OmitUnavailableDependencies = args.omitUnavailableDependencies;
     options.RunPath = args.runPath;
     options.WindowsGui = args.windowsGui;
     options.TraceImports = args.traceImports;
@@ -128,11 +194,10 @@ bool SameOutputFile(const std::filesystem::path& first, const std::filesystem::p
 }
 
 bool SameOutputDestination(const std::filesystem::path& first, const std::filesystem::path& second,
-                           std::filesystem::path& firstPath, std::filesystem::path& secondPath) {
-    if (firstPath.empty()) firstPath = std::filesystem::weakly_canonical(first);
-    if (secondPath.empty()) secondPath = std::filesystem::weakly_canonical(second);
+                           const std::filesystem::path& firstPath, const std::filesystem::path& secondPath, const bool probeAliases) {
     if (firstPath == secondPath) return true;
     if (std::filesystem::exists(first) && std::filesystem::exists(second)) return SameOutputFile(first, second);
+    if (!probeAliases) return false;
 #ifdef _WIN32
     const auto firstName = firstPath.filename().native();
     const auto secondName = secondPath.filename().native();
@@ -163,6 +228,22 @@ bool SameOutputDestination(const std::filesystem::path& first, const std::filesy
     }
 #endif
     return false;
+}
+
+bool OutputPathsCollide(const std::filesystem::path& first, const std::filesystem::path& second,
+                        const std::filesystem::path& firstPath, const std::filesystem::path& secondPath, const bool probeAliases) {
+    if (SameOutputDestination(first, second, firstPath, secondPath, probeAliases))
+        return true;
+
+    const auto firstDepth = std::distance(firstPath.begin(), firstPath.end());
+    const auto secondDepth = std::distance(secondPath.begin(), secondPath.end());
+    if (firstDepth == secondDepth)
+        return false;
+    const auto& possibleDirectory = firstDepth < secondDepth ? firstPath : secondPath;
+    auto ancestor = firstDepth < secondDepth ? secondPath : firstPath;
+    for (auto depth = std::max(firstDepth, secondDepth); depth > std::min(firstDepth, secondDepth); --depth)
+        ancestor = ancestor.parent_path();
+    return SameOutputDestination(possibleDirectory, ancestor, possibleDirectory, ancestor, probeAliases);
 }
 
 std::string ReadText(const std::string& path) {
@@ -271,6 +352,7 @@ int Run(const int argc, char* argv[]) {
         return 0;
     }
 
+    const ConversionOutput conversionOutput(args.dryRunJson);
     Cli::ConsoleProgress progress(std::cout);
     try {
         if (!args.verifyPatchesPath.empty()) return RunVerifyPatches(args);
@@ -283,7 +365,14 @@ int Run(const int argc, char* argv[]) {
             throw Domain::RelinkerException("Executable output would overwrite the input executable");
         if (Io::NativePath(args.outputPath).filename().empty() || std::filesystem::is_directory(Io::NativePath(args.outputPath)))
             throw Domain::RelinkerException("Executable output is a directory: " + args.outputPath);
-        const std::string absPath = Io::Utf8Path(std::filesystem::absolute(Io::NativePath(args.outputPath)));
+        const auto requestedOutput = Io::NativePath(args.outputPath);
+#ifdef _WIN32
+        const auto& nativeOutput = requestedOutput.native();
+        const bool extendedOutput = nativeOutput.starts_with(L"\\\\?\\") || nativeOutput.starts_with(L"\\\\.\\");
+#else
+        const bool extendedOutput = false;
+#endif
+        const std::string absPath = Io::Utf8Path(extendedOutput ? requestedOutput : std::filesystem::absolute(requestedOutput));
 
         struct ExtraExecutable {
             std::string Argument;
@@ -367,14 +456,16 @@ int Run(const int argc, char* argv[]) {
             for (const auto& artifact : guestArtifacts)
                 if (SameOutputFile(artifact.SourcePath, path))
                     throw Domain::RelinkerException(std::string(kind) + " output would overwrite an input module: " + Io::Utf8Path(path));
+            if (!args.noPatches && std::filesystem::is_regular_file(patchFile) && SameOutputFile(patchFile, path))
+                throw Domain::RelinkerException(std::string(kind) + " output would overwrite the patch file: " + Io::Utf8Path(path));
         };
         for (std::size_t index = 1; index < executables.size(); ++index) checkOutputInputs(Io::NativePath(executables[index].OutputPath), "Executable");
         if (desktopEntry) {
             checkOutputInputs(desktopEntry->IconPath, "Icon");
             checkOutputInputs(desktopEntry->EntryPath, "Desktop entry");
         }
-        if (args.windowsDiagnostics)
-            checkOutputInputs(std::filesystem::absolute("windows-diagnostics-imports.txt"), "Windows import diagnostics");
+        const auto windowsDiagnosticsPath = Io::NativePath(absPath).parent_path() / "windows-diagnostics-imports.txt";
+        if (args.windowsDiagnostics) checkOutputInputs(windowsDiagnosticsPath, "Windows import diagnostics");
 
         std::vector<std::filesystem::path> registryPaths;
         std::vector<std::filesystem::path> neededPaths;
@@ -396,12 +487,20 @@ int Run(const int argc, char* argv[]) {
         }
 
         checkOutputInputs(Io::NativePath(absPath), "Executable");
-        if (!manifestPath.empty()) {
-            checkOutputInputs(manifestPath, "Patch manifest");
-            if (std::filesystem::exists(manifestPath) && std::filesystem::exists(patchFile) && std::filesystem::equivalent(manifestPath, patchFile))
-                throw Domain::RelinkerException("Patch manifest output would overwrite the patch file: " + Io::Utf8Path(manifestPath));
-        }
+        if (!manifestPath.empty()) checkOutputInputs(manifestPath, "Patch manifest");
         for (const auto& artifact : guestArtifacts) checkOutputInputs(artifact.Path, "Guest module");
+
+        std::vector<RegistryContents> registryContents;
+        if (args.writeRegistry) {
+            Relinker::CallRegistryWriter registryWriter;
+            registryContents.reserve(registryPaths.size());
+            for (const auto& executable : executables)
+                registryContents.push_back({registryWriter.WriteCallRegistry(executable.Result.RegistryEntries),
+                                            registryWriter.WriteNeededLibraries(executable.Result.DynamicSection.NeededLibraries)});
+            for (const auto& artifact : guestArtifacts)
+                registryContents.push_back({registryWriter.WriteModuleImports(artifact.Imports),
+                                            registryWriter.WriteNeededLibraries(artifact.NeededLibraries)});
+        }
 
         std::vector<std::filesystem::path> outputPaths;
         for (const auto& executable : executables) outputPaths.push_back(Io::NativePath(executable.OutputPath));
@@ -413,18 +512,50 @@ int Run(const int argc, char* argv[]) {
             outputPaths.push_back(desktopEntry->IconPath);
             outputPaths.push_back(desktopEntry->EntryPath);
         }
-        if (args.windowsDiagnostics) outputPaths.push_back(std::filesystem::absolute("windows-diagnostics-imports.txt"));
+        if (args.windowsDiagnostics) outputPaths.push_back(windowsDiagnosticsPath);
         std::vector<std::filesystem::path> canonicalOutputPaths(outputPaths.size());
         for (std::size_t index = 0; index < outputPaths.size(); ++index) {
+            if (!args.dryRun && std::filesystem::is_fifo(outputPaths[index]))
+                throw Domain::RelinkerException("Output is a FIFO: " + Io::Utf8Path(outputPaths[index]));
+            canonicalOutputPaths[index] = std::filesystem::weakly_canonical(outputPaths[index]);
             for (std::size_t previous = 0; previous < index; ++previous) {
                 const auto& first = outputPaths[index];
                 const auto& second = outputPaths[previous];
-                if (SameOutputDestination(first, second, canonicalOutputPaths[index], canonicalOutputPaths[previous]))
+                if (OutputPathsCollide(first, second, canonicalOutputPaths[index], canonicalOutputPaths[previous], !args.dryRun))
                     throw Domain::RelinkerException("Output paths collide: " + Io::Utf8Path(first) + " and " + Io::Utf8Path(second));
             }
         }
 
-        if (args.windowsDiagnostics) fileWriter.Write("windows-diagnostics-imports.txt", executables.front().Diagnostics);
+        if (args.dryRun) {
+            progress.Finish();
+            if (args.dryRunJson) {
+                OutputKinds kinds;
+                for (const auto& executable : executables) kinds.emplace(Io::NativePath(executable.OutputPath), "executable");
+                for (const auto& artifact : guestArtifacts) kinds.emplace(artifact.Path, "module");
+                for (const auto& path : registryPaths) kinds.emplace(path, "registry");
+                for (const auto& path : neededPaths) kinds.emplace(path, "needed-libraries");
+                if (!manifestPath.empty()) kinds.emplace(manifestPath, "patch-manifest");
+                if (desktopEntry) {
+                    kinds.emplace(desktopEntry->IconPath, "desktop-icon");
+                    kinds.emplace(desktopEntry->EntryPath, "desktop-entry");
+                }
+                if (args.windowsDiagnostics) kinds.emplace(windowsDiagnosticsPath, "windows-diagnostics");
+                conversionOutput.WriteJson(DryRunJson(args, executables, outputPaths, kinds));
+                return 0;
+            }
+            std::cout << "\nDry run complete\n"
+                      << "Converted executables: " << executables.size() << '\n'
+                      << "Converted modules: " << guestArtifacts.size() << '\n'
+                      << "External prx references: " << executables.front().Result.RegistryEntries.size() << '\n';
+            for (const auto& path : outputPaths) std::cout << "Would write: " << Io::Utf8Path(path) << '\n';
+            std::cout << "No output files were written. Destination write access and aliases of absent files were not checked.\n";
+            return 0;
+        }
+
+        if (args.windowsDiagnostics) {
+            if (!guestArtifacts.empty()) std::filesystem::create_directories(outputDirectory);
+            fileWriter.Write(Io::Utf8Path(windowsDiagnosticsPath), executables.front().Diagnostics);
+        }
         const auto outputCount = guestArtifacts.size() + executables.size();
         progress.Report({Domain::ProgressStage::Write, absPath, 0, outputCount});
         std::size_t written = 0;
@@ -442,16 +573,9 @@ int Run(const int argc, char* argv[]) {
             }
             progress.Report({Domain::ProgressStage::Write, absPath, ++written, outputCount});
         }
-        if (args.writeRegistry) {
-            const auto registryWriter = std::make_shared<Relinker::CallRegistryWriter>();
-            for (std::size_t index = 0; index < executables.size(); ++index) {
-                fileWriter.Write(Io::Utf8Path(registryPaths[index]), registryWriter->WriteCallRegistry(executables[index].Result.RegistryEntries));
-                fileWriter.Write(Io::Utf8Path(neededPaths[index]), registryWriter->WriteNeededLibraries(executables[index].Result.DynamicSection.NeededLibraries));
-            }
-            for (std::size_t index = 0; index < guestArtifacts.size(); ++index) {
-                fileWriter.Write(Io::Utf8Path(registryPaths[executables.size() + index]), registryWriter->WriteModuleImports(guestArtifacts[index].Imports));
-                fileWriter.Write(Io::Utf8Path(neededPaths[executables.size() + index]), registryWriter->WriteNeededLibraries(guestArtifacts[index].NeededLibraries));
-            }
+        for (std::size_t index = 0; index < registryContents.size(); ++index) {
+            fileWriter.Write(Io::Utf8Path(registryPaths[index]), registryContents[index].Registry);
+            fileWriter.Write(Io::Utf8Path(neededPaths[index]), registryContents[index].Needed);
         }
         if (!manifestPath.empty()) fileWriter.Write(Io::Utf8Path(manifestPath), manifestText);
         progress.Finish();
@@ -472,7 +596,8 @@ int Run(const int argc, char* argv[]) {
             std::replace(relative.begin(), relative.end(), '\\', '/');
             modulePaths.push_back(std::move(relative));
         }
-        Cli::RuntimeLayout::Print(std::cout, Io::Utf8Path(Io::NativePath(absPath).filename()), modulePaths, extraPaths);
+        const bool includeBundledLibraries = Cli::RuntimeLayout::IncludesBundledLibraries(args.runPath, args.toWindows);
+        Cli::RuntimeLayout::Print(std::cout, Io::Utf8Path(Io::NativePath(absPath).filename()), modulePaths, extraPaths, includeBundledLibraries);
         if (args.runPath != "$ORIGIN/libs") std::cout << "Custom library search path (--rpath): " << args.runPath << '\n';
 
         if (args.autorun) return Cli::Autorun(absPath, args.toWindows);
@@ -480,7 +605,7 @@ int Run(const int argc, char* argv[]) {
     } catch (const Domain::RelinkerException& e) {
         progress.Finish();
         std::cerr << "FAIL: " << e.what();
-        if (e.FailureOffset != 0) std::cerr << " (offset 0x" << std::hex << e.FailureOffset << ")";
+        if (e.HasFailureOffset) std::cerr << " (offset 0x" << std::hex << e.FailureOffset << ")";
         std::cerr << "\n";
         if (!e.InputPath.empty()) std::cerr << "Input: " << e.InputPath << '\n';
         return 2;

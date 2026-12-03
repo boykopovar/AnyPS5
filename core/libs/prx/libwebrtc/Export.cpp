@@ -1,0 +1,600 @@
+#include "prx/libwebrtc/include/Api.hpp"
+#include <charconv>
+#include <cerrno>
+#include <cstdint>
+#include <cstddef>
+#include <cstring>
+#include <stdexcept>
+#include "SceTypes.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/include/Api.hpp"
+
+namespace {
+
+constexpr int GuestClockMonotonic = 4;
+constexpr std::int64_t NanosecondsPerSecond = 1000000000;
+
+struct RtcThreadState {
+    std::uint8_t reserved[0x64];
+    std::uint32_t isQuitting;
+    void* socketServer;
+};
+
+static_assert(offsetof(RtcThreadState, isQuitting) == 0x64);
+static_assert(offsetof(RtcThreadState, socketServer) == 0x68);
+
+void* ReadRtcThreadSocketServer(const void* thread) {
+    if (thread == nullptr) throw std::invalid_argument("rtc::Thread::socketserver: null thread");
+    void* socketServer = nullptr;
+    const auto* field = static_cast<const std::uint8_t*>(thread) + offsetof(RtcThreadState, socketServer);
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&socketServer, field, sizeof(socketServer));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument("rtc::Thread::socketserver: unreadable socket server");
+    return socketServer;
+}
+
+std::uint32_t ReadRtcThreadState(const void* thread) {
+    if (thread == nullptr) throw std::invalid_argument("rtc::Thread::IsQuitting: null thread");
+    std::uint32_t state = 0;
+    const auto* field = static_cast<const std::uint8_t*>(thread) + offsetof(RtcThreadState, isQuitting);
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&state, field, sizeof(state));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument("rtc::Thread::IsQuitting: unreadable thread state");
+    return state;
+}
+
+void WriteRtcThreadState(void* thread, std::uint32_t state) {
+    if (thread == nullptr) throw std::invalid_argument("rtc::Thread::Restart: null thread");
+    auto* field = static_cast<std::uint8_t*>(thread) + offsetof(RtcThreadState, isQuitting);
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(field, &state, sizeof(state));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument("rtc::Thread::Restart: unwritable thread state");
+}
+
+std::int64_t TimeNanos() {
+    KernelTimespec now{};
+    if (clock_gettime_nid_postfix(GuestClockMonotonic, &now) != 0) throw std::runtime_error("rtc::TimeNanos: clock_gettime(CLOCK_MONOTONIC) failed");
+    return NanosecondsPerSecond * now.tv_sec + now.tv_nsec;
+}
+
+}
+
+extern "C" {
+
+APS5_EXPORT("kSchJ+SgltQ", libwebrtcUnknown00);
+int APS5_VABI libwebrtcUnknown00(void) {
+    NotImplemented_nid_no_patch("kSchJ+SgltQ");
+    return 0;
+}
+
+APS5_EXPORT("Bq9Waszdevs", libwebrtcUnknown01);
+int APS5_VABI libwebrtcUnknown01(void) {
+    NotImplemented_nid_no_patch("Bq9Waszdevs");
+    return 0;
+}
+
+int APS5_VABI _ZN6webrtc11EnableMediaERNS_33PeerConnectionFactoryDependenciesE_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+APS5_EXPORT("tb7+sc1+V88", libwebrtcUnknown02);
+int APS5_VABI libwebrtcUnknown02(void) {
+    NotImplemented_nid_no_patch("tb7+sc1+V88");
+    return 0;
+}
+
+APS5_EXPORT("DdAZMMuUzBg", libwebrtcUnknown03);
+int APS5_VABI libwebrtcUnknown03(void) {
+    NotImplemented_nid_no_patch("DdAZMMuUzBg");
+    return 0;
+}
+
+char* APS5_VABI _ZN4absl16numbers_internal15FastIntToBufferEiPc_nid_postfix(int value, char* buffer) {
+    if (!buffer)
+        throw std::invalid_argument("FastIntToBuffer requires a buffer");
+    char staged[16]{};
+    char* digits = staged;
+    std::uint32_t magnitude = static_cast<std::uint32_t>(value);
+    if (value < 0) {
+        *digits++ = '-';
+        magnitude = 0u - magnitude;
+    }
+    const bool padded = magnitude >= 10u && magnitude < 100000000u;
+    if (padded) std::memset(digits, 0, 8);
+    char* const end = std::to_chars(digits, digits + 10, magnitude).ptr;
+    *end = '\0';
+    const auto length = static_cast<std::size_t>(end - staged);
+    const auto paddedLength = static_cast<std::size_t>(digits - staged) + (padded ? 8u : 0u);
+    const auto bytes = length + 1 > paddedLength ? length + 1 : paddedLength;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(buffer, staged, bytes);
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument("FastIntToBuffer requires a writable buffer");
+    return buffer + length;
+}
+
+int APS5_VABI _ZN6webrtc34CreateModularPeerConnectionFactoryENS_33PeerConnectionFactoryDependenciesE_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI _ZNK6webrtc18EnvironmentFactory6CreateEv_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI _ZN7cricket18BasicPortAllocatorC1EPN3rtc14NetworkManagerEPNS1_19PacketSocketFactoryEPN6webrtc14TurnCustomizerEPNS_25RelayPortFactoryInterfaceEPKNS6_15FieldTrialsViewE_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI _ZN6webrtc23PeerConnectionInterface16RTCConfigurationC1Ev_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI _ZN6webrtc23PeerConnectionInterface16RTCConfigurationD1Ev_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+APS5_EXPORT("RVMa2ePsZR8", libwebrtcUnknown04);
+int APS5_VABI libwebrtcUnknown04(void) {
+    NotImplemented_nid_no_patch("RVMa2ePsZR8");
+    return 0;
+}
+
+APS5_EXPORT("Sr1wSrhjO3E", libwebrtcUnknown05);
+int APS5_VABI libwebrtcUnknown05(void) {
+    NotImplemented_nid_no_patch("Sr1wSrhjO3E");
+    return 0;
+}
+
+std::int64_t APS5_VABI _ZN3rtc10TimeMillisEv_nid_postfix() {
+    return TimeNanos() / 1000000;
+}
+
+APS5_EXPORT("qFYB-adjVIM", libwebrtcUnknown06);
+int APS5_VABI libwebrtcUnknown06(void) {
+    NotImplemented_nid_no_patch("qFYB-adjVIM");
+    return 0;
+}
+
+std::int64_t APS5_VABI _ZN3rtc10TimeMicrosEv_nid_postfix() {
+    return TimeNanos() / 1000;
+}
+
+APS5_EXPORT("AEjxDisAkPE", libwebrtcUnknown07);
+int APS5_VABI libwebrtcUnknown07(void) {
+    NotImplemented_nid_no_patch("AEjxDisAkPE");
+    return 0;
+}
+
+APS5_EXPORT("ftP-2ZTa94E", libwebrtcUnknown08);
+int APS5_VABI libwebrtcUnknown08(void) {
+    NotImplemented_nid_no_patch("ftP-2ZTa94E");
+    return 0;
+}
+
+APS5_EXPORT("uWpaQ5UuMwQ", libwebrtcUnknown09);
+int APS5_VABI libwebrtcUnknown09(void) {
+    NotImplemented_nid_no_patch("uWpaQ5UuMwQ");
+    return 0;
+}
+
+APS5_EXPORT("BRiFWS8-Khk", libwebrtcUnknown10);
+int APS5_VABI libwebrtcUnknown10(void) {
+    NotImplemented_nid_no_patch("BRiFWS8-Khk");
+    return 0;
+}
+
+APS5_EXPORT("s+XzpKPY7JA", libwebrtcUnknown11);
+int APS5_VABI libwebrtcUnknown11(void) {
+    NotImplemented_nid_no_patch("s+XzpKPY7JA");
+    return 0;
+}
+
+APS5_EXPORT("IEo8FXYcE8c", libwebrtcUnknown12);
+int APS5_VABI libwebrtcUnknown12(void) {
+    NotImplemented_nid_no_patch("IEo8FXYcE8c");
+    return 0;
+}
+
+APS5_EXPORT("U373Sdo7lsw", libwebrtcUnknown13);
+int APS5_VABI libwebrtcUnknown13(void) {
+    NotImplemented_nid_no_patch("U373Sdo7lsw");
+    return 0;
+}
+
+int APS5_VABI _ZN3rtc15CurrentThreadIdEv_nid_postfix(void) {
+    return scePthreadGetthreadid();
+}
+
+APS5_EXPORT("R+hhR9jq4sU", libwebrtcUnknown14);
+int APS5_VABI libwebrtcUnknown14(void) {
+    NotImplemented_nid_no_patch("R+hhR9jq4sU");
+    return 0;
+}
+
+const void* APS5_VABI _ZNK6webrtc16VideoFrameBuffer7GetI420Ev_nid_postfix(const void*) {
+    return nullptr;
+}
+
+APS5_EXPORT("pMv17ToRoH8", libwebrtcUnknown15);
+int APS5_VABI libwebrtcUnknown15(void) {
+    NotImplemented_nid_no_patch("pMv17ToRoH8");
+    return 0;
+}
+
+APS5_EXPORT("Z9NAPHRBMEI", libwebrtcUnknown16);
+int APS5_VABI libwebrtcUnknown16(void) {
+    NotImplemented_nid_no_patch("Z9NAPHRBMEI");
+    return 0;
+}
+
+APS5_EXPORT("SsXGM-KrjHo", libwebrtcUnknown17);
+int APS5_VABI libwebrtcUnknown17(void) {
+    NotImplemented_nid_no_patch("SsXGM-KrjHo");
+    return 0;
+}
+
+APS5_EXPORT("DqwPN50HkI4", libwebrtcUnknown18);
+int APS5_VABI libwebrtcUnknown18(void) {
+    NotImplemented_nid_no_patch("DqwPN50HkI4");
+    return 0;
+}
+
+APS5_EXPORT("z-b1v5cik7s", libwebrtcUnknown19);
+int APS5_VABI libwebrtcUnknown19(void) {
+    NotImplemented_nid_no_patch("z-b1v5cik7s");
+    return 0;
+}
+
+int APS5_VABI _ZN3rtc17AsyncPacketSocketD2Ev_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI _ZN3rtc17AsyncPacketSocket20NotifyPacketReceivedERKNS_14ReceivedPacketE_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+APS5_EXPORT("t2C2h5xmnms", libwebrtcUnknown20);
+int APS5_VABI libwebrtcUnknown20(void) {
+    NotImplemented_nid_no_patch("t2C2h5xmnms");
+    return 0;
+}
+
+APS5_EXPORT("GGzOuMbXsGw", libwebrtcUnknown21);
+int APS5_VABI libwebrtcUnknown21(void) {
+    NotImplemented_nid_no_patch("GGzOuMbXsGw");
+    return 0;
+}
+
+APS5_EXPORT("0Uh0ycY9nog", libwebrtcUnknown22);
+int APS5_VABI libwebrtcUnknown22(void) {
+    NotImplemented_nid_no_patch("0Uh0ycY9nog");
+    return 0;
+}
+
+APS5_EXPORT("EhpYIe91V44", libwebrtcUnknown23);
+int APS5_VABI libwebrtcUnknown23(void) {
+    NotImplemented_nid_no_patch("EhpYIe91V44");
+    return 0;
+}
+
+APS5_EXPORT("P+3Zbh6lqCo", libwebrtcUnknown24);
+int APS5_VABI libwebrtcUnknown24(void) {
+    NotImplemented_nid_no_patch("P+3Zbh6lqCo");
+    return 0;
+}
+
+APS5_EXPORT("oPJkGGMqNaw", libwebrtcUnknown25);
+int APS5_VABI libwebrtcUnknown25(void) {
+    NotImplemented_nid_no_patch("oPJkGGMqNaw");
+    return 0;
+}
+
+APS5_EXPORT("SGDTMkzQm78", libwebrtcUnknown26);
+int APS5_VABI libwebrtcUnknown26(void) {
+    NotImplemented_nid_no_patch("SGDTMkzQm78");
+    return 0;
+}
+
+APS5_EXPORT("pH5oyjlfrL0", libwebrtcUnknown27);
+int APS5_VABI libwebrtcUnknown27(void) {
+    NotImplemented_nid_no_patch("pH5oyjlfrL0");
+    return 0;
+}
+
+int APS5_VABI _ZN3rtc10SSLAdapter6CreateEPNS_6SocketE_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+APS5_EXPORT("QI9yvWEMEbs", libwebrtcUnknown28);
+int APS5_VABI libwebrtcUnknown28(void) {
+    NotImplemented_nid_no_patch("QI9yvWEMEbs");
+    return 0;
+}
+
+int APS5_VABI _ZN6webrtc16AsyncDnsResolverC1Ev_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+APS5_EXPORT("uBpjHIuzumQ", libwebrtcUnknown29);
+int APS5_VABI libwebrtcUnknown29(void) {
+    NotImplemented_nid_no_patch("uBpjHIuzumQ");
+    return 0;
+}
+
+APS5_EXPORT("TmP5kmKawgA", libwebrtcUnknown30);
+int APS5_VABI libwebrtcUnknown30(void) {
+    NotImplemented_nid_no_patch("TmP5kmKawgA");
+    return 0;
+}
+
+APS5_EXPORT("ogpyBO3hYSY", libwebrtcUnknown31);
+int APS5_VABI libwebrtcUnknown31(void) {
+    NotImplemented_nid_no_patch("ogpyBO3hYSY");
+    return 0;
+}
+
+void* APS5_VABI _ZN3rtc6Thread12socketserverEv_nid_postfix(void* thread) {
+    return ReadRtcThreadSocketServer(thread);
+}
+
+bool APS5_VABI _ZN3rtc6Thread10IsQuittingEv_nid_postfix(const void* thread) {
+    return ReadRtcThreadState(thread) != 0;
+}
+
+void APS5_VABI _ZN3rtc6Thread7RestartEv_nid_postfix(void* thread) {
+    WriteRtcThreadState(thread, 0);
+}
+
+APS5_EXPORT("Y18cti5zQig", libwebrtcUnknown32);
+int APS5_VABI libwebrtcUnknown32(void) {
+    NotImplemented_nid_no_patch("Y18cti5zQig");
+    return 0;
+}
+
+APS5_EXPORT("IBOheohLw3g", libwebrtcUnknown33);
+int APS5_VABI libwebrtcUnknown33(void) {
+    NotImplemented_nid_no_patch("IBOheohLw3g");
+    return 0;
+}
+
+APS5_EXPORT("PEV9t77ljzc", libwebrtcUnknown34);
+int APS5_VABI libwebrtcUnknown34(void) {
+    NotImplemented_nid_no_patch("PEV9t77ljzc");
+    return 0;
+}
+
+int APS5_VABI _ZN6webrtc4rtcp3PliC1Ev_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+void APS5_VABI _ZN6webrtc4rtcp3PliD1Ev_nid_postfix(void*) {}
+
+APS5_EXPORT("vzyzE1cN1b8", libwebrtcUnknown35);
+int APS5_VABI libwebrtcUnknown35(void) {
+    NotImplemented_nid_no_patch("vzyzE1cN1b8");
+    return 0;
+}
+
+APS5_EXPORT("qli1Cjz9UIo", libwebrtcUnknown36);
+int APS5_VABI libwebrtcUnknown36(void) {
+    NotImplemented_nid_no_patch("qli1Cjz9UIo");
+    return 0;
+}
+
+APS5_EXPORT("Vf6lJz4-bEU", libwebrtcUnknown37);
+int APS5_VABI libwebrtcUnknown37(void) {
+    return 0;
+}
+
+void APS5_VABI _ZN6webrtc12AudioEncoder45OnReceivedUplinkRecoverablePacketLossFractionEf_nid_postfix(void*, float) {}
+
+APS5_EXPORT("qGXgWFIHHgk", libwebrtcUnknown38);
+int APS5_VABI libwebrtcUnknown38(void) {
+    NotImplemented_nid_no_patch("qGXgWFIHHgk");
+    return 0;
+}
+
+APS5_EXPORT("VfqMb0eRCr0", libwebrtcUnknown39);
+int APS5_VABI libwebrtcUnknown39(void) {
+    NotImplemented_nid_no_patch("VfqMb0eRCr0");
+    return 0;
+}
+
+APS5_EXPORT("OnkJ4kSZYkk", libwebrtcUnknown40);
+int APS5_VABI libwebrtcUnknown40(void) {
+    NotImplemented_nid_no_patch("OnkJ4kSZYkk");
+    return 0;
+}
+
+void APS5_VABI _ZN6webrtc13PacketOptionsD1Ev_nid_postfix(void*) {}
+
+APS5_EXPORT("3hzqH2yWvjU", libwebrtcUnknown41);
+int APS5_VABI libwebrtcUnknown41(void) {
+    NotImplemented_nid_no_patch("3hzqH2yWvjU");
+    return 0;
+}
+
+int APS5_VABI _ZN6webrtc17AudioDeviceModule6CreateENS0_10AudioLayerEPNS_16TaskQueueFactoryE_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI _ZN6webrtc17AudioDeviceBufferC1EPNS_16TaskQueueFactoryEb_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+APS5_EXPORT("QbtLnp-i47c", libwebrtcUnknown42);
+int APS5_VABI libwebrtcUnknown42(void) {
+    NotImplemented_nid_no_patch("QbtLnp-i47c");
+    return 0;
+}
+
+APS5_EXPORT("lQyI5UWffS8", libwebrtcUnknown43);
+int APS5_VABI libwebrtcUnknown43(void) {
+    NotImplemented_nid_no_patch("lQyI5UWffS8");
+    return 0;
+}
+
+APS5_EXPORT("GMnT0UEJDZY", libwebrtcUnknown44);
+int APS5_VABI libwebrtcUnknown44(void) {
+    NotImplemented_nid_no_patch("GMnT0UEJDZY");
+    return 0;
+}
+
+APS5_EXPORT("sGIEeW5HLOg", libwebrtcUnknown45);
+int APS5_VABI libwebrtcUnknown45(void) {
+    NotImplemented_nid_no_patch("sGIEeW5HLOg");
+    return 0;
+}
+
+APS5_EXPORT("OGFO5SAL9Sg", libwebrtcUnknown46);
+int APS5_VABI libwebrtcUnknown46(void) {
+    NotImplemented_nid_no_patch("OGFO5SAL9Sg");
+    return 0;
+}
+
+APS5_EXPORT("0FWPqLUBGmw", libwebrtcUnknown47);
+int APS5_VABI libwebrtcUnknown47(void) {
+    NotImplemented_nid_no_patch("0FWPqLUBGmw");
+    return 0;
+}
+
+APS5_EXPORT("01K7H6PnH5g", libwebrtcUnknown48);
+int APS5_VABI libwebrtcUnknown48(void) {
+    NotImplemented_nid_no_patch("01K7H6PnH5g");
+    return 0;
+}
+
+APS5_EXPORT("CwWvzQchcdk", libwebrtcUnknown49);
+int APS5_VABI libwebrtcUnknown49(void) {
+    NotImplemented_nid_no_patch("CwWvzQchcdk");
+    return 0;
+}
+
+APS5_EXPORT("GUP93yoyxE0", libwebrtcUnknown50);
+int APS5_VABI libwebrtcUnknown50(void) {
+    NotImplemented_nid_no_patch("GUP93yoyxE0");
+    return 0;
+}
+
+APS5_EXPORT("57abazv-Yts", libwebrtcUnknown51);
+int APS5_VABI libwebrtcUnknown51(void) {
+    NotImplemented_nid_no_patch("57abazv-Yts");
+    return 0;
+}
+
+APS5_EXPORT("QPwI2zGqqxI", libwebrtcUnknown52);
+int APS5_VABI libwebrtcUnknown52(void) {
+    NotImplemented_nid_no_patch("QPwI2zGqqxI");
+    return 0;
+}
+
+int APS5_VABI _ZN3rtc7NetworkD1Ev_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI _ZN7cricket18AsyncStunTCPSocketC1EPN3rtc6SocketE_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI _ZN3rtc14AsyncTCPSocketC1EPNS_6SocketE_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+APS5_EXPORT("X8ypYWKrUXE", libwebrtcUnknown53);
+int APS5_VABI libwebrtcUnknown53(void) {
+    NotImplemented_nid_no_patch("X8ypYWKrUXE");
+    return 0;
+}
+
+int APS5_VABI _ZN3rtc14AsyncSSLSocketC1EPNS_6SocketE_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+APS5_EXPORT("EoYFZeImOJo", libwebrtcUnknown54);
+int APS5_VABI libwebrtcUnknown54(void) {
+    NotImplemented_nid_no_patch("EoYFZeImOJo");
+    return 0;
+}
+
+int APS5_VABI _ZN6webrtc22AudioReceiveStreamImpl22SetMinimumPlayoutDelayEi_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI _ZN6webrtc10AudioState6CreateERKNS0_6ConfigE_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI _ZN6webrtc14AudioMixerImpl6CreateEv_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI _ZN6webrtc29BuiltinAudioProcessingBuilder5BuildERKNS_11EnvironmentE_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI _ZN6webrtc32CreateBuiltinAudioDecoderFactoryEv_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+APS5_EXPORT("7OP9jmeBYaM", libwebrtcUnknown55);
+int APS5_VABI libwebrtcUnknown55(void) {
+    NotImplemented_nid_no_patch("7OP9jmeBYaM");
+    return 0;
+}
+
+APS5_EXPORT("ratmuLethas", libwebrtcUnknown56);
+int APS5_VABI libwebrtcUnknown56(void) {
+    NotImplemented_nid_no_patch("ratmuLethas");
+    return 0;
+}
+
+APS5_EXPORT("Jq-CaqgT024", libwebrtcUnknown57);
+int APS5_VABI libwebrtcUnknown57(void) {
+    NotImplemented_nid_no_patch("Jq-CaqgT024");
+    return 0;
+}
+
+APS5_EXPORT("HLZgnt-VWOg", libwebrtcUnknown58);
+int APS5_VABI libwebrtcUnknown58(void) {
+    NotImplemented_nid_no_patch("HLZgnt-VWOg");
+    return 0;
+}
+
+int APS5_VABI _ZN6webrtc32CreateBuiltinAudioEncoderFactoryEv_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+APS5_EXPORT("e9ZbbX3j1iM", libwebrtcUnknown59);
+int APS5_VABI libwebrtcUnknown59(void) {
+    NotImplemented_nid_no_patch("e9ZbbX3j1iM");
+    return 0;
+}
+
+}

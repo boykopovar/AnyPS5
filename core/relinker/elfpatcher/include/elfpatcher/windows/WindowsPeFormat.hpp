@@ -54,11 +54,13 @@ struct PeImport {
     std::string Library;
     bool Weak = false;
     bool Function = false;
+    bool Lazy = false;
 };
 
 struct PeRelocations {
     std::vector<std::uint32_t> BaseRelocations;
     std::vector<PeImport> Imports;
+    std::vector<std::uint32_t> TlsModuleRelocations;
 };
 
 std::uint32_t CheckedRva(std::uint64_t value);

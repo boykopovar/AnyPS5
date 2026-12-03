@@ -20,6 +20,28 @@ CASES = ("memory", "owned_state", "concurrent_wait", "validation", "dispatch", "
 PARITY_CASES = tuple(case for case in CASES if case not in ("node_pool", "worker_wait"))
 
 
+def resolve_cli_path(path):
+    path = Path(path)
+    try:
+        resolved = Path(os.path.realpath(path))
+    except OSError as error:
+        raise ValueError(str(error)) from error
+    if resolved.is_symlink():
+        try:
+            resolved.stat()
+        except OSError as error:
+            raise ValueError(f"{path}: path is a symbolic link loop: {error}") from error
+        raise ValueError(f"{path}: path is a symbolic link loop")
+    return resolved
+
+
+def resolve_existing_cli_path(path):
+    resolved = resolve_cli_path(path)
+    if not resolved.exists():
+        raise FileNotFoundError(2, "No such file or directory", str(resolved))
+    return resolved
+
+
 def stage_libraries(directory, build, toolchain, dependencies):
     providers = {path.name.lower(): path for path in (build / "core/libs/libs").glob("*.prx")}
     if toolchain is not None:
@@ -38,6 +60,14 @@ def stage_libraries(directory, build, toolchain, dependencies):
             continue
         shutil.copy2(source, directory / source.name)
         pending.extend(read_host_imports(source))
+
+
+def runtime_environment(libraries):
+    environment = os.environ.copy()
+    environment["PATH"] = os.pathsep.join(value for value in (str(libraries), environment.get("PATH")) if value)
+    if sys.platform != "win32":
+        environment["LD_LIBRARY_PATH"] = os.pathsep.join(value for value in (str(libraries), environment.get("LD_LIBRARY_PATH")) if value)
+    return environment
 
 
 def run(args, directory):
@@ -82,14 +112,12 @@ def run(args, directory):
     if args.host:
         dependencies.add("libSceJobManager.prx")
     stage_libraries(libraries, args.build, args.toolchain, dependencies)
-    environment = os.environ.copy()
-    environment["PATH"] = str(libraries) + os.pathsep + environment.get("PATH", "")
-    if sys.platform != "win32":
-        environment["LD_LIBRARY_PATH"] = str(libraries) + os.pathsep + environment.get("LD_LIBRARY_PATH", "")
+    environment = runtime_environment(libraries)
     environment.pop("ANYPS5_JOB_MANAGER_HOST", None)
     if args.host:
         environment["ANYPS5_JOB_MANAGER_HOST"] = "1"
     results = []
+    attempts = {}
     for case in args.cases:
         environment["ANYPS5_JOB_MANAGER_CASE"] = case
         try:
@@ -101,8 +129,11 @@ def run(args, directory):
         except subprocess.TimeoutExpired as error:
             log = (error.stdout or b"") + (error.stderr or b"")
             status, code = "timeout", None
-        (directory / f"{case}.log").write_bytes(log)
-        results.append({"case": case, "status": status, "returncode": code})
+        attempt = attempts.get(case, 0) + 1
+        attempts[case] = attempt
+        filename = f"{case}.log" if attempt == 1 else f"{case}-{attempt}.log"
+        (directory / filename).write_bytes(log)
+        results.append({"case": case, "status": status, "returncode": code, "log": filename})
         print(json.dumps(results[-1]), flush=True)
     summary = {"provider": "host" if args.host else "guest", "module_sha256": module_hash,
                "selection": getattr(args, "suite", None) or "custom",
@@ -112,6 +143,9 @@ def run(args, directory):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="Run the CPU JobManager fixtures through native relinker startup using an owned module or the host fallback.")
     provider = parser.add_mutually_exclusive_group(required=True)
     provider.add_argument("--module", type=Path, help="Owned decrypted SELF or ELF libSceJobManager.prx")
@@ -138,13 +172,13 @@ def main():
         for name in ("build", "relinker", "toolchain", "module"):
             value = getattr(args, name)
             if value is not None:
-                setattr(args, name, value.resolve(strict=True))
-        directory = args.output.resolve() if args.output else Path(tempfile.mkdtemp(prefix="anyps5-jobmanager-"))
+                setattr(args, name, resolve_existing_cli_path(value))
+        directory = resolve_cli_path(args.output) if args.output else Path(tempfile.mkdtemp(prefix="anyps5-jobmanager-"))
         if args.output:
             directory.mkdir(parents=True, exist_ok=False)
         print(f"Artifacts: {directory}", flush=True)
         return run(args, directory)
-    except (AuditError, OSError, Refused, RuntimeError, subprocess.SubprocessError) as error:
+    except (AuditError, OSError, Refused, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:
             print(error.stderr.decode(errors="replace"), file=sys.stderr)
