@@ -80,8 +80,8 @@
 
 namespace {
 
-using NKWebKit::WebCoreAbi::KeyedDecoder;
-using NKWebKit::WebCoreAbi::KeyedDecoderVtable;
+using NKWebKit::WebCoreAbi::GenericKeyedDecoder;
+using NKWebKit::WebCoreAbi::GenericKeyedDecoderVtable;
 using NKWebKit::WebCoreAbi::KeyedEncoder;
 using NKWebKit::WebCoreAbi::KeyedEncoderVtable;
 using NKWebKit::WebCoreAbi::RegistrableDomain;
@@ -370,10 +370,10 @@ const KeyedEncoderVtable* CheckedVtable(const KeyedEncoder* encoder, const char*
     return encoder->vtable;
 }
 
-const KeyedDecoderVtable* CheckedVtable(const KeyedDecoder* decoder, const char* operation) {
+const GenericKeyedDecoderVtable* CheckedVtable(const GenericKeyedDecoder* decoder, const char* operation) {
     if (!decoder) throw std::invalid_argument(std::string("WebCore::ResourceLoadStatistics::") + operation + ": null decoder");
-    if (!decoder->vtable) throw std::invalid_argument(std::string("WebCore::ResourceLoadStatistics::") + operation + ": decoder without vtable");
-    return decoder->vtable;
+    if (!decoder->vptr) throw std::invalid_argument(std::string("WebCore::ResourceLoadStatistics::") + operation + ": decoder without vtable");
+    return decoder->vptr;
 }
 
 void EncodeString(KeyedEncoder* encoder, const String& key, const String& value) {
@@ -423,40 +423,40 @@ void EncodeDomainSet(KeyedEncoder* encoder, const char (&label)[LabelLength], co
     EndArray(encoder);
 }
 
-bool DecodeString(KeyedDecoder* decoder, const String& key, String& result) {
+bool DecodeString(GenericKeyedDecoder* decoder, const String& key, String& result) {
     return CheckedVtable(decoder, "decode")->decodeString(decoder, &key, &result);
 }
 
-bool DecodeBool(KeyedDecoder* decoder, const String& key, bool& result) {
+bool DecodeBool(GenericKeyedDecoder* decoder, const String& key, bool& result) {
     return CheckedVtable(decoder, "decode")->decodeBool(decoder, &key, &result);
 }
 
-bool DecodeUInt32(KeyedDecoder* decoder, const String& key, std::uint32_t& result) {
+bool DecodeUInt32(GenericKeyedDecoder* decoder, const String& key, std::uint32_t& result) {
     return CheckedVtable(decoder, "decode")->decodeUInt32(decoder, &key, &result);
 }
 
-bool DecodeDouble(KeyedDecoder* decoder, const String& key, double& result) {
+bool DecodeDouble(GenericKeyedDecoder* decoder, const String& key, double& result) {
     return CheckedVtable(decoder, "decode")->decodeDouble(decoder, &key, &result);
 }
 
-bool BeginArray(KeyedDecoder* decoder, const String& key) {
+bool BeginArray(GenericKeyedDecoder* decoder, const String& key) {
     return CheckedVtable(decoder, "decode")->beginArray(decoder, &key);
 }
 
-bool BeginArrayElement(KeyedDecoder* decoder) {
+bool BeginArrayElement(GenericKeyedDecoder* decoder) {
     return CheckedVtable(decoder, "decode")->beginArrayElement(decoder);
 }
 
-void EndArrayElement(KeyedDecoder* decoder) {
+void EndArrayElement(GenericKeyedDecoder* decoder) {
     CheckedVtable(decoder, "decode")->endArrayElement(decoder);
 }
 
-void EndArray(KeyedDecoder* decoder) {
+void EndArray(GenericKeyedDecoder* decoder) {
     CheckedVtable(decoder, "decode")->endArray(decoder);
 }
 
 template<typename Value, std::size_t LabelLength, std::size_t KeyLength>
-void DecodeDomainSet(KeyedDecoder* decoder, const char (&label)[LabelLength], const char (&key)[KeyLength], Value*& set) {
+void DecodeDomainSet(GenericKeyedDecoder* decoder, const char (&label)[LabelLength], const char (&key)[KeyLength], Value*& set) {
     if (!BeginArray(decoder, MakeString(label))) return;
     String keyString = MakeString(key);
     while (BeginArrayElement(decoder)) {
@@ -472,7 +472,7 @@ void DecodeDomainSet(KeyedDecoder* decoder, const char (&label)[LabelLength], co
 }
 
 template<typename Value, std::size_t LabelLength>
-void DecodeCountedSetToSet(KeyedDecoder* decoder, const char (&label)[LabelLength], Value*& set) {
+void DecodeCountedSetToSet(GenericKeyedDecoder* decoder, const char (&label)[LabelLength], Value*& set) {
     CountedEntry* counted = nullptr;
     if (!BeginArray(decoder, MakeString(label))) return;
     String originKey = MakeString("origin");
@@ -582,7 +582,7 @@ void Encode(const ResourceLoadStatistics* self, KeyedEncoder* encoder) {
     EncodeUInt32(encoder, MakeString("timesAccessedAsFirstPartyDueToStorageAccessAPI"), self->timesAccessedAsFirstPartyDueToStorageAccessAPI);
 }
 
-bool Decode(ResourceLoadStatistics* self, KeyedDecoder* decoder, unsigned modelVersion) {
+bool Decode(ResourceLoadStatistics* self, GenericKeyedDecoder* decoder, unsigned modelVersion) {
     String domainString;
     if (modelVersion >= 15) {
         if (!DecodeString(decoder, MakeString("PrevalentResourceDomain"), domainString)) return false;
@@ -709,7 +709,7 @@ void APS5_VABI _ZN7WebCore22ResourceLoadStatistics5mergeERKS0_(ResourceLoadStati
     Merge(Checked(self, "merge"), CheckedSource(other, "merge"));
 }
 
-bool APS5_VABI _ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(ResourceLoadStatistics* self, KeyedDecoder* decoder, unsigned modelVersion) {
+bool APS5_VABI _ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(ResourceLoadStatistics* self, GenericKeyedDecoder* decoder, unsigned modelVersion) {
     return Decode(Checked(self, "decode"), decoder, modelVersion);
 }
 

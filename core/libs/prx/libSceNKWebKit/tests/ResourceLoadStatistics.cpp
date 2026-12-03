@@ -12,8 +12,8 @@
 #include <string>
 #include <vector>
 
-using NKWebKit::WebCoreAbi::KeyedDecoder;
-using NKWebKit::WebCoreAbi::KeyedDecoderVtable;
+using NKWebKit::WebCoreAbi::GenericKeyedDecoder;
+using NKWebKit::WebCoreAbi::GenericKeyedDecoderVtable;
 using NKWebKit::WebCoreAbi::KeyedEncoder;
 using NKWebKit::WebCoreAbi::KeyedEncoderVtable;
 using NKWebKit::WebCoreAbi::RegistrableDomain;
@@ -161,56 +161,56 @@ struct MockDecoderState {
 };
 
 struct MockDecoderObject {
-    const KeyedDecoderVtable* vtable;
+    const GenericKeyedDecoderVtable* vtable;
     MockDecoderState state;
 };
 
-static bool APS5_VABI MockDecodeBool(void* self, const String* key, bool* result) {
-    auto& state = static_cast<MockDecoderObject*>(self)->state;
+static bool APS5_VABI MockDecodeBool(GenericKeyedDecoder* self, const String* key, bool* result) {
+    auto& state = reinterpret_cast<MockDecoderObject*>(self)->state;
     auto found = state.dictionaries.back()->find(ImplText(key->impl));
     if (found == state.dictionaries.back()->end() || found->second.kind != MockNode::Kind::Bool) return false;
     *result = found->second.boolValue;
     return true;
 }
 
-static bool APS5_VABI MockDecodeUInt32(void* self, const String* key, std::uint32_t* result) {
-    auto& state = static_cast<MockDecoderObject*>(self)->state;
+static bool APS5_VABI MockDecodeUInt32(GenericKeyedDecoder* self, const String* key, std::uint32_t* result) {
+    auto& state = reinterpret_cast<MockDecoderObject*>(self)->state;
     auto found = state.dictionaries.back()->find(ImplText(key->impl));
     if (found == state.dictionaries.back()->end() || found->second.kind != MockNode::Kind::UInt32) return false;
     *result = found->second.uint32Value;
     return true;
 }
 
-static bool APS5_VABI MockDecodeDouble(void* self, const String* key, double* result) {
-    auto& state = static_cast<MockDecoderObject*>(self)->state;
+static bool APS5_VABI MockDecodeDouble(GenericKeyedDecoder* self, const String* key, double* result) {
+    auto& state = reinterpret_cast<MockDecoderObject*>(self)->state;
     auto found = state.dictionaries.back()->find(ImplText(key->impl));
     if (found == state.dictionaries.back()->end() || found->second.kind != MockNode::Kind::Double) return false;
     *result = found->second.doubleValue;
     return true;
 }
 
-static bool APS5_VABI MockDecodeString(void* self, const String* key, String* result) {
-    auto& state = static_cast<MockDecoderObject*>(self)->state;
+static bool APS5_VABI MockDecodeString(GenericKeyedDecoder* self, const String* key, String* result) {
+    auto& state = reinterpret_cast<MockDecoderObject*>(self)->state;
     auto found = state.dictionaries.back()->find(ImplText(key->impl));
     if (found == state.dictionaries.back()->end() || found->second.kind != MockNode::Kind::String) return false;
     *result = MakeGuestString(found->second.stringValue.c_str());
     return true;
 }
 
-static bool APS5_VABI MockBeginObject(void* self, const String* key) {
-    auto& state = static_cast<MockDecoderObject*>(self)->state;
+static bool APS5_VABI MockBeginObject(GenericKeyedDecoder* self, const String* key) {
+    auto& state = reinterpret_cast<MockDecoderObject*>(self)->state;
     auto found = state.dictionaries.back()->find(ImplText(key->impl));
     if (found == state.dictionaries.back()->end() || found->second.kind != MockNode::Kind::Dict) return false;
     state.dictionaries.push_back(found->second.dict.get());
     return true;
 }
 
-static void APS5_VABI MockEndObject(void* self) {
-    static_cast<MockDecoderObject*>(self)->state.dictionaries.pop_back();
+static void APS5_VABI MockEndObject(GenericKeyedDecoder* self) {
+    reinterpret_cast<MockDecoderObject*>(self)->state.dictionaries.pop_back();
 }
 
-static bool APS5_VABI MockBeginArray(void* self, const String* key) {
-    auto& state = static_cast<MockDecoderObject*>(self)->state;
+static bool APS5_VABI MockBeginArray(GenericKeyedDecoder* self, const String* key) {
+    auto& state = reinterpret_cast<MockDecoderObject*>(self)->state;
     auto found = state.dictionaries.back()->find(ImplText(key->impl));
     if (found == state.dictionaries.back()->end() || found->second.kind != MockNode::Kind::Array) return false;
     state.arrays.push_back(&found->second.array);
@@ -218,25 +218,25 @@ static bool APS5_VABI MockBeginArray(void* self, const String* key) {
     return true;
 }
 
-static bool APS5_VABI MockBeginArrayElement(void* self) {
-    auto& state = static_cast<MockDecoderObject*>(self)->state;
+static bool APS5_VABI MockBeginArrayElement(GenericKeyedDecoder* self) {
+    auto& state = reinterpret_cast<MockDecoderObject*>(self)->state;
     if (state.indices.back() >= state.arrays.back()->size()) return false;
     state.dictionaries.push_back(state.arrays.back()->at(state.indices.back()++).get());
     return true;
 }
 
-static void APS5_VABI MockEndArrayElement(void* self) {
-    static_cast<MockDecoderObject*>(self)->state.dictionaries.pop_back();
+static void APS5_VABI MockEndArrayElement(GenericKeyedDecoder* self) {
+    reinterpret_cast<MockDecoderObject*>(self)->state.dictionaries.pop_back();
 }
 
-static void APS5_VABI MockEndArray(void* self) {
-    auto& state = static_cast<MockDecoderObject*>(self)->state;
+static void APS5_VABI MockEndArray(GenericKeyedDecoder* self) {
+    auto& state = reinterpret_cast<MockDecoderObject*>(self)->state;
     state.arrays.pop_back();
     state.indices.pop_back();
 }
 
-static KeyedDecoderVtable MockDecoderVtable() {
-    KeyedDecoderVtable vtable{};
+static GenericKeyedDecoderVtable MockDecoderVtable() {
+    GenericKeyedDecoderVtable vtable{};
     vtable.decodeBool = &MockDecodeBool;
     vtable.decodeUInt32 = &MockDecodeUInt32;
     vtable.decodeDouble = &MockDecodeDouble;
@@ -250,12 +250,12 @@ static KeyedDecoderVtable MockDecoderVtable() {
     return vtable;
 }
 
-static KeyedDecoder* MakeDecoder(MockDecoderObject& object, MockDict& root) {
+static GenericKeyedDecoder* MakeDecoder(MockDecoderObject& object, MockDict& root) {
     object.state.root = &root;
     object.state.dictionaries.push_back(&root);
-    static const KeyedDecoderVtable vtable = MockDecoderVtable();
+    static const GenericKeyedDecoderVtable vtable = MockDecoderVtable();
     object.vtable = &vtable;
-    return reinterpret_cast<KeyedDecoder*>(&object);
+    return reinterpret_cast<GenericKeyedDecoder*>(&object);
 }
 
 struct RecordedCall {
@@ -461,7 +461,7 @@ static MockDict VersionFifteenPayload() {
 static void TestDecodeVersionSeventeen() {
     MockDict root = VersionFifteenPayload();
     MockDecoderObject decoderObject;
-    KeyedDecoder* decoder = MakeDecoder(decoderObject, root);
+    GenericKeyedDecoder* decoder = MakeDecoder(decoderObject, root);
     ResourceLoadStatistics statistics{};
     bool result = _ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(&statistics, decoder, 17);
     Require(result);
@@ -526,7 +526,7 @@ static void TestDecodeVersionThirteen() {
     Put(root, "timesAccessedAsFirstPartyDueToStorageAccessAPI", std::uint32_t{6});
 
     MockDecoderObject decoderObject;
-    KeyedDecoder* decoder = MakeDecoder(decoderObject, root);
+    GenericKeyedDecoder* decoder = MakeDecoder(decoderObject, root);
     ResourceLoadStatistics statistics{};
     statistics.isPrevalentResource = true;
     statistics.isVeryPrevalentResource = true;
@@ -586,7 +586,7 @@ static void TestDecodeVersionFourteen() {
     Put(root, "timesAccessedAsFirstPartyDueToStorageAccessAPI", std::uint32_t{2});
 
     MockDecoderObject decoderObject;
-    KeyedDecoder* decoder = MakeDecoder(decoderObject, root);
+    GenericKeyedDecoder* decoder = MakeDecoder(decoderObject, root);
     ResourceLoadStatistics statistics{};
     Require(_ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(&statistics, decoder, 14));
     Require(ImplText(statistics.registrableDomain.string.impl) == "v14.com");
@@ -635,7 +635,7 @@ static void TestDecodeVersionTen() {
     Put(root, "lastSeen", 4.0);
 
     MockDecoderObject decoderObject;
-    KeyedDecoder* decoder = MakeDecoder(decoderObject, root);
+    GenericKeyedDecoder* decoder = MakeDecoder(decoderObject, root);
     ResourceLoadStatistics statistics{};
     statistics.isVeryPrevalentResource = true;
     statistics.gotLinkDecorationFromPrevalentResource = true;
@@ -665,7 +665,7 @@ static void TestDecodeFailures() {
         MockDict root;
         Put(root, "PrevalentResourceDomain", "example.com");
         MockDecoderObject decoderObject;
-        KeyedDecoder* decoder = MakeDecoder(decoderObject, root);
+        GenericKeyedDecoder* decoder = MakeDecoder(decoderObject, root);
         ResourceLoadStatistics statistics{};
         Require(!_ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(&statistics, decoder, 15));
         Require(ImplText(statistics.registrableDomain.string.impl) == "example.com");
@@ -681,7 +681,7 @@ static void TestDecodeFailures() {
         Put(root, "mostRecentUserInteraction", 1.0);
         Put(root, "grandfathered", false);
         MockDecoderObject decoderObject;
-        KeyedDecoder* decoder = MakeDecoder(decoderObject, root);
+        GenericKeyedDecoder* decoder = MakeDecoder(decoderObject, root);
         ResourceLoadStatistics statistics{};
         Require(!_ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(&statistics, decoder, 15));
         Require(statistics.isPrevalentResource);
@@ -696,7 +696,7 @@ static void TestDecodeFailures() {
         Put(root, "hadUserInteraction", true);
         Put(root, "isPrevalentResource", 1.5);
         MockDecoderObject decoderObject;
-        KeyedDecoder* decoder = MakeDecoder(decoderObject, root);
+        GenericKeyedDecoder* decoder = MakeDecoder(decoderObject, root);
         ResourceLoadStatistics statistics{};
         Require(!_ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(&statistics, decoder, 15));
     }
@@ -715,7 +715,7 @@ static void TestDecodeFailures() {
         Put(root, "grandfathered", false);
         Put(root, "lastSeen", 1.0);
         MockDecoderObject decoderObject;
-        KeyedDecoder* decoder = MakeDecoder(decoderObject, root);
+        GenericKeyedDecoder* decoder = MakeDecoder(decoderObject, root);
         ResourceLoadStatistics statistics{};
         Require(_ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(&statistics, decoder, 15));
         Require(SetIsEmpty(statistics.storageAccessUnderTopFrameDomains));
@@ -731,7 +731,7 @@ static void TestDecodeFailures() {
         Put(root, "grandfathered", false);
         Put(root, "lastSeen", 1.0);
         MockDecoderObject decoderObject;
-        KeyedDecoder* decoder = MakeDecoder(decoderObject, root);
+        GenericKeyedDecoder* decoder = MakeDecoder(decoderObject, root);
         ResourceLoadStatistics statistics{};
         Require(_ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(&statistics, decoder, 15));
         Require(ImplText(statistics.registrableDomain.string.impl) == "nullOrigin");
@@ -755,7 +755,7 @@ static void TestDecodeHashTableGrowth() {
         Put(root, "grandfathered", false);
         Put(root, "lastSeen", 1.0);
         MockDecoderObject decoderObject;
-        KeyedDecoder* decoder = MakeDecoder(decoderObject, root);
+        GenericKeyedDecoder* decoder = MakeDecoder(decoderObject, root);
         ResourceLoadStatistics statistics{};
         Require(_ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(&statistics, decoder, 15));
         Require(SetContents(statistics.subresourceUniqueRedirectsTo).size() == count);
@@ -771,7 +771,7 @@ static void TestDecodeHashTableGrowth() {
 static void TestMergeSets() {
     MockDict fromRoot = VersionFifteenPayload();
     MockDecoderObject fromObject;
-    KeyedDecoder* fromDecoder = MakeDecoder(fromObject, fromRoot);
+    GenericKeyedDecoder* fromDecoder = MakeDecoder(fromObject, fromRoot);
     ResourceLoadStatistics from{};
     Require(_ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(&from, fromDecoder, 17));
 
@@ -810,7 +810,7 @@ static void TestMergeSets() {
     Put(caseRoot, "grandfathered", false);
     Put(caseRoot, "lastSeen", 1.0);
     MockDecoderObject caseObject;
-    KeyedDecoder* caseDecoder = MakeDecoder(caseObject, caseRoot);
+    GenericKeyedDecoder* caseDecoder = MakeDecoder(caseObject, caseRoot);
     Require(_ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(&caseOther, caseDecoder, 15));
     Require(SetContents(caseOther.storageAccessUnderTopFrameDomains).size() == 1);
     _ZN7WebCore22ResourceLoadStatistics5mergeERKS0_(&into, &caseOther);
@@ -821,7 +821,7 @@ static void TestMergeSets() {
 static void TestToString() {
     MockDict root = VersionFifteenPayload();
     MockDecoderObject decoderObject;
-    KeyedDecoder* decoder = MakeDecoder(decoderObject, root);
+    GenericKeyedDecoder* decoder = MakeDecoder(decoderObject, root);
     ResourceLoadStatistics statistics{};
     Require(_ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(&statistics, decoder, 17));
 
@@ -875,7 +875,7 @@ static void TestToString() {
 static void TestEncode() {
     MockDict root = VersionFifteenPayload();
     MockDecoderObject decoderObject;
-    KeyedDecoder* decoder = MakeDecoder(decoderObject, root);
+    GenericKeyedDecoder* decoder = MakeDecoder(decoderObject, root);
     ResourceLoadStatistics statistics{};
     Require(_ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(&statistics, decoder, 17));
 
@@ -967,7 +967,7 @@ static void TestInvalidArguments() {
     Require(ThrowsInvalidArgument([](ResourceLoadStatistics* self, const ResourceLoadStatistics* other) {
         _ZN7WebCore22ResourceLoadStatistics5mergeERKS0_(self, other);
     }, &statistics, nullptr));
-    Require(ThrowsInvalidArgument([](ResourceLoadStatistics* self, KeyedDecoder* decoder) {
+    Require(ThrowsInvalidArgument([](ResourceLoadStatistics* self, GenericKeyedDecoder* decoder) {
         _ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(self, decoder, 15);
     }, nullptr, nullptr));
     Require(ThrowsInvalidArgument([](const ResourceLoadStatistics* self, KeyedEncoder* encoder) {
@@ -982,8 +982,8 @@ static void TestInvalidArguments() {
     }, nullptr));
     MockDict root;
     MockDecoderObject decoderObject;
-    KeyedDecoder* decoder = MakeDecoder(decoderObject, root);
-    Require(ThrowsInvalidArgument([](ResourceLoadStatistics* self, KeyedDecoder* dec) {
+    GenericKeyedDecoder* decoder = MakeDecoder(decoderObject, root);
+    Require(ThrowsInvalidArgument([](ResourceLoadStatistics* self, GenericKeyedDecoder* dec) {
         _ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(self, dec, 15);
     }, &statistics, nullptr));
     Require(!_ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(&statistics, decoder, 15));

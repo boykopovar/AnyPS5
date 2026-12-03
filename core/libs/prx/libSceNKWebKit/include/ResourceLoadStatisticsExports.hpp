@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include "prx/libSceNKWebKit/src/KeyedDecoderAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfTimeTypes.hpp"
 
@@ -62,30 +63,6 @@ struct KeyedEncoder {
     const KeyedEncoderVtable* vtable;
 };
 
-struct KeyedDecoderVtable {
-    void (APS5_VABI* completeDestructor)(void*);
-    void (APS5_VABI* deletingDestructor)(void*);
-    bool (APS5_VABI* decodeBytes)(void*, const NKWebKit::WtfAbi::String*, const std::uint8_t**, std::size_t*);
-    bool (APS5_VABI* decodeBool)(void*, const NKWebKit::WtfAbi::String*, bool*);
-    bool (APS5_VABI* decodeUInt32)(void*, const NKWebKit::WtfAbi::String*, std::uint32_t*);
-    bool (APS5_VABI* decodeUInt64)(void*, const NKWebKit::WtfAbi::String*, std::uint64_t*);
-    bool (APS5_VABI* decodeInt32)(void*, const NKWebKit::WtfAbi::String*, std::int32_t*);
-    bool (APS5_VABI* decodeInt64)(void*, const NKWebKit::WtfAbi::String*, std::int64_t*);
-    bool (APS5_VABI* decodeFloat)(void*, const NKWebKit::WtfAbi::String*, float*);
-    bool (APS5_VABI* decodeDouble)(void*, const NKWebKit::WtfAbi::String*, double*);
-    bool (APS5_VABI* decodeString)(void*, const NKWebKit::WtfAbi::String*, NKWebKit::WtfAbi::String*);
-    bool (APS5_VABI* beginObject)(void*, const NKWebKit::WtfAbi::String*);
-    void (APS5_VABI* endObject)(void*);
-    bool (APS5_VABI* beginArray)(void*, const NKWebKit::WtfAbi::String*);
-    bool (APS5_VABI* beginArrayElement)(void*);
-    void (APS5_VABI* endArrayElement)(void*);
-    void (APS5_VABI* endArray)(void*);
-};
-
-struct KeyedDecoder {
-    const KeyedDecoderVtable* vtable;
-};
-
 static_assert(sizeof(RegistrableDomain) == 8);
 static_assert(alignof(RegistrableDomain) == 8);
 static_assert(offsetof(RegistrableDomain, string) == 0);
@@ -114,15 +91,13 @@ static_assert(offsetof(ResourceLoadStatistics, timesAccessedAsFirstPartyDueToUse
 static_assert(offsetof(ResourceLoadStatistics, timesAccessedAsFirstPartyDueToStorageAccessAPI) == 140);
 static_assert(sizeof(KeyedEncoder) == 8);
 static_assert(offsetof(KeyedEncoder, vtable) == 0);
-static_assert(sizeof(KeyedDecoder) == 8);
-static_assert(offsetof(KeyedDecoder, vtable) == 0);
 
 }
 
 extern "C" {
 
 void APS5_VABI _ZN7WebCore22ResourceLoadStatistics5mergeERKS0_(NKWebKit::WebCoreAbi::ResourceLoadStatistics* self, const NKWebKit::WebCoreAbi::ResourceLoadStatistics* other);
-bool APS5_VABI _ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(NKWebKit::WebCoreAbi::ResourceLoadStatistics* self, NKWebKit::WebCoreAbi::KeyedDecoder* decoder, unsigned modelVersion);
+bool APS5_VABI _ZN7WebCore22ResourceLoadStatistics6decodeERNS_12KeyedDecoderEj(NKWebKit::WebCoreAbi::ResourceLoadStatistics* self, NKWebKit::WebCoreAbi::GenericKeyedDecoder* decoder, unsigned modelVersion);
 void APS5_VABI _ZNK7WebCore22ResourceLoadStatistics6encodeERNS_12KeyedEncoderE(const NKWebKit::WebCoreAbi::ResourceLoadStatistics* self, NKWebKit::WebCoreAbi::KeyedEncoder* encoder);
 NKWebKit::WtfAbi::String APS5_VABI _ZNK7WebCore22ResourceLoadStatistics8toStringEv(const NKWebKit::WebCoreAbi::ResourceLoadStatistics* self);
 
