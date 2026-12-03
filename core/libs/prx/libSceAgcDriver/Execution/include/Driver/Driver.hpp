@@ -301,7 +301,8 @@ private:
     void traceCopyPending(const char* what, std::uint64_t address, std::size_t bytes, std::uint64_t source, std::uint64_t destination, std::size_t copyBytes, const std::shared_ptr<VulkanDevice>& localDevice);
     static void countIndirect(int path, double readMs);
     static int indirectArgumentsPath(std::span<const std::uint32_t> packet, std::uint64_t arguments);
-    void dispatchIndirect(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission);
+    enum class IndirectDispatchResult { DispatchPath, SkippedEmpty };
+    IndirectDispatchResult dispatchIndirect(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission);
     enum class AheadArguments { None, Matched, Differed };
     struct IndirectSource {
         std::uint64_t arguments = 0;
@@ -400,6 +401,7 @@ private:
         std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
     };
     static std::map<std::size_t, ResolvedDispatch>& resolvedAhead();
+    static std::size_t& skippedEmptyIndirectEnd();
     static GroupCaptureStats& groupCaptureStats();
     static std::size_t& currentPacketOffset();
     static bool& resolvingAhead();
