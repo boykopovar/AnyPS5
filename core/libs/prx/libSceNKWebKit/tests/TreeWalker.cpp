@@ -1,3 +1,4 @@
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
@@ -673,6 +674,29 @@ void TestGuardedPointers() {
     sample.root->refCountAndParentBit = rootRefsNow;
     Require(walker.walker.current == sample.root);
     Require(sample.a->refCountAndParentBit == aRefsBefore);
+
+    static std::uintptr_t failWriteTarget = 0;
+    static int failWriteCountdown = 0;
+    failWriteTarget = reinterpret_cast<std::uintptr_t>(&result);
+    failWriteCountdown = 2;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t address, std::size_t) {
+        if (address == failWriteTarget && failWriteCountdown > 0 && --failWriteCountdown == 0) {
+            throw std::runtime_error("simulated publication write failure");
+        }
+    });
+    bool hookThrew = false;
+    try {
+        nextNode(&result, &walker.walker);
+    } catch (const std::runtime_error&) {
+        hookThrew = true;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(hookThrew);
+    Require(walker.walker.current == sample.root && !walker.walker.isActive);
+    Require(sample.root->refCountAndParentBit == rootRefsNow);
+    Require(sample.a->refCountAndParentBit == aRefsBefore);
+    Require(Call(nextNode, walker.walker) == sample.a);
+    Require(walker.walker.current == sample.a);
 
     Require(errno == EAGAIN);
 }

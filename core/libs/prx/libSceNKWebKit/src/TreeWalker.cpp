@@ -77,7 +77,7 @@
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
-#else
+#elif defined(__linux__)
 #include <fstream>
 #endif
 
@@ -144,13 +144,13 @@ bool CopyInMember(const Base* base, std::size_t offset, Member& out) {
 }
 
 template<typename T>
-bool CopyOut(void* destination, const T& value) noexcept {
+bool CopyOut(void* destination, const T& value) {
     const GuestWriteScope scope(destination, sizeof(T));
     return scope.ok && GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
 }
 
 template<typename Member, typename Base>
-bool CopyOutMember(Base* base, std::size_t offset, const Member& value) noexcept {
+bool CopyOutMember(Base* base, std::size_t offset, const Member& value) {
     std::uintptr_t address = 0;
     if (!ComputeMemberAddress(base, offset, sizeof(Member), address)) return false;
     return CopyOut(reinterpret_cast<void*>(address), value);
@@ -190,7 +190,7 @@ bool IsExecutableAddress(const void* address) {
         return false;
     if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
     return target >= region && (target - region) < size && (info.protection & VM_PROT_EXECUTE) != 0;
-#else
+#elif defined(__linux__)
     const auto target = reinterpret_cast<std::uintptr_t>(address);
     std::ifstream maps("/proc/self/maps");
     std::string line;
@@ -207,6 +207,10 @@ bool IsExecutableAddress(const void* address) {
         return space + 3 < line.size() && line[space + 3] == 'x';
     }
     return false;
+#elif defined(__EMSCRIPTEN__)
+    return true;
+#else
+    NotImplemented_nid_no_patch("TreeWalker::IsExecutableAddress");
 #endif
 }
 
@@ -371,7 +375,10 @@ public:
     ActiveScope& operator=(const ActiveScope&) = delete;
 
     ~ActiveScope() noexcept {
-        static_cast<void>(CopyOutMember(walker, offsetof(TreeWalker, isActive), previous));
+        try {
+            static_cast<void>(CopyOutMember(walker, offsetof(TreeWalker, isActive), previous));
+        } catch (...) {
+        }
     }
 };
 
@@ -419,8 +426,7 @@ void SetException(ExceptionOrNode* result, const FilterResult& filterResult) {
     if (!CopyOut(result, value)) throw std::invalid_argument("TreeWalker: unwritable result");
 }
 
-Node* ReplaceCurrent(TreeWalker* walker, ExceptionOrNode* result, NodePtr& node) {
-    RequireWritable(result, sizeof(ExceptionOrNode), "TreeWalker: unwritable result");
+void CommitCurrentAndSetNode(TreeWalker* walker, ExceptionOrNode* result, NodePtr& node) {
     const TreeWalker walkerCopy = ReadTreeWalker(walker, "TreeWalker");
     Node* old = walkerCopy.current;
     Node* replacement = node.Get();
@@ -430,16 +436,22 @@ Node* ReplaceCurrent(TreeWalker* walker, ExceptionOrNode* result, NodePtr& node)
         throw std::invalid_argument("TreeWalker: invalid node refcount");
     if (old != replacement && oldCopy.refCountAndParentBit - RefCountIncrement == 0)
         NotImplemented_nid_no_patch("_ZN7WebCore4Node14removedLastRefEv");
+    RequireWritableMember(walker, offsetof(TreeWalker, current), sizeof(Node*), "TreeWalker: unwritable TreeWalker");
+    SetNode(result, replacement);
     if (!CopyOutMember(walker, offsetof(TreeWalker, current), replacement))
         throw std::invalid_argument("TreeWalker: unwritable TreeWalker");
     try {
         DerefNode(old);
     } catch (...) {
-        static_cast<void>(CopyOutMember(walker, offsetof(TreeWalker, current), old));
+        bool restored = false;
+        try {
+            restored = CopyOutMember(walker, offsetof(TreeWalker, current), old);
+        } catch (...) {
+        }
+        if (!restored) node.Release();
         throw;
     }
     node.Release();
-    return replacement;
 }
 
 void ValidateWalkerAndResult(TreeWalker* self, ExceptionOrNode* result, const char* function) {
@@ -460,8 +472,8 @@ void ParentNodeImpl(TreeWalker* walker, ExceptionOrNode* result) {
         if (filterResult.hasException) return SetException(result, filterResult);
 
         if (filterResult.value == FilterAccept) {
-            Node* current = ReplaceCurrent(walker, result, node);
-            return SetNode(result, current);
+            CommitCurrentAndSetNode(walker, result, node);
+            return;
         }
     }
     SetNode(result, nullptr);
@@ -477,10 +489,9 @@ void ChildImpl(TreeWalker* walker, ExceptionOrNode* result, const char* function
         if (filterResult.hasException) return SetException(result, filterResult);
 
         switch (filterResult.value) {
-        case FilterAccept: {
-            Node* current = ReplaceCurrent(walker, result, node);
-            return SetNode(result, current);
-        }
+        case FilterAccept:
+            CommitCurrentAndSetNode(walker, result, node);
+            return;
         case FilterSkip:
             if (Node* child = childOf(node.Get())) {
                 node.Assign(child);
@@ -519,8 +530,8 @@ void SiblingImpl(TreeWalker* walker, ExceptionOrNode* result, const char* functi
             if (filterResult.hasException) return SetException(result, filterResult);
 
             if (filterResult.value == FilterAccept) {
-                Node* current = ReplaceCurrent(walker, result, sibling);
-                return SetNode(result, current);
+                CommitCurrentAndSetNode(walker, result, sibling);
+                return;
             }
             node.Assign(sibling.Get());
             sibling.Assign(childOf(sibling.Get()));
@@ -557,8 +568,8 @@ void PreviousNodeImpl(TreeWalker* walker, ExceptionOrNode* result) {
                 if (acceptNodeResult == FilterReject) break;
             }
             if (acceptNodeResult == FilterAccept) {
-                Node* current = ReplaceCurrent(walker, result, node);
-                return SetNode(result, current);
+                CommitCurrentAndSetNode(walker, result, node);
+                return;
             }
         }
         if (node.Get() == ReadTreeWalker(walker, "TreeWalker::previousNode").root) return SetNode(result, nullptr);
@@ -570,8 +581,8 @@ void PreviousNodeImpl(TreeWalker* walker, ExceptionOrNode* result) {
         if (filterResult.hasException) return SetException(result, filterResult);
 
         if (filterResult.value == FilterAccept) {
-            Node* current = ReplaceCurrent(walker, result, node);
-            return SetNode(result, current);
+            CommitCurrentAndSetNode(walker, result, node);
+            return;
         }
     }
     SetNode(result, nullptr);
@@ -588,8 +599,8 @@ void NextNodeImpl(TreeWalker* walker, ExceptionOrNode* result) {
             if (filterResult.hasException) return SetException(result, filterResult);
 
             if (filterResult.value == FilterAccept) {
-                Node* current = ReplaceCurrent(walker, result, node);
-                return SetNode(result, current);
+                CommitCurrentAndSetNode(walker, result, node);
+                return;
             }
             if (filterResult.value == FilterReject) break;
         }
@@ -600,8 +611,8 @@ void NextNodeImpl(TreeWalker* walker, ExceptionOrNode* result) {
             if (filterResult.hasException) return SetException(result, filterResult);
 
             if (filterResult.value == FilterAccept) {
-                Node* current = ReplaceCurrent(walker, result, node);
-                return SetNode(result, current);
+                CommitCurrentAndSetNode(walker, result, node);
+                return;
             }
             if (filterResult.value == FilterSkip) {
                 descend = true;
@@ -643,10 +654,16 @@ void APS5_VABI _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(TreeWalker* se
     try {
         DerefNode(old);
     } catch (...) {
-        static_cast<void>(CopyOutMember(self, offsetof(TreeWalker, current), old));
+        bool restored = false;
         try {
-            DerefNode(node);
+            restored = CopyOutMember(self, offsetof(TreeWalker, current), old);
         } catch (...) {
+        }
+        if (restored) {
+            try {
+                DerefNode(node);
+            } catch (...) {
+            }
         }
         throw;
     }
