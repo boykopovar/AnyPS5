@@ -511,27 +511,24 @@ int APS5_VABI CMAC_Final_nid_postfix(LibreSslCmac* context, unsigned char* outpu
     const std::size_t reported = static_cast<std::size_t>(blockSize);
     RequireWritable(length, sizeof(reported), "CMAC_Final: unwritable output length");
     if (output != nullptr) RequireWritable(output, reported, "CMAC_Final: unwritable output buffer");
-    CopyOut(length, &reported, sizeof(reported), "CMAC_Final: unwritable output length");
-    if (output == nullptr) return 1;
+    if (output == nullptr) {
+        CopyOut(length, &reported, sizeof(reported), "CMAC_Final: unwritable output length");
+        return 1;
+    }
     const bool full = local.value.lastLength == blockSize;
     if (!full) {
         std::memset(local.value.lastBlock + local.value.lastLength, 0, blockSize - local.value.lastLength);
         local.value.lastBlock[local.value.lastLength] = 0x80;
     }
     const auto* subkey = full ? local.value.firstSubkey : local.value.secondSubkey;
-    unsigned char tag[16]{};
-    for (int index = 0; index < blockSize; ++index) tag[index] = local.value.lastBlock[index] ^ subkey[index];
-    const bool encrypted = EncryptBlock(local.value, method, tag, tag);
-    CopyOut(context, &local.value, sizeof(local.value), "CMAC_Final: unwritable context");
-    if (encrypted) {
-        CopyOut(output, tag, reported, "CMAC_Final: unwritable output buffer");
-        Cleanse(tag, sizeof(tag));
-        return 1;
-    }
-    Cleanse(tag, sizeof(tag));
+    Cleansed<unsigned char[16]> tag;
+    for (int index = 0; index < blockSize; ++index) tag.value[index] = local.value.lastBlock[index] ^ subkey[index];
+    const bool encrypted = EncryptBlock(local.value, method, tag.value, tag.value);
     const unsigned char cleared[16]{};
-    CopyOut(output, cleared, reported, "CMAC_Final: unwritable output buffer");
-    return 0;
+    CopyOut(output, encrypted ? tag.value : cleared, reported, "CMAC_Final: unwritable output buffer");
+    CopyOut(length, &reported, sizeof(reported), "CMAC_Final: unwritable output length");
+    CopyOut(context, &local.value, sizeof(local.value), "CMAC_Final: unwritable context");
+    return encrypted ? 1 : 0;
 }
 
 const LibreSslCipher* APS5_VABI EVP_aes_128_cbc_nid_postfix() { return &aes128; }

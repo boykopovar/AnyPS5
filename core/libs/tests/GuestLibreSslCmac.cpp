@@ -429,6 +429,26 @@ void Callbacks() {
     Require(CMAC_Init_nid_postfix(context.get(), key.data(), key.size(), &method, nullptr) == 0, "reject unsupported block size");
     Require(ERR_get_error_nid_postfix() == 0x06fff088, "bad block length publishes EVP error");
 }
+
+struct ProtectOnFinal {
+    static inline unsigned char* targetPage = nullptr;
+    static inline std::size_t targetSize = 0;
+    static inline bool arm = false;
+
+    static int APS5_VABI Cipher(LibreSslCipherContext* cipherCtx, unsigned char* out, const unsigned char* in, std::size_t len) {
+        const int ok = delegated->cipher(cipherCtx, out, in, len);
+        if (arm && targetPage != nullptr) {
+            arm = false;
+#ifdef _WIN32
+            DWORD oldProtect = 0;
+            Require(VirtualProtect(targetPage, targetSize, PAGE_READONLY, &oldProtect) != 0, "protect output during final");
+#else
+            Require(mprotect(targetPage, targetSize, PROT_READ) == 0, "protect output during final");
+#endif
+        }
+        return ok;
+    }
+};
 }
 
 void GuestPointerProbes() {
@@ -518,6 +538,28 @@ void GuestPointerProbes() {
     RequireThrows([&] { CMAC_Final_nid_postfix(context.get(), tag, reinterpret_cast<std::size_t*>(0x10)); });
     RequireThrows([&] { CMAC_Final_nid_postfix(context.get(), reinterpret_cast<unsigned char*>(0x10), nullptr); });
     Require(Final(context.get()) == expectedTag, "rejected probes preserve CMAC state");
+
+    delegated = Methods[0];
+    auto flipMethod = *delegated;
+    flipMethod.cipher = ProtectOnFinal::Cipher;
+    Context flipContext = NewContext();
+    Require(CMAC_Init_nid_postfix(flipContext.get(), key.data(), key.size(), &flipMethod, nullptr) == 1, "flip context init");
+    Require(CMAC_Update_nid_postfix(flipContext.get(), "abc", 3) == 1, "flip context update");
+    ProtectOnFinal::targetPage = pages.base;
+    ProtectOnFinal::targetSize = pages.pageSize;
+    ProtectOnFinal::arm = true;
+    std::size_t flipLength = 99;
+    RequireThrows([&] { CMAC_Final_nid_postfix(flipContext.get(), pages.base, &flipLength); });
+    Require(flipLength == 99, "failed tag publication preserves output length");
+#ifdef _WIN32
+    {
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(pages.base, pages.pageSize, PAGE_READWRITE, &oldProtect) != 0, "restore writable page");
+    }
+#else
+    Require(mprotect(pages.base, pages.pageSize, PROT_READ | PROT_WRITE) == 0, "restore writable page");
+#endif
+    Require(Final(flipContext.get()) == expectedTag, "failed tag publication preserves CMAC context");
 }
 
 int main(int argc, char** argv) {
