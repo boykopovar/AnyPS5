@@ -78,7 +78,8 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
             if (::chmod(target.c_str(), mode | S_IWUSR) == 0) {
                 error.clear();
                 fs::rename(source, destination, error);
-                if (error) ::chmod(target.c_str(), mode);
+                struct stat left{};
+                if (::stat(target.c_str(), &left) == 0 && left.st_ino == to.st_ino) ::chmod(target.c_str(), mode);
             }
         }
     }
