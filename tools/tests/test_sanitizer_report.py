@@ -57,6 +57,8 @@ class SanitizerReportTests(unittest.TestCase):
             case("address", body="<system-out>==41==ERROR: AddressSanitizer: invalid access</system-out>"),
             case("thread", body="<system-err>WARNING: ThreadSanitizer: data race</system-err>"),
             case("application", body="<system-out>runtime error: invalid fixture argument</system-out>"),
+            case("clock", body="<system-out>12:34:56: runtime error: invalid fixture argument</system-out>"),
+            case("date_time", body="<system-out>2026-12-03T12:34:56: runtime error: invalid fixture argument</system-out>"),
             case("skipped", body='<skipped message="SKIP_RETURN_CODE=77"/>'),
         ))
         code, stdout, stderr = self.run_main(path, "--json")
@@ -65,8 +67,21 @@ class SanitizerReportTests(unittest.TestCase):
         self.assertTrue(data["unexpected_failure"])
         self.assertEqual({test["name"]: test["outcome"] for test in data["tests"]},
                          {"undefined": "failed", "address": "failed", "thread": "failed", "application": "passed",
-                          "skipped": "skipped"})
+                          "clock": "passed", "date_time": "passed", "skipped": "skipped"})
         self.assertEqual(data["tests"][-1]["report"], undefined)
+
+    def test_summary_is_preferred_in_json_and_markdown(self):
+        summary = "SUMMARY: AddressSanitizer: heap-buffer-overflow in Inspect"
+        path = self.write(suite(case("address", body=(
+            "<system-out>==41==ERROR: AddressSanitizer: heap-buffer-overflow\n"
+            f"{summary}</system-out>"
+        ))))
+        code, stdout, stderr = self.run_main(path, "--json")
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertEqual(json.loads(stdout)["tests"][0]["report"], summary)
+        code, stdout, stderr = self.run_main(path)
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertIn(f"| `address` | {summary} |", stdout)
 
     def test_recoverable_sanitizer_finding_can_be_known(self):
         path = self.write(suite(case("known", body="<system-err>src.cc:2:4: runtime error: signed overflow</system-err>")))
