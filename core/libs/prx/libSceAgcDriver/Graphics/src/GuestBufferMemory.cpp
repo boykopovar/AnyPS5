@@ -5627,11 +5627,13 @@ std::uint64_t RegisteredReadableEnd(std::uint64_t address) {
 
 std::uint64_t RegisteredReadableRunEnd(std::uint64_t address) {
     if (address == std::numeric_limits<std::uint64_t>::max()) return 0;
-    const auto lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
-    auto index = leasedIndexContaining(lease, address);
-    if (index == lease.size()) return 0;
-    while (index + 1 < lease.size() && continuesRun(*lease[index], *lease[index + 1])) ++index;
-    return lease[index]->address + lease[index]->bytes;
+    auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
+    if (range == nullptr || !range->HostReadable()) return 0;
+    while (auto next = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(range->address + range->bytes), false)) {
+        if (!continuesRun(*range, *next)) break;
+        range = std::move(next);
+    }
+    return range->address + range->bytes;
 }
 
 std::uint64_t HostImportSetGeneration() {

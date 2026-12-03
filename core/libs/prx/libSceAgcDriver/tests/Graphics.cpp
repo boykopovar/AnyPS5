@@ -7493,6 +7493,12 @@ void limitDescriptorRunTests() {
         GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, second, secondBytes, true, true, true);
         GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
     }
+    {
+        const std::weak_ptr<const GuestAllocations::Range> first = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(block), false);
+        const std::weak_ptr<const GuestAllocations::Range> next = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(second), false);
+        Require(AgcDriver::Graphics::RegisteredReadableRunEnd(reinterpret_cast<std::uint64_t>(block)) == reinterpret_cast<std::uint64_t>(second) + secondBytes, "the readable run of two touching allocations did not end at the second");
+        Require(first.use_count() == 1 && next.use_count() == 1, "a readable run query kept a reference to the allocations it answered for");
+    }
     const auto* base = second + secondBytes - runTailBytes;
     const auto color = AgcDriver::Graphics::DecodeState(makeState()).color;
     const auto bound = [&](bool ps4, const std::byte* at, std::uint32_t bytes, std::uint32_t stride = 0) {
