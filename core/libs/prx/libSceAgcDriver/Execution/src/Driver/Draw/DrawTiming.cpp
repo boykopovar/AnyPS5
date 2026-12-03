@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawTiming.hpp"
@@ -43,7 +44,7 @@ void Driver::addDrawPhases(const std::array<double, DrawDriverPhaseCount>& ms, b
     ++totals.packets;
     if (drawn) ++totals.drawn;
     totals.captures += captures;
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = PerformanceTimer::ProfileNow();
     if (now - totals.lastReport < std::chrono::seconds(10)) return;
     totals.lastReport = now;
     double total = 0;
@@ -81,7 +82,7 @@ void Driver::addFinisherDrawPhases(const std::array<double, DrawDriverPhaseCount
 
 void DrawPhaseTiming::Phase(DrawDriverPhase which) {
     if (!profile) return;
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = PerformanceTimer::ProfileNow();
     phaseMs[which] += std::chrono::duration<double, std::milli>(now - phaseLap).count();
     phaseLap = now;
 }

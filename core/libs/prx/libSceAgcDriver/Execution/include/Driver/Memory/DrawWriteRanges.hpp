@@ -15,6 +15,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DrawWriteRanges(const Graph
 std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchWriteRanges(const ShaderRecompiler::RecompileResult& compiled, bool& bounded);
 bool ExactDrawWrites();
 std::vector<std::pair<std::uint64_t, std::uint64_t>> QueuedDrawReadRanges(const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> stages);
+bool QueuedDrawReadsOverlap(const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> stages, std::uint64_t begin, std::uint64_t end);
 
 }
 

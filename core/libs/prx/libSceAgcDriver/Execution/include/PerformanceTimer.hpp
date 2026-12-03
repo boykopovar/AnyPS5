@@ -310,6 +310,10 @@ public:
         previous = point;
     }
 
+    static FrameTiming::Clock::time_point ProfileNow() {
+        return readClock(summaryClockEnabled());
+    }
+
 private:
     using Clock = FrameTiming::Clock;
 
@@ -329,8 +333,12 @@ private:
     }
 
     Clock::time_point now() const {
+        return readClock(summaryClock);
+    }
+
+    static Clock::time_point readClock([[maybe_unused]] bool calibrated) {
 #if defined(__linux__) && defined(__x86_64__)
-        if (summaryClock) {
+        if (calibrated) {
             struct Calibration {
                 std::uint64_t cycles = 0;
                 Clock::time_point anchor{}, last{};

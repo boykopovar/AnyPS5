@@ -1787,7 +1787,7 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
     require(request.shader.code.data() == code.data() && request.shader.code.size() == code.size(), "prepared invocation does not refer to registered code");
     const auto link = LinkUserDataCallees(request, snapshot, codeOffset);
     if (linking != nullptr) *linking = link != nullptr && !link->dependencies.empty() ? link : nullptr;
-    const auto shared = link != nullptr ? link->linked : nullptr;
+    const auto* shared = link != nullptr ? link->linked.get() : nullptr;
     ShaderRecompiler::LinkedCalls tail;
     if (shared == nullptr || shared->code.empty()) tail.code = LinkGraphicsUserDataTail(request, snapshot);
     const auto& linked = shared != nullptr && tail.code.empty() ? *shared : tail;
@@ -1800,7 +1800,13 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
     AwaitRegisteredPreparation(*snapshot.prepared, lock);
     if (std::ranges::find(snapshot.prepared->convertedSamples, codeOffset) != snapshot.prepared->convertedSamples.end()) source.context.convertedSamples = true;
     if (std::ranges::find(snapshot.prepared->layerRowSamples, codeOffset) != snapshot.prepared->layerRowSamples.end()) source.context.layerRowSamples = true;
-    auto invocationRequest = source;
+    const auto sourceCode = source.shader.code;
+    const auto tryHandle = [&](const std::shared_ptr<const ShaderRecompiler::SourceHandle>& handle, std::span<const std::uint32_t> code, std::span<const std::uint64_t> key) {
+        source.shader.code = code;
+        auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(source, handle, key);
+        source.shader.code = sourceCode;
+        return invocation;
+    };
     struct PreparedKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, PreparedKeyStorage>();
     ShaderRecompiler::BuildPreparedShaderKey(source, key);
@@ -1808,9 +1814,9 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
     if (!snapshot.prepared->deferredAbis.empty() || snapshot.prepared->deferredPreparing) preparedAtUse = PrepareDeferredAbis(snapshot, lock);
     for (auto& entry : snapshot.prepared->entries) {
         if (entry.codeOffset != codeOffset) continue;
-        invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*entry.handle);
-        if (!linked.code.empty() && !std::ranges::equal(invocationRequest.shader.code, linked.code)) continue;
-        if (auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(invocationRequest, entry.handle, key)) {
+        const auto preparedCode = ShaderRecompiler::GetPreparedCode(*entry.handle);
+        if (!linked.code.empty() && !std::ranges::equal(preparedCode, linked.code)) continue;
+        if (auto invocation = tryHandle(entry.handle, preparedCode, key)) {
             NoteMatchedEntry(entry, preparedAtUse);
             return std::move(*invocation);
         }
@@ -1818,13 +1824,10 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
     NoteOwnPreparation(preparedAtUse);
     ReportPreparedAtUse(snapshot, source);
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle = deferPreparation ? PrepareInBackground(snapshot, codeOffset, source, key) : PrepareShaderWithDiagnostics(source);
-    invocationRequest = source;
-    invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*handle);
-    auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(invocationRequest, handle, key);
+    auto invocation = tryHandle(handle, ShaderRecompiler::GetPreparedCode(*handle), key);
     if (!invocation.has_value() && deferPreparation) {
         handle = PrepareShaderWithDiagnostics(source);
-        invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*handle);
-        invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(invocationRequest, handle, key);
+        invocation = tryHandle(handle, ShaderRecompiler::GetPreparedCode(*handle), key);
     }
     if (!invocation.has_value()) throw std::runtime_error("AGC driver: an artifact prepared at use does not match its invocation");
     ShaderAbiMutation mutation;

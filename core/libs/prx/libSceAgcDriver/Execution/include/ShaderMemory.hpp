@@ -78,6 +78,7 @@ public:
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> Capture(const ShaderRecompiler::PreparedShaderInvocation& invocation, bool recordReplay = false);
     std::shared_ptr<const ShaderRecompiler::RecompileResult> Replay(const ShaderRecompiler::PreparedShaderInvocation& invocation, const ShaderRecompiler::DrawStageReplay& replay, ShaderRecompiler::DrawReplayMiss& miss, ShaderRecompiler::ResourceSnapshot* snapshot = nullptr, bool* imagesPatched = nullptr);
     [[nodiscard]] std::vector<ShaderRecompiler::MemoryRegion> Regions() const;
+    void Regions(std::vector<ShaderRecompiler::MemoryRegion>& result) const;
     // The page regions read since the previous call (or construction), a word read again
     // included, the initial regions excluded: one stage's own reads on the draw path's shared
     // ShaderMemory (Regions() stays the union). The spans point into the pages, as Regions()'s do.
@@ -171,7 +172,7 @@ private:
     bool place(std::uint64_t address, const std::uint32_t* values, std::uint64_t count, bool overwrite, bool recent);
     void spill(std::size_t index);
     void spillTouching(std::uint64_t begin, std::uint64_t end);
-    [[nodiscard]] std::vector<ShaderRecompiler::MemoryRegion> collect(bool recentOnly) const;
+    void collect(bool recentOnly, std::vector<ShaderRecompiler::MemoryRegion>& result) const;
 
     // Regions given at construction (the registered shader's code and header), referenced as given:
     // the caller keeps them alive for as long as the capture is used.

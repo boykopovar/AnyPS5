@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "SceShaders.hpp"
@@ -135,6 +137,51 @@ void TestUntimedCommits() {
     pipeline.Stop();
     Check(ran == 3, "the queued commits did not run");
     Check(DrawPipeline::CommitClockReads() == 0, "the committer read the clock with draw profiling and pipeline statistics off");
+}
+
+void TestQueuedDrawReads() {
+    using AgcDriver::DriverDetail::DrawPipeline;
+    using AgcDriver::Graphics::CompiledShader;
+    using AgcDriver::Pm4::DrawParameters;
+    using ShaderRecompiler::ShaderStage;
+    auto& queue = DrawPipeline::Queue0();
+    struct Payload {
+        DrawParameters draw{};
+        ShaderRecompiler::RecompileResult compiled;
+        std::array<CompiledShader, 1> stages{{{ShaderStage::Vertex, &compiled, 0}}};
+    };
+    auto payload = std::make_shared<Payload>();
+    payload->draw.indexAddress = 0x1000;
+    payload->draw.indexCount = 4;
+    payload->draw.indexSize = 2;
+    auto& binding = payload->compiled.bindings.emplace_back();
+    binding.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+    binding.count = 1;
+    binding.guestDescriptor = {0x2000, 0, 16, 0};
+    const auto& draw = payload->draw;
+    const auto stages = std::span<const CompiledShader>(payload->stages);
+    const auto invoke = [](void*) {
+        Check(DrawPipeline::HeldReads(0x1000, 2), "running draw lost its own index range");
+        DrawPipeline::Queue0().ReleaseRunningReads();
+        Check(!DrawPipeline::HeldReads(0x1000, 2), "released draw still holds its index range");
+    };
+    std::binary_semaphore ready{0};
+    struct Release {
+        std::binary_semaphore& ready;
+        ~Release() { ready.release(); }
+    };
+    queue.Enqueue([&] { ready.acquire(); }, {});
+    {
+        const Release release{ready};
+        queue.EnqueueDraw(DrawPipeline::CommitKind::Draw, {std::move(payload), invoke}, {}, draw, stages, true);
+        Check(DrawPipeline::HeldReads(0x1007, 1), "queued draw lost the end of its index range");
+        Check(!DrawPipeline::HeldReads(0x1008, 1), "index range included its exclusive end");
+        Check(DrawPipeline::HeldReads(0x200f, 1), "queued draw lost its shader buffer");
+        Check(!DrawPipeline::HeldReads(0x2010, 1), "shader buffer range included its exclusive end");
+    }
+    queue.Drain(DrawPipeline::DrainReason::Submission);
+    Check(!DrawPipeline::HeldReads(0x2000, 1), "retired draw still holds shader reads");
+    queue.Stop();
 }
 
 void TestDecodeDrainSkip() {
@@ -305,6 +352,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::strcmp(argv[1], "--pending-write-blocks") == 0) {
             TestPendingWriteBlocks();
             std::cout << "Pending write blocks passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--queued-draw-reads") == 0) {
+            TestQueuedDrawReads();
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--untimed") == 0) {

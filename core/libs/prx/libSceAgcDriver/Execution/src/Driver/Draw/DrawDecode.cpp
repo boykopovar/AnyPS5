@@ -40,7 +40,7 @@ ShaderRecompiler::ShaderVertexStageInfo DecodeOrderedVertexStageInfo(std::span<c
         reads.clear();
         return Graphics::DecodeVertexStageInfo(header, headerAddress, userData, &reads, false, hiddenUserWords);
     };
-    if (!DrawPipeline::Active()) return decode();
+    if (header.empty() || !DrawPipeline::Active()) return decode();
     auto& queue = DrawPipeline::Queue0();
     auto watch = queue.WatchWrites();
     auto info = decode();

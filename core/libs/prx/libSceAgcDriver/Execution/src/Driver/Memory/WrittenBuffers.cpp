@@ -164,18 +164,19 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> Driver::drawWriteRanges(con
     return DrawWriteRanges(graphics, stages, ExactDrawWrites());
 }
 
-std::vector<std::pair<std::uint64_t, std::uint64_t>> QueuedDrawReadRanges(const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> stages) {
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+namespace {
+
+template<typename TVisit>
+bool visitQueuedDrawReads(const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> stages, TVisit&& visit) {
     const auto add = [&](std::uint64_t begin, std::uint64_t bytes) {
-        if (begin == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - begin) return;
-        ranges.emplace_back(begin, begin + bytes);
+        return begin != 0 && bytes != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - begin && visit(begin, begin + bytes);
     };
-    if (draw.indexed && draw.indexSize != 0 && draw.indexCount != 0) add(draw.indexAddress, static_cast<std::uint64_t>(draw.indexCount) * draw.indexSize);
+    if (draw.indexed && draw.indexSize != 0 && draw.indexCount != 0 &&
+        add(draw.indexAddress, static_cast<std::uint64_t>(draw.indexCount) * draw.indexSize)) return true;
     if (draw.indirect) {
-        add(draw.indirect->arguments, std::max<std::uint64_t>(draw.indirect->RangeBytes(), draw.indirect->recordBytes));
-        if (draw.indirect->countIndirect) add(draw.indirect->countAddress, 4);
+        if (add(draw.indirect->arguments, std::max<std::uint64_t>(draw.indirect->RangeBytes(), draw.indirect->recordBytes))) return true;
+        if (draw.indirect->countIndirect && add(draw.indirect->countAddress, 4)) return true;
     }
-    if (stages.empty()) return ranges;
     for (const auto& stage : stages) {
         if (stage.program == nullptr) continue;
         for (const auto& binding : stage.program->bindings) {
@@ -183,11 +184,11 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> QueuedDrawReadRanges(const 
             for (std::uint32_t element = 0; element < binding.count; ++element) {
                 const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
                 const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
-                add(descriptor.Base48(), descriptor.GetSize());
+                if (add(descriptor.Base48(), descriptor.GetSize())) return true;
             }
         }
     }
-    if (stages.empty() || stages.front().program == nullptr) return ranges;
+    if (stages.empty() || stages.front().program == nullptr) return false;
     for (const auto& attribute : stages.front().program->vertexAttributes) {
         if (Graphics::NullVertexDescriptor(attribute)) continue;
         const auto address = attribute.resource.fields[0] | (static_cast<std::uint64_t>(attribute.resource.fields[1] & 0xffffu) << 32u);
@@ -198,9 +199,26 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> QueuedDrawReadRanges(const 
         } catch (const std::runtime_error&) {
             continue;
         }
-        add(address, bytes);
+        if (add(address, bytes)) return true;
     }
+    return false;
+}
+
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> QueuedDrawReadRanges(const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> stages) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    visitQueuedDrawReads(draw, stages, [&](std::uint64_t begin, std::uint64_t end) {
+        ranges.emplace_back(begin, end);
+        return false;
+    });
     return ranges;
+}
+
+bool QueuedDrawReadsOverlap(const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> stages, std::uint64_t begin, std::uint64_t end) {
+    return visitQueuedDrawReads(draw, stages, [&](std::uint64_t first, std::uint64_t limit) {
+        return begin < limit && first < end;
+    });
 }
 
 std::optional<WrittenBuffer> Driver::newestWriterLocked(std::uint64_t begin, std::uint64_t end) const {

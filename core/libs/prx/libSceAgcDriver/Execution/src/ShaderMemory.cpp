@@ -1043,7 +1043,7 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     return capture;
 }
 
-std::vector<ShaderRecompiler::MemoryRegion> ShaderMemory::collect(bool recentOnly) const {
+void ShaderMemory::collect(bool recentOnly, std::vector<ShaderRecompiler::MemoryRegion>& result) const {
     struct Cursor {
         const ShaderRecompiler::SrtGuestWords* words;
         std::size_t run;
@@ -1056,7 +1056,7 @@ std::vector<ShaderRecompiler::MemoryRegion> ShaderMemory::collect(bool recentOnl
         cursors.push_back({entry.words.get(), 0u, 0u});
         runs += entry.words->runs.size() + entry.words->words.size() / PageWords;
     }
-    std::vector<ShaderRecompiler::MemoryRegion> result;
+    result.clear();
     result.reserve((recentOnly ? 0u : initial.size()) + pages.size() + runs);
     auto next = recentOnly ? initial.end() : initial.begin();
     const bool heap = cursors.size() > 1u;
@@ -1111,15 +1111,21 @@ std::vector<ShaderRecompiler::MemoryRegion> ShaderMemory::collect(bool recentOnl
         });
     }
     emitBefore(std::numeric_limits<std::uint64_t>::max());
-    return result;
 }
 
 std::vector<ShaderRecompiler::MemoryRegion> ShaderMemory::Regions() const {
-    return collect(false);
+    std::vector<ShaderRecompiler::MemoryRegion> result;
+    Regions(result);
+    return result;
+}
+
+void ShaderMemory::Regions(std::vector<ShaderRecompiler::MemoryRegion>& result) const {
+    collect(false, result);
 }
 
 std::vector<ShaderRecompiler::MemoryRegion> ShaderMemory::TakeRecentRegions() {
-    auto result = collect(true);
+    std::vector<ShaderRecompiler::MemoryRegion> result;
+    collect(true, result);
     ClearRecentReads();
     return result;
 }

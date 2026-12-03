@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
@@ -18,7 +19,7 @@ void Driver::traceInsert(std::unordered_set<std::uint64_t>& set, std::uint64_t k
 void Driver::maybeReportDrawCache(bool profile) {
     auto& counters = drawEntryCounters;
     if (!profile && !traceDrawCache()) return;
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = PerformanceTimer::ProfileNow();
     if (now - counters.lastReport < std::chrono::seconds(10)) return;
     reportDrawCache(counters, profile);
     counters.lastReport = now;

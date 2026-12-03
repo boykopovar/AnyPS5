@@ -229,7 +229,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeInBackground
     return job->result;
 }
 
-std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDrawStage(std::size_t i, std::uint32_t pushOffset, const QueueState& queue, const Submission& submission, std::size_t packetOffset, std::uint64_t traceToken, const std::vector<DrawProgram>& programs, const Graphics::State& graphics, const ShaderRecompiler::ShaderPixelStageInfo& pixel, const std::vector<std::optional<ShaderRecompiler::ShaderVertexStageInfo>>& vertexInfos, std::vector<ShaderRecompiler::MemoryRegion>& memory, const std::vector<ShaderRecompiler::LinkedProgram>& linked, const Pm4::DrawParameters& drawParameters, const std::shared_ptr<VulkanDevice>& localDevice, ShaderMemory& shaderMemory, std::vector<StageCapture>& stageCaptures, std::vector<bool>& recompiled, bool drawHit, const std::vector<std::shared_ptr<DispatchVariant>>& matched, const std::vector<std::vector<ShaderRecompiler::MemoryRegion>>& matchedRegions, bool profile, std::uint64_t dumpTarget, std::uint64_t dumpSlot1, std::uint64_t& captures, DrawPhaseTiming& phaseTiming, std::array<double, DrawDriverPhaseCount>& phaseMs, std::string& rejected, const std::optional<ShaderRecompiler::MeshBarycentricLayout>& meshBarycentrics, bool emulateBarycentrics, bool replayable) try {
+const ShaderRecompiler::RecompileResult* Driver::materializeDrawStage(std::size_t i, std::uint32_t pushOffset, const QueueState& queue, const Submission& submission, std::size_t packetOffset, std::uint64_t traceToken, const std::vector<DrawProgram>& programs, const Graphics::State& graphics, const ShaderRecompiler::ShaderPixelStageInfo& pixel, const std::vector<std::optional<ShaderRecompiler::ShaderVertexStageInfo>>& vertexInfos, std::vector<ShaderRecompiler::MemoryRegion>& memory, const std::vector<ShaderRecompiler::LinkedProgram>& linked, const Pm4::DrawParameters& drawParameters, const std::shared_ptr<VulkanDevice>& localDevice, ShaderMemory& shaderMemory, std::vector<StageCapture>& stageCaptures, std::vector<bool>& recompiled, bool drawHit, const std::vector<std::shared_ptr<DispatchVariant>>& matched, const std::vector<std::vector<ShaderRecompiler::MemoryRegion>>& matchedRegions, bool profile, std::uint64_t dumpTarget, std::uint64_t dumpSlot1, std::uint64_t& captures, DrawPhaseTiming& phaseTiming, std::array<double, DrawDriverPhaseCount>& phaseMs, std::string& rejected, const std::optional<ShaderRecompiler::MeshBarycentricLayout>& meshBarycentrics, bool emulateBarycentrics, bool replayable) try {
     PerformanceTimer timing("Shader.DrawStage");
     using Stage = ShaderRecompiler::ShaderStage;
     phaseTiming.Phase(DrawRowVectors);
@@ -281,7 +281,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
         stageCapture.regions = shaderMemory.TakeRecentRegions();
         stageCapture.supplied = shaderMemory.SuppliedBlocks();
         recompiled[i] = true;
-        memory = shaderMemory.Regions();
+        shaderMemory.Regions(memory);
         for (std::size_t j = 0; j < programs.size(); ++j) {
             if (matched[j] != nullptr && !recompiled[j] && (drawHit || j < i)) {
                 memory.insert(memory.end(), matchedRegions[j].begin(), matchedRegions[j].end());
@@ -322,12 +322,12 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
         timing.Mark("replay_resources");
         if (replayed != nullptr) {
             if (!verify) {
-                stageCapture.compiled = replayed;
+                stageCapture.compiled = std::move(replayed);
                 stageCapture.registeredViews = std::move(replayViews);
                 stageCapture.userDataUse.asValue = ~std::uint64_t{0};
                 collectStageMemory();
                 timing.Mark("replay_regions");
-                return replayed;
+                return stageCapture.compiled.get();
             }
             replayRegions = shaderMemory.TakeRecentRegions();
             std::size_t replaySize = 0;
@@ -446,7 +446,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
     }
     stageCapture.userDataMask = mask;
     phaseTiming.Phase(DrawRowRecompile);
-    return stageCapture.compiled;
+    return stageCapture.compiled.get();
 } catch (const DrawCompilePending&) {
     throw;
 } catch (const std::exception& error) {
