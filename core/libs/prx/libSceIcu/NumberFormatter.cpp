@@ -128,7 +128,7 @@ std::u16string ReadGuestU16(const char16_t* source, std::int32_t length, const c
 
 void WriteGuestU16Result(char16_t* destination, std::int32_t capacity, const std::vector<char16_t>& buffer,
                          std::int32_t length, std::int32_t outgoing, const char* caller) {
-    if (capacity > 0 && length >= 0 && outgoing != Icu::IllegalArgument) {
+    if (capacity > 0 && length >= 0 && outgoing <= 0) {
         const std::size_t count = (std::min)(static_cast<std::size_t>(capacity),
                                              static_cast<std::size_t>(length) + (length < capacity ? 1u : 0u));
         if (count > 0) {
