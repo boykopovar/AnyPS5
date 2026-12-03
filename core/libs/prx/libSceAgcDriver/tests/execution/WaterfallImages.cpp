@@ -62,6 +62,29 @@ alignas(256) constexpr std::array<std::uint32_t, 50> PartialWave32{
     0x80010a00u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 58> StaleSkippedWave32{
+    0x36020083u, 0x2c1c0082u, 0x7e1e0280u, 0x7e140280u, 0x7e040208u, 0x7e060209u, 0x7e08020au, 0x7e0a020bu,
+    0x7e0c020cu, 0x7e0e020du, 0x7e10020eu, 0x7e12020fu, 0x36200087u, 0xbe9c037eu, 0x7daa2087u, 0xe0382000u,
+    0x80000201u, 0xe0382010u, 0x80000601u, 0xbf8c3f70u, 0xbe94037eu, 0xbe961314u, 0xd7600008u, 0x00002d02u,
+    0xd7600009u, 0x00002d03u, 0xd760000au, 0x00002d04u, 0xd760000bu, 0x00002d05u, 0xd760000cu, 0x00002d06u,
+    0xd760000du, 0x00002d07u, 0xd760000eu, 0x00002d08u, 0xd760000fu, 0x00002d09u, 0xbe98037eu, 0x7da40408u,
+    0x7da40609u, 0x7da4080au, 0x7da40a0bu, 0x7da40c0cu, 0x7da40e0du, 0x7da4100eu, 0x7da4120fu, 0xf0000f08u,
+    0x00020a0eu, 0xbe9a037eu, 0x8a141a14u, 0xbefe0318u, 0xbf85ffe0u, 0xbf8c3f70u, 0xbefe031cu, 0xe0702000u,
+    0x80010a00u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 65> BallotCompareWave32{
+    0x36020083u, 0x2c1c0082u, 0x7e1e0280u, 0x7e140280u, 0x36200087u, 0xbe9c037eu, 0x7daa2087u, 0xe0382000u,
+    0x80000201u, 0xe0382010u, 0x80000601u, 0xbf8c3f70u, 0xbe94037eu, 0xbe961314u, 0xd7600008u, 0x00002d02u,
+    0xd7600009u, 0x00002d03u, 0xd760000au, 0x00002d04u, 0xd760000bu, 0x00002d05u, 0xd760000cu, 0x00002d06u,
+    0xd760000du, 0x00002d07u, 0xd760000eu, 0x00002d08u, 0xd760000fu, 0x00002d09u, 0xd4c2001eu, 0x00020408u,
+    0xd4c2001fu, 0x00020609u, 0x871e1f1eu, 0xd4c2001fu, 0x0002080au, 0x871e1f1eu, 0xd4c2001fu, 0x00020a0bu,
+    0x871e1f1eu, 0xd4c2001fu, 0x00020c0cu, 0x871e1f1eu, 0xd4c2001fu, 0x00020e0du, 0x871e1f1eu, 0xd4c2001fu,
+    0x0002100eu, 0x871e1f1eu, 0xd4c2001fu, 0x0002120fu, 0x871e1f1eu, 0xbe983c1eu, 0xf0000f08u, 0x00020a0eu,
+    0xbe9a037eu, 0x8a141a14u, 0xbefe0318u, 0xbf85ffd1u, 0xbf8c3f70u, 0xbefe031cu, 0xe0702000u, 0x80010a00u,
+    0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 50> PartialWave64{
     0x36020083u, 0x2c1c0082u, 0x7e1e0280u, 0x7e140280u, 0x36200087u, 0xbe9c047eu, 0x7daa2087u, 0xe0382000u,
     0x80000201u, 0xe0382010u, 0x80000601u, 0xbf8c3f70u, 0xbe94047eu, 0xbe961414u, 0xd7600008u, 0x00002d02u,
@@ -411,6 +434,8 @@ int main(int argc, char** argv) {
         Run(*device, WholeWave32, 32u, false, "wave32 waterfall over the whole wave");
         Run(*device, WholeWave32, 32u, false, "wave32 waterfall over a table V# with fewer records than keys", Records - 1u);
         Run(*device, PartialWave32, 32u, true, "wave32 waterfall under a partial EXEC");
+        Run(*device, StaleSkippedWave32, 32u, true, "wave32 waterfall under a partial EXEC whose skipped lanes keep a T# in the descriptor VGPRs");
+        Run(*device, BallotCompareWave32, 32u, true, "wave32 waterfall comparing the T# with v_cmp masks and s_and_saveexec");
         if (device->Target().subgroupSize >= 32u) Run(*device, PartialWave64, 64u, true, "wave64 waterfall under a partial EXEC");
         Run(*device, FirstLaneWave32, 32u, false, "wave32 waterfall picking lanes with v_readfirstlane");
         Run(*device, Compare64Wave32, 32u, false, "wave32 waterfall comparing the T# with v_cmpx_eq_u64");
