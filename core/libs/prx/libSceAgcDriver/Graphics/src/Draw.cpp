@@ -1823,10 +1823,13 @@ std::shared_ptr<Buffer> zeroVertexBuffer(const Context& context, std::size_t byt
 }
 
 std::shared_ptr<const std::vector<std::uint32_t>> meshGroupTableFor(const Pm4::DrawParameters& draw, const ShaderRecompiler::MeshConfiguration& mesh, const std::shared_ptr<Buffer>& snapshot = nullptr, bool snapshotReused = false) {
+    constexpr std::size_t maxEntries = 8192u;
+    constexpr std::size_t maxPayloadBytes = 64u * 1024u * 1024u;
     struct SnapshotTable {
         std::weak_ptr<Buffer> snapshot;
         std::uint32_t count, size, vertexLimit, primitiveLimit;
-        std::shared_ptr<const std::vector<std::uint32_t>> table;
+
+        std::weak_ptr<const std::vector<std::uint32_t>> table;
     };
     static std::mutex snapshotMutex;
     static auto& snapshotTables = *new std::unordered_map<const Buffer*, SnapshotTable>();
@@ -1835,12 +1838,17 @@ std::shared_ptr<const std::vector<std::uint32_t>> meshGroupTableFor(const Pm4::D
     };
     if (snapshot != nullptr && snapshotReused) {
         std::lock_guard lock(snapshotMutex);
-        if (const auto found = snapshotTables.find(snapshot.get()); found != snapshotTables.end() && sameSnapshot(found->second)) return found->second.table;
+        if (const auto found = snapshotTables.find(snapshot.get()); found != snapshotTables.end() && sameSnapshot(found->second)) {
+            if (auto table = found->second.table.lock()) return table;
+        }
     }
     const auto rememberSnapshot = [&](const std::shared_ptr<const std::vector<std::uint32_t>>& table) {
         if (snapshot == nullptr) return;
         std::lock_guard lock(snapshotMutex);
-        if (snapshotTables.size() >= 8192u) std::erase_if(snapshotTables, [](const auto& entry) { return entry.second.snapshot.expired(); });
+        if (snapshotTables.size() >= maxEntries) {
+            std::erase_if(snapshotTables, [](const auto& entry) { return entry.second.snapshot.expired() || entry.second.table.expired(); });
+            if (snapshotTables.size() >= maxEntries) snapshotTables.clear();
+        }
         snapshotTables[snapshot.get()] = SnapshotTable{snapshot, draw.indexCount, draw.indexSize, mesh.reuseVertexLimit, mesh.reusePrimitiveLimit, table};
     };
     std::vector<std::uint32_t> indices(draw.indexCount);
@@ -1883,8 +1891,10 @@ std::shared_ptr<const std::vector<std::uint32_t>> meshGroupTableFor(const Pm4::D
     struct CachedTable {
         std::vector<std::uint32_t> indices;
         std::shared_ptr<const std::vector<std::uint32_t>> table;
+        std::size_t bytes;
     };
     static std::unordered_map<TableKey, CachedTable, TableKeyHash> cache;
+    static std::size_t cacheBytes = 0;
     {
         std::lock_guard lock(cacheMutex);
         if (const auto found = cache.find(key); found != cache.end() && found->second.indices == indices) {
@@ -1895,10 +1905,19 @@ std::shared_ptr<const std::vector<std::uint32_t>> meshGroupTableFor(const Pm4::D
     const auto grouped = BuildMeshReuseGroups(indices, mesh.reuseVertexLimit, mesh.reusePrimitiveLimit);
     static_assert(ShaderRecompiler::MeshGroupHeaderDwords == 3u && ShaderRecompiler::MeshGroupDwords == 3u, "PackMeshGroupTable writes 3 header words and 3 words per group");
     std::shared_ptr<const std::vector<std::uint32_t>> table = std::make_shared<const std::vector<std::uint32_t>>(PackMeshGroupTable(grouped));
-    {
+    const auto bytes = (indices.capacity() + table->capacity()) * sizeof(std::uint32_t);
+    if (bytes <= maxPayloadBytes) {
         std::lock_guard lock(cacheMutex);
-        if (cache.size() >= 8192u) cache.clear();
-        cache.insert_or_assign(key, CachedTable{indices, table});
+        if (const auto found = cache.find(key); found != cache.end()) {
+            cacheBytes -= found->second.bytes;
+            cache.erase(found);
+        }
+        if (cache.size() >= maxEntries || bytes > maxPayloadBytes - cacheBytes) {
+            cache.clear();
+            cacheBytes = 0;
+        }
+        cache.emplace(key, CachedTable{std::move(indices), table, bytes});
+        cacheBytes += bytes;
     }
     rememberSnapshot(table);
     return table;
