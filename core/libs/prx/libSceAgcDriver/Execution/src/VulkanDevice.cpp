@@ -3456,6 +3456,7 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
     const auto submitForEarlyLabel = [&](bool reapAfter) {
         if (recorder.Recording()) {
             recorder.Submit();
+            reapAfter |= OpportunisticReap();
         }
         state->earlyLabelReapOwed |= reapAfter;
         countEarlyLabel(Graphics::Recorder::GuestTouch::None);

@@ -231,7 +231,14 @@ int main() {
             Require(device->WriteLabelOnGpu(temporary.Address() + 256, bytes, 93, 0, false) == 7, "a label after work that leaves guest memory alone did not take the unimported path");
             Require(!recorder->Recording() && recorder->Submissions() == submissions + 1 && !recorder->Idle(), "the early label did not return after submission with its batch in flight");
             AgcDriver::GuestMemory::Write(temporary.Address() + 256, bytes, 4);
+            const auto reapDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (recorder->SubmittedWorkRunning() && std::chrono::steady_clock::now() < reapDeadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            Require(!recorder->SubmittedWorkRunning(), "the early label's batch did not finish");
             device->ReapAfterEarlyLabel();
+            const bool reapEnabled = std::getenv("APS5_NO_OPPORTUNISTIC_REAP") == nullptr;
+            Require(recorder->Idle() == reapEnabled, "the early label's batch did not follow the opportunistic reap setting");
             Require(recorder->Submissions() == submissions + 1, "the early label's batch was submitted twice");
             Require(temporary.Words()[64] == early, "the early unimported label did not land");
             recorder->Keep(std::make_shared<int>(0));
