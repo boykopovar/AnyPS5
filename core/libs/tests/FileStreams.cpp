@@ -805,14 +805,23 @@ static void CheckLibcxxFilebufClose(const std::string& base) {
     FilebufCloseFixture empty{&table};
     Require(close(&empty) == nullptr && empty.calls == 0);
     const auto path = base + ".libcxx-filebuf-close";
-    for (const int syncResult : {0, -1}) {
-        FilebufCloseFixture buffer{&table};
-        buffer.file = fopen_nid_postfix(path.c_str(), "wb");
-        Require(buffer.file != nullptr);
-        buffer.syncResult = syncResult;
-        Require(close(&buffer) == (syncResult == 0 ? &buffer : nullptr));
-        Require(buffer.file == nullptr && buffer.calls == 2);
-        Require(close(&buffer) == nullptr && buffer.calls == 2);
+    for (const bool nativeFailure : {false, true}) {
+        for (const int syncResult : {0, -1}) {
+            FilebufCloseFixture buffer{&table};
+            buffer.file = fopen_nid_postfix(path.c_str(), "wb");
+            Require(buffer.file != nullptr);
+            if (nativeFailure) {
+                Require(fputs_nid_postfix("buffered filebuf data", buffer.file) >= 0);
+                ReplaceWithReadOnlyDescriptor(buffer.file, path.c_str());
+            }
+            buffer.syncResult = syncResult;
+            errno = 0;
+            Require(close(&buffer) == (!nativeFailure && syncResult == 0 ? &buffer : nullptr));
+            if (nativeFailure)
+                Require(errno != 0);
+            Require(buffer.file == nullptr && buffer.calls == 2);
+            Require(close(&buffer) == nullptr && buffer.calls == 2);
+        }
     }
 
     const FilebufCloseFixture::Vtable missingReset{{}, nullptr, {}, FilebufCloseFixture::Sync};
