@@ -149,6 +149,25 @@ std::int32_t APS5_VABI RestartTwiceAndExport(const void** data, std::size_t* siz
     return 1;
 }
 
+struct DeepExport {
+    std::int32_t expId = 0;
+    int depth = 0;
+    int refused = 0;
+    ContentExportParam param{};
+};
+
+std::int32_t APS5_VABI ExportDeeper(const void** data, std::size_t* size, void* userData) {
+    auto* deep = static_cast<DeepExport*>(userData);
+    if (deep->refused == 0) {
+        ++deep->depth;
+        const int result = sceContentExportFromData(deep->expId, &deep->param, 1, ExportDeeper, deep, nullptr, 0);
+        if (result != 0 && deep->refused == 0) deep->refused = result;
+    }
+    *data = "d";
+    *size = 1;
+    return 1;
+}
+
 std::string ReadGuestFile(const std::string& guestPath) {
     std::ifstream file(ResolveDiskPath_nid_no_patch(guestPath.c_str()), std::ios::binary);
     return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -438,6 +457,15 @@ int main() {
     plainChunks = DataChunks{};
     Require(sceContentExportFromData(1, &png, 11, ProvideChunks, &plainChunks, laterPath, sizeof(laterPath)) == 0);
     Require(std::strcmp(laterPath, outerPath) == 0);
+    DeepExport deep;
+    deep.expId = 1;
+    deep.param = png;
+    Require(sceContentExportFromData(1, &png, 1, ExportDeeper, &deep, nullptr, 0) == 0);
+    Require(deep.depth == 64 && deep.refused == static_cast<int>(0x809D3006u));
+    char afterDeep[256]{};
+    plainChunks = DataChunks{};
+    Require(sceContentExportFromData(1, &png, 11, ProvideChunks, &plainChunks, afterDeep, sizeof(afterDeep)) == 0);
+    Require(std::strcmp(afterDeep, outerPath) == 0);
     Require(ExportTitleIds(9, &plain, "/x", "/y", "[\"CUSA04934\"]") == InvalidContentType);
     Require(sceContentExportGetProgress(9) == 100);
     Require(ExportTitleIds(3, &plain, "/x", longestThumbnail.c_str(), longestList.c_str()) == InvalidContentType);
