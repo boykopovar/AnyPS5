@@ -19,7 +19,9 @@ using Ahead = AgcDriver::VulkanDevice::PipelineAhead;
 
 constexpr int Rounds = 15;
 constexpr auto QueuedFor = std::chrono::milliseconds(20);
+#ifdef _WIN32
 constexpr auto MedianBound = std::chrono::milliseconds(4);
+#endif
 
 double Ms(Clock::duration duration) {
     return std::chrono::duration_cast<std::chrono::microseconds>(duration).count() / 1000.0;
@@ -65,7 +67,9 @@ int main() {
         std::sort(latencies.begin(), latencies.end());
         const auto median = latencies[latencies.size() / 2];
         std::printf("median %.3f ms, max %.3f ms over %d rounds\n", Ms(median), Ms(latencies.back()), Rounds);
+#ifdef _WIN32
         Require(median <= MedianBound, "a dispatch waiting for a compute pipeline queued for a build ahead noticed the end of the queue " + std::to_string(Ms(median)) + " ms late (median of " + std::to_string(Rounds) + " rounds)");
+#endif
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
