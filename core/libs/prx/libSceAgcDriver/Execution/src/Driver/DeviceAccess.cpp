@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/DeviceAccess.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ShaderPreparation.hpp"
 
 namespace AgcDriver::DriverDetail {
 
@@ -9,6 +10,7 @@ std::shared_ptr<VulkanDevice> DevicePointer::Load() const { return pointer.load(
 DevicePointer::operator std::shared_ptr<VulkanDevice>() const { return Load(); }
 
 DevicePointer& DevicePointer::operator=(std::shared_ptr<VulkanDevice> value) {
+    ShaderAbiMutation mutation;
     pointer.store(std::move(value), std::memory_order_release);
     return *this;
 }

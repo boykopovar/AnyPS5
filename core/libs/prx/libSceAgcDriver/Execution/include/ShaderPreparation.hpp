@@ -8,6 +8,14 @@ namespace AgcDriver::DriverDetail {
 struct ShaderSnapshot;
 struct PreparedShaderState;
 
+class ShaderAbiMutation {
+public:
+    ShaderAbiMutation();
+    ~ShaderAbiMutation();
+    ShaderAbiMutation(const ShaderAbiMutation&) = delete;
+    ShaderAbiMutation& operator=(const ShaderAbiMutation&) = delete;
+};
+
 class ShaderPreparationTransaction {
 public:
     ShaderPreparationTransaction();
@@ -17,13 +25,14 @@ public:
     PreparedShaderState& Edit(const ShaderSnapshot& snapshot);
     const PreparedShaderState& Read(const ShaderSnapshot& snapshot) const;
     bool Tracks(const ShaderSnapshot& snapshot) const;
+    static bool CanReuseCommitted();
     void Hold();
     void Commit();
 
 private:
     struct State;
-    std::unique_ptr<State> state;
     State* root = nullptr;
+    bool ownsRoot = false;
     bool committed = false;
 };
 
