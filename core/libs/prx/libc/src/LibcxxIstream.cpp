@@ -110,7 +110,7 @@ void Clear(Ios* ios, std::uint32_t state) {
     const auto current = Read(ios);
     const auto next = state | (current.buffer == nullptr ? BadBit : 0u);
     Write(&ios->state, next);
-    if ((next & current.exceptions) != 0) NotImplemented_nid_no_patch("std::__1::ios_base::clear throwing std::__1::ios_base::failure");
+    if ((next & current.exceptions) != 0) throw std::runtime_error("std::__1::ios_base::clear: throwing std::__1::ios_base::failure is not implemented");
 }
 
 void SetState(Ios* ios, std::uint32_t bits) {
