@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -243,18 +244,97 @@ void RunVector(const LibreSsl3WycheproofRsaOaep::Vector& v) {
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
 }
 
+constexpr std::array<std::string_view, 9> KnownGroups {{
+    "2048_sha256",
+    "2048_sha1",
+    "misc_1024_1536",
+    "misc_2048_2688",
+    "misc_3072_3104",
+    "misc_4032_4096",
+    "misc_8192_sha256",
+    "misc_8192_sha384",
+    "misc_8192_sha512",
+}};
+
+std::string_view GroupForVector(const LibreSsl3WycheproofRsaOaep::Vector& v) {
+    if (v.groupTag == 0) {
+        if (v.keyBits == 2048 && v.shaBits == 256) {
+            return "2048_sha256";
+        }
+        if (v.keyBits == 2048 && v.shaBits == 1) {
+            return "2048_sha1";
+        }
+        return {};
+    }
+    if (v.keyBits == 1024 || v.keyBits == 1536) {
+        return "misc_1024_1536";
+    }
+    if (v.keyBits == 2048 || v.keyBits == 2688) {
+        return "misc_2048_2688";
+    }
+    if (v.keyBits == 3072 || v.keyBits == 3104) {
+        return "misc_3072_3104";
+    }
+    if (v.keyBits == 4032 || v.keyBits == 4096) {
+        return "misc_4032_4096";
+    }
+    if (v.keyBits == 8192) {
+        if (v.shaBits == 256) {
+            return "misc_8192_sha256";
+        }
+        if (v.shaBits == 384) {
+            return "misc_8192_sha384";
+        }
+        if (v.shaBits == 512) {
+            return "misc_8192_sha512";
+        }
+    }
+    return {};
 }
 
-int main() {
+bool IsKnownGroup(std::string_view group) {
+    for (const auto known : KnownGroups) {
+        if (known == group) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}
+
+int main(int argc, char** argv) {
+    if (argc > 2) {
+        std::fprintf(stderr, "unexpected argument %s\n", argv[2]);
+        return 2;
+    }
+    const std::string_view selectedGroup = argc > 1 ? std::string_view(argv[1]) : std::string_view("all");
+    const bool runAll = selectedGroup == "all";
+    if (!runAll && !IsKnownGroup(selectedGroup)) {
+        std::fprintf(stderr, "unknown test group %s\n", argv[1]);
+        return 2;
+    }
+
     std::array<void*, 10> api{reinterpret_cast<void*>(Allocate_nid_no_patch), reinterpret_cast<void*>(Free_nid_no_patch),
         reinterpret_cast<void*>(Calloc_nid_no_patch), reinterpret_cast<void*>(Reallocate_nid_no_patch),
         reinterpret_cast<void*>(Align_nid_no_patch), reinterpret_cast<void*>(Realign_nid_no_patch),
         reinterpret_cast<void*>(PosixAlign_nid_no_patch)};
     ApplicationHeapRegister_nid_no_patch(api.data());
 
+    std::size_t totalMapped = 0;
+    std::size_t executed = 0;
     for (const auto& v : LibreSsl3WycheproofRsaOaep::Vectors) {
-        RunVector(v);
-        REQUIRE(allocationCount == 0, v.tcId);
+        const auto group = GroupForVector(v);
+        REQUIRE(!group.empty(), v.tcId);
+        REQUIRE(IsKnownGroup(group), v.tcId);
+        ++totalMapped;
+        if (runAll || group == selectedGroup) {
+            RunVector(v);
+            REQUIRE(allocationCount == 0, v.tcId);
+            ++executed;
+        }
     }
+    REQUIRE(totalMapped == LibreSsl3WycheproofRsaOaep::Vectors.size(), -1);
+    REQUIRE(executed > 0, -1);
     return 0;
 }
