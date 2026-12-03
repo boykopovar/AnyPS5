@@ -74,6 +74,8 @@ constexpr std::size_t ReceiverReportBaseLength = 4;
 constexpr std::size_t ReportBlockLength = 24;
 constexpr std::size_t MaxReportBlocks = 0x1f;
 constexpr std::size_t BigAllocationBytes = 0x1000;
+constexpr std::size_t BigAllocationPadding = 0x27;
+constexpr std::uintptr_t BigAllocationAlignment = 0x20;
 constexpr std::uint8_t PacketType = 201;
 constexpr std::size_t BlockLengthSlot = 2;
 
@@ -293,17 +295,35 @@ bool APS5_VABI ReceiverReportCreate_nid_no_patch(const WebRtcRtcpReceiverReport*
 
 void APS5_VABI DestroyReceiverReport_nid_no_patch(WebRtcRtcpReceiverReport* report) {
     WebRtcRtcpReceiverReport state{};
+    std::size_t usedCount = 0;
     std::size_t capacityCount = 0;
     if (!report || !CopyIn(report, state) || !Writable(report, sizeof(*report)) ||
-        !TryBlockSpan(state.reportBlocksBegin, state.reportBlocksCapacity, capacityCount))
+        !TryBlockSpan(state.reportBlocksBegin, state.reportBlocksEnd, usedCount) ||
+        !TryBlockSpan(state.reportBlocksBegin, state.reportBlocksCapacity, capacityCount) ||
+        usedCount > capacityCount)
         throw std::invalid_argument("ReceiverReport destructor requires a valid report object");
     if (capacityCount > std::numeric_limits<std::size_t>::max() / sizeof(WebRtcRtcpReportBlock))
         throw std::invalid_argument("ReceiverReport destructor report block capacity overflow");
     const std::size_t capacity = capacityCount * sizeof(WebRtcRtcpReportBlock);
-    if (state.reportBlocksBegin && capacity >= BigAllocationBytes) {
-        const auto storageAddr = reinterpret_cast<std::uintptr_t>(state.reportBlocksBegin);
-        if (storageAddr < sizeof(void*) || !CheckReadable(reinterpret_cast<const void*>(storageAddr - sizeof(void*)), sizeof(void*)))
-            throw std::invalid_argument("ReceiverReport destructor requires readable allocation header");
+    void* releaseTarget = state.reportBlocksBegin;
+    if (state.reportBlocksBegin) {
+        if (capacity >= BigAllocationBytes) {
+            const auto storageAddr = reinterpret_cast<std::uintptr_t>(state.reportBlocksBegin);
+            if (storageAddr % BigAllocationAlignment != 0 || storageAddr < sizeof(void*))
+                throw std::invalid_argument("ReceiverReport destructor requires aligned large report block storage");
+            void* rawStorage = nullptr;
+            if (!CopyIn(reinterpret_cast<const void*>(storageAddr - sizeof(void*)), rawStorage) || !rawStorage)
+                throw std::invalid_argument("ReceiverReport destructor requires readable allocation header");
+            const auto rawAddr = reinterpret_cast<std::uintptr_t>(rawStorage);
+            if (rawAddr > std::numeric_limits<std::uintptr_t>::max() - BigAllocationPadding ||
+                ((rawAddr + BigAllocationPadding) & ~(BigAllocationAlignment - 1)) != storageAddr ||
+                capacity > std::numeric_limits<std::size_t>::max() - BigAllocationPadding ||
+                !Writable(rawStorage, capacity + BigAllocationPadding))
+                throw std::invalid_argument("ReceiverReport destructor requires a valid large allocation back-pointer");
+            releaseTarget = rawStorage;
+        } else if (!Writable(state.reportBlocksBegin, capacity != 0 ? capacity : std::size_t{1})) {
+            throw std::invalid_argument("ReceiverReport destructor requires writable report block storage");
+        }
     }
     WebRtcRtcpReceiverReport cleared = state;
     cleared.reportBlocksBegin = nullptr;
@@ -311,7 +331,8 @@ void APS5_VABI DestroyReceiverReport_nid_no_patch(WebRtcRtcpReceiverReport* repo
     cleared.reportBlocksCapacity = nullptr;
     if (!CopyOut(report, cleared))
         throw std::invalid_argument("ReceiverReport destructor requires a writable report object");
-    WebRtcModuleStorage::Free(state.reportBlocksBegin, capacity);
+    if (releaseTarget)
+        free_nid_postfix(releaseTarget);
 }
 
 void APS5_VABI DeleteReceiverReport_nid_no_patch(WebRtcRtcpReceiverReport* report) {

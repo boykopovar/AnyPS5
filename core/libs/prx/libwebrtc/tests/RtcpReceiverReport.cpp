@@ -307,6 +307,40 @@ void TestGuardedPointers() {
     badBigStorage.reportBlocksCapacity = badBigStorage.reportBlocksBegin + 147;
     RequireInvalidArgument([&] { destroyFn(&badBigStorage); });
 
+    std::vector<unsigned char> forgedBig(147 * sizeof(WebRtcRtcpReportBlock) + 0x80, 0);
+    const auto alignedForged = (reinterpret_cast<std::uintptr_t>(forgedBig.data()) + 0x3f) & ~std::uintptr_t{0x1f};
+    reinterpret_cast<void**>(alignedForged)[-1] = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    WebRtcRtcpReceiverReport badBackPointer = validReport;
+    badBackPointer.reportBlocksBegin = reinterpret_cast<WebRtcRtcpReportBlock*>(alignedForged);
+    badBackPointer.reportBlocksEnd = badBackPointer.reportBlocksBegin;
+    badBackPointer.reportBlocksCapacity = badBackPointer.reportBlocksBegin + 147;
+    RequireInvalidArgument([&] { destroyFn(&badBackPointer); });
+    Require(badBackPointer.reportBlocksBegin == reinterpret_cast<WebRtcRtcpReportBlock*>(alignedForged));
+
+    reinterpret_cast<void**>(alignedForged)[-1] = forgedBig.data();
+    if (((reinterpret_cast<std::uintptr_t>(forgedBig.data()) + 0x27) & ~std::uintptr_t{0x1f}) == alignedForged) {
+        reinterpret_cast<void**>(alignedForged)[-1] = reinterpret_cast<void*>(alignedForged - 0x28);
+    }
+    RequireInvalidArgument([&] { destroyFn(&badBackPointer); });
+
+    WebRtcRtcpReceiverReport unalignedBig = validReport;
+    unalignedBig.reportBlocksBegin = reinterpret_cast<WebRtcRtcpReportBlock*>(alignedForged + 8);
+    unalignedBig.reportBlocksEnd = unalignedBig.reportBlocksBegin;
+    unalignedBig.reportBlocksCapacity = unalignedBig.reportBlocksBegin + 147;
+    RequireInvalidArgument([&] { destroyFn(&unalignedBig); });
+
+    WebRtcRtcpReceiverReport roSmallStorage = validReport;
+    roSmallStorage.reportBlocksBegin = reinterpret_cast<WebRtcRtcpReportBlock*>(pages.ReadOnly());
+    roSmallStorage.reportBlocksEnd = roSmallStorage.reportBlocksBegin + 1;
+    roSmallStorage.reportBlocksCapacity = roSmallStorage.reportBlocksBegin + 1;
+    RequireInvalidArgument([&] { destroyFn(&roSmallStorage); });
+
+    WebRtcRtcpReceiverReport guardSmallStorage = validReport;
+    guardSmallStorage.reportBlocksBegin = reinterpret_cast<WebRtcRtcpReportBlock*>(pages.Guard());
+    guardSmallStorage.reportBlocksEnd = guardSmallStorage.reportBlocksBegin + 1;
+    guardSmallStorage.reportBlocksCapacity = guardSmallStorage.reportBlocksBegin + 1;
+    RequireInvalidArgument([&] { destroyFn(&guardSmallStorage); });
+
     Require(frees == freesBefore && errno == EAGAIN);
     Destroy(validReport);
 }
