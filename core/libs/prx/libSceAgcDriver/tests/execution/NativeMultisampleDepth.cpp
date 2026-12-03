@@ -4411,6 +4411,10 @@ int CheckFillOverPendingImports() {
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         auto* recorder = Recorder::Active();
         Require(recorder != nullptr && recorder->Device() == context.device, "the driver's device did not activate its recorder");
+        if (context.settleQueue == VK_NULL_HANDLE || context.settleQueueMutex == nullptr) {
+            std::printf("skipped, the device has no queue to settle host imports on, so they are compared and never wait for a settle: an HTILE fill over a pending import not tested\n");
+            return VulkanTestSkipped;
+        }
         std::uint32_t checked = 0u, unavailable = 0u;
         for (const auto samples : {2u, 4u, 8u}) {
             if (!DepthSupported(context, VK_FORMAT_D32_SFLOAT, samples)) { ++unavailable; continue; }
