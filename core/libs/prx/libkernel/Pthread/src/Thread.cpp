@@ -15,8 +15,11 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/CpuTopology.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include <algorithm>
+#include <cerrno>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +27,8 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <string>
@@ -638,6 +643,14 @@ PthreadPrivate::~PthreadPrivate() {
     registry.threads.erase(cpuClockThread);
 }
 
+void* PthreadPrivate::operator new(std::size_t bytes) {
+    return GuestHeap::GuestHeapAlign_nid_postfix(alignof(PthreadPrivate), bytes);
+}
+
+void PthreadPrivate::operator delete(void* pointer) noexcept {
+    GuestHeap::GuestHeapFree_nid_postfix(pointer);
+}
+
 static void BindHostCpuClock(PthreadPrivate* self) {
 #ifdef _WIN32
     (void)self;
@@ -723,7 +736,7 @@ std::unique_lock<std::mutex> LockLiveGuestThread(const PthreadPrivate* thread) {
     return {};
 }
 
-static std::unique_lock<std::mutex> LockRegisteredGuestThread(const PthreadPrivate* thread) {
+std::unique_lock<std::mutex> LockRegisteredGuestThread(const PthreadPrivate* thread) {
     auto& registry = CpuClocks();
     std::unique_lock lock(registry.lock);
     for (const auto& [id, registered] : registry.threads) {
@@ -1045,6 +1058,8 @@ static void RunThread(std::unique_ptr<ThreadArgs> args) {
 using FinalThreadReleaseTestHook = void (*)(Pthread);
 static std::atomic<PthreadPrivate*> finalThreadReleaseTestTarget{nullptr};
 static std::atomic<FinalThreadReleaseTestHook> finalThreadReleaseTestHook{nullptr};
+using JoinWindowTestHook = void (*)(Pthread);
+static std::atomic<JoinWindowTestHook> joinWindowTestHook{nullptr};
 
 static void ReleaseThread(PthreadPrivate* thread) {
     if (thread->_adopted)
@@ -1095,6 +1110,10 @@ private:
 extern "C" void APS5_Test_SetFinalThreadReleaseHook(Pthread thread, FinalThreadReleaseTestHook hook) {
     finalThreadReleaseTestHook.store(hook, std::memory_order_relaxed);
     finalThreadReleaseTestTarget.store(static_cast<PthreadPrivate*>(thread), std::memory_order_release);
+}
+
+extern "C" void APS5_Test_SetJoinWindowHook(Pthread thread, JoinWindowTestHook hook) {
+    joinWindowTestHook.store(hook, std::memory_order_relaxed);
 }
 
 static std::mutex joinedLock;
@@ -1395,11 +1414,10 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
     if (thread->_detached) return SCE_KERNEL_ERROR_EINVAL;
     if (thread->_joined.load(std::memory_order_acquire)) return SCE_KERNEL_ERROR_ESRCH;
     registered.unlock();
-    reference.Reset();
+    if (const auto hook = joinWindowTestHook.exchange(nullptr, std::memory_order_relaxed)) hook(thread);
     ThreadCancel::Check();
     registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
-    if (!reference.Retain(thread)) return SCE_KERNEL_ERROR_ESRCH;
     {
         std::unique_lock lock(thread->_join_mtx);
         if (thread->_detached) return SCE_KERNEL_ERROR_EINVAL;
@@ -1732,11 +1750,32 @@ int APS5_VABI scePthreadSetprio(Pthread thread, int prio) {
     return SCE_OK;
 }
 
+static std::mutex sceOnceMutex;
+static std::condition_variable sceOnceChanged;
+static std::unordered_set<int32_t*> sceOnceRunning;
+
+static bool ReadSceOnceState(const int32_t* once, int32_t& state) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&state, once, sizeof(state));
+    errno = savedErrno;
+    return copied;
+}
+
+static bool WriteSceOnceState(int32_t* once, int32_t state) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(once, &state, sizeof(state));
+    errno = savedErrno;
+    return copied;
+}
+
 static void APS5_VABI ResetOnce(void* once) {
-    constexpr int32_t Never = 0;
-    std::atomic_ref<int32_t> state(*static_cast<int32_t*>(once));
-    state.store(Never, std::memory_order_release);
-    state.notify_all();
+    auto* const control = static_cast<int32_t*>(once);
+    {
+        std::lock_guard lock(sceOnceMutex);
+        WriteSceOnceState(control, 0);
+        sceOnceRunning.erase(control);
+    }
+    sceOnceChanged.notify_all();
 }
 
 int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
@@ -1744,11 +1783,22 @@ int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
     constexpr int32_t Never = 0;
     constexpr int32_t Done = 1;
     constexpr int32_t Running = 2;
-    std::atomic_ref<int32_t> state(*once);
-    for (int32_t expected = Never; !state.compare_exchange_strong(expected, Running, std::memory_order_acq_rel); expected = Never) {
-        if (expected != Running) return SCE_OK;
-        state.wait(Running, std::memory_order_acquire);
+    std::unique_lock lock(sceOnceMutex);
+    sceOnceChanged.wait(lock, [&] {
+        return !sceOnceRunning.contains(once);
+    });
+    int32_t state = Never;
+    if (!ReadSceOnceState(once, state)) return SCE_KERNEL_ERROR_EFAULT;
+    if (state == Running) return SCE_KERNEL_ERROR_EFAULT;
+    if (state != Never) return SCE_OK;
+    sceOnceRunning.insert(once);
+    if (!WriteSceOnceState(once, Running)) {
+        sceOnceRunning.erase(once);
+        lock.unlock();
+        sceOnceChanged.notify_all();
+        return SCE_KERNEL_ERROR_EFAULT;
     }
+    lock.unlock();
     CleanupHandler reset{};
     void* const mark = ThreadCancel::CleanupMark();
     __pthread_cleanup_push_imp_nid_postfix(ResetOnce, once, &reset);
@@ -1761,9 +1811,12 @@ int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
         throw;
     }
     ThreadCancel::CleanupRestore(mark);
-    state.store(Done, std::memory_order_release);
-    state.notify_all();
-    return SCE_OK;
+    lock.lock();
+    const bool updated = WriteSceOnceState(once, Done);
+    sceOnceRunning.erase(once);
+    lock.unlock();
+    sceOnceChanged.notify_all();
+    return updated ? SCE_OK : SCE_KERNEL_ERROR_EFAULT;
 }
 
 }
