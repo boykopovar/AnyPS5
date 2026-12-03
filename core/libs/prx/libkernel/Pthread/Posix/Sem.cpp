@@ -297,19 +297,23 @@ void* APS5_VABI sem_open_nid_no_patch(const char* name, int flags, std::uint64_t
     return object->mapping.get();
 }
 void* APS5_VABI sem_open_nid_postfix(const char* name, int flags, ...) {
+    std::uint64_t v0 = 0;
+    std::uint64_t v1 = 0;
+    if (flags & GUEST_O_CREAT) {
 #ifdef _WIN32
-    __builtin_sysv_va_list arguments;
-    __builtin_sysv_va_start(arguments, flags);
-    const std::uint64_t v0 = __builtin_va_arg(arguments, std::uint64_t);
-    const std::uint64_t v1 = __builtin_va_arg(arguments, std::uint64_t);
-    __builtin_sysv_va_end(arguments);
+        __builtin_sysv_va_list arguments;
+        __builtin_sysv_va_start(arguments, flags);
+        v0 = __builtin_va_arg(arguments, std::uint64_t);
+        v1 = __builtin_va_arg(arguments, std::uint64_t);
+        __builtin_sysv_va_end(arguments);
 #else
-    std::va_list arguments;
-    va_start(arguments, flags);
-    const std::uint64_t v0 = va_arg(arguments, std::uint64_t);
-    const std::uint64_t v1 = va_arg(arguments, std::uint64_t);
-    va_end(arguments);
+        std::va_list arguments;
+        va_start(arguments, flags);
+        v0 = va_arg(arguments, std::uint64_t);
+        v1 = va_arg(arguments, std::uint64_t);
+        va_end(arguments);
 #endif
+    }
     return sem_open_nid_no_patch(name, flags, v0, v1);
 }
 
