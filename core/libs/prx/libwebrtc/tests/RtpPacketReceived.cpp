@@ -243,6 +243,21 @@ void TestGuardedPointers() {
     badAdditional.additionalData = pages.ReadOnly();
     Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedC1ERKS0__nid_postfix(&dest, &badAdditional); }));
 
+    RefCounted zeroRefObj{refCountedVTable, 0};
+    badAdditional.additionalData = &zeroRefObj;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedC1ERKS0__nid_postfix(&dest, &badAdditional); }));
+    Require(zeroRefObj.refCount == 0);
+
+    RefCounted negativeRefObj{refCountedVTable, -1};
+    badAdditional.additionalData = &negativeRefObj;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedC1ERKS0__nid_postfix(&dest, &badAdditional); }));
+    Require(negativeRefObj.refCount == -1);
+
+    RefCounted maxRefObj{refCountedVTable, std::numeric_limits<std::int32_t>::max()};
+    badAdditional.additionalData = &maxRefObj;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedC1ERKS0__nid_postfix(&dest, &badAdditional); }));
+    Require(maxRefObj.refCount == std::numeric_limits<std::int32_t>::max());
+
     Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(guardPacket); }));
     Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(readOnlyPacket); }));
 

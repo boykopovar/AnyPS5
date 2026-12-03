@@ -164,10 +164,6 @@ void* RefCountPointer(void* object, const char* message) {
     return reinterpret_cast<void*>(refCountAddr);
 }
 
-void ValidateRefCountAlignment(void* object, const char* message) {
-    (void)RefCountPointer(object, message);
-}
-
 void RequireWritable(void* pointer, std::size_t bytes, const char* message) {
     GuestWriteScope scope(pointer, bytes, message);
 }
@@ -301,8 +297,9 @@ void APS5_VABI _ZN6webrtc17RtpPacketReceivedC1ERKS0__nid_postfix(WebRtcRtpPacket
         bufferWrite.emplace(otherCopy.buffer.buffer, sizeof(*otherCopy.buffer.buffer), unwritable);
     std::optional<GuestWriteScope> additionalDataWrite;
     if (otherCopy.additionalData) {
-        ValidateRefCountAlignment(otherCopy.additionalData, unwritable);
-        additionalDataWrite.emplace(static_cast<std::uint8_t*>(otherCopy.additionalData) + RefCountOffset, sizeof(std::int32_t), unwritable);
+        void* refPtr = RefCountPointer(otherCopy.additionalData, unwritable);
+        RequireReadable(refPtr, sizeof(std::int32_t), unwritable);
+        additionalDataWrite.emplace(refPtr, sizeof(std::int32_t), unwritable);
     }
 
     WebRtcRtpPacketReceived staged = otherCopy;
@@ -320,8 +317,16 @@ void APS5_VABI _ZN6webrtc17RtpPacketReceivedC1ERKS0__nid_postfix(WebRtcRtpPacket
     }
     _ZN3rtc17CopyOnWriteBufferC1ERKS0__nid_postfix(&staged.buffer, &otherCopy.buffer);
     BufferGuard bufferGuard{&staged.buffer};
-    if (staged.additionalData)
-        RefCount(staged.additionalData).fetch_add(1, std::memory_order_relaxed);
+    if (staged.additionalData) {
+        auto refCount = RefCount(staged.additionalData);
+        std::int32_t expected = refCount.load(std::memory_order_acquire);
+        for (;;) {
+            if (expected <= 0 || expected == std::numeric_limits<std::int32_t>::max())
+                throw std::invalid_argument(unwritable);
+            if (refCount.compare_exchange_weak(expected, expected + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+                break;
+        }
+    }
     try {
         CopyOut(packet, &staged, sizeof(staged), unwritable);
     } catch (...) {
