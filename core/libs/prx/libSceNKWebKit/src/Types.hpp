@@ -18,6 +18,11 @@ struct OpaqueJSValue;
 using JSContextRef = const OpaqueJSContext*;
 using JSValueRef = const OpaqueJSValue*;
 
+class BundleBackForwardList;
+class BundleBackForwardListItem;
+class BundlePageGroup;
+class BundlePage;
+
 std::optional<std::u16string> DecodeUtf8(const char* text, std::size_t length);
 std::optional<std::u16string> DecodeUtf8(const char* text);
 std::string EncodeUtf8(std::u16string_view text);
@@ -273,6 +278,7 @@ public:
     bool htmlTextAreaElementLastChangeWasUserEdit = false;
     std::uint8_t htmlInputElementAutoFillButtonType = 0;
     std::uint8_t htmlInputElementLastAutoFillButtonType = 0;
+    RectValue elementBounds{{0.0, 0.0}, {0.0, 0.0}};
 };
 
 class Image final : public ObjectOf<ObjectType::Image> {
@@ -325,6 +331,14 @@ public:
     Retained<Object> topOverhangImage;
     Retained<Object> bottomOverhangImage;
     std::uint64_t paintedObjectsCounterThreshold = 0;
+    bool hasLocalDataForURL = false;
+    double pageZoomFactor = 1.0;
+    double textZoomFactor = 1.0;
+};
+
+class BundlePageGroup final : public ObjectOf<ObjectType::BundlePageGroup> {
+public:
+    Retained<String> identifier;
 };
 
 class Download final : public ObjectOf<ObjectType::Download> {
@@ -522,6 +536,10 @@ public:
     Retained<String> mimeType;
     Retained<URL> provisionalURL;
     Retained<URL> unreachableURL;
+    Retained<Object> page;
+    Retained<Data> mainResourceData;
+    Retained<Data> webArchive;
+    bool isStopped = false;
 };
 
 class NavigationAction final : public ObjectOf<ObjectType::NavigationAction> {
@@ -601,6 +619,20 @@ public:
     bool isFocused = false;
     bool isVisible = false;
     SizeValue size{ 0.0, 0.0 };
+};
+
+struct WKGeolocationProviderBase {
+    std::uint32_t version;
+    const void* clientInfo;
+};
+
+class GeolocationManager final : public ObjectOf<ObjectType::GeolocationManager> {
+public:
+    WKGeolocationProviderBase provider{0, nullptr};
+    bool hasProvider = false;
+    Retained<Object> lastPosition;
+    bool hasError = false;
+    std::u16string lastErrorMessage;
 };
 
 class ContentRuleListStore final : public ObjectOf<ObjectType::ContentRuleListStore> {
