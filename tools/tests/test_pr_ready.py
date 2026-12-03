@@ -261,9 +261,17 @@ class QueueTests(unittest.TestCase):
         queue = pr_ready.ranked(unblocks + fair)[:pr_ready.QUEUE_SIZE]
         self.assertEqual(len(queue), pr_ready.QUEUE_SIZE)
         self.assertTrue(all(pr_ready.UNBLOCKS_LABEL in pr["labels"] for pr in queue[:pr_ready.UNBLOCKS_SLOTS]))
-        self.assertEqual(sum(1 for pr in queue if pr_ready.UNBLOCKS_LABEL not in pr["labels"]),
-                         pr_ready.QUEUE_SIZE - pr_ready.UNBLOCKS_SLOTS)
-        self.assertTrue({pr["number"] for pr in fair} <= {pr["number"] for pr in queue})
+        self.assertEqual({pr_ready.area(pr) for pr in queue[pr_ready.UNBLOCKS_SLOTS:]},
+                         {"agc", "libc", "prx", pr_ready.TOOLING_AREA})
+
+    def test_a_lone_unblock_outside_the_reserved_slots_still_represents_its_area(self):
+        agc_unblocks = [make(number=n, labels=["unblocks title", "agc"], created=f"2026-01-{n:02d}T00:00:00Z")
+                        for n in range(1, 19)]
+        prx_unblock = make(number=19, labels=["unblocks title", "prx"], created="2026-02-01T00:00:00Z")
+        agc_fair = [make(number=100 + n, labels=["agc"], created=f"2026-03-{n + 1:02d}T00:00:00Z")
+                    for n in range(14)]
+        queue = pr_ready.ranked(agc_unblocks + [prx_unblock] + agc_fair)[:pr_ready.QUEUE_SIZE]
+        self.assertIn(19, [pr["number"] for pr in queue])
 
     def test_a_crowded_area_does_not_hide_a_smaller_area(self):
         crowded = [make(number=n, labels=["agc"], created=f"2026-01-01T00:00:{n:02d}Z") for n in range(1, 40)]
@@ -295,7 +303,7 @@ class QueueTests(unittest.TestCase):
 
     def test_the_body_does_not_mention_users_or_break_markdown(self):
         body = pr_ready.queue_body([make(title="fix @bob [x] | `y`", author="eve", labels=["unblocks title"])], 10, 4)
-        self.assertIn("oldest 1 of 4", body)
+        self.assertIn("next 1 of 4", body)
         self.assertIn("(10 open)", body)
         self.assertIn("(unblocks a title)", body)
         self.assertNotIn("(no build ran)", body)

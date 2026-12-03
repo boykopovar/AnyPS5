@@ -210,12 +210,13 @@ def area(pr):
 def ranked(prs):
     ready = [pr for pr in prs if not blockers(pr)]
     ready.sort(key=lambda pr: (pr["created"], pr["number"]))
-    unblocks = [pr for pr in ready if UNBLOCKS_LABEL in pr["labels"]]
+    reserved = [pr for pr in ready if UNBLOCKS_LABEL in pr["labels"]][:min(UNBLOCKS_SLOTS, QUEUE_SIZE)]
+    taken = {pr["number"] for pr in reserved}
     lanes = {}
     for pr in ready:
-        if UNBLOCKS_LABEL not in pr["labels"]:
+        if pr["number"] not in taken:
             lanes.setdefault(area(pr), []).append(pr)
-    queue = unblocks[:min(UNBLOCKS_SLOTS, QUEUE_SIZE)]
+    queue = list(reserved)
     names = sorted(lanes, key=lambda name: (lanes[name][0]["created"], name))
     while len(queue) < QUEUE_SIZE:
         added = False
@@ -225,8 +226,6 @@ def ranked(prs):
                 added = True
         if not added:
             break
-    queued = {pr["number"] for pr in queue}
-    queue += [pr for pr in unblocks if pr["number"] not in queued]
     queued = {pr["number"] for pr in queue}
     queue += [pr for pr in ready if pr["number"] not in queued]
     return queue
@@ -240,7 +239,7 @@ def clean(text):
 
 
 def queue_body(queue, total, ready):
-    lines = [MARKER, f"Ready for a maintainer first look: the oldest {len(queue)} of {ready} pull requests that pass checks "
+    lines = [MARKER, f"Ready for a maintainer first look: the next {len(queue)} of {ready} pull requests that pass checks "
                      f"({total} open). Up to {UNBLOCKS_SLOTS} slots go to the oldest pull requests with an `{UNBLOCKS_LABEL}` "
                      f"label; the remaining slots are shared across areas so none starves.", ""]
     for index, pr in enumerate(queue, 1):
