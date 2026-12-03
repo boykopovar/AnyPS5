@@ -49,7 +49,12 @@ public:
     static std::size_t QueuedItems();
     static bool OnCommitterThread();
     static void OweEndSubmit();
-    static bool& Active();
+    class ActiveFlag {
+    public:
+        operator bool() const;
+        ActiveFlag& operator=(bool active);
+    };
+    static ActiveFlag Active() { return {}; }
     static std::atomic<std::uint64_t>& EpochToken();
     static void FollowEpoch(std::uint64_t token);
     static void NoteEpochSince(std::uint64_t token, std::uint64_t since);

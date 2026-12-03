@@ -1,4 +1,8 @@
 #include "prx/libc/include/GuestAllocations.hpp"
+#ifdef _WIN32
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -168,8 +172,48 @@ struct MutationState {
     std::vector<std::pair<std::uintptr_t, std::size_t>> gpuMapped;
     std::vector<std::pair<std::uintptr_t, std::size_t>> unpinned;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> replaced;
+    std::vector<std::pair<std::uintptr_t, std::size_t>> untrapped;
     bool untracked = false;
 };
+
+void resolveTrapsUnlocked(MutationState* state, std::uintptr_t address, std::size_t bytes) {
+#ifdef _WIN32
+    if (state == nullptr || bytes == 0 || !state->lock.owns_lock()) return;
+    auto begin = address;
+    auto end = address + bytes;
+    std::uintptr_t start = 0;
+    std::uintptr_t stop = 0;
+    if (GuestArena::GuestArenaResidentSpan_nid_postfix(address, bytes, &start, &stop)) {
+        begin = std::min(begin, start);
+        end = std::max(end, stop);
+    }
+    const auto pointer = reinterpret_cast<const void*>(begin);
+    const auto span = static_cast<std::size_t>(end - begin);
+    if (!GuestWriteWatch::GuestWriteWatchBeginUntrappedAccess_nid_postfix(pointer, span)) {
+        state->lock.unlock();
+        try {
+            GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, span);
+        } catch (...) {
+            state->lock.lock();
+            throw;
+        }
+        state->lock.lock();
+    }
+    state->untrapped.emplace_back(begin, span);
+#else
+    static_cast<void>(state);
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+#endif
+}
+
+void endUntrapped(MutationState* state) noexcept {
+#ifdef _WIN32
+    for (const auto& [address, bytes] : state->untrapped) GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(reinterpret_cast<const void*>(address), bytes);
+#else
+    static_cast<void>(state);
+#endif
+}
 
 void recordChange(void* mutation, const void* pointer, std::size_t bytes) {
     if (mutation != nullptr && bytes != 0) static_cast<MutationState*>(mutation)->changed.emplace_back(reinterpret_cast<std::uintptr_t>(pointer), bytes);
@@ -271,6 +315,7 @@ void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
     const bool noted = !state->gpuMapped.empty();
     registry().readableLease.reset();
     registry().allLease.reset();
+    endUntrapped(state);
     delete state;
     if (!weak.empty()) observer(weak, ended);
     if (noted) gpuMapObserverCalls.fetch_sub(1);
@@ -538,6 +583,7 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
     // lock is retaken, since another mutation may have run meanwhile. Without a waiter the lease is
     // dropped by another thread (a synchronous draw or dispatch), so yielding suffices. A waiter
     auto* state = static_cast<MutationState*>(mutation);
+    resolveTrapsUnlocked(state, address, bytes);
     const auto deadline = std::chrono::steady_clock::now() + pinWait();
     int syncedRounds = 0;
     bool marked = false;
