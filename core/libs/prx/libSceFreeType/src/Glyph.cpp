@@ -340,7 +340,11 @@ int APS5_VABI FT_Get_Glyph_nid_postfix(GuestGlyphSlotRec* slot, GuestGlyphRec** 
         NotImplemented_nid_no_patch(__func__);
     }
     Outline outline(native.format == FT_GLYPH_FORMAT_OUTLINE ? slotCopy.outline : GuestOutline{}, __func__);
-    if (!outline.valid) return FT_Err_Invalid_Argument;
+    if (!outline.valid) {
+        GuestGlyphRec* cleared = nullptr;
+        GuestCopyOut_nid_no_patch(target, &cleared, sizeof(cleared));
+        return FT_Err_Invalid_Argument;
+    }
     native.outline = outline.native;
     native.bitmap = Bitmap(slotCopy.bitmap);
     native.bitmap_left = slotCopy.bitmap_left;
