@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -159,7 +160,9 @@ int StoreLabel(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint
         if (reason != 1 && reason != 7) device.WaitIdle();
         AgcDriver::GuestMemory::Write(address, bytes, 4);
     }
-    if (reason == 7) device.SubmitAfterEarlyLabel();
+    if (reason == 7) {
+        device.ReapAfterEarlyLabel();
+    }
     return reason;
 }
 
@@ -226,16 +229,30 @@ int main() {
             const std::uint32_t early = 0xea51u;
             const auto bytes = std::as_bytes(std::span(&early, 1));
             Require(device->WriteLabelOnGpu(temporary.Address() + 256, bytes, 93, 0, false) == 7, "a label after work that leaves guest memory alone did not take the unimported path");
-            Require(recorder->Recording() && recorder->Submissions() == submissions, "a label after work that leaves guest memory alone waited for it or submitted before its store");
+            Require(!recorder->Recording() && recorder->Submissions() == submissions + 1 && !recorder->Idle(), "the early label did not return after submission with its batch in flight");
             AgcDriver::GuestMemory::Write(temporary.Address() + 256, bytes, 4);
-            Require(device->SubmitAfterEarlyLabel() && !device->SubmitAfterEarlyLabel(), "the batch left open by the early label was not submitted once after the store");
-            Require(recorder->Submissions() == submissions + 1 && !recorder->Idle(), "the early label's batch is not in flight");
+            device->ReapAfterEarlyLabel();
+            Require(recorder->Submissions() == submissions + 1, "the early label's batch was submitted twice");
             Require(temporary.Words()[64] == early, "the early unimported label did not land");
             recorder->Keep(std::make_shared<int>(0));
             recorder->NotePendingRead(temporary.Address() + 512, 64, AgcDriver::Graphics::Recorder::ReadKind::DispatchElement);
             const std::uint32_t late = 0x1a7eu;
             Require(StoreLabel(*device, temporary.Address() + 260, late, 94) == 7 && recorder->Idle(), "a label after work reading guest memory in place did not wait for it");
             Require(temporary.Words()[65] == late, "the waiting unimported label did not land");
+
+            recorder->Keep(std::make_shared<int>(0));
+            const auto beforeFailure = recorder->Submissions();
+            AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(1);
+            std::string failure;
+            try {
+                StoreLabel(*device, temporary.Address() + 264, 0xfa11u, 95);
+            } catch (const std::runtime_error& error) {
+                failure = error.what();
+            }
+            AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(0);
+            Require(failure == "vkQueueSubmit recorder: injected failure", "the early label case did not reach the injected submit failure");
+            Require(recorder->Submissions() == beforeFailure && recorder->Idle(), "the failed early label batch remained recorded");
+            Require(temporary.Words()[66] == 0, "an early label was published for a failed submission");
         }
         {
             Require(device->FillBuffer(labels.Address() + 4096, 4096, pattern), "cannot record work before the compute-queue label");

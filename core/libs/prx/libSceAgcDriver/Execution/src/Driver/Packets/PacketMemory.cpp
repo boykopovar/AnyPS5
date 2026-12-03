@@ -87,7 +87,6 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                     noteLabelStore(label->address, bytes, stamp, submission.queue);
                     Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
                 }
-                if (reason == 7) localDevice->SubmitAfterEarlyLabel();
                 countLabelOutcome(reason);
                 ++immediateLabels;
             } else {
@@ -103,6 +102,11 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 wroteOnGpu = true;
             } else if (reason == 1 || reason == 7) {
                 wroteOnGpu = true;
+                if (reason == 7) {
+                    deliverGuestEopInterrupt(submission.queue, *interrupt);
+                    interruptDeferred = true;
+                    localDevice->ReapAfterEarlyLabel();
+                }
             }
         }
     }
@@ -143,7 +147,9 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 }
                 if (wroteOnGpu) noteLabelStore(label->address, bytes, stamp, submission.queue);
                 Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
-                if (reason == 7) localDevice->SubmitAfterEarlyLabel();
+                if (reason == 7) {
+                    localDevice->ReapAfterEarlyLabel();
+                }
                 countLabelOutcome(reason);
                 ++immediateLabels;
             }
@@ -201,7 +207,9 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                     drained = false;
                 }
                 Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
-                if (reason == 7) localDevice->SubmitAfterEarlyLabel();
+                if (reason == 7) {
+                    localDevice->ReapAfterEarlyLabel();
+                }
             }
         }
         if (drained && opcode == 0x50) {
@@ -496,7 +504,9 @@ void Driver::commitStore(std::uint32_t queue, std::uint64_t address, std::span<c
         else ++storesOnCpu;
     }
     Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
-    if (reason == 7) localDevice->SubmitAfterEarlyLabel();
+    if (reason == 7) {
+        localDevice->ReapAfterEarlyLabel();
+    }
 }
 
 bool Driver::labelPacketQueues(std::span<const std::uint32_t> packet, std::uint32_t opcode) {
@@ -586,11 +596,16 @@ void Driver::commitLabel(std::uint32_t queue, std::uint64_t address, std::span<c
         }
         if (!deferred) deliverGuestEopInterrupt(queue, context);
     }
+    if (reason == 7) {
+        localDevice->ReapAfterEarlyLabel();
+    }
     submitDueAfterCommit(localDevice.get());
 }
 
 void Driver::submitDueAfterCommit(VulkanDevice* localDevice) {
-    if (localDevice == nullptr || localDevice->SubmitAfterEarlyLabel()) return;
+    if (localDevice == nullptr) {
+        return;
+    }
     const auto pending = Graphics::Recorder::PendingLabelSince();
     const auto age = pending.has_value() ? std::chrono::steady_clock::now() - *pending : std::chrono::steady_clock::duration::zero();
     const bool due = pending.has_value() && age >= labelFlushDeadline() && (age >= labelFlushBusyDeadline() || !localDevice->SubmittedWorkRunning());

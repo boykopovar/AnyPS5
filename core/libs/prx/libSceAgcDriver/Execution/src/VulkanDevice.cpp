@@ -712,7 +712,6 @@ struct VulkanDevice::State {
     bool drawInputsInPlace = true;
     bool hostPointerImport = false;
     std::size_t drawInputsInPlaceBelow = 0;
-    bool earlyLabelSubmitOwed = false;
     bool earlyLabelReapOwed = false;
     bool dmaBufImport = false;
     bool readTrapsOverHostPointerImports = false;
@@ -3454,13 +3453,17 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
         if (hasCopiedWriters() || Graphics::Recorder::PendingCompletionStores() != 0) return Graphics::Recorder::GuestTouch::Completions;
         return recorder.UnfinishedGuestTouch();
     };
+    const auto submitForEarlyLabel = [&](bool reapAfter) {
+        if (recorder.Recording()) {
+            recorder.Submit();
+        }
+        state->earlyLabelReapOwed |= reapAfter;
+        countEarlyLabel(Graphics::Recorder::GuestTouch::None);
+        return 7;
+    };
     if (earlyLabels && syncUnimported && !recorder.Idle() && context.hostImportAlignment == 0) {
-        const auto touch = unfinishedTouch();
-        if (touch == Graphics::Recorder::GuestTouch::None) {
-            countEarlyLabel(touch);
-            state->earlyLabelSubmitOwed = true;
-            state->earlyLabelReapOwed |= reap;
-            return 7;
+        if (unfinishedTouch() == Graphics::Recorder::GuestTouch::None) {
+            return submitForEarlyLabel(reap);
         }
     }
     if (reap) recorder.Reap();
@@ -3468,9 +3471,11 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
     const auto unimported = [&] {
         if (const int reason = behindCompletions()) return reason;
         const auto touch = unfinishedTouch();
+        if (touch == Graphics::Recorder::GuestTouch::None) {
+            return submitForEarlyLabel(false);
+        }
         countEarlyLabel(touch);
-        if (touch != Graphics::Recorder::GuestTouch::None) recorder.Sync();
-        else state->earlyLabelSubmitOwed = true;
+        recorder.Sync();
         return 7;
     };
     const auto* import = Graphics::ExistingHostImportFor(context, address, bytes.size());
@@ -3561,13 +3566,10 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
     return 0;
 }
 
-bool VulkanDevice::SubmitAfterEarlyLabel() {
-    const bool reap = std::exchange(state->earlyLabelReapOwed, false);
-    if (!std::exchange(state->earlyLabelSubmitOwed, false) || !state->recorder) return false;
-    const bool submit = state->recorder->Recording();
-    if (submit) state->recorder->Submit();
-    if (reap) state->recorder->Reap();
-    return submit;
+void VulkanDevice::ReapAfterEarlyLabel() {
+    if (std::exchange(state->earlyLabelReapOwed, false)) {
+        ReapRecorded();
+    }
 }
 
 bool VulkanDevice::AfterRecordedWork(std::function<void()> action, bool reapFirst) {
