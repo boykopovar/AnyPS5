@@ -1076,9 +1076,11 @@ void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5closeEv_nid_post
     if (state.file == nullptr)
         return nullptr;
 
-    const GuestArena::HostWrite access(&buffer->file, sizeof(buffer->file));
-    if (!access.Open() || !GuestWritable_nid_no_patch(&buffer->file, sizeof(buffer->file)))
-        throw std::invalid_argument("libc++ filebuf: unwritable file field");
+    {
+        const GuestArena::HostWrite access(&buffer->file, sizeof(buffer->file));
+        if (!access.Open() || !GuestWritable_nid_no_patch(&buffer->file, sizeof(buffer->file)))
+            throw std::invalid_argument("libc++ filebuf: unwritable file field");
+    }
 
     const auto readVirtuals = [](const Virtuals* vtable) {
         Virtuals methods{};
@@ -1093,19 +1095,27 @@ void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5closeEv_nid_post
         throw std::invalid_argument("libc++ filebuf: invalid setbuf method");
 
     const auto closeFile = [&] {
-        const int result = fclose_nid_postfix(state.file);
-        FileStream* const empty = nullptr;
-        if (!GuestWritable_nid_no_patch(&buffer->file, sizeof(empty)))
-            throw std::invalid_argument("libc++ filebuf: unwritable file field");
-        std::memcpy(&buffer->file, &empty, sizeof(empty));
-        return result;
+        {
+            const GuestArena::HostWrite access(&buffer->file, sizeof(buffer->file));
+            if (!access.Open() || !GuestWritable_nid_no_patch(&buffer->file, sizeof(buffer->file)))
+                throw std::invalid_argument("libc++ filebuf: unwritable file field");
+            FileStream* current = nullptr;
+            if (!GuestCopyIn_nid_no_patch(&current, &buffer->file, sizeof(current)) || current != state.file)
+                throw std::invalid_argument("libc++ filebuf: file changed during synchronization");
+            FileStream* const empty = nullptr;
+            std::memcpy(&buffer->file, &empty, sizeof(empty));
+        }
+        return fclose_nid_postfix(state.file);
     };
 
     int syncResult;
     try {
         syncResult = methods.sync(self);
     } catch (...) {
-        closeFile();
+        try {
+            closeFile();
+        } catch (...) {
+        }
         throw;
     }
     const int closeResult = closeFile();
