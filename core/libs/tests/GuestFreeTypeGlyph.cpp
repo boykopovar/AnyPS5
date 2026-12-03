@@ -714,7 +714,7 @@ static void GuardedGuestPointers() {
             base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
             Require(base != nullptr);
             DWORD oldProtect = 0;
-            Require(VirtualProtect(base + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0);
+            Require(VirtualProtect(base, pageSize, PAGE_READONLY, &oldProtect) != 0);
             Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
 #else
             const long size = sysconf(_SC_PAGESIZE);
@@ -722,7 +722,7 @@ static void GuardedGuestPointers() {
             void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             Require(mapped != MAP_FAILED);
             base = static_cast<unsigned char*>(mapped);
-            Require(mprotect(base + pageSize, pageSize, PROT_READ) == 0);
+            Require(mprotect(base, pageSize, PROT_READ) == 0);
             Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
 #endif
         }
@@ -736,7 +736,7 @@ static void GuardedGuestPointers() {
 #endif
         }
 
-        unsigned char* ReadOnly() const { return base + pageSize; }
+        unsigned char* ReadOnly() const { return base; }
         unsigned char* Guard() const { return base + pageSize * 2; }
     };
 
@@ -787,6 +787,21 @@ static void GuardedGuestPointers() {
     invertedCountsSlot.outline.contours = reinterpret_cast<std::uint16_t*>(pages.Guard());
     outGlyph = validGlyph;
     Require(FT_Get_Glyph_nid_postfix(&invertedCountsSlot, &outGlyph) == FT_Err_Invalid_Argument && outGlyph == nullptr);
+
+    Fixture bitmapFixture;
+    bitmapFixture.Load(1, FT_LOAD_RENDER);
+    GuestGlyphSlotRec badInternalBitmapSlot = *bitmapFixture.face->glyph;
+    badInternalBitmapSlot.internal = pages.Guard();
+    Require(Throws([&] { FT_Get_Glyph_nid_postfix(&badInternalBitmapSlot, &outGlyph); }, "FT_Get_Glyph"));
+
+    const auto slotOffset = static_cast<std::size_t>(
+        reinterpret_cast<const unsigned char*>(bitmapFixture.face->glyph) -
+        static_cast<const unsigned char*>(bitmapFixture.face->glyph->internal));
+    Require(slotOffset + sizeof(GuestGlyphSlotRec) <= pages.pageSize);
+    auto* straddlingBitmapSlot = reinterpret_cast<GuestGlyphSlotRec*>(pages.Guard() - sizeof(GuestGlyphSlotRec));
+    *straddlingBitmapSlot = *bitmapFixture.face->glyph;
+    straddlingBitmapSlot->internal = reinterpret_cast<unsigned char*>(straddlingBitmapSlot) - slotOffset;
+    Require(Throws([&] { FT_Get_Glyph_nid_postfix(straddlingBitmapSlot, &outGlyph); }, "FT_Get_Glyph"));
 
     Require(FT_Glyph_Copy_nid_postfix(guardGlyph, &outGlyph) == FT_Err_Invalid_Argument);
     Require(FT_Glyph_Copy_nid_postfix(validGlyph, guardTarget) == FT_Err_Invalid_Argument);

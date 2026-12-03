@@ -60,6 +60,15 @@ bool TryReadLibraryHost(const GuestLibrary* library, FT_Library& host) {
     return TryCopyIn(&host, reinterpret_cast<const unsigned char*>(library) + hostOffset, sizeof(host));
 }
 
+const GuestFace* FindRegisteredFace(const GuestLibrary* library, const GuestGlyphSlotRec* slot, const void* internal) {
+    if (!library || !slot || !internal) return nullptr;
+    for (const auto& candidate : library->faces) {
+        if (!candidate || candidate->finalized || !candidate->host) continue;
+        if (candidate.get() == internal && &candidate->slot == slot && candidate->library == library) return candidate.get();
+    }
+    return nullptr;
+}
+
 template <typename TTarget, typename TSource> TTarget Count(TSource value, const char* function) {
     if (!std::in_range<TTarget>(value)) NotImplemented_nid_no_patch(function);
     return static_cast<TTarget>(value);
@@ -350,8 +359,8 @@ int APS5_VABI FT_Get_Glyph_nid_postfix(GuestGlyphSlotRec* slot, GuestGlyphRec** 
     native.bitmap_left = slotCopy.bitmap_left;
     native.bitmap_top = slotCopy.bitmap_top;
     if (native.format == FT_GLYPH_FORMAT_BITMAP) {
-        const auto* face = FaceOf(slot);
-        if (!face || slot != &face->slot || slotCopy.library != face->library) NotImplemented_nid_no_patch(__func__);
+        const auto* face = FindRegisteredFace(library, slot, slotCopy.internal);
+        if (!face || !face->host->glyph) NotImplemented_nid_no_patch(__func__);
         const auto host = face->host->glyph;
         if (slotCopy.bitmap.buffer != host->bitmap.buffer) NotImplemented_nid_no_patch(__func__);
         native.internal = host->internal;
