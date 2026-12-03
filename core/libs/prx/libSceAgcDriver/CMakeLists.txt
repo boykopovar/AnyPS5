@@ -1105,6 +1105,32 @@ if(MINGW)
 endif()
 configure_windows_unwind(agc_pipeline_journal_replay)
 
+if(BUILD_TESTING AND Python3_Interpreter_FOUND)
+    add_test_executable(agc_pipeline_journal_replay_fixture tests/PipelineJournalReplayFixture.cpp)
+    target_include_directories(agc_pipeline_journal_replay_fixture PRIVATE
+            ${LIBS_INCLUDE_DIR}
+            ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+            ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+            ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR})
+    target_link_libraries(agc_pipeline_journal_replay_fixture PRIVATE libSceAgcDriver libc)
+    configure_windows_unwind(agc_pipeline_journal_replay_fixture)
+    add_dependencies(agc_pipeline_journal_replay_fixture agc_pipeline_journal_replay)
+
+    set(journalReplayTestScript ${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineJournalReplayCli.py)
+    add_test(NAME agc_pipeline_journal_replay_existing_root
+            COMMAND "${Python3_EXECUTABLE}" "${journalReplayTestScript}" $<TARGET_FILE:agc_pipeline_journal_replay>)
+    add_test(NAME agc_pipeline_journal_replay_cache_lifecycle
+            COMMAND "${Python3_EXECUTABLE}" "${journalReplayTestScript}" $<TARGET_FILE:agc_pipeline_journal_replay>
+                    $<TARGET_FILE:agc_pipeline_journal_replay_fixture>)
+    set_tests_properties(agc_pipeline_journal_replay_existing_root PROPERTIES TIMEOUT 30)
+    set_tests_properties(agc_pipeline_journal_replay_cache_lifecycle PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    if(WIN32)
+        set_tests_properties(agc_pipeline_journal_replay_existing_root agc_pipeline_journal_replay_cache_lifecycle
+                PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:agc_pipeline_journal_replay_fixture>")
+    endif()
+endif()
+
 add_library(agc_oracle_support STATIC tools/OracleCodeObject.cpp tools/OracleDispatch.cpp)
 target_include_directories(agc_oracle_support PUBLIC
         ${LIBS_INCLUDE_DIR}
