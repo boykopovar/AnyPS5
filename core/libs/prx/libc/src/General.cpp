@@ -960,6 +960,10 @@ extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes
 }
 
 static bool WatchedWritable(std::uintptr_t address, std::uintptr_t* end) {
+#ifdef __APPLE__
+    const int protection = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(address, *end, end);
+    return protection >= 0 && (protection & PROT_WRITE) != 0;
+#else
 #ifdef _WIN32
     constexpr std::uintptr_t page = 0x4000;
     std::uint32_t protection = 0;
@@ -967,14 +971,12 @@ static bool WatchedWritable(std::uintptr_t address, std::uintptr_t* end) {
         *end = std::min(*end, (address & ~(page - 1)) + page);
         return (protection & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
     }
+#endif
     std::uintptr_t trapped = 0;
     GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(address, 1,
         [](void* context, std::uintptr_t, std::uintptr_t runEnd) { *static_cast<std::uintptr_t*>(context) = runEnd; }, &trapped);
     *end = std::min(*end, trapped);
     return trapped != 0;
-#else
-    const int protection = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(address, *end, end);
-    return protection >= 0 && (protection & PROT_WRITE) != 0;
 #endif
 }
 

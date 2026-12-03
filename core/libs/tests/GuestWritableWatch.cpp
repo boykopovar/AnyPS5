@@ -130,6 +130,9 @@ void CheckReadOnlyPages() {
         region.Protect(ReadWrite);
         Require(Writable(region.Data(8), 16), "guest memory made writable again was refused");
     }
+}
+
+void CheckWatchedReadOnlyPages() {
     const Region region(true);
     region.Arm();
     region.Protect(ReadOnly);
@@ -147,6 +150,13 @@ void CheckTrappedPages() {
     Require(GuestCopyOut_nid_no_patch(region.Data(Page + 8), &value, sizeof(value)), "a trapped page could not be written");
     Require(resolved.load() == 1 && region.Data()[Page] == Stored && std::memcmp(region.Data(Page + 8), &value, sizeof(value)) == 0, "a write after the probe lost the trapped contents");
     Require(Writable(region.Data(), Bytes) && resolved.load() == 1, "a resolved trap was resolved again");
+#ifndef _WIN32
+    Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(region.Address(Page), Page), "a resolved page was not trapped again");
+    region.Protect(ReadOnly);
+    Require(!Writable(region.Data(Page + 8), 16), "a trapped page the guest made read-only was accepted");
+    region.Protect(ReadWrite);
+    Require(Writable(region.Data(), Bytes), "a trapped page made writable again was refused");
+#endif
 }
 
 void CheckInvalidRanges() {
@@ -169,6 +179,7 @@ int main() {
         if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) return Skipped;
 #endif
         CheckWatchedPages();
+        CheckWatchedReadOnlyPages();
         Require(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&Resolve), "cannot set the read trap resolver");
         CheckTrappedPages();
         std::puts("guest writability probes passed");
