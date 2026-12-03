@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,16 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -525,6 +536,147 @@ void TestNullArguments() {
     Require(walker.walker.current == sample.root);
 }
 
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+#endif
+    }
+
+    void Protect() {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(base + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0);
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        Require(mprotect(base + pageSize, pageSize, PROT_READ) == 0);
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base + pageSize; }
+    unsigned char* Guard() const { return base + pageSize * 2; }
+};
+
+void TestGuardedPointers() {
+    Sample sample;
+    GuardedPages pages;
+
+    TreeWalker roWalkerSeed{};
+    roWalkerSeed.refCount = 1;
+    roWalkerSeed.root = sample.root;
+    roWalkerSeed.whatToShow = ShowAll;
+    roWalkerSeed.current = sample.root;
+    std::memcpy(pages.ReadOnly(), &roWalkerSeed, sizeof(roWalkerSeed));
+
+    Node roNodeSeed{};
+    roNodeSeed.vtable = const_cast<NodeVtable*>(&testNodeVtable);
+    roNodeSeed.refCountAndParentBit = 4 * OneRef;
+    std::memcpy(pages.ReadOnly() + 128, &roNodeSeed, sizeof(roNodeSeed));
+
+    pages.Protect();
+
+    auto* guardWalker = reinterpret_cast<TreeWalker*>(pages.Guard());
+    auto* roWalker = reinterpret_cast<TreeWalker*>(pages.ReadOnly());
+    auto* guardResult = reinterpret_cast<ExceptionOrNode*>(pages.Guard());
+    auto* roResult = reinterpret_cast<ExceptionOrNode*>(pages.ReadOnly() + 256);
+    auto* guardNode = reinterpret_cast<Node*>(pages.Guard());
+    auto* roNode = reinterpret_cast<Node*>(pages.ReadOnly() + 128);
+
+    Walker walker(sample.root, ShowAll);
+    ExceptionOrNode result{};
+    const std::uint32_t rootRefsBefore = sample.root->refCountAndParentBit;
+    const std::uint32_t aRefsBefore = sample.a->refCountAndParentBit;
+
+    errno = EAGAIN;
+    RequireThrows<std::invalid_argument>([&] { _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(guardWalker, sample.a); });
+    RequireThrows<std::invalid_argument>([&] { _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(roWalker, sample.a); });
+    RequireThrows<std::invalid_argument>([&] { _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker.walker, guardNode); });
+    RequireThrows<std::invalid_argument>([&] { _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker.walker, roNode); });
+    Require(walker.walker.current == sample.root);
+    Require(sample.root->refCountAndParentBit == rootRefsBefore);
+    Require(sample.a->refCountAndParentBit == aRefsBefore);
+
+    for (Step step : {NextNode, PreviousNode, FirstChild, LastChild, ParentNode, NextSibling, PreviousSibling}) {
+        RequireThrows<std::invalid_argument>([&] { step(&result, guardWalker); });
+        RequireThrows<std::invalid_argument>([&] { step(&result, roWalker); });
+        RequireThrows<std::invalid_argument>([&] { step(guardResult, &walker.walker); });
+        RequireThrows<std::invalid_argument>([&] { step(roResult, &walker.walker); });
+    }
+    Require(walker.walker.current == sample.root);
+    Require(!walker.walker.isActive);
+    Require(sample.root->refCountAndParentBit == rootRefsBefore);
+    Require(sample.a->refCountAndParentBit == aRefsBefore);
+
+    Walker badCurrent(sample.root, ShowAll);
+    badCurrent.walker.current = guardNode;
+    for (Step step : {NextNode, PreviousNode, FirstChild, LastChild, ParentNode, NextSibling, PreviousSibling}) {
+        RequireThrows<std::invalid_argument>([&] { step(&result, &badCurrent.walker); });
+    }
+
+    const Step nextNode = NextNode;
+
+    TestFilter badFilter{};
+    badFilter.filter.vtable = reinterpret_cast<const NodeFilterVtable*>(pages.Guard());
+    Walker badFilterWalker(sample.root, ShowAll, &badFilter.filter);
+    RequireThrows<std::invalid_argument>([&] { nextNode(&result, &badFilterWalker.walker); });
+    Require(badFilterWalker.walker.current == sample.root && !badFilterWalker.walker.isActive);
+
+    NodeFilterVtable nonExecFilterVtable{};
+    nonExecFilterVtable.acceptNode = reinterpret_cast<NodeFilterAcceptResult (APS5_VABI*)(NodeFilter*, Node*)>(pages.ReadOnly());
+    badFilter.filter.vtable = &nonExecFilterVtable;
+    RequireThrows<std::invalid_argument>([&] { nextNode(&result, &badFilterWalker.walker); });
+    Require(badFilterWalker.walker.current == sample.root && !badFilterWalker.walker.isActive);
+
+    NodeVtable nonExecNodeVtable{};
+    nonExecNodeVtable.nodeType = reinterpret_cast<std::int32_t (APS5_VABI*)(const Node*)>(pages.ReadOnly());
+    const std::uint32_t rootRefsNow = sample.root->refCountAndParentBit;
+    void* const savedVtable = sample.a->vtable;
+    sample.a->vtable = &nonExecNodeVtable;
+    RequireThrows<std::invalid_argument>([&] { nextNode(&result, &walker.walker); });
+    sample.a->vtable = savedVtable;
+    Require(walker.walker.current == sample.root && !walker.walker.isActive);
+    Require(sample.root->refCountAndParentBit == rootRefsNow);
+    Require(sample.a->refCountAndParentBit == aRefsBefore);
+
+    const std::uint32_t savedARef = sample.a->refCountAndParentBit;
+    sample.a->refCountAndParentBit = 0xfffffffeU;
+    RequireThrows<std::invalid_argument>([&] { _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker.walker, sample.a); });
+    sample.a->refCountAndParentBit = savedARef;
+    Require(walker.walker.current == sample.root);
+    Require(sample.root->refCountAndParentBit == rootRefsNow);
+
+    sample.root->refCountAndParentBit = 0;
+    RequireThrows<std::invalid_argument>([&] { _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker.walker, sample.a); });
+    sample.root->refCountAndParentBit = rootRefsNow;
+    Require(walker.walker.current == sample.root);
+    Require(sample.a->refCountAndParentBit == aRefsBefore);
+
+    Require(errno == EAGAIN);
+}
+
 }
 
 int main() {
@@ -540,5 +692,6 @@ int main() {
     TestRootBoundary();
     TestUnexpectedNodeType();
     TestNullArguments();
+    TestGuardedPointers();
     return 0;
 }
