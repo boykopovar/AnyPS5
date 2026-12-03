@@ -296,11 +296,7 @@ private:
 
 bool DeviceFaultGuestWordsNow(std::uint64_t address, std::uint32_t* words, std::uint32_t count) noexcept {
     try {
-        const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(std::uint32_t);
-        const auto commitment = GuestMemory::DescribeCommitted(address, bytes);
-        if (!commitment.whole) return false;
-        GuestMemory::ReadCommittedUnsynced(address, std::as_writable_bytes(std::span(words, count)));
-        return true;
+        return GuestMemory::CopyMapped(address, std::as_writable_bytes(std::span(words, count))) == GuestMemory::Compare::Equal;
     } catch (...) {
         return false;
     }
