@@ -3432,6 +3432,15 @@ void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
 constexpr ShaderRecompiler::MeshConfiguration MeshTableSubgroup{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u};
 alignas(256) constexpr std::array<std::array<float, 8>, 3> MeshTriangle{{{-1.0f, -1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}}};
 
+bool LazyHeap() {
+    const char* value = std::getenv("APS5_BINDLESS_LAZY");
+    return BindlessHeap() && value != nullptr && std::string_view(value) == "1";
+}
+
+bool NullRead() {
+    return std::all_of(Pixels.begin(), Pixels.end(), [](std::byte value) { return value == std::byte{0}; });
+}
+
 struct MeshPixelDraw {
     PixelDraw pixel;
     bool meshWindow = false;
@@ -3526,7 +3535,11 @@ std::vector<std::byte> DrawMeshBothWays(AgcDriver::VulkanDevice& device, std::sp
     RequireMeshPixelPath(old, false, what + " (per-draw tables)");
     std::vector<std::byte> reference(Pixels.begin(), Pixels.end());
     if (!BindlessHeap()) return reference;
-    const auto heap = DrawMeshPixelTable(device, true, pixelCode, table, key, SamplePointSampler, scale, scale);
+    auto heap = DrawMeshPixelTable(device, true, pixelCode, table, key, SamplePointSampler, scale, scale);
+    if (LazyHeap() && !std::equal(reference.begin(), reference.end(), Pixels.begin())) {
+        Require(NullRead(), what + ": the first lazy heap draw neither matched the per-draw draw nor read null");
+        heap = DrawMeshPixelTable(device, true, pixelCode, table, key, SamplePointSampler, scale, scale);
+    }
     RequireMeshPixelPath(heap, true, what + " (bindless heap)");
     Require(heap.meshWindow == old.meshWindow, what + ": the heap and per-draw pipelines disagree on the mesh window");
     for (std::size_t byte = 0; byte < reference.size(); ++byte) {
@@ -3537,7 +3550,7 @@ std::vector<std::byte> DrawMeshBothWays(AgcDriver::VulkanDevice& device, std::sp
     return reference;
 }
 
-std::string MeshFault(AgcDriver::VulkanDevice& device, bool heap, std::uint32_t key) {
+std::string MeshFault(AgcDriver::VulkanDevice& device, bool heap, std::uint32_t key, const std::function<bool(const std::string&)>& expected) {
     StderrCapture capture;
     std::string reason;
     try {
@@ -3546,7 +3559,16 @@ std::string MeshFault(AgcDriver::VulkanDevice& device, bool heap, std::uint32_t 
         reason = error.what();
     }
     reason += capture.Finish();
-    return reason;
+    if (!heap || !LazyHeap() || expected(reason)) return reason;
+    Require(NullRead(), "mesh image table: the first lazy heap draw neither faulted as expected nor read null: " + reason);
+    return MeshFault(device, heap, key, [](const std::string&) { return true; });
+}
+
+MeshPixelDraw DrawMeshHeapSettled(AgcDriver::VulkanDevice& device, std::uint32_t key) {
+    const auto scale = 1.0f / static_cast<float>(SampleSize);
+    auto drawn = DrawMeshPixelTable(device, true, PixelSampleTableCode, SampleTable, key, SamplePointSampler, scale, scale);
+    if (LazyHeap() && NullRead()) drawn = DrawMeshPixelTable(device, true, PixelSampleTableCode, SampleTable, key, SamplePointSampler, scale, scale);
+    return drawn;
 }
 
 void RunMeshPixelTests(AgcDriver::VulkanDevice& device) {
@@ -3585,10 +3607,11 @@ void RunMeshPixelFaultTests(AgcDriver::VulkanDevice& device) {
     const auto& service = *device.BindlessService();
     const auto noMode = static_cast<std::size_t>(Kind::NoMode);
     const auto before = service.Totals();
-    const auto refused = MeshFault(device, true, 2u);
-    Require(refused.find("through the bindless heap") != std::string::npos && refused.find("rejected by the driver") != std::string::npos && refused.find("matches no runtime mode") != std::string::npos, "mesh image table refusal: a mesh draw that selected a refused entry did not fault with its reason: " + refused);
+    const auto refusedReason = [](const std::string& reason) { return reason.find("through the bindless heap") != std::string::npos && reason.find("rejected by the driver") != std::string::npos && reason.find("matches no runtime mode") != std::string::npos; };
+    const auto refused = MeshFault(device, true, 2u, refusedReason);
+    Require(refusedReason(refused), "mesh image table refusal: a mesh draw that selected a refused entry did not fault with its reason: " + refused);
     Require(service.Totals().refusals[noMode] > before.refusals[noMode], "mesh image table refusal: the mesh draw's refusal was not counted as no-mode");
-    const auto valid = DrawMeshPixelTable(device, true, PixelSampleTableCode, SampleTable, 1u, SamplePointSampler, 1.0f / static_cast<float>(SampleSize), 1.0f / static_cast<float>(SampleSize));
+    const auto valid = DrawMeshHeapSettled(device, 1u);
     RequireMeshPixelPath(valid, true, "mesh image table refusal: a valid key beside the refused entry");
     RequirePixels([&](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0), SampleTextureMark(1u), 7u, 255u}; }, "mesh image table refusal: a valid key beside the refused entry");
     void* reserved = nullptr;
@@ -3601,9 +3624,10 @@ void RunMeshPixelFaultTests(AgcDriver::VulkanDevice& device) {
     Require(reserved != nullptr, "mesh image table: cannot reserve an inaccessible range");
     const auto unmapped = SampleDescriptor(reserved);
     std::copy(unmapped.begin(), unmapped.end(), SampleTable.begin() + 2u * 8u);
-    const auto heapUnmapped = MeshFault(device, true, 2u);
-    Require(heapUnmapped.find("rejected by the driver") != std::string::npos && heapUnmapped.find("is not mapped") != std::string::npos, "mesh image table: a heap mesh draw that selected an unmapped surface did not fault with its reason: " + heapUnmapped);
-    const auto oldUnmapped = MeshFault(device, false, 2u);
+    const auto unmappedReason = [](const std::string& reason) { return reason.find("rejected by the driver") != std::string::npos && reason.find("is not mapped") != std::string::npos; };
+    const auto heapUnmapped = MeshFault(device, true, 2u, unmappedReason);
+    Require(unmappedReason(heapUnmapped), "mesh image table: a heap mesh draw that selected an unmapped surface did not fault with its reason: " + heapUnmapped);
+    const auto oldUnmapped = MeshFault(device, false, 2u, [](const std::string&) { return true; });
     Require(oldUnmapped.find("is not mapped") != std::string::npos, "mesh image table: a per-draw mesh draw that selected an unmapped surface did not fault with its reason: " + oldUnmapped);
 #ifdef _WIN32
     VirtualFree(reserved, 0, MEM_RELEASE);
