@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
@@ -23,6 +24,7 @@
 #include <array>
 #include <sstream>
 #include <string_view>
+#include <spirv/unified1/spirv.hpp>
 
 namespace AgcDriver::Graphics {
 
@@ -1730,6 +1732,14 @@ void ApplyDepthRemap(const Context& context, State& state) {
     state.depthClamp = true;
 }
 
+std::optional<std::uint64_t> BorderColorTableBase(const Registers& registers, std::uint32_t low) {
+    const auto address = registers.find(low);
+    if (address == registers.end()) return std::nullopt;
+    const auto high = registers.find(low + 1u);
+    const auto upper = high == registers.end() ? 0u : high->second & 0xffu;
+    return (static_cast<std::uint64_t>(address->second) << 8u) | (static_cast<std::uint64_t>(upper) << 40u);
+}
+
 static bool SignedNormalizedFormat(VkFormat format) {
     return format == VK_FORMAT_R8_SNORM || format == VK_FORMAT_R16_SNORM || format == VK_FORMAT_R8G8_SNORM || format == VK_FORMAT_R16G16_SNORM || format == VK_FORMAT_R8G8B8A8_SNORM || format == VK_FORMAT_B8G8R8A8_SNORM || format == VK_FORMAT_R16G16B16A16_SNORM;
 }
@@ -2015,6 +2025,10 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         APS5_LOG_OUT_DEBUG("No color target, screen BR register=0x%x", screenBottomRight);
         result.renderExtent = {std::max(screenBottomRight & 0xffffu, 1u), std::max(screenBottomRight >> 16u, 1u)};
         APS5_LOG_OUT_DEBUG("Render extent from screen=%ux%u", result.renderExtent.width, result.renderExtent.height);
+    }
+    if (const auto& split = queue.splitRenderExtent) {
+        Require((result.hasColorTarget || result.depth) && (*split)[0] <= result.renderExtent.width && (*split)[1] <= result.renderExtent.height, "a pass of a late-test merge split whose targets do not cover the unsplit draw's render extent");
+        result.renderExtent = {(*split)[0], (*split)[1]};
     }
     result.quadSampleMask = decodeQuadSampleMask(cx, result.samples);
     result.pixelEarlyZ = !PixelProgramSkipped(queue) && PixelEarlyZ(read(cx, 0x203));
@@ -2343,10 +2357,33 @@ GuestTextureResource TargetMergeSurface(const ColorTarget& color) {
     return surface;
 }
 
+namespace {
+
+bool stencilWrites(const State& state) {
+    const auto writes = [](const VkStencilOpState& face) { return (face.writeMask & 0xffu) != 0 && (face.failOp != VK_STENCIL_OP_KEEP || face.passOp != VK_STENCIL_OP_KEEP || face.depthFailOp != VK_STENCIL_OP_KEEP); };
+    return state.stencilTest && (writes(state.stencilFront) || writes(state.stencilBack));
+}
+
+}
+
 bool DepthStencilWrites(const State& state) {
     if (!state.depth) return false;
-    const auto writes = [](const VkStencilOpState& face) { return (face.writeMask & 0xffu) != 0 && (face.failOp != VK_STENCIL_OP_KEEP || face.passOp != VK_STENCIL_OP_KEEP || face.depthFailOp != VK_STENCIL_OP_KEEP); };
-    return state.depthWrite || (state.stencilTest && (writes(state.stencilFront) || writes(state.stencilBack)));
+    return state.depthWrite || stencilWrites(state);
+}
+
+std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel, std::span<const std::uint32_t> capabilities) {
+    if (std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityFragmentShaderPixelInterlockEXT)) == capabilities.end() || std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityStorageImageReadWithoutFormat)) == capabilities.end()) return 0;
+    if (const auto renderControl = find(context, 0x000); renderControl != context.end() && (renderControl->second & 1u) != 0) return 0;
+    if (!state.pixelKill || state.pixelEarlyZ || !state.depth || !state.depthWrite || stencilWrites(state) || (state.depthCompare != VK_COMPARE_OP_EQUAL && state.depthCompare != VK_COMPARE_OP_LESS_OR_EQUAL && state.depthCompare != VK_COMPARE_OP_GREATER_OR_EQUAL && state.depthCompare != VK_COMPARE_OP_ALWAYS) || state.depthBoundsTest || state.alphaToCoverage) return 0;
+    if (pixel.depthExportEnable || pixel.stencilRefExportEnable || pixel.sampleMaskExportEnable || pixel.quadPixelMask != 0xfu || std::ranges::any_of(pixel.quadSampleMask, [](std::uint16_t mask) { return mask != 0xffffu; })) return 0;
+    std::uint32_t targets = 0;
+    for (const auto& color : state.colors) {
+        if (color.partialWriteMask == 0) continue;
+        if (targets != 0 || color.samples != 1u || color.slot >= 8u) return 0;
+        targets = 0xfu << (color.slot * 4u);
+    }
+    const auto* recorder = Recorder::Active();
+    return recorder != nullptr && recorder->CountingSamples() ? 0u : targets;
 }
 
 bool DepthStencilTests(const State& state) {
