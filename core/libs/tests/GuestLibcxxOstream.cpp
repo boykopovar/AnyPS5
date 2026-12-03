@@ -131,13 +131,11 @@ const void* const bufferVtable[14]{
 
 const void* const emptyVtable[14]{};
 
-Buffer MakeBuffer() {
-    Buffer buffer;
+void InitBuffer(Buffer& buffer) {
     buffer.vtable = bufferVtable;
     buffer.putStart = buffer.area;
     buffer.putCurrent = buffer.area;
     buffer.putEnd = buffer.area + sizeof(buffer.area);
-    return buffer;
 }
 
 struct BasicIos {
@@ -172,11 +170,9 @@ void Prepare(TStream& stream, Buffer* buffer) {
     stream.ios.base.state = buffer == nullptr ? BadBit : 0;
 }
 
-WideStream MakeStream(Buffer* buffer) {
-    WideStream stream;
+void InitStream(WideStream& stream, Buffer* buffer) {
     std::memset(stream.gap, 0xa5, sizeof(stream.gap));
     Prepare(stream, buffer);
-    return stream;
 }
 
 struct Sentry {
@@ -212,8 +208,10 @@ void Clear(BasicIos& ios, std::uint32_t state) {
 }
 
 void TestClear() {
-    auto buffer = MakeBuffer();
-    auto stream = MakeStream(&buffer);
+    Buffer buffer;
+    InitBuffer(buffer);
+    WideStream stream;
+    InitStream(stream, &buffer);
     Clear(stream.ios, EofBit | FailBit);
     Require(stream.ios.base.state == (EofBit | FailBit));
     Clear(stream.ios, 0);
@@ -242,8 +240,10 @@ void TestClear() {
 }
 
 void TestSentry() {
-    auto buffer = MakeBuffer();
-    auto stream = MakeStream(&buffer);
+    Buffer buffer;
+    InitBuffer(buffer);
+    WideStream stream;
+    InitStream(stream, &buffer);
     auto sentry = Open(&stream);
     Require(sentry.ok && sentry.stream == &stream);
     Close(sentry);
@@ -254,7 +254,8 @@ void TestSentry() {
     Require(!sentry.ok && sentry.stream == &stream);
     stream.ios.base.state = 0;
 
-    auto tieBuffer = MakeBuffer();
+    Buffer tieBuffer;
+    InitBuffer(tieBuffer);
     NarrowStream tie;
     Prepare(tie, &tieBuffer);
     stream.ios.tie = &tie;
@@ -310,8 +311,10 @@ void TestSentry() {
 }
 
 void TestPut() {
-    auto buffer = MakeBuffer();
-    auto stream = MakeStream(&buffer);
+    Buffer buffer;
+    InitBuffer(buffer);
+    WideStream stream;
+    InitStream(stream, &buffer);
     Require(Put(&stream, 'a') == &stream);
     Require(buffer.area[0] == 'a' && buffer.putCurrent == buffer.area + 1 && stream.ios.base.state == 0 && buffer.overflowCalls == 0);
 
@@ -345,8 +348,10 @@ void TestPut() {
 }
 
 void TestWrite() {
-    auto buffer = MakeBuffer();
-    auto stream = MakeStream(&buffer);
+    Buffer buffer;
+    InitBuffer(buffer);
+    WideStream stream;
+    InitStream(stream, &buffer);
     Require(Write(&stream, "hello", 5) == &stream);
     Require(buffer.sentCount == 5 && std::memcmp(buffer.sent, "hello", 5) == 0 && stream.ios.base.state == 0);
 
@@ -382,8 +387,10 @@ void TestWrite() {
 }
 
 void TestFlush() {
-    auto buffer = MakeBuffer();
-    auto stream = MakeStream(&buffer);
+    Buffer buffer;
+    InitBuffer(buffer);
+    WideStream stream;
+    InitStream(stream, &buffer);
     Require(Flush(&stream) == &stream);
     Require(buffer.syncCalls == 1 && stream.ios.base.state == 0);
     buffer.syncResult = Eof;
@@ -418,8 +425,10 @@ void APS5_VABI CountErase(int event, void* stream, int index) {
 }
 
 void TestDestructors() {
-    auto buffer = MakeBuffer();
-    auto stream = MakeStream(&buffer);
+    Buffer buffer;
+    InitBuffer(buffer);
+    WideStream stream;
+    InitStream(stream, &buffer);
     _ZNSt3__18ios_base4initEPv_nid_postfix(&stream.ios, &buffer);
     auto* const callbacks = static_cast<GuestLocale::LibcxxIosCallback*>(malloc_nid_postfix(sizeof(GuestLocale::LibcxxIosCallback)));
     auto* const indexes = static_cast<int*>(malloc_nid_postfix(sizeof(int)));
@@ -451,9 +460,12 @@ void TestInvalid() {
     WideStream unrooted{};
     RequireInvalid([&] { Put(&unrooted, 'a'); });
 
-    auto buffer = MakeBuffer();
+    Buffer buffer;
+
+    InitBuffer(buffer);
     buffer.vtable = emptyVtable;
-    auto stream = MakeStream(&buffer);
+    WideStream stream;
+    InitStream(stream, &buffer);
     RequireInvalid([&] { Write(&stream, "a", 1); });
     RequireInvalid([&] { Flush(&stream); });
     Require(stream.ios.base.state == 0);
