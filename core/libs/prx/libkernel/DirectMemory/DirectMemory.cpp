@@ -1132,7 +1132,7 @@ void* MapPlaced(void* addr, size_t len, int prot, int flags, size_t alignment) {
         throw std::invalid_argument(message);
     }
     if ((flags & GuestMapFixed) != 0) {
-        ValidateRange(addr, len, alignment);
+        ValidateRange(addr, len, PS5_PAGE_SIZE);
 #ifdef _WIN32
         if ((flags & GuestMapNoOverwrite) != 0) {
             const auto start = reinterpret_cast<std::uintptr_t>(addr);
@@ -1348,8 +1348,15 @@ bool FixedNoOverwriteConflict(const GuestAllocations::Mutation& mutation, void* 
     return mutation.Overlaps(addr, len) && !Reserved(addr, len);
 }
 
-int PlaceHintInReservation(void* addr, size_t len, int flags) {
-    if (addr == nullptr || (flags & GuestMapFixedFlag) != 0 || !Reserved(addr, len)) return flags;
+int PlaceHintInReservation(void** addr, size_t len, int flags, size_t alignment) {
+    if (*addr == nullptr || (flags & GuestMapFixedFlag) != 0) return flags;
+    alignment = ValidateAlignment(alignment);
+    constexpr auto top = std::numeric_limits<std::uintptr_t>::max();
+    const auto hint = reinterpret_cast<std::uintptr_t>(*addr);
+    if (hint > top - (alignment - 1)) return flags;
+    const auto placed = (hint + alignment - 1) & ~(alignment - 1);
+    if (len > top - placed || !Reserved(reinterpret_cast<void*>(placed), len)) return flags;
+    *addr = reinterpret_cast<void*>(placed);
     return flags | GuestMapFixedFlag;
 }
 
@@ -1364,17 +1371,19 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     const DirectMapHold hold(static_cast<std::uint64_t>(physStart), static_cast<std::uint64_t>(physStart) + len);
     if (!hold) return SCE_KERNEL_ERROR_ENOMEM;
     GuestAllocations::Mutation mutation;
-    flags = PlaceHintInReservation(*addr, len, flags);
-    if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
-    if (RemapFixedIntoRegistered(mutation, *addr, len, prot, flags, physStart)) {
-        EraseReservations(*addr, len);
-        RecordProtection(*addr, len, prot);
+    void* placed = *addr;
+    flags = PlaceHintInReservation(&placed, len, flags, alignment);
+    if (FixedNoOverwriteConflict(mutation, placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
+    if (RemapFixedIntoRegistered(mutation, placed, len, prot, flags, physStart)) {
+        EraseReservations(placed, len);
+        RecordProtection(placed, len, prot);
+        *addr = placed;
         return 0;
     }
-    ReplaceFixedOverlap(mutation, *addr, len, flags);
+    ReplaceFixedOverlap(mutation, placed, len, flags);
     RequireAliasesUnpinned(mutation, static_cast<std::uint64_t>(physStart), len);
     std::lock_guard lock(g_directLock);
-    void* mapped = MapAligned(*addr, len, PROT_NONE, flags, alignment);
+    void* mapped = MapAligned(placed, len, PROT_NONE, flags, alignment);
     try {
         AddMapping(reinterpret_cast<std::uintptr_t>(mapped), len, static_cast<std::uint64_t>(physStart), LinuxProtFromSce(prot));
         mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0);
@@ -1394,18 +1403,20 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
 static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t alignment, bool exclusive, bool zero) {
     GuestAllocations::Mutation mutation;
     if (exclusive && mutation.Overlaps(*addr, len)) return SCE_KERNEL_ERROR_ENOMEM;
-    flags = PlaceHintInReservation(*addr, len, flags);
-    if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
-    if (RemapFixedIntoRegistered(mutation, *addr, len, prot, flags, -1, zero)) {
-        EraseReservations(*addr, len);
-        RecordProtection(*addr, len, prot);
+    void* placed = *addr;
+    flags = PlaceHintInReservation(&placed, len, flags, alignment);
+    if (FixedNoOverwriteConflict(mutation, placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
+    if (RemapFixedIntoRegistered(mutation, placed, len, prot, flags, -1, zero)) {
+        EraseReservations(placed, len);
+        RecordProtection(placed, len, prot);
+        *addr = placed;
         return 0;
     }
-    ReplaceFixedOverlap(mutation, *addr, len, flags);
+    ReplaceFixedOverlap(mutation, placed, len, flags);
 #ifdef _WIN32
-    void* mapped = MapAligned(*addr, len, zero ? PROT_NONE : LinuxProtFromSce(prot), flags, alignment);
+    void* mapped = MapAligned(placed, len, zero ? PROT_NONE : LinuxProtFromSce(prot), flags, alignment);
 #else
-    void* mapped = MapAligned(*addr, len, LinuxProtFromSce(prot), flags, alignment);
+    void* mapped = MapAligned(placed, len, LinuxProtFromSce(prot), flags, alignment);
 #endif
     try {
 #ifdef _WIN32
@@ -1513,10 +1524,11 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     const bool shared = (flags & 3) == 1;
     GuestAllocations::Mutation mutation;
     const int placementFlags = flags & (GuestMapFixedFlag | 0x80 | 0x400000);
-    flags = PlaceHintInReservation(*addr, len, placementFlags);
-    if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
-    ReplaceFixedOverlap(mutation, *addr, len, flags);
-    void* mapped = MapPlaced(*addr, len, PROT_NONE, flags, alignment);
+    void* placed = *addr;
+    flags = PlaceHintInReservation(&placed, len, placementFlags, alignment);
+    if (FixedNoOverwriteConflict(mutation, placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
+    ReplaceFixedOverlap(mutation, placed, len, flags);
+    void* mapped = MapPlaced(placed, len, PROT_NONE, flags, alignment);
     GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapped, len);
     const int nativeProtection = LinuxProtFromSce(prot);
     const int nativeFlags = (shared ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;
@@ -1576,15 +1588,16 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     if (section == nullptr) throw std::system_error(sectionError == ERROR_ACCESS_DENIED ? EACCES : EIO, std::generic_category(), "map file: create the file section");
     GuestAllocations::Mutation mutation;
     const int placementFlags = flags & (GuestMapFixedFlag | 0x80 | 0x400000);
-    flags = PlaceHintInReservation(*addr, len, placementFlags);
+    void* placed = *addr;
     void* mapped = nullptr;
     try {
-        if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) {
+        flags = PlaceHintInReservation(&placed, len, placementFlags, alignment);
+        if (FixedNoOverwriteConflict(mutation, placed, len, flags)) {
             CloseHandle(section);
             return SCE_KERNEL_ERROR_ENOMEM;
         }
-        ReplaceFixedOverlap(mutation, *addr, len, flags);
-        mapped = MapPlaced(*addr, len, PROT_NONE, flags, alignment);
+        ReplaceFixedOverlap(mutation, placed, len, flags);
+        mapped = MapPlaced(placed, len, PROT_NONE, flags, alignment);
         GuestArena::GuestArenaMapFile_nid_postfix(mapped, len, section, offset, WinProtFromPosix(LinuxProtFromSce(prot)), viewProtection, static_cast<std::size_t>(std::min<std::uint64_t>(len, fileEnd - offset)));
         mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, false);
     } catch (...) {
@@ -1766,7 +1779,10 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
 #ifdef _WIN32
     for (auto cursor = first; cursor < end;) {
         MEMORY_BASIC_INFORMATION view{};
-        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &view, sizeof(view)) != sizeof(view)) throw std::runtime_error("Cannot query guest memory protection range");
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &view, sizeof(view)) != sizeof(view)) {
+            if (GetLastError() == ERROR_INVALID_PARAMETER) break;
+            throw std::runtime_error("Cannot query guest memory protection range");
+        }
         if (view.Type == MEM_IMAGE) {
             if (view.AllocationBase == GetModuleHandleW(nullptr)) mutation.RegisterMainImage();
             else if (IsGuestModuleImage(view.AllocationBase)) mutation.RegisterImage(view.AllocationBase);
@@ -1837,6 +1853,30 @@ int DoMunmap(void* addr, size_t len) {
     return 0;
 }
 
+static bool RegisteredPiecesReleasable(const GuestAllocations::Mutation& mutation, const void* addr, size_t len) {
+    bool releasable = true;
+    mutation.ForRegistered(addr, len, [&](const void* piece, std::size_t bytes) { releasable = releasable && mutation.Covers(piece, bytes); });
+    return releasable;
+}
+
+static bool ArenaUsedOutsideRegistered(const GuestAllocations::Mutation& mutation, const void* addr, size_t len) {
+    if (!GuestArena::GuestArenaAvailable_nid_postfix()) return false;
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    auto cursor = start;
+    bool used = false;
+    const auto checkGapBefore = [&](std::uintptr_t end) {
+        std::uintptr_t usedStart = 0, usedEnd = 0;
+        if (cursor < end && GuestArena::GuestArenaNextUsed_nid_no_patch(cursor, &usedStart, &usedEnd) && usedStart < end) used = true;
+    };
+    mutation.ForRegistered(addr, len, [&](const void* piece, std::size_t bytes) {
+        const auto base = reinterpret_cast<std::uintptr_t>(piece);
+        checkGapBefore(base);
+        cursor = base + bytes;
+    });
+    checkGapBefore(start + len);
+    return used;
+}
+
 int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
     ValidateOutput(addr);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
@@ -1853,13 +1893,16 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
                 return 0;
             }
         }
-        mutation.RequireAvailable(*addr, len);
-        std::uintptr_t usedStart = 0, usedEnd = 0;
-        if (GuestArena::GuestArenaAvailable_nid_postfix() &&
-            GuestArena::GuestArenaNextUsed_nid_no_patch(reinterpret_cast<std::uintptr_t>(*addr), &usedStart, &usedEnd) &&
-            usedStart < reinterpret_cast<std::uintptr_t>(*addr) + len && reinterpret_cast<std::uintptr_t>(*addr) < usedEnd) {
-            return SCE_KERNEL_ERROR_ENOMEM;
+        if (!RegisteredPiecesReleasable(mutation, *addr, len)) mutation.RequireAvailable(*addr, len);
+        RequireResidentUnpinned(mutation, reinterpret_cast<std::uintptr_t>(*addr), len);
+        mutation.RequireUnpinned(*addr, len);
+        if (ArenaUsedOutsideRegistered(mutation, *addr, len)) return SCE_KERNEL_ERROR_ENOMEM;
+        try {
+            ValidateRange(*addr, len, ValidateAlignment(alignment));
+        } catch (const std::invalid_argument&) {
+            return SCE_KERNEL_ERROR_EINVAL;
         }
+        ReplaceFixedOverlap(mutation, *addr, len, flags);
     }
     constexpr int GuestMapNoCoalesce = 0x400000;
     void* mapped = nullptr;
