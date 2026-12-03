@@ -38,8 +38,8 @@ bool HostAddressWaitAvailable_nid_no_patch() noexcept {
     return Resolved().wait != nullptr;
 }
 
-void HostAddressWait_nid_no_patch(const volatile std::uint32_t* word, std::uint32_t value) noexcept {
-    Resolved().wait(const_cast<volatile std::uint32_t*>(word), &value, sizeof(value), INFINITE);
+bool HostAddressWait_nid_no_patch(const volatile std::uint32_t* word, std::uint32_t value) noexcept {
+    return Resolved().wait(const_cast<volatile std::uint32_t*>(word), &value, sizeof(value), INFINITE) != FALSE;
 }
 
 void HostAddressWakeOne_nid_no_patch(volatile std::uint32_t* word) noexcept {

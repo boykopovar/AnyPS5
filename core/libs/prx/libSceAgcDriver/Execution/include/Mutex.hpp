@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #ifdef _WIN32
+#include <thread>
 #include "prx/libc/include/HostAddressWait.hpp"
 #endif
 
@@ -29,7 +30,9 @@ inline bool AddressWaits() noexcept {
 inline void WaitWhile(const std::atomic<std::uint32_t>& word, std::uint32_t value) noexcept {
 #ifdef _WIN32
     if (MutexDetail::AddressWaits()) {
-        while (word.load(std::memory_order_relaxed) == value) HostAddressWait::HostAddressWait_nid_no_patch(MutexDetail::WordAddress(word), value);
+        while (word.load(std::memory_order_relaxed) == value) {
+            if (!HostAddressWait::HostAddressWait_nid_no_patch(MutexDetail::WordAddress(word), value)) std::this_thread::yield();
+        }
         return;
     }
 #endif
