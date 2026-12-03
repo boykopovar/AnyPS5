@@ -43,20 +43,28 @@ inline void SpatializeObject(float x, float y, float z, float gain, float spread
         outPan = 0.0f;
         return;
     }
-    const float distance = std::sqrt(x * x + y * y + z * z);
-    if (!std::isfinite(distance) || distance <= 1e-6f) {
+    const double dx = static_cast<double>(x);
+    const double dy = static_cast<double>(y);
+    const double dz = static_cast<double>(z);
+    const double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (std::isnan(distance) || distance <= 1e-6) {
         outGain = gain;
         outPan = 0.0f;
         return;
     }
-    const float attenuation = distance <= 1.0f ? 1.0f : (1.0f / distance);
-    const float zNorm = z / distance;
-    const float rearFactor = zNorm < 0.0f ? (0.85f + 0.15f * (1.0f + zNorm)) : 1.0f;
-    const float horiz = heightAware ? distance : std::sqrt(x * x + z * z);
-    const float rawPan = horiz > 1e-6f ? std::clamp(x / horiz, -1.0f, 1.0f) : 0.0f;
-    const float spreadAmount = std::clamp(spread * downmixSpreadRadius, 0.0f, 1.0f);
-    outPan = rawPan * (1.0f - spreadAmount);
-    outGain = gain * attenuation * rearFactor;
+    if (!std::isfinite(distance)) {
+        outGain = 0.0f;
+        outPan = 0.0f;
+        return;
+    }
+    const double attenuation = distance <= 1.0 ? 1.0 : (1.0 / distance);
+    const double zNorm = dz / distance;
+    const double rearFactor = zNorm < 0.0 ? (0.85 + 0.15 * (1.0 + zNorm)) : 1.0;
+    const double horiz = heightAware ? distance : std::sqrt(dx * dx + dz * dz);
+    const double rawPan = horiz > 1e-6 ? std::clamp(dx / horiz, -1.0, 1.0) : 0.0;
+    const double spreadAmount = std::clamp(static_cast<double>(spread) * static_cast<double>(downmixSpreadRadius), 0.0, 1.0);
+    outPan = static_cast<float>(rawPan * (1.0 - spreadAmount));
+    outGain = static_cast<float>(static_cast<double>(gain) * attenuation * rearFactor);
 }
 
 inline void MixFrame(const Source* sources, std::size_t count, std::uint32_t granularity, std::vector<std::int16_t>& out) {
