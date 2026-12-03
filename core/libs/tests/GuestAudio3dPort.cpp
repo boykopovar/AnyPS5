@@ -932,6 +932,21 @@ void CheckObjectSpatializationAndFlush() {
             "object PCM longer than the port granularity must fail");
     Require(sceAudio3dObjectSetAttributes(0, obj, 5, attrs) == 0, "set spatial attributes and float pcm");
 
+    const std::vector<Audio3dAttribute> excessiveAttrs(1025, Audio3dAttribute{7, 0, nullptr, 0});
+    Require(sceAudio3dObjectSetAttributes(1, obj, excessiveAttrs.size(), excessiveAttrs.data()) == INVALID_PORT,
+            "invalid port precedes excessive attribute count");
+    Require(sceAudio3dObjectSetAttributes(0, obj, excessiveAttrs.size(), excessiveAttrs.data()) == INVALID_PARAMETER,
+            "excessive attribute count must be rejected");
+    Require(sceAudio3dObjectSetAttributes(0, obj, 1024, excessiveAttrs.data()) == 0,
+            "maximum attribute count is accepted");
+    Require(sceAudio3dObjectSetAttributes(0, obj, 5, attrs) == 0, "restore spatial attributes and float pcm");
+    const Audio3dAttribute partialFail[2] = {
+        {7, 0, nullptr, 0},
+        {3, 0, reinterpret_cast<const void*>(std::uintptr_t{0x10}), sizeof(float) * 3},
+    };
+    Require(sceAudio3dObjectSetAttributes(0, obj, 2, partialFail) == INVALID_PARAMETER,
+            "unreadable attribute after reset must fail");
+
     std::vector<std::int16_t> bedPcm(parameters.granularity * 2, 1000);
     Require(sceAudio3dBedWrite(0, 2, 0, bedPcm.data(), parameters.granularity) == 0, "queue bed with object");
     Require(sceAudio3dPortAdvance(0) == 0, "advance mixes bed and object");

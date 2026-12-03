@@ -12,6 +12,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <new>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -27,6 +28,7 @@ namespace {
 constexpr int AUDIO3D_ERROR_INVALID_PORT = static_cast<int>(0x80EA0002);
 constexpr int AUDIO3D_ERROR_INVALID_OBJECT = static_cast<int>(0x80EA0003);
 constexpr int AUDIO3D_ERROR_INVALID_PARAMETER = static_cast<int>(0x80EA0004);
+constexpr int AUDIO3D_ERROR_OUT_OF_MEMORY = static_cast<int>(0x80EA0005);
 constexpr int AUDIO3D_ERROR_NOT_SUPPORTED = static_cast<int>(0x80EA0008);
 constexpr int AUDIO3D_ERROR_OUT_OF_RESOURCES = static_cast<int>(0x80EA0006);
 constexpr int AUDIO3D_ERROR_NOT_READY = static_cast<int>(0x80EA0007);
@@ -67,6 +69,7 @@ constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_PASSTHROUGH = 9;
 constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_HEAD_TRACKED = 10;
 constexpr std::uint32_t AUDIO3D_OBJECT_ATTRIBUTE_OUTPUT_ROUTE = 11;
 constexpr std::uint32_t AUDIO3D_OBJECT_ID_MASK = 0x7FFFFFFF;
+constexpr std::uint64_t AUDIO3D_MAX_OBJECT_ATTRIBUTES = 1024;
 constexpr std::uint32_t AUDIO3D_ATTRIBUTE_LATE_REVERB_LEVEL = 0x10001;
 constexpr std::uint32_t AUDIO3D_ATTRIBUTE_DOWNMIX_SPREAD_RADIUS = 0x10002;
 constexpr std::uint32_t AUDIO3D_ATTRIBUTE_DOWNMIX_SPREAD_HEIGHT_AWARE = 0x10003;
@@ -649,132 +652,137 @@ int APS5_VABI sceAudio3dObjectSetAttributes(uint32_t port_id, uint32_t object_id
         std::lock_guard lock(g_mutex);
         if (!PortIsOpen(port_id)) return AUDIO3D_ERROR_INVALID_PORT;
         const auto address = reinterpret_cast<std::uintptr_t>(attribute_array);
-        if (num_attributes > (UINTPTR_MAX - address) / sizeof(Audio3dAttribute)) return AUDIO3D_ERROR_INVALID_PARAMETER;
+        if (num_attributes > AUDIO3D_MAX_OBJECT_ATTRIBUTES || num_attributes > (UINTPTR_MAX - address) / sizeof(Audio3dAttribute)) return AUDIO3D_ERROR_INVALID_PARAMETER;
         const auto copyIn = [](void* destination, const void* source, std::size_t size) {
             return GuestCopyIn_nid_no_patch(destination, source, size);
         };
-        std::vector<Audio3dAttribute> attributes;
-        attributes.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(num_attributes, 64u)));
-        std::vector<Audio3dPcm> pcmDescriptors;
-        bool missingValue = false;
-        for (std::uint64_t i = 0; i < num_attributes; ++i) {
-            Audio3dAttribute attribute{};
-            const auto* source = reinterpret_cast<const void*>(address + i * sizeof(Audio3dAttribute));
-            if (!copyIn(&attribute, source, sizeof(attribute))) return AUDIO3D_ERROR_INVALID_PARAMETER;
-            if (attribute.attribute_id < AUDIO3D_OBJECT_ATTRIBUTE_PCM || attribute.attribute_id > AUDIO3D_OBJECT_ATTRIBUTE_OUTPUT_ROUTE) return AUDIO3D_ERROR_INVALID_PARAMETER;
-            if (attribute.attribute_id != AUDIO3D_OBJECT_ATTRIBUTE_RESET_STATE && attribute.value == nullptr) missingValue = true;
-            if (attribute.attribute_id == AUDIO3D_OBJECT_ATTRIBUTE_PCM) {
-                Audio3dPcm pcm{};
-                if (attribute.value == nullptr || !copyIn(&pcm, attribute.value, sizeof(pcm)) ||
-                    pcm.num_samples == 0 || pcm.num_samples > g_port.frame_samples ||
-                    pcm.format > AUDIO3D_FORMAT_FLOAT) return AUDIO3D_ERROR_INVALID_PARAMETER;
-                pcmDescriptors.push_back(pcm);
+        try {
+            std::vector<Audio3dAttribute> attributes;
+            attributes.reserve(static_cast<std::size_t>(num_attributes));
+            std::vector<Audio3dPcm> pcmDescriptors;
+            bool missingValue = false;
+            for (std::uint64_t i = 0; i < num_attributes; ++i) {
+                Audio3dAttribute attribute{};
+                const auto* source = reinterpret_cast<const void*>(address + i * sizeof(Audio3dAttribute));
+                if (!copyIn(&attribute, source, sizeof(attribute))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                if (attribute.attribute_id < AUDIO3D_OBJECT_ATTRIBUTE_PCM || attribute.attribute_id > AUDIO3D_OBJECT_ATTRIBUTE_OUTPUT_ROUTE) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                if (attribute.attribute_id != AUDIO3D_OBJECT_ATTRIBUTE_RESET_STATE && attribute.value == nullptr) missingValue = true;
+                if (attribute.attribute_id == AUDIO3D_OBJECT_ATTRIBUTE_PCM) {
+                    Audio3dPcm pcm{};
+                    if (attribute.value == nullptr || !copyIn(&pcm, attribute.value, sizeof(pcm)) ||
+                        pcm.num_samples == 0 || pcm.num_samples > g_port.frame_samples ||
+                        pcm.format > AUDIO3D_FORMAT_FLOAT) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                    pcmDescriptors.push_back(pcm);
+                }
+                attributes.push_back(attribute);
             }
-            attributes.push_back(attribute);
-        }
-        const auto objIter = g_port.objects.find(object_id & AUDIO3D_OBJECT_ID_MASK);
-        if (objIter == g_port.objects.end()) return AUDIO3D_ERROR_INVALID_OBJECT;
-        if (missingValue) return AUDIO3D_ERROR_INVALID_PARAMETER;
+            const auto objIter = g_port.objects.find(object_id & AUDIO3D_OBJECT_ID_MASK);
+            if (objIter == g_port.objects.end()) return AUDIO3D_ERROR_INVALID_OBJECT;
+            if (missingValue) return AUDIO3D_ERROR_INVALID_PARAMETER;
 
-        Audio3dObject& obj = objIter->second;
-        std::size_t pcmIndex = 0;
-        for (const Audio3dAttribute& attribute : attributes) {
-            switch (attribute.attribute_id) {
-            case AUDIO3D_OBJECT_ATTRIBUTE_PCM: {
-                const Audio3dPcm& pcm = pcmDescriptors[pcmIndex++];
-                if (pcm.sample_buffer != nullptr) {
-                    const std::size_t sampleSize = pcm.format == AUDIO3D_FORMAT_S16 ? sizeof(std::int16_t) : sizeof(float);
-                    const std::size_t bytes = static_cast<std::size_t>(pcm.num_samples) * sampleSize;
-                    Audio3dObjectPcm entry;
-                    entry.pcm.resize(bytes);
-                    if (!copyIn(entry.pcm.data(), pcm.sample_buffer, bytes)) return AUDIO3D_ERROR_INVALID_PARAMETER;
-                    entry.format = pcm.format;
-                    entry.samples = pcm.num_samples;
-                    if (obj.pcm_queue.size() >= g_port.queue_depth) obj.pcm_queue.pop_front();
-                    obj.pcm_queue.push_back(std::move(entry));
-                }
-                break;
-            }
-            case AUDIO3D_OBJECT_ATTRIBUTE_PRIORITY: {
-                if (attribute.value_size >= sizeof(std::uint32_t)) {
-                    std::uint32_t value = 0;
-                    if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
-                    obj.priority = value;
-                }
-                break;
-            }
-            case AUDIO3D_OBJECT_ATTRIBUTE_POSITION: {
-                if (attribute.value_size >= sizeof(float) * 3) {
-                    float pos[3]{};
-                    if (!copyIn(pos, attribute.value, sizeof(pos))) return AUDIO3D_ERROR_INVALID_PARAMETER;
-                    if (std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2])) {
-                        obj.x = pos[0];
-                        obj.y = pos[1];
-                        obj.z = pos[2];
+            Audio3dObject updated = objIter->second;
+            std::size_t pcmIndex = 0;
+            for (const Audio3dAttribute& attribute : attributes) {
+                switch (attribute.attribute_id) {
+                case AUDIO3D_OBJECT_ATTRIBUTE_PCM: {
+                    const Audio3dPcm& pcm = pcmDescriptors[pcmIndex++];
+                    if (pcm.sample_buffer != nullptr) {
+                        const std::size_t sampleSize = pcm.format == AUDIO3D_FORMAT_S16 ? sizeof(std::int16_t) : sizeof(float);
+                        const std::size_t bytes = static_cast<std::size_t>(pcm.num_samples) * sampleSize;
+                        Audio3dObjectPcm entry;
+                        entry.pcm.resize(bytes);
+                        if (!copyIn(entry.pcm.data(), pcm.sample_buffer, bytes)) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                        entry.format = pcm.format;
+                        entry.samples = pcm.num_samples;
+                        if (updated.pcm_queue.size() >= g_port.queue_depth) updated.pcm_queue.pop_front();
+                        updated.pcm_queue.push_back(std::move(entry));
                     }
+                    break;
                 }
-                break;
-            }
-            case AUDIO3D_OBJECT_ATTRIBUTE_SPREAD: {
-                if (attribute.value_size >= sizeof(float)) {
-                    float value = 0.0f;
-                    if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
-                    if (std::isfinite(value)) {
-                        obj.spread = std::clamp(value, 0.0f, 1.0f);
+                case AUDIO3D_OBJECT_ATTRIBUTE_PRIORITY: {
+                    if (attribute.value_size >= sizeof(std::uint32_t)) {
+                        std::uint32_t value = 0;
+                        if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                        updated.priority = value;
                     }
+                    break;
                 }
-                break;
-            }
-            case AUDIO3D_OBJECT_ATTRIBUTE_GAIN: {
-                if (attribute.value_size >= sizeof(float)) {
-                    float value = 0.0f;
-                    if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
-                    if (std::isfinite(value)) {
-                        obj.gain = std::max(0.0f, value);
+                case AUDIO3D_OBJECT_ATTRIBUTE_POSITION: {
+                    if (attribute.value_size >= sizeof(float) * 3) {
+                        float pos[3]{};
+                        if (!copyIn(pos, attribute.value, sizeof(pos))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                        if (std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2])) {
+                            updated.x = pos[0];
+                            updated.y = pos[1];
+                            updated.z = pos[2];
+                        }
                     }
+                    break;
                 }
-                break;
-            }
-            case AUDIO3D_OBJECT_ATTRIBUTE_RESTRICTED: {
-                if (attribute.value_size >= sizeof(std::uint8_t)) {
-                    std::uint8_t value = 0;
-                    if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
-                    obj.restricted = value != 0;
+                case AUDIO3D_OBJECT_ATTRIBUTE_SPREAD: {
+                    if (attribute.value_size >= sizeof(float)) {
+                        float value = 0.0f;
+                        if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                        if (std::isfinite(value)) {
+                            updated.spread = std::clamp(value, 0.0f, 1.0f);
+                        }
+                    }
+                    break;
                 }
-                break;
-            }
-            case AUDIO3D_OBJECT_ATTRIBUTE_RESET_STATE:
-                obj = Audio3dObject{};
-                break;
-            case AUDIO3D_OBJECT_ATTRIBUTE_PASSTHROUGH: {
-                if (attribute.value_size >= sizeof(std::uint8_t)) {
-                    std::uint8_t value = 0;
-                    if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
-                    obj.passthrough = value != 0;
+                case AUDIO3D_OBJECT_ATTRIBUTE_GAIN: {
+                    if (attribute.value_size >= sizeof(float)) {
+                        float value = 0.0f;
+                        if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                        if (std::isfinite(value)) {
+                            updated.gain = std::max(0.0f, value);
+                        }
+                    }
+                    break;
                 }
-                break;
-            }
-            case AUDIO3D_OBJECT_ATTRIBUTE_HEAD_TRACKED: {
-                if (attribute.value_size >= sizeof(std::uint8_t)) {
-                    std::uint8_t value = 0;
-                    if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
-                    obj.head_tracked = value != 0;
+                case AUDIO3D_OBJECT_ATTRIBUTE_RESTRICTED: {
+                    if (attribute.value_size >= sizeof(std::uint8_t)) {
+                        std::uint8_t value = 0;
+                        if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                        updated.restricted = value != 0;
+                    }
+                    break;
                 }
-                break;
-            }
-            case AUDIO3D_OBJECT_ATTRIBUTE_OUTPUT_ROUTE: {
-                if (attribute.value_size >= sizeof(std::uint32_t)) {
-                    std::uint32_t value = 0;
-                    if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
-                    obj.output_route = value;
+                case AUDIO3D_OBJECT_ATTRIBUTE_RESET_STATE:
+                    updated = Audio3dObject{};
+                    break;
+                case AUDIO3D_OBJECT_ATTRIBUTE_PASSTHROUGH: {
+                    if (attribute.value_size >= sizeof(std::uint8_t)) {
+                        std::uint8_t value = 0;
+                        if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                        updated.passthrough = value != 0;
+                    }
+                    break;
                 }
-                break;
+                case AUDIO3D_OBJECT_ATTRIBUTE_HEAD_TRACKED: {
+                    if (attribute.value_size >= sizeof(std::uint8_t)) {
+                        std::uint8_t value = 0;
+                        if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                        updated.head_tracked = value != 0;
+                    }
+                    break;
+                }
+                case AUDIO3D_OBJECT_ATTRIBUTE_OUTPUT_ROUTE: {
+                    if (attribute.value_size >= sizeof(std::uint32_t)) {
+                        std::uint32_t value = 0;
+                        if (!copyIn(&value, attribute.value, sizeof(value))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                        updated.output_route = value;
+                    }
+                    break;
+                }
+                default:
+                    break;
+                }
             }
-            default:
-                break;
-            }
+            objIter->second = std::move(updated);
+            return 0;
+        } catch (const std::bad_alloc&) {
+            return AUDIO3D_ERROR_OUT_OF_MEMORY;
         }
-        return 0;
     }();
     Report(port_id, object_id, result, __func__, "HOA", port_id, object_id, num_attributes, attribute_array);
     return result;
