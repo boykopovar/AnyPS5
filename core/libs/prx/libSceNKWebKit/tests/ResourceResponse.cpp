@@ -1,8 +1,10 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libSceNKWebKit/src/ResourceResponseStatusAbi.hpp"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +19,11 @@ using NKWebKit::WebCoreAbi::ResourceResponse;
 using NKWebKit::WebCoreAbi::ResourceResponseBase;
 using NKWebKit::WebCoreAbi::StringSlot;
 using NKWebKit::WtfAbi::StringImpl;
+
+static_assert(offsetof(ResourceResponse, networkLoadMetrics) == offsetof(NKWebKit::WebCoreAbi::ResourceResponseStatusLayout, networkLoadMetrics));
+static_assert(offsetof(ResourceResponse, certificateInfo) == offsetof(NKWebKit::WebCoreAbi::ResourceResponseStatusLayout, certificateInfo));
+static_assert(offsetof(ResourceResponse, httpStatusCode) == offsetof(NKWebKit::WebCoreAbi::ResourceResponseStatusLayout, httpStatusCode));
+static_assert(sizeof(ResourceResponse::certificateInfo) == sizeof(NKWebKit::WebCoreAbi::ResourceResponseStatusLayout::certificateInfo));
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -354,7 +361,7 @@ static NKWebKit::WtfAbi::URL MadeUrl(const String& text, unsigned pathEnd) {
     return url;
 }
 
-static bool IsNullBit(const ResourceResponseBase& response) {
+static bool IsNullBit(const ResourceResponse& response) {
     return (response.stateBits & 1) != 0;
 }
 
@@ -364,13 +371,13 @@ static void TestDefaultConstruction() {
         std::memset(storage, 0xAB, sizeof(storage));
         auto* response = reinterpret_cast<ResourceResponse*>(storage);
         construct(response);
-        Require(!response->url.impl && response->url.bits == 0 && response->url.userStart == 0 && response->url.userEnd == 0
-            && response->url.passwordEnd == 0 && response->url.hostEnd == 0 && response->url.pathAfterLastSlash == 0
-            && response->url.pathEnd == 0 && response->url.queryEnd == 0);
-        Require(!response->mimeType.impl && !response->textEncodingName.impl && !response->httpStatusText.impl && !response->httpVersion.impl);
-        Require(response->expectedContentLength == 0);
-        Require(!response->httpHeaderFields.common.buffer && response->httpHeaderFields.common.capacity == 0 && response->httpHeaderFields.common.size == 0);
-        Require(!response->httpHeaderFields.uncommon.buffer && response->httpHeaderFields.uncommon.capacity == 0 && response->httpHeaderFields.uncommon.size == 0);
+        Require(!response->head.url.impl && response->head.url.bits == 0 && response->head.url.userStart == 0 && response->head.url.userEnd == 0
+            && response->head.url.passwordEnd == 0 && response->head.url.hostEnd == 0 && response->head.url.pathAfterLastSlash == 0
+            && response->head.url.pathEnd == 0 && response->head.url.queryEnd == 0);
+        Require(!response->head.mimeType.impl && !response->head.textEncodingName.impl && !response->head.httpStatusText.impl && !response->head.httpVersion.impl);
+        Require(response->head.expectedContentLength == 0);
+        Require(!response->head.httpHeaderFields.common.buffer && response->head.httpHeaderFields.common.capacity == 0 && response->head.httpHeaderFields.common.size == 0);
+        Require(!response->head.httpHeaderFields.uncommon.buffer && response->head.httpHeaderFields.uncommon.capacity == 0 && response->head.httpHeaderFields.uncommon.size == 0);
         Require(!response->networkLoadMetrics);
         Require(!response->certificateInfo.engaged);
         Require(response->httpStatusCode == 0);
@@ -397,11 +404,11 @@ static void TestFieldsConstruction() {
         alignas(ResourceResponse) unsigned char storage[sizeof(ResourceResponse)];
         auto* response = reinterpret_cast<ResourceResponse*>(storage);
         construct(response, url, mime, -42, encoding);
-        Require(response->url.impl == urlText.impl && response->url.bits == url.bits && response->url.pathEnd == 10);
+        Require(response->head.url.impl == urlText.impl && response->head.url.bits == url.bits && response->head.url.pathEnd == 10);
         Require(urlText.impl->refCount == urlBase + 2);
-        Require(response->mimeType.impl == mime.impl && mime.impl->refCount == mimeBase + 2);
-        Require(response->expectedContentLength == -42);
-        Require(response->textEncodingName.impl == encoding.impl && encoding.impl->refCount == encodingBase + 2);
+        Require(response->head.mimeType.impl == mime.impl && mime.impl->refCount == mimeBase + 2);
+        Require(response->head.expectedContentLength == -42);
+        Require(response->head.textEncodingName.impl == encoding.impl && encoding.impl->refCount == encodingBase + 2);
         Require(!IsNullBit(*response));
         Require(response->certificateInfo.engaged);
         Require(response->certificateInfo.value.verificationError == 0);
@@ -409,7 +416,7 @@ static void TestFieldsConstruction() {
         Require(!response->certificateInfo.value.privateKey.buffer && response->certificateInfo.value.privateKey.size == 0);
         Require(!response->certificateInfo.value.privateKeyPassword.impl);
         Require(std::isnan(response->age) && response->typeBits == 2 && response->taintBits == 0);
-        Require(response->httpHeaderFields.common.size == 0 && response->httpHeaderFields.uncommon.size == 0);
+        Require(response->head.httpHeaderFields.common.size == 0 && response->head.httpHeaderFields.uncommon.size == 0);
         _ZN7WebCore16ResourceResponseD1Ev(response);
         Require(urlText.impl->refCount == urlBase && mime.impl->refCount == mimeBase && encoding.impl->refCount == encodingBase);
         Demote(mime.impl);
@@ -443,14 +450,14 @@ static void TestBaseFieldsConstruction() {
         const auto mimeBase = mime.impl->refCount;
         const auto encodingBase = encoding.impl->refCount;
         const auto url = MadeUrl(urlText, 10);
-        alignas(ResourceResponseBase) unsigned char storage[sizeof(ResourceResponseBase)];
-        auto* response = reinterpret_cast<ResourceResponseBase*>(storage);
-        construct(response, url, mime, -42, encoding);
-        Require(response->url.impl == urlText.impl && response->url.bits == url.bits && response->url.pathEnd == 10);
+        alignas(ResourceResponse) unsigned char storage[sizeof(ResourceResponse)];
+        auto* response = reinterpret_cast<ResourceResponse*>(storage);
+        construct(&response->head, url, mime, -42, encoding);
+        Require(response->head.url.impl == urlText.impl && response->head.url.bits == url.bits && response->head.url.pathEnd == 10);
         Require(urlText.impl->refCount == urlBase + 2);
-        Require(response->mimeType.impl == mime.impl && mime.impl->refCount == mimeBase + 2);
-        Require(response->expectedContentLength == -42);
-        Require(response->textEncodingName.impl == encoding.impl && encoding.impl->refCount == encodingBase + 2);
+        Require(response->head.mimeType.impl == mime.impl && mime.impl->refCount == mimeBase + 2);
+        Require(response->head.expectedContentLength == -42);
+        Require(response->head.textEncodingName.impl == encoding.impl && encoding.impl->refCount == encodingBase + 2);
         Require(!IsNullBit(*response));
         Require(response->certificateInfo.engaged);
         Require(response->certificateInfo.value.verificationError == 0);
@@ -458,8 +465,8 @@ static void TestBaseFieldsConstruction() {
         Require(!response->certificateInfo.value.privateKey.buffer && response->certificateInfo.value.privateKey.size == 0);
         Require(!response->certificateInfo.value.privateKeyPassword.impl);
         Require(std::isnan(response->age) && response->typeBits == 2 && response->taintBits == 0);
-        Require(response->httpHeaderFields.common.size == 0 && response->httpHeaderFields.uncommon.size == 0);
-        _ZN7WebCore16ResourceResponseD1Ev(reinterpret_cast<ResourceResponse*>(response));
+        Require(response->head.httpHeaderFields.common.size == 0 && response->head.httpHeaderFields.uncommon.size == 0);
+        _ZN7WebCore16ResourceResponseD1Ev(response);
         Require(urlText.impl->refCount == urlBase && mime.impl->refCount == mimeBase && encoding.impl->refCount == encodingBase);
         Demote(mime.impl);
         Demote(encoding.impl);
@@ -468,12 +475,12 @@ static void TestBaseFieldsConstruction() {
     auto plain = Text("text/html");
     const auto plainBase = plain.impl->refCount;
     const auto url = MadeUrl(plain, 10);
-    alignas(ResourceResponseBase) unsigned char storage[sizeof(ResourceResponseBase)];
+    alignas(ResourceResponse) unsigned char storage[sizeof(ResourceResponse)];
     std::memset(storage, 0xAB, sizeof(storage));
-    auto* response = reinterpret_cast<ResourceResponseBase*>(storage);
+    auto* response = reinterpret_cast<ResourceResponse*>(storage);
     bool thrown = false;
     try {
-        _ZN7WebCore20ResourceResponseBaseC1ERKN3WTF3URLERKNS1_6StringExS7_(response, url, plain, -42, String());
+        _ZN7WebCore20ResourceResponseBaseC1ERKN3WTF3URLERKNS1_6StringExS7_(&response->head, url, plain, -42, String());
     } catch (const std::runtime_error&) {
         thrown = true;
     }
@@ -494,8 +501,8 @@ static void TestCopyConstruction() {
     alignas(ResourceResponse) unsigned char originalStorage[sizeof(ResourceResponse)];
     auto* response = reinterpret_cast<ResourceResponse*>(originalStorage);
     _ZN7WebCore16ResourceResponseC1ERKN3WTF3URLERKNS1_6StringExS7_(response, url, mime, 77, encoding);
-    _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(response, HTTPHeaderName::ContentType, Text("text/html"));
-    _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldERKN3WTF6StringES4_(response, Text("X-Test"), Text("one"));
+    _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&response->head, HTTPHeaderName::ContentType, Text("text/html"));
+    _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldERKN3WTF6StringES4_(&response->head, Text("X-Test"), Text("one"));
     response->stateBits = 0x3F;
     response->httpStatusCode = 404;
     response->age = 1.5;
@@ -539,7 +546,7 @@ static void TestCopyConstruction() {
         alignas(ResourceResponse) unsigned char brokenStorage[sizeof(ResourceResponse)];
         auto* broken = reinterpret_cast<ResourceResponse*>(brokenStorage);
         _ZN7WebCore16ResourceResponseC1Ev(broken);
-        broken->httpHeaderFields.common.size = 1;
+        broken->head.httpHeaderFields.common.size = 1;
         bool thrown = false;
         try {
             _ZN7WebCore16ResourceResponseC2ERKS0_(copied, broken);
@@ -551,17 +558,17 @@ static void TestCopyConstruction() {
         _ZN7WebCore16ResourceResponseD1Ev(broken);
     }
     _ZN7WebCore16ResourceResponseC2ERKS0_(copied, response);
-    Require(copied->url.impl == response->url.impl && copied->url.bits == url.bits);
+    Require(copied->head.url.impl == response->head.url.impl && copied->head.url.bits == url.bits);
     Require(urlText.impl->refCount == urlBase + 4);
-    Require(copied->mimeType.impl == mime.impl && mime.impl->refCount == mimeBase + 4);
-    Require(copied->expectedContentLength == 77);
-    Require(copied->httpHeaderFields.common.buffer != response->httpHeaderFields.common.buffer);
-    Require(copied->httpHeaderFields.common.size == 1 && copied->httpHeaderFields.common.capacity == 1);
-    Require(Contents(copied->httpHeaderFields.common.buffer[0].value) == u"text/html");
-    Require(copied->httpHeaderFields.uncommon.buffer != response->httpHeaderFields.uncommon.buffer);
-    Require(copied->httpHeaderFields.uncommon.size == 1 && copied->httpHeaderFields.uncommon.capacity == 1);
-    Require(Contents(copied->httpHeaderFields.uncommon.buffer[0].key) == u"X-Test");
-    Require(copied->httpHeaderFields.uncommon.buffer[0].key.impl == response->httpHeaderFields.uncommon.buffer[0].key.impl);
+    Require(copied->head.mimeType.impl == mime.impl && mime.impl->refCount == mimeBase + 4);
+    Require(copied->head.expectedContentLength == 77);
+    Require(copied->head.httpHeaderFields.common.buffer != response->head.httpHeaderFields.common.buffer);
+    Require(copied->head.httpHeaderFields.common.size == 1 && copied->head.httpHeaderFields.common.capacity == 1);
+    Require(Contents(copied->head.httpHeaderFields.common.buffer[0].value) == u"text/html");
+    Require(copied->head.httpHeaderFields.uncommon.buffer != response->head.httpHeaderFields.uncommon.buffer);
+    Require(copied->head.httpHeaderFields.uncommon.size == 1 && copied->head.httpHeaderFields.uncommon.capacity == 1);
+    Require(Contents(copied->head.httpHeaderFields.uncommon.buffer[0].key) == u"X-Test");
+    Require(copied->head.httpHeaderFields.uncommon.buffer[0].key.impl == response->head.httpHeaderFields.uncommon.buffer[0].key.impl);
     Require(copied->certificateInfo.engaged);
     Require(copied->certificateInfo.value.certificateChain.buffer != response->certificateInfo.value.certificateChain.buffer);
     Require(copied->certificateInfo.value.certificateChain.size == 2);
@@ -584,15 +591,15 @@ static void TestCopyConstruction() {
     alignas(ResourceResponse) unsigned char copied2Storage[sizeof(ResourceResponse)];
     auto* copied2 = reinterpret_cast<ResourceResponse*>(copied2Storage);
     _ZN7WebCore16ResourceResponseC1ERKS0_(copied2, response);
-    Require(copied2->url.impl == response->url.impl && copied2->expectedContentLength == 77);
-    Require(copied2->httpHeaderFields.common.size == 1 && Contents(copied2->httpHeaderFields.common.buffer[0].value) == u"text/html");
+    Require(copied2->head.url.impl == response->head.url.impl && copied2->head.expectedContentLength == 77);
+    Require(copied2->head.httpHeaderFields.common.size == 1 && Contents(copied2->head.httpHeaderFields.common.buffer[0].value) == u"text/html");
     Require(copied2->networkLoadMetrics == box && *static_cast<unsigned*>(box) == 4);
     Require(copied2->certificateInfo.engaged && copied2->certificateInfo.value.privateKeyPassword.impl == password.impl);
     _ZN7WebCore16ResourceResponseD1Ev(copied2);
     Require(*static_cast<unsigned*>(box) == 3);
 
-    _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(response, HTTPHeaderName::ContentType, Text("text/plain"));
-    Require(Contents(copied->httpHeaderFields.common.buffer[0].value) == u"text/html");
+    _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&response->head, HTTPHeaderName::ContentType, Text("text/plain"));
+    Require(Contents(copied->head.httpHeaderFields.common.buffer[0].value) == u"text/html");
 
     _ZN7WebCore16ResourceResponseD1Ev(copied);
     Require(*static_cast<unsigned*>(box) == 2);
@@ -615,44 +622,44 @@ static void TestCopyAssignment() {
     alignas(ResourceResponse) unsigned char targetStorage[sizeof(ResourceResponse)];
     auto* target = reinterpret_cast<ResourceResponse*>(targetStorage);
     _ZN7WebCore16ResourceResponseC1ERKN3WTF3URLERKNS1_6StringExS7_(target, url, mime, 5, mime);
-    _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(target, HTTPHeaderName::ContentType, Text("text/html"));
-    _ZN7WebCore20ResourceResponseBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(target, HTTPHeaderName::ContentType, Text("text/plain"));
-    Require(target->httpHeaderFields.common.size == 1 && target->httpHeaderFields.common.capacity == 6);
+    _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&target->head, HTTPHeaderName::ContentType, Text("text/html"));
+    _ZN7WebCore20ResourceResponseBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&target->head, HTTPHeaderName::ContentType, Text("text/plain"));
+    Require(target->head.httpHeaderFields.common.size == 1 && target->head.httpHeaderFields.common.capacity == 6);
 
     alignas(ResourceResponse) unsigned char sourceStorage[sizeof(ResourceResponse)];
     auto* source = reinterpret_cast<ResourceResponse*>(sourceStorage);
     _ZN7WebCore16ResourceResponseC2Ev(source);
-    _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(source, HTTPHeaderName::ContentType, Text("text/xml"));
+    _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&source->head, HTTPHeaderName::ContentType, Text("text/xml"));
 
     auto& assign = _ZN7WebCore16ResourceResponseaSERKS0_;
     Require(&assign(target, source) == target);
-    Require(target->httpHeaderFields.common.size == 1);
-    Require(target->httpHeaderFields.common.capacity == 6);
-    Require(Contents(target->httpHeaderFields.common.buffer[0].value) == u"text/xml");
+    Require(target->head.httpHeaderFields.common.size == 1);
+    Require(target->head.httpHeaderFields.common.capacity == 6);
+    Require(Contents(target->head.httpHeaderFields.common.buffer[0].value) == u"text/xml");
     Require(IsNullBit(*target));
 
-    _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(source, HTTPHeaderName::ContentType, Text("a"));
-    _ZN7WebCore20ResourceResponseBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(source, HTTPHeaderName::ContentType, Text("b"));
-    _ZN7WebCore20ResourceResponseBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(source, HTTPHeaderName::ContentType, Text("c"));
-    Require(source->httpHeaderFields.common.size == 1 && source->httpHeaderFields.common.capacity == 6);
+    _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&source->head, HTTPHeaderName::ContentType, Text("a"));
+    _ZN7WebCore20ResourceResponseBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&source->head, HTTPHeaderName::ContentType, Text("b"));
+    _ZN7WebCore20ResourceResponseBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&source->head, HTTPHeaderName::ContentType, Text("c"));
+    Require(source->head.httpHeaderFields.common.size == 1 && source->head.httpHeaderFields.common.capacity == 6);
     assign(target, source);
-    Require(target->httpHeaderFields.common.size == 1 && target->httpHeaderFields.common.capacity == 6);
-    Require(Contents(target->httpHeaderFields.common.buffer[0].value) == u"a, b, c");
+    Require(target->head.httpHeaderFields.common.size == 1 && target->head.httpHeaderFields.common.capacity == 6);
+    Require(Contents(target->head.httpHeaderFields.common.buffer[0].value) == u"a, b, c");
 
     assign(target, target);
-    Require(target->httpHeaderFields.common.size == 1);
-    Require(Contents(target->httpHeaderFields.common.buffer[0].value) == u"a, b, c");
+    Require(target->head.httpHeaderFields.common.size == 1);
+    Require(Contents(target->head.httpHeaderFields.common.buffer[0].value) == u"a, b, c");
 
     auto big = AtomText("big");
     const auto bigBase = big.impl->refCount;
-    _ZN7WebCore20ResourceResponseBase19setTextEncodingNameERKN3WTF6StringE(source, big);
+    _ZN7WebCore20ResourceResponseBase19setTextEncodingNameERKN3WTF6StringE(&source->head, big);
     assign(target, source);
-    Require(target->textEncodingName.impl == big.impl && big.impl->refCount == bigBase + 4);
-    Require(source->textEncodingName.impl == big.impl);
-    _ZN7WebCore20ResourceResponseBase19setTextEncodingNameERKN3WTF6StringE(source, String());
-    Require(!source->textEncodingName.impl);
+    Require(target->head.textEncodingName.impl == big.impl && big.impl->refCount == bigBase + 4);
+    Require(source->head.textEncodingName.impl == big.impl);
+    _ZN7WebCore20ResourceResponseBase19setTextEncodingNameERKN3WTF6StringE(&source->head, String());
+    Require(!source->head.textEncodingName.impl);
     assign(target, source);
-    Require(!target->textEncodingName.impl);
+    Require(!target->head.textEncodingName.impl);
     Require(big.impl->refCount == bigBase);
 
     source->stateBits = 0x2A;
@@ -677,13 +684,13 @@ static void TestCopyAssignment() {
     Require(target->certificateInfo.value.privateKeyPassword.impl == password.impl && password.impl->refCount == passwordBase + 4);
     assign(target, target);
     Require(password.impl->refCount == passwordBase + 4);
-    source->certificateInfo.value.~CertificateInfo();
+    source->certificateInfo.value.~ResponseCertificateInfo();
     source->certificateInfo.engaged = false;
     assign(target, source);
     Require(!target->certificateInfo.engaged);
     Require(password.impl->refCount == passwordBase);
 
-    new (&source->certificateInfo.value) NKWebKit::WebCoreAbi::CertificateInfo{};
+    new (&source->certificateInfo.value) NKWebKit::WebCoreAbi::ResponseCertificateInfo{};
     source->certificateInfo.engaged = true;
     source->certificateInfo.value.verificationError = 7;
     source->certificateInfo.value.privateKey = key;
@@ -696,7 +703,7 @@ static void TestCopyAssignment() {
 
     auto plainMime = Text("text/plain");
     const auto plainMimeBase = plainMime.impl->refCount;
-    source->mimeType.impl = plainMime.impl;
+    source->head.mimeType.impl = plainMime.impl;
     bool slotThrown = false;
     try {
         assign(target, source);
@@ -705,8 +712,8 @@ static void TestCopyAssignment() {
     }
     Require(slotThrown);
     Require(plainMime.impl->refCount == plainMimeBase);
-    Require(Contents(target->httpHeaderFields.common.buffer[0].value) == u"a, b, c");
-    source->mimeType.impl = nullptr;
+    Require(Contents(target->head.httpHeaderFields.common.buffer[0].value) == u"a, b, c");
+    source->head.mimeType.impl = nullptr;
 
     void* heldBox = _ZN3WTF10fastMallocEm(8 + 24);
     std::memset(heldBox, 0, 8 + 24);
@@ -751,15 +758,15 @@ static void TestSetters() {
     Require(IsNullBit(*response));
     auto type = AtomText("text/html");
     const auto typeBase = type.impl->refCount;
-    _ZN7WebCore20ResourceResponseBase11setMimeTypeERKN3WTF6StringE(response, type);
+    _ZN7WebCore20ResourceResponseBase11setMimeTypeERKN3WTF6StringE(&response->head, type);
     Require(!IsNullBit(*response));
-    Require(Contents(response->mimeType) == u"text/html");
+    Require(Contents(response->head.mimeType) == u"text/html");
     Require(type.impl->refCount == typeBase + 2);
 
     auto replacement = AtomText("text/xml");
     const auto replacementBase = replacement.impl->refCount;
-    _ZN7WebCore20ResourceResponseBase11setMimeTypeERKN3WTF6StringE(response, replacement);
-    Require(Contents(response->mimeType) == u"text/xml");
+    _ZN7WebCore20ResourceResponseBase11setMimeTypeERKN3WTF6StringE(&response->head, replacement);
+    Require(Contents(response->head.mimeType) == u"text/xml");
     Require(type.impl->refCount == typeBase);
     Require(replacement.impl->refCount == replacementBase + 2);
 
@@ -767,37 +774,37 @@ static void TestSetters() {
     const auto plainBase = plain.impl->refCount;
     bool thrown = false;
     try {
-        _ZN7WebCore20ResourceResponseBase11setMimeTypeERKN3WTF6StringE(response, plain);
+        _ZN7WebCore20ResourceResponseBase11setMimeTypeERKN3WTF6StringE(&response->head, plain);
     } catch (const std::runtime_error&) {
         thrown = true;
     }
     Require(thrown);
-    Require(Contents(response->mimeType) == u"text/xml");
+    Require(Contents(response->head.mimeType) == u"text/xml");
     Require(!IsNullBit(*response));
     Require(plain.impl->refCount == plainBase);
 
-    _ZN7WebCore20ResourceResponseBase11setMimeTypeERKN3WTF6StringE(response, String());
-    Require(!response->mimeType.impl);
+    _ZN7WebCore20ResourceResponseBase11setMimeTypeERKN3WTF6StringE(&response->head, String());
+    Require(!response->head.mimeType.impl);
     Require(!IsNullBit(*response));
     Require(replacement.impl->refCount == replacementBase);
 
     auto encoding = AtomText("utf-8");
     const auto encodingBase = encoding.impl->refCount;
-    _ZN7WebCore20ResourceResponseBase19setTextEncodingNameERKN3WTF6StringE(response, encoding);
+    _ZN7WebCore20ResourceResponseBase19setTextEncodingNameERKN3WTF6StringE(&response->head, encoding);
     Require(!IsNullBit(*response));
-    Require(Contents(response->textEncodingName) == u"utf-8");
+    Require(Contents(response->head.textEncodingName) == u"utf-8");
     Require(encoding.impl->refCount == encodingBase + 2);
 
     auto plainEncoding = Text("latin-1");
     const auto plainEncodingBase = plainEncoding.impl->refCount;
     thrown = false;
     try {
-        _ZN7WebCore20ResourceResponseBase19setTextEncodingNameERKN3WTF6StringE(response, plainEncoding);
+        _ZN7WebCore20ResourceResponseBase19setTextEncodingNameERKN3WTF6StringE(&response->head, plainEncoding);
     } catch (const std::runtime_error&) {
         thrown = true;
     }
     Require(thrown);
-    Require(Contents(response->textEncodingName) == u"utf-8");
+    Require(Contents(response->head.textEncodingName) == u"utf-8");
     Require(!IsNullBit(*response));
     Require(plainEncoding.impl->refCount == plainEncodingBase);
 
@@ -805,40 +812,40 @@ static void TestSetters() {
     auto* statusResponse = statusHolder.get();
     auto status = AtomText("OK");
     const auto statusBase = status.impl->refCount;
-    _ZN7WebCore20ResourceResponseBase17setHTTPStatusTextERKN3WTF6StringE(statusResponse, status);
+    _ZN7WebCore20ResourceResponseBase17setHTTPStatusTextERKN3WTF6StringE(&statusResponse->head, status);
     Require(IsNullBit(*statusResponse));
-    Require(Contents(statusResponse->httpStatusText) == u"OK");
+    Require(Contents(statusResponse->head.httpStatusText) == u"OK");
     Require(status.impl->refCount == statusBase + 2);
 
     auto plainStatus = Text("Bad");
     const auto plainStatusBase = plainStatus.impl->refCount;
     thrown = false;
     try {
-        _ZN7WebCore20ResourceResponseBase17setHTTPStatusTextERKN3WTF6StringE(statusResponse, plainStatus);
+        _ZN7WebCore20ResourceResponseBase17setHTTPStatusTextERKN3WTF6StringE(&statusResponse->head, plainStatus);
     } catch (const std::runtime_error&) {
         thrown = true;
     }
     Require(thrown);
-    Require(Contents(statusResponse->httpStatusText) == u"OK");
+    Require(Contents(statusResponse->head.httpStatusText) == u"OK");
     Require(plainStatus.impl->refCount == plainStatusBase);
 
     auto version = AtomText("HTTP/1.1");
     const auto versionBase = version.impl->refCount;
-    _ZN7WebCore20ResourceResponseBase14setHTTPVersionERKN3WTF6StringE(statusResponse, version);
+    _ZN7WebCore20ResourceResponseBase14setHTTPVersionERKN3WTF6StringE(&statusResponse->head, version);
     Require(IsNullBit(*statusResponse));
-    Require(Contents(statusResponse->httpVersion) == u"HTTP/1.1");
+    Require(Contents(statusResponse->head.httpVersion) == u"HTTP/1.1");
     Require(version.impl->refCount == versionBase + 2);
 
     auto plainVersion = Text("HTTP/1.0");
     const auto plainVersionBase = plainVersion.impl->refCount;
     thrown = false;
     try {
-        _ZN7WebCore20ResourceResponseBase14setHTTPVersionERKN3WTF6StringE(statusResponse, plainVersion);
+        _ZN7WebCore20ResourceResponseBase14setHTTPVersionERKN3WTF6StringE(&statusResponse->head, plainVersion);
     } catch (const std::runtime_error&) {
         thrown = true;
     }
     Require(thrown);
-    Require(Contents(statusResponse->httpVersion) == u"HTTP/1.1");
+    Require(Contents(statusResponse->head.httpVersion) == u"HTTP/1.1");
     Require(plainVersion.impl->refCount == plainVersionBase);
 
     bool thrownInvalid = false;
@@ -883,7 +890,7 @@ static void TestPlatformSuggestedFilename() {
     Require(!_ZNK7WebCore16ResourceResponse25platformSuggestedFilenameEv(response).impl);
 
     auto setDisposition = [&response](const String& value) {
-        _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(response, HTTPHeaderName::ContentDisposition, value);
+        _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&response->head, HTTPHeaderName::ContentDisposition, value);
     };
 
     setDisposition(Text("attachment; filename=report.pdf"));
@@ -891,7 +898,7 @@ static void TestPlatformSuggestedFilename() {
     setDisposition(Text("inline; filename=plain.txt"));
     Require(Contents(_ZNK7WebCore16ResourceResponse25platformSuggestedFilenameEv(response)) == u"plain.txt");
     setDisposition(Text("attachment; filename=\vx.txt\v"));
-    Require(Contents(_ZNK7WebCore16ResourceResponse25platformSuggestedFilenameEv(response)) == u"\vx.txt\v");
+    Require(Contents(_ZNK7WebCore16ResourceResponse25platformSuggestedFilenameEv(response)) == u"x.txt");
     setDisposition(Text("attachment; Filename=ignored"));
     Require(!_ZNK7WebCore16ResourceResponse25platformSuggestedFilenameEv(response).impl);
     setDisposition(Text("attachment; filename=\"a;b\".txt"));

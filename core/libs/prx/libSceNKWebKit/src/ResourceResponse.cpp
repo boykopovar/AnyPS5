@@ -41,9 +41,10 @@
 
 namespace {
 
-using NKWebKit::WebCoreAbi::CertificateInfo;
 using NKWebKit::WebCoreAbi::ResourceResponse;
 using NKWebKit::WebCoreAbi::ResourceResponseBase;
+using NKWebKit::WebCoreAbi::ResponseCertificateInfo;
+using NKWebKit::WebCoreAbi::ResponseOptionalCertificateInfo;
 
 using NKWebKit::HttpAbi::HTTPHeaderName;
 using NKWebKit::WebCoreAbi::ResponseOptionalTime;
@@ -197,21 +198,25 @@ void ReleaseMetricsBox(void* box) {
     if (--MetricsBoxRefCount(box) == 0) _ZN3WTF8fastFreeEPv(box);
 }
 
-void ConstructDefault(ResourceResponseBase& self) {
-    new (&self) ResourceResponseBase{};
+ResourceResponse& Whole(ResourceResponseBase& head) {
+    return reinterpret_cast<ResourceResponse&>(head);
 }
 
-void ConstructFields(ResourceResponseBase& self, const NKWebKit::WtfAbi::URL& url, const String& mimeType, long long expectedContentLength, const String& textEncodingName) {
+void ConstructDefault(ResourceResponse& self) {
+    new (&self) ResourceResponse{};
+}
+
+void ConstructFields(ResourceResponse& self, const NKWebKit::WtfAbi::URL& url, const String& mimeType, long long expectedContentLength, const String& textEncodingName) {
     if (mimeType.impl && !(mimeType.impl->hashAndFlags & atomStringFlag)) NotImplemented_nid_no_patch(__func__);
     if (textEncodingName.impl && !(textEncodingName.impl->hashAndFlags & atomStringFlag)) NotImplemented_nid_no_patch(__func__);
     ConstructDefault(self);
-    self.url = url;
-    Retain(self.url.impl);
-    self.mimeType.impl = mimeType.impl;
-    Retain(self.mimeType.impl);
-    self.expectedContentLength = expectedContentLength;
-    self.textEncodingName.impl = textEncodingName.impl;
-    Retain(self.textEncodingName.impl);
+    self.head.url = url;
+    Retain(self.head.url.impl);
+    self.head.mimeType.impl = mimeType.impl;
+    Retain(self.head.mimeType.impl);
+    self.head.expectedContentLength = expectedContentLength;
+    self.head.textEncodingName.impl = textEncodingName.impl;
+    Retain(self.head.textEncodingName.impl);
     self.certificateInfo.engaged = true;
     self.stateBits = 0;
 }
@@ -303,7 +308,7 @@ void AssignSlot(StringSlot& dst, const StringSlot& src) {
     NKWebKit::WtfAbi::Release(previous);
 }
 
-void AssignCertificateInfo(NKWebKit::WebCoreAbi::OptionalCertificateInfo& dst, const NKWebKit::WebCoreAbi::OptionalCertificateInfo& src) {
+void AssignCertificateInfo(ResponseOptionalCertificateInfo& dst, const ResponseOptionalCertificateInfo& src) {
     if (dst.engaged && src.engaged) {
         dst.value.verificationError = src.value.verificationError;
         AssignVector(dst.value.certificateChain, src.value.certificateChain);
@@ -312,33 +317,33 @@ void AssignCertificateInfo(NKWebKit::WebCoreAbi::OptionalCertificateInfo& dst, c
         return;
     }
     if (dst.engaged) {
-        dst.value.~CertificateInfo();
+        dst.value.~ResponseCertificateInfo();
         dst.engaged = false;
         return;
     }
     if (src.engaged) {
-        new (&dst.value) CertificateInfo(src.value);
+        new (&dst.value) ResponseCertificateInfo(src.value);
         dst.engaged = true;
     }
 }
 
-void ConstructCopy(ResourceResponseBase& dst, const ResourceResponseBase& src) {
-    ValidateVector(src.httpHeaderFields.common);
-    ValidateVector(src.httpHeaderFields.uncommon);
+void ConstructCopy(ResourceResponse& dst, const ResourceResponse& src) {
+    ValidateVector(src.head.httpHeaderFields.common);
+    ValidateVector(src.head.httpHeaderFields.uncommon);
     ConstructDefault(dst);
-    AssignURL(dst.url, src.url);
-    AssignSlot(dst.mimeType, src.mimeType);
-    dst.expectedContentLength = src.expectedContentLength;
-    AssignSlot(dst.textEncodingName, src.textEncodingName);
-    AssignSlot(dst.httpStatusText, src.httpStatusText);
-    AssignSlot(dst.httpVersion, src.httpVersion);
-    ConstructVector(dst.httpHeaderFields.common, src.httpHeaderFields.common);
-    ConstructVector(dst.httpHeaderFields.uncommon, src.httpHeaderFields.uncommon);
+    AssignURL(dst.head.url, src.head.url);
+    AssignSlot(dst.head.mimeType, src.head.mimeType);
+    dst.head.expectedContentLength = src.head.expectedContentLength;
+    AssignSlot(dst.head.textEncodingName, src.head.textEncodingName);
+    AssignSlot(dst.head.httpStatusText, src.head.httpStatusText);
+    AssignSlot(dst.head.httpVersion, src.head.httpVersion);
+    ConstructVector(dst.head.httpHeaderFields.common, src.head.httpHeaderFields.common);
+    ConstructVector(dst.head.httpHeaderFields.uncommon, src.head.httpHeaderFields.uncommon);
     dst.networkLoadMetrics = src.networkLoadMetrics;
     RetainMetricsBox(dst.networkLoadMetrics);
     if (src.certificateInfo.engaged) {
-        dst.certificateInfo.value.~CertificateInfo();
-        new (&dst.certificateInfo.value) CertificateInfo(src.certificateInfo.value);
+        dst.certificateInfo.value.~ResponseCertificateInfo();
+        new (&dst.certificateInfo.value) ResponseCertificateInfo(src.certificateInfo.value);
         dst.certificateInfo.engaged = true;
     }
     dst.httpStatusCode = src.httpStatusCode;
@@ -354,15 +359,15 @@ void ConstructCopy(ResourceResponseBase& dst, const ResourceResponseBase& src) {
     dst.typeBits = src.typeBits;
 }
 
-ResourceResponseBase& CopyAssign(ResourceResponseBase& dst, const ResourceResponseBase& src) {
-    AssignURL(dst.url, src.url);
-    AssignSlot(dst.mimeType, src.mimeType);
-    dst.expectedContentLength = src.expectedContentLength;
-    AssignSlot(dst.textEncodingName, src.textEncodingName);
-    AssignSlot(dst.httpStatusText, src.httpStatusText);
-    AssignSlot(dst.httpVersion, src.httpVersion);
-    AssignVector(dst.httpHeaderFields.common, src.httpHeaderFields.common);
-    AssignVector(dst.httpHeaderFields.uncommon, src.httpHeaderFields.uncommon);
+ResourceResponse& CopyAssign(ResourceResponse& dst, const ResourceResponse& src) {
+    AssignURL(dst.head.url, src.head.url);
+    AssignSlot(dst.head.mimeType, src.head.mimeType);
+    dst.head.expectedContentLength = src.head.expectedContentLength;
+    AssignSlot(dst.head.textEncodingName, src.head.textEncodingName);
+    AssignSlot(dst.head.httpStatusText, src.head.httpStatusText);
+    AssignSlot(dst.head.httpVersion, src.head.httpVersion);
+    AssignVector(dst.head.httpHeaderFields.common, src.head.httpHeaderFields.common);
+    AssignVector(dst.head.httpHeaderFields.uncommon, src.head.httpHeaderFields.uncommon);
     if (dst.networkLoadMetrics != src.networkLoadMetrics) {
         ReleaseMetricsBox(dst.networkLoadMetrics);
         RetainMetricsBox(src.networkLoadMetrics);
@@ -383,16 +388,16 @@ ResourceResponseBase& CopyAssign(ResourceResponseBase& dst, const ResourceRespon
     return dst;
 }
 
-void Destroy(ResourceResponseBase& self) {
+void Destroy(ResourceResponse& self) {
     ReleaseMetricsBox(self.networkLoadMetrics);
-    NKWebKit::WtfAbi::Release(self.url.impl);
-    NKWebKit::WtfAbi::Release(self.mimeType.impl);
-    NKWebKit::WtfAbi::Release(self.textEncodingName.impl);
-    NKWebKit::WtfAbi::Release(self.httpStatusText.impl);
-    NKWebKit::WtfAbi::Release(self.httpVersion.impl);
-    DestroyVector(self.httpHeaderFields.common);
-    DestroyVector(self.httpHeaderFields.uncommon);
-    if (self.certificateInfo.engaged) self.certificateInfo.value.~CertificateInfo();
+    NKWebKit::WtfAbi::Release(self.head.url.impl);
+    NKWebKit::WtfAbi::Release(self.head.mimeType.impl);
+    NKWebKit::WtfAbi::Release(self.head.textEncodingName.impl);
+    NKWebKit::WtfAbi::Release(self.head.httpStatusText.impl);
+    NKWebKit::WtfAbi::Release(self.head.httpVersion.impl);
+    DestroyVector(self.head.httpHeaderFields.common);
+    DestroyVector(self.head.httpHeaderFields.uncommon);
+    if (self.certificateInfo.engaged) self.certificateInfo.value.~ResponseCertificateInfo();
 }
 
 }
@@ -532,14 +537,14 @@ ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase3ageEv(const Re
 }
 
 void APS5_VABI _ZN7WebCore20ResourceResponseBase11setMimeTypeERKN3WTF6StringE(ResourceResponseBase* self, const String& mimeType) {
-    auto& response = Checked(self);
-    AssignSlot(response.mimeType, StringSlot{mimeType.impl});
+    auto& response = Whole(Checked(self));
+    AssignSlot(response.head.mimeType, StringSlot{mimeType.impl});
     response.stateBits &= ~stateNullBit;
 }
 
 void APS5_VABI _ZN7WebCore20ResourceResponseBase19setTextEncodingNameERKN3WTF6StringE(ResourceResponseBase* self, const String& textEncodingName) {
-    auto& response = Checked(self);
-    AssignSlot(response.textEncodingName, StringSlot{textEncodingName.impl});
+    auto& response = Whole(Checked(self));
+    AssignSlot(response.head.textEncodingName, StringSlot{textEncodingName.impl});
     response.stateBits &= ~stateNullBit;
 }
 
@@ -552,11 +557,11 @@ void APS5_VABI _ZN7WebCore20ResourceResponseBase14setHTTPVersionERKN3WTF6StringE
 }
 
 void APS5_VABI _ZN7WebCore20ResourceResponseBaseC1ERKN3WTF3URLERKNS1_6StringExS7_(ResourceResponseBase* self, const NKWebKit::WtfAbi::URL& url, const String& mimeType, long long expectedContentLength, const String& textEncodingName) {
-    ConstructFields(Checked(self), url, mimeType, expectedContentLength, textEncodingName);
+    ConstructFields(Whole(Checked(self)), url, mimeType, expectedContentLength, textEncodingName);
 }
 
 void APS5_VABI _ZN7WebCore20ResourceResponseBaseC2ERKN3WTF3URLERKNS1_6StringExS7_(ResourceResponseBase* self, const NKWebKit::WtfAbi::URL& url, const String& mimeType, long long expectedContentLength, const String& textEncodingName) {
-    ConstructFields(Checked(self), url, mimeType, expectedContentLength, textEncodingName);
+    ConstructFields(Whole(Checked(self)), url, mimeType, expectedContentLength, textEncodingName);
 }
 
 void APS5_VABI _ZN7WebCore16ResourceResponseC1Ev(ResourceResponse* self) {
@@ -584,7 +589,7 @@ void APS5_VABI _ZN7WebCore16ResourceResponseC2ERKS0_(ResourceResponse* self, con
 }
 
 ResourceResponse& APS5_VABI _ZN7WebCore16ResourceResponseaSERKS0_(ResourceResponse* self, const ResourceResponse* other) {
-    return static_cast<ResourceResponse&>(CopyAssign(Checked(self, "WebCore::ResourceResponse"), Checked(other, "WebCore::ResourceResponse source")));
+    return CopyAssign(Checked(self, "WebCore::ResourceResponse"), Checked(other, "WebCore::ResourceResponse source"));
 }
 
 void APS5_VABI _ZN7WebCore16ResourceResponseD1Ev(ResourceResponse* self) {
@@ -596,7 +601,7 @@ void APS5_VABI _ZN7WebCore16ResourceResponseD2Ev(ResourceResponse* self) {
 }
 
 NKWebKit::WtfAbi::String APS5_VABI _ZNK7WebCore16ResourceResponse25platformSuggestedFilenameEv(const ResourceResponse* self) {
-    return Filename(Header(self, HTTPHeaderName::ContentDisposition));
+    return Filename(Header(&Checked(self, "WebCore::ResourceResponse").head, HTTPHeaderName::ContentDisposition));
 }
 
 }
