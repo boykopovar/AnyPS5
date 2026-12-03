@@ -3923,6 +3923,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     filledKeys = DccKeys::Uncompressed;
     VkClearColorValue clearValue{};
     const bool fastClear = IsDccClear(uploadedKeys) || uploadedKeys == DccKeys::ClearSingle;
+    std::array<std::uint32_t, 4> filledPattern{};
     const auto filledUniformly = [&] {
         static const bool enabled = std::getenv("APS5_NO_FILL_UPLOAD_CLEAR") == nullptr;
         if (!enabled || layers != nullptr || uploadedKeys != DccKeys::Uncompressed || guestBytes < 16 || guestBytes % 16 != 0 || descriptor.baseAddress % 16 != 0) return false;
@@ -3940,9 +3941,8 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         for (std::size_t word = 2; word < bytes / 8; word += 2) {
             if (words[word] != first || words[word + 1] != second) return false;
         }
-        std::array<std::uint32_t, 4> pattern{};
-        std::memcpy(pattern.data(), words, sizeof(pattern));
-        return FillClearColor(storageFormat, elementBytes, pattern, clearValue) || (ClearKeepsDenormals(context, storageFormat) && FillClearColor(storageFormat, elementBytes, pattern, clearValue, true));
+        std::memcpy(filledPattern.data(), words, sizeof(filledPattern));
+        return FillClearColor(storageFormat, elementBytes, filledPattern, clearValue) || (ClearKeepsDenormals(context, storageFormat) && FillClearColor(storageFormat, elementBytes, filledPattern, clearValue, true));
     };
     const bool filled = !fastClear && filledUniformly();
     if ((fastClear && (ClearColorFor(storageFormat, uploadedKeys, clearValue) || SingleKeyColorFor(descriptor, guestBytes, now, singleProof, storageFormat, uploadedKeys, clearValue))) || filled) {
@@ -3960,6 +3960,14 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         }
         forgetBorrowed(0, trackedLayers);
         stampLayers(false);
+        if (filled) {
+            const auto holdPattern = [&](std::vector<std::byte>& bytes) {
+                if (bytes.size() != guestBytes) return;
+                for (std::size_t offset = 0; offset < bytes.size(); offset += sizeof(filledPattern)) std::memcpy(bytes.data() + offset, filledPattern.data(), sizeof(filledPattern));
+            };
+            holdPattern(original);
+            holdPattern(generationBaseline);
+        }
         static const bool recordClear = std::getenv("APS5_NO_RECORDED_CLEAR") == nullptr;
         auto* recorder = recordClear ? Recorder::Active() : nullptr;
         std::unique_ptr<CommandBatch> batch;
