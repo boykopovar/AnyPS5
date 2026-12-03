@@ -299,7 +299,7 @@ int APS5_VABI sceIcuLegacyUnknown_6FXFOERWLU8_nid_no_patch();
 int APS5_VABI _ZN6icu_6813ResourceValueD1Ev_nid_postfix();
 int APS5_VABI _ZN6icu_687UVector5_initEiR10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_6810UnicodeSetC1EPKtiNS0_14ESerializationER10UErrorCode_nid_postfix();
-int APS5_VABI _ZNK6icu_6823UCharsDictionaryMatcher7getTypeEv_nid_postfix();
+std::int32_t APS5_VABI _ZNK6icu_6823UCharsDictionaryMatcher7getTypeEv_nid_postfix(const void* matcher);
 int APS5_VABI _ZNK6icu_6815Normalizer2Impl7composeEPKDsS2_aaRNS_16ReorderingBufferER10UErrorCode_nid_postfix();
 int APS5_VABI _ZNK6icu_6813UnicodeString7indexOfEPKDsiiii_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_6Y1aFRqHq7I_nid_no_patch();
@@ -1301,7 +1301,6 @@ int APS5_VABI _ZN6icu_6817StringEnumeration4nextEPiR10UErrorCode_nid_postfix();
 int APS5_VABI _ZNK6icu_6814ResourceBundle11getStringExEiR10UErrorCode_nid_postfix();
 int APS5_VABI utrace_format_nid_postfix();
 int APS5_VABI _ZNK6icu_687UObject17getDynamicClassIDEv_nid_postfix();
-int APS5_VABI _ZN6icu_6810Normalizer16getStaticClassIDEv_nid_postfix();
 int APS5_VABI _ZN6icu_6822RuleBasedBreakIterator10isBoundaryEi_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_a5n7LJhXHaQ_nid_no_patch();
 int APS5_VABI _ZN6icu_6813EventListenerD1Ev_nid_postfix();
@@ -1388,7 +1387,6 @@ int APS5_VABI sceIcuLegacyUnknown_cRYZglTPBuQ_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_cTsY2tcouXI_nid_no_patch();
 int APS5_VABI _ZNK6icu_6815Normalizer2Impl24findPreviousCompBoundaryEPKDsS2_a_nid_postfix();
 int APS5_VABI _ZN6icu_686UStackC2ER10UErrorCode_nid_postfix();
-int APS5_VABI _ZN6icu_6822RuleBasedBreakIterator16getStaticClassIDEv_nid_postfix();
 int APS5_VABI _ZNK6icu_6814ResourceBundle7getNameEv_nid_postfix();
 int APS5_VABI _ZNK6icu_689LocaleKey15canonicalLocaleERNS_6LocaleE_nid_postfix();
 int APS5_VABI ucurr_getNumericCode_nid_postfix();
@@ -1612,7 +1610,7 @@ UEnumeration* APS5_VABI ucnv_openStandardNames_nid_postfix(const char*, const ch
 int APS5_VABI _ZN6icu_6810UnicodeSet13complementAllERKNS_13UnicodeStringE_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_iyqq4SUxrZs_nid_no_patch();
 int APS5_VABI ures_getStringByIndex_nid_postfix();
-int APS5_VABI ucnv_getStandard_nid_postfix();
+const char* APS5_VABI ucnv_getStandard_nid_postfix(std::uint16_t, std::int32_t*);
 int APS5_VABI _ZN6icu_6810UnicodeSetC1ERKS0_a_nid_postfix();
 int APS5_VABI _ZNK6icu_6810CharString13getDirSepCharEv_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_j5KwqH5Oo60_nid_no_patch();
@@ -1651,7 +1649,6 @@ int APS5_VABI _ZN6icu_6813UnicodeString9fromUTF32EPKii_nid_postfix();
 int APS5_VABI _ZNK6icu_6810ICUService15getVisibleIDMapER10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_6810ICUServiceC2ERKNS_13UnicodeStringE_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_kGRCYA8TWwc_nid_no_patch();
-int APS5_VABI _ZNK6icu_6819FilteredNormalizer217hasBoundaryBeforeEi_nid_postfix();
 int APS5_VABI _ZNK6icu_6810Normalizer10startIndexEv_nid_postfix();
 int APS5_VABI _ZNK6icu_6810UnicodeSet8containsEii_nid_postfix();
 int APS5_VABI ucnv_load_nid_postfix();
@@ -1697,7 +1694,6 @@ int APS5_VABI ures_openDirect_nid_postfix();
 int APS5_VABI _ZNK6icu_6813UnicodeString9doExtractEiiPciP10UConverterR10UErrorCode_nid_postfix();
 int APS5_VABI udata_swapDataHeader_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_lx_plus_udvz4HM0_nid_no_patch();
-int APS5_VABI _ZNK6icu_6819FilteredNormalizer27isInertEi_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_lzE3Hr5sl8g_nid_no_patch();
 int APS5_VABI _ZN6icu_6813UnicodeStringC2Ei_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_m_minus_KXH7hf4ME_nid_no_patch();
@@ -1811,7 +1807,6 @@ int APS5_VABI sceIcuLegacyUnknown_p0Bb5fo1gx8_nid_no_patch();
 void APS5_VABI uprv_tzname_clear_cache_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_p1py_plus_0pWihc_nid_no_patch();
 int APS5_VABI _ZN6icu_6810Normalizer5resetEv_nid_postfix();
-int APS5_VABI _ZNK6icu_6819FilteredNormalizer211composePairEii_nid_postfix();
 int APS5_VABI _ZN6icu_686Locale10setToBogusEv_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeStringC2EaNS_14ConstChar16PtrEi_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeFilterD0Ev_nid_postfix();
@@ -1922,8 +1917,15 @@ int APS5_VABI _ZN6icu_687UVector4sortEPFa8UElementS1_ER10UErrorCode_nid_postfix(
 int APS5_VABI sceIcuLegacyUnknown_sj9YiLphihc_nid_no_patch();
 int APS5_VABI _ZN6icu_6815MaybeStackArrayIcLi40EE8copyFromERKS1_R10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_6822RuleBasedBreakIteratorC2ERKNS_13UnicodeStringER11UParseErrorR10UErrorCode_nid_postfix();
-int APS5_VABI uloc_getDisplayKeywordValue_nid_postfix();
-int APS5_VABI ures_countArrayItems_nid_postfix();
+std::int32_t APS5_VABI uloc_getDisplayKeywordValue_nid_postfix(
+    const char* locale,
+    const char* keyword,
+    const char* displayLocale,
+    char16_t* dest,
+    std::int32_t destCapacity,
+    std::int32_t* status);
+std::int32_t APS5_VABI ures_countArrayItems_nid_postfix(
+    const UResourceBundle* resourceBundle, const char* resourceKey, std::int32_t* status);
 int APS5_VABI _ZN6icu_6811ReplaceableD2Ev_nid_postfix();
 int APS5_VABI _ZN6icu_6810UnicodeSetC1ERKNS_13UnicodeStringER10UErrorCode_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_svSitLIoR0M_nid_no_patch();
@@ -2158,7 +2160,6 @@ int APS5_VABI _ZN6icu_687UVectorC1EiR10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_685Edits8Iterator6noNextEv_nid_postfix();
 int APS5_VABI _ZN6icu_6822UCharCharacterIterator13next32PostIncEv_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_zhMBwQWHeJI_nid_no_patch();
-int APS5_VABI _ZNK6icu_6810Normalizer17getDynamicClassIDEv_nid_postfix();
 int APS5_VABI _ZN6icu_6811ICUNotifier13notifyChangedEv_nid_postfix();
 int APS5_VABI _ZNK6icu_6813ResourceTable14getKeyAndValueEiRPKcRNS_13ResourceValueE_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_zjs5ZIIBqqI_nid_no_patch();
