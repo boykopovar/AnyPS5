@@ -116,6 +116,43 @@ int Query(const std::array<std::uint8_t, 0x40>& param, std::array<std::uint8_t, 
 
 }
 
+void TestMeshAndResultChecks() {
+    std::array<std::uint32_t, 16> param{};
+    std::array<std::uint8_t, 0x40> out{};
+    Require(sceVrHandGetMesh(nullptr, out.data()) == kErrInvalidArg);
+    Require(sceVrHandGetMesh(param.data(), nullptr) == kErrInvalidArg);
+    Require(sceVrHandGetMesh(reinterpret_cast<const void*>(0x10), out.data()) == kErrInvalidArg);
+    for (const std::uint32_t size : {0u, 0x17u, 0x30u}) {
+        param = {};
+        param[0] = size;
+        Require(sceVrHandGetMesh(param.data(), out.data()) == kErrInvalidArg);
+    }
+    for (const std::uint32_t hand : {2u, 0xffffffffu}) {
+        param = {};
+        param[0] = 0x18;
+        param[1] = hand;
+        Require(sceVrHandGetMesh(param.data(), out.data()) == kErrInvalidArg);
+    }
+    Require(sceVrHandGetResult(nullptr, out.data()) == kErrInvalidArg);
+    Require(sceVrHandGetResult(param.data(), nullptr) == kErrInvalidArg);
+    Require(sceVrHandGetResult(reinterpret_cast<const void*>(0x10), out.data()) == kErrInvalidArg);
+    for (const std::uint32_t size : {0u, 0x18u, 0x2fu}) {
+        param = {};
+        param[0] = size;
+        Require(sceVrHandGetResult(param.data(), out.data()) == kErrInvalidArg);
+    }
+    for (const std::uint32_t hand : {2u, 0xffffffffu}) {
+        param = {};
+        param[0] = 0x30;
+        param[6] = hand;
+        Require(sceVrHandGetResult(param.data(), out.data()) == kErrInvalidArg);
+    }
+    param = {};
+    param[0] = 0x30;
+    param[1] = 7;
+    Require(sceVrHandGetMesh(param.data(), out.data()) == kErrInvalidArg);
+}
+
 int main() {
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
@@ -188,11 +225,11 @@ int main() {
     Require(sceVrHandStop() == kErrNotInit);
     TestStartParam startParam{};
     Require(sceVrHandStart(&startParam) == kErrNotInit);
-    Require(sceVrHandGetMesh() == kErrNotInit);
+    Require(sceVrHandGetMesh(nullptr, nullptr) == kErrNotInit);
     out.fill(kFill);
     Require(sceVrHandGetMeshSize(nullptr) == kErrNotInit);
     Require(sceVrHandGetMeshSize(out.data()) == kErrNotInit && Untouched(out));
-    Require(sceVrHandGetResult() == kErrNotInit);
+    Require(sceVrHandGetResult(nullptr, nullptr) == kErrNotInit);
     Require(sceVrHandFinalize() == 0);
 
     Require(sceVrHandInitialize(nullptr) == kErrInvalidArg);
@@ -202,6 +239,7 @@ int main() {
     initParam.workMemory = dummyMemory;
     Require(sceVrHandInitialize(&initParam) == 0);
     Require(sceVrHandInitialize(&initParam) == kErrAlreadyInit);
+    TestMeshAndResultChecks();
     Require(sceVrHandGetMeshSize(nullptr) == kErrInvalidArg);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
     CheckMeshSize();

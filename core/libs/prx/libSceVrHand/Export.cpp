@@ -54,10 +54,17 @@ int APS5_VABI sceVrHandFinalize(void) {
     return 0;
 }
 
-int APS5_VABI sceVrHandGetMesh(void) {
+int APS5_VABI sceVrHandGetMesh(const void* param, void* mesh) {
     if (g_vrHandState == 0) {
         return ErrorNotInitialized;
     }
+    if (param == nullptr || mesh == nullptr) return ErrorInvalidArgument;
+    std::uint32_t header[2] = {};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(header, param, sizeof(header));
+    errno = savedErrno;
+    if (!copied) return ErrorInvalidArgument;
+    if (header[0] != 0x18 || header[1] > 1) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -71,10 +78,17 @@ int APS5_VABI sceVrHandGetMeshSize(void* size) {
     return GuestCopyOut_nid_no_patch(size, record.data(), record.size()) ? 0 : ErrorInvalidArgument;
 }
 
-int APS5_VABI sceVrHandGetResult(void) {
+int APS5_VABI sceVrHandGetResult(const void* param, void* result) {
     if (g_vrHandState == 0) {
         return ErrorNotInitialized;
     }
+    if (param == nullptr || result == nullptr) return ErrorInvalidArgument;
+    std::uint32_t fields[7] = {};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(fields, param, sizeof(fields));
+    errno = savedErrno;
+    if (!copied) return ErrorInvalidArgument;
+    if (fields[0] != 0x30 || fields[6] > 1) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
