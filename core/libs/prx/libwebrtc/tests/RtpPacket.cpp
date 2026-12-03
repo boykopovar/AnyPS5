@@ -344,6 +344,7 @@ void TestGuardedPointers() {
     WebRtcRtpPacket packet = Constructed();
     Require(ThrowsInvalidArgument([&] { _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(&packet, pages.Guard(), 12); }));
     Require(ThrowsInvalidArgument([&] { _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(&packet, pages.Guard(), 4); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(&packet, valid.data(), ~std::size_t{0}); }));
     std::memcpy(pages.Guard() - 12, valid.data(), 12);
     Require(ThrowsInvalidArgument([&] { _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(&packet, pages.Guard() - 12, 16); }));
 

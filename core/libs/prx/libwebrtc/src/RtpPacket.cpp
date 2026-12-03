@@ -245,37 +245,40 @@ void Clear(WebRtcRtpPacket* packet, const WebRtcRtpPacket& state, const RefCount
     std::array<std::uint8_t, FixedHeaderSize> header{};
     header[0] = RtpVersion << 6;
     if (backing.refCount != 1) {
-        _ZN3rtc17CopyOnWriteBuffer24UnshareAndEnsureCapacityEm_nid_postfix(&cleared.buffer, capacity);
-        RefCountedBufferSnapshot fresh{};
-        if (!ReadBacking(cleared.buffer.buffer, fresh) || !fresh.data ||
-            cleared.buffer.offset > fresh.capacity || FixedHeaderSize > fresh.capacity - cleared.buffer.offset) {
-            _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&cleared.buffer);
-            throw std::invalid_argument("RtpPacket::Parse unshared buffer is invalid");
+        const std::size_t copiedSize = state.buffer.size;
+        std::vector<std::uint8_t> existing;
+        if (copiedSize != 0) {
+            const auto dataAddr = reinterpret_cast<std::uintptr_t>(backing.data);
+            if (state.buffer.offset > std::numeric_limits<std::uintptr_t>::max() - dataAddr ||
+                !CheckReadable(reinterpret_cast<const void*>(dataAddr + state.buffer.offset), copiedSize))
+                throw std::invalid_argument("RtpPacket::Parse requires readable shared buffer data");
+            existing.resize(copiedSize);
+            if (!CopyInBytes(existing.data(), reinterpret_cast<const void*>(dataAddr + state.buffer.offset), copiedSize))
+                throw std::invalid_argument("RtpPacket::Parse requires readable shared buffer data");
         }
-        auto* target = fresh.data + cleared.buffer.offset;
-        if (!CopyOutBytes(target, header.data(), FixedHeaderSize)) {
-            _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&cleared.buffer);
-            throw std::invalid_argument("RtpPacket::Parse requires writable buffer data");
-        }
-        if (FixedHeaderSize > cleared.buffer.size) {
-            const std::size_t updatedSize = FixedHeaderSize + cleared.buffer.offset;
-            if (!CopyOut(&cleared.buffer.buffer->size, updatedSize)) {
-                _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&cleared.buffer);
-                throw std::invalid_argument("RtpPacket::Parse requires a writable backing buffer");
-            }
-        }
+        WebRtcCopyOnWriteBuffer replacement{};
+        _ZN3rtc17CopyOnWriteBufferC1Emm_nid_postfix(&replacement, copiedSize, capacity);
+        if (copiedSize != 0)
+            std::memcpy(replacement.buffer->data, existing.data(), copiedSize);
+        std::memcpy(replacement.buffer->data, header.data(), FixedHeaderSize);
+        if (FixedHeaderSize > copiedSize)
+            replacement.buffer->size = FixedHeaderSize;
+        cleared.buffer.buffer = replacement.buffer;
+        cleared.buffer.offset = 0;
         cleared.buffer.size = FixedHeaderSize;
         bool published = false;
         try {
             published = CopyOut(packet, cleared);
         } catch (...) {
-            _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&cleared.buffer);
+            _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&replacement);
             throw;
         }
         if (!published) {
-            _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&cleared.buffer);
+            _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&replacement);
             throw std::invalid_argument("RtpPacket::Parse requires a writable packet object");
         }
+        WebRtcCopyOnWriteBuffer oldBuffer = state.buffer;
+        _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&oldBuffer);
         return;
     }
     auto* target = backing.data + cleared.buffer.offset;
@@ -386,6 +389,8 @@ void CommitParsedPacket(WebRtcRtpPacket* packet, const WebRtcRtpPacket& original
     }
 
     WebRtcRtpExtensionInfo* grownEntries = nullptr;
+    std::vector<WebRtcRtpExtensionInfo> savedEntries;
+    bool reusedEntries = false;
     if (entries.size() > existingEntryCapacity) {
         std::size_t capacity = existingEntryCapacity;
         while (capacity < entries.size()) {
@@ -401,8 +406,12 @@ void CommitParsedPacket(WebRtcRtpPacket* packet, const WebRtcRtpPacket& original
         parsed.extensionEntries.end = grownEntries + entries.size();
         parsed.extensionEntries.capacityEnd = grownEntries + capacity;
     } else {
-        if (!entries.empty() && !CopyOutBytes(original.extensionEntries.begin, entries.data(), entries.size() * sizeof(WebRtcRtpExtensionInfo)))
-            throw std::invalid_argument("RtpPacket::Parse requires writable extension entries");
+        reusedEntries = !entries.empty();
+        if (reusedEntries) {
+            savedEntries.resize(entries.size());
+            if (!CopyInBytes(savedEntries.data(), original.extensionEntries.begin, entries.size() * sizeof(WebRtcRtpExtensionInfo)))
+                throw std::invalid_argument("RtpPacket::Parse requires readable extension entries");
+        }
         parsed.extensionEntries.begin = original.extensionEntries.begin;
         parsed.extensionEntries.end = original.extensionEntries.begin + entries.size();
         parsed.extensionEntries.capacityEnd = original.extensionEntries.capacityEnd;
@@ -413,6 +422,16 @@ void CommitParsedPacket(WebRtcRtpPacket* packet, const WebRtcRtpPacket& original
             _ZdlPv_nid_postfix(grownEntries);
             grownEntries = nullptr;
         }
+    };
+
+    auto restoreReusedEntries = [&] {
+        if (reusedEntries)
+            static_cast<void>(CopyOutBytes(original.extensionEntries.begin, savedEntries.data(), savedEntries.size() * sizeof(WebRtcRtpExtensionInfo)));
+    };
+
+    auto writeReusedEntries = [&]() -> bool {
+        if (!reusedEntries) return true;
+        return CopyOutBytes(original.extensionEntries.begin, entries.data(), entries.size() * sizeof(WebRtcRtpExtensionInfo));
     };
 
     if (replaceBacking) {
@@ -429,15 +448,30 @@ void CommitParsedPacket(WebRtcRtpPacket* packet, const WebRtcRtpPacket& original
         parsed.buffer.buffer = replacement.buffer;
         parsed.buffer.offset = 0;
         parsed.buffer.size = size;
-        bool published = false;
+        bool entriesWritten = false;
         try {
-            published = CopyOut(packet, parsed);
+            entriesWritten = writeReusedEntries();
         } catch (...) {
             _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&replacement);
             freeGrownEntries();
             throw;
         }
+        if (!entriesWritten) {
+            _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&replacement);
+            freeGrownEntries();
+            throw std::invalid_argument("RtpPacket::Parse requires writable extension entries");
+        }
+        bool published = false;
+        try {
+            published = CopyOut(packet, parsed);
+        } catch (...) {
+            restoreReusedEntries();
+            _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&replacement);
+            freeGrownEntries();
+            throw;
+        }
         if (!published) {
+            restoreReusedEntries();
             _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&replacement);
             freeGrownEntries();
             throw std::invalid_argument("RtpPacket::Parse requires a writable packet object");
@@ -466,26 +500,55 @@ void CommitParsedPacket(WebRtcRtpPacket* packet, const WebRtcRtpPacket& original
             std::memcpy(grownData, input.data(), size);
         parsed.buffer.offset = 0;
         parsed.buffer.size = size;
-        bool published = false;
+        bool entriesWritten = false;
         try {
-            published = CopyOut(packet, parsed);
+            entriesWritten = writeReusedEntries();
         } catch (...) {
             _ZdaPv_nid_postfix(grownData);
             freeGrownEntries();
             throw;
         }
+        if (!entriesWritten) {
+            _ZdaPv_nid_postfix(grownData);
+            freeGrownEntries();
+            throw std::invalid_argument("RtpPacket::Parse requires writable extension entries");
+        }
+        bool published = false;
+        try {
+            published = CopyOut(packet, parsed);
+        } catch (...) {
+            restoreReusedEntries();
+            _ZdaPv_nid_postfix(grownData);
+            freeGrownEntries();
+            throw;
+        }
         if (!published) {
+            restoreReusedEntries();
             _ZdaPv_nid_postfix(grownData);
             freeGrownEntries();
             throw std::invalid_argument("RtpPacket::Parse requires a writable packet object");
         }
-        if (!CopyOut(&original.buffer.buffer->data, grownData) ||
-            !CopyOut(&original.buffer.buffer->capacity, capacity) ||
-            !CopyOut(&original.buffer.buffer->size, size)) {
+        bool backingUpdated = false;
+        try {
+            backingUpdated = CopyOut(&original.buffer.buffer->data, grownData) &&
+                CopyOut(&original.buffer.buffer->capacity, capacity) &&
+                CopyOut(&original.buffer.buffer->size, size);
+        } catch (...) {
             static_cast<void>(CopyOut(&original.buffer.buffer->data, backing.data));
             static_cast<void>(CopyOut(&original.buffer.buffer->capacity, backing.capacity));
             static_cast<void>(CopyOut(&original.buffer.buffer->size, backing.size));
             static_cast<void>(CopyOut(packet, original));
+            restoreReusedEntries();
+            _ZdaPv_nid_postfix(grownData);
+            freeGrownEntries();
+            throw;
+        }
+        if (!backingUpdated) {
+            static_cast<void>(CopyOut(&original.buffer.buffer->data, backing.data));
+            static_cast<void>(CopyOut(&original.buffer.buffer->capacity, backing.capacity));
+            static_cast<void>(CopyOut(&original.buffer.buffer->size, backing.size));
+            static_cast<void>(CopyOut(packet, original));
+            restoreReusedEntries();
             _ZdaPv_nid_postfix(grownData);
             freeGrownEntries();
             throw std::invalid_argument("RtpPacket::Parse requires a writable backing buffer");
@@ -497,13 +560,55 @@ void CommitParsedPacket(WebRtcRtpPacket* packet, const WebRtcRtpPacket& original
         return;
     }
 
+    std::vector<std::uint8_t> savedPayload;
+    if (size != 0) {
+        savedPayload.resize(size);
+        if (!CopyInBytes(savedPayload.data(), backing.data, size)) {
+            freeGrownEntries();
+            throw std::invalid_argument("RtpPacket::Parse requires readable buffer data");
+        }
+    }
+    auto restoreInPlace = [&] {
+        if (size != 0)
+            static_cast<void>(CopyOutBytes(backing.data, savedPayload.data(), size));
+        static_cast<void>(CopyOut(&original.buffer.buffer->size, backing.size));
+        restoreReusedEntries();
+    };
     if (size != 0 && !CopyOutBytes(backing.data, input.data(), size)) {
         freeGrownEntries();
         throw std::invalid_argument("RtpPacket::Parse requires writable buffer data");
     }
-    if (!CopyOut(&original.buffer.buffer->size, size)) {
+    bool sizeUpdated = false;
+    try {
+        sizeUpdated = CopyOut(&original.buffer.buffer->size, size);
+    } catch (...) {
+        if (size != 0)
+            static_cast<void>(CopyOutBytes(backing.data, savedPayload.data(), size));
+        freeGrownEntries();
+        throw;
+    }
+    if (!sizeUpdated) {
+        if (size != 0)
+            static_cast<void>(CopyOutBytes(backing.data, savedPayload.data(), size));
         freeGrownEntries();
         throw std::invalid_argument("RtpPacket::Parse requires a writable backing buffer");
+    }
+    bool entriesWritten = false;
+    try {
+        entriesWritten = writeReusedEntries();
+    } catch (...) {
+        if (size != 0)
+            static_cast<void>(CopyOutBytes(backing.data, savedPayload.data(), size));
+        static_cast<void>(CopyOut(&original.buffer.buffer->size, backing.size));
+        freeGrownEntries();
+        throw;
+    }
+    if (!entriesWritten) {
+        if (size != 0)
+            static_cast<void>(CopyOutBytes(backing.data, savedPayload.data(), size));
+        static_cast<void>(CopyOut(&original.buffer.buffer->size, backing.size));
+        freeGrownEntries();
+        throw std::invalid_argument("RtpPacket::Parse requires writable extension entries");
     }
     parsed.buffer.offset = 0;
     parsed.buffer.size = size;
@@ -511,12 +616,12 @@ void CommitParsedPacket(WebRtcRtpPacket* packet, const WebRtcRtpPacket& original
     try {
         published = CopyOut(packet, parsed);
     } catch (...) {
-        static_cast<void>(CopyOut(&original.buffer.buffer->size, backing.size));
+        restoreInPlace();
         freeGrownEntries();
         throw;
     }
     if (!published) {
-        static_cast<void>(CopyOut(&original.buffer.buffer->size, backing.size));
+        restoreInPlace();
         freeGrownEntries();
         throw std::invalid_argument("RtpPacket::Parse requires a writable packet object");
     }
@@ -544,6 +649,8 @@ bool APS5_VABI _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(WebRtcRtpPacket* pack
         throw std::invalid_argument("RtpPacket::Parse requires valid extension entries");
     std::vector<std::uint8_t> input;
     if (size != 0 && buffer != nullptr) {
+        if (!ValidSpan(buffer, size) || !CheckReadable(buffer, size))
+            throw std::invalid_argument("RtpPacket::Parse requires a readable buffer");
         input.resize(size);
         if (!CopyInBytes(input.data(), buffer, size))
             throw std::invalid_argument("RtpPacket::Parse requires a readable buffer");
