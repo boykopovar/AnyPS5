@@ -527,6 +527,22 @@ std::string Analysis(Fixture& fixture) {
         std::cout << line;
         if (result.vertexOffsetShared != entry.vertex || result.instanceOffsetShared != entry.instance) failures += line;
     }
+    auto emptySelectOne = fixture.Vertex(PostAddCode, userData);
+    Require(!emptySelectOne.vertexAttributes.empty(), "the zero-record OOB_SELECT 1 fixture has no fixed vertex descriptor");
+    auto& emptyAttribute = emptySelectOne.vertexAttributes.front();
+    emptyAttribute.resource.fields[2] = 0u;
+    emptyAttribute.resource.fields[3] = (emptyAttribute.resource.fields[3] & ~(3u << 28u)) | (1u << 28u);
+    AgcDriver::Pm4::DrawParameters indirectDraw{};
+    indirectDraw.indexed = false;
+    auto& indirect = indirectDraw.indirect.emplace();
+    indirect.recordBytes = 16u;
+    indirect.stride = 16u;
+    indirect.count = 1u;
+    indirect.baseVertexLocation = NoLocation;
+    indirect.startInstanceLocation = NoLocation;
+    const auto indirectPath = AgcDriver::DriverDetail::Driver::ClassifyIndirectDraw(emptySelectOne, fixture.State(), Program(userData), fixture.device, indirectDraw, false);
+    Require(indirectPath == Path::VertexRange, "an indirect draw with a zero-record OOB_SELECT 1 descriptor did not resolve its indices on the CPU");
+    std::cout << "zero-record OOB_SELECT 1 indirect draws resolve indices on the CPU\n";
     return failures;
 }
 
@@ -658,6 +674,19 @@ std::string Run(Fixture& fixture) {
         fixture.Place(baseVertex, bufferIndices, startInstance);
         fixture.Draw(vertex, draw);
         failures += fixture.Check("direct indexed draw, s16 1000, s17 40", bufferIndices, baseVertex, startInstance, true);
+    }
+    {
+        constexpr std::uint32_t baseVertex = 1000;
+        constexpr std::uint32_t startInstance = 40;
+        const auto userData = fixture.UserData(baseVertex, startInstance);
+        auto vertex = fixture.Vertex(VertexCode, userData);
+        auto& emptySelectOne = vertex.vertexAttributes.front();
+        emptySelectOne.resource.fields[2] = 0u;
+        emptySelectOne.resource.fields[3] = (emptySelectOne.resource.fields[3] & ~(3u << 28u)) | (1u << 28u);
+        const auto draw = FoldedDraw(vertex, userData, {indexAddress, Vertices, 2, Instances, 0, true, 0, 0});
+        fixture.Place(baseVertex, bufferIndices, startInstance);
+        Require(fixture.Draw(vertex, draw) == AgcDriver::Graphics::DrawResult::Handled, "a direct indexed draw with a zero-record OOB_SELECT 1 descriptor did not resolve its indices before sizing vertex input");
+        failures += fixture.Check("direct indexed zero-record OOB_SELECT 1 draw", bufferIndices, baseVertex, startInstance, true);
     }
     {
         constexpr std::uint32_t baseVertex = 1000;
