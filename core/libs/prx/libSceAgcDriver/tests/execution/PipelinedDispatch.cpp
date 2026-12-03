@@ -615,7 +615,7 @@ int main(int argc, char** argv) {
                 check(htile[word] == expected, "HTILE round " + std::to_string(round) + ": word " + std::to_string(word) + " is " + std::to_string(htile[word]) + ", expected " + std::to_string(expected));
             }
             std::printf("pipelined dispatch: HTILE mask round %zu: %s\n", round, Describe(handling).c_str());
-            if (expectInline(round)) check(!handling.queued && handling.drains >= 1, "an HTILE mask dispatch did not keep the inline path in round " + std::to_string(round) + ": " + Describe(handling));
+            check(!handling.queued && handling.drains >= 1, "an HTILE mask dispatch did not drain the queued draws before noting the clear in round " + std::to_string(round) + ": " + Describe(handling));
         }
 
         auto* keys = NewBlock();
