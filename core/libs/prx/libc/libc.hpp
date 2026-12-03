@@ -8,3 +8,4 @@
 #include "prx/libc/include/LibcxxStringSearch.hpp"
 #include "prx/libc/include/WindowsFormatting.hpp"
 #include "prx/libc/include/LibcxxIosInit.hpp"
+#include "prx/libc/include/LibcxxIstreamDestructors.hpp"
