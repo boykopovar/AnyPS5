@@ -68,9 +68,14 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
     if (error == std::errc::permission_denied && replacesExisting) {
         std::error_code check;
         const auto sourceStatus = fs::symlink_status(source, check);
-        if (!check && fs::is_directory(sourceStatus) && fs::is_directory(fs::symlink_status(destination, check)) && !check && fs::remove(destination, check)) {
-            error.clear();
-            fs::rename(source, destination, error);
+        const auto destinationStatus = check ? fs::file_status() : fs::symlink_status(destination, check);
+        if (!check && fs::is_directory(sourceStatus) && fs::is_directory(destinationStatus) && (destinationStatus.permissions() & fs::perms::owner_write) == fs::perms::none) {
+            fs::permissions(destination, fs::perms::owner_write, fs::perm_options::add, check);
+            if (!check) {
+                error.clear();
+                fs::rename(source, destination, error);
+                if (error) fs::permissions(destination, destinationStatus.permissions(), check);
+            }
         }
     }
 #endif
