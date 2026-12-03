@@ -1,6 +1,7 @@
 #include "prx/libSceFontFt/include/Api.hpp"
 #include "prx/libSceFont/include/Api.hpp"
 #include "prx/libSceFont/include/FontTypes.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
@@ -233,6 +234,25 @@ static void CheckRenderedSlant(FontHandle font) {
     Require(RenderGlyph(font, 40.25f, 80.5f, false).pixels == plain.pixels);
 }
 
+static void* g_watchedPage = nullptr;
+static std::size_t g_watchedPageSize = 0;
+static unsigned g_watchedWriteHooks = 0;
+
+static void ReopenWatchedSurfaceHook(std::uintptr_t address, std::size_t) {
+    if (!g_watchedPage) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(g_watchedPage);
+    if (address >= base && address < base + g_watchedPageSize) {
+        ++g_watchedWriteHooks;
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(g_watchedPage, g_watchedPageSize, PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(g_watchedPage, g_watchedPageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+    errno = 94;
+}
+
 static void CheckGuestPointers() {
 #ifdef _WIN32
     SYSTEM_INFO info{};
@@ -279,6 +299,48 @@ static void CheckGuestPointers() {
     Require(sceFontRenderSurfaceSetStyleFrame(&validSurface, reinterpret_cast<FontStyleFrame*>(guard)) == SCE_FONT_ERROR_INVALID_PARAMETER);
     Require(sceFontRenderSurfaceSetStyleFrame(&validSurface, reinterpret_cast<FontStyleFrame*>(nearMax)) == SCE_FONT_ERROR_INVALID_PARAMETER);
     Require(errno == 83 && validSurface.styleFlag == 0);
+
+    auto* watchedSurface = reinterpret_cast<FontRenderSurface*>(region);
+    std::memset(watchedSurface, 0, sizeof(*watchedSurface));
+    watchedSurface->width = 64;
+    watchedSurface->height = 64;
+    watchedSurface->sc_x0 = 11;
+    watchedSurface->sc_y0 = 22;
+    watchedSurface->sc_x1 = 33;
+    watchedSurface->sc_y1 = 44;
+#ifdef _WIN32
+    Require(VirtualProtect(region, page, PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(region, page, PROT_READ) == 0);
+#endif
+    errno = 84;
+    sceFontRenderSurfaceSetScissor(watchedSurface, 4, 8, 20, 30);
+    Require(errno == 84);
+    Require(watchedSurface->sc_x0 == 11 && watchedSurface->sc_y0 == 22 && watchedSurface->sc_x1 == 33 && watchedSurface->sc_y1 == 44);
+    Require(sceFontRenderSurfaceSetStyleFrame(watchedSurface, &frame) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(errno == 84 && watchedSurface->styleFlag == 0);
+
+    g_watchedPage = region;
+    g_watchedPageSize = page;
+    g_watchedWriteHooks = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ReopenWatchedSurfaceHook);
+    errno = 85;
+    sceFontRenderSurfaceSetScissor(watchedSurface, 4, 8, 20, 30);
+    Require(errno == 85 && g_watchedWriteHooks >= 1);
+    Require(watchedSurface->sc_x0 == 4 && watchedSurface->sc_y0 == 8 && watchedSurface->sc_x1 == 24 && watchedSurface->sc_y1 == 38);
+
+#ifdef _WIN32
+    Require(VirtualProtect(region, page, PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(region, page, PROT_READ) == 0);
+#endif
+    g_watchedWriteHooks = 0;
+    errno = 86;
+    Require(sceFontRenderSurfaceSetStyleFrame(watchedSurface, &frame) == SCE_FONT_OK);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    g_watchedPage = nullptr;
+    Require(errno == 86 && g_watchedWriteHooks >= 1);
+    Require((watchedSurface->styleFlag & 0x1) != 0 && watchedSurface->reserved_q[0] == reinterpret_cast<std::uintptr_t>(&frame));
 
 #ifdef _WIN32
     Require(VirtualFree(region, 0, MEM_RELEASE) != 0);

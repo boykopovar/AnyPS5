@@ -9,12 +9,14 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <optional>
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
 #include "prx/libSceFont/include/FontInternal.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -42,19 +44,26 @@ bool ReadFieldBytes(void* destination, const void* base, std::size_t offset, std
     return GuestCopyIn_nid_no_patch(destination, reinterpret_cast<const void*>(address), bytes);
 }
 
-bool FieldWritable(void* base, std::size_t offset, std::size_t bytes) {
-    const auto address = FieldAddress(base, offset, bytes);
-    if (address == 0) return false;
-    const ErrnoGuard savedErrno;
-    return GuestWritable_nid_no_patch(reinterpret_cast<void*>(address), bytes);
-}
+struct CheckedField {
+    std::uintptr_t address = 0;
+    std::size_t bytes = 0;
+    std::optional<GuestArena::HostWrite> writeGuard;
 
-bool WriteFieldBytes(void* base, std::size_t offset, const void* source, std::size_t bytes) {
-    const auto address = FieldAddress(base, offset, bytes);
-    if (address == 0) return false;
-    const ErrnoGuard savedErrno;
-    return GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(address), source, bytes);
-}
+    bool Open(void* base, std::size_t offset, std::size_t size) {
+        address = FieldAddress(base, offset, size);
+        if (address == 0) return false;
+        bytes = size;
+        const ErrnoGuard savedErrno;
+        writeGuard.emplace(reinterpret_cast<void*>(address), bytes);
+        return writeGuard->Open() && GuestWritable_nid_no_patch(reinterpret_cast<void*>(address), bytes);
+    }
+
+    bool Write(const void* source) const {
+        if (address == 0 || !writeGuard || !writeGuard->Open()) return false;
+        const ErrnoGuard savedErrno;
+        return GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(address), source, bytes);
+    }
+};
 
 constexpr std::uint16_t GENERATE_GLYPH_DETAIL_ID = 0x0FD3;
 
@@ -524,22 +533,27 @@ void APS5_VABI sceFontRenderSurfaceSetScissor(FontRenderSurface* renderSurface, 
     }
     if (surfaceW != 0 && surfaceH != 0) {
         const std::uint32_t scissor[4] = {left, top, x1, y1};
-        if (!FieldWritable(renderSurface, offsetof(FontRenderSurface, sc_x0), sizeof(scissor))) return;
-        WriteFieldBytes(renderSurface, offsetof(FontRenderSurface, sc_x0), scissor, sizeof(scissor));
+        CheckedField scissorField;
+        if (!scissorField.Open(renderSurface, offsetof(FontRenderSurface, sc_x0), sizeof(scissor))) return;
+        scissorField.Write(scissor);
         return;
     }
     if (surfaceW != 0) {
-        if (!FieldWritable(renderSurface, offsetof(FontRenderSurface, sc_x0), sizeof(left)) ||
-            !FieldWritable(renderSurface, offsetof(FontRenderSurface, sc_x1), sizeof(x1))) return;
-        WriteFieldBytes(renderSurface, offsetof(FontRenderSurface, sc_x0), &left, sizeof(left));
-        WriteFieldBytes(renderSurface, offsetof(FontRenderSurface, sc_x1), &x1, sizeof(x1));
+        CheckedField x0Field;
+        CheckedField x1Field;
+        if (!x0Field.Open(renderSurface, offsetof(FontRenderSurface, sc_x0), sizeof(left)) ||
+            !x1Field.Open(renderSurface, offsetof(FontRenderSurface, sc_x1), sizeof(x1))) return;
+        x0Field.Write(&left);
+        x1Field.Write(&x1);
         return;
     }
     if (surfaceH != 0) {
-        if (!FieldWritable(renderSurface, offsetof(FontRenderSurface, sc_y0), sizeof(top)) ||
-            !FieldWritable(renderSurface, offsetof(FontRenderSurface, sc_y1), sizeof(y1))) return;
-        WriteFieldBytes(renderSurface, offsetof(FontRenderSurface, sc_y0), &top, sizeof(top));
-        WriteFieldBytes(renderSurface, offsetof(FontRenderSurface, sc_y1), &y1, sizeof(y1));
+        CheckedField y0Field;
+        CheckedField y1Field;
+        if (!y0Field.Open(renderSurface, offsetof(FontRenderSurface, sc_y0), sizeof(top)) ||
+            !y1Field.Open(renderSurface, offsetof(FontRenderSurface, sc_y1), sizeof(y1))) return;
+        y0Field.Write(&top);
+        y1Field.Write(&y1);
     }
 }
 
@@ -555,14 +569,13 @@ int APS5_VABI sceFontRenderSurfaceSetStyleFrame(FontRenderSurface* renderSurface
     }
     styleFlag = styleFrame ? static_cast<std::uint8_t>(styleFlag | 0x1) : static_cast<std::uint8_t>(styleFlag & ~0x1u);
     const std::uint64_t frameSlot[2] = {reinterpret_cast<std::uint64_t>(styleFrame), 0};
-    if (!FieldWritable(renderSurface, offsetof(FontRenderSurface, styleFlag), sizeof(styleFlag)) ||
-        !FieldWritable(renderSurface, offsetof(FontRenderSurface, reserved_q), sizeof(frameSlot))) {
+    CheckedField styleField;
+    CheckedField frameField;
+    if (!styleField.Open(renderSurface, offsetof(FontRenderSurface, styleFlag), sizeof(styleFlag)) ||
+        !frameField.Open(renderSurface, offsetof(FontRenderSurface, reserved_q), sizeof(frameSlot))) {
         return SCE_FONT_ERROR_INVALID_PARAMETER;
     }
-    if (!WriteFieldBytes(renderSurface, offsetof(FontRenderSurface, reserved_q), frameSlot, sizeof(frameSlot))) {
-        return SCE_FONT_ERROR_INVALID_PARAMETER;
-    }
-    if (!WriteFieldBytes(renderSurface, offsetof(FontRenderSurface, styleFlag), &styleFlag, sizeof(styleFlag))) {
+    if (!frameField.Write(frameSlot) || !styleField.Write(&styleFlag)) {
         return SCE_FONT_ERROR_INVALID_PARAMETER;
     }
     return SCE_FONT_OK;
