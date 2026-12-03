@@ -3941,8 +3941,9 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         for (std::size_t word = 2; word < bytes / 8; word += 2) {
             if (words[word] != first || words[word + 1] != second) return false;
         }
-        std::memcpy(filledPattern.data(), words, sizeof(filledPattern));
-        return FillClearColor(storageFormat, elementBytes, filledPattern, clearValue) || (ClearKeepsDenormals(context, storageFormat) && FillClearColor(storageFormat, elementBytes, filledPattern, clearValue, true));
+        std::memcpy(filledPattern.data(), &first, sizeof(first));
+        std::memcpy(filledPattern.data() + 2, &second, sizeof(second));
+        return FillClearColor(storageFormat, elementBytes, filledPattern, clearValue) || (FillClearColor(storageFormat, elementBytes, filledPattern, clearValue, true) && ClearKeepsDenormals(context, storageFormat));
     };
     const bool filled = !fastClear && filledUniformly();
     if ((fastClear && (ClearColorFor(storageFormat, uploadedKeys, clearValue) || SingleKeyColorFor(descriptor, guestBytes, now, singleProof, storageFormat, uploadedKeys, clearValue))) || filled) {
