@@ -341,10 +341,7 @@ bool Ipv6Pton(GuestText& source, std::vector<std::uint8_t>& dst, std::size_t siz
                 continue;
             }
             if (source.At(pos) == 0) return Fail(GuestEnoent);
-            if (tp + 2 > endp) {
-                bits = 0;
-                return true;
-            }
+            if (tp + 2 > endp) return Fail(GuestEnoent);
             tmp[tp++] = static_cast<std::uint8_t>((val >> 8) & 0xff);
             tmp[tp++] = static_cast<std::uint8_t>(val & 0xff);
             sawXdigit = false;
