@@ -94,6 +94,13 @@ GuestLocale::Facet* g_classicFacets[1]{};
 GuestLocale::Implementation g_classicLocale{{&g_localeVtable, 1, 0}, g_classicFacets, 1, 0, false, "C"};
 std::atomic<GuestLocale::Implementation*> g_globalLocale{&g_classicLocale};
 
+GuestLocale::Implementation* InitializedGlobalLocale() {
+    if (auto* global = g_globalLocale.load()) return global;
+    RetainLocale(&g_classicLocale.base);
+    g_globalLocale.store(&g_classicLocale);
+    return &g_classicLocale;
+}
+
 void ValidateCharacterRange(const char* first, const char* last, const char* function) {
     if ((first == nullptr) != (last == nullptr) || last < first) throw std::invalid_argument(std::string(function) + ": invalid character range");
 }
@@ -984,6 +991,16 @@ extern "C" GuestLocale::OutputIterator LibcRepeatWideElement_nid_no_patch(GuestL
     return out;
 }
 
+extern "C" GuestLocale::OutputIterator LibcPutCharacters_nid_no_patch(GuestLocale::OutputIterator out, const char* characters, std::size_t count) {
+    for (std::size_t index = 0; index < count; ++index) PutCharacter(out, characters[index]);
+    return out;
+}
+
+extern "C" GuestLocale::OutputIterator LibcRepeatCharacter_nid_no_patch(GuestLocale::OutputIterator out, char character, std::size_t count) {
+    for (; count != 0; --count) PutCharacter(out, character);
+    return out;
+}
+
 extern "C" GuestLocale::OutputIterator LibcNumPutInteger_nid_no_patch(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const char* digits, std::size_t count) {
     return PutInteger(out, stream, fill, digits, count);
 }
@@ -1252,7 +1269,7 @@ GuestLocale::Implementation* APS5_VABI _ZNSt6locale5_InitEv_nid_postfix() {
     if (!g_localeInitialized) {
         g_localeInitialized = true;
     }
-    return g_globalLocale.load();
+    return InitializedGlobalLocale();
 }
 
 void APS5_VABI _ZNSt6locale5facet9_RegisterEv_nid_postfix(GuestLocale::Facet* self) {
@@ -1266,6 +1283,11 @@ void APS5_VABI _ZNSt6locale5facet9_RegisterEv_nid_postfix(GuestLocale::Facet* se
 
 GuestLocale::Implementation* APS5_VABI _ZNSt6locale16_GetgloballocaleEv_nid_postfix() {
     return g_globalLocale.load();
+}
+
+void APS5_VABI LocaleSetGlobal_nid_no_patch(GuestLocale::Implementation* locale) {
+    std::lock_guard<std::mutex> lock(g_localeInitMutex);
+    g_globalLocale.store(locale);
 }
 
 namespace {
@@ -2096,8 +2118,8 @@ const GuestLocale::FacetVtable* LibcLocimpVtable_nid_no_patch() {
 
 GuestLocale::Implementation* LibcAcquireGlobalLocale_nid_no_patch() {
     std::lock_guard<std::mutex> lock(g_localeInitMutex);
-    GuestLocale::Implementation* global = g_globalLocale.load();
-    if (global != nullptr) global->base.vtable->retain(&global->base);
+    GuestLocale::Implementation* global = InitializedGlobalLocale();
+    global->base.vtable->retain(&global->base);
     return global;
 }
 
@@ -2127,8 +2149,8 @@ GuestLocale::Implementation* LibcSwapGlobalLocale_nid_no_patch(GuestLocale::Impl
     GuestLocale::Implementation* previous = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_localeInitMutex);
-        previous = g_globalLocale.load();
-        if (previous == nullptr || previous->base.vtable == nullptr || previous->base.vtable->retain == nullptr || previous->base.vtable->release == nullptr || previous->base.vtable->deleteObject == nullptr) {
+        previous = InitializedGlobalLocale();
+        if (previous->base.vtable == nullptr || previous->base.vtable->retain == nullptr || previous->base.vtable->release == nullptr || previous->base.vtable->deleteObject == nullptr) {
             throw std::runtime_error("locale::global: invalid global locale");
         }
         if (previous == next) {
