@@ -314,6 +314,7 @@ void htileDepthSampleKeysTests() {
     GuestTextureResource resource{};
     resource.width = extent.width;
     resource.height = extent.height;
+    resource.mipCount = 1u;
     resource.format = 22;
     resource.dccAddress = address;
     DccKeyProof proofSlot;
@@ -327,7 +328,7 @@ void htileDepthSampleKeysTests() {
         DccKeys keys;
         {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-            keys = TextureClearKeys(resource, extent.width * extent.height * 4u);
+            keys = TextureClearKeys(resource, extent.width * extent.height * BytesPerElement(resource.format));
         }
         forget();
         return keys;
@@ -425,6 +426,22 @@ void htileDepthSampleKeysTests() {
         Require(ProvedClearKeys(resource, extent.width * extent.height * 4u, proofSlot) == DccKeys::Clear1111, "a proved lookup over an HTILE fill must give the clear depth");
     }
     forget();
+
+    resource.format = 7u;
+    resource.tileMode = TextureTileMode::kZ64KBX;
+    resource.dccPipeAligned = true;
+    resource.allocatedMipCount = 1u;
+    Require(sample(0xfffffff0u, false) == DccKeys::Clear1111, "a pipe-aligned Z texture must sample the uniform D16 depth clear without a registered fill");
+    Require(sample(0u, false) == DccKeys::Clear0000, "a pipe-aligned Z texture must sample a uniform clear to zero");
+    std::fill(words.begin(), words.end(), 0xfffffff0u);
+    words.back() = 0xfffc000fu;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(TextureClearKeys(resource, extent.width * extent.height * 2u) == DccKeys::Uncompressed,
+                "a word at the end of the HTILE allocation that is expanded prevents proving a clear");
+    }
+    resource.tileMode = TextureTileMode::kR64KBX;
+    Require(sample(0xfffffff0u, false) == DccKeys::Uncompressed, "the same byte pattern on a render-target swizzle is not a depth clear");
 }
 
 void htileR16DepthSampleKeysTests() {

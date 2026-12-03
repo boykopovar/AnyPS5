@@ -304,11 +304,16 @@ void DrawColor(AgcDriver::VulkanDevice& device, std::uint64_t address, VkExtent2
     DrawTriangle(device, extent, 0.0f, color, std::nullopt);
 }
 
-ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0) {
+ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0, std::uintptr_t pipeAlignedMetadata = 0) {
     const auto& code = shaderImage2D ? Load2D : shape.type == TypeCube ? LoadCube : shape.type == Type2DArray ? LoadArray : Load2D;
     std::vector<std::uint32_t> userData(16, 0u);
     const auto out = std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(output.data())), static_cast<std::uint32_t>((reinterpret_cast<std::uintptr_t>(output.data()) >> 32u) & 0xffffu), static_cast<std::uint32_t>(output.size_bytes()), 0x31016facu};
-    const auto texture = TextureDescriptor(texels, shape);
+    auto texture = TextureDescriptor(texels, shape);
+    if (pipeAlignedMetadata != 0u) {
+        const auto meta = pipeAlignedMetadata >> 8u;
+        texture[6] = (1u << 19u) | (1u << 20u) | (1u << 21u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u);
+        texture[7] = static_cast<std::uint32_t>(meta >> 8u);
+    }
     std::copy(out.begin(), out.end(), userData.begin());
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
     userData[12] = slice;
@@ -520,6 +525,22 @@ void GuestDepthBitsCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std:
         std::snprintf(what, sizeof(what), "32-bit depth-bits read of guest memory holding 0x%08x", values[index]);
         Expect(output, values[index], what);
     }
+}
+
+void SampleClearedDepthMetadataWithoutFill(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    constexpr VkExtent2D extent{128, 128};
+    auto* texels = block.At(ReloadOffset + 0x10000u);
+    auto* keys = reinterpret_cast<std::uint32_t*>(block.At(0x910000));
+    std::memset(texels, 0, 0x10000u);
+    std::fill_n(keys, AgcDriver::Graphics::HtileMetadataBytes(extent) / sizeof(*keys), 0xfffffff0u);
+    const Shape shape{Format16Unorm, extent.width, extent.height, Type2D, 0, Swizzle64KbZX};
+    const auto sample = CompileLoad(device, texels, shape, 0, output, false, 0, reinterpret_cast<std::uintptr_t>(keys));
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        DispatchLoad(device, sample, shape, output);
+    }
+    Expect(output, Bits(1.0f), "unregistered typed D16 HTILE clear 1.0");
+    std::printf("unregistered typed D16 HTILE: %u sampled pixels 0x%08x\n", Threads, output.front());
 }
 
 bool GuestWriteAfterDrawCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
@@ -847,6 +868,10 @@ int main(int argc, char** argv) {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const std::span<std::uint32_t> output(reinterpret_cast<std::uint32_t*>(block.At(OutputOffset)), Threads);
+        if (std::find(arguments.begin(), arguments.end(), "--unregistered-d16-htile-only") != arguments.end()) {
+            SampleClearedDepthMetadataWithoutFill(*device, block, output);
+            return 0;
+        }
         const auto present = [&] {
             if (!evicting) return;
             AgcDriver::Graphics::Recorder::CountPresent();
