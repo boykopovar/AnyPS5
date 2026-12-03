@@ -6,7 +6,9 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -23,6 +25,14 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <share.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace AgcDriver {
 
@@ -88,8 +98,11 @@ public:
         bootLimit = limit;
         bootOpen = true;
         bootFile.close();
+        bootLock.Release();
         const auto name = "the boot file " + path.string();
         const std::string untouched = ": it is left as it is, nothing is compared and this boot's modules are not recorded";
+        BootLock fileLock;
+        const auto lockResult = fileLock.Take(std::filesystem::path(path).concat(".lock"));
         std::error_code error;
         const bool exists = std::filesystem::exists(path, error);
         if (error) return name + " cannot be read" + untouched;
@@ -127,6 +140,8 @@ public:
                 if (unfinished) message += " and an unfinished last record, which is left out";
             }
         }
+        if (lockResult == BootLock::Result::Busy) return message + "; another boot is recording in it, so this boot's modules are not recorded";
+        if (lockResult == BootLock::Result::Failed) return message + "; it cannot be written, so this boot's modules are not recorded";
         bootFile = std::ofstream(path, std::ios::binary | std::ios::trunc);
         if (bootFile.is_open()) {
             bootFile << BootFileHeader << '\n';
@@ -137,6 +152,7 @@ public:
             bootFile.close();
             return message + "; it cannot be written, so this boot's modules are not recorded";
         }
+        bootLock = std::move(fileLock);
         return message + "; this boot's modules are recorded in it";
     }
 
@@ -166,6 +182,7 @@ public:
             const auto record = bootRecord(program, module, sorted);
             if (bootBytes + record.size() > bootLimit) {
                 bootFile.close();
+                bootLock.Release();
                 lines.push_back("the boot file reached its limit of " + std::to_string(bootLimit) + " bytes: this boot's later modules are not recorded");
             } else {
                 bootFile << record;
@@ -174,6 +191,7 @@ public:
                     bootBytes += record.size();
                 } else {
                     bootFile.close();
+                    bootLock.Release();
                     lines.push_back("the boot file could not be written: this boot's later modules are not recorded");
                 }
             }
@@ -426,10 +444,68 @@ private:
         return record + "\n";
     }
 
+    class BootLock {
+    public:
+        enum class Result { Held, Busy, Failed };
+
+        BootLock() = default;
+        BootLock(const BootLock&) = delete;
+        BootLock& operator=(const BootLock&) = delete;
+        BootLock(BootLock&& other) noexcept : handle(std::exchange(other.handle, Closed)) {}
+        BootLock& operator=(BootLock&& other) noexcept {
+            if (this != &other) {
+                Release();
+                handle = std::exchange(other.handle, Closed);
+            }
+            return *this;
+        }
+        ~BootLock() { Release(); }
+
+        [[nodiscard]] Result Take(const std::filesystem::path& path) {
+            Release();
+#ifdef _WIN32
+            handle = _wfsopen(path.c_str(), L"ab", _SH_DENYRW);
+            if (handle != Closed) return Result::Held;
+            unsigned long code = 0;
+            _get_doserrno(&code);
+            return code == 32u || code == 33u ? Result::Busy : Result::Failed;
+#else
+            const int descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+            if (descriptor < 0) return Result::Failed;
+            if (::flock(descriptor, LOCK_EX | LOCK_NB) != 0) {
+                const bool busy = errno == EWOULDBLOCK;
+                ::close(descriptor);
+                return busy ? Result::Busy : Result::Failed;
+            }
+            handle = descriptor;
+            return Result::Held;
+#endif
+        }
+
+        void Release() {
+#ifdef _WIN32
+            if (handle != Closed) std::fclose(handle);
+#else
+            if (handle != Closed) ::close(handle);
+#endif
+            handle = Closed;
+        }
+
+    private:
+#ifdef _WIN32
+        static constexpr std::FILE* Closed = nullptr;
+        std::FILE* handle = Closed;
+#else
+        static constexpr int Closed = -1;
+        int handle = Closed;
+#endif
+    };
+
     std::mutex mutex;
     std::unordered_map<std::uint64_t, Program> programs;
     std::uint64_t printed = 0;
     bool bootOpen = false;
+    BootLock bootLock;
     std::ofstream bootFile;
     std::uint64_t bootBytes = 0;
     std::uint64_t bootLimit = BootFileBytes;
