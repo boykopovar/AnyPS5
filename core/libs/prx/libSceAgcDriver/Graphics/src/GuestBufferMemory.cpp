@@ -8195,15 +8195,17 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder) const {
         if (generation == 0) generation = GuestMemory::TrackerGeneration();
         const auto note = recorder.NewestWriteNote(region.begin, static_cast<std::size_t>(bytes));
         std::lock_guard lock(shadows.mutex);
-        auto [entry, inserted] = shadows.entries.try_emplace({region.begin, region.end});
-        if (inserted) {
-            shadows.bytes += bytes;
-            shadows.recency.push_back({region.begin, region.end});
-            entry->second = {region.buffer, context.device, recorder.Id(), serial, note, generation, std::prev(shadows.recency.end())};
-        } else {
+        const std::pair<std::uint64_t, std::uint64_t> key{region.begin, region.end};
+        if (const auto entry = shadows.entries.find(key); entry != shadows.entries.end()) {
             const auto recent = entry->second.recent;
             shadows.recency.splice(shadows.recency.end(), shadows.recency, recent);
             entry->second = {region.buffer, context.device, recorder.Id(), serial, note, generation, recent};
+        } else {
+            std::list<std::pair<std::uint64_t, std::uint64_t>> node;
+            node.push_back(key);
+            shadows.entries.try_emplace(key, CarriedShadow{region.buffer, context.device, recorder.Id(), serial, note, generation, node.begin()});
+            shadows.recency.splice(shadows.recency.end(), node);
+            shadows.bytes += bytes;
         }
         while (!shadows.recency.empty() && (shadows.entries.size() > CarriedShadows::MaxEntries || shadows.bytes > CarriedShadows::MaxBytes)) {
             const auto oldest = shadows.entries.find(shadows.recency.front());
@@ -8288,18 +8290,20 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         if (region->deviceLocal && inputSnapshot == nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0) carried = takeCarriedShadow(context, *recorder, region->begin, region->end);
         if (carried != nullptr) {
             carriedShadowCopies.fetch_add(1, std::memory_order_relaxed);
-            if (carried->Handle() != region->buffer->Handle()) {
-                if (fresh && (!addressable || carried->HasDeviceAddress()) && carried->Size() >= bytes) {
-                    region->buffer = carried;
-                } else {
-                    CopyBuffer(context, commands, carried->Handle(), 0, region->buffer->Handle(), 0, bytes);
-                    recorder->Keep(carried);
-                }
+            if (carried->Handle() == region->buffer->Handle()) {
+                recorder->Keep(region->buffer);
+            } else if (fresh && (!addressable || carried->HasDeviceAddress()) && carried->Size() >= bytes) {
+                region->buffer = carried;
+                recorder->Keep(region->buffer);
+            } else {
+                recorder->Keep(carried);
+                recorder->Keep(region->buffer);
+                CopyBuffer(context, commands, carried->Handle(), 0, region->buffer->Handle(), 0, bytes);
             }
         } else {
+            recorder->Keep(region->buffer);
             CopyBuffer(context, commands, copySource, copyOffset, region->buffer->Handle(), 0, bytes);
         }
-        recorder->Keep(region->buffer);
         if (!expected.empty()) {
             auto readback = std::make_shared<Buffer>(context, expected.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
             recorder->Keep(readback, readback->Bytes().size());
