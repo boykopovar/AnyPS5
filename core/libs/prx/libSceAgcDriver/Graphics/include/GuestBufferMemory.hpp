@@ -422,7 +422,7 @@ public:
     void AllowPassStaging() { passStaging = true; }
     void DisallowAddressStaging() { addressStaging = false; }
     void AllowAdjustedRegions() { adjustedRegions = true; }
-    bool HoldsMirror(const std::shared_ptr<ImageMirror>& mirror) const;
+    std::vector<const ImageMirror*> HeldMirrors() const;
     bool EvictMirror(const std::shared_ptr<ImageMirror>& mirror);
     bool WasEvicted(std::uint64_t address) const;
     void RecordEvicted(std::uint64_t address);
