@@ -33,6 +33,18 @@ std::uint64_t AwaitedAddress(std::span<const std::uint32_t> packet) {
     return (packet[2] & (bytes == 8 ? ~7u : ~3u)) | (static_cast<std::uint64_t>(packet[3]) << 32u);
 }
 
+bool Readable(std::span<const std::uint32_t> packet) {
+    return GuestMemory::Accessible(reinterpret_cast<const void*>(AwaitedAddress(packet)), Pm4::WaitAwaitedBytes(packet));
+}
+
+bool RememberedWaitSatisfied(std::span<const std::uint32_t> packet) {
+    return Readable(packet) && Pm4::WaitSatisfiedUnchecked(packet);
+}
+
+bool Wide(std::span<const std::uint32_t> packet) {
+    return ((packet[0] >> 8u) & 0xffu) == 0x93u;
+}
+
 bool LandsWaits(std::uint32_t queue) {
     static const bool allQueues = std::getenv("APS5_LAND_WAITS_ALL_QUEUES") != nullptr;
     return allQueues || queue != 0;
@@ -154,13 +166,13 @@ void Driver::dropPendingWaits(std::uint64_t awaited, bool satisfiedOnly) {
     if (waits.empty()) return;
     std::erase_if(waits, [awaited, satisfiedOnly](const PendingWait& wait) {
         const auto packet = std::span<const std::uint32_t>(wait.words).first(wait.count);
-        return AwaitedAddress(packet) == awaited && (!satisfiedOnly || Pm4::WaitSatisfiedUnchecked(packet));
+        return AwaitedAddress(packet) == awaited && (!satisfiedOnly || RememberedWaitSatisfied(packet));
     });
 }
 
 bool Driver::unsatisfiedWaitPending() {
     const auto& waits = pendingWaits();
-    return std::any_of(waits.begin(), waits.end(), [](const PendingWait& wait) { return !Pm4::WaitSatisfiedUnchecked(std::span<const std::uint32_t>(wait.words).first(wait.count)); });
+    return std::any_of(waits.begin(), waits.end(), [](const PendingWait& wait) { return !RememberedWaitSatisfied(std::span<const std::uint32_t>(wait.words).first(wait.count)); });
 }
 
 void Driver::NotePendingWaitForTest(std::span<const std::uint32_t> packet) {
@@ -182,10 +194,11 @@ void Driver::landPendingWaits(std::uint32_t queue) {
         for (std::size_t index = 0; index < waits.size(); ++index) {
             auto& wait = waits[index];
             if (wait.landed) continue;
-            wait.landed = true;
             const auto packet = std::span<const std::uint32_t>(wait.words).first(wait.count);
+            if (Wide(packet)) continue;
+            wait.landed = true;
             ++stats.lands;
-            if (Pm4::WaitSatisfiedUnchecked(packet)) continue;
+            if (!Readable(packet) || Pm4::WaitSatisfiedUnchecked(packet)) continue;
             const auto started = std::chrono::steady_clock::now();
             waitMemory(packet, queue, none, wait.received, false, true);
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -194,7 +207,10 @@ void Driver::landPendingWaits(std::uint32_t queue) {
             stats.maxMs = std::max(stats.maxMs, ms);
         }
     }
-    stats.dropped += std::erase_if(waits, [](const PendingWait& wait) { return Pm4::WaitSatisfiedUnchecked(std::span<const std::uint32_t>(wait.words).first(wait.count)); });
+    stats.dropped += std::erase_if(waits, [](const PendingWait& wait) {
+        const auto packet = std::span<const std::uint32_t>(wait.words).first(wait.count);
+        return !Readable(packet) || Pm4::WaitSatisfiedUnchecked(packet);
+    });
     if (profile && std::chrono::steady_clock::now() - stats.reported > std::chrono::seconds(10)) {
         AgcDriver::ProfilePrint_nid_no_patch("[landwait] queue 0x%x (10 s): %llu waits landed before a guest read, %llu had to wait for the GPU: %.1f ms in total, max %.2f ms; %llu dropped once memory satisfied them, %zu still pending\n", queue, static_cast<unsigned long long>(stats.lands), static_cast<unsigned long long>(stats.waited), stats.waitedMs, stats.maxMs, static_cast<unsigned long long>(stats.dropped), waits.size());
         stats = LandStats{};

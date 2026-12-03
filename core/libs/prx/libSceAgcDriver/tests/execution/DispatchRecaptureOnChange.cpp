@@ -82,11 +82,17 @@ std::atomic<bool> TableChangeArmed{false};
 std::atomic<bool> WaitArmed{false};
 std::atomic<bool> SatisfyArmed{false};
 std::atomic<int> TableChanges{0};
-std::array<std::uint32_t, 7> WaitPacket{};
+std::vector<std::uint32_t> WaitPacket;
 
 void ArmWait(const GuestBlock& block, std::uint32_t reference) {
     const auto label = reinterpret_cast<std::uintptr_t>(block.Words() + LabelWord);
     WaitPacket = {0xc0053c00u, 0x13u, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32u), reference, 0xffffffffu, 10u};
+    WaitArmed.store(true);
+}
+
+void ArmWait64(const GuestBlock& block, std::uint32_t low, std::uint32_t high) {
+    const auto label = reinterpret_cast<std::uintptr_t>(block.Words() + LabelWord);
+    WaitPacket = {0xc0079300u, 0x13u, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32u), low, high, 0xffffffffu, 0xffffffffu, 10u};
     WaitArmed.store(true);
 }
 
@@ -252,6 +258,16 @@ int main() {
         Expect(satisfied.checks == 1, "a dispatch captured behind an unsatisfied wait that memory satisfied before its check ran " + std::to_string(satisfied.checks) + " capture checks, not one");
         ExpectOutput(output, 0x1000u, "the dispatch whose table changed while memory satisfied the wait it was captured behind");
         Expect(satisfied.retries == 1, "the dispatch captured behind a wait memory satisfied before its check was prepared again " + std::to_string(satisfied.retries) + " times, not once");
+
+        table.Words()[LabelWord] = 0;
+        table.Words()[LabelWord + 1] = 0;
+        ArmWait64(table, 1, 1);
+        ExpectStillCompared(table, output, "a dispatch behind a WAIT_REG_MEM_64 for 0x100000001 on a label holding 0");
+        table.Words()[LabelWord] = 1;
+        ExpectStillCompared(table, output, "the same dispatch after memory satisfied only the low word of the 64-bit wait");
+        ExpectOutput(output, 0x1000u, "the dispatch behind the 64-bit wait memory has not satisfied");
+        table.Words()[LabelWord + 1] = 1;
+        ExpectSkipped(table, output, "the same dispatch after memory satisfied the 64-bit wait");
 
         AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(nullptr);
         AgcDriverShutdown_nid_postfix();
