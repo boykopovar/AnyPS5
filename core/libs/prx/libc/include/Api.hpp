@@ -224,6 +224,7 @@ int APS5_VABI LibcInternalExtCxaThreadAtexit_nid_postfix(void (APS5_VABI *destru
 const std::error_category* APS5_VABI _ZSt17iostream_categoryv_nid_postfix();
 const std::error_category* APS5_VABI IostreamCategory_nid_no_patch();
 int APS5_VABI _ZSt13_Execute_onceRSt9once_flagPFiPvS1_PS1_ES1__nid_postfix( int* flag, int (APS5_VABI *callback)(void*, void*, void**), void* arg );
+void APS5_VABI _ZNSt3__111__call_onceERVmPvPFvS2_E_nid_postfix(std::uint64_t* flag, void* argument, void (APS5_VABI *callback)(void*));
 void APS5_VABI _Atomic_store_1_nid_postfix(volatile std::uint8_t* target, std::uint8_t value, int);
 void APS5_VABI _Atomic_store_2_nid_postfix(volatile std::uint16_t* target, std::uint16_t value, int);
 void APS5_VABI _Atomic_store_4_nid_postfix(volatile std::uint32_t* target, std::uint32_t value, int);
@@ -1916,6 +1917,19 @@ LibcRaiseHandler APS5_VABI LibcExchangeRaiseHandler_nid_no_patch(LibcRaiseHandle
 [[noreturn]] void APS5_VABI __cxa_throw_bad_array_new_length_nid_postfix();
 [[noreturn]] void APS5_VABI _ZSt6_ThrowRKSt20bad_array_new_length_nid_postfix(const LibcException::ExceptionObject* error);
 [[noreturn]] void APS5_VABI _ZSt6_ThrowRKSt8bad_cast_nid_postfix(const LibcException::ExceptionObject* error);
+struct LibcxxErrorCondition {
+    std::int32_t value;
+    std::uint32_t reserved;
+    const void* category;
+};
+
+LibcxxErrorCondition APS5_VABI _ZNKSt3__114error_category23default_error_conditionEi_nid_postfix(
+    const void* category, std::int32_t value);
+bool APS5_VABI _ZNKSt3__114error_category10equivalentERKNS_10error_codeEi_nid_postfix(
+    const void* category, const LibcxxErrorCondition* code, std::int32_t condition);
+bool APS5_VABI _ZNKSt3__114error_category10equivalentEiRKNS_15error_conditionE_nid_postfix(
+    const void* category, std::int32_t code, const LibcxxErrorCondition* condition);
+
 [[noreturn]] void APS5_VABI _ZSt11_Xbad_allocv_nid_postfix();
 [[noreturn]] void APS5_VABI _ZSt14_Xout_of_rangePKc_nid_postfix(const char* message);
 [[noreturn]] void APS5_VABI _ZSt14_Xlength_errorPKc_nid_postfix(const char* message);
