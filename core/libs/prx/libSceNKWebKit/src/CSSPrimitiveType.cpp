@@ -35,7 +35,7 @@
 
 namespace {
 
-constexpr std::uint32_t InvalidAccessError = 15;
+constexpr std::int32_t InvalidAccessError = 12;
 
 enum Unit : std::uint8_t {
     Unknown = 0, Number = 1, Percentage = 2,

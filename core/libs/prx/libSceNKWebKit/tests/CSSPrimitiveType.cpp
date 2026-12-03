@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/include/CSSNumericExports.hpp"
+#include "prx/libSceNKWebKit/include/DOMExceptionExports.hpp"
 
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 
@@ -12,6 +13,12 @@ std::uint8_t APS5_VABI Degrees(const void*) { return 11; }
 
 double APS5_VABI CalculatedNumber(const void*, std::uint8_t unit) {
     return unit == 11 ? -25.0 : 99.0;
+}
+
+bool IsInvalidAccessError(std::int32_t code) {
+    const auto& description = _ZN7WebCore12DOMException11descriptionENS_13ExceptionCodeE(code);
+    return description.name && std::string_view(description.name) == "InvalidAccessError" &&
+        description.legacyCode == 15;
 }
 
 }  // namespace
@@ -50,7 +57,7 @@ int main() {
     };
     if (!convert(5) || result.value != 240 || !convert(18) || result.value != 2.5f)
         return 3;
-    if (convert(14) || result.error.code != 15 || result.error.message)
+    if (convert(14) || !IsInvalidAccessError(result.error.code) || result.error.message)
         return 4;
     length.flags = 2;
     if (convert(1) || !convert(2) || result.value != 2.5f)
@@ -84,7 +91,7 @@ int main() {
     familyName.impl = nullptr;
     stringValue.flags = 1;
     _ZNK7WebCore17CSSPrimitiveValue14getStringValueEv(&stringResult, &stringValue);
-    if (stringResult.hasValue || stringResult.error.code != 15 || stringResult.error.message || text.refCount != 2)
+    if (stringResult.hasValue || !IsInvalidAccessError(stringResult.error.code) || stringResult.error.message || text.refCount != 2)
         return 10;
     stringValue.flags = 19;
     stringValue.field = nullptr;
