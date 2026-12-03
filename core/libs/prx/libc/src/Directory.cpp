@@ -17,7 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 #include <string>
 #ifdef _WIN32
@@ -188,6 +188,7 @@ struct Directory {
     std::size_t pendingCursor = 0;
     bool indexed = false;
     bool descriptorDirectory = false;
+    bool closed = false;
     std::mutex mutex;
     int descriptor = -1;
     int (APS5_VABI* closeDescriptor)(int) = nullptr;
@@ -232,7 +233,7 @@ bool TryCopyOut(void* destination, const void* source, std::size_t bytes) {
 
 struct DirectoryRegistry {
     std::mutex mutex;
-    std::unordered_set<Directory*> live;
+    std::unordered_map<Directory*, std::shared_ptr<Directory>> live;
 };
 
 DirectoryRegistry& GetDirectoryRegistry() {
@@ -240,20 +241,20 @@ DirectoryRegistry& GetDirectoryRegistry() {
     return *registry;
 }
 
-void* RegisterDirectory(std::unique_ptr<Directory> directory) {
+void* RegisterDirectory(std::shared_ptr<Directory> directory) {
     Directory* raw = directory.get();
     auto& registry = GetDirectoryRegistry();
     std::lock_guard lock(registry.mutex);
-    registry.live.insert(raw);
-    return directory.release();
+    registry.live.emplace(raw, std::move(directory));
+    return raw;
 }
 
-Directory* LookupDirectory(void* handle) {
+std::shared_ptr<Directory> LookupDirectory(void* handle) {
     if (!handle) return nullptr;
     auto& registry = GetDirectoryRegistry();
     std::lock_guard lock(registry.mutex);
     const auto it = registry.live.find(static_cast<Directory*>(handle));
-    return it == registry.live.end() ? nullptr : *it;
+    return it == registry.live.end() ? nullptr : it->second;
 }
 
 void SeekDirectoryLocked(Directory& directory, std::int64_t location) {
@@ -445,7 +446,7 @@ void* APS5_VABI OpenDirectory_nid_no_patch(const char* path) {
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) { errno = error; return nullptr; }
     if (copy.empty()) { errno = 2; return nullptr; }
     try {
-        auto directory = std::make_unique<Directory>();
+        auto directory = std::make_shared<Directory>();
         if (const int error = ResolvePathError_nid_no_patch(copy.c_str(), directory->path, false, true)) { errno = error; return nullptr; }
         if (AppArchiveHasDirectory_nid_no_patch(directory->path)) {
             OpenIndexed(*directory);
@@ -464,14 +465,15 @@ void* APS5_VABI OpenDirectory_nid_no_patch(const char* path) {
 }
 
 GuestDirectoryEntry* APS5_VABI ReadDirectory_nid_no_patch(void* handle) {
-    auto* directory = LookupDirectory(handle);
+    auto directory = LookupDirectory(handle);
     if (!directory) { errno = 9; return nullptr; }
     std::lock_guard lock(directory->mutex);
+    if (directory->closed) { errno = 9; return nullptr; }
     return ReadEntry(*directory, 1);
 }
 
 int APS5_VABI ReadDirectoryEntry_nid_no_patch(void* handle, GuestDirectoryEntry* entry, GuestDirectoryEntry** result) {
-    auto* directory = LookupDirectory(handle);
+    auto directory = LookupDirectory(handle);
     if (!directory) return 9;
     if (!entry || !result) throw std::invalid_argument("readdir_r: null entry or result");
     const int savedError = errno;
@@ -479,6 +481,10 @@ int APS5_VABI ReadDirectoryEntry_nid_no_patch(void* handle, GuestDirectoryEntry*
     GuestDirectoryEntry* next = nullptr;
     {
         std::lock_guard lock(directory->mutex);
+        if (directory->closed) {
+            errno = savedError;
+            return 9;
+        }
         next = ReadEntry(*directory, 1);
         if (next && !TryCopyOut(entry, next, next->recordLength)) {
             errno = savedError;
@@ -497,20 +503,25 @@ int APS5_VABI ReadDirectoryEntry_nid_no_patch(void* handle, GuestDirectoryEntry*
 
 int APS5_VABI CloseDirectory_nid_no_patch(void* handle) {
     if (!handle) { errno = 9; return -1; }
-    Directory* raw = nullptr;
+    std::shared_ptr<Directory> directory;
     {
         auto& registry = GetDirectoryRegistry();
         std::lock_guard lock(registry.mutex);
         const auto it = registry.live.find(static_cast<Directory*>(handle));
         if (it == registry.live.end()) { errno = 9; return -1; }
-        raw = *it;
+        directory = std::move(it->second);
         registry.live.erase(it);
     }
-    std::unique_ptr<Directory> directory(raw);
+    std::lock_guard lock(directory->mutex);
+    directory->closed = true;
     int result = directory->native ? CloseNative(directory->native) : 0;
     directory->native = nullptr;
     if (result) errno = DirectoryError(errno);
-    if (directory->closeDescriptor && directory->closeDescriptor(directory->descriptor) != 0) result = -1;
+    if (directory->closeDescriptor) {
+        auto closeDescriptor = directory->closeDescriptor;
+        directory->closeDescriptor = nullptr;
+        if (closeDescriptor(directory->descriptor) != 0) result = -1;
+    }
     return result;
 }
 
@@ -615,9 +626,10 @@ int APS5_VABI alphasort_nid_postfix(const GuestDirectoryEntry* const* left, cons
 }
 
 void APS5_VABI rewinddir_nid_postfix(void* handle) {
-    auto* directory = LookupDirectory(handle);
+    auto directory = LookupDirectory(handle);
     if (!directory) { errno = 9; return; }
     std::lock_guard lock(directory->mutex);
+    if (directory->closed) { errno = 9; return; }
     if (directory->descriptorDirectory) {
         if (directory->seekDescriptor(directory->descriptor, 0, 0) >= 0) {
             directory->pending.clear();
@@ -630,14 +642,14 @@ void APS5_VABI rewinddir_nid_postfix(void* handle) {
         directory->entries.clear();
         directory->cursor = 0;
         directory->indexed = false;
-        const auto restore = [directory, &entries, cursor, indexed] {
-            if (directory->native) {
-                CloseNative(directory->native);
-                directory->native = nullptr;
+        const auto restore = [dir = directory.get(), &entries, cursor, indexed] {
+            if (dir->native) {
+                CloseNative(dir->native);
+                dir->native = nullptr;
             }
-            directory->entries = std::move(entries);
-            directory->cursor = cursor;
-            directory->indexed = indexed;
+            dir->entries = std::move(entries);
+            dir->cursor = cursor;
+            dir->indexed = indexed;
         };
         try { OpenIndexed(*directory); }
         catch (const std::bad_alloc&) { restore(); errno = 12; }
@@ -648,9 +660,10 @@ void APS5_VABI rewinddir_nid_postfix(void* handle) {
 }
 
 std::int64_t APS5_VABI telldir_nid_postfix(void* handle) {
-    auto* directory = LookupDirectory(handle);
+    auto directory = LookupDirectory(handle);
     if (!directory) { errno = 9; return -1; }
     std::lock_guard lock(directory->mutex);
+    if (directory->closed) { errno = 9; return -1; }
     if (directory->descriptorDirectory) {
         const auto position = directory->seekDescriptor(directory->descriptor, 0, 1);
         if (position < 0) return position;
@@ -661,28 +674,33 @@ std::int64_t APS5_VABI telldir_nid_postfix(void* handle) {
 }
 
 void APS5_VABI seekdir_nid_postfix(void* handle, std::int64_t location) {
-    auto* directory = LookupDirectory(handle);
+    auto directory = LookupDirectory(handle);
     if (!directory) { errno = 9; return; }
     std::lock_guard lock(directory->mutex);
+    if (directory->closed) { errno = 9; return; }
     SeekDirectoryLocked(*directory, location);
 }
 
 extern "C" GuestDirectoryEntry* APS5_VABI ReadDirectoryUnlocked_nid_no_patch(void* handle, int skip) {
-    auto* directory = LookupDirectory(handle);
+    auto directory = LookupDirectory(handle);
     if (!directory) { errno = 9; return nullptr; }
+    std::lock_guard lock(directory->mutex);
+    if (directory->closed) { errno = 9; return nullptr; }
     return ReadEntry(*directory, skip);
 }
 
 extern "C" void APS5_VABI SeekDirectoryUnlocked_nid_no_patch(void* handle, std::int64_t location) {
-    auto* directory = LookupDirectory(handle);
+    auto directory = LookupDirectory(handle);
     if (!directory) { errno = 9; return; }
+    std::lock_guard lock(directory->mutex);
+    if (directory->closed) { errno = 9; return; }
     SeekDirectoryLocked(*directory, location);
 }
 
 void* APS5_VABI OpenDescriptorDirectory_nid_no_patch(const char* hostPath, int descriptor, int (APS5_VABI* closeDescriptor)(int), std::uint64_t position,
     int (APS5_VABI* readDescriptor)(int, char*, int), std::int64_t (APS5_VABI* seekDescriptor)(int, std::int64_t, int)) {
     try {
-        auto directory = std::make_unique<Directory>();
+        auto directory = std::make_shared<Directory>();
         directory->path = std::filesystem::path(reinterpret_cast<const char8_t*>(hostPath));
         if (readDescriptor && seekDescriptor) {
             directory->descriptor = descriptor;

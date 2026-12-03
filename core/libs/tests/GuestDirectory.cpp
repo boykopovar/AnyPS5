@@ -4,6 +4,7 @@
 #include "prx/libc/include/RenameDot.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "SceTypes.hpp"
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -241,6 +243,26 @@ int main() {
         requireInvalidArg([&] { alphasort_nid_postfix(&validPtr, &badEntryPtr); });
         requireInvalidArg([&] { alphasort_nid_postfix(&nullEntryPtr, &validPtr); });
         requireInvalidArg([&] { alphasort_nid_postfix(&validPtr, &nullEntryPtr); });
+    }
+    for (int round = 0; round < 32; ++round) {
+        void* concurrent = opendir_nid_postfix(root.string().c_str());
+        Require(concurrent != nullptr);
+        std::atomic<bool> ready{false};
+        std::thread reader([&] {
+            ready.store(true, std::memory_order_release);
+            GuestDirectoryEntry localEntry{};
+            GuestDirectoryEntry* localResult = nullptr;
+            for (int iter = 0; iter < 64; ++iter) {
+                const int rc = readdir_r_nid_postfix(concurrent, &localEntry, &localResult);
+                if (rc == 9) break;
+                rewinddir_nid_postfix(concurrent);
+                (void)telldir_nid_postfix(concurrent);
+                seekdir_nid_postfix(concurrent, 0);
+            }
+        });
+        while (!ready.load(std::memory_order_acquire)) {}
+        Require(closedir_nid_postfix(concurrent) == 0);
+        reader.join();
     }
     Require(opendir_nid_postfix((root / "missing").string().c_str()) == nullptr);
     Require(*__error_nid_postfix() == 2);
