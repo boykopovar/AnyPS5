@@ -88,6 +88,7 @@ int main() {
     ExpectPton(Inet6, "::/1", shortZero, 1, 1);
     const std::uint8_t shortHigh[1] = {0x80};
     ExpectPton(Inet6, "8000::/1", shortHigh, 1, 1);
+    ExpectPtonError(Inet6, "2001:db8::1/32", ErrorEnoent);
 
     const std::uint8_t nsap[7] = {0x47, 0x00, 0x05, 0x80, 0x00, 0x5a, 0x00};
     std::uint8_t binary[16] = {};

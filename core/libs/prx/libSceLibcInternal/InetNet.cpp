@@ -373,7 +373,7 @@ bool Ipv6Pton(GuestText& source, std::vector<std::uint8_t>& dst, std::size_t siz
     endp = static_cast<std::size_t>(words) * 2;
     if (hasColon) {
         const std::size_t count = tp - colonp;
-        if (tp == endp) return Fail(GuestEnoent);
+        if (tp >= endp) return Fail(GuestEnoent);
         for (std::size_t i = 1; i <= count; i++) {
             if (endp < i) return Fail(GuestEnoent);
             tmp[endp - i] = tmp[colonp + count - i];
