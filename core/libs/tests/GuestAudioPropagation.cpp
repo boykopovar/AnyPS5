@@ -648,9 +648,23 @@ int main() {
                 "zero rays invalidate every owned route despite one guest output slot");
         Require(sceAudioPropagationPortalDestroy(system, portalBC2) == 0, "destroy second B-C portal");
         Require(sceAudioPropagationPortalDestroy(system, portalBC1) == 0, "destroy first B-C portal");
-        Require(sceAudioPropagationRoomDestroy(system, roomC) == 0, "destroy room C");
         Require(sceAudioPropagationPortalDestroy(system, portalAB) == 0, "destroy portal A-B");
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, calcOut.data(), 1) == 0 &&
+                calcOut[0].pointCount == 0 && calcOut[0].flags == AudioPropagation::PathInvalid,
+                "disconnected distinct rooms suppress direct path");
+        Require(sceAudioPropagationRoomDestroy(system, roomC) == 0, "destroy room C");
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, calcOut.data(), 1) == 0 &&
+                calcOut[0].pointCount == 2 && calcOut[0].flags == 0,
+                "destroying source room clears stale room reference and restores direct path");
+        const AudioPropagation::Attribute sourceRoomB{5, 0, &roomB, sizeof(roomB), 0, 0};
+        Require(sceAudioPropagationSourceSetAttributes(source, &sourceRoomB, 1) == 0, "assign source room B");
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, calcOut.data(), 1) == 0 &&
+                calcOut[0].pointCount == 0 && calcOut[0].flags == AudioPropagation::PathInvalid,
+                "disconnected room B and room A suppress direct path");
         Require(sceAudioPropagationRoomDestroy(system, roomA) == 0, "destroy room A");
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, calcOut.data(), 1) == 0 &&
+                calcOut[0].pointCount == 2 && calcOut[0].flags == 0,
+                "destroying listener room clears stale room reference and restores direct path");
         Require(sceAudioPropagationRoomDestroy(system, roomB) == 0, "destroy room B");
     }
 
@@ -1081,6 +1095,33 @@ int main() {
         render(direct);
         Require(direct.out[256] > 0.0f, "calculated direct path renders the impulse");
         Require(sceAudioPropagationSystemDestroy(direct.system) == 0, "direct render system destroy");
+
+        MeasuredRig atomicCalc;
+        make(atomicCalc, none);
+        atomicCalc.pcm[0] = 1.0f;
+        attributes(atomicCalc);
+        AudioPropagation::AudioPath atomicPath{};
+        atomicPath.desc = {AudioPropagation::PathId, sizeof(atomicPath)};
+        Require(sceAudioPropagationSourceCalculateAudioPaths(atomicCalc.source, directRays.data(), 6, 1, &atomicPath, 1) == 0 &&
+                atomicPath.pointCount == 2, "commit initial direct path");
+        const float farListenerPos[4]{5000.0f, 0.0f, 0.0f, 0.0f};
+        const AudioPropagation::Attribute farListenerAttr{0, 0, farListenerPos, sizeof(farListenerPos), 0, 0};
+        Require(sceAudioPropagationSystemSetAttributes(atomicCalc.system, &farListenerAttr, 1) == 0, "set out-of-range listener position");
+        AudioPropagation::AudioPath rejectedOut{};
+        rejectedOut.desc = {AudioPropagation::PathId, sizeof(rejectedOut)};
+        rejectedOut.pointCount = 1;
+        rejectedOut.flags = AudioPropagation::PathPortal;
+        RequireThrows<std::runtime_error>([&] {
+            sceAudioPropagationSourceCalculateAudioPaths(atomicCalc.source, directRays.data(), 6, 1, &rejectedOut, 1);
+        }, "out-of-range path calculation throws");
+        Require(rejectedOut.pointCount == 1 && rejectedOut.flags == AudioPropagation::PathPortal,
+                "failed path calculation did not overwrite guest outputs");
+        std::uint32_t atomicPoints = 0;
+        Require(sceAudioPropagationPathGetNumPoints(atomicCalc.path, &atomicPoints) == 0 && atomicPoints == 2,
+                "failed path calculation preserved committed path state");
+        render(atomicCalc);
+        Require(atomicCalc.out[256] > 0.0f, "failed path calculation preserved committed render state");
+        Require(sceAudioPropagationSystemDestroy(atomicCalc.system) == 0, "atomic calc system destroy");
 
         MeasuredRig bent;
         make(bent, none);

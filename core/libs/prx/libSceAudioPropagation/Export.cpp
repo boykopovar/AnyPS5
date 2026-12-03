@@ -254,6 +254,18 @@ void destroyObject(AudioPropagationHandle system, AudioPropagationHandle handle,
     if (kind == Kind::Portal) {
         state.portalAttrs.erase(handle);
     }
+    if (kind == Kind::Room) {
+        std::erase_if(state.sourceRooms, [&](const auto& entry) { return entry.second == handle; });
+        const auto sysAttrIt = state.systemAttrs.find(system);
+        if (sysAttrIt != state.systemAttrs.end() && sysAttrIt->second.room == handle) {
+            sysAttrIt->second.room = 0;
+        }
+        for (auto& [portalHandle, pAttr] : state.portalAttrs) {
+            for (auto& roomHandle : pAttr.rooms) {
+                if (roomHandle == handle) roomHandle = 0;
+            }
+        }
+    }
     state.objects.erase(handle);
 }
 
@@ -399,30 +411,33 @@ float coneGain(const SourceInfo& info, const float* toward) {
     return info.attribute3Values[0] + t * (info.attribute3Values[2] - info.attribute3Values[0]);
 }
 
-void computePathRender(Registry& state, AudioPropagationHandle path, const PathState& updated) {
-    auto& render = state.pathRenders[path];
+PathRender buildPathRender(const Registry& state, AudioPropagationHandle path, const PathState& updated) {
+    PathRender render{};
+    if (const auto existing = state.pathRenders.find(path); existing != state.pathRenders.end()) {
+        render = existing->second;
+    }
     const auto& data = updated.data;
     render.active = false;
     render.unsupported = nullptr;
     render.filtered = false;
     if (updated.gain <= 0.0f || data.pointCount == 0 || (data.flags & PathInvalid) != 0) {
         render.target = {};
-        return;
+        return render;
     }
     render.active = true;
     if ((data.flags & PathPortal) != 0) {
         render.unsupported = "a portal path";
-        return;
+        return render;
     }
     const bool direct = data.pointCount == 2;
     if (!direct && data.pointCount != 3) {
         render.unsupported = "a path with neither two nor three points";
-        return;
+        return render;
     }
     const auto& listenerPoint = data.points[data.pointCount - 1];
     if (data.points[0].material != 0 || listenerPoint.material != 0 || (!direct && data.points[1].material == 0)) {
         render.unsupported = "a path with unsupported point materials";
-        return;
+        return render;
     }
     AudioPropagationHandle owner = 0;
     for (const auto& [source, handles] : state.sourcePaths) {
@@ -435,7 +450,7 @@ void computePathRender(Registry& state, AudioPropagationHandle path, const PathS
     const auto& info = state.sourceInfos.at(owner);
     if (info.attribute2Mode > 5) {
         render.unsupported = "a rolloff model above 5";
-        return;
+        return render;
     }
     const auto& system = *reinterpret_cast<const SystemState*>(state.objects.at(path).system);
     float length = 0.0f;
@@ -477,10 +492,22 @@ void computePathRender(Registry& state, AudioPropagationHandle path, const PathS
         for (auto& component : v) component /= norm;
     }
     render.target = {gain, -v[0] * gain, v[1] * gain, v[2] * gain};
+    return render;
 }
 
-void updateCalculatedPaths(Registry& state, AudioPropagationHandle source, const std::vector<AudioPath>& computed) {
+void computePathRender(Registry& state, AudioPropagationHandle path, const PathState& updated) {
+    state.pathRenders[path] = buildPathRender(state, path, updated);
+}
+
+struct PreparedPathUpdate {
+    AudioPropagationHandle handle = 0;
+    PathState state{};
+    PathRender render{};
+};
+
+std::array<PreparedPathUpdate, MaxPaths> prepareCalculatedPaths(const Registry& state, AudioPropagationHandle source, const std::vector<AudioPath>& computed) {
     const auto& owned = state.sourcePaths.at(source);
+    std::array<PreparedPathUpdate, MaxPaths> prepared{};
     for (std::size_t slot = 0; slot < owned.size(); ++slot) {
         PathState updated{};
         if (slot < computed.size()) {
@@ -490,8 +517,15 @@ void updateCalculatedPaths(Registry& state, AudioPropagationHandle source, const
             updated.data.desc = {PathId, sizeof(AudioPath)};
             updated.data.flags = PathInvalid;
         }
-        state.paths.at(owned[slot]) = updated;
-        computePathRender(state, owned[slot], updated);
+        prepared[slot] = {owned[slot], updated, buildPathRender(state, owned[slot], updated)};
+    }
+    return prepared;
+}
+
+void commitCalculatedPaths(Registry& state, const std::array<PreparedPathUpdate, MaxPaths>& prepared) {
+    for (const auto& entry : prepared) {
+        state.paths.at(entry.handle) = entry.state;
+        state.pathRenders[entry.handle] = entry.render;
     }
 }
 
@@ -894,11 +928,12 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCalculateAudioPaths(AudioPropaga
             require(copyGuestIn(desc, reinterpret_cast<const AudioPropagationStructDescriptor*>(outputs + index * sizeof(AudioPath) + offsetof(AudioPath, desc))), __func__);
             requireDescriptor(&desc, PathId, sizeof(AudioPath), __func__);
         }
+        const auto prepared = prepareCalculatedPaths(state, source, {});
         const PathResult none{0, PathInvalid};
         for (std::uint32_t index = 0; index < pathCount; ++index) {
             require(copyGuestOut(reinterpret_cast<PathResult*>(outputs + index * sizeof(AudioPath) + offsetof(AudioPath, pointCount)), none), __func__);
         }
-        updateCalculatedPaths(state, source, {});
+        commitCalculatedPaths(state, prepared);
         return 0;
     }
     if (rayCount != 6 || reflectionOrder == 0 || pathCount == 0) return ErrorInvalidArgument;
@@ -1010,6 +1045,8 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCalculateAudioPaths(AudioPropaga
         }
     }
 
+    const auto prepared = prepareCalculatedPaths(state, source, computed);
+
     for (std::uint32_t index = 0; index < pathCount; ++index) {
         if (index < computed.size()) {
             require(copyGuestOut(reinterpret_cast<AudioPath*>(outputs + index * sizeof(AudioPath)), computed[index]), __func__);
@@ -1019,7 +1056,7 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCalculateAudioPaths(AudioPropaga
         }
     }
 
-    updateCalculatedPaths(state, source, computed);
+    commitCalculatedPaths(state, prepared);
     return 0;
 }
 
