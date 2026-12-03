@@ -5275,7 +5275,7 @@ HtileSample SampledHtileClear(const GuestTextureResource& resource) {
     }
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(resource.dccAddress), bytes)) return HtileSample::Stored;
     if (!GuestMemory::GpuMutex().HeldByThisThread()) return HtileSample::Stored;
-    if (descriptorHtile && Recorder::SnapshotWriteOverlaps(resource.dccAddress, bytes)) return HtileSample::Stored;
+    if (descriptorHtile && (Recorder::SnapshotWriteOverlaps(resource.dccAddress, bytes) || copiedOver(resource.dccAddress, bytes))) return HtileSample::Stored;
     const std::span words(reinterpret_cast<const std::uint32_t*>(resource.dccAddress), bytes / sizeof(std::uint32_t));
     const auto proves = [&](float depth) { return std::ranges::any_of(std::array{true, false}, [&](bool depthOnly) { return std::ranges::all_of(words, [&](std::uint32_t word) { return htileProvesClear(word, depthOnly, depth); }); }); };
     const bool zero = proves(0.0f);

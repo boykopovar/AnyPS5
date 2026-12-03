@@ -433,6 +433,11 @@ void htileDepthSampleKeysTests() {
     resource.allocatedMipCount = 1u;
     Require(sample(0xfffffff0u, false) == DccKeys::Clear1111, "a pipe-aligned Z texture must sample the uniform D16 depth clear without a registered fill");
     Require(sample(0u, false) == DccKeys::Clear0000, "a pipe-aligned Z texture must sample a uniform clear to zero");
+    NoteCopyDestination(address + bytes - sizeof(std::uint32_t), sizeof(std::uint32_t));
+    Require(sample(0xfffffff0u, false) == DccKeys::Uncompressed,
+            "an unregistered pipe-aligned Z texture must read copied HTILE words as stored");
+    Require(sample(0xfffffff0u, true) == DccKeys::Clear1111,
+            "an explicit HTILE clear after a copy must supply the clear depth");
     std::fill(words.begin(), words.end(), 0xfffffff0u);
     words.back() = 0xfffc000fu;
     {
