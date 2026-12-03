@@ -108,7 +108,7 @@ int APS5_VABI get_self_auth_info_nid_postfix(KernelAuthInfo* info) {
 }
 
 int APS5_VABI get_vm_map_timestamp_nid_postfix(void) {
-    return static_cast<int>(static_cast<std::uint32_t>(GuestAllocations::GuestAllocationsGeneration_nid_postfix()));
+    return static_cast<int>(static_cast<std::uint32_t>(GuestAllocations::GuestAllocationsMapGeneration_nid_postfix()));
 }
 
 int APS5_VABI ipmimgr_call_nid_postfix(void) {
@@ -1762,7 +1762,10 @@ int APS5_VABI scePthreadGetconcurrency(void) {
 }
 
 int APS5_VABI scePthreadGetcpuclockid(Pthread thread, int* clockId) {
-    return SceResult(pthread_getcpuclockid_nid_postfix(thread, clockId));
+    const int error = pthread_getcpuclockid_nid_postfix(thread, clockId);
+    if (error != 0) return SceResult(error);
+    constexpr int ClockThreadCpuTimeId = 14;
+    return CopyOutBytes(clockId, &ClockThreadCpuTimeId, sizeof(ClockThreadCpuTimeId)) ? 0 : SceKernelError(14);
 }
 
 
