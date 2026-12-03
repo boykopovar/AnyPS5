@@ -69,6 +69,17 @@ private:
     bool previous;
 };
 
+class SynchronousDrawCompileScope {
+public:
+    SynchronousDrawCompileScope();
+    ~SynchronousDrawCompileScope();
+    SynchronousDrawCompileScope(const SynchronousDrawCompileScope&) = delete;
+    SynchronousDrawCompileScope& operator=(const SynchronousDrawCompileScope&) = delete;
+
+private:
+    bool previous;
+};
+
 bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited);
 void NoteDispatchDropped(std::uint64_t address);
 void NoteDispatchRecorded(std::uint64_t address);
