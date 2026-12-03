@@ -1259,6 +1259,24 @@ void ShaderStageTests() {
         expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "unsupported geometry input or output assembly");
     }
     {
+        auto rect = makeState();
+        rect.userConfig[0x242] = 7;
+        rect.context[0x2d5] = 0x2030;
+        rect.userConfig[0x25b] = 0x4020;
+        rect.context[0x1ff] = 256;
+        rect.context[0x2ce] = 3;
+        rect.context[0x29b] = 2;
+        rect.context[0x2ab] = 4;
+        rect.shader[0x8a] = 3u << 29u;
+        rect.shader[0x8b] = 3u << 16u;
+        const auto state = AgcDriver::Graphics::DecodeState(rect);
+        Require(state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && !state.rectList && state.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && state.stages.mesh, "a rect list with a geometry program did not decode as triangle-list input");
+        const auto& mesh = *state.stages.mesh;
+        Require(mesh.inputPrimitive == 7 && mesh.primitivesPerGroup == 10 && mesh.verticesPerGroup == 30 && mesh.maxVertices == 256 && mesh.maxPrimitives == 32 && mesh.threadsPerGroup == 256 && mesh.esgsItemSize == 4 && mesh.outputPrimitiveSize == 3, "a rect-list subgroup did not decode as ten pre-expanded triangles per subgroup");
+        rect.userConfig[0x242] = 17;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(rect); }, "unsupported geometry input or output assembly");
+    }
+    {
         auto fast = makeState();
         fast.userConfig[0x242] = 1;
         fast.context[0x2d5] = 0x482030;
@@ -1284,7 +1302,7 @@ void ShaderStageTests() {
         fast.userConfig[0x25b] = 0x402;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(fast); }, "fast launch other than one vertex and one primitive per subgroup");
         fast.userConfig[0x25b] = 0x201;
-        for (const std::uint32_t type : {2u, 3u, 4u, 5u, 6u, 21u}) {
+        for (const std::uint32_t type : {2u, 3u, 4u, 5u, 6u, 7u, 21u}) {
             fast.userConfig[0x242] = type;
             const auto typed = AgcDriver::Graphics::DecodeState(fast);
             const auto& typedMesh = *typed.stages.mesh;
