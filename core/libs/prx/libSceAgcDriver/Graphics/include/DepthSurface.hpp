@@ -136,6 +136,7 @@ std::shared_ptr<Texture> DepthSurfaceFirstSample(const Context& context, std::sp
 std::size_t DepthPlaneCopyCount();
 VkDeviceSize DepthPlaneCopyBytes();
 VkDeviceSize DepthPlaneCopyBudget(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported = nullptr, bool integratedGpu = false);
+VkDeviceSize DepthPlaneCopyBudget(const Context& context);
 VkFormat HostDepthFormat(const Context& context, VkFormat format);
 float HostDepthBiasConstant(const Context& context, VkFormat format, float constant);
 std::shared_ptr<StorageTexture> DepthSurfaceStorage(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint32_t mip);

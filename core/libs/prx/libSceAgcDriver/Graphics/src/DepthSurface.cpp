@@ -3141,6 +3141,17 @@ std::map<std::tuple<VkDevice, std::uint64_t, std::uint32_t, std::uint32_t, VkFor
     return *copies;
 }
 
+struct CachedPlaneCopyBudget {
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    std::uint64_t present = 0;
+    VkDeviceSize budget = 0;
+};
+
+std::map<VkDevice, CachedPlaneCopyBudget>& planeCopyBudgets() {
+    static auto* budgets = new std::map<VkDevice, CachedPlaneCopyBudget>();
+    return *budgets;
+}
+
 std::uint64_t& planeCopyClock() {
     static std::uint64_t clock = 0;
     return clock;
@@ -3156,7 +3167,7 @@ bool systemMemoryHeap(const VkPhysicalDeviceMemoryProperties& memory, std::uint3
     return typed;
 }
 
-VkDeviceSize depthPlaneCopyBudget(const Context& context) {
+VkDeviceSize depthPlaneCopyBudget(const Context& context, std::uint64_t present) {
     static const std::optional<VkDeviceSize> configured = []() -> std::optional<VkDeviceSize> {
         const char* text = std::getenv("APS5_DEPTH_PLANE_COPY_MIB");
         if (text == nullptr) return std::nullopt;
@@ -3164,11 +3175,17 @@ VkDeviceSize depthPlaneCopyBudget(const Context& context) {
     }();
     if (configured.has_value()) return *configured;
     if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return DepthPlaneCopyBudget(context.memory, nullptr, context.integratedGpu);
+    auto& budgets = planeCopyBudgets();
+    if (context.device != VK_NULL_HANDLE) {
+        if (const auto it = budgets.find(context.device); it != budgets.end() && it->second.physical == context.physical && it->second.present == present) return it->second.budget;
+    }
     VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
     VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
     properties.pNext = &reported;
     context.memoryProperties2(context.physical, &properties);
-    return DepthPlaneCopyBudget(context.memory, &reported, context.integratedGpu);
+    const auto budget = DepthPlaneCopyBudget(context.memory, &reported, context.integratedGpu);
+    if (context.device != VK_NULL_HANDLE) budgets[context.device] = {context.physical, present, budget};
+    return budget;
 }
 
 bool evictPlaneCopies(const Context& context, const std::tuple<VkDevice, std::uint64_t, std::uint32_t, std::uint32_t, VkFormat>& keep) {
@@ -3181,9 +3198,9 @@ bool evictPlaneCopies(const Context& context, const std::tuple<VkDevice, std::ui
         if (entry.first != keep) evictable = true;
     }
     if (!evictable) return false;
-    const auto budget = depthPlaneCopyBudget(context);
-    if (budget == 0) return false;
     const auto present = Recorder::Presents();
+    const auto budget = depthPlaneCopyBudget(context, present);
+    if (budget == 0) return false;
     const auto ceiling = budget + std::min(budget, std::numeric_limits<VkDeviceSize>::max() - budget);
     bool evicted = false;
     while (total > budget) {
@@ -5300,6 +5317,7 @@ void ClearDepthSurfaces(VkDevice device) {
     std::erase_if(expandWrites(), [&](const auto& entry) { return entry.first.first == device; });
     std::erase_if(unstoredExpands(), [&](const auto& entry) { return entry.first.first == device; });
     std::erase_if(planeCopies(), [&](const auto& entry) { return std::get<0>(entry.first) == device; });
+    planeCopyBudgets().erase(device);
     std::erase_if(layeredStorages(), [&](const auto& entry) { return std::get<0>(entry.first) == device; });
     {
         std::lock_guard passesLock(depthToStoragePassesMutex());
@@ -5335,6 +5353,11 @@ VkDeviceSize DepthPlaneCopyBudget(const VkPhysicalDeviceMemoryProperties& memory
     if (largest && reported != nullptr && reported->heapBudget[*largest] != 0) size = std::min(size, reported->heapBudget[*largest]);
     if (largest && (integratedGpu || systemMemoryHeap(memory, *largest))) return std::max<VkDeviceSize>(VkDeviceSize{256} << 20u, size / 64u);
     return std::max<VkDeviceSize>(VkDeviceSize{256} << 20u, size / 16u);
+}
+
+VkDeviceSize DepthPlaneCopyBudget(const Context& context) {
+    std::lock_guard lock(surfacesMutex());
+    return depthPlaneCopyBudget(context, Recorder::Presents());
 }
 
 namespace {
