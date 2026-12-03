@@ -1086,9 +1086,11 @@ void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5closeEv_nid_post
             throw std::invalid_argument("libc++ filebuf: unreadable virtual table");
         return methods;
     };
-    const auto sync = readVirtuals(state.vtable).sync;
-    if (sync == nullptr)
-        throw std::invalid_argument("libc++ filebuf: missing sync method");
+    const auto methods = readVirtuals(state.vtable);
+    if (!GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(methods.sync)))
+        throw std::invalid_argument("libc++ filebuf: invalid sync method");
+    if (!GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(methods.setBuffer)))
+        throw std::invalid_argument("libc++ filebuf: invalid setbuf method");
 
     const auto closeFile = [&] {
         const int result = fclose_nid_postfix(state.file);
@@ -1101,7 +1103,7 @@ void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5closeEv_nid_post
 
     int syncResult;
     try {
-        syncResult = sync(self);
+        syncResult = methods.sync(self);
     } catch (...) {
         closeFile();
         throw;
@@ -1112,8 +1114,8 @@ void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5closeEv_nid_post
     if (!GuestCopyIn_nid_no_patch(&vtable, &buffer->vtable, sizeof(vtable)))
         throw std::invalid_argument("libc++ filebuf: unreadable virtual table pointer");
     const auto setBuffer = readVirtuals(vtable).setBuffer;
-    if (setBuffer == nullptr)
-        throw std::invalid_argument("libc++ filebuf: missing setbuf method");
+    if (!GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(setBuffer)))
+        throw std::invalid_argument("libc++ filebuf: invalid setbuf method");
     setBuffer(self, nullptr, 0);
     return syncResult == 0 && closeResult == 0 ? self : nullptr;
 }
