@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 from performance_compare import unique_json_object
+from select_tests import changed_verdict_test_names, chunks
 
 BUILD_WIDE_PREFIXES = ("3rdparty/", "cmake/", ".gitmodules")
 
@@ -268,6 +269,9 @@ def main(argv=None):
     try:
         source_root, targets = read_reply(Path(os.path.realpath(args.build_dir)))
         changed_paths = read_changed_paths(args.changed_paths) if args.changed_paths else None
+        if changed_verdict_test_names(args.build_dir, source_root, changed_paths):
+            print("CTest verdict-only change: the changed-tests step will link the selected executables")
+            return 0
         selected = host_only_test_targets(source_root, targets, changed_paths)
         if not selected:
             print("No changed host-only core/libs test executables require a link check")
@@ -275,7 +279,6 @@ def main(argv=None):
         print("Host-only core/libs test executables:")
         print("\n".join(selected))
         if not args.list_only:
-            from select_tests import chunks
             for batch in chunks(selected):
                 subprocess.run(["cmake", "--build", str(args.build_dir), "--parallel", "3", "--target", *batch], check=True)
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:

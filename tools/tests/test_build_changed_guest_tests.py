@@ -11,6 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build_changed_guest_tests
+import select_tests
 
 
 def run_result(stdout=""):
@@ -176,7 +177,7 @@ class ChangedCTestVerdicts(unittest.TestCase):
             fragment.write_text(after, encoding="utf-8")
             with mock.patch.object(build_changed_guest_tests.subprocess, "run",
                                    return_value=run_result(self.before if base_content is None else base_content)):
-                return build_changed_guest_tests.changed_verdict_tests(root, paths or [self.fragment], self.base)
+                return select_tests.changed_verdict_tests(root, paths or [self.fragment], self.base)
 
     def test_selects_only_named_verdict_changes(self):
         self.assertEqual(self.verdicts(self.after), {"label_off"})
@@ -210,14 +211,14 @@ class ChangedCTestVerdicts(unittest.TestCase):
             {"name": "label_off", "properties": [{"name": "FIXTURES_SETUP", "value": ["readback"]}]},
             {"name": "consumer", "properties": [{"name": "FIXTURES_REQUIRED", "value": ["readback"]}]},
         ]
-        with mock.patch.object(build_changed_guest_tests, "ctest_tests", return_value=tests):
-            self.assertEqual(build_changed_guest_tests.verdict_test_names(Path("build"), {"label_off"}),
+        with mock.patch.object(select_tests, "ctest_tests", return_value=tests):
+            self.assertEqual(select_tests.verdict_test_names(Path("build"), {"label_off"}),
                              {"label_off", "consumer"})
-            self.assertFalse(build_changed_guest_tests.verdict_test_names(Path("build"), {"label_off", "missing"}))
+            self.assertFalse(select_tests.verdict_test_names(Path("build"), {"label_off", "missing"}))
             for prop in ("DEPENDS", "FIXTURES_CLEANUP"):
                 with self.subTest(property=prop):
                     tests[0]["properties"] = [{"name": prop, "value": ["readback"]}]
-                    self.assertFalse(build_changed_guest_tests.verdict_test_names(Path("build"), {"unrelated"}))
+                    self.assertFalse(select_tests.verdict_test_names(Path("build"), {"unrelated"}))
 
 
 class PhaseReport(unittest.TestCase):
@@ -331,7 +332,7 @@ class Main(unittest.TestCase):
         changed.write_text("\n".join(changed_lines), encoding="utf-8")
         return build_changed_guest_tests.main([str(build), str(changed)])
 
-    def test_verdict_only_path_runs_the_named_test_with_its_owner(self):
+    def test_both_windows_steps_use_the_verdict_selection(self):
         build = self.fixture([
             self.target("guest_np_common_tests", fragment="libc.prx"),
             self.target("guest_pad_tests", fragment="libc.prx"),
@@ -360,9 +361,15 @@ class Main(unittest.TestCase):
                 return run_result(json.dumps(listing))
             return run_result()
 
-        with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute),              mock.patch.dict(build_changed_guest_tests.os.environ, {"ANYPS5_CTEST_BASE_SHA": ChangedCTestVerdicts.base}):
+        with (
+            mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute),
+            mock.patch.dict(build_changed_guest_tests.os.environ, {"ANYPS5_CTEST_BASE_SHA": ChangedCTestVerdicts.base}),
+        ):
+            host_code = build_changed_guest_tests.host_only.main([str(build), str(changed)])
+            self.assertFalse(any(cmd[0] == "cmake" for cmd in commands))
             code = build_changed_guest_tests.main([str(build), str(changed)])
 
+        self.assertEqual(host_code, 0)
         self.assertEqual(code, 0)
         self.assertEqual(selections, ["0,0,0,1\n"])
         builds = [cmd[cmd.index("--target") + 1:] for cmd in commands if cmd[0] == "cmake"]

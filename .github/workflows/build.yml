@@ -770,6 +770,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     env:
+      ANYPS5_CTEST_BASE_SHA: ${{ needs.eligibility.outputs.sha }}
       WINLIBS_RELEASE: 15.2.0posix-14.0.0-ucrt-r7
       WINLIBS_ZIP: winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64ucrt-14.0.0-r7.zip
       WINLIBS_SHA256: cb2fbad6162540cdf5e1facdce08d4dac359e8cf64f7f696a99274291763b815
@@ -956,8 +957,6 @@ jobs:
         run: python tools/build_mingw_host_only_tests.py build changed.txt
       - name: Build and run changed core/libs tests
         if: github.event_name == 'pull_request'
-        env:
-          ANYPS5_CTEST_BASE_SHA: ${{ needs.eligibility.outputs.sha }}
         shell: cmd
         run: python tools/build_changed_guest_tests.py build changed.txt --output-log ctest.log
       - id: libs
