@@ -122,6 +122,7 @@ struct SrtRuntime {
     SrtImageViewGeneration imageViewGeneration = nullptr;
     SrtSnapshotCurrent snapshotCurrent = nullptr;
     Detail::SrtReplay* replay = nullptr;
+    bool (*readReplay)(void* context, std::uint64_t address, std::uint32_t* values, std::size_t count, std::size_t descriptorBytes) = nullptr;
 };
 
 struct SrtForceSyncScope {

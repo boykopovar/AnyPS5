@@ -27,7 +27,9 @@ namespace ShaderRecompiler {
 
 enum class DrawReplayMiss : std::uint8_t {
     None, NoRecording, DrawIneligible, StageIneligible, Plan, Snapshot, BindingPatch, RecordingSize,
-    Interface, Fragment, Vertex, Branch, Read, ImageOrSampler, Buffer, ImageViews, Count
+    Interface, Fragment, Vertex, Branch, Read, ImageDescriptor, SamplerDescriptor, Buffer, ImageViews,
+    PlanGcn, PlanTable, PlanUniformFill, PlanTapeDisabled, PlanTapeUnavailable, PlanTapeSize,
+    PlanTapeWalk, PlanCondition, PlanOperand, ConditionChanged, Count
 };
 
 

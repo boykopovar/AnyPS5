@@ -1168,9 +1168,19 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     };
     const bool shapeNeedsEntry = shapeRefresh && registerKey && shapeKey != 0 && drawDataHits() && !drawParameters.indirect && dataEntry != nullptr && dataStagesCompiled != 0 && refreshSeenTwice();
     cacheDrawStages(stageEntries, drawHit, drawParameters, indirectCpu, programs, stageCaptures, vertexInfos, decodeReads, verifyHit, matched, stageData, fresh, drawKey, registerKey, decode, phaseTiming, reused, entry, shapeKey, shapeNeedsEntry);
-    if (replayEnabled && traceDrawCache()) {
+    if (replayEnabled && (profile || traceDrawCache())) {
         std::lock_guard lock(drawCacheMutex);
-        for (const auto& capture : stageCaptures) {
+        for (std::size_t i = 0; i < stageCaptures.size(); ++i) {
+            const auto& capture = stageCaptures[i];
+            auto& counts = drawEntryCounters.replayByStage.at(static_cast<std::size_t>(programs[i].binary.stage));
+            counts.full += capture.capture != nullptr && !capture.replayed;
+            counts.hits += capture.replayed;
+            counts.guardedHits += capture.replayGuarded;
+            counts.imagesPatched += capture.replayImagesPatched;
+            counts.attempts += capture.replayAttempts;
+            counts.verified += capture.replayed && verifyDrawDataHits();
+            if (capture.replayMiss != DrawReplayMiss::None) ++counts.misses[static_cast<std::size_t>(capture.replayMiss)];
+            if (capture.replayRecordMiss != DrawReplayMiss::None) ++counts.recordRefusals[static_cast<std::size_t>(capture.replayRecordMiss)];
             drawEntryCounters.stageReplayAttempts += capture.replayAttempted;
             drawEntryCounters.stageReplayHits += capture.replayed;
             drawEntryCounters.stageReplayVerified += capture.replayed && verifyDrawDataHits();

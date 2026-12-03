@@ -40,14 +40,36 @@ void Driver::reportDrawCache(DrawEntryCounters& counters, bool profile) {
     if (traceDrawCache() && (counters.stageReplayHits != 0 ||
         std::ranges::any_of(counters.stageReplayMisses, [](auto value) { return value != 0; }))) {
         const auto fallback = [&](DrawReplayMiss reason) { return count(counters.stageReplayMisses[static_cast<std::size_t>(reason)]); };
+        auto planRefusals = fallback(DrawReplayMiss::Plan);
+        for (std::size_t reason = static_cast<std::size_t>(DrawReplayMiss::PlanGcn); reason <= static_cast<std::size_t>(DrawReplayMiss::PlanOperand); ++reason) {
+            planRefusals += count(counters.stageReplayMisses[reason]);
+        }
         char line[1024];
         std::snprintf(line, sizeof(line), "[draw-cache] stage replay (10 s): %llu/%llu reused, %llu verified, %llu recordings inserted, %llu alternate hits; full capture: no recording %llu, draw ineligible %llu, stage ineligible %llu, unsupported plan %llu, unsupported snapshot %llu, unsupported binding patch %llu, recording too large %llu, interface %llu, fragment %llu, vertex %llu, branch %llu, read %llu, image/sampler %llu, buffer %llu, image views %llu\n",
             count(counters.stageReplayHits), count(counters.stageReplayAttempts), count(counters.stageReplayVerified), count(counters.stageReplayInserts), count(counters.stageReplayAlternateHits),
-            fallback(DrawReplayMiss::NoRecording), fallback(DrawReplayMiss::DrawIneligible), fallback(DrawReplayMiss::StageIneligible), fallback(DrawReplayMiss::Plan),
+            fallback(DrawReplayMiss::NoRecording), fallback(DrawReplayMiss::DrawIneligible), fallback(DrawReplayMiss::StageIneligible), planRefusals,
             fallback(DrawReplayMiss::Snapshot), fallback(DrawReplayMiss::BindingPatch), fallback(DrawReplayMiss::RecordingSize), fallback(DrawReplayMiss::Interface),
             fallback(DrawReplayMiss::Fragment), fallback(DrawReplayMiss::Vertex), fallback(DrawReplayMiss::Branch), fallback(DrawReplayMiss::Read),
-            fallback(DrawReplayMiss::ImageOrSampler), fallback(DrawReplayMiss::Buffer), fallback(DrawReplayMiss::ImageViews));
+            fallback(DrawReplayMiss::ImageDescriptor) + fallback(DrawReplayMiss::SamplerDescriptor), fallback(DrawReplayMiss::Buffer), fallback(DrawReplayMiss::ImageViews));
         text += line;
+    }
+    for (std::size_t i = 0; i < counters.replayByStage.size(); ++i) {
+        const auto& stage = counters.replayByStage[i];
+        if (stage.full + stage.hits == 0) continue;
+        text += "[draw-stage] stage=" + std::to_string(i) + " full=" + std::to_string(stage.full) +
+            " replay_hit=" + std::to_string(stage.hits) + " replay_guarded_hit=" + std::to_string(stage.guardedHits) +
+            " replay_verified=" + std::to_string(stage.verified) +
+            " replay_attempts=" + std::to_string(stage.attempts) +
+            " replay_images_patched=" + std::to_string(stage.imagesPatched);
+        for (std::size_t reason = 1; reason < DrawReplayMissNames.size(); ++reason) {
+            if (stage.misses[reason] != 0) {
+                text += " replay_" + std::string(DrawReplayMissNames[reason]) + "=" + std::to_string(stage.misses[reason]);
+            }
+            if (stage.recordRefusals[reason] != 0) {
+                text += " record_" + std::string(DrawReplayMissNames[reason]) + "=" + std::to_string(stage.recordRefusals[reason]);
+            }
+        }
+        text += '\n';
     }
     if (profile) text += profileDrawCacheLines(counters);
     AgcDriver::ProfilePrint_nid_no_patch("%s", text.c_str());

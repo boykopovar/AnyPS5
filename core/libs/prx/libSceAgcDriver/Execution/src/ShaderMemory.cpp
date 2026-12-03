@@ -474,19 +474,20 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
             std::uint32_t before = 0;
             if (observed) std::memcpy(&before, reinterpret_cast<const void*>(address), sizeof(before));
             const auto waitsBefore = page.wordwise ? hookWaits() : 0;
-            const auto started = page.wordwise ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const bool profileWait = page.wordwise && CaptureProfiled();
+            const auto started = profileWait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (page.wordwise && policy == PendingWrite::Sync && self.descriptorSpanBytes > sizeof(word)) {
                 GuestMemory::FlushGpuWrites(address, self.descriptorSpanBytes);
             }
             GuestMemory::Read(address, std::as_writable_bytes(std::span(&word, 1)), alignof(std::uint32_t));
-            if (page.wordwise) {
-                const auto nanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+            if (profileWait) {
+                const auto nanoseconds = NanosecondsSince(started);
                 if (nanoseconds >= WordWaitNanoseconds) {
                     ++CaptureTotals().wordWaits;
                     CaptureTotals().wordWaitNanoseconds += nanoseconds;
                 }
-                waited = policy != PendingWrite::None && (self.hookWaits != nullptr ? self.hookWaits() != waitsBefore : true);
             }
+            if (page.wordwise) waited = policy != PendingWrite::None && (self.hookWaits != nullptr ? self.hookWaits() != waitsBefore : true);
             if (observed) report(waitsBefore, before == word);
         }
         if (waited || (page.wordwise && policy == PendingWrite::Sync && !forcedRaw)) {
@@ -603,6 +604,61 @@ bool ShaderMemory::overlapsInitial(std::uint64_t begin, std::uint64_t end) const
     return after != initial.begin() && std::prev(after)->first + std::prev(after)->second.size() > begin;
 }
 
+void ShaderMemory::readLazyBlocks(Page& page, std::uint64_t base, std::size_t index, std::size_t count) {
+    const auto end = (index + count + BlockWords - 1u) / BlockWords * BlockWords;
+    auto first = index / BlockWords * BlockWords;
+    while (first < end) {
+        if (page.valid.TestBlock(first)) {
+            first += BlockWords;
+            continue;
+        }
+        auto last = first + BlockWords;
+        while (last < end && !page.valid.TestBlock(last)) last += BlockWords;
+        GuestMemory::CopyGuestBytes(&page.words[first], reinterpret_cast<const void*>(base + first * sizeof(std::uint32_t)), (last - first) * sizeof(std::uint32_t));
+        page.valid.SetRun(first, last - first);
+        first = last;
+    }
+}
+
+bool ShaderMemory::readReplay(void* context, std::uint64_t address, std::uint32_t* values, std::size_t count, std::size_t descriptorBytes) {
+    auto& self = *static_cast<ShaderMemory*>(context);
+    const auto index = static_cast<std::size_t>((address % PageBytes) / sizeof(*values));
+    const auto bytes = count * sizeof(*values);
+    if (count <= PageWords - index && address % sizeof(*values) == 0u &&
+        address <= std::numeric_limits<std::uint64_t>::max() - bytes && self.supplied.empty() &&
+        (self.initial.empty() || !self.overlapsInitial(address, address + bytes))) {
+        const auto base = address & ~static_cast<std::uint64_t>(PageBytes - 1);
+        auto& page = self.page(base);
+        if (page.lazy) {
+            if (count == 1u) {
+                if (!page.valid.Test(index)) {
+                    const auto first = index / BlockWords * BlockWords;
+                    GuestMemory::CopyGuestBytes(&page.words[first], reinterpret_cast<const void*>(base + first * sizeof(*values)), BlockWords * sizeof(*values));
+                    page.valid.SetBlock(index);
+                }
+                *values = page.words[index];
+                page.read.Set(index);
+                page.recent.Set(index);
+                if (CaptureProfiled()) ++CaptureTotals().reads;
+            } else {
+                readLazyBlocks(page, base, index, count);
+                std::memcpy(values, page.words.data() + index, bytes);
+                page.read.SetRun(index, count);
+                page.recent.SetRun(index, count);
+                if (CaptureProfiled()) CaptureTotals().reads += count;
+            }
+            return true;
+        }
+    }
+    if (count != 1u) return false;
+    self.descriptorSpanBytes = descriptorBytes;
+    struct ResetSpan {
+        std::size_t& span;
+        ~ResetSpan() { span = 0u; }
+    } reset{self.descriptorSpanBytes};
+    return read(context, address, values);
+}
+
 bool ShaderMemory::readWords(void* context, std::uint64_t address, std::uint32_t* values, std::uint64_t count) {
     auto& self = *static_cast<ShaderMemory*>(context);
     if (!self.supplied.empty() && count != 0) self.spillTouching(address, count > (std::numeric_limits<std::uint64_t>::max() - address) / sizeof(std::uint32_t) ? std::numeric_limits<std::uint64_t>::max() : address + count * sizeof(std::uint32_t));
@@ -634,21 +690,7 @@ bool ShaderMemory::readWords(void* context, std::uint64_t address, std::uint32_t
             const auto bytes = static_cast<std::uint64_t>(words) * sizeof(std::uint32_t);
             Page* page = nullptr;
             if (address % sizeof(std::uint32_t) == 0 && address <= std::numeric_limits<std::uint64_t>::max() - bytes && !self.overlapsInitial(address, address + bytes)) page = &self.page(base);
-            if (page != nullptr && page->lazy) {
-                const auto end = (index + words + BlockWords - 1u) / BlockWords * BlockWords;
-                auto first = index / BlockWords * BlockWords;
-                while (first < end) {
-                    if (page->valid.TestBlock(first)) {
-                        first += BlockWords;
-                        continue;
-                    }
-                    auto last = first + BlockWords;
-                    while (last < end && !page->valid.TestBlock(last)) last += BlockWords;
-                    GuestMemory::CopyGuestBytes(&page->words[first], reinterpret_cast<const void*>(base + first * sizeof(std::uint32_t)), (last - first) * sizeof(std::uint32_t));
-                    page->valid.SetRun(first, last - first);
-                    first = last;
-                }
-            }
+            if (page != nullptr && page->lazy) readLazyBlocks(*page, base, index, words);
             if (page != nullptr && (page->lazy || (!page->wordwise && page->valid.All()))) {
                 std::memcpy(values, page->words.data() + index, bytes);
                 page->read.SetRun(index, words);
@@ -919,9 +961,12 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::Capture(c
     return captureWaitingOnFailure(invocation.Request(), nullptr, &invocation, recordReplay);
 }
 
-std::shared_ptr<const ShaderRecompiler::RecompileResult> ShaderMemory::Replay(const ShaderRecompiler::PreparedShaderInvocation& invocation, const ShaderRecompiler::DrawStageReplay& replay, ShaderRecompiler::DrawReplayMiss& miss) {
+std::shared_ptr<const ShaderRecompiler::RecompileResult> ShaderMemory::Replay(const ShaderRecompiler::PreparedShaderInvocation& invocation, const ShaderRecompiler::DrawStageReplay& replay, ShaderRecompiler::DrawReplayMiss& miss, ShaderRecompiler::ResourceSnapshot* snapshot, bool* imagesPatched) {
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Capture);
-    return invocation.TryReplay(replay, captureRuntime(invocation.Request()), miss);
+    auto runtime = captureRuntime(invocation.Request());
+    static const bool batch = std::getenv("APS5_NO_DRAW_STAGE_REPLAY_BATCH") == nullptr;
+    if (batch) runtime.readReplay = &readReplay;
+    return invocation.TryReplay(replay, runtime, miss, snapshot, imagesPatched);
 }
 
 std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::captureWaitingOnFailure(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SourceHandle* handle, const ShaderRecompiler::PreparedShaderInvocation* invocation, bool recordReplay) {
@@ -967,7 +1012,7 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     const bool profile = CaptureProfiled();
     auto& totals = CaptureTotals();
     const auto waitedBefore = profile ? WaitedMs() : 0.0;
-    const auto started = std::chrono::steady_clock::now();
+    const auto started = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto runtime = captureRuntime(request);
     auto capture = invocation != nullptr ? invocation->Capture(runtime, recordReplay) : handle != nullptr ? ShaderRecompiler::CaptureResources(request, runtime, *handle) : ShaderRecompiler::CaptureResources(request, runtime);
     if (profile) {
