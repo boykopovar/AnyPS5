@@ -2,7 +2,9 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "DepthFastClearHarness.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "tests/TemporaryFile.hpp"
 #include "Recompiler.hpp"
@@ -47,6 +49,11 @@ constexpr std::uint32_t Stride = 48;
 constexpr std::uint32_t Records = 12;
 constexpr std::uint32_t Lanes = 64;
 constexpr std::uint32_t MaxGroups = 8;
+constexpr std::uint32_t Format16Unorm = 7;
+constexpr std::uint32_t Format16Snorm = 8;
+constexpr std::uint32_t Format16Uint = 11;
+constexpr std::uint32_t Format16Sint = 12;
+constexpr std::uint32_t Format16Sfloat = 13;
 constexpr std::uint32_t Format32UInt = 20;
 constexpr std::uint32_t Format32SInt = 21;
 constexpr std::uint32_t Format32Float = 22;
@@ -57,6 +64,24 @@ constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type3D = 10;
 constexpr std::uint32_t DepthSwizzleMode = 0x18;
 
+struct TableFormatFilter {
+    VkPhysicalDevice real = VK_NULL_HANDLE;
+    PFN_vkGetPhysicalDeviceFormatProperties format = nullptr;
+    PFN_vkGetPhysicalDeviceImageFormatProperties image = nullptr;
+    bool refuseSnorm = false;
+};
+
+TableFormatFilter tableFormatFilter;
+
+VKAPI_ATTR void VKAPI_CALL TableFilteredFormat(VkPhysicalDevice, VkFormat format, VkFormatProperties* properties) {
+    tableFormatFilter.format(tableFormatFilter.real, format, properties);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL TableForwardImageFormat(VkPhysicalDevice, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties* properties) {
+    if (tableFormatFilter.refuseSnorm && format == VK_FORMAT_R16_SNORM) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    return tableFormatFilter.image(tableFormatFilter.real, format, type, tiling, usage, flags, properties);
+}
+
 alignas(256) std::array<float, Width * Height> FloatTexels{};
 alignas(256) std::array<float, Width * Height> OtherFloatTexels{};
 alignas(256) std::array<std::uint32_t, Width * Height> UintTexels{};
@@ -65,6 +90,8 @@ alignas(256) std::array<std::int32_t, Width * Height> SintTexels{};
 constexpr std::uint32_t StoreHalfPitch = 256u / sizeof(std::uint16_t);
 alignas(256) std::array<std::uint16_t, StoreHalfPitch * Height> StoreHalfTexels{};
 alignas(4096) std::array<std::uint32_t, 49152> DepthStorage{};
+alignas(256) std::array<std::uint8_t, 6 * 0x400> DepthTablePlanes{};
+alignas(256) std::array<std::byte, Width * Height * 4> DepthTablePixels{};
 alignas(256) std::array<std::uint32_t, Records * Stride / 4> Table{};
 alignas(256) std::array<std::uint32_t, 64> Keys{};
 alignas(256) std::array<std::uint32_t, MaxGroups * 128 * 4> Output{};
@@ -172,6 +199,13 @@ alignas(256) constexpr std::array<std::uint32_t, 22> ReadTableCounterLoopCode{
 alignas(256) constexpr std::array<std::uint32_t, 28> ReadTableSetBitLoopCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4200a44u, 0xfa000000u,
     0x360200bfu, 0x7e040280u, 0xbea80380u, 0xbeaa1329u, 0x9312b02au, 0xf42c0802u, 0x24000000u, 0xf0008f08u,
+    0x00090401u, 0x7e120228u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0x80288128u,
+    0xbea91b2au, 0xbf078029u, 0xbf85fff0u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 28> StorageSetBitLoopCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4200a44u, 0xfa000000u,
+    0x360200bfu, 0x7e040280u, 0xbea80380u, 0xbeaa1329u, 0x9312b02au, 0xf42c0802u, 0x24000000u, 0xf0208f08u,
     0x00090401u, 0x7e120228u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0x80288128u,
     0xbea91b2au, 0xbf078029u, 0xbf85fff0u, 0xbf810000u,
 };
@@ -450,6 +484,34 @@ alignas(256) constexpr std::array<std::uint32_t, 63> PointerVsharpSelectCode{
     0xf42c091au, 0x34000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x01090401u, 0x8afe3032u, 0xbf89ffedu, 0xbefe042eu,
     0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
+alignas(256) constexpr std::array<std::uint32_t, 60> PointerHopCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108402u, 0xf4280404u, 0x20000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u,
+    0x060202f2u, 0x7e0402ffu, 0x3e000000u, 0xbf8cc07fu, 0x7d8800a0u, 0x7e140210u, 0x02061411u, 0xbeae047eu,
+    0x7e280503u, 0xd4c20030u, 0x00020614u, 0xbeb22430u, 0x8f158414u, 0xf4240b02u, 0x2a000008u, 0xd4c50034u,
+    0x00020680u, 0xbf8cc07fu, 0xbf068112u, 0xbf840003u, 0xbeac03ffu, 0x000000eau, 0xbf820003u, 0xbf068212u,
+    0xbf840001u, 0xbeac0334u, 0xf4040e16u, 0xfa000000u, 0xbf8cc07fu, 0xf40c091cu, 0xfa000340u, 0xbf8cc07fu,
+    0xf09c0f08u, 0x01090401u, 0x8afe3032u, 0xbf89ffe4u, 0xbefe042eu, 0x7e120202u, 0x34101286u, 0x4a101100u,
+    0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
+alignas(256) constexpr std::array<std::uint32_t, 50> PointerFixedVsharpCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108402u, 0xf4280404u, 0x20000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u,
+    0x060202f2u, 0x7e0402ffu, 0x3e000000u, 0xbf8cc07fu, 0x7d8800a0u, 0x7e140210u, 0x02061411u, 0xbeae047eu,
+    0x7e280503u, 0xd4c20030u, 0x00020614u, 0xbeb22430u, 0x8f158414u, 0xf4240b02u, 0x2a000008u, 0xbf8cc07fu,
+    0xf4080d16u, 0xfa0000a0u, 0xbf8cc07fu, 0xf42c091au, 0xfa000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x01090401u,
+    0x8afe3032u, 0xbf89ffeeu, 0xbefe042eu, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u,
+    0x80070408u, 0xbf810000u,
+};
+alignas(256) constexpr std::array<std::uint32_t, 50> PointerFixedVsharpOffsetCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108402u, 0xf4280404u, 0x20000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u,
+    0x060202f2u, 0x7e0402ffu, 0x3e000000u, 0xbf8cc07fu, 0x7d8800a0u, 0x7e140210u, 0x02061411u, 0xbeae047eu,
+    0x7e280503u, 0xd4c20030u, 0x00020614u, 0xbeb22430u, 0x8f158414u, 0xf4240b02u, 0x2a000008u, 0xbf8cc07fu,
+    0xf4080d16u, 0xfa0000a0u, 0xbf8cc07fu, 0xf42c091au, 0xfa000040u, 0xbf8cc07fu, 0xf09c0f08u, 0x01090401u,
+    0x8afe3032u, 0xbf89ffeeu, 0xbefe042eu, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u,
+    0x80070408u, 0xbf810000u,
+};
 
 alignas(256) constexpr std::array<std::uint32_t, 44> NestedSiblingRecordCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
@@ -547,6 +609,9 @@ struct Outcome {
     std::vector<std::array<std::uint32_t, 4>> samplerTable;
     std::vector<std::uint32_t> tableMap;
     std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> imageTableReadRanges;
+    std::vector<bool> tableUintStorage;
+    std::uint32_t storageTableBinding = 0;
+    std::uint32_t storageTableKind = 0;
 };
 
 std::vector<std::array<std::uint32_t, 4>> SamplerWords(const std::vector<std::uint32_t>& words) {
@@ -576,6 +641,11 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
     outcome.imageTableReadRanges = result.imageTableReadRanges;
     for (const auto& binding : result.bindings) {
         if (binding.role == ShaderRecompiler::DescriptorRole::ImageTable || binding.role == ShaderRecompiler::DescriptorRole::ImageStorageTable) outcome.imageTableCount = binding.count;
+        if (binding.role == ShaderRecompiler::DescriptorRole::ImageStorageTable) {
+            outcome.tableUintStorage.assign(binding.imageUintStorage.begin(), binding.imageUintStorage.end());
+            outcome.storageTableBinding = binding.binding;
+            outcome.storageTableKind = static_cast<std::uint32_t>(binding.kind);
+        }
         if (binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap) outcome.tableMap = binding.guestDescriptor;
         if (binding.role == ShaderRecompiler::DescriptorRole::GuestSamplers) outcome.samplers = SamplerWords(binding.guestDescriptor);
         if (binding.role == ShaderRecompiler::DescriptorRole::SamplerTable) outcome.samplerTable = SamplerWords(binding.guestDescriptor);
@@ -1326,6 +1396,109 @@ void RunStoreTests(AgcDriver::VulkanDevice& device) {
     const auto null = Run(device, StoreLaneTableCode, 1, Lanes, 64);
     AgcDriver::Graphics::StorageTexture::FlushAllPending("image table store test");
     Require(untouched(), "image table store: a store through a null entry reached an image:\n" + null.log);
+}
+
+void RunDepthStorageTableTests(AgcDriver::VulkanDevice& device) {
+    struct Registration {
+        void* data;
+        Registration(void* data, std::size_t bytes) : data(data) { GuestAllocations::Mutation().Add(data, bytes, true, true, true); }
+        ~Registration() { GuestAllocations::Mutation().Remove(data); }
+    } registeredPlanes(DepthTablePlanes.data(), sizeof(DepthTablePlanes));
+    const auto context = device.graphicsContext();
+    const auto plane = [&](std::uint32_t index) { return reinterpret_cast<std::uintptr_t>(DepthTablePlanes.data() + index * 0x400u); };
+    const auto stencil = [&](std::uint32_t index) { return plane(index) + 0x200u; };
+    const auto shaders = DepthFastClearHarness::Compile(device);
+    const auto draw = [&](std::uint32_t index) {
+        return DepthFastClearHarness::Draw(device, shaders, {plane(index), stencil(index), 0u, false, VK_FORMAT_D16_UNORM_S8_UINT}, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}, {Width, Height}, DepthTablePixels);
+    };
+    const std::array<std::uint32_t, 5> formats{Format16Unorm, Format16Snorm, Format16Uint, Format16Sint, Format16Sfloat};
+    for (std::uint32_t record = 0; record < formats.size(); ++record) {
+        Require(AgcDriver::Graphics::DepthSurfaceView(context, {plane(record), stencil(record), {Width, Height}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0u}) != VK_NULL_HANDLE, "depth storage table: resident D16S8 surface " + std::to_string(record) + " was not created");
+        Require(draw(record) == Width * Height, "depth storage table: the resident D16S8 producer did not cover surface " + std::to_string(record));
+    }
+    std::fill(Table.begin(), Table.end(), 0u);
+    for (std::uint32_t record = 0; record < formats.size(); ++record) SetRecord(record, PointClamp, Image(reinterpret_cast<const void*>(plane(record)), formats[record]));
+    Keys = {};
+    for (std::uint32_t record = 0; record < formats.size(); ++record) {
+        Keys[0] = record;
+        const auto stored = Run(device, StoreTableCode, 1, Lanes, 64);
+        AgcDriver::Graphics::StorageTexture::FlushAllPending("depth storage table test");
+        device.WaitIdle();
+        Require(!Faulted(stored), "depth storage table: record " + std::to_string(record) + " faulted:\n" + stored.log);
+        Require(stored.storageTableBinding == ShaderRecompiler::RuntimeAbi::ImageStorageTableBinding, "depth storage table: record " + std::to_string(record) + " compiled binding " + std::to_string(stored.storageTableBinding) + ", expected the image storage table");
+        Require(stored.storageTableKind == static_cast<std::uint32_t>(ShaderRecompiler::DescriptorKind::StorageImage), "depth storage table: record " + std::to_string(record) + " compiled a non-storage descriptor kind");
+        Require(!stored.tableUintStorage.empty(), "depth storage table: record " + std::to_string(record) + " bound no storage element classes");
+        const bool uintStorage = record == 2u || record == 3u || record == 4u;
+        const bool anyUint = std::any_of(stored.tableUintStorage.begin(), stored.tableUintStorage.end(), [](bool value) { return value; });
+        Require(uintStorage ? anyUint : !anyUint, "depth storage table: format " + std::to_string(formats[record]) + " selected the wrong storage kind");
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            std::uint16_t bits = 0;
+            std::memcpy(&bits, reinterpret_cast<const void*>(plane(record) + lane * sizeof(std::uint16_t)), sizeof(bits));
+            Require(bits == 0u, "depth storage table: record " + std::to_string(record) + " left depth bits " + Hex(bits) + " at texel " + std::to_string(lane) + " after a zero store");
+        }
+    }
+    const std::array<std::uint16_t, 5> mixedCodes{0x2000u, 0x4000u, 0x6000u, 0x8000u, 0xa000u};
+    for (std::uint32_t record = 0; record < formats.size(); ++record) {
+        std::vector<std::uint16_t> restored(static_cast<std::size_t>(Width) * Height, mixedCodes[record]);
+        std::memcpy(reinterpret_cast<void*>(plane(record)), restored.data(), restored.size() * sizeof(std::uint16_t));
+        AgcDriver::GuestMemory::CollectWrites(plane(record), restored.size() * sizeof(std::uint16_t));
+        const float depth = static_cast<float>(mixedCodes[record]) / 65535.0f;
+        Require(DepthFastClearHarness::Draw(device, shaders, {plane(record), stencil(record), 0u, false, VK_FORMAT_D16_UNORM_S8_UINT}, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = depth, .maxDepth = depth}, {Width, Height}, DepthTablePixels) == Width * Height, "depth storage table: restoring resident D16S8 surface " + std::to_string(record) + " did not cover it");
+    }
+    Keys[0] = 0x7u;
+    const auto mixed = Run(device, StorageSetBitLoopCode, 1, Lanes, 64);
+    AgcDriver::Graphics::StorageTexture::FlushAllPending("depth storage table mixed test");
+    device.WaitIdle();
+    Require(!Faulted(mixed), "depth storage table: the mixed-kind loop faulted:\n" + mixed.log);
+    Require(mixed.storageTableBinding == ShaderRecompiler::RuntimeAbi::ImageStorageTableBinding && mixed.storageTableKind == static_cast<std::uint32_t>(ShaderRecompiler::DescriptorKind::StorageImage), "depth storage table: the mixed-kind loop did not compile the image storage table");
+    Require(mixed.imageTableCount == formats.size(), "depth storage table: the mixed-kind storage table holds " + std::to_string(mixed.imageTableCount) + " elements, expected " + std::to_string(formats.size()));
+    Require(mixed.tableUintStorage.size() == formats.size(), "depth storage table: the mixed-kind storage binding carries " + std::to_string(mixed.tableUintStorage.size()) + " element classes, expected " + std::to_string(formats.size()));
+    const auto mixedUint = static_cast<std::size_t>(std::count(mixed.tableUintStorage.begin(), mixed.tableUintStorage.end(), true));
+    Require(mixedUint == 3u, "depth storage table: the mixed-kind storage binding carries " + std::to_string(mixedUint) + " UINT elements, expected the three write-only UINT, SINT and SFLOAT records");
+    for (std::uint32_t record = 0; record < formats.size(); ++record) {
+        const std::uint16_t expected = record < 3u ? 0u : mixedCodes[record];
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            std::uint16_t bits = 0xdeadu;
+            std::memcpy(&bits, reinterpret_cast<const void*>(plane(record) + lane * sizeof(std::uint16_t)), sizeof(bits));
+            Require(bits == expected, "depth storage table: mixed-kind record " + std::to_string(record) + " holds " + Hex(bits) + " at texel " + std::to_string(lane) + ", expected " + Hex(expected));
+        }
+    }
+    static std::uintptr_t maskedSerial = 0x9000u;
+    auto masked = context;
+    masked.physical = reinterpret_cast<VkPhysicalDevice>(maskedSerial);
+    maskedSerial += 0x1000u;
+    masked.formatProperties = TableFilteredFormat;
+    masked.imageFormatProperties = TableForwardImageFormat;
+    masked.memoryProperties2 = nullptr;
+    tableFormatFilter.real = context.physical;
+    tableFormatFilter.format = context.formatProperties;
+    tableFormatFilter.image = context.imageFormatProperties;
+    tableFormatFilter.refuseSnorm = true;
+    Require(AgcDriver::Graphics::DepthSurfaceView(masked, {plane(5), stencil(5), {Width, Height}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0u}) != VK_NULL_HANDLE, "depth storage table: the image-query-refused SNORM surface was not created");
+    std::vector<std::uint16_t> initial(static_cast<std::size_t>(Width) * Height, 0x8000u);
+    std::memcpy(reinterpret_cast<void*>(plane(5)), initial.data(), initial.size() * sizeof(std::uint16_t));
+    std::memcpy(reinterpret_cast<void*>(plane(1)), initial.data(), initial.size() * sizeof(std::uint16_t));
+    Require(draw(5) == Width * Height, "depth storage table: the image-query-refused SNORM producer did not cover the surface");
+    Require(draw(1) == Width * Height, "depth storage table: the valid mixed-kind surface did not cover");
+    std::fill(Table.begin(), Table.end(), 0u);
+    SetRecord(0, PointClamp, Image(reinterpret_cast<const void*>(plane(5)), Format16Snorm));
+    SetRecord(1, PointClamp, Image(reinterpret_cast<const void*>(plane(1)), Format16Uint));
+    Keys = {};
+    Keys[0] = 0x3u;
+    const auto poisoned = Run(device, StorageSetBitLoopCode, 1, Lanes, 64);
+    AgcDriver::Graphics::StorageTexture::FlushAllPending("depth storage table poison test");
+    device.WaitIdle();
+    Require(poisoned.log.find("raw depth storage has no typed shader view") != std::string::npos, "depth storage table: the refused SNORM element did not report its missing typed view:\n" + poisoned.log);
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        std::uint16_t valid = 0xdeadu, refused = 0;
+        std::memcpy(&valid, reinterpret_cast<const void*>(plane(1) + lane * sizeof(std::uint16_t)), sizeof(valid));
+        std::memcpy(&refused, reinterpret_cast<const void*>(plane(5) + lane * sizeof(std::uint16_t)), sizeof(refused));
+        Require(valid == 0u, "depth storage table: the valid mixed-kind element did not store at texel " + std::to_string(lane));
+        Require(refused == 0x8000u, "depth storage table: the refused SNORM element stored at texel " + std::to_string(lane));
+    }
+    tableFormatFilter.refuseSnorm = false;
+    AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+    SetClassRecords();
 }
 
 void RunStoreUintViewTests(AgcDriver::VulkanDevice& device) {
@@ -2358,6 +2531,167 @@ void RunPointerVsharpTests(AgcDriver::VulkanDevice& device) {
     std::puts("pointer V# table: a T# read through a V# loaded through a record pointer keyed by a first-lane read of a select checked, by the records' values");
 }
 
+void RunPointerHopTests(AgcDriver::VulkanDevice& device) {
+    Fill();
+    alignas(256) std::array<std::array<std::uint32_t, 64>, 2> links{};
+    alignas(256) std::array<std::array<std::uint32_t, 256>, 2> targets{};
+    Table = {};
+    Keys = {};
+    const std::array images{Image(FloatTexels.data(), Format32Float), Image(OtherFloatTexels.data(), Format32Float)};
+    const auto link = [&](std::uint32_t from, std::uint32_t to) {
+        const auto pointer = reinterpret_cast<std::uintptr_t>(targets[to].data());
+        links[from][0] = static_cast<std::uint32_t>(pointer);
+        links[from][1] = static_cast<std::uint32_t>(pointer >> 32u);
+    };
+    for (std::uint32_t target = 0; target < 2u; ++target) {
+        std::copy(images[target].begin(), images[target].end(), targets[target].begin() + 0x340u / 4u);
+        link(target, target);
+    }
+    for (std::uint32_t record = 0; record < 3u; ++record) {
+        const auto pointer = reinterpret_cast<std::uintptr_t>(links[record % 2u].data());
+        Table[record * 4u + 2u] = static_cast<std::uint32_t>(pointer);
+        Table[record * 4u + 3u] = static_cast<std::uint32_t>(pointer >> 32u);
+    }
+    const std::string name = "pointer table with a pointer hop";
+    const auto run = [&] {
+        const auto table = Buffer(Table.data(), 64u);
+        const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
+        const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
+        Srt = {};
+        std::copy(table.begin(), table.end(), Srt.begin());
+        std::copy(keys.begin(), keys.end(), Srt.begin() + 4u);
+        std::copy(output.begin(), output.end(), Srt.begin() + 8u);
+        std::copy(PointWrap.begin(), PointWrap.end(), Srt.begin() + 12u);
+        const std::span<const std::uint32_t> code(PointerHopCode);
+        const std::vector<ShaderRecompiler::MemoryRegion> memory{
+            {reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)},
+            {reinterpret_cast<std::uintptr_t>(Srt.data()), std::as_bytes(std::span(Srt))},
+            {reinterpret_cast<std::uintptr_t>(Table.data()), std::as_bytes(std::span(Table))},
+            {reinterpret_cast<std::uintptr_t>(Keys.data()), std::as_bytes(std::span(Keys))},
+            {reinterpret_cast<std::uintptr_t>(links.data()), std::as_bytes(std::span(links))},
+            {reinterpret_cast<std::uintptr_t>(targets.data()), std::as_bytes(std::span(targets))},
+        };
+        const auto inputTable = Table;
+        const auto inputLinks = links;
+        const auto inputTargets = targets;
+        auto result = Execute(device, code, Srt.data(), memory, 4u, Lanes, 64u);
+        Require(Table == inputTable && links == inputLinks && targets == inputTargets, name + ": dispatch modified its input memory");
+        Require(std::all_of(Output.begin() + 4u * Lanes * 4u, Output.end(), [](auto word) { return word == 0xdeadbeefu; }), name + ": dispatch wrote past its output");
+        return result;
+    };
+    const std::array<std::array<std::uint32_t, 2>, 4> keys{{{1u, 2u}, {2u, 1u}, {1u, 1u}, {2u, 2u}}};
+    for (std::uint32_t group = 0; group < 4u; ++group) {
+        Keys[group * 4u] = keys[group][0];
+        Keys[group * 4u + 1u] = keys[group][1];
+    }
+    std::array<std::uint32_t, 2> targetOf{0u, 1u};
+    const auto sampled = [&](std::uint32_t group) {
+        return std::function<std::uint32_t(std::uint32_t)>([&, group](std::uint32_t x) {
+            const auto record = keys[group][x < 32u ? 0u : 1u];
+            return std::bit_cast<std::uint32_t>(targetOf[record % 2u] != 0u ? OtherFloatTexels[x] : FloatTexels[x]);
+        });
+    };
+    const auto untouched = [](const Outcome& outcome) { return std::all_of(outcome.words.begin(), outcome.words.end(), [](auto word) { return word == 0xdeadbeefu; }); };
+    const auto taken = run();
+    Require(!Faulted(taken), name + ": the T# behind the record pointer's hop faulted:\n" + taken.log);
+    for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(taken, group, Lanes, sampled(group), name + ": the T# read through the pointer loaded from the record's pointer in a waterfall loop");
+    const auto outside = [&](std::uint32_t arm, const std::string& what) {
+        Keys[2] = arm;
+        const auto faulted = run();
+        Keys[2] = 0u;
+        Require(Faulted(faulted) && faulted.log.find("outside the snapshot") != std::string::npos, name + ": " + what + " did not fault as outside the snapshot:\n" + faulted.log);
+        Require(untouched(faulted), name + ": " + what + " published copied output");
+        Require(faulted.artifactId == taken.artifactId, name + ": " + what + " recompiled the shader");
+    };
+    outside(1u, "a constant pointer word");
+    outside(2u, "a lane-mask pointer word");
+    link(1u, 0u);
+    targetOf[1] = 0u;
+    const auto moved = run();
+    Require(!Faulted(moved), name + ": the T# behind a moved hop faulted:\n" + moved.log);
+    Require(moved.artifactId == taken.artifactId, name + ": moving the pointer behind a record's pointer recompiled the shader");
+    for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(moved, group, Lanes, sampled(group), name + ": the T# after the pointer behind record 1's pointer moved to the other T#");
+    std::puts("pointer table with a pointer hop: a T# read through a pointer loaded from a record pointer whose low word passes Phis with a constant and a Ballot word checked, by the records' values");
+}
+
+void RunPointerFixedVsharpTests(AgcDriver::VulkanDevice& device, std::uint32_t descriptorOffset) {
+    Fill();
+    alignas(256) std::array<std::array<std::uint32_t, 64>, 2> records{};
+    alignas(256) std::array<std::array<std::uint32_t, 32>, 2> palettes{};
+    Table = {};
+    Keys = {};
+    const std::array images{Image(FloatTexels.data(), Format32Float), Image(OtherFloatTexels.data(), Format32Float)};
+    const auto point = [&](std::uint32_t record, std::uint32_t palette) {
+        const auto descriptor = Buffer(palettes[palette].data(), static_cast<std::uint32_t>(sizeof(palettes[palette])));
+        std::copy(descriptor.begin(), descriptor.end(), records[record].begin() + 40u);
+    };
+    for (std::uint32_t palette = 0; palette < 2u; ++palette) {
+        std::copy(images[palette].begin(), images[palette].end(), palettes[palette].begin() + descriptorOffset / 4u);
+        point(palette, palette);
+    }
+    const auto link = [&](std::uint32_t record, std::uint32_t target) {
+        const auto pointer = reinterpret_cast<std::uintptr_t>(records[target].data());
+        Table[record * 4u + 2u] = static_cast<std::uint32_t>(pointer);
+        Table[record * 4u + 3u] = static_cast<std::uint32_t>(pointer >> 32u);
+    };
+    for (std::uint32_t record = 0; record < 3u; ++record) link(record, record % 2u);
+    const std::string name = std::string("pointer V# table with a T# at fixed offset ") + Hex(descriptorOffset);
+    const auto run = [&] {
+        const auto table = Buffer(Table.data(), 64u);
+        const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
+        const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
+        Srt = {};
+        std::copy(table.begin(), table.end(), Srt.begin());
+        std::copy(keys.begin(), keys.end(), Srt.begin() + 4u);
+        std::copy(output.begin(), output.end(), Srt.begin() + 8u);
+        std::copy(PointWrap.begin(), PointWrap.end(), Srt.begin() + 12u);
+        const std::span<const std::uint32_t> code = descriptorOffset == 0u ? std::span<const std::uint32_t>(PointerFixedVsharpCode) : std::span<const std::uint32_t>(PointerFixedVsharpOffsetCode);
+        const std::vector<ShaderRecompiler::MemoryRegion> memory{
+            {reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)},
+            {reinterpret_cast<std::uintptr_t>(Srt.data()), std::as_bytes(std::span(Srt))},
+            {reinterpret_cast<std::uintptr_t>(Table.data()), std::as_bytes(std::span(Table))},
+            {reinterpret_cast<std::uintptr_t>(Keys.data()), std::as_bytes(std::span(Keys))},
+            {reinterpret_cast<std::uintptr_t>(records.data()), std::as_bytes(std::span(records))},
+            {reinterpret_cast<std::uintptr_t>(palettes.data()), std::as_bytes(std::span(palettes))},
+        };
+        const auto inputTable = Table;
+        const auto inputRecords = records;
+        const auto inputPalettes = palettes;
+        auto result = Execute(device, code, Srt.data(), memory, 4u, Lanes, 64u);
+        Require(Table == inputTable && records == inputRecords && palettes == inputPalettes, name + ": dispatch modified its input memory");
+        Require(std::all_of(Output.begin() + 4u * Lanes * 4u, Output.end(), [](auto word) { return word == 0xdeadbeefu; }), name + ": dispatch wrote past its output");
+        return result;
+    };
+    const std::array<std::array<std::uint32_t, 2>, 4> keys{{{1u, 2u}, {2u, 1u}, {1u, 1u}, {2u, 2u}}};
+    for (std::uint32_t group = 0; group < 4u; ++group) {
+        Keys[group * 4u] = keys[group][0];
+        Keys[group * 4u + 1u] = keys[group][1];
+    }
+    std::array<std::uint32_t, 3> paletteOf{0u, 1u, 0u};
+    const auto sampled = [&](std::uint32_t group) {
+        return std::function<std::uint32_t(std::uint32_t)>([&, group](std::uint32_t x) {
+            const auto record = keys[group][x < 32u ? 0u : 1u];
+            return std::bit_cast<std::uint32_t>(paletteOf[record] != 0u ? OtherFloatTexels[x] : FloatTexels[x]);
+        });
+    };
+    const auto taken = run();
+    Require(!Faulted(taken), name + ": the T# read through the V# behind the record's pointer faulted:\n" + taken.log);
+    for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(taken, group, Lanes, sampled(group), name + ": the T# read at a fixed offset of the V# behind the record's pointer in a waterfall loop");
+    link(1u, 0u);
+    paletteOf[1] = 0u;
+    const auto moved = run();
+    Require(!Faulted(moved), name + ": the T# behind a moved record pointer faulted:\n" + moved.log);
+    Require(moved.artifactId == taken.artifactId, name + ": moving a record's pointer recompiled the shader");
+    for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(moved, group, Lanes, sampled(group), name + ": the T# after record 1's pointer moved to the other V#");
+    point(0u, 1u);
+    paletteOf = {1u, 1u, 1u};
+    const auto repointed = run();
+    Require(!Faulted(repointed), name + ": the T# behind a moved V# faulted:\n" + repointed.log);
+    Require(repointed.artifactId == taken.artifactId, name + ": moving the V# behind a record's pointer recompiled the shader");
+    for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(repointed, group, Lanes, sampled(group), name + ": the T# after the V# behind records 0 and 1 moved to the other palette");
+    std::puts((name + ": a T# read at a fixed offset of a V# loaded through a record pointer checked, by the records' values").c_str());
+}
+
 void RunSplitRecordTests(AgcDriver::VulkanDevice& device) {
     Fill();
     const auto floatImage = Image(FloatTexels.data(), Format32Float);
@@ -2744,6 +3078,18 @@ int main(int argc, char** argv) {
             RunPointerVsharpTests(*device);
             return 0;
         }
+        if (argc == 2 && std::strcmp(argv[1], "--pointer-hop") == 0) {
+            RunPointerHopTests(*device);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--pointer-vsharp-fixed") == 0) {
+            RunPointerFixedVsharpTests(*device, 0u);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--pointer-vsharp-fixed-offset") == 0) {
+            RunPointerFixedVsharpTests(*device, 0x40u);
+            return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "--nested-shared-scan") == 0) {
             RunNestedRecordTests(*device, NestedCase::SharedScan);
             return 0;
@@ -2759,6 +3105,7 @@ int main(int argc, char** argv) {
         RunModeTests(*device);
         RunStoreTests(*device);
         RunStoreUintViewTests(*device);
+        RunDepthStorageTableTests(*device);
         RunAtomicTests(*device);
         RunAtomic64Tests(*device);
         RunSelectedStoreTests(*device);
