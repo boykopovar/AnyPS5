@@ -567,7 +567,9 @@ void Driver::execute(Submission& submission) {
 
                 try {
                     std::string rejected;
-                    const auto verdict = draw(queue, packet, submission, cursor, rejected);
+                    DrawSplit split;
+                    auto verdict = draw(queue, packet, submission, cursor, rejected, split);
+                    if (verdict == DrawVerdict::Split) verdict = drawLateTestMergeSplit(queue, packet, submission, cursor, split, rejected);
                     drawn = verdict == DrawVerdict::Drawn;
                     CaptureTrace::Log("draw submission=%llu queue=%x offset=%zu target=%llx mask=%x verdict=%d reason=%.256s", static_cast<unsigned long long>(submission.serial), submission.queue, cursor, static_cast<unsigned long long>(color), readRegister(queue.context, 0x8e), static_cast<int>(verdict), rejected.c_str());
                     if (verdict == DrawVerdict::Rejected) {
