@@ -31,6 +31,7 @@
 #include "prx/libSceNKWebKit/include/IsoBoxExports.hpp"
 #include "prx/libSceNKWebKit/include/BlobDataItemExports.hpp"
 #include "prx/libSceNKWebKit/include/TrackPrivateBaseExports.hpp"
+#include "prx/libSceNKWebKit/include/UserGestureIndicatorExports.hpp"
 #include "prx/libSceNKWebKit/include/LegacyExports.hpp"
 #include "prx/libSceNKWebKit/include/LocalizedStringsExports.hpp"
 
@@ -137,6 +138,7 @@
 #include "prx/libSceNKWebKit/include/BlobDataFileReferenceExports.hpp"
 #include "prx/libSceNKWebKit/include/HtmlSpaceTrimExports.hpp"
 #include "prx/libSceNKWebKit/include/PalKillRingExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfMetaAllocatorExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfParkingLotExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorBindingTraitsExports.hpp"
 #include "prx/libSceNKWebKit/include/ProtectionSpaceCompareExports.hpp"
