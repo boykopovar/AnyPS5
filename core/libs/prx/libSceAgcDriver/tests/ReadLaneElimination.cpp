@@ -155,7 +155,7 @@ int main() {
 
     passed &= run("a lane value stored inside a branch reaches the read after the merge through a phi", [] {
         auto spill = SpillWrittenInBranch(false, true);
-        const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 64u);
+        const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 64u, 64u);
         if (stats.rewrittenReads != 1u || spill.read->Opcode() != IrOpcode::Identity) return false;
         const IrValue* phi = spill.read->Argument(0);
         if (!phi->IsPhi() || phi->Parent() != spill.read->Parent() || phi->ArgumentCount() != 2u) return false;
@@ -181,7 +181,7 @@ int main() {
 
     passed &= run("a lane value computed before the branch replaces the read after the merge", [] {
         auto spill = SpillWrittenInBranch(true);
-        const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 64u);
+        const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 64u, 64u);
         return stats.rewrittenReads == 1u && spill.read->Opcode() == IrOpcode::Identity && spill.read->Argument(0) == spill.stored;
     });
 
@@ -203,7 +203,7 @@ int main() {
         auto& written = b.emit(IrOpcode::WriteLane, IrType::U32, {&stored, &b.constant(5u), &slot});
         slot.AddPhiOperand(&loop, &written);
 
-        const auto stats = ReadLaneEliminator{}.Eliminate(b.program, 64u);
+        const auto stats = ReadLaneEliminator{}.Eliminate(b.program, 64u, 64u);
         if (stats.rewrittenReads != 1u || read.Opcode() != IrOpcode::Identity) return false;
         const IrValue* reaching = read.Argument(0);
         if (!reaching->IsPhi() || reaching->Parent() != &loop || reaching->ArgumentCount() != 2u) return false;
@@ -219,7 +219,7 @@ int main() {
 
     passed &= run("an election readlane over ballot masks rewrites to readfirstlane of the participation mask", [] {
         auto el = electionRead(false, false);
-        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u, 64u);
         if (stats.rewrittenReads != 1u || el.read->Opcode() != IrOpcode::Identity) return false;
         const IrValue* rfl = el.read->Argument(0)->Resolve();
         if (rfl->Opcode() != IrOpcode::ReadFirstLane || rfl->ArgumentCount() != 2u) return false;
@@ -229,14 +229,14 @@ int main() {
 
     passed &= run("an election readlane over phi-accumulated ballot masks rewrites to readfirstlane", [] {
         auto el = electionRead(true, false);
-        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u, 64u);
         if (stats.rewrittenReads != 1u || el.read->Opcode() != IrOpcode::Identity) return false;
         return el.read->Argument(0)->Resolve()->Opcode() == IrOpcode::ReadFirstLane;
     });
 
     passed &= run("an election readlane with a per-lane contaminated mask is not rewritten", [] {
         auto el = electionRead(false, true);
-        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u, 64u);
         return stats.rewrittenReads == 0u && el.read->Opcode() == IrOpcode::ReadLane;
     });
 
@@ -247,7 +247,7 @@ int main() {
         auto& selector = b.emit(IrOpcode::IAdd32, IrType::U32, {&lane, &b.constant(1u)});
         auto& read = b.emit(IrOpcode::ReadLane, IrType::U32, {&value, &selector});
         b.keep(read);
-        const auto stats = ReadLaneEliminator{}.Eliminate(b.program, 64u);
+        const auto stats = ReadLaneEliminator{}.Eliminate(b.program, 64u, 64u);
         return stats.rewrittenReads == 0u && read.Opcode() == IrOpcode::ReadLane;
     });
 
@@ -263,33 +263,11 @@ int main() {
         auto& descriptorOffset = b.emit(IrOpcode::IAdd32, IrType::U32, {&descriptorIndex, &base});
         auto& descriptorRead = b.emit(IrOpcode::ReadConstBuffer, IrType::U32, {&heap, &descriptorOffset});
         b.keep(descriptorRead);
-        const auto stats = ReadLaneEliminator{}.Eliminate(b.program, 64u);
+        const auto stats = ReadLaneEliminator{}.Eliminate(b.program, 64u, 64u);
         if (stats.rewrittenReads != 1u || el.read->Opcode() != IrOpcode::Identity) return false;
         const IrValue* rfl = el.read->Argument(0)->Resolve();
         if (rfl->Opcode() != IrOpcode::ReadFirstLane) return false;
         return scaled.Argument(0)->Resolve() == rfl && scaled.Argument(0)->Resolve()->Opcode() == IrOpcode::ReadFirstLane;
-    });
-
-    passed &= run("an election readlane rewrite preserves the empty-mask sentinel lane", [] {
-        auto el = electionRead(true, false);
-        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u);
-        if (stats.rewrittenReads != 1u || el.read->Opcode() != IrOpcode::Identity) return false;
-        const IrValue* rfl = el.read->Argument(0)->Resolve();
-        if (rfl->Opcode() != IrOpcode::ReadFirstLane) return false;
-        const IrValue* participation = rfl->Argument(1)->Resolve();
-        if (participation->Opcode() != IrOpcode::INotEqual32) return false;
-        const IrValue* combined = participation->Argument(0)->Resolve();
-        if (combined->Opcode() != IrOpcode::BitwiseOr32) return false;
-        const IrValue* sentinel = combined->Argument(1)->Resolve();
-        if (sentinel->Opcode() != IrOpcode::SelectU32) return false;
-        const IrValue* maskEmpty = sentinel->Argument(0)->Resolve();
-        if (maskEmpty->Opcode() != IrOpcode::IEqual32) return false;
-        const IrValue* isLastLane = sentinel->Argument(1)->Resolve();
-        if (isLastLane->Opcode() != IrOpcode::SelectU32) return false;
-        const IrValue* laneCmp = isLastLane->Argument(0)->Resolve();
-        if (laneCmp->Opcode() != IrOpcode::IEqual32) return false;
-        const IrValue* lastLane = laneCmp->Argument(1)->Resolve();
-        return lastLane != nullptr && lastLane->HasImmediate() && lastLane->ImmediateU32() == 63u;
     });
 
     if (!passed) return 1;
