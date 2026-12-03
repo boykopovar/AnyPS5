@@ -1,5 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cerrno>
@@ -469,6 +471,184 @@ void checkGuestPointers() {
     require(copied == Count && std::memcmp(storage.data(), source.data(), source.size()) == 0, "valid guest buffers still copy");
 }
 
+std::uintptr_t hostWriteHookAddress = 0;
+std::size_t hostWriteHookBytes = 0;
+unsigned hostWriteHookCalls = 0;
+
+void RecordHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    hostWriteHookAddress = address;
+    hostWriteHookBytes = bytes;
+    ++hostWriteHookCalls;
+    errno = 91;
+}
+
+void NoopReadTrapResolver(std::uintptr_t, std::uintptr_t) {}
+
+void RecordWrittenRange(void* context, std::uintptr_t begin, std::uintptr_t end) {
+    auto* writtenBytes = static_cast<std::size_t*>(context);
+    if (end > begin) *writtenBytes += static_cast<std::size_t>(end - begin);
+}
+
+unsigned char* watchedArray = nullptr;
+std::size_t watchedPageSize = 0;
+bool readTrapProbed = false;
+bool readTrapBlockedInCallback = false;
+
+void APS5_VABI ConstructWatched(void* pointer) {
+    if (readTrapProbed) {
+        if (!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(watchedArray), watchedPageSize)) {
+            readTrapBlockedInCallback = true;
+        } else {
+            GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(reinterpret_cast<std::uintptr_t>(watchedArray), watchedPageSize);
+        }
+    }
+    construct(pointer);
+}
+
+void APS5_VABI CopyWatched(void* target, void* original) {
+    if (readTrapProbed) {
+        if (!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(watchedArray), watchedPageSize)) {
+            readTrapBlockedInCallback = true;
+        } else {
+            GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(reinterpret_cast<std::uintptr_t>(watchedArray), watchedPageSize);
+        }
+    }
+    copy(target, original);
+}
+
+void APS5_VABI DestroyWatched(void* pointer) {
+    if (readTrapProbed) {
+        if (!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(watchedArray), watchedPageSize)) {
+            readTrapBlockedInCallback = true;
+        } else {
+            GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(reinterpret_cast<std::uintptr_t>(watchedArray), watchedPageSize);
+        }
+    }
+    *static_cast<unsigned char*>(pointer) = 0xEE;
+    ++destroyed;
+}
+
+void checkWriteWatch() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = static_cast<std::size_t>(info.dwPageSize);
+    auto* region = static_cast<unsigned char*>(VirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    require(region != nullptr, "write-watch allocation");
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* region = static_cast<unsigned char*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(region != MAP_FAILED, "write-watch allocation");
+#endif
+    watchedArray = region;
+    watchedPageSize = page;
+
+    hostWriteHookAddress = 0;
+    hostWriteHookBytes = 0;
+    hostWriteHookCalls = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RecordHostWriteHook);
+
+    const bool watched = GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix();
+    if (watched) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(region, page);
+        std::size_t initialWritten = 0;
+        require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(region), page, RecordWrittenRange, &initialWritten),
+            "initial write-watch collect");
+        readTrapProbed = GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(NoopReadTrapResolver) &&
+            GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(region), page);
+        if (readTrapProbed) {
+            GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(reinterpret_cast<std::uintptr_t>(region), page);
+        }
+    } else {
+        readTrapProbed = false;
+    }
+
+    reset(reinterpret_cast<std::byte*>(region));
+    readTrapBlockedInCallback = false;
+    errno = 52;
+    __cxa_vec_ctor_nid_postfix(region, Count, ElementBytes, ConstructWatched, DestroyWatched);
+    require(errno == 52, "ctor preserves errno across HostWrite hook");
+    require(hostWriteHookCalls == 1 && hostWriteHookAddress == reinterpret_cast<std::uintptr_t>(region) && hostWriteHookBytes == Count * ElementBytes,
+        "ctor opens HostWrite over exact array range");
+    if (readTrapProbed) {
+        require(readTrapBlockedInCallback, "ctor keeps HostWrite active during construct callbacks");
+        require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(region), page),
+            "ctor releases HostWrite after return");
+        GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(reinterpret_cast<std::uintptr_t>(region), page);
+    }
+    if (watched) {
+        std::size_t written = 0;
+        require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(region), page, RecordWrittenRange, &written),
+            "ctor write-watch collect");
+        require(written >= page, "ctor callback writes tracked by write-watch");
+    }
+
+    reset(reinterpret_cast<std::byte*>(region));
+    readTrapBlockedInCallback = false;
+    errno = 53;
+    __cxa_vec_cctor_nid_postfix(region, source.data(), Count, ElementBytes, CopyWatched, DestroyWatched);
+    require(errno == 53, "cctor preserves errno across HostWrite hook");
+    if (readTrapProbed) {
+        require(readTrapBlockedInCallback, "cctor keeps HostWrite active during copy callbacks");
+        require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(region), page),
+            "cctor releases HostWrite after return");
+        GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(reinterpret_cast<std::uintptr_t>(region), page);
+    }
+    if (watched) {
+        std::size_t written = 0;
+        require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(region), page, RecordWrittenRange, &written),
+            "cctor write-watch collect");
+        require(written >= page, "cctor callback writes tracked by write-watch");
+    }
+
+    reset(reinterpret_cast<std::byte*>(region));
+    readTrapBlockedInCallback = false;
+    errno = 54;
+    __cxa_vec_dtor_nid_postfix(region, Count, ElementBytes, DestroyWatched);
+    require(errno == 54 && destroyed == Count, "dtor preserves errno across HostWrite hook");
+    if (readTrapProbed) {
+        require(readTrapBlockedInCallback, "dtor keeps HostWrite active during destroy callbacks");
+        require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(region), page),
+            "dtor releases HostWrite after return");
+        GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(reinterpret_cast<std::uintptr_t>(region), page);
+    }
+    if (watched) {
+        std::size_t written = 0;
+        require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(region), page, RecordWrittenRange, &written),
+            "dtor write-watch collect");
+        require(written >= page, "dtor callback writes tracked by write-watch");
+    }
+
+    reset(reinterpret_cast<std::byte*>(region));
+    readTrapBlockedInCallback = false;
+    errno = 55;
+    __cxa_vec_cleanup_nid_postfix(region, Count, ElementBytes, DestroyWatched);
+    require(errno == 55 && destroyed == Count, "cleanup preserves errno across HostWrite hook");
+    if (readTrapProbed) {
+        require(readTrapBlockedInCallback, "cleanup keeps HostWrite active during cleanup callbacks");
+        require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(region), page),
+            "cleanup releases HostWrite after return");
+        GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(reinterpret_cast<std::uintptr_t>(region), page);
+    }
+    if (watched) {
+        std::size_t written = 0;
+        require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(region), page, RecordWrittenRange, &written),
+            "cleanup write-watch collect");
+        require(written >= page, "cleanup callback writes tracked by write-watch");
+    }
+
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    if (readTrapProbed) GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(nullptr);
+    if (watched) require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(region, page), "write-watch unregister");
+    watchedArray = nullptr;
+    watchedPageSize = 0;
+#ifdef _WIN32
+    require(VirtualFree(region, 0, MEM_RELEASE) != 0, "write-watch release");
+#else
+    require(munmap(region, page) == 0, "write-watch release");
+#endif
+}
+
 }
 
 int main() {
@@ -481,6 +661,7 @@ int main() {
     checkRollback(true);
     checkCopyRollback();
     checkGuestPointers();
+    checkWriteWatch();
     checkDefaultRollback();
     std::puts("guest array callback arguments and lifecycle: PASS");
 }

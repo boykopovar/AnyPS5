@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -42,13 +43,32 @@ bool CheckReadable(const void* source, std::size_t bytes) {
     return GuestReadable_nid_no_patch(source, bytes);
 }
 
-bool Writable(void* destination, std::size_t bytes) {
-    if (bytes == 0) return true;
-    if (!ValidSpan(destination, bytes)) return false;
-    const ErrnoGuard savedErrno;
-    const GuestArena::HostWrite write(destination, bytes);
-    return write.Open() && GuestWritable_nid_no_patch(destination, bytes);
-}
+struct CheckedArrayWrite {
+    std::optional<GuestArena::HostWrite> write;
+
+    CheckedArrayWrite(void* array, std::size_t count, std::size_t size) {
+        if (count == 0 || size == 0) return;
+        if (size > std::numeric_limits<std::size_t>::max() / count)
+            throw std::invalid_argument("guest array range is not writable");
+        const std::size_t bytes = count * size;
+        if (!ValidSpan(array, bytes))
+            throw std::invalid_argument("guest array range is not writable");
+        const ErrnoGuard savedErrno;
+        write.emplace(array, bytes);
+        if (!write->Open() || !GuestWritable_nid_no_patch(array, bytes)) {
+            write.reset();
+            throw std::invalid_argument("guest array range is not writable");
+        }
+    }
+
+    ~CheckedArrayWrite() {
+        const ErrnoGuard savedErrno;
+        write.reset();
+    }
+
+    CheckedArrayWrite(const CheckedArrayWrite&) = delete;
+    CheckedArrayWrite& operator=(const CheckedArrayWrite&) = delete;
+};
 
 template<typename T>
 bool CopyIn(const void* source, T& out) {
@@ -107,18 +127,9 @@ void RequireExecutable(TFunction callback, const char* message) {
         throw std::invalid_argument(message);
 }
 
-void RequireWritableArrayRange(void* array, std::size_t count, std::size_t size) {
+void RequireReadableArrayRange(const void* source, std::size_t count, std::size_t size) {
     if (count == 0 || size == 0) return;
-    if (size > std::numeric_limits<std::size_t>::max() / count || !Writable(array, count * size))
-        throw std::invalid_argument("guest array range is not writable");
-}
-
-void RequireGuestArrayRange(const void* source, void* destination, std::size_t count, std::size_t size) {
-    if (count == 0 || size == 0) return;
-    if (size > std::numeric_limits<std::size_t>::max() / count)
-        throw std::invalid_argument("guest array range is not accessible");
-    const std::size_t bytes = count * size;
-    if (!CheckReadable(source, bytes) || !Writable(destination, bytes))
+    if (size > std::numeric_limits<std::size_t>::max() / count || !CheckReadable(source, count * size))
         throw std::invalid_argument("guest array range is not accessible");
 }
 
@@ -128,7 +139,7 @@ extern "C" {
 void APS5_VABI __cxa_vec_cleanup_nid_postfix(void* array, std::size_t count, std::size_t size, void (APS5_VABI *destroy)(void*)) {
     if (!destroy) return;
     RequireExecutable(destroy, "__cxa_vec_cleanup: invalid destructor callback");
-    RequireWritableArrayRange(array, count, size);
+    const CheckedArrayWrite writeGuard(array, count, size);
     try {
         while (count) destroy(static_cast<unsigned char*>(array) + --count * size);
     } catch (...) { LibcException::Terminate(); }
@@ -137,7 +148,7 @@ void APS5_VABI __cxa_vec_ctor_nid_postfix(void* array, std::size_t count, std::s
     if (!construct) return;
     RequireExecutable(construct, "__cxa_vec_ctor: invalid constructor callback");
     RequireExecutable(destroy, "__cxa_vec_ctor: invalid destructor callback");
-    RequireWritableArrayRange(array, count, size);
+    const CheckedArrayWrite writeGuard(array, count, size);
     std::size_t complete = 0;
     try {
         for (; complete < count; ++complete) construct(static_cast<unsigned char*>(array) + complete * size);
@@ -151,7 +162,8 @@ void APS5_VABI __cxa_vec_cctor_nid_postfix(void* destination, void* source, std:
     if (!copyConstruct) return;
     RequireExecutable(copyConstruct, "__cxa_vec_cctor: invalid copy callback");
     RequireExecutable(destroy, "__cxa_vec_cctor: invalid destructor callback");
-    RequireGuestArrayRange(source, destination, count, size);
+    RequireReadableArrayRange(source, count, size);
+    const CheckedArrayWrite writeGuard(destination, count, size);
     std::size_t complete = 0;
     try {
         for (; complete < count; ++complete)
@@ -165,7 +177,7 @@ void APS5_VABI __cxa_vec_cctor_nid_postfix(void* destination, void* source, std:
 void APS5_VABI __cxa_vec_dtor_nid_postfix(void* array, std::size_t count, std::size_t size, void (APS5_VABI *destroy)(void*)) {
     if (!destroy) return;
     RequireExecutable(destroy, "__cxa_vec_dtor: invalid destructor callback");
-    RequireWritableArrayRange(array, count, size);
+    const CheckedArrayWrite writeGuard(array, count, size);
     bool unwinding = LibcException::globals.uncaught != 0;
     try {
         while (count) destroy(static_cast<unsigned char*>(array) + --count * size);
@@ -223,10 +235,19 @@ void DeleteArray(void* array, std::size_t size, std::size_t padding, void (APS5_
         std::size_t total = ArraySize(count, size, padding);
         if (destroy) {
             RequireExecutable(destroy, "__cxa_vec_delete: invalid destructor callback");
-            RequireWritableArrayRange(array, count, size);
+            std::optional<CheckedArrayWrite> writeGuard;
+            writeGuard.emplace(array, count, size);
+            try {
+                __cxa_vec_dtor_nid_postfix(array, count, size, destroy);
+            } catch (...) {
+                writeGuard.reset();
+                deallocate(storage, total);
+                throw;
+            }
+            writeGuard.reset();
+            deallocate(storage, total);
+            return;
         }
-        try { __cxa_vec_dtor_nid_postfix(array, count, size, destroy); }
-        catch (...) { deallocate(storage, total); throw; }
         deallocate(storage, total);
         return;
     }
