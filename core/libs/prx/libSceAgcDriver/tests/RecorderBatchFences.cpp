@@ -1067,6 +1067,26 @@ std::vector<std::string> Walk(Mode mode) {
     return trace;
 }
 
+void ThreadExitWhileArmed() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    const int before = ArmedAllocationThreads_nid_no_patch();
+    std::thread counting([] { BeginAllocationCount_nid_no_patch(); });
+    counting.join();
+    std::thread failing([] { FailAllocationsAfter_nid_no_patch(1000); });
+    failing.join();
+    std::thread both([] {
+        BeginAllocationCount_nid_no_patch();
+        FailAllocationsAfter_nid_no_patch(1000);
+    });
+    both.join();
+    const int after = ArmedAllocationThreads_nid_no_patch();
+    if (after != before) {
+        std::fprintf(stderr, "FAIL: threads that exited while counting or failing left %d armed allocation hooks\n", after - before);
+        ++failures;
+    }
+#endif
+}
+
 void WalksAgree() {
     const auto reference = Walk(Mode::NoTimeline);
     for (const auto mode : {Mode::Fenceless, Mode::Fenced}) {
@@ -1110,6 +1130,7 @@ int main() {
         }
         TimelineCreationFails();
         WalksAgree();
+        ThreadExitWhileArmed();
         Recorder::RequestBatchStamps();
         for (const auto mode : Modes) {
             SubmitDrainFailure(mode);
