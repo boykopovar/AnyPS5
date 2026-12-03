@@ -6088,7 +6088,7 @@ std::uint64_t ShaderResources::BytesUpToTarget(std::uint64_t address, std::uint6
 }
 
 static std::uint64_t ReadBoundBytes(std::uint64_t declared, bool written, bool atomic, std::uint32_t readBound) {
-    static const bool boundReads = std::getenv("APS5_NO_BUFFER_READ_BOUND") == nullptr;
+    static const bool boundReads = std::getenv("APS5_NO_BUFFER_READ_BOUND") == nullptr && std::getenv("APS5_ALL_BUFFERS_WRITTEN") == nullptr;
     if (!boundReads || written || atomic || readBound == 0u) return declared;
     return std::min(declared, (static_cast<std::uint64_t>(readBound) + 3u) & ~std::uint64_t{3});
 }
