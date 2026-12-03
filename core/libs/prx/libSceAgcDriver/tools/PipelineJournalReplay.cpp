@@ -86,6 +86,8 @@ std::string Ascii(const TChar* text) {
 
 template <typename TChar>
 int run(int argc, TChar** argv) {
+    std::filesystem::path root;
+    bool discardUnstagedCache = false;
     try {
         if (argc != 6) throw std::runtime_error("usage: agc_pipeline_journal_replay JOURNAL NEW_CACHE_ROOT GRAPHICS COMPUTE THREADS\nChoose a cache root under a directory you control.");
         const auto graphicsText = Ascii(argv[3]);
@@ -95,7 +97,8 @@ int run(int argc, TChar** argv) {
         const auto compute = Bound(computeText.c_str());
         const auto threads = Bound(threadsText.c_str());
         if (threads == 0 || threads > 32) throw std::runtime_error("threads must be 1 to 32");
-        const std::filesystem::path source(argv[1]), root(argv[2]);
+        const std::filesystem::path source(argv[1]);
+        root = std::filesystem::path(argv[2]);
         if (std::filesystem::exists(root)) throw std::runtime_error("private cache root already exists");
         if (!std::filesystem::is_regular_file(source)) throw std::runtime_error("journal must be a regular file");
         std::ifstream input(source, std::ios::binary | std::ios::ate);
@@ -109,6 +112,7 @@ int run(int argc, TChar** argv) {
         if (!input || header.magic != 0x4c4a5041u || header.abi != ShaderRecompiler::RuntimeAbi::Version) throw std::runtime_error("journal header/runtime ABI mismatch");
         if (header.source != ShaderRecompiler::ShaderDiskCache::SourceVersion()) throw std::runtime_error("journal source version mismatch");
         if (!std::filesystem::create_directories(root)) throw std::runtime_error("private cache root already exists");
+        discardUnstagedCache = true;
 #ifdef _WIN32
         if (_wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.wstring().c_str()) != 0) throw std::runtime_error("could not set private shader cache directory");
 #else
@@ -126,6 +130,7 @@ int run(int argc, TChar** argv) {
         if (directory.empty()) throw std::runtime_error("private cache disabled");
         std::filesystem::create_directories(directory);
         StageJournal(input, header, size, directory);
+        discardUnstagedCache = false;
         {
             auto replay = AgcDriver::Graphics::StartPipelineJournalReplay(device->graphicsContext(), header.device,
                 {[&](const ShaderRecompiler::RecompileResult& shader, bool push) {
@@ -170,6 +175,12 @@ int run(int argc, TChar** argv) {
         return okay ? 0 : 2;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
+        if (discardUnstagedCache) {
+            ShaderRecompiler::ShaderDiskCache::Shutdown();
+            std::error_code cleanupError;
+            std::filesystem::remove_all(root, cleanupError);
+            if (cleanupError) std::cerr << "could not remove unstaged cache root: " << cleanupError.message() << '\n';
+        }
         return 1;
     }
 }
