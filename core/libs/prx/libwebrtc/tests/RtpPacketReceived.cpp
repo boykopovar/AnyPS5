@@ -270,6 +270,26 @@ void TestGuardedPointers() {
     Require(badBufPacket.additionalData == &sharedObj && sharedObj.refCount == 2);
     Require(badBufPacket.extensionEntriesBegin == badBufEntries);
 
+    WebRtcRefCountedBuffer corruptBacking{12, 16, pages.Guard(), 1};
+    badBufPacket.buffer.buffer = &corruptBacking;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket); }));
+    Require(corruptBacking.refCount == 1 && badBufPacket.additionalData == &sharedObj && sharedObj.refCount == 2);
+    Require(badBufPacket.extensionEntriesBegin == badBufEntries);
+
+    corruptBacking.data = pages.ReadOnly();
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket); }));
+    Require(corruptBacking.refCount == 1 && badBufPacket.additionalData == &sharedObj && sharedObj.refCount == 2);
+
+    corruptBacking.data = pages.base;
+    corruptBacking.size = 32;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket); }));
+    Require(corruptBacking.refCount == 1 && badBufPacket.additionalData == &sharedObj && sharedObj.refCount == 2);
+
+    corruptBacking.size = 12;
+    corruptBacking.refCount = 0;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket); }));
+    Require(badBufPacket.additionalData == &sharedObj && sharedObj.refCount == 2);
+
     badBufPacket.buffer.buffer = nullptr;
     _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(&badBufPacket);
     Require(sharedObj.refCount == 1 && badBufPacket.additionalData == nullptr && badBufPacket.extensionEntriesBegin == nullptr);

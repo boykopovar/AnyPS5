@@ -347,6 +347,16 @@ void APS5_VABI _ZN6webrtc17RtpPacketReceivedD1Ev_nid_postfix(WebRtcRtpPacketRece
         bufferWrite.emplace(backing, sizeof(*backing), badPacket);
         BackingSnapshot snap{};
         CopyIn(&snap, backing, sizeof(snap), badPacket);
+        if (snap.refCount <= 0 || snap.size > snap.capacity)
+            throw std::invalid_argument(badPacket);
+        if (snap.capacity > 0) {
+            if (!snap.data)
+                throw std::invalid_argument(badPacket);
+            RequireReadable(snap.data, snap.capacity, badPacket);
+            RequireWritable(snap.data, snap.capacity, badPacket);
+        } else if (snap.data != nullptr) {
+            throw std::invalid_argument(badPacket);
+        }
     }
     const void* destructorEntry = nullptr;
     if (void* data = packetCopy.additionalData) {
