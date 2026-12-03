@@ -1,9 +1,13 @@
 #include "prx/libSceLibcInternal/include/ErrExports.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <climits>
@@ -52,18 +56,39 @@ bool ValidSpan(const void* pointer, std::size_t bytes) {
     return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
 }
 
-bool CheckReadable(const void* source, std::size_t bytes) {
-    if (bytes == 0) return true;
-    if (!ValidSpan(source, bytes)) return false;
-    const ErrnoGuard savedErrno;
-    return GuestReadable_nid_no_patch(source, bytes);
-}
-
 bool CopyInBytes(void* destination, const void* source, std::size_t bytes) {
     if (bytes == 0) return true;
     if (!ValidSpan(source, bytes)) return false;
     const ErrnoGuard savedErrno;
     return GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
+bool CopyGuestBytes(std::string& out, const char* source, std::size_t bytes) {
+    out.clear();
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    std::array<char, 4096> chunk{};
+    const char* cursor = source;
+    std::size_t remaining = bytes;
+    while (remaining > 0) {
+        const std::size_t step = std::min(remaining, chunk.size());
+        if (!CopyInBytes(chunk.data(), cursor, step)) {
+            out.clear();
+            return false;
+        }
+        out.append(chunk.data(), step);
+        cursor += step;
+        remaining -= step;
+    }
+    return true;
+}
+
+bool CheckWritable(void* address, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(address, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite guard(address, bytes);
+    return guard.Open() && GuestWritable_nid_no_patch(address, bytes);
 }
 
 template <typename T>
@@ -76,11 +101,7 @@ bool CheckFieldWritable(void* base, std::size_t offset) {
     if (!base) return false;
     const auto baseAddress = reinterpret_cast<std::uintptr_t>(base);
     if (offset > std::numeric_limits<std::uintptr_t>::max() - baseAddress) return false;
-    auto* field = reinterpret_cast<void*>(baseAddress + offset);
-    if (!ValidSpan(field, sizeof(TField))) return false;
-    const ErrnoGuard savedErrno;
-    const GuestArena::HostWrite guard(field, sizeof(TField));
-    return guard.Open() && GuestWritable_nid_no_patch(field, sizeof(TField));
+    return CheckWritable(reinterpret_cast<void*>(baseAddress + offset), sizeof(TField));
 }
 
 template <typename TField>
@@ -184,26 +205,54 @@ std::string TakeGrouping(const GuestLocale::WideNumpunctFacet* punct, const Gues
         if (value.size > GuestLocale::StringInlineCapacity) throw std::invalid_argument("num_put<wchar_t>::_Iput: invalid grouping string");
         return std::string(value.buffer, value.size);
     }
-    if (value.capacity == std::numeric_limits<std::size_t>::max() || !value.pointer || !CheckReadable(value.pointer, value.size)) {
+    if (value.capacity == std::numeric_limits<std::size_t>::max() || !value.pointer) {
         throw std::invalid_argument("num_put<wchar_t>::_Iput: unreadable grouping string");
     }
-    if (value.capacity + 1 >= GuestStringStorage::LargeAllocation) {
+    const std::size_t allocBytes = value.capacity + 1;
+    void* releaseTarget = value.pointer;
+    std::size_t requiredAllocBytes = allocBytes;
+    if (allocBytes >= GuestStringStorage::LargeAllocation) {
+        if (allocBytes > std::numeric_limits<std::size_t>::max() - GuestStringStorage::AllocationPadding) {
+            throw std::invalid_argument("num_put<wchar_t>::_Iput: invalid grouping string");
+        }
         const auto pointerAddress = reinterpret_cast<std::uintptr_t>(value.pointer);
+        if (pointerAddress < sizeof(void*) || pointerAddress % GuestStringStorage::AllocationAlignment != 0) {
+            throw std::invalid_argument("num_put<wchar_t>::_Iput: invalid grouping string");
+        }
         void* raw = nullptr;
-        if (pointerAddress < sizeof(void*) || !CopyInBytes(&raw, reinterpret_cast<const void*>(pointerAddress - sizeof(void*)), sizeof(raw))) {
+        if (!CopyInBytes(&raw, reinterpret_cast<const void*>(pointerAddress - sizeof(void*)), sizeof(raw)) || raw == nullptr) {
             throw std::invalid_argument("num_put<wchar_t>::_Iput: unreadable grouping string");
         }
-    }
-    struct ReleaseGuard {
-        GuestLocale::String* value;
-        ~ReleaseGuard() {
-            LibcReleaseStringStorage_nid_no_patch(value);
+        const auto rawAddress = reinterpret_cast<std::uintptr_t>(raw);
+        if (rawAddress > std::numeric_limits<std::uintptr_t>::max() - GuestStringStorage::AllocationPadding ||
+            ((rawAddress + GuestStringStorage::AllocationPadding) & ~(GuestStringStorage::AllocationAlignment - 1)) != pointerAddress) {
+            throw std::invalid_argument("num_put<wchar_t>::_Iput: invalid grouping string");
         }
-    } guard{&value};
-    std::string text(value.size, '\0');
-    if (value.size != 0 && !CopyInBytes(text.data(), value.pointer, value.size)) {
+        releaseTarget = raw;
+        requiredAllocBytes = allocBytes + GuestStringStorage::AllocationPadding;
+    }
+    if (!ValidSpan(releaseTarget, requiredAllocBytes) || !ValidSpan(value.pointer, value.size + 1)) {
         throw std::invalid_argument("num_put<wchar_t>::_Iput: unreadable grouping string");
     }
+    if (ApplicationHeapDefault_nid_no_patch()) {
+        std::size_t usable = 0;
+        try {
+            usable = GuestHeap::GuestHeapUsableSize_nid_postfix(releaseTarget);
+        } catch (const std::runtime_error&) {
+            throw std::invalid_argument("num_put<wchar_t>::_Iput: invalid grouping string");
+        }
+        if (usable < requiredAllocBytes) {
+            throw std::invalid_argument("num_put<wchar_t>::_Iput: invalid grouping string");
+        }
+    } else if (!CheckWritable(releaseTarget, requiredAllocBytes)) {
+        throw std::invalid_argument("num_put<wchar_t>::_Iput: invalid grouping string");
+    }
+    std::string text;
+    if (!CopyGuestBytes(text, value.pointer, value.size + 1)) {
+        throw std::invalid_argument("num_put<wchar_t>::_Iput: unreadable grouping string");
+    }
+    _ZdlPv_nid_postfix(releaseTarget);
+    text.resize(value.size);
     return text;
 }
 
@@ -290,11 +339,8 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwS
     if (!CopyIn(localePtr, ios.locale) || localePtr == nullptr || !CopyIn(localeImpl, localePtr)) {
         throw std::invalid_argument("num_put<wchar_t>::_Iput: a stream without a locale");
     }
-    if (count != 0 && (digits == nullptr || !CheckReadable(digits, count))) {
-        throw std::invalid_argument("num_put<wchar_t>::_Iput: an unreadable digit buffer");
-    }
-    std::string raw(count, '\0');
-    if (count != 0 && !CopyInBytes(raw.data(), digits, count)) {
+    std::string raw;
+    if (count != 0 && (digits == nullptr || !CopyGuestBytes(raw, digits, count))) {
         throw std::invalid_argument("num_put<wchar_t>::_Iput: an unreadable digit buffer");
     }
     std::size_t prefix = count > 0 && (raw[0] == '+' || raw[0] == '-') ? 1 : 0;
