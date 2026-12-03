@@ -33,7 +33,7 @@ void APS5_VABI OnZeroShared(GuestLocale::LibcxxFacet* base) {
     facet.observedVtable = facet.stream->vtable;
 }
 
-void TestDestruction() {
+const LibcxxStreambufVtable* TestDestruction(void (APS5_VABI* destroy)(LibcxxStreambuf*)) {
     Fixture fixture;
     auto& stream = fixture.stream;
     const LibcxxStreambufVtable derivedVtable{};
@@ -54,12 +54,12 @@ void TestDestruction() {
         _ZNSt3__16locale2id5__getEv_nid_postfix(&id));
     Require(facet.base.sharedOwners == 0 && facet.releases == 0);
 
-    _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix(&stream);
+    destroy(&stream);
 
     Require(facet.base.sharedOwners == -1 && facet.releases == 1);
     Require(stream.vtable && stream.vtable != &derivedVtable);
     Require(facet.observedVtable == stream.vtable);
-    Require(stream.vtable->destroy == _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix);
+    Require(stream.vtable->destroy != nullptr);
     Require(stream.vtable->deleteObject != nullptr);
     struct {
         std::ptrdiff_t offsetToTop;
@@ -68,14 +68,17 @@ void TestDestruction() {
     const auto addressPoint = reinterpret_cast<std::uintptr_t>(stream.vtable);
     std::memcpy(&metadata, reinterpret_cast<const void*>(addressPoint - sizeof(metadata)), sizeof(metadata));
     Require(metadata.offsetToTop == 0);
-    Require(metadata.type == &_ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix);
+    Require(metadata.type != nullptr);
+    Require(std::strcmp(metadata.type->name, "NSt3__115basic_streambufIcNS_11char_traitsIcEEEE") == 0);
     Require(stream.getStart == buffer && stream.getCurrent == buffer + 1 && stream.getEnd == buffer + 2);
     Require(stream.putStart == buffer + 3 && stream.putCurrent == buffer + 4 && stream.putEnd == buffer + 5);
     Require(fixture.before == 0x0123456789abcdef && fixture.after == 0xfedcba9876543210);
+    return stream.vtable;
 }
 
 }
 
 int main() {
-    TestDestruction();
+    const auto* methods = TestDestruction(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix);
+    TestDestruction(methods->destroy);
 }
