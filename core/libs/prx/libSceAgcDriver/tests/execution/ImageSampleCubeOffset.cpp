@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -108,7 +109,7 @@ std::array<std::uint32_t, 4> SamplerDescriptor() {
     return {0u, 0xfffu << 12u, 0u, 0u};
 }
 
-void Run(AgcDriver::VulkanDevice& device) {
+void Run(AgcDriver::VulkanDevice& device, bool nativeOffsets) {
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
     const auto texture = TextureDescriptor(Texels.data());
@@ -126,6 +127,7 @@ void Run(AgcDriver::VulkanDevice& device) {
         {0, 0, 0, 128}
     };
     request.useCache = false;
+    request.target.nonConstantImageOffsets = request.target.nonConstantImageOffsets && nativeOffsets;
     const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
@@ -157,10 +159,16 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        FillInput();
         FillTexture();
-        Run(*device);
-        Check();
+        for (const bool nativeOffsets : {true, false}) {
+            try {
+                FillInput();
+                Run(*device, nativeOffsets);
+                Check();
+            } catch (const std::exception& error) {
+                throw std::runtime_error(std::string(nativeOffsets ? "with the device's texel offset support: " : "without VK_KHR_maintenance8 texel offsets: ") + error.what());
+            }
+        }
         std::puts("image sample cube offset tests passed");
         return 0;
     } catch (const std::exception& error) {
