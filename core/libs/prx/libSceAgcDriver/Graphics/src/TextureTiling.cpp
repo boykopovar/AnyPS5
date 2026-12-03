@@ -839,7 +839,7 @@ GuestTextureResource ViewedArrayWindow(const GuestTextureResource& viewed, bool 
     const auto first = viewed.baseArray & ~sliceMask;
     if (first == 0) return viewed;
     const auto geometry = DescribeSurface(viewed);
-    if (geometry.thick || geometry.layers != viewed.depthOrLastArray + 1u) return viewed;
+    if (geometry.thick || geometry.levelMajor || geometry.layers != viewed.depthOrLastArray + 1u) return viewed;
     auto window = viewed;
     window.baseAddress = viewed.baseAddress + geometry.GuestLayerOffset(first);
     window.depthOrLastArray = viewed.depthOrLastArray - first;

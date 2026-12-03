@@ -1018,6 +1018,23 @@ void RunTextureTilingTests() {
         fromZero.baseArray = 0;
         Require(ViewedArrayWindow(fromZero, false).baseAddress == array.baseAddress && ViewedArrayWindow(fromZero, false).depthOrLastArray == 1536, "a view from slice 0 keeps its descriptor");
 
+        GuestTextureResource levels{};
+        levels.baseAddress = 0x40000000ull;
+        levels.width = 16u;
+        levels.height = 16u;
+        levels.depthOrLastArray = 2u;
+        levels.baseArray = 1u;
+        levels.mipCount = 3u;
+        levels.lastLevel = 2u;
+        levels.tileMode = TextureTileMode::kGcnThin1D;
+        levels.dimension = TextureDimension::k2DArray;
+        levels.format = 20u;
+        levels.gcnPitch = 16u;
+        Require(DescribeSurface(levels).levelMajor && ViewedArrayWindow(levels, false).baseAddress == levels.baseAddress && ViewedArrayWindow(levels, false).baseArray == 1u && ViewedArrayWindow(levels, false).depthOrLastArray == 2u, "a view past slice 0 of a PS4 array stored level by level keeps its descriptor");
+        levels.mipCount = 1u;
+        levels.lastLevel = 0u;
+        Require(!DescribeSurface(levels).levelMajor && ViewedArrayWindow(levels, false).baseAddress == levels.baseAddress + DescribeSurface(levels).layerBytes && ViewedArrayWindow(levels, false).depthOrLastArray == 1u, "a view past slice 0 of a single-level PS4 array starts at its slice");
+
         auto compressed = array;
         compressed.dccAddress = 0x20000000ull;
         Require(ViewedArrayWindow(compressed, false).baseAddress == array.baseAddress, "a view with DCC metadata keeps its descriptor");
