@@ -10,7 +10,7 @@
 
 ## change [SSL_CTX_use_PrivateKey_file](
 
-- [SSL_CTX_use_PrivateKey_file](../../../core/libs/prx/libSceLibreSsl/Export.cpp) - not measured on PS5. Follows 2.5.4 `ssl_rsa.c`, `d2i_pr.c` (`d2i_AutoPrivateKey`) and `a_d2i_fp.c` (`asn1_d2i_read_bio`): PEM calls `PEM_read_bio_PrivateKey` with `ctx` password callbacks and ASN1 reads one DER object from the file BIO (clearing prior errors as `asn1_d2i_read_bio` does) and decodes RSA PKCS#1/PKCS#8 (`tasn_dec.c` errors are unqueued). Indefinite-length BER, encrypted PEMs, non-RSA key types and checking an installed `X509` keep throwing; `fopen` diagnostic strings are omitted. Encrypted PKCS#8 (`ENCRYPTED PRIVATE KEY`) and traditional `DEK-Info` PEM records are implemented in open PRs #27420 and #28621.
+- [SSL_CTX_use_PrivateKey_file](../../../core/libs/prx/libSceLibreSsl/Export.cpp) - not measured on PS5. Follows 2.5.4 `ssl_rsa.c`, `d2i_pr.c` (`d2i_AutoPrivateKey`) and `a_d2i_fp.c` (`asn1_d2i_read_bio`): PEM calls `PEM_read_bio_PrivateKey` with `ctx` password callbacks and ASN1 reads one DER object from the file BIO (clearing prior errors as `asn1_d2i_read_bio` does) and decodes RSA PKCS#1/PKCS#8 (`tasn_dec.c` errors are unqueued). Indefinite-length BER, non-RSA key types, checking an installed `X509`, and encrypted PEM private keys (`ENCRYPTED PRIVATE KEY` PKCS#8 and traditional `DEK-Info` records) remain unimplemented and keep throwing until a title needs them; `fopen` diagnostic strings are omitted.
 
 ## change [SSL_CTX_new and SSL_new]
 
