@@ -1083,15 +1083,17 @@ bool indexFile(const std::filesystem::path& path, IndexScan& out) {
     return scanIndexRange(file, start, fileSize, out);
 }
 
-std::uint64_t validTail(const std::filesystem::path& path, std::uint64_t from, std::uint64_t size, std::set<Hash128>& discoveredCodes, std::set<Hash128>& discoveredRequests) {
-    if (size <= from) return from;
+bool validTail(const std::filesystem::path& path, std::uint64_t from, std::uint64_t size, std::uint64_t& tailOut, std::set<Hash128>& discoveredCodes, std::set<Hash128>& discoveredRequests) {
+    tailOut = from;
+    if (size <= from) return true;
     std::ifstream file(path, std::ios::binary);
-    if (!file) return from;
+    if (!file) return false;
     IndexScan scan;
-    if (!scanIndexRange(file, from, size, scan)) return from;
+    if (!scanIndexRange(file, from, size, scan)) return false;
     discoveredCodes.merge(scan.codes);
     discoveredRequests.merge(scan.requests);
-    return scan.validBytes;
+    tailOut = scan.validBytes;
+    return true;
 }
 
 struct JournalStore {
@@ -1109,6 +1111,7 @@ struct JournalStore {
         validBytes = scan.validBytes;
         writtenCodes = std::move(scan.codes);
         writtenRequests = std::move(scan.requests);
+        indexEpoch.fetch_add(1u, std::memory_order_release);
         return true;
     }
 
@@ -1128,10 +1131,11 @@ struct JournalStore {
         return indexLocked();
     }
 
-    void snapshotIndex(std::set<Hash128>& codesOut, std::set<Hash128>& requestsOut) {
+    std::uint64_t snapshotIndex(std::set<Hash128>& codesOut, std::set<Hash128>& requestsOut) {
         std::lock_guard lock(mutex);
         codesOut = writtenCodes;
         requestsOut = writtenRequests;
+        return indexEpoch.load(std::memory_order_relaxed);
     }
 
     enum class AppendResult {
@@ -1183,6 +1187,8 @@ struct JournalStore {
 
             bool fresh = false;
             bool retry = false;
+            bool reencode = false;
+            bool failed = false;
             bool alreadyPresent = false;
             {
                 std::lock_guard lock(mutex);
@@ -1190,43 +1196,75 @@ struct JournalStore {
                     alreadyPresent = true;
                 } else {
                     fresh = !headerValid;
-                    if (fresh) {
-                        const auto size = std::filesystem::file_size(path, error);
-                        if (!error && size >= sizeof(FileHeader)) {
-                            std::ifstream existing(path, std::ios::binary);
-                            FileHeader existingHeader{};
-                            if (existing && existing.read(reinterpret_cast<char*>(&existingHeader), sizeof(existingHeader)) &&
-                                existing.gcount() == sizeof(existingHeader) && validFileHeader(existingHeader)) {
-                                retry = true;
-                                fresh = false;
+                    const bool exists = std::filesystem::exists(path, error);
+                    if (error) {
+                        failed = true;
+                    } else if (fresh) {
+                        if (exists) {
+                            const auto size = std::filesystem::file_size(path, error);
+                            if (error) {
+                                failed = true;
+                            } else if (size >= sizeof(FileHeader)) {
+                                std::ifstream existing(path, std::ios::binary);
+                                FileHeader existingHeader{};
+                                if (!existing || !existing.read(reinterpret_cast<char*>(&existingHeader), sizeof(existingHeader)) ||
+                                    existing.gcount() != sizeof(existingHeader)) {
+                                    failed = true;
+                                } else if (validFileHeader(existingHeader)) {
+                                    retry = true;
+                                    fresh = false;
+                                }
                             }
                         }
+                        if (fresh && !failed) {
+                            validBytes = 0u;
+                            if (!writtenCodes.empty() || !writtenRequests.empty()) {
+                                writtenCodes.clear();
+                                writtenRequests.clear();
+                                indexEpoch.fetch_add(1u, std::memory_order_release);
+                            }
+                        }
+                    } else if (!exists) {
+                        retry = true;
                     } else {
                         const auto size = std::filesystem::file_size(path, error);
                         if (error) {
-                            fresh = true;
+                            failed = true;
                         } else if (size < validBytes) {
                             retry = true;
                         } else if (size > validBytes) {
                             std::set<Hash128> extraCodes;
                             std::set<Hash128> extraRequests;
-                            const auto tail = validTail(path, validBytes, size, extraCodes, extraRequests);
-                            writtenCodes.merge(extraCodes);
-                            writtenRequests.merge(extraRequests);
-                            if (tail < size) {
-                                std::error_code resizeError;
-                                std::filesystem::resize_file(path, tail, resizeError);
-                                if (resizeError) fresh = true;
-                            }
-                            if (!fresh) validBytes = tail;
-                            if (writtenRequests.contains(prepared.requestId)) alreadyPresent = true;
-                            if (needCode && writtenCodes.contains(prepared.codeId)) {
-                                needCode = false;
-                                codePayload.clear();
+                            std::uint64_t tail = validBytes;
+                            if (!validTail(path, validBytes, size, tail, extraCodes, extraRequests)) {
+                                failed = true;
+                            } else {
+                                if (tail < size) {
+                                    std::error_code resizeError;
+                                    std::filesystem::resize_file(path, tail, resizeError);
+                                    if (resizeError) failed = true;
+                                }
+                                if (!failed) {
+                                    writtenCodes.merge(extraCodes);
+                                    writtenRequests.merge(extraRequests);
+                                    validBytes = tail;
+                                    if (writtenRequests.contains(prepared.requestId)) alreadyPresent = true;
+                                    if (needCode && writtenCodes.contains(prepared.codeId)) {
+                                        needCode = false;
+                                        codePayload.clear();
+                                    }
+                                }
                             }
                         }
                     }
+                    if (!failed && !retry && !alreadyPresent && !needCode && !writtenCodes.contains(prepared.codeId)) {
+                        reencode = true;
+                    }
                 }
+            }
+            if (failed) {
+                writeFailures.fetch_add(1, std::memory_order_relaxed);
+                return AppendResult::Failed;
             }
             if (alreadyPresent) {
                 duplicateRequests.fetch_add(1, std::memory_order_relaxed);
@@ -1237,6 +1275,9 @@ struct JournalStore {
                     writeFailures.fetch_add(1, std::memory_order_relaxed);
                     return AppendResult::Failed;
                 }
+                continue;
+            }
+            if (reencode) {
                 continue;
             }
 
@@ -1325,6 +1366,7 @@ struct JournalStore {
     std::uint64_t validBytes = 0u;
     std::set<Hash128> writtenCodes;
     std::set<Hash128> writtenRequests;
+    std::atomic<std::uint64_t> indexEpoch{0u};
     std::atomic<std::uint64_t> recordedCodes{0u};
     std::atomic<std::uint64_t> recordedRequests{0u};
     std::atomic<std::uint64_t> duplicateRequests{0u};
@@ -1469,8 +1511,9 @@ private:
             if (writer->ensureIndexed()) {
                 std::set<Hash128> diskCodes;
                 std::set<Hash128> diskRequests;
-                writer->snapshotIndex(diskCodes, diskRequests);
+                const auto epoch = writer->snapshotIndex(diskCodes, diskRequests);
                 std::lock_guard lock(mutex);
+                syncedEpoch = epoch;
                 for (const auto& codeId : diskCodes) {
                     confirmedCodes.insert(codeId);
                     inflightCodes.erase(codeId);
@@ -1506,8 +1549,27 @@ private:
                     std::fprintf(stderr, "[shader-request-journal] cannot write %s: %s\n", path.string().c_str(), error.what());
                 }
             }
+            std::set<Hash128> diskCodes;
+            std::set<Hash128> diskRequests;
+            bool resynced = false;
+            std::uint64_t currentEpoch = writer->indexEpoch.load(std::memory_order_acquire);
             {
                 std::lock_guard lock(mutex);
+                resynced = currentEpoch != syncedEpoch;
+            }
+            if (resynced) {
+                currentEpoch = writer->snapshotIndex(diskCodes, diskRequests);
+            }
+            {
+                std::lock_guard lock(mutex);
+                if (resynced) {
+                    syncedEpoch = currentEpoch;
+                    confirmedCodes = std::move(diskCodes);
+                    seenRequests = std::move(diskRequests);
+                    for (const auto& entry : queue) {
+                        seenRequests.insert(entry.prepared.requestId);
+                    }
+                }
                 if (result == JournalStore::AppendResult::Written) {
                     confirmedCodes.insert(pending.prepared.codeId);
                     inflightCodes.erase(pending.prepared.codeId);
@@ -1528,6 +1590,7 @@ private:
     std::condition_variable idle;
     std::deque<Pending> queue;
     std::size_t queuedBytes = 0u;
+    std::uint64_t syncedEpoch = 0u;
     std::set<Hash128> confirmedCodes;
     std::map<Hash128, std::weak_ptr<const std::vector<std::uint32_t>>> inflightCodes;
     std::set<Hash128> seenRequests;
