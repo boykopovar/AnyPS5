@@ -387,11 +387,20 @@ def partial_clone_filter():
 
 def fetch_heads(base_sha, prs, check_existing=False):
     remote = f"https://github.com/{REPO}.git"
+    shallow = git("rev-parse", "--is-shallow-repository").strip() == "true"
     commits = [base_sha] + [pr["sha"] for pr in prs.values()]
     if check_existing:
         commits = missing_commits(commits)
-    selected = partial_clone_filter() if commits else ""
+    selected = partial_clone_filter() if shallow or commits else ""
     options = [f"--filter={selected}"] if selected else []
+    if shallow:
+        progress("fetching complete Git history before comparing pull requests")
+        try:
+            git("fetch", "--unshallow", "--no-recurse-submodules", "--no-write-fetch-head", "--no-tags",
+                "-q", *options, remote, base_sha)
+        except subprocess.CalledProcessError:
+            if git("rev-parse", "--is-shallow-repository").strip() == "true":
+                raise
     for start in range(0, len(commits), FETCH_REFS):
         batch = commits[start:start + FETCH_REFS]
         try:
