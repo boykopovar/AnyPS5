@@ -513,16 +513,18 @@ class TraceDigestTests(unittest.TestCase):
     def test_cli_rejects_invalid_summary_transfer_bytes(self):
         summary = self.trace.with_name("aps5-summary.jsonl")
         invalid = [(dict(SUMMARY, transfer_bytes=value), "transfer_bytes must map") for value in ("x", [], {"total": "1"}, {"staging_copy_in": -1})]
-        invalid.append((dict(SUMMARY, transfer_bytes={"bus_copy": 1}), "unknown reasons: bus_copy"))
+        invalid.append((dict(SUMMARY, transfer_bytes={"bus_copy": 1}), "unknown reasons: 'bus_copy'"))
         invalid.append((dict(SUMMARY, transfer_bytes={"staging_copy_in": 1, "total": 2}), "total must equal"))
         invalid.append((dict(SUMMARY, transfer_bytes={"total": 1}), "total must equal"))
-        invalid.append((dict(SUMMARY, presents="4", transfer_bytes={"total": 0}), "presents must be"))
-        for record, message in invalid:
-            with self.subTest(record=record):
+        invalid.append((dict(SUMMARY, transfer_bytes={"staging_copy_in": 10 ** 400}), "transfer_bytes must map"))
+        cases = [(record, message, output) for record, message in invalid for output in ([], ["--json"])]
+        cases.append((dict(SUMMARY, presents="4", transfer_bytes={"total": 0}), "presents must be", []))
+        for index, (record, message, output) in enumerate(cases):
+            with self.subTest(case=index, output=output):
                 summary.write_text(json.dumps(record) + "\n", encoding="utf-8")
-                result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace)],
+                result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace), *output],
                                         capture_output=True, text=True, encoding="utf-8", timeout=20)
-                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(result.stdout, "")
@@ -1861,6 +1863,21 @@ class IntervalSchemaTests(unittest.TestCase):
                 self.write({**baseline, field: value})
                 with self.assertRaisesRegex(ValueError, r"summary\.jsonl:4:"):
                     trace_digest.load_intervals(self.path)
+
+    def test_transfer_bytes_end_at_the_recorder_counter_range(self):
+        largest = 2 ** 64 - 1
+        line = interval_line(0, 1, 20, 1, transfer_bytes={"staging_copy_in": largest, "total": largest})
+        trace_digest.validate_interval(line)
+        trace_digest.markdown_intervals(trace_digest.digest_intervals([line]))
+        for value in (2 ** 64, 10 ** 400):
+            with self.subTest(bits=value.bit_length()):
+                with self.assertRaisesRegex(ValueError, "transfer_bytes must map names to integers from 0 to 18446744073709551615"):
+                    trace_digest.validate_interval(interval_line(0, 1, 20, 1, transfer_bytes={"staging_copy_in": value}))
+
+    def test_unknown_transfer_reasons_are_escaped_in_the_error(self):
+        with self.assertRaises(ValueError) as caught:
+            trace_digest.validate_interval(interval_line(0, 1, 20, 1, transfer_bytes={"\x1b[2Jbus\n": 1, "other": 1}))
+        self.assertEqual(str(caught.exception), r"transfer_bytes has unknown reasons: '\x1b[2Jbus\n', 'other'")
 
     def test_invalid_percentile_values_are_rejected(self):
         for field in ("p50", "p90", "p99", "max"):
