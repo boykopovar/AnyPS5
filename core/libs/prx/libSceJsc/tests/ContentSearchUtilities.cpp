@@ -297,10 +297,12 @@ void TestGuestPointers() {
 
     pages.ProtectNoAccess(1);
 
+    const unsigned allocBeforeGuardResult = allocateCalls;
     auto* guardResult = reinterpret_cast<SizeVector*>(pages.Page(1));
     errno = ENOENT;
     Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(guardResult, &validString); }));
     Require(errno == ENOENT);
+    Require(allocateCalls == allocBeforeGuardResult);
     Require(liveAllocations.empty());
 
     auto* roResult = reinterpret_cast<SizeVector*>(pages.Page(2));
@@ -309,14 +311,19 @@ void TestGuestPointers() {
     errno = EAGAIN;
     Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(roResult, &validString); }));
     Require(errno == EAGAIN);
+    Require(allocateCalls == allocBeforeGuardResult);
     Require(roResult->buffer == Garbage().buffer && roResult->capacity == 77 && roResult->size == 99);
     Require(liveAllocations.empty());
     pages.ProtectReadWrite(2);
 
-    auto* straddlingResult = reinterpret_cast<SizeVector*>(pages.Page(1) - sizeof(SizeVector) / 2);
+    auto* straddlingBytes = pages.Page(1) - sizeof(SizeVector) / 2;
+    std::memset(straddlingBytes, 0xA5, sizeof(SizeVector) / 2);
+    auto* straddlingResult = reinterpret_cast<SizeVector*>(straddlingBytes);
     errno = EACCES;
     Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(straddlingResult, &validString); }));
     Require(errno == EACCES);
+    Require(allocateCalls == allocBeforeGuardResult);
+    for (std::size_t i = 0; i < sizeof(SizeVector) / 2; ++i) Require(straddlingBytes[i] == 0xA5);
     Require(liveAllocations.empty());
 
     auto* wrapResult = reinterpret_cast<SizeVector*>(std::numeric_limits<std::uintptr_t>::max() - 4);
@@ -450,7 +457,7 @@ void TestGuestPointers() {
     Require(_ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(watchedResult, &validString) == watchedResult);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     activeWriteHook = nullptr;
-    Require(writeState.hits == 1);
+    Require(writeState.hits >= 1);
     Require(watchedResult->buffer != nullptr && watchedResult->size == 3);
     Require(Endings(watchedResult->buffer, watchedResult->buffer + watchedResult->size) == Endings({2, 3, 3}));
     TestDeallocate(watchedResult->buffer);

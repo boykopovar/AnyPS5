@@ -59,6 +59,7 @@
 #include <cstdint>
 #include <limits>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -111,6 +112,48 @@ bool CopyOut(void* destination, const void* source, std::size_t bytes) {
     const ErrnoGuard savedErrno;
     return GuestCopyOut_nid_no_patch(destination, source, bytes);
 }
+
+class CheckedWrite {
+public:
+    bool Open(void* target, std::size_t size) {
+        if (!ValidSpan(target, size)) return false;
+        const ErrnoGuard savedErrno;
+        writeGuard.emplace(target, size);
+        if (!writeGuard->Open() || !GuestWritable_nid_no_patch(target, size)) {
+            writeGuard.reset();
+            return false;
+        }
+        destination = target;
+        bytes = size;
+        return true;
+    }
+
+    bool Write(const void* source) const {
+        if (!destination) return false;
+        const ErrnoGuard savedErrno;
+        return GuestCopyOut_nid_no_patch(destination, source, bytes);
+    }
+
+private:
+    std::optional<GuestArena::HostWrite> writeGuard;
+    void* destination = nullptr;
+    std::size_t bytes = 0;
+};
+
+struct BufferGuard {
+    const Jsc::WtfAbi::PersistenceAllocator* allocator = nullptr;
+    std::size_t* buffer = nullptr;
+
+    ~BufferGuard() {
+        if (buffer && allocator && allocator->deallocate) allocator->deallocate(buffer);
+    }
+
+    std::size_t* Release() noexcept {
+        std::size_t* released = buffer;
+        buffer = nullptr;
+        return released;
+    }
+};
 
 void Append(std::vector<std::size_t>& values, std::size_t& capacity, std::size_t value) {
     if (values.size() == capacity) {
@@ -198,14 +241,16 @@ SizeVector* APS5_VABI _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF
     const auto* allocator = Jsc::WtfAbi::RegisteredFastMalloc();
     if (!allocator || !allocator->allocate || !allocator->deallocate)
         throw std::runtime_error("Inspector::ContentSearchUtilities::lineEndings: Vector storage requires libSceNKWebKit fastMalloc");
-    auto* buffer = static_cast<std::size_t*>(allocator->allocate(capacity * sizeof(std::size_t)));
-    if (!buffer) throw std::bad_alloc();
-    const std::size_t payloadBytes = endings.size() * sizeof(std::size_t);
-    const SizeVector output{buffer, static_cast<unsigned>(capacity), static_cast<unsigned>(endings.size())};
-    if (!CopyOut(buffer, endings.data(), payloadBytes) || !CopyOut(result, &output, sizeof(output))) {
-        allocator->deallocate(buffer);
+    CheckedWrite resultWrite;
+    if (!resultWrite.Open(result, sizeof(SizeVector)))
         throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: return storage is not writable");
-    }
+    BufferGuard buffer{allocator, static_cast<std::size_t*>(allocator->allocate(capacity * sizeof(std::size_t)))};
+    if (!buffer.buffer) throw std::bad_alloc();
+    const std::size_t payloadBytes = endings.size() * sizeof(std::size_t);
+    const SizeVector output{buffer.buffer, static_cast<unsigned>(capacity), static_cast<unsigned>(endings.size())};
+    if (!CopyOut(buffer.buffer, endings.data(), payloadBytes) || !resultWrite.Write(&output))
+        throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: return storage is not writable");
+    buffer.Release();
     return result;
 }
 
