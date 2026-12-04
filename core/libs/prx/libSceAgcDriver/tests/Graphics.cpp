@@ -1182,6 +1182,27 @@ void MsaaEnableSingleSampleTests() {
     Require(DecodeState(clear).alphaToCoverage && DrawRejection(clear, false).empty(), "a single-sample target without MSAA_ENABLE was refused over its sample locations or alpha-to-coverage");
 }
 
+void MeshReuseSubgroupTests() {
+    auto queue = makeState();
+    queue.userConfig[0x242] = 4u;
+    queue.userConfig[0x24b] = 0u;
+    queue.context[0x2d5] = 0x2020u;
+    queue.context[0x1ff] = 62u;
+    queue.context[0x2ce] = 2u;
+    queue.context[0x29b] = 0u;
+    queue.context[0x2ab] = 4u;
+    queue.shader[0x8a] = 3u << 29u;
+    queue.shader[0x8b] = 3u << 16u;
+    for (const auto vertices : {63u, 64u, 65u}) {
+        queue.userConfig[0x25b] = (vertices << 9u) | 22u;
+        const auto mesh = AgcDriver::Graphics::DecodeShaderStages(queue).mesh;
+        Require(mesh && mesh->threadsPerGroup == 64u && mesh->primitivesPerGroup == 21u, "the default geometry subgroup must remain available");
+        const bool fits = vertices <= mesh->threadsPerGroup;
+        Require(mesh->reuseVertexLimit == (fits ? vertices : 0u) && mesh->reusePrimitiveLimit == (fits ? 22u : 0u),
+                "reuse must be enabled only where the requested subgroup fits");
+    }
+}
+
 void ShaderStageTests() {
     auto queue = makeState();
     for (const auto routing : {0x2000u, 0x2010u, 0x02002000u, 0x02002010u}) {
@@ -16602,6 +16623,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--vertex-control-state") {
             VertexControlTests();
             std::cout << "Vertex control state checks passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--mesh-reuse-subgroup") {
+            MeshReuseSubgroupTests();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--depth-bounds-state") {
