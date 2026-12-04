@@ -1051,6 +1051,12 @@ void RunCachedWriteExtent(AgcDriver::VulkanDevice& device, const GuestBlock& blo
     };
     const auto before = proofState();
     Require(resources.Revalidate(shader) && proofState() == before, "image table variants: the initial validation did not settle within the epoch");
+    const auto narrowWrite = StorageTexture::LastWrite(AddressOf(texels));
+    const auto reused = AgcDriver::Graphics::ImageTableReuses().reused;
+    narrow->MarkDirty();
+    const auto rewrite = StorageTexture::LastWrite(AddressOf(texels));
+    Require(narrowWrite && rewrite && rewrite->serial != narrowWrite->serial && rewrite->width == Narrow && rewrite->height == Height && proofState() == before, "image table variants: rewriting the narrow image did not advance only its write record");
+    Require(resources.Revalidate(shader) && AgcDriver::Graphics::ImageTableReuses().reused == reused, "image table variants: a same-extent narrow write broke the epoch proof");
     Require(wide->Dirty(), "image table variants: the wide storage image lost its pending write");
     wide->MarkDirty();
     const auto write = StorageTexture::LastWrite(AddressOf(texels));
