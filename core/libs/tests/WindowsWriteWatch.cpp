@@ -549,10 +549,10 @@ void CheckComparedWhenShared() {
     auto* second = static_cast<unsigned char*>(mappings.Reserve(nullptr, 2 * Bytes));
     Require(section && first && second, "cannot allocate compared sharing test memory");
     mappings.ForgetSection(section);
-    const auto collect = [&](unsigned char* address, std::size_t bytes) {
+    const auto collect = [&](unsigned char* address, std::size_t bytes, bool privateOnly = false) {
         std::array<void*, 32> pages{};
         std::size_t count = pages.size();
-        return mappings.Collect(reinterpret_cast<std::uintptr_t>(address), bytes, pages.data(), &count, true);
+        return mappings.Collect(reinterpret_cast<std::uintptr_t>(address), bytes, pages.data(), &count, true, Mappings::Collection::All, privateOnly);
     };
     const auto protection = [](unsigned char* address) {
         MEMORY_BASIC_INFORMATION info{};
@@ -561,10 +561,14 @@ void CheckComparedWhenShared() {
     };
     mappings.Map(first, 2 * Bytes, section, 0, PAGE_READWRITE, true, true);
     Require(protection(first).Type == MEM_PRIVATE, "the compared sharing test memory is not resident");
-    mappings.CompareWhenShared(reinterpret_cast<std::uintptr_t>(first), Bytes);
+    Require(mappings.CompareWhenUnshared(reinterpret_cast<std::uintptr_t>(first), Bytes), "a private page refuses the compare marker");
+    Require(collect(first, 2 * Bytes, true), "a private range refuses a private baseline");
     Require(collect(first, 2 * Bytes), "a resident page to be compared when shared stopped being collected");
     mappings.Map(second, 2 * Bytes, section, 0, PAGE_READWRITE, true, true);
     Require(protection(first).Type == MEM_MAPPED && protection(second).Type == MEM_MAPPED, "a second mapping kept the first resident");
+    Require(mappings.SharedViewsOverlap(reinterpret_cast<std::uintptr_t>(first), 2 * Bytes), "a range overlapping shared pages looks private");
+    Require(!mappings.CompareWhenUnshared(reinterpret_cast<std::uintptr_t>(first + Bytes), Bytes), "a shared page accepts a private compare marker");
+    Require(!collect(first + Bytes, Bytes, true), "an unrelated shared page accepts a private baseline");
     Require(!collect(first, Bytes) && !collect(second, Bytes), "a page to be compared when shared was collected once shared");
     Require(!collect(first, 2 * Bytes), "a collect over a page to be compared when shared succeeded once shared");
     Require(protection(first).Protect == PAGE_READWRITE && protection(second).Protect == PAGE_READWRITE, "a page to be compared when shared was armed once shared");
