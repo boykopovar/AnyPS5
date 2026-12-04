@@ -18,6 +18,8 @@ using Native = std::unique_ptr<void, void (*)(void*)>;
 struct Entry {
     Native native;
     std::mutex mutex;
+    std::int32_t publishedNames = 0;
+    bool restoreCursor = false;
     explicit Entry(Native value) : native(std::move(value)) {}
 };
 using Token = UEnumeration;
@@ -92,10 +94,24 @@ const Character* Next(UEnumeration* token, std::int32_t* length, std::int32_t* e
     const auto owner = Find(Enumerations, token);
     const std::lock_guard lock(owner->mutex);
     auto status = before;
+    if (owner->restoreCursor) {
+        IcuNumberingBackend::Reset_nid_no_patch(owner->native.get(), &status);
+        for (std::int32_t i = 0; i < owner->publishedNames && status <= 0; ++i) {
+            if (!IcuNumberingBackend::UNext_nid_no_patch(owner->native.get(), nullptr, &status) && status <= 0)
+                NotImplemented_nid_no_patch(__func__);
+        }
+        if (status > 0) {
+            WriteStatus(error, before, status);
+            return nullptr;
+        }
+    }
+    owner->restoreCursor = true;
     std::int32_t count = -1;
     const auto* result = function(owner->native.get(), &count, &status);
     if (length && count >= 0 && !GuestCopyOut_nid_no_patch(length, &count, sizeof(count))) NotImplemented_nid_no_patch(__func__);
     WriteStatus(error, before, status);
+    if (result) ++owner->publishedNames;
+    owner->restoreCursor = status > 0;
     return result;
 }
 
@@ -114,6 +130,10 @@ void APS5_VABI ResetEnumeration_nid_no_patch(UEnumeration* token, std::int32_t* 
     const std::lock_guard lock(owner->mutex);
     auto status = before;
     IcuNumberingBackend::Reset_nid_no_patch(owner->native.get(), &status);
+    if (status <= 0) {
+        owner->publishedNames = 0;
+        owner->restoreCursor = false;
+    }
     WriteStatus(error, before, status);
 }
 
