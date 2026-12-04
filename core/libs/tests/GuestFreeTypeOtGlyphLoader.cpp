@@ -325,6 +325,51 @@ void PartialFailures() {
     Require(recorder.live == 0, "Done frees every table once");
 }
 
+void EmptyTables() {
+    Recorder recorder;
+    Reset(recorder);
+    GuestGlyphLoaderRec* loader = Create(recorder);
+    loader->base.outline.n_points = 3;
+    loader->base.outline.n_contours = 1;
+    loader->base.num_subglyphs = 2;
+    loader->use_extra = 1;
+    FT_GlyphLoader_Prepare_nid_postfix(loader);
+    const auto& current = loader->current;
+    Require(!current.outline.points && !current.outline.tags && !current.outline.contours, "Prepare keeps absent outline tables null");
+    Require(!current.extra_points && !current.extra_points2 && !current.subglyphs, "Prepare keeps absent extra and subglyph tables null");
+    loader->base.outline.n_points = 0;
+    loader->base.outline.n_contours = 0;
+    loader->base.num_subglyphs = 0;
+    loader->use_extra = 0;
+
+    Require(FT_GlyphLoader_CheckPoints_nid_postfix(loader, 0, 3) == 0 && loader->max_points == 0 && loader->max_contours == 4, "CheckPoints allocates only contours");
+    Require(!loader->base.outline.points && !loader->base.outline.tags && !current.outline.points && !current.outline.tags, "CheckPoints keeps the absent point tables null");
+    Require(current.outline.contours == loader->base.outline.contours && loader->base.outline.contours, "CheckPoints adjusts the contour table");
+
+    loader->base.outline.n_points = 2;
+    Require(FT_GlyphLoader_CreateExtra_nid_postfix(loader) == 0 && !loader->base.extra_points && !loader->base.extra_points2 && !current.extra_points && !current.extra_points2, "CreateExtra with no points keeps the extra tables null");
+    Require(!current.outline.points && !current.outline.tags, "CreateExtra keeps the absent point tables null");
+    loader->base.outline.n_points = 0;
+
+    GuestGlyphLoaderRec* source = Create(recorder);
+    GuestGlyphLoaderRec* target = Create(recorder);
+    source->use_extra = 1;
+    target->use_extra = 1;
+    const int allocs = recorder.allocs;
+    Require(FT_GlyphLoader_CopyPoints_nid_postfix(target, source) == 0 && recorder.allocs == allocs, "CopyPoints of an empty outline allocates nothing");
+    Require(!target->base.outline.points && !target->base.outline.contours && !target->current.outline.points && !target->current.extra_points, "CopyPoints of an empty outline keeps the tables null");
+    Require(FT_GlyphLoader_CopyPoints_nid_postfix(loader, source) == 0 && loader->base.outline.n_contours == 0 && !loader->base.outline.points, "CopyPoints of an empty outline onto contours only keeps the point tables null");
+
+    FT_GlyphLoader_Add_nid_postfix(target);
+    Require(!target->current.outline.points && !target->current.subglyphs, "Add on an empty loader keeps the tables null");
+    FT_GlyphLoader_Rewind_nid_postfix(target);
+    Require(FT_GlyphLoader_CheckSubGlyphs_nid_postfix(target, 0) == 0 && !target->base.subglyphs && !target->current.subglyphs, "CheckSubGlyphs of nothing keeps the subglyph table null");
+    FT_GlyphLoader_Done_nid_postfix(source);
+    FT_GlyphLoader_Done_nid_postfix(target);
+    FT_GlyphLoader_Done_nid_postfix(loader);
+    Require(recorder.live == 0, "Done frees every table once");
+}
+
 void SelfCopy() {
     Recorder recorder;
     Reset(recorder);
@@ -380,6 +425,7 @@ int main() {
     PointsAndContours();
     ExtraPoints();
     PartialFailures();
+    EmptyTables();
     SelfCopy();
     Subglyphs();
     std::puts("Guest FreeType Ot glyph loader tests passed");

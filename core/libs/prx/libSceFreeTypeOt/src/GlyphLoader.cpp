@@ -56,6 +56,16 @@ void Copy(T* target, const T* source, std::int64_t count) {
 }
 
 template <typename T>
+void Move(T* target, const T* source, std::int64_t count) {
+    if (count > 0) std::memmove(target, source, static_cast<std::size_t>(count) * sizeof(T));
+}
+
+template <typename T>
+T* Offset(T* table, std::int64_t count) {
+    return table ? table + count : nullptr;
+}
+
+template <typename T>
 void Replace(GuestMemoryRec* memory, T*& block, T* replacement) {
     ft_mem_free_nid_postfix(memory, block);
     block = replacement;
@@ -64,17 +74,17 @@ void Replace(GuestMemoryRec* memory, T*& block, T* replacement) {
 void AdjustPoints(GuestGlyphLoaderRec* loader) {
     GuestOutline& base = loader->base.outline;
     GuestOutline& current = loader->current.outline;
-    current.points = base.points + Count(base.n_points);
-    current.tags = base.tags + Count(base.n_points);
-    current.contours = base.contours + Count(base.n_contours);
+    current.points = Offset(base.points, Count(base.n_points));
+    current.tags = Offset(base.tags, Count(base.n_points));
+    current.contours = Offset(base.contours, Count(base.n_contours));
     if (loader->use_extra) {
-        loader->current.extra_points = loader->base.extra_points + Count(base.n_points);
-        loader->current.extra_points2 = loader->base.extra_points2 + Count(base.n_points);
+        loader->current.extra_points = Offset(loader->base.extra_points, Count(base.n_points));
+        loader->current.extra_points2 = Offset(loader->base.extra_points2, Count(base.n_points));
     }
 }
 
 void AdjustSubglyphs(GuestGlyphLoaderRec* loader) {
-    loader->current.subglyphs = static_cast<GuestSubGlyphRec*>(loader->base.subglyphs) + loader->base.num_subglyphs;
+    loader->current.subglyphs = Offset(static_cast<GuestSubGlyphRec*>(loader->base.subglyphs), loader->base.num_subglyphs);
 }
 
 }
@@ -129,7 +139,7 @@ std::int32_t APS5_VABI FT_GlyphLoader_CreateExtra_nid_postfix(GuestGlyphLoaderRe
     if (!error) {
         Replace(loader->memory, loader->base.extra_points, extra);
         loader->use_extra = 1;
-        loader->base.extra_points2 = loader->base.extra_points + loader->max_points;
+        loader->base.extra_points2 = Offset(loader->base.extra_points, loader->max_points);
         AdjustPoints(loader);
     }
     return error;
@@ -238,12 +248,12 @@ std::int32_t APS5_VABI FT_GlyphLoader_CopyPoints_nid_postfix(GuestGlyphLoaderRec
     if (!error) {
         GuestOutline& out = target->base.outline;
         const GuestOutline& in = source->base.outline;
-        std::memmove(out.points, in.points, numPoints * sizeof(GuestVector));
-        std::memmove(out.tags, in.tags, numPoints);
-        std::memmove(out.contours, in.contours, numContours * sizeof(std::uint16_t));
+        Move(out.points, in.points, numPoints);
+        Move(out.tags, in.tags, numPoints);
+        Move(out.contours, in.contours, numContours);
         if (target->use_extra && source->use_extra) {
-            std::memmove(target->base.extra_points, source->base.extra_points, numPoints * sizeof(GuestVector));
-            std::memmove(target->base.extra_points2, source->base.extra_points2, numPoints * sizeof(GuestVector));
+            Move(target->base.extra_points, source->base.extra_points, numPoints);
+            Move(target->base.extra_points2, source->base.extra_points2, numPoints);
         }
         out.n_points = static_cast<std::uint16_t>(numPoints);
         out.n_contours = static_cast<std::uint16_t>(numContours);
