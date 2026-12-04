@@ -6,9 +6,11 @@
 #include <cstring>
 #include <future>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+#include <tuple>
 
 namespace AgcDriver {
 namespace {
@@ -404,6 +406,7 @@ FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) :
     memory.read(magic.data(), static_cast<std::streamsize>(magic.size()));
     requireCapture(memory.good() && magic == FrameCaptureWriter::MemoryMagic, memoryPath.string() + " is not a frame capture file");
     std::uint64_t offset = magic.size();
+    std::map<std::tuple<std::uint64_t, std::uint64_t, FrameRangeKind>, std::size_t> rangeChunks;
     while (offset < size) {
         if (size - offset < ChunkHeaderBytes) {
             truncated = true;
@@ -433,8 +436,15 @@ FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) :
             truncated = true;
             break;
         }
-        chunks.push_back(chunk);
         offset = chunk.offset + chunk.compressedBytes;
+        if (chunk.kind == FrameMemoryKind::Range) {
+            const auto [known, first] = rangeChunks.try_emplace({chunk.address, chunk.bytes, chunk.rangeKind}, chunks.size());
+            if (!first) {
+                chunks[known->second].access |= chunk.access;
+                continue;
+            }
+        }
+        chunks.push_back(chunk);
     }
 
     const auto headerPath = directory / FrameCaptureWriter::HeaderName;
