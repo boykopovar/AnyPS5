@@ -84,6 +84,38 @@ class CheckTestRegistrationTests(unittest.TestCase):
         lines = [line.strip() for line in check_test_registration.workflow_run_lines(content)]
         self.assertEqual(lines, ["python3 tools/test_conditional.py", "python3 tools/test_unconditional.py"])
 
+    def test_workflow_run_lines_reads_entire_plain_condition(self):
+        content = (
+            "jobs:\n  build:\n    if: false\n"
+            "      || github.event_name == 'push'\n"
+            "    steps:\n"
+            "      - if: false # first term\n"
+            "          || github.event_name == 'push'\n"
+            "        run: python3 tools/test_live.py\n"
+            "      - if: false\n"
+            "        run: python3 tools/test_disabled.py\n"
+        )
+        lines = list(check_test_registration.workflow_run_lines(content))
+        self.assertEqual(lines, ["python3 tools/test_live.py"])
+
+    def test_workflow_run_lines_handles_block_conditions(self):
+        content = (
+            "jobs:\n  off:\n    if: >- # job disabled\n      false\n"
+            "    steps:\n      - run: python3 tools/test_disabled_job.py\n"
+            "  build:\n    if: >-\n      false\n"
+            "      || github.event_name == 'push'\n"
+            "    steps:\n"
+            "      - if: |2-\n          ${{\n          false\n          }}\n"
+            "        run: python3 tools/test_disabled_step.py\n"
+            "      - if: >-\n          false\n"
+            "          || github.event_name == 'push'\n"
+            "        run: python3 tools/test_live.py\n"
+            "      - if: |-\n          false # block content, not a YAML comment\n"
+            "        run: python3 tools/test_block_text.py\n"
+        )
+        lines = list(check_test_registration.workflow_run_lines(content))
+        self.assertEqual(lines, ["python3 tools/test_live.py", "python3 tools/test_block_text.py"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -435,8 +435,27 @@ def folded_run_lines(lines, content_indent):
         yield " ".join(paragraph)
 
 
-def workflow_condition_is_false(value):
+def workflow_condition_value(lines, start, indent, value):
     value = _HASH_COMMENT.split(value, 1)[0].strip()
+    block = re.fullmatch(r"[|>](?:[1-9][+-]?|[+-][1-9]?)?", value) is not None
+    parts = [] if block else [value]
+    end = start
+    while end < len(lines):
+        line = lines[end]
+        text = line.lstrip()
+        if text:
+            if not block and text.startswith("#"):
+                end += 1
+                continue
+            if len(line) - len(text) <= indent:
+                break
+            parts.append(text if block else _HASH_COMMENT.split(text, 1)[0])
+        end += 1
+    return ("\n" if block else " ").join(parts), end
+
+
+def workflow_condition_is_false(value):
+    value = value.strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
         value = value[1:-1].strip()
     return re.fullmatch(r"false|\$\{\{\s*false\s*\}\}", value, re.IGNORECASE) is not None
@@ -453,7 +472,11 @@ def workflow_run_lines(content):
     run_lines = []
     disabled_jobs = set()
     disabled_steps = set()
-    for line in content.splitlines():
+    lines = content.splitlines()
+    condition_end = 0
+    for index, line in enumerate(lines):
+        if index < condition_end:
+            continue
         text = line.lstrip()
         indent = len(line) - len(text)
         if folded is not None:
@@ -489,11 +512,15 @@ def workflow_run_lines(content):
         key, value = match[2], match[3] or ""
         if key == "steps" and len(path) == 2 and path[0] == "jobs":
             step_key_indent = None
-        if key == "if" and workflow_condition_is_false(value):
-            if step and key_indent == step_key_indent:
-                disabled_steps.add((path[1], step_number))
-            elif len(path) == 2 and path[0] == "jobs":
-                disabled_jobs.add(path[1])
+        job_condition = len(path) == 2 and path[0] == "jobs"
+        step_condition = step and key_indent == step_key_indent
+        if key == "if" and (job_condition or step_condition):
+            condition, condition_end = workflow_condition_value(lines, index + 1, key_indent, value)
+            if workflow_condition_is_false(condition):
+                if step_condition:
+                    disabled_steps.add((path[1], step_number))
+                else:
+                    disabled_jobs.add(path[1])
         if step and key_indent == step_key_indent and key == "run":
             run_scope = path[1], step_number
             if value.startswith(("|", ">")):
