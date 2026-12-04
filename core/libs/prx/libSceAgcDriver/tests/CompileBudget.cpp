@@ -559,28 +559,41 @@ void CheckRetryWaitsForBackground() {
     });
     WaitForGatedWorker([&] { return backgroundHeld.load(); }, releaseBackground, background, "the background compile was not admitted");
     std::atomic<int> calls{0};
+    std::atomic<bool> releaseRetry{false};
+    std::atomic<bool> retryFinished{false};
     std::atomic<VkResult> result{VK_NOT_READY};
     std::thread foreground([&] {
-        result = memory.Compile(Module, "test", [&] { return calls.fetch_add(1) == 0 ? VK_ERROR_UNKNOWN : VK_SUCCESS; });
+        result = memory.Compile(Module, "test", [&] {
+            if (calls.fetch_add(1) == 0) return VK_ERROR_UNKNOWN;
+            while (!releaseRetry) std::this_thread::sleep_for(1ms);
+            retryFinished = true;
+            return VK_SUCCESS;
+        });
     });
     const bool retried = Eventually([&] { return memory.Retries() == 1; });
-    std::this_thread::sleep_for(20ms);
     const int callsWhileHeld = calls.load();
     std::atomic<bool> lateAdmitted{false};
+    std::atomic<bool> lateFinished{false};
+    std::atomic<bool> lateAdmittedBeforeRetryFinished{false};
     std::thread late([&] {
         const CompileMemory::Background admission(memory, 1);
         lateAdmitted = admission.Admitted();
+        lateAdmittedBeforeRetryFinished = admission.Admitted() && !retryFinished.load();
+        lateFinished = true;
     });
-    std::this_thread::sleep_for(20ms);
+    Eventually([&] { return lateFinished.load() || memory.BackgroundWaiting() == 1; });
+    const bool lateWaited = memory.BackgroundWaiting() == 1;
     const bool lateEarly = lateAdmitted.load();
     releaseBackground = true;
     background.join();
+    releaseRetry = true;
     foreground.join();
     late.join();
     Require(retried, "a VK_ERROR_UNKNOWN foreground compile was not retried");
     Require(callsWhileHeld == 1, "the retry ran while a background compile was in flight");
-    Require(!lateEarly, "a background compile started while a foreground compile waited to retry");
+    Require(lateWaited && !lateEarly, "a late background compile did not wait for the pending retry");
     Require(calls.load() == 2 && result.load() == VK_SUCCESS, "the retried foreground compile did not succeed on its second attempt");
+    Require(lateAdmitted.load() && !lateAdmittedBeforeRetryFinished, "the late background compile was not admitted after the retry");
 }
 
 void CheckRetryOnlyOnce() {

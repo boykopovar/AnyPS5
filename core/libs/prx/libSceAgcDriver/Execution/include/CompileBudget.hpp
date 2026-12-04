@@ -207,6 +207,11 @@ public:
                         return;
                     }
                 }
+                struct Wait {
+                    std::uint64_t& count;
+                    explicit Wait(std::uint64_t& count) : count(count) { ++count; }
+                    ~Wait() { --count; }
+                } waiting(memory.backgroundWaiting);
                 memory.changed.wait_for(lock, memory.poll);
             }
             admitted = true;
@@ -296,6 +301,11 @@ public:
         return background;
     }
 
+    std::uint64_t BackgroundWaiting() const {
+        std::lock_guard lock(mutex);
+        return backgroundWaiting;
+    }
+
     std::uint64_t ForegroundInFlight() const {
         std::lock_guard lock(mutex);
         return foreground;
@@ -334,6 +344,7 @@ private:
     std::chrono::milliseconds poll;
     std::uint64_t reserve;
     std::uint64_t background = 0;
+    std::uint64_t backgroundWaiting = 0;
     std::uint64_t backgroundBytes = 0;
     std::uint64_t foreground = 0;
     std::uint64_t foregroundBytes = 0;
