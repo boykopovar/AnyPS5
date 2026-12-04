@@ -43,7 +43,7 @@ static int CheckProtocolZero() {
         ++checked;
     }
     if (checked == 0) {
-        std::fprintf(stderr, "skipped, no family accepted a raw socket with protocol 0\n");
+        std::fprintf(stderr, "skipped, the runner cannot create a raw socket with protocol 0 in any family\n");
         return 77;
     }
     return 0;
