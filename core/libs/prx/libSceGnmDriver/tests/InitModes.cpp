@@ -12,8 +12,52 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace {
+
+class StraddlingBuffer {
+public:
+    static constexpr std::size_t Half = 0x10000;
+    StraddlingBuffer() {
+#ifdef _WIN32
+        base_ = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, Half * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        DWORD previous = 0;
+        if (!base_ || !VirtualProtect(base_ + Half, Half, PAGE_NOACCESS, &previous)) throw std::runtime_error("could not map a straddling buffer");
+#else
+        void* mapped = mmap(nullptr, Half * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped == MAP_FAILED) throw std::runtime_error("could not map a straddling buffer");
+        base_ = static_cast<std::uint8_t*>(mapped);
+        if (mprotect(base_ + Half, Half, PROT_NONE) != 0) throw std::runtime_error("could not protect a straddling buffer");
+#endif
+    }
+    ~StraddlingBuffer() {
+#ifdef _WIN32
+        VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        munmap(base_, Half * 2);
+#endif
+    }
+    StraddlingBuffer(const StraddlingBuffer&) = delete;
+    StraddlingBuffer& operator=(const StraddlingBuffer&) = delete;
+    std::uint32_t* Words(std::size_t writable) {
+        auto* words = reinterpret_cast<std::uint32_t*>(base_ + Half) - writable;
+        for (std::size_t i = 0; i < writable; ++i) words[i] = 0xdeadbeefu;
+        return words;
+    }
+    static bool Untouched(const std::uint32_t* words, std::size_t writable) {
+        for (std::size_t i = 0; i < writable; ++i)
+            if (words[i] != 0xdeadbeefu) return false;
+        return true;
+    }
+
+private:
+    std::uint8_t* base_ = nullptr;
+};
 
 void Require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
@@ -82,6 +126,13 @@ void TestHardware350(bool neo) {
     words.fill(0xdeadbeefu);
     Require(sceGnmDrawInitDefaultHardwareState350_nid_disambig1(words.data(), 255) == 0 && words[0] == 0xdeadbeefu, "350 short buffer was modified");
     Require(sceGnmDrawInitDefaultHardwareState350_nid_disambig1(nullptr, 256) == static_cast<std::uint32_t>(-1), "350 null buffer was accepted");
+    Require(sceGnmDrawInitDefaultHardwareState350_nid_disambig1(reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10}), 256) == static_cast<std::uint32_t>(-1), "350 unwritable buffer was accepted");
+    {
+        StraddlingBuffer straddling;
+        auto* partial = straddling.Words(0x40);
+        Require(sceGnmDrawInitDefaultHardwareState350_nid_disambig1(partial, 256) == static_cast<std::uint32_t>(-1), "350 partly unwritable buffer was accepted");
+        Require(StraddlingBuffer::Untouched(partial, 0x40), "350 partly unwritable buffer was written");
+    }
     Require(sceGnmDrawInitDefaultHardwareState350_nid_disambig1(words.data(), 256) == 256, "350 returned the wrong length");
     Require(words[0] == Header(0x28, 2) && words[3] == Header(0x12, 1) && words[5] == Header(0x58, 6), "350 preamble differs");
     Require(words.back() == 0 && WholePackets(words), "350 packets or padding are invalid");
@@ -101,6 +152,13 @@ void TestContext400(bool neo) {
     words.fill(0xdeadbeefu);
     Require(sceGnmDrawInitToDefaultContextState400_nid_disambig1(words.data(), 255) == 0 && words[0] == 0xdeadbeefu, "400 short buffer was modified");
     Require(sceGnmDrawInitToDefaultContextState400_nid_disambig1(nullptr, 256) == static_cast<std::uint32_t>(-1), "400 null buffer was accepted");
+    Require(sceGnmDrawInitToDefaultContextState400_nid_disambig1(reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10}), 256) == static_cast<std::uint32_t>(-1), "400 unwritable buffer was accepted");
+    {
+        StraddlingBuffer straddling;
+        auto* partial = straddling.Words(0x40);
+        Require(sceGnmDrawInitToDefaultContextState400_nid_disambig1(partial, 256) == static_cast<std::uint32_t>(-1), "400 partly unwritable buffer was accepted");
+        Require(StraddlingBuffer::Untouched(partial, 0x40), "400 partly unwritable buffer was written");
+    }
     Require(sceGnmDrawInitToDefaultContextState400_nid_disambig1(words.data(), 256) == 256, "400 returned the wrong length");
     Require(words[0] == Header(0x28, 2) && words[3] == Header(0x12, 1), "400 preamble differs");
     Require(WholePackets(words), "400 packets are invalid");
