@@ -2059,9 +2059,9 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         state->hostImportAlignment = state->hostPointerImport ? hostProperties.minImportedHostPointerAlignment : static_cast<VkDeviceSize>(sysconf(_SC_PAGESIZE));
         constexpr bool windows = false;
 #endif
-        state->drawInputsInPlace = std::getenv("APS5_NO_DRAW_INPUTS_IN_PLACE") == nullptr && (std::getenv("APS5_DRAW_INPUTS_IN_PLACE") != nullptr || DrawInputsInPlaceUsable(driverProperties.driverID, windows));
+        state->drawInputsInPlace = std::getenv("APS5_NO_DRAW_INPUTS_IN_PLACE") == nullptr && (std::getenv("APS5_DRAW_INPUTS_IN_PLACE") != nullptr || DrawInputsInPlaceUsable(driverProperties.driverID, windows, state->properties.deviceType));
         const char* inPlaceBelow = std::getenv("APS5_DRAW_INPUTS_IN_PLACE_BELOW");
-        state->drawInputsInPlaceBelow = std::getenv("APS5_NO_DRAW_INPUTS_IN_PLACE") != nullptr ? 0 : inPlaceBelow != nullptr ? static_cast<std::size_t>(std::strtoull(inPlaceBelow, nullptr, 10)) : DrawInputsInPlaceBelow(driverProperties.driverID, windows);
+        state->drawInputsInPlaceBelow = std::getenv("APS5_NO_DRAW_INPUTS_IN_PLACE") != nullptr ? 0 : inPlaceBelow != nullptr ? static_cast<std::size_t>(std::strtoull(inPlaceBelow, nullptr, 10)) : DrawInputsInPlaceBelow(driverProperties.driverID, windows, state->properties.deviceType);
         if (!compileOnly) Graphics::SetHostImportWindow(8ull << 20u);
         if (!compileOnly) Graphics::SetHostImportMaxBytes(maintenance3.maxMemoryAllocationSize);
         if (!compileOnly) Pm4::RequestImportableGds(state->hostPointerImport && state->properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
@@ -5596,11 +5596,11 @@ void WatchMemory(std::uint64_t programAddress) {
     }();
     if (ranges.empty()) return;
     static AgcDriver::Mutex mutex;
-    static std::deque<std::pair<std::uint64_t, std::vector<std::uint8_t>>> history;
+    static auto& history = *new std::deque<std::pair<std::uint64_t, std::vector<std::uint8_t>>>;
     static bool written = false;
     std::lock_guard lock(mutex);
     if (written) return;
-    static std::vector<std::uint64_t> addresses;
+    static auto& addresses = *new std::vector<std::uint64_t>;
     if (addresses.empty()) {
         std::vector<std::uint64_t> found;
         for (const auto& range : ranges) {
@@ -6983,9 +6983,18 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
         // object it found: revalidated as a map hit would be (an entry replaced meanwhile is left
         // alone by the pointer-conditional Remove). APS5_NO_PREPARED_FIND=1 looks the key up again.
         static const bool preparedFind = std::getenv("APS5_NO_PREPARED_FIND") == nullptr;
-        const bool exactEntry = prepared != nullptr && prepared->exact;
+        bool exactEntry = prepared != nullptr && prepared->exact;
         contentKey = prepared != nullptr && !prepared->key.empty() ? std::move(prepared->key) : DispatchContentKey(shaders[0], context.device);
         auto cached = preparedFind && prepared != nullptr && prepared->cached != nullptr ? std::move(prepared->cached) : state->resourceCache.Find(contentKey);
+        if (cached != nullptr && DispatchMove() && !exactEntry && cached->MovedInputsPending(shaders[0])) {
+            auto& moves = DispatchMoves();
+            moves.checked.fetch_add(1, std::memory_order_relaxed);
+            moves.refused[static_cast<std::size_t>(Graphics::ShaderResources::MoveRefusal::OldInputPending)].fetch_add(1, std::memory_order_relaxed);
+            contentKey = DispatchContentKey(shaders[0], context.device, false);
+            refusedMove = true;
+            exactEntry = true;
+            cached = state->resourceCache.Find(contentKey);
+        }
         if (cached != nullptr) {
             if (cached->Revalidate(shaders[0])) {
                 bool usable = true;
@@ -7144,7 +7153,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::recordCompletedDispatch(const Shader
             // APS5_PROFILE_DRAW: the [recorder] line's "address-based" syncs by program, every 10 s,
             // so the programs still waiting here are known (under the GpuMutex, like the rest).
             struct Waits { std::uint64_t count = 0; double ms = 0; };
-            static std::map<std::uint64_t, Waits> byProgram;
+            static auto& byProgram = *new std::map<std::uint64_t, Waits>;
             static std::uint64_t syncs = 0;
             static double waitedMs = 0;
             static auto lastReport = std::chrono::steady_clock::now();
