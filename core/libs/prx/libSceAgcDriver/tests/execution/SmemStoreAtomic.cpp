@@ -9,7 +9,9 @@
 #include <iostream>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -31,7 +33,7 @@ constexpr std::array<std::uint32_t, 2> Move(std::uint32_t sgpr, std::uint32_t va
     return {0xbe8003ffu | (sgpr << 16u), value};
 }
 
-constexpr std::array<std::array<std::uint32_t, 2>, 23> CommonWords{{
+constexpr std::array<std::array<std::uint32_t, 2>, 27> CommonWords{{
     Move(8u, 0x11111111u), Move(9u, 0x22222222u), Move(10u, 0x33333333u), Move(11u, 0x44444444u),
     Smem(0x10u, 8u, 4u, 0x00u), Smem(0x11u, 8u, 4u, 0x08u), Smem(0x12u, 8u, 4u, 0x10u),
     Smem(0x18u, 9u, 0u, 0x20u), Smem(0x19u, 10u, 0u, 0x28u), Smem(0x1au, 8u, 0u, 0x30u),
@@ -39,6 +41,7 @@ constexpr std::array<std::array<std::uint32_t, 2>, 23> CommonWords{{
     Move(15u, 7u), Smem(0x82u, 15u, 4u, 0x48u), Smem(0x10u, 15u, 4u, 0x4cu),
     Move(16u, 0xaaaau), Move(17u, 0x1234u), Smem(0x81u, 16u, 4u, 0x50u, true), Smem(0x10u, 16u, 4u, 0x54u),
     Move(20u, 3u), Smem(0x42u, 20u, 0u, 0x68u, true), Smem(0x10u, 20u, 4u, 0x6cu),
+    Move(16u, 0xccccu), Move(17u, 0x1111u), Smem(0x81u, 16u, 4u, 0x78u, true), Smem(0x10u, 16u, 4u, 0x7cu),
 }};
 
 constexpr std::array<std::array<std::uint32_t, 2>, 7> Int64Words{{
@@ -68,6 +71,11 @@ template<bool WithInt64> constexpr auto BuildCode() {
 alignas(256) constexpr auto Code = BuildCode<true>();
 alignas(256) constexpr auto CodeWithoutInt64 = BuildCode<false>();
 
+alignas(256) constexpr std::array<std::uint32_t, 12> ConcurrentCode{
+    0xbefe0480u, 0xbe8e0385u, 0xf6080382u, 0xfa000000u, 0xf5080380u, 0xfa000004u,
+    0xbf8cc07fu, 0xbf810000u, 0xbf800000u, 0xbf800000u, 0xbf800000u, 0xbf800000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 4> ScratchStoreCode{0xf4540200u, 0xfa000000u, 0xbf810000u, 0xbf800000u};
 
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
@@ -81,7 +89,7 @@ std::string Hex(std::uint32_t value) {
     return text;
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t waveSize = 32u, bool spanned = false) {
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t waveSize = 32u, bool spanned = false, std::uint32_t threads = 0u) {
     std::vector<std::uint32_t> userData(8, 0u);
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u));
     std::copy(output.begin(), output.end(), userData.begin());
@@ -89,7 +97,7 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::
     userData[4] = static_cast<std::uint32_t>(address);
     userData[5] = static_cast<std::uint32_t>(address >> 32u);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-    const ShaderRecompiler::ShaderComputeStageInfo compute{{waveSize, 1, 1}, 0u, {false, false, false}, false, 1};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{threads == 0u ? waveSize : threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
@@ -101,7 +109,7 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::
     return ShaderRecompiler::Recompile(request);
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t waveSize, bool spanned) {
+void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t waveSize, bool spanned, std::uint32_t threads = 0u) {
     Output.fill(0xdeadbeefu);
     Output[0x40 / 4] = 100u;
     Output[0x48 / 4] = 1000u;
@@ -111,17 +119,18 @@ void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, s
     Output[0x68 / 4] = 50u;
     Output[0x70 / 4] = 5u;
     Output[0x74 / 4] = 0u;
-    const auto result = Compile(device, code, waveSize, spanned);
+    Output[0x78 / 4] = 0x2222u;
+    const auto result = Compile(device, code, waveSize, spanned, threads);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
 }
 
 bool Int64Row(std::uint32_t offset) {
-    return (offset >= 0x58u && offset < 0x68u) || offset >= 0x70u;
+    return (offset >= 0x58u && offset < 0x68u) || (offset >= 0x70u && offset < 0x78u);
 }
 
 void Check(bool int64Atomics, const std::string& layout) {
-    const std::array<std::pair<std::uint32_t, std::uint32_t>, 30> expected{{
+    const std::array<std::pair<std::uint32_t, std::uint32_t>, 32> expected{{
         {0x00, 0x11111111u}, {0x04, 0xdeadbeefu}, {0x08, 0x11111111u}, {0x0c, 0x22222222u},
         {0x10, 0x11111111u}, {0x14, 0x22222222u}, {0x18, 0x33333333u}, {0x1c, 0x44444444u},
         {0x20, 0x22222222u}, {0x24, 0xdeadbeefu}, {0x28, 0x33333333u}, {0x2c, 0x44444444u},
@@ -130,12 +139,23 @@ void Check(bool int64Atomics, const std::string& layout) {
         {0x50, 0xaaaau}, {0x54, 0x1234u},
         {0x58, 0u}, {0x5c, 2u}, {0x60, 0xffffffffu}, {0x64, 1u},
         {0x68, 53u}, {0x6c, 50u}, {0x70, 9u}, {0x74, 0u},
+        {0x78, 0x2222u}, {0x7c, 0x2222u},
     }};
     for (const auto& [offset, value] : expected) {
         if (!int64Atomics && Int64Row(offset)) continue;
         const std::uint32_t actual = Output[offset / 4u];
         Require(actual == value, "smem store/atomic " + layout + ": byte " + Hex(offset) + " is " + Hex(actual) + ", expected " + Hex(value));
     }
+}
+
+void CheckConcurrentAtomics(AgcDriver::VulkanDevice& device, std::uint32_t threads) {
+    constexpr std::uint32_t workgroups = 16u;
+    Output.fill(0u);
+    const auto result = Compile(device, ConcurrentCode, 32u, false, threads);
+    device.Dispatch(result, workgroups, 1, 1, {}, reinterpret_cast<std::uintptr_t>(ConcurrentCode.data()));
+    device.WaitIdle();
+    Require(Output[0] == 5u * workgroups, "s_atomic_add must update once per wave with EXEC=0");
+    Require(Output[1] == 5u * workgroups, "s_buffer_atomic_add must update once per wave with EXEC=0");
 }
 
 void CheckScratchStoreRejected(AgcDriver::VulkanDevice& device) {
@@ -147,6 +167,16 @@ void CheckScratchStoreRejected(AgcDriver::VulkanDevice& device) {
     Require(false, "smem store/atomic: s_scratch_store_dword was accepted");
 }
 
+void CheckUnsupportedWaveRejected(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code) {
+    try {
+        (void)Compile(device, code);
+    } catch (const std::runtime_error& error) {
+        Require(std::string_view(error.what()).find("scalar memory writes cannot elect one invocation across this guest wave") != std::string_view::npos, error.what());
+        return;
+    }
+    Require(false, "smem store/atomic: a wave with an unsupported subgroup layout was accepted");
+}
+
 }
 
 int main() {
@@ -156,13 +186,21 @@ int main() {
         const bool int64Atomics = TargetHasCapability(device->Target(), spv::CapabilityInt64Atomics);
         const auto code = int64Atomics ? std::span<const std::uint32_t>(Code) : std::span<const std::uint32_t>(CodeWithoutInt64);
         const bool spannable = device->Target().subgroupSize == 32u && device->ComputeFullSubgroups();
-        for (const auto& [waveSize, spanned, layout] : {std::tuple{32u, false, "wave32"}, std::tuple{64u, false, "wave64"}, std::tuple{64u, true, "wave64 spanned"}}) {
-            if (spanned && !spannable) continue;
-            Run(*device, code, waveSize, spanned);
-            Check(int64Atomics, layout);
+        if (device->Target().subgroupSize < 32u) {
+            CheckUnsupportedWaveRejected(*device, code);
+            Run(*device, code, 32u, false, 1u);
+            Check(int64Atomics, "single-invocation workgroup");
+            std::puts("full wave execution requires a host subgroup of at least 32 lanes");
+        } else {
+            for (const auto& [waveSize, spanned, layout] : {std::tuple{32u, false, "wave32"}, std::tuple{64u, false, "wave64"}, std::tuple{64u, true, "wave64 spanned"}}) {
+                if (spanned && !spannable) continue;
+                Run(*device, code, waveSize, spanned);
+                Check(int64Atomics, layout);
+            }
         }
         if (!spannable) std::puts("skipped the spanned wave64 layout, the device has no full 32-lane compute subgroups");
         if (!int64Atomics) std::puts("skipped the 64-bit atomic rows, the device has no shaderBufferInt64Atomics");
+        CheckConcurrentAtomics(*device, device->Target().subgroupSize < 32u ? 1u : 32u);
         CheckScratchStoreRejected(*device);
         std::puts("smem store/atomic tests passed");
         return 0;

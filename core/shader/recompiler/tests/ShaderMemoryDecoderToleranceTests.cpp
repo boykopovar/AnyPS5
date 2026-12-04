@@ -178,7 +178,7 @@ void TestGfx1013ScalarWriteElection() {
         std::uint32_t memoryWrites;
         std::uint32_t registerWrites;
     };
-    constexpr std::array<Fixture, 7> fixtures{{
+    constexpr std::array<Fixture, 8> fixtures{{
         {{0xf4410104u, 0x061ffffcu}, IrOpcode::StoreAddressU32, 1u, 0u},
         {{0xf4690104u, 0x06000018u}, IrOpcode::StoreBufferU32, 4u, 0u},
         {{0xf4481f44u, 0xfa000000u}, IrOpcode::StoreAddressU32, 4u, 0u},
@@ -186,6 +186,7 @@ void TestGfx1013ScalarWriteElection() {
         {{0xf6840104u, 0xfa00000cu}, IrOpcode::AddressAtomicCmpSwap64, 1u, 0u},
         {{0xf6850104u, 0x061ffffcu}, IrOpcode::AddressAtomicCmpSwap64, 1u, 2u},
         {{0xf5890104u, 0x06000018u}, IrOpcode::BufferAtomicIAdd64, 1u, 2u},
+        {{0xf5a00104u, 0xfa000000u}, IrOpcode::BufferAtomicAnd64, 1u, 0u},
     }};
     for (const auto& fixture : fixtures) {
         IrProgram program;
@@ -193,6 +194,8 @@ void TestGfx1013ScalarWriteElection() {
         program.SetEntryBlock(block);
         TranslationContext context(program, block, 256);
         context.TranslateInstruction(DecodeRdnaInstruction(0u, fixture.words, 0u));
+        EXPECT_EQ(program.Metadata().scalarMemoryWrites, true);
+        EXPECT_EQ(program.Metadata().scalarMemoryAtomics64, IrOpcodeType(fixture.memoryWrite) == IrType::U64);
 
         std::uint32_t memoryWrites = 0u;
         std::uint32_t registerWrites = 0u;

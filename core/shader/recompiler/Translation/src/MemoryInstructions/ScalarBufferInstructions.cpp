@@ -73,6 +73,7 @@ MemoryInfo TranslationContext::scalarWriteMemoryInfo(const RdnaInstruction& inst
     if (inst.source0.kind != RdnaOperandKind::ScalarRegister && !(raw && inst.source0.kind == RdnaOperandKind::VccLo)) {
         throw std::runtime_error("scalar memory base must be a scalar register");
     }
+    program.Metadata().scalarMemoryWrites = true;
     MemoryInfo memory;
     memory.kind = raw ? ResourceKind::Global : ResourceKind::Buffer;
     memory.offset = inst.memoryOffset;
@@ -124,6 +125,7 @@ bool TranslationContext::sAtomic(const RdnaInstruction& inst, IrOpcode opcode, b
     IrValue& candidate = scalarMemoryCandidate(ir, program.Resources().stage);
     IrValue& elected = electScalarMemoryLane(ir, candidate);
     const bool wide = IrOpcodeType(opcode) == IrType::U64;
+    program.Metadata().scalarMemoryAtomics64 |= wide;
     const bool compare = opcode == IrOpcode::AddressAtomicCmpSwap32 || opcode == IrOpcode::AddressAtomicCmpSwap64 || opcode == IrOpcode::BufferAtomicCmpSwap32 || opcode == IrOpcode::BufferAtomicCmpSwap64;
     const auto component = [&](std::uint32_t index) -> IrValue* {
         if (inst.destination.kind == RdnaOperandKind::Null) return wide ? &ir.ConstructU64(zero, zero) : &zero;
