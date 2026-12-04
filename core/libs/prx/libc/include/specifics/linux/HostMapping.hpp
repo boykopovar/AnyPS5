@@ -224,50 +224,14 @@ struct Protection {
     bool writable;
 };
 
-inline int HexDigit(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 inline std::optional<Protection> ScanProtection(std::uint64_t address, const char* caller) {
-    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) throw std::runtime_error(std::string(caller) + ": failed to open /proc/self/maps");
-    char buffer[4096];
-    std::uint64_t bounds[2] = {};
-    int field = 0;
-    int column = 0;
     std::optional<Protection> found;
-    while (!found) {
-        const ssize_t count = read(fd, buffer, sizeof(buffer));
-        if (count == 0) break;
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            throw std::runtime_error(std::string(caller) + ": failed to read /proc/self/maps");
-        }
-        for (ssize_t index = 0; index < count && !found; ++index) {
-            const char c = buffer[index];
-            const int digit = HexDigit(c);
-            if (c == '\n') {
-                bounds[0] = 0;
-                bounds[1] = 0;
-                field = 0;
-                column = 0;
-            } else if (field < 2 && digit >= 0) {
-                bounds[field] = (bounds[field] << 4) | static_cast<std::uint64_t>(digit);
-            } else if ((field == 0 && c == '-') || (field == 1 && c == ' ')) {
-                ++field;
-            } else if (field < 2) {
-                field = 3;
-            } else if (field == 2 && ++column == 2) {
-                if (bounds[0] <= address && address < bounds[1]) found = Protection{bounds[1], c == 'w'};
-                field = 3;
-            }
-        }
-    }
-    close(fd);
+    ScanLines(caller, [&](const char* text, std::size_t bytes) {
+        MapsLine line;
+        if (!ParseMapsLine(text, bytes, line) || address < line.start || address >= line.end) return true;
+        found = Protection{line.end, line.perms[1] == 'w'};
+        return false;
+    });
     return found;
 }
 
