@@ -26,6 +26,9 @@ class HeadingAnchorTests(unittest.TestCase):
         text = "## `ANYPS5_LOG_FILE` ##\n\n## a/b\n"
         self.assertEqual(feature("heading_anchors")(text), {"anyps5_log_file", "ab"})
 
+    def test_closing_hashes_are_dropped_from_crlf_lines(self):
+        self.assertEqual(feature("heading_anchors")("## Foo ##\r\n\r\n## Bar\r\n"), {"foo", "bar"})
+
     def test_link_text_is_used_not_the_destination(self):
         self.assertEqual(feature("heading_anchors")("## See [the usage guide](USAGE.md)\n"), {"see-the-usage-guide"})
 
@@ -50,6 +53,11 @@ class FragmentLinkTests(unittest.TestCase):
 
     def test_the_fragment_is_decoded(self):
         self.assertEqual(feature("fragment_links")("docs/x.md", "[a](guide.md#Upper%20Case)"), [("guide.md#Upper%20Case", "docs/guide.md", "Upper Case")])
+
+    def test_angle_brackets_and_query_parameters_are_stripped(self):
+        self.assertEqual(feature("fragment_links")("docs/x.md", "[a](<guide.md#setup>) [b](guide.md?v=1#setup)"),
+                         [("guide.md#setup", "docs/guide.md", "setup"),
+                          ("guide.md?v=1#setup", "docs/guide.md", "setup")])
 
 
 class DocAnchorCommandTests(unittest.TestCase):
