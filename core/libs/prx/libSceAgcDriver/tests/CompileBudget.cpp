@@ -6,6 +6,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -16,7 +17,7 @@ namespace {
 using namespace std::chrono_literals;
 using AgcDriver::BackgroundCompileBuildsFor;
 using AgcDriver::BackgroundCompileLimitFor;
-using AgcDriver::CgroupHeadroomUnder;
+using AgcDriver::CgroupHeadroom;
 using AgcDriver::CompileBudget;
 using AgcDriver::CompileMemory;
 using AgcDriver::CompileReserveFor;
@@ -314,10 +315,10 @@ void CheckThrowingHeadroomLeavesNothingBehind() {
 }
 
 std::optional<std::uint64_t> HeadroomIn(const std::map<std::string, std::string>& files, const std::string& leaf) {
-    return CgroupHeadroomUnder("/cg", leaf, [&](const std::string& path) -> std::optional<std::string> {
+    return CgroupHeadroom("/cg", leaf, [&](const std::string& path) -> std::optional<std::uint64_t> {
         const auto found = files.find(path);
-        if (found == files.end()) return std::nullopt;
-        return found->second;
+        if (found == files.end() || found->second == "max") return std::nullopt;
+        return std::stoull(found->second);
     });
 }
 
@@ -578,6 +579,82 @@ void CheckRetryOnlyOnce() {
     Require(result == VK_ERROR_OUT_OF_DEVICE_MEMORY && calls == 1 && memory.Retries() == 1, "a compile out of device memory was retried");
 }
 
+void CheckRetryWithBackgroundStillHeld() {
+    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 4}; });
+    std::atomic<VkResult> result{VK_NOT_READY};
+    int calls = 0;
+    std::thread foreground;
+    bool completed = false;
+    {
+        const CompileMemory::Background admission(memory, Module);
+        Require(admission.Admitted(), "the background compile was not admitted");
+        foreground = std::thread([&] {
+            result = memory.Compile(Module, "test", [&] { return ++calls == 1 ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS; });
+        });
+        completed = Eventually([&] { return result.load() != VK_NOT_READY; });
+    }
+    foreground.join();
+    Require(completed && result == VK_SUCCESS && calls == 2, "the foreground compile did not retry while background still held its admission");
+}
+
+void CheckCgroupChangingLimits() {
+    const std::string root = "/fake-cgroup";
+    std::map<std::string, std::uint64_t> files{
+        {root + "/user.slice/app.scope/memory.current", 100},
+        {root + "/user.slice/memory.max", 1000},
+        {root + "/user.slice/memory.current", 800},
+        {root + "/memory.max", 2000},
+        {root + "/memory.current", 1500},
+    };
+    const auto readNumber = [&](const std::string& path) -> std::optional<std::uint64_t> {
+        const auto found = files.find(path);
+        if (found == files.end()) return std::nullopt;
+        return found->second;
+    };
+    const auto headroom = [&] { return AgcDriver::CgroupHeadroom(root, "/user.slice/app.scope/", readNumber); };
+    Require(headroom() == 200u, "an unlimited leaf hid its parent's available memory");
+    files[root + "/user.slice/app.scope/memory.max"] = 250u;
+    Require(headroom() == 150u, "a tighter leaf allowance was ignored");
+    files[root + "/memory.current"] = 1950u;
+    Require(headroom() == 50u, "a tighter root allowance was ignored");
+    Require(AgcDriver::CgroupHeadroom(root, "/../outside", readNumber) == 50u, "the walk did not stay inside the mount root");
+    files[root + "/memory.current"] = 2500u;
+    Require(headroom() == 0u, "usage above the limit did not leave zero headroom");
+    files.clear();
+    Require(!headroom(), "a cgroup without readable limits reported headroom");
+}
+
+void CheckMountedCgroupHeadroom() {
+    std::istringstream mounts("36 25 0:32 /container /cgroup\\040mount rw - cgroup2 cgroup rw\n"
+        "37 25 0:32 /container2 /unrelated rw - cgroup2 cgroup rw\n");
+    const std::map<std::string, std::uint64_t> files{
+        {"/cgroup mount/work/memory.max", 250},
+        {"/cgroup mount/work/memory.current", 200},
+        {"/cgroup mount/memory.max", 2000},
+        {"/cgroup mount/memory.current", 1500},
+        {"/unrelated/memory.max", 100},
+        {"/unrelated/memory.current", 100},
+    };
+    const auto headroom = AgcDriver::MountedCgroupHeadroom(mounts, "/container/work", [&](const std::string& path) -> std::optional<std::uint64_t> {
+        const auto found = files.find(path);
+        if (found == files.end()) return std::nullopt;
+        return found->second;
+    });
+    Require(headroom == 50u, "the cgroup subtree mount hid the tighter leaf allowance");
+}
+
+void CheckJobLimitDoesNotConsumeTheHostReserve() {
+    auto jobRoom = ModuleCost * 2;
+    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 5}; }, 1ms, ModuleCost * 3, [&] { return std::optional<std::uint64_t>{jobRoom}; });
+    {
+        const CompileMemory::Background admission(memory, Module);
+        Require(admission.Admitted(), "the host reserve was subtracted from the job allowance");
+    }
+    --jobRoom;
+    const CompileMemory::Background admission(memory, Module);
+    Require(!admission.Admitted(), "the job allowance did not constrain admission");
+}
+
 void CheckCompileInsideBackgroundRunsDirectly() {
     CompileMemory memory([] { return std::optional<std::uint64_t>{2 * ModuleCost}; }, 1ms);
     const CompileMemory::Background admission(memory, Module);
@@ -639,6 +716,10 @@ int main() {
         CheckBackgroundWaitsForHeadroom();
         CheckRetryWaitsForBackground();
         CheckRetryOnlyOnce();
+        CheckRetryWithBackgroundStillHeld();
+        CheckCgroupChangingLimits();
+        CheckMountedCgroupHeadroom();
+        CheckJobLimitDoesNotConsumeTheHostReserve();
         CheckCompileInsideBackgroundRunsDirectly();
         CheckIdleReleasesTheAdmission();
         CheckHostHeadroom();

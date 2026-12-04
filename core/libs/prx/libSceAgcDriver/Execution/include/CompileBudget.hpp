@@ -2,7 +2,6 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_COMPILEBUDGET_HPP
 
 #include <algorithm>
-#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -11,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <istream>
 #include <limits>
 #include <list>
 #include <mutex>
@@ -180,6 +180,7 @@ public:
     static constexpr std::uint64_t BuildBytes = std::uint64_t{128} << 20u;
     static constexpr std::uint64_t HostBytesPerSpirvByte = 576;
     static constexpr std::uint64_t ReportedSkips = 16;
+    static constexpr std::chrono::milliseconds RetryDrainTimeout{1000};
 
     static std::uint64_t EstimateHostBytes(std::uint64_t spirvBytes) { return BuildBytes + spirvBytes * HostBytesPerSpirvByte; }
 
@@ -193,11 +194,15 @@ public:
             for (;;) {
                 if (memory.retrying == 0) {
                     const auto available = memory.headroom();
+                    const auto job = memory.jobHeadroom ? memory.jobHeadroom() : std::nullopt;
+                    const auto unlimited = std::numeric_limits<std::uint64_t>::max();
+                    const auto host = available ? *available - std::min(*available, memory.reserve) : unlimited;
+                    const auto usable = std::min(host, job.value_or(unlimited));
                     const auto needed = bytes + memory.largest + memory.backgroundBytes + memory.foregroundBytes;
-                    if (available.has_value() && *available >= memory.reserve && needed <= *available - memory.reserve) break;
+                    if (available.has_value() && *available >= memory.reserve && needed <= usable) break;
                     if (memory.background == 0 && memory.foreground == 0) {
                         if (++memory.skipped > ReportedSkips) return;
-                        if (available.has_value()) std::fprintf(stderr, "[pipeline-compile] background compile skipped: it needs about %llu MiB of host memory and room for a %llu MiB compile at use, and %llu MiB are available, %llu MiB of them reserved\n", static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(memory.largest >> 20u), static_cast<unsigned long long>(*available >> 20u), static_cast<unsigned long long>(memory.reserve >> 20u));
+                        if (available.has_value()) std::fprintf(stderr, "[pipeline-compile] background compile skipped: it needs about %llu MiB of host memory and room for a %llu MiB compile at use, and %llu MiB are usable after reserve and job limits\n", static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(memory.largest >> 20u), static_cast<unsigned long long>(usable >> 20u));
                         else std::fprintf(stderr, "[pipeline-compile] background compile skipped: the free host memory could not be read\n");
                         return;
                     }
@@ -250,7 +255,7 @@ public:
         Background* held;
     };
 
-    explicit CompileMemory(Headroom headroom, std::chrono::milliseconds poll = std::chrono::milliseconds(500), std::uint64_t reserve = 0) : headroom(std::move(headroom)), poll(poll), reserve(reserve) {}
+    explicit CompileMemory(Headroom headroom, std::chrono::milliseconds poll = std::chrono::milliseconds(500), std::uint64_t reserve = 0, Headroom jobHeadroom = {}) : headroom(std::move(headroom)), jobHeadroom(std::move(jobHeadroom)), poll(poll), reserve(reserve) {}
 
     VkResult Compile(std::uint64_t spirvBytes, const char* what, const std::function<VkResult()>& create) {
         if (current != nullptr && &current->memory == this) return create();
@@ -280,8 +285,8 @@ public:
             ++retrying;
             leave.retrying = true;
             ++retries;
-            std::fprintf(stderr, "[pipeline-compile] %s returned %d for %llu SPIR-V bytes; retrying once after %llu background compiles finish\n", what, static_cast<int>(result), static_cast<unsigned long long>(spirvBytes), static_cast<unsigned long long>(background));
-            changed.wait(lock, [&] { return background == 0; });
+            std::fprintf(stderr, "[pipeline-compile] %s returned %d for %llu SPIR-V bytes; waiting up to %lld ms for %llu background compiles before retrying once\n", what, static_cast<int>(result), static_cast<unsigned long long>(spirvBytes), static_cast<long long>(RetryDrainTimeout.count()), static_cast<unsigned long long>(background));
+            changed.wait_for(lock, RetryDrainTimeout, [&] { return background == 0; });
         }
         return create();
     }
@@ -294,6 +299,11 @@ public:
     std::uint64_t ForegroundInFlight() const {
         std::lock_guard lock(mutex);
         return foreground;
+    }
+
+    std::uint64_t ForegroundBytes() const {
+        std::lock_guard lock(mutex);
+        return foregroundBytes;
     }
 
     std::uint64_t Retries() const {
@@ -320,6 +330,7 @@ private:
     mutable std::mutex mutex;
     std::condition_variable changed;
     Headroom headroom;
+    Headroom jobHeadroom;
     std::chrono::milliseconds poll;
     std::uint64_t reserve;
     std::uint64_t background = 0;
@@ -332,37 +343,11 @@ private:
     std::uint64_t largest = 0;
 };
 
+std::optional<std::uint64_t> CgroupHeadroom(const std::string& root, std::string leaf, const std::function<std::optional<std::uint64_t>(const std::string&)>& readNumber);
+std::optional<std::uint64_t> MountedCgroupHeadroom(std::istream& mounts, const std::string& leaf, const std::function<std::optional<std::uint64_t>(const std::string&)>& readNumber);
 std::optional<std::uint64_t> HostCompileHeadroom();
 std::uint64_t InstalledHostMemory();
-
-inline CompileMemory& PipelineCompileMemory() {
-    static CompileMemory memory(HostCompileHeadroom, std::chrono::milliseconds(500), CompileReserveFor(InstalledHostMemory(), std::getenv("APS5_COMPILE_RESERVE_MB")));
-    return memory;
-}
-
-inline std::optional<std::uint64_t> CgroupHeadroomUnder(const std::string& mount, std::string leaf, const std::function<std::optional<std::string>(const std::string&)>& readFirstWord) {
-    if (leaf.empty() || leaf.front() != '/' || leaf.find("/..") != std::string::npos) leaf = "/";
-    while (leaf.size() > 1 && leaf.back() == '/') leaf.pop_back();
-    std::optional<std::uint64_t> lowest;
-    for (;;) {
-        const auto directory = mount + (leaf == "/" ? std::string{} : leaf);
-        if (const auto current = readFirstWord(directory + "/memory.current"); current.has_value() && !current->empty() && std::isdigit(static_cast<unsigned char>(current->front()))) {
-            const std::uint64_t used = std::strtoull(current->c_str(), nullptr, 10);
-            for (const char* file : {"/memory.max", "/memory.high"}) {
-                const auto text = readFirstWord(directory + file);
-                if (!text.has_value() || text->empty() || !std::isdigit(static_cast<unsigned char>(text->front()))) continue;
-                const std::uint64_t limit = std::strtoull(text->c_str(), nullptr, 10);
-                const auto room = limit > used ? limit - used : std::uint64_t{0};
-                lowest = lowest.has_value() ? std::min(*lowest, room) : room;
-            }
-        }
-        if (leaf == "/") break;
-        const auto slash = leaf.rfind('/');
-        leaf = slash == 0 ? std::string("/") : leaf.substr(0, slash);
-    }
-    return lowest;
-}
-
+CompileMemory& PipelineCompileMemory();
 CompileBudget& BackgroundCompileBudget();
 
 }

@@ -291,6 +291,7 @@ std::array<std::uint32_t, 2> AddressWords(const Block& block) {
 }
 
 void CompileReserveTest(AgcDriver::VulkanDevice& device) {
+    device.WaitForPipelineJournalReplay();
     Block output(BlockBytes);
     std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
     const auto code = ComputeCode(0);
@@ -302,6 +303,7 @@ void CompileReserveTest(AgcDriver::VulkanDevice& device) {
     device.WaitIdle();
     Require(device.HasComputePipeline(shader), "the configured background reserve held up a foreground build");
     ExpectConstantStore(output, "the foreground pipeline did not run");
+    AgcDriver::Graphics::FlushPipelineJournal();
 }
 
 void KeepVulkanDriversLoaded() {
@@ -904,12 +906,6 @@ void UndecodableModuleIsNotExpanded() {
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 2 && std::string(argv[1]) == "--compile-reserve") {
-            const auto device = OpenVulkanTestDevice();
-            if (!device) return VulkanTestSkipped;
-            CompileReserveTest(*device);
-            return 0;
-        }
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-test-" + std::to_string(std::random_device{}()));
         std::filesystem::create_directories(directory);
         SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
@@ -926,6 +922,22 @@ int main(int argc, char** argv) {
             }
         } cleanup{directory};
         KeepVulkanDriversLoaded();
+        if (argc == 2 && std::string(argv[1]) == "--compile-reserve") {
+            {
+                const auto device = OpenVulkanTestDevice();
+                if (!device) return VulkanTestSkipped;
+                CompileReserveTest(*device);
+            }
+            const auto before = Snapshot().journal;
+            const auto replayDevice = OpenVulkanTestDevice();
+            Require(replayDevice != nullptr, "the replay device could not be opened");
+            replayDevice->WaitForPipelineJournalReplay();
+            const auto after = Snapshot().journal;
+            Require(after.replayMemoryRefused == before.replayMemoryRefused + 1, "the journal did not count the replay refused for host memory");
+            Require(after.replayPresent == before.replayPresent && after.replayedCompute == before.replayedCompute, "the refused replay counted as present or built");
+            std::puts("pipeline compile reserve and replay totals passed");
+            return 0;
+        }
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
