@@ -214,9 +214,18 @@ void TestDeviceTypeGates() {
         ExpectErrno([&] { return sceAudioInSetDeviceMuteStatus(type, 8, 1); }, InvalidDevice);
     }
 
-    for (const int type : {-2, -1, 0, 5, 6}) {
+    for (const int type : {0, 5, 6}) {
         ExpectErrno([&] { return sceAudioInSetMicLevel(type, 8, 50, 0, 0); }, InvalidDevice);
         ExpectErrno([&] { return sceAudioInSetMicrophoneLevel(type, 8, 50, 0); }, InvalidDevice);
+    }
+
+    for (const int rawDeviceId : {-2, -1}) {
+        errno = TestErrno;
+        Require(Throws([&] { sceAudioInSetMicLevel(rawDeviceId, 8, 50, 0, 0); }));
+        Require(errno == TestErrno);
+        errno = TestErrno;
+        Require(Throws([&] { sceAudioInSetMicrophoneLevel(rawDeviceId, 8, 50, 0); }));
+        Require(errno == TestErrno);
     }
 
     ExpectErrno([&] { return sceAudioInSetMicLevel(-1, 8, 101, 0, 0); }, InvalidParam);
