@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
@@ -261,6 +262,19 @@ Handling SubmitBehindHeldCommitter(std::vector<std::uint32_t>& words, const void
 }
 
 std::atomic<std::uint64_t> stalePromisedSnapshots{0};
+std::atomic<bool> pipelinePrebuilt{false};
+std::uint64_t buildsBeforeCommit = 0;
+
+void ObservePrebuildWhileCommitting(std::span<const AgcDriver::Graphics::GuestMemorySnapshot>) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (AgcDriver::VulkanDevice::ComputePipelineCounts().ahead > buildsBeforeCommit) {
+            pipelinePrebuilt.store(true);
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
 
 void CompareItemSnapshots(std::span<const AgcDriver::Graphics::GuestMemorySnapshot> snapshots) {
     for (const auto& snapshot : snapshots) {
@@ -274,7 +288,7 @@ std::string Describe(const Handling& handling) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_PIPELINED_DRAWS", "1");
 #else
@@ -319,6 +333,22 @@ int main() {
         check((reinterpret_cast<std::uintptr_t>(TargetA) >> 32u) == (reinterpret_cast<std::uintptr_t>(TargetB) >> 32u), "the two targets do not share their high address dword");
         const auto initialDescriptor = BufferDescriptor(TargetA, BufferBytes);
         std::copy(initialDescriptor.begin(), initialDescriptor.end(), Table);
+        if (argc == 2 && std::string(argv[1]) == "--prebuild") {
+            const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+            buildsBeforeCommit = before.ahead;
+            AgcDriver::DriverDetail::Driver::SetDispatchItemHook(&ObservePrebuildWhileCommitting);
+            constexpr std::uint32_t input = 0x1234;
+            auto words = Round(Input, input, Code.data());
+            Submit(words);
+            AgcDriverWaitIdle_nid_postfix();
+            AgcDriver::DriverDetail::Driver::SetDispatchItemHook(nullptr);
+            AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Output), BufferBytes);
+            check(pipelinePrebuilt.load(), "the queued dispatch pipeline was not built by a worker before recording");
+            for (std::uint32_t lane = 0; lane < Lanes; ++lane) check(Output[lane] == input + 1, "the queued dispatch wrote the wrong output");
+            check(AgcDriver::VulkanDevice::ComputePipelineCounts().created == before.created + 1, "the worker and committer created duplicate pipelines");
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
         const std::array<std::uint32_t, 5> values{0x0a0b0c0du, 0x11112222u, 0x33334444u, 0x55556666u, 0x77778888u};
         for (std::size_t round = 0; round < values.size(); ++round) {
             const auto value = values[round];
