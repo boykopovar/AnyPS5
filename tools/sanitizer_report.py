@@ -20,7 +20,8 @@ SANITIZER_NAMES = r"(?:Address|Leak|Thread|UndefinedBehavior)Sanitizer"
 FAILURE_LINES = (
     re.compile(rf"^(?:==\d+==[ \t]*)?SUMMARY: {SANITIZER_NAMES}: .+", re.MULTILINE),
     re.compile(rf"^(?:==\d+==[ \t]*)?(?:ERROR|WARNING|FATAL): {SANITIZER_NAMES}: .+", re.MULTILINE),
-    re.compile(r"^(?!(?:\d{4}-\d{2}-\d{2}[T ])?\d{1,2}:\d{2}:\d{2}: runtime error: )"
+    re.compile(r"^(?!(?:(?!: runtime error: )[^\r\n])*?(?<![\w./\\-])"
+               r"(?:\d{4}-\d{2}-\d{2}[T ])?\d{1,2}:\d{2}:\d{2}: runtime error: )"
                r".+:\d+:\d+: runtime error: .+", re.MULTILINE),
     re.compile(rf"^{SANITIZER_NAMES}:DEADLYSIGNAL\b", re.MULTILINE),
 )
