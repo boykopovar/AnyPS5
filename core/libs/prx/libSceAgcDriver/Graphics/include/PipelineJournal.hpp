@@ -7,12 +7,15 @@
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "Recompiler.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -104,9 +107,19 @@ public:
     [[nodiscard]] virtual bool Done() const = 0;
 };
 
+enum class PipelineReplayOutcome { Built, Present, Building, Empty, Refused };
+
 struct PipelineJournalHooks {
-    std::function<bool(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
+    std::function<PipelineReplayOutcome(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
 };
+
+using PipelineIdText = std::array<char, 40>;
+
+[[nodiscard]] bool PipelineIdsTraced() noexcept;
+[[nodiscard]] PipelineIdText ComputePipelineId(std::uint64_t high, std::uint64_t low, bool pushConstants) noexcept;
+[[nodiscard]] PipelineIdText GraphicsPipelineId(const GraphicsPipelineRecipe& recipe) noexcept;
+[[nodiscard]] std::optional<std::uint64_t> GraphicsRecipeStateDigest(const State& state, std::span<const CompiledShader> shaders, bool splitSets) noexcept;
+void TracePipelineId(const char* site, const char* id, const char* outcome, const char* detail = "") noexcept;
 
 // The journal belongs to the device that wrote it, named by the same properties as the driver's
 // pipeline cache file; a replay for another device starts the file over.

@@ -16296,7 +16296,7 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             ++computeCalls;
             received = shader;
             receivedPush = pushConstants;
-            return true;
+            return PipelineReplayOutcome::Built;
         }};
         auto replay = StartPipelineJournalReplay(context, fingerprint, hooks);
         Require(replay != nullptr, "the replay did not start");
