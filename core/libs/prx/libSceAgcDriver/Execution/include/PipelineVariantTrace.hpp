@@ -18,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -67,7 +68,66 @@ public:
         return words;
     }
 
-    [[nodiscard]] std::string Next(std::uint64_t program, const Module& module, std::size_t minimumWords = 0) {
+    PipelineVariantTrace() = default;
+    PipelineVariantTrace(const PipelineVariantTrace&) = delete;
+    PipelineVariantTrace& operator=(const PipelineVariantTrace&) = delete;
+    ~PipelineVariantTrace() { closeBootFile(); }
+
+    [[nodiscard]] static std::FILE* CreateBootFile(const std::filesystem::path& path);
+    [[nodiscard]] static bool ReplaceBootFile(const std::filesystem::path& from, const std::filesystem::path& to);
+
+    [[nodiscard]] std::string Next(std::uint64_t program, const Module& module, std::size_t minimumWords = 0) noexcept {
+        try {
+            if (throwForTest) throw std::runtime_error("a test failure");
+            return nextPipeline(program, module, minimumWords);
+        } catch (const std::exception&) {
+            return {};
+        }
+    }
+
+    [[nodiscard]] std::string OpenBootFile(const std::filesystem::path& path, std::uint64_t limit = BootFileBytes) noexcept {
+        try {
+            return openBootFile(path, limit);
+        } catch (const std::exception& error) {
+            try {
+                return failed(path, error);
+            } catch (const std::exception&) {
+                return {};
+            }
+        }
+    }
+
+    [[nodiscard]] std::vector<std::string> NextBoot(std::uint64_t program, const Module& module, std::size_t minimumWords = 0) noexcept {
+        try {
+            return nextBoot(program, module, minimumWords);
+        } catch (const std::exception& error) {
+            try {
+                auto line = failed({}, error);
+                if (line.empty()) return {};
+                return {std::move(line)};
+            } catch (const std::exception&) {
+                return {};
+            }
+        }
+    }
+
+    void SetBootFileFailureForTest() {
+        std::lock_guard lock(mutex);
+        failWritesForTest = true;
+    }
+
+    void SetBootFileInterruptionForTest() {
+        std::lock_guard lock(mutex);
+        interruptHeaderForTest = true;
+    }
+
+    void SetFailureForTest() {
+        std::lock_guard lock(mutex);
+        throwForTest = true;
+    }
+
+private:
+    [[nodiscard]] std::string nextPipeline(std::uint64_t program, const Module& module, std::size_t minimumWords) {
         std::vector<ShaderRecompiler::PipelineSpecializationConstant> constants(module.constants.begin(), module.constants.end());
         std::vector<ShaderRecompiler::SpecializationTraceImage> images(module.images.begin(), module.images.end());
         std::vector<ShaderRecompiler::SpecializationTraceDescriptor> descriptors(module.descriptors.begin(), module.descriptors.end());
@@ -89,15 +149,38 @@ public:
         return line;
     }
 
-    [[nodiscard]] std::string OpenBootFile(const std::filesystem::path& path, std::uint64_t limit = BootFileBytes) {
+    [[nodiscard]] std::string failed(const std::filesystem::path& path, const std::exception& error) {
         std::lock_guard lock(mutex);
+        bootOpen = false;
+        bootModules.clear();
+        closeBootFile();
+        bootLock.Release();
+        if (std::exchange(failureReported, true) && path.empty()) return {};
+        return (path.empty() ? std::string("the boot file") : "the boot file " + path.string()) + " could not be handled (" + error.what() + "): nothing more is compared and this boot's modules are not recorded";
+    }
+
+    void closeBootFile() {
+        if (bootFile != nullptr) std::fclose(bootFile);
+        bootFile = nullptr;
+    }
+
+    [[nodiscard]] bool writeBootFile(std::string_view text) {
+        if (failWritesForTest) return false;
+        return std::fwrite(text.data(), 1u, text.size(), bootFile) == text.size() && std::fflush(bootFile) == 0;
+    }
+
+    [[nodiscard]] std::string openBootFile(const std::filesystem::path& path, std::uint64_t limit) {
+        std::lock_guard lock(mutex);
+        if (throwForTest) throw std::runtime_error("a test failure");
+        failWritesForTest = false;
+        failureReported = false;
         bootModules.clear();
         recordedThisBoot.clear();
         bootLines.clear();
         bootPrinted = 0;
         bootLimit = limit;
         bootOpen = true;
-        bootFile.close();
+        closeBootFile();
         bootLock.Release();
         const auto name = "the boot file " + path.string();
         const std::string untouched = ": it is left as it is, nothing is compared and this boot's modules are not recorded";
@@ -110,6 +193,8 @@ public:
         if (!exists) {
             message = name + " does not exist: nothing to compare this boot with";
         } else {
+            const auto tooBig = name + " holds more than " + std::to_string(limit) + " bytes, more than a boot writes" + untouched;
+            if (std::filesystem::is_regular_file(path, error) && std::filesystem::file_size(path, error) > limit && !error) return tooBig;
             std::ifstream input(path, std::ios::binary);
             if (!input.is_open()) return name + " cannot be read" + untouched;
             const auto header = std::string(BootFileHeader) + '\n';
@@ -120,7 +205,7 @@ public:
             std::string chunk(std::size_t{1} << 16u, '\0');
             while (!content.empty() && input.read(chunk.data(), static_cast<std::streamsize>(chunk.size())).gcount() > 0) {
                 content.append(chunk.data(), static_cast<std::size_t>(input.gcount()));
-                if (content.size() > limit) return name + " holds more than " + std::to_string(limit) + " bytes, more than a boot writes" + untouched;
+                if (content.size() > limit) return tooBig;
             }
             if (input.bad()) return name + " cannot be read" + untouched;
             input.close();
@@ -142,26 +227,25 @@ public:
         }
         if (lockResult == BootLock::Result::Busy) return message + "; another boot is recording in it, so this boot's modules are not recorded";
         if (lockResult == BootLock::Result::Failed) return message + "; it cannot be written, so this boot's modules are not recorded";
-        bootFile = std::ofstream(path, std::ios::binary | std::ios::trunc);
-        if (bootFile.is_open()) {
-            bootFile << BootFileHeader << '\n';
-            bootFile.flush();
+        const auto unwritten = message + "; it cannot be written, so this boot's modules are not recorded";
+        const auto temporary = std::filesystem::path(path).concat(".tmp");
+        std::filesystem::remove(temporary, error);
+        bootFile = CreateBootFile(temporary);
+        if (bootFile == nullptr) return unwritten;
+        const auto header = std::string(BootFileHeader) + '\n';
+        const bool interrupted = std::exchange(interruptHeaderForTest, false);
+        if (!writeBootFile(interrupted ? std::string_view(header).substr(0, header.size() / 2u) : std::string_view(header)) || interrupted || !ReplaceBootFile(temporary, path)) {
+            closeBootFile();
+            std::filesystem::remove(temporary, error);
+            return unwritten;
         }
-        bootBytes = BootFileHeader.size() + 1u;
-        if (!bootFile.good()) {
-            bootFile.close();
-            return message + "; it cannot be written, so this boot's modules are not recorded";
-        }
+        bootBytes = header.size();
         bootLock = std::move(fileLock);
         return message + "; this boot's modules are recorded in it";
     }
 
-    void SetBootFileFailureForTest() {
-        std::lock_guard lock(mutex);
-        bootFile.setstate(std::ios::badbit);
-    }
-
-    [[nodiscard]] std::vector<std::string> NextBoot(std::uint64_t program, const Module& module, std::size_t minimumWords = 0) {
+    [[nodiscard]] std::vector<std::string> nextBoot(std::uint64_t program, const Module& module, std::size_t minimumWords) {
+        if (throwForTest) throw std::runtime_error("a test failure");
         if (module.words <= minimumWords) return {};
         std::vector<ShaderRecompiler::PipelineSpecializationConstant> sorted(module.constants.begin(), module.constants.end());
         std::ranges::sort(sorted, byIdAndValue);
@@ -178,19 +262,17 @@ public:
         if (!bootOpen) return lines;
         if (recordedThisBoot.size() >= TrackedPrograms && !recordedThisBoot.contains(program)) recordedThisBoot.clear();
         if (!recordedThisBoot[program].insert(key).second) return lines;
-        if (bootFile.is_open()) {
+        if (bootFile != nullptr) {
             const auto record = bootRecord(program, module, sorted);
             if (bootBytes + record.size() > bootLimit) {
-                bootFile.close();
+                closeBootFile();
                 bootLock.Release();
                 lines.push_back("the boot file reached its limit of " + std::to_string(bootLimit) + " bytes: this boot's later modules are not recorded");
             } else {
-                bootFile << record;
-                bootFile.flush();
-                if (bootFile) {
+                if (writeBootFile(record)) {
                     bootBytes += record.size();
                 } else {
-                    bootFile.close();
+                    closeBootFile();
                     bootLock.Release();
                     lines.push_back("the boot file could not be written: this boot's later modules are not recorded");
                 }
@@ -216,7 +298,6 @@ public:
         return lines;
     }
 
-private:
     using Values = std::map<std::uint32_t, std::pair<std::optional<std::uint32_t>, std::optional<std::uint32_t>>>;
     using Constant = ShaderRecompiler::PipelineSpecializationConstant;
     using Image = ShaderRecompiler::SpecializationTraceImage;
@@ -506,7 +587,11 @@ private:
     std::uint64_t printed = 0;
     bool bootOpen = false;
     BootLock bootLock;
-    std::ofstream bootFile;
+    std::FILE* bootFile = nullptr;
+    bool failWritesForTest = false;
+    bool interruptHeaderForTest = false;
+    bool throwForTest = false;
+    bool failureReported = false;
     std::uint64_t bootBytes = 0;
     std::uint64_t bootLimit = BootFileBytes;
     std::unordered_map<std::uint64_t, std::vector<BootModule>> bootModules;
