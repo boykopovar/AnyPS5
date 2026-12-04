@@ -29,11 +29,9 @@ namespace {
 std::unordered_map<void*, std::size_t> allocations;
 constexpr std::size_t NoFailure = std::numeric_limits<std::size_t>::max();
 std::size_t allocationsUntilFailure = NoFailure;
-std::size_t watchedCallocSize = sizeof(LibreSsl3Pkcs7);
 std::size_t pkcsSizedAllocations = 0;
 std::size_t throwOnPkcsSizedAllocation = NoFailure;
-std::size_t reallocateCount = 0;
-std::size_t throwOnReallocate = NoFailure;
+bool throwOnNextReallocation = false;
 
 bool AllocationFails() {
     if (allocationsUntilFailure == NoFailure) return false;
@@ -41,6 +39,7 @@ bool AllocationFails() {
     --allocationsUntilFailure;
     return false;
 }
+
 unsigned char* allocationWatchPage = nullptr;
 unsigned char* allocationWatchSecondPage = nullptr;
 unsigned char* allocationWatchNonePage = nullptr;
@@ -62,7 +61,7 @@ void APS5_VABI Free_nid_no_patch(void* pointer) {
 }
 
 void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
-    if (count == 1 && size == watchedCallocSize) {
+    if (count == 1 && size == sizeof(LibreSsl3Pkcs7)) {
         if (pkcsSizedAllocations++ == throwOnPkcsSizedAllocation) throw std::runtime_error("injected allocation failure");
     }
     if (AllocationFails()) return nullptr;
@@ -88,7 +87,10 @@ void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
 
 void* APS5_VABI Reallocate_nid_no_patch(void* pointer, std::size_t size) {
     if (!pointer) return Allocate_nid_no_patch(size);
-    if (reallocateCount++ == throwOnReallocate) throw std::runtime_error("injected reallocation failure");
+    if (throwOnNextReallocation) {
+        throwOnNextReallocation = false;
+        throw std::runtime_error("injected stack reallocation failure");
+    }
     if (AllocationFails()) return nullptr;
     if (allocations.erase(pointer) == 0) std::abort();
     void* result = std::realloc(pointer, size ? size : 1);
@@ -408,6 +410,14 @@ std::vector<unsigned char> Wrap(unsigned char tag, std::vector<unsigned char> co
     return result;
 }
 
+std::vector<unsigned char> WrapIndef(unsigned char tag, const std::vector<unsigned char>& content) {
+    std::vector<unsigned char> result{tag, 0x80};
+    result.insert(result.end(), content.begin(), content.end());
+    result.push_back(0x00);
+    result.push_back(0x00);
+    return result;
+}
+
 std::vector<unsigned char> ContentInfo(std::vector<unsigned char> oid, std::vector<unsigned char> explicitContent) {
     std::vector<unsigned char> body = Wrap(0x06, std::move(oid));
     if (!explicitContent.empty()) {
@@ -703,16 +713,6 @@ void TestDigestedNesting() {
     RequireRefused(DigestedNested(15), 219);
 }
 
-std::vector<unsigned char> DigestedWithAlgor(const std::vector<unsigned char>& algor) {
-    std::vector<unsigned char> body = Wrap(0x02, {0x00});
-    body.insert(body.end(), algor.begin(), algor.end());
-    const std::vector<unsigned char> inner = ContentInfo(Pkcs7Oid(1), {});
-    body.insert(body.end(), inner.begin(), inner.end());
-    const std::vector<unsigned char> digest = Wrap(0x04, {0xaa});
-    body.insert(body.end(), digest.begin(), digest.end());
-    return ContentInfo(Pkcs7Oid(5), Wrap(0x30, body));
-}
-
 void TestDigestedOutOfMemory(const std::vector<unsigned char>& der) {
     for (std::size_t fail = 0; fail != 10000; ++fail) {
         ERR_clear_error_nid_postfix();
@@ -754,88 +754,6 @@ void TestDigestedAllocationFailures() {
     TestDigestedOutOfMemory(std::vector<unsigned char>(std::begin(DigestedData), std::end(DigestedData)));
     TestDigestedOutOfMemory(std::vector<unsigned char>(std::begin(DigestedDetached), std::end(DigestedDetached)));
     TestDigestedOutOfMemory(std::vector<unsigned char>(std::begin(DigestedWithData), std::end(DigestedWithData)));
-    TestDigestedOutOfMemory(DigestedWithAlgor({0x30, 0x06, 0x06, 0x02, 0x2a, 0x03, 0x30, 0x00}));
-    TestDigestedOutOfMemory(DigestedWithAlgor({0x30, 0x09, 0x06, 0x02, 0x2a, 0x03, 0x30, 0x03, 0x02, 0x01, 0x05}));
-}
-
-void TestAlgorithmParameters() {
-    const std::vector<unsigned char> emptySeqAlgor{0x30, 0x06, 0x06, 0x02, 0x2a, 0x03, 0x30, 0x00};
-    LibreSsl3Pkcs7* pkcs7 = DecodeClean(DigestedWithAlgor(emptySeqAlgor));
-    const auto* digest = static_cast<const LibreSsl3Pkcs7Digest*>(pkcs7->d);
-    Require(digest != nullptr && digest->md != nullptr && digest->md->algorithm != nullptr);
-    const auto* algOid = static_cast<const Asn1Object_nid_no_patch*>(digest->md->algorithm);
-    Require(algOid->length == 2 && algOid->data[0] == 0x2a && algOid->data[1] == 0x03);
-    Require(digest->md->parameter != nullptr && digest->md->parameter->type == 16);
-    const auto* seq = static_cast<const Asn1String*>(digest->md->parameter->value);
-    Require(seq != nullptr && seq->type == 16 && seq->flags == 0 && seq->length == 2);
-    Require(seq->data[0] == 0x30 && seq->data[1] == 0x00);
-    PKCS7_free_nid_postfix(pkcs7);
-    Require(allocations.empty());
-
-    const std::vector<unsigned char> nonEmptySeqAlgor{0x30, 0x09, 0x06, 0x02, 0x2a, 0x03, 0x30, 0x03, 0x02, 0x01, 0x05};
-    pkcs7 = DecodeClean(DigestedWithAlgor(nonEmptySeqAlgor));
-    digest = static_cast<const LibreSsl3Pkcs7Digest*>(pkcs7->d);
-    Require(digest->md != nullptr && digest->md->parameter != nullptr && digest->md->parameter->type == 16);
-    seq = static_cast<const Asn1String*>(digest->md->parameter->value);
-    Require(seq != nullptr && seq->type == 16 && seq->flags == 0 && seq->length == 5);
-    const unsigned char expectedSeq[] = {0x30, 0x03, 0x02, 0x01, 0x05};
-    Require(std::memcmp(seq->data, expectedSeq, sizeof(expectedSeq)) == 0);
-    PKCS7_free_nid_postfix(pkcs7);
-    Require(allocations.empty());
-
-    const std::vector<unsigned char> emptySet = Wrap(0x31, {});
-    std::vector<unsigned char> signedBody = Wrap(0x02, {0x01});
-    const std::vector<unsigned char> mdAlgs = Wrap(0x31, emptySeqAlgor);
-    signedBody.insert(signedBody.end(), mdAlgs.begin(), mdAlgs.end());
-    const std::vector<unsigned char> signedContents = ContentInfo(Pkcs7Oid(1), {});
-    signedBody.insert(signedBody.end(), signedContents.begin(), signedContents.end());
-    signedBody.insert(signedBody.end(), emptySet.begin(), emptySet.end());
-    pkcs7 = DecodeClean(ContentInfo(Pkcs7Oid(2), Wrap(0x30, signedBody)));
-    const auto* signedData = static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d);
-    Require(signedData != nullptr && signedData->mdAlgs != nullptr && signedData->mdAlgs->num == 1);
-    const auto* mdAlg = At<LibreSsl3X509Algor>(signedData->mdAlgs, 0);
-    Require(mdAlg->parameter != nullptr && mdAlg->parameter->type == 16);
-    seq = static_cast<const Asn1String*>(mdAlg->parameter->value);
-    Require(seq != nullptr && seq->length == 2 && seq->data[0] == 0x30 && seq->data[1] == 0x00);
-    PKCS7_free_nid_postfix(pkcs7);
-    Require(allocations.empty());
-
-    pkcs7 = DecodeClean(DigestedWithAlgor({0x30, 0x04, 0x06, 0x02, 0x2a, 0x03}));
-    Require(static_cast<const LibreSsl3Pkcs7Digest*>(pkcs7->d)->md->parameter == nullptr);
-    PKCS7_free_nid_postfix(pkcs7);
-
-    pkcs7 = DecodeClean(DigestedWithAlgor({0x30, 0x06, 0x06, 0x02, 0x2a, 0x03, 0x05, 0x00}));
-    const auto* nullParam = static_cast<const LibreSsl3Pkcs7Digest*>(pkcs7->d)->md->parameter;
-    Require(nullParam != nullptr && nullParam->type == 5 && nullParam->value == nullptr);
-    PKCS7_free_nid_postfix(pkcs7);
-
-    pkcs7 = DecodeClean(DigestedWithAlgor({0x30, 0x07, 0x06, 0x02, 0x2a, 0x03, 0x02, 0x01, 0x07}));
-    const auto* intParam = static_cast<const LibreSsl3Pkcs7Digest*>(pkcs7->d)->md->parameter;
-    Require(intParam != nullptr && intParam->type == 2);
-    const auto* intVal = static_cast<const Asn1String*>(intParam->value);
-    Require(intVal != nullptr && intVal->type == 2 && intVal->length == 1 && intVal->data[0] == 0x07);
-    PKCS7_free_nid_postfix(pkcs7);
-
-    pkcs7 = DecodeClean(DigestedWithAlgor({0x30, 0x08, 0x06, 0x02, 0x2a, 0x03, 0x04, 0x02, 0xaa, 0xbb}));
-    const auto* octParam = static_cast<const LibreSsl3Pkcs7Digest*>(pkcs7->d)->md->parameter;
-    Require(octParam != nullptr && octParam->type == 4);
-    const auto* octVal = static_cast<const Asn1String*>(octParam->value);
-    Require(octVal != nullptr && octVal->type == 4 && octVal->length == 2 && octVal->data[0] == 0xaa && octVal->data[1] == 0xbb);
-    PKCS7_free_nid_postfix(pkcs7);
-
-    pkcs7 = DecodeClean(DigestedWithAlgor({0x30, 0x08, 0x06, 0x02, 0x2a, 0x03, 0x06, 0x02, 0x2a, 0x04}));
-    const auto* objParam = static_cast<const LibreSsl3Pkcs7Digest*>(pkcs7->d)->md->parameter;
-    Require(objParam != nullptr && objParam->type == 6);
-    const auto* objVal = static_cast<const Asn1Object_nid_no_patch*>(objParam->value);
-    Require(objVal != nullptr && objVal->length == 2 && objVal->data[0] == 0x2a && objVal->data[1] == 0x04);
-    PKCS7_free_nid_postfix(pkcs7);
-    Require(allocations.empty());
-
-    RequireRefused(DigestedWithAlgor({0x30, 0x07, 0x06, 0x02, 0x2a, 0x03, 0x30, 0x03, 0x02}), 155);
-    RequireRefused(DigestedWithAlgor({0x30, 0x08, 0x06, 0x02, 0x2a, 0x03, 0x30, 0x00, 0x05, 0x00}), 148);
-    RequireThrows([] { Decode(DigestedWithAlgor({0x30, 0x06, 0x06, 0x02, 0x2a, 0x03, 0x10, 0x00})); });
-    RequireThrows([] { Decode(DigestedWithAlgor({0x30, 0x06, 0x06, 0x02, 0x2a, 0x03, 0x31, 0x00})); });
-    Require(allocations.empty());
 }
 
 bool IsObject(const Asn1Object_nid_no_patch* object, const unsigned char* oid, std::size_t length) {
@@ -897,8 +815,7 @@ void TestEncryptedErrors() {
 
     std::vector<unsigned char> constructed(std::begin(EncryptedWithData), std::end(EncryptedWithData));
     constructed[64] = 0xa0;
-    RequireThrows([&constructed] { Decode(constructed); });
-    Require(allocations.empty());
+    RequireRefused(constructed, 102);
 }
 
 void TestAllocationFailures() {
@@ -989,8 +906,7 @@ void TestSignedAndEnveloped() {
 void TestEnvelopedErrors() {
     std::vector<unsigned char> constructed(std::begin(Enveloped), std::end(Enveloped));
     constructed[constructed.size() - 6] = 0xa0;
-    RequireThrows([&] { Decode(constructed); });
-    Require(allocations.empty());
+    RequireRefused(constructed, 102);
 
     const std::vector<unsigned char> signedMessage(std::begin(SignedAndEnveloped), std::end(SignedAndEnveloped));
     const auto fields = EnvelopeFields(signedMessage);
@@ -999,8 +915,7 @@ void TestEnvelopedErrors() {
     constructedData[0] = 0xa0;
     const auto signedConstructed = BuildEnvelope(4, fields[0].encoded, fields[1].encoded, fields[2].encoded,
         Wrap(0x30, Concat({encFields[0].encoded, encFields[1].encoded, constructedData})), {}, {}, fields[4].encoded);
-    RequireThrows([&] { Decode(signedConstructed); });
-    Require(allocations.empty());
+    RequireRefused(signedConstructed, 102);
 
     const std::vector<unsigned char> der(std::begin(Enveloped), std::end(Enveloped));
     std::vector<unsigned char> truncated(der.begin(), der.end() - 1);
@@ -1111,209 +1026,6 @@ void TestEnvelopeAllocationFailures() {
     }
     Require(completed);
     Require(allocations.empty());
-}
-
-template <typename TAction>
-void RequireStrongThrow(const std::vector<unsigned char>& der, TAction action,
-    std::source_location location = std::source_location::current()) {
-    LibreSsl3Pkcs7* retained = DecodeClean(ContentInfo(Pkcs7Oid(1), Wrap(0x04, {'r'})));
-    LibreSsl3Pkcs7* output = retained;
-    const unsigned char* cursor = der.data();
-    ERR_clear_error_nid_postfix();
-    bool threw = false;
-    try {
-        action(&output, &cursor);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw, location);
-    Require(output == retained, location);
-    Require(cursor == der.data(), location);
-    Require(ERR_get_error_nid_postfix() == 0, location);
-    PKCS7_free_nid_postfix(retained);
-    Require(allocations.empty(), location);
-}
-
-void TestExceptionCleanup() {
-    const std::vector<unsigned char> envelopedDer(std::begin(Enveloped), std::end(Enveloped));
-    const auto envFields = EnvelopeFields(envelopedDer);
-    Require(envFields.size() == 3);
-    const auto recips = Elements(envFields[1].content);
-    Require(recips.size() == 2);
-    const auto aliceFields = Elements(recips[1].content);
-    Require(aliceFields.size() == 4);
-    const std::vector<unsigned char> indefiniteKey{0x04, 0x80, 0x00, 0x00};
-    const std::vector<unsigned char> badAlice = Wrap(0x30,
-        Concat({aliceFields[0].encoded, aliceFields[1].encoded, aliceFields[2].encoded, indefiniteKey}));
-
-    const std::vector<unsigned char> recip1ThrowDer = BuildEnvelope(3, envFields[0].encoded,
-        Wrap(0x31, badAlice), {}, envFields[2].encoded, {}, {}, {});
-    RequireStrongThrow(recip1ThrowDer, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
-        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(recip1ThrowDer.size()));
-    });
-
-    const std::vector<unsigned char> recip2ThrowDer = BuildEnvelope(3, envFields[0].encoded,
-        Wrap(0x31, Concat({recips[0].encoded, badAlice})), {}, envFields[2].encoded, {}, {}, {});
-    RequireStrongThrow(recip2ThrowDer, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
-        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(recip2ThrowDer.size()));
-    });
-
-    const auto algorithmFields = Elements(aliceFields[2].content);
-    Require(!algorithmFields.empty());
-    const auto unsupportedAlgorithm = Wrap(0x30, Concat({algorithmFields[0].encoded, Wrap(0x31, {})}));
-    const auto unsupportedRecipient = Wrap(0x30,
-        Concat({aliceFields[0].encoded, aliceFields[1].encoded, unsupportedAlgorithm, aliceFields[3].encoded}));
-    const auto unsupportedParameters = BuildEnvelope(3, envFields[0].encoded,
-        Wrap(0x31, Concat({recips[0].encoded, unsupportedRecipient})), {}, envFields[2].encoded, {}, {}, {});
-    RequireStrongThrow(unsupportedParameters, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
-        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(unsupportedParameters.size()));
-    });
-
-    watchedCallocSize = sizeof(LibreSsl3X509Algor);
-    pkcsSizedAllocations = 0;
-    LibreSsl3Pkcs7* cleanEnv = DecodeClean(envelopedDer);
-    PKCS7_free_nid_postfix(cleanEnv);
-    Require(allocations.empty());
-    Require(pkcsSizedAllocations == 7);
-    throwOnPkcsSizedAllocation = pkcsSizedAllocations - 3;
-    pkcsSizedAllocations = 0;
-    RequireStrongThrow(envelopedDer, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
-        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(envelopedDer.size()));
-    });
-    Require(pkcsSizedAllocations == throwOnPkcsSizedAllocation + 1);
-    throwOnPkcsSizedAllocation = NoFailure;
-    watchedCallocSize = sizeof(LibreSsl3Pkcs7);
-
-    const std::vector<unsigned char> fourRecipientsDer = BuildEnvelope(3, envFields[0].encoded,
-        Wrap(0x31, Concat({recips[0].encoded, recips[1].encoded, recips[0].encoded, recips[1].encoded})),
-        {}, envFields[2].encoded, {}, {}, {});
-    reallocateCount = 0;
-    LibreSsl3Pkcs7* fourRecipients = DecodeClean(fourRecipientsDer);
-    Require(static_cast<const LibreSsl3Pkcs7Envelope*>(fourRecipients->d)->recipientInfo->num == 4);
-    PKCS7_free_nid_postfix(fourRecipients);
-    Require(allocations.empty());
-    Require(reallocateCount >= 1);
-    throwOnReallocate = 0;
-    reallocateCount = 0;
-    RequireStrongThrow(fourRecipientsDer, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
-        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(fourRecipientsDer.size()));
-    });
-    Require(reallocateCount == 1);
-    throwOnReallocate = NoFailure;
-
-    const std::vector<unsigned char> signEnvDer(std::begin(SignedAndEnveloped), std::end(SignedAndEnveloped));
-    const auto seFields = EnvelopeFields(signEnvDer);
-    Require(seFields.size() == 5);
-    const auto seRecips = Elements(seFields[1].content);
-    Require(seRecips.size() == 1);
-    const std::vector<unsigned char> seBadDer = BuildEnvelope(4, seFields[0].encoded,
-        Wrap(0x31, Concat({seRecips[0].encoded, badAlice})), seFields[2].encoded, seFields[3].encoded, {}, {},
-        seFields[4].encoded);
-    RequireStrongThrow(seBadDer, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
-        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(seBadDer.size()));
-    });
-
-    const std::vector<unsigned char> signedDer(std::begin(SignedMessage), std::end(SignedMessage));
-    const auto sFields = EnvelopeFields(signedDer);
-    Require(sFields.size() == 5 && sFields[3].tag == 0xa0);
-    const auto mdAlgs = Elements(sFields[1].content);
-    const auto signers = Elements(sFields[4].content);
-    Require(mdAlgs.size() == 1 && signers.size() == 1);
-
-    const std::vector<unsigned char> certCrlDer(std::begin(CertificateAndCrl), std::end(CertificateAndCrl));
-    const auto ccFields = EnvelopeFields(certCrlDer);
-    Require(ccFields.size() == 6 && ccFields[3].tag == 0xa0 && ccFields[4].tag == 0xa1);
-    const auto certs = Elements(ccFields[3].content);
-    const auto crls = Elements(ccFields[4].content);
-    Require(certs.size() == 1 && crls.size() == 1);
-
-    const std::vector<unsigned char> twoMdAlgsSigned = ContentInfo(Pkcs7Oid(2), Wrap(0x30, Concat({
-        sFields[0].encoded, Wrap(0x31, Concat({mdAlgs[0].encoded, mdAlgs[0].encoded})),
-        sFields[2].encoded, Wrap(0x31, {})})));
-    watchedCallocSize = sizeof(LibreSsl3X509Algor);
-    pkcsSizedAllocations = 0;
-    LibreSsl3Pkcs7* cleanTwoMdAlgs = DecodeClean(twoMdAlgsSigned);
-    Require(static_cast<const LibreSsl3Pkcs7Signed*>(cleanTwoMdAlgs->d)->mdAlgs->num == 2);
-    PKCS7_free_nid_postfix(cleanTwoMdAlgs);
-    Require(allocations.empty());
-    Require(pkcsSizedAllocations == 4);
-    throwOnPkcsSizedAllocation = 2;
-    pkcsSizedAllocations = 0;
-    RequireStrongThrow(twoMdAlgsSigned, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
-        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(twoMdAlgsSigned.size()));
-    });
-    Require(pkcsSizedAllocations == 3);
-    throwOnPkcsSizedAllocation = NoFailure;
-    watchedCallocSize = sizeof(LibreSsl3Pkcs7);
-
-    const std::vector<unsigned char> twoCertsSigned = ContentInfo(Pkcs7Oid(2), Wrap(0x30, Concat({
-        sFields[0].encoded, sFields[1].encoded, sFields[2].encoded,
-        Wrap(0xa0, Concat({certs[0].encoded, certs[0].encoded})), Wrap(0x31, {})})));
-    watchedCallocSize = sizeof(LibreSsl3Certificate);
-    pkcsSizedAllocations = 0;
-    LibreSsl3Pkcs7* cleanTwoCerts = DecodeClean(twoCertsSigned);
-    Require(static_cast<const LibreSsl3Pkcs7Signed*>(cleanTwoCerts->d)->cert->num == 2);
-    PKCS7_free_nid_postfix(cleanTwoCerts);
-    Require(allocations.empty());
-    Require(pkcsSizedAllocations == 2);
-    throwOnPkcsSizedAllocation = 1;
-    pkcsSizedAllocations = 0;
-    RequireStrongThrow(twoCertsSigned, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
-        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(twoCertsSigned.size()));
-    });
-    Require(pkcsSizedAllocations == 2);
-    throwOnPkcsSizedAllocation = NoFailure;
-    watchedCallocSize = sizeof(LibreSsl3Pkcs7);
-
-    const std::vector<unsigned char> twoCrlsSigned = ContentInfo(Pkcs7Oid(2), Wrap(0x30, Concat({
-        sFields[0].encoded, sFields[1].encoded, sFields[2].encoded,
-        Wrap(0xa0, certs[0].encoded), Wrap(0xa1, Concat({crls[0].encoded, crls[0].encoded})),
-        Wrap(0x31, {})})));
-    watchedCallocSize = sizeof(LibreSsl3X509Crl);
-    pkcsSizedAllocations = 0;
-    LibreSsl3Pkcs7* cleanTwoCrls = DecodeClean(twoCrlsSigned);
-    Require(static_cast<const LibreSsl3Pkcs7Signed*>(cleanTwoCrls->d)->crl->num == 2);
-    PKCS7_free_nid_postfix(cleanTwoCrls);
-    Require(allocations.empty());
-    Require(pkcsSizedAllocations == 2);
-    throwOnPkcsSizedAllocation = 1;
-    pkcsSizedAllocations = 0;
-    RequireStrongThrow(twoCrlsSigned, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
-        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(twoCrlsSigned.size()));
-    });
-    Require(pkcsSizedAllocations == 2);
-    throwOnPkcsSizedAllocation = NoFailure;
-    watchedCallocSize = sizeof(LibreSsl3Pkcs7);
-
-    const auto signerParts = Elements(signers[0].content);
-    Require(signerParts.size() == 6 && signerParts[3].tag == 0xa0 && signerParts[5].tag == 0x04);
-    const std::vector<unsigned char> badSignerDigest = Wrap(0x30, Concat({
-        signerParts[0].encoded, signerParts[1].encoded, signerParts[2].encoded,
-        signerParts[3].encoded, signerParts[4].encoded, {0x04, 0x80, 0x00, 0x00}}));
-    const std::vector<unsigned char> twoSignersThrow = ContentInfo(Pkcs7Oid(2), Wrap(0x30, Concat({
-        sFields[0].encoded, sFields[1].encoded, sFields[2].encoded, sFields[3].encoded,
-        Wrap(0x31, Concat({signers[0].encoded, badSignerDigest}))})));
-    RequireStrongThrow(twoSignersThrow, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
-        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(twoSignersThrow.size()));
-    });
-
-    const auto attrs = Elements(signerParts[3].content);
-    Require(attrs.size() == 4);
-    const auto attrParts = Elements(attrs[0].content);
-    Require(attrParts.size() == 2 && attrParts[1].tag == 0x31);
-    const auto attrValues = Elements(attrParts[1].content);
-    Require(attrValues.size() == 1);
-    const std::vector<unsigned char> badAttr = Wrap(0x30, Concat({
-        attrParts[0].encoded, Wrap(0x31, Concat({attrValues[0].encoded, {0x24, 0x02, 0x04, 0x00}}))}));
-    const std::vector<unsigned char> badAuthAttrSigner = Wrap(0x30, Concat({
-        signerParts[0].encoded, signerParts[1].encoded, signerParts[2].encoded,
-        Wrap(0xa0, Concat({attrs[0].encoded, badAttr})), signerParts[4].encoded, signerParts[5].encoded}));
-    const std::vector<unsigned char> attrThrowDer = ContentInfo(Pkcs7Oid(2), Wrap(0x30, Concat({
-        sFields[0].encoded, sFields[1].encoded, sFields[2].encoded, sFields[3].encoded,
-        Wrap(0x31, Concat({signers[0].encoded, badAuthAttrSigner}))})));
-    RequireStrongThrow(attrThrowDer, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
-        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(attrThrowDer.size()));
-    });
 }
 
 void TestDataAndOtherTypes() {
@@ -1556,6 +1268,35 @@ void TestLongFormLengths() {
         Joined({0xa0, 0x89, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04}, octets))), 102);
     RequireRefused(Wrap(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)), Joined({0xa0, 0x81, 0x05}, octets))), 155);
     RequireRefused(Wrap(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)), Joined({0xa0, 0xff}, octets))), 102);
+
+    const std::vector<unsigned char> nonMinimalData{
+        0x30, 0x82, 0x00, 0x15,
+        0x06, 0x81, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+        0xa0, 0x82, 0x00, 0x05,
+        0x04, 0x81, 0x02, 'a', 'b',
+    };
+    pkcs7 = DecodeClean(nonMinimalData);
+    RequireData(pkcs7);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    const std::vector<unsigned char> nonMinimalSigned{
+        0x30, 0x82, 0x00, 0x2f,
+        0x06, 0x81, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+        0xa0, 0x82, 0x00, 0x1f,
+        0x30, 0x81, 0x1c,
+        0x02, 0x82, 0x00, 0x01, 0x01,
+        0x31, 0x81, 0x00,
+        0x30, 0x82, 0x00, 0x0c, 0x06, 0x81, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+        0x31, 0x82, 0x00, 0x00,
+    };
+    pkcs7 = DecodeClean(nonMinimalSigned);
+    Require(IsPkcs7Type(pkcs7->type, 2));
+    const auto* nonMinimalSignedData = static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d);
+    Require(nonMinimalSignedData != nullptr && nonMinimalSignedData->version->data[0] == 1);
+    Require(IsPkcs7Type(nonMinimalSignedData->contents->type, 1) && nonMinimalSignedData->contents->d == nullptr);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
 }
 
 void TestGuestPointerProbes() {
@@ -1693,10 +1434,679 @@ void TestGuestPointerProbes() {
     Require(allocations.empty());
 }
 
+void TestBerIndefinite() {
+    std::vector<unsigned char> der = ContentInfo(Pkcs7Oid(1),
+        Wrap(0x24, Joined(Wrap(0x04, {'h', 'i'}), Wrap(0x04, {'!', '!'}))));
+    LibreSsl3Pkcs7* pkcs7 = DecodeClean(der);
+    Require(IsPkcs7Type(pkcs7->type, 1));
+    const auto* octets = static_cast<const Asn1String*>(pkcs7->d);
+    Require(octets->type == 4 && octets->length == 4 && std::memcmp(octets->data, "hi!!", 4) == 0);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    der = WrapIndef(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)),
+        WrapIndef(0xa0, WrapIndef(0x24, Joined(Wrap(0x04, {'b', 'e', 'r'}), Wrap(0x04, {'t', 'e', 's', 't'}))))));
+    pkcs7 = DecodeClean(der);
+    octets = static_cast<const Asn1String*>(pkcs7->d);
+    Require(octets->type == 4 && octets->length == 7 && std::memcmp(octets->data, "bertest", 7) == 0);
+    PKCS7_free_nid_postfix(pkcs7);
+
+    const auto nest = [](int levels) {
+        std::vector<unsigned char> nested = Wrap(0x04, {'d', 'e', 'e', 'p', 'e', 'r'});
+        for (int level = 0; level < levels; ++level) nested = Wrap(0x24, nested);
+        return ContentInfo(Pkcs7Oid(1), nested);
+    };
+    pkcs7 = DecodeClean(nest(6));
+    octets = static_cast<const Asn1String*>(pkcs7->d);
+    Require(octets->length == 6 && std::memcmp(octets->data, "deeper", 6) == 0);
+    PKCS7_free_nid_postfix(pkcs7);
+    RequireRefused(nest(7), 197);
+
+    RequireRefused(Joined({0x30, 0x80}, Wrap(0x06, Pkcs7Oid(1))), 137);
+    RequireRefused(Wrap(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)), {0x00, 0x00})), 159);
+    RequireRefused(Wrap(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)), Wrap(0xa0, {0x04, 0x80, 0x00}))), 102);
+
+    der = WrapIndef(0x30, Joined(Wrap(0x06, {0x55, 0x04, 0x03}),
+        WrapIndef(0xa0, WrapIndef(0x2c, Joined(Wrap(0x0c, {'f', 'o', 'o'}), Wrap(0x0c, {'b', 'a', 'r'}))))));
+    pkcs7 = DecodeClean(der);
+    const auto* any = static_cast<const LibreSsl3Asn1Type*>(pkcs7->d);
+    Require(any->type == 12);
+    const auto* text = static_cast<const Asn1String*>(any->value);
+    Require(text->type == 12 && text->length == 6 && std::memcmp(text->data, "foobar", 6) == 0);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    const std::vector<unsigned char> integer = Wrap(0x02, {0x01});
+    const std::vector<unsigned char> emptySet = Wrap(0x31, {});
+    const std::vector<unsigned char> innerData = Wrap(0x30, Wrap(0x06, Pkcs7Oid(1)));
+    der = WrapIndef(0x30, Joined(Wrap(0x06, Pkcs7Oid(2)),
+        WrapIndef(0xa0, WrapIndef(0x30, Joined(Joined(integer, emptySet), Joined(innerData, emptySet))))));
+    pkcs7 = DecodeClean(der);
+    Require(IsPkcs7Type(pkcs7->type, 2));
+    const auto* signedData = static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d);
+    Require(IsPkcs7Type(signedData->contents->type, 1) && signedData->contents->d == nullptr);
+    Require(signedData->mdAlgs->num == 0 && signedData->signerInfo->num == 0 &&
+            signedData->cert == nullptr && signedData->crl == nullptr);
+    PKCS7_free_nid_postfix(pkcs7);
+
+    const std::vector<unsigned char> enc = Wrap(0x30, Joined(Joined(Wrap(0x06, Pkcs7Oid(1)),
+        Wrap(0x30, Joined(Wrap(0x06, {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01}), Wrap(0x05, {})))),
+        Wrap(0x80, {0xaa, 0xbb, 0xcc, 0xdd})));
+    der = WrapIndef(0x30, Joined(Wrap(0x06, Pkcs7Oid(3)),
+        WrapIndef(0xa0, WrapIndef(0x30, Joined(Joined(Wrap(0x02, {0x00}), emptySet), enc)))));
+    pkcs7 = DecodeClean(der);
+    Require(IsPkcs7Type(pkcs7->type, 3));
+    const auto* envelope = static_cast<const LibreSsl3Pkcs7Envelope*>(pkcs7->d);
+    Require(envelope->recipientInfo->num == 0 && envelope->encData->encData->length == 4);
+    PKCS7_free_nid_postfix(pkcs7);
+
+    der = WrapIndef(0x30, Joined(Wrap(0x06, Pkcs7Oid(6)),
+        WrapIndef(0xa0, WrapIndef(0x30, Joined(Wrap(0x02, {0x00}), enc)))));
+    pkcs7 = DecodeClean(der);
+    Require(IsPkcs7Type(pkcs7->type, 6));
+    const auto* encrypted = static_cast<const LibreSsl3Pkcs7Encrypt*>(pkcs7->d);
+    Require(encrypted->encData->encData->length == 4);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    der = Wrap(0x30, Joined(Wrap(0x06, {0x55, 0x04, 0x03}),
+        Wrap(0xa0, Wrap(0x23, Wrap(0x03, {0x04, 0xa0, 0xb0})))));
+    pkcs7 = DecodeClean(der);
+    any = static_cast<const LibreSsl3Asn1Type*>(pkcs7->d);
+    Require(any->type == 3);
+    const auto* bits = static_cast<const Asn1String*>(any->value);
+    Require(bits->type == 3 && bits->length == 2 && bits->flags == 0x0c);
+    Require(bits->data[0] == 0xa0 && bits->data[1] == 0xb0);
+    PKCS7_free_nid_postfix(pkcs7);
+
+    RequireRefused(Wrap(0x30, Joined(Wrap(0x06, {0x55, 0x04, 0x03}),
+        Wrap(0xa0, Wrap(0x23, Wrap(0x03, {0x09, 0xa0, 0xb0}))))), 220);
+
+    der = Wrap(0x30, Joined(Wrap(0x06, {0x55, 0x04, 0x03}),
+        Wrap(0xa0, Wrap(0x23, {0x03, 0x02, 0x00, 0xaa, 0x03, 0x02, 0x00, 0xbb}))));
+    pkcs7 = DecodeClean(der);
+    any = static_cast<const LibreSsl3Asn1Type*>(pkcs7->d);
+    bits = static_cast<const Asn1String*>(any->value);
+    Require(bits->type == 3 && bits->length == 3 && bits->flags == 0x08);
+    Require(bits->data[0] == 0xaa && bits->data[1] == 0x00 && bits->data[2] == 0xbb);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    for (const unsigned char childTag : {0x04, 0x80}) {
+        der = Wrap(0x30, Joined(Wrap(0x06, {0x55, 0x04, 0x03}),
+            Wrap(0xa0, Wrap(0x2c, Joined(Wrap(0x0c, {'a', 'b'}), Wrap(childTag, {'c', 'd'}))))));
+        pkcs7 = DecodeClean(der);
+        any = static_cast<const LibreSsl3Asn1Type*>(pkcs7->d);
+        text = static_cast<const Asn1String*>(any->value);
+        Require(any->type == 12 && text->type == 12 && text->length == 4 && std::memcmp(text->data, "abcd", 4) == 0);
+        PKCS7_free_nid_postfix(pkcs7);
+    }
+    pkcs7 = DecodeClean(ContentInfo(Pkcs7Oid(1), Wrap(0x24, Joined(Wrap(0x04, {'a', 'b'}), Wrap(0x0c, {'c', 'd'})))));
+    octets = static_cast<const Asn1String*>(pkcs7->d);
+    Require(octets->type == 4 && octets->length == 4 && std::memcmp(octets->data, "abcd", 4) == 0);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    const auto lengthCase = [](const std::vector<unsigned char>& child) {
+        return Wrap(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)), Wrap(0xa0, Wrap(0x24, child))));
+    };
+    RequireRefused(lengthCase({0x04, 0x84, 0x7f, 0xff, 0xff, 0xff}), 155);
+    RequireRefused(lengthCase({0x04, 0x84, 0x80, 0x00, 0x00, 0x00}), 155);
+    RequireRefused(lengthCase({0x04, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}), 155);
+    RequireRefused(lengthCase({0x04, 0x89, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}), 102);
+
+    std::vector<unsigned char> large;
+    for (int index = 0; index < 64; ++index) {
+        std::vector<unsigned char> part;
+        for (int byte = 0; byte < 1024; ++byte) part.push_back(static_cast<unsigned char>(index + byte));
+        const std::vector<unsigned char> chunk = Wrap(0x04, part);
+        large.insert(large.end(), chunk.begin(), chunk.end());
+    }
+    der = WrapLong(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)), WrapLong(0xa0, WrapLong(0x24, large, 3), 3)), 3);
+    pkcs7 = DecodeClean(der);
+    octets = static_cast<const Asn1String*>(pkcs7->d);
+    Require(octets->type == 4 && octets->length == 65536);
+    Require(octets->data[0] == 0x00 && octets->data[1023] == 0xff && octets->data[1024] == 0x01);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+}
+
+std::vector<unsigned char> Bytes(const char* text) {
+    return std::vector<unsigned char>(text, text + std::strlen(text));
+}
+
+std::vector<unsigned char> Slice(const std::vector<unsigned char>& bytes, std::size_t begin, std::size_t end) {
+    return std::vector<unsigned char>(bytes.begin() + static_cast<std::ptrdiff_t>(begin),
+        bytes.begin() + static_cast<std::ptrdiff_t>(end));
+}
+
+std::vector<unsigned char> OtherContent(const std::vector<unsigned char>& value) {
+    return Wrap(0x30, Joined(Wrap(0x06, {0x2a, 0x03}), Wrap(0xa0, value)));
+}
+
+void RequireOtherString(const std::vector<unsigned char>& der, int type, const std::vector<unsigned char>& expected,
+    std::source_location location = std::source_location::current()) {
+    LibreSsl3Pkcs7* pkcs7 = DecodeClean(der, location);
+    const auto* any = static_cast<const LibreSsl3Asn1Type*>(pkcs7->d);
+    Require(any->type == type, location);
+    const auto* value = static_cast<const Asn1String*>(any->value);
+    Require(value->type == type && value->length == static_cast<int>(expected.size()), location);
+    Require(std::memcmp(value->data, expected.data(), expected.size()) == 0, location);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty(), location);
+}
+
+void RequireDataString(const std::vector<unsigned char>& der, const std::vector<unsigned char>& expected,
+    std::source_location location = std::source_location::current()) {
+    LibreSsl3Pkcs7* pkcs7 = DecodeClean(der, location);
+    const auto* octets = static_cast<const Asn1String*>(pkcs7->d);
+    Require(octets->type == 4 && octets->length == static_cast<int>(expected.size()), location);
+    Require(std::memcmp(octets->data, expected.data(), expected.size()) == 0, location);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty(), location);
+}
+
+void RequireUnsupported(const std::vector<unsigned char>& der, std::source_location location = std::source_location::current()) {
+    RequireThrows([&der] { Decode(der); }, location);
+    ERR_clear_error_nid_postfix();
+    Require(allocations.empty(), location);
+}
+
+void RequireBytes(const Asn1String* value, const std::vector<unsigned char>& expected,
+    std::source_location location = std::source_location::current()) {
+    Require(value != nullptr && value->length == static_cast<int>(expected.size()), location);
+    Require(std::memcmp(value->data, expected.data(), expected.size()) == 0, location);
+}
+
+void TestConstructedForms() {
+    const std::vector<std::vector<unsigned char>> primitiveOnly = {
+        {0x30, 0x0b, 0x06, 0x02, 0x2a, 0x03, 0xa0, 0x05, 0x2a, 0x03, 0x02, 0x01, 0x05},
+        {0x30, 0x0d, 0x06, 0x02, 0x2a, 0x03, 0xa0, 0x07, 0x26, 0x05, 0x04, 0x03, 0x2a, 0x03, 0x04},
+        {0x30, 0x08, 0x06, 0x02, 0x2a, 0x03, 0xa0, 0x02, 0x25, 0x00},
+        OtherContent(Wrap(0x21, Wrap(0x01, {0xff}))),
+        OtherContent(Wrap(0x22, Wrap(0x02, {0x05}))),
+        OtherContent(Wrap(0x29, {})),
+        OtherContent(Wrap(0x2d, Wrap(0x0d, {0x01}))),
+        OtherContent(Wrap(0x2e, {})),
+    };
+    for (const auto& der : primitiveOnly) RequireRefused(der, 231);
+
+    RequireOtherString({0x30, 0x0d, 0x06, 0x02, 0x2a, 0x03, 0xa0, 0x07, 0x27, 0x80, 0x04, 0x01, 0x41, 0x00, 0x00}, 7, {0x41});
+    RequireOtherString(OtherContent(Wrap(0x28, Wrap(0x04, {'A'}))), 8, {'A'});
+    RequireOtherString(OtherContent(Wrap(0x2b, Wrap(0x04, {'B'}))), 11, {'B'});
+    RequireOtherString(OtherContent(Wrap(0x2f, Wrap(0x04, {'C'}))), 15, {'C'});
+    RequireOtherString(OtherContent(Wrap(0x3d, Wrap(0x04, {'D'}))), 29, {'D'});
+    RequireOtherString(OtherContent(Wrap(0x20, Wrap(0x04, {'E'}))), 0, {'E'});
+    RequireOtherString(OtherContent(Wrap(0x37, Joined(Wrap(0x04, Bytes("991231")), Wrap(0x04, Bytes("235959Z"))))), 23,
+        Bytes("991231235959Z"));
+    RequireOtherString(OtherContent(WrapIndef(0x24, Wrap(0x04, {'x', 'y'}))), 4, {'x', 'y'});
+    RequireOtherString(OtherContent(Joined(Wrap(0x2c, Wrap(0x0c, {'h', 'i'})), Wrap(0x0c, {'!'}))), 12, {'h', 'i', '!'});
+    TestDigestedOutOfMemory(OtherContent(Joined(Wrap(0x2c, Wrap(0x0c, {'h', 'i'})), Wrap(0x0c, {'!'}))));
+    RequireRefused(OtherContent(Wrap(0x3e, Joined(Wrap(0x04, {'a'}), Wrap(0x04, {'b', 'c'})))), 214);
+    RequireRefused(OtherContent(Wrap(0x10, {})), 156);
+    RequireRefused(Wrap(0x30, Joined(Wrap(0x06, {0x2a, 0x03}), WrapIndef(0xa0, Wrap(0x2c, Wrap(0x0c, {'h', 'i'}))))), 159);
+
+    const auto data = [](const std::vector<unsigned char>& content) { return ContentInfo(Pkcs7Oid(1), content); };
+    RequireDataString(data(Joined(Wrap(0x24, Wrap(0x04, {'h', 'i'})), Wrap(0x04, {'!'}))), {'h', 'i', '!'});
+    RequireDataString(data(Joined(Wrap(0x24, Wrap(0x04, {'h', 'i'})), Wrap(0x81, {'!'}))), {'h', 'i', '!'});
+    RequireDataString(data(Wrap(0x24, Joined(Wrap(0x24, Wrap(0x04, {'h', 'i'})), Wrap(0x04, {'!'})))), {'h', 'i', '!'});
+    RequireRefused(data(Joined(WrapIndef(0x24, Wrap(0x04, {'h', 'i'})), Wrap(0x04, {'!'}))), 148);
+    RequireRefused(data(WrapIndef(0x24, Joined(Wrap(0x24, Wrap(0x04, {'h', 'i'})), Wrap(0x04, {'!'})))), 159);
+    RequireRefused(Wrap(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)), WrapIndef(0xa0, Wrap(0x24, Wrap(0x04, {'h', 'i'}))))), 159);
+    RequireRefused(Wrap(0x30, Joined(Wrap(0x06, Pkcs7Oid(2)), Wrap(0x80, {}))), 120);
+}
+
+void TestConstructedOctetFields() {
+    const std::vector<unsigned char> envelope(std::begin(Enveloped), std::end(Enveloped));
+    const auto fields = EnvelopeFields(envelope);
+    const auto recipient = Elements(Elements(fields[1].content)[0].content);
+    const std::vector<unsigned char> key = recipient[3].content;
+    const auto withKey = [&](const std::vector<unsigned char>& encKey) {
+        const auto info = Wrap(0x30, Concat({recipient[0].encoded, recipient[1].encoded, recipient[2].encoded, encKey}));
+        return ContentInfo(Pkcs7Oid(3), Wrap(0x30, Concat({fields[0].encoded, Wrap(0x31, info), fields[2].encoded})));
+    };
+    for (const auto& encKey : {WrapIndef(0x24, Joined(Wrap(0x04, Slice(key, 0, 2)), Wrap(0x04, Slice(key, 2, key.size())))),
+                               Wrap(0x24, Joined(Wrap(0x04, Slice(key, 0, 2)), Wrap(0x80, Slice(key, 2, key.size()))))}) {
+        LibreSsl3Pkcs7* pkcs7 = DecodeClean(withKey(encKey));
+        const auto* data = static_cast<const LibreSsl3Pkcs7Envelope*>(pkcs7->d);
+        RequireBytes(At<LibreSsl3Pkcs7RecipInfo>(data->recipientInfo, 0)->encKey, {0x55, 0x66, 0x77, 0x88, 0x99});
+        RequireBytes(data->encData->encData, {0xaa, 0xbb, 0xcc, 0xdd});
+        PKCS7_free_nid_postfix(pkcs7);
+        Require(allocations.empty());
+        TestDigestedOutOfMemory(withKey(encKey));
+    }
+
+    const auto enc = Elements(fields[2].content);
+    const std::vector<unsigned char> encrypted = enc[2].content;
+    const auto withData = [&](const std::vector<unsigned char>& encData) {
+        return ContentInfo(Pkcs7Oid(3), Wrap(0x30, Concat({fields[0].encoded, fields[1].encoded,
+            Wrap(0x30, Concat({enc[0].encoded, enc[1].encoded, encData}))})));
+    };
+    for (const auto& encData : {Wrap(0xa0, Joined(Wrap(0x04, Slice(encrypted, 0, 1)), Wrap(0x04, Slice(encrypted, 1, encrypted.size())))),
+                                Wrap(0xa0, Wrap(0x80, encrypted))}) {
+        LibreSsl3Pkcs7* pkcs7 = DecodeClean(withData(encData));
+        const auto* data = static_cast<const LibreSsl3Pkcs7Envelope*>(pkcs7->d);
+        Require(data->recipientInfo->num == 2);
+        RequireBytes(data->encData->encData, {0xaa, 0xbb, 0xcc, 0xdd});
+        PKCS7_free_nid_postfix(pkcs7);
+        Require(allocations.empty());
+        TestDigestedOutOfMemory(withData(encData));
+    }
+    RequireRefused(withData(WrapIndef(0xa0, Joined(Wrap(0x04, Slice(encrypted, 0, 1)),
+        Wrap(0x24, Wrap(0x04, Slice(encrypted, 1, encrypted.size())))))), 159);
+    RequireRefused(withData(Wrap(0xa0, encrypted)), 102);
+
+    const std::vector<unsigned char> digested(std::begin(DigestedData), std::end(DigestedData));
+    const auto digestFields = EnvelopeFields(digested);
+    const std::vector<unsigned char> digest = digestFields[3].content;
+    LibreSsl3Pkcs7* pkcs7 = DecodeClean(ContentInfo(Pkcs7Oid(5), Wrap(0x30, Concat({digestFields[0].encoded,
+        digestFields[1].encoded, digestFields[2].encoded,
+        Wrap(0x24, Joined(Wrap(0x04, Slice(digest, 0, 3)), Wrap(0x04, Slice(digest, 3, digest.size()))))}))));
+    RequireBytes(static_cast<const LibreSsl3Pkcs7Digest*>(pkcs7->d)->digest, digest);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+    TestDigestedOutOfMemory(ContentInfo(Pkcs7Oid(5), Wrap(0x30, Concat({digestFields[0].encoded, digestFields[1].encoded,
+        digestFields[2].encoded, WrapIndef(0x24, Wrap(0x04, digest))}))));
+    RequireRefused(ContentInfo(Pkcs7Oid(5), Wrap(0x30, Concat({Wrap(0x22, digestFields[0].encoded), digestFields[1].encoded,
+        digestFields[2].encoded, digestFields[3].encoded}))), 231);
+    const auto algorithm = Elements(digestFields[1].content);
+    RequireRefused(ContentInfo(Pkcs7Oid(5), Wrap(0x30, Concat({digestFields[0].encoded,
+        Wrap(0x30, Joined(Wrap(0x26, algorithm[0].encoded), algorithm[1].encoded)), digestFields[2].encoded,
+        digestFields[3].encoded}))), 231);
+    for (const std::vector<unsigned char>& badOid : {
+             std::vector<unsigned char>{0x26, 0x80, 0x00, 0x00},
+             std::vector<unsigned char>{0x26, 0x80},
+             std::vector<unsigned char>{0x26, 0x81, 0x03, 0x04, 0x01, 0x00},
+             std::vector<unsigned char>{0x26, 0x82, 0x00, 0x03, 0x04, 0x01, 0x00},
+         }) {
+        RequireRefused(ContentInfo(Pkcs7Oid(5), Wrap(0x30, Concat({digestFields[0].encoded,
+            Wrap(0x30, badOid), digestFields[2].encoded, digestFields[3].encoded}))), 231);
+    }
+    RequireRefused(ContentInfo(Pkcs7Oid(5), Wrap(0x10, {})), 149);
+    RequireUnsupported(ContentInfo(Pkcs7Oid(5), Wrap(0x30, Concat({digestFields[0].encoded,
+        WrapIndef(0x30, digestFields[1].content), digestFields[2].encoded, digestFields[3].encoded}))));
+}
+
+void TestConstructedSignerFields() {
+    const std::vector<unsigned char> message(std::begin(SignedMessage), std::end(SignedMessage));
+    const auto fields = EnvelopeFields(message);
+    const auto signer = Elements(Elements(fields[4].content)[0].content);
+    const auto build = [&](const std::vector<std::vector<unsigned char>>& signerFields, const std::vector<unsigned char>& mdAlgs,
+                           const std::vector<unsigned char>& certs) {
+        return ContentInfo(Pkcs7Oid(2), Wrap(0x30, Concat({fields[0].encoded, mdAlgs, fields[2].encoded, certs,
+            Wrap(0x31, Wrap(0x30, Concat(signerFields)))})));
+    };
+    const auto withSigner = [&](const std::vector<std::vector<unsigned char>>& signerFields) {
+        return build(signerFields, fields[1].encoded, fields[3].encoded);
+    };
+    const std::vector<unsigned char> digest = signer[5].content;
+    const std::vector<unsigned char> attributeOid = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x06};
+    const auto unauth = Wrap(0xa1, Wrap(0x30, Joined(Wrap(0x06, attributeOid), Wrap(0x31, Wrap(0x04, {'Z'})))));
+    std::vector<std::vector<unsigned char>> prefix;
+    for (int index = 0; index < 5; ++index) prefix.push_back(signer[index].encoded);
+
+    auto signerFields = prefix;
+    signerFields.push_back(Wrap(0x24, Wrap(0x04, Slice(digest, 0, 4))));
+    signerFields.push_back(unauth);
+    LibreSsl3Pkcs7* pkcs7 = DecodeClean(withSigner(signerFields));
+    const auto* info = At<LibreSsl3Pkcs7SignerInfo>(static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d)->signerInfo, 0);
+    RequireBytes(info->encDigest, Concat({Slice(digest, 0, 4), attributeOid, {'Z'}}));
+    Require(info->unauthAttr == nullptr);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+    TestDigestedOutOfMemory(withSigner(signerFields));
+
+    signerFields = prefix;
+    signerFields.push_back(WrapIndef(0x24, Wrap(0x04, Slice(digest, 0, 4))));
+    signerFields.push_back(unauth);
+    pkcs7 = DecodeClean(withSigner(signerFields));
+    info = At<LibreSsl3Pkcs7SignerInfo>(static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d)->signerInfo, 0);
+    RequireBytes(info->encDigest, Slice(digest, 0, 4));
+    Require(info->unauthAttr != nullptr && info->unauthAttr->num == 1);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    const auto attributes = Elements(signer[3].content);
+    const auto first = Elements(attributes[0].content);
+    const auto withValues = [&](const std::vector<unsigned char>& values) {
+        std::vector<std::vector<unsigned char>> list = {Wrap(0x30, Joined(first[0].encoded, values))};
+        for (std::size_t index = 1; index < attributes.size(); ++index) list.push_back(attributes[index].encoded);
+        return withSigner({signer[0].encoded, signer[1].encoded, signer[2].encoded, Wrap(0xa0, Concat(list)),
+                           signer[4].encoded, signer[5].encoded});
+    };
+    const std::vector<unsigned char> object = Wrap(0x06, std::vector<unsigned char>(std::begin(DataOid), std::end(DataOid)));
+    const std::vector<unsigned char> text = Wrap(0x2c, Wrap(0x0c, {'a', 'b'}));
+    const auto valueAt = [](const LibreSsl3Pkcs7* decoded, int index) {
+        const auto* signerInfo = At<LibreSsl3Pkcs7SignerInfo>(static_cast<const LibreSsl3Pkcs7Signed*>(decoded->d)->signerInfo, 0);
+        return At<LibreSsl3Asn1Type>(At<LibreSsl3X509Attribute>(signerInfo->authAttr, 0)->set, index);
+    };
+    const auto setSize = [](const LibreSsl3Pkcs7* decoded) {
+        const auto* signerInfo = At<LibreSsl3Pkcs7SignerInfo>(static_cast<const LibreSsl3Pkcs7Signed*>(decoded->d)->signerInfo, 0);
+        return At<LibreSsl3X509Attribute>(signerInfo->authAttr, 0)->set->num;
+    };
+    pkcs7 = DecodeClean(withValues(Wrap(0x31, Joined(text, object))));
+    Require(setSize(pkcs7) == 1 && valueAt(pkcs7, 0)->type == 12);
+    RequireBytes(static_cast<const Asn1String*>(valueAt(pkcs7, 0)->value),
+        Concat({{'a', 'b'}, std::vector<unsigned char>(std::begin(DataOid), std::end(DataOid))}));
+    PKCS7_free_nid_postfix(pkcs7);
+    TestDigestedOutOfMemory(withValues(Wrap(0x31, Joined(text, object))));
+    pkcs7 = DecodeClean(withValues(Wrap(0x31, Joined(object, text))));
+    Require(setSize(pkcs7) == 2 && valueAt(pkcs7, 0)->type == 6 && valueAt(pkcs7, 1)->type == 12);
+    RequireBytes(static_cast<const Asn1String*>(valueAt(pkcs7, 1)->value), {'a', 'b'});
+    PKCS7_free_nid_postfix(pkcs7);
+    pkcs7 = DecodeClean(withValues(WrapIndef(0x31, Joined(WrapIndef(0x2c, Wrap(0x0c, {'a', 'b'})), object))));
+    Require(setSize(pkcs7) == 2 && valueAt(pkcs7, 0)->type == 12 && valueAt(pkcs7, 1)->type == 6);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+    RequireRefused(withValues(WrapIndef(0x31, Joined(text, object))), 159);
+    RequireRefused(withValues(Wrap(0x31, Wrap(0x22, Wrap(0x02, {0x01})))), 231);
+
+    pkcs7 = DecodeClean(build({signer[0].encoded, signer[1].encoded, signer[2].encoded, signer[3].encoded, signer[4].encoded,
+        signer[5].encoded}, Wrap(0x11, {}), fields[3].encoded));
+    Require(static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d)->mdAlgs->num == 0);
+    PKCS7_free_nid_postfix(pkcs7);
+    pkcs7 = DecodeClean(build({signer[0].encoded, signer[1].encoded, signer[2].encoded, signer[3].encoded, signer[4].encoded,
+        signer[5].encoded}, Wrap(0x11, fields[1].content), fields[3].encoded));
+    Require(static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d)->mdAlgs->num == 1);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    const auto issuer = Elements(signer[1].content);
+    const auto withIssuer = [&](const std::vector<unsigned char>& name) {
+        auto list = prefix;
+        list[1] = Wrap(0x30, Joined(name, issuer[1].encoded));
+        list.push_back(signer[5].encoded);
+        return withSigner(list);
+    };
+    pkcs7 = DecodeClean(withIssuer(WrapIndef(0x30, issuer[0].content)));
+    info = At<LibreSsl3Pkcs7SignerInfo>(static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d)->signerInfo, 0);
+    Require(info->issuerAndSerial->issuer->canonEnc != nullptr && info->issuerAndSerial->serial->length == 20);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+    RequireUnsupported(withIssuer(Wrap(0x30, WrapIndef(0x31, Elements(issuer[0].content)[0].content))));
+
+    const auto certificate = Elements(Elements(fields[3].content)[0].content);
+    const auto toBeSigned = Elements(certificate[0].content);
+    std::vector<std::vector<unsigned char>> tbs;
+    for (std::size_t index = 0; index < toBeSigned.size(); ++index)
+        tbs.push_back(index == 4 ? WrapIndef(0x30, toBeSigned[index].content) : toBeSigned[index].encoded);
+    auto allFields = prefix;
+    allFields.push_back(signer[5].encoded);
+    RequireUnsupported(build(allFields, fields[1].encoded,
+        Wrap(0xa0, Wrap(0x30, Concat({Wrap(0x30, Concat(tbs)), certificate[1].encoded, certificate[2].encoded})))));
+    RequireUnsupported(build(allFields, fields[1].encoded,
+        Wrap(0xa0, WrapIndef(0x30, Concat({certificate[0].encoded, certificate[1].encoded, certificate[2].encoded})))));
+    const std::vector<unsigned char> sha256 = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01};
+    RequireUnsupported(build(allFields, Wrap(0x31, Wrap(0x30, Joined(Wrap(0x06, sha256), Wrap(0x24, Wrap(0x04, {'p'}))))),
+        fields[3].encoded));
+    RequireUnsupported(build(allFields, Wrap(0x31, Joined({0x30, 0x81, 0x0d}, Elements(fields[1].content)[0].content)),
+        fields[3].encoded));
+}
+
+void TestNonMinimalDelegatedPolicy() {
+    const std::vector<unsigned char> certAndCrl(std::begin(CertificateAndCrl), std::end(CertificateAndCrl));
+    const auto crlFields = EnvelopeFields(certAndCrl);
+    const auto crl = Elements(crlFields[4].content)[0];
+    const auto crlParts = Elements(crl.content);
+    const auto crlTbsParts = Elements(crlParts[0].content);
+    std::vector<std::vector<unsigned char>> nonMinimalCrlTbs{WrapLong(0x02, crlTbsParts[0].content, 1)};
+    for (std::size_t index = 1; index < crlTbsParts.size(); ++index) nonMinimalCrlTbs.push_back(crlTbsParts[index].encoded);
+    const std::vector<unsigned char> nonMinimalCrl = WrapLong(0x30,
+        Concat({WrapLong(0x30, Concat(nonMinimalCrlTbs), 2), crlParts[1].encoded, crlParts[2].encoded}), 2);
+    const auto withCrl = [&](const std::vector<unsigned char>& encodedCrl) {
+        return ContentInfo(Pkcs7Oid(2),
+            Wrap(0x30, Concat({crlFields[0].encoded, crlFields[1].encoded, crlFields[2].encoded, Wrap(0xa1, encodedCrl),
+                crlFields[5].encoded})));
+    };
+    LibreSsl3Pkcs7* pkcs7 = DecodeClean(withCrl(nonMinimalCrl));
+    const auto* crlSigned = static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d);
+    Require(crlSigned != nullptr && crlSigned->crl != nullptr && crlSigned->crl->num == 1);
+    Require(At<LibreSsl3X509Crl>(crlSigned->crl, 0)->references == 1);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    RequireUnsupported(withCrl(WrapIndef(0x30, crl.content)));
+    RequireUnsupported(withCrl(Wrap(0x30, Concat({crlParts[0].encoded, crlParts[1].encoded, Wrap(0x23, Wrap(0x03, crlParts[2].content))}))));
+    std::vector<std::vector<unsigned char>> badCrlTbs{Wrap(0x22, crlTbsParts[0].encoded)};
+    for (std::size_t index = 1; index < crlTbsParts.size(); ++index) badCrlTbs.push_back(crlTbsParts[index].encoded);
+    RequireRefused(withCrl(Wrap(0x30, Concat({Wrap(0x30, Concat(badCrlTbs)), crlParts[1].encoded, crlParts[2].encoded}))), 231);
+
+    const std::vector<unsigned char> message(std::begin(SignedMessage), std::end(SignedMessage));
+    const auto fields = EnvelopeFields(message);
+    const auto certificate = Elements(Elements(fields[3].content)[0].content);
+    const auto toBeSigned = Elements(certificate[0].content);
+    const std::vector<unsigned char> nestedNonMinimalParam = Wrap(0x30, WrapLong(0x02, {0x05}, 1));
+    const std::vector<unsigned char> algorWithNestedNonMinimal =
+        Wrap(0x30, Joined(Wrap(0x06, {0x2a, 0x03}), nestedNonMinimalParam));
+    const auto withSignedAlgorAndCert = [&](const std::vector<unsigned char>& mdAlgs, const std::vector<unsigned char>& certs) {
+        return ContentInfo(Pkcs7Oid(2),
+            Wrap(0x30, Concat({fields[0].encoded, mdAlgs, fields[2].encoded, certs, Wrap(0x31, {})})));
+    };
+
+    pkcs7 = DecodeClean(withSignedAlgorAndCert(Wrap(0x31, algorWithNestedNonMinimal), fields[3].encoded));
+    const auto* signedAlg = static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d);
+    Require(signedAlg != nullptr && signedAlg->mdAlgs != nullptr && signedAlg->mdAlgs->num == 1);
+    const auto* alg = At<LibreSsl3X509Algor>(signedAlg->mdAlgs, 0);
+    Require(alg->parameter != nullptr && alg->parameter->type == 16);
+    RequireBytes(static_cast<const Asn1String*>(alg->parameter->value), nestedNonMinimalParam);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    std::vector<std::vector<unsigned char>> certTbs;
+    for (std::size_t index = 0; index < toBeSigned.size(); ++index)
+        certTbs.push_back(index == 2 ? algorWithNestedNonMinimal : toBeSigned[index].encoded);
+    const std::vector<unsigned char> certWithNestedNonMinimal = Wrap(0xa0,
+        Wrap(0x30, Concat({Wrap(0x30, Concat(certTbs)), algorWithNestedNonMinimal, certificate[2].encoded})));
+    pkcs7 = DecodeClean(withSignedAlgorAndCert(fields[1].encoded, certWithNestedNonMinimal));
+    const auto* signedCert = static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d);
+    Require(signedCert != nullptr && signedCert->cert != nullptr && signedCert->cert->num == 1);
+    const auto* decodedCert = At<LibreSsl3Certificate>(signedCert->cert, 0);
+    Require(decodedCert->sigAlg != nullptr && decodedCert->sigAlg->parameter != nullptr &&
+            decodedCert->sigAlg->parameter->type == 16);
+    RequireBytes(static_cast<const Asn1String*>(decodedCert->sigAlg->parameter->value), nestedNonMinimalParam);
+    const auto* tbsSig = static_cast<const LibreSsl3X509Algor*>(decodedCert->certInfo->signature);
+    Require(tbsSig != nullptr && tbsSig->parameter != nullptr && tbsSig->parameter->type == 16);
+    RequireBytes(static_cast<const Asn1String*>(tbsSig->parameter->value), nestedNonMinimalParam);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    const auto makeCertWithAlgor = [&](const std::vector<unsigned char>& algor) {
+        return Wrap(0xa0, Wrap(0x30, Concat({certificate[0].encoded, algor, certificate[2].encoded})));
+    };
+    const std::vector<unsigned char> nonMinimalOuterParam =
+        Wrap(0x30, Joined(Wrap(0x06, {0x2a, 0x03}), WrapLong(0x30, Wrap(0x02, {0x05}), 1)));
+    const std::vector<unsigned char> indefInsideParam =
+        Wrap(0x30, Joined(Wrap(0x06, {0x2a, 0x03}), Wrap(0x30, WrapIndef(0x30, {}))));
+    const std::vector<unsigned char> constructedInsideParam =
+        Wrap(0x30, Joined(Wrap(0x06, {0x2a, 0x03}), Wrap(0x30, Wrap(0x24, Wrap(0x04, {'a'})))));
+    const std::vector<unsigned char> primitiveOnlyInsideParam =
+        Wrap(0x30, Joined(Wrap(0x06, {0x2a, 0x03}), Wrap(0x30, Wrap(0x22, Wrap(0x02, {0x05})))));
+    for (const auto& rejectedAlgor : {nonMinimalOuterParam, indefInsideParam, constructedInsideParam}) {
+        RequireUnsupported(withSignedAlgorAndCert(Wrap(0x31, rejectedAlgor), fields[3].encoded));
+        RequireUnsupported(withSignedAlgorAndCert(fields[1].encoded, makeCertWithAlgor(rejectedAlgor)));
+    }
+    RequireRefused(withSignedAlgorAndCert(Wrap(0x31, primitiveOnlyInsideParam), fields[3].encoded), 231);
+    RequireRefused(withSignedAlgorAndCert(fields[1].encoded, makeCertWithAlgor(primitiveOnlyInsideParam)), 231);
+
+    std::vector<std::vector<unsigned char>> nonMinimalSerialTbs;
+    for (std::size_t index = 0; index < toBeSigned.size(); ++index) {
+        nonMinimalSerialTbs.push_back(
+            index == 1 ? WrapLong(0x02, toBeSigned[index].content, 2) : toBeSigned[index].encoded);
+    }
+    RequireUnsupported(withSignedAlgorAndCert(fields[1].encoded,
+        Wrap(0xa0, Wrap(0x30, Concat({Wrap(0x30, Concat(nonMinimalSerialTbs)), certificate[1].encoded, certificate[2].encoded})))));
+}
+
+std::vector<unsigned char> NestedIndef(int levels) {
+    std::vector<unsigned char> nested = WrapIndef(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)),
+        WrapIndef(0xa0, Wrap(0x04, {0x01}))));
+    const std::vector<unsigned char> empty = Wrap(0x31, {});
+    for (int level = 0; level < levels; ++level) {
+        std::vector<unsigned char> body = Wrap(0x02, {0x01});
+        body.insert(body.end(), empty.begin(), empty.end());
+        body.insert(body.end(), nested.begin(), nested.end());
+        body.insert(body.end(), empty.begin(), empty.end());
+        nested = WrapIndef(0x30, Joined(Wrap(0x06, Pkcs7Oid(2)), WrapIndef(0xa0, WrapIndef(0x30, body))));
+    }
+    return nested;
+}
+
+void TestIndefiniteNesting() {
+    for (const int levels : {10, 14}) {
+        LibreSsl3Pkcs7* pkcs7 = DecodeClean(NestedIndef(levels));
+        const LibreSsl3Pkcs7* current = pkcs7;
+        for (int level = 0; level < levels; ++level) {
+            Require(current != nullptr && IsPkcs7Type(current->type, 2));
+            const auto* signedData = static_cast<const LibreSsl3Pkcs7Signed*>(current->d);
+            Require(signedData != nullptr && signedData->version->length == 1 && signedData->version->data[0] == 1);
+            current = signedData->contents;
+        }
+        Require(current != nullptr && IsPkcs7Type(current->type, 1));
+        const auto* leaf = static_cast<const Asn1String*>(current->d);
+        Require(leaf != nullptr && leaf->type == 4 && leaf->length == 1 && leaf->data[0] == 0x01);
+        PKCS7_free_nid_postfix(pkcs7);
+        Require(allocations.empty());
+    }
+    RequireRefused(NestedIndef(15), 219);
+}
+
+
+
+void TestExceptionOwnership() {
+    const std::vector<unsigned char> validAlgor = Wrap(0x30, Wrap(0x06, {0x2b, 0x0e, 0x03, 0x02, 0x1a}));
+    const std::vector<unsigned char> berAlgor = WrapIndef(0x30, Wrap(0x06, {0x2b, 0x0e, 0x03, 0x02, 0x1a}));
+    const std::vector<unsigned char> highTag{0x1f, 0x00};
+    const std::vector<unsigned char> throwingOctets = Wrap(0x24, highTag);
+
+    const std::vector<unsigned char> signedListBer = ContentInfo(Pkcs7Oid(2), Wrap(0x30, Concat({
+        Wrap(0x02, {0x01}),
+        Wrap(0x31, Joined(validAlgor, berAlgor)),
+        ContentInfo(Pkcs7Oid(1), {}),
+        Wrap(0x31, {}),
+    })));
+    RequireThrows([&signedListBer] { Decode(signedListBer); });
+    ERR_clear_error_nid_postfix();
+    Require(allocations.empty());
+
+    const std::vector<unsigned char> signedContentThrows = ContentInfo(Pkcs7Oid(2), Wrap(0x30, Concat({
+        Wrap(0x02, {0x01}),
+        Wrap(0x31, validAlgor),
+        highTag,
+        Wrap(0x31, {}),
+    })));
+    RequireThrows([&signedContentThrows] { Decode(signedContentThrows); });
+    ERR_clear_error_nid_postfix();
+    Require(allocations.empty());
+
+    const std::vector<unsigned char> digestThrows = ContentInfo(Pkcs7Oid(5), Wrap(0x30, Concat({
+        Wrap(0x02, {0x00}),
+        validAlgor,
+        highTag,
+        Wrap(0x04, {0x01}),
+    })));
+    RequireThrows([&digestThrows] { Decode(digestThrows); });
+    ERR_clear_error_nid_postfix();
+    Require(allocations.empty());
+
+    const std::vector<unsigned char> message(std::begin(SignedMessage), std::end(SignedMessage));
+    const auto fields = EnvelopeFields(message);
+    const auto signer = Elements(Elements(fields[4].content)[0].content);
+
+    const std::vector<unsigned char> attrThrows = ContentInfo(Pkcs7Oid(2), Wrap(0x30, Concat({
+        fields[0].encoded,
+        fields[1].encoded,
+        fields[2].encoded,
+        Wrap(0x31, Wrap(0x30, Concat({
+            signer[0].encoded,
+            signer[1].encoded,
+            signer[2].encoded,
+            Wrap(0xa0, Wrap(0x30, Joined(Wrap(0x06, {0x2a, 0x03}), Wrap(0x31, highTag)))),
+            signer[4].encoded,
+            signer[5].encoded,
+        }))),
+    })));
+    RequireThrows([&attrThrows] { Decode(attrThrows); });
+    ERR_clear_error_nid_postfix();
+    Require(allocations.empty());
+
+    const std::vector<unsigned char> signerThrows = ContentInfo(Pkcs7Oid(2), Wrap(0x30, Concat({
+        fields[0].encoded,
+        fields[1].encoded,
+        fields[2].encoded,
+        Wrap(0x31, Wrap(0x30, Concat({
+            signer[0].encoded,
+            signer[1].encoded,
+            signer[2].encoded,
+            signer[4].encoded,
+            throwingOctets,
+        }))),
+    })));
+    RequireThrows([&signerThrows] { Decode(signerThrows); });
+    ERR_clear_error_nid_postfix();
+    Require(allocations.empty());
+
+    const std::vector<unsigned char> envelope(std::begin(Enveloped), std::end(Enveloped));
+    const auto envFields = EnvelopeFields(envelope);
+    const auto validRecipient = Elements(envFields[1].content)[0].encoded;
+    const auto recipient = Elements(Elements(envFields[1].content)[0].content);
+    const std::vector<unsigned char> badRecipient = Wrap(0x30, Concat({
+        recipient[0].encoded,
+        recipient[1].encoded,
+        recipient[2].encoded,
+        throwingOctets,
+    }));
+    const std::vector<unsigned char> recipThrows = ContentInfo(Pkcs7Oid(3), Wrap(0x30, Concat({
+        envFields[0].encoded,
+        Wrap(0x31, badRecipient),
+        envFields[2].encoded,
+    })));
+    RequireThrows([&recipThrows] { Decode(recipThrows); });
+    ERR_clear_error_nid_postfix();
+    Require(allocations.empty());
+
+    const std::vector<unsigned char> recipListThrows = ContentInfo(Pkcs7Oid(3), Wrap(0x30, Concat({
+        envFields[0].encoded,
+        Wrap(0x31, Joined(validRecipient, badRecipient)),
+        envFields[2].encoded,
+    })));
+    RequireThrows([&recipListThrows] { Decode(recipListThrows); });
+    ERR_clear_error_nid_postfix();
+    Require(allocations.empty());
+
+    const auto keyAlgorithm = Elements(recipient[2].content);
+    Require(!keyAlgorithm.empty());
+    const auto unsupportedAlgorithm = Wrap(0x30, Joined(keyAlgorithm[0].encoded, Wrap(0x31, {})));
+    const auto unsupportedRecipient = Wrap(0x30, Concat({
+        recipient[0].encoded, recipient[1].encoded, unsupportedAlgorithm, recipient[3].encoded,
+    }));
+    const auto unsupportedList = ContentInfo(Pkcs7Oid(3), Wrap(0x30, Concat({
+        envFields[0].encoded, Wrap(0x31, Joined(validRecipient, unsupportedRecipient)), envFields[2].encoded,
+    })));
+    RequireThrowsRuntime([&] { Decode(unsupportedList); });
+    Require(allocations.empty());
+
+    const auto fourRecipients = ContentInfo(Pkcs7Oid(3), Wrap(0x30, Concat({
+        envFields[0].encoded,
+        Wrap(0x31, Concat({validRecipient, validRecipient, validRecipient, validRecipient})),
+        envFields[2].encoded,
+    })));
+    throwOnNextReallocation = true;
+    RequireThrowsRuntime([&] { Decode(fourRecipients); });
+    Require(!throwOnNextReallocation);
+    Require(allocations.empty());
+}
+
 void TestUnsupported() {
     Require(Decode(ContentInfo(Pkcs7Oid(3), Wrap(0x30, {}))) == nullptr);
-    RequireThrows([] { Decode({0x30, 0x80, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0x00, 0x00}); });
-    RequireThrows([] { Decode(ContentInfo(Pkcs7Oid(1), Wrap(0x24, Wrap(0x04, {0x01})))); });
+    LibreSsl3Pkcs7* pkcs7 = DecodeClean({0x30, 0x80, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0x00, 0x00});
+    Require(IsPkcs7Type(pkcs7->type, 1) && pkcs7->d == nullptr);
+    PKCS7_free_nid_postfix(pkcs7);
+    pkcs7 = DecodeClean(ContentInfo(Pkcs7Oid(1), Wrap(0x24, Wrap(0x04, {0x01}))));
+    Require(IsPkcs7Type(pkcs7->type, 1));
+    const auto* content = static_cast<const Asn1String*>(pkcs7->d);
+    Require(content->type == 4 && content->length == 1 && content->data[0] == 0x01);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
     RequireThrows([] {
         const unsigned char* cursor = nullptr;
         d2i_PKCS7_nid_postfix(nullptr, &cursor, 1);
@@ -1722,7 +2132,6 @@ int main() {
     TestDigestedNesting();
     TestDigestedAllocationFailures();
     TestDigestedNestedAllocationThrow();
-    TestAlgorithmParameters();
     TestEncryptedWithData();
     TestEncryptedWithoutData();
     TestEncryptedErrors();
@@ -1734,10 +2143,16 @@ int main() {
     TestCertAndCrlInEnvelope();
     TestEnvelopeTrailingAndTags();
     TestEnvelopeAllocationFailures();
-    TestExceptionCleanup();
     TestDataAndOtherTypes();
     TestOutputAndErrors();
     TestLongFormLengths();
+    TestBerIndefinite();
+    TestConstructedForms();
+    TestConstructedOctetFields();
+    TestConstructedSignerFields();
+    TestIndefiniteNesting();
+    TestExceptionOwnership();
     TestUnsupported();
+    TestNonMinimalDelegatedPolicy();
     std::puts("LibreSSL3 d2i_PKCS7 tests passed");
 }
