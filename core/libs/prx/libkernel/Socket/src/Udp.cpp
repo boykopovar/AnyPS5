@@ -28,6 +28,8 @@
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <netinet/tcp_fsm.h>
+#include <cstddef>
 #endif
 #endif
 #include "SceTypes.hpp"
@@ -486,6 +488,19 @@ int Disconnect(Socket& socket) {
     socket.localAddressCleared = true;
     return 0;
 }
+#ifdef __APPLE__
+bool DroppedTcpConnection(const Socket& socket) {
+    if (socket.type != 1 || (socket.family != 2 && socket.family != 28)) return false;
+    const int saved = errno;
+    tcp_connection_info info{};
+    socklen_t size = sizeof(info);
+    const bool dropped = ::getsockopt(socket.value, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &size) == 0
+        && size >= offsetof(tcp_connection_info, tcpi_state) + sizeof(info.tcpi_state)
+        && info.tcpi_state == TCPS_CLOSED;
+    errno = saved;
+    return dropped;
+}
+#endif
 #ifdef _WIN32
 void LoopbackForUnspecifiedInet(sockaddr_storage& native) {
     if (native.ss_family == AF_INET) {
@@ -2309,6 +2324,8 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
     if (::connect(socket->value, reinterpret_cast<sockaddr*>(&native), size)) {
 #ifdef _WIN32
         if (socket->type == 1) return Fail(NoteConnectError(*socket));
+#elif defined(__APPLE__)
+        if (errno == EISCONN && DroppedTcpConnection(*socket)) return Fail(61);
 #endif
 #ifdef __linux__
         const int host = errno;
@@ -3367,8 +3384,10 @@ static int SendAll(Socket& socket, const void* data, std::uint64_t length, std::
     return 0;
 }
 static int SendIovecs(Socket& socket, const KernelIovec* iov, int count, std::int64_t& sent) {
-    for (int i = 0; iov && i < count; ++i)
+    for (int i = 0; iov && i < count; ++i) {
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(iov[i].base, iov[i].length);
         if (const int error = SendAll(socket, iov[i].base, iov[i].length, sent)) return error;
+    }
     return 0;
 }
 int APS5_VABI sendfile_nid_postfix(int file, int descriptor, std::int64_t offset, std::uint64_t length,
@@ -3533,9 +3552,9 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
                 continue;
             }
             if (File::IsRandomDevice(entry.descriptor)) {
-                if (unknownEvents) UnsupportedPollEvents(entry.events, "the random device");
                 const short readable = static_cast<short>(entry.events & GuestPollReadable);
                 entry.revents = readable != 0 ? readable : entry.events;
+                if ((entry.revents & GuestPollHangUp) != 0) entry.revents = static_cast<short>(entry.revents & ~GuestPollWritable);
                 if (entry.revents) ++ready;
                 continue;
             }

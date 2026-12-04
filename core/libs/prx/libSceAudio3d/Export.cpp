@@ -101,8 +101,9 @@ struct Audio3dBed {
 struct Audio3dPort {
     bool open = false;
     std::uint32_t queue_depth = 0;
-    std::uint32_t granularity = 0;
-    std::uint32_t buffer_mode = 0;
+    std::uint32_t parameter_granularity = 0;
+    std::uint32_t parameter_buffer_mode = 0;
+    std::uint32_t frame_samples = 0;
     std::uint32_t max_objects = 0;
     std::uint32_t num_beds = 0;
     std::uint32_t next_object_id = 0;
@@ -156,8 +157,9 @@ bool StorePort(std::uint32_t queue_depth, std::uint32_t granularity, std::uint32
     g_port = Audio3dPort{};
     g_port.open = true;
     g_port.queue_depth = queue_depth;
-    g_port.granularity = granularity;
-    g_port.buffer_mode = buffer_mode;
+    g_port.parameter_granularity = granularity;
+    g_port.parameter_buffer_mode = buffer_mode;
+    g_port.frame_samples = granularity;
     g_port.max_objects = max_objects;
     g_port.num_beds = num_beds;
     return true;
@@ -166,7 +168,7 @@ bool StorePort(std::uint32_t queue_depth, std::uint32_t granularity, std::uint32
 int OpenPs5Port(int user_id, const Audio3dOpenParameters* parameters, std::uint32_t* id) {
     std::lock_guard lock(g_mutex);
     if (!g_initialized) return AUDIO3D_ERROR_NOT_READY;
-    if (user_id != AUDIO3D_USER_ID_SYSTEM || parameters == nullptr || id == nullptr) return AUDIO3D_ERROR_INVALID_PARAMETER;
+    if (parameters == nullptr || id == nullptr) return AUDIO3D_ERROR_INVALID_PARAMETER;
     std::uint64_t sizeThis = 0;
     const bool copiedSize = GuestCopyIn_nid_no_patch(&sizeThis, parameters, sizeof(sizeThis));
     if (!copiedSize) return AUDIO3D_ERROR_INVALID_PARAMETER;
@@ -174,6 +176,9 @@ int OpenPs5Port(int user_id, const Audio3dOpenParameters* parameters, std::uint3
     Audio3dOpenParameters localParameters{};
     const bool copiedParameters = GuestCopyIn_nid_no_patch(&localParameters, parameters, static_cast<std::size_t>(sizeThis));
     if (!copiedParameters) return AUDIO3D_ERROR_INVALID_PARAMETER;
+    g_port.parameter_granularity = localParameters.granularity;
+    g_port.parameter_buffer_mode = localParameters.buffer_mode;
+    if (user_id != AUDIO3D_USER_ID_SYSTEM) return AUDIO3D_ERROR_INVALID_PARAMETER;
     if (localParameters.rate != AUDIO3D_RATE_48000) return AUDIO3D_ERROR_INVALID_PARAMETER;
     if (localParameters.granularity < 0x100 || (localParameters.granularity & 0xFF) != 0) return AUDIO3D_ERROR_INVALID_PARAMETER;
     if (localParameters.max_objects == 0 || localParameters.queue_depth == 0) return AUDIO3D_ERROR_INVALID_PARAMETER;
@@ -220,8 +225,8 @@ int OpenPs4Port(const char* function, int user_id, const Audio3dOpenParameters* 
     default:
         return AUDIO3D_ERROR_INVALID_PARAMETER;
     }
-    g_port.granularity = localParameters.granularity;
-    g_port.buffer_mode = buffer_mode;
+    g_port.parameter_granularity = localParameters.granularity;
+    g_port.parameter_buffer_mode = buffer_mode;
     if (user_id != AUDIO3D_USER_ID_SYSTEM || id == nullptr) return AUDIO3D_ERROR_INVALID_PARAMETER;
     if (localParameters.rate != AUDIO3D_RATE_48000) return AUDIO3D_ERROR_INVALID_PARAMETER;
     if (localParameters.granularity < 0x100 || (localParameters.granularity & 0xFF) != 0) return AUDIO3D_ERROR_INVALID_PARAMETER;
@@ -370,11 +375,11 @@ int APS5_VABI sceAudio3dPortAdvance(uint32_t port_id) {
     const int result = [&] {
         std::lock_guard lock(g_mutex);
         if (!PortIsOpen(port_id)) return AUDIO3D_ERROR_INVALID_PORT;
-        if (g_port.buffer_mode != AUDIO3D_BUFFER_ADVANCE_AND_PUSH) return AUDIO3D_ERROR_NOT_SUPPORTED;
+        if (g_port.parameter_buffer_mode != AUDIO3D_BUFFER_ADVANCE_AND_PUSH) return AUDIO3D_ERROR_NOT_SUPPORTED;
         if (QueueLevel() >= g_port.queue_depth) return AUDIO3D_ERROR_NOT_READY;
         std::vector<std::int16_t> frame;
         if (g_port.beds.empty()) {
-            Audio3dInternal::MixFrame(nullptr, 0, g_port.granularity, frame);
+            Audio3dInternal::MixFrame(nullptr, 0, g_port.frame_samples, frame);
         } else {
             const Audio3dBed& bed = g_port.beds.front();
             const Audio3dInternal::Source source{
@@ -385,7 +390,7 @@ int APS5_VABI sceAudio3dPortAdvance(uint32_t port_id) {
                 1.0f,
                 0.0f,
             };
-            Audio3dInternal::MixFrame(&source, 1, g_port.granularity, frame);
+            Audio3dInternal::MixFrame(&source, 1, g_port.frame_samples, frame);
             g_port.beds.pop_front();
         }
         g_port.mixed.push_back(std::move(frame));
@@ -454,7 +459,7 @@ int APS5_VABI sceAudio3dPortOpen(int user_id, const Audio3dOpenParameters* param
 int APS5_VABI sceAudio3dPortPush(uint32_t port_id, uint32_t blocking) {
     const int result = [&] {
         int handle = 0;
-        std::uint32_t granularity = 0;
+        std::uint32_t frame_samples = 0;
         {
             std::lock_guard lock(g_mutex);
             if (!PortIsOpen(port_id)) return AUDIO3D_ERROR_INVALID_PORT;
@@ -462,11 +467,11 @@ int APS5_VABI sceAudio3dPortPush(uint32_t port_id, uint32_t blocking) {
                 Unsupported("sceAudio3dPortPush", "blocking mode " + std::to_string(blocking));
             }
             handle = g_port.audio_out_handle;
-            granularity = g_port.granularity;
+            frame_samples = g_port.frame_samples;
         }
         if (handle == 0) {
             const int opened = sceAudioOutOpen(AUDIO3D_USER_ID_SYSTEM, AUDIO3D_AUDIO_OUT_PORT_TYPE, 0,
-                granularity, AUDIO3D_SAMPLE_RATE, AUDIO3D_AUDIO_OUT_FORMAT_STEREO);
+                frame_samples, AUDIO3D_SAMPLE_RATE, AUDIO3D_AUDIO_OUT_FORMAT_STEREO);
             if (opened < 0) return AUDIO3D_ERROR_OUT_OF_RESOURCES;
             std::lock_guard lock(g_mutex);
             if (!PortIsOpen(port_id)) {
@@ -616,7 +621,7 @@ int APS5_VABI sceAudio3dBedWrite2(uint32_t port_id, uint32_t num_channels, uint3
         const auto bufferAddress = reinterpret_cast<std::uintptr_t>(buffer);
         if (bufferAddress % sample_size != 0) return AUDIO3D_ERROR_INVALID_PARAMETER;
         reported_format = format ^ 1;
-        const std::uint32_t samples = std::min(num_samples, g_port.granularity);
+        const std::uint32_t samples = std::min(num_samples, g_port.frame_samples);
         const std::size_t bytes = static_cast<std::size_t>(samples) * num_channels * sample_size;
         if (g_port.beds.size() >= g_port.queue_depth) return AUDIO3D_ERROR_NOT_READY;
         if (bytes > UINTPTR_MAX - bufferAddress) return AUDIO3D_ERROR_INVALID_PARAMETER;
@@ -650,7 +655,7 @@ int APS5_VABI sceAudio3dAudioOutOpen(uint32_t port_id, int user_id, std::int32_t
         {
             std::lock_guard lock(g_mutex);
             if (!PortIsOpen(port_id)) return AUDIO3D_ERROR_INVALID_PORT;
-            if (type < 0 || len != g_port.granularity) return AUDIO3D_ERROR_INVALID_PARAMETER;
+            if (type < 0 || len != g_port.frame_samples) return AUDIO3D_ERROR_INVALID_PARAMETER;
         }
         const int initialized = sceAudioOutInit();
         if (initialized != 0 && initialized != AUDIO_OUT_ERROR_ALREADY_INIT) return initialized;
