@@ -69,8 +69,31 @@ void SuccessfulBytes() {
         1, 0, 32, 0, 0, 0, 0, 0, 16, 0, 0, 0,
         0x13, 0x0b, 0, 0, 0x13, 0x0b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     Check(std::memcmp(actual.data(), header.data(), header.size()) == 0, "BMP header changed");
-    Check(std::memcmp(actual.data() + header.size(), pixels.data(), pixels.size()) == 0, "BMP pixel payload changed");
+    const std::array<std::byte, 16> payload{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{0xff}, {}, {}, {}, std::byte{0xff}, {}, {}, {}, std::byte{0xff}, {}, {}, {}, std::byte{0xff}};
+    Check(std::memcmp(actual.data() + header.size(), payload.data(), payload.size()) == 0, "BMP pixel payload is not the opaque input");
     Check(std::fclose(file) == 0, "BMP test close failed");
+}
+
+void OpaqueRows() {
+    constexpr std::uint32_t width = 1031;
+    constexpr std::uint32_t height = 3;
+    std::vector<std::byte> pixels(static_cast<std::size_t>(width) * height * 4);
+    for (std::size_t i = 0; i < pixels.size(); ++i) pixels[i] = static_cast<std::byte>(i % 4 == 3 ? i / 4 : i * 7 + 1);
+    auto* file = TemporaryFile::Open();
+    Check(file != nullptr, "cannot create large BMP test file");
+    Check(!AgcDriver::WriteBmpStream_nid_no_patch(file, width, height, pixels), "large BMP write failed");
+    Check(std::fflush(file) == 0, "large BMP flush failed");
+    Check(std::fseek(file, 0, SEEK_END) == 0 && std::ftell(file) == static_cast<long>(54 + pixels.size()), "large BMP has the wrong byte count");
+    Check(std::fseek(file, 54, SEEK_SET) == 0, "cannot seek to the large BMP payload");
+    std::vector<std::byte> actual(pixels.size());
+    Check(std::fread(actual.data(), 1, actual.size(), file) == actual.size(), "large BMP payload is short");
+    for (std::size_t i = 0; i < pixels.size(); ++i) {
+        if (actual[i] != (i % 4 == 3 ? std::byte{0xff} : pixels[i])) {
+            std::fprintf(stderr, "large BMP payload byte %zu is %u for input %u\n", i, std::to_integer<unsigned>(actual[i]), std::to_integer<unsigned>(pixels[i]));
+            Check(false, "large BMP pixel payload is not the opaque input");
+        }
+    }
+    Check(std::fclose(file) == 0, "large BMP test close failed");
 }
 
 void InvalidInputs() {
@@ -180,6 +203,7 @@ int main() {
     const auto previous = std::signal(SIGPIPE, SIG_IGN);
 #endif
     SuccessfulBytes();
+    OpaqueRows();
     InvalidInputs();
     HeaderFailure();
     PixelFailure();
@@ -188,6 +212,6 @@ int main() {
 #ifndef _WIN32
     std::signal(SIGPIPE, previous);
 #endif
-    std::puts("frame dump I/O tests passed: bytes/inputs/header/pixels/close/disable");
+    std::puts("frame dump I/O tests passed: bytes/opaque/inputs/header/pixels/close/disable");
     return 0;
 }
