@@ -57,14 +57,31 @@
 
 namespace {
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
+}
+
 void CopyInChecked(void* destination, const void* source, std::size_t bytes, const char* message) {
-    if (!source)
+    if (bytes == 0)
+        return;
+    if (!ValidSpan(source, bytes))
         throw std::invalid_argument(message);
+    const ErrnoGuard savedErrno;
     if (!GuestCopyIn_nid_no_patch(destination, source, bytes))
         throw std::invalid_argument(message);
 }
 
 void ProbeReadableChunks(const void* address, std::size_t bytes, const char* message) {
+    if (!ValidSpan(address, bytes))
+        throw std::invalid_argument(message);
     std::array<std::byte, 4096> scratch{};
     auto* cursor = static_cast<const std::byte*>(address);
     while (bytes > 0) {
@@ -75,23 +92,36 @@ void ProbeReadableChunks(const void* address, std::size_t bytes, const char* mes
     }
 }
 
-void ValidateString(const WebRtcGuestString& string, const char* message) {
-    if (string.capacity < WebRtcGuestStringInlineCapacity || string.size > string.capacity)
+void* ValidateString(const WebRtcGuestString& string, const char* message) {
+    if (string.capacity < WebRtcGuestStringInlineCapacity || string.size > string.capacity ||
+        string.capacity == std::numeric_limits<std::size_t>::max())
         throw std::invalid_argument(message);
     if (string.capacity <= WebRtcGuestStringInlineCapacity)
-        return;
+        return nullptr;
     if (!string.pointer || string.size == std::numeric_limits<std::size_t>::max())
         throw std::invalid_argument(message);
+    const auto pointerAddress = reinterpret_cast<std::uintptr_t>(string.pointer);
+    void* releasePointer = string.pointer;
     if (string.capacity + 1 >= GuestStringStorage::LargeAllocation) {
+        if (pointerAddress < sizeof(void*) || pointerAddress % GuestStringStorage::AllocationAlignment != 0)
+            throw std::invalid_argument(message);
         void* raw = nullptr;
-        CopyInChecked(&raw, static_cast<const void* const*>(static_cast<const void*>(string.pointer)) - 1, sizeof(raw), message);
+        CopyInChecked(&raw, reinterpret_cast<const void*>(pointerAddress - sizeof(void*)), sizeof(raw), message);
+        if (!raw)
+            throw std::invalid_argument(message);
+        const auto rawAddress = reinterpret_cast<std::uintptr_t>(raw);
+        if (rawAddress > std::numeric_limits<std::uintptr_t>::max() - GuestStringStorage::AllocationPadding ||
+            ((rawAddress + GuestStringStorage::AllocationPadding) & ~(GuestStringStorage::AllocationAlignment - 1)) != pointerAddress)
+            throw std::invalid_argument(message);
+        releasePointer = raw;
     }
     ProbeReadableChunks(string.pointer, string.size + 1, message);
+    return releasePointer;
 }
 
-void ReleaseString(const WebRtcGuestString& string) {
-    if (string.capacity > WebRtcGuestStringInlineCapacity)
-        GuestStringStorage::Deallocate(string.pointer, string.capacity + 1);
+void ReleaseString(void* releasePointer) {
+    if (releasePointer)
+        _ZdlPv_nid_postfix(releasePointer);
 }
 
 template<typename TValue>
@@ -113,6 +143,8 @@ TValue* ElementAt(TValue* begin, std::size_t index) {
 struct MapNodeResource {
     WebRtcStringMapNode* address;
     WebRtcStringMapNode value;
+    void* keyStorage = nullptr;
+    void* valueStorage = nullptr;
 };
 
 struct MapResources {
@@ -153,9 +185,9 @@ MapResources ValidateMap(const WebRtcStringMap& map, const WebRtcStringMap* addr
         CopyInChecked(&value, current.address, sizeof(value), message);
         if (value.links.parent != current.parent)
             throw std::invalid_argument(message);
-        ValidateString(value.key, message);
-        ValidateString(value.value, message);
-        resources.nodes.push_back({current.address, value});
+        void* keyStorage = ValidateString(value.key, message);
+        void* valueStorage = ValidateString(value.value, message);
+        resources.nodes.push_back({current.address, value, keyStorage, valueStorage});
         if (value.links.right)
             pending.push_back({value.links.right, current.address});
         if (value.links.left)
@@ -173,26 +205,32 @@ MapResources ValidateMap(const WebRtcStringMap& map, const WebRtcStringMap* addr
 
 struct CodecResources {
     WebRtcRtpCodec value{};
+    void* nameStorage = nullptr;
     MapResources parameters;
 };
 
 struct EncodingResources {
     WebRtcRtpEncodingParameters value{};
+    void* scalabilityModeStorage = nullptr;
+    void* ridStorage = nullptr;
     CodecResources codec;
 };
 
 CodecResources ValidateCodec(const WebRtcRtpCodec& codec, const WebRtcRtpCodec* address, const char* message) {
-    ValidateString(codec.name, message);
-    VectorCount(codec.rtcpFeedback.begin, codec.rtcpFeedback.end, codec.rtcpFeedback.capacityEnd, message);
-    return {codec, ValidateMap(codec.parameters, &address->parameters, message)};
+    void* nameStorage = ValidateString(codec.name, message);
+    const auto feedbackCount =
+        VectorCount(codec.rtcpFeedback.begin, codec.rtcpFeedback.end, codec.rtcpFeedback.capacityEnd, message);
+    if (feedbackCount > 0)
+        ProbeReadableChunks(codec.rtcpFeedback.begin, feedbackCount * sizeof(WebRtcRtcpFeedback), message);
+    return {codec, nameStorage, ValidateMap(codec.parameters, &address->parameters, message)};
 }
 
 EncodingResources ValidateEncoding(const WebRtcRtpEncodingParameters* address, const char* message) {
     EncodingResources resources;
     CopyInChecked(&resources.value, address, sizeof(resources.value), message);
     if (resources.value.scalabilityMode.engaged)
-        ValidateString(resources.value.scalabilityMode.value, message);
-    ValidateString(resources.value.rid, message);
+        resources.scalabilityModeStorage = ValidateString(resources.value.scalabilityMode.value, message);
+    resources.ridStorage = ValidateString(resources.value.rid, message);
     if (resources.value.codec.engaged)
         resources.codec = ValidateCodec(resources.value.codec.value, &address->codec.value, message);
     return resources;
@@ -200,8 +238,8 @@ EncodingResources ValidateEncoding(const WebRtcRtpEncodingParameters* address, c
 
 void ReleaseMap(const MapResources& resources) {
     for (const MapNodeResource& node : resources.nodes) {
-        ReleaseString(node.value.value);
-        ReleaseString(node.value.key);
+        ReleaseString(node.valueStorage);
+        ReleaseString(node.keyStorage);
         _ZdlPv_nid_postfix(node.address);
     }
 }
@@ -210,15 +248,15 @@ void ReleaseCodec(const CodecResources& resources) {
     ReleaseMap(resources.parameters);
     if (resources.value.rtcpFeedback.begin)
         _ZdlPv_nid_postfix(resources.value.rtcpFeedback.begin);
-    ReleaseString(resources.value.name);
+    ReleaseString(resources.nameStorage);
 }
 
 void ReleaseEncoding(const EncodingResources& resources) {
     if (resources.value.codec.engaged)
         ReleaseCodec(resources.codec);
-    ReleaseString(resources.value.rid);
+    ReleaseString(resources.ridStorage);
     if (resources.value.scalabilityMode.engaged)
-        ReleaseString(resources.value.scalabilityMode.value);
+        ReleaseString(resources.scalabilityModeStorage);
 }
 
 }
@@ -226,10 +264,13 @@ void ReleaseEncoding(const EncodingResources& resources) {
 extern "C" {
 
 void APS5_VABI _ZN6webrtc18RtpTransceiverInitC1Ev_nid_postfix(WebRtcRtpTransceiverInit* init) {
-    if (!init || !GuestWritable_nid_no_patch(init, sizeof(*init)))
+    if (!ValidSpan(init, sizeof(*init)))
         throw std::invalid_argument("RtpTransceiverInit requires an object");
-    *init = WebRtcRtpTransceiverInit{};
-    init->direction = WebRtcRtpTransceiverDirectionSendRecv;
+    WebRtcRtpTransceiverInit value{};
+    value.direction = WebRtcRtpTransceiverDirectionSendRecv;
+    const ErrnoGuard savedErrno;
+    if (!GuestCopyOut_nid_no_patch(init, &value, sizeof(value)))
+        throw std::invalid_argument("RtpTransceiverInit requires an object");
 }
 
 void APS5_VABI _ZN6webrtc18RtpTransceiverInitD1Ev_nid_postfix(WebRtcRtpTransceiverInit* init) {
@@ -239,17 +280,14 @@ void APS5_VABI _ZN6webrtc18RtpTransceiverInitD1Ev_nid_postfix(WebRtcRtpTransceiv
                                          "RtpTransceiverInit destructor requires valid stream IDs");
     const auto encodingCount = VectorCount(value.sendEncodings.begin, value.sendEncodings.end, value.sendEncodings.capacityEnd,
                                            "RtpTransceiverInit destructor requires valid send encodings");
-    std::vector<WebRtcGuestString> streamIds;
-    streamIds.reserve(streamCount);
+    std::vector<void*> streamStorages;
     for (std::size_t index = 0; index < streamCount; ++index) {
         WebRtcGuestString string{};
         CopyInChecked(&string, ElementAt(value.streamIds.begin, index), sizeof(string),
                       "RtpTransceiverInit destructor requires valid stream IDs");
-        ValidateString(string, "RtpTransceiverInit destructor requires valid stream IDs");
-        streamIds.push_back(string);
+        streamStorages.push_back(ValidateString(string, "RtpTransceiverInit destructor requires valid stream IDs"));
     }
     std::vector<EncodingResources> encodings;
-    encodings.reserve(encodingCount);
     for (std::size_t index = 0; index < encodingCount; ++index)
         encodings.push_back(ValidateEncoding(ElementAt(value.sendEncodings.begin, index),
                                              "RtpTransceiverInit destructor requires valid send encodings"));
@@ -257,8 +295,8 @@ void APS5_VABI _ZN6webrtc18RtpTransceiverInitD1Ev_nid_postfix(WebRtcRtpTransceiv
         ReleaseEncoding(*encoding);
     if (value.sendEncodings.begin)
         _ZdlPv_nid_postfix(value.sendEncodings.begin);
-    for (auto stream = streamIds.rbegin(); stream != streamIds.rend(); ++stream)
-        ReleaseString(*stream);
+    for (auto storage = streamStorages.rbegin(); storage != streamStorages.rend(); ++storage)
+        ReleaseString(*storage);
     if (value.streamIds.begin)
         _ZdlPv_nid_postfix(value.streamIds.begin);
 }
