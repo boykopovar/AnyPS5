@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -926,6 +927,75 @@ void TestRetryAfterFailedAppendAndQueueBudget() {
     Require(afterBudgetRetry.recordedRequests == afterDrain.recordedRequests + 1u, "request skipped by queue budget was not retryable after queue drained");
 }
 
+void TestShutdownDrainsAndJoinsWorker() {
+    using namespace AgcDriver::Graphics;
+    using namespace ShaderRecompiler;
+
+    Require(ShaderRequestJournalWorkers() == 1u, "expected one running shader request journal worker before shutdown");
+    const auto journalPath = ShaderRequestJournalPath();
+    auto lockPath = journalPath;
+    lockPath += ".lock";
+
+    const auto before = ShaderRequestJournalTotals();
+    const std::vector<std::uint32_t> shutdownCode1{0xbf800000u, 0x7e000011u, 0xbf810000u};
+    const std::vector<std::uint32_t> shutdownCode2{0xbf800000u, 0x7e000012u, 0xbf810000u};
+
+    RecompileRequest req1{};
+    req1.shader = {ShaderStage::Compute, 0xb0000000ull, shutdownCode1, 0u, {}};
+    req1.context.waveSize = 64u;
+    req1.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 2048u, {}, false, 1u, {}};
+    req1.layout = {0u, 0u, 0u, 128u};
+
+    RecompileRequest req2{};
+    req2.shader = {ShaderStage::Compute, 0xb0001000ull, shutdownCode2, 0u, {}};
+    req2.context.waveSize = 64u;
+    req2.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 2176u, {}, false, 1u, {}};
+    req2.layout = {0u, 0u, 0u, 128u};
+
+    ExclusiveTestLock blocker(lockPath);
+    Require(blocker.Held(), "failed acquiring exclusive lock before shutdown drain test");
+    RecordShaderRequest(req1);
+    RecordShaderRequest(req2);
+
+    std::thread stopper([] {
+        ShutdownShaderRequestJournal();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    blocker.Release();
+    stopper.join();
+
+    Require(ShaderRequestJournalWorkers() == 0u, "shader request journal worker did not stop on shutdown");
+
+    const auto afterShutdown = ShaderRequestJournalTotals();
+    Require(afterShutdown.recordedRequests == before.recordedRequests + 2u, "shutdown did not drain pending journal requests");
+
+    std::vector<JournaledShaderRequest> loaded;
+    ShaderRequestJournalLoadStats stats{};
+    Require(LoadShaderRequestJournal(journalPath, loaded, &stats), "journal failed to load after shutdown");
+    bool foundReq1 = false;
+    bool foundReq2 = false;
+    for (const auto& entry : loaded) {
+        if (entry.codeAddress == req1.shader.codeAddress) foundReq1 = true;
+        if (entry.codeAddress == req2.shader.codeAddress) foundReq2 = true;
+    }
+    Require(foundReq1 && foundReq2, "drained shutdown requests missing from persisted journal");
+
+    ShutdownShaderRequestJournal();
+    FlushShaderRequestJournal();
+    Require(ShaderRequestJournalWorkers() == 0u, "repeated shutdown or flush restarted journal worker");
+
+    const std::vector<std::uint32_t> postShutdownCode{0xbf800000u, 0x7e000013u, 0xbf810000u};
+    RecompileRequest postReq{};
+    postReq.shader = {ShaderStage::Compute, 0xb0002000ull, postShutdownCode, 0u, {}};
+    postReq.context.waveSize = 64u;
+    postReq.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 2304u, {}, false, 1u, {}};
+    postReq.layout = {0u, 0u, 0u, 128u};
+    RecordShaderRequest(postReq);
+    FlushShaderRequestJournal();
+    Require(ShaderRequestJournalWorkers() == 0u, "post-shutdown record restarted journal worker");
+    Require(ShaderRequestJournalTotals().recordedRequests == afterShutdown.recordedRequests, "post-shutdown request was unexpectedly recorded");
+}
+
 } // namespace
 
 int main() {
@@ -938,8 +1008,10 @@ int main() {
         TestCorruptAndOutOfRangeRejection(root.path);
         TestMaxBytesLimit(root.path);
         TestReadOnlyLoadDoesNotCreateLock(root.path);
+        Require(AgcDriver::Graphics::ShaderRequestJournalWorkers() == 0u, "shader request journal worker started before initialization");
         TestMultiThreadGlobalRecordAndFlush(root.path / "cache");
         TestRetryAfterFailedAppendAndQueueBudget();
+        TestShutdownDrainsAndJoinsWorker();
         std::printf("agc_shader_request_journal_tests: passed\n");
         return 0;
     } catch (const std::exception& error) {
