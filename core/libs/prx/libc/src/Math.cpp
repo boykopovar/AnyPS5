@@ -299,6 +299,7 @@ float GuestTgammaf(float x) {
     errno = std::isfinite(x) && x < 0.0f && std::trunc(x) == x ? EDOM : savedErrno;
     if (std::isnan(result) && !std::isnan(x)) return std::bit_cast<float>(0xffc00000u);
     if (result != 0.0f || !std::isfinite(x) || x >= 0.0f || std::trunc(x) == x) return result;
+    std::feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
     const double interval = std::floor(-static_cast<double>(x));
     const bool negative = std::fmod(interval, 2.0) == 0.0;
     return std::copysign(0.0f, negative ? -1.0f : 1.0f);
@@ -1157,16 +1158,10 @@ double APS5_VABI ldexp_nid_postfix(double x, int exponent) {
     return x;
 }
 double APS5_VABI scalbn_nid_postfix(double x, int exponent) {
-    const int saved_errno = errno;
-    const double result = std::scalbn(x, exponent);
-    errno = saved_errno;
-    return result;
+    return GuestCpu::X87Scale(x, exponent);
 }
 float APS5_VABI scalbnf_nid_postfix(float x, int exponent) {
-    const int saved_errno = errno;
-    const float result = std::scalbn(x, exponent);
-    errno = saved_errno;
-    return result;
+    return GuestCpu::X87Scale(x, exponent);
 }
 long double APS5_VABI scalbnl_nid_postfix(long double x, int exponent) {
     const int saved_errno = errno;
@@ -1179,34 +1174,42 @@ double APS5_VABI significand_nid_postfix(double x) { return x == 0.0 || !std::is
 double APS5_VABI frexp_nid_postfix(double x, int* exponent) {
     auto bits = std::bit_cast<std::uint64_t>(x);
     auto magnitude = bits & 0x7fffffffffffffffull;
-    *exponent = 0;
-    if (magnitude == 0 || magnitude >= 0x7ff0000000000000ull) return x;
-    int adjustment = 0;
-    if (magnitude < 0x0010000000000000ull) {
-        volatile double subnormal = x;
-        x = subnormal * 0x1p54;
-        bits = std::bit_cast<std::uint64_t>(x);
-        magnitude = bits & 0x7fffffffffffffffull;
-        adjustment = -54;
+    int scale = 0;
+    double result = x;
+    if (magnitude != 0 && magnitude < 0x7ff0000000000000ull) {
+        int adjustment = 0;
+        if (magnitude < 0x0010000000000000ull) {
+            volatile double subnormal = x;
+            x = subnormal * 0x1p54;
+            bits = std::bit_cast<std::uint64_t>(x);
+            magnitude = bits & 0x7fffffffffffffffull;
+            adjustment = -54;
+        }
+        scale = static_cast<int>(magnitude >> 52) - 1022 + adjustment;
+        result = std::bit_cast<double>((bits & 0x800fffffffffffffull) | 0x3fe0000000000000ull);
     }
-    *exponent = static_cast<int>(magnitude >> 52) - 1022 + adjustment;
-    return std::bit_cast<double>((bits & 0x800fffffffffffffull) | 0x3fe0000000000000ull);
+    if (!GuestCopyOut_nid_no_patch(exponent, &scale, sizeof(scale))) throw std::invalid_argument("frexp: unwritable exponent");
+    return result;
 }
 float APS5_VABI frexpf_nid_postfix(float x, int* exponent) {
     auto bits = std::bit_cast<std::uint32_t>(x);
     auto magnitude = bits & 0x7fffffffu;
-    *exponent = 0;
-    if (magnitude == 0 || magnitude >= 0x7f800000u) return x;
-    int adjustment = 0;
-    if (magnitude < 0x00800000u) {
-        volatile float subnormal = x;
-        x = subnormal * 0x1p25f;
-        bits = std::bit_cast<std::uint32_t>(x);
-        magnitude = bits & 0x7fffffffu;
-        adjustment = -25;
+    int scale = 0;
+    float result = x;
+    if (magnitude != 0 && magnitude < 0x7f800000u) {
+        int adjustment = 0;
+        if (magnitude < 0x00800000u) {
+            volatile float subnormal = x;
+            x = subnormal * 0x1p25f;
+            bits = std::bit_cast<std::uint32_t>(x);
+            magnitude = bits & 0x7fffffffu;
+            adjustment = -25;
+        }
+        scale = static_cast<int>(magnitude >> 23) - 126 + adjustment;
+        result = std::bit_cast<float>((bits & 0x807fffffu) | 0x3f000000u);
     }
-    *exponent = static_cast<int>(magnitude >> 23) - 126 + adjustment;
-    return std::bit_cast<float>((bits & 0x807fffffu) | 0x3f000000u);
+    if (!GuestCopyOut_nid_no_patch(exponent, &scale, sizeof(scale))) throw std::invalid_argument("frexpf: unwritable exponent");
+    return result;
 }
 // Guest long is 64-bit, including on Windows where native long is 32-bit.
 std::int64_t APS5_VABI lround_nid_postfix(double x) { return NudgedToInt64<double, std::uint64_t, 52>(x, 0x1.fffffffffffffp-2); }
@@ -4625,7 +4628,11 @@ double APS5_VABI __powidf2_nid_postfix(double base, int exponent) {
     }
     return reciprocal ? 1.0 / result : result;
 }
-float APS5_VABI expf_nid_postfix(float x) { return std::exp(x); }
+float APS5_VABI expf_nid_postfix(float x) {
+    const float result = std::exp(x);
+    if (std::isfinite(x) && (std::isinf(result) || result == 0.0f)) errno = ERANGE;
+    return result;
+}
 static float LogfMsun(float x, bool fused) {
     const float ln2_hi = static_cast<float>(6.9313812256e-01);
     const float ln2_lo = static_cast<float>(9.0580006145e-06);
@@ -4835,10 +4842,7 @@ double APS5_VABI log2_nid_postfix(double x) {
     return (x + f) * ivln2lo + (lo + f) * ivln2hi + hi * ivln2hi + k;
 }
 float APS5_VABI ldexpf_nid_postfix(float x, int exp) {
-    const int saved_errno = errno;
-    const float result = std::scalbn(x, exp);
-    errno = saved_errno;
-    return result;
+    return scalbnf_nid_postfix(x, exp);
 }
 /* Adapted from FreeBSD release/11.4.0 lib/msun/ld80/s_expl.c and k_expl.h: https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/ld80/s_expl.c */
 /*-
@@ -5605,37 +5609,42 @@ double APS5_VABI modf_nid_postfix(double x, double* integral) {
     const auto bits = std::bit_cast<std::uint64_t>(x);
     const auto exponent = (bits >> 52u) & 0x7ffull;
     const auto zero = std::bit_cast<double>(bits & 0x8000000000000000ull);
+    double whole = x;
+    double fraction = zero;
     if (exponent < 1023u) {
-        *integral = zero;
-        return x;
+        whole = zero;
+        fraction = x;
+    } else if (exponent >= 1075u) {
+        if (exponent == 0x7ffu && (bits & 0xfffffffffffffull) != 0) fraction = x;
+    } else {
+        const auto mask = (std::uint64_t{1} << (1075u - exponent)) - 1u;
+        whole = std::bit_cast<double>(bits & ~mask);
+        if ((bits & mask) != 0) fraction = x - whole;
     }
-    if (exponent >= 1075u) {
-        *integral = x;
-        return exponent == 0x7ffu && (bits & 0xfffffffffffffull) != 0 ? x : zero;
-    }
-    const auto mask = (std::uint64_t{1} << (1075u - exponent)) - 1u;
-    *integral = std::bit_cast<double>(bits & ~mask);
-    return (bits & mask) == 0 ? zero : x - *integral;
+    if (!GuestCopyOut_nid_no_patch(integral, &whole, sizeof(whole))) throw std::invalid_argument("modf: unwritable integral");
+    return fraction;
 }
 float APS5_VABI modff_nid_postfix(float x, float* integral) {
     const auto bits = std::bit_cast<std::uint32_t>(x);
     const auto exponent = (bits >> 23u) & 0xffu;
     const auto zero = std::bit_cast<float>(bits & 0x80000000u);
+    float whole = x;
+    float fraction = zero;
+    bool signaling = false;
     if (exponent < 127u) {
-        *integral = zero;
-        return x;
+        whole = zero;
+        fraction = x;
+    } else if (exponent >= 150u) {
+        signaling = exponent == 0xffu && (bits & 0x7fffffu) != 0;
+        if (signaling) fraction = x;
+    } else {
+        const auto mask = (std::uint32_t{1} << (150u - exponent)) - 1u;
+        whole = std::bit_cast<float>(bits & ~mask);
+        if ((bits & mask) != 0) fraction = x - whole;
     }
-    if (exponent >= 150u) {
-        *integral = x;
-        if (exponent == 0xffu && (bits & 0x7fffffu) != 0) {
-            GuestCpu::RaiseInvalidForSignalingNan(x);
-            return x;
-        }
-        return zero;
-    }
-    const auto mask = (std::uint32_t{1} << (150u - exponent)) - 1u;
-    *integral = std::bit_cast<float>(bits & ~mask);
-    return (bits & mask) == 0 ? zero : x - *integral;
+    if (!GuestCopyOut_nid_no_patch(integral, &whole, sizeof(whole))) throw std::invalid_argument("modff: unwritable integral");
+    if (signaling) GuestCpu::RaiseInvalidForSignalingNan(x);
+    return fraction;
 }
 double APS5_VABI tanh_nid_postfix(double x) {
     const double huge = 1.0e300;
