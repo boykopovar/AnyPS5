@@ -13,6 +13,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include "../NarrowConstantStoreFixture.hpp"
@@ -1185,6 +1186,22 @@ int main(int argc, char** argv) {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
             BackgroundCreateFallback(*device);
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--pipeline-clock") {
+            const auto before = KernelGuestClockPausedNanos_nid_no_patch();
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            Require(KernelGuestClockPauseEnabled_nid_no_patch(), "the test needs pipeline clock holds enabled");
+            Require(KernelGuestClockPausedNanos_nid_no_patch() == before, "opening a device paused guest time during probes");
+            Block output(BlockBytes);
+            std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
+            const auto code = ComputeCode(0);
+            const auto shader = CompileCompute(*device, code, AddressWords(output), 32);
+            device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+            device->WaitIdle();
+            Require(KernelGuestClockPausedNanos_nid_no_patch() > before, "the first queue pipeline missed its guest clock hold");
+            ExpectConstantStore(output, "pipeline clock test");
             return 0;
         }
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-test-" + std::to_string(std::random_device{}()));

@@ -17,6 +17,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
 #include <atomic>
@@ -190,6 +191,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         return std::runtime_error(where + reason + describeIndirectSource());
     };
     const auto compile = [&](std::span<const std::size_t> which) {
+        const PipelineBuildClockPause pause(true);
         try {
             std::vector<ShaderMemory*> memoryViews;
             for (const auto part : which) {
@@ -774,7 +776,15 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
 
 
             timing.Mark("capture_resources");
-            compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
+            const bool pauseBuild = !resolving && !AsyncDrawCompile() && KernelGuestClockPauseEnabled_nid_no_patch();
+            const auto materialize = [&] {
+                if (pauseBuild) {
+                    if (auto memoized = invocation.MaterializeIfMemoized(*capture)) return memoized;
+                }
+                const PipelineBuildClockPause pause(pauseBuild);
+                return MaterializeInBackground(invocation, capture, request.context.memory, address);
+            };
+            compiledResult = materialize();
             if (compiledResult->windowSelects && !localDevice->ComputePipelineReady(*compiledResult)) {
                 stagedPlain = StartStagedBuild(localDevice, compiledResult, address);
                 request.target.windowSelects = false;
@@ -787,7 +797,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 }();
                 captured = shaderMemory->Regions();
                 request.context.memory = captured;
-                compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
+                compiledResult = materialize();
             }
             timing.Mark("materialize");
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
