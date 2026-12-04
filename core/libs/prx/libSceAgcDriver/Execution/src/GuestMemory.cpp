@@ -4059,7 +4059,7 @@ void FlushGpuWrites(std::uint64_t address, std::size_t bytes) {
 void RetireFlushHook() {
     flushHookRetiringGeneration = flushHookGeneration.load(std::memory_order_seq_cst);
     flushHookRetired.store(true, std::memory_order_seq_cst);
-    while (flushHooksRunning.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+    while (flushHooksRunning.load(std::memory_order_seq_cst) != 0) std::this_thread::yield();
 }
 
 namespace {
