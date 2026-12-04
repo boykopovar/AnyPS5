@@ -262,7 +262,7 @@ private:
 std::optional<std::uint64_t> CgroupHeadroom(const std::string& root, std::string leaf, const std::function<std::optional<std::uint64_t>(const std::string&)>& readNumber);
 std::optional<std::uint64_t> MountedCgroupHeadroom(std::istream& mounts, const std::string& leaf, const std::function<std::optional<std::uint64_t>(const std::string&)>& readNumber);
 std::optional<std::uint64_t> HostCompileHeadroom();
-CompileMemory& PipelineCompileMemory();
+CompileMemory& PipelineCompileMemory(CompileMemory* override = nullptr);
 
 }
 
