@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -61,6 +62,7 @@ private:
     File readFile() const;
     File readFile(const std::filesystem::path& from) const;
     void seedFromSibling();
+    bool markSeeded(std::string_view note) const;
     std::optional<FileHeader> readHeader() const;
     void load(std::vector<std::byte>& initialData);
     void save(bool final, bool waitForPipelines);
@@ -72,6 +74,7 @@ private:
     VkPipelineCache cache = VK_NULL_HANDLE;
     PipelineCacheSynchronization synchronization;
     std::filesystem::path path;
+    std::string pendingSeed;
     bool holdsFile = false;
     bool saving = true;
     std::size_t loadedBytes = 0;

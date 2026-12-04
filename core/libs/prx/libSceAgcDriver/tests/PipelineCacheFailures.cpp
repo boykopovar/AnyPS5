@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <latch>
 #include <limits>
 #include <map>
 #include <memory>
@@ -66,6 +67,7 @@ std::atomic<unsigned> merges{0};
 std::uint32_t payloadDevice = 42;
 std::atomic<unsigned> fills{0};
 std::atomic<bool> truncateData{false};
+std::uint8_t payloadUuid = 0;
 std::size_t initialBytes = 64;
 constexpr std::size_t TruncatedHeaderBytes = 20;
 
@@ -73,6 +75,7 @@ std::vector<std::byte> Payload() {
     std::vector<std::byte> bytes(initialBytes);
     const std::array<std::uint32_t, 4> header{32, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 13, payloadDevice};
     std::memcpy(bytes.data(), header.data(), sizeof(header));
+    bytes[sizeof(header)] = static_cast<std::byte>(payloadUuid);
     return bytes;
 }
 
@@ -519,16 +522,19 @@ void SetAge(const std::filesystem::path& file, std::chrono::hours age) {
     std::filesystem::last_write_time(file, std::filesystem::file_time_type::clock::now() - age);
 }
 
-std::filesystem::path MakeSibling(const std::filesystem::path& root, const Context& context, VkPhysicalDeviceProperties properties, const std::string& folder, std::size_t bytes, std::uint32_t device = 42) {
+std::filesystem::path MakeSibling(const std::filesystem::path& root, const Context& context, VkPhysicalDeviceProperties properties, const std::string& folder, std::size_t bytes, std::uint32_t device = 42, std::uint8_t uuid = 0) {
     SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", "1");
     properties.deviceID = device;
     payloadDevice = device;
+    properties.pipelineCacheUUID[0] = uuid;
+    payloadUuid = uuid;
     {
         PipelineCache writer(context, properties);
         Grow(writer.Handle(), bytes);
         writer.SaveNow();
     }
     payloadDevice = 42;
+    payloadUuid = 0;
     SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", nullptr);
     const auto sibling = root / folder;
     std::filesystem::rename(root / VersionFolder(), sibling);
@@ -539,7 +545,7 @@ std::filesystem::path MakeSibling(const std::filesystem::path& root, const Conte
     return sibling / FileName();
 }
 
-constexpr std::array<std::string_view, 11> SeedingModes{"own-file", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-truncated", "seed-optout", "seed-alloc", "seed-unloaded", "seed-concurrent-writer"};
+constexpr std::array<std::string_view, 12> SeedingModes{"own-file", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-optout", "seed-alloc", "seed-unloaded", "seed-concurrent-writer"};
 
 int RunSeeding(std::string_view mode, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
     const auto own = root / VersionFolder() / FileName();
@@ -552,18 +558,28 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         const auto before = Read(sibling);
         {
             PipelineCache seeded(context, properties);
-            PipelineCache concurrent(context, properties);
-            Check(CacheSize(seeded.Handle()) == 4096 && CacheSize(concurrent.Handle()) == 64, "the newer key was not seeded once");
-            Grow(concurrent.Handle(), 8192);
+            PipelineCache concurrent(context, properties, false);
+            Check(CacheSize(seeded.Handle()) == 4096 && CacheSize(concurrent.Handle()) == 64, "the newer key was not seeded");
+            Check(!std::filesystem::exists(marker), "the seed was marked before it was saved");
+            Grow(concurrent.Handle(), 4096);
             Mark(concurrent.Handle(), 100, std::byte{0});
-            Mark(concurrent.Handle(), 8191, std::byte{0x42});
+            Mark(concurrent.Handle(), 63, std::byte{0x42});
+            std::latch ready(2);
+            std::jthread writer([&] {
+                ready.arrive_and_wait();
+                concurrent.SaveNow();
+            });
+            ready.arrive_and_wait();
             seeded.SaveNow();
-            concurrent.SaveNow();
+            writer.join();
         }
         const auto saved = Read(own);
-        Check(saved.size() == 24 + 8192 && before[24 + 100] != 0 && saved[24 + 100] == before[24 + 100] && saved.back() == 0x42,
-              "the concurrent writer lost the seeded cache or its own entry");
-        Check(Read(sibling) == before && caches.empty(), "the concurrent writer modified the sibling or leaked a cache");
+        Check(saved.size() == before.size() && before[24 + 100] != 0 && saved[24 + 100] == before[24 + 100] && saved[24 + 63] == 0x42,
+              "saving same-sized payloads lost either the seeded data or the concurrent writer's entry");
+        const auto reopened = PipelineCache(context, properties);
+        Check(CacheSize(reopened.Handle()) == 4096 && Text(marker) == older + "\n", "the merged cache or its marker did not survive reopening");
+        Check(Read(sibling) == before, "the concurrent writers modified the sibling");
+        std::puts("seed-concurrent-writer: both same-sized writes survived and the sibling was untouched");
         return 0;
     }
     if (mode == "own-file") {
@@ -590,10 +606,11 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
             PipelineCache cache(context, properties);
             Check(merges == 1, "the sibling was not merged exactly once");
             Check(CacheSize(cache.Handle()) == 4096, "the sibling's entries are not in the live cache");
-            Check(Text(marker) == older + "\n", "the marker does not name the sibling");
+            Check(!std::filesystem::exists(marker), "the seed was marked before it was saved");
             Check(!std::filesystem::exists(own), "seeding wrote the folder's own cache file itself");
             cache.SaveNow();
             Check(Read(own).size() == 24 + 4096, "the merged cache was not saved to the folder's own file");
+            Check(Text(marker) == older + "\n", "the marker does not name the sibling");
         }
         Check(Read(sibling) == before, "seeding changed the sibling's file");
         Check(caches.empty(), "seeding leaked Vulkan objects");
@@ -611,8 +628,8 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         {
             PipelineCache cache(context, properties);
             Check(merges == 1 && CacheSize(cache.Handle()) == expected, "the newest sibling was not the one merged");
-            Check(Text(marker) == (once ? older : newer) + "\n", "the marker names another sibling");
         }
+        Check(Text(marker) == (once ? older : newer) + "\n", "the marker names another sibling");
         if (once) {
             SetAge(newerFile, -1h);
             merges = 0;
@@ -624,9 +641,9 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         } else std::puts("seed-newest: merged the sibling with the newest cache file");
         return 0;
     }
-    if (mode == "seed-invalid" || mode == "seed-foreign" || mode == "seed-truncated") {
+    if (mode == "seed-invalid" || mode == "seed-foreign" || mode == "seed-driver-uuid" || mode == "seed-truncated") {
         const auto good = MakeSibling(root, context, properties, newer, 4096);
-        const auto bad = MakeSibling(root, context, properties, older, 4096, mode == "seed-foreign" ? 99 : 42);
+        const auto bad = MakeSibling(root, context, properties, older, 4096, mode == "seed-foreign" ? 99 : 42, mode == "seed-driver-uuid" ? 1 : 0);
         if (mode == "seed-invalid") {
             std::fstream file(bad, std::ios::binary | std::ios::in | std::ios::out);
             const std::array<char, 4> zero{};
@@ -634,6 +651,9 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         }
         if (mode == "seed-truncated") std::filesystem::resize_file(bad, 100);
         SetAge(good, 2h);
+        const auto before = Read(bad);
+        const auto compatible = Read(good);
+        const auto createdBefore = creations.load();
         merges = 0;
         for (int start = 0; start < 2; ++start) {
             PipelineCache cache(context, properties);
@@ -641,6 +661,8 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
             Check(CacheSize(cache.Handle()) == 64, "the live cache changed although the sibling was not valid");
             Check(Text(marker) == "refused " + older + "\n", "an ignored sibling left no marker");
         }
+        Check(Read(bad) == before && Read(good) == compatible, "a refused seed changed a prior key");
+        Check(creations == createdBefore + 2, "a refused seed reached the Vulkan driver");
         std::printf("%.*s: ignored the sibling, left a marker and did not look again\n", static_cast<int>(mode.size()), mode.data());
         return 0;
     }
@@ -684,6 +706,7 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
     {
         PipelineCache retry(context, properties);
         Check(CacheSize(retry.Handle()) == 4096, "seeding could not retry after the allocation failure");
+        retry.SaveNow();
         Check(Text(marker) == older + "\n", "the retry left no marker");
     }
     Check(caches.empty(), "the retry leaked a Vulkan pipeline cache");
@@ -862,7 +885,13 @@ int main(int argc, char** argv) {
         Mark(cache->Handle(), 48, std::byte{0xa1});
         auto before = creations.load();
         cache->SaveNow();
-        Check(creations == before + 1 && Read(file) == external, "a smaller cache did not merge and keep the other writer's file");
+        const auto firstMerge = Read(file);
+        Check(creations == before + 1 && firstMerge.size() == external.size() &&
+              firstMerge[24 + 40] == static_cast<char>(0xb1) && firstMerge[24 + 48] == static_cast<char>(0xa1),
+              "a same-sized merge did not preserve both writers' entries");
+        before = creations.load();
+        cache->SaveNow();
+        Check(creations == before && Read(file) == firstMerge, "an idle save changed the merged file");
         for (const std::size_t bytes : {std::size_t{128}, std::size_t{160}}) {
             Grow(cache->Handle(), bytes);
             before = creations.load();
@@ -875,7 +904,7 @@ int main(int argc, char** argv) {
         }
         cache.reset();
         Check(caches.empty(), "the external-merge test leaked Vulkan objects");
-        std::puts("external-merge: a cache kept merging the file after another writer changed it, also after settling without a write");
+        std::puts("external-merge: merging preserved both writers' entries even when the file size stayed the same");
         return 0;
     }
 #ifdef _WIN32

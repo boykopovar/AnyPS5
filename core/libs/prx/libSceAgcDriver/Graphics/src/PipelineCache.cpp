@@ -285,32 +285,31 @@ void PipelineCache::seedFromSibling() try {
         std::error_code entryError;
         const auto folder = it->path().filename();
         const auto& key = folder.native();
-        if (key.size() != 16 || key.find_first_not_of(hexDigits) != key.npos || folder == own.filename() || !it->is_directory(entryError)) continue;
+        if (key.size() != 16 || key.find_first_not_of(hexDigits) != key.npos || folder == own.filename()) continue;
+        const bool directory = it->is_directory(entryError);
+        if (entryError == std::errc::no_such_file_or_directory) continue;
+        if (entryError) return;
+        if (!directory) continue;
         const auto candidate = root / folder / path.filename();
         const auto nativeCandidate = hostPath(candidate, entryError);
-        if (entryError) continue;
+        if (entryError) return;
         const auto time = std::filesystem::last_write_time(nativeCandidate, entryError);
-        if (entryError) continue;
-        if (newest.empty() || time > newestTime) {
+        if (entryError == std::errc::no_such_file_or_directory) continue;
+        if (entryError) return;
+        if (newest.empty() || time > newestTime || (time == newestTime && candidate < newest)) {
             newest = candidate;
             newestTime = time;
         }
     }
     if (error) return;
-    const auto mark = [&](const std::string& note) {
-        const auto text = note + "\n";
-        std::vector<std::byte> bytes(text.size());
-        std::memcpy(bytes.data(), text.data(), text.size());
-        ShaderRecompiler::WriteFileAtomically(marker, bytes);
-    };
     if (newest.empty()) {
-        mark("none");
+        markSeeded("none");
         return;
     }
     auto file = readFile(newest);
     if (file.state != FileState::Valid) {
         std::fprintf(stderr, "[pipeline-cache] not seeding from %s: %s\n", newest.string().c_str(), file.state == FileState::Invalid ? file.invalidReason : "unreadable");
-        if (file.state == FileState::Invalid) mark("refused " + newest.parent_path().filename().string());
+        if (file.state == FileState::Invalid) markSeeded("refused " + newest.parent_path().filename().string());
         return;
     }
     const auto data = file.Payload();
@@ -320,7 +319,7 @@ void PipelineCache::seedFromSibling() try {
     VkPipelineCache sibling = VK_NULL_HANDLE;
     if (context.Function<PFN_vkCreatePipelineCache>("vkCreatePipelineCache")(context.device, &info, nullptr, &sibling) != VK_SUCCESS) {
         std::fprintf(stderr, "[pipeline-cache] not seeding from %s: the driver refused it\n", newest.string().c_str());
-        mark("refused " + newest.parent_path().filename().string());
+        markSeeded("refused " + newest.parent_path().filename().string());
         return;
     }
     const auto result = context.Function<PFN_vkMergePipelineCaches>("vkMergePipelineCaches")(context.device, cache, 1, &sibling);
@@ -329,12 +328,20 @@ void PipelineCache::seedFromSibling() try {
         std::fprintf(stderr, "[pipeline-cache] not seeding from %s: merge failed (Vulkan result %d)\n", newest.string().c_str(), static_cast<int>(result));
         return;
     }
-    mark(newest.parent_path().filename().string());
+    pendingSeed = newest.parent_path().filename().string();
     std::fprintf(stderr, "[pipeline-cache] seeded %.1f KiB from %s into this recompiler's cache\n", static_cast<double>(data.size()) / 1024.0, newest.string().c_str());
 } catch (const std::bad_alloc&) {
     throw;
 } catch (const std::exception& failure) {
     std::fprintf(stderr, "[pipeline-cache] seeding skipped: %s\n", failure.what());
+}
+
+bool PipelineCache::markSeeded(std::string_view note) const {
+    auto marker = path;
+    marker += ".seeded";
+    std::string line(note);
+    line += '\n';
+    return ShaderRecompiler::WriteFileAtomically(marker, std::as_bytes(std::span(line.data(), line.size())));
 }
 
 void PipelineCache::load(std::vector<std::byte>& initialData) {
@@ -410,13 +417,16 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         return;
     }
     const auto onDisk = readHeader();
-    if (liveBytes == settledBytes && onDisk == settledFile) return;
+    if (pendingSeed.empty() && liveBytes == settledBytes && onDisk == settledFile) return;
     const bool fileUnchanged = holdsFile && settledFile.has_value() && onDisk == settledFile;
     if (!fileUnchanged) holdsFile = false;
     const auto started = std::chrono::steady_clock::now();
     const auto settle = [&](const std::optional<FileHeader>& file) {
         settledBytes = liveBytes;
         settledFile = file;
+    };
+    const auto markPersistedSeed = [&] {
+        if (!pendingSeed.empty() && markSeeded(pendingSeed)) pendingSeed.clear();
     };
     auto disk = fileUnchanged ? File{} : readFile();
     if (disk.state == FileState::Unreadable) {
@@ -478,10 +488,6 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             return;
         }
         if (getData(context.device, source, &size, nullptr) != VK_SUCCESS || size == 0) return;
-        if (merged != VK_NULL_HANDLE && size == disk.header.dataBytes) {
-            settle(disk.header);
-            return;
-        }
         const auto affordable = [&](std::uint64_t held) {
             if (final || size < CheckedSaveBytes) return true;
             const auto memory = hostMemory();
@@ -535,6 +541,11 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         return;
     }
     const FileHeader header{FileMagic, FileFormat, size, ShaderRecompiler::HashBytes(std::span<const std::byte>(contents + sizeof(FileHeader), size))};
+    if ((disk.state == FileState::Valid && header == disk.header) || (fileUnchanged && header == *settledFile)) {
+        settle(header);
+        markPersistedSeed();
+        return;
+    }
     std::memcpy(contents, &header, sizeof(header));
     bool throughMapping = false;
 #ifdef _WIN32
@@ -559,6 +570,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     }
     settle(header);
     if (source == cache) holdsFile = true;
+    markPersistedSeed();
     if (retried) std::fprintf(stderr, "[pipeline-cache] saved after a skipped save: %.1f KiB to %s in %.1f ms\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
     else if (final || profiling()) std::fprintf(stderr, "[pipeline-cache] saved %.1f KiB to %s in %.1f ms%s%s%s\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), mergedWithFile ? " (merged with the file)" : "", throughMapping ? " (written through a mapped file)" : "", final ? " (teardown)" : "");
 } catch (const std::bad_alloc&) {
