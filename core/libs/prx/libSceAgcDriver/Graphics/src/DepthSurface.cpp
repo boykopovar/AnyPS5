@@ -454,10 +454,10 @@ DepthSamplingState prepareUniformPlaneSampling(const Context& context, const Dep
         if (range.generation == 0u) return refuse("native multisample depth import requires tracked generations");
     }
     state.unevenPlanes = true;
-    const auto imports = [&](const GuestMemory::UnchangedQuery& plane, std::uint32_t elementBytes, const auto& read) {
-        if (HostDepthFormat(context, target.format) != target.format) return false;
+    const auto importRefusal = [&](const GuestMemory::UnchangedQuery& plane, std::uint32_t elementBytes, const auto& read, const char* unread) -> const char* {
+        if (HostDepthFormat(context, target.format) != target.format) return unread;
         const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, elementBytes, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);
-        return layout.Bytes() == plane.bytes && read(context, target, layout, state) == nullptr;
+        return layout.Bytes() == plane.bytes ? read(context, target, layout, state) : unread;
     };
     if (state.aliasDepth) {
         state.initialDepth = *state.aliasDepth;
@@ -465,11 +465,11 @@ DepthSamplingState prepareUniformPlaneSampling(const Context& context, const Dep
         const auto depthWord = uniformPlaneValue<std::uint32_t>(depth.address, depth.bytes);
         const auto depthValue = depthWord ? std::bit_cast<float>(*depthWord) : 0.0f;
         if (depthWord && depthValue >= 0.0f && depthValue <= 1.0f) state.initialDepth = depthValue;
-        else if (!imports(depth, 4u, readDepthPlane)) return refuse("native multisample depth plane without HTILE does not hold one depth value in [0, 1]");
+        else if (const auto* refusal = importRefusal(depth, 4u, readDepthPlane, "native multisample depth plane without HTILE does not hold one depth value in [0, 1]")) return refuse(refusal);
     }
     const auto stencilByte = uniformPlaneValue<std::uint8_t>(stencil.address, stencil.bytes);
     if (!stencilByte) {
-        if (!imports(stencil, 1u, readStencilPlane)) return refuse("native multisample stencil plane without HTILE does not hold one stencil value");
+        if (const auto* refusal = importRefusal(stencil, 1u, readStencilPlane, "native multisample stencil plane without HTILE does not hold one stencil value")) return refuse(refusal);
         stencilRead = true;
     }
     state.unevenPlanes = false;
