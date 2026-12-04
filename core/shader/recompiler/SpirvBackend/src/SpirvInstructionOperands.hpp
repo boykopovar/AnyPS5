@@ -7,7 +7,9 @@
 #include <bit>
 #include <cstdint>
 #include <initializer_list>
+#include <string>
 #include <string_view>
+#include <unordered_set>
 
 namespace ShaderRecompiler::SpirvInstructions {
 
@@ -28,6 +30,35 @@ std::uint32_t Result(const TInstruction& instruction) {
 inline bool KnownCoreOpcode(spv::Op op) {
     return static_cast<std::uint32_t>(op) < 4096u && std::string_view(spv::OpToString(op)) != "Unknown";
 }
+
+inline bool IsExtInst(spv::Op op) {
+    return op == spv::OpExtInst || op == spv::OpExtInstWithForwardRefsKHR;
+}
+
+class IdOnlyExtInstImports {
+public:
+    template<typename TInstruction>
+    void Add(const TInstruction& instruction) {
+        std::string name;
+        for (std::size_t index = 2u; index < instruction.size(); ++index) {
+            for (std::uint32_t shift = 0u; shift < 32u; shift += 8u) {
+                const auto character = static_cast<char>((instruction[index] >> shift) & 0xffu);
+                if (character == '\0') {
+                    if (name == "GLSL.std.450" || name.starts_with("NonSemantic.")) sets.insert(instruction[1]);
+                    return;
+                }
+                name.push_back(character);
+            }
+        }
+    }
+
+    [[nodiscard]] bool Contains(std::uint32_t id) const {
+        return sets.contains(id);
+    }
+
+private:
+    std::unordered_set<std::uint32_t> sets;
+};
 
 inline bool SpecConstantIdOperation(spv::Op op) {
     switch (op) {
@@ -94,7 +125,7 @@ inline bool SpecConstantIdOperation(spv::Op op) {
 }
 
 template<typename TInstruction, typename TVisitor>
-bool VisitIdOperands(const TInstruction& instruction, std::uint32_t switchLiteralWords, const TVisitor& visit) {
+bool VisitIdOperands(const TInstruction& instruction, std::uint32_t switchLiteralWords, const IdOnlyExtInstImports& extInstImports, const TVisitor& visit) {
     const auto size = instruction.size();
     const auto from = [&](std::size_t first) {
         for (auto index = first; index < size; ++index) visit(index);
@@ -226,6 +257,8 @@ bool VisitIdOperands(const TInstruction& instruction, std::uint32_t switchLitera
         only({1, 3, 4});
         return true;
     case spv::OpExtInst:
+    case spv::OpExtInstWithForwardRefsKHR:
+        if (size < 5u || !extInstImports.Contains(instruction[3])) return false;
         only({1, 3});
         from(5);
         return true;

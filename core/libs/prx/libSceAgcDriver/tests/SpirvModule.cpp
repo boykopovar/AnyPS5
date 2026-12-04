@@ -9,7 +9,11 @@
 #include <iterator>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <spirv/unified1/GLSL.std.450.h>
+#include <spirv/unified1/NonSemanticDebugPrintf.h>
+#include <spirv/unified1/OpenCLDebugInfo100.h>
 #include <spirv/unified1/spirv.hpp>
 #include <utility>
 #include <vector>
@@ -846,8 +850,11 @@ std::vector<std::uint32_t> computeModule(std::uint32_t bound, std::initializer_l
 
 std::vector<std::vector<std::uint32_t>> instructionsOf(const std::vector<std::uint32_t>& words, spv::Op code) {
     std::vector<std::vector<std::uint32_t>> found;
-    for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u; cursor += words[cursor] >> 16u) {
-        if ((words[cursor] & 0xffffu) == static_cast<std::uint32_t>(code)) found.emplace_back(words.begin() + static_cast<std::ptrdiff_t>(cursor), words.begin() + static_cast<std::ptrdiff_t>(cursor + (words[cursor] >> 16u)));
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        if (count == 0u || count > words.size() - cursor) throw std::runtime_error("truncated test SPIR-V instruction");
+        if ((words[cursor] & 0xffffu) == static_cast<std::uint32_t>(code)) found.emplace_back(words.begin() + static_cast<std::ptrdiff_t>(cursor), words.begin() + static_cast<std::ptrdiff_t>(cursor + count));
+        cursor += count;
     }
     return found;
 }
@@ -967,6 +974,64 @@ void testNormalizationDecodesSpecConstantOperations() {
     }
 }
 
+void testNormalizationKeepsUnclassifiedExtendedInstructions() {
+    SpirvModule module;
+    module.EmitCapability(spv::CapabilityShader);
+    const auto debug = module.Import("OpenCL.DebugInfo.100");
+    module.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+    const auto file = module.AllocateId();
+    module.EmitTypeDeclaration({spirvOp(3, spv::OpString), file, 0x78u});
+    const auto typeVoid = module.Type(spv::OpTypeVoid);
+    const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
+    const auto typeFunction = module.Type(spv::OpTypeFunction, typeVoid);
+    static_cast<void>(module.Constant(spv::OpConstant, typeU32, 7u));
+    const auto source = module.AllocateId();
+    const auto scope = module.AllocateId();
+    const auto inlined = module.AllocateId();
+    module.EmitGlobalVariable({spirvOp(6, spv::OpExtInst), typeVoid, source, debug, OpenCLDebugInfo100DebugSource, file});
+    module.EmitGlobalVariable({spirvOp(9, spv::OpExtInst), typeVoid, scope, debug, OpenCLDebugInfo100DebugCompilationUnit, 2u, 4u, source, spv::SourceLanguageGLSL});
+    module.EmitGlobalVariable({spirvOp(7, spv::OpExtInst), typeVoid, inlined, debug, OpenCLDebugInfo100DebugInlinedAt, 1000u, scope});
+    const auto entry = module.AllocateId();
+    module.EmitEntryPoint(spv::ExecutionModelGLCompute, entry, "main", {});
+    module.AddExecutionMode(entry, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+    module.AddFunction(spv::OpFunction, typeVoid, entry, spv::FunctionControlMaskNone, typeFunction);
+    module.AddFunction(spv::OpLabel, module.AllocateId());
+    module.AddFunction(spv::OpReturn);
+    module.AddFunction(spv::OpFunctionEnd);
+    const auto words = module.Finalize();
+    check(normalizedOrEmpty(words, "an OpenCL.DebugInfo.100 literal was treated as an id") == words, "a module with an unclassified extended instruction was normalized");
+}
+
+void testNormalizationDecodesKnownExtendedInstructions() {
+    SpirvModule module;
+    module.EmitCapability(spv::CapabilityShader);
+    module.EmitExtension("SPV_KHR_non_semantic_info");
+    const auto glsl = module.Import("GLSL.std.450");
+    const auto debug = module.Import("NonSemantic.DebugPrintf");
+    module.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+    const auto format = module.AllocateId();
+    module.EmitTypeDeclaration({spirvOp(3, spv::OpString), format, 0x7525u});
+    const auto typeVoid = module.Type(spv::OpTypeVoid);
+    const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
+    const auto typeFunction = module.Type(spv::OpTypeFunction, typeVoid);
+    const auto dead = module.Constant(spv::OpConstant, typeU32, 7u);
+    const auto live = module.Constant(spv::OpConstant, typeU32, 9u);
+    const auto entry = module.AllocateId();
+    module.EmitEntryPoint(spv::ExecutionModelGLCompute, entry, "main", {});
+    module.AddExecutionMode(entry, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+    module.AddFunction(spv::OpFunction, typeVoid, entry, spv::FunctionControlMaskNone, typeFunction);
+    module.AddFunction(spv::OpLabel, module.AllocateId());
+    module.AddFunction(spv::OpExtInst, typeU32, module.AllocateId(), glsl, GLSLstd450UMin, live, live);
+    module.AddFunction(spv::OpExtInst, typeVoid, module.AllocateId(), debug, NonSemanticDebugPrintfDebugPrintf, format, live);
+    module.AddFunction(spv::OpReturn);
+    module.AddFunction(spv::OpFunctionEnd);
+    const auto normalized = normalizedOrEmpty(module.Finalize(), "a module with id-only extended instructions was not normalized");
+    const auto constants = constantsOf(normalized);
+    const auto instructions = instructionsOf(normalized, spv::OpExtInst);
+    check(constants.size() == 1u && constants.contains(dead) && constants.at(dead) == std::vector<std::uint32_t>{9u}, "an id-only extended instruction's constant was not renumbered");
+    check(instructions.size() == 2u && instructions[0][5] == dead && instructions[0][6] == dead && instructions[1][5] == format && instructions[1][6] == dead, "GLSL or NonSemantic extended instruction operands were not rewritten");
+}
+
 void testNormalizationLeavesUnclassifiedOperandsAlone() {
     const auto module = computeModule(40u, {
         spirvOp(4, spv::OpConstant), 2u, 6u, 3u,
@@ -1081,6 +1146,8 @@ int main() {
     testNormalizationDropsDeadCompositeChains();
     testNormalizationKeepsFloatBitPatternsApart();
     testNormalizationDecodesSpecConstantOperations();
+    testNormalizationKeepsUnclassifiedExtendedInstructions();
+    testNormalizationDecodesKnownExtendedInstructions();
     testNormalizationLeavesUnclassifiedOperandsAlone();
     testCanonicalIdsAvoidUnclassifiedLiterals();
     testNormalizationDecodesEmittedExtensionOpcodes();

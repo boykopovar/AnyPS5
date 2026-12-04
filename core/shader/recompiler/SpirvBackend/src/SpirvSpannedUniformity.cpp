@@ -11,6 +11,7 @@ namespace ShaderRecompiler {
 namespace {
 
 using Instruction = std::vector<std::uint32_t>;
+using SpirvInstructions::IdOnlyExtInstImports;
 using SpirvInstructions::Opcode;
 using SpirvInstructions::Result;
 using SpirvInstructions::VisitIdOperands;
@@ -27,6 +28,7 @@ struct Function {
 };
 
 struct Module {
+    IdOnlyExtInstImports extInstImports;
     std::unordered_map<std::uint32_t, std::uint32_t> builtins;
     std::unordered_map<std::uint32_t, std::uint32_t> storageClasses;
     std::unordered_map<std::uint32_t, std::uint32_t> pointerClasses;
@@ -47,6 +49,9 @@ Module Parse(std::span<const std::uint32_t> words) {
         Instruction instruction(words.begin() + static_cast<std::ptrdiff_t>(cursor), words.begin() + static_cast<std::ptrdiff_t>(cursor + count));
         cursor += count;
         switch (Opcode(instruction)) {
+        case spv::OpExtInstImport:
+            module.extInstImports.Add(instruction);
+            break;
         case spv::OpDecorate:
             if (instruction.size() >= 4u && instruction[2] == spv::DecorationBuiltIn) module.builtins[instruction[1]] = instruction[3];
             if (instruction.size() >= 3u && instruction[2] == spv::DecorationNonWritable) module.nonWritable.insert(instruction[1]);
@@ -591,7 +596,7 @@ private:
                     }
                     if (!varying) {
                         const auto use = [&](std::size_t operand) { inherit(instruction[operand]); };
-                        if (!VisitIdOperands(instruction, 1u, use)) {
+                        if (!VisitIdOperands(instruction, 1u, module.extInstImports, use)) {
                             for (std::size_t operand = 1u; operand < instruction.size(); ++operand) use(operand);
                         }
                     }
