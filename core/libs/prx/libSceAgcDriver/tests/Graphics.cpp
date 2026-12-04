@@ -13399,6 +13399,11 @@ void unorm4_4_4_4TargetTests() {
         const auto keyed = AgcDriver::Graphics::DecodeState(changed);
         Require(keyed.color.format == VK_FORMAT_R16_UINT && keyed.color.packing == ColorExportPacking::Unorm4_4_4_4 && keyed.color.dccAddress == 0x123400u && keyed.color.dccAlphaOnMsb == alphaOnMsb, "a DCC 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " lost its keys or the side its alpha nibble is on");
         Require(AgcDriver::Graphics::ColorTargetDccClearFormat(keyed.color) == VK_FORMAT_R4G4B4A4_UNORM_PACK16 && AgcDriver::Graphics::SurfaceForTarget(keyed.color).dccAddress == 0x123400u, "a DCC 4_4_4_4 unorm target does not expand its clear codes over four nibbles, or its resident surface lost the keys");
+        auto blending = changed;
+        blending.context[0x1e0] = 0x61610161u;
+        const auto proxy = AgcDriver::Graphics::DecodeState(blending);
+        Require(proxy.color.dccAddress == keyed.color.dccAddress && proxy.color.blendProxy && proxy.blend.blendEnable && proxy.blend.colorBlendOp == VK_BLEND_OP_MAX && proxy.blend.alphaBlendOp == VK_BLEND_OP_MAX, "a MAX blend into a DCC 4_4_4_4 unorm target did not use an unpacked attachment");
+        Require(AgcDriver::Graphics::ExportPackings(proxy)[0] == ColorExportPacking::None && AgcDriver::Graphics::ExportMappings(proxy)[0] == 0xe4u, "the DCC blend proxy received packed or component-swapped fragment output");
         struct NibbleClear {
             AgcDriver::Graphics::DccKeys keys;
             std::uint16_t word;

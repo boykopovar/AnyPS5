@@ -194,6 +194,12 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     VkPipelineColorBlendAttachmentState blend{};
     blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    if (color.blendProxy) {
+        blend.blendEnable = VK_TRUE;
+        blend.srcColorBlendFactor = blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.srcAlphaBlendFactor = blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.colorBlendOp = blend.alphaBlendOp = VK_BLEND_OP_MAX;
+    }
     state.blends = {blend};
     state.blend = blend;
     state.blendConstants = {};
@@ -353,6 +359,21 @@ void MetadataPassTests(AgcDriver::VulkanDevice& device, Block& block, Block& key
     }
 }
 
+void BlendTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::span<const std::pair<std::uint32_t, std::uint32_t>> swaps, std::span<const std::uint32_t> distinctChannels) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
+    for (const auto& [swap, drawn] : swaps) {
+        auto color = DecodeTarget(block, keys, swap);
+        color.blendProxy = true;
+        std::memset(block.data, 0x5a, block.bytes);
+        std::memset(keys.data, 0x40, KeyBytes);
+        const auto clear = ClearWord(DccKeys::Clear0001, swap);
+        const std::string what = "a MAX blend over DCC clear keys with component swap " + std::to_string(swap);
+        Draw(device, color, Float32Export, distinctChannels);
+        ExpectSurface(device, block, layout, std::vector<std::uint16_t>(block.bytes / 2u, clear), drawn | clear, what);
+        RequireUncompressedKeys(keys, what);
+    }
+}
+
 bool PendingKeyFillTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::span<const std::pair<std::uint32_t, std::uint32_t>> swaps, std::span<const std::uint32_t> distinctChannels) {
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
     std::uint32_t seed = 2000;
@@ -405,6 +426,10 @@ int main() {
         constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 2> alphaLowSwaps{{{2u, 0x127eu}, {3u, 0x721eu}}};
         ClearTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels);
         ClearTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
+        if (std::getenv("APS5_NO_RESIDENT_TARGETS") == nullptr) {
+            BlendTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels);
+            BlendTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
+        }
         MetadataPassTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels);
         MetadataPassTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
         const bool filled = PendingKeyFillTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels) && PendingKeyFillTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
