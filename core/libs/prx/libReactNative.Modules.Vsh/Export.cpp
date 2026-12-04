@@ -18,6 +18,26 @@ constexpr int RN_EVP_CTRL_GCM_SET_TAG = 0x11;
 constexpr int RN_GCM_IV_LENGTH = 12;
 constexpr int RN_GCM_TAG_LENGTH = 16;
 
+bool Hs256Mac_nid_no_patch(unsigned char tag[16], const unsigned char* hmacKey, const unsigned char* partA, int partALength, const unsigned char* partB, const unsigned char* partC, int partCLength) {
+    HmacContext context;
+    HMAC_CTX_init_nid_postfix(&context);
+    unsigned char lengthBytes[8];
+    const std::uint64_t bitLength = static_cast<std::uint64_t>(static_cast<std::uint32_t>(partALength)) * 8u;
+    for (int i = 0; i < 8; ++i) lengthBytes[i] = static_cast<unsigned char>(bitLength >> ((7 - i) * 8));
+    unsigned char digest[32];
+    std::uint32_t digestLength = 0;
+    const bool ok = HMAC_Init_ex_nid_postfix(&context, hmacKey, 16, EVP_sha256_nid_postfix(), nullptr) == 1 &&
+        HMAC_Update_nid_postfix(&context, partA, static_cast<std::size_t>(partALength)) == 1 &&
+        HMAC_Update_nid_postfix(&context, partB, 16) == 1 &&
+        HMAC_Update_nid_postfix(&context, partC, static_cast<std::size_t>(partCLength)) == 1 &&
+        HMAC_Update_nid_postfix(&context, lengthBytes, sizeof(lengthBytes)) == 1 &&
+        HMAC_Final_nid_postfix(&context, digest, &digestLength) == 1;
+    HMAC_CTX_cleanup_nid_postfix(&context);
+    if (!ok) return false;
+    for (int i = 0; i < 16; ++i) tag[i] = digest[i];
+    return true;
+}
+
 }
 
 extern "C" {
@@ -26,12 +46,35 @@ int APS5_VABI CreateWebApiLibCtx() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI CryptographyDecryptAES128CBC() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI CryptographyDecryptAES128CBC(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* key, const unsigned char* iv) {
+    if (!out || !in || !key || !iv) return 0;
+    LibreSslEvpCipherCtx* ctx = EVP_CIPHER_CTX_new_nid_postfix();
+    if (!ctx) return 0;
+    int length = 0;
+    if (EVP_DecryptInit_ex_nid_postfix(ctx, reinterpret_cast<const LibreSslEvpCipher*>(EVP_aes_128_cbc_nid_postfix()), nullptr, nullptr, nullptr) != 1 ||
+        EVP_DecryptInit_ex_nid_postfix(ctx, nullptr, nullptr, key, iv) != 1 ||
+        EVP_DecryptUpdate_nid_postfix(ctx, out, &length, in, inLength) != 1) {
+        EVP_CIPHER_CTX_free_nid_postfix(ctx);
+        return 0;
+    }
+    int total = length;
+    if (EVP_DecryptFinal_ex_nid_postfix(ctx, out + total, &length) != 1) {
+        EVP_CIPHER_CTX_free_nid_postfix(ctx);
+        return 0;
+    }
+    total += length;
+    EVP_CIPHER_CTX_free_nid_postfix(ctx);
+    return total;
 }
 
-int APS5_VABI CryptographyDecryptAES128CBC_HS256() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI CryptographyDecryptAES128CBC_HS256(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* authData, int authDataLength, const unsigned char* keyMaterial, const unsigned char* hmacKey, const unsigned char* tag) {
+    if (!out || !in || !authData || !keyMaterial || !hmacKey || !tag) return 0;
+    unsigned char computed[16];
+    if (!Hs256Mac_nid_no_patch(computed, hmacKey, authData, authDataLength, hmacKey, in, inLength)) return 0;
+    unsigned int difference = 0;
+    for (int i = 0; i < 16; ++i) difference |= static_cast<unsigned int>(computed[i] ^ tag[i]);
+    if (difference != 0) return 0;
+    return CryptographyDecryptAES128CBC(out, in, inLength, keyMaterial + 16, hmacKey);
 }
 
 int APS5_VABI CryptographyDecryptAES128GCM(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* aad, int aadLength, const unsigned char* key, const unsigned char* iv, const unsigned char* tag) {
@@ -58,8 +101,25 @@ int APS5_VABI CryptographyDecryptAES128GCM(unsigned char* out, const unsigned ch
     return total;
 }
 
-int APS5_VABI CryptographyEncryptAES128CBC() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI CryptographyEncryptAES128CBC(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* key, const unsigned char* iv) {
+    if (!out || !in || !key || !iv) return 0;
+    LibreSslEvpCipherCtx* ctx = EVP_CIPHER_CTX_new_nid_postfix();
+    if (!ctx) return 0;
+    int length = 0;
+    if (EVP_EncryptInit_ex_nid_postfix(ctx, reinterpret_cast<const LibreSslEvpCipher*>(EVP_aes_128_cbc_nid_postfix()), nullptr, nullptr, nullptr) != 1 ||
+        EVP_EncryptInit_ex_nid_postfix(ctx, nullptr, nullptr, key, iv) != 1 ||
+        EVP_EncryptUpdate_nid_postfix(ctx, out, &length, in, inLength) != 1) {
+        EVP_CIPHER_CTX_free_nid_postfix(ctx);
+        return 0;
+    }
+    int total = length;
+    if (EVP_EncryptFinal_ex_nid_postfix(ctx, out + total, &length) != 1) {
+        EVP_CIPHER_CTX_free_nid_postfix(ctx);
+        return 0;
+    }
+    total += length;
+    EVP_CIPHER_CTX_free_nid_postfix(ctx);
+    return total;
 }
 
 int APS5_VABI CryptographyEncryptAES128GCM(unsigned char* out, unsigned char* tag, const unsigned char* in, int inLength, const unsigned char* aad, int aadLength, const unsigned char* key, const unsigned char* iv) {
@@ -343,8 +403,13 @@ int APS5_VABI sceRemotePlayClientTerminateStreaming() {
 
 extern "C" {
 
-int APS5_VABI CryptographyEncryptAES128CBC_HS256() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI CryptographyEncryptAES128CBC_HS256(unsigned char* out, unsigned char* mac, const unsigned char* in, int inLength, const unsigned char* authData, int authDataLength, const unsigned char* keyMaterial, const unsigned char* iv) {
+    if (!out || !mac || !in || !authData || !keyMaterial || !iv) return 0;
+    const int total = CryptographyEncryptAES128CBC(out, in, inLength, keyMaterial + 16, iv);
+    if (total == 0) return 0;
+    const int aligned = (total + 15) & ~15;
+    if (!Hs256Mac_nid_no_patch(mac, keyMaterial, authData, authDataLength, iv, out, aligned)) return 0;
+    return total;
 }
 
 int APS5_VABI PSNowRequestClientId() {

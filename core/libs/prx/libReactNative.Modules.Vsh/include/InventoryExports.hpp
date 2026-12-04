@@ -6,10 +6,10 @@
 extern "C" {
 
 int APS5_VABI CreateWebApiLibCtx();
-int APS5_VABI CryptographyDecryptAES128CBC();
-int APS5_VABI CryptographyDecryptAES128CBC_HS256();
+int APS5_VABI CryptographyDecryptAES128CBC(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* key, const unsigned char* iv);
+int APS5_VABI CryptographyDecryptAES128CBC_HS256(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* authData, int authDataLength, const unsigned char* keyMaterial, const unsigned char* hmacKey, const unsigned char* tag);
 int APS5_VABI CryptographyDecryptAES128GCM(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* aad, int aadLength, const unsigned char* key, const unsigned char* iv, const unsigned char* tag);
-int APS5_VABI CryptographyEncryptAES128CBC();
+int APS5_VABI CryptographyEncryptAES128CBC(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* key, const unsigned char* iv);
 int APS5_VABI CryptographyEncryptAES128GCM(unsigned char* out, unsigned char* tag, const unsigned char* in, int inLength, const unsigned char* aad, int aadLength, const unsigned char* key, const unsigned char* iv);
 int APS5_VABI CryptographyGenerateHmacSha256(unsigned char* out, const unsigned char* data, int dataLength, const unsigned char* key, int keyLength);
 int APS5_VABI DestroyWebApiLibCtx();
@@ -77,7 +77,7 @@ int APS5_VABI sceRemotePlayClientStopMicCapture();
 int APS5_VABI sceRemotePlayClientTerminateStreaming();
 
 
-int APS5_VABI CryptographyEncryptAES128CBC_HS256();
+int APS5_VABI CryptographyEncryptAES128CBC_HS256(unsigned char* out, unsigned char* mac, const unsigned char* in, int inLength, const unsigned char* authData, int authDataLength, const unsigned char* keyMaterial, const unsigned char* iv);
 int APS5_VABI PSNowRequestClientId();
 int APS5_VABI InitializeAsmNetLib();
 int APS5_VABI PSNowSetFeedbackResult();
