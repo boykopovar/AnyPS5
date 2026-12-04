@@ -202,6 +202,7 @@ bool HostImportCovers(const Context& context, std::uint64_t address, std::size_t
 bool HostImportSegmentsCover(const Context& context, std::uint64_t address, std::size_t bytes);
 bool ReadTrappableHostImportCovers(const Context& context, std::uint64_t address, std::size_t bytes, std::uint64_t page);
 bool ComparedHostImportCovers(const Context& context, std::uint64_t address, std::size_t bytes);
+bool RewatchSampledRange(std::uint64_t address, std::size_t bytes);
 std::uint64_t HostImportSetGeneration();
 struct RegisteredPiece {
     std::uint64_t address;
