@@ -100,12 +100,26 @@ bool SkipRefusedDraws() {
     return skip;
 }
 
+namespace {
+
+struct SynchronousDrawCompileTag;
+
+}
+
 bool AsyncDrawCompile() {
     static const bool enabled = [] {
         const char* text = std::getenv("APS5_ASYNC_DRAW_COMPILE");
         return text != nullptr && std::strcmp(text, "0") != 0;
     }();
-    return enabled;
+    return enabled && !HostThreadSlot<bool, SynchronousDrawCompileTag>::Get();
+}
+
+SynchronousDrawCompileScope::SynchronousDrawCompileScope() : previous(HostThreadSlot<bool, SynchronousDrawCompileTag>::Get()) {
+    HostThreadSlot<bool, SynchronousDrawCompileTag>::Set(true);
+}
+
+SynchronousDrawCompileScope::~SynchronousDrawCompileScope() {
+    HostThreadSlot<bool, SynchronousDrawCompileTag>::Set(previous);
 }
 
 std::size_t AsyncComputePipelineWords() {
@@ -263,7 +277,7 @@ struct RefusedShaders {
 };
 
 RefusedShaders& refusedShaders() {
-    static RefusedShaders shaders;
+    static auto& shaders = *new RefusedShaders;
     return shaders;
 }
 

@@ -271,6 +271,10 @@ void TestHeaps() {
     Require(sceNpAllocateKernelMemoryNoAlignment(0x4000, "np-test", nullptr, &memory) == 0 && memory.address != nullptr,
         "kernel memory allocation accepts a null address output");
     Require(sceNpFreeKernelMemory(&memory) == 0 && memory.address == nullptr, "kernel memory is released");
+    errno = 71;
+    Require(sceNpAllocateKernelMemoryNoAlignment(0x4000, "np-test", reinterpret_cast<void**>(std::uintptr_t{0x10}), &memory) == NpInvalidArgument && errno == 71,
+        "kernel memory allocation fails on unwritable address pointer");
+    Require(sceNpFreeKernelMemory(&memory) == 0 && memory.address == nullptr, "kernel memory is released");
 
     Require(sceNpArchInit() == 0 && sceNpArchInit() == 0, "the library initialises more than once");
     NpAllocatorEx* global = sceNpGlobalHeapGetAllocatorExPtr();
@@ -742,6 +746,78 @@ void TestRingBuf() {
     sceNpMemoryHeapDestroy(&memoryHeap);
 }
 
+template <typename Call>
+bool RefusesGuestMemory(Call call) {
+    try {
+        call();
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+void TestRingBufGuestPointers() {
+    auto* const ring = reinterpret_cast<NpRingBuf*>(0x10);
+    auto* const memory = reinterpret_cast<NpRingBufMemory*>(0x10);
+    auto* const bytes = reinterpret_cast<std::uint8_t*>(0x10);
+    auto* const size = reinterpret_cast<std::size_t*>(0x10);
+    std::size_t blockSize = 0;
+    char out[8] = {};
+    errno = 71;
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBufC1Ev(ring); }) && RefusesGuestMemory([&] { _ZN3sce2np7RingBufD1Ev(ring); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4ctorEv(ring); }) && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf7DestroyEv(ring); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5ClearEv(ring); }) && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4InitEPvm(ring, out, sizeof(out)); }),
+        "an unmapped ring buffer is refused by its lifecycle members");
+    Require(RefusesGuestMemory([&] { _ZNK3sce2np7RingBuf7IsEmptyEv(ring); }) && RefusesGuestMemory([&] { _ZNK3sce2np7RingBuf11GetDataSizeEv(ring); })
+            && RefusesGuestMemory([&] { _ZNK3sce2np7RingBuf11GetFreeSizeEv(ring); }),
+        "an unmapped ring buffer is refused by its queries");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf16CheckoutForWriteEPm(ring, &blockSize); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf15CheckinForWriteEm(ring, 1); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf15CheckoutForReadEPm(ring, &blockSize); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf14CheckinForReadEm(ring, 1); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(ring, "a", 1); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4ReadEPvm(ring, out, 1); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4PeekEmPvm(ring, 0, out, 1); }),
+        "an unmapped ring buffer is refused by its data members");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemoryC1EP16SceNpAllocatorEx(memory, nullptr); })
+            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemoryD1Ev(memory); })
+            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory4dtorEv(memory); })
+            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory4InitEm(memory, 4); })
+            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory7DestroyEv(memory); })
+            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory6ExpandEm(memory, 4); }),
+        "an unmapped memory ring buffer is refused");
+    Require(errno == 71, "refusing unmapped ring buffers keeps errno");
+
+    std::uint8_t storage[8] = {};
+    NpRingBuf local {};
+    _ZN3sce2np7RingBufC1Ev(&local);
+    Require(_ZN3sce2np7RingBuf4InitEPvm(&local, storage, sizeof(storage)) == 0, "a ring buffer takes host storage");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(&local, bytes, 3); }) && _ZNK3sce2np7RingBuf7IsEmptyEv(&local),
+        "an unmapped source is refused before anything is queued");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf16CheckoutForWriteEPm(&local, size); }),
+        "an unmapped write block size is refused");
+    Require(_ZN3sce2np7RingBuf5WriteEPKvm(&local, "abc", 3) == 0, "a ring buffer queues three bytes");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4ReadEPvm(&local, bytes, 2); }) && _ZNK3sce2np7RingBuf11GetDataSizeEv(&local) == 3,
+        "an unmapped destination is refused before anything is consumed");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4PeekEmPvm(&local, 0, bytes, 2); }), "an unmapped peek destination is refused");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf15CheckoutForReadEPm(&local, size); }),
+        "an unmapped read block size is refused");
+    Require(_ZN3sce2np7RingBuf4ReadEPvm(&local, out, 3) == 0 && std::memcmp(out, "abc", 3) == 0, "the refused calls left the data in place");
+
+    NpRingBuf unmappedStorage {};
+    _ZN3sce2np7RingBufC1Ev(&unmappedStorage);
+    Require(_ZN3sce2np7RingBuf4InitEPvm(&unmappedStorage, bytes, 8) == 0, "a ring buffer records storage without touching it");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(&unmappedStorage, "abc", 3); })
+            && _ZNK3sce2np7RingBuf7IsEmptyEv(&unmappedStorage),
+        "unmapped storage is refused before anything is queued");
+
+    NpRingBufMemory unmappedAllocator {};
+    _ZN3sce2np13RingBufMemoryC1EP16SceNpAllocatorEx(&unmappedAllocator, reinterpret_cast<NpAllocatorEx*>(0x10));
+    Require(RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory4InitEm(&unmappedAllocator, 4); }) && unmappedAllocator.ringBuf.buf == nullptr,
+        "an unmapped allocator is refused");
+    Require(errno == 71, "refusing unmapped guest memory keeps errno");
+}
+
 void TestRingBufBounds() {
     constexpr int NoSpace = static_cast<int>(0x80559E0A);
     std::uint8_t storage[8];
@@ -1034,6 +1110,9 @@ void TestCallouts() {
         "a queued callout cannot be queued again");
     Require(sceNpCalloutStopOnCtx(&context, &stopped, &wasPending) == 0 && wasPending == 1, "a queued callout is removed");
     Require(sceNpCalloutStopOnCtx(&context, &stopped, &wasPending) == 0 && wasPending == 0, "removing twice reports nothing pending");
+    Require(sceNpCalloutStartOnCtx(&context, &stopped, 60000000, RecordUnexpected, nullptr) == 0, "a stopped callout can be queued again");
+    Require(sceNpCalloutStopOnCtx(&context, &stopped, reinterpret_cast<int*>(0x10)) == NpInvalidArgument, "an unwritable pending flag is refused");
+    Require(sceNpCalloutStopOnCtx(&context, &stopped, &wasPending) == 0 && wasPending == 1, "a refused stop leaves the callout queued");
 
     NpCallout queuedFirst {};
     NpCallout queuedSecond {};
@@ -2233,6 +2312,45 @@ void TestStreamHelpers() {
         "WriteFilledData refuses a callback that reports more bytes than it was given");
 }
 
+void TestValueObjectsUnmapped() {
+    const auto throws = [](auto call) {
+        try {
+            call();
+        } catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    };
+    const std::uintptr_t unmapped = 0x10;
+    auto* const unmappedTitleId = reinterpret_cast<NpTitleIdObject*>(unmapped);
+    NpTitleIdObject titleId {};
+    _ZN3sce2np9NpTitleIdC1Ev(&titleId);
+    Require(_ZNK3sce2np9NpTitleId7IsEmptyEv(&titleId), "a default title id object is empty");
+    Require(throws([&] { _ZN3sce2np9NpTitleIdC1Ev(unmappedTitleId); }), "constructing an unmapped title id object throws");
+    Require(throws([&] { _ZN3sce2np9NpTitleIdC1ERKS1_(&titleId, unmappedTitleId); }), "copying an unmapped title id object throws");
+    Require(throws([&] { _ZN3sce2np9NpTitleIdaSERKS1_(&titleId, unmappedTitleId); }), "assigning from an unmapped title id object throws");
+    Require(throws([&] { _ZNK3sce2np9NpTitleId7IsEmptyEv(unmappedTitleId); }), "IsEmpty on an unmapped title id object throws");
+    Require(throws([&] { _ZNK3sce2np9NpTitleId6EqualsEPKc(&titleId, reinterpret_cast<const char*>(unmapped)); }), "comparing with an unmapped title id string throws");
+    Require(throws([&] { _ZN3sce2npeqERKNS0_9NpTitleIdES3_(&titleId, unmappedTitleId); }), "== with an unmapped title id object throws");
+    Require(_ZNK3sce2np9NpTitleId7IsEmptyEv(&titleId), "a failed copy leaves the title id object as it was");
+    auto* const unmappedSecret = reinterpret_cast<NpTitleSecretObject*>(unmapped);
+    NpTitleSecretObject secret {};
+    _ZN3sce2np13NpTitleSecretC1Ev(&secret);
+    Require(throws([&] { _ZN3sce2np13NpTitleSecretC1Ev(unmappedSecret); }), "constructing an unmapped title secret object throws");
+    Require(throws([&] { _ZN3sce2np13NpTitleSecret13SetSecretDataEPvm(&secret, reinterpret_cast<void*>(unmapped), 128); }), "setting secret data from an unmapped buffer throws");
+    Require(throws([&] { _ZNK3sce2np13NpTitleSecret6EqualsEPvm(&secret, reinterpret_cast<void*>(unmapped), 128); }), "comparing with unmapped secret data throws");
+    Require(throws([&] { _ZN3sce2npeqERKNS0_13NpTitleSecretES3_(&secret, unmappedSecret); }), "== with an unmapped title secret object throws");
+    Require(_ZNK3sce2np13NpTitleSecret7IsEmptyEv(&secret), "a failed copy leaves the title secret object as it was");
+    auto* const unmappedCommId = reinterpret_cast<NpCommIdObject*>(unmapped);
+    NpCommIdObject commId {};
+    _ZN3sce2np8NpCommIdC1Ev(&commId);
+    Require(throws([&] { _ZN3sce2np8NpCommIdC1Ev(unmappedCommId); }), "constructing an unmapped communication id object throws");
+    Require(throws([&] { _ZNK3sce2np8NpCommId7IsEmptyEv(unmappedCommId); }), "IsEmpty on an unmapped communication id object throws");
+    Require(throws([&] { _ZNK3sce2np8NpCommId6EqualsERKS1_(&commId, unmappedCommId); }), "comparing with an unmapped communication id object throws");
+    Require(throws([&] { _ZN3sce2npneERKNS0_8NpCommIdES3_(unmappedCommId, &commId); }), "!= with an unmapped communication id object throws");
+    Require(_ZNK3sce2np8NpCommId7IsEmptyEv(&commId), "a failed copy leaves the communication id object as it was");
+}
+
 void TestRefObjects() {
     NpRefObject object {};
     std::memset(&object, 0x77, sizeof(object));
@@ -2419,9 +2537,11 @@ int main() {
     TestAllocatorExRecorded();
     TestRingBuf();
     TestRingBufBounds();
+    TestRingBufGuestPointers();
     TestMemoryStreams();
     TestTitleIdObjects();
     TestTitleSecretObjects();
+    TestValueObjectsUnmapped();
     TestStreamHelpers();
     TestRefObjects();
     TestCommIdObjects();
