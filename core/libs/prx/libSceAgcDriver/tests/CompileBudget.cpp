@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -13,7 +14,9 @@
 namespace {
 
 using namespace std::chrono_literals;
+using AgcDriver::BackgroundCompileBuildsFor;
 using AgcDriver::BackgroundCompileLimitFor;
+using AgcDriver::CgroupHeadroomUnder;
 using AgcDriver::CompileBudget;
 using AgcDriver::CompileMemory;
 using AgcDriver::CompileReserveFor;
@@ -22,12 +25,179 @@ void Require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
+constexpr std::uint64_t GiB = std::uint64_t{1} << 30u;
+
+bool Eventually(const std::function<bool()>& condition) {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!condition()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(1ms);
+    }
+    return true;
+}
+
+void WaitUntil(const std::function<bool()>& condition, const std::string& message) {
+    Require(Eventually(condition), message);
+}
+
 void CheckLimitPolicy() {
-    Require(BackgroundCompileLimitFor(nullptr) == 8192u * 1024u, "an unset APS5_BACKGROUND_COMPILE_KIB is not 8 MiB");
+    Require(!BackgroundCompileLimitFor(nullptr).has_value(), "an unset APS5_BACKGROUND_COMPILE_KIB set a byte limit");
+    Require(!BackgroundCompileLimitFor("").has_value(), "an empty APS5_BACKGROUND_COMPILE_KIB set a byte limit");
     Require(BackgroundCompileLimitFor("16") == 16u * 1024u, "APS5_BACKGROUND_COMPILE_KIB=16 is not 16 KiB");
     Require(BackgroundCompileLimitFor("0") == 0u, "APS5_BACKGROUND_COMPILE_KIB=0 leaves room");
-    Require(CompileReserveFor(nullptr) == 0u, "an unset APS5_COMPILE_RESERVE_MB reserves memory");
-    Require(CompileReserveFor("8192") == 8192ull << 20u, "APS5_COMPILE_RESERVE_MB=8192 is not 8 GiB");
+    for (const char* rejected : {"-1", "abc", "16k", " 16", "+16", "18014398509481984", "99999999999999999999999"}) Require(!BackgroundCompileLimitFor(rejected).has_value(), std::string("APS5_BACKGROUND_COMPILE_KIB=") + rejected + " set a byte limit");
+    Require(BackgroundCompileLimitFor("18014398509481983") == std::uint64_t{18014398509481983u} * 1024u, "the largest APS5_BACKGROUND_COMPILE_KIB that fits in bytes was not taken");
+}
+
+void CheckBuildCountPolicy() {
+    Require(BackgroundCompileBuildsFor(nullptr, 32) == 3, "an unset APS5_BACKGROUND_COMPILE_BUILDS allowed " + std::to_string(BackgroundCompileBuildsFor(nullptr, 32)) + " builds on 32 hardware threads, not 3");
+    Require(BackgroundCompileBuildsFor("", 32) == 3, "an empty APS5_BACKGROUND_COMPILE_BUILDS did not take the default of 3");
+    Require(BackgroundCompileBuildsFor(nullptr, 8) == 2, "an unset APS5_BACKGROUND_COMPILE_BUILDS on 8 hardware threads did not allow a quarter of them");
+    Require(BackgroundCompileBuildsFor(nullptr, 3) == 1 && BackgroundCompileBuildsFor(nullptr, 0) == 1, "a host with fewer than four hardware threads allowed no build or more than one");
+    Require(BackgroundCompileBuildsFor("5", 8) == 5, "APS5_BACKGROUND_COMPILE_BUILDS=5 did not allow five builds");
+    Require(BackgroundCompileBuildsFor("0", 32) == 1, "APS5_BACKGROUND_COMPILE_BUILDS=0 allowed no build");
+    Require(BackgroundCompileBuildsFor("4294967295", 32) == 4294967295u, "the largest APS5_BACKGROUND_COMPILE_BUILDS was not taken");
+    for (const char* rejected : {"-1", "-0", "three", "3 ", "0x3", "4294967296", "18446744073709551617"}) Require(BackgroundCompileBuildsFor(rejected, 32) == 3, std::string("APS5_BACKGROUND_COMPILE_BUILDS=") + rejected + " allowed " + std::to_string(BackgroundCompileBuildsFor(rejected, 32)) + " builds instead of the default of 3");
+}
+
+void CheckReservePolicy() {
+    Require(CompileReserveFor(0, nullptr) == 0u, "no installed memory and no APS5_COMPILE_RESERVE_MB reserved memory");
+    Require(CompileReserveFor(0, "8192") == 8 * GiB, "APS5_COMPILE_RESERVE_MB=8192 is not 8 GiB");
+    Require(CompileReserveFor(64 * GiB, nullptr) == 8 * GiB, "no configured reserve did not keep an eighth of installed memory");
+    Require(CompileReserveFor(64 * GiB, "10240") == 10 * GiB, "APS5_COMPILE_RESERVE_MB=10240 on a 64 GiB host kept " + std::to_string(CompileReserveFor(64 * GiB, "10240") / MiB) + " MiB free, not 10240");
+    Require(CompileReserveFor(128 * GiB, "10240") == 16 * GiB, "a configured reserve below an eighth of installed memory lowered the reserve");
+    Require(CompileReserveFor(0, "17592186044415") == std::uint64_t{17592186044415u} << 20u, "the largest APS5_COMPILE_RESERVE_MB that fits in bytes was not taken");
+    for (const char* rejected : {"-1", "-10240", "10G", "1e4", "17592186044416", "99999999999999999999999"}) Require(CompileReserveFor(64 * GiB, rejected) == 8 * GiB, std::string("APS5_COMPILE_RESERVE_MB=") + rejected + " reserved " + std::to_string(CompileReserveFor(64 * GiB, rejected) / MiB) + " MiB instead of an eighth of installed memory");
+}
+
+void CheckEstimate() {
+    Require(CompileMemory::EstimateHostBytes(0) == 128 * MiB, "an empty module is not charged the 128 MiB every build takes");
+    Require(CompileMemory::EstimateHostBytes(6659472u) >= 2800000000ull, "the estimate for the 6.66 MB module is below the 2.8 GB NVVM measured");
+    Require(CompileMemory::EstimateHostBytes(1597920u * 4u) >= std::uint64_t{2950} * MiB, "the estimate for a 1.6 M-word module is below the 2,950 MiB one build was measured at");
+}
+
+constexpr std::uint64_t Giant = 1597920u * 4u;
+
+struct Builds {
+    std::atomic<unsigned> running{0};
+    std::atomic<unsigned> most{0};
+    std::atomic<unsigned> skipped{0};
+    std::atomic<bool> release{false};
+    std::vector<std::thread> threads;
+
+    Builds(CompileBudget& budget, CompileMemory& memory, unsigned count, std::uint64_t spirvBytes) {
+        for (unsigned index = 0; index < count; ++index) {
+            threads.emplace_back([&, spirvBytes] {
+                const CompileBudget::Hold hold(budget, spirvBytes);
+                const CompileMemory::Background admission(memory, spirvBytes);
+                if (!admission.Admitted()) {
+                    ++skipped;
+                    return;
+                }
+                const auto now = running.fetch_add(1) + 1;
+                auto seen = most.load();
+                while (seen < now && !most.compare_exchange_weak(seen, now)) {}
+                while (!release) std::this_thread::sleep_for(1ms);
+                running.fetch_sub(1);
+            });
+        }
+    }
+
+    ~Builds() {
+        release = true;
+        for (auto& thread : threads) thread.join();
+    }
+};
+
+void CheckGiantsLeaveRoomForOneAtUse() {
+    const auto cost = CompileMemory::EstimateHostBytes(Giant);
+    const auto reserve = 10 * GiB;
+    CompileMemory memory([] { return std::optional<std::uint64_t>{17 * GiB + 512 * MiB}; }, 1ms, reserve);
+    CompileBudget budget(std::nullopt, 3);
+    const Builds builds(budget, memory, 3, Giant);
+    WaitUntil([&] { return builds.running >= 1; }, "no 1.6 M-word giant started with 17.5 GiB free above a 10 GiB reserve");
+    std::this_thread::sleep_for(100ms);
+    Require(builds.running == 1, std::to_string(builds.running.load()) + " 1.6 M-word giants of " + std::to_string(cost / MiB) + " MiB ran with 17.5 GiB free and a 10 GiB reserve, leaving no room for one more needed at use");
+}
+
+void CheckFirstBuildKeepsTheReserve() {
+    const auto cost = CompileMemory::EstimateHostBytes(Giant);
+    const auto reserve = 10 * GiB;
+    {
+        CompileMemory memory([&] { return std::optional<std::uint64_t>{reserve + 2 * cost - 1}; }, 1ms, reserve);
+        CompileBudget budget(std::nullopt, 3);
+        const CompileBudget::Hold hold(budget, Giant);
+        const CompileMemory::Background admission(memory, Giant);
+        Require(!admission.Admitted() && memory.Skipped() == 1, "a first giant that leaves the reserve but no room for a giant at use was not skipped");
+    }
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{reserve + 2 * cost}; }, 1ms, reserve);
+    CompileBudget budget(std::nullopt, 3);
+    const CompileBudget::Hold hold(budget, Giant);
+    const CompileMemory::Background admission(memory, Giant);
+    Require(admission.Admitted(), "a first giant that leaves the reserve and room for a giant at use was skipped");
+}
+
+void CheckGiantsByFreeMemory() {
+    const auto cost = CompileMemory::EstimateHostBytes(Giant);
+    const auto reserve = 10 * GiB;
+    std::atomic<std::uint64_t> free{reserve + 4 * cost - 1};
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{free.load()}; }, 1ms, reserve);
+    CompileBudget budget(std::nullopt, 3);
+    const Builds builds(budget, memory, 5, Giant);
+    WaitUntil([&] { return builds.running >= 2; }, "two giants did not start with room for two, the one at use and the reserve");
+    std::this_thread::sleep_for(100ms);
+    const unsigned shortOfThree = builds.running.load();
+    free = reserve + 8 * cost;
+    WaitUntil([&] { return builds.running >= 3; }, "a third giant did not start once free memory covered it");
+    std::this_thread::sleep_for(100ms);
+    const unsigned withRoom = builds.running.load();
+    Require(shortOfThree == 2, std::to_string(shortOfThree) + " giants ran while free memory covered the reserve, two estimates and one at use but one byte less than three");
+    Require(withRoom == 3 && budget.PeakBuilds() == 3, std::to_string(withRoom) + " giants ran with room for seven under the default of 3");
+    Require(builds.skipped == 0, "a giant was skipped while others were running");
+}
+
+void CheckLargestSeenIsKeptForUse() {
+    const auto giant = CompileMemory::EstimateHostBytes(Giant);
+    const auto small = CompileMemory::EstimateHostBytes(MiB);
+    const auto reserve = 10 * GiB;
+    {
+        CompileMemory memory([&] { return std::optional<std::uint64_t>{reserve + giant + small - 1}; }, 1ms, reserve);
+        static_cast<void>(memory.Compile(Giant, "test", [] { return VK_SUCCESS; }));
+        const CompileMemory::Background admission(memory, MiB);
+        Require(!admission.Admitted(), "a small build ahead started with no room left for a giant like the one built at use before it");
+    }
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{reserve + giant + small}; }, 1ms, reserve);
+    static_cast<void>(memory.Compile(Giant, "test", [] { return VK_SUCCESS; }));
+    const CompileMemory::Background admission(memory, MiB);
+    Require(admission.Admitted(), "a small build ahead was held although it left room for the largest build at use and the reserve");
+}
+
+void CheckConcurrentUseIsKeptForUse() {
+    const auto cost = CompileMemory::EstimateHostBytes(MiB);
+    const auto reserve = 10 * GiB;
+    const auto run = [&](std::uint64_t free) {
+        CompileMemory memory([free] { return std::optional<std::uint64_t>{free}; }, 1ms, reserve);
+        std::atomic<int> running{0};
+        std::atomic<bool> release{false};
+        std::vector<std::thread> compiles;
+        for (int index = 0; index < 2; ++index) {
+            compiles.emplace_back([&] {
+                static_cast<void>(memory.Compile(MiB, "test", [&] {
+                    ++running;
+                    while (!release) std::this_thread::sleep_for(1ms);
+                    return VK_SUCCESS;
+                }));
+            });
+        }
+        WaitUntil([&] { return running == 2; }, "two compiles at use never ran at once");
+        release = true;
+        for (auto& compile : compiles) compile.join();
+        const CompileMemory::Background admission(memory, MiB);
+        return admission.Admitted();
+    };
+    Require(!run(reserve + 3 * cost - 1), "a build ahead started with no room left for two compiles at use like the two that ran at once before it");
+    Require(run(reserve + 3 * cost), "a build ahead was held although it left room for the two compiles at use seen at once and the reserve");
 }
 
 std::uint64_t MostHeldAtOnce(CompileBudget& budget, const std::vector<std::uint64_t>& sizes) {
@@ -46,6 +216,132 @@ std::uint64_t MostHeldAtOnce(CompileBudget& budget, const std::vector<std::uint6
     }
     for (auto& thread : threads) thread.join();
     return most.load();
+}
+
+void CheckBuildCountLimit() {
+    CompileBudget budget(std::nullopt, 3);
+    const auto most = MostHeldAtOnce(budget, std::vector<std::uint64_t>(8, 1));
+    Require(most <= 3 && budget.PeakBuilds() <= 3, "eight builds under a three-build limit ran " + std::to_string(budget.PeakBuilds()) + " at once");
+    Require(budget.PeakBuilds() >= 2, "eight builds under a three-build limit never overlapped");
+    CompileBudget none(std::nullopt, 0);
+    Require(MostHeldAtOnce(none, std::vector<std::uint64_t>(3, 1)) == 1, "a budget of no builds did not run them one at a time");
+}
+
+void CheckHoldsStartInOrder() {
+    CompileBudget budget(std::nullopt, 1);
+    std::atomic<bool> firstHeld{false};
+    std::atomic<bool> releaseFirst{false};
+    std::atomic<int> entries{0};
+    std::atomic<int> earlier{-1};
+    std::atomic<int> later{-1};
+    std::thread first([&] {
+        const CompileBudget::Hold hold(budget, 1);
+        firstHeld = true;
+        while (!releaseFirst) std::this_thread::sleep_for(1ms);
+    });
+    WaitUntil([&] { return firstHeld.load(); }, "the first build never started");
+    std::thread second([&] {
+        const CompileBudget::Hold hold(budget, 4 * GiB);
+        earlier = entries++;
+        std::this_thread::sleep_for(10ms);
+    });
+    WaitUntil([&] { return budget.Waiting() == 1; }, "the second build never waited");
+    std::thread third([&] {
+        const CompileBudget::Hold hold(budget, 1);
+        later = entries++;
+    });
+    WaitUntil([&] { return budget.Waiting() == 2; }, "the third build never waited");
+    releaseFirst = true;
+    first.join();
+    second.join();
+    third.join();
+    Require(earlier == 0 && later == 1, "a build that asked later started before one that waited for the slot first");
+}
+
+void CheckIdleGivesBackTheSlot() {
+    CompileBudget budget(std::nullopt, 1);
+    const CompileBudget::Hold hold(budget, 1);
+    std::atomic<bool> otherRan{false};
+    {
+        const CompileBudget::Idle idle;
+        Require(budget.Running() == 0, "a build waiting on another thread's build still took its background slot");
+        std::thread other([&] {
+            const CompileBudget::Hold inner(budget, 1);
+            otherRan = true;
+        });
+        other.join();
+    }
+    Require(otherRan, "a build could not start while the only slot's holder waited on another build");
+    Require(budget.Running() == 1, "a build was not counted again after its wait");
+    std::thread none([] { const CompileBudget::Idle idle; });
+    none.join();
+    Require(budget.Running() == 1, "an idle wait on a thread with no build changed the count");
+}
+
+void CheckThrowingHeadroomLeavesNothingBehind() {
+    CompileBudget budget(std::nullopt, 1);
+    CompileMemory memory([]() -> std::optional<std::uint64_t> { throw std::runtime_error("the free memory could not be read"); }, 1ms);
+    std::atomic<bool> releaseFirst{false};
+    std::atomic<bool> firstHeld{false};
+    std::thread first([&] {
+        const CompileBudget::Hold hold(budget, 1);
+        firstHeld = true;
+        while (!releaseFirst) std::this_thread::sleep_for(1ms);
+    });
+    WaitUntil([&] { return firstHeld.load(); }, "the first build never started");
+    std::atomic<bool> threw{false};
+    std::thread failing([&] {
+        try {
+            const CompileBudget::Hold hold(budget, 1);
+            const CompileMemory::Background admission(memory, MiB);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+    });
+    WaitUntil([&] { return budget.Waiting() == 1; }, "the failing build never waited for the slot");
+    releaseFirst = true;
+    first.join();
+    failing.join();
+    Require(threw, "a headroom read that threw was swallowed");
+    Require(budget.Running() == 0 && budget.Waiting() == 0 && memory.BackgroundInFlight() == 0, "a build whose headroom read threw left " + std::to_string(budget.Running()) + " running, " + std::to_string(budget.Waiting()) + " waiting and " + std::to_string(memory.BackgroundInFlight()) + " in flight");
+    std::atomic<bool> nextRan{false};
+    std::thread next([&] {
+        const CompileBudget::Hold hold(budget, 1);
+        nextRan = true;
+    });
+    WaitUntil([&] { return nextRan.load(); }, "a build could not start after one whose headroom read threw");
+    next.join();
+}
+
+std::optional<std::uint64_t> HeadroomIn(const std::map<std::string, std::string>& files, const std::string& leaf) {
+    return CgroupHeadroomUnder("/cg", leaf, [&](const std::string& path) -> std::optional<std::string> {
+        const auto found = files.find(path);
+        if (found == files.end()) return std::nullopt;
+        return found->second;
+    });
+}
+
+void CheckCgroupHeadroom() {
+    const std::map<std::string, std::string> unlimitedLeaf{
+        {"/cg/user.slice/app.scope/memory.max", "max"}, {"/cg/user.slice/app.scope/memory.high", "max"}, {"/cg/user.slice/app.scope/memory.current", "100"},
+        {"/cg/user.slice/memory.max", "1000"}, {"/cg/user.slice/memory.high", "max"}, {"/cg/user.slice/memory.current", "400"}};
+    Require(HeadroomIn(unlimitedLeaf, "/user.slice/app.scope") == 600u, "an unlimited scope under a limited slice did not take the slice's room");
+    Require(HeadroomIn(unlimitedLeaf, "/user.slice/app.scope/") == 600u, "a trailing slash in the cgroup path changed the room");
+    const std::map<std::string, std::string> tighterParent{
+        {"/cg/a/b/memory.max", "5000"}, {"/cg/a/b/memory.current", "100"},
+        {"/cg/a/memory.max", "1000"}, {"/cg/a/memory.current", "800"}};
+    Require(HeadroomIn(tighterParent, "/a/b") == 200u, "a looser leaf limit hid its parent's tighter room");
+    const std::map<std::string, std::string> unreadableLeaf{{"/cg/a/memory.max", "1000"}, {"/cg/a/memory.current", "250"}};
+    Require(HeadroomIn(unreadableLeaf, "/a/b") == 750u, "an unreadable level stopped the walk before a limited parent");
+    const std::map<std::string, std::string> highOnly{{"/cg/a/memory.max", "max"}, {"/cg/a/memory.high", "300"}, {"/cg/a/memory.current", "100"}};
+    Require(HeadroomIn(highOnly, "/a") == 200u, "memory.high was not counted as a limit");
+    const std::map<std::string, std::string> over{{"/cg/a/memory.max", "1000"}, {"/cg/a/memory.current", "1500"}};
+    Require(HeadroomIn(over, "/a") == 0u, "a cgroup over its limit did not leave zero room");
+    Require(!HeadroomIn(unlimitedLeaf, "/").has_value(), "the root cgroup without limit files gave a room");
+    const std::map<std::string, std::string> limitedRoot{{"/cg/memory.max", "4000"}, {"/cg/memory.current", "1000"}};
+    Require(HeadroomIn(limitedRoot, "/") == 3000u, "a namespace root with a limit was not read");
+    Require(HeadroomIn(limitedRoot, "/../outside/app.scope") == 3000u, "a path outside the cgroup namespace was not read from the mount root");
+    Require(!HeadroomIn({}, "/a/b").has_value(), "no readable limit gave a room instead of none");
 }
 
 void CheckSharedLimit() {
@@ -100,60 +396,68 @@ void CheckWaitingLargerHoldKeepsNewHoldsOut() {
     Require(largeEntry == 0 && smallEntry == 1, "the waiting 500-byte hold did not run before the 40-byte hold that came after it");
 }
 
-bool Eventually(const std::function<bool()>& condition) {
-    const auto deadline = std::chrono::steady_clock::now() + 5s;
-    while (!condition()) {
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-        std::this_thread::sleep_for(1ms);
-    }
-    return true;
-}
-
-void WaitUntil(const std::function<bool()>& condition, const std::string& message) {
-    Require(Eventually(condition), message);
-}
-
 constexpr std::uint64_t Module = 1u << 20u;
-constexpr std::uint64_t ModuleCost = Module * CompileMemory::HostBytesPerSpirvByte;
+const std::uint64_t ModuleCost = CompileMemory::EstimateHostBytes(Module);
 
-void CheckEstimate() {
-    Require(CompileMemory::EstimateHostBytes(6659472u) >= 2800000000ull, "the estimate for the 6.66 MB module is below the 2.8 GB NVVM measured");
-    Require(CompileMemory::EstimateHostBytes(0) == 0, "an empty module has a host cost");
-}
-
-void CheckUnknownHeadroomAdmits() {
+void CheckUnknownHeadroomSkips() {
     CompileMemory memory([] { return std::optional<std::uint64_t>{}; }, 1ms);
-    const CompileMemory::Background admission(memory, Module);
-    Require(admission.Admitted() && memory.BackgroundInFlight() == 1, "a background compile was held with no headroom measurement");
+    {
+        const CompileMemory::Background admission(memory, Module);
+        Require(!admission.Admitted() && memory.Skipped() == 1 && memory.BackgroundInFlight() == 0, "a background compile started with nothing else compiling although the free memory could not be read");
+    }
+    std::atomic<bool> foregroundRunning{false};
+    std::atomic<bool> releaseForeground{false};
+    std::thread foreground([&] {
+        static_cast<void>(memory.Compile(Module, "test", [&] {
+            foregroundRunning = true;
+            while (!releaseForeground) std::this_thread::sleep_for(1ms);
+            return VK_SUCCESS;
+        }));
+    });
+    WaitUntil([&] { return foregroundRunning.load(); }, "the foreground compile never started");
+    std::atomic<bool> done{false};
+    std::atomic<bool> admitted{false};
+    std::thread background([&] {
+        const CompileMemory::Background admission(memory, Module);
+        admitted = admission.Admitted();
+        done = true;
+    });
+    std::this_thread::sleep_for(50ms);
+    const bool early = done.load();
+    releaseForeground = true;
+    foreground.join();
+    background.join();
+    Require(!early, "a background compile beside a foreground compile did not wait while the free memory could not be read");
+    Require(!admitted && memory.Skipped() == 2, "a background compile started once alone although the free memory could not be read");
 }
 
 void CheckBackgroundThatFitsAlonePasses() {
-    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost}; }, 1ms);
+    CompileMemory memory([] { return std::optional<std::uint64_t>{2 * ModuleCost}; }, 1ms);
     const CompileMemory::Background admission(memory, Module);
-    Require(admission.Admitted(), "a background compile whose estimate equals the headroom was held");
+    Require(admission.Admitted(), "a background compile whose estimate and room for one like it at use equal the headroom was held");
 }
 
 void CheckBackgroundThatNeverFitsIsSkipped() {
-    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost - 1}; }, 1ms);
+    CompileMemory memory([] { return std::optional<std::uint64_t>{2 * ModuleCost - 1}; }, 1ms);
     const CompileMemory::Background admission(memory, Module);
-    Require(!admission.Admitted() && memory.Skipped() == 1 && memory.BackgroundInFlight() == 0, "a background compile larger than the headroom with nothing in flight was not skipped");
+    Require(!admission.Admitted() && memory.Skipped() == 1 && memory.BackgroundInFlight() == 0, "a background compile that leaves no room for one like it at use with nothing in flight was not skipped");
 }
 
 void CheckBackgroundLeavesTheReserve() {
-    constexpr std::uint64_t reserve = ModuleCost * 2;
-    CompileMemory tight([] { return std::optional<std::uint64_t>{ModuleCost + reserve - 1}; }, 1ms, reserve);
+    const std::uint64_t reserve = ModuleCost * 2;
+    CompileMemory tight([&] { return std::optional<std::uint64_t>{2 * ModuleCost + reserve - 1}; }, 1ms, reserve);
     const CompileMemory::Background skipped(tight, Module);
     Require(!skipped.Admitted() && tight.Skipped() == 1, "a background compile that would use the reserve with nothing in flight was not skipped");
-    CompileMemory exact([] { return std::optional<std::uint64_t>{ModuleCost + reserve}; }, 1ms, reserve);
+    CompileMemory exact([&] { return std::optional<std::uint64_t>{2 * ModuleCost + reserve}; }, 1ms, reserve);
     const CompileMemory::Background admitted(exact, Module);
     Require(admitted.Admitted(), "a background compile that leaves exactly the reserve was held");
-    CompileMemory starved([] { return std::optional<std::uint64_t>{reserve - 1}; }, 1ms, reserve);
+    CompileMemory starved([&] { return std::optional<std::uint64_t>{reserve - 1}; }, 1ms, reserve);
     const CompileMemory::Background empty(starved, 0);
     Require(!empty.Admitted(), "a background compile was admitted with less headroom than the reserve");
 }
 
 void CheckBackgroundBesideForegroundLeavesTheReserve() {
-    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 2}; }, 1ms, ModuleCost);
+    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 3}; }, 1ms, ModuleCost);
     std::atomic<bool> foregroundRunning{false};
     std::atomic<bool> releaseForeground{false};
     std::thread foreground([&] {
@@ -186,7 +490,7 @@ void CheckForegroundIsNeverHeld() {
 }
 
 void CheckBackgroundWaitsForForeground() {
-    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 3 / 2}; }, 1ms);
+    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 5 / 2}; }, 1ms);
     std::atomic<bool> foregroundRunning{false};
     std::atomic<bool> releaseForeground{false};
     std::thread foreground([&] {
@@ -212,7 +516,7 @@ void CheckBackgroundWaitsForForeground() {
 }
 
 void CheckBackgroundWaitsForHeadroom() {
-    std::atomic<std::uint64_t> headroom{ModuleCost};
+    std::atomic<std::uint64_t> headroom{2 * ModuleCost};
     CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom.load()}; }, 1ms);
     const CompileMemory::Background first(memory, Module);
     Require(first.Admitted(), "the first background compile was held");
@@ -223,9 +527,9 @@ void CheckBackgroundWaitsForHeadroom() {
     });
     std::this_thread::sleep_for(30ms);
     const bool early = admitted.load();
-    headroom = ModuleCost * 2;
+    headroom = ModuleCost * 3;
     second.join();
-    Require(!early, "a second background compile started without headroom for both");
+    Require(!early, "a second background compile started without headroom for both and one at use");
     Require(admitted.load(), "a background compile was not admitted once the headroom grew");
 }
 
@@ -275,15 +579,16 @@ void CheckRetryOnlyOnce() {
 }
 
 void CheckCompileInsideBackgroundRunsDirectly() {
-    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost}; }, 1ms);
+    CompileMemory memory([] { return std::optional<std::uint64_t>{2 * ModuleCost}; }, 1ms);
     const CompileMemory::Background admission(memory, Module);
+    Require(admission.Admitted(), "the background compile was not admitted");
     int calls = 0;
     const auto result = memory.Compile(Module, "test", [&] { ++calls; return VK_ERROR_UNKNOWN; });
     Require(result == VK_ERROR_UNKNOWN && calls == 1 && memory.Retries() == 0, "a background compile waited on itself to retry");
 }
 
 void CheckIdleReleasesTheAdmission() {
-    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost}; }, 1ms);
+    CompileMemory memory([] { return std::optional<std::uint64_t>{2 * ModuleCost}; }, 1ms);
     const CompileMemory::Background admission(memory, Module);
     {
         const CompileMemory::Idle idle;
@@ -298,6 +603,7 @@ void CheckHostHeadroom() {
 #if defined(_WIN32) || defined(__linux__)
     const auto headroom = AgcDriver::HostCompileHeadroom();
     Require(headroom.has_value() && *headroom > 0, "the host reports no memory headroom");
+    Require(AgcDriver::InstalledHostMemory() >= *headroom, "the host reports more free memory than it has installed");
 #endif
 }
 
@@ -306,12 +612,24 @@ void CheckHostHeadroom() {
 int main() {
     try {
         CheckLimitPolicy();
+        CheckBuildCountPolicy();
+        CheckReservePolicy();
+        CheckEstimate();
+        CheckGiantsLeaveRoomForOneAtUse();
+        CheckFirstBuildKeepsTheReserve();
+        CheckGiantsByFreeMemory();
+        CheckLargestSeenIsKeptForUse();
+        CheckConcurrentUseIsKeptForUse();
+        CheckBuildCountLimit();
+        CheckHoldsStartInOrder();
+        CheckIdleGivesBackTheSlot();
+        CheckThrowingHeadroomLeavesNothingBehind();
+        CheckCgroupHeadroom();
         CheckSharedLimit();
         CheckZeroLimitRunsOneAtATime();
         CheckLargerHoldRunsAlone();
         CheckWaitingLargerHoldKeepsNewHoldsOut();
-        CheckEstimate();
-        CheckUnknownHeadroomAdmits();
+        CheckUnknownHeadroomSkips();
         CheckBackgroundThatFitsAlonePasses();
         CheckBackgroundThatNeverFitsIsSkipped();
         CheckBackgroundLeavesTheReserve();
