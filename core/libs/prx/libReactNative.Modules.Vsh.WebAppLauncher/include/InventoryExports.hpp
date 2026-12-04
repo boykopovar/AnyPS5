@@ -1,6 +1,8 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include <cstddef>
+#include <cstdint>
 
 extern "C" {
 
@@ -10,8 +12,8 @@ int APS5_VABI CommerceDialogBrowseProduct();
 int APS5_VABI CommerceDialogInit();
 int APS5_VABI CommerceDialogRedeemPromotionCode();
 int APS5_VABI CommerceHidePsStoreIcon();
-int APS5_VABI CommerceSetPsStoreIconLayout();
-int APS5_VABI CommerceShowPsStoreIcon();
+int APS5_VABI CommerceSetPsStoreIconLayout(int layout);
+int APS5_VABI CommerceShowPsStoreIcon(int pos);
 int APS5_VABI DisableSystemMedia();
 int APS5_VABI ErrorDialogClose();
 int APS5_VABI ErrorDialogInit();
@@ -21,17 +23,17 @@ int APS5_VABI GetAccountCountryA();
 int APS5_VABI GetAccountIdA();
 int APS5_VABI GetAccountLanguage2();
 int APS5_VABI GetAuthorizationCode();
-int APS5_VABI GetClosedCaptionSettings();
+int APS5_VABI GetClosedCaptionSettings(int* value);
 int APS5_VABI GetOnlineId();
-int APS5_VABI GetProcessTime();
+int APS5_VABI GetProcessTime(std::uint64_t* processTime);
 int APS5_VABI GetVideoOutputStatus();
 int APS5_VABI GetVideoOutputStatusInt();
 int APS5_VABI Hide();
 int APS5_VABI IsDebuggingSupported();
-int APS5_VABI NpWebAbortRequest();
-int APS5_VABI NpWebDeleteRequest();
+int APS5_VABI NpWebAbortRequest(std::int64_t requestId);
+int APS5_VABI NpWebDeleteRequest(std::int64_t requestId);
 int APS5_VABI NpWebInitialize();
-int APS5_VABI NpWebReadData();
+int APS5_VABI NpWebReadData(std::int64_t requestId, void* data, std::size_t size);
 int APS5_VABI NpWebTerminate();
 int APS5_VABI OpenClosedCaptionAdvancedSettings();
 int APS5_VABI OpenClosedCaptionSettings();
@@ -47,8 +49,8 @@ int APS5_VABI SpeechStatus();
 int APS5_VABI SpeechTerminate();
 int APS5_VABI SystemDialogInit();
 int APS5_VABI SystemDialogOpen();
-int APS5_VABI SystemServiceParamGetInt();
-int APS5_VABI SystemServiceParamGetString();
+int APS5_VABI SystemServiceParamGetInt(int paramId, int* value);
+int APS5_VABI SystemServiceParamGetString(int paramId, char* buf, std::size_t bufSize);
 
 
 int APS5_VABI EnableSystemMusic();

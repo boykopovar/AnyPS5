@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include "prx/libSceRtc/include/Rtc.hpp"
 
 extern "C" {
 
@@ -25,7 +26,7 @@ int APS5_VABI LoginMgrSetLoginFlag();
 int APS5_VABI LoginMgrSetUserStatus();
 int APS5_VABI LoginMgrTerminate();
 int APS5_VABI NpStateManagerRegisterCallback();
-int APS5_VABI NpStateManagerRtcSetTick();
+int APS5_VABI NpStateManagerRtcSetTick(RtcDateTime* time, const RtcTick* tick);
 int APS5_VABI NpStateManagerStart();
 int APS5_VABI NpStateManagerStop();
 int APS5_VABI NpStateManagerUnregisterCallback();
@@ -43,7 +44,7 @@ int APS5_VABI RemotePlayDisconnect();
 int APS5_VABI RemotePlayGeneratePinCode();
 int APS5_VABI RemotePlayGetConnectHistory();
 int APS5_VABI RemotePlayGetConnectUserId();
-int APS5_VABI RemotePlayGetConnectionStatus();
+int APS5_VABI RemotePlayGetConnectionStatus(int userId, int* status);
 int APS5_VABI RemotePlayGetRemoteplayStatus();
 int APS5_VABI RemotePlayGetRpMode();
 int APS5_VABI RemotePlayIsRemotePlaying();
@@ -54,9 +55,14 @@ int APS5_VABI RemotePlayProhibitStreaming();
 int APS5_VABI RemotePlaySetProhibition();
 int APS5_VABI RemotePlaySetProhibitionForVsh();
 int APS5_VABI RemotePlaySetRpMode();
-int APS5_VABI RtcGetCurrentAdNetworkTickNative();
-int APS5_VABI RtcGetCurrentDebugNetworkTickNative();
-int APS5_VABI RtcGetCurrentNetworkTickNative();
+int APS5_VABI RtcGetCurrentAdNetworkTickNative(RtcTick* tick);
+int APS5_VABI RtcGetCurrentDebugNetworkTickNative(RtcTick* tick);
+int APS5_VABI RtcGetCurrentNetworkTickNative(RtcTick* tick);
+int APS5_VABI ShareFeaturePermit(std::uint32_t featureFlags);
+int APS5_VABI ShareFeatureProhibit(std::uint32_t featureFlags);
+int APS5_VABI ShareGetCurrentStatus(std::uint32_t featureFlag, ShareCurrentStatus* status);
+int APS5_VABI ShareInitialize();
+int APS5_VABI ShareTerminate();
 int APS5_VABI TerminateNetLib();
 int APS5_VABI WebBrowserGetEnvelopeData();
 int APS5_VABI sceRemotePlayClientAddEventListener();

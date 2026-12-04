@@ -1,6 +1,18 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libReactNative.Modules.Vsh/include/InventoryExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceLoginMgrServer/include/Api.hpp"
+#include "prx/libSceRemoteplay/include/Api.hpp"
+#include "prx/libSceRtc/include/Rtc.hpp"
+#include "prx/libSceShare/include/Api.hpp"
+#include "prx/libSceSysmodule/include/Api.hpp"
+
+namespace {
+
+constexpr int RN_REMOTEPLAY_ERROR_INVALID_ARG = static_cast<int>(0x80FC0001);
+constexpr int RN_REMOTEPLAY_ERROR_UNEXPECTED_STATUS = static_cast<int>(0x80FC0005);
+
+}
 
 extern "C" {
 
@@ -61,11 +73,11 @@ int APS5_VABI InitializeNetLib() {
 }
 
 int APS5_VABI LoginMgrCreateUser() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceLoginMgrServerCreateUser();
 }
 
 int APS5_VABI LoginMgrDestroyUser() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceLoginMgrServerDestroyUser();
 }
 
 int APS5_VABI LoginMgrInitialize() {
@@ -73,23 +85,23 @@ int APS5_VABI LoginMgrInitialize() {
 }
 
 int APS5_VABI LoginMgrSetLoginFlag() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceLoginMgrServerSetLoginFlag();
 }
 
 int APS5_VABI LoginMgrSetUserStatus() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceLoginMgrServerSetUserStatus();
 }
 
 int APS5_VABI LoginMgrTerminate() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceLoginMgrServerTerminate();
 }
 
 int APS5_VABI NpStateManagerRegisterCallback() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI NpStateManagerRtcSetTick() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI NpStateManagerRtcSetTick(RtcDateTime* time, const RtcTick* tick) {
+    return sceRtcSetTick(time, tick);
 }
 
 int APS5_VABI NpStateManagerStart() {
@@ -160,8 +172,20 @@ int APS5_VABI RemotePlayGetConnectUserId() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI RemotePlayGetConnectionStatus() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI RemotePlayGetConnectionStatus(int userId, int* status) {
+    if (!status) return RN_REMOTEPLAY_ERROR_INVALID_ARG;
+    int inner = 0;
+    const int result = sceRemoteplayGetConnectionStatus(userId, &inner);
+    if (result < 0) return result;
+    if (inner == 1) {
+        const int connected = 1;
+        if (!GuestCopyOut_nid_no_patch(status, &connected, sizeof(connected))) return RN_REMOTEPLAY_ERROR_INVALID_ARG;
+        return result;
+    }
+    if (inner != 0) return RN_REMOTEPLAY_ERROR_UNEXPECTED_STATUS;
+    const int disconnected = 0;
+    if (!GuestCopyOut_nid_no_patch(status, &disconnected, sizeof(disconnected))) return RN_REMOTEPLAY_ERROR_INVALID_ARG;
+    return result;
 }
 
 int APS5_VABI RemotePlayGetRemoteplayStatus() {
@@ -204,16 +228,16 @@ int APS5_VABI RemotePlaySetRpMode() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI RtcGetCurrentAdNetworkTickNative() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI RtcGetCurrentAdNetworkTickNative(RtcTick* tick) {
+    return sceRtcGetCurrentAdNetworkTick(tick);
 }
 
-int APS5_VABI RtcGetCurrentDebugNetworkTickNative() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI RtcGetCurrentDebugNetworkTickNative(RtcTick* tick) {
+    return sceRtcGetCurrentDebugNetworkTick(tick);
 }
 
-int APS5_VABI RtcGetCurrentNetworkTickNative() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI RtcGetCurrentNetworkTickNative(RtcTick* tick) {
+    return sceRtcGetCurrentNetworkTick(tick);
 }
 
 int APS5_VABI TerminateNetLib() {
@@ -339,6 +363,27 @@ int APS5_VABI sceRemotePlayClientRemoveEventListener() {
 
 int APS5_VABI GetAsmLibHttpCtxId() {
     NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI ShareFeaturePermit(std::uint32_t featureFlags) {
+    return sceShareFeaturePermit(featureFlags);
+}
+
+int APS5_VABI ShareFeatureProhibit(std::uint32_t featureFlags) {
+    return sceShareFeatureProhibit(featureFlags);
+}
+
+int APS5_VABI ShareGetCurrentStatus(std::uint32_t featureFlag, ShareCurrentStatus* status) {
+    return sceShareGetCurrentStatus(featureFlag, status);
+}
+
+int APS5_VABI ShareInitialize() {
+    if (sceSysmoduleLoadModule(0x10F) != 0) return -1;
+    return sceShareInitialize(0x20000, 0x2BC, 0x1FFF);
+}
+
+int APS5_VABI ShareTerminate() {
+    return sceShareTerminate();
 }
 
 }

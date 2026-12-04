@@ -1,6 +1,13 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libReactNative.Modules.Vsh.WebAppLauncher/include/InventoryExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceErrorDialog/include/Api.hpp"
+#include "prx/libSceNpCommerce/include/Api.hpp"
+#include "prx/libSceNpWebApi2/include/Api.hpp"
+#include "prx/libSceSystemService/include/SystemService.hpp"
+#include "prx/libSceTextToSpeech2/include/Api.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 
 extern "C" {
 
@@ -25,23 +32,25 @@ int APS5_VABI CommerceDialogRedeemPromotionCode() {
 }
 
 int APS5_VABI CommerceHidePsStoreIcon() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceNpCommerceHidePsStoreIcon();
 }
 
-int APS5_VABI CommerceSetPsStoreIconLayout() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI CommerceSetPsStoreIconLayout(int layout) {
+    if (layout != 2) layout = (layout == 1) ? 1 : 0;
+    return sceNpCommerceSetPsStoreIconLayout(layout);
 }
 
-int APS5_VABI CommerceShowPsStoreIcon() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI CommerceShowPsStoreIcon(int pos) {
+    if (pos != 2) pos = (pos == 1) ? 1 : 0;
+    return sceNpCommerceShowPsStoreIcon(pos);
 }
 
 int APS5_VABI DisableSystemMedia() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceSystemServiceDisableMediaPlay();
 }
 
 int APS5_VABI ErrorDialogClose() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceErrorDialogClose();
 }
 
 int APS5_VABI ErrorDialogInit() {
@@ -72,16 +81,18 @@ int APS5_VABI GetAuthorizationCode() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI GetClosedCaptionSettings() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI GetClosedCaptionSettings(int* value) {
+    return sceSystemServiceParamGetInt(0x64, value);
 }
 
 int APS5_VABI GetOnlineId() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI GetProcessTime() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI GetProcessTime(std::uint64_t* processTime) {
+    const std::uint64_t value = sceKernelGetProcessTime();
+    if (!GuestCopyOut_nid_no_patch(processTime, &value, sizeof(value))) return SCE_KERNEL_ERROR_EFAULT;
+    return 0;
 }
 
 int APS5_VABI GetVideoOutputStatus() {
@@ -93,27 +104,27 @@ int APS5_VABI GetVideoOutputStatusInt() {
 }
 
 int APS5_VABI Hide() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceSystemServiceHideSplashScreen();
 }
 
 int APS5_VABI IsDebuggingSupported() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI NpWebAbortRequest() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI NpWebAbortRequest(std::int64_t requestId) {
+    return sceNpWebApi2AbortRequest(requestId);
 }
 
-int APS5_VABI NpWebDeleteRequest() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI NpWebDeleteRequest(std::int64_t requestId) {
+    return sceNpWebApi2DeleteRequest(requestId);
 }
 
 int APS5_VABI NpWebInitialize() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI NpWebReadData() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI NpWebReadData(std::int64_t requestId, void* data, std::size_t size) {
+    return sceNpWebApi2ReadData(requestId, data, size);
 }
 
 int APS5_VABI NpWebTerminate() {
@@ -145,11 +156,11 @@ int APS5_VABI SoundTerminate() {
 }
 
 int APS5_VABI SpeechCancel() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceTextToSpeech2Cancel();
 }
 
 int APS5_VABI SpeechClose() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceTextToSpeech2Close();
 }
 
 int APS5_VABI SpeechInitialize() {
@@ -165,7 +176,7 @@ int APS5_VABI SpeechStatus() {
 }
 
 int APS5_VABI SpeechTerminate() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceTextToSpeech2Terminate();
 }
 
 int APS5_VABI SystemDialogInit() {
@@ -176,12 +187,12 @@ int APS5_VABI SystemDialogOpen() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI SystemServiceParamGetInt() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI SystemServiceParamGetInt(int paramId, int* value) {
+    return sceSystemServiceParamGetInt(paramId, value);
 }
 
-int APS5_VABI SystemServiceParamGetString() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI SystemServiceParamGetString(int paramId, char* buf, std::size_t bufSize) {
+    return sceSystemServiceParamGetString(paramId, buf, bufSize);
 }
 
 }
@@ -189,7 +200,7 @@ int APS5_VABI SystemServiceParamGetString() {
 extern "C" {
 
 int APS5_VABI EnableSystemMusic() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceSystemServiceReenableMusicPlayer();
 }
 
 int APS5_VABI SpeechSystemSettings() {
@@ -218,11 +229,11 @@ int APS5_VABI NpWebSendRequest() {
 }
 
 int APS5_VABI DisableSystemMusic() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceSystemServiceDisableMusicPlayer();
 }
 
 int APS5_VABI EnableSystemMedia() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceSystemServiceReenableMediaPlay();
 }
 
 int APS5_VABI CommerceDialogCheckout() {

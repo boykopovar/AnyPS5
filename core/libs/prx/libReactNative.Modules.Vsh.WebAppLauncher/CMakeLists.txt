@@ -1,0 +1,4 @@
+add_library(libReactNative.Modules.Vsh.WebAppLauncher SHARED EXCLUDE_FROM_ALL Export.cpp)
+target_include_directories(libReactNative.Modules.Vsh.WebAppLauncher PRIVATE ${LIBS_INCLUDE_DIR})
+configure_windows_unwind(libReactNative.Modules.Vsh.WebAppLauncher)
+target_link_libraries(libReactNative.Modules.Vsh.WebAppLauncher PRIVATE libSceErrorDialog libSceNpCommerce libSceNpWebApi2 libSceSystemService libSceTextToSpeech2)
