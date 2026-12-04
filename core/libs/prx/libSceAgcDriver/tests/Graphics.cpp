@@ -10651,24 +10651,15 @@ void pipelineCacheCompileLockTests() {
     Require(mock.live == 0, "pipeline cache compile lock test leaked Vulkan objects");
 }
 
-std::vector<std::uint64_t> libraryCompileEstimates;
-
 void pipelineLibraryCompileMemoryTests() {
     using namespace AgcDriver::Graphics;
     using AgcDriver::CompileMemory;
     mock = MockVulkan{};
-    libraryCompileEstimates.clear();
+    std::uint64_t headroom = 0;
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom}; });
     auto context = mockContext();
     context.graphicsPipelineLibrary = true;
-    context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
-        if (std::string_view(name) == "vkCreateGraphicsPipelines") {
-            return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines) -> VkResult {
-                libraryCompileEstimates.push_back(AgcDriver::PipelineCompileMemory().ForegroundBytes());
-                return mockCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
-            });
-        }
-        return mockProc(device, name);
-    };
+    context.compileMemory = &memory;
     context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
     ShaderRecompiler::RecompileResult vertex, fragment;
     vertex.spirv = makeModule({});
@@ -10678,8 +10669,14 @@ void pipelineLibraryCompileMemoryTests() {
     const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
     const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
     Require(Pipeline::Prebuild(context, State{}, VertexInputLayout{}, resources, shaders), "graphics pipeline library prebuild was skipped");
-    const std::array expected{std::uint64_t{0}, CompileMemory::EstimateHostBytes(vertex.spirv.size() * sizeof(std::uint32_t)), CompileMemory::EstimateHostBytes(fragment.spirv.size() * sizeof(std::uint32_t)), std::uint64_t{0}};
-    Require(std::ranges::equal(libraryCompileEstimates, expected), "graphics library parts did not reserve the memory of their shader stages");
+    const auto largestPart = std::max(vertex.spirv.size(), fragment.spirv.size()) * sizeof(std::uint32_t);
+    headroom = CompileMemory::BuildBytes + CompileMemory::EstimateHostBytes(largestPart) - 1;
+    Require(!CompileMemory::Background(memory, 0).Admitted(), "background compilation did not leave room for the largest shader library part");
+    ++headroom;
+    {
+        const CompileMemory::Background admission(memory, 0);
+        Require(admission.Admitted(), "background compilation was refused with room for the largest shader library part");
+    }
     ClearPipelineLibraries(context.device);
     Require(mock.live == 0, "pipeline library compile memory test leaked Vulkan objects");
 }
