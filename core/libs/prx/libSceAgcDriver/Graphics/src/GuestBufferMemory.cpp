@@ -7625,6 +7625,7 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
         try {
             cached = refreshSparseUpload(context, {region.begin, allocated, usage}, region.backed, *sparseSpans);
         } catch (const std::runtime_error&) {
+            if (std::ranges::all_of(region.backed, [](const auto& piece) { return GuestMemory::Accessible(reinterpret_cast<const void*>(piece.first), static_cast<std::size_t>(piece.second - piece.first)); })) throw;
             cached.reset();
         }
         if (cached) {
@@ -7650,6 +7651,7 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
             try {
                 GuestMemory::Read(region.begin, region.buffer->Bytes());
             } catch (const std::runtime_error&) {
+                if (GuestMemory::Accessible(reinterpret_cast<const void*>(region.begin), region.buffer->Bytes().size())) throw;
                 GuestMemory::ReadCommitted(region.begin, region.buffer->Bytes());
                 uploadGeneration = 0;
             }
