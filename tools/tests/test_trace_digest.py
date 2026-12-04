@@ -484,6 +484,22 @@ class TraceDigestTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(result.stdout, "")
 
+    def test_cli_rejects_invalid_submits_and_gpu_write_waits_of_a_window(self):
+        summary = self.trace.with_name("aps5-summary.jsonl")
+        cases = (({"submits": {"other": -1}}, "submits must map causes"), ({"submits": {"other": 10 ** 400}}, "submits must map causes"),
+                 ({"submits": {"other": 3, "total": 99}}, "submits total must equal the sum of its causes"),
+                 ({"gpu_write_waits": {"count": -1, "ms": 1.0}}, "gpu_write_waits.count"), ({"gpu_write_waits": {"count": 1, "ms": -1.0}}, "gpu_write_waits.ms"))
+        for index, (changes, message) in enumerate(cases):
+            summary.write_text(json.dumps(dict(SUMMARY, **changes)) + "\n", encoding="utf-8")
+            for output in ([], ["--json"]):
+                with self.subTest(case=index, output=output):
+                    result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace), *output],
+                                            capture_output=True, text=True, encoding="utf-8", timeout=20)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(result.stdout, "")
+
     def test_cli_rejects_invalid_summary_records_without_partial_output(self):
         summary = self.trace.with_name("aps5-summary.jsonl")
         explicit = summary.with_name("explicit-\u03a9.jsonl")
@@ -1779,6 +1795,25 @@ class IntervalSchemaTests(unittest.TestCase):
                 self.write({**baseline, field: value})
                 with self.assertRaisesRegex(ValueError, r"summary\.jsonl:4:"):
                     trace_digest.load_intervals(self.path)
+
+    def test_submit_and_wait_counts_end_at_the_recorder_counter_range(self):
+        largest = 2 ** 64 - 1
+        line = interval_line(0, 1, 20, 1, presents=1, submits={"other": largest, "total": largest}, gpu_write_waits={"count": largest, "ms": 1.0})
+        trace_digest.validate_interval(line)
+        self.assertIn("| 1 | 18446744073709551616.0 | 18446744073709551616.0 | 18446744073709551616.0 | 1.00 |", trace_digest.markdown_intervals(trace_digest.digest_intervals([line])))
+        for value in (2 ** 64, 10 ** 400):
+            for changes, message in (({"submits": {"other": value}}, "submits must map causes to integers from 0 to 18446744073709551615"),
+                                     ({"gpu_write_waits": {"count": value, "ms": 1.0}}, "gpu_write_waits.count must be an integer from 0 to 18446744073709551615")):
+                with self.subTest(field=next(iter(changes)), bits=value.bit_length()):
+                    with self.assertRaisesRegex(ValueError, message):
+                        trace_digest.validate_interval(interval_line(0, 1, 20, 1, **changes))
+
+    def test_submits_total_must_match_its_causes(self):
+        trace_digest.validate_interval(interval_line(0, 1, 20, 1, submits={"other": 1, "guest_wait": 2, "total": 3}))
+        for submits in ({"other": 1, "guest_wait": 2, "total": 99}, {"total": 1}):
+            with self.subTest(submits=submits):
+                with self.assertRaisesRegex(ValueError, "submits total must equal the sum of its causes"):
+                    trace_digest.validate_interval(interval_line(0, 1, 20, 1, submits=submits))
 
     def test_invalid_percentile_values_are_rejected(self):
         for field in ("p50", "p90", "p99", "max"):

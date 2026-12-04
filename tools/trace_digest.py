@@ -78,18 +78,22 @@ def allocation_text(record):
     if not pools:
         return None
     return "Allocations / frees: " + ", ".join(f"{markdown_text(name)} {allocation_cell(pools[name])}" for name in allocation_pools([pools]))
+
+
 SUBMIT_CAUSES = ("label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "other")
 
 
 def validate_submit_waits(record):
     submits = record.get("submits")
-    if submits is not None and (not isinstance(submits, dict) or any(not isinstance(name, str) or type(value) is not int or value < 0 for name, value in submits.items())):
-        raise ValueError("submits must map causes to non-negative integers")
+    if submits is not None and (not isinstance(submits, dict) or any(not isinstance(name, str) or type(value) is not int or not 0 <= value <= COUNTER_MAX for name, value in submits.items())):
+        raise ValueError(f"submits must map causes to integers from 0 to {COUNTER_MAX}")
+    if submits is not None and "total" in submits and submits["total"] != sum(value for name, value in submits.items() if name != "total"):
+        raise ValueError("submits total must equal the sum of its causes")
     waits = record.get("gpu_write_waits")
     if waits is None:
         return
-    if not isinstance(waits, dict) or type(waits.get("count")) is not int or waits["count"] < 0:
-        raise ValueError("gpu_write_waits.count must be a non-negative integer")
+    if not isinstance(waits, dict) or type(waits.get("count")) is not int or not 0 <= waits["count"] <= COUNTER_MAX:
+        raise ValueError(f"gpu_write_waits.count must be an integer from 0 to {COUNTER_MAX}")
     interval_number(waits.get("ms"), "gpu_write_waits.ms")
 
 
@@ -107,7 +111,7 @@ def submits_per_present(record):
         return None
     scale = per_present_scale(record)
     result = {name: value * scale for name, value in submits.items() if name != "total"}
-    result["total"] = submits.get("total", sum(value for name, value in submits.items() if name != "total")) * scale
+    result["total"] = sum(value for name, value in submits.items() if name != "total") * scale
     return result
 
 
@@ -451,6 +455,7 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
         if not math.isfinite(window_end):
             raise ValueError("window.ms is too large to convert to microseconds")
         validate_device_allocations(summary)
+        validate_submit_waits(summary)
     frames = trace.frames(window_end)
     span_us = frames[-1][2] - frames[0][1] if frames else 0.0
     count = max(len(frames), 1)
@@ -800,7 +805,7 @@ def markdown_intervals(result):
             cells = ["-"] * (len(names) + 1) if rate is None else [f"{rate['total']:.1f}", *(f"{rate.get(name, 0.0):.1f}" for name in names)]
             cells += ["-", "-"] if wait is None else [f"{wait['count']:.1f}", f"{wait['ms']:.2f}"]
             lines.append("| " + " | ".join([str(index), *cells]) + " |")
-    p99 =[row["frame_ms"]["p99"] for row in rows]
+    p99 = [row["frame_ms"]["p99"] for row in rows]
     gpu = [row["gpu_busy_ms_per_present"] for row in rows]
     lines += ["", "```", f"p99 ms  {sparkline(p99)}  0-{max(p99):.1f}", f"gpu ms  {sparkline(gpu)}  0-{max(gpu):.1f}", "```"]
     return "\n".join(lines) + "\n"
