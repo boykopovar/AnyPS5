@@ -178,8 +178,7 @@ void CheckRepeatedPurgeWithMultipleBytes() {
 }
 
 void CheckPurgeAfterReadingRestoredInput() {
-    BufferedStream file;
-    Require(std::setvbuf(file.native, nullptr, _IOFBF, 4096) == 0, "use native buffering for a restored read");
+    BufferedStream file(_IOFBF, BufferStorage::Runtime);
     Require(std::fwrite("abcdef", 1, 6, file.native) == 6 && std::fflush(file.native) == 0, "prepare restored-read input");
     Require(std::fseek(file.native, 0, SEEK_SET) == 0, "rewind restored-read input");
     for (const char expected : {'a', 'b', 'c'}) Require(fgetc_nid_postfix(&file.stream) == expected, "read before single-byte pushback");
