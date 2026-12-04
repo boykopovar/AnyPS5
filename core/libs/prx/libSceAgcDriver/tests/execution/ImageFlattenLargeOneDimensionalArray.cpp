@@ -157,6 +157,15 @@ int main() {
                 refused = std::string(error.what()).find("maxImageDimension2D") != std::string::npos;
             }
             Require(refused, "a flattened 1D array taller than maxImageDimension2D was not refused");
+            auto compressed = resource;
+            compressed.format = 169u;
+            refused = false;
+            try {
+                AgcDriver::Graphics::FlattenLargeOneDimensionalArray(compressed, 8u);
+            } catch (const std::exception& error) {
+                refused = std::string(error.what()).find("block-compressed") != std::string::npos;
+            }
+            Require(refused, "a block-compressed flattened 1D array was not refused");
             auto fitting = resource;
             AgcDriver::Graphics::FlattenLargeOneDimensionalArray(fitting, 8u);
             Require(fitting.dimension == AgcDriver::Graphics::TextureDimension::k2D && fitting.height == 8u && fitting.depthOrLastArray == 0u, "a flattened 1D array that fits maxImageDimension2D was not converted to a 2D view");
@@ -172,8 +181,16 @@ int main() {
         const auto oversized = maxLayers + 1u;
         FillTexels(oversized, LinearTile);
         FillInput(oversized, true);
-        Run(*device, oversized, LinearTile, true);
-        Run(*device, oversized, LinearTile, true);
+        try {
+            Run(*device, oversized, LinearTile, true);
+            Run(*device, oversized, LinearTile, true);
+        } catch (const std::exception& error) {
+            if (std::string(error.what()).find("maxImageDimension2D") != std::string::npos) {
+                std::printf("skipped, %u layers need more rows than maxImageDimension2D permits\n", oversized);
+                return VulkanTestSkipped;
+            }
+            throw;
+        }
         FillTexels(8u, Z64KBXTile);
         FillInput(8u, false);
         Run(*device, 8u, Z64KBXTile, false);
