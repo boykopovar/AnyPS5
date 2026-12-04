@@ -2731,15 +2731,14 @@ void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset
     if (ticket == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
     std::shared_ptr<const OwnedRecompileRequest> owned = OwnRecompileRequest(source, source.context.memory);
     std::function<void()> task = [prepared = snapshot.prepared, codeOffset, owned, ticket = std::move(ticket), started = speculative->started] {
-        std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
         try {
             if (started) started();
-            handle = PrepareShaderWithDiagnostics(owned->request);
+            auto handle = PrepareShaderWithDiagnostics(owned->request);
+            std::lock_guard lock(prepared->mutex);
+            prepared->entries.push_back({codeOffset, std::move(handle)});
         } catch (...) {
             return;
         }
-        std::lock_guard lock(prepared->mutex);
-        prepared->entries.push_back({codeOffset, std::move(handle)});
     };
     if (!RegistrationPreparePool::Prebuild().TrySubmit(task, false, source.shader.codeAddress)) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
     throw DrawCompilePending("the program is being prepared in the background for a speculative capture");
