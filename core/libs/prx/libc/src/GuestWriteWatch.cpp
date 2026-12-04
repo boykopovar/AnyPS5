@@ -1214,12 +1214,34 @@ public:
         begin = pageStart(begin);
         end = pageEnd(end);
         if (end <= begin) return;
-        withoutTraps(begin, end, true, [&] {
-            _hostWrites.emplace_back(begin, end);
-            forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) {
-                if ((state & Protected) != 0) ::mprotect(reinterpret_cast<void*>(page), _page, state & ProtectionMask);
-                state = static_cast<std::uint8_t>((state & (ProtectionMask | Fresh)) | Written);
-            });
+        withoutTraps(begin, end, true, [&] { openHostWrite(begin, end); });
+    }
+
+    bool TryBeginHostWrite(std::uintptr_t begin, std::uintptr_t end) {
+        if (!_available || end <= begin) return true;
+        begin = pageStart(begin);
+        end = pageEnd(end);
+        if (end <= begin) return true;
+        std::vector<std::uintptr_t> trapped;
+        {
+            const Lock lock(_lock);
+            if (!trapCovers(begin, end) && !resolvingCovers(begin, end, Owner::Others)) {
+                untrap(begin, end);
+                openHostWrite(begin, end);
+                return true;
+            }
+            for (const auto& [first, last] : _traps)
+                if (first < end && begin < last) trapped.push_back(pageStart(std::max(first, begin)));
+        }
+        for (const auto page : trapped) resolveDetached(page);
+        return false;
+    }
+
+    void openHostWrite(std::uintptr_t begin, std::uintptr_t end) {
+        _hostWrites.emplace_back(begin, end);
+        forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) {
+            if ((state & Protected) != 0) ::mprotect(reinterpret_cast<void*>(page), _page, state & ProtectionMask);
+            state = static_cast<std::uint8_t>((state & (ProtectionMask | Fresh)) | Written);
         });
     }
 
@@ -1231,6 +1253,25 @@ public:
         const Lock lock(_lock);
         const auto found = std::find(_hostWrites.begin(), _hostWrites.end(), std::pair{begin, end});
         if (found != _hostWrites.end()) _hostWrites.erase(found);
+    }
+
+    void BeginOwnStore(std::uintptr_t begin, std::uintptr_t end) {
+        if (!_available || end <= begin) return;
+        begin = pageStart(begin);
+        end = pageEnd(end);
+        if (end <= begin) return;
+        const Lock lock(_lock);
+        _ownStores.emplace_back(begin, end);
+    }
+
+    void EndOwnStore(std::uintptr_t begin, std::uintptr_t end) {
+        if (!_available || end <= begin) return;
+        begin = pageStart(begin);
+        end = pageEnd(end);
+        if (end <= begin) return;
+        const Lock lock(_lock);
+        const auto found = std::find(_ownStores.begin(), _ownStores.end(), std::pair{begin, end});
+        if (found != _ownStores.end()) _ownStores.erase(found);
     }
 
     int Protection(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* runEnd) {
@@ -1322,6 +1363,7 @@ private:
     struct Slot {
         std::atomic<unsigned> state{Free};
         std::uintptr_t page = 0;
+        bool detached = false;
         semaphore_t done = MACH_PORT_NULL;
     };
 
@@ -1447,7 +1489,9 @@ private:
             std::size_t count = 1;
             if (_faultAhead > 1 && index >= 2 && writtenOpen(index - 1) && writtenOpen(index - 2)) {
                 const auto blockPages = static_cast<std::size_t>(((page | (FaultAheadBlock - 1)) + 1 - page) / _page);
-                const auto limit = std::min({_faultAhead, blockPages, pages.size() - index});
+                auto limit = std::min({_faultAhead, blockPages, pages.size() - index});
+                for (const auto& [ownBegin, ownEnd] : _ownStores)
+                    if (page >= ownBegin && page < ownEnd) limit = std::min(limit, static_cast<std::size_t>((ownEnd - page) / _page));
                 while (count < limit && (pages[index + count] & (Protected | ReadTrapped)) == Protected && (pages[index + count] & ProtectionMask) == protection) ++count;
             }
             if (::mprotect(reinterpret_cast<void*>(page), count * _page, protection) != 0) return false;
@@ -1496,6 +1540,19 @@ private:
         return true;
     }
 
+    void resolveDetached(std::uintptr_t page) {
+        if (std::any_of(_slots.begin(), _slots.end(), [&](const Slot& slot) { return slot.state.load(std::memory_order_acquire) == Queued && slot.page == page; })) return;
+        for (auto& slot : _slots) {
+            unsigned expected = Free;
+            if (!slot.state.compare_exchange_strong(expected, Claimed, std::memory_order_acq_rel)) continue;
+            slot.page = page;
+            slot.detached = true;
+            slot.state.store(Queued, std::memory_order_release);
+            semaphore_signal(_wake);
+            return;
+        }
+    }
+
     void startResolver() {
         _resolving.reserve(ResolvingCapacity);
         _deferred.reserve(ResolvingCapacity);
@@ -1526,6 +1583,11 @@ private:
                 {
                     const Lock lock(_lock);
                     untrap(page, page + _page);
+                }
+                if (slot.detached) {
+                    slot.detached = false;
+                    slot.state.store(Free, std::memory_order_release);
+                    continue;
                 }
                 slot.state.store(Done, std::memory_order_release);
                 semaphore_signal(slot.done);
@@ -1765,6 +1827,7 @@ private:
     Mutex _lock;
     std::map<std::uintptr_t, Range> _ranges;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostWrites;
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _ownStores;
     std::multimap<std::uintptr_t, std::uintptr_t> _traps;
     std::vector<Resolving> _resolving;
     std::vector<Resolving> _deferred;
@@ -2316,6 +2379,17 @@ void GuestWriteWatchBeginHostWrite_nid_postfix(const void* pointer, std::size_t 
 #endif
 }
 
+bool GuestWriteWatchTryBeginHostWrite_nid_postfix(const void* pointer, std::size_t bytes) {
+#if defined(__APPLE__)
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+    return Watch::Get().TryBeginHostWrite(begin, begin + bytes);
+#else
+    static_cast<void>(pointer);
+    static_cast<void>(bytes);
+    return true;
+#endif
+}
+
 void GuestWriteWatchEndHostWrite_nid_postfix(const void* pointer, std::size_t bytes) {
 #if defined(__APPLE__)
     const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
@@ -2325,6 +2399,24 @@ void GuestWriteWatchEndHostWrite_nid_postfix(const void* pointer, std::size_t by
     ReadTraps::Get().EndHostWrite(begin, begin + bytes);
 #else
     static_cast<void>(pointer);
+    static_cast<void>(bytes);
+#endif
+}
+
+void GuestWriteWatchBeginOwnStore_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+#if defined(__APPLE__)
+    Watch::Get().BeginOwnStore(address, address + bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+#endif
+}
+
+void GuestWriteWatchEndOwnStore_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+#if defined(__APPLE__)
+    Watch::Get().EndOwnStore(address, address + bytes);
+#else
+    static_cast<void>(address);
     static_cast<void>(bytes);
 #endif
 }

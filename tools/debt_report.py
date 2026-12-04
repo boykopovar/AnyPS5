@@ -1,4 +1,5 @@
 import argparse
+import errno
 import json
 import os
 import re
@@ -82,7 +83,10 @@ def debt_files(root, libraries=None):
 def entries(root, libraries=None):
     found = []
     for path in debt_files(root, libraries):
-        text = path.read_text(encoding="utf-8")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeError as error:
+            raise ValueError(f"{path}: {error}") from error
         rel = path.relative_to(root).as_posix()
         headings = [(number, line[4:].strip()) for number, line in enumerate(text.split("\n"), 1) if line.startswith("### ")]
         heading_index = 0
@@ -275,6 +279,9 @@ def report(root, libraries=None):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="Label technical debt entries: who can close them (console, firmware, gpu, title or code), no-test when no test names what they name, stale? when they link a file that no longer exists, and the platforms they name. A Labels: trailer on an entry replaces the inferred labels of its family. A valid report exits 0 even when no entries match.")
     parser.add_argument("libraries", nargs="*", help="debt file names without .md, such as libkernel or TechnicalDebt (default: all)")
     report_labels = {"stale?"} | {label for family in DEBT_LABELS.values() for label in family if label != "tested"}
@@ -286,15 +293,32 @@ def main(argv=None):
     missing = [name for name in args.libraries if name not in known]
     if missing:
         parser.error(f"no debt file: {', '.join(missing)}")
-    rows = [row for row in report(ROOT, set(args.libraries) or None) if all(label in row["labels"] for label in args.label)]
-    if args.json:
-        print(json.dumps(rows, indent=2))
+    try:
+        rows = [row for row in report(ROOT, set(args.libraries) or None) if all(label in row["labels"] for label in args.label)]
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    try:
+        if args.json:
+            print(json.dumps(rows, indent=2))
+            sys.stdout.flush()
+            return 0
+        for row in rows:
+            reason = f" ({row['reason']})" if row["reason"] else ""
+            print(f"{row['file']}:{row['line']}: {', '.join(row['names'][:3]) or '-'}: {', '.join(row['labels'])}{reason}")
+        counts = Counter(label for row in rows for label in row["labels"])
+        print(f"{len(rows)} entries: " + ", ".join(f"{count} {label}" for label, count in counts.most_common()))
+        sys.stdout.flush()
+    except OSError as exc:
+        if not (isinstance(exc, BrokenPipeError) or (sys.platform == "win32" and exc.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
         return 0
-    for row in rows:
-        reason = f" ({row['reason']})" if row["reason"] else ""
-        print(f"{row['file']}:{row['line']}: {', '.join(row['names'][:3]) or '-'}: {', '.join(row['labels'])}{reason}")
-    counts = Counter(label for row in rows for label in row["labels"])
-    print(f"{len(rows)} entries: " + ", ".join(f"{count} {label}" for label, count in counts.most_common()))
     return 0
 
 
