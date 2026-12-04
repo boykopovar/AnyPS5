@@ -4416,9 +4416,16 @@ int CheckFillOverPendingImports() {
             return VulkanTestSkipped;
         }
 #ifdef _WIN32
-        if (PrepareImportWatch(context) == ImportWatch::Unwatch) {
-            std::printf("skipped, host imports are compared here, not write-watched, so none waits for a settle: an HTILE fill over a pending import not tested\n");
-            return VulkanTestSkipped;
+        {
+            constexpr std::size_t settledBytes = std::size_t{1} << 20u;
+            TargetMemory probe(settledBytes, true);
+            const auto* settled = HostImportFor(context, probe.Address(), settledBytes);
+            const bool compared = settled == nullptr || settled->unwatched;
+            ClearHostImports(context.device);
+            if (compared) {
+                std::printf("skipped, a 1 MiB private host import is compared here, not settled into the write watch, so no import waits for a settle: an HTILE fill over a pending import not tested\n");
+                return VulkanTestSkipped;
+            }
         }
 #endif
         std::uint32_t checked = 0u, unavailable = 0u;
