@@ -7,25 +7,10 @@
 #include <cstdint>
 #include <stdexcept>
 
+using GuestLocale::MoneyPattern;
+using GuestLocale::MpunctFacet;
+
 namespace {
-
-struct MoneyPattern {
-    char field[4];
-};
-
-template<typename Text> struct MpunctFacet {
-    GuestLocale::Facet base;
-    const char* grouping;
-    Text decimalPoint;
-    Text thousandsSep;
-    const Text* currency;
-    const Text* positiveSign;
-    const Text* negativeSign;
-    std::int32_t fractionDigits;
-    MoneyPattern positivePattern;
-    MoneyPattern negativePattern;
-    bool international;
-};
 
 static_assert(sizeof(MoneyPattern) == 4);
 static_assert(offsetof(MpunctFacet<char>, grouping) == 0x10);

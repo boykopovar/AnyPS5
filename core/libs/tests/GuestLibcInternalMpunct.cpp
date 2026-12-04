@@ -10,25 +10,10 @@
 #include <stdexcept>
 #include <string>
 
+using GuestLocale::MoneyPattern;
+using GuestLocale::MpunctFacet;
+
 namespace {
-
-struct MoneyPattern {
-    char field[4];
-};
-
-template<typename Text> struct MpunctFacet {
-    GuestLocale::Facet base;
-    const char* grouping;
-    Text decimalPoint;
-    Text thousandsSep;
-    const Text* currency;
-    const Text* positiveSign;
-    const Text* negativeSign;
-    std::int32_t fractionDigits;
-    MoneyPattern positivePattern;
-    MoneyPattern negativePattern;
-    bool international;
-};
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -57,28 +42,6 @@ template<typename Fn> void ExpectInvalidArgument(Fn&& fn, const char* message) {
     Require(false, message);
 }
 
-}
-
-extern "C" {
-char APS5_VABI _ZNKSt7_MpunctIcE16do_decimal_pointEv_nid_postfix(const MpunctFacet<char>* self);
-char APS5_VABI _ZNKSt7_MpunctIcE16do_thousands_sepEv_nid_postfix(const MpunctFacet<char>* self);
-GuestLocale::String* APS5_VABI _ZNKSt7_MpunctIcE11do_groupingEv_nid_postfix(GuestLocale::String* result, const MpunctFacet<char>* self);
-GuestLocale::String* APS5_VABI _ZNKSt7_MpunctIcE14do_curr_symbolEv_nid_postfix(GuestLocale::String* result, const MpunctFacet<char>* self);
-GuestLocale::String* APS5_VABI _ZNKSt7_MpunctIcE16do_positive_signEv_nid_postfix(GuestLocale::String* result, const MpunctFacet<char>* self);
-GuestLocale::String* APS5_VABI _ZNKSt7_MpunctIcE16do_negative_signEv_nid_postfix(GuestLocale::String* result, const MpunctFacet<char>* self);
-int APS5_VABI _ZNKSt7_MpunctIcE14do_frac_digitsEv_nid_postfix(const MpunctFacet<char>* self);
-MoneyPattern APS5_VABI _ZNKSt7_MpunctIcE13do_pos_formatEv_nid_postfix(const MpunctFacet<char>* self);
-MoneyPattern APS5_VABI _ZNKSt7_MpunctIcE13do_neg_formatEv_nid_postfix(const MpunctFacet<char>* self);
-
-std::uint16_t APS5_VABI _ZNKSt7_MpunctIwE16do_decimal_pointEv_nid_postfix(const MpunctFacet<std::uint16_t>* self);
-std::uint16_t APS5_VABI _ZNKSt7_MpunctIwE16do_thousands_sepEv_nid_postfix(const MpunctFacet<std::uint16_t>* self);
-GuestLocale::String* APS5_VABI _ZNKSt7_MpunctIwE11do_groupingEv_nid_postfix(GuestLocale::String* result, const MpunctFacet<std::uint16_t>* self);
-GuestLocale::String* APS5_VABI _ZNKSt7_MpunctIwE14do_curr_symbolEv_nid_postfix(GuestLocale::String* result, const MpunctFacet<std::uint16_t>* self);
-GuestLocale::String* APS5_VABI _ZNKSt7_MpunctIwE16do_positive_signEv_nid_postfix(GuestLocale::String* result, const MpunctFacet<std::uint16_t>* self);
-GuestLocale::String* APS5_VABI _ZNKSt7_MpunctIwE16do_negative_signEv_nid_postfix(GuestLocale::String* result, const MpunctFacet<std::uint16_t>* self);
-int APS5_VABI _ZNKSt7_MpunctIwE14do_frac_digitsEv_nid_postfix(const MpunctFacet<std::uint16_t>* self);
-MoneyPattern APS5_VABI _ZNKSt7_MpunctIwE13do_pos_formatEv_nid_postfix(const MpunctFacet<std::uint16_t>* self);
-MoneyPattern APS5_VABI _ZNKSt7_MpunctIwE13do_neg_formatEv_nid_postfix(const MpunctFacet<std::uint16_t>* self);
 }
 
 int main() {
