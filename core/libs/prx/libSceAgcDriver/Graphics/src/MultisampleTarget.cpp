@@ -47,6 +47,10 @@
 namespace AgcDriver::Graphics {
 namespace {
 
+bool singleSliceAtBase(const ColorTarget& target) {
+    return target.layers == 1u && target.arraySlice == 0u && target.depth == 1u && target.depthSlice == 0u && target.mipCount == 1u && target.mip == 0u && !target.mipTail;
+}
+
 VkFormat uintStorageViewFormat(VkFormat format) {
     switch (format) {
         case VK_FORMAT_R8G8_SINT: return VK_FORMAT_R8G8_UINT;
@@ -631,7 +635,7 @@ public:
     std::vector<std::byte> ReadSamples() {
         Require(context.detiler != nullptr, "multisample color sample readback requires a texture detiler");
         Require(target.samples == 2u || target.samples == 4u || target.samples == 8u, "unsupported multisample color readback fragment count");
-        Require(target.eqaaFragments == 0u && target.layers == 1u && target.arraySlice == 0u && target.arrayLastSlice == 0u && target.depth == 1u && target.depthSlice == 0u && target.mipCount == 1u && target.mip == 0u && !target.mipTail, "multisample color readback of EQAA, arrays, volumes or mips is not implemented");
+        Require(target.eqaaFragments == 0u && singleSliceAtBase(target), "multisample color readback of EQAA, arrays, volumes or mips is not implemented");
         auto& recorder = readbackRecorder();
         Require(cmask.Refusal().empty(), cmask.Refusal());
         Require(cmask.Keys() != DccKeys::Clear0000, "reading a multisampled color target whose CMASK fast clear no draw has applied is not implemented");
@@ -703,8 +707,12 @@ public:
         if (colorBytes != 0 && offset <= bytes && colorBytes <= bytes - offset) paddingFill = pattern;
     }
 
+    bool CanPublishColor() const {
+        return target.tileMode == ColorTileMode::RenderTarget && target.dccAddress == 0u && target.cmaskAddress == 0u && !target.fmaskCompression && !guestColorBaseline.empty();
+    }
+
     MultisampleColorSnapshot ColorSnapshot() {
-        Require(target.tileMode == ColorTileMode::RenderTarget && target.dccAddress == 0 && target.cmaskAddress == 0, "guest color snapshots with unsupported tiling or multisample metadata are not implemented");
+        Require(target.tileMode == ColorTileMode::RenderTarget && target.dccAddress == 0 && target.cmaskAddress == 0 && !target.fmaskCompression, "guest color snapshots with unsupported tiling or multisample metadata are not implemented");
         Require(!guestColorBaseline.empty(), "guest color snapshot has no initial footprint");
         readbackRecorder().Sync();
         Require(active->load(std::memory_order_acquire), "multisampled color target was retired before guest color snapshot");
@@ -719,6 +727,35 @@ public:
         Require(layout.Bytes() == current.size(), "guest color snapshot layout and footprint differ");
         layout.Tile(samples, current);
         return {std::move(original), std::move(current)};
+    }
+
+    void PublishColorSnapshot(const MultisampleColorSnapshot& snapshot) {
+        Require(snapshot.original.size() == guestColorBaseline.size() && snapshot.current.size() == guestColorBaseline.size() && !guestColorBaseline.empty(), "guest color publication snapshot sizes differ");
+        const auto bytes = snapshot.current.size();
+        Require(bytes <= std::numeric_limits<std::uint64_t>::max() - target.address, "guest color publication range overflows");
+        const auto end = target.address + bytes;
+        const auto leases = pinGuestColor(true);
+        GuestMemory::CheckRange(reinterpret_cast<const void*>(target.address), bytes, 1u, true);
+        Require(!Recorder::SnapshotWriteOverlaps(target.address, bytes), "pending guest writes overlap native color publication");
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{target.address, end}}};
+        Require(!StorageTexture::AnyPendingOverlaps(ranges), "pending storage image results overlap native color publication");
+        const auto used = use->writes.load(std::memory_order_acquire);
+        Require(used == 0 || !GuestMemory::Watched(target.address, bytes) || (GuestMemory::UnchangedSinceCollected(target.address, bytes, used) && !GuestMemory::StoredOver(target.address, bytes, used)), "guest color was written before native multisample publication");
+        GuestMemory::StoreOwnBytes(target.address, bytes, [&] {
+            Require(active->load(std::memory_order_acquire), "multisampled color target was retired before publication");
+            Require(GuestMemory::CompareMapped(target.address, snapshot.original) == GuestMemory::Compare::Equal, "guest color changed before native multisample publication");
+            auto* destination = reinterpret_cast<std::byte*>(target.address);
+            for (std::size_t offset = 0; offset < bytes;) {
+                if (snapshot.current[offset] == snapshot.original[offset]) {
+                    ++offset;
+                    continue;
+                }
+                const auto first = offset++;
+                while (offset < bytes && snapshot.current[offset] != snapshot.original[offset]) ++offset;
+                std::memcpy(destination + first, snapshot.current.data() + first, offset - first);
+            }
+        });
+        active->store(false, std::memory_order_release);
     }
 
     void NoteMetadataFill(std::uint64_t fillAddress, std::size_t fillBytes, std::uint32_t pattern) {
@@ -1098,7 +1135,29 @@ private:
         return *recorder;
     }
 
+    GuestAllocations::Lease::Ranges pinGuestColor(bool writable) const {
+        const auto bytes = guestColorBaseline.size();
+        Require(bytes != 0u && bytes <= std::numeric_limits<std::uint64_t>::max() - target.address, "guest color mapping range overflows");
+        const auto end = target.address + bytes;
+        const auto available = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        GuestAllocations::Lease::Ranges leases;
+        auto cursor = target.address;
+        for (const auto& range : available) {
+            if (range->address > cursor) break;
+            Require(range->bytes <= std::numeric_limits<std::uint64_t>::max() - range->address, "guest color mapping is invalid");
+            const auto rangeEnd = range->address + range->bytes;
+            if (rangeEnd <= cursor) continue;
+            Require(!writable || range->HostWritable(), "guest color publication requires writable registered guest memory for its whole footprint");
+            leases.push_back(range);
+            cursor = std::min(end, rangeEnd);
+            if (cursor == end) return leases;
+        }
+        Require(cursor == end, writable ? "guest color publication requires writable registered guest memory for its whole footprint" : "guest color snapshot requires readable registered guest memory for its whole footprint");
+        return leases;
+    }
+
     std::vector<std::byte> currentGuestColor() const {
+        const auto leases = pinGuestColor(false);
         if (GuestMemory::CompareMapped(target.address, guestColorBaseline) == GuestMemory::Compare::Equal) return guestColorBaseline;
         if (paddingFill) {
             auto filled = guestColorBaseline;
@@ -1111,8 +1170,8 @@ private:
     VkImageView uploadView = VK_NULL_HANDLE;
 
     std::shared_ptr<Buffer> guestSampleUpload(const ColorTarget& use) {
-        Require(use.cmaskAddress == 0 && use.dccAddress == 0, "uploading multisampled guest color under compression metadata is not implemented");
-        Require(use.layers == 1u && use.arraySlice == 0u && use.arrayLastSlice == 0u && use.depth == 1u && use.depthSlice == 0u && use.mipCount == 1u && use.mip == 0u && !use.mipTail, "uploading multisampled guest color of arrays, volumes or mips is not implemented");
+        Require(use.cmaskAddress == 0 && use.dccAddress == 0 && !use.fmaskCompression, "uploading multisampled guest color under compression metadata is not implemented");
+        Require(singleSliceAtBase(use), "uploading multisampled guest color of arrays, volumes or mips is not implemented");
         Require(use.tileMode == ColorTileMode::RenderTarget || use.tileMode == ColorTileMode::Z64KBX, "non-uniform multisampled guest color tiling is not implemented");
         const MultisampleTextureLayout layout(use.tileMode == ColorTileMode::Z64KBX ? TextureTileMode::kZ64KBX : TextureTileMode::kR64KBX, use.elementBytes, use.samples, use.extent.width, use.extent.height, 1u, use.pipeBankXor);
         Require(layout.Bytes() == MultisampledColorBytes(use) && layout.Bytes() <= std::numeric_limits<std::size_t>::max(), "the multisampled guest color layout and footprint differ");
@@ -1345,7 +1404,7 @@ bool mayOverlapGuarded(std::uint64_t address, std::uint64_t bytes) {
 }
 
 void guardReads(std::uint64_t address, std::size_t bytes) {
-    RequireNoMultisampleTarget(address, bytes, "a CPU read");
+    SynchronizeMultisampleTargetRead_nid_no_patch(address, bytes);
 }
 
 struct RecordedSingleClear {
@@ -1553,7 +1612,7 @@ void requireNoTextureHost(const Context& context, const ColorTarget& target) {
     }
 }
 
-MultisampleTarget& acquire(const Context& context, const ColorTarget& requested, std::optional<VkClearColorValue> initialClear = std::nullopt, std::shared_ptr<Buffer> initialUpload = {}, std::vector<std::byte> initialBaseline = {}) {
+MultisampleTarget* acquireExisting(const Context& context, const ColorTarget& requested, const MultisampleTarget* expected = nullptr, VkImage expectedImage = VK_NULL_HANDLE) {
     discardRetiredTargets();
     for (const auto& target : targets()) {
         if (!target->active->load(std::memory_order_acquire)) continue;
@@ -1561,8 +1620,10 @@ MultisampleTarget& acquire(const Context& context, const ColorTarget& requested,
         auto use = requested;
         use.format = target->target.format;
         const bool takesRegisterState = target->TakesRegisterState(use);
-        if (takesRegisterState) target->CheckTextureImport();
-        if (takesRegisterState || recreated(target->target, use)) {
+        const bool recreate = takesRegisterState || recreated(target->target, use);
+        if (expected != nullptr && (target.get() != expected || target->image != expectedImage || recreate)) return nullptr;
+        if (recreate) {
+            if (takesRegisterState) target->CheckTextureImport();
             {
                 std::unique_lock lock(guardedMutex());
                 if (!target->active->load(std::memory_order_acquire)) continue;
@@ -1573,7 +1634,7 @@ MultisampleTarget& acquire(const Context& context, const ColorTarget& requested,
             target->use->hostOnly.store(true, std::memory_order_release);
             guard(context, use, target->active, target->metadataValid, target->use, target);
             target->ApplyFastClear(use);
-            return *target;
+            return target.get();
         }
         {
             std::unique_lock lock(guardedMutex());
@@ -1594,13 +1655,19 @@ MultisampleTarget& acquire(const Context& context, const ColorTarget& requested,
             target->cmask = MultisampledCmask(use.cmaskAddress, use.cmaskBytes);
         }
         target->cmask.CheckAddress(use.cmaskAddress);
+        target->target.fmaskCompression = target->target.fmaskCompression || use.fmaskCompression;
         target->Keep();
         target->SettleStorageWrites();
         target->ApplyFastClear(use);
         collectFmaskWrites(target->target);
         stampUse(*target->use, target->target.address, guardedColorBytes(target->target));
-        return *target;
+        return target.get();
     }
+    return nullptr;
+}
+
+MultisampleTarget& acquire(const Context& context, const ColorTarget& requested, std::optional<VkClearColorValue> initialClear = std::nullopt, std::shared_ptr<Buffer> initialUpload = {}, std::vector<std::byte> initialBaseline = {}) {
+    if (auto* existing = acquireExisting(context, requested)) return *existing;
     const auto& use = requested;
     requireNoTextureHost(context, use);
     auto target = std::make_shared<MultisampleTarget>(context, use, false, initialClear, std::move(initialUpload), std::move(initialBaseline));
@@ -1972,6 +2039,7 @@ bool TakeMultisampledClear(MultisampledCmask& cmask, MultisampledColorFill& colo
 }
 
 void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const ColorTarget& target) {
+    std::lock_guard gpu(GuestMemory::GpuMutex());
     {
         TargetsLock lock;
         discardRetiredTargets();
@@ -1980,7 +2048,7 @@ void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const 
     }
     if (target.dccAddress != 0u || target.cmaskFastClear) return;
     Require(target.cmaskAddress == 0u, "initial multisample color contents with CMASK require a modeled metadata import");
-    Require(target.layers == 1u && target.arraySlice == 0u && target.arrayLastSlice == 0u && target.depth == 1u && target.depthSlice == 0u && target.mipCount == 1u && target.mip == 0u && !target.mipTail, "initial multisample array, volume or mip contents are not implemented");
+    Require(singleSliceAtBase(target), "initial multisample array, volume or mip contents are not implemented");
     Require(FindGuestColorTargetFormat(target.format, target.elementBytes).has_value(), "initial multisample color format or element size is unsupported");
     Require(target.elementBytes != 0u && target.elementBytes <= 16u && 16u % target.elementBytes == 0u, "initial multisample color texel size is not implemented");
     const auto bytes = MultisampledColorBytes(target);
@@ -1993,9 +2061,10 @@ void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const 
         Require(!ResidentDepthGuardOverlaps_nid_no_patch(target.address, static_cast<std::size_t>(bytes)), "initial multisample color contents overlap resident native depth");
         requireNoColorOwner();
     };
-    requireNoColorOwner();
+    if (ResidentDepthGuardOverlaps_nid_no_patch(target.address, static_cast<std::size_t>(bytes))) requireNoColorOwner();
     Require(GuestMemory::Accessible(reinterpret_cast<const void*>(target.address), static_cast<std::size_t>(bytes)), "initial multisample color contents are not fully mapped");
     RequireNoResidentDepthRead_nid_no_patch(target.address, static_cast<std::size_t>(bytes), std::nullopt, true, DepthReadCause::Attachment);
+    SynchronizeMultisampleTargetRead_nid_no_patch(target.address, static_cast<std::size_t>(bytes));
     requireUnowned();
     std::vector<std::byte> snapshot(static_cast<std::size_t>(bytes));
     GuestMemory::Read(target.address, snapshot);
@@ -2011,6 +2080,7 @@ void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const 
     }
     std::shared_ptr<Buffer> upload;
     if (!clear) {
+        Require(!target.fmaskCompression, "nonuniform compressed multisample color import is not implemented");
         Require(target.tileMode == ColorTileMode::RenderTarget, "nonuniform initial multisample color tiling is not implemented");
         const MultisampleTextureLayout layout(TextureTileMode::kR64KBX, target.elementBytes, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);
         Require(layout.Bytes() == bytes && layout.LinearBytes() / target.elementBytes <= std::numeric_limits<std::uint32_t>::max(), "initial multisample color layout and footprint differ");
@@ -2053,6 +2123,18 @@ VkImageView MultisampleTargetView(const Context& context, const ColorTarget& tar
     owner = acquired.shared_from_this();
     if (image != nullptr) *image = acquired.image;
     return acquired.View(target.format);
+}
+
+bool RepeatMultisampleTargetView(const Context& context, const ColorTarget& target, const std::shared_ptr<void>& owner, VkImage image, VkImageView view) {
+    if (owner == nullptr || target.samples <= 1 || target.staged) return false;
+    storeEarlierStorageResults(target);
+    const DccPublication publication(target);
+    TargetsLock lock;
+    auto* existing = acquireExisting(context, target, static_cast<const MultisampleTarget*>(owner.get()), image);
+    if (existing == nullptr || existing->View(target.format) != view) return false;
+    existing->drawn = true;
+    ++existing->contents;
+    return true;
 }
 
 void KeepMultisampleTarget_nid_no_patch(const std::shared_ptr<void>& owner) {
@@ -2153,6 +2235,83 @@ std::vector<std::byte> ReadMultisampleTargetSamples_nid_no_patch(const Context& 
 MultisampleColorSnapshot ReadMultisampleTargetColorSnapshot_nid_no_patch(const Context& context, const ColorTarget& target) {
     std::lock_guard gpu(GuestMemory::GpuMutex());
     return snapshotTarget(context, target)->ColorSnapshot();
+}
+
+void PublishMultisampleTargetColor_nid_no_patch(const Context& context, const ColorTarget& target) {
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    const auto owner = snapshotTarget(context, target);
+    const auto retireReusedOwner = [&] {
+        const auto colorBytes = guardedColorBytes(owner->target);
+        Require(colorBytes <= std::numeric_limits<std::size_t>::max() && colorBytes <= std::numeric_limits<std::uint64_t>::max() - target.address, "reused color publication range overflows");
+        const auto bytes = static_cast<std::size_t>(colorBytes);
+        const auto used = owner->use->writes.load(std::memory_order_acquire);
+        if (!owner->use->claimed.load(std::memory_order_acquire) && (used == 0 || !GuestMemory::Watched(target.address, bytes) || (GuestMemory::UnchangedSinceCollected(target.address, bytes, used) && !GuestMemory::StoredOver(target.address, bytes, used)))) return false;
+        {
+            std::unique_lock lock(guardedMutex());
+            owner->active->store(false, std::memory_order_release);
+            std::erase_if(guarded(), [&](const auto& range) { return range.active == owner->active; });
+            guardedGeneration().fetch_add(1, std::memory_order_release);
+            anyGuarded().store(!guarded().empty(), std::memory_order_release);
+        }
+        UpdateResidentImageUnmapObserver_nid_no_patch();
+        return true;
+    };
+    if (retireReusedOwner()) return;
+    const auto snapshot = owner->ColorSnapshot();
+    if (retireReusedOwner()) return;
+    const auto bytes = snapshot.current.size();
+    Require(bytes <= std::numeric_limits<std::uint64_t>::max() - target.address, "guest color publication range overflows");
+    RequireNoResidentDepthRead_nid_no_patch(target.address, bytes);
+    {
+        std::shared_lock lock(guardedMutex());
+        for (const auto& range : guarded()) {
+            if (range.active == owner->active || !range.active->load(std::memory_order_acquire)) continue;
+            Require(target.address >= range.address + range.bytes || range.address >= target.address + bytes, "another native color owner overlaps guest color publication");
+        }
+    }
+    owner->PublishColorSnapshot(snapshot);
+    {
+        std::lock_guard lock(targetsMutex());
+        discardRetiredTargets();
+    }
+    {
+        std::unique_lock lock(guardedMutex());
+        std::erase_if(guarded(), [&](const auto& range) { return range.active == owner->active; });
+        guardedGeneration().fetch_add(1, std::memory_order_release);
+        anyGuarded().store(!guarded().empty(), std::memory_order_release);
+    }
+    UpdateResidentImageUnmapObserver_nid_no_patch();
+}
+
+void SynchronizeMultisampleTargetRead_nid_no_patch(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0u) return;
+    Require(bytes <= std::numeric_limits<std::uint64_t>::max() - address, "native multisample read range overflows");
+    RequireNoResidentDepthRead_nid_no_patch(address, bytes);
+    if (!anyGuarded().load(std::memory_order_acquire)) return;
+    std::vector<std::shared_ptr<std::atomic<bool>>> overlapping;
+    {
+        std::shared_lock lock(guardedMutex());
+        for (const auto& range : guarded()) {
+            if (!range.active->load(std::memory_order_acquire) || address >= range.address + range.bytes || range.address >= address + bytes) continue;
+            overlapping.push_back(range.active);
+        }
+    }
+    if (overlapping.empty()) return;
+    Require(!targetsMutexHeld, "native multisample publication while holding the target list lock is not implemented");
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    Require(!Recorder::InCompletion(), "native multisample publication during a recorder completion is not implemented");
+    std::vector<std::shared_ptr<MultisampleTarget>> owners;
+    {
+        std::lock_guard lock(targetsMutex());
+        for (const auto& target : targets()) {
+            if (!target->active->load(std::memory_order_acquire)) continue;
+            if (std::find(overlapping.begin(), overlapping.end(), target->active) != overlapping.end()) owners.push_back(target);
+        }
+    }
+    for (const auto& owner : owners) {
+        if (owner->CanPublishColor()) PublishMultisampleTargetColor_nid_no_patch(owner->context, owner->target);
+    }
+    RequireNoMultisampleTarget(address, bytes, "a CPU read");
 }
 
 VkImageView MultisampleTargetStorageView(const Context& context, const GuestTextureResource& resource, bool uintStorage) {
@@ -2351,43 +2510,45 @@ void ResolveMultisampleTarget(const Context& context, const ColorTarget& source,
     const bool packed = source.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10;
     const auto imageFormat = destination.ImageFormat();
     const bool stage = !packed && imageFormat != format && colorTwinFormat(context, imageFormat) != format && !resolveFollowsView(context, source.format, imageFormat, source.samples, source.elementBytes);
-    const DccPublication publication(source);
-    TargetsLock lock;
-    auto& target = acquire(context, source);
-    target.Keep();
-    auto* averaging = packed ? &target.PackedResolve() : nullptr;
-    const auto* staged = stage ? &target.ResolveCopy(source.format) : nullptr;
-    const auto destinationView = staged != nullptr ? staged->view : destination.AttachmentView(format, mip);
-    const std::array<VkImageView, 2> views{target.View(source.format), destinationView};
-    auto framebuffer = averaging != nullptr ? nullptr : std::make_shared<Framebuffer>(context, target.ResolvePass(source.format), views, source.extent);
-    std::shared_ptr<void> averaged;
-    recordCommands(context, [&](VkCommandBuffer commands, Recorder* recorder) {
-        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
-        if (averaging != nullptr) {
-            averaged = averaging->RecordInto(commands, recorder, views[0], VK_IMAGE_LAYOUT_GENERAL, destinationView);
-        } else {
-            VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-            begin.renderPass = target.ResolvePass(source.format);
-            begin.framebuffer = framebuffer->Handle();
-            begin.renderArea = {{0, 0}, source.extent};
-            context.Resolved(&DeviceFunctions::cmdBeginRenderPass, "vkCmdBeginRenderPass")(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
-            context.Resolved(&DeviceFunctions::cmdEndRenderPass, "vkCmdEndRenderPass")(commands);
-        }
-        if (staged != nullptr) {
-            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-            const auto& descriptor = destination.Descriptor();
-            VkImageCopy region{};
-            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, descriptor.dimension == TextureDimension::k3D ? 0u : descriptor.baseArray, 1};
-            region.extent = {source.extent.width, source.extent.height, 1};
-            context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, staged->image, VK_IMAGE_LAYOUT_GENERAL, destination.Image(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-        }
-        RecordMemoryBarrier(context, commands, staged != nullptr ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, staged != nullptr ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
-        if (recorder != nullptr) {
-            Recorder::CountBarriers(Recorder::CommandClass::Draw, staged != nullptr ? 3 : 2);
-            if (framebuffer != nullptr) recorder->Keep(framebuffer);
-        }
-    });
+    {
+        const DccPublication publication(source);
+        TargetsLock lock;
+        auto& target = acquire(context, source);
+        target.Keep();
+        auto* averaging = packed ? &target.PackedResolve() : nullptr;
+        const auto* staged = stage ? &target.ResolveCopy(source.format) : nullptr;
+        const auto destinationView = staged != nullptr ? staged->view : destination.AttachmentView(format, mip);
+        const std::array<VkImageView, 2> views{target.View(source.format), destinationView};
+        auto framebuffer = averaging != nullptr ? nullptr : std::make_shared<Framebuffer>(context, target.ResolvePass(source.format), views, source.extent);
+        std::shared_ptr<void> averaged;
+        recordCommands(context, [&](VkCommandBuffer commands, Recorder* recorder) {
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+            if (averaging != nullptr) {
+                averaged = averaging->RecordInto(commands, recorder, views[0], VK_IMAGE_LAYOUT_GENERAL, destinationView);
+            } else {
+                VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+                begin.renderPass = target.ResolvePass(source.format);
+                begin.framebuffer = framebuffer->Handle();
+                begin.renderArea = {{0, 0}, source.extent};
+                context.Resolved(&DeviceFunctions::cmdBeginRenderPass, "vkCmdBeginRenderPass")(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
+                context.Resolved(&DeviceFunctions::cmdEndRenderPass, "vkCmdEndRenderPass")(commands);
+            }
+            if (staged != nullptr) {
+                RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+                const auto& descriptor = destination.Descriptor();
+                VkImageCopy region{};
+                region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, descriptor.dimension == TextureDimension::k3D ? 0u : descriptor.baseArray, 1};
+                region.extent = {source.extent.width, source.extent.height, 1};
+                context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, staged->image, VK_IMAGE_LAYOUT_GENERAL, destination.Image(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+            }
+            RecordMemoryBarrier(context, commands, staged != nullptr ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, staged != nullptr ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+            if (recorder != nullptr) {
+                Recorder::CountBarriers(Recorder::CommandClass::Draw, staged != nullptr ? 3 : 2);
+                if (framebuffer != nullptr) recorder->Keep(framebuffer);
+            }
+        });
+    }
     destination.MarkDirty();
 }
 
