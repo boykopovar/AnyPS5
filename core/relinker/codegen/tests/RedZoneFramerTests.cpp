@@ -884,13 +884,23 @@ void preservesWindowsSegmentAccesses() {
         auto inBody = StoreBelowPushes;
         append(inBody, segmentLoad);
         append(inBody, LoadBelowPushes);
-        const auto input = image({framelessLeaf(PushRbx, atEntry, PopRbxExit), leaf(inBody)});
+        auto atExit = StoreBelowRsp;
+        append(atExit, LoadBelowRsp);
+        append(atExit, segmentLoad);
+        auto afterOperand = StoreBelowRsp;
+        append(afterOperand, LoadAtRsp);
+        append(afterOperand, segmentLoad);
+        const auto input = image({framelessLeaf(PushRbx, atEntry, PopRbxExit), leaf(inBody),
+            framelessLeaf(PushRbx, atExit, PopRbxExit), framelessLeaf(FramelessPrologue, afterOperand, FramelessExit)});
         Codegen::RedZoneFrameReport report;
         std::vector<Codegen::RedZoneDisplacement> displacements;
         const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
-        require(report.RedZoneFunctions == 2 && report.Framed == 1 && sites.size() == 2 &&
+        require(report.RedZoneFunctions == 4 && report.Framed == 1 && sites.size() == 2 &&
                 sites.front().Address == input.functions[1].Begin && displacements.empty(),
                 "Windows segment access must stay in place while an unrelated frame can still be emitted");
+        const auto skipped = report.Skipped.find("overlaps an FS/GS memory access");
+        require(skipped != report.Skipped.end() && skipped->second == 3,
+                "entry, exit, and operand stubs blocked by FS/GS must have a distinct skip reason");
     }
 }
 

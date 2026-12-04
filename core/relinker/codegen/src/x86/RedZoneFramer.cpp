@@ -376,9 +376,14 @@ void frameSegment(
             if (insn.Info.HasMemoryOperand && (insn.Info.SegmentPrefix == 0x64 || insn.Info.SegmentPrefix == 0x65))
                 segmentAccesses.emplace_back(insn.Offset, insn.Offset + insn.Length);
         }
-        const auto overlapsExisting = [&](const std::size_t begin, const std::size_t end) {
-            return overlapsTrampoline(begin, end) || std::any_of(segmentAccesses.begin(), segmentAccesses.end(),
+        constexpr auto segmentAccessOverlap = "overlaps an FS/GS memory access";
+        const auto overlapsSegmentAccess = [&](const std::size_t begin, const std::size_t end) {
+            return std::any_of(segmentAccesses.begin(), segmentAccesses.end(),
                 [&](const auto& range) { return begin < range.second && range.first < end; });
+        };
+        const auto overlapReason = [&](const std::size_t begin, const std::size_t end) -> const char* {
+            if (overlapsTrampoline(begin, end)) return "overlaps another stub";
+            return overlapsSegmentAccess(begin, end) ? segmentAccessOverlap : nullptr;
         };
         if (body.size() < 3) continue;
         const auto at = [&](const std::size_t k) { return seg.data() + body[k].Offset; };
@@ -442,7 +447,7 @@ void frameSegment(
                 if (use.RegisterRsp) { reason = "other use of rsp"; continue; }
                 if (use.RspBased) {
                     if (code[insn.Info.OpcodeOffset] == 0x62) { reason = "rsp operand that cannot move with rsp"; continue; }
-                    if (overlapsExisting(insn.Offset, insn.Offset + insn.Length)) { reason = "overlaps another stub"; continue; }
+                    if (const auto* overlap = overlapReason(insn.Offset, insn.Offset + insn.Length)) { reason = overlap; continue; }
                     if (auto moved = movedDisplacement(use, shift)) moves.emplace(k, std::pair{insn.Offset + use.DispOffset, std::move(*moved)});
                     else stubbed.push_back(k);
                 }
@@ -504,7 +509,13 @@ void frameSegment(
         if (reason == nullptr && entryEnd != prologueEnd && targets.contains(start)) reason = "branch to the start of a widened prologue";
         if (reason == nullptr && exits.empty()) reason = "no ret exit";
         if (reason == nullptr && std::any_of(exits.begin(), exits.end(), [&](const ExitSite& exit) { return exit.Begin < entryEnd; })) reason = "prologue shorter than a jump";
-        if (reason == nullptr && (overlapsExisting(start, entryEnd) || std::any_of(exits.begin(), exits.end(), [&](const ExitSite& exit) { return overlapsExisting(exit.Begin, exit.End); }))) reason = "overlaps another stub";
+        if (reason == nullptr) {
+            reason = overlapReason(start, entryEnd);
+            for (const auto& exit : exits) {
+                if (reason != nullptr) break;
+                reason = overlapReason(exit.Begin, exit.End);
+            }
+        }
         const auto carried = [&](const std::size_t k) {
             moves.erase(k);
             stubbed.erase(std::remove(stubbed.begin(), stubbed.end(), k), stubbed.end());
@@ -548,14 +559,18 @@ void frameSegment(
                 }
                 return stub;
             };
-            const auto fits = [&](const OperandStub& stub) {
-                return stub.End - stub.Begin >= kJumpBytes && !targetInside(stub.Begin, stub.End) && !overlapsSite(stub.Begin, stub.End) && !overlapsExisting(stub.Begin, stub.End);
+            const auto stubFailure = [&](const OperandStub& stub) -> const char* {
+                if (stub.End - stub.Begin < kJumpBytes || targetInside(stub.Begin, stub.End) || overlapsSite(stub.Begin, stub.End) || overlapsTrampoline(stub.Begin, stub.End))
+                    return "rsp operand that cannot move and has no room for a stub";
+                return overlapsSegmentAccess(stub.Begin, stub.End) ? segmentAccessOverlap : nullptr;
             };
             auto stub = grow(false);
-            if (!fits(stub)) stub = grow(true);
-            if (!fits(stub)) {
-                reason = "rsp operand that cannot move and has no room for a stub";
-                continue;
+            if (const auto* firstFailure = stubFailure(stub)) {
+                stub = grow(true);
+                if (const auto* secondFailure = stubFailure(stub)) {
+                    reason = firstFailure == segmentAccessOverlap ? firstFailure : secondFailure;
+                    continue;
+                }
             }
             std::size_t position = 0;
             for (auto j = stub.First; j < stub.Last; ++j) {
