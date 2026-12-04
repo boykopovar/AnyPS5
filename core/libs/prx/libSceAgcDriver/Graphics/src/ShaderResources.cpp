@@ -2728,9 +2728,30 @@ struct ReusedTable {
     std::vector<std::list<CachedTexture>::iterator> cachedEntries;
     std::uint64_t cachedErasures = std::numeric_limits<std::uint64_t>::max();
     std::vector<std::uint32_t> order;
+    std::size_t retainedBytes = 0;
 };
 
 constexpr std::size_t ReusedTableCount = 4;
+constexpr std::size_t LargeReusedTableEntries = 1024;
+constexpr std::size_t LargeReusedTableBytes = 256u * 1024u * 1024u;
+
+std::size_t ReusedTableBytes(const ReusedTable& table) {
+    const auto reserved = []<typename TValue>(const std::vector<TValue>& values) {
+        return values.capacity() * sizeof(TValue);
+    };
+    const auto inlineCapacity = std::string().capacity();
+    const auto heapText = [inlineCapacity](const std::string& value) {
+        return value.capacity() > inlineCapacity ? value.capacity() + 1u : 0u;
+    };
+    const auto depthFlags = table.depthCompare.size();
+    std::size_t bytes = sizeof(table) + reserved(table.words) + reserved(table.shapes) + reserved(table.elements) +
+        reserved(table.queries) + reserved(table.ranges) + reserved(table.imageSamplers) + reserved(table.samplers) +
+        reserved(table.bound) + reserved(table.representatives) + reserved(table.cachedEntries) + reserved(table.order);
+    if (depthFlags > 64u) bytes += 8u * ((depthFlags - 1u) / 64u + 1u);
+    for (const auto& element : table.elements) bytes += heapText(element.message);
+    for (const auto& message : table.bound) bytes += heapText(message);
+    return bytes;
+}
 
 struct ReusedTableCache {
     ReusedTableCache() { tables.reserve(ReusedTableCount + 1); }
@@ -2827,6 +2848,10 @@ void logTableLookups(const ReusedTable& table, const std::vector<std::shared_ptr
 }
 
 void RememberTable(std::unique_ptr<ReusedTable> table) {
+    if (table->elements.size() >= LargeReusedTableEntries) {
+        table->retainedBytes = ReusedTableBytes(*table);
+        if (table->retainedBytes > LargeReusedTableBytes) return;
+    }
     auto& cache = ReusedTables();
     const std::lock_guard lock(cache.mutex);
     if (table->state != CurrentTableState()) return;
@@ -2834,7 +2859,14 @@ void RememberTable(std::unique_ptr<ReusedTable> table) {
         return entry->device == table->device && entry->words == table->words && entry->shapes == table->shapes && entry->depthCompare == table->depthCompare;
     });
     cache.tables.insert(cache.tables.begin(), std::move(table));
-    if (cache.tables.size() > ReusedTableCount) cache.tables.pop_back();
+    std::size_t smallTables = 0;
+    std::size_t largeBytes = 0;
+    std::erase_if(cache.tables, [&](const auto& entry) {
+        if (entry->elements.size() < LargeReusedTableEntries) return ++smallTables > ReusedTableCount;
+        if (entry->retainedBytes > LargeReusedTableBytes - largeBytes) return true;
+        largeBytes += entry->retainedBytes;
+        return false;
+    });
 }
 
 std::string HexText(std::uint64_t value) {
