@@ -4283,17 +4283,32 @@ bool equalsCommittedDigestBytes(std::uint64_t address, std::size_t bytes, std::u
         return false;
     };
 #ifdef _WIN32
+    const auto differsInPlace = [&](std::uint64_t from, std::size_t length) -> std::optional<bool> {
+        if (!GuestArena::GuestArenaOwned_nid_no_patch(static_cast<std::uintptr_t>(from), length)) return std::nullopt;
+        for (std::size_t at = 0; at < length;) {
+            const auto cursor = from + at;
+            const auto count = std::min<std::size_t>(length - at, DigestPageBytes - static_cast<std::size_t>(cursor % DigestPageBytes));
+            const auto striped = DigestStripedBytes(count);
+            auto lanes = DigestStart();
+            if (striped != 0 && !GuestArena::GuestArenaDigestGuarded_nid_no_patch(static_cast<std::uintptr_t>(cursor), lanes.data(), striped)) return std::nullopt;
+            std::array<std::byte, DigestStripeBytes> tail;
+            if (count != striped && !GuestArena::GuestArenaCopyOwned_nid_no_patch(static_cast<std::uintptr_t>(cursor + striped), tail.data(), count - striped)) return std::nullopt;
+            if (DigestFinish(lanes, tail.data(), count - striped, count) != digests[static_cast<std::size_t>(cursor / DigestPageBytes - firstPage)]) return true;
+            at += count;
+        }
+        return false;
+    };
     constexpr std::size_t ChunkBytes = 64 * PageBytes;
     struct DigestChunkStorage {};
     auto& current = HostThreadLocal<std::vector<std::byte>, DigestChunkStorage>();
-    if (current.size() < ChunkBytes) current.resize(ChunkBytes);
     for (std::size_t done = 0; done < bytes;) {
         const auto cursor = address + done;
         const auto count = std::min<std::size_t>(bytes - done, ChunkBytes - static_cast<std::size_t>(cursor % PageBytes));
         bool equal = true;
-        if (GuestArena::GuestArenaCopyOwned_nid_no_patch(static_cast<std::uintptr_t>(cursor), current.data(), count)) {
-            equal = !differs(current.data(), cursor, count);
+        if (const auto inPlace = differsInPlace(cursor, count); inPlace.has_value()) {
+            equal = !*inPlace;
         } else {
+            if (current.size() < ChunkBytes) current.resize(ChunkBytes);
             visitReadablePages(current.data(), cursor, count, [&](std::size_t offset, std::size_t length, bool read) {
                 if (read && equal && differs(current.data() + offset, cursor + offset, length)) equal = false;
             });
