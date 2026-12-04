@@ -3262,7 +3262,7 @@ void VulkanDevice::DisablePipelineCacheCheckpoints() {
 void VulkanDevice::PrepareForReplacement() {
     GuestMemory::AssertGpuLockHeld("VulkanDevice::PrepareForReplacement");
     require(state->recorder != nullptr && Graphics::Recorder::Active() == state->recorder.get(), "device replacement requires its active recorder");
-    DisablePipelineCacheCheckpoints();
+    if (state->pipelineCache != nullptr) state->pipelineCache->SetBackgroundCheckpointsSuspended(true);
     state->journalReplayPending.store(false, std::memory_order_release);
     if (state->journalReplay != nullptr) {
         state->journalReplay->Cancel();
@@ -3279,6 +3279,10 @@ void VulkanDevice::PrepareForReplacement() {
     Graphics::ClearCachedPipelines(state->device);
     std::lock_guard pipelines(state->computePipelinesMutex);
     state->computePipelines.clear();
+}
+
+void VulkanDevice::ResumeAfterFailedReplacement() {
+    if (state->pipelineCache != nullptr) state->pipelineCache->SetBackgroundCheckpointsSuspended(false);
 }
 
 void VulkanDevice::WaitIdle() {

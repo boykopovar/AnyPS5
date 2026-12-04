@@ -41,6 +41,7 @@ public:
     bool BackgroundCheckpointActive();
     void WaitForBackgroundCheckpoint();
     void DisableBackgroundCheckpoints();
+    void SetBackgroundCheckpointsSuspended(bool suspended);
     void SetForegroundPrebuildPending(bool pending);
 
     friend struct PipelineCacheTestAccess;
@@ -85,6 +86,7 @@ private:
     unsigned busyAttempts = 0;
     bool foregroundPrebuildPending = false;
     bool checkpointsDisabled = false;
+    bool checkpointsSuspended = false;
     std::chrono::steady_clock::duration pendingComputeTime{};
     std::chrono::steady_clock::time_point checkpointUntil{};
     bool stopping = false;

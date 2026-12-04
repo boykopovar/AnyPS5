@@ -260,7 +260,7 @@ void PipelineCache::load(std::vector<std::byte>& initialData) {
 }
 
 void PipelineCache::armCheckpointLocked() {
-    if (checkpointsDisabled || foregroundPrebuildPending || busyAttempts < 2 || pendingComputeTime < CheckpointComputeWork) return;
+    if (checkpointsDisabled || checkpointsSuspended || foregroundPrebuildPending || busyAttempts < 2 || pendingComputeTime < CheckpointComputeWork) return;
     const auto now = std::chrono::steady_clock::now();
     if (checkpointUntil == std::chrono::steady_clock::time_point{} || now >= checkpointUntil + std::chrono::seconds(1))
         checkpointUntil = now + std::chrono::seconds(60);
@@ -292,6 +292,17 @@ void PipelineCache::DisableBackgroundCheckpoints() {
         std::lock_guard lock(mutex);
         checkpointsDisabled = true;
         checkpointUntil = {};
+    }
+    wake.notify_all();
+}
+
+void PipelineCache::SetBackgroundCheckpointsSuspended(bool suspended) {
+    {
+        std::lock_guard lock(mutex);
+        if (checkpointsSuspended == suspended) return;
+        checkpointsSuspended = suspended;
+        if (suspended) checkpointUntil = {};
+        else armCheckpointLocked();
     }
     wake.notify_all();
 }

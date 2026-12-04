@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
@@ -23,6 +25,20 @@ namespace AgcDriver {
 struct VulkanDeviceTestAccess {
     static Graphics::PipelineCache& NativePipelineCache(const VulkanDevice& device) {
         return device.nativePipelineCache();
+    }
+};
+
+}
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static void InstallDevice(Driver& driver, const std::shared_ptr<VulkanDevice>& device) {
+        driver.device = device;
+    }
+
+    static bool StillInstalled(const Driver& driver, const std::shared_ptr<VulkanDevice>& device) {
+        return driver.device.Load() == device && driver.replacedDevices.empty();
     }
 };
 
@@ -130,8 +146,14 @@ int CheckCheckpointAfterQueuedBuilds() {
     Require(setenv("ANYPS5_NO_SHADER_CACHE", "0", 1) == 0, "could not enable the isolated pipeline cache");
     Require(setenv("ANYPS5_SHADER_CACHE_DIR", root.c_str(), 1) == 0, "could not set the isolated cache directory");
 #endif
-    auto device = OpenVulkanTestDevice();
+    auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    struct Shutdown {
+        AgcDriver::DriverDetail::Driver& driver;
+        ~Shutdown() { try { driver.Shutdown(); } catch (...) {} }
+    } shutdown{driver};
+    std::shared_ptr<AgcDriver::VulkanDevice> device = OpenVulkanTestDevice();
     if (!device) return VulkanTestSkipped;
+    AgcDriver::DriverDetail::DriverTestAccess::InstallDevice(driver, device);
     auto& cache = AgcDriver::VulkanDeviceTestAccess::NativePipelineCache(*device);
     ShaderRecompiler::RecompileResult abandoned;
     abandoned.spirv = std::vector<std::uint32_t>{0x07230203u, 0x00010300u, 0u, 16u, 0u};
@@ -160,6 +182,15 @@ int CheckCheckpointAfterQueuedBuilds() {
     Require(threw, "incompatible runtime ABI did not fail the prebuild");
     Require(device->ComputePipelineAhead(failing) == Ahead::Unavailable, "failed prebuild left its key queued");
     Require(cache.BackgroundCheckpointActive(), "checkpoint did not resume after both foreground keys settled");
+    bool rejectedWindow = false;
+    try {
+        driver.AttachWindow(AgcDriver::PresentationWindow{});
+    } catch (const std::exception& error) {
+        rejectedWindow = std::string_view(error.what()).find("invalid window descriptor") != std::string_view::npos;
+    }
+    Require(rejectedWindow, "invalid window did not reach replacement construction");
+    Require(AgcDriver::DriverDetail::DriverTestAccess::StillInstalled(driver, device), "failed attachment retired the original device");
+    Require(cache.BackgroundCheckpointActive(), "failed attachment did not restore checkpoint admission");
     std::promise<void> startingWait;
     auto waiter = std::async(std::launch::async, [&] {
         startingWait.set_value();
@@ -172,8 +203,9 @@ int CheckCheckpointAfterQueuedBuilds() {
     Require(waiter.wait_for(2s) == std::future_status::ready, "recovery did not wake checkpoint admission");
     waiter.get();
     Require(!cache.BackgroundCheckpointActive(), "recovery left checkpoint admission closed");
+    device->ResumeAfterFailedReplacement();
     std::async(std::launch::async, [&] { cache.SaveUnlessBusy(); }).get();
-    Require(!cache.BackgroundCheckpointActive(), "a save retry reopened checkpoints on a retiring device");
+    Require(!cache.BackgroundCheckpointActive(), "rollback or a save retry reopened checkpoints on a retiring device");
     return 0;
 }
 
