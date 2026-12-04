@@ -971,7 +971,7 @@ private:
                 }
                 return true;
             };
-            if (!std::ranges::all_of(plan.reads, [&](const IrValue* read) { return std::ranges::all_of(read->Uses(), sameHandle); })) return false;
+            if (!std::ranges::all_of(plan.reads, [&](const IrValue* read) { return followsTableUses(plan, *read, sameHandle); })) return false;
             TableColumnPlan parent;
             if (!TryMakeTableColumn(*heapHandle, false, false, parent, true)) return false;
             if (parent.parentPointer == nullptr) return false;
@@ -2429,15 +2429,10 @@ private:
                 }
             }
         }
-        const auto plannedUses = [&](const TableColumnPlan& plan, const IrValue& value, auto&& self) -> bool {
-            return std::ranges::all_of(value.Uses(), [&](const IrValue* user) {
-                return FindTableColumn(*user) != nullptr || (std::ranges::find(plan.adjustedWords, user) != plan.adjustedWords.end() && self(plan, *user, self));
-            });
-        };
         for (const auto& plan : m_tableColumns) {
             for (std::size_t index = 0; index < plan.reads.size(); index++) {
                 const IrValue* read = plan.reads[index];
-                const bool planned = plannedUses(plan, *read, plannedUses);
+                const bool planned = followsTableUses(plan, *read, [&](const IrValue* user) { return FindTableColumn(*user) != nullptr; });
                 if (planned && std::ranges::find(m_tablePlanningReads, read) == m_tablePlanningReads.end()) {
                     m_tablePlanningReads.push_back(read);
                     m_tablePlanningMemory.push_back(plan.memory[index]);
@@ -2479,6 +2474,13 @@ private:
             const std::array<IrValue*, 1> arguments{value};
             EmitBefore(position, IrOpcode::ReferenceU32, IrType::Void, arguments);
         }
+    }
+
+    template<typename TAccept>
+    static bool followsTableUses(const TableColumnPlan& plan, const IrValue& value, const TAccept& accept) {
+        return std::ranges::all_of(value.Uses(), [&](const IrValue* user) {
+            return accept(user) || (std::ranges::find(plan.adjustedWords, user) != plan.adjustedWords.end() && followsTableUses(plan, *user, accept));
+        });
     }
 
     bool DirectSampler(const IrValue& handle) {

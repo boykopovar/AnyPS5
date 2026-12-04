@@ -2106,6 +2106,11 @@ void RunNestedSamplerTests(AgcDriver::VulkanDevice& device) {
     for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(original, group, Lanes, sampled(keys[group * 2u], keys[group * 2u + 1u]), "nested sampler table: the sampler selected through record, pointer and V#");
     const auto wave32 = run(NestedSamplerCode, 32u);
     Require(!Faulted(wave32) && wave32.words == original.words, "nested sampler table: wave32 and wave64 disagree");
+    auto adjusted = std::vector<std::uint32_t>(NestedSamplerCode.begin(), NestedSamplerCode.end());
+    *std::find(adjusted.begin(), adjusted.end(), 0xf09c0f08u) = 0xf0800f09u;
+    adjusted.insert(std::find(adjusted.begin(), adjusted.end(), 0xf428080cu) + 2, {0x7d8a0080u, 0x872eff6au, 0x000000ffu, 0x8f2e8c2eu, 0x88232e23u});
+    const auto adjustedRun = run(adjusted);
+    Require(!Faulted(adjustedRun) && adjustedRun.words == original.words, "nested sampler table: a reserved fourth-word adjustment changed the sample through a runtime V#: " + adjustedRun.log);
     std::copy(PointWrap.begin(), PointWrap.end(), palettes[1].begin());
     const auto edited = run();
     Require(!Faulted(edited) && Group(edited, 2) == Group(original, 0) && Group(edited, 3) == Group(original, 3), "nested sampler table: changing only a child S# retained a stale sampler");
