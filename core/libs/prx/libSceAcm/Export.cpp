@@ -215,7 +215,7 @@ BatchResult ParseTransformJob(CommandReader& reader, std::uint64_t header, Parse
         if (splitOutput) spans[3] = {addresses[3], outputBytes / 2};
         job.transforms.push_back(spans);
     }
-    if (job.transforms.empty() || job.inverse) return BatchResult::Unsupported;
+    if (job.transforms.empty()) return BatchResult::Unsupported;
     if (header >> 16) {
         bool real = job.halfInput;
         bool pairedOutput = job.splitOutput;
@@ -312,7 +312,7 @@ const std::array<std::complex<double>, MaxPoints / 2>& Twiddles() {
     return table;
 }
 
-void Fft(std::vector<std::complex<double>>& data) {
+void Fft(std::vector<std::complex<double>>& data, bool inverse) {
     const std::size_t count = data.size();
     const auto& twiddles = Twiddles();
     for (std::size_t index = 1, swapped = 0; index < count; ++index) {
@@ -324,7 +324,7 @@ void Fft(std::vector<std::complex<double>>& data) {
     for (std::size_t length = 2; length <= count; length <<= 1) {
         const std::size_t stride = MaxPoints / length;
         for (std::size_t step = 0; step < length / 2; ++step) {
-            const auto twiddle = twiddles[step * stride];
+            const auto twiddle = inverse ? std::conj(twiddles[step * stride]) : twiddles[step * stride];
             for (std::size_t start = 0; start < count; start += length) {
                 const auto even = data[start + step];
                 const auto odd = data[start + step + length / 2] * twiddle;
@@ -356,13 +356,24 @@ BatchResult ExecuteTransformJob(const TransformJob& job) {
         for (std::uint64_t index = 0; index < filled / inputSize; ++index) {
             values[index] = LoadScalar(raw.data() + index * inputSize, job.inputFormat);
         }
-        for (std::uint32_t index = 0; index < points; ++index) data[index] = values[index];
-        Fft(data);
-        values[0] = data[0].real();
-        values[1] = data[points / 2].real();
-        for (std::uint32_t bin = 1; bin < points / 2; ++bin) {
-            values[2 * bin] = data[bin].real();
-            values[2 * bin + 1] = data[bin].imag();
+        if (job.inverse) {
+            data[0] = values[0];
+            data[points / 2] = values[1];
+            for (std::uint32_t bin = 1; bin < points / 2; ++bin) {
+                data[bin] = {values[2 * bin], values[2 * bin + 1]};
+                data[points - bin] = std::conj(data[bin]);
+            }
+            Fft(data, true);
+            for (std::uint32_t index = 0; index < points; ++index) values[index] = data[index].real() / points;
+        } else {
+            for (std::uint32_t index = 0; index < points; ++index) data[index] = values[index];
+            Fft(data, false);
+            values[0] = data[0].real();
+            values[1] = data[points / 2].real();
+            for (std::uint32_t bin = 1; bin < points / 2; ++bin) {
+                values[2 * bin] = data[bin].real();
+                values[2 * bin + 1] = data[bin].imag();
+            }
         }
         for (std::uint32_t index = 0; index < points; ++index) StoreScalar(raw.data() + index * outputSize, job.outputFormat, values[index]);
         std::uint64_t written = 0;

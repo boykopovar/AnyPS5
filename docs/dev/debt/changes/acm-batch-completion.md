@@ -8,4 +8,4 @@
 
 ## add Functional
 
-- [ACM batch execution](../../../core/libs/prx/libSceAcm/Export.cpp) (libSceAcm) - only forward FFT jobs execute. Inverse FFT, panner, reverb and other commands throw before any transform is executed. Priority records are accepted and have no scheduling effect for synchronous execution. Command streams larger than 64 MiB throw.
+- [ACM batch execution](../../../core/libs/prx/libSceAcm/Export.cpp) (libSceAcm) - only FFT and inverse FFT jobs execute. Panner, reverb and other commands throw before any transform is executed. Priority records are accepted and have no scheduling effect for synchronous execution. Command streams larger than 64 MiB throw. Numeric precision and packing have not been independently measured on the console.

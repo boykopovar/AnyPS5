@@ -46,6 +46,34 @@ static void TestForwardTransformExecution() {
     Require(sceAcmContextDestroy(context) == 0);
 }
 
+static void TestInverseTransformExecution() {
+    std::uint32_t context = 0;
+    Require(sceAcmContextCreate(&context) == 0);
+    alignas(128) std::byte commands[512]{};
+    alignas(128) float input[512]{};
+    alignas(128) float spectrum[512]{};
+    alignas(128) float pcm[257]{};
+    input[0] = 0.125f;
+    input[256] = 0.5f;
+    input[300] = -0.75f;
+    pcm[256] = -9.0f;
+    const void* sources[] = {input};
+    void* forwardOutputs[] = {spectrum};
+    const void* inverseInputs[] = {spectrum};
+    void* inverseOutputs[] = {pcm};
+    AcmBatchInfo info{commands, 0, sizeof(commands)};
+    Require(sceAcm_FFT(&info, 512, 1, 0, sources, 0, forwardOutputs, 0) == 0);
+    Require(sceAcm_IFFT(&info, 512, 1, 0, inverseInputs, 0, inverseOutputs, 1) == 0);
+    std::uint32_t id = 0;
+    Require(sceAcmBatchStartBuffer(context, commands, info.offset, nullptr, &id) == 0 && id != 0);
+    Require(sceAcmBatchWait(context, id, 0) == 0);
+    for (std::size_t sample = 0; sample < 256; ++sample) {
+        Require(std::abs(pcm[sample] - input[256 + sample]) <= 1e-6f);
+    }
+    Require(pcm[256] == -9.0f);
+    Require(sceAcmContextDestroy(context) == 0);
+}
+
 static std::uintptr_t AdvanceRing(std::byte* ring, std::uint32_t capacity, std::uint32_t count, std::uint32_t index, std::uint32_t& nextCount, std::uint32_t& next) {
     std::memcpy(ring + 0x8, &capacity, sizeof(capacity));
     std::memcpy(ring + 0xc, &count, sizeof(count));
@@ -398,6 +426,7 @@ static void TestAudio3dChainEncoders() {
 
 int main() {
     TestForwardTransformExecution();
+    TestInverseTransformExecution();
     auto* badContext = reinterpret_cast<AcmContextId*>(static_cast<std::uintptr_t>(0x10));
     auto* badBatch = reinterpret_cast<AcmBatchId*>(static_cast<std::uintptr_t>(0x10));
     auto* badError = reinterpret_cast<AcmBatchError*>(static_cast<std::uintptr_t>(0x10));
