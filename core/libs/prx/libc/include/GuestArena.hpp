@@ -114,8 +114,9 @@ void GuestArenaNoteStoreAnywhere_nid_no_patch();
 std::uint64_t GuestArenaWriteSerial_nid_no_patch();
 int GuestArenaWrittenOverSince_nid_no_patch(std::uint64_t since, std::uint64_t now, std::uintptr_t begin, std::uintptr_t end);
 bool GuestArenaWriteOpenOver_nid_no_patch(std::uintptr_t begin, std::uintptr_t end);
-bool GuestArenaAliasRanges_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count);
 void GuestArenaWriteLogCounts_nid_no_patch(std::uint64_t* hostWrites, std::uint64_t* hostWritesAnywhere, std::uint64_t* aliased);
+bool GuestArenaAliasRanges_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp = nullptr);
+std::uint64_t GuestArenaAliasSerial_nid_no_patch();
 
 }
 

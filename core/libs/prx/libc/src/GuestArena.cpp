@@ -1309,11 +1309,12 @@ bool GuestArenaWriteOpenOver_nid_no_patch(std::uintptr_t begin, std::uintptr_t e
     });
 }
 
-bool GuestArenaAliasRanges_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count) {
+bool GuestArenaAliasRanges_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp) {
     *count = 0;
+    if (stamp != nullptr) *stamp = 0;
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - address) return false;
 #ifdef _WIN32
-    return WindowsMappings::Get().AliasRanges(address, bytes, ranges, capacity, count);
+    return WindowsMappings::Get().AliasRanges(address, bytes, ranges, capacity, count, stamp);
 #else
     static_cast<void>(ranges);
     static_cast<void>(capacity);
@@ -1325,6 +1326,14 @@ void GuestArenaWriteLogCounts_nid_no_patch(std::uint64_t* hostWrites, std::uint6
     *hostWrites = hostWriteNotes.load(std::memory_order_relaxed);
     *anywhere = hostWritesAnywhere.load(std::memory_order_relaxed);
     *aliased = aliasedNotes.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuestArenaAliasSerial_nid_no_patch() {
+#ifdef _WIN32
+    return WindowsMappings::Get().AliasSerial();
+#else
+    return 0;
+#endif
 }
 
 bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
