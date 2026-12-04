@@ -3822,7 +3822,10 @@ public:
     }
     std::size_t HtileBytes() const { return htileBytes; }
     void NoteExpand() const { NoteRenderControl(target, 0x60u); }
-    void WriteHtile() const { for (std::size_t offset = 0u; offset < htileBytes; offset += 4u) std::memcpy(metadata.Data() + offset, &clearWord, 4u); }
+    void WriteHtile(std::optional<std::uint32_t> word = std::nullopt) const {
+        const auto value = word.value_or(clearWord);
+        for (std::size_t offset = 0u; offset < htileBytes; offset += 4u) std::memcpy(metadata.Data() + offset, &value, sizeof(value));
+    }
     std::shared_ptr<Texture> SampledBare() const {
         auto bare = words;
         bare[6] &= ~((0xffu << 24u) | (1u << 21u) | (1u << 19u));
@@ -3952,6 +3955,10 @@ int CheckDriverPath(bool queued) {
             if (!queued) for (const bool one : {false, true}) {
                 CheckGpuHtileClearStore(context, *recorder, samples, one);
                 CheckHtileClearRevokesBareSampling(context, *recorder, samples, one);
+                const DriverDepthTarget target(context, *recorder, samples, one, {5u, 3u});
+                target.Sample(0.25f, 0.25f, "native depth before a CPU write of expanded HTILE words");
+                target.WriteHtile(0xfffc000fu);
+                target.Sample(0.25f, std::nullopt, "native depth after a CPU write of expanded HTILE words");
             }
             if (!queued) for (const bool one : {false, true}) CheckGpuHtileClearStoreSynced(context, *recorder, samples, one);
             if (!queued) { CheckDriverPathTarget(context, *recorder, samples, false, DriverFill::Whole, {64u, 32u}); ++checked; }
