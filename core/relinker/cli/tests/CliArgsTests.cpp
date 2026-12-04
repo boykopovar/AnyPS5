@@ -1,5 +1,6 @@
 #include <Cli.hpp>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -187,6 +188,20 @@ void excludeConflictsWithSkip() {
     const std::string message = "--exclude-sce-module conflicts with --skip-sce-module";
     expectThrows({"--skip-sce-module", "--exclude-sce-module", "m", "input.elf", "output.elf"}, message);
     expectThrows({"--exclude-sce-module", "m", "--skip-sce-module", "input.elf", "output.elf"}, message);
+}
+
+void executableModules() {
+    const auto args = parse({"--executable-module", "GbxGame", "input.elf", "--executable-module", "Main.prx", "output.elf"});
+    require(args.executableModules == std::set<std::string>{"GbxGame", "Main.prx"}, "--executable-module names were not recorded");
+    require(parse({"input.elf", "output.elf"}).executableModules.empty(), "--executable-module has a default");
+    const std::string missing = "--executable-module requires a module name";
+    expectThrows({"--executable-module"}, missing);
+    for (const auto* name : {"", "libs/GbxGame", "libs\\GbxGame", "C:GbxGame", "$ORIGIN", "Gbx\nGame", "Gbx\rGame"})
+        expectThrows({"--executable-module", name, "input.elf", "output.elf"}, missing);
+    expectThrows({"--skip-sce-module", "--executable-module", "GbxGame", "input.elf", "output.elf"}, "--executable-module conflicts with --skip-sce-module");
+    expectThrows({"--executable-module", "GbxGame", "--executable", "picker/picker.bin", "input.elf", "output.elf"}, "--executable-module conflicts with --executable");
+    expectThrows({"--executable", "picker/picker.bin", "--executable-module", "GbxGame", "input.elf", "output.elf"}, "--executable-module conflicts with --executable");
+    expectThrows({"--verify-patches", "p.toml", "--executable-module", "GbxGame", "in.elf"}, "--executable-module cannot be used with --verify-patches");
 }
 
 void executables() {
@@ -454,6 +469,7 @@ int main() {
         moduleDirectories();
         sceModulePath();
         targetSelection();
+        executableModules();
         executables();
         unusedFilter();
         unusedFilterRejectsBadValues();
