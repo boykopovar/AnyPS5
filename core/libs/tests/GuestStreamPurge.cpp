@@ -104,6 +104,20 @@ void CheckPushbackReadByFread() {
     Require(fgetc_nid_postfix(&file.stream) == 'b', "a pushback read by fread does not come back");
 }
 
+#if defined(__linux__)
+void CheckDiscardReadAhead() {
+    BufferedStream file(_IOFBF, BufferStorage::Runtime);
+    Require(std::fwrite("abcdef", 1, 6, file.native) == 6 && std::fflush(file.native) == 0, "prepare buffered file");
+    Require(std::fseek(file.native, 0, SEEK_SET) == 0, "rewind buffered file");
+    for (const char expected : {'a', 'b', 'c'}) Require(fgetc_nid_postfix(&file.stream) == expected, "read before changing the file");
+    Require(Position(file.native) > 3, "the next byte is buffered");
+    Require(ungetc_nid_postfix('X', &file.stream) == 'X', "push back a byte before purging");
+    Require(::pwrite(::fileno(file.native), "q", 1, 3) == 1, "change the next file byte outside the stream buffer");
+    Require(fpurge_nid_postfix(&file.stream) == 0, "purge read-ahead while retaining pushback");
+    Require(fgetc_nid_postfix(&file.stream) == 'X' && fgetc_nid_postfix(&file.stream) == 'q', "read pushback then refreshed file content");
+}
+#endif
+
 void CheckUnbuffered() {
     BufferedStream file(_IONBF);
     Require(std::fwrite("ab", 1, 2, file.native) == 2, "write unbuffered input");
@@ -208,6 +222,9 @@ int main() {
     CheckOutput();
     CheckInput();
     CheckPushbackReadByFread();
+#if defined(__linux__)
+    CheckDiscardReadAhead();
+#endif
     CheckUnbuffered();
     CheckLineBuffered();
     CheckRepeatedPurge();
