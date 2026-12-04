@@ -143,6 +143,7 @@ public:
     // Whether this texture is a view of a storage image (no snapshot of its own).
     bool ViewsStorageImage() const { return storageSource != nullptr; }
     const StorageTexture* StorageSource() const { return storageSource.get(); }
+    const OwnedImage* Owner() const { return owned.get(); }
     const std::shared_ptr<StorageTexture>& SharedStorageSource() const { return storageSource; }
     // The last key scan of the sampled surface (ProvedClearKeys), for surfaces whose keys are not
     // the source image's own (snapshots, views over other metadata); one per cache entry, so every

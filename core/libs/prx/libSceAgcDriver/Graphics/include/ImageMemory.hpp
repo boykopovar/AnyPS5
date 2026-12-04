@@ -21,6 +21,8 @@ public:
     VkDeviceSize Offset() const noexcept { return offset; }
     VkDeviceSize Size() const noexcept { return bytes; }
     std::uint32_t MemoryType() const noexcept { return memoryType; }
+    VkDeviceSize Footprint() const noexcept;
+    bool Slab() const noexcept { return slab; }
 
 private:
     friend class BufferPool;
