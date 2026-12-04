@@ -47,6 +47,7 @@
 namespace AgcDriver {
 class PerformanceTimer;
 struct OverlayDriverCounters;
+enum class SubmitCause : std::size_t;
 }
 
 namespace AgcDriver::DriverDetail {
@@ -185,7 +186,7 @@ private:
     void beginFlipReady(std::uint32_t handle);
     void endFlipReady(std::uint32_t handle);
     void finishFlipWork(const std::shared_ptr<FlipWork>& work, std::uint64_t workSerial);
-    std::uint64_t submitFlipWork(std::uint32_t queue);
+    std::uint64_t submitFlipWork(std::uint32_t queue, SubmitCause cause);
     void waitFlipWork(std::uint64_t workSerial);
     void reserveOutputs(Submission& submission);
     void executeRewindTail(const Submission& stalled);

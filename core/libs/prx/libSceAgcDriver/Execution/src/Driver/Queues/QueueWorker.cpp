@@ -107,11 +107,12 @@ void Driver::WakeDormantQueue0() {
     changed.notify_all();
 }
 
-std::uint64_t Driver::submitFlipWork(std::uint32_t queue) {
+std::uint64_t Driver::submitFlipWork(std::uint32_t queue, SubmitCause cause) {
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::End);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     const auto localDevice = device.Load();
     recordDeferredLabels(localDevice.get(), queue);
+    const PerformanceTrace::SubmitCauseScope scope(cause);
     return localDevice != nullptr ? localDevice->SubmitAndEpoch() : 0;
 }
 
@@ -135,7 +136,7 @@ void Driver::completeSubmission(std::uint64_t serial, std::uint64_t received, st
     } complete{*this, serial, received, labelWrites};
     try {
         if (flipWork != nullptr) {
-            finishFlipWork(flipWork, submitFlipWork(0));
+            finishFlipWork(flipWork, submitFlipWork(0, SubmitCause::EndOfSubmission));
         } else {
             const PerformanceTrace::SubmitCauseScope cause(SubmitCause::EndOfSubmission);
             submitOpenWork(progress);
