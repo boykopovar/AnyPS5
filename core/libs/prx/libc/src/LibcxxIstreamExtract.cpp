@@ -172,7 +172,9 @@ void Flush(void* stream, std::vector<void*>& visited) {
         if (Read(&ios->buffer) == nullptr) return;
         if (Read(&ios->state) == 0) {
             if (auto* const tie = Read(&ios->tie); tie != nullptr) Flush(tie, visited);
-            if (Sync(Read(&ios->buffer)) == EndOfFile) SetState(ios, BadBit);
+            auto* const buffer = Read(&ios->buffer);
+            if (buffer == nullptr) return;
+            if (Sync(buffer) == EndOfFile) SetState(ios, BadBit);
         }
         const auto current = Read(ios);
         if (current.buffer == nullptr || current.state != 0 || (current.flags & UnitBuffered) == 0 || __cxa_uncaught_exceptions_nid_postfix() != 0) return;
@@ -194,42 +196,35 @@ void Flush(void* stream, std::vector<void*>& visited) {
 bool ConstructSentry(Sentry* sentry, void* stream, bool noskipws) {
     if (sentry != nullptr) Write(&sentry->ok, false);
     auto* const ios = IosOf(stream);
-    try {
-        const auto current = Read(ios);
-        if (current.state != 0) {
-            SetState(ios, FailBit);
-            return false;
-        }
-        if (current.tie != nullptr) {
-            std::vector<void*> visited{stream};
-            Flush(current.tie, visited);
-        }
-        if (Read(&ios->state) != 0) {
-            SetState(ios, FailBit);
-            return false;
-        }
-        if (!noskipws && (Read(&ios->flags) & SkipWs) != 0) {
-            auto* const buffer = Read(&ios->buffer);
-            if (buffer == nullptr) {
-                SetState(ios, BadBit | FailBit);
-                return false;
-            }
-            for (;;) {
-                const int ch = Peek(buffer);
-                if (ch == EndOfFile) {
-                    SetState(ios, FailBit | EofBit);
-                    return false;
-                }
-                if (!IsClassicSpace(ch)) break;
-                Bump(buffer);
-            }
-        }
-        if (Read(&ios->state) == 0) {
-            if (sentry != nullptr) Write(&sentry->ok, true);
-            return true;
-        }
+    const auto initial = Read(ios);
+    if (initial.state != 0) {
         SetState(ios, FailBit);
         return false;
+    }
+    std::uint32_t pendingState = 0;
+    try {
+        if (initial.tie != nullptr) {
+            std::vector<void*> visited{stream};
+            Flush(initial.tie, visited);
+        }
+        if (Read(&ios->state) != 0) {
+            pendingState = FailBit;
+        } else if (!noskipws && (Read(&ios->flags) & SkipWs) != 0) {
+            auto* const buffer = Read(&ios->buffer);
+            if (buffer == nullptr) {
+                pendingState = BadBit | FailBit;
+            } else {
+                for (;;) {
+                    const int ch = Peek(buffer);
+                    if (ch == EndOfFile) {
+                        pendingState = FailBit | EofBit;
+                        break;
+                    }
+                    if (!IsClassicSpace(ch)) break;
+                    Bump(buffer);
+                }
+            }
+        }
     } catch (const InaccessibleStream&) {
         throw;
     } catch (...) {
@@ -238,14 +233,24 @@ bool ConstructSentry(Sentry* sentry, void* stream, bool noskipws) {
         if ((current.exceptions & BadBit) != 0) throw;
         return false;
     }
+    if (pendingState != 0) {
+        SetState(ios, pendingState);
+        return false;
+    }
+    if (Read(&ios->state) == 0) {
+        if (sentry != nullptr) Write(&sentry->ok, true);
+        return true;
+    }
+    SetState(ios, FailBit);
+    return false;
 }
 
 int IntegerBase(std::uint32_t flags) {
     const auto field = flags & BaseField;
     if (field == Oct) return 8;
     if (field == Hex) return 16;
-    if (field == Dec) return 10;
-    return 0;
+    if (field == 0) return 0;
+    return 10;
 }
 
 std::string CollectInteger(Streambuf* buffer, int base, std::uint32_t& state, bool allowSign) {
@@ -351,10 +356,12 @@ void ParseUnsigned(const std::string& text, int base, std::uint32_t& state, T& o
         state |= FailBit;
         return;
     }
+    const bool negate = text[0] == '-';
+    const char* const start = text.c_str() + (negate ? 1 : 0);
     const int savedErrno = errno;
     errno = 0;
     char* end = nullptr;
-    const unsigned long long parsed = std::strtoull(text.c_str(), &end, base);
+    const unsigned long long parsed = std::strtoull(start, &end, base);
     const int parseErrno = errno;
     errno = savedErrno;
     if (end != text.c_str() + text.size()) {
@@ -367,7 +374,9 @@ void ParseUnsigned(const std::string& text, int base, std::uint32_t& state, T& o
         state |= FailBit;
         return;
     }
-    out = static_cast<T>(parsed);
+    auto value = static_cast<T>(parsed);
+    if (negate) value = static_cast<T>(T{0} - value);
+    out = value;
 }
 
 std::string CollectFloat(Streambuf* buffer, std::uint32_t& state) {
@@ -569,10 +578,6 @@ void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERb_nid_postfix
         const int base = IntegerBase(flags);
         const auto text = CollectInteger(buffer, base, state, true);
         ParseSigned(text, base, state, parsed);
-        if ((state & FailBit) != 0) {
-            out = false;
-            return;
-        }
         if (parsed == 0) {
             out = false;
         } else if (parsed == 1) {

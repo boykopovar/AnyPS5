@@ -53,6 +53,7 @@ struct Buffer {
     std::size_t chunkSize = 0;
     int syncCalls = 0;
     int syncResult = 0;
+    Buffer** detachOnSync{};
 };
 
 bool Refill(Buffer* buffer) {
@@ -68,6 +69,7 @@ bool Refill(Buffer* buffer) {
 
 int APS5_VABI Sync(Buffer* buffer) {
     ++buffer->syncCalls;
+    if (buffer->detachOnSync != nullptr) *buffer->detachOnSync = nullptr;
     return buffer->syncResult;
 }
 
@@ -180,6 +182,37 @@ void TestSentry() {
         Require(sentry.ok);
         Require(tieBuf.syncCalls == 1);
     }
+    {
+        TestStream s("10");
+        Buffer tieBufA{BufferMethods.data()};
+        Buffer tieBufB{BufferMethods.data()};
+        Ostream tiedA{OstreamVtable.data() + 3, {}};
+        Ostream tiedB{OstreamVtable.data() + 3, {}};
+        tiedA.ios.buffer = &tieBufA;
+        tiedB.ios.buffer = &tieBufB;
+        tieBufB.detachOnSync = &tiedA.ios.buffer;
+        tiedA.ios.tie = &tiedB;
+        s.stream.ios.tie = &tiedA;
+        Sentry sentry{false};
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE6sentryC1ERS3_b_nid_postfix(&sentry, &s.stream, false);
+        Require(sentry.ok);
+        Require(tieBufB.syncCalls == 1);
+        Require(tieBufA.syncCalls == 0);
+    }
+    {
+        TestStream s("   ");
+        s.stream.ios.exceptions = EofBit;
+        Sentry sentry{true};
+        bool thrown = false;
+        try {
+            _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE6sentryC1ERS3_b_nid_postfix(&sentry, &s.stream, false);
+        } catch (const std::runtime_error&) {
+            thrown = true;
+        }
+        Require(thrown);
+        Require(!sentry.ok);
+        Require(s.stream.ios.state == (FailBit | EofBit));
+    }
 }
 
 void TestIntegers() {
@@ -247,6 +280,38 @@ void TestIntegers() {
         Require(value == 0);
         Require(s.stream.ios.state == (FailBit | EofBit));
     }
+    {
+        TestStream s("077z", SkipWs | Dec | Hex);
+        std::int32_t value = 0;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERi_nid_postfix(&s.stream, &value);
+        Require(value == 77);
+        Require(s.stream.ios.state == 0);
+        Require(s.NextChar() == 'z');
+    }
+    {
+        TestStream s("-65535 -1");
+        std::uint16_t a = 0;
+        std::uint16_t b = 0;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERt_nid_postfix(&s.stream, &a);
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERt_nid_postfix(&s.stream, &b);
+        Require(a == 1u);
+        Require(b == 65535u);
+        Require(s.stream.ios.state == EofBit);
+    }
+    {
+        TestStream s("65536");
+        std::uint16_t value = 0;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERt_nid_postfix(&s.stream, &value);
+        Require(value == 65535u);
+        Require(s.stream.ios.state == (FailBit | EofBit));
+    }
+    {
+        TestStream s("-65536");
+        std::uint16_t value = 0;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERt_nid_postfix(&s.stream, &value);
+        Require(value == 65535u);
+        Require(s.stream.ios.state == (FailBit | EofBit));
+    }
 }
 
 void TestBoolAndPointer() {
@@ -262,6 +327,20 @@ void TestBoolAndPointer() {
         Require(b);
         Require(c);
         Require(s.stream.ios.state == (FailBit | EofBit));
+    }
+    {
+        TestStream s("9223372036854775808");
+        bool value = false;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERb_nid_postfix(&s.stream, &value);
+        Require(value);
+        Require(s.stream.ios.state == (FailBit | EofBit));
+    }
+    {
+        TestStream s("abc");
+        bool value = true;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERb_nid_postfix(&s.stream, &value);
+        Require(!value);
+        Require(s.stream.ios.state == FailBit);
     }
     {
         TestStream s("true false trux", SkipWs | BoolAlpha);
