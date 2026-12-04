@@ -93,8 +93,11 @@ public:
     [[nodiscard]] virtual bool Done() const = 0;
 };
 
+enum class PipelineReplayOutcome { Built, Present, Skipped };
+
 struct PipelineJournalHooks {
     std::function<bool(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
+    std::function<PipelineReplayOutcome(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> warmCompute;
 };
 
 // The journal belongs to the device that wrote it, named by the same properties as the driver's

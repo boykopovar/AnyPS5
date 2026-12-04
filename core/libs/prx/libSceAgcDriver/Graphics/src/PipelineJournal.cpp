@@ -1493,7 +1493,7 @@ private:
         auto& counters = replayCounters();
         if (entry.kind == ComputeRecord) {
             const auto module = loaded.modules.find(entry.compute);
-            if (module == loaded.modules.end() || module->second.stage != ShaderRecompiler::ShaderStage::Compute || !hooks.compute) {
+            if (module == loaded.modules.end() || module->second.stage != ShaderRecompiler::ShaderStage::Compute || (!hooks.compute && !hooks.warmCompute)) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
@@ -1503,7 +1503,19 @@ private:
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
-            (hooks.compute(*result, entry.pushConstants) ? counters.compute : counters.present).fetch_add(1, std::memory_order_relaxed);
+            if (hooks.warmCompute) {
+                switch (hooks.warmCompute(*result, entry.pushConstants)) {
+                    case PipelineReplayOutcome::Built: counters.compute.fetch_add(1, std::memory_order_relaxed); break;
+                    case PipelineReplayOutcome::Present: counters.present.fetch_add(1, std::memory_order_relaxed); break;
+                    case PipelineReplayOutcome::Skipped: counters.skipped.fetch_add(1, std::memory_order_relaxed); break;
+                }
+            } else {
+                (hooks.compute(*result, entry.pushConstants) ? counters.compute : counters.present).fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
+        if (hooks.warmCompute) {
+            counters.skipped.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         std::vector<const std::pair<const ShaderRecompiler::PipelineIdentity, LoadedModule>*> modules;
