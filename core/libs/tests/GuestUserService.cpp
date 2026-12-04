@@ -321,8 +321,14 @@ int main() {
     Require(sceUserServiceGetUserGroupNameList(-1, groupNameList, sizeof(groupNameList), nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     std::int32_t currentGroup = -7;
     static int hostWriteCalls = 0;
+    static std::pair<std::uintptr_t, std::size_t> hostWriteRanges[2]{};
     hostWriteCalls = 0;
-    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t, std::size_t) {
+    hostWriteRanges[0] = {};
+    hostWriteRanges[1] = {};
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t addr, std::size_t size) {
+        if (hostWriteCalls < 2) {
+            hostWriteRanges[hostWriteCalls] = {addr, size};
+        }
         ++hostWriteCalls;
         errno = 99;
     });
@@ -331,6 +337,10 @@ int main() {
     const int afterGlobalListErrno = errno;
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     Require(hostWriteCalls >= 2);
+    Require(hostWriteRanges[0].first == reinterpret_cast<std::uintptr_t>(&groupNameCount));
+    Require(hostWriteRanges[0].second == sizeof(groupNameCount));
+    Require(hostWriteRanges[1].first == reinterpret_cast<std::uintptr_t>(groupNameList));
+    Require(hostWriteRanges[1].second == sizeof(groupNameList));
     Require(afterGlobalListErrno == 71);
     Require(globalListError == sceUserServiceGetCurrentUserGroupIndex(&currentGroup));
     Require(static_cast<unsigned>(globalListError) >> 16 == 0x8002u);
