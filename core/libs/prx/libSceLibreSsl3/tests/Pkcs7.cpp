@@ -29,8 +29,11 @@ namespace {
 std::unordered_map<void*, std::size_t> allocations;
 constexpr std::size_t NoFailure = std::numeric_limits<std::size_t>::max();
 std::size_t allocationsUntilFailure = NoFailure;
+std::size_t watchedCallocSize = sizeof(LibreSsl3Pkcs7);
 std::size_t pkcsSizedAllocations = 0;
 std::size_t throwOnPkcsSizedAllocation = NoFailure;
+std::size_t reallocateCount = 0;
+std::size_t throwOnReallocate = NoFailure;
 
 bool AllocationFails() {
     if (allocationsUntilFailure == NoFailure) return false;
@@ -59,7 +62,7 @@ void APS5_VABI Free_nid_no_patch(void* pointer) {
 }
 
 void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
-    if (count == 1 && size == sizeof(LibreSsl3Pkcs7)) {
+    if (count == 1 && size == watchedCallocSize) {
         if (pkcsSizedAllocations++ == throwOnPkcsSizedAllocation) throw std::runtime_error("injected allocation failure");
     }
     if (AllocationFails()) return nullptr;
@@ -85,6 +88,7 @@ void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
 
 void* APS5_VABI Reallocate_nid_no_patch(void* pointer, std::size_t size) {
     if (!pointer) return Allocate_nid_no_patch(size);
+    if (reallocateCount++ == throwOnReallocate) throw std::runtime_error("injected reallocation failure");
     if (AllocationFails()) return nullptr;
     if (allocations.erase(pointer) == 0) std::abort();
     void* result = std::realloc(pointer, size ? size : 1);
@@ -312,6 +316,59 @@ constexpr unsigned char CertificateAndCrl[] = {
     0x07, 0xf4, 0x6d, 0x29, 0x58, 0x0f, 0xd6, 0x31, 0x00,
 };
 
+constexpr unsigned char Aes128CbcOid[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x02};
+constexpr unsigned char Aes256CbcOid[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2a};
+
+constexpr unsigned char EncryptedWithData[] = {
+    0x30, 0x50, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x06, 0xa0, 0x43, 0x30,
+    0x41, 0x02, 0x01, 0x00, 0x30, 0x3c, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07,
+    0x01, 0x30, 0x1d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x02, 0x04, 0x10,
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
+    0x80, 0x10, 0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+    0x07, 0x08,
+};
+
+constexpr unsigned char EncryptedWithoutData[] = {
+    0x30, 0x2c, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x06, 0xa0, 0x1f, 0x30,
+    0x1d, 0x02, 0x01, 0x00, 0x30, 0x18, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07,
+    0x01, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2a,
+};
+constexpr unsigned char Enveloped[] = {
+    0x30, 0x81, 0x99, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x03, 0xa0, 0x81,
+    0x8b, 0x30, 0x81, 0x88, 0x02, 0x01, 0x00, 0x31, 0x63, 0x30, 0x2f, 0x02, 0x01, 0x00, 0x30, 0x14,
+    0x30, 0x0e, 0x31, 0x0c, 0x30, 0x0a, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x03, 0x42, 0x6f, 0x62,
+    0x02, 0x02, 0x45, 0x67, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
+    0x01, 0x05, 0x00, 0x04, 0x05, 0x55, 0x66, 0x77, 0x88, 0x99, 0x30, 0x30, 0x02, 0x01, 0x00, 0x30,
+    0x16, 0x30, 0x10, 0x31, 0x0e, 0x30, 0x0c, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x05, 0x41, 0x6c,
+    0x69, 0x63, 0x65, 0x02, 0x02, 0x01, 0x23, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7,
+    0x0d, 0x01, 0x01, 0x01, 0x05, 0x00, 0x04, 0x04, 0x11, 0x22, 0x33, 0x44, 0x30, 0x1e, 0x06, 0x09,
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48,
+    0x01, 0x65, 0x03, 0x04, 0x01, 0x02, 0x80, 0x04, 0xaa, 0xbb, 0xcc, 0xdd,
+};
+
+constexpr unsigned char SignedAndEnveloped[] = {
+    0x30, 0x81, 0xb7, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x04, 0xa0, 0x81,
+    0xa9, 0x30, 0x81, 0xa6, 0x02, 0x01, 0x01, 0x31, 0x32, 0x30, 0x30, 0x02, 0x01, 0x00, 0x30, 0x16,
+    0x30, 0x10, 0x31, 0x0e, 0x30, 0x0c, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x05, 0x43, 0x61, 0x72,
+    0x6f, 0x6c, 0x02, 0x02, 0x01, 0x23, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d,
+    0x01, 0x01, 0x01, 0x05, 0x00, 0x04, 0x04, 0x11, 0x22, 0x33, 0x44, 0x31, 0x0d, 0x30, 0x0b, 0x06,
+    0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x30, 0x1e, 0x06, 0x09, 0x2a, 0x86,
+    0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65,
+    0x03, 0x04, 0x01, 0x2a, 0x80, 0x04, 0xaa, 0xbb, 0xcc, 0xdd, 0x31, 0x3e, 0x30, 0x3c, 0x02, 0x01,
+    0x01, 0x30, 0x17, 0x30, 0x12, 0x31, 0x10, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x07,
+    0x53, 0x69, 0x67, 0x6e, 0x65, 0x72, 0x31, 0x02, 0x01, 0x4d, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86,
+    0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7,
+    0x0d, 0x01, 0x01, 0x01, 0x04, 0x04, 0xfe, 0xed, 0xfa, 0xce,
+};
+
+constexpr unsigned char EncryptedData[] = {0xaa, 0xbb, 0xcc, 0xdd};
+constexpr unsigned char BobSerial[] = {0x45, 0x67};
+constexpr unsigned char BobKey[] = {0x55, 0x66, 0x77, 0x88, 0x99};
+constexpr unsigned char RecipSerial[] = {0x01, 0x23};
+constexpr unsigned char RecipKey[] = {0x11, 0x22, 0x33, 0x44};
+constexpr unsigned char SignerSerial[] = {0x4d};
+constexpr unsigned char SignerDigest[] = {0xfe, 0xed, 0xfa, 0xce};
+
 constexpr unsigned char DataOid[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01};
 
 constexpr unsigned char DigestedData[] = {
@@ -377,6 +434,81 @@ std::vector<unsigned char> Nested(int levels) {
         nested = ContentInfo(Pkcs7Oid(2), Wrap(0x30, body));
     }
     return nested;
+}
+
+struct DerElement {
+    unsigned char tag;
+    std::vector<unsigned char> content;
+    std::vector<unsigned char> encoded;
+};
+
+DerElement ReadElement(const std::vector<unsigned char>& bytes, std::size_t& offset) {
+    const std::size_t start = offset;
+    Require(offset + 2 <= bytes.size());
+    const unsigned char tag = bytes[offset++];
+    std::size_t length = bytes[offset++];
+    if (length & 0x80) {
+        const std::size_t count = length & 0x7f;
+        Require(count > 0 && count <= sizeof(std::size_t) && offset + count <= bytes.size());
+        length = 0;
+        for (std::size_t index = 0; index < count; ++index) length = (length << 8) | bytes[offset++];
+    }
+    Require(offset + length <= bytes.size());
+    const std::size_t begin = offset;
+    offset += length;
+    return {tag, std::vector<unsigned char>(bytes.begin() + begin, bytes.begin() + offset),
+            std::vector<unsigned char>(bytes.begin() + start, bytes.begin() + offset)};
+}
+
+std::vector<DerElement> Elements(const std::vector<unsigned char>& bytes) {
+    std::size_t offset = 0;
+    std::vector<DerElement> result;
+    while (offset < bytes.size()) result.push_back(ReadElement(bytes, offset));
+    return result;
+}
+
+std::vector<unsigned char> Concat(const std::vector<std::vector<unsigned char>>& parts) {
+    std::vector<unsigned char> result;
+    for (const auto& part : parts) result.insert(result.end(), part.begin(), part.end());
+    return result;
+}
+
+std::vector<DerElement> EnvelopeFields(const std::vector<unsigned char>& der) {
+    std::size_t offset = 0;
+    const DerElement info = ReadElement(der, offset);
+    const auto parts = Elements(info.content);
+    Require(parts.size() == 2 && parts[1].tag == 0xa0);
+    const auto inner = Elements(parts[1].content);
+    Require(inner.size() == 1 && inner[0].tag == 0x30);
+    return Elements(inner[0].content);
+}
+
+std::vector<unsigned char> BuildEnvelope(unsigned char type, const std::vector<unsigned char>& version,
+    const std::vector<unsigned char>& recipients, const std::vector<unsigned char>& mdAlgs,
+    const std::vector<unsigned char>& enc, const std::vector<unsigned char>& certs,
+    const std::vector<unsigned char>& crls, const std::vector<unsigned char>& signers) {
+    std::vector<unsigned char> body = version;
+    body.insert(body.end(), recipients.begin(), recipients.end());
+    if (type == 4) body.insert(body.end(), mdAlgs.begin(), mdAlgs.end());
+    body.insert(body.end(), enc.begin(), enc.end());
+    if (type == 4) {
+        if (!certs.empty()) {
+            const std::vector<unsigned char> tagged = Wrap(0xa0, certs);
+            body.insert(body.end(), tagged.begin(), tagged.end());
+        }
+        if (!crls.empty()) {
+            const std::vector<unsigned char> tagged = Wrap(0xa1, crls);
+            body.insert(body.end(), tagged.begin(), tagged.end());
+        }
+    }
+    body.insert(body.end(), signers.begin(), signers.end());
+    return ContentInfo(Pkcs7Oid(type), Wrap(0x30, body));
+}
+
+std::vector<unsigned char> EncWithoutData(const DerElement& enc) {
+    const auto parts = Elements(enc.content);
+    Require(parts.size() == 3 && parts[2].tag == 0x80);
+    return Wrap(0x30, Concat({parts[0].encoded, parts[1].encoded}));
 }
 
 LibreSsl3Pkcs7* Decode(const std::vector<unsigned char>& der, LibreSsl3Pkcs7** output = nullptr) {
@@ -703,7 +835,485 @@ void TestAlgorithmParameters() {
     RequireRefused(DigestedWithAlgor({0x30, 0x08, 0x06, 0x02, 0x2a, 0x03, 0x30, 0x00, 0x05, 0x00}), 148);
     RequireThrows([] { Decode(DigestedWithAlgor({0x30, 0x06, 0x06, 0x02, 0x2a, 0x03, 0x10, 0x00})); });
     RequireThrows([] { Decode(DigestedWithAlgor({0x30, 0x06, 0x06, 0x02, 0x2a, 0x03, 0x31, 0x00})); });
-    allocations.clear();
+    Require(allocations.empty());
+}
+
+bool IsObject(const Asn1Object_nid_no_patch* object, const unsigned char* oid, std::size_t length) {
+    return object && object->length == static_cast<int>(length) && std::memcmp(object->data, oid, length) == 0;
+}
+
+void TestEncryptedWithData() {
+    const std::vector<unsigned char> der(std::begin(EncryptedWithData), std::end(EncryptedWithData));
+    LibreSsl3Pkcs7* pkcs7 = Decode(der);
+    Require(pkcs7 != nullptr && IsPkcs7Type(pkcs7->type, 6));
+    const auto* encrypted = static_cast<const LibreSsl3Pkcs7Encrypt*>(pkcs7->d);
+    Require(encrypted != nullptr && encrypted->version->length == 1 && encrypted->version->data[0] == 0);
+    const auto* content = encrypted->encData;
+    Require(content != nullptr && content->cipher == nullptr);
+    Require(IsObject(content->contentType, DataOid, sizeof(DataOid)));
+    Require(IsObject(static_cast<const Asn1Object_nid_no_patch*>(content->algorithm->algorithm), Aes128CbcOid, sizeof(Aes128CbcOid)));
+    Require(content->algorithm->parameter != nullptr && content->algorithm->parameter->type == 4);
+    const auto* iv = static_cast<const Asn1String*>(content->algorithm->parameter->value);
+    Require(iv->length == 16 && iv->data[0] == 0x01 && iv->data[15] == 0x10);
+    const unsigned char expected[] = {0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+    Require(content->encData != nullptr && content->encData->type == 4 && content->encData->length == 16);
+    Require(std::memcmp(content->encData->data, expected, sizeof(expected)) == 0);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+}
+
+void TestEncryptedWithoutData() {
+    const std::vector<unsigned char> der(std::begin(EncryptedWithoutData), std::end(EncryptedWithoutData));
+    LibreSsl3Pkcs7* pkcs7 = Decode(der);
+    Require(pkcs7 != nullptr && IsPkcs7Type(pkcs7->type, 6));
+    const auto* encrypted = static_cast<const LibreSsl3Pkcs7Encrypt*>(pkcs7->d);
+    Require(encrypted != nullptr && encrypted->version->length == 1 && encrypted->version->data[0] == 0);
+    const auto* content = encrypted->encData;
+    Require(content != nullptr && content->cipher == nullptr && content->encData == nullptr);
+    Require(IsObject(content->contentType, DataOid, sizeof(DataOid)));
+    Require(IsObject(static_cast<const Asn1Object_nid_no_patch*>(content->algorithm->algorithm), Aes256CbcOid, sizeof(Aes256CbcOid)));
+    Require(content->algorithm->parameter == nullptr);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+}
+
+void TestEncryptedErrors() {
+    std::vector<unsigned char> truncated(std::begin(EncryptedWithData), std::end(EncryptedWithData) - 1);
+    const unsigned char* cursor = truncated.data();
+    ERR_clear_error_nid_postfix();
+    Require(d2i_PKCS7_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(truncated.size())) == nullptr);
+    Require(cursor == truncated.data() && LastReason() == 155);
+    Require(allocations.empty());
+
+    Require(Decode(ContentInfo(Pkcs7Oid(6), Wrap(0x31, {}))) == nullptr && LastReason() == 168);
+    Require(allocations.empty());
+
+    std::vector<unsigned char> encryptedBody = Wrap(0x02, {0x00});
+    const std::vector<unsigned char> encContent = Wrap(0x30, Wrap(0x06, std::vector<unsigned char>(std::begin(DataOid), std::end(DataOid))));
+    encryptedBody.insert(encryptedBody.end(), encContent.begin(), encContent.end());
+    const std::vector<unsigned char> noAlgorithm = ContentInfo(Pkcs7Oid(6), Wrap(0x30, encryptedBody));
+    Require(Decode(noAlgorithm) == nullptr && LastReason() == 102);
+    Require(allocations.empty());
+
+    std::vector<unsigned char> constructed(std::begin(EncryptedWithData), std::end(EncryptedWithData));
+    constructed[64] = 0xa0;
+    RequireThrows([&constructed] { Decode(constructed); });
+    Require(allocations.empty());
+}
+
+void TestAllocationFailures() {
+    const std::vector<std::vector<unsigned char>> sources{
+        std::vector<unsigned char>(std::begin(EncryptedWithData), std::end(EncryptedWithData)),
+        std::vector<unsigned char>(std::begin(EncryptedWithoutData), std::end(EncryptedWithoutData))};
+    for (const auto& der : sources) {
+        for (int failure = 0;; ++failure) {
+            allocationsUntilFailure = failure;
+            const unsigned char* cursor = der.data();
+            ERR_clear_error_nid_postfix();
+            LibreSsl3Pkcs7* pkcs7 = d2i_PKCS7_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(der.size()));
+            if (pkcs7) {
+                allocationsUntilFailure = NoFailure;
+                Require(cursor == der.data() + der.size());
+                PKCS7_free_nid_postfix(pkcs7);
+                Require(allocations.empty());
+                break;
+            }
+            Require(allocationsUntilFailure == 0);
+            Require(cursor == der.data());
+            Require(allocations.empty());
+            Require(failure < 64);
+        }
+    }
+}
+
+void RequireOctets(const Asn1String* value, const unsigned char* expected, int length) {
+    Require(value != nullptr && value->type == 4 && value->length == length);
+    Require(std::memcmp(value->data, expected, static_cast<std::size_t>(length)) == 0);
+}
+
+void RequireInteger(const Asn1String* value, const unsigned char* expected, int length) {
+    Require(value != nullptr && value->type == 2 && value->length == length);
+    Require(std::memcmp(value->data, expected, static_cast<std::size_t>(length)) == 0);
+}
+
+void RequireEncContent(const LibreSsl3Pkcs7EncContent* enc) {
+    Require(enc != nullptr && IsPkcs7Type(enc->contentType, 1));
+    Require(enc->algorithm != nullptr && enc->cipher == nullptr);
+    RequireOctets(enc->encData, EncryptedData, 4);
+}
+
+void TestEnveloped() {
+    const std::vector<unsigned char> der(std::begin(Enveloped), std::end(Enveloped));
+    LibreSsl3Pkcs7* pkcs7 = Decode(der);
+    Require(pkcs7 != nullptr && IsPkcs7Type(pkcs7->type, 3));
+    const auto* data = static_cast<const LibreSsl3Pkcs7Envelope*>(pkcs7->d);
+    Require(data->version->length == 1 && data->version->data[0] == 0);
+    Require(data->recipientInfo->num == 2);
+    const auto* bob = At<LibreSsl3Pkcs7RecipInfo>(data->recipientInfo, 0);
+    Require(bob->version->length == 1 && bob->version->data[0] == 0 && bob->cert == nullptr);
+    Require(bob->issuerAndSerial->issuer != nullptr);
+    RequireInteger(bob->issuerAndSerial->serial, BobSerial, 2);
+    Require(bob->keyEncAlgor != nullptr);
+    RequireOctets(bob->encKey, BobKey, 5);
+    const auto* alice = At<LibreSsl3Pkcs7RecipInfo>(data->recipientInfo, 1);
+    Require(alice->version->data[0] == 0 && alice->cert == nullptr);
+    RequireInteger(alice->issuerAndSerial->serial, RecipSerial, 2);
+    RequireOctets(alice->encKey, RecipKey, 4);
+    RequireEncContent(data->encData);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+}
+
+void TestSignedAndEnveloped() {
+    const std::vector<unsigned char> der(std::begin(SignedAndEnveloped), std::end(SignedAndEnveloped));
+    LibreSsl3Pkcs7* pkcs7 = Decode(der);
+    Require(pkcs7 != nullptr && IsPkcs7Type(pkcs7->type, 4));
+    const auto* data = static_cast<const LibreSsl3Pkcs7SignEnvelope*>(pkcs7->d);
+    Require(data->version->length == 1 && data->version->data[0] == 1);
+    Require(data->recipientInfo->num == 1 && data->mdAlgs->num == 1);
+    Require(data->cert == nullptr && data->crl == nullptr && data->signerInfo->num == 1);
+    const auto* carol = At<LibreSsl3Pkcs7RecipInfo>(data->recipientInfo, 0);
+    Require(carol->version->data[0] == 0 && carol->cert == nullptr);
+    RequireInteger(carol->issuerAndSerial->serial, RecipSerial, 2);
+    RequireOctets(carol->encKey, RecipKey, 4);
+    const auto* signer = At<LibreSsl3Pkcs7SignerInfo>(data->signerInfo, 0);
+    Require(signer->version->data[0] == 1 && signer->authAttr == nullptr && signer->unauthAttr == nullptr);
+    Require(signer->pkey == nullptr && signer->digestAlg != nullptr && signer->digestEncAlg != nullptr);
+    RequireInteger(signer->issuerAndSerial->serial, SignerSerial, 1);
+    RequireOctets(signer->encDigest, SignerDigest, 4);
+    RequireEncContent(data->encData);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+}
+
+void TestEnvelopedErrors() {
+    std::vector<unsigned char> constructed(std::begin(Enveloped), std::end(Enveloped));
+    constructed[constructed.size() - 6] = 0xa0;
+    RequireThrows([&] { Decode(constructed); });
+    Require(allocations.empty());
+
+    const std::vector<unsigned char> signedMessage(std::begin(SignedAndEnveloped), std::end(SignedAndEnveloped));
+    const auto fields = EnvelopeFields(signedMessage);
+    const auto encFields = Elements(fields[3].content);
+    std::vector<unsigned char> constructedData = encFields[2].encoded;
+    constructedData[0] = 0xa0;
+    const auto signedConstructed = BuildEnvelope(4, fields[0].encoded, fields[1].encoded, fields[2].encoded,
+        Wrap(0x30, Concat({encFields[0].encoded, encFields[1].encoded, constructedData})), {}, {}, fields[4].encoded);
+    RequireThrows([&] { Decode(signedConstructed); });
+    Require(allocations.empty());
+
+    const std::vector<unsigned char> der(std::begin(Enveloped), std::end(Enveloped));
+    std::vector<unsigned char> truncated(der.begin(), der.end() - 1);
+    const unsigned char* cursor = truncated.data();
+    Require(d2i_PKCS7_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(truncated.size())) == nullptr);
+    Require(allocations.empty());
+
+    Require(Decode(ContentInfo(Pkcs7Oid(3), Wrap(0x30, {}))) == nullptr);
+    Require(Decode(ContentInfo(Pkcs7Oid(4), Wrap(0x30, {}))) == nullptr);
+    Require(allocations.empty());
+}
+
+void TestOmittedEncData() {
+    const std::vector<unsigned char> envelope(std::begin(Enveloped), std::end(Enveloped));
+    auto fields = EnvelopeFields(envelope);
+    Require(fields.size() == 3 && fields[2].tag == 0x30);
+    LibreSsl3Pkcs7* pkcs7 = Decode(BuildEnvelope(3, fields[0].encoded, fields[1].encoded, {},
+        EncWithoutData(fields[2]), {}, {}, {}));
+    Require(pkcs7 != nullptr && IsPkcs7Type(pkcs7->type, 3));
+    const auto* data = static_cast<const LibreSsl3Pkcs7Envelope*>(pkcs7->d);
+    Require(data->encData != nullptr && data->encData->contentType != nullptr && data->encData->algorithm != nullptr);
+    Require(data->encData->encData == nullptr && data->encData->cipher == nullptr);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    const std::vector<unsigned char> signedEnvelope(std::begin(SignedAndEnveloped), std::end(SignedAndEnveloped));
+    fields = EnvelopeFields(signedEnvelope);
+    Require(fields.size() == 5 && fields[3].tag == 0x30);
+    pkcs7 = Decode(BuildEnvelope(4, fields[0].encoded, fields[1].encoded, fields[2].encoded,
+        EncWithoutData(fields[3]), {}, {}, fields[4].encoded));
+    Require(pkcs7 != nullptr && IsPkcs7Type(pkcs7->type, 4));
+    const auto* signedData = static_cast<const LibreSsl3Pkcs7SignEnvelope*>(pkcs7->d);
+    Require(signedData->cert == nullptr && signedData->crl == nullptr);
+    Require(signedData->encData != nullptr && signedData->encData->contentType != nullptr);
+    Require(signedData->encData->encData == nullptr && signedData->encData->cipher == nullptr);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+}
+
+void TestCertAndCrlInEnvelope() {
+    const std::vector<unsigned char> message(std::begin(SignedAndEnveloped), std::end(SignedAndEnveloped));
+    const auto fields = EnvelopeFields(message);
+    Require(fields.size() == 5);
+    const std::vector<unsigned char> certificates(std::begin(CertificateAndCrl), std::end(CertificateAndCrl));
+    const auto sources = EnvelopeFields(certificates);
+    Require(sources.size() == 6 && sources[3].tag == 0xa0 && sources[4].tag == 0xa1);
+    const auto certs = Elements(sources[3].content);
+    const auto crls = Elements(sources[4].content);
+    Require(!certs.empty() && !crls.empty());
+    const std::vector<unsigned char> der = BuildEnvelope(4, fields[0].encoded, fields[1].encoded, fields[2].encoded,
+        fields[3].encoded, Concat({certs[0].encoded}), Concat({crls[0].encoded}), fields[4].encoded);
+    LibreSsl3Pkcs7* pkcs7 = Decode(der);
+    Require(pkcs7 != nullptr && IsPkcs7Type(pkcs7->type, 4));
+    const auto* data = static_cast<const LibreSsl3Pkcs7SignEnvelope*>(pkcs7->d);
+    Require(data->cert != nullptr && data->cert->num == 1 && data->crl != nullptr && data->crl->num == 1);
+    Require(At<LibreSsl3X509Crl>(data->crl, 0)->references == 1);
+    RequireEncContent(data->encData);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+}
+
+void TestEnvelopeTrailingAndTags() {
+    std::vector<unsigned char> trailing(std::begin(Enveloped), std::end(Enveloped));
+    trailing.push_back(0x00);
+    const unsigned char* cursor = trailing.data();
+    LibreSsl3Pkcs7* pkcs7 = d2i_PKCS7_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(trailing.size()));
+    Require(pkcs7 != nullptr && cursor == trailing.data() + trailing.size() - 1);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    const std::vector<unsigned char> envelope(std::begin(Enveloped), std::end(Enveloped));
+    const auto fields = EnvelopeFields(envelope);
+    std::vector<unsigned char> badRecipients = fields[1].encoded;
+    badRecipients[0] = 0x30;
+    Require(Decode(BuildEnvelope(3, fields[0].encoded, badRecipients, {}, fields[2].encoded, {}, {}, {})) == nullptr);
+    Require(allocations.empty());
+
+    const auto parts = Elements(fields[2].content);
+    std::vector<unsigned char> badData = parts[2].encoded;
+    badData[0] = 0x81;
+    const std::vector<unsigned char> badEnc = Wrap(0x30, Concat({parts[0].encoded, parts[1].encoded, badData}));
+    Require(Decode(BuildEnvelope(3, fields[0].encoded, fields[1].encoded, {}, badEnc, {}, {}, {})) == nullptr);
+    Require(allocations.empty());
+}
+
+void TestEnvelopeAllocationFailures() {
+    const std::vector<unsigned char> message(std::begin(SignedAndEnveloped), std::end(SignedAndEnveloped));
+    const auto fields = EnvelopeFields(message);
+    const std::vector<unsigned char> certificates(std::begin(CertificateAndCrl), std::end(CertificateAndCrl));
+    const auto sources = EnvelopeFields(certificates);
+    const auto certs = Elements(sources[3].content);
+    const auto crls = Elements(sources[4].content);
+    const std::vector<unsigned char> der = BuildEnvelope(4, fields[0].encoded, fields[1].encoded, fields[2].encoded,
+        fields[3].encoded, Concat({certs[0].encoded}), Concat({crls[0].encoded}), fields[4].encoded);
+    bool completed = false;
+    for (int budget = 0; budget < 250; ++budget) {
+        const unsigned char* cursor = der.data();
+        allocationsUntilFailure = budget;
+        LibreSsl3Pkcs7* pkcs7 = d2i_PKCS7_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(der.size()));
+        allocationsUntilFailure = NoFailure;
+        if (pkcs7) {
+            PKCS7_free_nid_postfix(pkcs7);
+            completed = true;
+            break;
+        }
+        Require(allocations.empty());
+        ERR_clear_error_nid_postfix();
+    }
+    Require(completed);
+    Require(allocations.empty());
+}
+
+template <typename TAction>
+void RequireStrongThrow(const std::vector<unsigned char>& der, TAction action,
+    std::source_location location = std::source_location::current()) {
+    LibreSsl3Pkcs7* retained = DecodeClean(ContentInfo(Pkcs7Oid(1), Wrap(0x04, {'r'})));
+    LibreSsl3Pkcs7* output = retained;
+    const unsigned char* cursor = der.data();
+    ERR_clear_error_nid_postfix();
+    bool threw = false;
+    try {
+        action(&output, &cursor);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw, location);
+    Require(output == retained, location);
+    Require(cursor == der.data(), location);
+    Require(ERR_get_error_nid_postfix() == 0, location);
+    PKCS7_free_nid_postfix(retained);
+    Require(allocations.empty(), location);
+}
+
+void TestExceptionCleanup() {
+    const std::vector<unsigned char> envelopedDer(std::begin(Enveloped), std::end(Enveloped));
+    const auto envFields = EnvelopeFields(envelopedDer);
+    Require(envFields.size() == 3);
+    const auto recips = Elements(envFields[1].content);
+    Require(recips.size() == 2);
+    const auto aliceFields = Elements(recips[1].content);
+    Require(aliceFields.size() == 4);
+    const std::vector<unsigned char> indefiniteKey{0x04, 0x80, 0x00, 0x00};
+    const std::vector<unsigned char> badAlice = Wrap(0x30,
+        Concat({aliceFields[0].encoded, aliceFields[1].encoded, aliceFields[2].encoded, indefiniteKey}));
+
+    const std::vector<unsigned char> recip1ThrowDer = BuildEnvelope(3, envFields[0].encoded,
+        Wrap(0x31, badAlice), {}, envFields[2].encoded, {}, {}, {});
+    RequireStrongThrow(recip1ThrowDer, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
+        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(recip1ThrowDer.size()));
+    });
+
+    const std::vector<unsigned char> recip2ThrowDer = BuildEnvelope(3, envFields[0].encoded,
+        Wrap(0x31, Concat({recips[0].encoded, badAlice})), {}, envFields[2].encoded, {}, {}, {});
+    RequireStrongThrow(recip2ThrowDer, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
+        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(recip2ThrowDer.size()));
+    });
+
+    const auto algorithmFields = Elements(aliceFields[2].content);
+    Require(!algorithmFields.empty());
+    const auto unsupportedAlgorithm = Wrap(0x30, Concat({algorithmFields[0].encoded, Wrap(0x31, {})}));
+    const auto unsupportedRecipient = Wrap(0x30,
+        Concat({aliceFields[0].encoded, aliceFields[1].encoded, unsupportedAlgorithm, aliceFields[3].encoded}));
+    const auto unsupportedParameters = BuildEnvelope(3, envFields[0].encoded,
+        Wrap(0x31, Concat({recips[0].encoded, unsupportedRecipient})), {}, envFields[2].encoded, {}, {}, {});
+    RequireStrongThrow(unsupportedParameters, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
+        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(unsupportedParameters.size()));
+    });
+
+    watchedCallocSize = sizeof(LibreSsl3X509Algor);
+    pkcsSizedAllocations = 0;
+    LibreSsl3Pkcs7* cleanEnv = DecodeClean(envelopedDer);
+    PKCS7_free_nid_postfix(cleanEnv);
+    Require(allocations.empty());
+    Require(pkcsSizedAllocations == 7);
+    throwOnPkcsSizedAllocation = pkcsSizedAllocations - 3;
+    pkcsSizedAllocations = 0;
+    RequireStrongThrow(envelopedDer, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
+        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(envelopedDer.size()));
+    });
+    Require(pkcsSizedAllocations == throwOnPkcsSizedAllocation + 1);
+    throwOnPkcsSizedAllocation = NoFailure;
+    watchedCallocSize = sizeof(LibreSsl3Pkcs7);
+
+    const std::vector<unsigned char> fourRecipientsDer = BuildEnvelope(3, envFields[0].encoded,
+        Wrap(0x31, Concat({recips[0].encoded, recips[1].encoded, recips[0].encoded, recips[1].encoded})),
+        {}, envFields[2].encoded, {}, {}, {});
+    reallocateCount = 0;
+    LibreSsl3Pkcs7* fourRecipients = DecodeClean(fourRecipientsDer);
+    Require(static_cast<const LibreSsl3Pkcs7Envelope*>(fourRecipients->d)->recipientInfo->num == 4);
+    PKCS7_free_nid_postfix(fourRecipients);
+    Require(allocations.empty());
+    Require(reallocateCount >= 1);
+    throwOnReallocate = 0;
+    reallocateCount = 0;
+    RequireStrongThrow(fourRecipientsDer, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
+        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(fourRecipientsDer.size()));
+    });
+    Require(reallocateCount == 1);
+    throwOnReallocate = NoFailure;
+
+    const std::vector<unsigned char> signEnvDer(std::begin(SignedAndEnveloped), std::end(SignedAndEnveloped));
+    const auto seFields = EnvelopeFields(signEnvDer);
+    Require(seFields.size() == 5);
+    const auto seRecips = Elements(seFields[1].content);
+    Require(seRecips.size() == 1);
+    const std::vector<unsigned char> seBadDer = BuildEnvelope(4, seFields[0].encoded,
+        Wrap(0x31, Concat({seRecips[0].encoded, badAlice})), seFields[2].encoded, seFields[3].encoded, {}, {},
+        seFields[4].encoded);
+    RequireStrongThrow(seBadDer, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
+        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(seBadDer.size()));
+    });
+
+    const std::vector<unsigned char> signedDer(std::begin(SignedMessage), std::end(SignedMessage));
+    const auto sFields = EnvelopeFields(signedDer);
+    Require(sFields.size() == 5 && sFields[3].tag == 0xa0);
+    const auto mdAlgs = Elements(sFields[1].content);
+    const auto signers = Elements(sFields[4].content);
+    Require(mdAlgs.size() == 1 && signers.size() == 1);
+
+    const std::vector<unsigned char> certCrlDer(std::begin(CertificateAndCrl), std::end(CertificateAndCrl));
+    const auto ccFields = EnvelopeFields(certCrlDer);
+    Require(ccFields.size() == 6 && ccFields[3].tag == 0xa0 && ccFields[4].tag == 0xa1);
+    const auto certs = Elements(ccFields[3].content);
+    const auto crls = Elements(ccFields[4].content);
+    Require(certs.size() == 1 && crls.size() == 1);
+
+    const std::vector<unsigned char> twoMdAlgsSigned = ContentInfo(Pkcs7Oid(2), Wrap(0x30, Concat({
+        sFields[0].encoded, Wrap(0x31, Concat({mdAlgs[0].encoded, mdAlgs[0].encoded})),
+        sFields[2].encoded, Wrap(0x31, {})})));
+    watchedCallocSize = sizeof(LibreSsl3X509Algor);
+    pkcsSizedAllocations = 0;
+    LibreSsl3Pkcs7* cleanTwoMdAlgs = DecodeClean(twoMdAlgsSigned);
+    Require(static_cast<const LibreSsl3Pkcs7Signed*>(cleanTwoMdAlgs->d)->mdAlgs->num == 2);
+    PKCS7_free_nid_postfix(cleanTwoMdAlgs);
+    Require(allocations.empty());
+    Require(pkcsSizedAllocations == 4);
+    throwOnPkcsSizedAllocation = 2;
+    pkcsSizedAllocations = 0;
+    RequireStrongThrow(twoMdAlgsSigned, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
+        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(twoMdAlgsSigned.size()));
+    });
+    Require(pkcsSizedAllocations == 3);
+    throwOnPkcsSizedAllocation = NoFailure;
+    watchedCallocSize = sizeof(LibreSsl3Pkcs7);
+
+    const std::vector<unsigned char> twoCertsSigned = ContentInfo(Pkcs7Oid(2), Wrap(0x30, Concat({
+        sFields[0].encoded, sFields[1].encoded, sFields[2].encoded,
+        Wrap(0xa0, Concat({certs[0].encoded, certs[0].encoded})), Wrap(0x31, {})})));
+    watchedCallocSize = sizeof(LibreSsl3Certificate);
+    pkcsSizedAllocations = 0;
+    LibreSsl3Pkcs7* cleanTwoCerts = DecodeClean(twoCertsSigned);
+    Require(static_cast<const LibreSsl3Pkcs7Signed*>(cleanTwoCerts->d)->cert->num == 2);
+    PKCS7_free_nid_postfix(cleanTwoCerts);
+    Require(allocations.empty());
+    Require(pkcsSizedAllocations == 2);
+    throwOnPkcsSizedAllocation = 1;
+    pkcsSizedAllocations = 0;
+    RequireStrongThrow(twoCertsSigned, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
+        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(twoCertsSigned.size()));
+    });
+    Require(pkcsSizedAllocations == 2);
+    throwOnPkcsSizedAllocation = NoFailure;
+    watchedCallocSize = sizeof(LibreSsl3Pkcs7);
+
+    const std::vector<unsigned char> twoCrlsSigned = ContentInfo(Pkcs7Oid(2), Wrap(0x30, Concat({
+        sFields[0].encoded, sFields[1].encoded, sFields[2].encoded,
+        Wrap(0xa0, certs[0].encoded), Wrap(0xa1, Concat({crls[0].encoded, crls[0].encoded})),
+        Wrap(0x31, {})})));
+    watchedCallocSize = sizeof(LibreSsl3X509Crl);
+    pkcsSizedAllocations = 0;
+    LibreSsl3Pkcs7* cleanTwoCrls = DecodeClean(twoCrlsSigned);
+    Require(static_cast<const LibreSsl3Pkcs7Signed*>(cleanTwoCrls->d)->crl->num == 2);
+    PKCS7_free_nid_postfix(cleanTwoCrls);
+    Require(allocations.empty());
+    Require(pkcsSizedAllocations == 2);
+    throwOnPkcsSizedAllocation = 1;
+    pkcsSizedAllocations = 0;
+    RequireStrongThrow(twoCrlsSigned, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
+        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(twoCrlsSigned.size()));
+    });
+    Require(pkcsSizedAllocations == 2);
+    throwOnPkcsSizedAllocation = NoFailure;
+    watchedCallocSize = sizeof(LibreSsl3Pkcs7);
+
+    const auto signerParts = Elements(signers[0].content);
+    Require(signerParts.size() == 6 && signerParts[3].tag == 0xa0 && signerParts[5].tag == 0x04);
+    const std::vector<unsigned char> badSignerDigest = Wrap(0x30, Concat({
+        signerParts[0].encoded, signerParts[1].encoded, signerParts[2].encoded,
+        signerParts[3].encoded, signerParts[4].encoded, {0x04, 0x80, 0x00, 0x00}}));
+    const std::vector<unsigned char> twoSignersThrow = ContentInfo(Pkcs7Oid(2), Wrap(0x30, Concat({
+        sFields[0].encoded, sFields[1].encoded, sFields[2].encoded, sFields[3].encoded,
+        Wrap(0x31, Concat({signers[0].encoded, badSignerDigest}))})));
+    RequireStrongThrow(twoSignersThrow, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
+        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(twoSignersThrow.size()));
+    });
+
+    const auto attrs = Elements(signerParts[3].content);
+    Require(attrs.size() == 4);
+    const auto attrParts = Elements(attrs[0].content);
+    Require(attrParts.size() == 2 && attrParts[1].tag == 0x31);
+    const auto attrValues = Elements(attrParts[1].content);
+    Require(attrValues.size() == 1);
+    const std::vector<unsigned char> badAttr = Wrap(0x30, Concat({
+        attrParts[0].encoded, Wrap(0x31, Concat({attrValues[0].encoded, {0x24, 0x02, 0x04, 0x00}}))}));
+    const std::vector<unsigned char> badAuthAttrSigner = Wrap(0x30, Concat({
+        signerParts[0].encoded, signerParts[1].encoded, signerParts[2].encoded,
+        Wrap(0xa0, Concat({attrs[0].encoded, badAttr})), signerParts[4].encoded, signerParts[5].encoded}));
+    const std::vector<unsigned char> attrThrowDer = ContentInfo(Pkcs7Oid(2), Wrap(0x30, Concat({
+        sFields[0].encoded, sFields[1].encoded, sFields[2].encoded, sFields[3].encoded,
+        Wrap(0x31, Concat({signers[0].encoded, badAuthAttrSigner}))})));
+    RequireStrongThrow(attrThrowDer, [&](LibreSsl3Pkcs7** output, const unsigned char** cursor) {
+        d2i_PKCS7_nid_postfix(output, cursor, static_cast<std::int64_t>(attrThrowDer.size()));
+    });
 }
 
 void TestDataAndOtherTypes() {
@@ -1084,7 +1694,7 @@ void TestGuestPointerProbes() {
 }
 
 void TestUnsupported() {
-    RequireThrows([] { Decode(ContentInfo(Pkcs7Oid(3), Wrap(0x30, {}))); });
+    Require(Decode(ContentInfo(Pkcs7Oid(3), Wrap(0x30, {}))) == nullptr);
     RequireThrows([] { Decode({0x30, 0x80, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0x00, 0x00}); });
     RequireThrows([] { Decode(ContentInfo(Pkcs7Oid(1), Wrap(0x24, Wrap(0x04, {0x01})))); });
     RequireThrows([] {
@@ -1113,6 +1723,18 @@ int main() {
     TestDigestedAllocationFailures();
     TestDigestedNestedAllocationThrow();
     TestAlgorithmParameters();
+    TestEncryptedWithData();
+    TestEncryptedWithoutData();
+    TestEncryptedErrors();
+    TestAllocationFailures();
+    TestEnveloped();
+    TestSignedAndEnveloped();
+    TestEnvelopedErrors();
+    TestOmittedEncData();
+    TestCertAndCrlInEnvelope();
+    TestEnvelopeTrailingAndTags();
+    TestEnvelopeAllocationFailures();
+    TestExceptionCleanup();
     TestDataAndOtherTypes();
     TestOutputAndErrors();
     TestLongFormLengths();
