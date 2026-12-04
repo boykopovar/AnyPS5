@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -302,9 +303,33 @@ unsigned long long CodeOffset(const void* address);
 // memory is read; it registers a hook that stores every pending result overlapping a range, which
 // every read and store through this interface calls first. Code that reads guest memory directly
 // calls FlushGpuWrites itself.
-void SetFlushHook(void (*hook)(std::uint64_t address, std::size_t bytes));
+void SetFlushHook(void (*hook)(std::uint64_t address, std::size_t bytes), bool (*mayWait)(std::uint64_t address, std::size_t bytes) = nullptr);
 auto CurrentFlushHook() -> void (*)(std::uint64_t address, std::size_t bytes);
-void SetReadGuard(void (*guard)(std::uint64_t address, std::size_t bytes));
+void SetReadGuard(void (*guard)(std::uint64_t address, std::size_t bytes), bool (*mayWait)(std::uint64_t address, std::size_t bytes) = nullptr);
+enum class WaitRefusal : std::uint8_t { None, Flush, ReadGuard, Drain, GpuMutex, PendingWrite, Preparation, Callees };
+class WouldWait : public std::runtime_error {
+public:
+    explicit WouldWait(WaitRefusal reason);
+    WaitRefusal Reason() const { return reason; }
+
+private:
+    WaitRefusal reason;
+};
+class RefuseWaits {
+public:
+    RefuseWaits();
+    ~RefuseWaits();
+    RefuseWaits(const RefuseWaits&) = delete;
+    RefuseWaits& operator=(const RefuseWaits&) = delete;
+    WaitRefusal Refused() const;
+
+private:
+    WaitRefusal previous;
+};
+bool RefusingWaits();
+[[noreturn]] void RefuseWait(WaitRefusal reason);
+void NoteWaitPoint();
+std::uint64_t ThreadWaitPoints();
 void GuardRead(std::uint64_t address, std::size_t bytes);
 void FlushGpuWrites(std::uint64_t address, std::size_t bytes);
 void PrepareHostWrite(std::uintptr_t address, std::size_t bytes);

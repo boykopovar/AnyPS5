@@ -4304,6 +4304,17 @@ void proveOverwrittenPlanes(std::uint64_t address, std::size_t bytes) {
     }
 }
 
+bool ResidentDepthReadMayWait(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0u) return false;
+    if (pendingOverwriteProofs().load(std::memory_order_acquire) != 0u) return true;
+    return anyDepthGuard().load(std::memory_order_acquire) && mayOverlapDepthGuard(address, bytes);
+}
+
+bool DepthPlanesMayFlush(std::uint64_t address, std::size_t bytes) {
+    const auto end = bytes > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + bytes;
+    return overlapsStalePlane(address, end);
+}
+
 void RequireNoResidentDepthRead_nid_no_patch(std::uint64_t address, std::size_t bytes, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear, bool allowPublication, DepthReadCause cause) {
     if (bytes != 0u && pendingOverwriteProofs().load(std::memory_order_acquire) != 0u && allowPublication && !HoldsMultisampleTargetsLock()) proveOverwrittenPlanes(address, bytes);
     if (bytes == 0u || !anyDepthGuard().load(std::memory_order_acquire)) return;
