@@ -216,8 +216,8 @@ int APS5_VABI sceAudioOut2GetSpeakerInfo(AudioOut2SpeakerInfo* info, uint32_t fl
     errno = savedErrno;
     if (!copied) return ErrorInvalidPointer;
     static std::atomic<std::uint64_t> queries{0};
-    if (AudioOut2TraceOccurrence(queries))
-        AUDIOOUT2_TRACE("t=%.3f GetSpeakerInfo flags %u: reported a stereo television at +30 and -30 degrees; the host speaker layout is not read (query %llu)\n", AudioOut2TraceSeconds(), flags, static_cast<unsigned long long>(queries.load()));
+    if (const auto occurrence = AudioOut2TraceOccurrence(queries))
+        AUDIOOUT2_TRACE("t=%.3f GetSpeakerInfo flags %u: reported a stereo television at +30 and -30 degrees; the host speaker layout is not read (query %llu)\n", AudioOut2TraceSeconds(), flags, static_cast<unsigned long long>(occurrence));
     return 0;
 }
 

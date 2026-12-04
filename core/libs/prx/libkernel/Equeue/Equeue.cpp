@@ -806,8 +806,8 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
     const int capacity = std::min(num, MAX_WAIT_EVENTS);
     static const bool trace = std::getenv("APS5_TRACE_EQUEUE") != nullptr;
     static std::atomic<std::uint64_t> cappedWaits{0};
-    if (trace && capacity != num && std::has_single_bit(++cappedWaits))
-        std::fprintf(stderr, "[equeue] %s: wait for %d events capped at %d; events past the cap stay pending for the next wait (capped wait %llu)\n", owner->GetName().c_str(), num, MAX_WAIT_EVENTS, static_cast<unsigned long long>(cappedWaits.load()));
+    if (const auto cappedWait = trace && capacity != num ? ++cappedWaits : 0; std::has_single_bit(cappedWait))
+        std::fprintf(stderr, "[equeue] %s: wait for %d events capped at %d; events past the cap stay pending for the next wait (capped wait %llu)\n", owner->GetName().c_str(), num, MAX_WAIT_EVENTS, static_cast<unsigned long long>(cappedWait));
     KernelEvent* target = stackEvents;
     if (capacity > STACK_EVENTS) {
         heapEvents = std::make_unique<KernelEvent[]>(static_cast<std::size_t>(capacity));

@@ -52,8 +52,10 @@ namespace {
 
 void TraceTruncatedQuery(const char* function, std::atomic<std::uint64_t>& truncations, std::uint64_t requested, std::size_t full) {
     static const bool trace = std::getenv("APS5_TRACE_MEMORY") != nullptr;
-    if (!trace || requested >= full || !std::has_single_bit(++truncations)) return;
-    std::fprintf(stderr, "[memory] %s: info_size 0x%llx is below the 0x%zx-byte result; copied the first 0x%llx bytes (truncation %llu)\n", function, static_cast<unsigned long long>(requested), full, static_cast<unsigned long long>(requested), static_cast<unsigned long long>(truncations.load()));
+    if (!trace || requested >= full) return;
+    const auto truncation = ++truncations;
+    if (!std::has_single_bit(truncation)) return;
+    std::fprintf(stderr, "[memory] %s: info_size 0x%llx is below the 0x%zx-byte result; copied the first 0x%llx bytes (truncation %llu)\n", function, static_cast<unsigned long long>(requested), full, static_cast<unsigned long long>(requested), static_cast<unsigned long long>(truncation));
 }
 
 size_t _configuredFlexibleSize() {
