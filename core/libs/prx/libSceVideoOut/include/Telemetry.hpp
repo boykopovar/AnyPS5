@@ -21,6 +21,15 @@ struct FlipTimingWindow {
     std::uint64_t count;
 };
 
+struct PresentExtent {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
+
+inline constexpr bool SamplePresent(std::uint64_t frame) {
+    return frame == 1 || frame % 30 == 0;
+}
+
 std::optional<FlipTimingWindow> ParseFlipTimingWindow(const char* setting);
 
 class BoundedLineQueue {
@@ -50,6 +59,7 @@ public:
 
     bool EmitPad(std::uint64_t frame, const PadInputState& state);
     void EmitPresent(std::uint64_t frame, double fps);
+    void EmitDisplayExtents(std::uint64_t frame, PresentExtent scanout, PresentExtent output);
     void EmitCompletedFlip(std::uint64_t generation, std::uint64_t sequence, std::uint64_t processTimeUs);
     std::uint64_t Dropped() const;
 
