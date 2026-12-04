@@ -475,6 +475,7 @@ extern "C" GuestLocale::OutputIterator LibcTimePutDoPut_nid_no_patch(const Guest
 extern "C" GuestLocale::LibcxxFacet* LibcxxNumPutFacet_nid_no_patch();
 extern "C" GuestLocale::String* LibcAssignCString_nid_no_patch(GuestLocale::String* result, const char* source);
 extern "C" GuestLocale::String* LibcAssignWideCString_nid_no_patch(GuestLocale::String* result, const std::uint16_t* source);
+extern "C" void LibcReleaseStringStorage_nid_no_patch(GuestLocale::String* value);
 
 inline constexpr std::size_t kNumPutCharVtableSlots = 14;
 static_assert(kNumPutCharVtableSlots * sizeof(std::uintptr_t) == 112);
