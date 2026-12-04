@@ -86,11 +86,11 @@ def validate_transfer_bytes(record):
     transfers = record.get("transfer_bytes")
     if transfers is None:
         return
-    if not isinstance(transfers, dict) or any(not isinstance(name, str) or type(value) is not int or value < 0 for name, value in transfers.items()):
-        raise ValueError("transfer_bytes must map names to non-negative integers")
+    if not isinstance(transfers, dict) or any(not isinstance(name, str) or type(value) is not int or not 0 <= value <= COUNTER_MAX for name, value in transfers.items()):
+        raise ValueError(f"transfer_bytes must map names to integers from 0 to {COUNTER_MAX}")
     unknown = sorted(set(transfers) - {*TRANSFER_REASONS, "total"})
     if unknown:
-        raise ValueError(f"transfer_bytes has unknown reasons: {', '.join(unknown)}")
+        raise ValueError(f"transfer_bytes has unknown reasons: {', '.join(map(repr, unknown))}")
     if "total" in transfers and transfers["total"] != sum(value for name, value in transfers.items() if name != "total"):
         raise ValueError("transfer_bytes total must equal the sum of its reasons")
 
@@ -435,6 +435,7 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
         if not math.isfinite(window_end):
             raise ValueError("window.ms is too large to convert to microseconds")
         validate_device_allocations(summary)
+        validate_transfer_bytes(summary)
     frames = trace.frames(window_end)
     span_us = frames[-1][2] - frames[0][1] if frames else 0.0
     count = max(len(frames), 1)
