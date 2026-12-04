@@ -3,6 +3,32 @@
 #include <cstddef>
 #include <stdexcept>
 
+namespace {
+
+void SyncCharmapPointers(FreeType::GuestFace& face) {
+    auto& rec = face.rec;
+    const auto host = face.host;
+    face.charmapPointers.resize(static_cast<std::size_t>(host->num_charmaps));
+    rec.charmap = nullptr;
+    for (std::size_t index = 0; index < face.charmapPointers.size(); ++index) {
+        const FT_CharMap charmap = host->charmaps[index];
+        const auto custom = face.customCharmaps.find(charmap);
+        FreeType::GuestCharMapRec* guest = nullptr;
+        if (custom == face.customCharmaps.end()) {
+            auto& builtin = face.charmaps[charmap];
+            builtin.clazz = face.nativeCharmapClass;
+            guest = &builtin.charmap;
+        } else {
+            guest = custom->second;
+        }
+        *guest = {&rec, static_cast<std::int32_t>(charmap->encoding), charmap->platform_id, charmap->encoding_id};
+        face.charmapPointers[index] = guest;
+        if (charmap == host->charmap) rec.charmap = guest;
+    }
+}
+
+}
+
 namespace FreeType {
 
 GuestFace* FaceOf(const GuestFaceRec* face) {
@@ -13,14 +39,28 @@ GuestFace* FaceOf(const GuestGlyphSlotRec* slot) {
     return slot ? static_cast<GuestFace*>(slot->internal) : nullptr;
 }
 
+void SyncFaceMetrics(GuestFace& face) {
+    const FT_Face host = face.host;
+    auto& rec = face.rec;
+    rec.face_flags = host->face_flags;
+    rec.style_flags = host->style_flags;
+    rec.bbox = {host->bbox.xMin, host->bbox.yMin, host->bbox.xMax, host->bbox.yMax};
+    rec.units_per_EM = host->units_per_EM;
+    rec.ascender = host->ascender;
+    rec.descender = host->descender;
+    rec.height = host->height;
+    rec.max_advance_width = host->max_advance_width;
+    rec.max_advance_height = host->max_advance_height;
+    rec.underline_position = host->underline_position;
+    rec.underline_thickness = host->underline_thickness;
+}
+
 void SyncFace(GuestFace& face) {
     RegisterBitmap_nid_no_patch(face);
     const FT_Face host = face.host;
     auto& rec = face.rec;
     rec.num_faces = host->num_faces;
     rec.face_index = host->face_index;
-    rec.face_flags = host->face_flags;
-    rec.style_flags = host->style_flags;
     rec.num_glyphs = host->num_glyphs;
     rec.family_name = host->family_name;
     rec.style_name = host->style_name;
@@ -31,26 +71,10 @@ void SyncFace(GuestFace& face) {
     }
     rec.num_fixed_sizes = host->num_fixed_sizes;
     rec.available_sizes = face.fixedSizes.empty() ? nullptr : face.fixedSizes.data();
-    face.charmaps.resize(static_cast<std::size_t>(host->num_charmaps));
-    face.charmapPointers.resize(face.charmaps.size());
-    rec.charmap = nullptr;
-    for (std::size_t index = 0; index < face.charmaps.size(); ++index) {
-        const FT_CharMap charmap = host->charmaps[index];
-        face.charmaps[index] = {&rec, static_cast<std::int32_t>(charmap->encoding), charmap->platform_id, charmap->encoding_id};
-        face.charmapPointers[index] = &face.charmaps[index];
-        if (charmap == host->charmap) rec.charmap = &face.charmaps[index];
-    }
+    SyncCharmapPointers(face);
     rec.num_charmaps = host->num_charmaps;
     rec.charmaps = face.charmapPointers.empty() ? nullptr : face.charmapPointers.data();
-    rec.bbox = {host->bbox.xMin, host->bbox.yMin, host->bbox.xMax, host->bbox.yMax};
-    rec.units_per_EM = host->units_per_EM;
-    rec.ascender = host->ascender;
-    rec.descender = host->descender;
-    rec.height = host->height;
-    rec.max_advance_width = host->max_advance_width;
-    rec.max_advance_height = host->max_advance_height;
-    rec.underline_position = host->underline_position;
-    rec.underline_thickness = host->underline_thickness;
+    SyncFaceMetrics(face);
     rec.glyph = host->glyph ? &face.slot : nullptr;
     rec.internal = &face;
     SyncSize(face);
@@ -126,6 +150,14 @@ void SyncSlot(GuestFace& face) {
     slot.lsb_delta = host->lsb_delta;
     slot.rsb_delta = host->rsb_delta;
     slot.other = host->other;
+}
+
+extern "C" void FreeTypeSyncCharmaps_nid_no_patch(GuestFace& face) {
+    SyncCharmapPointers(face);
+    auto& rec = face.rec;
+    const auto host = face.host;
+    rec.num_charmaps = host->num_charmaps;
+    rec.charmaps = face.charmapPointers.empty() ? nullptr : face.charmapPointers.data();
 }
 
 }

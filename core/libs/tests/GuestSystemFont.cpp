@@ -1,6 +1,7 @@
 #include "prx/libSceFontFt/include/Api.hpp"
 #include "prx/libSceFont/include/Api.hpp"
 #include "prx/libSceFont/include/FontTypes.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -392,6 +393,8 @@ int main() {
     });
     Require(Occurrences(warnings, "[libSceFont] no file for system font set") == 1);
     Require(Occurrences(warnings, "0x180700C7 in " + empty.string()) == 1 && Occurrences(warnings, "ANYPS5_SYSTEM_FONTS") == 1);
+    const char* const crashHint = LibcCrashHint_nid_no_patch();
+    Require(crashHint != nullptr && std::string(crashHint).find("ANYPS5_SYSTEM_FONTS") != std::string::npos && std::string(crashHint).find("system font") != std::string::npos);
     SetFontDirectory(root / "missing");
     bool threw = false;
     try {
@@ -413,6 +416,14 @@ int main() {
     Require(metrics.width == 50.0f && metrics.height == 70.0f && metrics.Horizontal.bearingX == 10.0f && metrics.Horizontal.bearingY == 70.0f);
     Require(metrics.Vertical.bearingX == -25.0f && metrics.Vertical.bearingY == 15.0f && metrics.Vertical.advance == 100.0f);
     Require(sceFontGetCharGlyphMetrics(font, 'B', &metrics) == SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
+    Require(sceFontGetCharGlyphMetrics(font, 'A', nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    errno = 71;
+    Require(sceFontGetCharGlyphMetrics(font, 'A', reinterpret_cast<FontGlyphMetrics*>(0x10)) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(errno == 71);
+    Require(sceFontGetRenderCharGlyphMetrics(font, 'A', nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    errno = 71;
+    Require(sceFontGetRenderCharGlyphMetrics(font, 'A', reinterpret_cast<FontGlyphMetrics*>(0x10)) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(errno == 71);
     FontHorizontalLayout layout{};
     Require(sceFontGetHorizontalLayout(font, &layout) == SCE_FONT_OK && layout.baselineOffset > 0.0f && layout.lineAdvance >= layout.baselineOffset);
     Require(sceFontGetHorizontalLayout(font, nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);

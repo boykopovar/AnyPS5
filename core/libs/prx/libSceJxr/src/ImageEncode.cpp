@@ -89,7 +89,7 @@ std::int64_t APS5_VABI PKImageEncode_WritePixels_nid_postfix(Jxr::ImageEncode*, 
 std::int64_t APS5_VABI PKImageEncode_Initialize_nid_postfix(Jxr::ImageEncode* encoder, Jxr::Stream* stream, void*, std::size_t) {
     Encoder(encoder, __func__);
     StoreField(encoder, offsetof(Jxr::ImageEncode, stream), stream, __func__);
-    const JxrGuestGuid format = JxrGuest_GUID_PKPixelFormatDontCare_nid_no_patch;
+    const JxrGuestGuid format = GUID_PKPixelFormatDontCare_nid_no_patch;
     StoreField(encoder, offsetof(Jxr::ImageEncode, pixelFormat), format, __func__);
     StoreField(encoder, offsetof(Jxr::ImageEncode, resolutionX), 96.0f, __func__);
     StoreField(encoder, offsetof(Jxr::ImageEncode, resolutionY), 96.0f, __func__);
