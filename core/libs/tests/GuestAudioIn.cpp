@@ -293,9 +293,11 @@ void TestFirmwareSignatures() {
         Require(sceAudioInSetDeviceMuteStatus(badMuteType, 0, 1) == invalidDevice);
         Require(sceAudioInSetUserMute(badMuteType, 0, 0) == invalidDevice);
     }
-    Require(Throws([&] { sceAudioInSetDeviceMuteStatus(-1, 0, 0); }));
-    Require(Throws([&] { sceAudioInSetDeviceMuteStatus(-1, 0, 1); }));
-    Require(Throws([&] { sceAudioInSetUserMute(-1, 0, 0); }));
+    for (const int rawDeviceId : {-2, -1}) {
+        Require(Throws([&] { sceAudioInSetDeviceMuteStatus(rawDeviceId, 0, 0); }));
+        Require(Throws([&] { sceAudioInSetDeviceMuteStatus(rawDeviceId, 0, 1); }));
+        Require(Throws([&] { sceAudioInSetUserMute(rawDeviceId, 0, 0); }));
+    }
 
     Require(sceAudioInVmicCreate(user, 512, 44100, 0) == invalidSize);
     Require(sceAudioInVmicCreate(user, 256, 44100, 0) == invalidFreq);
