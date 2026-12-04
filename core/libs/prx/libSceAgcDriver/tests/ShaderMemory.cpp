@@ -13792,6 +13792,7 @@ void verifyTableKeep() {
 
 void verifyBaseFormattedReadExtent() {
     using namespace ShaderRecompiler;
+    constexpr auto maskBeforeShiftShape = 5u;
     const auto track = [](MemoryInfo memory, IrOpcode opcode = IrOpcode::LoadBufferU32x3, bool unknownOffset = false, bool mixed = false, std::uint32_t offsetShape = 0u) {
         IrProgram program;
         program.Resources().stage = IrShaderStage::Compute;
@@ -13811,9 +13812,14 @@ void verifyBaseFormattedReadExtent() {
             program.Resources().srtReads.push_back({&zero, 0u});
             auto& srt = builder.Emit(IrOpcode::GetSrtResource, IrType::SrtResource, {});
             auto& flat = builder.Emit(IrOpcode::ReadConst, IrType::U32, {&srt, &builder.Constant(offsetShape == 4u ? 1u : 0u)});
-            auto& shifted = builder.Emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&flat, &builder.Constant(offsetShape == 3u ? 32u : 5u)});
-            soffset = &builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&shifted, &builder.Constant(0x7fu)});
-            if (offsetShape == 2u) soffset = &builder.Emit(IrOpcode::IAdd32, IrType::U32, {soffset, &builder.Constant(1u)});
+            if (offsetShape == maskBeforeShiftShape) {
+                auto& masked = builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&flat, &builder.Constant(0xff00u)});
+                soffset = &builder.Emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&masked, &builder.Constant(8u)});
+            } else {
+                auto& shifted = builder.Emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&flat, &builder.Constant(offsetShape == 3u ? 32u : 5u)});
+                soffset = &builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&shifted, &builder.Constant(0x7fu)});
+                if (offsetShape == 2u) soffset = &builder.Emit(IrOpcode::IAdd32, IrType::U32, {soffset, &builder.Constant(1u)});
+            }
         }
         const auto emit = [&](MemoryInfo info, IrOpcode op) {
             const auto index = static_cast<std::uint32_t>(program.Resources().memoryInfo.size());
@@ -13895,6 +13901,10 @@ void verifyBaseFormattedReadExtent() {
     require(candidate(runtimeOffset, 74u, DstSel(4u, 5u, 6u), zeroField, poison) == 0u, "formatted read extent: poisoned SRT slot gained proof");
     require(candidate(runtimeOffset, 74u, DstSel(4u, 5u, 6u), zeroField, {}, 1u) == 0u, "formatted read extent: null-root SRT capture gained proof");
     for (const auto shape : {2u, 3u, 4u}) require(!track(memory, IrOpcode::LoadBufferU32x3, false, false, shape).buffers[0].baseFormattedReads, "formatted read extent: unsupported or invalid SRT expression gained proof");
+    const auto maskBeforeShift = track(memory, IrOpcode::LoadBufferU32x3, false, false, maskBeforeShiftShape);
+    require(!maskBeforeShift.buffers[0].baseFormattedReads && maskBeforeShift.buffers[0].baseReadZeroMasks.empty(), "formatted read extent: mask before a shift gained a zero-offset proof");
+    const std::array<std::uint32_t, 1> nonzeroMaskedField{0x100u};
+    require(candidate(maskBeforeShift, 74u, DstSel(4u, 5u, 6u), nonzeroMaskedField) == 0u, "formatted read extent: mask before a shift enlarged a nonzero-offset binding");
 
     const std::array<std::uint32_t, 10> code{0xe0082000u, 0x80000200u, 0xbf8c3f70u, 0xe0701000u, 0x80010200u, 0xe0701004u, 0x80010300u, 0xe0701008u, 0x80010400u, 0xbf810000u};
     std::array<std::uint32_t, 8> userData{0x1000u, 0u, 0u, 0x2004a3acu, 0x2000u, 0u, 12u, 0x31016facu};
