@@ -3,10 +3,86 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceLoginMgrServer/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include "prx/libSceHttp/include/Http.hpp"
+#include "prx/libSceNet/include/Net.hpp"
 #include "prx/libSceRemoteplay/include/Api.hpp"
 #include "prx/libSceRtc/include/Rtc.hpp"
 #include "prx/libSceShare/include/Api.hpp"
+#include "prx/libSceSsl/include/Ssl.hpp"
 #include "prx/libSceSysmodule/include/Api.hpp"
+#include <mutex>
+
+namespace {
+
+struct NetState {
+    std::mutex mutex;
+    bool initialized = false;
+    int netPool = 0;
+    int sslId = 0;
+    int httpId = 0;
+};
+
+NetState asmNetState;
+NetState netState;
+
+int InitializeNetState_nid_no_patch(NetState& state, const char* poolName) {
+    std::lock_guard lock(state.mutex);
+    if (state.initialized) return 0;
+    const int pool = sceNetPoolCreate(poolName, 0x10000, 0);
+    int result = pool;
+    if (result >= 0) {
+        state.netPool = pool;
+        result = sceSslInit_nid_postfix(0x60000);
+        if (result >= 0) {
+            state.sslId = result;
+            result = sceHttpInit_nid_postfix(pool, result, 0x20000);
+            if (result >= 0) {
+                state.httpId = result;
+                state.initialized = true;
+            }
+        }
+    }
+    if (!state.initialized) {
+        if (state.httpId >= 0) {
+            sceHttpTerm_nid_postfix(state.httpId);
+            state.httpId = -1;
+        }
+        if (state.sslId >= 0) {
+            sceSslTerm_nid_postfix(state.sslId);
+            state.sslId = -1;
+        }
+        if (state.netPool != 0) {
+            sceNetPoolDestroy(state.netPool);
+            state.netPool = -1;
+        }
+    }
+    return result;
+}
+
+int TerminateNetState_nid_no_patch(NetState& state) {
+    std::lock_guard lock(state.mutex);
+    if (state.httpId >= 0) {
+        sceHttpTerm_nid_postfix(state.httpId);
+        state.httpId = -1;
+    }
+    if (state.sslId >= 0) {
+        sceSslTerm_nid_postfix(state.sslId);
+        state.sslId = -1;
+    }
+    if (state.netPool != 0) {
+        sceNetPoolDestroy(state.netPool);
+        state.netPool = -1;
+    }
+    state.initialized = false;
+    return 0;
+}
+
+int NetHttpId_nid_no_patch(NetState& state) {
+    std::lock_guard lock(state.mutex);
+    return state.httpId;
+}
+
+}
 
 namespace {
 
@@ -160,7 +236,7 @@ int APS5_VABI DestroyWebApiLibCtx() {
 }
 
 int APS5_VABI GetLibHttpCtxId() {
-    NotImplemented_nid_no_patch(__func__);
+    return NetHttpId_nid_no_patch(netState);
 }
 
 int APS5_VABI GetPs4AppCategoryForTitleId() {
@@ -180,7 +256,7 @@ int APS5_VABI InetStatStartTestNative() {
 }
 
 int APS5_VABI InitializeNetLib() {
-    NotImplemented_nid_no_patch(__func__);
+    return InitializeNetState_nid_no_patch(netState, "RNPS-PsnUtil");
 }
 
 int APS5_VABI LoginMgrCreateUser() {
@@ -352,7 +428,7 @@ int APS5_VABI RtcGetCurrentNetworkTickNative(RtcTick* tick) {
 }
 
 int APS5_VABI TerminateNetLib() {
-    NotImplemented_nid_no_patch(__func__);
+    return TerminateNetState_nid_no_patch(netState);
 }
 
 int APS5_VABI WebBrowserGetEnvelopeData() {
@@ -417,7 +493,7 @@ int APS5_VABI PSNowRequestClientId() {
 }
 
 int APS5_VABI InitializeAsmNetLib() {
-    NotImplemented_nid_no_patch(__func__);
+    return InitializeNetState_nid_no_patch(asmNetState, "RNPS-PsnAsm");
 }
 
 int APS5_VABI PSNowSetFeedbackResult() {
@@ -437,7 +513,7 @@ int APS5_VABI PSNowCancelRequestGame() {
 }
 
 int APS5_VABI TerminateAsmNetLib() {
-    NotImplemented_nid_no_patch(__func__);
+    return TerminateNetState_nid_no_patch(asmNetState);
 }
 
 int APS5_VABI sceRemotePlayClientShowQuickMenu() {
@@ -478,7 +554,7 @@ int APS5_VABI sceRemotePlayClientRemoveEventListener() {
 }
 
 int APS5_VABI GetAsmLibHttpCtxId() {
-    NotImplemented_nid_no_patch(__func__);
+    return NetHttpId_nid_no_patch(asmNetState);
 }
 
 int APS5_VABI ShareFeaturePermit(std::uint32_t featureFlags) {

@@ -101,6 +101,20 @@ void Hs256RoundTrip() {
     Require(CryptographyDecryptAES128CBC_HS256(nullptr, cipher, encrypted, auth, 8, keyMaterial, keyMaterial, mac) == 0);
 }
 
+void NetLibCycle() {
+    Require(GetLibHttpCtxId() == 0);
+    Require(GetAsmLibHttpCtxId() == 0);
+    Require(TerminateNetLib() == 0);
+    Require(GetLibHttpCtxId() == -1);
+    const int http = InitializeNetLib();
+    Require(http >= 0);
+    Require(GetLibHttpCtxId() == http);
+    Require(InitializeNetLib() == 0);
+    Require(GetLibHttpCtxId() == http);
+    Require(TerminateNetLib() == 0);
+    Require(GetLibHttpCtxId() == -1);
+}
+
 int main() {
     RemotePlayConnectionStatus();
     ProcessTime();
@@ -108,4 +122,5 @@ int main() {
     GcmRoundTrip();
     CbcRoundTrip();
     Hs256RoundTrip();
+    NetLibCycle();
 }
