@@ -42,6 +42,7 @@
 #include <sys/resource.h>
 #include <sys/statvfs.h>
 #include <signal.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -3768,6 +3769,26 @@ static bool WaitFor(const std::atomic<bool>& flag, std::chrono::milliseconds lim
     return true;
 }
 
+static bool ReadThreadSyscall(pid_t thread, char (&text)[256]) {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/syscall", static_cast<int>(thread));
+    const int descriptor = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (descriptor < 0) return false;
+    const ssize_t length = ::read(descriptor, text, sizeof(text) - 1);
+    ::close(descriptor);
+    text[length > 0 ? length : 0] = '\0';
+    return length > 0;
+}
+
+static bool BlockedOnLock(pid_t thread, const std::mutex& lock) {
+    char text[256];
+    long number = -1;
+    unsigned long long address = 0;
+    if (!ReadThreadSyscall(thread, text) || std::sscanf(text, "%ld %llx", &number, &address) != 2 || number != SYS_futex) return false;
+    const auto begin = reinterpret_cast<std::uintptr_t>(&lock);
+    return address >= begin && address < begin + sizeof(lock);
+}
+
 static void CheckHostMappingForkDuringScan() {
     static const bool hooked = [] {
         HostMapping::ScanLock();
@@ -3775,15 +3796,22 @@ static void CheckHostMappingForkDuringScan() {
                               [] { if (scanForkArmed.load()) scanForkForked.store(true); }, nullptr) == 0;
     }();
     Require(hooked);
+    const auto forker = static_cast<pid_t>(::syscall(SYS_gettid));
+    char probe[256];
+    Require(ReadThreadSyscall(forker, probe));
     scanForkPreparing.store(false);
     scanForkForked.store(false);
     std::atomic<bool> scanning{false};
     bool overlapped = false;
+    bool waited = false;
     std::thread scanner([&] {
         HostMapping::ScanLines("CheckHostMappingForkDuringScan", [&](const char*, std::size_t) {
             scanning.store(true);
             overlapped = WaitFor(scanForkPreparing, std::chrono::seconds(10));
-            WaitFor(scanForkForked, std::chrono::milliseconds(200));
+            for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10); overlapped && !waited && !scanForkForked.load() && std::chrono::steady_clock::now() < deadline;) {
+                waited = BlockedOnLock(forker, HostMapping::ScanLock());
+                std::this_thread::yield();
+            }
             return false;
         });
     });
@@ -3797,8 +3825,10 @@ static void CheckHostMappingForkDuringScan() {
     scanForkArmed.store(false);
     scanner.join();
     Require(child > 0);
+    const bool exited = ChildExitsWithin(child, std::chrono::seconds(10));
     Require(overlapped);
-    Require(ChildExitsWithin(child, std::chrono::seconds(10)));
+    Require(waited);
+    Require(exited);
     int local = 0;
     Require(HostMapping::ScanMaps(reinterpret_cast<std::uint64_t>(&local), "CheckHostMappingForkDuringScan").has_value());
 }
