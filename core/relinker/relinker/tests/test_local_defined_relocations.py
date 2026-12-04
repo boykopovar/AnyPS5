@@ -291,6 +291,20 @@ def main():
         run_case("abs-overlap-nested-r64-r32", overlap_nested_r64_r32, [],
                  expected_error="Overlapping relocation target for absolute defined symbol")
 
+        overlap_syscall = build_image(1, 0, 0, sym_type=1, section=SHN_ABS, value=0x123456789ABCDEF0, slot=0x200)
+        overlap_syscall[0x200:0x209] = b"\xcd\x7f\xc3\xcd\x80\xc3\xcd\x81\xc3"
+        run_case("abs-overlap-syscall-patch", overlap_syscall, [],
+                 expected_error="Absolute defined symbol relocation overlaps a relinker patch")
+
+        adjacent_syscall = build_image(1, 0, 0, sym_type=1, section=SHN_ABS, value=0x123456789ABCDEF0, slot=0x205)
+        adjacent_syscall[0x200:0x209] = b"\xcd\x7f\xc3\xcd\x80\xc3\xcd\x81\xc3"
+        data, registry = run_case("abs-adjacent-syscall-patch", adjacent_syscall, [])
+        assert registry == [], registry
+        assert linux_read_u64(data, DEFAULT_BASE + 0x205) == 0x123456789ABCDEF0
+        segments = loads(data)
+        trap_off = linux_file_offset(data, segments, DEFAULT_BASE + 0x203)
+        assert data[trap_off:trap_off + 2] == b"\x0f\x0b", data[trap_off:trap_off + 2]
+
         rel_overlap_import = build_image(
             1, 0, 0, sym_type=2, section=1, value=0x200, slot=0x308,
             extra_relocations=((0x308, (2 << 32) | 6, 0),),
