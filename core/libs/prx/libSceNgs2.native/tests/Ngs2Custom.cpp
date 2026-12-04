@@ -1105,6 +1105,11 @@ static void TestCustomConvolution(std::uint32_t grain) {
     ir[10] = 0.5f;
     ir[grain + 9] = -0.25f;
     Control(convVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION, Ngs2CustomVoiceConvolutionParam{{}, ir.data(), static_cast<std::uint32_t>(ir.size()), 1.0f, 0.0f});
+    const auto* unreadableIr = reinterpret_cast<const float*>(std::uintptr_t{0x10});
+    Require(ControlThrows<std::runtime_error>(convVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION,
+            Ngs2CustomVoiceConvolutionParam{{}, unreadableIr, 16u * 48000u + 1u, 1.0f, 0.0f}));
+    Require(ControlThrows<std::invalid_argument>(convVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION,
+            Ngs2CustomVoiceConvolutionParam{{}, unreadableIr, 1, 1.0f, 0.0f}));
 
     std::vector<std::int16_t> impulse(grain * 2 * 3, 0);
     const std::uint32_t impulseSample = grain - 8;
@@ -1130,7 +1135,9 @@ static void TestCustomConvolution(std::uint32_t grain) {
     Event(sampler, SCE_NGS2_VOICE_EVENT_STOP_IMM);
     Event(convVoice, SCE_NGS2_VOICE_EVENT_STOP_IMM);
     Event(convVoice, SCE_NGS2_VOICE_EVENT_PLAY);
-    for (const float sample : Render(system, grain)) Require(std::fabs(sample) < 1e-3f);
+    for (std::uint32_t frame = 0; frame < 2; ++frame) {
+        for (const float sample : Render(system, grain)) Require(std::fabs(sample) < 1e-3f);
+    }
     Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 #endif

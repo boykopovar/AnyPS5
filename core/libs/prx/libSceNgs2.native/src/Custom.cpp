@@ -548,28 +548,39 @@ static void EnsureConvolutionPrepared(Ngs2VoiceCustomConvolution& conv, std::uin
     std::size_t fftSize = 1;
     while (fftSize < partSize * 2) fftSize <<= 1;
     const std::size_t numPartitions = (conv.impulse.size() + partSize - 1) / partSize;
-    if (conv.partitionSize != partSize || conv.fftSize != fftSize || conv.irFreqReal.size() != numPartitions) {
-        conv.partitionSize = partSize;
-        conv.fftSize = fftSize;
-        conv.irFreqReal.assign(numPartitions, std::vector<float>(fftSize, 0.0f));
-        conv.irFreqImag.assign(numPartitions, std::vector<float>(fftSize, 0.0f));
+    const bool rebuildImpulse = conv.partitionSize != partSize || conv.fftSize != fftSize || conv.irFreqReal.size() != numPartitions;
+    if (!rebuildImpulse && conv.fdlReal.size() == channels) return;
+
+    std::vector<std::vector<float>> irFreqReal;
+    std::vector<std::vector<float>> irFreqImag;
+    if (rebuildImpulse) {
+        irFreqReal.assign(numPartitions, std::vector<float>(fftSize, 0.0f));
+        irFreqImag.assign(numPartitions, std::vector<float>(fftSize, 0.0f));
         for (std::size_t p = 0; p < numPartitions; ++p) {
             const std::size_t offset = p * partSize;
             const std::size_t count = std::min(partSize, conv.impulse.size() - offset);
-            for (std::size_t i = 0; i < count; ++i) conv.irFreqReal[p][i] = conv.impulse[offset + i];
-            Radix2Fft(conv.irFreqReal[p], conv.irFreqImag[p], false);
+            std::copy_n(conv.impulse.data() + offset, count, irFreqReal[p].data());
+            Radix2Fft(irFreqReal[p], irFreqImag[p], false);
         }
-        conv.fdlReal.clear();
-        conv.fdlImag.clear();
-        conv.overlap.clear();
-        conv.fdlCursor = 0;
     }
-    if (conv.fdlReal.size() != channels) {
-        conv.fdlReal.assign(channels, std::vector<std::vector<float>>(numPartitions, std::vector<float>(fftSize, 0.0f)));
-        conv.fdlImag.assign(channels, std::vector<std::vector<float>>(numPartitions, std::vector<float>(fftSize, 0.0f)));
-        conv.overlap.assign(channels, std::vector<float>(partSize, 0.0f));
-        conv.fdlCursor = 0;
+    decltype(conv.fdlReal) fdlReal(channels, std::vector<std::vector<float>>(numPartitions, std::vector<float>(fftSize, 0.0f)));
+    auto fdlImag = fdlReal;
+    std::vector<std::vector<float>> overlap(channels, std::vector<float>(partSize, 0.0f));
+    std::vector<float> accumReal(fftSize);
+    std::vector<float> accumImag(fftSize);
+
+    if (rebuildImpulse) {
+        conv.irFreqReal.swap(irFreqReal);
+        conv.irFreqImag.swap(irFreqImag);
+        conv.partitionSize = partSize;
+        conv.fftSize = fftSize;
     }
+    conv.fdlReal.swap(fdlReal);
+    conv.fdlImag.swap(fdlImag);
+    conv.overlap.swap(overlap);
+    conv.accumReal.swap(accumReal);
+    conv.accumImag.swap(accumImag);
+    conv.fdlCursor = 0;
 }
 
 static void ProcessDelay(Ngs2Voice& voice, std::size_t module, std::uint32_t grain, std::uint32_t sampleRate) {
@@ -617,8 +628,8 @@ static void ProcessConvolution(Ngs2Voice& voice, std::size_t module, std::uint32
     const std::size_t fftSize = conv.fftSize;
     const std::size_t partSize = conv.partitionSize;
     const std::size_t numPartitions = conv.irFreqReal.size();
-    std::vector<float> accumReal(fftSize);
-    std::vector<float> accumImag(fftSize);
+    auto& accumReal = conv.accumReal;
+    auto& accumImag = conv.accumImag;
     for (std::uint32_t c = 0; c < voice.channels; ++c) {
         float* chData = voice.samples.data() + static_cast<std::size_t>(c) * grain;
         auto& slotReal = conv.fdlReal[c][conv.fdlCursor];
@@ -687,11 +698,15 @@ Ngs2ConvolutionControl Ngs2CaptureConvolutionControl(const Ngs2Voice& voice, con
     }
     if (param.size < sizeof(Ngs2CustomVoiceConvolutionParam)) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE};
     const auto& convolution = reinterpret_cast<const Ngs2CustomVoiceConvolutionParam&>(param);
+    constexpr std::uint32_t MaxImpulseSamples = 16u * 48000u;
+    if (convolution.ir_length > MaxImpulseSamples) NotImplemented_nid_no_patch(__func__);
     if (!std::isfinite(convolution.wet_level) || !std::isfinite(convolution.dry_level)) APS5_INVALID_ARG_EX;
     Ngs2ConvolutionControl control{index, convolution.wet_level, convolution.dry_level, {}};
     if (convolution.impulse_response != nullptr && convolution.ir_length > 0) {
+        const std::size_t bytes = convolution.ir_length * sizeof(float);
+        if (!GuestReadable_nid_no_patch(convolution.impulse_response, bytes)) APS5_INVALID_ARG_EX;
         control.impulse.resize(convolution.ir_length);
-        if (!GuestCopyIn_nid_no_patch(control.impulse.data(), convolution.impulse_response, control.impulse.size() * sizeof(float))) APS5_INVALID_ARG_EX;
+        if (!GuestCopyIn_nid_no_patch(control.impulse.data(), convolution.impulse_response, bytes)) APS5_INVALID_ARG_EX;
     }
     return control;
 }

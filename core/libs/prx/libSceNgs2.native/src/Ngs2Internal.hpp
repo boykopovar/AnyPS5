@@ -232,6 +232,8 @@ struct Ngs2VoiceCustomConvolution {
     std::vector<std::vector<std::vector<float>>> fdlReal;
     std::vector<std::vector<std::vector<float>>> fdlImag;
     std::vector<std::vector<float>> overlap;
+    std::vector<float> accumReal;
+    std::vector<float> accumImag;
     std::size_t fdlCursor = 0;
 };
 
