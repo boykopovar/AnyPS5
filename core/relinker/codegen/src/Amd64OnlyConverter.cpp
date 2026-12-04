@@ -35,6 +35,7 @@ constexpr std::uint32_t kLoadSegment = 1;
 constexpr std::uint32_t kExecutableSegment = 1;
 constexpr std::uint8_t kLea = 0x8D;
 constexpr std::uint64_t kIslandSearchBytes = 0x100;
+constexpr std::size_t kFlagScanBytes = 0x80;
 
 struct Placement {
     std::vector<TrampolineSite> Sites;
@@ -52,18 +53,21 @@ public:
         const std::set<std::uint64_t>& branchTargets,
         const std::set<std::size_t>& pending,
         const std::set<std::size_t>& claimed,
-        const IAmd64OnlyInstructionMatcher& matcher
-    ) : _seg(seg), _matches(matches), _ph(ph), _branchTargets(branchTargets), _pending(pending), _claimed(claimed), _matcher(matcher) {}
+        const IAmd64OnlyInstructionMatcher& matcher,
+        const bool keepSegmentAccesses
+    ) : _seg(seg), _matches(matches), _ph(ph), _branchTargets(branchTargets), _pending(pending), _claimed(claimed), _matcher(matcher), _keepSegmentAccesses(keepSegmentAccesses) {}
 
     [[nodiscard]] std::optional<Placement> Window(const std::size_t index) const {
         std::optional<Placement> fallback;
         for (const bool avoidSegment : {true, false}) {
-            if (index + 1 < _matches.size() && (_pending.contains(index + 1) || _movable(index + 1, true, avoidSegment))) {
-                if (auto placement = _relocate(index, index, index + 1))
+            if (!avoidSegment && _keepSegmentAccesses)
+                break;
+            if (const auto last = _forwardEnd(index, avoidSegment)) {
+                if (auto placement = _relocate(index, index, *last))
                     return placement;
             }
-            if (index > 0 && _movable(index - 1, false, avoidSegment)) {
-                if (auto placement = _relocate(index, index - 1, index))
+            if (const auto first = _backwardStart(index, avoidSegment)) {
+                if (auto placement = _relocate(index, *first, index))
                     return placement;
             }
             if (!fallback && index + 1 < _matches.size() && _pending.contains(index + 1))
@@ -74,21 +78,25 @@ public:
 
     [[nodiscard]] std::optional<Placement> Island(const std::size_t index) {
         const auto store = _address(index);
-        for (std::size_t distance = 1;; ++distance) {
-            bool inReach = false;
-            for (const bool before : {true, false}) {
-                if (before ? distance > index : index + distance >= _matches.size())
-                    continue;
-                const auto start = before ? index - distance : index + distance;
-                if (_address(start) + kIslandSearchBytes < store || _address(start) > store + kIslandSearchBytes)
-                    continue;
-                inReach = true;
-                if (auto placement = _islandAt(index, start))
-                    return placement;
+        for (const bool useReturnPadding : {false, true}) {
+            for (std::size_t distance = 1;; ++distance) {
+                bool inReach = false;
+                for (const bool before : {true, false}) {
+                    if (before ? distance > index : index + distance >= _matches.size())
+                        continue;
+                    const auto start = before ? index - distance : index + distance;
+                    if (_address(start) + kIslandSearchBytes < store || _address(start) > store + kIslandSearchBytes)
+                        continue;
+                    inReach = true;
+                    auto placement = useReturnPadding ? _returnPaddingAt(index, start) : _islandAt(index, start);
+                    if (placement)
+                        return placement;
+                }
+                if (!inReach)
+                    break;
             }
-            if (!inReach)
-                return std::nullopt;
         }
+        return std::nullopt;
     }
 
 private:
@@ -99,6 +107,7 @@ private:
     const std::set<std::size_t>& _pending;
     const std::set<std::size_t>& _claimed;
     const IAmd64OnlyInstructionMatcher& _matcher;
+    const bool _keepSegmentAccesses;
     X64InstructionDecoder _decoder;
 
     [[nodiscard]] std::uint64_t _address(const std::size_t index) const { return _ph.MappedAddress + _matches[index].Offset; }
@@ -153,7 +162,7 @@ private:
     }
 
     [[nodiscard]] bool _movable(const std::size_t index, const bool last, const bool avoidSegment = false) const {
-        return !_claimed.contains(index) && !_pending.contains(index) && (last || !_blocksFollowing(index)) && !(avoidSegment && _info(index).SegmentPrefix != 0);
+        return !_claimed.contains(index) && !_pending.contains(index) && (last || !_blocksFollowing(index)) && !((avoidSegment || _keepSegmentAccesses) && _info(index).SegmentPrefix != 0);
     }
 
     [[nodiscard]] TrampolineSite _site(const std::uint64_t start, const std::size_t length, LoweredBody body) const {
@@ -169,8 +178,33 @@ private:
         };
     }
 
+    [[nodiscard]] bool _spansJump(const std::size_t first, const std::size_t last) const {
+        return _end(last) - _address(first) >= Amd64OnlySubstitutionTable::kJmpRel32.Size;
+    }
+
+    [[nodiscard]] std::optional<std::size_t> _forwardEnd(const std::size_t index, const bool avoidSegment) const {
+        for (auto last = index + 1; last < _matches.size(); ++last) {
+            const bool spans = _spansJump(index, last);
+            if (!_pending.contains(last) && !_movable(last, spans, avoidSegment))
+                return std::nullopt;
+            if (spans)
+                return last;
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<std::size_t> _backwardStart(const std::size_t index, const bool avoidSegment) const {
+        for (auto first = index; first > 0; --first) {
+            if (!_movable(first - 1, false, avoidSegment))
+                return std::nullopt;
+            if (_spansJump(first - 1, index))
+                return first - 1;
+        }
+        return std::nullopt;
+    }
+
     [[nodiscard]] std::optional<Placement> _relocate(const std::size_t index, const std::size_t first, const std::size_t last, const bool allowInPlace = false) const {
-        if (_enteredWithin(first, last))
+        if (!_spansJump(first, last) || _enteredWithin(first, last))
             return std::nullopt;
         StubBodyBuilder body;
         Placement placement;
@@ -218,12 +252,43 @@ private:
         return std::nullopt;
     }
 
+    [[nodiscard]] std::optional<Placement> _returnPaddingAt(const std::size_t index, const std::size_t start) {
+        using Amd64OnlySubstitutionTable::kJmpRel32;
+        if (start == 0 || start + kJmpRel32.Size >= _matches.size() ||
+            _info(start - 1).FlowKind != ControlFlowKind::Return || !_int3(start) ||
+            _end(start - 1) != _address(start))
+            return std::nullopt;
+
+        const auto first = start + 1;
+        const auto island = _address(first);
+        const auto reach = _distance(island, _address(index) + kShortJumpSize);
+        if (reach < std::numeric_limits<std::int8_t>::min() || reach > std::numeric_limits<std::int8_t>::max())
+            return std::nullopt;
+
+        const auto target = _branchTargets.lower_bound(island);
+        if (target != _branchTargets.end() && *target < island + kJmpRel32.Size)
+            return std::nullopt;
+
+        Placement placement;
+        for (std::size_t byte = 0; byte < kJmpRel32.Size; ++byte) {
+            const auto padding = first + byte;
+            if (!_int3(padding) || !_movable(padding, true) || _address(padding) != island + byte)
+                return std::nullopt;
+            placement.Claimed.push_back(padding);
+        }
+        try {
+            _appendIsland(placement, index, island);
+        } catch (const CodegenException&) {
+            return std::nullopt;
+        }
+        return placement;
+    }
+
     [[nodiscard]] Placement _buildIsland(const std::size_t index, const std::size_t start, const std::size_t last, const std::size_t head) {
         using Amd64OnlySubstitutionTable::kJmpRel32;
         const auto windowStart = _address(start);
         const auto windowEnd = _end(last);
         const auto island = windowStart + head;
-        const auto store = _address(index);
         Placement placement;
 
         StubBodyBuilder moved;
@@ -234,7 +299,13 @@ private:
         if (!_blocksFollowing(last))
             moved.JumpTo(static_cast<std::int64_t>(windowEnd - windowStart));
         placement.Sites.push_back(_site(windowStart, head, moved.Finish()));
+        _appendIsland(placement, index, island);
+        return placement;
+    }
 
+    void _appendIsland(Placement& placement, const std::size_t index, const std::uint64_t island) {
+        using Amd64OnlySubstitutionTable::kJmpRel32;
+        const auto store = _address(index);
         StubBodyBuilder lowered;
         lowered.Seek(_distance(store, island));
         _matcher.EmitOutOfLine(lowered, _bytes(index));
@@ -247,17 +318,17 @@ private:
         std::fill_n(_seg.begin() + static_cast<std::ptrdiff_t>(offset), _matches[index].Length, Amd64OnlySubstitutionTable::kTrapFill);
         _seg[offset] = X64OpcodeConstants::OneByteJmpRel8;
         _seg[offset + 1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(_distance(island, store + kShortJumpSize)));
-        return placement;
     }
 };
 
 class Amd64OnlyConverter : public IAmd64OnlyConverter {
 public:
-    Amd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress) : _matcher(MakeAmd64OnlyInstructionMatcher(target)), progress(std::move(progress)) {}
+    Amd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses) : _matcher(MakeAmd64OnlyInstructionMatcher(target)), progress(std::move(progress)), _keepSegmentAccesses(keepSegmentAccesses), _tolerantScan(target == Amd64OnlyTarget::FlushOnly) {}
 
     [[nodiscard]] ConvertResult Convert(
         std::vector<std::uint8_t> fileBytes,
-        const std::vector<Domain::ProgramHeader>& segments
+        const std::vector<Domain::ProgramHeader>& segments,
+        const std::vector<Domain::CodeRange>& dataRanges
     ) const override;
 
 private:
@@ -269,11 +340,14 @@ private:
 
     std::unique_ptr<IAmd64OnlyInstructionMatcher> _matcher;
     std::function<void(std::uint64_t, std::uint64_t)> progress;
+    bool _keepSegmentAccesses = false;
+    bool _tolerantScan = false;
 
     void _convertSegment(
         std::vector<std::uint8_t>& fileBytes,
         const Domain::ProgramHeader& ph,
         const std::vector<Domain::ProgramHeader>& segments,
+        const std::vector<Domain::CodeRange>& dataRanges,
         ConvertResult& result,
         std::uint64_t completed,
         std::uint64_t total
@@ -323,7 +397,17 @@ std::set<std::uint64_t> Amd64OnlyConverter::_collectBranchTargets(
         } else if (info.HasRipRelativeDisp && info.Opcode == kLea) {
             std::int32_t displacement;
             std::memcpy(&displacement, seg.data() + match.Offset + info.RipRelativeDispOffset, sizeof(displacement));
-            const auto table = next + static_cast<std::uint64_t>(displacement);
+            const auto prefixes = std::span(seg).subspan(match.Offset, info.OpcodeOffset);
+            const bool tableAddress32 = info.AddressSize32 || ((info.RexPrefix & X64OpcodeConstants::RexWBit) == 0 &&
+                std::find(prefixes.begin(), prefixes.end(), X64OpcodeConstants::PrefixOperandSize) == prefixes.end());
+            if (!tableAddress32) {
+                if (displacement < 0 && next < static_cast<std::uint64_t>(-static_cast<std::int64_t>(displacement)))
+                    continue;
+                if (displacement > 0 && std::numeric_limits<std::uint64_t>::max() - next < static_cast<std::uint64_t>(displacement))
+                    continue;
+            }
+            auto table = next + static_cast<std::uint64_t>(static_cast<std::int64_t>(displacement));
+            if (tableAddress32) table = static_cast<std::uint32_t>(table);
             for (const auto& data : segments) {
                 if (data.Type != kLoadSegment || table < data.MappedAddress || table - data.MappedAddress >= data.FileSize)
                     continue;
@@ -332,7 +416,15 @@ std::set<std::uint64_t> Amd64OnlyConverter::_collectBranchTargets(
                 for (auto entry = table; entry - data.MappedAddress + sizeof(std::int32_t) <= data.FileSize; entry += sizeof(std::int32_t)) {
                     std::int32_t relative;
                     std::memcpy(&relative, fileBytes.data() + data.Offset + (entry - data.MappedAddress), sizeof(relative));
-                    const auto target = table + static_cast<std::uint64_t>(static_cast<std::int64_t>(relative));
+                    if (!info.AddressSize32) {
+                        if (relative < 0 && table < static_cast<std::uint64_t>(-static_cast<std::int64_t>(relative)))
+                            break;
+                        if (relative > 0 && std::numeric_limits<std::uint64_t>::max() - table < static_cast<std::uint64_t>(relative))
+                            break;
+                    }
+                    const auto target = info.AddressSize32
+                        ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(table + static_cast<std::uint64_t>(static_cast<std::int64_t>(relative))))
+                        : table + static_cast<std::uint64_t>(static_cast<std::int64_t>(relative));
                     if (!startsInstruction(target))
                         break;
                     targets.insert(target);
@@ -347,6 +439,7 @@ void Amd64OnlyConverter::_convertSegment(
     std::vector<std::uint8_t>& fileBytes,
     const Domain::ProgramHeader& ph,
     const std::vector<Domain::ProgramHeader>& segments,
+    const std::vector<Domain::CodeRange>& dataRanges,
     ConvertResult& result,
     std::uint64_t completed,
     std::uint64_t total
@@ -361,15 +454,31 @@ void Amd64OnlyConverter::_convertSegment(
         fileBytes.begin() + static_cast<std::ptrdiff_t>(segOffset + segSize)
     );
 
-    const auto scanner = MakeInstructionScanner([&](auto offset, auto) { if (progress) progress(completed + offset, total); });
-    const auto matches = _atFileOffset(ph.Offset, [&] { return scanner->ScanCodeSection(seg, 0, seg.size()); });
+    std::vector<Domain::CodeRange> data;
+    for (const auto& range : dataRanges)
+        if (range.End > ph.MappedAddress && range.Begin < ph.MappedAddress + segSize)
+            data.push_back({range.Begin > ph.MappedAddress ? range.Begin - ph.MappedAddress : 0, std::min<std::uint64_t>(range.End - ph.MappedAddress, segSize)});
+    data = MergeCodeRanges(std::move(data));
+    const auto scanner = MakeInstructionScanner([&](auto offset, auto) { if (progress) progress(completed + offset, total); }, {}, _tolerantScan);
+    auto matches = _atFileOffset(ph.Offset, [&] {
+        if (data.empty()) return scanner->ScanCodeSection(seg, 0, seg.size());
+        auto masked = seg;
+        for (const auto& range : data) std::fill(masked.begin() + static_cast<std::ptrdiff_t>(range.Begin), masked.begin() + static_cast<std::ptrdiff_t>(range.End), std::uint8_t{0x90});
+        return scanner->ScanCodeSection(masked, 0, masked.size());
+    });
+    std::erase_if(matches, [&](const InstructionMatch& match) {
+        const auto range = std::upper_bound(data.begin(), data.end(), match.Offset, [](const std::uint64_t offset, const Domain::CodeRange& item) { return offset < item.End; });
+        return range != data.end() && range->Begin < match.Offset + match.Length;
+    });
 
     if (progress) progress(completed + segSize, total);
     std::vector<Pending> pending;
     for (std::size_t index = 0; index < matches.size(); ++index) {
         if (progress && index != 0 && index % 4096 == 0) progress(completed + segSize + matches[index].Offset, total);
         const auto& match = matches[index];
-        auto substitution = _atFileOffset(ph.Offset + match.Offset, [&] { return _matcher->Match(seg.data() + match.Offset, match.Length); });
+        const auto next = match.Offset + match.Length;
+        const std::span<const std::uint8_t> following(seg.data() + next, next < seg.size() ? std::min<std::size_t>(seg.size() - next, kFlagScanBytes) : 0);
+        auto substitution = _atFileOffset(ph.Offset + match.Offset, [&] { return _matcher->Match(seg.data() + match.Offset, match.Length, {}, following); });
         if (substitution.has_value())
             pending.push_back({index, match, std::move(*substitution)});
     }
@@ -382,7 +491,8 @@ void Amd64OnlyConverter::_convertSegment(
     const bool needsBranchTargets = std::any_of(pending.begin(), pending.end(), [](const Pending& item) {
         return item.Substitution.Lowering == Amd64OnlyLowering::Trampoline;
     });
-    const auto branchTargets = needsBranchTargets ? _collectBranchTargets(seg, matches, ph, fileBytes, segments) : std::set<std::uint64_t>{};
+    auto branchTargets = needsBranchTargets ? _collectBranchTargets(seg, matches, ph, fileBytes, segments) : std::set<std::uint64_t>{};
+    for (const auto& range : data) branchTargets.insert(ph.MappedAddress + range.Begin);
 
     std::set<std::size_t> pendingIndices;
     for (const auto& item : pending)
@@ -413,7 +523,7 @@ void Amd64OnlyConverter::_convertSegment(
         }
         case Amd64OnlyLowering::Trampoline: {
             if (substitution.RelocatableWindow && match.Length < Amd64OnlySubstitutionTable::kJmpRel32.Size) {
-                WindowPlacer placer(seg, matches, ph, branchTargets, pendingIndices, claimed, *_matcher);
+                WindowPlacer placer(seg, matches, ph, branchTargets, pendingIndices, claimed, *_matcher, _keepSegmentAccesses);
                 auto placement = placer.Window(item.Index);
                 if (!placement)
                     placement = placer.Island(item.Index);
@@ -446,7 +556,7 @@ void Amd64OnlyConverter::_convertSegment(
                         if (amdOnly && trailingBytes == 0) {
                             sequence.push_back(bytes);
                             taken.push_back(next);
-                        } else if (amdOnly || info.FlowKind != ControlFlowKind::Sequential || info.HasBranchTarget) {
+                        } else if (amdOnly || info.FlowKind != ControlFlowKind::Sequential || info.HasBranchTarget || (_keepSegmentAccesses && info.SegmentPrefix != 0)) {
                             throw CodegenException("AMD-only instruction too short for a jump is followed by an instruction that cannot move", ph.Offset + following.Offset);
                         } else {
                             trailingBytes += following.Length;
@@ -501,7 +611,8 @@ void Amd64OnlyConverter::_convertSegment(
 
 ConvertResult Amd64OnlyConverter::Convert(
     std::vector<std::uint8_t> fileBytes,
-    const std::vector<Domain::ProgramHeader>& segments
+    const std::vector<Domain::ProgramHeader>& segments,
+    const std::vector<Domain::CodeRange>& dataRanges
 ) const {
     ConvertResult result{};
     std::uint64_t total = 0;
@@ -514,7 +625,7 @@ ConvertResult Amd64OnlyConverter::Convert(
     std::uint64_t completed = 0;
     for (const auto& ph : segments) {
         if (ph.Type != kLoadSegment || (ph.Flags & kExecutableSegment) == 0) continue;
-        _convertSegment(fileBytes, ph, segments, result, completed, total);
+        _convertSegment(fileBytes, ph, segments, dataRanges, result, completed, total);
         completed += 3 * ph.FileSize;
     }
     if (progress) progress(total, total);
@@ -524,8 +635,8 @@ ConvertResult Amd64OnlyConverter::Convert(
 
 }
 
-std::unique_ptr<IAmd64OnlyConverter> MakeAmd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress) {
-    return std::make_unique<Amd64OnlyConverter>(target, std::move(progress));
+std::unique_ptr<IAmd64OnlyConverter> MakeAmd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses) {
+    return std::make_unique<Amd64OnlyConverter>(target, std::move(progress), keepSegmentAccesses);
 }
 
 }

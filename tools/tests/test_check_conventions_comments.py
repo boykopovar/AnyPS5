@@ -9,7 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from check_conventions import STUB_BODY, SYSTEM_DEPENDENCY, Check, function_body, links, output
+import check_conventions
+from check_conventions import STUB_BODY, SYSTEM_DEPENDENCY, Check, function_body, is_debt, links, output, python_comments, cmake_comments, silent_stub_debt
 
 CONVENTIONS_TEST_SHARDS = 12
 
@@ -112,6 +113,7 @@ class RawLiteralCommentTests(unittest.TestCase):
         check.tree = set()
         check.status = {}
         check.findings = []
+        check.deletions = {}
         lines = source.split("\n")
         check.added = {self.path: [(number, lines[number - 1]) for number in added]}
         with patch.object(check, "show", return_value=source), patch.object(check, "duplicates"):
@@ -165,6 +167,7 @@ class LicenseHeaderCommentTests(unittest.TestCase):
         check.tree = set()
         check.status = {}
         check.findings = []
+        check.deletions = {}
         lines = source.split("\n")
         check.added = {self.path: [(number, lines[number - 1]) for number in added]}
         with patch.object(check, "show", return_value=source), patch.object(check, "duplicates"):
@@ -234,6 +237,7 @@ class HashCommentTests(unittest.TestCase):
         check.tree = set()
         check.status = {}
         check.findings = []
+        check.deletions = {}
         lines = source.split("\n")
         check.added = {path: [(number, lines[number - 1]) for number in added]}
         with patch.object(check, "show", return_value=source), patch.object(check, "duplicates"):
@@ -315,6 +319,45 @@ class SilentStubTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("[silent-stub]", result.stdout)
             self.assertNotIn("[comment]", result.stdout)
+
+    def test_debt_fragment_allows_comments(self):
+        checker = Path(__file__).resolve().parents[1] / "check_conventions.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-c", "user.name=Conventions Test", "-c", "user.email=test@example.com",
+                     "-c", "commit.gpgsign=false", *args],
+                    cwd=root, capture_output=True, text=True, check=True,
+                )
+
+            git("init", "-q")
+            debt = root / "docs/dev/debt/libSceExample.md"
+            debt.parent.mkdir(parents=True)
+            debt.write_text("# libSceExample\n\n### Functional\n", encoding="utf-8")
+            (root / "docs/dev/TechnicalDebt.md").write_text("# Project technical debt\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "docs: record technical debt")
+            source = root / "core/libs/prx/libSceExample/Export.cpp"
+            source.parent.mkdir(parents=True)
+            source.write_text("// Derived from Source/Example.cpp@0123456789abcdef0123456789abcdef01234567\nint value;\n",
+                              encoding="utf-8")
+            fragment = root / "docs/dev/debt/changes/feat-example.md"
+            fragment.parent.mkdir(parents=True)
+            fragment.write_text("# libSceExample\n\n## add Functional\n\n- [Example](../../../core/libs/prx/libSceExample/Export.cpp)"
+                                " (libSceExample) - not compared with a console module.\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "feat: add example")
+            result = subprocess.run(
+                [sys.executable, str(checker), "--base", "HEAD~1"],
+                cwd=root, capture_output=True, text=True,
+                env={key: value for key, value in os.environ.items()
+                     if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")},
+            )
+            self.assertNotIn("[comment]", result.stdout)
+            self.assertNotIn("[debt-fragment]", result.stdout)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class QuotedPathTests(unittest.TestCase):
@@ -493,6 +536,112 @@ class SilentStubSectionTests(unittest.TestCase):
         self.assertIn("docs/dev/TechnicalDebt.md", result.stdout)
 
 
+class SilentStubBodyEditTests(unittest.TestCase):
+    path = "core/libs/prx/libSceExample/Export.cpp"
+    unlisted = "# libSceExample technical debt\n\n### Functional\n\n- [sceExampleOpen](../../../core/libs/prx/libSceExample/Export.cpp) (libSceExample) - unknown signature\n"
+    listed = "# libSceExample technical debt\n\n### Silent stubs\n\n- [sceExampleOpen](../../../core/libs/prx/libSceExample/Export.cpp) (libSceExample) - returns 0 as the module does\n"
+    throwing = "int APS5_VABI sceExampleOpen(void) {\n    NotImplemented_nid_no_patch(__func__);\n    return 0;\n}\n"
+    constant = "int APS5_VABI sceExampleOpen(void) {\n    return 0;\n}\n"
+    working = "int APS5_VABI sceExampleClose(int handle) {\n    return handle < 0 ? -1 : 0;\n}\n"
+    stub = "int APS5_VABI sceExampleStub(void) {\n    return 0;\n}\n"
+
+    def check_edit(self, before, after, debt=unlisted, fragment=None):
+        checker = Path(__file__).resolve().parents[1] / "check_conventions.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-c", f"safe.directory={root}", "-c", "user.name=Conventions Test",
+                     "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
+                    cwd=root, capture_output=True, text=True, check=True,
+                )
+
+            git("init", "-q")
+            (root / "docs/dev/debt").mkdir(parents=True)
+            (root / "docs/dev/TechnicalDebt.md").write_text("# Project technical debt\n", encoding="utf-8")
+            (root / "docs/dev/debt/libSceExample.md").write_text(debt, encoding="utf-8")
+            source = root / self.path
+            source.parent.mkdir(parents=True)
+            source.write_text(before, encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "feat: add example exports")
+            source.write_text(after, encoding="utf-8")
+            if fragment is not None:
+                (root / "docs/dev/debt/changes").mkdir()
+                (root / "docs/dev/debt/changes/example.md").write_text(fragment, encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "fix: change example exports")
+            env = {key: value for key, value in os.environ.items()
+                   if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")}
+            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0=str(root))
+            return subprocess.run(
+                [sys.executable, str(checker), "--base", "HEAD~1"],
+                cwd=root, capture_output=True, text=True, env=env, timeout=120,
+            )
+
+    def require_rejected(self, before, after, line, name="sceExampleOpen", debt=unlisted, fragment=None):
+        result = self.check_edit(before, after, debt, fragment)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"{self.path}:{line}: error: [silent-stub]", result.stdout)
+        self.assertIn(name, result.stdout)
+        self.assertEqual(result.stdout.count("[silent-stub]"), 1, result.stdout)
+
+    def require_accepted(self, before, after, debt=unlisted, fragment=None):
+        result = self.check_edit(before, after, debt, fragment)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("[silent-stub]", result.stdout)
+
+    def fragment(self, section):
+        return f"# libSceExample\n\n## add {section}\n\n- [sceExampleOpen](../../../core/libs/prx/libSceExample/Export.cpp) (libSceExample) - returns 0 as the module does\n"
+
+    def test_body_edit_listed_by_a_fragment_is_accepted(self):
+        self.require_accepted(self.throwing, self.constant, fragment=self.fragment("Silent stubs"))
+
+    def test_new_stub_listed_by_a_fragment_is_accepted(self):
+        self.require_accepted(self.working, self.working + "\n" + self.constant, fragment=self.fragment("Silent stubs"))
+
+    def test_fragment_outside_silent_stubs_does_not_exempt_a_body_edit(self):
+        self.require_rejected(self.throwing, self.constant, 1, fragment=self.fragment("Functional"))
+
+    def test_deleting_the_throw_reports_the_export(self):
+        self.require_rejected(self.working + "\n" + self.throwing, self.working + "\n" + self.constant, 5)
+
+    def test_replacing_the_throw_with_a_constant_reports_the_export(self):
+        after = self.throwing.replace("    NotImplemented_nid_no_patch(__func__);\n    return 0;\n", "    return 5;\n")
+        self.require_rejected(self.throwing, after, 1)
+
+    def test_deleting_the_last_body_line_before_the_brace_reports_the_export(self):
+        before = "int APS5_VABI sceExampleOpen(void) {\n    return 0;\n    NotImplemented_nid_no_patch(__func__);\n}\n"
+        self.require_rejected(before, self.constant, 1)
+
+    def test_editing_the_signature_reports_the_export_once(self):
+        after = self.constant.replace("(void)", "(int unused)")
+        self.require_rejected(self.throwing, after, 1)
+
+    def test_body_edit_of_a_listed_export_is_accepted(self):
+        self.require_accepted(self.throwing, self.constant, self.listed)
+
+    def test_body_edit_that_still_throws_is_accepted(self):
+        after = self.throwing.replace("    return 0;\n", "    return -1;\n")
+        self.require_accepted(self.throwing, after)
+
+    def test_edit_of_a_working_export_beside_an_untouched_stub_is_accepted(self):
+        before = self.stub + "\n" + self.working
+        self.require_accepted(before, before.replace("handle < 0", "handle <= 0"))
+
+    def test_deleting_lines_between_untouched_stubs_is_accepted(self):
+        before = self.stub + "\n\n" + self.stub.replace("Stub", "OtherStub")
+        self.require_accepted(before, before.replace("}\n\n\n", "}\n\n"))
+
+    def test_deleting_a_whole_export_beside_an_untouched_stub_is_accepted(self):
+        self.require_accepted(self.stub + "\n" + self.throwing, self.stub)
+
+    def test_stub_body_in_a_test_source_is_ignored(self):
+        self.path = "core/libs/prx/libSceExample/tests/Example.cpp"
+        self.require_accepted(self.throwing, self.constant)
+
+
 class TestFixtureExportTests(unittest.TestCase):
     def check(self, path, text=None, base=None):
         files = path if text is None else {path: text}
@@ -530,6 +679,17 @@ class TestFixtureExportTests(unittest.TestCase):
                 [sys.executable, "-I", str(checker), "--base", "HEAD~1"],
                 cwd=root, capture_output=True, text=True, env=env, timeout=20,
             )
+
+    def test_pragma_once_is_allowed_whatever_its_spacing(self):
+        for directive in ("#pragma once", "#pragma  once", "#pragma\t once", "#  pragma   once"):
+            with self.subTest(directive=directive):
+                result = self.check("core/libs/prx/libSceAjm/include/Port.hpp", f"{directive}\nint Port();\n")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for directive in ("#pragma pack(1)", "#pragma  pack(1)", "#pragma oncely", "#pragma  once_more"):
+            with self.subTest(directive=directive):
+                result = self.check("core/libs/prx/libSceAjm/include/Port.hpp", f"{directive}\nint Port();\n")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("core/libs/prx/libSceAjm/include/Port.hpp:1: error: [extension]", result.stdout)
 
     def test_mock_in_tests_directory_is_not_an_export(self):
         result = self.check("core/libs/prx/libSceAudioOut/tests/Shutdown.cpp",
@@ -623,6 +783,50 @@ class TestFixtureExportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("All conventions checks passed", result.stdout)
 
+    def test_comment_in_assembly_is_reported(self):
+        sources = {}
+        for stem, extension in (("Preprocessed", "S"), ("Plain", "s"), ("Asm", "asm")):
+            for style, line in (("Line", "    // save the frame"), ("Block", "    /* save the frame */"), ("Hash", "    pushq %rbp # save the frame")):
+                sources[f"core/libs/tests/{stem}{style}.{extension}"] = f".text\nFixture:\n{line}\n    ret\n"
+        result = self.check(sources)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        for path in sources:
+            with self.subTest(path=path):
+                self.assertIn(f"{path}:3: error: [comment]", result.stdout)
+
+    def test_directive_words_after_a_hash_are_comments_without_the_preprocessor(self):
+        lines = ("# if we get here the frame is set", "# else fall through", '#include "macros.h"', "# endif of the loop")
+        sources = {f"tools/hw-oracle/Fixture.{extension}": ".text\n" + "\n".join(lines) + "\n    ret\n" for extension in ("s", "asm")}
+        result = self.check(sources)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        for path in sources:
+            for number in range(2, 6):
+                with self.subTest(path=path, line=number):
+                    self.assertIn(f"{path}:{number}: error: [comment]", result.stdout)
+
+    def test_hash_after_a_continued_directive_in_assembly_is_reported(self):
+        result = self.check("core/libs/tests/Fixture.S", "#define NAME(n) \\\n    n ## _impl\n    pushq %rbp # save the frame\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("core/libs/tests/Fixture.S:3: error: [comment]", result.stdout)
+        self.assertNotIn("core/libs/tests/Fixture.S:2:", result.stdout)
+
+    def test_licence_notice_in_assembly_is_not_reported(self):
+        notice = ("/*-\n * Copyright (c) 1990 The Regents of the University of California.\n"
+                  " * Redistribution and use in source and binary forms, with or without\n"
+                  " * modification, are permitted provided that the conditions are met.\n */\n")
+        result = self.check("core/libs/tests/Fixture.S", notice + ".text\n    ret\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = self.check("core/libs/tests/Fixture.S", notice + ".text\n    // save the frame\n    ret\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("core/libs/tests/Fixture.S:7: error: [comment]", result.stdout)
+
+    def test_assembly_without_comments_passes(self):
+        result = self.check("core/libs/tests/Fixture.S",
+                            '\ufeff#include "macros.h"\n#ifdef _WIN32\n.section .rdata,"dr"\n#else\n.string "a//b#c"\n#endif // _WIN32\n#\n'
+                            '#define PUSH(r) pushq r\n#define NAME(n) \\\n    n ## _impl\n    PUSH(%rbp)\n')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("All conventions checks passed", result.stdout)
+
 
 class PullRequestTemplateTests(unittest.TestCase):
     def body_findings(self, body):
@@ -700,7 +904,7 @@ class SystemDependencyTests(unittest.TestCase):
                 self.assertIsNotNone(SYSTEM_DEPENDENCY.search(line))
 
     def test_allows_exempt_lines(self):
-        for line in ("find_package(Python3 COMPONENTS Interpreter)", "find_package( Threads REQUIRED )", "FIND_PACKAGE(Git)", "add_library(x)"):
+        for line in ("find_package(Python3 COMPONENTS Interpreter)", "find_package( Threads REQUIRED )", "FIND_PACKAGE(Git)", "find_package(LLVM REQUIRED CONFIG)", "add_library(x)"):
             with self.subTest(line=line):
                 self.assertIsNone(SYSTEM_DEPENDENCY.search(line))
 
@@ -967,6 +1171,60 @@ class RepositoryChecksTests(unittest.TestCase):
                 os.environ["GITHUB_ACTIONS"] = original
         annotation = captured.getvalue().splitlines()[0]
         self.assertIn("file=docs/name%2Cwith%3Acolon%25%0A.md,line=2", annotation)
+
+
+class IsDebtTests(unittest.TestCase):
+    def test_index_and_top_level_markdown_files_are_debt(self):
+        self.assertTrue(is_debt("docs/dev/TechnicalDebt.md"))
+        self.assertTrue(is_debt("docs/dev/debt/libkernel.md"))
+
+    def test_nested_non_markdown_and_other_paths_are_not_debt(self):
+        for path in ("docs/dev/debt/changes/x.md", "docs/dev/debt/x.txt", "docs/dev/debt/", "docs/dev/other.md", "debt/x.md"):
+            with self.subTest(path=path):
+                self.assertFalse(is_debt(path))
+
+
+class PythonCommentsTests(unittest.TestCase):
+    def test_returns_the_lines_holding_comments(self):
+        text = "x = 1  # a\n# b\ny = '#no'\n"
+        self.assertEqual(python_comments(text), {1, 2})
+
+    def test_leading_byte_order_mark_is_ignored(self):
+        self.assertEqual(python_comments("\ufeff# a\n"), {1})
+
+    def test_untokenizable_text_gives_none(self):
+        self.assertIsNone(python_comments("x = (\n"))
+
+
+class CmakeCommentsTests(unittest.TestCase):
+    def test_line_and_bracket_comments_cover_every_line_they_span(self):
+        text = 'set(A 1) # c\nmessage("# no")\n#[[ multi\nline ]]\nset(B 2)\n'
+        self.assertEqual(cmake_comments(text), {1, 3, 4})
+
+    def test_text_without_comments_has_none(self):
+        self.assertEqual(cmake_comments('message("# a")\n'), set())
+
+
+class SilentStubDebtTests(unittest.TestCase):
+    TEXT = "# Debt\n## Silent stubs\n- a [x](a.md)\n### Sub\n- b\n## Other\n- c\n"
+
+    def test_only_lines_under_the_silent_stubs_heading_are_returned(self):
+        lines = [line for line, _ in silent_stub_debt(self.TEXT)]
+        self.assertEqual(lines, ["## Silent stubs", "- a [x](a.md)", "### Sub", "- b"])
+
+    def test_links_are_resolved_against_the_path(self):
+        by_line = dict(silent_stub_debt(self.TEXT, "docs/dev/TechnicalDebt.md"))
+        self.assertEqual(by_line["- a [x](a.md)"], [("a.md", "docs/dev/a.md")])
+
+    def test_text_without_the_section_has_no_entries(self):
+        self.assertEqual(silent_stub_debt("# Debt\n## Known gaps\n- a\n"), [])
+
+
+class FlowMappingTests(unittest.TestCase):
+    def test_flow_mapping_reads_a_flow_map_and_refuses_other_values(self):
+        self.assertEqual(check_conventions.flow_mapping('{a: 1, "b": 2}'), {"a": "1", "b": "2"})
+        self.assertEqual(check_conventions.flow_mapping("{}"), {})
+        self.assertEqual(check_conventions.flow_mapping("x"), {})
 
 
 if __name__ == "__main__":

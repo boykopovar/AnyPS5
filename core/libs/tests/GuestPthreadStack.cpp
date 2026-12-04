@@ -27,7 +27,7 @@ extern "C" {
 static constexpr int SCE_OK = 0;
 static constexpr std::size_t FRAME_SIZE = 4096;
 static constexpr std::size_t FRAME_MARGIN = 2 * FRAME_SIZE;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(ANYPS5_ENABLE_ASAN)
 static constexpr std::size_t LOCAL_SLACK = 2 * FRAME_SIZE;
 #else
 static constexpr std::size_t LOCAL_SLACK = FRAME_SIZE;
@@ -118,7 +118,7 @@ static void* APS5_VABI RetainedStackWorker(void* opaque) {
     Require(scePthreadAttrDestroy(&attr) == SCE_OK);
     Require(size == probe.requested);
     probe.stack = reinterpret_cast<std::uintptr_t>(address);
-    probe.markerAddress = probe.stack + size - 4096;
+    probe.markerAddress = probe.stack + size / 2;
     *reinterpret_cast<std::uintptr_t*>(probe.markerAddress) = probe.marker;
     Require(*reinterpret_cast<const std::uintptr_t*>(probe.markerAddress) == probe.marker);
     probe.hostTid = static_cast<int>(syscall(SYS_gettid));

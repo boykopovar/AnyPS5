@@ -136,62 +136,6 @@ int APS5_VABI _ZThn8_N3sce2np11NpHttpTransD1Ev(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
-int APS5_VABI _sceNpIpcCreateMemoryFromKernel(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpIpcCreateMemoryFromPool(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpIpcDestroyMemory(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpIpcFreeImpl(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpIpcGetNpMemAllocator(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpIpcMallocImpl(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpIpcReallocImpl(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpManagerCreateMemoryFromKernel(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpManagerCreateMemoryFromPool(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpManagerDestroyMemory(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpManagerFreeImpl(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpManagerGetNpMemAllocator(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpManagerMallocImpl(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI _sceNpManagerReallocImpl(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
 
 int APS5_VABI sceNpManagerIntLoginGetAccessTokenViaImplicitFlow(void) {
     NotImplemented_nid_no_patch(__func__);
@@ -405,10 +349,6 @@ int APS5_VABI sceNpPushUnregisterNotificationCallback(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
-int APS5_VABI sceNpRegisterStateCallbackForToolkit(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
 int APS5_VABI sceNpServiceClientInit(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -422,10 +362,6 @@ int APS5_VABI sceNpSetAdditionalScope(void) {
     return 0;
 }
 int APS5_VABI sceNpSetNpTitleIdVsh(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-int APS5_VABI sceNpUnregisterStateCallbackForToolkit(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
