@@ -25,6 +25,7 @@
 namespace AgcDriver {
 
 namespace Graphics {
+class PipelineCache;
 class StorageTexture;
 struct HtileMaskClear;
 }
@@ -97,6 +98,7 @@ public:
     // draw or dispatch) and joins it (tests; the teardown joins it anyway).
     void WaitForPipelineJournalReplay();
     void SavePipelineCache();
+    void DisablePipelineCacheCheckpoints();
     // Compute pipelines this device built, by dispatches and by the journal replay (tests).
     std::uint64_t ComputePipelinesCreated() const;
     ~VulkanDevice();
@@ -417,6 +419,7 @@ public:
     // The device's Graphics::Context: a copy of the one built at setup (its instance functions
     // resolved then, its function table filled then), or with APS5_NO_CONTEXT_CACHE=1 built anew.
     Graphics::Context graphicsContext() const;
+    Graphics::PipelineCache& nativePipelineCache() const;
     VkPipelineCreateFlags computePipelineFlags() const;
     std::uint32_t computeSubgroupSize(const ShaderRecompiler::RecompileResult& shader) const;
     VkPipelineShaderStageCreateFlags computeStageFlags(const ShaderRecompiler::RecompileResult& shader) const;

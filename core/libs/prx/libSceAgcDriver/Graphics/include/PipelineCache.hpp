@@ -40,6 +40,7 @@ public:
     void NoteComputeCreate(std::chrono::steady_clock::duration elapsed);
     bool BackgroundCheckpointActive();
     void WaitForBackgroundCheckpoint();
+    void DisableBackgroundCheckpoints();
     void SetForegroundPrebuildPending(bool pending);
 
     friend struct PipelineCacheTestAccess;
@@ -83,6 +84,7 @@ private:
     std::condition_variable wake;
     unsigned busyAttempts = 0;
     bool foregroundPrebuildPending = false;
+    bool checkpointsDisabled = false;
     std::chrono::steady_clock::duration pendingComputeTime{};
     std::chrono::steady_clock::time_point checkpointUntil{};
     bool stopping = false;

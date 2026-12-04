@@ -1255,6 +1255,7 @@ struct VulkanDevice::State {
     }
 
     ~State() {
+        if (pipelineCache != nullptr) pipelineCache->DisableBackgroundCheckpoints();
         if (journalReplay != nullptr) {
             journalReplay->Cancel();
             journalReplay->Wait();
@@ -3254,9 +3255,14 @@ bool VulkanDevice::ImportGuestMemory(const GuestAllocations::Mapped& ranges, std
     return Graphics::ImportMappedRanges(graphicsContext(), ranges, generation, adoptDevice);
 }
 
+void VulkanDevice::DisablePipelineCacheCheckpoints() {
+    if (state->pipelineCache != nullptr) state->pipelineCache->DisableBackgroundCheckpoints();
+}
+
 void VulkanDevice::PrepareForReplacement() {
     GuestMemory::AssertGpuLockHeld("VulkanDevice::PrepareForReplacement");
     require(state->recorder != nullptr && Graphics::Recorder::Active() == state->recorder.get(), "device replacement requires its active recorder");
+    DisablePipelineCacheCheckpoints();
     state->journalReplayPending.store(false, std::memory_order_release);
     if (state->journalReplay != nullptr) {
         state->journalReplay->Cancel();
@@ -5194,6 +5200,10 @@ std::pair<VkBuffer, std::uint64_t> VulkanDevice::scratchPoolHeader(const ShaderR
     const auto found = state->scratchPools.find(shader.Identity());
     if (found == state->scratchPools.end() || found->second == nullptr) return {VK_NULL_HANDLE, 0};
     return {found->second->buffer->Handle(), found->second->headerBytes};
+}
+
+Graphics::PipelineCache& VulkanDevice::nativePipelineCache() const {
+    return *state->pipelineCache;
 }
 
 Graphics::Context VulkanDevice::graphicsContext() const {
