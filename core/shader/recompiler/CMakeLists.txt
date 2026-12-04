@@ -338,6 +338,7 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::EncodeResult
             ShaderDiskCache::EntryDirectory
             ShaderDiskCache::SourceVersion
+            PipelineSpecialization::RuntimeDescriptorFields
             SrgbDecodeBit
             SrgbUnormFormat
             FindUserDataTail

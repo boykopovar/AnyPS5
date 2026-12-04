@@ -44,10 +44,13 @@ namespace ShaderRecompiler {
         RecompileRequest request{};
     };
 
+    inline constexpr std::uint32_t DescriptorLimitsRequestVersion = 65u;
+
     class RequestSerializer {
     public:
         [[nodiscard]] std::string Serialize(const RecompileRequest& request) const;
         [[nodiscard]] DeserializedRequest Deserialize(std::string_view text) const;
+        [[nodiscard]] static std::uint32_t Version(std::string_view text);
     };
 
 }

@@ -6,6 +6,7 @@
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "Optimization/RequestMemoryView.hpp"
+#include "PipelineSpecialization.hpp"
 #include "Recompiler.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 
@@ -18,12 +19,16 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace {
 
@@ -42,6 +47,46 @@ std::string FirstLine(const std::string& text) {
     auto shown = request == std::string::npos ? text : text.substr(0, request);
     if (shown.size() > 2000) shown.resize(2000);
     return shown;
+}
+
+const char* SwitchState(bool on) {
+    return on ? "on" : "off";
+}
+
+bool CapturedWithRuntimeDescriptorFields(const char* path) {
+    std::ifstream file(path, std::ios::binary);
+    std::string head(16, '\0');
+    file.read(head.data(), static_cast<std::streamsize>(head.size()));
+    head.resize(static_cast<std::size_t>(file.gcount()));
+    return ShaderRecompiler::RequestSerializer::Version(head) >= ShaderRecompiler::DescriptorLimitsRequestVersion;
+}
+
+void FollowCapturedRuntimeDescriptorFields(const std::vector<const char*>& paths) {
+    using namespace ShaderRecompiler::PipelineSpecialization;
+    std::optional<bool> captured;
+    bool mixed = false;
+    for (const auto* path : paths) {
+        try {
+            const bool on = CapturedWithRuntimeDescriptorFields(path);
+            mixed = mixed || (captured.has_value() && *captured != on);
+            captured = on;
+        } catch (const std::exception&) {
+        }
+    }
+    const bool environment = SwitchOn(RuntimeDescriptorFieldsSwitch);
+    if (!captured.has_value()) return;
+    if (mixed) {
+        std::printf("warning: the requests were captured with %s both on and off; each is replayed with it %s, as the environment sets it\n", RuntimeDescriptorFieldsSwitch, SwitchState(environment));
+        return;
+    }
+    if (*captured == environment) return;
+#ifdef _WIN32
+    const bool set = _putenv_s(RuntimeDescriptorFieldsSwitch, *captured ? "1" : "") == 0;
+#else
+    const bool set = (*captured ? setenv(RuntimeDescriptorFieldsSwitch, "1", 1) : unsetenv(RuntimeDescriptorFieldsSwitch)) == 0;
+#endif
+    if (!set) throw std::runtime_error(std::string("cannot set ") + RuntimeDescriptorFieldsSwitch + " to follow the requests");
+    std::printf("the requests were captured with %s %s; replaying them with it %s, not %s as the environment sets it\n", RuntimeDescriptorFieldsSwitch, SwitchState(*captured), SwitchState(*captured), SwitchState(environment));
 }
 
 bool g_disassemble = false;
@@ -95,6 +140,9 @@ bool OutputSpirv(const char* path, std::span<const std::uint32_t> spirv) {
 
 bool Replay(const char* path) {
     auto request = ShaderRecompiler::RequestSerializer{}.Deserialize(ReadText(path));
+    if (const bool captured = request.request.target.descriptorLimits.has_value(); captured != ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true)) {
+        std::printf("%s: warning: captured with %s %s, replayed with it %s\n", path, ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFieldsSwitch, SwitchState(captured), SwitchState(!captured));
+    }
     if (g_maintenance8) request.request.target.nonConstantImageOffsets = true;
     if (g_robust2) request.request.target.robustBufferAccess2 = true;
     if (g_waveLdsMemoryBarriers) request.request.target.waveLdsMemoryBarriers = true;
@@ -277,6 +325,11 @@ int main(int argc, char** argv) {
         return 2;
     }
     int failures = 0;
+    std::vector<const char*> paths;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::string_view(argv[i]).starts_with("--")) paths.push_back(argv[i]);
+    }
+    FollowCapturedRuntimeDescriptorFields(paths);
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--gcn") {
             ShaderRecompiler::SetGcnGuestShaders(true);

@@ -105,3 +105,19 @@ foreach(mode IN ITEMS --prepare --materialize)
         message(FATAL_ERROR "${mode} ignored --wave-lds-memory-barriers\n${baseline}")
     endif()
 endforeach()
+
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=APS5_RUNTIME_DESCRIPTOR_FIELDS "${TOOL}" "${CAPTURE}/runtime_fields.req" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+if(NOT code STREQUAL "0" OR NOT output MATCHES "captured with APS5_RUNTIME_DESCRIPTOR_FIELDS on; replaying them with it on, not off as the environment sets it" OR output MATCHES "warning" OR NOT output MATCHES "recompiled: [0-9]+ SPIR-V words")
+    message(FATAL_ERROR "replay did not follow a request captured with run-time descriptor fields: ${code}\n${output}${errors}")
+endif()
+
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env APS5_RUNTIME_DESCRIPTOR_FIELDS=1 "${TOOL}" "${CAPTURE}/inactive.req" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+if(NOT code STREQUAL "0" OR NOT output MATCHES "captured with APS5_RUNTIME_DESCRIPTOR_FIELDS off; replaying them with it off, not on as the environment sets it" OR output MATCHES "warning" OR NOT output MATCHES "recompiled: [0-9]+ SPIR-V words")
+    message(FATAL_ERROR "replay did not follow a request captured without run-time descriptor fields: ${code}\n${output}${errors}")
+endif()
+
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=APS5_RUNTIME_DESCRIPTOR_FIELDS "${TOOL}" "${CAPTURE}/inactive.req" "${CAPTURE}/runtime_fields.req" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+if(NOT code STREQUAL "0" OR NOT output MATCHES "warning: the requests were captured with APS5_RUNTIME_DESCRIPTOR_FIELDS both on and off; each is replayed with it off"
+        OR NOT output MATCHES "runtime_fields.req: warning: captured with APS5_RUNTIME_DESCRIPTOR_FIELDS on, replayed with it off" OR output MATCHES "inactive.req: warning")
+    message(FATAL_ERROR "replay of requests captured with and without run-time descriptor fields did not warn about the one that disagrees: ${code}\n${output}${errors}")
+endif()

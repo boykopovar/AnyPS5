@@ -1,4 +1,5 @@
 #include "ControlFlow/RequestSerializer.hpp"
+#include "PipelineSpecialization.hpp"
 
 #include <algorithm>
 #include <array>
@@ -796,7 +797,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 65u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 66u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1248,7 +1249,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{65u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{66u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1289,8 +1290,43 @@ void VerifySplitState() {
     Require(serializer.Deserialize(EncodeBase64(bytes)).request.context.splitState.empty());
 }
 
+void VerifyDescriptorLimits() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest request{};
+    constexpr std::uint64_t missingPlaceholders = 0x00f0e0d0c0b0a090ull;
+    constexpr std::size_t limitBytes = 24u * sizeof(std::uint32_t) + sizeof(std::uint64_t);
+    request.target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, missingPlaceholders};
+    auto bytes = DecodeBase64(serializer.Serialize(request));
+    Require(bytes[4] == (ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true) ? 65u : 64u));
+    if (bytes[4] == 65u) {
+        Require(ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes)).request.target.descriptorLimits == request.target.descriptorLimits);
+        bytes.resize(bytes.size() - limitBytes);
+        bytes[4] = 64u;
+    }
+    Require(!serializer.Deserialize(EncodeBase64(bytes)).request.target.descriptorLimits.has_value());
+    bytes[4] = 65u;
+    for (std::uint32_t value = 1u; value <= 24u; ++value) {
+        for (std::uint32_t byte = 0u; byte < 4u; ++byte) bytes.push_back(static_cast<std::uint8_t>(value >> (8u * byte)));
+    }
+    for (std::uint32_t byte = 0u; byte < 8u; ++byte) bytes.push_back(static_cast<std::uint8_t>(missingPlaceholders >> (8u * byte)));
+    const auto replay = serializer.Deserialize(EncodeBase64(bytes));
+    Require(replay.request.target.descriptorLimits == request.target.descriptorLimits);
+    for (std::size_t missing = 1u; missing <= limitBytes; missing += 4u) {
+        auto truncated = bytes;
+        truncated.resize(truncated.size() - missing);
+        bool rejected = false;
+        try {
+            static_cast<void>(serializer.Deserialize(EncodeBase64(truncated)));
+        } catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()) == "RequestSerializer: truncated data";
+        }
+        Require(rejected);
+    }
+}
+
 int main() {
     VerifySplitState();
+    VerifyDescriptorLimits();
     VerifySingleSampleVersion63();
     VerifyTargetOptions();
     return VerifyVersion56Compatibility();
