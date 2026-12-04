@@ -554,6 +554,8 @@ struct RecordSpan {
     ShaderRecompiler::PipelineIdentity identity{};
     std::vector<ShaderRecompiler::PipelineIdentity> needs;
     bool decodable = false;
+    bool computeModule = false;
+    std::optional<bool> pushConstants;
 };
 
 class PayloadHash {
@@ -607,6 +609,8 @@ private:
 
 struct SpanScan {
     bool headerValid = false;
+    bool complete = false;
+    std::uint64_t sourceVersion = 0;
     std::vector<RecordSpan> spans;
 };
 
@@ -635,7 +639,7 @@ bool readSpanPayload(std::ifstream& file, const RecordHeader& record, std::span<
     return true;
 }
 
-bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan& scan) {
+bool scanSpans(const std::filesystem::path& path, std::optional<std::uint64_t> device, SpanScan& scan) {
     std::error_code error;
     const auto fileSize = std::filesystem::file_size(path, error);
     if (error) return false;
@@ -645,8 +649,9 @@ bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     if (file.gcount() != sizeof(header)) return false;
     if (header.magic != FileMagic || header.format != FileFormat || header.runtimeAbi != ShaderRecompiler::RuntimeAbi::Version ||
-        header.sourceVersion != ShaderRecompiler::ShaderDiskCache::SourceVersion() || header.device != device) return false;
+        (device && (header.sourceVersion != ShaderRecompiler::ShaderDiskCache::SourceVersion() || header.device != *device))) return false;
     scan.headerValid = true;
+    scan.sourceVersion = header.sourceVersion;
     auto cursor = padded(sizeof(FileHeader));
     while (cursor + sizeof(RecordHeader) <= fileSize) {
         file.clear();
@@ -671,7 +676,13 @@ bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan
             if (record.payloadBytes < 20u) break;
             std::memcpy(&span.identity.low, prefix.data(), sizeof(span.identity.low));
             std::memcpy(&span.identity.high, prefix.data() + 8, sizeof(span.identity.high));
+            std::uint32_t stage = 0;
+            std::memcpy(&stage, prefix.data() + 16, sizeof(stage));
+            span.computeModule = record.payloadBytes >= ModuleHeaderBytes && stage == static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Compute);
         } else if (record.kind == ComputeRecord) {
+            if (record.payloadBytes == 17u && std::to_integer<std::uint8_t>(prefix[16]) <= 1u) {
+                span.pushConstants = prefix[16] != std::byte{};
+            }
             if (record.payloadBytes >= 16u) {
                 std::memcpy(&span.identity.low, prefix.data(), sizeof(span.identity.low));
                 std::memcpy(&span.identity.high, prefix.data() + 8, sizeof(span.identity.high));
@@ -688,6 +699,7 @@ bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan
         scan.spans.push_back(std::move(span));
         cursor = end;
     }
+    scan.complete = cursor == fileSize;
     return true;
 }
 
@@ -1662,6 +1674,29 @@ bool PipelineJournalEnabled() {
 
 bool PipelineJournalReplaying() {
     return replayingHere;
+}
+
+std::optional<JournalComputeRecipes> ReadJournalComputeRecipes(const std::filesystem::path& path) {
+    SpanScan scan;
+#ifdef _WIN32
+    std::error_code error;
+    const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+    if (error || !scanSpans(native, std::nullopt, scan)) return std::nullopt;
+#else
+    if (!scanSpans(path, std::nullopt, scan)) return std::nullopt;
+#endif
+    if (!scan.complete) return std::nullopt;
+    std::set<ShaderRecompiler::PipelineIdentity> computeModules;
+    for (const auto& span : scan.spans) {
+        if (span.computeModule) computeModules.insert(span.identity);
+    }
+    std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> keys;
+    for (const auto& span : scan.spans) {
+        if (span.kind != ComputeRecord) continue;
+        if (!span.pushConstants || !computeModules.contains(span.identity)) return std::nullopt;
+        keys.emplace(span.identity, *span.pushConstants);
+    }
+    return JournalComputeRecipes{scan.sourceVersion, {keys.begin(), keys.end()}};
 }
 
 std::filesystem::path PipelineJournalPath() {
