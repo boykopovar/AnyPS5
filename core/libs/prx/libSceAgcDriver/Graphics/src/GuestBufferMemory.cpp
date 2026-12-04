@@ -5632,6 +5632,51 @@ std::uint64_t HostImportSetGeneration() {
     return importSetGeneration.load(std::memory_order_acquire);
 }
 
+bool RewatchSampledRange(std::uint64_t address, std::size_t bytes) {
+#ifdef _WIN32
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || bytes == 0 || bytes > UINTPTR_MAX - address || address + bytes > UINTPTR_MAX - (writeWatchBlockBytes - 1u)) return false;
+    const auto first = address & ~(settlePageBytes - 1u);
+    const auto stop = (address + bytes + settlePageBytes - 1u) & ~(settlePageBytes - 1u);
+    const auto pin = GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(first, static_cast<std::size_t>(stop - first));
+    if (pin == nullptr) return false;
+
+    struct Attempt {
+        std::uint64_t first = 0;
+        std::uint64_t stop = 0;
+        std::uint64_t backing = 0;
+        std::uint64_t present = 0;
+        std::uint32_t returns = 0;
+    };
+    struct AttemptsSlot {};
+    auto& attempts = HostThreadLocal<std::array<Attempt, 512>, AttemptsSlot>();
+    auto& attempt = attempts[(first / settlePageBytes) % attempts.size()];
+    const auto present = Recorder::Presents();
+    if (attempt.first == first && attempt.stop == stop && attempt.backing == pin->backingSerial) {
+        if (attempt.returns >= 4u || attempt.present == present) return false;
+        attempt.present = present;
+    } else {
+        attempt = {first, stop, pin->backingSerial, present, 0};
+    }
+
+    const auto blockFirst = first & ~(writeWatchBlockBytes - 1u);
+    const auto blockStop = (stop + writeWatchBlockBytes - 1u) & ~(writeWatchBlockBytes - 1u);
+    const auto blockBytes = static_cast<std::size_t>(blockStop - blockFirst);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{blockFirst, blockStop}}};
+    auto& state = Imports();
+    std::lock_guard lock(state.mutex);
+    if (comparedImportShares(state, std::numeric_limits<std::uint64_t>::max(), blockFirst, blockStop) ||
+        StorageTexture::AnyLiveOverlaps(span) || DepthSurfacePendingResultsOverlap(blockFirst, blockBytes) ||
+        Recorder::SnapshotWriteOverlaps(blockFirst, blockBytes)) return false;
+    if (!GuestMemory::RewatchPrivate(address, bytes)) return false;
+    ++attempt.returns;
+    return true;
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return false;
+#endif
+}
+
 bool HostImportCovers(const Context& context, std::uint64_t address, std::size_t bytes) {
     if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& state = Imports();
