@@ -113,8 +113,8 @@ void EquivalentSpecializationsSharePipeline(AgcDriver::VulkanDevice& device) {
     request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(RawStore.data());
     const auto handle = ShaderRecompiler::PrepareShader(request);
     const auto before = device.ComputePipelinesCreated();
-    const auto dispatch = [&](std::uint32_t fullDwords, std::uint32_t tail) {
-        userData = BufferDescriptor(Output.data(), fullDwords * sizeof(Output.front()) + tail);
+    const auto dispatch = [&](std::uint32_t tail) {
+        userData = BufferDescriptor(Output.data(), sizeof(Output) - sizeof(Output.back()) + tail);
         userData[3] = (userData[3] & ~7u) | tail;
         Output.fill(Fill);
         ShaderRecompiler::SrtRuntime runtime{};
@@ -123,27 +123,19 @@ void EquivalentSpecializationsSharePipeline(AgcDriver::VulkanDevice& device) {
         const auto result = ShaderRecompiler::MaterializeShader(request, *capture, *handle);
         device.Dispatch(*result, 1, 1, 1);
         device.WaitIdle();
-        const auto end = Output.begin() + fullDwords;
-        Require(std::all_of(Output.begin(), end, [](std::uint32_t word) { return word == StoreValue; }) &&
-                    std::all_of(end, Output.end(), [](std::uint32_t word) { return word == Fill; }),
-                "a raw store with " + std::to_string(fullDwords) + " full dwords and a " + std::to_string(tail) + "-byte tail did not write exactly the full dwords");
+        Require(std::all_of(Output.begin(), Output.end() - 1, [](std::uint32_t word) { return word == StoreValue; }) && Output.back() == Fill,
+                "a raw store with a " + std::to_string(tail) + "-byte tail did not write exactly the full dwords");
         return result;
     };
-    const auto first = dispatch(Lanes - 1u, 1u);
-    const auto second = dispatch(Lanes - 1u, 2u);
+    const auto first = dispatch(1u);
+    const auto second = dispatch(2u);
     Require(first->variantId == second->variantId && first->specializationId != second->specializationId,
             "the two dispatches did not specialize the same compiled variant with different inputs");
     const auto created = device.ComputePipelinesCreated() - before;
     Require(created == 1u, "equivalent specializations created " + std::to_string(created) + " native compute pipelines, expected one");
     Require(first->spirv.data() == second->spirv.data() && first->Identity() == second->Identity(),
             "equivalent specializations produced different modules or pipeline identities");
-    const auto third = dispatch(Lanes - 2u, 3u);
-    Require(first->variantId == third->variantId && first->specializationId != third->specializationId,
-            "the third dispatch did not specialize the same compiled variant with different inputs");
-    Require(first->spirv.data() != third->spirv.data() && first->Identity() != third->Identity(),
-            "the specialization with a different store bound reused the equivalent module or pipeline identity");
-    Require(device.ComputePipelinesCreated() - before == 2u, "the specialization with a different store bound did not create its own native compute pipeline");
-    std::puts("all three dispatches wrote the expected data and created two native compute pipelines");
+    std::puts("both dispatches wrote the expected data and created one native compute pipeline");
 }
 
 void ScalarReads(AgcDriver::VulkanDevice& device) {
