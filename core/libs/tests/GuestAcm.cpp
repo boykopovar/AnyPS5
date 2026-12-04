@@ -3,6 +3,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstddef>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,31 @@
 
 static void Require(bool value) {
     if (!value) std::abort();
+}
+
+static void TestForwardTransformExecution() {
+    std::uint32_t context = 0;
+    Require(sceAcmContextCreate(&context) == 0);
+    alignas(128) std::byte commands[512]{};
+    alignas(128) float input[512]{};
+    alignas(128) float spectrum[513]{};
+    input[0] = 1.0f;
+    input[256] = 100.0f;
+    spectrum[512] = -9.0f;
+    const void* sources[] = {input};
+    void* outputs[] = {spectrum};
+    AcmBatchInfo info{commands, 0, sizeof(commands)};
+    Require(sceAcm_FFT(&info, 512, 1, 0, sources, 0, outputs, 1) == 0);
+    const AcmBatchInfo* infos[] = {&info};
+    std::uint32_t id = 0;
+    Require(sceAcmBatchStartBuffers(context, 0, infos, nullptr, &id) == 0 && id != 0);
+    Require(sceAcmBatchWait(context, id, 0) == 0);
+    for (std::size_t bin = 0; bin < 256; ++bin) {
+        Require(std::abs(spectrum[2 * bin] - 1.0f) <= 1e-6f);
+        Require(std::abs(spectrum[2 * bin + 1] - (bin == 0 ? 1.0f : 0.0f)) <= 1e-6f);
+    }
+    Require(spectrum[512] == -9.0f);
+    Require(sceAcmContextDestroy(context) == 0);
 }
 
 static std::uintptr_t AdvanceRing(std::byte* ring, std::uint32_t capacity, std::uint32_t count, std::uint32_t index, std::uint32_t& nextCount, std::uint32_t& next) {
@@ -371,6 +397,7 @@ static void TestAudio3dChainEncoders() {
 }
 
 int main() {
+    TestForwardTransformExecution();
     auto* badContext = reinterpret_cast<AcmContextId*>(static_cast<std::uintptr_t>(0x10));
     auto* badBatch = reinterpret_cast<AcmBatchId*>(static_cast<std::uintptr_t>(0x10));
     auto* badError = reinterpret_cast<AcmBatchError*>(static_cast<std::uintptr_t>(0x10));
