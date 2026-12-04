@@ -7484,20 +7484,31 @@ void limitDescriptorRunTests() {
     constexpr std::size_t firstBytes = 65536;
     constexpr std::size_t secondBytes = 4096;
     constexpr std::size_t runTailBytes = 8192;
+    constexpr std::size_t pieceBytes = 4096;
     auto* block = static_cast<std::byte*>(::operator new(blockBytes, std::align_val_t{firstBytes}));
     for (std::size_t index = 0; index < blockBytes; ++index) block[index] = static_cast<std::byte>(index * 7u);
     auto* second = block + firstBytes;
+    auto* readWrite = block + 98304;
+    auto* readOnly = readWrite + pieceBytes;
+    auto* unreadable = block + 114688;
     {
         auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
         GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, block, firstBytes, true, true, true);
         GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, second, secondBytes, true, true, true);
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, readWrite, pieceBytes, true, true, true);
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, readOnly, pieceBytes, true, false, true);
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, unreadable, pieceBytes, false, false, false);
         GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
     }
     {
+        const auto runEnd = [](const std::byte* at, std::uint64_t bytes) { return AgcDriver::Graphics::RegisteredReadableRunEnd(reinterpret_cast<std::uint64_t>(at), bytes); };
         const std::weak_ptr<const GuestAllocations::Range> first = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(block), false);
         const std::weak_ptr<const GuestAllocations::Range> next = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(second), false);
-        Require(AgcDriver::Graphics::RegisteredReadableRunEnd(reinterpret_cast<std::uint64_t>(block)) == reinterpret_cast<std::uint64_t>(second) + secondBytes, "the readable run of two touching allocations did not end at the second");
+        Require(runEnd(block, 0xffffffffu) == reinterpret_cast<std::uint64_t>(second) + secondBytes, "the readable run of two touching allocations did not end at the second");
         Require(first.use_count() == 1 && next.use_count() == 1, "a readable run query kept a reference to the allocations it answered for");
+        Require(runEnd(block, secondBytes) == reinterpret_cast<std::uint64_t>(second), "a readable run query walked on past an allocation that already covers the bytes asked for");
+        Require(runEnd(readWrite, 0xffffffffu) == reinterpret_cast<std::uint64_t>(readOnly), "the readable run of an allocation went on into a touching one whose access flags differ");
+        Require(runEnd(unreadable, 0xffffffffu) == 0, "an allocation that is not host readable started a readable run");
     }
     const auto* base = second + secondBytes - runTailBytes;
     const auto color = AgcDriver::Graphics::DecodeState(makeState()).color;
@@ -7535,8 +7546,32 @@ void limitDescriptorRunTests() {
     Require(strided.first == limit && strided.second, "a PS4 title's strided V# of the range limit that ends in the second allocation of its run was cut at the end of the first");
     const auto ps5 = bound(false, base, limit);
     Require(ps5.first == limit, "a PS5 title's V# of exactly the range limit was not bound by the limit as before");
+    const auto flagsChange = bound(true, readOnly - 2048, limit);
+    Require(flagsChange.first == 2048 && flagsChange.second, "a PS4 title's V# of the range limit was bound past the allocation holding its base into a touching one whose access flags differ");
+    {
+        ShaderRecompiler::SetGcnGuestShaders(true);
+        struct Restore {
+            ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+        } restore;
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        vertex.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, vsharp(unreadable, limit)));
+        mock = MockVulkan{};
+        auto context = mockContext();
+        context.emptyBuffer = reinterpret_cast<VkBuffer>(std::uintptr_t{0x1000});
+        context.oversizedBuffer = reinterpret_cast<VkBuffer>(std::uintptr_t{0x2000});
+        {
+            AgcDriver::Graphics::ShaderResources resources(context, vertex, fragment, color, 0, 0);
+            const auto& write = findWrite(0);
+            Require(write.buffers.size() == 1 && write.buffers[0].buffer == context.oversizedBuffer, "a PS4 title's V# of the range limit whose base is not host readable did not get the placeholder buffer");
+        }
+        Require(mock.live == 0, "a placeholder V# of the range limit leaked Vulkan objects");
+    }
     {
         auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, unreadable);
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, readOnly);
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, readWrite);
         GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, second);
         GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, block);
         GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);

@@ -5625,15 +5625,8 @@ std::uint64_t RegisteredReadableEnd(std::uint64_t address) {
     return range != nullptr ? range->address + range->bytes : 0;
 }
 
-std::uint64_t RegisteredReadableRunEnd(std::uint64_t address) {
-    if (address == std::numeric_limits<std::uint64_t>::max()) return 0;
-    auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), false);
-    if (range == nullptr || !range->HostReadable()) return 0;
-    while (auto next = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(range->address + range->bytes), false)) {
-        if (!continuesRun(*range, *next)) break;
-        range = std::move(next);
-    }
-    return range->address + range->bytes;
+std::uint64_t RegisteredReadableRunEnd(std::uint64_t address, std::uint64_t bytes) {
+    return GuestAllocations::GuestAllocationsRegisteredReadableRunEnd_nid_postfix(address, bytes);
 }
 
 std::uint64_t HostImportSetGeneration() {
