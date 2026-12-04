@@ -2354,7 +2354,8 @@ constexpr std::uint32_t DecodeFailed = 0x80000000u;
 constexpr std::uint32_t Undecoded = 0xffffffffu;
 constexpr std::size_t ColumnDecodeMinimum = 64u;
 constexpr std::size_t ColumnDecodeEntries = 256u;
-constexpr std::size_t ColumnDecodeWords = std::size_t{1} << 22u;
+constexpr std::size_t ColumnDecodeBytes = std::size_t{64} << 20u;
+constexpr std::size_t ColumnDecodeEntryBytes = sizeof(DescriptorValue) + sizeof(std::atomic<std::uint32_t>);
 
 struct ColumnDecode {
     ColumnDecode(const SharedValues<DescriptorValue>& words, std::uint64_t interfaceId) : words(words), interfaceId(interfaceId), values(words.size()) {
@@ -2369,6 +2370,7 @@ struct ColumnDecode {
 std::shared_ptr<ColumnDecode> columnDecode(const SharedValues<DescriptorValue>& words, std::uint64_t interfaceId) {
     static std::mutex mutex;
     static std::vector<std::shared_ptr<ColumnDecode>> entries;
+    if (interfaceId == 0u || words.size() > (ColumnDecodeBytes - sizeof(ColumnDecode)) / ColumnDecodeEntryBytes) return {};
     const auto hash = words.Hash();
     std::vector<std::shared_ptr<ColumnDecode>> candidates;
     {
@@ -2392,7 +2394,12 @@ std::shared_ptr<ColumnDecode> columnDecode(const SharedValues<DescriptorValue>& 
     entries.insert(entries.begin(), chosen);
     std::size_t kept = 0;
     std::size_t total = 0;
-    while (kept < entries.size() && kept < ColumnDecodeEntries && total + entries[kept]->words.size() <= ColumnDecodeWords) total += entries[kept++]->words.size();
+    while (kept < entries.size() && kept < ColumnDecodeEntries) {
+        const auto bytes = sizeof(ColumnDecode) + entries[kept]->words.size() * ColumnDecodeEntryBytes;
+        if (bytes > ColumnDecodeBytes - total) break;
+        total += bytes;
+        ++kept;
+    }
     entries.resize(kept);
     return chosen;
 }
