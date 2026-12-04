@@ -209,9 +209,18 @@ void TestInputErrors(const GuardPage& guard) {
 }
 
 void TestDeviceTypeGates() {
-    for (const int type : {-2, -1, 0, 5, 8, 32, 33}) {
+    for (const int type : {0, 5, 8, 32, 33}) {
         ExpectErrno([&] { return sceAudioInSetUserMute(type, 8, 1); }, InvalidDevice);
         ExpectErrno([&] { return sceAudioInSetDeviceMuteStatus(type, 8, 1); }, InvalidDevice);
+    }
+
+    for (const int rawDeviceId : {-2, -1}) {
+        errno = TestErrno;
+        Require(Throws([&] { sceAudioInSetUserMute(rawDeviceId, 8, 1); }));
+        Require(errno == TestErrno);
+        errno = TestErrno;
+        Require(Throws([&] { sceAudioInSetDeviceMuteStatus(rawDeviceId, 8, 1); }));
+        Require(errno == TestErrno);
     }
 
     for (const int type : {0, 5, 6}) {
