@@ -228,6 +228,42 @@ class FetchTests(unittest.TestCase):
             self.assertEqual(run(consumer, "merge-base", base, head), common)
             self.assertEqual(paths, {"peer.txt"})
 
+    def test_rejects_shallow_fork_history_after_successful_upstream_fetch(self):
+        def run(where, *args):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Overlap Test", "-c", "user.email=test@example.com",
+                 "-c", "commit.gpgsign=false", *args], cwd=where, text=True,
+            ).strip()
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            upstream, fork, consumer = (root / name for name in ("upstream", "fork", "consumer"))
+            upstream.mkdir()
+            run(upstream, "init", "-q", "-b", "main")
+            run(upstream, "commit", "-qm", "upstream base", "--allow-empty")
+            base = run(upstream, "rev-parse", "HEAD")
+            run(root, "clone", "-q", upstream.as_uri(), str(fork))
+            run(fork, "switch", "-qc", "topic")
+            for number in range(3):
+                run(fork, "commit", "-qm", f"fork commit {number}", "--allow-empty")
+            run(root, "clone", "-q", "--depth=2", "--branch", "topic", fork.as_uri(), str(consumer))
+            run(consumer, "fetch", "-q", "--unshallow", "--no-write-fetch-head", upstream.as_uri(), base)
+            self.assertEqual(run(consumer, "rev-parse", "--is-shallow-repository"), "true")
+            run(consumer, "config", f"url.{upstream.as_uri()}.insteadOf", "https://github.com/owner/project.git")
+
+            original = Path.cwd()
+            try:
+                os.chdir(consumer)
+                with patch.object(pr_overlap, "REPO", "owner/project", create=True):
+                    with self.assertRaisesRegex(ValueError, "repository is still shallow"):
+                        pr_overlap.fetch_heads(base, {})
+            finally:
+                os.chdir(original)
+                pr_overlap._REPO_ROOTS.clear()
+
+            run(consumer, "fetch", "-q", "--unshallow", "origin")
+            self.assertEqual(run(consumer, "merge-base", base, "HEAD"), base)
+
     def test_concurrent_fetches_do_not_replace_shared_refs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

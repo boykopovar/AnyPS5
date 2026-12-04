@@ -185,15 +185,16 @@ class ProgressTests(unittest.TestCase):
 
     def test_unshallow_keeps_the_partial_clone_filter_when_head_objects_are_cached(self):
         base = "f" * 40
-        with patch.object(pr_overlap, "git", side_effect=["true\n", ""]) as git, \
+        with patch.object(pr_overlap, "git", side_effect=["true\n", "", "false\n"]) as git, \
                 patch.object(pr_overlap, "partial_clone_filter", return_value="blob:none"), \
                 patch.object(pr_overlap, "missing_commits", return_value=[]), \
                 patch.object(pr_overlap, "REPO", "owner/project", create=True):
             self.capture(pr_overlap.fetch_heads, base, {}, True)
-        self.assertEqual(git.call_args_list[-1].args, (
+        self.assertEqual(git.call_args_list[1].args, (
             "fetch", "--unshallow", "--no-recurse-submodules", "--no-write-fetch-head",
             "--no-tags", "-q", "--filter=blob:none", "https://github.com/owner/project.git", base,
         ))
+        self.assertEqual(git.call_args_list[-1].args, ("rev-parse", "--is-shallow-repository"))
 
     def test_detects_a_promisor_remote_without_the_partial_clone_extension(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -395,12 +395,17 @@ def fetch_heads(base_sha, prs, check_existing=False):
     options = [f"--filter={selected}"] if selected else []
     if shallow:
         progress("fetching complete Git history before comparing pull requests")
+        failure = None
         try:
             git("fetch", "--unshallow", "--no-recurse-submodules", "--no-write-fetch-head", "--no-tags",
                 "-q", *options, remote, base_sha)
-        except subprocess.CalledProcessError:
-            if git("rev-parse", "--is-shallow-repository").strip() == "true":
-                raise
+        except subprocess.CalledProcessError as error:
+            failure = error
+        if git("rev-parse", "--is-shallow-repository").strip() == "true":
+            if failure is not None:
+                raise failure
+            raise ValueError("repository is still shallow after fetching the upstream base. "
+                             "Fetch the remaining history from the remote that contains it before comparing branches.")
     for start in range(0, len(commits), FETCH_REFS):
         batch = commits[start:start + FETCH_REFS]
         try:
