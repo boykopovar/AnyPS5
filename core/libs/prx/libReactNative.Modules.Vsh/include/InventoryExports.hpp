@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include "prx/libSceNpManager/include/Api.hpp"
 #include "prx/libSceRtc/include/Rtc.hpp"
 
 extern "C" {
@@ -44,11 +45,11 @@ int APS5_VABI LoginMgrInitialize();
 int APS5_VABI LoginMgrSetLoginFlag();
 int APS5_VABI LoginMgrSetUserStatus();
 int APS5_VABI LoginMgrTerminate();
-int APS5_VABI NpStateManagerRegisterCallback();
+int APS5_VABI NpStateManagerRegisterCallback(NpStateCallbackA callback, void* userdata);
 int APS5_VABI NpStateManagerRtcSetTick(RtcDateTime* time, const RtcTick* tick);
 int APS5_VABI NpStateManagerStart();
 int APS5_VABI NpStateManagerStop();
-int APS5_VABI NpStateManagerUnregisterCallback();
+int APS5_VABI NpStateManagerUnregisterCallback(NpStateCallbackA callback, void* userdata);
 int APS5_VABI PSNowGetStatus();
 int APS5_VABI PSNowGetStreamingStatus();
 int APS5_VABI PSNowInitialize();

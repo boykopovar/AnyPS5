@@ -5,6 +5,7 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceHttp/include/Http.hpp"
 #include "prx/libSceNet/include/Net.hpp"
+#include "prx/libSceNpManager/include/Api.hpp"
 #include "prx/libSceRemoteplay/include/Api.hpp"
 #include "prx/libSceRtc/include/Rtc.hpp"
 #include "prx/libSceShare/include/Api.hpp"
@@ -83,6 +84,30 @@ int TerminateNetState_nid_no_patch(NetState& state) {
 int NetHttpId_nid_no_patch(NetState& state) {
     std::lock_guard lock(state.mutex);
     return state.httpId;
+}
+
+constexpr int RN_NP_STATE_NULL_CALLBACK = static_cast<int>(0x81700504);
+
+struct NpCallbackEntry {
+    NpStateCallbackA callback;
+    void* userdata;
+};
+
+struct NpState {
+    std::mutex mutex;
+    std::vector<NpCallbackEntry> callbacks;
+    int npId = 0;
+};
+
+NpState& NpStateInstance_nid_no_patch() {
+    static NpState state;
+    return state;
+}
+
+void APS5_VABI NpStateForward_nid_no_patch(int userId, std::uint32_t state, void* /*unused*/) {
+    NpState& current = NpStateInstance_nid_no_patch();
+    std::lock_guard lock(current.mutex);
+    for (const auto& entry : current.callbacks) entry.callback(userId, state, entry.userdata);
 }
 
 }
@@ -454,24 +479,48 @@ int APS5_VABI LoginMgrTerminate() {
     return sceLoginMgrServerTerminate();
 }
 
-int APS5_VABI NpStateManagerRegisterCallback() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI NpStateManagerRtcSetTick(RtcDateTime* time, const RtcTick* tick) {
     return sceRtcSetTick(time, tick);
 }
 
 int APS5_VABI NpStateManagerStart() {
-    NotImplemented_nid_no_patch(__func__);
+    NpState& state = NpStateInstance_nid_no_patch();
+    std::lock_guard lock(state.mutex);
+    if (state.npId == 0) state.npId = sceNpRegisterStateCallbackA(NpStateForward_nid_no_patch, &state.npId);
+    return 0;
 }
 
 int APS5_VABI NpStateManagerStop() {
-    NotImplemented_nid_no_patch(__func__);
+    NpState& state = NpStateInstance_nid_no_patch();
+    std::lock_guard lock(state.mutex);
+    if (state.npId > 0 && state.callbacks.empty()) {
+        sceNpUnregisterStateCallbackA(state.npId);
+        state.npId = 0;
+    }
+    return 0;
 }
 
-int APS5_VABI NpStateManagerUnregisterCallback() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI NpStateManagerRegisterCallback(NpStateCallbackA callback, void* userdata) {
+    if (!callback) return RN_NP_STATE_NULL_CALLBACK;
+    NpState& state = NpStateInstance_nid_no_patch();
+    std::lock_guard lock(state.mutex);
+    for (const auto& entry : state.callbacks) {
+        if (entry.callback == callback && entry.userdata == userdata) return 0;
+    }
+    state.callbacks.push_back(NpCallbackEntry{callback, userdata});
+    return 0;
+}
+
+int APS5_VABI NpStateManagerUnregisterCallback(NpStateCallbackA callback, void* userdata) {
+    NpState& state = NpStateInstance_nid_no_patch();
+    std::lock_guard lock(state.mutex);
+    for (std::size_t i = 0; i < state.callbacks.size(); ++i) {
+        if (state.callbacks[i].callback == callback && state.callbacks[i].userdata == userdata) {
+            state.callbacks.erase(state.callbacks.begin() + static_cast<std::ptrdiff_t>(i));
+            break;
+        }
+    }
+    return 0;
 }
 
 int APS5_VABI PSNowGetStatus() {

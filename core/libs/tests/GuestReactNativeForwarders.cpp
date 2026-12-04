@@ -101,6 +101,16 @@ void Hs256RoundTrip() {
     Require(CryptographyDecryptAES128CBC_HS256(nullptr, cipher, encrypted, auth, 8, keyMaterial, keyMaterial, mac) == 0);
 }
 
+void NpStateLifecycle() {
+    Require(NpStateManagerRegisterCallback(nullptr, nullptr) == static_cast<int>(0x81700504));
+    Require(NpStateManagerStop() == 0);
+    Require(NpStateManagerStart() == 0);
+    Require(NpStateManagerStart() == 0);
+    Require(NpStateManagerStop() == 0);
+    Require(NpStateManagerStop() == 0);
+    Require(NpStateManagerUnregisterCallback(nullptr, nullptr) == 0);
+}
+
 void NetLibCycle() {
     Require(GetLibHttpCtxId() == 0);
     Require(GetAsmLibHttpCtxId() == 0);
@@ -297,5 +307,7 @@ int main() {
     GcmRoundTrip();
     CbcRoundTrip();
     Hs256RoundTrip();
+    RsaOaepInterop();
     NetLibCycle();
+    NpStateLifecycle();
 }
