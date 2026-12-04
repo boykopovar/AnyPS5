@@ -52,6 +52,24 @@ void CheckFailure(const unsigned char* data, int length, std::initializer_list<s
     for (const auto error : expected)
         Require(ERR_get_error_nid_postfix() == error, "header failure queues source ASN.1 and SSL errors in order");
     Require(ERR_get_error_nid_postfix() == 0, "header failure queues no extra numeric errors");
+
+    LibreSslSsl ssl;
+    std::memset(&ssl, 0x5a, sizeof(ssl));
+    std::array<unsigned char, sizeof(ssl)> sslSnapshot{};
+    std::memcpy(sslSnapshot.data(), &ssl, sizeof(ssl));
+    ERR_clear_error_nid_postfix();
+    LibreSslPutError_nid_no_patch(1, 2, 3);
+    Require(SSL_use_certificate_ASN1_nid_postfix(&ssl, data, length) == 0,
+        "SSL_use_certificate_ASN1 returns zero on an invalid outer certificate header");
+    Require(std::memcmp(sslSnapshot.data(), &ssl, sizeof(ssl)) == 0,
+        "SSL_use_certificate_ASN1 header failures do not access or mutate the SSL object");
+    if (data && length > 0)
+        Require(std::memcmp(inputSnapshot.data(), data, static_cast<std::size_t>(length)) == 0,
+            "SSL_use_certificate_ASN1 header failures do not modify the DER buffer");
+    Require(ERR_get_error_nid_postfix() == PreviousError, "SSL_use_certificate_ASN1 preserves existing errors first");
+    for (const auto error : expected)
+        Require(ERR_get_error_nid_postfix() == error, "SSL_use_certificate_ASN1 queues source ASN.1 and SSL errors in order");
+    Require(ERR_get_error_nid_postfix() == 0, "SSL_use_certificate_ASN1 queues no extra numeric errors");
 }
 
 }
@@ -78,5 +96,36 @@ int main() {
     }
     Require(minimumLengthThrew && ERR_get_error_nid_postfix() == 0,
         "INT_MIN length stays unsupported where the source narrows its decremented bound");
+
+    bool sslMinimumLengthThrew = false;
+    ERR_clear_error_nid_postfix();
+    try {
+        SSL_use_certificate_ASN1_nid_postfix(nullptr, wrongTag, INT_MIN);
+    } catch (const std::exception&) {
+        sslMinimumLengthThrew = true;
+    }
+    Require(sslMinimumLengthThrew && ERR_get_error_nid_postfix() == 0,
+        "SSL_use_certificate_ASN1 INT_MIN length throws without queuing errors");
+
+    bool sslNullPositiveThrew = false;
+    ERR_clear_error_nid_postfix();
+    try {
+        SSL_use_certificate_ASN1_nid_postfix(nullptr, nullptr, 1);
+    } catch (const std::exception&) {
+        sslNullPositiveThrew = true;
+    }
+    Require(sslNullPositiveThrew && ERR_get_error_nid_postfix() == 0,
+        "SSL_use_certificate_ASN1 null buffer with positive length throws");
+
+    constexpr unsigned char emptySequence[]{0x30, 0x00};
+    bool sslValidSequenceThrew = false;
+    ERR_clear_error_nid_postfix();
+    try {
+        SSL_use_certificate_ASN1_nid_postfix(nullptr, emptySequence, sizeof(emptySequence));
+    } catch (const std::exception&) {
+        sslValidSequenceThrew = true;
+    }
+    Require(sslValidSequenceThrew && ERR_get_error_nid_postfix() == 0,
+        "SSL_use_certificate_ASN1 valid outer SEQUENCE throws where X509 decode is unimplemented");
     return 0;
 }

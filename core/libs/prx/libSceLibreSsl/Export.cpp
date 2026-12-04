@@ -24,14 +24,19 @@ namespace {
 
 constexpr std::size_t DesScheduleBytes = 128;
 constexpr int CryptoNumLocks = 41;
+constexpr int EvpLibrary = 6;
 constexpr int Asn1Library = 13;
 constexpr int SslLibrary = 20;
 constexpr int ErrorFunctionUnknown = 0xfff;
+constexpr int ErrorEvpLibrary = 6;
+constexpr int ErrorMallocFailure = 65;
+constexpr int EvpUnsupportedAlgorithm = 156;
 constexpr int Asn1BadObjectHeader = 102;
 constexpr int Asn1HeaderTooLong = 123;
 constexpr int Asn1NestedError = 58;
 constexpr int Asn1SequenceNotConstructed = 149;
 constexpr int Asn1TooLong = 155;
+constexpr int Asn1UnknownPublicKeyType = 163;
 constexpr int Asn1WrongTag = 168;
 constexpr int ErrorAsn1Library = 13;
 
@@ -519,14 +524,44 @@ int APS5_VABI SSL_set_session_nid_postfix(void) {
     return 0;
 }
 
-int APS5_VABI SSL_use_PrivateKey_ASN1_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI SSL_use_PrivateKey_ASN1_nid_postfix(int type, LibreSslSsl* ssl, const unsigned char* data, std::int64_t length) {
+    static_cast<void>(ssl);
+    static_cast<void>(data);
+    static_cast<void>(length);
+    if (type != 0) NotImplemented_nid_no_patch(__func__);
+    void* const pkey = EVP_PKEY_new_nid_postfix();
+    if (!pkey) {
+        LibreSslPutError_nid_no_patch(EvpLibrary, ErrorFunctionUnknown, ErrorMallocFailure, __FILE__, __LINE__);
+        LibreSslPutError_nid_no_patch(Asn1Library, ErrorFunctionUnknown, ErrorEvpLibrary, __FILE__, __LINE__);
+        LibreSslPutError_nid_no_patch(SslLibrary, ErrorFunctionUnknown, ErrorAsn1Library, __FILE__, __LINE__);
+        return 0;
+    }
+    LibreSslPutError_nid_no_patch(EvpLibrary, ErrorFunctionUnknown, EvpUnsupportedAlgorithm, __FILE__, __LINE__);
+    LibreSslPutError_nid_no_patch(Asn1Library, ErrorFunctionUnknown, Asn1UnknownPublicKeyType, __FILE__, __LINE__);
+    EVP_PKEY_free_nid_postfix(pkey);
+    LibreSslPutError_nid_no_patch(SslLibrary, ErrorFunctionUnknown, ErrorAsn1Library, __FILE__, __LINE__);
     return 0;
 }
 
-int APS5_VABI SSL_use_certificate_ASN1_nid_postfix(void) {
+int APS5_VABI SSL_use_certificate_ASN1_nid_postfix(LibreSslSsl* ssl, const unsigned char* data, int length) {
+    static_cast<void>(ssl);
+    if (length < 0) {
+        if (length == INT_MIN || data == nullptr) NotImplemented_nid_no_patch(__func__);
+        unsigned char first = 0;
+        CopyGuestIn(&first, data, sizeof(first), __func__);
+        if ((first & 0x1f) == 0x1f) NotImplemented_nid_no_patch(__func__);
+        PutAsn1Error(Asn1HeaderTooLong);
+        PutAsn1Error(Asn1BadObjectHeader);
+        PutAsn1Error(Asn1NestedError);
+        LibreSslPutError_nid_no_patch(SslLibrary, ErrorFunctionUnknown, ErrorAsn1Library, __FILE__, __LINE__);
+        return 0;
+    }
+    if (length > 0 && data == nullptr) NotImplemented_nid_no_patch(__func__);
+    if (!ParseX509OuterSequenceHeader(data, length)) {
+        LibreSslPutError_nid_no_patch(SslLibrary, ErrorFunctionUnknown, ErrorAsn1Library, __FILE__, __LINE__);
+        return 0;
+    }
     NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 std::uint64_t APS5_VABI SSLeay_nid_postfix(void) {

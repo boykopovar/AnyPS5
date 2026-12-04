@@ -129,5 +129,45 @@ int main() {
     Require(allocationAttempts == allocationsBeforeFailure + 1, "the OOM path attempts one EVP_PKEY allocation");
     Require(frees == freesBeforeFailure, "the OOM path does not free an unallocated key");
     Require(liveAllocations == 0, "a failed key allocation leaves no live key");
+
+    const int allocationsBeforeSslUnsupported = allocationAttempts;
+    const int freesBeforeSslUnsupported = frees;
+    LibreSslPutError_nid_no_patch(2, 3, 17);
+    LibreSslPutError_nid_no_patch(4, 5, 19);
+    Require(SSL_use_PrivateKey_ASN1_nid_postfix(
+        0, nullptr, reinterpret_cast<const unsigned char*>(static_cast<std::uintptr_t>(1)), -77) == 0,
+        "SSL_use_PrivateKey_ASN1 unsupported EVP_PKEY_NONE fails before reading SSL or DER");
+    Require(ERR_get_error_nid_postfix() == firstSentinel && ERR_get_error_nid_postfix() == secondSentinel,
+        "SSL_use_PrivateKey_ASN1 preserves earlier errors in FIFO order");
+    Require(ERR_get_error_nid_postfix() == ErrorCode(6, 0xfff, 156), "SSL_use_PrivateKey_ASN1 queues EVP unsupported algorithm");
+    Require(ERR_get_error_nid_postfix() == ErrorCode(13, 0xfff, 163), "SSL_use_PrivateKey_ASN1 queues ASN.1 unknown key type");
+    Require(ERR_get_error_nid_postfix() == ErrorCode(20, 0xfff, 13), "SSL_use_PrivateKey_ASN1 queues SSL ASN.1 error");
+    Require(ERR_get_error_nid_postfix() == 0, "SSL_use_PrivateKey_ASN1 adds exactly three errors");
+    Require(allocationAttempts == allocationsBeforeSslUnsupported + 1, "SSL_use_PrivateKey_ASN1 allocates one temporary key");
+    Require(frees == freesBeforeSslUnsupported + 1 && liveAllocations == 0, "SSL_use_PrivateKey_ASN1 frees its temporary key");
+
+    const int allocationsBeforeSslOom = allocationAttempts;
+    const int freesBeforeSslOom = frees;
+    LibreSslPutError_nid_no_patch(2, 3, 23);
+    failNextAllocation = true;
+    Require(SSL_use_PrivateKey_ASN1_nid_postfix(
+        0, nullptr, reinterpret_cast<const unsigned char*>(static_cast<std::uintptr_t>(1)), -77) == 0,
+        "SSL_use_PrivateKey_ASN1 failed EVP_PKEY allocation returns zero");
+    Require(ERR_get_error_nid_postfix() == allocationSentinel, "SSL_use_PrivateKey_ASN1 OOM preserves earlier error");
+    Require(ERR_get_error_nid_postfix() == ErrorCode(6, 0xfff, 65), "SSL_use_PrivateKey_ASN1 OOM queues EVP malloc");
+    Require(ERR_get_error_nid_postfix() == ErrorCode(13, 0xfff, 6), "SSL_use_PrivateKey_ASN1 OOM queues ASN.1 EVP-library");
+    Require(ERR_get_error_nid_postfix() == ErrorCode(20, 0xfff, 13), "SSL_use_PrivateKey_ASN1 OOM queues SSL ASN.1-library");
+    Require(ERR_get_error_nid_postfix() == 0, "SSL_use_PrivateKey_ASN1 OOM adds exactly three errors");
+    Require(allocationAttempts == allocationsBeforeSslOom + 1, "SSL_use_PrivateKey_ASN1 OOM attempts one allocation");
+    Require(frees == freesBeforeSslOom && liveAllocations == 0, "SSL_use_PrivateKey_ASN1 OOM frees nothing");
+
+    bool sslSupportedTypeThrew = false;
+    try {
+        SSL_use_PrivateKey_ASN1_nid_postfix(6, nullptr, nullptr, 0);
+    } catch (const std::exception&) {
+        sslSupportedTypeThrew = true;
+    }
+    Require(sslSupportedTypeThrew && ERR_get_error_nid_postfix() == 0,
+        "SSL_use_PrivateKey_ASN1 throws on non-zero key types where decode is unimplemented");
     return 0;
 }
