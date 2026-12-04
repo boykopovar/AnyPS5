@@ -9,6 +9,7 @@
 #include <algorithm>
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include <bit>
 #include <cstdlib>
 #include <initializer_list>
@@ -197,9 +198,9 @@ void Driver::fillClearCount(const Graphics::StorageTexture::FillCoverage& covera
     static constexpr std::array<const char*, 8> names{"none", "exact", "inside", "around", "straddle", "several", "keys", "layer"};
     static AgcDriver::Mutex countsMutex;
     static std::array<std::uint64_t, 8> counts{}, coverBytes{};
-    static std::map<std::uint32_t, std::uint64_t> coveredFormats;
-    static std::map<std::string, std::uint64_t> refusals;
-    static std::map<std::uint32_t, std::uint64_t> keyCodes;
+    static auto& coveredFormats = *new std::map<std::uint32_t, std::uint64_t>;
+    static auto& refusals = *new std::map<std::string, std::uint64_t>;
+    static auto& keyCodes = *new std::map<std::uint32_t, std::uint64_t>;
     static std::uint64_t clears = 0, clearedBytes = 0, layerClears = 0, withOthers = 0, othersInside = 0, discards = 0;
     static auto lastReport = std::chrono::steady_clock::now();
     std::lock_guard lock(countsMutex);
@@ -238,10 +239,10 @@ void Driver::fillClearCount(const Graphics::StorageTexture::FillCoverage& covera
         std::snprintf(text, sizeof(text), " 0x%02x:%llu", code, static_cast<unsigned long long>(count));
         line += text;
     }
-    std::fprintf(stderr, "%s\n", line.c_str());
+    AgcDriver::ProfilePrint_nid_no_patch("%s\n", line.c_str());
     line = "[fill-clear] " + std::to_string(clears) + " fills cleared on resident images (" + std::to_string(clearedBytes >> 20u) + " MiB not stored, " + std::to_string(layerClears) + " one array layer); covers refused:";
     for (const auto& [reason, count] : refusals) line += " " + reason + " " + std::to_string(count);
-    std::fprintf(stderr, "%s\n", line.c_str());
+    AgcDriver::ProfilePrint_nid_no_patch("%s\n", line.c_str());
 }
 
 namespace {
@@ -251,7 +252,7 @@ void drainPendingInputWrites(std::uint32_t queueId, std::initializer_list<std::p
     auto& pipeline = DrawPipeline::Queue0();
     for (const auto& [address, bytes] : inputs) {
         if (!pipeline.Overlaps(address, bytes)) continue;
-        pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x15);
+        pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x15, "fill_inputs");
         return;
     }
 }
@@ -456,7 +457,7 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
                 std::snprintf(text, sizeof(text), " %s %llu/%.0f", coverNames[i], static_cast<unsigned long long>(holdByCover[i]), holdByCoverMs[i]);
                 line += text;
             }
-            std::fprintf(stderr, "[fill] %llu buffer fills (%.0f MiB), %llu stored by the CPU; hold phases ms (cumulative):%s; pre-store flushes %llu (%llu stored an image); stored on the GPU: uniform %llu (%.0f MiB), pattern %llu (%.0f MiB), chain copies %llu\n", static_cast<unsigned long long>(fills.load()), filledBytes.load() / 1048576.0, static_cast<unsigned long long>(cpuFills.load()), line.c_str(), static_cast<unsigned long long>(flushes), static_cast<unsigned long long>(flushed), static_cast<unsigned long long>(uniformFills), uniformBytes / 1048576.0, static_cast<unsigned long long>(patternFills), patternBytes / 1048576.0, static_cast<unsigned long long>(chainCopies));
+            AgcDriver::ProfilePrint_nid_no_patch("[fill] %llu buffer fills (%.0f MiB), %llu stored by the CPU; hold phases ms (cumulative):%s; pre-store flushes %llu (%llu stored an image); stored on the GPU: uniform %llu (%.0f MiB), pattern %llu (%.0f MiB), chain copies %llu\n", static_cast<unsigned long long>(fills.load()), filledBytes.load() / 1048576.0, static_cast<unsigned long long>(cpuFills.load()), line.c_str(), static_cast<unsigned long long>(flushes), static_cast<unsigned long long>(flushed), static_cast<unsigned long long>(uniformFills), uniformBytes / 1048576.0, static_cast<unsigned long long>(patternFills), patternBytes / 1048576.0, static_cast<unsigned long long>(chainCopies));
         }
     }
     };
