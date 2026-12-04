@@ -3174,6 +3174,7 @@ int main(int argc, char** argv) {
         verifyDefaultDirectory(ArgumentPath(argv, 0));
         setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
         setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+        clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
         verifyNanSpeculationKey();
         verifyAtomicReplacement(directory);
         verifyResultRoundTrip();
