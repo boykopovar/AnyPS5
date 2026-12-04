@@ -274,6 +274,7 @@ int APS5_VABI sceKernelMlock_nid_postfix(void* address, std::uint64_t length);
 int APS5_VABI sceKernelMunlock_nid_postfix(void* address, std::uint64_t length);
 int APS5_VABI sceKernelMunlockall_nid_postfix();
 bool APS5_VABI DirectMemoryAliased_nid_postfix(std::uintptr_t address, std::size_t bytes);
+bool APS5_VABI DirectMemoryUse_nid_no_patch(const std::uintptr_t* bounds, std::size_t count, std::uint64_t* direct, std::uint64_t* mapped);
 int APS5_VABI sceKernelJitCreateSharedMemory(const char* name, std::size_t len, int maxProt, int* fdOut);
 int APS5_VABI sceKernelJitCreateAliasOfSharedMemory(int fd, int maxProt, int* fdOut);
 int APS5_VABI sceKernelJitMapSharedMemory(int fd, int prot, void** startOut);
