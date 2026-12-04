@@ -87,12 +87,13 @@ int APS5_VABI sceKernelSignalSema(KernelSema sem, int count) {
  }
 
  std::lock_guard<std::mutex> lock(sem->mutex);
+ const void* caller = __builtin_return_address(0);
  if (count > sem->maxCount - sem->tokenCount) {
   return SCE_KERNEL_ERROR_EINVAL;
  }
  const auto before = sem->tokenCount;
  sem->tokenCount += count;
- if (TraceSync()) std::fprintf(stderr, "[sema] signal %p '%s' count=%d have=%d->%d\n", static_cast<void*>(sem), sem->name.c_str(), count, before, sem->tokenCount);
+ if (TraceSync()) std::fprintf(stderr, "[sema] signal %p '%s' count=%d have=%d->%d caller=%p\n", static_cast<void*>(sem), sem->name.c_str(), count, before, sem->tokenCount, caller);
  if (TraceRing()) SyncTraceRecord_nid_no_patch(SyncTraceSignal, sem, sem->name.c_str(), static_cast<std::uint32_t>(count), static_cast<std::uint32_t>(before) | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(sem->tokenCount)) << 32));
  for (auto it = sem->queue.begin(); it != sem->queue.end();) {
   KernelSemaWaiter* waiter = *it;

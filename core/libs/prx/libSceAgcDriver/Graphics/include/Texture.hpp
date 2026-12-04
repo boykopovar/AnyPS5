@@ -503,6 +503,11 @@ public:
     static void SetFlushFailureForTest(bool fail);
     static int TakeFlushFailureForTest();
     static bool OrderedFlushArmedForTest();
+    struct DrawnStoreCounts {
+        std::uint64_t stores;
+        std::uint64_t regions;
+    };
+    static DrawnStoreCounts TakeDrawnStoreCounts();
     // A consumer found the image current and used it (Refresh, the fast revalidation).
     void NoteProved() const;
     std::uint64_t ProvedPresent() const { return provedPresent.load(std::memory_order_relaxed); }
@@ -840,6 +845,7 @@ private:
     bool keysReplacedByClear() const;
     void takeRefreshProof(bool aliased);
     bool otherPendingOverlaps() const;
+    bool otherPendingInside(std::uint64_t address, std::size_t bytes) const;
     // Marks `count` tracked layers from `first` pending and registers the image (MarkDirty's
     // registration; APS5_EAGER_WRITEBACK=1 stores at once instead).
     void markLayersPending(std::uint32_t first, std::uint32_t count);
