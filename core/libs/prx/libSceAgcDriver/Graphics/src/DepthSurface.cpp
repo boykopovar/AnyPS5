@@ -3428,23 +3428,7 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
         }
     }
     if (ambiguous && std::ranges::find(tookGuest, true) != tookGuest.end()) {
-        const auto uniformWord = [&](std::size_t index) {
-            if (result[index].empty() || result[index].size() % sizeof(std::uint32_t) != 0u) return false;
-            std::uint32_t first = 0u;
-            std::memcpy(&first, result[index].data(), sizeof(first));
-            const auto value = std::bit_cast<float>(first);
-            if (!(value >= 0.0f && value <= 1.0f)) return false;
-            for (std::size_t offset = 0u; offset < result[index].size(); offset += sizeof(std::uint32_t)) {
-                std::uint32_t word = 0u;
-                std::memcpy(&word, result[index].data() + offset, sizeof(word));
-                if (word != first) return false;
-            }
-            return true;
-        };
-        const auto uniformByte = [&](std::size_t index) {
-            return !result[index].empty() && std::all_of(result[index].begin(), result[index].end(), [&](std::byte value) { return value == result[index].front(); });
-        };
-        const auto bareImportable = [&] {
+        const auto depthImportable = [&] {
             const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 4u, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);
             if (result[0].size() != static_cast<std::size_t>(layout.Bytes())) return false;
             std::vector<std::byte> linear(static_cast<std::size_t>(layout.LinearBytes()));
@@ -3463,6 +3447,13 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
             const auto value = std::bit_cast<float>(first);
             return (uniform && value >= 0.0f && value <= 1.0f) || (exact && context.detiler != nullptr && (importsDepthSamples(context, target) || copiesDepthSamples(context, target)));
         };
+        const auto stencilImportable = [&] {
+            const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 1u, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);
+            if (result[1].size() != static_cast<std::size_t>(layout.Bytes())) return false;
+            std::vector<std::byte> linear(static_cast<std::size_t>(layout.LinearBytes()));
+            layout.Detile(result[1], linear);
+            return std::ranges::all_of(linear, [&](std::byte value) { return value == linear.front(); }) || importsStencilSamples(context, target);
+        };
         const bool separateStencil = target.format == VK_FORMAT_D32_SFLOAT_S8_UINT && !target.htileStencil && target.htileDepthOnly;
         const bool htileStencil = target.format == VK_FORMAT_D32_SFLOAT_S8_UINT && target.htileStencil;
         const auto htileProven = [&] {
@@ -3476,8 +3467,8 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
             return true;
         };
         bool importable = true;
-        if (uniformPlaneTarget(target)) importable = uniformWord(0u) && uniformByte(1u);
-        else if (bareDepthTarget(target)) importable = bareImportable();
+        if (uniformPlaneTarget(target)) importable = depthImportable() && stencilImportable();
+        else if (bareDepthTarget(target)) importable = depthImportable();
         else if (target.htileAddress != 0u) importable = htileProven() && (!separateStencil || std::all_of(result[2].begin(), result[2].end(), [&](std::byte value) { return value == static_cast<std::byte>(this->clearStencil); }));
         else importable = false;
         Require(importable, "native multisample depth publication cannot re-import the guest's undecided byte");
