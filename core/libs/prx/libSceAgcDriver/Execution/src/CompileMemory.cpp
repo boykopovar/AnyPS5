@@ -6,6 +6,7 @@
 #else
 #include <fstream>
 #include <iterator>
+#include <unistd.h>
 #endif
 
 namespace AgcDriver {
@@ -86,6 +87,18 @@ CgroupRoom CgroupHeadroom() {
 
 }
 
+std::uint64_t InstalledHostMemory() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    return ::GlobalMemoryStatusEx(&status) != 0 ? static_cast<std::uint64_t>(status.ullTotalPhys) : 0u;
+#else
+    const auto pages = ::sysconf(_SC_PHYS_PAGES);
+    const auto pageSize = ::sysconf(_SC_PAGESIZE);
+    return pages > 0 && pageSize > 0 ? static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(pageSize) : 0u;
+#endif
+}
+
 std::optional<std::uint64_t> HostCompileHeadroom() {
 #ifdef _WIN32
     MEMORYSTATUSEX status{};
@@ -104,7 +117,7 @@ std::optional<std::uint64_t> HostCompileHeadroom() {
 
 CompileMemory& PipelineCompileMemory(CompileMemory* override) {
     if (override != nullptr) return *override;
-    static CompileMemory memory(HostCompileHeadroom, std::chrono::milliseconds(500), CompileReserveFor(std::getenv("APS5_COMPILE_RESERVE_MB")), jobCompileHeadroom);
+    static CompileMemory memory(HostCompileHeadroom, std::chrono::milliseconds(500), CompileReserveFor(InstalledHostMemory(), std::getenv("APS5_COMPILE_RESERVE_MB")), jobCompileHeadroom);
     return memory;
 }
 

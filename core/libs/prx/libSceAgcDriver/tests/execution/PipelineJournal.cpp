@@ -323,6 +323,24 @@ std::array<std::uint32_t, 2> AddressWords(const Block& block) {
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
 }
 
+void CompileReserveTest(AgcDriver::VulkanDevice& device) {
+    device.WaitForPipelineJournalReplay();
+    Block output(BlockBytes);
+    std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
+    const auto code = ComputeCode(0);
+    const auto shader = CompileCompute(device, code, AddressWords(output), 32);
+    const auto address = reinterpret_cast<std::uintptr_t>(code.data());
+    Require(device.ComputePipelineAhead(shader) == AgcDriver::VulkanDevice::PipelineAhead::Start, "the first compute prebuild was not queued");
+    device.PrebuildComputePipeline(shader, address);
+    Require(!device.HasComputePipeline(shader), "a background pipeline was built without enough host memory to leave the configured reserve");
+    Require(device.ComputePipelineAhead(shader) == AgcDriver::VulkanDevice::PipelineAhead::Unavailable, "the refused background pipeline was queued again instead of falling back to first use");
+    device.Dispatch(shader, 1, 1, 1, {}, address);
+    device.WaitIdle();
+    Require(device.HasComputePipeline(shader), "the configured background reserve held up a foreground build");
+    ExpectConstantStore(output, "the foreground pipeline did not run");
+    AgcDriver::Graphics::FlushPipelineJournal();
+}
+
 void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
     using AgcDriver::VulkanDevice;
     Block output(BlockBytes);
@@ -361,22 +379,6 @@ void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
     ExpectConstantStore(output, "the dispatch after the background create failed");
     const auto after = VulkanDevice::ComputePipelineCounts();
     Require(after.joined == before.joined + 1 && after.backgroundFallbacks == before.backgroundFallbacks + 1 && after.created == before.created + 1 && after.ahead == before.ahead, "the dispatch did not join the background build and create exactly one foreground pipeline");
-}
-
-void CompileReserveTest(AgcDriver::VulkanDevice& device) {
-    device.WaitForPipelineJournalReplay();
-    Block output(BlockBytes);
-    std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
-    const auto code = ComputeCode(0);
-    const auto shader = CompileCompute(device, code, AddressWords(output), 32);
-    const auto address = reinterpret_cast<std::uintptr_t>(code.data());
-    device.PrebuildComputePipeline(shader, address);
-    Require(!device.HasComputePipeline(shader), "a background pipeline was built without enough host memory to leave the configured reserve");
-    device.Dispatch(shader, 1, 1, 1, {}, address);
-    device.WaitIdle();
-    Require(device.HasComputePipeline(shader), "the configured background reserve held up a foreground build");
-    ExpectConstantStore(output, "the foreground pipeline did not run");
-    AgcDriver::Graphics::FlushPipelineJournal();
 }
 
 void KeepVulkanDriversLoaded() {
