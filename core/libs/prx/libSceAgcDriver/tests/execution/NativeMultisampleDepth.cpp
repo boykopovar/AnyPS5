@@ -6467,8 +6467,10 @@ void CheckPs4Target(Context context, std::uint32_t samples, bool depthOnly) {
         Require(word == expanded, "PS4 depth publication did not expand the HTILE of the target");
     }
     checkSamples(true);
-    for (const auto other : {VkExtent2D{64u, 64u}, VkExtent2D{32u, 48u}, VkExtent2D{16u, 16u}, VkExtent2D{128u, 96u}}) Require(CachedSampledTexture(context, Ps4SampleWords(target.address, other, extent.width, samples, 4u, 7u, planes.depthIndex)) != nullptr, "a PS4 depth target was not sampled through another smaller T#");
+    for (const auto other : {VkExtent2D{64u, 72u}, VkExtent2D{32u, 120u}, VkExtent2D{16u, 80u}, VkExtent2D{128u, 96u}}) Require(CachedSampledTexture(context, Ps4SampleWords(target.address, other, extent.width, samples, 4u, 7u, planes.depthIndex)) != nullptr, "a PS4 depth target was not sampled through another smaller T#");
     Require(!DepthSurfaceHolds(context, resource, texture.get()), "a PS4 depth target kept the copy of the oldest of five T# sizes");
+    const auto depthTiles = GcnTiling(GcnTileMode(planes.depthIndex), 4u, samples);
+    if (depthTiles.splitSlices > 1u && depthTiles.blockHeight < extent.height) TargetRefuses([&] { CachedSampledTexture(context, Ps4SampleWords(target.address, {64u, depthTiles.blockHeight}, extent.width, samples, 4u, 7u, planes.depthIndex)); }, "whose split slices lie at another stride than its target's is not implemented");
     if (planes.stencilIndex == 2u) {
         auto other = target;
         other.gcnStencilTileIndex = 1u;
@@ -6520,6 +6522,16 @@ void CheckPs4Refusals(Context context, std::uint32_t samples) {
     NoteDepthSurfaceWrite(context, target);
     const auto smaller = Ps4SampleWords(target.address, {96u, 112u}, extent.width, samples, 4u, 7u);
     TargetRefuses([&] { DepthSurfaceFirstSample(context, smaller, DecodeTextureResource(smaller), {}); }, "through a T# smaller than the target is not implemented");
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D tallExtent{128u, 256u};
+    TargetMemory tallMemory(tallExtent.width * tallExtent.height * 4u * samples, true, true, true), tallStencil(tallExtent.width * tallExtent.height * samples, true, true, true);
+    std::memset(metadata.Data(), 0, 65536u);
+    const auto twoRows = Ps4Target(tallMemory.Address(), tallStencil.Address(), metadata.Address(), tallExtent, samples);
+    Require(GcnTiling(GcnTileMode(twoRows.gcnDepthTileIndex), 4u, samples).splitSlices > 1u && GcnTiling(GcnTileMode(twoRows.gcnDepthTileIndex), 4u, samples).blockHeight == 128u, "the tall PS4 depth fixture does not split its micro tiles over two macro tile rows");
+    DepthSurfaceView(context, twoRows);
+    NoteDepthSurfaceWrite(context, twoRows);
+    TargetRefuses([&] { CachedSampledTexture(context, Ps4SampleWords(twoRows.address, {128u, 128u}, tallExtent.width, samples, 4u, 7u)); }, "whose split slices lie at another stride than its target's is not implemented");
+    ClearDepthSurfaces(context.device);
     std::printf("PS4 native depth refusals checked at %u samples\n", samples);
 }
 
