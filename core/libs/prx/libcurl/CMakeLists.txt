@@ -62,6 +62,10 @@ endforeach()
 if(CMAKE_TOOLCHAIN_FILE)
     list(APPEND curlBackendOptions -DCMAKE_TOOLCHAIN_FILE:FILEPATH=${CMAKE_TOOLCHAIN_FILE})
 endif()
+if(APPLE)
+    string(REPLACE ";" "|" curlBackendArchitectures "${CMAKE_OSX_ARCHITECTURES}")
+    list(APPEND curlBackendOptions -DCMAKE_OSX_ARCHITECTURES:STRING=${curlBackendArchitectures})
+endif()
 
 ExternalProject_Add(anyps5_curl_build
     SOURCE_DIR ${curlSourceDir}
@@ -70,6 +74,7 @@ ExternalProject_Add(anyps5_curl_build
     UPDATE_COMMAND ""
     PATCH_COMMAND ""
     INSTALL_COMMAND ""
+    LIST_SEPARATOR |
     CMAKE_ARGS ${curlBackendOptions}
     BUILD_ALWAYS TRUE
     BUILD_BYPRODUCTS ${curlBackendArchive}
@@ -86,6 +91,8 @@ if(WIN32)
     set_property(TARGET anyps5_curl_backend APPEND PROPERTY INTERFACE_LINK_LIBRARIES ws2_32 winmm crypt32 bcrypt)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_property(TARGET anyps5_curl_backend APPEND PROPERTY INTERFACE_LINK_LIBRARIES pthread)
+elseif(APPLE)
+    set_property(TARGET anyps5_curl_backend APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-framework CoreFoundation" "-framework SystemConfiguration")
 endif()
 
 add_library(libcurl SHARED EXCLUDE_FROM_ALL
