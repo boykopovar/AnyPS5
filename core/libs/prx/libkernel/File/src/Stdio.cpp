@@ -394,6 +394,7 @@ static std::int64_t NativePositionedTransfer(int descriptor, void* buf, std::siz
         errno = write ? EBADF : EISDIR;
         return -1;
     }
+    if (File::IsNullDevice(descriptor)) return write ? static_cast<std::int64_t>(nbytes) : 0;
     LARGE_INTEGER position{};
     if (::GetFileType(handle) != FILE_TYPE_DISK || !::SetFilePointerEx(handle, LARGE_INTEGER{}, &position, FILE_CURRENT)) {
         errno = ESPIPE;
@@ -1394,12 +1395,19 @@ int64_t APS5_VABI lseek_nid_postfix(int d, int64_t offset, int whence) {
     return PosixResult(sceKernelLseek(d, offset, whence));
 }
 
+static int ArchivedMkdirError(const std::filesystem::path& native) {
+    const auto target = WithoutTrailingSeparator(native);
+    if (AppArchiveOnly_nid_no_patch(target)) return GUEST_EEXIST;
+    return AppArchiveCreateError_nid_no_patch(target);
+}
+
 int APS5_VABI mkdir_nid_postfix(const char* path, uint16_t mode) {
     std::string copy;
     if (const int error = PathError(path, copy)) return PosixFailure(error);
     path = copy.c_str();
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(path, native)) return PosixFailure(error);
+    if (const int error = ResolvePathError_nid_no_patch(path, native, false, true)) return PosixFailure(error);
+    if (const int archived = ArchivedMkdirError(native)) return PosixFailure(archived);
     if (NativeMkdir(native, mode) != 0) {
         const int nativeError = errno;
 #ifdef _WIN32
@@ -1636,9 +1644,8 @@ int APS5_VABI sceKernelFdatasync(int fd) {
 
 int APS5_VABI sceKernelWriteThrottlingStatus(std::uint64_t* status) {
     if (status == nullptr) return SceErrorFromErrno(GUEST_EINVAL);
-    const std::uint64_t values[4]{std::numeric_limits<std::uint32_t>::max(), 0, 0, 0};
-    if (!GuestCopyOut_nid_no_patch(status, values, sizeof(values))) return SceErrorFromErrno(GUEST_EFAULT);
-    return 0;
+    if (!GuestWritable_nid_no_patch(status, 4 * sizeof(*status))) return SceErrorFromErrno(GUEST_EFAULT);
+    return SCE_KERNEL_ERROR_ESRCH;
 }
 
 #ifdef _WIN32
@@ -1859,8 +1866,9 @@ static int KernelMkdir(const char* path, uint16_t mode) {
     path = copy.c_str();
     if (copy.empty()) return SceErrorFromErrno(GUEST_ENOENT);
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(path, native)) return SceKernelError(error);
+    if (const int error = ResolvePathError_nid_no_patch(path, native, false, true)) return SceKernelError(error);
     while (!native.has_filename() && native.has_relative_path()) native = native.parent_path();
+    if (const int archived = ArchivedMkdirError(native)) return SceErrorFromErrno(archived);
 #ifdef _WIN32
     std::error_code pathError;
     const auto verbatimNative = NativeVerbatimPath_nid_no_patch(native, pathError, WindowsMaxDirectoryPathLength);
