@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <chrono>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -129,6 +130,50 @@ void presentationUploadAccounting(const Context& base) {
     std::puts("presentation upload allocation, resize and cleanup accounting passed");
 }
 
+PFN_vkGetDeviceProcAddr realDeviceProc = nullptr;
+const VkPhysicalDeviceMemoryProperties* refusedMemory = nullptr;
+std::uint32_t refusedAllocations = 0;
+
+VKAPI_ATTR VkResult VKAPI_CALL refuseDeviceLocal(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* allocator, VkDeviceMemory* memory) {
+    const auto heap = refusedMemory->memoryTypes[info->memoryTypeIndex].heapIndex;
+    if ((refusedMemory->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+        ++refusedAllocations;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    return reinterpret_cast<PFN_vkAllocateMemory>(realDeviceProc(device, "vkAllocateMemory"))(device, info, allocator, memory);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL refusingDeviceProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkAllocateMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(refuseDeviceLocal);
+    return realDeviceProc(device, name);
+}
+
+void meshWindowHostFallback(const Context& context) {
+    if (!context.HostMemoryType(~0u)) {
+        std::puts("mesh window host-memory placement skipped: the device has no host memory type");
+        return;
+    }
+    drain(context);
+    const auto baseline = MemoryAccounting::Read(context.device).allocations.size();
+    auto refusing = context;
+    refusing.functions = nullptr;
+    realDeviceProc = context.deviceProc;
+    refusedMemory = &context.memory;
+    refusedAllocations = 0;
+    refusing.deviceProc = refusingDeviceProc;
+    MeshWindowSetLayout(refusing);
+    PrepareMeshWindow(refusing);
+    Require(refusedAllocations != 0, "the device-local mesh window allocation was not attempted first");
+    const auto snapshot = MemoryAccounting::Read(context.device);
+    Require(snapshot.complete && snapshot.allocations.size() == baseline + 1, "the mesh window placed in host memory was not counted exactly once");
+    const auto found = std::find_if(snapshot.allocations.begin(), snapshot.allocations.end(), [](const auto& allocation) { return allocation.category == "mesh window"; });
+    Require(found != snapshot.allocations.end() && found->heap < context.memory.memoryHeapCount && (context.memory.memoryHeaps[found->heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0, "the mesh window was not placed in host memory when device-local memory was full");
+    ReleaseMeshWindow(context.device);
+    drain(context);
+    Require(MemoryAccounting::Read(context.device).allocations.size() == baseline, "the mesh window placed in host memory left an allocation counted after release");
+    std::puts("mesh window host-memory placement when device-local memory is full passed");
+}
+
 void meshWindowAccounting(const Context& context) {
     drain(context);
     const auto baseline = MemoryAccounting::Read(context.device).allocations.size();
@@ -181,7 +226,10 @@ int main() {
             Require(MemoryAccounting::Read(context.device).allocations.size() == baseline, "pixel function LDS destruction left an allocation counted");
             std::puts("pixel function LDS allocation accounting and cleanup passed");
         }
-        if (TargetHasCapability(device->Target(), spv::CapabilityMeshShadingEXT)) meshWindowAccounting(context);
+        if (TargetHasCapability(device->Target(), spv::CapabilityMeshShadingEXT)) {
+            meshWindowAccounting(context);
+            meshWindowHostFallback(context);
+        }
         presentationAccounting(context);
         presentationUploadAccounting(context);
         {
