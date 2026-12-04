@@ -30,7 +30,7 @@ using NativeHandle = std::unique_ptr<UIDNA, decltype(&uidna_close)>;
 
 std::mutex HandlesMutex;
 std::deque<HandleToken> HandleTokens;
-std::unordered_map<const UIDNA*, NativeHandle> Handles;
+std::unordered_map<const UIDNA*, std::shared_ptr<UIDNA>> Handles;
 
 std::int32_t ReadStatus(const std::int32_t* error) {
     std::int32_t status;
@@ -84,15 +84,18 @@ std::int32_t Convert(ConvertFunction convert, const UIDNA* idna, const char16_t*
         WriteStatus(error, previous, U_ILLEGAL_ARGUMENT_ERROR);
         return 0;
     }
-    const std::lock_guard lock(HandlesMutex);
-    const auto found = Handles.find(idna);
-    if (found == Handles.end()) NotImplemented_nid_no_patch(__func__);
-    const auto* native = found->second.get();
+    std::shared_ptr<UIDNA> native;
+    {
+        const std::lock_guard lock(HandlesMutex);
+        const auto found = Handles.find(idna);
+        if (found == Handles.end()) NotImplemented_nid_no_patch(__func__);
+        native = found->second;
+    }
     try {
         const auto input = ReadName(name, length);
         UIDNAInfo preflightInfo = UIDNA_INFO_INITIALIZER;
         auto status = static_cast<UErrorCode>(previous);
-        const auto required = convert(native, input.data(), static_cast<std::int32_t>(input.size()), nullptr, 0,
+        const auto required = convert(native.get(), input.data(), static_cast<std::int32_t>(input.size()), nullptr, 0,
                                       &preflightInfo, &status);
         const auto bounded = static_cast<std::int32_t>(std::min<std::int64_t>(capacity,
             std::max<std::int64_t>(input.size(), static_cast<std::int64_t>(required) + 1)));
@@ -101,7 +104,7 @@ std::int32_t Convert(ConvertFunction convert, const UIDNA* idna, const char16_t*
         std::memcpy(nativeInfo.data(), &infoSize, sizeof(infoSize));
         status = static_cast<UErrorCode>(previous);
         const auto perform = [&](char16_t* buffer, std::int32_t bufferCapacity) {
-            return convert(native, input.data(), static_cast<std::int32_t>(input.size()), buffer, bufferCapacity,
+            return convert(native.get(), input.data(), static_cast<std::int32_t>(input.size()), buffer, bufferCapacity,
                            reinterpret_cast<UIDNAInfo*>(nativeInfo.data()), &status);
         };
         std::int32_t count;
@@ -136,8 +139,12 @@ extern "C" {
 
 void APS5_VABI uidna_close_nid_postfix(UIDNA* idna) {
     if (!idna) return;
-    const std::lock_guard lock(HandlesMutex);
-    if (Handles.erase(idna) == 0) NotImplemented_nid_no_patch(__func__);
+    decltype(Handles)::node_type closing;
+    {
+        const std::lock_guard lock(HandlesMutex);
+        closing = Handles.extract(idna);
+    }
+    if (closing.empty()) NotImplemented_nid_no_patch(__func__);
 }
 
 std::int32_t APS5_VABI uidna_nameToASCII_nid_postfix(const UIDNA* idna, const char16_t* name, std::int32_t length,
@@ -160,10 +167,11 @@ UIDNA* APS5_VABI uidna_openUTS46_nid_postfix(std::uint32_t options, std::int32_t
     WriteStatus(error, previous, status);
     if (!native) return nullptr;
     try {
+        const std::shared_ptr<UIDNA> owner(std::move(native));
         const std::lock_guard lock(HandlesMutex);
         auto* handle = reinterpret_cast<UIDNA*>(&HandleTokens.emplace_back());
         try {
-            Handles.emplace(handle, std::move(native));
+            Handles.emplace(handle, owner);
         } catch (...) {
             HandleTokens.pop_back();
             throw;
