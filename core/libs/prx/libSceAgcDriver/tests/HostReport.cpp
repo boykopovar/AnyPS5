@@ -68,7 +68,7 @@ const char* KnownKind(std::string_view name) {
 }
 
 std::string Line(const std::vector<std::string>& environment, const std::vector<std::string>& redactions = {}) {
-    const auto report = AgcDriver::FormatBootFeatureManifest(environment, AgcDriver::BootFeatureSwitches, redactions);
+    const auto report = AgcDriver::FormatBootFeatureManifest(environment, AgcDriver::BootFeatureSwitches, redactions, {"0", 0, 1, 2});
     return report.substr(0, report.find('\n') + 1);
 }
 
@@ -124,7 +124,8 @@ void TestBootFeatureManifest() {
             "APS5_NO_EQUALS",
             "XAPS5_FAST_F32=1",
     };
-    const auto report = AgcDriver::FormatBootFeatureManifest(environment, known, {"alice", "workstation"});
+    const AgcDriver::BootFeatureBuild build{"0123456789ab", -1, 0x84ae4a8d6906141bull, 0x1a993334164c680eull};
+    const auto report = AgcDriver::FormatBootFeatureManifest(environment, known, {"alice", "workstation"}, build);
     const std::string expected =
             "[features] ANYPS5_AUDIO_DEVICE=<set> length=12\n"
             "[features] ANYPS5_LOG_FILE=<set> length=17\n"
@@ -156,6 +157,8 @@ void TestBootFeatureManifest() {
     const auto summary = report.substr(std::min(expected.size(), report.size()));
     Check(summary.starts_with("[features] known=19 set=26 unknown=7 known_hash=") && summary.ends_with("\n") && std::count(summary.begin(), summary.end(), '\n') == 1,
             "the boot feature summary did not count the known and set switches");
+    Check(summary.find(" revision=0123456789ab dirty=unknown shader_cache_build_source_version=84ae4a8d6906141b shader_cache_source_version=1a993334164c680e\n") != std::string::npos,
+            "the boot feature summary did not name the revision and both shader cache versions");
     std::string folded = report;
     std::transform(folded.begin(), folded.end(), folded.begin(), [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
     for (const char* leak : {"alice_", "_alice_", "/home", "secret", "customer", "aabbcc", "a:3", "session", "\xc3", "redacted"})
@@ -223,7 +226,7 @@ void TestBootFeatureManifest() {
     std::vector<std::string> everything;
     for (const auto& entry : switches) everything.push_back(std::string(entry.name) + "=1");
     for (const auto& redactions : {std::vector<std::string>{"max"}, std::vector<std::string>{"a"}, std::vector<std::string>{"dump", "trace", "aps5", "anyps5"}}) {
-        const auto all = AgcDriver::FormatBootFeatureManifest(everything, switches, redactions);
+        const auto all = AgcDriver::FormatBootFeatureManifest(everything, switches, redactions, {"0", 0, 1, 2});
         std::size_t begin = 0;
         bool verbatim = true;
         for (const auto& entry : switches) {
@@ -236,14 +239,20 @@ void TestBootFeatureManifest() {
         Check(verbatim, "a user or host name changed a known switch name");
         Check(all.find(" unknown=0 ") != std::string::npos, "a known switch was counted as unknown");
     }
-    const auto none = AgcDriver::FormatBootFeatureManifest({}, known, {});
-    Check(none.starts_with("[features] known=19 set=0 unknown=0 known_hash=") && none.ends_with("\n"),
+    const AgcDriver::BootFeatureBuild clean{"0123456789ab", 0, 1, 2};
+    const auto none = AgcDriver::FormatBootFeatureManifest({}, known, {}, clean);
+    Check(none.starts_with("[features] known=19 set=0 unknown=0 known_hash=") && none.find(" dirty=0 shader_cache_build_source_version=0000000000000001 shader_cache_source_version=0000000000000002\n") != std::string::npos,
             "an environment without switches did not print only the summary");
     const auto hashOf = [](const std::string& text) { return text.substr(text.find("known_hash="), 19); };
     const AgcDriver::BootFeatureSwitch fewer[] = {{"APS5_CONTROL", "presence"}};
     const AgcDriver::BootFeatureSwitch retyped[] = {{"APS5_CONTROL", "string"}};
-    Check(hashOf(none) != hashOf(AgcDriver::FormatBootFeatureManifest({}, fewer, {})), "the known switch hash did not change with the list");
-    Check(hashOf(AgcDriver::FormatBootFeatureManifest({}, retyped, {})) != hashOf(AgcDriver::FormatBootFeatureManifest({}, fewer, {})), "the known switch hash did not change with a kind");
+    Check(hashOf(none) != hashOf(AgcDriver::FormatBootFeatureManifest({}, fewer, {}, clean)), "the known switch hash did not change with the list");
+    Check(hashOf(AgcDriver::FormatBootFeatureManifest({}, retyped, {}, clean)) != hashOf(AgcDriver::FormatBootFeatureManifest({}, fewer, {}, clean)), "the known switch hash did not change with a kind");
+    const auto unknownBuild = AgcDriver::FormatBootFeatureManifest({}, known, {}, {"", 1, 1, std::nullopt});
+    Check(unknownBuild.find(" revision=unknown dirty=1 ") != std::string::npos && unknownBuild.ends_with(" shader_cache_source_version=none\n"),
+            "an empty revision or an uncomputed cache version was not named");
+    const std::string longRevision(400, 'f');
+    Check(AgcDriver::FormatBootFeatureManifest({}, known, {}, {longRevision, 0, 1, 2}).find(" revision=" + longRevision + " dirty=0 ") != std::string::npos, "a long revision was cut");
     Check(Line({"ANYPS5_SHADER_CACHE_DIR=123456"}) == "[features] ANYPS5_SHADER_CACHE_DIR=<set> length=6\n", "a numeric shader cache path was printed");
     Check(Line({"APS5_EBOOT=123456"}) == "[features] APS5_EBOOT=<set> length=6\n", "a numeric executable path was printed");
     for (const std::string name : {"APS5_TRACE_DIR", "APS5_FRAME_CAPTURE", "APS5_DUMP_SUBMITS", "APS5_PAD_SCRIPT", "ANYPS5_INPUT_CONFIG", "ANYPS5_LOG_FILE"}) {
@@ -265,7 +274,7 @@ void TestBootFeatureManifest() {
     Check(Scanned("ANYPS5_BOOT_MANIFEST_GONE="), "the environment scan missed a second set switch");
     Check(std::none_of(scanned.begin(), scanned.end(), [](const std::string& entry) { return !entry.starts_with("APS5_") && !entry.starts_with("ANYPS5_"); }),
             "the environment scan kept a variable that is not a switch");
-    const auto live = AgcDriver::FormatBootFeatureManifest(scanned, switches, {});
+    const auto live = AgcDriver::FormatBootFeatureManifest(scanned, switches, {}, clean);
     Check(live.find("[features] APS5_BOOT_MANIFEST_SCAN=<set> unknown\n") != std::string::npos, "a switch the code does not read was not marked unknown");
     ClearVariable("ANYPS5_BOOT_MANIFEST_GONE");
     Check(!Scanned("ANYPS5_BOOT_MANIFEST_GONE="), "the environment scan kept an unset switch");

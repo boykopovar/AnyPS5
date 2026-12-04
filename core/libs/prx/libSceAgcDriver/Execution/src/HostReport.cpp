@@ -291,6 +291,29 @@ std::string hexDigits(const std::uint64_t value, const int width) {
     return buffer;
 }
 
+void appendEscaped(std::string& output, std::string_view text) {
+    constexpr char digits[] = "0123456789abcdef";
+    for (const char character : text) {
+        const auto value = static_cast<unsigned char>(character);
+        switch (character) {
+            case '\\': output += "\\\\"; break;
+            case '"': output += "\\\""; break;
+            case '\n': output += "\\n"; break;
+            case '\r': output += "\\r"; break;
+            case '\t': output += "\\t"; break;
+            default:
+                if (value < 0x20u || value >= 0x7fu) {
+                    output += "\\x";
+                    output += digits[value >> 4u];
+                    output += digits[value & 0xfu];
+                } else {
+                    output += character;
+                }
+                break;
+        }
+    }
+}
+
 std::string tokenPlaceholder(const std::string& token) {
     auto begin = token.find_first_not_of("(\"'[,;");
     auto end = token.find_last_not_of(")\"']',;");
@@ -535,7 +558,7 @@ std::vector<std::string> BootFeatureEnvironment(std::vector<std::string>* redact
     return entries;
 }
 
-std::string FormatBootFeatureManifest(const std::vector<std::string>& environment, std::span<const BootFeatureSwitch> known, const std::vector<std::string>& redactions) {
+std::string FormatBootFeatureManifest(const std::vector<std::string>& environment, std::span<const BootFeatureSwitch> known, const std::vector<std::string>& redactions, const BootFeatureBuild& build) {
     std::vector<std::pair<std::string_view, std::string_view>> set;
     for (const auto& entry : environment) {
         const std::string_view text = entry;
@@ -577,7 +600,12 @@ std::string FormatBootFeatureManifest(const std::vector<std::string>& environmen
         hash(entry.kind, '\n');
     }
     report += "[features] known=" + std::to_string(known.size()) + " set=" + std::to_string(set.size()) + " unknown=" + std::to_string(unknown) +
-        " known_hash=" + hexDigits((knownHash ^ (knownHash >> 32u)) & 0xffffffffu, 8) + "\n";
+        " known_hash=" + hexDigits((knownHash ^ (knownHash >> 32u)) & 0xffffffffu, 8) + " revision=";
+    if (build.revision.empty()) report += "unknown";
+    else appendEscaped(report, build.revision);
+    report += std::string(" dirty=") + (build.dirty < 0 ? "unknown" : build.dirty == 0 ? "0" : "1") +
+        " shader_cache_build_source_version=" + hexDigits(build.buildSourceVersion, 16) +
+        " shader_cache_source_version=" + (build.sourceVersion ? hexDigits(*build.sourceVersion, 16) : std::string("none")) + "\n";
     return report;
 }
 
