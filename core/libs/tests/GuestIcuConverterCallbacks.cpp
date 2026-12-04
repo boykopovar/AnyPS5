@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "unicode/ucnv.h"
+#include "ucnv_bld.h"
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -22,8 +23,18 @@
 
 #undef ucnv_setFromUCallBack
 #undef ucnv_setToUCallBack
+#undef ucnv_cbFromUWriteBytes
 
 namespace {
+
+std::array<std::uintptr_t, 5> expectedWrites{};
+std::uint32_t observedWrites = 0;
+
+void ObserveHostWrite(std::uintptr_t address, std::size_t bytes) {
+    for (std::size_t index = 0; index < expectedWrites.size(); ++index)
+        if (bytes && address == expectedWrites[index]) observedWrites |= 1u << index;
+    errno = EIO;
+}
 
 static_assert(std::is_same_v<decltype(&ucnv_setFromUCallBack),
                              void (APS5_VABI*)(UConverter*, Icu::ConverterFromUCallback, const void*,
@@ -213,6 +224,98 @@ void ReplacementCallbacks() {
         Require(Rejects([&] { UCNV_TO_U_CALLBACK_ESCAPE_nid_postfix(unused, nullptr, nullptr, 0, reason, &status); }), "TO ESCAPE rejects values outside the enum range");
     }
     Require(status == 10, "invalid replacement reasons preserve the error");
+}
+
+void WriteBytes() {
+    std::array<char, 8> target{'L', 'x', 'x', 'x', 'x', 'x', 'x', 'R'};
+    std::array<std::int32_t, 8> offsets{11, 12, 13, 14, 15, 16, 17, 18};
+    const std::array<char, 4> source{'a', '\0', static_cast<char>(0xff), 'z'};
+    UConverterFromUnicodeArgs arguments{};
+    arguments.size = sizeof(arguments);
+    arguments.target = target.data() + 2;
+    arguments.targetLimit = target.data() + 6;
+    arguments.offsets = offsets.data() + 2;
+    std::int32_t error = U_ZERO_ERROR;
+    errno = 73;
+    ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(&arguments), source.data(), 4, -19, &error);
+    Require(error == U_ZERO_ERROR, "byte writer success status");
+    Require(arguments.target == target.data() + 6, "byte writer advances target");
+    Require(arguments.offsets == offsets.data() + 6, "byte writer advances offsets");
+    Require(target == std::array<char, 8>{'L', 'x', 'a', '\0', static_cast<char>(0xff), 'z', 'x', 'R'}, "byte writer output and guards");
+    Require(offsets == std::array<std::int32_t, 8>{11, 12, -19, -19, -19, -19, 17, 18}, "byte writer offsets and guards");
+    Require(source == std::array<char, 4>{'a', '\0', static_cast<char>(0xff), 'z'}, "byte writer preserves source");
+    Require(errno == 73, "byte writer preserves errno");
+
+    UConverter converter{};
+    target = {'L', 'x', 'x', 'x', 'x', 'x', 'x', 'R'};
+    offsets = {11, 12, 13, 14, 15, 16, 17, 18};
+    arguments.converter = &converter;
+    arguments.target = target.data() + 2;
+    arguments.targetLimit = target.data() + 4;
+    arguments.offsets = offsets.data() + 2;
+    error = U_ZERO_ERROR;
+    expectedWrites = {reinterpret_cast<std::uintptr_t>(&arguments),
+                      reinterpret_cast<std::uintptr_t>(arguments.target),
+                      reinterpret_cast<std::uintptr_t>(arguments.offsets),
+                      reinterpret_cast<std::uintptr_t>(&converter),
+                      reinterpret_cast<std::uintptr_t>(&error)};
+    observedWrites = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ObserveHostWrite);
+    errno = 73;
+    ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(&arguments), source.data(), 4, 23, &error);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(observedWrites == 31, "byte writer guards every native output");
+    Require(errno == 73, "byte writer preserves errno across write-watch hooks");
+    Require(error == U_BUFFER_OVERFLOW_ERROR, "byte writer overflow status");
+    Require(arguments.target == target.data() + 4 && arguments.offsets == offsets.data() + 4, "byte writer overflow advances output pointers");
+    Require(target == std::array<char, 8>{'L', 'x', 'a', '\0', 'x', 'x', 'x', 'R'}, "byte writer overflow target and guards");
+    Require(offsets == std::array<std::int32_t, 8>{11, 12, 23, 23, 15, 16, 17, 18}, "byte writer overflow offsets and guards");
+    Require(converter.charErrorBufferLength == 2 && converter.charErrorBuffer[0] == 0xff && converter.charErrorBuffer[1] == 'z', "byte writer overflow buffer");
+
+    constexpr auto capacity = sizeof(converter.charErrorBuffer);
+    std::array<char, capacity + 2> boundarySource{};
+    boundarySource.fill('b');
+    arguments.target = target.data() + 2;
+    arguments.targetLimit = arguments.target + 1;
+    arguments.offsets = offsets.data() + 2;
+    const auto beforeTarget = target;
+    const auto beforeOffsets = offsets;
+    error = U_ZERO_ERROR;
+    Require(Rejects([&] {
+        ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(&arguments), boundarySource.data(),
+                             static_cast<std::int32_t>(boundarySource.size()), 9, &error);
+    }), "byte writer rejects overflow beyond converter capacity");
+    Require(target == beforeTarget && offsets == beforeOffsets && error == U_ZERO_ERROR &&
+            converter.charErrorBufferLength == 2 && arguments.target == target.data() + 2 &&
+            arguments.offsets == offsets.data() + 2, "capacity rejection preserves callback state");
+    ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(&arguments), boundarySource.data(),
+                         static_cast<std::int32_t>(capacity + 1), 9, &error);
+    Require(error == U_BUFFER_OVERFLOW_ERROR && converter.charErrorBufferLength == capacity &&
+            converter.charErrorBuffer[capacity - 1] == 'b', "byte writer accepts exact overflow capacity");
+
+    arguments.converter = reinterpret_cast<UConverter*>(std::uintptr_t{1});
+    arguments.target = target.data() + 4;
+    arguments.targetLimit = target.data() + 4;
+    arguments.offsets = nullptr;
+    error = U_ZERO_ERROR;
+    ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(&arguments), reinterpret_cast<const char*>(std::uintptr_t{1}), 0, INT32_MIN, &error);
+    Require(error == U_ZERO_ERROR && arguments.target == target.data() + 4, "byte writer zero length no access");
+    ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(&arguments), reinterpret_cast<const char*>(std::uintptr_t{1}), -1, INT32_MAX, &error);
+    Require(error == U_ZERO_ERROR && arguments.target == target.data() + 4, "byte writer negative length no access");
+
+    error = U_ILLEGAL_ARGUMENT_ERROR;
+    errno = 91;
+    ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(std::uintptr_t{1}), reinterpret_cast<const char*>(std::uintptr_t{1}), INT32_MAX, INT32_MIN, &error);
+    Require(error == U_ILLEGAL_ARGUMENT_ERROR && errno == 91, "byte writer prefailed no access");
+    ucnv_cbFromUWriteBytes(nullptr, nullptr, INT32_MAX, INT32_MIN, &error);
+    Require(error == U_ILLEGAL_ARGUMENT_ERROR && errno == 91, "byte writer prefailed null arguments");
+
+    Require(Rejects([] { ucnv_cbFromUWriteBytes(nullptr, nullptr, 0, 0, nullptr); }), "byte writer rejects null status");
+    error = U_ZERO_ERROR;
+    Require(Rejects([&] { ucnv_cbFromUWriteBytes(nullptr, nullptr, 0, 0, &error); }), "byte writer rejects null arguments");
+    error = U_USING_DEFAULT_WARNING;
+    Require(Rejects([&] { ucnv_cbFromUWriteBytes(nullptr, nullptr, 0, 0, &error); }), "byte writer checks arguments on warning status");
+    Require(error == U_USING_DEFAULT_WARNING, "byte writer rejected arguments preserve warning");
 }
 
 void SetterArguments() {
@@ -425,5 +528,6 @@ int main() {
     ReplacementCallbacks();
     SetterArguments();
     SetterRoundTrip();
+    WriteBytes();
     SetterHostWrite();
 }
