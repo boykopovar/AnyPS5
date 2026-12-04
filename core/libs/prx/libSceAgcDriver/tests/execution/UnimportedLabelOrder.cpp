@@ -166,6 +166,32 @@ int StoreLabel(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint
     return reason;
 }
 
+int RunWithoutHostImport(AgcDriver::VulkanDevice& device, GuestBlock& block) {
+    auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    Require(recorder != nullptr, "the case without host imports has no recorder");
+    const std::uint32_t value = 0x0e1du;
+    const auto bytes = std::as_bytes(std::span(&value, 1));
+    const auto untrackedAddress = AddressOf(&commandMemory[12]);
+    recorder->Keep(std::make_shared<int>(0));
+    const auto submissions = recorder->Submissions();
+    const int untracked = device.WriteLabelOnGpu(untrackedAddress, bytes, 96, 0, false);
+    Require(untracked == 3, "a label outside guest allocations did not fall back to the device wait without host imports (reason " + std::to_string(untracked) + ")");
+    Require(recorder->Recording() && recorder->Submissions() == submissions, "a label outside guest allocations submitted the recorder without host imports");
+    device.WaitIdle();
+    AgcDriver::GuestMemory::Write(untrackedAddress, bytes, 4);
+    recorder->Keep(std::make_shared<int>(0));
+    const auto beforeTracked = recorder->Submissions();
+    const int tracked = device.WriteLabelOnGpu(block.Address() + 128, bytes, 97, 0, false);
+    Require(tracked == 7, "a label of a guest allocation did not take the early path without host imports (reason " + std::to_string(tracked) + ")");
+    Require(!recorder->Recording() && recorder->Submissions() == beforeTracked + 1, "the early label without host imports did not return after submission");
+    AgcDriver::GuestMemory::Write(block.Address() + 128, bytes, 4);
+    device.ReapAfterEarlyLabel(0);
+    device.WaitIdle();
+    Require(commandMemory[12] == value && block.Words()[32] == value, "a label of the case without host imports did not land");
+    std::puts("unimported label order tests without host imports passed");
+    return 0;
+}
+
 }
 
 int main() {
@@ -179,6 +205,9 @@ int main() {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         const std::array<std::uint32_t, 4> pattern{0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
         if (!device->FillBuffer(labels.Address() + 4096, 4096, pattern)) {
+            if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) {
+                return RunWithoutHostImport(*device, temporary);
+            }
             std::printf("skipped, the device does not import guest memory\n");
             return VulkanTestSkipped;
         }

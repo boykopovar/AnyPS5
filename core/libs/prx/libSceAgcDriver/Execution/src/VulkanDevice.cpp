@@ -3463,7 +3463,9 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
         return 7;
     };
     if (earlyLabels && syncUnimported && !recorder.Idle() && context.hostImportAlignment == 0) {
-        if (unfinishedTouch() == Graphics::Recorder::GuestTouch::None) {
+        const auto earlyRange = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), true);
+        const bool tracked = earlyRange != nullptr && earlyRange->address < address + bytes.size();
+        if (tracked && unfinishedTouch() == Graphics::Recorder::GuestTouch::None) {
             return submitForEarlyLabel(reap);
         }
     }
