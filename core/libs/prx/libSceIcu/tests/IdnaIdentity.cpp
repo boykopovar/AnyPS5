@@ -1,8 +1,11 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "unicode/uidna.h"
+#include <chrono>
 #include <cstdlib>
+#include <future>
 #include <string_view>
+#include <thread>
 
 namespace {
 
@@ -13,6 +16,9 @@ struct ReusedBlock {
     std::size_t size = 0;
     bool useForNextAllocation = false;
     int releases = 0;
+    std::promise<void> closing;
+    std::promise<void> converted;
+    bool conversionFinished = false;
 };
 
 void* APS5_VABI Allocate(const void* context, std::size_t size) {
@@ -36,8 +42,12 @@ void* APS5_VABI Reallocate(const void* context, void* pointer, std::size_t size)
 
 void APS5_VABI Release(const void* context, void* pointer) {
     auto& block = *static_cast<ReusedBlock*>(const_cast<void*>(context));
-    if (pointer && pointer == block.storage) ++block.releases;
-    else std::free(pointer);
+    if (pointer && pointer == block.storage) {
+        if (++block.releases == 1) {
+            block.closing.set_value();
+            block.conversionFinished = block.converted.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        }
+    } else std::free(pointer);
 }
 
 }
@@ -49,12 +59,23 @@ void CheckIcuIdnaIdentity() {
     Require(status == 0, "install the controlled native ICU allocator");
     auto* warm = uidna_openUTS46_nid_postfix(0, &status);
     Require(warm && status == 0, "warm the UTS46 normalization data");
-    uidna_close_nid_postfix(warm);
 
     block.useForNextAllocation = true;
     auto* first = uidna_openUTS46_nid_postfix(0, &status);
     Require(first && status == 0 && block.storage, "capture the native allocation for the first open");
+    std::thread worker([&] {
+        block.closing.get_future().wait();
+        UIDNAInfo info = UIDNA_INFO_INITIALIZER;
+        char16_t output[8]{};
+        std::int32_t localStatus = 0;
+        const auto size = uidna_nameToASCII_nid_postfix(warm, u"abc", -1, output, 8, &info, &localStatus);
+        Require(size == 3 && localStatus == 0 && std::u16string_view(output) == u"abc", "independent handle converts during native release");
+        block.converted.set_value();
+    });
     uidna_close_nid_postfix(first);
+    worker.join();
+    Require(block.conversionFinished, "native release leaves the UIDNA registry available");
+    uidna_close_nid_postfix(warm);
     Require(block.releases == 1, "closing the first handle releases its native allocation");
 
     block.useForNextAllocation = true;
