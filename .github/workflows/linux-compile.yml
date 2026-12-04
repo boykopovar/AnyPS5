@@ -60,8 +60,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends ninja-build libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev mesa-vulkan-drivers
       - name: Configure the Linux build
         run: cmake -S . -B build $CONFIGURE
-      - name: Build the AGC library and its generated headers
-        run: cmake --build build --target libSceAgcDriver -- -j 4
       - id: sources
         name: List the changed library sources
         env:
@@ -80,7 +78,7 @@ jobs:
         run: |
           set +e
           mapfile -t sources < "$RUNNER_TEMP/sources.txt"
-          output=$(python3 tools/check_compile.py --build build --jobs 4 "${sources[@]}" 2>&1)
+          output=$(python3 tools/check_compile.py --build build --jobs 4 --prepare "${sources[@]}" 2>&1)
           status=$?
           set -e
           printf '%s\n' "$output"
