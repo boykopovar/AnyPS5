@@ -2120,7 +2120,7 @@ std::vector<PlanFixture> planFixtures() {
     return fixtures;
 }
 
-IrResourcePlan handBuiltPlan() {
+IrResourcePlan handBuiltPlan(bool completeDescriptors = false) {
     IrResourcePlan plan;
     plan.valueStorage.Reserve(64);
     std::uint32_t ids = 0;
@@ -2224,6 +2224,14 @@ IrResourcePlan handBuiltPlan() {
     wide.SetImmediateU64(0x8000000000000001ull);
     material.dwords[3] = &wide;
     plan.descriptorSources = {buffer, table, heap, material};
+    if (completeDescriptors) {
+        auto& zero = constant(0u);
+        for (auto& source : plan.descriptorSources) {
+            for (std::uint32_t index = 0; index < source.dwordCount; ++index) {
+                if (source.dwords[index] == nullptr) source.dwords[index] = &zero;
+            }
+        }
+    }
     plan.controlFlow = {{&condition, {1u, 2u}, {0u}, {}, {1u}}, {nullptr, {2u}, {3u}, {0u}, {0u, 1u}}, {nullptr, {}, {}, {}, {}}};
     plan.materializationSources = {0u, 2u};
     plan.srtReads = {{&readConst(4), 2u}, {&pointer, 1u}};
@@ -2616,7 +2624,8 @@ void verifyPlanRoundTrip() {
     place(handSrt, 0, bufferWords(PlanOutputAddress, 0u, 16u));
     handFixture.regions = {{PlanSrtAddress, handSrt}, {PlanPayloadAddress, {0x3f800000u}}};
     static_cast<void>(verifyRoundTripRuntimes(handBuilt, handDecoded, handFixture, 7u, "hand-built plan"));
-    auto compactHand = handBuiltPlan();
+    const auto denseHand = handBuiltPlan(true);
+    auto compactHand = handBuiltPlan(true);
     compactHand.denseValueIds = true;
     const auto expandedBytes = encodedPlan(compactHand);
     ResourceMaterializer::CompactPlan(compactHand);
@@ -2626,8 +2635,8 @@ void verifyPlanRoundTrip() {
     require(compactHand.valueStorage.Size() == 0u && encodedPlan(compactHand) == expandedBytes, "dropping IR changed the serialized plan");
     IrResourcePlan compactDecoded;
     require(ShaderDiskCache::DecodePlan(expandedBytes, compactDecoded), "the expanded dense fixture did not decode");
-    static_cast<void>(verifyRoundTripRuntimes(handBuilt, compactHand, handFixture, 7u, "compact hand-built plan"));
-    static_cast<void>(verifyRoundTripRuntimes(handBuilt, compactDecoded, handFixture, 7u, "decoded dense hand-built plan"));
+    static_cast<void>(verifyRoundTripRuntimes(denseHand, compactHand, handFixture, 7u, "compact hand-built plan"));
+    static_cast<void>(verifyRoundTripRuntimes(denseHand, compactDecoded, handFixture, 7u, "decoded dense hand-built plan"));
     verifyPlanPayloadDamage(handBuilt, "hand-built plan");
     verifyMalformedPlans();
 
