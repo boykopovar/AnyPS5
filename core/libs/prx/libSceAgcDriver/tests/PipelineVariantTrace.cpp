@@ -290,6 +290,7 @@ public:
         std::error_code error;
         std::filesystem::remove(path, error);
         std::filesystem::remove(std::filesystem::path(path).concat(".lock"), error);
+        std::filesystem::remove_all(std::filesystem::path(path).concat(".tmp"), error);
     }
 
     const std::filesystem::path path;
@@ -514,6 +515,109 @@ void CheckBootLock() {
     }
 }
 
+void CheckBootFileReplace() {
+    const TemporaryFile file(BootFilePath("replace"));
+    const auto& path = file.path;
+    const auto temporary = std::filesystem::path(path).concat(".tmp");
+    const auto name = "the boot file " + path.string();
+    const std::uint64_t program = 0x5000a000u;
+    const Images images{{2u, 26u, "uint 2d", 3u, 41u, 12345u}};
+    const Constants seven{{Mode(2u), 0x18u}, {Mode(2u, 4u), 7u}};
+    const Constants one{{Mode(2u), 0x18u}, {Mode(2u, 4u), 1u}};
+    const ShaderRecompiler::SpirvContentHash hash{0x7au, 0x7bu};
+    const std::string header = std::string(Tracker::BootFileHeader) + "\n";
+    const std::string record = "5000a000 1500000 1900000 7a,7b 2 40a=18 40e=7 1 2,26,3,41,12345,uint+2d\n";
+    const std::string previous = name + " holds 1 module of 1 program from the previous boot";
+    const std::string recorded = "; this boot's modules are recorded in it";
+    const std::string unwritable = "; it cannot be written, so this boot's modules are not recorded";
+    const std::string differs = "differs from the previous boot's module in 1 of 2 values: image[2].w 0x7->0x1;";
+    const auto compares = [&](Tracker& tracker, const std::string& what) {
+        const auto line = Only(tracker.NextBoot(program, {1u, 1500000u, one, 1900000u, images, hash}), what);
+        Require(line.find(differs) != std::string::npos, what + ": the module was not compared with the previous boot's: " + line);
+    };
+    WriteFile(path, header + record);
+    {
+        Tracker interrupted;
+        interrupted.SetBootFileInterruptionForTest();
+        RequireLine(interrupted.OpenBootFile(path), previous + unwritable, "a start interrupted while it writes the header");
+        Require(ReadFile(path) == header + record, "an interrupted start changed the previous boot's file: " + ReadFile(path));
+        Require(!std::filesystem::exists(temporary), "an interrupted start left its unfinished file behind");
+        compares(interrupted, "a module after an interrupted start");
+        Require(ReadFile(path) == header + record, "a module after an interrupted start reached the file");
+        Tracker next;
+        RequireLine(next.OpenBootFile(path), previous + recorded, "a boot after an interrupted start");
+        Require(ReadFile(path) == header, "a boot after an interrupted start did not start the file again: " + ReadFile(path));
+    }
+    WriteFile(path, header + record);
+    WriteFile(temporary, header.substr(0, 9u));
+    {
+        Tracker leftover;
+        RequireLine(leftover.OpenBootFile(path), previous + recorded, "a boot after a crash left an unfinished file next to the boot file");
+        Require(ReadFile(path) == header && !std::filesystem::exists(temporary), "the unfinished file of a crashed start was not replaced: " + ReadFile(path));
+        Require(leftover.NextBoot(program, {1u, 1500000u, seven, 1900000u, images, hash}).empty(), "the previous boot's module printed a line");
+        Require(ReadFile(path) == header + record, "the record after a replaced file did not reach the file: " + ReadFile(path));
+    }
+    std::error_code error;
+    std::filesystem::remove(temporary, error);
+    Require(std::filesystem::create_directories(temporary / "busy", error) && !error, "cannot make a folder in the unfinished file's place");
+    {
+        Tracker blocked;
+        RequireLine(blocked.OpenBootFile(path), previous + unwritable, "a boot whose new file cannot be created");
+        Require(ReadFile(path) == header + record, "a boot whose new file cannot be created changed the previous boot's file");
+        compares(blocked, "a module when the new file cannot be created");
+    }
+    std::filesystem::remove_all(temporary, error);
+    WriteFile(path, "");
+    std::filesystem::resize_file(path, std::uintmax_t{1} << 20u, error);
+    Require(!error, "cannot grow the boot file");
+    {
+        Tracker big;
+        const std::uint64_t bound = std::uint64_t{1} << 16u;
+        RequireLine(big.OpenBootFile(path, bound), name + " holds more than " + std::to_string(bound) + " bytes, more than a boot writes: it is left as it is, nothing is compared and this boot's modules are not recorded", "a file larger than the limit, checked before it is read");
+        Require(std::filesystem::file_size(path) == (std::uintmax_t{1} << 20u), "a file larger than the limit was changed");
+    }
+    std::string huge = header + "5000a000 1500000 1900000 7a,7b 2";
+    while (huge.size() < (std::size_t{1} << 20u)) huge += " 1=2";
+    const std::pair<std::string, const char*> malformed[] = {
+        {header + std::string("5000a000 \0\xff\xfe 1900000 7a,7b 0 0\n", 31u), "a record with control bytes"},
+        {header + "5000a000 99999999999999999999999 1900000 7a,7b 0 0\n", "a word count past 64 bits"},
+        {header + "5000a000 1500000 1900000 7a,7b 18446744073709551615 0\n", "a value count of 2^64 - 1"},
+        {header + "5000a000 1500000 1900000 7a,7b 0 4294967295 1,2,3,4,5,x\n", "an image count that does not match its images"},
+        {header + "5000a000 1500000 1900000 7a 0 0\n", "a hash of one half"},
+        {header + "5000a000 1500000 1900000 7a,7b 1 40a 0\n", "a value without its id"},
+        {header + "\n\n", "an empty record"},
+        {huge + " 0\n", "a record of a megabyte"},
+    };
+    for (const auto& [content, what] : malformed) {
+        WriteFile(path, content);
+        Tracker tracker;
+        RequireLine(tracker.OpenBootFile(path), name + " has a record it cannot read (line 2): nothing to compare this boot with" + recorded, what);
+        Require(tracker.NextBoot(program, {1u, 1500000u, one, 1900000u, images, hash}).empty(), std::string(what) + ": a module was compared with a file that has a bad record");
+    }
+    WriteFile(path, header + record);
+    {
+        Tracker failing;
+        failing.SetFailureForTest();
+        RequireLine(failing.OpenBootFile(path), name + " could not be handled (a test failure): nothing more is compared and this boot's modules are not recorded", "a failure while the file is opened");
+        Require(failing.NextBoot(program, {1u, 1500000u, one, 1900000u, images, hash}).empty(), "a failure while a module is compared printed a line after the opening failed");
+        Require(ReadFile(path) == header + record, "a failure while the file is opened changed the previous boot's file");
+        Tracker next;
+        RequireLine(next.OpenBootFile(path), previous + recorded, "a boot after another boot failed to open the file");
+    }
+    WriteFile(path, header + record);
+    {
+        Tracker failing;
+        RequireLine(failing.OpenBootFile(path), previous + recorded, "the file before a failure");
+        failing.SetFailureForTest();
+        Require(failing.Next(program, {1u, 1500000u, one}).empty(), "a failure while a pipeline is traced printed a line");
+        RequireLine(Only(failing.NextBoot(program, {1u, 1500000u, one, 1900000u, images, hash}), "the first failure while a module is compared"), "the boot file could not be handled (a test failure): nothing more is compared and this boot's modules are not recorded", "the first failure while a module is compared");
+        Require(failing.NextBoot(program, {1u, 1500000u, seven, 1900000u, images, hash}).empty(), "a second failure while a module is compared printed a line again");
+        Require(ReadFile(path) == header, "a failure while a module is compared wrote to the file: " + ReadFile(path));
+        Tracker next;
+        RequireLine(next.OpenBootFile(path), name + " holds 0 modules of 0 programs from the previous boot" + recorded, "a boot after another boot failed while it compared");
+    }
+}
+
 void CheckBootLineCap() {
     const TemporaryFile file(BootFilePath("cap"));
     const Constants before{{S::BufferBase, 1u}};
@@ -625,6 +729,7 @@ int main() {
         CheckRawDescriptors();
         CheckBootFile();
         CheckBootLock();
+        CheckBootFileReplace();
         CheckBootLineCap();
         CheckNamedValuesCap();
         CheckLineCaps();

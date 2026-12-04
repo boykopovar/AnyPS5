@@ -6861,11 +6861,15 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
             std::fprintf(stderr, "[specialization-variant] %s\n", trace.OpenBootFile(path).c_str());
             return true;
         }();
-        const auto& kept = *shader.specializationTrace;
-        const PipelineVariantTrace::Module traced{shader.variantId, shader.spirv.size(), kept.constants, kept.unfoldedWords, kept.images, shader.spirv.ContentHash(), kept.descriptors};
-        if (const auto line = trace.Next(programAddress, traced, minimumWords); !line.empty()) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
-        if (boots) {
-            for (const auto& line : trace.NextBoot(programAddress, traced, minimumWords)) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
+        try {
+            const auto& kept = *shader.specializationTrace;
+            const PipelineVariantTrace::Module traced{shader.variantId, shader.spirv.size(), kept.constants, kept.unfoldedWords, kept.images, shader.spirv.ContentHash(), kept.descriptors};
+            if (const auto line = trace.Next(programAddress, traced, minimumWords); !line.empty()) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
+            if (boots) {
+                for (const auto& line : trace.NextBoot(programAddress, traced, minimumWords)) std::fprintf(stderr, "[specialization-variant] %s\n", line.c_str());
+            }
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[specialization-variant] program 0x%llx was not traced: %s\n", static_cast<unsigned long long>(programAddress), error.what());
         }
     }
     if (Graphics::PipelineBuildStartLogging()) Graphics::LogComputePipelineBuildStart(shader);
