@@ -1207,6 +1207,9 @@ public:
         if (target.gcn) {
             require(identity && resource.samples == target.samples && resource.width <= target.extent.width && resource.height <= target.extent.height && resource.gcnPitch == target.extent.width, "native multisample depth sampled identity or format mismatch");
             require(resource.dimension == TextureDimension::k2DMsaa && resource.tileMode == GcnTileMode(stencil ? target.gcnStencilTileIndex : target.gcnDepthTileIndex) && resource.depthOrLastArray == 0u && resource.baseArray == 0u && resource.baseLevel == 0u && resource.mipCount == 1u && resource.minLod == 0u, "native multisample depth sampled array, mip or layout is not implemented");
+            const auto tiles = GcnTiling(resource.tileMode, stencil ? 1u : 4u, target.samples);
+            const auto macroRows = [&](std::uint32_t height) { return (height + tiles.blockHeight - 1u) / tiles.blockHeight; };
+            require(tiles.splitSlices == 1u || macroRows(resource.height) == macroRows(target.extent.height), "sampling a PS4 multisampled depth plane through a T# whose split slices lie at another stride than its target's is not implemented");
             return;
         }
         require(identity && resource.width == target.extent.width && resource.height == target.extent.height && resource.samples == target.samples, "native multisample depth sampled identity or format mismatch");
