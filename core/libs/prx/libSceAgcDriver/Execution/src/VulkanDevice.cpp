@@ -3159,7 +3159,7 @@ struct PipelineWaitClockPause {
 };
 }
 
-void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress) {
+VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress) {
     std::optional<ComputePipelineKey> key;
     const auto settle = [&](bool failed) {
         if (!key || key->identity.Empty()) return;
@@ -3173,34 +3173,37 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
         key = ComputePipelineKey::Of(shader, pushStages != 0);
         if (shader.spirv.size() < 5 || shader.spirv[0] != 0x07230203u) {
             settle(true);
-            return;
+            return ComputePrebuildOutcome::Failed;
         }
         ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
         const auto context = graphicsContext();
         if (context.descriptorCache == nullptr || (pushStages != 0 && state->properties.limits.maxPushConstantsSize < Graphics::ComputePushConstantBytes)) {
             settle(true);
-            return;
+            return ComputePrebuildOutcome::Failed;
         }
         if (HasComputePipeline(shader)) {
             settle(false);
-            return;
+            return ComputePrebuildOutcome::Present;
         }
         const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
         if (HasComputePipeline(shader)) {
             settle(false);
-            return;
+            return ComputePrebuildOutcome::Present;
         }
         const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
         buildingAhead = true;
         std::shared_ptr<ComputePipelineObjects> built;
+        bool created = false;
         try {
-            built = computePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushStages, programAddress);
+            built = computePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushStages, programAddress, &created);
         } catch (...) {
             buildingAhead = false;
             throw;
         }
         buildingAhead = false;
         settle(built == nullptr);
+        if (built == nullptr) return ComputePrebuildOutcome::Failed;
+        return created ? ComputePrebuildOutcome::Built : ComputePrebuildOutcome::Present;
     } catch (...) {
         settle(true);
         throw;
@@ -6845,7 +6848,7 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     return pipeline;
 }
 
-std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress) {
+std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, bool* created) {
     const auto pipelineKey = ComputePipelineKey::Of(shader, pushStages != 0);
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
     while (!pipelineKey.identity.Empty()) {
@@ -6901,6 +6904,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
     } catch (...) {
         return finish(nullptr, std::current_exception());
     }
+    if (created != nullptr) *created = true;
     return finish(std::move(objects), nullptr);
 }
 

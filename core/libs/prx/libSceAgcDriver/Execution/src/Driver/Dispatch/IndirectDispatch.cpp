@@ -118,7 +118,12 @@ Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::
                 if (resolved.empty() && offset + packet.size() >= skippedEmptyIndirectEnd()) gateOpened() = true;
             }
         }
-        if (empty) return IndirectDispatchResult::SkippedEmpty;
+        if (empty) {
+            if (!resolvingAhead()) {
+                try { prebuildSkippedDispatch(queue, initiator, submission); } catch (const std::exception&) {}
+            }
+            return IndirectDispatchResult::SkippedEmpty;
+        }
         dispatch(queue, direct, submission);
         return IndirectDispatchResult::DispatchPath;
     }
