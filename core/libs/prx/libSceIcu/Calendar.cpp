@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
+#include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/CalendarBackend.hpp"
 #include "prx/libSceIcu/Enumeration.hpp"
 #include "prx/libSceIcu/Status.hpp"
@@ -63,7 +64,7 @@ UCalendar* Publish(Native native, std::int32_t* error, std::int32_t before, std:
 }
 
 std::string ReadLocale(const char* locale) {
-    if (!locale) NotImplemented_nid_no_patch(__func__);
+    if (!locale) return Icu::DefaultLocaleName();
     auto address = reinterpret_cast<std::uintptr_t>(locale);
     std::string result;
     for (;;) {

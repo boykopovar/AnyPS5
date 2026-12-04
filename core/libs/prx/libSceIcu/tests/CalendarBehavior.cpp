@@ -10,6 +10,7 @@
 #include <exception>
 #include <limits>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -21,7 +22,7 @@ struct Handle {
     Handle(const char16_t* zone, std::int32_t length, const char* locale, std::int32_t type) {
         std::int32_t status = 0;
         std::int32_t expected = 0;
-        native = CalendarOracleOpen(zone, length, locale, type, &expected);
+        native = CalendarOracleOpen(zone, length, locale ? locale : uloc_getDefault(), type, &expected);
         guest = ucal_open_nid_postfix(zone, length, locale, type, &status);
         Require(guest && native && status == expected && status <= 0, "calendar open follows explicit zone/locale/type");
     }
@@ -165,7 +166,16 @@ void Errors() {
     }
     std::int32_t status = 0;
     Refuses([&] { ucal_open_nid_postfix(nullptr, 0, "en", 1, &status); });
-    Refuses([&] { ucal_open_nid_postfix(u"UTC", -1, nullptr, 1, &status); });
+    const auto* saved = uloc_getDefault();
+    for (const auto& [locale, year] : {std::pair{"th_TH@calendar=buddhist", 2563}, std::pair{"en_US", 2020}}) {
+        uloc_setDefault_nid_postfix(locale, &status);
+        Require(status == 0, "set guest default for calendars");
+        Handle calendar(u"UTC", -1, nullptr, 0);
+        calendar.Set(1577934245000.0);
+        calendar.Fields();
+        Require(calendar.Get(1) == year, "null locale selects the configured guest calendar");
+    }
+    uloc_setDefault_nid_postfix(saved, &status);
     Refuses([] { ucal_open_nid_postfix(u"UTC", -1, "en", 1, nullptr); });
     Handle value(u"UTC", -1, "en", 1);
     auto* closed = ucal_clone_nid_postfix(value.guest, &status);
