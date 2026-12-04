@@ -140,6 +140,27 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t layers, std::uint32_t ti
 
 int main() {
     try {
+        {
+            AgcDriver::Graphics::GuestTextureResource resource{};
+            resource.width = 1;
+            resource.height = 1;
+            resource.mipCount = 1;
+            resource.tileMode = AgcDriver::Graphics::TextureTileMode::kLinear;
+            resource.dimension = AgcDriver::Graphics::TextureDimension::k1DArray;
+            resource.baseAddress = 0x10000;
+            resource.format = Format8888UNorm;
+            resource.depthOrLastArray = 7;
+            bool refused = false;
+            try {
+                AgcDriver::Graphics::FlattenLargeOneDimensionalArray(resource, 7u);
+            } catch (const std::exception& error) {
+                refused = std::string(error.what()).find("maxImageDimension2D") != std::string::npos;
+            }
+            Require(refused, "a flattened 1D array taller than maxImageDimension2D was not refused");
+            auto fitting = resource;
+            AgcDriver::Graphics::FlattenLargeOneDimensionalArray(fitting, 8u);
+            Require(fitting.dimension == AgcDriver::Graphics::TextureDimension::k2D && fitting.height == 8u && fitting.depthOrLastArray == 0u, "a flattened 1D array that fits maxImageDimension2D was not converted to a 2D view");
+        }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const auto maxLayers = device->Target().maxImageArrayLayers;

@@ -1134,11 +1134,11 @@ void RunTextureTilingTests() {
         array.format = 1;
         const auto layerBytes = DescribeSurface(array).layerBytes;
         auto flat = array;
-        FlattenLargeOneDimensionalArray(flat);
+        FlattenLargeOneDimensionalArray(flat, 8192u);
         Require(flat.dimension == TextureDimension::k2D && flat.width == 256 && flat.height == 5120 && flat.depthOrLastArray == 0 && flat.baseArray == 0 && flat.baseAddress == array.baseAddress, "a 1D array past maxImageArrayLayers flattens to a 2D image of its layers");
         auto window = array;
         window.baseArray = 1000;
-        FlattenLargeOneDimensionalArray(window);
+        FlattenLargeOneDimensionalArray(window, 8192u);
         Require(window.baseAddress == array.baseAddress + 1000ull * layerBytes && window.height == 4120 && window.depthOrLastArray == 0 && window.baseArray == 0 && window.dimension == TextureDimension::k2D, "a windowed 1D array past maxImageArrayLayers flattens from its first viewed layer");
     }
 

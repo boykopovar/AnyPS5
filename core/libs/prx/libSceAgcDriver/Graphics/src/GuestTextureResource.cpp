@@ -493,15 +493,17 @@ bool FirstLayerDescriptor(std::span<const std::uint32_t> words, std::array<std::
     return true;
 }
 
-void FlattenLargeOneDimensionalArray(GuestTextureResource& resource) {
+void FlattenLargeOneDimensionalArray(GuestTextureResource& resource, std::uint32_t maxImageDimension2D) {
     if (resource.dimension != TextureDimension::k1DArray) return;
     Require(resource.mipCount == 1u, "a 1D array load past maxImageArrayLayers with mip levels is not implemented");
     Require(resource.tileMode == TextureTileMode::kLinear, "a 1D array load past maxImageArrayLayers with tiled storage is not implemented");
     Require(resource.dccAddress == 0, "a 1D array load past maxImageArrayLayers with DCC metadata is not implemented");
-    const auto layerBytes = DescribeSurface(resource).layerBytes;
     const auto base = resource.baseArray;
+    const auto height = resource.depthOrLastArray - base + 1u;
+    Require(height <= maxImageDimension2D, "a 1D array load past maxImageArrayLayers whose viewed slices need more than maxImageDimension2D rows is not implemented");
+    const auto layerBytes = DescribeSurface(resource).layerBytes;
     resource.baseAddress += layerBytes * base;
-    resource.height = resource.depthOrLastArray - base + 1u;
+    resource.height = height;
     resource.depthOrLastArray = 0;
     resource.baseArray = 0;
     resource.dimension = TextureDimension::k2D;

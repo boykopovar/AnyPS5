@@ -5065,7 +5065,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
                             continue;
                         }
                         auto resource = DecodeTextureResource(words);
-                        if (element < binding.imageFlattened1DArray.size() && binding.imageFlattened1DArray[element]) FlattenLargeOneDimensionalArray(resource);
+                        if (element < binding.imageFlattened1DArray.size() && binding.imageFlattened1DArray[element]) FlattenLargeOneDimensionalArray(resource, context.limits.maxImageDimension2D);
                         const VkComponentMapping components = ViewComponents(resource);
                         const VkImageViewType multisampleViewType = binding.imageShape == ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
                         const bool depthCompare = !binding.imageDepthCompare.empty() && binding.imageDepthCompare.at(element);
@@ -5085,7 +5085,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
                         if (SameAsPreviousStorageElement(binding, element) && StorageDedupeEnabled()) expected = storageTextures[storageIndex - 1];
                         else {
                             auto resource = DecodeTextureResource(words);
-                            if (element < binding.imageFlattened1DArray.size() && binding.imageFlattened1DArray[element]) FlattenLargeOneDimensionalArray(resource);
+                            if (element < binding.imageFlattened1DArray.size() && binding.imageFlattened1DArray[element]) FlattenLargeOneDimensionalArray(resource, context.limits.maxImageDimension2D);
                             const auto claim = storageWritten[storageIndex] ? OverwriteClaimFor(shaders, binding, element, resource, storageMips[storageIndex], storageIndex < storageFirstLayer.size() && storageFirstLayer[storageIndex]) : std::nullopt;
                             const StorageTexture::OverwriteScope overwrite(claim ? &*claim : nullptr);
                             expected = cachedStorageTexture(context, words, resource, storageMips[storageIndex], 0, storageWritten[storageIndex]);
@@ -6583,7 +6583,7 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
                 continue;
             }
             auto resource = record != nullptr && record->decoded ? record->resource : DecodeTextureResource(words);
-            if (element < binding.imageFlattened1DArray.size() && binding.imageFlattened1DArray[element]) FlattenLargeOneDimensionalArray(resource);
+            if (element < binding.imageFlattened1DArray.size() && binding.imageFlattened1DArray[element]) FlattenLargeOneDimensionalArray(resource, context.limits.maxImageDimension2D);
             const auto minLod = context.shaderImageMinLod && resource.minLod > resource.baseLevel * 256u && resource.lastLevel > resource.baseLevel ? std::min(resource.minLod - resource.baseLevel * 256u, (resource.lastLevel - resource.baseLevel) * 256u) : 0u;
             if (minLod != 0u && !shaderSamplers.empty()) {
                 const auto firstSampler = static_cast<std::size_t>(shaderSamplers.data() - samplers.data());
@@ -6680,7 +6680,7 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
             continue;
         }
         auto resource = record != nullptr && record->decoded ? record->resource : DecodeTextureResource(words);
-        if (element < binding.imageFlattened1DArray.size() && binding.imageFlattened1DArray[element]) FlattenLargeOneDimensionalArray(resource);
+        if (element < binding.imageFlattened1DArray.size() && binding.imageFlattened1DArray[element]) FlattenLargeOneDimensionalArray(resource, context.limits.maxImageDimension2D);
         const bool firstLayer = (binding.imageShape == ShaderRecompiler::DescriptorImageShape::Image2D && resource.dimension == TextureDimension::k2DArray) || (binding.imageShape == ShaderRecompiler::DescriptorImageShape::Image1D && resource.dimension == TextureDimension::k1DArray && resource.baseArray == resource.depthOrLastArray);
         if (binding.imageShape.has_value() && !firstLayer && !MatchesGuestDimension(*binding.imageShape, resource.dimension)) throw std::runtime_error("AGC graphics: guest storage texture dimension disagrees with the shader's declared image shape (shape " + std::to_string(static_cast<int>(*binding.imageShape)) + ", dimension " + std::to_string(static_cast<int>(resource.dimension)) + ")");
         if (resource.dimension == TextureDimension::k2DMsaa) {
