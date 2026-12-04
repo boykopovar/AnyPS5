@@ -12,6 +12,7 @@ namespace {
 
 using Instruction = std::vector<std::uint32_t>;
 using SpirvInstructions::IdOnlyExtInstImports;
+using SpirvInstructions::InstructionWordCount;
 using SpirvInstructions::Opcode;
 using SpirvInstructions::Result;
 using SpirvInstructions::VisitIdOperands;
@@ -44,8 +45,7 @@ Module Parse(std::span<const std::uint32_t> words) {
     Function* function = nullptr;
     Block* block = nullptr;
     for (std::size_t cursor = 5u; cursor < words.size();) {
-        const auto count = words[cursor] >> 16u;
-        if (count == 0u || cursor + count > words.size()) throw std::runtime_error("SPIR-V instruction runs past the module");
+        const auto count = InstructionWordCount(words, cursor);
         Instruction instruction(words.begin() + static_cast<std::ptrdiff_t>(cursor), words.begin() + static_cast<std::ptrdiff_t>(cursor + count));
         cursor += count;
         switch (Opcode(instruction)) {
@@ -635,7 +635,11 @@ bool SpannedSnapshotLoadsEnabled(const char* optOut) {
 
 std::optional<std::string> SpannedBarrierInDivergentFlow(std::span<const std::uint32_t> words, std::span<const std::uint32_t> snapshotVariables, bool unreachableExits) {
     bool barrier = false;
-    for (std::size_t cursor = 5u; !barrier && cursor < words.size(); cursor += std::max(words[cursor] >> 16u, 1u)) barrier = (words[cursor] & 0xffffu) == spv::OpControlBarrier;
+    for (std::size_t cursor = 5u; !barrier && cursor < words.size();) {
+        const auto count = InstructionWordCount(words, cursor);
+        barrier = (words[cursor] & 0xffffu) == spv::OpControlBarrier;
+        cursor += count;
+    }
     if (!barrier) return std::nullopt;
     const auto module = Parse(words);
     return Analysis(module, snapshotVariables, unreachableExits).Run();

@@ -7,6 +7,8 @@
 #include <bit>
 #include <cstdint>
 #include <initializer_list>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 
@@ -24,6 +26,12 @@ std::uint32_t Result(const TInstruction& instruction) {
     bool type = false;
     spv::HasResultAndType(Opcode(instruction), &result, &type);
     return result ? instruction.at(type ? 2u : 1u) : 0u;
+}
+
+inline std::uint32_t InstructionWordCount(std::span<const std::uint32_t> words, std::size_t cursor) {
+    const auto count = words[cursor] >> 16u;
+    if (count == 0u || count > words.size() - cursor) throw std::runtime_error("SPIR-V instruction runs past the module");
+    return count;
 }
 
 class IdOnlyExtInstImports {
