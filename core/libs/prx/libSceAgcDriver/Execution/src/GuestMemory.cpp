@@ -3309,6 +3309,18 @@ void SetOwnStoreCompare(bool compare) {
     ownStoreCompare.store(compare, std::memory_order_release);
 }
 
+class OwnStoreFaults {
+public:
+    OwnStoreFaults(std::uint64_t first, std::uint64_t stop) : first(first), bytes(static_cast<std::size_t>(stop - first)) { GuestWriteWatch::GuestWriteWatchBeginOwnStore_nid_postfix(static_cast<std::uintptr_t>(first), bytes); }
+    ~OwnStoreFaults() { GuestWriteWatch::GuestWriteWatchEndOwnStore_nid_postfix(static_cast<std::uintptr_t>(first), bytes); }
+    OwnStoreFaults(const OwnStoreFaults&) = delete;
+    OwnStoreFaults& operator=(const OwnStoreFaults&) = delete;
+
+private:
+    std::uint64_t first;
+    std::size_t bytes;
+};
+
 std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<std::pair<std::uint64_t, std::uint64_t>(std::span<std::byte>)>& store, bool complete = true, bool storesWholeRange = false) {
     if (bytes == 0) return 0;
     const auto pinned = pinStoreRanges(address, bytes);
@@ -3347,16 +3359,17 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
     }
     if (!walkWrites(tracker, first, stop, StampKind::Cpu)) return stampStored(tracker, store({}));
     const auto storedImage = image.empty() ? std::span<std::byte>{} : std::span<std::byte>(image).subspan(static_cast<std::size_t>(address - first), bytes);
-#ifdef __APPLE__
     const auto stored = [&] {
+        const OwnStoreFaults faults(first, stop);
+#ifdef __APPLE__
         if (!storesWholeRange) return store(storedImage);
         const OpenedPages opened(first, stop);
         return store(storedImage);
-    }();
 #else
-    static_cast<void>(storesWholeRange);
-    const auto stored = store(storedImage);
+        static_cast<void>(storesWholeRange);
+        return store(storedImage);
 #endif
+    }();
     walkWrites(tracker, first, stop, StampKind::Driver, false, window ? &*window : nullptr);
     return stampStored(tracker, stored);
 }
