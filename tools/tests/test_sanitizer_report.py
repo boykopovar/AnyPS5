@@ -71,7 +71,9 @@ class SanitizerReportTests(unittest.TestCase):
         self.assertEqual(data["tests"][-1]["report"], undefined)
 
     def test_timestamped_application_logs_do_not_fail_a_passing_test(self):
-        for prefix in ("[INFO] 12:34:56", "  12:34:56", "[INFO]: 2026-12-03T12:34:56", "[INFO]12:34:56"):
+        for prefix in ("[INFO] 12:34:56", "  12:34:56", "[INFO]: 2026-12-03T12:34:56", "[INFO]12:34:56",
+                       "[INFO]-12:34:56", "[INFO] 12:34:56:123", "[INFO]-2026-12-03T12:34:56:123",
+                       "[INFO] 12:34:56.123", "[INFO] 12:34:56,123"):
             with self.subTest(prefix=prefix):
                 path = self.write(suite(case("application", body=(
                     f"<system-out>{prefix}: runtime error: invalid fixture argument</system-out>"
@@ -82,6 +84,13 @@ class SanitizerReportTests(unittest.TestCase):
 
     def test_runtime_error_can_reference_a_log_timestamp(self):
         report = r"D:\build folder\src\value.cpp:12:3: runtime error: saw log entry 12:34:56: runtime error: text"
+        path = self.write(suite(case("undefined", body=f"<system-err>{report}</system-err>")))
+        code, stdout, stderr = self.run_main(path, "--json")
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertEqual(json.loads(stdout)["tests"][0]["report"], report)
+
+    def test_numeric_suffix_on_a_source_path_is_not_a_log_timestamp(self):
+        report = r"D:\build folder\src\value-12:34:56: runtime error: shift exponent 64"
         path = self.write(suite(case("undefined", body=f"<system-err>{report}</system-err>")))
         code, stdout, stderr = self.run_main(path, "--json")
         self.assertEqual((code, stderr), (1, ""))
