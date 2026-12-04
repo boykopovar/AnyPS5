@@ -243,11 +243,21 @@ TMethod FacetVirtual(const LibcxxFacet* facet, TMethod TVtable::*slot) {
     return method;
 }
 
-LibcxxLocale LocaleOf(const LibcxxIosBase* ios) {
-    const auto locale = Read(&ios->locale);
-    if (locale.imp == nullptr) Inaccessible("libc++ ios_base: null locale");
-    return locale;
-}
+class LocaleOf {
+public:
+    explicit LocaleOf(const LibcxxIosBase* ios) {
+        const auto source = Read(&ios->locale);
+        if (source.imp == nullptr) Inaccessible("libc++ ios_base: null locale");
+        _ZNSt3__16localeC1ERKS0__nid_postfix(&locale, &source);
+    }
+    ~LocaleOf() { _ZNSt3__16localeD1Ev_nid_postfix(&locale); }
+    LocaleOf(const LocaleOf&) = delete;
+    LocaleOf& operator=(const LocaleOf&) = delete;
+    operator const LibcxxLocale&() const { return locale; }
+
+private:
+    LibcxxLocale locale{};
+};
 
 const LibcxxFacet* Ctype(const LibcxxLocale& locale) {
     return LibcxxProvidedFacet_nid_no_patch(&locale, &_ZNSt3__15ctypeIcE2idE_nid_postfix);
@@ -566,6 +576,12 @@ void* Flush(void* stream) {
     return stream;
 }
 
+const LibcxxFacet* NumPutOf(const LibcxxIosBase* ios) {
+    const LocaleOf held(ios);
+    const LibcxxLocale& locale = held;
+    return _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(&locale, &_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix);
+}
+
 char Fill(BasicIos* ios) {
     auto fill = Read(&ios->fill);
     if (fill == Eof) {
@@ -581,9 +597,7 @@ void* Insert(void* stream, PutMethod<TValue> NumPutVtable::*slot, TConvert conve
     try {
         if (Prefix(ios)) {
             const TValue value = convert(Read(&ios->base.flags) & BaseField);
-            const auto locale = LocaleOf(&ios->base);
-            const auto* const facet = _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(
-                &locale, &_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix);
+            const auto* const facet = NumPutOf(&ios->base);
             const auto put = FacetVirtual(facet, slot);
             if (put(facet, BufferOf(ios), &ios->base, Fill(ios), value) == nullptr) SetState(ios, BadBit | FailBit);
         }

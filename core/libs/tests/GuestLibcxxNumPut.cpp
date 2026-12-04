@@ -464,6 +464,54 @@ void TestSingleFacetLocales() {
     _ZNSt3__16localeD1Ev_nid_postfix(&numpunctOnly);
 }
 
+struct ReplacingNumpunct {
+    TestNumpunct punct;
+    LibcxxIosBase* ios;
+    bool released;
+    bool usedAfterRelease;
+};
+
+ReplacingNumpunct* Replacing(const LibcxxFacet* self) {
+    return const_cast<ReplacingNumpunct*>(reinterpret_cast<const ReplacingNumpunct*>(self));
+}
+
+void APS5_VABI MarkReleased(LibcxxFacet* self) {
+    Replacing(self)->released = true;
+}
+
+void* APS5_VABI ReplacingGrouping(void* result, const LibcxxFacet* self) {
+    auto* const facet = Replacing(self);
+    LibcxxLocale old = facet->ios->locale;
+    _ZNSt3__16localeC1ERKS0__nid_postfix(&facet->ios->locale, &Classic());
+    _ZNSt3__16localeD1Ev_nid_postfix(&old);
+    return MakeString(result, facet->punct.grouping);
+}
+
+char APS5_VABI ReplacingThousandsSep(const LibcxxFacet* self) {
+    auto* const facet = Replacing(self);
+    if (facet->released) facet->usedAfterRelease = true;
+    return facet->punct.thousandsSep;
+}
+
+const void* const replacingVtable[8]{
+    reinterpret_cast<const void*>(&FailFacetCall), reinterpret_cast<const void*>(&FailFacetCall), reinterpret_cast<const void*>(&MarkReleased),
+    reinterpret_cast<const void*>(&DecimalPoint), reinterpret_cast<const void*>(&ReplacingThousandsSep), reinterpret_cast<const void*>(&ReplacingGrouping),
+    reinterpret_cast<const void*>(&TruenameOf), reinterpret_cast<const void*>(&FalsenameOf),
+};
+
+void TestLocaleHeldWhileFormatting() {
+    ReplacingNumpunct facet{{{reinterpret_cast<const GuestLocale::LibcxxFacetVtable*>(replacingVtable), -1}, ',', '.', "\3", "true", "false"}, nullptr, false, false};
+    Buffer buffer;
+    InitBuffer(buffer);
+    auto ios = MakeIos(&buffer, Dec, 0, 6);
+    ios.locale = Install(Classic(), &facet.punct.base, _ZNSt3__18numpunctIcE2idE_nid_postfix);
+    facet.ios = &ios;
+    void* const out = LibcVtable().putLong(LibcxxNumPutFacet_nid_no_patch(), &buffer, &ios, '*', 1234567);
+    Require(out == &buffer && !facet.usedAfterRelease && facet.released);
+    RequireText(buffer.sent, "1.234.567");
+    _ZNSt3__16localeD1Ev_nid_postfix(&ios.locale);
+}
+
 void TestFailures() {
     Buffer buffer;
     InitBuffer(buffer);
@@ -880,6 +928,7 @@ int main() {
     TestFloating();
     TestPunctuation();
     TestSingleFacetLocales();
+    TestLocaleHeldWhileFormatting();
     TestFailures();
     TestFacetObject();
     TestInserters();
