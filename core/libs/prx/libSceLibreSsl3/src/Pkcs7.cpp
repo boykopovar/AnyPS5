@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -646,7 +647,8 @@ LibreSsl3Pkcs7Digest* DecodeDigest(std::span<const unsigned char>& input, int de
     Tlv sequence;
     if (!Next(input, SequenceTag, sequence)) return nullptr;
     std::span<const unsigned char> body = sequence.content;
-    auto* data = static_cast<LibreSsl3Pkcs7Digest*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7Digest)));
+    std::unique_ptr<LibreSsl3Pkcs7Digest, decltype(&FreeDigest)> data(
+        static_cast<LibreSsl3Pkcs7Digest*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7Digest))), FreeDigest);
     if (!data) {
         PutError(MallocFailure);
         return nullptr;
@@ -662,8 +664,7 @@ LibreSsl3Pkcs7Digest* DecodeDigest(std::span<const unsigned char>& input, int de
         PutError(SequenceLengthMismatch);
         ok = false;
     }
-    if (ok) return data;
-    FreeDigest(data);
+    if (ok) return data.release();
     return nullptr;
 }
 
@@ -710,7 +711,8 @@ LibreSsl3Pkcs7* DecodePkcs7(std::span<const unsigned char>& input, int depth) {
     Tlv sequence;
     if (!Next(input, SequenceTag, sequence)) return nullptr;
     std::span<const unsigned char> body = sequence.content;
-    auto* pkcs7 = static_cast<LibreSsl3Pkcs7*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7)));
+    std::unique_ptr<LibreSsl3Pkcs7, decltype(&FreePkcs7)> pkcs7(
+        static_cast<LibreSsl3Pkcs7*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7))), FreePkcs7);
     if (!pkcs7) {
         PutError(MallocFailure);
         return nullptr;
@@ -725,8 +727,7 @@ LibreSsl3Pkcs7* DecodePkcs7(std::span<const unsigned char>& input, int depth) {
         PutError(SequenceLengthMismatch);
         ok = false;
     }
-    if (ok) return pkcs7;
-    FreePkcs7(pkcs7);
+    if (ok) return pkcs7.release();
     return nullptr;
 }
 

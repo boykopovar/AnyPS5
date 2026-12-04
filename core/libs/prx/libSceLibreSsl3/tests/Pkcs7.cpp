@@ -29,6 +29,8 @@ namespace {
 std::unordered_map<void*, std::size_t> allocations;
 constexpr std::size_t NoFailure = std::numeric_limits<std::size_t>::max();
 std::size_t allocationsUntilFailure = NoFailure;
+std::size_t pkcsSizedAllocations = 0;
+std::size_t throwOnPkcsSizedAllocation = NoFailure;
 
 bool AllocationFails() {
     if (allocationsUntilFailure == NoFailure) return false;
@@ -57,6 +59,9 @@ void APS5_VABI Free_nid_no_patch(void* pointer) {
 }
 
 void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
+    if (count == 1 && size == sizeof(LibreSsl3Pkcs7)) {
+        if (pkcsSizedAllocations++ == throwOnPkcsSizedAllocation) throw std::runtime_error("injected allocation failure");
+    }
     if (AllocationFails()) return nullptr;
     if (allocationWatchPage) {
         unsigned char* const page = allocationWatchPage;
@@ -596,6 +601,23 @@ void TestDigestedOutOfMemory(const std::vector<unsigned char>& der) {
     Require(false);
 }
 
+void TestDigestedNestedAllocationThrow() {
+    const std::vector<unsigned char> der(std::begin(DigestedData), std::end(DigestedData));
+    pkcsSizedAllocations = 0;
+    LibreSsl3Pkcs7* pkcs7 = DecodeClean(der);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+    Require(pkcsSizedAllocations >= 2);
+    throwOnPkcsSizedAllocation = pkcsSizedAllocations - 2;
+    pkcsSizedAllocations = 0;
+    const unsigned char* cursor = der.data();
+    RequireThrowsRuntime([&] { d2i_PKCS7_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(der.size())); });
+    Require(pkcsSizedAllocations == throwOnPkcsSizedAllocation + 1);
+    throwOnPkcsSizedAllocation = NoFailure;
+    Require(cursor == der.data());
+    Require(allocations.empty());
+}
+
 void TestDigestedAllocationFailures() {
     TestDigestedOutOfMemory(std::vector<unsigned char>(std::begin(DigestedData), std::end(DigestedData)));
     TestDigestedOutOfMemory(std::vector<unsigned char>(std::begin(DigestedDetached), std::end(DigestedDetached)));
@@ -1089,6 +1111,7 @@ int main() {
     TestDigestedErrors();
     TestDigestedNesting();
     TestDigestedAllocationFailures();
+    TestDigestedNestedAllocationThrow();
     TestAlgorithmParameters();
     TestDataAndOtherTypes();
     TestOutputAndErrors();
