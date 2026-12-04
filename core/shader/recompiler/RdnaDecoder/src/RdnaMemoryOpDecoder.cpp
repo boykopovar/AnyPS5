@@ -848,6 +848,22 @@ RdnaInstruction DecodeRdnaSmem(std::uint32_t programCounter, std::span<const std
         return instruction;
     }
     const auto& info = lookupOpcode(smemOpcodes, opcode, "SMEM opcode is not supported");
+    const bool writesMemory = IsScalarMemoryStoreOpcode(info.opcode) || IsScalarMemoryAtomicOpcode(info.opcode);
+    if (writesMemory && sdst != 125u) {
+        const bool sgprTuple = sdst + info.dataDwords <= 106u;
+        const bool vccTuple = sdst >= 106u && sdst + info.dataDwords <= 108u;
+        if ((!sgprTuple && !vccTuple) || (sdst % info.dataDwords) != 0u) {
+            throw std::runtime_error("invalid SMEM data register tuple");
+        }
+    }
+    if (writesMemory && IsScalarBufferMemoryOpcode(info.opcode)) {
+        if ((sbase & 1u) != 0u || sbase * 2u + 4u > 106u) {
+            throw std::runtime_error("invalid SMEM buffer descriptor register tuple");
+        }
+        if ((word1 & (1u << 20u)) != 0u) {
+            throw std::runtime_error("SMEM buffer write requires an unsigned 20-bit immediate offset");
+        }
+    }
 
     RdnaInstruction instruction{};
     instruction.programCounter = programCounter;

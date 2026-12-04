@@ -21,6 +21,9 @@ const char* globalWaveSyncName(RdnaOpcode opcode) {
 }
 
 bool TranslationContext::emitMemory(const RdnaInstruction& inst) {
+    if (inst.op == RdnaOpcode::SScratchStoreDword || inst.op == RdnaOpcode::SScratchStoreDwordx2 || inst.op == RdnaOpcode::SScratchStoreDwordx4) {
+        throw std::runtime_error("s_scratch_store is unsupported: requires a verified scalar scratch layout");
+    }
     switch (inst.op) {
     case RdnaOpcode::SGl1Inv:
     case RdnaOpcode::SDcacheInv:
@@ -66,10 +69,6 @@ bool TranslationContext::emitMemory(const RdnaInstruction& inst) {
     case RdnaOpcode::SBufferStoreDwordx2:
     case RdnaOpcode::SBufferStoreDwordx4:
         return sStore(inst, false);
-    case RdnaOpcode::SScratchStoreDword:
-    case RdnaOpcode::SScratchStoreDwordx2:
-    case RdnaOpcode::SScratchStoreDwordx4:
-        return sScratchStore(inst);
     case RdnaOpcode::SBufferAtomicSwap:
         return sAtomic(inst, IrOpcode::BufferAtomicSwap32, false);
     case RdnaOpcode::SBufferAtomicCmpswap:
