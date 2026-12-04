@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <mutex>
 #include <optional>
+#include <pthread.h>
 #include <stdexcept>
 #include <string>
 #include <sys/ioctl.h>
@@ -107,6 +108,11 @@ inline int QueryFd() {
 
 inline std::mutex& ScanLock() {
     static std::mutex lock;
+    [[maybe_unused]] static const bool forkSafe = [] {
+        if (pthread_atfork([] { lock.lock(); }, [] { lock.unlock(); }, [] { lock.unlock(); }) != 0)
+            throw std::runtime_error("HostMapping: pthread_atfork failed for the /proc/self/maps scan lock");
+        return true;
+    }();
     return lock;
 }
 

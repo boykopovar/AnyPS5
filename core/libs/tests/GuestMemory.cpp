@@ -41,10 +41,12 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/statvfs.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #elif defined(__APPLE__)
 #include <unistd.h>
 #endif
@@ -3741,6 +3743,44 @@ static void CheckHostMappingInForkedChild() {
     Require(waitpid(reusing, &status, 0) == reusing && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static bool ChildExitsWithin(pid_t child, std::chrono::milliseconds limit) {
+    int status = 0;
+    for (const auto deadline = std::chrono::steady_clock::now() + limit; std::chrono::steady_clock::now() < deadline;) {
+        const pid_t done = waitpid(child, &status, WNOHANG);
+        if (done == child) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        if (done != 0) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    kill(child, SIGKILL);
+    waitpid(child, &status, 0);
+    return false;
+}
+
+static void CheckHostMappingForkDuringScan() {
+    std::atomic<bool> scanning{false};
+    std::atomic<bool> forking{false};
+    std::thread scanner([&] {
+        HostMapping::ScanLines("CheckHostMappingForkDuringScan", [&](const char*, std::size_t) {
+            scanning.store(true);
+            while (!forking.load()) std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            return false;
+        });
+    });
+    while (!scanning.load()) std::this_thread::yield();
+    forking.store(true);
+    const pid_t child = fork();
+    if (child == 0) {
+        int local = 0;
+        _exit(HostMapping::ScanMaps(reinterpret_cast<std::uint64_t>(&local), "CheckHostMappingForkDuringScan").has_value() ? 0 : 1);
+    }
+    scanner.join();
+    Require(child > 0);
+    Require(ChildExitsWithin(child, std::chrono::seconds(10)));
+    int local = 0;
+    Require(HostMapping::ScanMaps(reinterpret_cast<std::uint64_t>(&local), "CheckHostMappingForkDuringScan").has_value());
+}
+
 static void CheckFlexibleMemoryFallbacks() {
     constexpr std::size_t page = 0x4000;
     void* mapped = nullptr;
@@ -5062,6 +5102,7 @@ int main(int argc, char** argv) {
     CheckDirectMemorySharedBackingRuns();
     CheckFlexibleMemorySharedBacking();
     CheckHostMappingInForkedChild();
+    CheckHostMappingForkDuringScan();
     CheckFlexibleMemoryFallbacks();
     CheckDirectMemorySharedBacking();
     CheckVirtualQueryFindsNeighbours();
