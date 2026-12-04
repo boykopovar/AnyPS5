@@ -685,6 +685,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
                 physical.imageAtomic.push_back(image.atomic);
                 physical.imageUnnormalized.push_back(unnormalized.images.at(resource));
                 physical.imageUnnormalizedBaseLevel.push_back(unnormalized.imagesAtBaseLevel.at(resource));
+                physical.imageExtraMipLoad.push_back(ResourceMaterializer::UsesExtraMipLoad(image, snapshot.images.at(resource)));
                 physical.imageSamplers.push_back(0u);
                 physical.imageAtomic64.push_back(image.atomic64);
                 physical.imageOverwrites.push_back(image.overwrite);

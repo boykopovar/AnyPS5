@@ -79,6 +79,7 @@ enum ImageLevelUse : std::uint8_t {
     ImageLevelUseLoad = 1u << 1u,
     ImageLevelUseMipLoad = 1u << 2u,
     ImageLevelUseLodQuery = 1u << 3u,
+    ImageLevelUseSample = 1u << 4u,
 };
 
 struct ImageResource {

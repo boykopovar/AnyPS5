@@ -1039,12 +1039,14 @@ void TestShaderLevelsPastTheView(const Context& context, TextureDetiler& detiler
     Require(decoded.baseAddress == 0x30a7230000u && decoded.format == 75u && decoded.width == 32u && decoded.height == 32u && decoded.dimension == TextureDimension::k2DArray && decoded.depthOrLastArray == 63u && decoded.mipCount == 8u && decoded.baseLevel == 6u && decoded.lastLevel == 6u, "a single extra-base array view decoded to another surface");
     const auto pastBase = ShaderRecompiler::ResourceMaterializer::LevelsPastChain(extraBase);
     Require(pastBase.levels == 0u && pastBase.base, "a single extra-base view lost its unrepresented base");
-    Require(!accepts(ShaderRecompiler::ImageLevelUseLoad, ShaderRecompiler::NoTable, extraBase), "a plain load at an unrepresented array base must still be refused");
+    Require(accepts(ShaderRecompiler::ImageLevelUseLoad, ShaderRecompiler::NoTable, extraBase), "a plain load of one backed extra array mip must be served");
+    Require(!accepts(ShaderRecompiler::ImageLevelUseLoad, 0u, extraBase), "an extra array mip load through an image table must be refused");
+    Require(!accepts(ShaderRecompiler::ImageLevelUseLoad | ShaderRecompiler::ImageLevelUseSample, ShaderRecompiler::NoTable, extraBase), "a load sharing an extra mip view with filtered sampling must be refused");
     Require(accepts(ShaderRecompiler::ImageLevelUseQuery, ShaderRecompiler::NoTable, extraBase), "a size-only query at an extra array base must retain its one level");
     const auto single = imageWords(13, 28, 1, 4, 7, 7, 9);
     Require(accepts(ShaderRecompiler::ImageLevelUseQuery, ShaderRecompiler::NoTable, single), "a single-level query past the chain must retain its one level");
     Require(accepts(ShaderRecompiler::ImageLevelUseQuery, 0u, single), "a single-level image table query past the chain needs no missing-level metadata");
-    for (const auto use : {ShaderRecompiler::ImageLevelUseLoad, ShaderRecompiler::ImageLevelUseMipLoad, ShaderRecompiler::ImageLevelUseLodQuery}) Require(!accepts(use, ShaderRecompiler::NoTable, single), "a load or LOD query of a single unrepresented base level must be refused");
+    for (const auto use : {ShaderRecompiler::ImageLevelUseMipLoad, ShaderRecompiler::ImageLevelUseLodQuery}) Require(!accepts(use, ShaderRecompiler::NoTable, single), "an explicit mip load or LOD query of a single extra base level must be refused");
 }
 
 }

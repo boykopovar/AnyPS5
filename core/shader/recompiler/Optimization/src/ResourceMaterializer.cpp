@@ -338,7 +338,8 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     const bool table = base.table != NoTable;
     const auto past = ResourceMaterializer::LevelsPastChain(descriptor);
     const auto uses = base.levelUses;
-    if (!storage && (past.levels != 0u || past.base) && ((uses & (ImageLevelUseMipLoad | ImageLevelUseLodQuery)) != 0u || (past.base && (uses & ImageLevelUseLoad) != 0u) || (past.levels != 0u && table && (uses & ImageLevelUseQuery) != 0u))) {
+    const bool unsupportedBaseLoad = past.base && (uses & ImageLevelUseLoad) != 0u && !ResourceMaterializer::UsesExtraMipLoad(base, descriptor);
+    if (!storage && (past.levels != 0u || past.base) && ((uses & (ImageLevelUseMipLoad | ImageLevelUseLodQuery)) != 0u || unsupportedBaseLoad || (past.levels != 0u && table && (uses & ImageLevelUseQuery) != 0u))) {
         return rejectImage(PoisonReason::UnsupportedOperation, "image_load_mip, image_get_lod, an image_load at a base level past the chain or an image_get_resinfo through an image table of a T# whose levels reach " + std::to_string(past.levels) + " past its extent's full mip chain is not implemented");
     }
     if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor)) {
@@ -2764,6 +2765,16 @@ ViewLevelsPastChain ResourceMaterializer::LevelsPastChain(const DescriptorValue&
     const auto chainLast = static_cast<std::uint32_t>(std::bit_width(std::max({width, height, depth}))) - 1u;
     if (last < base || last <= chainLast) return {};
     return {base <= chainLast ? last - chainLast : last - base, base > chainLast};
+}
+
+bool ResourceMaterializer::UsesExtraMipLoad(const ImageResource& image, const DescriptorValue& descriptor) {
+    if (image.resourceClass != ImageResourceClass::Sampled || image.table != NoTable || image.levelUses != ImageLevelUseLoad || image.packed || image.byElements != 0u || GcnGuestShaders() || descriptor.dwordCount != 8u) return false;
+    const auto type = rawImageType(descriptor);
+    if (type != ImageType::Color2D && type != ImageType::Color2DArray) return false;
+    const auto base = (descriptor.dwords[3] >> 12u) & 0xfu;
+    const auto last = (descriptor.dwords[3] >> 16u) & 0xfu;
+    const auto maxMip = (descriptor.dwords[5] >> 4u) & 0xfu;
+    return base == last && base <= maxMip && LevelsPastChain(descriptor).base;
 }
 
 std::uint32_t ResourceMaterializer::RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes) {
