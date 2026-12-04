@@ -18,7 +18,9 @@
 #include <cstring>
 #include <iostream>
 #include <mutex>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -232,7 +234,19 @@ int main() {
         }
         const auto& capabilities = device->Target().supportedCapabilities;
         const bool demote = std::find(capabilities.begin(), capabilities.end(), DemoteToHelperInvocation) != capabilities.end();
-        for (const auto waveSize : {64u, 32u}) {
+        for (const auto waveSize : {32u, 64u}) {
+            if (waveSize > device->Target().subgroupSize) {
+                bool rejected = false;
+                try {
+                    Draw(*device, counter, waveSize, device->Target(), 0xfu);
+                } catch (const std::runtime_error& error) {
+                    Require(std::string_view(error.what()).find("scalar memory writes cannot elect one invocation across this guest wave") != std::string_view::npos, error.what());
+                    rejected = true;
+                }
+                Require(rejected, "SMEM pixel atomics accepted a wave wider than the host fragment subgroup");
+                std::printf("pixel wave%u subgroup rejection verified\n", waveSize);
+                continue;
+            }
             Draw(*device, counter, waveSize, device->Target(), 0xfu);
             Check(counter, waveSize);
             if (demote) {
