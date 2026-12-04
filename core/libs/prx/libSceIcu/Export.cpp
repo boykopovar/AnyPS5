@@ -139,10 +139,6 @@ int APS5_VABI ubrk_setUText() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ucnv_cbFromUWriteBytes() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI ucurr_getName() {
     NotImplemented_nid_no_patch(__func__);
 }

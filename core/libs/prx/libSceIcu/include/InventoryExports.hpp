@@ -19,7 +19,6 @@ int APS5_VABI ubrk_preceding();
 int APS5_VABI ubrk_previous();
 int APS5_VABI ubrk_setText();
 int APS5_VABI ubrk_setUText();
-int APS5_VABI ucnv_cbFromUWriteBytes();
 const char* APS5_VABI ucnv_getCanonicalName(const char* alias, const char* standard, std::int32_t* status);
 int APS5_VABI ucurr_getName();
 int APS5_VABI ucurr_openISOCurrencies();
