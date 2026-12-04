@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include <algorithm>
@@ -696,7 +697,11 @@ void TestCompactWriteAddress() {
     const DirectBuffer storage;
     auto* target = reinterpret_cast<std::uint64_t*>(storage.Data() + 0x100);
     const auto address = reinterpret_cast<std::uint64_t>(target);
-    Require((address >> 40u) == 0u, "APR compact write-address test needs a target below 2^40");
+    if ((address >> 40u) != 0u) {
+        Require(GuestArena::GuestAddressOffset != 0, "APR compact write-address test needs a target below 2^40");
+        std::puts("APR compact write-address checks skipped: the ASan guest arena offset places guest memory above the 40-bit address field");
+        return;
+    }
     for (const std::uint32_t value : {std::uint32_t{0}, std::uint32_t{4}, std::uint32_t{15}}) {
         std::atomic_ref<std::uint64_t>(*target).store(0xCCCCCCCCCCCCCCCCull, std::memory_order_release);
         const std::array<std::uint32_t, 3> record{
