@@ -4399,9 +4399,13 @@ void CheckUniformPlanePublication(Context context, std::uint32_t samples, Unifor
             Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE && DepthSurfacesSerial() == before + 1u && DepthSurfaceAt(target.address), "the uneven planes a D32S8 owner without HTILE published beside an undecided byte were not imported again");
             std::puts("Native D32S8 without HTILE publication beside an undecided byte: uneven planes published and imported again");
         } else {
-            TargetRefuses([&] { AgcDriver::GuestMemory::Read(target.stencilAddress, probe); }, "native multisample depth publication cannot re-import the guest's undecided byte");
-            Require(stencil.Data()[stencilSample] == std::byte{0x77} && std::count(stencil.Data(), stencil.Data() + stencilBytes, std::byte{0x5a}) == static_cast<std::ptrdiff_t>(stencilBytes - 1u) && DepthSurfaceAt(target.address), "a refused publication of a D32S8 owner without HTILE committed guest bytes or retired its owner");
-            std::puts("Native D32S8 without HTILE publication beside an undecided byte: refused without the import features");
+            const auto page = stencilSample & ~std::size_t{4095u};
+            std::fill_n(expected[1].begin() + page, std::min<std::size_t>(4096u, stencilBytes - page), std::byte{0x5a});
+            expected[1][stencilSample] = std::byte{0x77};
+            AgcDriver::GuestMemory::Read(target.stencilAddress, probe);
+            published();
+            Require(!DepthSurfaceAt(target.address), "a D32S8 owner without HTILE that left its undecided bytes to the guest stayed resident");
+            std::puts("Native D32S8 without HTILE publication beside an undecided byte: the page left to the guest and the owner ended without the import features");
         }
     } else {
         const bool betweenPlanes = mode == UniformPublication::PlaneStore;
