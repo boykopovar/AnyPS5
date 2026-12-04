@@ -1487,6 +1487,7 @@ private:
         const auto run = std::prev(residentRuns.upper_bound(address));
         const auto start = run->first;
         const auto stop = run->second.end;
+        collectableRanges.clear();
         disown(start, stop);
         forgetOwnedPending(start, stop);
         forgetZero(start, stop);

@@ -587,6 +587,32 @@ void CheckComparedWhenShared() {
     CloseHandle(section);
 }
 
+void CheckAliasInvalidatesPrivateCollection() {
+    auto& mappings = Mappings::Get();
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Bytes, nullptr);
+    auto* first = static_cast<unsigned char*>(mappings.Reserve(nullptr, Bytes));
+    Require(section && first, "cannot allocate alias collection test memory");
+    mappings.ForgetSection(section);
+    mappings.Map(first, Bytes, section, 0, PAGE_READWRITE, true, true);
+    const auto address = reinterpret_cast<std::uintptr_t>(first);
+    Require(mappings.CompareWhenUnshared(address, Bytes), "a private page refuses the compare marker");
+    std::array<void*, 32> pages{};
+    std::size_t count = pages.size();
+    Require(mappings.Collect(address, Bytes, pages.data(), &count, false, Mappings::Collection::All, true), "a private range refuses a non-clearing collection");
+    auto* alias = static_cast<unsigned char*>(mappings.MapAlias(address, Bytes));
+    Require(alias != nullptr, "a resident page refuses a host alias");
+    count = pages.size();
+    Require(!mappings.Collect(address, Bytes, pages.data(), &count, true), "a clearing collect reused the private proof after alias creation");
+    alias[8] = 0x5a;
+    Require(first[8] == 0x5a, "a host alias store did not reach the guest mapping");
+    mappings.UnmapAlias(alias);
+    mappings.Reset(first, Bytes);
+    VirtualFree(first, Bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+    VirtualFree(first, 0, MEM_RELEASE);
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+}
+
 void CheckResidentOnlyComparedWhenShared() {
     auto& mappings = Mappings::Get();
     HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Bytes, nullptr);
@@ -1175,6 +1201,7 @@ int main(int argc, char** argv) {
         CheckReplacedResidentRunKeepsTheNewRun(false);
         CheckReplacedResidentRunKeepsTheNewRun(true);
         CheckComparedWhenShared();
+        CheckAliasInvalidatesPrivateCollection();
         CheckResidentOnlyComparedWhenShared();
         CheckComparedWhenSharedRemapped();
         CheckComparedPagesReportedOnce();
