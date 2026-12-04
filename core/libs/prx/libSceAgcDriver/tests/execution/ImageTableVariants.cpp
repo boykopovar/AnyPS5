@@ -974,6 +974,10 @@ bool RunZeroKeyRepresentative(AgcDriver::VulkanDevice& device, const GuestBlock&
             return false;
         }
         ShaderResources resources(context, shader);
+        const auto surfaces = resources.PresyncSurfaces();
+        Require(std::ranges::any_of(surfaces, [&](const AgcDriver::Graphics::PresyncSurface& surface) {
+            return !surface.dccKeys && surface.address == AddressOf(texels) && surface.bytes == Short * 12u;
+        }), "image table variants: the accessible 252-byte zero-key entry was not bound");
         const auto resolved = resources.SampledTextures().size();
         Require(resolved == 1u || resolved == 2u, "image table variants: the accessible 252-byte zero-key representative and the 504-byte clear variant resolved to " + std::to_string(resolved) + " textures, expected one or two that borrow nothing");
     }
