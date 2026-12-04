@@ -85,9 +85,9 @@ std::uint64_t AddressOf(const void* data) {
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data));
 }
 
-std::array<std::uint32_t, 4> Image(const void* texels) {
+std::array<std::uint32_t, 4> Image(const void* texels, std::uint32_t height = Height) {
     const auto address = AddressOf(texels);
-    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((Height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
+    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
 }
 
 std::array<std::uint32_t, 4> Buffer(const void* base, std::uint32_t bytes) {
@@ -792,6 +792,51 @@ bool RunScopedTableDrops(AgcDriver::VulkanDevice& device, const GuestBlock& bloc
 }
 
 #ifdef _WIN32
+bool RunCommittedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    if (!AgcDriver::GuestMemory::WriteWatched()) return false;
+    constexpr std::size_t Unit = 65536;
+    constexpr std::size_t ReservedBytes = 4u * Unit;
+    constexpr std::uint32_t Rows = static_cast<std::uint32_t>(3u * Unit / (Width * sizeof(float))) - Height;
+    auto* const base = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(ReservedBytes, Unit));
+    Require(base != nullptr, "image table reuse: cannot reserve a partly committed texture");
+    GuestArena::GuestArenaCommit_nid_postfix(base, Unit, PAGE_READWRITE, Unit);
+    GuestAllocations::Mutation().Add(base, ReservedBytes - 256u, true, true, true);
+    struct Release {
+        std::byte* base;
+        ~Release() {
+            GuestAllocations::Mutation().Remove(base);
+            GuestArena::GuestArenaReset_nid_postfix(base, ReservedBytes);
+            GuestArena::GuestArenaRelease_nid_postfix(base, ReservedBytes);
+        }
+    } release{base};
+    std::fill_n(reinterpret_cast<float*>(base), Unit / sizeof(float), 1.5f);
+    static_cast<void>(CompileTable(device, block));
+    const auto image = Image(base, Rows);
+    std::copy(image.begin(), image.end(), block.Table() + 4u);
+    const auto program = Compile(device, block);
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &program, 0};
+    const auto build = [&] {
+        return std::make_shared<AgcDriver::Graphics::ShaderResources>(device.graphicsContext(), shader);
+    };
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    for (std::uint64_t dispatch = 0; dispatch <= CpuWriteResolutions; ++dispatch) {
+        Require(build()->SampledTextures().size() == Records, "image table reuse: the committed fixture did not bind every entry");
+    }
+    const auto before = AgcDriver::Graphics::ImageTableReuses();
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto kept = build();
+    Expect(before, 1, 0, "a partly committed texture used at another ordering point");
+    GuestArena::GuestArenaCommit_nid_postfix(base + Unit, Unit, PAGE_READWRITE, Unit);
+    std::fill_n(reinterpret_cast<float*>(base + Unit), Unit / sizeof(float), 2.5f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto changed = AgcDriver::Graphics::ImageTableReuses();
+    const auto rebuilt = build();
+    Expect(changed, 0, 1, "an additional part of a sampled texture becoming committed");
+    Require(rebuilt->SampledTextures().size() == Records && rebuilt->SampledTextures().front() != kept->SampledTextures().front(), "image table reuse: the previous committed layout stayed bound");
+    return true;
+}
+
 bool RunRewatchedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes)) return false;
     const auto result = CompileTable(device, block);
@@ -958,6 +1003,13 @@ int main(int argc, char** argv) {
     try {
         const std::string selected = argc > 1 ? argv[1] : "";
 #ifdef _WIN32
+        if (selected == "--committed-table") {
+            GuestBlock block(UnimportableBytes);
+            const auto device = OpenVulkanTestDevice();
+            if (!device || !RunCommittedTable(*device, block)) return VulkanTestSkipped;
+            std::puts("image table reuse: the committed table test passed");
+            return 0;
+        }
         if (selected == "--rewatched-table") {
             GuestBlock block(UnimportableBytes);
             const auto device = OpenVulkanTestDevice();
