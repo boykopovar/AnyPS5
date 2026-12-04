@@ -2602,6 +2602,9 @@ void GuestContextPointers() {
     Require(EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(verifyMd, unmappedBytes,
         sizeof(OracleRsaPkcs1Sha256Sig) - 1) == 0);
     ExpectRsaQueue();
+    Require(EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(verifyMd, unmappedBytes,
+        (std::size_t {1} << 32) + sizeof(OracleRsaPkcs1Sha256Sig)) == 0);
+    ExpectRsaQueue();
     Require(errno == 71);
     EVP_MD_CTX_free_nid_postfix(verifyMd);
     ReleaseKey(rsaKey);

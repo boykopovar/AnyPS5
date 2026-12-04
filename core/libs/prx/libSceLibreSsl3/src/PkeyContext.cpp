@@ -878,6 +878,10 @@ int APS5_VABI PkeyRsaVerify(LibreSsl3PkeyContext* context, const unsigned char* 
     std::size_t rslen = 0;
     if (keyContext->digest) {
         if (keyContext->padding == LibreSsl3RsaPaddingPkcs1) {
+            if (signatureLength > static_cast<std::size_t>(std::numeric_limits<unsigned int>::max())) {
+                return LibreSsl3::RsaVerify_nid_no_patch(keyContext->digest->type, content,
+                    static_cast<unsigned int>(contentLength), nullptr, 0, rsa);
+            }
             std::vector<unsigned char> signatureCopy;
             const unsigned char* verifySig = signature;
             if (modulusSize > 0 && signatureLength == static_cast<std::size_t>(modulusSize)) {
@@ -897,6 +901,10 @@ int APS5_VABI PkeyRsaVerify(LibreSsl3PkeyContext* context, const unsigned char* 
             return -1;
         } else if (keyContext->padding == LibreSsl3RsaPaddingPss) {
             if (!SetupTemporaryBuffer(keyContext, rsa)) return -1;
+            if (signatureLength > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+                return LibreSsl3::RsaPublicDecrypt_nid_no_patch(0, nullptr, keyContext->temporaryBuffer, rsa,
+                    LibreSsl3RsaPaddingNone) <= 0 ? 0 : 0;
+            }
             std::vector<unsigned char> signatureCopy;
             const unsigned char* decryptSig = signature;
             if (modulusSize > 0 && signatureLength == static_cast<std::size_t>(modulusSize)) {
@@ -921,6 +929,11 @@ int APS5_VABI PkeyRsaVerify(LibreSsl3PkeyContext* context, const unsigned char* 
         }
     } else {
         if (!SetupTemporaryBuffer(keyContext, rsa)) return -1;
+        if (signatureLength > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            (void) LibreSsl3::RsaPublicDecrypt_nid_no_patch(0, nullptr, keyContext->temporaryBuffer, rsa,
+                keyContext->padding);
+            return 0;
+        }
         std::vector<unsigned char> signatureCopy;
         const unsigned char* decryptSig = signature;
         if (modulusSize > 0 && signatureLength == static_cast<std::size_t>(modulusSize)) {
