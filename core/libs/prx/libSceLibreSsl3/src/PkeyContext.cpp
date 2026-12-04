@@ -879,20 +879,22 @@ int APS5_VABI PkeyRsaVerify(LibreSsl3PkeyContext* context, const unsigned char* 
     if (keyContext->digest) {
         if (keyContext->padding == LibreSsl3RsaPaddingPkcs1) {
             if (signatureLength > static_cast<std::size_t>(std::numeric_limits<unsigned int>::max())) {
-                return LibreSsl3::RsaVerify_nid_no_patch(keyContext->digest->type, content,
-                    static_cast<unsigned int>(contentLength), nullptr, 0, rsa);
+                return LibreSsl3::RsaVerify_nid_no_patch(keyContext->digest->type, nullptr, 0, nullptr, 0, rsa);
+            }
+            if (contentLength > static_cast<std::size_t>(std::numeric_limits<unsigned int>::max())) {
+                Reject("EVP_PKEY_verify digest length exceeds unsigned int range");
             }
             std::vector<unsigned char> signatureCopy;
+            std::vector<unsigned char> contentCopy;
             const unsigned char* verifySig = signature;
+            const unsigned char* verifyContent = content;
             if (modulusSize > 0 && signatureLength == static_cast<std::size_t>(modulusSize)) {
                 CopyGuestBytes(signature, signatureLength, signatureCopy, "EVP_PKEY_verify unreadable signature");
                 verifySig = signatureCopy.data();
-            }
-            std::vector<unsigned char> contentCopy;
-            const unsigned char* verifyContent = content;
-            if (contentLength > 0 && contentLength <= MaxDigestSize) {
-                CopyGuestBytes(content, contentLength, contentCopy, "EVP_PKEY_verify unreadable digest");
-                verifyContent = contentCopy.data();
+                if (contentLength > 0) {
+                    CopyGuestBytes(content, contentLength, contentCopy, "EVP_PKEY_verify unreadable digest");
+                    verifyContent = contentCopy.data();
+                }
             }
             return LibreSsl3::RsaVerify_nid_no_patch(keyContext->digest->type, verifyContent,
                 static_cast<unsigned int>(contentLength), verifySig, static_cast<unsigned int>(signatureLength), rsa);
@@ -907,7 +909,7 @@ int APS5_VABI PkeyRsaVerify(LibreSsl3PkeyContext* context, const unsigned char* 
             }
             std::vector<unsigned char> signatureCopy;
             const unsigned char* decryptSig = signature;
-            if (modulusSize > 0 && signatureLength == static_cast<std::size_t>(modulusSize)) {
+            if (modulusSize > 0 && signatureLength > 0 && signatureLength <= static_cast<std::size_t>(modulusSize)) {
                 CopyGuestBytes(signature, signatureLength, signatureCopy, "EVP_PKEY_verify unreadable signature");
                 decryptSig = signatureCopy.data();
             }
@@ -936,7 +938,7 @@ int APS5_VABI PkeyRsaVerify(LibreSsl3PkeyContext* context, const unsigned char* 
         }
         std::vector<unsigned char> signatureCopy;
         const unsigned char* decryptSig = signature;
-        if (modulusSize > 0 && signatureLength == static_cast<std::size_t>(modulusSize)) {
+        if (modulusSize > 0 && signatureLength > 0 && signatureLength <= static_cast<std::size_t>(modulusSize)) {
             CopyGuestBytes(signature, signatureLength, signatureCopy, "EVP_PKEY_verify unreadable signature");
             decryptSig = signatureCopy.data();
         }
