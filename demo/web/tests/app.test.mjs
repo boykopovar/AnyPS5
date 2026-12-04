@@ -148,11 +148,17 @@ test("changing language translates folder cleanup without disturbing it", async 
   get("save").value = "disk";
   get("save").listeners.get("change")();
   await get("convert").onclick();
+  await currentWorker.onmessage({ data: { type: "progress", phaseKey: "phaseCompressingZip", completed: 3, total: 4, input: "previous file" } });
+  assert.equal(get("current-file").textContent, "previous file");
+  assert.equal(get("percent").textContent, "75%");
   const cancelling = get("cancel").onclick();
   await setImmediate();
   assert.equal(removed, 1);
   get("locale").onclick();
   assert.equal(get("phase").textContent, translate("de", "removingOutputFolder"));
+  assert.equal(get("current-file").textContent, "");
+  assert.equal(get("percent").textContent, "");
+  assert.equal(get("progress").value, undefined);
   await currentWorker.onmessage({ data: { type: "progress", phase: translate("en", "phaseCompressingZip"), phaseKey: "phaseCompressingZip", completed: 1, total: 2, input: "stale" } });
   assert.equal(get("phase").textContent, translate("de", "removingOutputFolder"));
   assert.notEqual(get("current-file").textContent, "stale");

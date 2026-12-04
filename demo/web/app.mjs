@@ -224,6 +224,9 @@ async function fail(value, { keepInspection = false } = {}) {
   outputDirectory = null;
   if (transaction) {
     $("status").hidden = false;
+    $("current-file").textContent = "";
+    $("percent").textContent = "";
+    $("progress").removeAttribute("value");
     progressState = { phaseKey: "removingOutputFolder" };
     renderProgress();
   }
