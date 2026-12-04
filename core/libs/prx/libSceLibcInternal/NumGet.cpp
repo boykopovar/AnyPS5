@@ -803,39 +803,76 @@ GuestLocale::InputIterator APS5_VABI CharNumGetBool(const GuestLocale::Facet*, G
     return ToGuestIterator(inFirst);
 }
 
-template<typename TChar>
-GuestLocale::InputIterator DoGetPointer(GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, void** value) {
+GuestLocale::InputIterator APS5_VABI CharNumGetPointer(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, void** value) {
     ValidateNumGetArgs(stream, state, value);
-    auto inFirst = FromGuestIterator<TChar>(first);
-    auto inLast = FromGuestIterator<TChar>(last);
+    auto inFirst = FromGuestIterator<char>(first);
+    auto inLast = FromGuestIterator<char>(last);
     GuestLocale::IosBase pointerStream = *stream;
-    pointerStream.flags = (stream->flags & ~IosBaseField) | IosHex;
-    char ac[MaxIntDigits];
-    const auto parsed = ParseIntField(ac, inFirst, inLast, &pointerStream);
-    if (parsed.base < 0 || ac[0] == '\0') {
+    pointerStream.flags = (pointerStream.flags & ~IosBaseField) | IosHex;
+    char digits[MaxIntDigits];
+    const auto parsed = ParseIntField(digits, inFirst, inLast, &pointerStream);
+    if (parsed.base < 0) {
         *state = IosFailBit;
         *value = nullptr;
     } else {
-        char* ep = nullptr;
-        int err = 0;
+        char* end = nullptr;
+        int error = 0;
         int& guestErrno = *__error_nid_postfix();
         const int savedErrno = guestErrno;
-        const std::uint64_t parsedValue = _Stoullx_nid_postfix(ac, &ep, parsed.base, &err);
+        const auto parsedValue = _Stoullx_nid_postfix(digits, &end, parsed.base, &error);
         guestErrno = savedErrno;
-        if (ep == ac || err != 0) {
+        if (end == digits || error != 0) {
             *state = IosFailBit;
             *value = nullptr;
         } else {
-            *value = reinterpret_cast<void*>(static_cast<std::uintptr_t>(parsedValue));
-            if (parsed.badGrouping) *state |= IosFailBit;
+            const auto pointerValue = static_cast<std::uintptr_t>(parsedValue);
+            if (static_cast<unsigned long long>(pointerValue) != parsedValue) {
+                *state = IosFailBit;
+                *value = nullptr;
+            } else {
+                *value = reinterpret_cast<void*>(pointerValue);
+                if (parsed.badGrouping) *state = IosFailBit;
+            }
         }
     }
     if (InputEnded(inFirst, inLast)) *state |= IosEofBit;
     return ToGuestIterator(inFirst);
 }
 
-GuestLocale::InputIterator APS5_VABI CharNumGetPointer(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, void** value) {
-    return DoGetPointer<char>(first, last, stream, state, value);
+GuestLocale::InputIterator APS5_VABI WcharNumGetPointer(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, void** value) {
+    ValidateNumGetArgs(stream, state, value);
+    auto inFirst = FromGuestIterator<std::uint16_t>(first);
+    auto inLast = FromGuestIterator<std::uint16_t>(last);
+    GuestLocale::IosBase pointerStream = *stream;
+    pointerStream.flags = (pointerStream.flags & ~IosBaseField) | IosHex;
+    char digits[MaxIntDigits];
+    const auto parsed = ParseIntField(digits, inFirst, inLast, &pointerStream);
+    if (parsed.base < 0) {
+        *state = IosFailBit;
+        *value = nullptr;
+    } else {
+        char* end = nullptr;
+        int error = 0;
+        int& guestErrno = *__error_nid_postfix();
+        const int savedErrno = guestErrno;
+        const auto parsedValue = _Stoullx_nid_postfix(digits, &end, parsed.base, &error);
+        guestErrno = savedErrno;
+        if (end == digits || error != 0) {
+            *state = IosFailBit;
+            *value = nullptr;
+        } else {
+            const auto pointerValue = static_cast<std::uintptr_t>(parsedValue);
+            if (static_cast<unsigned long long>(pointerValue) != parsedValue) {
+                *state = IosFailBit;
+                *value = nullptr;
+            } else {
+                *value = reinterpret_cast<void*>(pointerValue);
+                if (parsed.badGrouping) *state = IosFailBit;
+            }
+        }
+    }
+    if (InputEnded(inFirst, inLast)) *state |= IosEofBit;
+    return ToGuestIterator(inFirst);
 }
 
 const GuestLocale::NumGetVtable g_charNumGetVtable{
@@ -966,13 +1003,8 @@ GuestLocale::InputIterator APS5_VABI sceLibcInternalWideNumGetPointer_nid_no_pat
 }
 APS5_EXPORT("zomvAQ5RFdA", sceLibcInternalWideNumGetPointer_nid_no_patch);
 
-GuestLocale::InputIterator APS5_VABI sceLibcInternalNumGetDoGetPointer_nid_no_patch(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, void** value) {
-    return DoGetPointer<char>(first, last, stream, state, value);
-}
-APS5_EXPORT("VKdXFE7ualw", sceLibcInternalNumGetDoGetPointer_nid_no_patch);
-
-GuestLocale::InputIterator APS5_VABI sceLibcInternalWideNumGetDoGetPointer_nid_no_patch(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, void** value) {
-    return DoGetPointer<std::uint16_t>(first, last, stream, state, value);
+GuestLocale::InputIterator APS5_VABI sceLibcInternalWideNumGetDoGetPointer_nid_no_patch(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, void** value) {
+    return WcharNumGetPointer(self, first, last, stream, state, value);
 }
 APS5_EXPORT("BNZq-mRvDS8", sceLibcInternalWideNumGetDoGetPointer_nid_no_patch);
 

@@ -38,6 +38,8 @@ constexpr std::int32_t DecFlag = 0x10;
 constexpr std::int32_t OctFlag = 0x20;
 constexpr std::int32_t HexFlag = 0x40;
 constexpr std::int32_t BoolAlphaFlag = 0x8000;
+constexpr std::int32_t ShowBaseFlag = 0x80;
+constexpr std::int32_t UppercaseFlag = 0x200;
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -299,12 +301,12 @@ GuestLocale::IosBase MakeIos(std::int32_t flags, GuestLocale::Implementation** l
 }
 
 template<typename TValue, typename TFn>
-GuestLocale::InputIterator RunCharGet(TFn fn, const std::string& text, std::int32_t flags, GuestLocale::Implementation** locale, std::int32_t& state, TValue& value, bool buffered = true) {
+GuestLocale::InputIterator RunCharGet(TFn fn, const std::string& text, std::int32_t flags, GuestLocale::Implementation** locale, std::int32_t& state, TValue& value, bool buffered = true, const GuestLocale::Facet* facet = nullptr) {
     auto sb = MakeCharStreambuf(text, buffered);
     AttachCharStreambuf(sb);
     auto ios = MakeIos(flags, locale);
     GuestLocale::Facet dummy{};
-    return fn(&dummy, BeginIterator(&sb.base), EndIterator(), &ios, &state, &value);
+    return fn(facet != nullptr ? facet : &dummy, BeginIterator(&sb.base), EndIterator(), &ios, &state, &value);
 }
 
 template<typename TValue, typename TFn>
@@ -479,6 +481,49 @@ void CheckCharIntegers() {
         RunCharGet(_ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERl_nid_postfix,
             "1,,234", DecFlag, &customPtr, state, val);
         Require(val == 1234 && state == (FailBit | EofBit), "adjacent char separators fail");
+    }
+
+    {
+        GuestLocale::Facet* pointerFacet = nullptr;
+        const GuestLocale::Implementation* pointerLocale = *classic;
+        Require(_ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(
+                    &pointerFacet, &pointerLocale)
+                == 4
+                && pointerFacet != nullptr
+                && pointerFacet->vtable != nullptr,
+            "num_get::get(pointer) obtains a callable facet");
+
+        const auto getPointer = Export<NumGetExport<void*>>("my9ujasm6-0");
+        std::int32_t state = 0;
+        void* value = nullptr;
+        auto result = RunCharGet(getPointer, "1f", DecFlag, classic, state, value, true, pointerFacet);
+        Require(reinterpret_cast<std::uintptr_t>(value) == 0x1f && state == EofBit,
+            "num_get::get(pointer) always parses hexadecimal");
+
+        state = 0;
+        value = nullptr;
+        result = RunCharGet(getPointer, "0x1F ", 0, classic, state, value, true, pointerFacet);
+        Require(reinterpret_cast<std::uintptr_t>(value) == 0x1f && state == 0
+                && ViewOf<char>(result).buffer != nullptr && ViewOf<char>(result).value == ' ',
+            "num_get::get(pointer) accepts a prefix and stops before trailing text");
+
+        state = 0;
+        value = reinterpret_cast<void*>(0x1234);
+        RunCharGet(getPointer, "zz", HexFlag, classic, state, value, true, pointerFacet);
+        Require(value == nullptr && state == FailBit,
+            "num_get::get(pointer) rejects input without hexadecimal digits");
+
+        state = 0;
+        value = reinterpret_cast<void*>(0x1234);
+        RunCharGet(getPointer, "0x", HexFlag, classic, state, value, true, pointerFacet);
+        Require(value == nullptr && state == (FailBit | EofBit),
+            "num_get::get(pointer) rejects a bare hexadecimal prefix");
+
+        state = 0;
+        value = reinterpret_cast<void*>(0x1234);
+        RunCharGet(getPointer, "10000000000000000", HexFlag, classic, state, value, true, pointerFacet);
+        Require(value == nullptr && state == (FailBit | EofBit),
+            "num_get::get(pointer) rejects values above uintptr_t");
     }
 }
 
@@ -796,62 +841,81 @@ void CheckWideNumbers() {
 
 void CheckPointerDoGet() {
     auto* const classic = &_ZSt21_sceLibcClassicLocale_nid_postfix;
-    const auto charGet = Export<NumGetExport<void*>>("VKdXFE7ualw");
     const auto wideGet = Export<NumGetExport<void*>>("BNZq-mRvDS8");
 
     {
-        std::int32_t state = 4;
-        void* value = reinterpret_cast<void*>(1);
-        auto it = RunCharGet(charGet, "0x1234Z", DecFlag, classic, state, value);
-        Require(reinterpret_cast<std::uintptr_t>(value) == 0x1234u && state == 4 && ViewOf<char>(it).value == 'Z',
-            "num_get::get(void*) parses hex regardless of the base field");
-    }
-    {
-        std::int32_t state = 0;
-        void* value = nullptr;
-        auto it = RunCharGet(charGet, "1234", DecFlag, classic, state, value);
-        Require(reinterpret_cast<std::uintptr_t>(value) == 0x1234u && state == EofBit && ViewOf<char>(it).buffer == nullptr,
-            "num_get::get(void*) parses a bare hexadecimal field");
-    }
-    {
-        std::int32_t state = 4;
-        void* value = reinterpret_cast<void*>(1);
-        auto it = RunCharGet(charGet, "xyz", DecFlag, classic, state, value);
-        Require(value == nullptr && state == FailBit && ViewOf<char>(it).value == 'x',
-            "num_get::get(void*) leaves invalid input unread");
-    }
-    {
         std::int32_t state = 0;
         void* value = reinterpret_cast<void*>(1);
-        RunCharGet(charGet, "0x10000000000000000", DecFlag, classic, state, value);
-        Require(value == nullptr && state == (FailBit | EofBit),
-            "num_get::get(void*) rejects an overflowing pointer");
-    }
-    {
-        std::int32_t state = 0;
-        void* value = reinterpret_cast<void*>(1);
-        RunCharGet(charGet, "", DecFlag, classic, state, value);
-        Require(value == nullptr && state == (FailBit | EofBit),
-            "num_get::get(void*) rejects an empty field");
-    }
-    {
-        std::int32_t state = 0;
-        void* value = nullptr;
         auto it = RunWideGet(wideGet, u"0x1234Z", DecFlag, classic, state, value);
         Require(reinterpret_cast<std::uintptr_t>(value) == 0x1234u && state == 0 && ViewOf<std::uint16_t>(it).value == u'Z',
-            "wide num_get::get(void*) parses and stops at trailing text");
+            "wide num_get::get(void*) forces hexadecimal regardless of the base field");
     }
     {
-        CustomCharNumpunct punct{{{&g_customCharNumpunctVtable.facet, 1, 0}, "\3", '.', ',', "false", "true"}};
-        std::vector<GuestLocale::Facet*> facets(_ZNSt8numpunctIcE2idE_nid_postfix + 1);
-        facets[_ZNSt8numpunctIcE2idE_nid_postfix] = &punct.base.base;
-        GuestLocale::Implementation customLoc{{nullptr, 1, 0}, facets.data(), facets.size(), 0, false, "C"};
-        GuestLocale::Implementation* customPtr = &customLoc;
         std::int32_t state = 0;
         void* value = nullptr;
-        RunCharGet(charGet, "0x12,34", DecFlag, &customPtr, state, value);
+        RunWideGet(wideGet, u"1234", DecFlag, classic, state, value);
+        Require(reinterpret_cast<std::uintptr_t>(value) == 0x1234u && state == EofBit,
+            "wide num_get::get(void*) parses a bare hexadecimal field");
+    }
+    {
+        std::int32_t state = 0;
+        void* value = nullptr;
+        auto it = RunWideGet(wideGet, u"0X1f ", ShowBaseFlag | UppercaseFlag | HexFlag, classic, state, value);
+        Require(reinterpret_cast<std::uintptr_t>(value) == 0x1fu && state == 0 && ViewOf<std::uint16_t>(it).value == u' ',
+            "wide num_get::get(void*) accepts an uppercase prefix with showbase");
+    }
+    {
+        std::int32_t state = 0;
+        void* value = reinterpret_cast<void*>(1);
+        auto it = RunWideGet(wideGet, u"xyz", DecFlag, classic, state, value);
+        Require(value == nullptr && state == FailBit && ViewOf<std::uint16_t>(it).value == u'x',
+            "wide num_get::get(void*) leaves invalid input unread");
+    }
+    {
+        std::int32_t state = 0;
+        void* value = reinterpret_cast<void*>(1);
+        RunWideGet(wideGet, u"0x", HexFlag, classic, state, value);
+        Require(value == nullptr && state == (FailBit | EofBit),
+            "wide num_get::get(void*) rejects a bare prefix");
+    }
+    {
+        std::int32_t state = 0;
+        void* value = reinterpret_cast<void*>(1);
+        RunWideGet(wideGet, u"10000000000000000", HexFlag, classic, state, value);
+        Require(value == nullptr && state == (FailBit | EofBit),
+            "wide num_get::get(void*) rejects values above uintptr_t");
+    }
+    {
+        std::int32_t state = 0;
+        void* value = reinterpret_cast<void*>(1);
+        RunWideGet(wideGet, u"", DecFlag, classic, state, value);
+        Require(value == nullptr && state == (FailBit | EofBit),
+            "wide num_get::get(void*) rejects an empty field");
+    }
+    {
+        GuestLocale::WideCtypeVtable ctypeVtable{};
+        ctypeVtable.facet = g_testFacetVtable;
+        ctypeVtable.widenMethods[0] = reinterpret_cast<const void*>(CustomWideCtypeWiden);
+        ctypeVtable.widenMethods[1] = reinterpret_cast<const void*>(CustomWideCtypeWidenRange);
+        GuestLocale::Facet customCtype{&ctypeVtable.facet, 1, 0};
+        static const std::uint16_t kFalseName[] = {'f', 'a', 'l', 's', 'e', 0};
+        static const std::uint16_t kTrueName[] = {'t', 'r', 'u', 'e', 0};
+        CustomWideNumpunct punct{{{&g_customWideNumpunctVtable.facet, 1, 0}, "\3", u',', u'_', kFalseName, kTrueName}};
+        const std::size_t maxId = std::max(_ZNSt8numpunctIwE2idE_nid_postfix, _ZNSt5ctypeIwE2idE_nid_postfix);
+        std::vector<GuestLocale::Facet*> facets(maxId + 1);
+        facets[_ZNSt8numpunctIwE2idE_nid_postfix] = &punct.base.base;
+        facets[_ZNSt5ctypeIwE2idE_nid_postfix] = &customCtype;
+        GuestLocale::Implementation customLoc{{nullptr, 1, 0}, facets.data(), facets.size(), 0, false, "C"};
+        GuestLocale::Implementation* customPtr = &customLoc;
+        std::u16string grouped;
+        for (char c : std::string("12_34")) {
+            grouped.push_back(c == '_' ? u'_' : static_cast<char16_t>(0x4000u + static_cast<unsigned char>(c)));
+        }
+        std::int32_t state = 0;
+        void* value = nullptr;
+        RunWideGet(wideGet, grouped, HexFlag, &customPtr, state, value);
         Require(value == reinterpret_cast<void*>(0x1234) && state == (FailBit | EofBit),
-            "num_get::get(void*) sets failbit on bad grouping and keeps the converted pointer");
+            "wide num_get::get(void*) sets failbit on bad grouping and keeps the pointer");
     }
     {
         int& guestErrno = *__error_nid_postfix();
@@ -859,28 +923,28 @@ void CheckPointerDoGet() {
         guestErrno = 123;
         std::int32_t state = 0;
         void* value = nullptr;
-        RunCharGet(charGet, "0x10", DecFlag, classic, state, value);
+        RunWideGet(wideGet, u"0x10", DecFlag, classic, state, value);
         Require(reinterpret_cast<std::uintptr_t>(value) == 0x10u && state == EofBit && guestErrno == 123,
-            "num_get::get(void*) preserves errno on success");
+            "wide num_get::get(void*) preserves errno");
         guestErrno = savedErrno;
     }
     {
-        auto sb = MakeCharStreambuf("1", true);
-        AttachCharStreambuf(sb);
+        auto sb = MakeWideStreambuf(u"1", true);
+        AttachWideStreambuf(sb);
         auto ios = MakeIos(DecFlag, classic);
         GuestLocale::Facet dummy{};
         std::int32_t state = 0;
         void* value = nullptr;
-        auto throwsInvalid = [&](GuestLocale::IosBase* stream, std::int32_t* stateOut, void** valueOut) {
+        auto rejectsNull = [&](GuestLocale::IosBase* stream, std::int32_t* stateOut, void** valueOut) {
             try {
-                charGet(&dummy, BeginIterator(&sb.base), EndIterator(), stream, stateOut, valueOut);
+                wideGet(&dummy, BeginIterator(&sb.base), EndIterator(), stream, stateOut, valueOut);
             } catch (const std::invalid_argument&) {
                 return true;
             }
             return false;
         };
-        Require(throwsInvalid(nullptr, &state, &value) && throwsInvalid(&ios, nullptr, &value) && throwsInvalid(&ios, &state, nullptr),
-            "num_get::get(void*) rejects null arguments");
+        Require(rejectsNull(nullptr, &state, &value) && rejectsNull(&ios, nullptr, &value) && rejectsNull(&ios, &state, nullptr),
+            "wide num_get::get(void*) rejects null arguments");
     }
 }
 
