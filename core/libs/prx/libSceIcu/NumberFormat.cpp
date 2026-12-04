@@ -138,9 +138,26 @@ bool EarlyError(Operation operation, std::int32_t error) {
     return error == 0x10111 && (operation == Operation::Double || operation == Operation::DoubleFields || operation == Operation::Decimal);
 }
 
+struct FieldReplacement {
+    std::vector<Backend::Field> fields;
+    Icu::FieldIteratorOwner ready;
+};
+
 template<class Function>
 std::int32_t Output(Operation operation, char16_t* output, std::int32_t capacity, UFieldPosition* position,
-                    std::int32_t* status, std::int32_t before, Function&& function) {
+                    std::int32_t* status, std::int32_t before, Function&& function, FieldReplacement* replacement = nullptr) {
+    const auto prepareFields = [&](std::int32_t error) {
+        if (!replacement || (error > 0 && error != Icu::BufferOverflow)) return true;
+        std::int32_t fieldError = 0;
+        auto ready = Icu::OpenFieldPositionIterator_nid_no_patch(fieldError);
+        if (ready) fieldError = Backend::SetFields_nid_no_patch(ready.get(), replacement->fields);
+        if (fieldError > 0) {
+            WriteStatus(status, before, fieldError);
+            return false;
+        }
+        replacement->ready = std::move(ready);
+        return true;
+    };
     const auto initial = ReadField(position);
     auto field = initial;
     auto error = before;
@@ -149,6 +166,7 @@ std::int32_t Output(Operation operation, char16_t* output, std::int32_t capacity
         const auto count = function(output ? &dummy : nullptr, capacity, position ? &field : nullptr, &error);
         if (dummy != 0xa5a5) NotImplemented_nid_no_patch(__func__);
         FieldAlias(position, field, status);
+        if (!prepareFields(error)) return 0;
         WriteField(position, field);
         WriteStatus(status, before, error);
         return count;
@@ -201,6 +219,7 @@ std::int32_t Output(Operation operation, char16_t* output, std::int32_t capacity
         holdWrite(address, bytes);
         start = end;
     }
+    if (!prepareFields(error)) return 0;
     WriteField(position, field);
     for (std::size_t start = 0; start < count;) {
         if (first[start] != second[start]) { ++start; continue; }
@@ -284,27 +303,18 @@ std::int32_t APS5_VABI unum_formatDoubleForFields_nid_postfix(const UNumberForma
         WriteStatus(status, before, Icu::IllegalArgument);
         return -1;
     }
+    FieldReplacement replacement;
     const auto owner = Find(format);
     const std::lock_guard formatLock(owner->mutex);
-    const auto iteratorLock = iterator ? Icu::LockFieldPositionIterator_nid_no_patch(iterator, __func__) :
-                                        std::unique_lock<std::mutex>();
+    std::unique_lock<std::mutex> iteratorLock;
+    auto* current = iterator ? &Icu::LockFieldPositionIteratorOwner_nid_no_patch(iterator, __func__, iteratorLock) : nullptr;
     try {
-        std::vector<Backend::Field> fields;
-        std::int32_t after = before;
         const auto length = Output(Operation::DoubleFields, result, capacity, nullptr, status, before,
             [&](char16_t* output, std::int32_t size, Backend::Field*, std::int32_t* error) {
-                const auto count = Backend::DoubleFields_nid_no_patch(owner->native.get(), number, output,
-                    size, iterator ? &fields : nullptr, error);
-                after = *error;
-                return count;
-            });
-        if (iterator && (after <= 0 || after == Icu::BufferOverflow)) {
-            const auto error = Backend::SetFields_nid_no_patch(iterator, fields);
-            if (error > 0) {
-                WriteStatus(status, after, error);
-                return 0;
-            }
-        }
+                return Backend::DoubleFields_nid_no_patch(owner->native.get(), number, output,
+                    size, current ? &replacement.fields : nullptr, error);
+            }, current ? &replacement : nullptr);
+        if (replacement.ready) current->swap(replacement.ready);
         return length;
     } catch (const std::bad_alloc&) {
         WriteStatus(status, before, MemoryAllocationError);

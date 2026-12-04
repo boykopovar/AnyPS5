@@ -64,10 +64,15 @@ std::int32_t Double_nid_no_patch(const void* handle, double number, char16_t* ou
 }
 
 std::int32_t SetFields_nid_no_patch(void* handle, std::span<const Field> fields) {
+    if (fields.empty()) return U_ZERO_ERROR;
+    auto* iterator = static_cast<icu::FieldPositionIterator*>(handle);
     UErrorCode error = U_ZERO_ERROR;
-    icu::FieldPositionIteratorHandler handler(static_cast<icu::FieldPositionIterator*>(handle), error);
-    for (const auto& field : fields) handler.addAttribute(field.field, field.begin, field.end);
-    handler.getError(error);
+    {
+        icu::FieldPositionIteratorHandler handler(iterator, error);
+        for (const auto& field : fields) handler.addAttribute(field.field, field.begin, field.end);
+        handler.getError(error);
+    }
+    if (U_SUCCESS(error) && *iterator == icu::FieldPositionIterator{}) return U_MEMORY_ALLOCATION_ERROR;
     return error;
 }
 

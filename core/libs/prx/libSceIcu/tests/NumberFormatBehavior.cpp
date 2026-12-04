@@ -137,9 +137,10 @@ void Literal(UNumberFormat* guest, double number, std::u16string_view expected) 
 }
 
 std::uintptr_t failHostWrite;
+int writesBeforeFailure;
 
 void FailFieldAllocation(std::uintptr_t address, std::size_t) {
-    if (address == failHostWrite) throw std::bad_alloc();
+    if (address == failHostWrite && writesBeforeFailure-- == 0) throw std::bad_alloc();
 }
 
 void Fields() {
@@ -183,11 +184,15 @@ void Fields() {
     Require(status <= 0 && count == 10 && std::u16string_view(output.data()) == u"-$1,234.50", "US currency with sign and grouping");
     std::array<char16_t, 12> refused{};
     failHostWrite = reinterpret_cast<std::uintptr_t>(refused.data());
-    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(FailFieldAllocation);
-    const auto failed = unum_formatDoubleForFields_nid_postfix(currency.guest, 9, refused.data(), refused.size(), iterator, &status);
-    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
-    Require(failed == 0 && status == 7 && std::all_of(refused.begin(), refused.end(), [](char16_t c) { return c == 0; }),
-        "host staging allocation failure reports ICU allocation error and preserves guest text");
+    for (const int previousWrites : {0, 1}) {
+        status = 0;
+        writesBeforeFailure = previousWrites;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(FailFieldAllocation);
+        const auto failed = unum_formatDoubleForFields_nid_postfix(currency.guest, 9, refused.data(), refused.size(), iterator, &status);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(failed == 0 && status == 7 && std::all_of(refused.begin(), refused.end(), [](char16_t c) { return c == 0; }),
+            "denied guest output reports allocation error and preserves the text");
+    }
     status = 0;
     auto* bad = reinterpret_cast<char16_t*>(static_cast<std::uintptr_t>(1));
     Refuses([&] { unum_formatDoubleForFields_nid_postfix(currency.guest, 9, bad, 24, iterator, &status); });
@@ -226,8 +231,11 @@ void Fields() {
 constexpr int PrefixUnits = 78;
 int failFieldProbe;
 int matchedBuffers;
+int fieldAllocations;
+int failFieldAllocation;
 
 void* APS5_VABI FieldAllocate(const void*, std::size_t size) {
+    if (failFieldAllocation && ++fieldAllocations == failFieldAllocation) return nullptr;
     if (failFieldProbe && size == 2 * (PrefixUnits + 1) * sizeof(char16_t) && ++matchedBuffers == failFieldProbe) return nullptr;
     return std::malloc(size);
 }
@@ -271,6 +279,32 @@ void AllocationFailures() {
             std::int32_t begin = -1, end = -1;
             Require(ufieldpositer_next_nid_postfix(iterator, &begin, &end) == 0 && begin == 0 && end == 2 &&
                 ufieldpositer_next_nid_postfix(iterator, nullptr, nullptr) == -1, "failed probe preserves original iterator");
+        }
+        for (const int capacity : {0, 1, 2, 8}) {
+            status = 0;
+            fieldAllocations = 0;
+            failFieldAllocation = -1;
+            const auto required = unum_formatDoubleForFields_nid_postfix(plain.guest, 5, text.data(), capacity, iterator, &status);
+            const auto allocations = fieldAllocations;
+            failFieldAllocation = 0;
+            Require(required == 1 && allocations >= 2, "observe field storage for a successful format");
+            for (const int denied : {allocations, allocations - 1}) {
+                status = 0;
+                Require(unum_formatDoubleForFields_nid_postfix(plain.guest, -77, text.data(), text.size(), iterator, &status) == 3 &&
+                    ufieldpositer_next_nid_postfix(iterator, nullptr, nullptr) == 10, "seed and partially consume signed fields");
+                text.fill(0xa55a);
+                const auto original = text;
+                status = 0;
+                fieldAllocations = 0;
+                failFieldAllocation = denied;
+                const auto length = unum_formatDoubleForFields_nid_postfix(plain.guest, 5, text.data(), capacity, iterator, &status);
+                failFieldAllocation = 0;
+                std::int32_t begin = -1, end = -1;
+                Require(fieldAllocations == denied && length == 0 && status == 7, "report final field allocation failure");
+                Require(text == original, "final field allocation failure leaves every UTF-16 output unit untouched");
+                Require(ufieldpositer_next_nid_postfix(iterator, &begin, &end) == 0 && begin == 1 && end == 3 &&
+                    ufieldpositer_next_nid_postfix(iterator, nullptr, nullptr) == -1, "failed replacement preserves the iterator cursor");
+            }
         }
         ufieldpositer_close_nid_postfix(iterator);
     }

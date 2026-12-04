@@ -18,12 +18,12 @@
 #include <memory>
 #include <mutex>
 #include <new>
-#include <unordered_set>
+#include <unordered_map>
 
 namespace {
 
 std::mutex iteratorMutex;
-std::unordered_set<UFieldPositionIterator*> iterators;
+std::unordered_map<UFieldPositionIterator*, Icu::FieldIteratorOwner> iterators;
 
 void WriteStatus(std::int32_t* destination, std::int32_t previous, std::int32_t value, const char* function) {
     if (value != previous && !GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) {
@@ -33,9 +33,29 @@ void WriteStatus(std::int32_t* destination, std::int32_t previous, std::int32_t 
 
 }
 
-std::unique_lock<std::mutex> Icu::LockFieldPositionIterator_nid_no_patch(UFieldPositionIterator* iterator, const char* caller) {
-    std::unique_lock lock(iteratorMutex);
-    if (!iterators.contains(iterator)) NotImplemented_nid_no_patch(caller);
+void Icu::CloseFieldIterator::operator()(UFieldPositionIterator* iterator) const {
+    ufieldpositer_close(iterator);
+}
+
+Icu::FieldIteratorOwner Icu::OpenFieldPositionIterator_nid_no_patch(std::int32_t& status) {
+    auto error = static_cast<UErrorCode>(status);
+    FieldIteratorOwner iterator(ufieldpositer_open(&error));
+    status = error;
+    return iterator;
+}
+
+Icu::FieldIteratorOwner& Icu::LockFieldPositionIteratorOwner_nid_no_patch(UFieldPositionIterator* token, const char* caller,
+                                                                          std::unique_lock<std::mutex>& lock) {
+    lock = std::unique_lock(iteratorMutex);
+    const auto found = iterators.find(token);
+    if (found == iterators.end()) NotImplemented_nid_no_patch(caller);
+    return found->second;
+}
+
+std::unique_lock<std::mutex> Icu::LockFieldPositionIterator_nid_no_patch(UFieldPositionIterator*& native, const char* caller) {
+    std::unique_lock<std::mutex> lock;
+    const auto& owner = LockFieldPositionIteratorOwner_nid_no_patch(native, caller, lock);
+    if (owner) native = owner.get();
     return lock;
 }
 
@@ -43,8 +63,12 @@ extern "C" {
 
 void APS5_VABI ufieldpositer_close_nid_postfix(UFieldPositionIterator* fpositer) {
     if (!fpositer) return;
-    const std::lock_guard lock(iteratorMutex);
-    if (!iterators.erase(fpositer)) NotImplemented_nid_no_patch(__func__);
+    decltype(iterators)::node_type entry;
+    {
+        const std::lock_guard lock(iteratorMutex);
+        entry = iterators.extract(fpositer);
+        if (entry.empty()) NotImplemented_nid_no_patch(__func__);
+    }
     ufieldpositer_close(fpositer);
 }
 
@@ -52,14 +76,13 @@ UFieldPositionIterator* APS5_VABI ufieldpositer_open_nid_postfix(std::int32_t* s
     std::int32_t previous = 0;
     if (!GuestCopyIn_nid_no_patch(&previous, status, sizeof(previous))) NotImplemented_nid_no_patch(__func__);
     if (previous > 0) return nullptr;
-    auto error = static_cast<UErrorCode>(previous);
-    std::unique_ptr<UFieldPositionIterator, decltype(&ufieldpositer_close)> iterator(ufieldpositer_open(&error),
-                                                                                 &ufieldpositer_close);
+    auto error = previous;
+    auto iterator = Icu::OpenFieldPositionIterator_nid_no_patch(error);
     WriteStatus(status, previous, error, __func__);
     if (!iterator) return nullptr;
     try {
         const std::lock_guard lock(iteratorMutex);
-        iterators.insert(iterator.get());
+        iterators.try_emplace(iterator.get());
     } catch (const std::bad_alloc&) {
         WriteStatus(status, previous, U_MEMORY_ALLOCATION_ERROR, __func__);
         return nullptr;
