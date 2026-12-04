@@ -13,11 +13,13 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdint>
+#include <filesystem>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -168,11 +170,62 @@ void WaitDone(const Slot& slot, const char* what) {
     }
 }
 
+void SetEnvironment(const char* name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+struct OwnCacheRoot {
+    std::filesystem::path root;
+    OwnCacheRoot() : root(std::filesystem::temp_directory_path() / ("aps5-prebuild-cache-" + std::to_string(std::random_device{}()))) {
+        Require(std::filesystem::create_directory(root), "the prebuild fixture cache directory already exists");
+#ifdef _WIN32
+        _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.wstring().c_str());
+#else
+        SetEnvironment("ANYPS5_SHADER_CACHE_DIR", root.string());
+#endif
+    }
+    ~OwnCacheRoot() {
+        std::error_code error;
+        std::filesystem::remove_all(root, error);
+    }
+};
+
+int WarmedRootTests(const char* self) {
+    const OwnCacheRoot shared;
+    {
+        const auto device = OpenVulkanTestDevice();
+        if (!device) return VulkanTestSkipped;
+    }
+    SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+    SetEnvironment("APS5_NO_PIPELINE_JOURNAL", "0");
+    SetEnvironment("APS5_PIPELINE_JOURNAL_WAIT", "1");
+    for (int run = 0; run < 2; ++run) {
+        const auto status = std::system((std::string("\"") + self + "\"").c_str());
+        Require(status == 0, "the prebuild fixture failed on a cache root an earlier run of it used");
+        Require(std::filesystem::is_empty(shared.root), "the prebuild fixture wrote into its inherited cache root");
+    }
+    std::cout << "graphics queue pipeline prebuild test passed (twice on one shared cache root)\n";
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
     using AgcDriver::VulkanDevice;
+    if (argc == 2 && std::string_view(argv[1]) == "warmed-root") {
+        try {
+            return WarmedRootTests(argv[0]);
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     try {
+        const OwnCacheRoot cacheRoot;
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         device.reset();
