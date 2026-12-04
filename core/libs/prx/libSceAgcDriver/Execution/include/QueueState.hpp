@@ -304,6 +304,8 @@ struct QueueState {
     std::vector<std::string> markers;
     Predication predication;
     std::uint32_t sampleDumpBlocks = AllSampleDumpBlocks;
+    std::optional<std::array<std::uint32_t, 2>> splitRenderExtent;
+    bool splitPrepare = false;
 
     void ClearContext() {
         context = ClearStateContextRegisters();
