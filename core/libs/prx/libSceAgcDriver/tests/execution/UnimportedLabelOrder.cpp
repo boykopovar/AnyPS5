@@ -291,6 +291,22 @@ int main() {
             Require(failure == "vkQueueSubmit recorder: injected failure", "the early label case did not reach the injected submit failure");
             Require(recorder->Submissions() == beforeFailure && recorder->Idle(), "the failed early label batch remained recorded");
             Require(temporary.Words()[66] == 0, "an early label was published for a failed submission");
+
+            recorder->Keep(std::make_shared<int>(0));
+            const std::uint32_t dropped = 0xd809u;
+            const auto droppedBytes = std::as_bytes(std::span(&dropped, 1));
+            Require(device->WriteLabelOnGpu(temporary.Address() + 268, droppedBytes, 98, 0, false) == 7, "a label before a dropped reap did not take the early path");
+            AgcDriver::GuestMemory::Write(temporary.Address() + 268, droppedBytes, 4);
+            const auto droppedDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (recorder->SubmittedWorkRunning() && std::chrono::steady_clock::now() < droppedDeadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            Require(!recorder->SubmittedWorkRunning(), "the batch before a dropped reap did not finish");
+            device->DropEarlyLabelReap();
+            device->ReapAfterEarlyLabel(0);
+            Require(!recorder->Idle(), "an early-label reap dropped by a failed label group still ran at the next graphics-queue label");
+            device->WaitIdle();
+            Require(temporary.Words()[67] == dropped, "the label before a dropped reap did not land");
         }
         {
             Require(device->FillBuffer(labels.Address() + 4096, 4096, pattern), "cannot record work before the compute-queue label");

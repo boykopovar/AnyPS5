@@ -3578,6 +3578,10 @@ void VulkanDevice::ReapAfterEarlyLabel(std::uint32_t queue) {
     }
 }
 
+void VulkanDevice::DropEarlyLabelReap() {
+    state->earlyLabelReapOwed = false;
+}
+
 bool VulkanDevice::AfterRecordedWork(std::function<void()> action, bool reapFirst) {
     if (!state->recorder) return false;
     if (reapFirst && OpportunisticReap()) state->recorder->Reap();
