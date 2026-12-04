@@ -1036,7 +1036,7 @@ bool scanIndexRange(std::ifstream& file, std::uint64_t from, std::uint64_t fileS
         if (!file) return false;
         RecordHeader record{};
         file.read(reinterpret_cast<char*>(&record), sizeof(record));
-        if (file.gcount() != sizeof(record)) break;
+        if (file.gcount() != sizeof(record)) return false;
         if (record.reserved != 0u || (record.kind != CodeRecordKind && record.kind != RequestRecordKind)) break;
         if (record.payloadBytes > MaxPayloadBytes) break;
         const auto payloadOffset = cursor + sizeof(RecordHeader);
@@ -1045,7 +1045,8 @@ bool scanIndexRange(std::ifstream& file, std::uint64_t from, std::uint64_t fileS
         if (!paddedChecked(payloadOffset + record.payloadBytes, end) || end > fileSize) break;
         std::array<std::byte, 16> prefix{};
         std::uint64_t hash = 0u;
-        if (!streamRecordHashAndPrefix(file, record.payloadBytes, prefix, hash) || hash != record.payloadHash) break;
+        if (!streamRecordHashAndPrefix(file, record.payloadBytes, prefix, hash)) return false;
+        if (hash != record.payloadHash) break;
         Hash128 id{};
         std::memcpy(&id[0], prefix.data(), sizeof(id[0]));
         std::memcpy(&id[1], prefix.data() + 8, sizeof(id[1]));
@@ -1095,6 +1096,8 @@ bool validTail(const std::filesystem::path& path, std::uint64_t from, std::uint6
     tailOut = scan.validBytes;
     return true;
 }
+
+std::atomic<bool> failResizeForTest{false};
 
 struct JournalStore {
     JournalStore(std::filesystem::path filePath, std::uint64_t limitBytes)
@@ -1240,9 +1243,13 @@ struct JournalStore {
                                 failed = true;
                             } else {
                                 if (tail < size) {
-                                    std::error_code resizeError;
-                                    std::filesystem::resize_file(path, tail, resizeError);
-                                    if (resizeError) failed = true;
+                                    if (failResizeForTest.load(std::memory_order_acquire)) {
+                                        failed = true;
+                                    } else {
+                                        std::error_code resizeError;
+                                        std::filesystem::resize_file(path, tail, resizeError);
+                                        if (resizeError) failed = true;
+                                    }
                                 }
                                 if (!failed) {
                                     writtenCodes.merge(extraCodes);
@@ -1444,19 +1451,35 @@ public:
         {
             std::lock_guard lock(mutex);
             if (stopping) return;
-            if (seenRequests.contains(pending.prepared.requestId)) {
+            const Hash128 requestId = pending.prepared.requestId;
+            const Hash128 codeId = pending.prepared.codeId;
+            if (seenRequests.contains(requestId)) {
                 fastDuplicates.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
-            std::shared_ptr<const std::vector<std::uint32_t>> existingCode;
+            std::shared_ptr<const std::vector<std::uint32_t>> codeToAttach;
+            std::size_t codeBytes = 0u;
+            bool tracksInflightCode = false;
             bool needNewCode = false;
-            if (!confirmedCodes.contains(pending.prepared.codeId)) {
-                auto found = inflightCodes.find(pending.prepared.codeId);
-                if (found != inflightCodes.end()) existingCode = found->second.lock();
-                needNewCode = existingCode == nullptr;
+            bool codeChargeNeeded = false;
+            if (!confirmedCodes.contains(codeId)) {
+                auto found = inflightCodes.find(codeId);
+                if (found != inflightCodes.end()) {
+                    codeToAttach = found->second.code.lock();
+                    if (codeToAttach != nullptr) {
+                        codeBytes = codeToAttach->size() * sizeof(std::uint32_t);
+                        codeChargeNeeded = found->second.queuedCount == 0u;
+                    }
+                }
+                if (codeToAttach == nullptr) {
+                    needNewCode = true;
+                    codeBytes = request.shader.code.size() * sizeof(std::uint32_t);
+                    codeChargeNeeded = true;
+                }
+                tracksInflightCode = true;
             }
-            const std::size_t addedBytes = pending.prepared.requestPayload.size() +
-                (needNewCode ? request.shader.code.size() * sizeof(std::uint32_t) : 0u);
+            const std::size_t requestBytes = pending.prepared.requestPayload.size();
+            const std::size_t addedBytes = requestBytes + (codeChargeNeeded ? codeBytes : 0u);
             if (!queue.empty() && (addedBytes > MaxQueuedBytes || queuedBytes > MaxQueuedBytes - addedBytes)) {
                 writer->writeFailures.fetch_add(1, std::memory_order_relaxed);
                 if (!queueLimitReported.exchange(true, std::memory_order_relaxed)) {
@@ -1464,16 +1487,35 @@ public:
                 }
                 return;
             }
-            seenRequests.insert(pending.prepared.requestId);
             if (needNewCode) {
-                pending.code = std::make_shared<std::vector<std::uint32_t>>(request.shader.code.begin(), request.shader.code.end());
-                inflightCodes[pending.prepared.codeId] = pending.code;
-            } else {
-                pending.code = std::move(existingCode);
+                codeToAttach = std::make_shared<std::vector<std::uint32_t>>(request.shader.code.begin(), request.shader.code.end());
             }
-            pending.accountedBytes = addedBytes;
+            pending.code = std::move(codeToAttach);
+            pending.requestBytes = requestBytes;
+            pending.tracksInflightCode = tracksInflightCode;
+
+            auto inflightIt = inflightCodes.end();
+            bool insertedInflight = false;
+            bool insertedSeen = false;
+            try {
+                if (tracksInflightCode) {
+                    auto [it, inserted] = inflightCodes.try_emplace(codeId);
+                    inflightIt = it;
+                    insertedInflight = inserted;
+                }
+                insertedSeen = seenRequests.insert(requestId).second;
+                queue.push_back(std::move(pending));
+            } catch (...) {
+                if (insertedSeen) seenRequests.erase(requestId);
+                if (insertedInflight) inflightCodes.erase(inflightIt);
+                throw;
+            }
+            if (tracksInflightCode) {
+                inflightIt->second.code = queue.back().code;
+                inflightIt->second.bytes = codeBytes;
+                ++inflightIt->second.queuedCount;
+            }
             queuedBytes += addedBytes;
-            queue.push_back(std::move(pending));
         }
         wake.notify_one();
     }
@@ -1521,11 +1563,24 @@ public:
         return result;
     }
 
+    [[nodiscard]] std::size_t InflightCodeCount() const {
+        if (!enabled) return 0u;
+        std::lock_guard lock(mutex);
+        return inflightCodes.size();
+    }
+
 private:
     struct Pending {
         PreparedRecord prepared;
         std::shared_ptr<const std::vector<std::uint32_t>> code;
-        std::size_t accountedBytes = 0u;
+        std::size_t requestBytes = 0u;
+        bool tracksInflightCode = false;
+    };
+
+    struct InflightCode {
+        std::weak_ptr<const std::vector<std::uint32_t>> code;
+        std::size_t queuedCount = 0u;
+        std::size_t bytes = 0u;
     };
 
     struct Lifecycle {
@@ -1604,7 +1659,9 @@ private:
                     syncedEpoch = epoch;
                     for (const auto& codeId : diskCodes) {
                         confirmedCodes.insert(codeId);
-                        inflightCodes.erase(codeId);
+                        if (auto it = inflightCodes.find(codeId); it != inflightCodes.end() && it->second.queuedCount == 0u) {
+                            inflightCodes.erase(it);
+                        }
                     }
                     seenRequests.merge(diskRequests);
                 }
@@ -1628,7 +1685,15 @@ private:
                 }
                 pending = std::move(queue.front());
                 queue.pop_front();
-                queuedBytes = queuedBytes >= pending.accountedBytes ? queuedBytes - pending.accountedBytes : 0u;
+                queuedBytes = queuedBytes >= pending.requestBytes ? queuedBytes - pending.requestBytes : 0u;
+                if (pending.tracksInflightCode) {
+                    if (auto it = inflightCodes.find(pending.prepared.codeId); it != inflightCodes.end()) {
+                        if (it->second.queuedCount > 0u) --it->second.queuedCount;
+                        if (it->second.queuedCount == 0u) {
+                            queuedBytes = queuedBytes >= it->second.bytes ? queuedBytes - it->second.bytes : 0u;
+                        }
+                    }
+                }
                 writing = true;
             }
             auto result = JournalStore::AppendResult::Failed;
@@ -1642,6 +1707,7 @@ private:
                     std::fprintf(stderr, "[shader-request-journal] cannot write %s: %s\n", path.string().c_str(), error.what());
                 }
             }
+            pending.code.reset();
             std::set<Hash128> diskCodes;
             std::set<Hash128> diskRequests;
             bool resynced = false;
@@ -1665,9 +1731,13 @@ private:
                 }
                 if (result == JournalStore::AppendResult::Written) {
                     confirmedCodes.insert(pending.prepared.codeId);
-                    inflightCodes.erase(pending.prepared.codeId);
                 } else if (result == JournalStore::AppendResult::Failed) {
                     seenRequests.erase(pending.prepared.requestId);
+                }
+                if (auto it = inflightCodes.find(pending.prepared.codeId); it != inflightCodes.end()) {
+                    if (it->second.queuedCount == 0u && (confirmedCodes.contains(pending.prepared.codeId) || it->second.code.expired())) {
+                        inflightCodes.erase(it);
+                    }
                 }
                 writing = false;
                 if (queue.empty()) idle.notify_all();
@@ -1679,14 +1749,14 @@ private:
     std::filesystem::path path;
     std::unique_ptr<JournalStore> writer;
     std::mutex stopMutex;
-    std::mutex mutex;
+    mutable std::mutex mutex;
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<Pending> queue;
     std::size_t queuedBytes = 0u;
     std::uint64_t syncedEpoch = 0u;
     std::set<Hash128> confirmedCodes;
-    std::map<Hash128, std::weak_ptr<const std::vector<std::uint32_t>>> inflightCodes;
+    std::map<Hash128, InflightCode> inflightCodes;
     std::set<Hash128> seenRequests;
     bool startupDone = false;
     bool writing = false;
@@ -1723,6 +1793,15 @@ void ShutdownShaderRequestJournal() {
 
 unsigned ShaderRequestJournalWorkers() {
     return runningWorkers.load(std::memory_order_acquire);
+}
+
+void SetShaderRequestJournalFailResizeForTest(bool fail) {
+    failResizeForTest.store(fail, std::memory_order_release);
+}
+
+std::size_t ShaderRequestJournalInflightCodesForTest() {
+    auto* journal = Journal::Existing();
+    return journal != nullptr ? journal->InflightCodeCount() : 0u;
 }
 
 ShaderRequestJournalCounters ShaderRequestJournalTotals() {
