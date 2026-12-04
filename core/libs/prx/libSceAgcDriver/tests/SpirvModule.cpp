@@ -693,9 +693,9 @@ void testDeferredPhiValidation() {
     check(threwExcess, "PatchDeferredPhi beyond registered incoming count did not throw");
 }
 
-std::vector<std::uint32_t> constantUseModule(std::uint32_t dead, std::uint32_t operand, std::uint32_t live, bool reverse = false) {
+std::vector<std::uint32_t> constantUseModule(std::uint32_t dead, std::uint32_t firstLive, std::uint32_t secondLive, bool reverse = false) {
     const auto op = [](std::uint32_t count, spv::Op code) { return (count << 16u) | static_cast<std::uint32_t>(code); };
-    std::array declarations{std::pair{7u, 3u}, std::pair{8u, live}};
+    std::array declarations{std::pair{7u, firstLive}, std::pair{8u, secondLive}};
     if (reverse) std::swap(declarations[0], declarations[1]);
     return {
         spv::MagicNumber, 0x00010300u, 0u, 14u, 0u,
@@ -716,7 +716,7 @@ std::vector<std::uint32_t> constantUseModule(std::uint32_t dead, std::uint32_t o
         op(4, spv::OpVariable), 3u, 9u, spv::StorageClassPrivate,
         op(5, spv::OpFunction), 1u, 10u, 0u, 4u,
         op(2, spv::OpLabel), 11u,
-        op(5, spv::OpIAdd), 2u, 12u, operand, 8u,
+        op(5, spv::OpIAdd), 2u, 12u, 7u, 8u,
         op(3, spv::OpStore), 9u, 12u,
         op(1, spv::OpReturn),
         op(1, spv::OpFunctionEnd),
@@ -724,10 +724,10 @@ std::vector<std::uint32_t> constantUseModule(std::uint32_t dead, std::uint32_t o
 }
 
 void testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder() {
-    const auto first = NormalizeSpirvConstants(constantUseModule(7u, 6u, 9u));
-    const auto second = NormalizeSpirvConstants(constantUseModule(1u, 7u, 9u, true));
+    const auto first = NormalizeSpirvConstants(constantUseModule(7u, 4u, 9u));
+    const auto second = NormalizeSpirvConstants(constantUseModule(1u, 4u, 9u, true));
     check(first == second, "modules with the same live code and different constant declarations were not normalized to the same words");
-    check(NormalizeSpirvConstants(constantUseModule(7u, 6u, 10u)) != first, "modules whose live constants differ were normalized to the same words");
+    check(NormalizeSpirvConstants(constantUseModule(7u, 4u, 10u)) != first, "modules whose live constants differ were normalized to the same words");
     std::map<std::uint32_t, std::uint32_t> constants;
     std::vector<std::uint32_t> addends;
     bool named = false;
@@ -740,8 +740,8 @@ void testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder() {
         if (opcode == spv::OpTypeArray) arrayKept = first[cursor + 3u] == 6u;
     }
     check(first[3] == 14u, "the normalized bound is not one past the highest id the module defines");
-    check(constants.size() == 2u && constants.at(6u) == 3u && constants.at(5u) == 9u, "the normalized module does not hold the pinned constant and one canonical constant per used value in the lowest free id");
-    check(addends == std::vector<std::uint32_t>{6u, 5u}, "a function use was not moved to its canonical constant");
+    check(constants == std::map<std::uint32_t, std::uint32_t>{{5u, 4u}, {6u, 3u}, {7u, 9u}}, "the normalized module does not hold the pinned constant and one canonical constant per used value in the lowest free id");
+    check(addends == std::vector<std::uint32_t>{5u, 7u}, "a function use was not moved to its canonical constant");
     check(arrayKept, "a constant used outside a function lost its id");
     check(!named, "the name of a dropped constant was kept");
 }
@@ -888,7 +888,7 @@ void testNormalizedWordsIgnoreTheInputBoundAndAreIdempotent() {
     const auto first = normalizedOrEmpty(low, "the low-bound module was not normalized");
     const auto second = normalizedOrEmpty(high, "the high-bound module was not normalized");
     check(!first.empty() && first == second, "modules with the same live code and different input bounds were normalized to different words");
-    for (const auto& module : {low, high, constantUseModule(7u, 6u, 9u), constantUseModule(1u, 7u, 9u)}) {
+    for (const auto& module : {low, high, constantUseModule(7u, 4u, 9u), constantUseModule(1u, 4u, 9u)}) {
         const auto once = normalizedOrEmpty(module, "a module was not normalized");
         check(!once.empty() && normalizedOrEmpty(once, "a normalized module was not normalized again") == once, "normalizing a normalized module changed its words");
     }
