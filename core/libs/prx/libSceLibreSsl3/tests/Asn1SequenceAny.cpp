@@ -666,7 +666,7 @@ void PlanSlotWrites(std::uintptr_t address, std::size_t) {
     ++slotWritePlan.outputWrites;
     if (slotWritePlan.outputWrites == 2) ProtectPage(slotWritePlan.cursorBase, true, false);
     if (slotWritePlan.outputWrites == 3) {
-        slotWritePlan.published = *reinterpret_cast<LibreSslStack**>(address);
+        std::memcpy(&slotWritePlan.published, reinterpret_cast<const void*>(address), sizeof(slotWritePlan.published));
         ProtectPage(slotWritePlan.restoreBase, true, false);
     }
 }
@@ -721,7 +721,7 @@ void KeepsDisplacedOutputStacksOnPartialRestore() {
     unsigned char* const outputBase = ReserveWritablePair();
     unsigned char* const cursorBase = ReserveWritablePage();
     auto** const slot = reinterpret_cast<LibreSslStack**>(outputBase + page - sizeof(std::uint32_t));
-    *slot = previous;
+    std::memcpy(slot, &previous, sizeof(previous));
     const unsigned char** const cursorSlot = reinterpret_cast<const unsigned char**>(cursorBase);
     *cursorSlot = encoding.data();
     slotWritePlan.output = reinterpret_cast<std::uintptr_t>(slot);
