@@ -340,18 +340,29 @@ int main(int argc, char** argv) {
         send();
         waitForPacket();
         *error = 0;
-        Require(sceNetRecvmsg(receiver, message, 0) == static_cast<int>(0x8041010eu) && *error == 14,
-            "read-only receive name fails with EFAULT");
-        Require(message->flags == -1 && message->control_length == 123 && message->name_length == 16,
-            "rejected receive name leaves the message unchanged");
-        Require(std::all_of(nameOutput, nameOutput + 16, [](unsigned char value) { return value == 0xa5; }),
-            "rejected receive name is unchanged");
-        Require(std::all_of(buffer - 1, buffer + capacity + 1, [](char value) { return value == '!'; }),
-            "a rejected receive name leaves every destination unchanged");
-        std::array<char, capacity> nameRecovery{};
-        Require(receive(nameRecovery.data(), nameRecovery.size(), 0, nullptr, nullptr) == sizeof(payload) &&
-            std::memcmp(nameRecovery.data(), payload, sizeof(payload)) == 0,
-            "a rejected receive name preserves queued data");
+        const auto readOnlyName = sceNetRecvmsg(receiver, message, 0);
+        if (stream) {
+            Require(readOnlyName == static_cast<std::int64_t>(sizeof(payload)) && *error == 0,
+                "read-only stream receive name succeeds");
+            Require(message->flags == 0 && message->control_length == 0 && message->name_length == 0,
+                "stream receive leaves the read-only name empty");
+            Require(std::all_of(nameOutput, nameOutput + 16, [](unsigned char value) { return value == 0xa5; }),
+                "stream receive writes no read-only name bytes");
+            Require(std::memcmp(buffer, payload, sizeof(payload)) == 0, "stream receive writes the destination");
+        } else {
+            Require(readOnlyName == static_cast<int>(0x8041010eu) && *error == 14,
+                "read-only receive name fails with EFAULT");
+            Require(message->flags == -1 && message->control_length == 123 && message->name_length == 16,
+                "rejected receive name leaves the message unchanged");
+            Require(std::all_of(nameOutput, nameOutput + 16, [](unsigned char value) { return value == 0xa5; }),
+                "rejected receive name is unchanged");
+            Require(std::all_of(buffer - 1, buffer + capacity + 1, [](char value) { return value == '!'; }),
+                "a rejected receive name leaves every destination unchanged");
+            std::array<char, capacity> nameRecovery{};
+            Require(receive(nameRecovery.data(), nameRecovery.size(), 0, nullptr, nullptr) == sizeof(payload) &&
+                std::memcmp(nameRecovery.data(), payload, sizeof(payload)) == 0,
+                "a rejected receive name preserves queued data");
+        }
         Require(sceKernelMprotect(nameMapping, page, 3) == 0, "restore receive name write permission");
         {
             const GuestArena::HostWrite destination(nameOutput, 16);
