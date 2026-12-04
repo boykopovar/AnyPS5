@@ -17,7 +17,7 @@ struct Plane {
     std::vector<std::byte> bytes;
 };
 
-GuestAllocations::Lease pinPlanes(const std::array<Plane, 2>& planes) {
+GuestAllocations::SpanLease pinPlanes(const std::array<Plane, 2>& planes) {
     std::array<std::pair<std::uint64_t, std::size_t>, 2> spans;
     for (std::size_t index = 0; index < planes.size(); ++index) {
         const auto [address, bytes, generation] = planes[index].query;

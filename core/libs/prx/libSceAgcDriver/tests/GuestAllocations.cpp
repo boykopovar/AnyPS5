@@ -158,6 +158,43 @@ void leaseSnapshotTests() {
     mutation.Remove(memory.data() + 64);
 }
 
+void preciseSpanLeaseTests() {
+    const auto expectPinned = [](auto action) {
+        try { action(); }
+        catch (const std::runtime_error& error) {
+            Require(std::strstr(error.what(), "still pinned") != nullptr, "a precise span refused mutation for another reason");
+            return;
+        }
+        throw std::runtime_error("a precise span did not block an overlapping mutation");
+    };
+    std::array<std::byte, 128> memory{};
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(memory.data(), memory.size(), true, true, true);
+    }
+    const auto address = reinterpret_cast<std::uintptr_t>(memory.data());
+    const std::array<std::pair<std::uint64_t, std::size_t>, 2> spans{{{address + 16u, 16u}, {address + 48u, 16u}}};
+    {
+        const auto lease = GuestAllocations::GuestAllocationsAcquireReadableSpans_nid_no_patch(spans);
+        Require(!lease.empty(), "a registered readable span was not pinned");
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Protect(memory.data() + 80u, 16u, true, true, true, [] {});
+        }
+        expectPinned([&] {
+            GuestAllocations::Mutation mutation;
+            mutation.Protect(memory.data() + 16u, 16u, true, true, true, [] {});
+        });
+        expectPinned([&] {
+            GuestAllocations::Mutation mutation;
+            mutation.Unmap(memory.data() + 48u, 16u, [](const void*, std::size_t, const void*, bool) {});
+        });
+    }
+    GuestAllocations::Mutation mutation;
+    mutation.Protect(memory.data() + 16u, 16u, true, true, true, [] {});
+    mutation.Remove(memory.data());
+}
+
 }
 
 void RunGuestLeaseWaitTests() {
@@ -209,6 +246,7 @@ void RunGuestLeaseWaitTests() {
 
 void RunGuestAllocationTests() {
     leaseSnapshotTests();
+    preciseSpanLeaseTests();
     void* pointer = GuestHeap::GuestHeapAllocate_nid_postfix(32);
     Require(reinterpret_cast<std::uintptr_t>(pointer) % alignof(std::max_align_t) == 0, "guest malloc is not suitably aligned");
     std::memset(pointer, 0x55, 32);

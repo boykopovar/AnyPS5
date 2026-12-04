@@ -402,14 +402,8 @@ void RunStandalone(AgcDriver::VulkanDevice& device, bool tiled, bool watched, bo
         {
             GuestAllocations::Mutation mutation;
             mutation.Protect(fmask.data + 4096u, 4096u, true, true, true, [] {});
-            mutation.Protect(cmask.data + 4096u, 4096u, true, true, true, [] {});
+            mutation.Protect(cmask.data + 1024u, 1024u, true, true, true, [] {});
         }
-        StandalonePlane unrelated(65536u, true);
-        const std::array<std::pair<std::uint64_t, std::size_t>, 2> spans{{{fmask.Address(), fmask.bytes}, {cmask.Address(), cmask.bytes}}};
-        const auto lease = GuestAllocations::GuestAllocationsAcquireReadableSpans_nid_no_patch(spans);
-        Require(lease.size() == 6u, "standalone FMASK split planes did not pin only their own registered entries");
-        GuestAllocations::Mutation mutation;
-        mutation.RequireUnpinned(unrelated.data, unrelated.bytes);
     }
     const auto base = (fmask.Address() | pipeXor) >> 8u;
     const auto meta = cmask.Address() >> 8u;
@@ -421,6 +415,15 @@ void RunStandalone(AgcDriver::VulkanDevice& device, bool tiled, bool watched, bo
     const auto geometry = DescribeSurface(resource);
     const auto& mip = geometry.mips.front();
     Require(geometry.guestBytes <= fmask.bytes && (tiled ? geometry.guestBytes > 65536u : geometry.guestBytes == 65536u), "standalone FMASK fixture does not cover its intended layout");
+    if (split) {
+        StandalonePlane unrelated(65536u, true);
+        const std::array<std::pair<std::uint64_t, std::size_t>, 2> spans{{{fmask.Address(), static_cast<std::size_t>(geometry.guestBytes)}, {cmask.Address(), CmaskLayout(width, height).Bytes()}}};
+        const auto lease = GuestAllocations::GuestAllocationsAcquireReadableSpans_nid_no_patch(spans);
+        Require(!lease.empty(), "standalone FMASK split planes were not registered and readable");
+        GuestAllocations::Mutation mutation;
+        mutation.RequireUnpinned(unrelated.data, unrelated.bytes);
+        mutation.Protect(fmask.data + 131072u, 4096u, true, true, true, [] {});
+    }
     const auto block = ThinBlockLayout(resource.tileMode, 1u);
     const auto* equation = FindTextureSwizzleEquation(24u, 1u);
     Require(equation != nullptr, "standalone FMASK fixture lacks its equation");
