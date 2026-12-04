@@ -77,6 +77,9 @@ private:
     bool stopping = false;
     std::atomic<bool> skippedSave{false};
     std::thread saver;
+#ifdef _WIN32
+    bool orphansSwept = false;
+#endif
 };
 
 struct PipelineCacheTestAccess {

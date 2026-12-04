@@ -361,7 +361,13 @@ int RunMapped(bool lowMemory, std::unique_ptr<PipelineCache> cache, const std::f
     const auto mappedBefore = PipelineCache::MappedSaves();
     const auto windowsBefore = PipelineCache::MappedSaveWindows();
     const auto postponedBefore = PipelineCache::PostponedSaves();
+    const auto leftover = file.parent_path() / (file.filename().wstring() + L".tmp.map.4294967001.1.1");
+    if (!lowMemory) {
+        std::ofstream leftoverFile(leftover, std::ios::binary);
+        Check(static_cast<bool>(leftoverFile << "abandoned"), "could not create the abandoned mapped file");
+    }
     cache->SaveNow();
+    Check(!std::filesystem::exists(leftover), "the first mapped save kept an abandoned file");
     if (lowMemory) {
         Check(Read(file) == small, "a save the host has no memory for replaced the file");
         Check(PipelineCache::PostponedSaves() == postponedBefore + 1, "a save the host has no memory for was not counted as put off");

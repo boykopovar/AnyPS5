@@ -284,6 +284,17 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     if (liveBytes == settledBytes && onDisk == settledFile) return;
     const bool fileUnchanged = holdsFile && settledFile.has_value() && onDisk == settledFile;
     if (!fileUnchanged) holdsFile = false;
+#ifdef _WIN32
+    if (!orphansSwept && mappedSaveFromBytes()) {
+        std::error_code error;
+        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+        if (!error) {
+            const auto removed = MappedCacheFile::RemoveOrphans(native);
+            orphansSwept = true;
+            if (removed != 0) std::fprintf(stderr, "[pipeline-cache] removed %zu mapped save files left by ended processes beside %s\n", removed, path.string().c_str());
+        }
+    }
+#endif
     const auto started = std::chrono::steady_clock::now();
     const auto settle = [&](const std::optional<FileHeader>& file) {
         settledBytes = liveBytes;
