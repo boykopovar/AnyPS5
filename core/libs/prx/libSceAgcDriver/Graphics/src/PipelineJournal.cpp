@@ -418,20 +418,27 @@ bool replaceFile(const std::filesystem::path& temporary, const std::filesystem::
 #endif
 }
 
+std::atomic<bool>& exclusiveUseHere() {
+    static std::atomic<bool> held{false};
+    return held;
+}
+
 class FileLock {
 public:
-    explicit FileLock(const std::filesystem::path& path) {
+    explicit FileLock(const std::filesystem::path& path, bool exclusive = true, bool nonblocking = false) {
 #ifdef _WIN32
         handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle == INVALID_HANDLE_VALUE) return;
         OVERLAPPED overlapped{};
-        if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped)) {
+        const DWORD flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0) | (nonblocking ? LOCKFILE_FAIL_IMMEDIATELY : 0);
+        if (!LockFileEx(handle, flags, 0, 1, 0, &overlapped)) {
             CloseHandle(handle);
             handle = INVALID_HANDLE_VALUE;
         }
 #else
         descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        if (descriptor >= 0 && ::flock(descriptor, LOCK_EX) != 0) {
+        const int flags = (exclusive ? LOCK_EX : LOCK_SH) | (nonblocking ? LOCK_NB : 0);
+        if (descriptor >= 0 && ::flock(descriptor, flags) != 0) {
             ::close(descriptor);
             descriptor = -1;
         }
@@ -913,13 +920,13 @@ private:
     Journal() {
         const char* off = std::getenv("APS5_NO_PIPELINE_JOURNAL");
         if ((off != nullptr && std::strcmp(off, "0") != 0) || !ShaderRecompiler::ShaderDiskCache::Enabled()) return;
-        auto directory = ShaderRecompiler::ShaderDiskCache::EntryDirectory();
-#ifdef _WIN32
-        std::error_code error;
-        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(directory, error);
-        if (error) throw std::filesystem::filesystem_error("cannot resolve the pipeline journal directory", directory, error);
-        directory = native;
-#endif
+        const auto directory = PipelineJournalDirectory();
+        if (!exclusiveUseHere().load(std::memory_order_acquire)) {
+            std::error_code error;
+            std::filesystem::create_directories(directory, error);
+            use = PipelineJournalUse::TryAcquire(directory, PipelineJournalUse::Mode::Shared);
+            if (use == nullptr) std::fprintf(stderr, "[pipeline-journal] could not claim shared use of %s; the journal uses its file lock\n", directory.string().c_str());
+        }
         path = directory / "pipelines.journal";
         lockPath = directory / "pipelines.journal.lock";
         maxBytes = configured("APS5_PIPELINE_JOURNAL_MAX_MIB", 1024u, std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
@@ -1320,6 +1327,7 @@ private:
 
     std::filesystem::path path;
     std::filesystem::path lockPath;
+    std::unique_ptr<PipelineJournalUse> use;
     std::uint64_t maxBytes = 0;
     std::atomic<std::uint64_t> device{0};
     std::atomic<bool> bound{false};
@@ -1750,6 +1758,38 @@ std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context&
     const auto threads = static_cast<unsigned>(configured("APS5_PIPELINE_JOURNAL_THREADS", std::max(1u, std::thread::hardware_concurrency() / 2u), std::numeric_limits<unsigned>::max()));
     if (threads == 0) return nullptr;
     return std::make_shared<Replay>(context, std::move(hooks), threads);
+}
+
+struct PipelineJournalUse::Lock {
+    Lock(const std::filesystem::path& directory, Mode mode) : file(directory / "pipelines.journal.users", mode == Mode::Exclusive, true), mode(mode) {}
+    FileLock file;
+    Mode mode;
+};
+
+PipelineJournalUse::PipelineJournalUse(std::unique_ptr<Lock> lock) : lock(std::move(lock)) {}
+
+std::unique_ptr<PipelineJournalUse> PipelineJournalUse::TryAcquire(const std::filesystem::path& directory, Mode mode) {
+    auto lock = std::make_unique<Lock>(directory, mode);
+    if (!lock->file.Held()) return nullptr;
+    std::unique_ptr<PipelineJournalUse> result(new PipelineJournalUse(std::move(lock)));
+    if (mode == Mode::Exclusive) exclusiveUseHere().store(true, std::memory_order_release);
+    return result;
+}
+
+PipelineJournalUse::~PipelineJournalUse() {
+    if (lock->mode == Mode::Exclusive) exclusiveUseHere().store(false, std::memory_order_release);
+}
+
+std::filesystem::path PipelineJournalDirectory() {
+    const auto directory = ShaderRecompiler::ShaderDiskCache::EntryDirectory();
+#ifdef _WIN32
+    std::error_code error;
+    const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(directory, error);
+    if (error) throw std::filesystem::filesystem_error("cannot resolve the pipeline journal directory", directory, error);
+    return native;
+#else
+    return directory;
+#endif
 }
 
 }
