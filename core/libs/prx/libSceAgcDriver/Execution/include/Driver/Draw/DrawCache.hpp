@@ -121,7 +121,13 @@ private:
     std::size_t bucketMask = 0;
 };
 
-enum class DrawVerdict { Drawn, Nothing, Rejected };
+enum class DrawVerdict { Drawn, Nothing, Rejected, Split };
+
+struct DrawSplit {
+    std::uint32_t targets = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
 
 struct StageCapture {
     std::shared_ptr<const ShaderRecompiler::RecompileResult> compiled;
