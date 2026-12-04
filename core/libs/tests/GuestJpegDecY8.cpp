@@ -91,7 +91,7 @@ void Check(std::uint32_t channels, std::uint16_t scale) {
             for (std::uint32_t y = 0; y < outHeight; ++y) {
                 for (std::uint32_t x = 0; x < outWidth; ++x) {
                     const auto* rgb = rgba.data() + (y * outWidth + x) * 4;
-                    Require(output[1 + y * pitch + x] == (77 * rgb[0] + 150 * rgb[1] + 29 * rgb[2]) >> 8);
+                    Require(output[1 + y * pitch + x] == (77 * rgb[0] + 150 * rgb[1] + 29 * rgb[2] + 128) >> 8);
                 }
                 for (auto x = outWidth; x < pitch; ++x) Require(output[1 + y * pitch + x] == sentinel);
             }
@@ -174,7 +174,7 @@ void Check(std::uint32_t channels, std::uint16_t scale) {
     for (std::uint32_t y = 0; y < outHeight; ++y) {
         for (std::uint32_t x = 0; x < outWidth; ++x) {
             const auto* rgb = rgba.data() + (y * outWidth + x) * 4;
-            Require(output[1 + y * retryPitch + x] == (77 * rgb[0] + 150 * rgb[1] + 29 * rgb[2]) >> 8);
+            Require(output[1 + y * retryPitch + x] == (77 * rgb[0] + 150 * rgb[1] + 29 * rgb[2] + 128) >> 8);
         }
         for (auto x = outWidth; x < retryPitch; ++x) Require(output[1 + y * retryPitch + x] == sentinel);
     }

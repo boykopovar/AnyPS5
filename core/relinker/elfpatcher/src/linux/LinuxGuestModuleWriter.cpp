@@ -139,14 +139,8 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         Io::AppendString(strings, value);
         return offset;
     };
-    bool needsTlsResolver = false;
-    for (std::size_t index = 1; index < image.Symbols.size(); ++index) {
-        const auto& symbol = image.Symbols[index];
-        if (image.UsePlatformTlsResolver && symbol.Section == 0 && symbol.Name == "vNe1w4diLCs") {
-            Io::WriteU32(symbols, index * 24, addString("__tls_get_addr"));
-            needsTlsResolver = true;
-        }
-    }
+    for (const auto index : image.PlatformTlsResolverImports)
+        Io::WriteU32(symbols, index * 24, addString("__tls_get_addr"));
     std::optional<std::uint64_t> zeroExportThunk;
     for (std::size_t index = 1; index < image.Symbols.size(); ++index) {
         const auto& symbol = image.Symbols[index];
@@ -190,7 +184,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
     }
     std::vector<std::uint64_t> needed;
     for (const auto& dependency : dependencies) needed.push_back(addString(dependency));
-    if (needsTlsResolver) needed.push_back(addString("ld-linux-x86-64.so.2"));
+    if (!image.PlatformTlsResolverImports.empty()) needed.push_back(addString("ld-linux-x86-64.so.2"));
     const auto addUndefinedImport = [&](const std::string& name) {
         const auto nameOffset = addString(name);
         const auto entry = symbols.size();
