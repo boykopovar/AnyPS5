@@ -148,9 +148,70 @@ Election electionRead(bool withPhi, bool perLane) {
     return el;
 }
 
+
+Election electionShaped(bool loOnly, bool divergentBallots, std::uint32_t fallbackConstant, std::uint32_t hiOffset, bool equalTest, IrType valueType) {
+    Election el;
+    auto& b = el.b;
+    IrBlock& entry = *b.block;
+    IrValue* maskLo = nullptr;
+    IrValue* maskHi = nullptr;
+    if (valueType == IrType::U32) el.value = &b.unknown();
+    else el.value = &b.emit(IrOpcode::LaneId, valueType, {});
+    const auto test32 = [&](IrValue* mask) {
+        return &b.emit(equalTest ? IrOpcode::IEqual32 : IrOpcode::INotEqual32, IrType::Bool, {mask, &b.constant(0u)});
+    };
+    if (divergentBallots) {
+        IrBlock& left = b.newBlock();
+        IrBlock& right = b.newBlock();
+        IrBlock& merge = b.newBlock();
+        entry.AddBranch(&left);
+        entry.AddBranch(&right);
+        left.AddBranch(&merge);
+        right.AddBranch(&merge);
+        IrValue *llo = nullptr, *lhi = nullptr, *rlo = nullptr, *rhi = nullptr;
+        const auto ballotMasks = [&](IrBlock* blk, IrValue*& lo, IrValue*& hi) {
+            b.block = blk;
+            auto& truthy = b.emit(IrOpcode::INotEqual32, IrType::Bool, {&b.unknown(), &b.constant(0u)});
+            auto& ballot = b.emit(IrOpcode::Ballot, IrType::Vec4U32, {&truthy});
+            lo = &b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&ballot, &b.constant(0u)});
+            hi = &b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&ballot, &b.constant(1u)});
+        };
+        ballotMasks(&left, llo, lhi);
+        ballotMasks(&right, rlo, rhi);
+        b.block = &merge;
+        auto& phiLo = b.emit(IrOpcode::Phi, IrType::U32, {});
+        phiLo.AddPhiOperand(&left, llo);
+        phiLo.AddPhiOperand(&right, rlo);
+        auto& phiHi = b.emit(IrOpcode::Phi, IrType::U32, {});
+        phiHi.AddPhiOperand(&left, lhi);
+        phiHi.AddPhiOperand(&right, rhi);
+        maskLo = &phiLo;
+        maskHi = &phiHi;
+    } else {
+        auto& truthy = b.emit(IrOpcode::INotEqual32, IrType::Bool, {el.value->Type() == IrType::U32 ? el.value : &b.unknown(), &b.constant(0u)});
+        auto& ballot = b.emit(IrOpcode::Ballot, IrType::Vec4U32, {&truthy});
+        maskLo = &b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&ballot, &b.constant(0u)});
+        maskHi = &b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&ballot, &b.constant(1u)});
+    }
+    auto& lsbLo = b.emit(IrOpcode::FindILsb32, IrType::U32, {maskLo});
+    IrValue* anyLo = test32(maskLo);
+    IrValue* fallback = &b.constant(fallbackConstant);
+    if (!loOnly) {
+        auto& lsbHi = b.emit(IrOpcode::FindILsb32, IrType::U32, {maskHi});
+        IrValue* anyHi = test32(maskHi);
+        auto& hiPlus = b.emit(IrOpcode::IAdd32, IrType::U32, {&lsbHi, &b.constant(hiOffset)});
+        fallback = &b.emit(IrOpcode::SelectU32, IrType::U32, {anyHi, &hiPlus, &b.constant(fallbackConstant)});
+    }
+    auto& elect = b.emit(IrOpcode::SelectU32, IrType::U32, {anyLo, &lsbLo, fallback});
+    el.read = &b.emit(IrOpcode::ReadLane, IrType::U32, {el.value, &elect});
+    b.keep(*el.read);
+    return el;
+}
+
 }
 
 int main() {
+
     bool passed = true;
 
     passed &= run("a lane value stored inside a branch reaches the read after the merge through a phi", [] {
@@ -227,11 +288,10 @@ int main() {
         return rfl->Argument(1)->Resolve()->Type() == IrType::Bool;
     });
 
-    passed &= run("an election readlane over phi-accumulated ballot masks rewrites to readfirstlane", [] {
+    passed &= run("an election readlane over phi-accumulated ballot masks is not rewritten", [] {
         auto el = electionRead(true, false);
         const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u, 64u);
-        if (stats.rewrittenReads != 1u || el.read->Opcode() != IrOpcode::Identity) return false;
-        return el.read->Argument(0)->Resolve()->Opcode() == IrOpcode::ReadFirstLane;
+        return stats.rewrittenReads == 0u && el.read->Opcode() == IrOpcode::ReadLane;
     });
 
     passed &= run("an election readlane with a per-lane contaminated mask is not rewritten", [] {
@@ -252,7 +312,7 @@ int main() {
     });
 
     passed &= run("an election readlane use in the memory read offset two levels below the descriptor is rewritten", [] {
-        auto el = electionRead(true, false);
+        auto el = electionRead(false, false);
         auto& b = el.b;
         auto& scaled = b.emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {el.read, &b.constant(4u)});
         auto& base = b.unknown();
@@ -268,6 +328,61 @@ int main() {
         const IrValue* rfl = el.read->Argument(0)->Resolve();
         if (rfl->Opcode() != IrOpcode::ReadFirstLane) return false;
         return scaled.Argument(0)->Resolve() == rfl && scaled.Argument(0)->Resolve()->Opcode() == IrOpcode::ReadFirstLane;
+    });
+
+
+    passed &= run("a wave32 election readlane on a 32-wide host rewrites to readfirstlane", [] {
+        auto el = electionShaped(false, false, 0xffffffffu, 32u, false, IrType::U32);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 32u, 32u);
+        return stats.rewrittenReads == 1u && el.read->Opcode() == IrOpcode::Identity && el.read->Argument(0)->Resolve()->Opcode() == IrOpcode::ReadFirstLane;
+    });
+
+    passed &= run("a wave32 election readlane on a single-lane host is not rewritten", [] {
+        auto el = electionShaped(false, false, 0xffffffffu, 32u, false, IrType::U32);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 32u, 1u);
+        return stats.rewrittenReads == 0u && el.read->Opcode() == IrOpcode::ReadLane;
+    });
+
+    passed &= run("a wave64 election readlane on a 32-wide host is not rewritten", [] {
+        auto el = electionShaped(false, false, 0xffffffffu, 32u, false, IrType::U32);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u, 32u);
+        return stats.rewrittenReads == 0u && el.read->Opcode() == IrOpcode::ReadLane;
+    });
+
+    passed &= run("an election readlane over masks phi-merged from divergent branch ballots is not rewritten", [] {
+        auto el = electionShaped(false, true, 0xffffffffu, 32u, false, IrType::U32);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u, 64u);
+        return stats.rewrittenReads == 0u && el.read->Opcode() == IrOpcode::ReadLane;
+    });
+
+    passed &= run("a lo-only election readlane with the 0xffffffff fallback rewrites to readfirstlane", [] {
+        auto el = electionShaped(true, false, 0xffffffffu, 32u, false, IrType::U32);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u, 64u);
+        return stats.rewrittenReads == 1u && el.read->Opcode() == IrOpcode::Identity && el.read->Argument(0)->Resolve()->Opcode() == IrOpcode::ReadFirstLane;
+    });
+
+    passed &= run("an election readlane of a non-u32 value is not rewritten", [] {
+        auto el = electionShaped(false, false, 0xffffffffu, 32u, false, IrType::F32);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u, 64u);
+        return stats.rewrittenReads == 0u;
+    });
+
+    passed &= run("an election shape with the wrong fallback constant is not rewritten", [] {
+        auto el = electionShaped(false, false, 0xfffffffeu, 32u, false, IrType::U32);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u, 64u);
+        return stats.rewrittenReads == 0u && el.read->Opcode() == IrOpcode::ReadLane;
+    });
+
+    passed &= run("an election shape with the wrong high-half offset is not rewritten", [] {
+        auto el = electionShaped(false, false, 0xffffffffu, 31u, false, IrType::U32);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u, 64u);
+        return stats.rewrittenReads == 0u && el.read->Opcode() == IrOpcode::ReadLane;
+    });
+
+    passed &= run("an election shape with an iequal mask test is not rewritten", [] {
+        auto el = electionShaped(false, false, 0xffffffffu, 32u, true, IrType::U32);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u, 64u);
+        return stats.rewrittenReads == 0u && el.read->Opcode() == IrOpcode::ReadLane;
     });
 
     if (!passed) return 1;
