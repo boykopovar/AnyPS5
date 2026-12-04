@@ -65,8 +65,10 @@ double AudioOut2TraceSeconds() {
     return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
-bool AudioOut2TraceOccurrence(std::atomic<std::uint64_t>& occurrences) {
-    return AudioOut2TraceEnabled() && std::has_single_bit(++occurrences);
+std::uint64_t AudioOut2TraceOccurrence(std::atomic<std::uint64_t>& occurrences) {
+    if (!AudioOut2TraceEnabled()) return 0;
+    const auto occurrence = ++occurrences;
+    return std::has_single_bit(occurrence) ? occurrence : 0;
 }
 
 static Clock::time_point Now(const AudioOut2Context& context) {
