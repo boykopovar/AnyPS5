@@ -430,8 +430,8 @@ int APS5_VABI sceFontDettachDeviceCacheBuffer(FontLibrary library, void** buffer
         if (size) CopyOutGuest(size, std::uint32_t{0});
         return SCE_FONT_ERROR_INVALID_LIBRARY;
     }
-    if ((buffer && !GuestWritable_nid_no_patch(buffer, sizeof(*buffer))) ||
-        (size && !GuestWritable_nid_no_patch(size, sizeof(*size)))) {
+    if ((buffer && !OutputWritable(buffer)) ||
+        (size && !OutputWritable(size))) {
         ReleaseLibraryLock(lib, previous);
         return SCE_FONT_ERROR_INVALID_PARAMETER;
     }
