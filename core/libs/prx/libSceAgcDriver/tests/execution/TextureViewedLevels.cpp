@@ -7,11 +7,15 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "VulkanTestDevice.hpp"
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
 #include <mutex>
+#include <numeric>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -85,6 +89,42 @@ void Check(const Context& context, const Shape& shape, std::uint32_t maxBase) {
     }
 }
 
+PFN_vkGetDeviceProcAddr originalDeviceProc = nullptr;
+PFN_vkCmdCopyBufferToImage originalCopyToImage = nullptr;
+std::uint32_t copyCommands = 0;
+
+VKAPI_ATTR void VKAPI_CALL CheckCopyToImage(VkCommandBuffer commands, VkBuffer buffer, VkImage image, VkImageLayout layout, std::uint32_t regionCount, const VkBufferImageCopy* regions) {
+    Require(regionCount != 0, "a partially committed volume emitted an empty buffer-to-image copy");
+    ++copyCommands;
+    originalCopyToImage(commands, buffer, image, layout, regionCount, regions);
+}
+
+void CheckPartiallyCommittedVolume(Context context, const Shape& volume) {
+    const auto descriptor = DecodeTextureResource(Descriptor(0x10000000ull, volume, 1u, 1u));
+    const auto geometry = DescribeSurface(descriptor);
+    const auto firstTrimmedLayer = geometry.imageDepth / 2u;
+    const auto firstTrimmedOffset = geometry.GuestLayerOffset(firstTrimmedLayer);
+    Require(firstTrimmedOffset > geometry.GuestLayerOffset(firstTrimmedLayer - 1u), "the viewed and trimmed layers share a slab");
+    const auto firstTrimmedSlab = static_cast<std::uint32_t>(firstTrimmedOffset / geometry.layerBytes);
+    std::vector<std::uint32_t> visibleSlabs(firstTrimmedSlab);
+    std::iota(visibleSlabs.begin(), visibleSlabs.end(), 0u);
+    const std::array<std::uint32_t, 1> trimmedOnly{firstTrimmedSlab};
+
+    originalDeviceProc = context.deviceProc;
+    originalCopyToImage = context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage");
+    context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
+        if (std::string_view(name) == "vkCmdCopyBufferToImage") return reinterpret_cast<PFN_vkVoidFunction>(CheckCopyToImage);
+        return originalDeviceProc(device, name);
+    };
+    for (const auto slabs : {std::span<const std::uint32_t>(visibleSlabs), std::span<const std::uint32_t>(trimmedOnly)}) {
+        copyCommands = 0;
+        const std::vector<std::byte> snapshot(slabs.size() * geometry.layerBytes, std::byte{0x5a});
+        const Texture texture(context, *context.detiler, descriptor, {}, snapshot, false, false, nullptr, slabs);
+        Require(texture.SampledViewRange(false).levels == 1, "a partially committed volume did not keep its one viewed level");
+        Require(copyCommands == 1, "a partially committed volume did not emit one nonempty copy");
+    }
+}
+
 }
 
 int main() {
@@ -95,7 +135,9 @@ int main() {
         const auto context = device->graphicsContext();
         Check(context, {"2D", Type2D, 1024u, 1u, 11u, 4u}, 0u);
         Check(context, {"cube", TypeCube, 256u, 6u, 9u, 4u}, 2u);
-        Check(context, {"3D", Type3D, 128u, 128u, 8u, 8u}, 2u);
+        const Shape volume{"3D", Type3D, 128u, 128u, 8u, 8u};
+        Check(context, volume, 2u);
+        CheckPartiallyCommittedVolume(context, volume);
         std::puts("texture viewed levels tests passed");
         return 0;
     } catch (const std::exception& error) {
