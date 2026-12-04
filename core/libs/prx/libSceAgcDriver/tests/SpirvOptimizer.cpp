@@ -300,6 +300,60 @@ OpFunctionEnd
     }
 }
 
+void testSpecializedEarlyReturnNestedSelection() {
+    for (const int mode : {0, 1, 2}) {
+        const std::string branch = mode == 0 ? "OpSwitch %zero %body 1 %dead\n" : mode == 1 ? "OpSwitch %lane %body\n" : "OpBranchConditional %condition %body %body\n";
+        const std::string deadBlock = mode == 0 ? "%dead = OpLabel\nOpStore %output %zero\nOpBranch %exit\n" : "";
+        const std::string source = std::string(R"(OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %index
+OpExecutionMode %main LocalSize 8 1 1
+OpDecorate %index BuiltIn LocalInvocationIndex
+%void = OpTypeVoid
+%bool = OpTypeBool
+%uint = OpTypeInt 32 0
+%input = OpTypePointer Input %uint
+%private = OpTypePointer Private %uint
+%function = OpTypeFunction %void
+%zero = OpConstant %uint 0
+%index = OpVariable %input Input
+%output = OpVariable %private Private
+%main = OpFunction %void None %function
+%entry = OpLabel
+%lane = OpLoad %uint %index
+%condition = OpIEqual %bool %lane %zero
+OpSelectionMerge %exit None
+)") + branch + R"(%body = OpLabel
+OpSelectionMerge %join None
+OpBranchConditional %condition %early %join
+%early = OpLabel
+OpStore %output %lane
+OpReturn
+%join = OpLabel
+OpBranch %exit
+)" + deadBlock + R"(%exit = OpLabel
+OpReturn
+OpFunctionEnd
+)";
+        const std::string label = mode == 0 ? "constant switch with early-return inner selection" : mode == 1 ? "0-case switch with early-return inner selection" : "same-target branch with early-return inner selection";
+        try {
+            const auto words = assemble(source);
+            static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(words, Vulkan11, Spirv13, false, false));
+            const auto specialized = ShaderRecompiler::SpecializeSpirv(words);
+            static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(specialized, Vulkan11, Spirv13, false, false));
+            check(opcodeCount(specialized, spv::OpSelectionMerge) == 2u, label + ": specialization dropped the outer selection merge");
+            check(opcodeCount(specialized, spv::OpSwitch) == (mode == 2 ? 0u : 1u), label + ": specialization altered outer switch count");
+            check(opcodeCount(specialized, spv::OpBranchConditional) == (mode == 2 ? 2u : 1u), label + ": specialization altered branch count");
+            check(opcodeCount(specialized, spv::OpStore) == 1u, label + ": specialization kept the dead store");
+            check(opcodeCount(specialized, spv::OpLabel) == 5u, label + ": unexpected block count after preserving outer merge");
+            check(opcodeCount(specialized, spv::OpReturn) == 2u, label + ": early return was not preserved");
+            check(ShaderRecompiler::SpecializeSpirv(specialized) == specialized, label + ": specialization is not stable");
+        } catch (const std::exception& error) {
+            check(false, label + ": " + error.what());
+        }
+    }
+}
+
 void testSpecializedTrampolineChainCollapses() {
     const std::string source = R"(OpCapability Shader
 OpMemoryModel Logical GLSL450
@@ -1141,6 +1195,7 @@ int main() {
     testInvalidInputIsRejected();
     testSpecializedSelectionExit();
     testSpecializedStructuredSwitchAndSameTargetBranch();
+    testSpecializedEarlyReturnNestedSelection();
     testSpecializedTrampolineChainCollapses();
     testSpecializedDeadContinue();
     testLongControlFlow(optimizationEnabled, false);
