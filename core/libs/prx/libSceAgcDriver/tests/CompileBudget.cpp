@@ -42,6 +42,15 @@ void WaitUntil(const std::function<bool()>& condition, const std::string& messag
     Require(Eventually(condition), message);
 }
 
+void WaitForGatedWorker(const std::function<bool()>& condition, std::atomic<bool>& release, std::thread& worker, const std::string& message) {
+    const bool ready = Eventually(condition);
+    if (!ready) {
+        release = true;
+        worker.join();
+    }
+    Require(ready, message);
+}
+
 void CheckLimitPolicy() {
     Require(!BackgroundCompileLimitFor(nullptr).has_value(), "an unset APS5_BACKGROUND_COMPILE_KIB set a byte limit");
     Require(!BackgroundCompileLimitFor("").has_value(), "an empty APS5_BACKGROUND_COMPILE_KIB set a byte limit");
@@ -191,9 +200,10 @@ void CheckConcurrentUseIsKeptForUse() {
                 }));
             });
         }
-        WaitUntil([&] { return running == 2; }, "two compiles at use never ran at once");
+        const bool concurrent = Eventually([&] { return running == 2; });
         release = true;
         for (auto& compile : compiles) compile.join();
+        Require(concurrent, "two compiles at use never ran at once");
         const CompileMemory::Background admission(memory, MiB);
         return admission.Admitted();
     };
@@ -240,22 +250,24 @@ void CheckHoldsStartInOrder() {
         firstHeld = true;
         while (!releaseFirst) std::this_thread::sleep_for(1ms);
     });
-    WaitUntil([&] { return firstHeld.load(); }, "the first build never started");
+    WaitForGatedWorker([&] { return firstHeld.load(); }, releaseFirst, first, "the first build never started");
     std::thread second([&] {
         const CompileBudget::Hold hold(budget, 4 * GiB);
         earlier = entries++;
         std::this_thread::sleep_for(10ms);
     });
-    WaitUntil([&] { return budget.Waiting() == 1; }, "the second build never waited");
+    const bool secondWaited = Eventually([&] { return budget.Waiting() == 1; });
     std::thread third([&] {
         const CompileBudget::Hold hold(budget, 1);
         later = entries++;
     });
-    WaitUntil([&] { return budget.Waiting() == 2; }, "the third build never waited");
+    const bool thirdWaited = Eventually([&] { return budget.Waiting() == 2; });
     releaseFirst = true;
     first.join();
     second.join();
     third.join();
+    Require(secondWaited, "the second build never waited");
+    Require(thirdWaited, "the third build never waited");
     Require(earlier == 0 && later == 1, "a build that asked later started before one that waited for the slot first");
 }
 
@@ -289,7 +301,7 @@ void CheckThrowingHeadroomLeavesNothingBehind() {
         firstHeld = true;
         while (!releaseFirst) std::this_thread::sleep_for(1ms);
     });
-    WaitUntil([&] { return firstHeld.load(); }, "the first build never started");
+    WaitForGatedWorker([&] { return firstHeld.load(); }, releaseFirst, first, "the first build never started");
     std::atomic<bool> threw{false};
     std::thread failing([&] {
         try {
@@ -299,10 +311,11 @@ void CheckThrowingHeadroomLeavesNothingBehind() {
             threw = true;
         }
     });
-    WaitUntil([&] { return budget.Waiting() == 1; }, "the failing build never waited for the slot");
+    const bool failingWaited = Eventually([&] { return budget.Waiting() == 1; });
     releaseFirst = true;
     first.join();
     failing.join();
+    Require(failingWaited, "the failing build never waited for the slot");
     Require(threw, "a headroom read that threw was swallowed");
     Require(budget.Running() == 0 && budget.Waiting() == 0 && memory.BackgroundInFlight() == 0, "a build whose headroom read threw left " + std::to_string(budget.Running()) + " running, " + std::to_string(budget.Waiting()) + " waiting and " + std::to_string(memory.BackgroundInFlight()) + " in flight");
     std::atomic<bool> nextRan{false};
@@ -310,8 +323,9 @@ void CheckThrowingHeadroomLeavesNothingBehind() {
         const CompileBudget::Hold hold(budget, 1);
         nextRan = true;
     });
-    WaitUntil([&] { return nextRan.load(); }, "a build could not start after one whose headroom read threw");
+    const bool started = Eventually([&] { return nextRan.load(); });
     next.join();
+    Require(started, "a build could not start after one whose headroom read threw");
 }
 
 std::optional<std::uint64_t> HeadroomIn(const std::map<std::string, std::string>& files, const std::string& leaf) {
@@ -415,7 +429,7 @@ void CheckUnknownHeadroomSkips() {
             return VK_SUCCESS;
         }));
     });
-    WaitUntil([&] { return foregroundRunning.load(); }, "the foreground compile never started");
+    WaitForGatedWorker([&] { return foregroundRunning.load(); }, releaseForeground, foreground, "the foreground compile never started");
     std::atomic<bool> done{false};
     std::atomic<bool> admitted{false};
     std::thread background([&] {
@@ -468,7 +482,7 @@ void CheckBackgroundBesideForegroundLeavesTheReserve() {
             return VK_SUCCESS;
         }));
     });
-    WaitUntil([&] { return foregroundRunning.load(); }, "the foreground compile never started");
+    WaitForGatedWorker([&] { return foregroundRunning.load(); }, releaseForeground, foreground, "the foreground compile never started");
     std::atomic<bool> admitted{false};
     std::thread background([&] {
         const CompileMemory::Background admission(memory, Module / 2);
@@ -501,7 +515,7 @@ void CheckBackgroundWaitsForForeground() {
             return VK_SUCCESS;
         }));
     });
-    WaitUntil([&] { return foregroundRunning.load(); }, "the foreground compile never started");
+    WaitForGatedWorker([&] { return foregroundRunning.load(); }, releaseForeground, foreground, "the foreground compile never started");
     std::atomic<bool> admitted{false};
     std::thread background([&] {
         const CompileMemory::Background admission(memory, Module);
@@ -543,7 +557,7 @@ void CheckRetryWaitsForBackground() {
         backgroundHeld = admission.Admitted();
         while (!releaseBackground) std::this_thread::sleep_for(1ms);
     });
-    WaitUntil([&] { return backgroundHeld.load(); }, "the background compile was not admitted");
+    WaitForGatedWorker([&] { return backgroundHeld.load(); }, releaseBackground, background, "the background compile was not admitted");
     std::atomic<int> calls{0};
     std::atomic<VkResult> result{VK_NOT_READY};
     std::thread foreground([&] {
