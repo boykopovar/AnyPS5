@@ -10882,6 +10882,7 @@ void pipelineLibraryDynamicDepthBiasTests() {
 }
 
 struct PipelineCacheCompileProbe {
+    AgcDriver::CompileMemory* memory = nullptr;
     ShaderRecompiler::RecompileResult* privateShader = nullptr;
     ShaderRecompiler::SharedSpirv moduleForPrivateBuild;
     bool failFirst = false;
@@ -10896,7 +10897,10 @@ void pipelineCacheCompileLockTests() {
     using namespace std::chrono_literals;
     mock = MockVulkan{};
     pipelineCacheCompileProbe = {};
+    AgcDriver::CompileMemory memory([] { return std::optional<std::uint64_t>{std::uint64_t{1} << 30u}; });
+    pipelineCacheCompileProbe.memory = &memory;
     auto context = mockContext();
+    context.compileMemory = &memory;
     context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
     context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
         if (std::strcmp(name, "vkCreateShaderModule") == 0) {
@@ -10912,7 +10916,7 @@ void pipelineCacheCompileLockTests() {
             return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice, VkPipelineCache, std::uint32_t, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* pipeline) -> VkResult {
                 if (pipelineCacheCompileProbe.failFirst) {
                     if (++pipelineCacheCompileProbe.attempts == 1) return VK_ERROR_OUT_OF_HOST_MEMORY;
-                    pipelineCacheCompileProbe.backgroundHeldOnRetry = AgcDriver::PipelineCompileMemory().BackgroundInFlight() != 0;
+                    pipelineCacheCompileProbe.backgroundHeldOnRetry = pipelineCacheCompileProbe.memory->BackgroundInFlight() != 0;
                 }
                 *pipeline = makeHandle<VkPipeline>();
                 ++mock.live;
@@ -10934,7 +10938,6 @@ void pipelineCacheCompileLockTests() {
     auto privateShaders = shaders;
     privateShaders.front().program = &privateVertex;
 
-    auto& memory = AgcDriver::PipelineCompileMemory();
     const auto retries = memory.Retries();
     std::promise<bool> admitted;
     auto admissionReady = admitted.get_future();

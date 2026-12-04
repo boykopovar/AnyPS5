@@ -1345,7 +1345,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         if (PipelineBuildStartLogging()) LogPipelineBuildStart(libraries ? std::string("graphics libraries") : "graphics, libraries refused: " + std::string(PipelineLibraryPathName(libraryPath)), shaders);
         const auto spirvBytes = shaderBytes.preRasterization + (staticDiscard ? 0u : shaderBytes.fragment);
         const auto create = [&](VkPipeline* created) {
-            Check(PipelineCompileMemory().Compile(spirvBytes, "vkCreateGraphicsPipelines", [&] {
+            Check(PipelineCompileMemory(context.compileMemory).Compile(spirvBytes, "vkCreateGraphicsPipelines", [&] {
                 auto pipelineCacheLock = context.LockPipelineCacheForUse();
                 return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, created);
             }), "vkCreateGraphicsPipelines");
