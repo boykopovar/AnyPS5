@@ -64,6 +64,7 @@ bool growQueried = false;
 bool grown = false;
 bool incomplete = false;
 std::size_t growTo = 0;
+std::size_t incompleteBytes = 0;
 
 std::vector<std::byte> Payload() {
     std::vector<std::byte> bytes(initialBytes);
@@ -110,6 +111,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Data(VkDevice, VkPipelineCache cache, std::size_t
     const auto& bytes = caches.at(cache);
     if (output != nullptr && *size < bytes.size()) {
         Check(growArmed, "cache snapshot buffer is too small");
+        if (incompleteBytes != 0) *size = incompleteBytes;
         std::memcpy(output, bytes.data(), *size);
         incomplete = true;
         return VK_INCOMPLETE;
@@ -575,6 +577,39 @@ int RunBusyBounded(const std::filesystem::path& root, const Context& context, co
         cache.SaveUnlessBusy();
         Check(Read(file).size() == 24 + 288 && PipelineCache::AlongsideSaves() == alongside + 1, "busy-bounded: the save after the restarted bound and released pipeline use changed the cache file");
     }
+    {
+        PipelineCache cache(context, properties);
+        PipelineCreation creation(cache);
+        Grow(cache.Handle(), 304);
+        {
+            std::lock_guard lock(mutex);
+            growTo = 336;
+            growQueries = 0;
+            growQueried = false;
+            grown = false;
+            incomplete = false;
+            incompleteBytes = 272;
+            growArmed = true;
+        }
+        const auto alongside = PipelineCache::AlongsideSaves();
+        const auto skipped = PipelineCache::BusySkippedSaves();
+        cache.SaveUnlessBusy();
+        Check(PipelineCache::BusySkippedSaves() > skipped && Read(file).size() == 24 + 288, "busy-bounded: a save of a cache that holds its file did not skip while pipeline use was locked");
+        busyTicks += std::chrono::duration_cast<std::chrono::steady_clock::duration>(3s).count();
+        Check(WaitFor([&] {
+            std::lock_guard lock(mutex);
+            return grown && incomplete;
+        }, 5s), "busy-bounded: the save past the bound did not copy a cache that grew after the size query");
+        creation.Release();
+        {
+            std::lock_guard lock(mutex);
+            growArmed = false;
+            incompleteBytes = 0;
+        }
+        Grow(cache.Handle(), 304);
+        cache.SaveNow();
+        Check(Read(file).size() == 24 + 304 && PipelineCache::AlongsideSaves() == alongside, "busy-bounded: after a copy returned with VK_INCOMPLETE that was smaller than the file was kept, a save of a cache of the size before that copy did not write it");
+    }
     PipelineCacheTestAccess::SetBusyClock(nullptr);
     SetEnvironment("APS5_PIPELINE_CACHE_SAVE_BUSY_SECONDS", "0");
     {
@@ -585,7 +620,7 @@ int RunBusyBounded(const std::filesystem::path& root, const Context& context, co
         const auto alongside = PipelineCache::AlongsideSaves();
         cache.SaveUnlessBusy();
         std::this_thread::sleep_for(3500ms);
-        Check(WaitFor([&] { return PipelineCache::BusySkippedSaves() > skipped + 5; }, 5s) && PipelineCache::AlongsideSaves() == alongside && Read(file).size() == 24 + 288, "busy-bounded: with the bound off a save went ahead while pipeline use was locked");
+        Check(WaitFor([&] { return PipelineCache::BusySkippedSaves() > skipped + 5; }, 5s) && PipelineCache::AlongsideSaves() == alongside && Read(file).size() == 24 + 304, "busy-bounded: with the bound off a save went ahead while pipeline use was locked");
         creation.Release();
         cache.SaveUnlessBusy();
         Check(Read(file).size() == 24 + 320, "busy-bounded: with the bound off the save after pipeline use was released did not write the cache");
@@ -605,7 +640,7 @@ int RunBusyBounded(const std::filesystem::path& root, const Context& context, co
         Check(Read(file).size() == 24 + 352, "busy-bounded: with the largest bound the save after pipeline use was released did not write the cache");
     }
     Check(caches.empty(), "busy-bounded: leaked Vulkan objects");
-    std::puts("busy-bounded: 60 s by default and 0 on Intel; a cache skipped inside the bound, merged another writer's file alongside locked pipeline use past it and skipped again after; a cache loaded from its file saved alongside past the bound the part returned when it grew between the size query and the copy; a save that found nothing new started the bound again, and a save went alongside once the restarted bound had passed (on a test clock); with the bound off or at the largest value saves kept skipping");
+    std::puts("busy-bounded: 60 s by default and 0 on Intel; a cache skipped inside the bound, merged another writer's file alongside locked pipeline use past it and skipped again after; a cache loaded from its file saved alongside past the bound the part returned when it grew between the size query and the copy; a save that found nothing new started the bound again, and a save went alongside once the restarted bound had passed (on a test clock); a copy returned with VK_INCOMPLETE that was smaller than the file kept the file and did not stop a later save of the cache's earlier size; with the bound off or at the largest value saves kept skipping");
     return 0;
 }
 

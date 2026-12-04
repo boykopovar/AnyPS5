@@ -421,7 +421,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     if (size < floor) {
         if (incomplete) std::fprintf(stderr, "[pipeline-cache] keeping %s: the driver returned %.1f KiB of the cache, which grew after the size query, less than the %.1f KiB on disk or loaded at start\n", path.string().c_str(), static_cast<double>(size) / 1024.0, static_cast<double>(floor) / 1024.0);
         else std::fprintf(stderr, "[pipeline-cache] keeping %s: the merged cache has %.1f KiB, less than the %.1f KiB on disk or loaded at start\n", path.string().c_str(), static_cast<double>(size) / 1024.0, static_cast<double>(floor) / 1024.0);
-        settle(fileUnchanged ? *settledFile : disk.header);
+        if (!incomplete) settle(fileUnchanged ? *settledFile : disk.header);
         notBusy();
         return;
     }
