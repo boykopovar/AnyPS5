@@ -89,7 +89,7 @@ class GitHistoryTests(unittest.TestCase):
             self.assertIn("Merge side fixture", self.git(shallow, "log", "--no-merges", "--format=%s", "HEAD~2..HEAD"))
             result = self.check(shallow, "--base", "HEAD~2")
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-            findings = [line for line in result.stdout.splitlines() if "[commit-subject]" in line]
+            findings = [line for line in result.stdout.splitlines() if "Commit subject is not Conventional Commits:" in line]
             self.assertEqual(len(findings), 1, result.stdout + result.stderr)
             self.assertIn("a subject the rules reject", findings[0])
 
