@@ -11,7 +11,8 @@ namespace Codegen {
 enum class Amd64OnlyTarget : std::uint8_t {
     Intel,
     Rosetta,
-    Avx
+    Avx,
+    FlushOnly
 };
 
 [[nodiscard]] constexpr Amd64OnlyTarget Amd64OnlyTargetFor(const bool rosetta, const bool avx) {
