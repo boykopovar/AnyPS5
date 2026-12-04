@@ -1435,6 +1435,22 @@ void TestGuestPointerHardening() {
 
     pages.ProtectReadWrite(2);
 
+    unsigned char* const exactBeforeGuard = pages.Page(1) - RsaSpkiDer.size();
+    std::memcpy(exactBeforeGuard, RsaSpkiDer.data(), RsaSpkiDer.size());
+    const unsigned char* overLengthCursor = exactBeforeGuard;
+    LibreSsl3EvpPkey* overLengthKey = d2i_PUBKEY_nid_postfix(
+        nullptr, &overLengthCursor, static_cast<std::int64_t>(RsaSpkiDer.size() + pageSize));
+    Require(overLengthKey != nullptr && overLengthCursor == exactBeforeGuard + RsaSpkiDer.size());
+    EVP_PKEY_free_nid_disambig1_nid_postfix(overLengthKey);
+
+    unsigned char* const pkcs8BeforeGuard = pages.Page(1) - RsaPkcs8Der.size();
+    std::memcpy(pkcs8BeforeGuard, RsaPkcs8Der.data(), RsaPkcs8Der.size());
+    const unsigned char* overLengthPkcs8Cursor = pkcs8BeforeGuard;
+    LibreSsl3Pkcs8PrivKeyInfo* overLengthPkcs8 = d2i_PKCS8_PRIV_KEY_INFO_nid_postfix(
+        nullptr, &overLengthPkcs8Cursor, static_cast<std::int64_t>(RsaPkcs8Der.size() + pageSize));
+    Require(overLengthPkcs8 != nullptr && overLengthPkcs8Cursor == pkcs8BeforeGuard + RsaPkcs8Der.size());
+    PKCS8_PRIV_KEY_INFO_free_nid_postfix(overLengthPkcs8);
+
     std::memcpy(pages.Page(3), RsaSpkiDer.data(), RsaSpkiDer.size());
     pages.ProtectNoAccess(3);
     AccessHookState readState{
@@ -1451,7 +1467,7 @@ void TestGuestPointerHardening() {
         nullptr, &trappedCursor, static_cast<std::int64_t>(RsaSpkiDer.size()));
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     activeReadHook = nullptr;
-    Require(readState.hits == 1);
+    Require(readState.hits >= 1);
     Require(trappedKey != nullptr && trappedCursor == pages.Page(3) + RsaSpkiDer.size());
     EVP_PKEY_free_nid_disambig1_nid_postfix(trappedKey);
 

@@ -1116,6 +1116,49 @@ void CopyGuestBytes(const unsigned char* source, std::size_t bytes, std::vector<
     if (!copied) throw std::invalid_argument(message);
 }
 
+void CopyGuestDerObject(
+    const unsigned char* source, std::size_t maxLength, std::vector<unsigned char>& destination, const char* message
+) {
+    destination.clear();
+    if (maxLength < 2) return;
+    unsigned char header[2]{};
+    if (!CopyGuestIn(header, source, sizeof(header))) throw std::invalid_argument(message);
+    destination.assign(header, header + sizeof(header));
+    std::size_t offset = 2;
+    std::size_t contentLength = header[1];
+    if (contentLength & 0x80) {
+        const std::size_t count = contentLength & 0x7f;
+        if (count == 0 || maxLength - offset < count) return;
+        std::array<unsigned char, 127> lengthBytes{};
+        if (!CopyGuestIn(lengthBytes.data(), source + offset, count)) throw std::invalid_argument(message);
+        destination.insert(destination.end(), lengthBytes.data(), lengthBytes.data() + count);
+        offset += count;
+        std::size_t index = 0;
+        while (index < count && lengthBytes[index] == 0) ++index;
+        if (count - index > sizeof(std::size_t)) return;
+        contentLength = 0;
+        for (; index < count; ++index) contentLength = (contentLength << 8) | lengthBytes[index];
+        if (contentLength > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) return;
+    }
+    if (contentLength > maxLength - offset) return;
+    if (contentLength == 0) return;
+    const unsigned char* const body = source + offset;
+    if (!ValidSpan(body, contentLength)) throw std::invalid_argument(message);
+    bool readable = false;
+    {
+        const int savedErrno = errno;
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(body, contentLength);
+        readable = GuestReadable_nid_no_patch(body, contentLength);
+        errno = savedErrno;
+    }
+    if (!readable) throw std::invalid_argument(message);
+    destination.resize(offset + contentLength);
+    const int savedErrno = errno;
+    const bool copied = GuestCopyInUnsynced_nid_no_patch(destination.data() + offset, body, contentLength);
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(message);
+}
+
 bool ReadGuestAsn1StringBytes(const Asn1String* string, std::vector<unsigned char>& out, const char* message) {
     Asn1String local{};
     CopyGuestStruct(string, local, message);
@@ -1184,12 +1227,17 @@ void CommitDecodedOutput(
     T* previous = nullptr;
     if (!CopyGuestIn(&previous, output, sizeof(previous))) throw std::invalid_argument(message);
     if (input) {
+        const unsigned char* previousInput = nullptr;
+        if (!CopyGuestIn(&previousInput, input, sizeof(previousInput))) throw std::invalid_argument(message);
         CheckedWrite outputWrite;
         CheckedWrite inputWrite;
         if (!outputWrite.Open(output, sizeof(decoded)) || !inputWrite.Open(input, sizeof(advanced)))
             throw std::invalid_argument(message);
-        if (!outputWrite.Write(&decoded) || !inputWrite.Write(&advanced))
+        if (!inputWrite.Write(&advanced)) throw std::invalid_argument(message);
+        if (!outputWrite.Write(&decoded)) {
+            inputWrite.Write(&previousInput);
             throw std::invalid_argument(message);
+        }
     } else {
         if (!CopyGuestOut(output, &decoded, sizeof(decoded))) throw std::invalid_argument(message);
     }
@@ -1563,8 +1611,8 @@ LibreSsl3EvpPkey* DecodeTraditionalPrivateKey_nid_no_patch(int type, LibreSsl3Ev
         return nullptr;
     }
     std::vector<unsigned char> der;
-    CopyGuestBytes(cursor, static_cast<std::size_t>(length), der,
-                   "DecodeTraditionalPrivateKey: unreadable DER buffer");
+    CopyGuestDerObject(cursor, static_cast<std::size_t>(length), der,
+                       "DecodeTraditionalPrivateKey: unreadable DER buffer");
     LibreSsl3EvpPkey* key = nullptr;
     if (type == RsaType) {
         std::span<const unsigned char> remaining(der);
@@ -1616,7 +1664,7 @@ LibreSsl3EvpPkey* APS5_VABI d2i_PUBKEY_nid_postfix(
         return nullptr;
     }
     std::vector<unsigned char> der;
-    CopyGuestBytes(cursor, static_cast<std::size_t>(length), der, "d2i_PUBKEY: unreadable DER buffer");
+    CopyGuestDerObject(cursor, static_cast<std::size_t>(length), der, "d2i_PUBKEY: unreadable DER buffer");
     std::span<const unsigned char> remaining(der);
     auto* key = DecodeSpki(remaining);
     if (!key) return nullptr;
@@ -1657,8 +1705,8 @@ LibreSsl3Pkcs8PrivKeyInfo* APS5_VABI d2i_PKCS8_PRIV_KEY_INFO_nid_postfix(
         return nullptr;
     }
     std::vector<unsigned char> der;
-    CopyGuestBytes(cursor, static_cast<std::size_t>(length), der,
-                   "d2i_PKCS8_PRIV_KEY_INFO: unreadable DER buffer");
+    CopyGuestDerObject(cursor, static_cast<std::size_t>(length), der,
+                       "d2i_PKCS8_PRIV_KEY_INFO: unreadable DER buffer");
     std::span<const unsigned char> remaining(der);
     auto* info = DecodePkcs8(remaining);
     if (!info) return nullptr;
