@@ -665,6 +665,33 @@ static void CheckSharedSplitCalleeEligibility() {
     Require(parts(caller, {{0x2000u, {0x7e600281u, 0xe0701000u, 0x80010102u, 0xbe80200eu}}}) == std::vector<bool>{false});
 }
 
+static void CheckSharedSplitCalleeWaveSizes() {
+    const SwappcInfo swappc{false, 0u, 16u};
+    const auto check = [&](std::initializer_list<std::uint32_t> calleePrefix, std::initializer_list<std::uint32_t> callerPrefix, std::initializer_list<std::uint32_t> waves) {
+        std::vector<std::uint32_t> callee(calleePrefix);
+        callee.insert(callee.end(), {0xd5010001u, 0x00f20501u, 0xbe80200eu});
+        auto caller = WaterfallTableCaller();
+        caller.insert(caller.begin() + 1, callerPrefix);
+        caller.insert(caller.begin() + 1, {0xbebc0385u, 0xbebd0387u});
+        const auto program = RdnaInstructionDecoder{}.Decode(caller);
+        const auto calls = FindTableCalls(program, swappc);
+        Require(calls.size() == 1u);
+        const std::vector<TableCallee> callees{{0x1000u, callee}};
+        for (const auto wave : waves) {
+            std::string refusal;
+            const auto split = SplitTableCall(program, calls[0], callees, wave, refusal);
+            Require(split.has_value());
+            const auto programs = BuildSplitTableCallPrograms(program, calls[0], callees, *split, 4u);
+            Require(programs.callees.size() == 1u && programs.callees[0].shared);
+            const auto& code = programs.callees[0].code;
+            Require(std::find(code.begin(), code.end(), 0xbebc0385u) != code.end());
+            if ((std::find(code.begin(), code.end(), 0xbebd0387u) != code.end()) != (wave == 64u)) throw std::runtime_error("a wave" + std::to_string(wave) + " shared split callee part reuses the scalar slice of the other wave size");
+        }
+    };
+    check({}, {}, {32u, 64u});
+    check({0xbf800000u}, {0xbf800000u}, {64u, 32u});
+}
+
 static void CheckTableCalleeProgramCounter() {
     const SwappcInfo swappc{false, 0u, 16u};
     const auto caller = TableCaller();
@@ -887,6 +914,7 @@ int main(int argc, char** argv) {
             CheckTableCallSplit();
             CheckTableCallSplitPrograms();
             CheckSharedSplitCalleeEligibility();
+            CheckSharedSplitCalleeWaveSizes();
             CheckHoistedTableCalls();
             CheckLaneSpilledTableCall();
             CheckImageSamplerField();
