@@ -21,6 +21,14 @@
 #include <string>
 #include <vector>
 
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
+
 namespace {
 
 using AgcDriver::Graphics::Require;
@@ -205,8 +213,8 @@ auto Compile(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> cod
     return ShaderRecompiler::Recompile(request);
 }
 
-void Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t wave, std::uint32_t threads = Threads, std::uint32_t groups = 1, bool groupId = false) {
-    const auto result = Compile(device, code, wave, threads, groupId, TargetHasCapability(device.Target(), spv::CapabilityInt64Atomics));
+void Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t wave, std::uint32_t threads = Threads, std::uint32_t groups = 1, bool groupId = false, bool locked = false) {
+    const auto result = Compile(device, code, wave, threads, groupId, !locked && TargetHasCapability(device.Target(), spv::CapabilityInt64Atomics));
     device.Dispatch(result, groups, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
 }
@@ -296,6 +304,27 @@ void CheckContention(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& que
     else if (opcode == 0x00) Expect(Readback[0], (start & ~0xffffffffull) | static_cast<std::uint32_t>(start + count), "cross-workgroup dword add conservation");
     else Expect(Readback[0], count - 1u, "cross-workgroup inc conservation");
     for (std::uint32_t i = 1; i < Gds.size(); ++i) Expect(Readback[i], Untouched, "contention guard");
+}
+
+void CheckMixedContention(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queue, std::uint32_t wave, bool dwordFirst) {
+    constexpr std::uint32_t groups = 32;
+    constexpr std::uint32_t repetitions = 8;
+    constexpr std::uint32_t count = Threads * groups * repetitions;
+    constexpr std::uint64_t start = 0x12345678000000f0ull;
+    constexpr std::uint64_t step = 0x100000001ull;
+    Gds.fill(Untouched);
+    Gds[0] = start;
+    Dma(queue, true);
+    std::vector<std::uint32_t> code{0x34060083, 0x7e040280, 0x7e0c0281, 0x7e0e0281};
+    for (std::uint32_t i = 0; i < repetitions; ++i) {
+        Ds(code, dwordFirst ? 0x00 : 0x60, 0);
+        Ds(code, dwordFirst ? 0x60 : 0x00, 0);
+    }
+    code.push_back(0xbf810000u);
+    Dispatch(device, code, wave, Threads, groups, false, true);
+    Dma(queue, false);
+    Expect(Readback[0], start + (step + 1u) * count, std::string("cross-workgroup mixed dword and qword add conservation on the locked path") + (dwordFirst ? ", dword first" : ", qword first"));
+    for (std::uint32_t i = 1; i < Gds.size(); ++i) Expect(Readback[i], Untouched, "mixed contention guard");
 }
 
 void CheckBounds(AgcDriver::VulkanDevice& device, AgcDriver::QueueState& queue, std::uint32_t wave) {
@@ -746,6 +775,14 @@ int main(int argc, char** argv) {
                 CheckInactive(*device, queue, wave);
             }
             if (mode == "alignment") CheckAlignment(*device, queue, wave);
+            if (mode == "mixed-contention") {
+                if (AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).atomicLockTable == 0) {
+                    std::puts("skipped, the device has 64-bit buffer and image atomics, so it binds no atomic lock table");
+                    return VulkanTestSkipped;
+                }
+                CheckMixedContention(*device, queue, wave, false);
+                CheckMixedContention(*device, queue, wave, true);
+            }
             if (mode == "exchange-contention") {
                 CheckExchangeContention(*device, queue, wave, false);
                 CheckExchangeContention(*device, queue, wave, true);
