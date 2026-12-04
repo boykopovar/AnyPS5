@@ -509,6 +509,29 @@ class Check:
                     for target, resolved in links(bases[number], text):
                         if resolved in deleted and resolved not in self.tree and resolved not in self.dirs:
                             self.report("doc-link", path, number, target)
+        removed = {}
+        if getattr(self, "base", None):
+            for path, status in self.status.items():
+                if status != "M" or path.startswith("3rdparty/") or PurePosixPath(path).suffix != ".md":
+                    continue
+                lost = heading_anchors(git("show", f"{self.base}:{path}")) - self.anchors(path)
+                if lost:
+                    removed[path] = lost
+        if removed:
+            self.read([path for path in self.tree if PurePosixPath(path).suffix == ".md" and not path.startswith("3rdparty/")])
+            for path in sorted(self.tree):
+                if path.startswith("3rdparty/") or PurePosixPath(path).suffix != ".md" or path in deleted:
+                    continue
+                checked = {number for number, _ in files.get(path, [])}
+                source = self.show(path)
+                fenced = fenced_lines(source)
+                bases = link_bases(path, source)
+                for number, text in enumerate(source.split("\n"), 1):
+                    if number in checked or number in fenced:
+                        continue
+                    for target, resolved, fragment in fragment_links(bases[number], text):
+                        if fragment in removed.get(resolved, ()):
+                            self.report("doc-anchor", path, number, target)
 
     def debt_entries(self):
         known = {label for labels in DEBT_LABELS.values() for label in labels}
