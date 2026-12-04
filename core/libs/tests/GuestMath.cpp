@@ -309,6 +309,41 @@ static void CheckFegetenv() {
     Require(threw && _mm_getcsr() == csrBefore && X87ControlWord() == controlBefore);
 }
 
+static void CheckRemquoGuestPointers() {
+    const auto rejectsKeepingErrno = [](auto call) {
+        errno = 71;
+        bool caught = false;
+        try { call(); }
+        catch (const std::invalid_argument&) { caught = true; }
+        return caught && errno == 71;
+    };
+    static const int readOnlyQuotient = 7;
+    auto* const unmappedQuotient = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    Require(rejectsKeepingErrno([&] { remquo_nid_postfix(7.0, 3.0, unmappedQuotient); }));
+    Require(rejectsKeepingErrno([&] { remquo_nid_postfix(INFINITY, 3.0, const_cast<int*>(&readOnlyQuotient)); }));
+    Require(rejectsKeepingErrno([&] { remquof_nid_postfix(7.0f, 3.0f, unmappedQuotient); }));
+    Require(rejectsKeepingErrno([&] { remquof_nid_postfix(7.0f, 0.0f, const_cast<int*>(&readOnlyQuotient)); }));
+    Require(*static_cast<const volatile int*>(&readOnlyQuotient) == 7);
+}
+
+static void CheckSincosErrno() {
+    double sine = 5.0;
+    double cosine = 5.0;
+    float sineFloat = 5.0f;
+    float cosineFloat = 5.0f;
+    errno = 0;
+    sincos_nid_postfix(INFINITY, &sine, &cosine);
+    Require(std::isnan(sine) && std::isnan(cosine) && errno == EDOM);
+    errno = 0;
+    sincosf_nid_postfix(INFINITY, &sineFloat, &cosineFloat);
+    Require(std::isnan(sineFloat) && std::isnan(cosineFloat) && errno == EDOM);
+    errno = 0;
+    sincos_nid_postfix(0.0, &sine, &cosine);
+    Require(sine == 0.0 && cosine == 1.0 && errno == 0);
+    sincosf_nid_postfix(0.0f, &sineFloat, &cosineFloat);
+    Require(sineFloat == 0.0f && cosineFloat == 1.0f && errno == 0);
+}
+
 template<typename Bits>
 struct ModfCase { Bits input, fraction, integral; unsigned flags; };
 
@@ -5638,6 +5673,8 @@ int main() {
     CheckNearbyint();
     CheckNearbyintEnvironment();
     CheckFegetenv();
+    CheckRemquoGuestPointers();
+    CheckSincosErrno();
     CheckLongDouble();
     CheckScalbnErrno();
     CheckAtanConsoleBits();
