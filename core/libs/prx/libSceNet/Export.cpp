@@ -2254,16 +2254,20 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         std::min<std::uint32_t>(header.name_length, socket.family == NET_AF_INET ? 16u : 28u) : 0u;
     if (nameBytes != 0) {
         const GuestArena::HostWrite nameOutput(header.name, nameBytes);
-        if (!nameOutput.Open()) {
-#ifdef _WIN32
+        const int savedErrno = errno;
+        if (!nameOutput.Open() || !GuestWritable_nid_no_patch(header.name, nameBytes)) {
             char probe{};
             const auto probed = native_transfer(*socket.native, flags, false, [&](int) {
                 return ::recvfrom(socket.native->value, &probe, sizeof(probe), MSG_PEEK, nullptr, nullptr);
             });
+#ifdef _WIN32
             if (probed < 0 && WSAGetLastError() != WSAEMSGSIZE) return fail(native_error());
+#else
+            if (probed < 0) return fail(native_error());
 #endif
             return fail(NET_EFAULT);
         }
+        errno = savedErrno;
     }
     const bool datagram = socket.type != NET_SOCK_STREAM;
     if (const int wait = wait_for_local_address(s, socket, total == 0, flags)) {

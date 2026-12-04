@@ -1633,6 +1633,10 @@ static void CheckRecvmsgNameFaults() {
     Require(Failed(sceNetRecvmsg(receiver, &message, 0), 14));
     Require(message.name_length == 16 && message.flags == -1);
     Require(std::all_of(name, name + 16, [](std::uint8_t byte) { return byte == 0xa5; }));
+    Require(std::all_of(buffer, buffer + sizeof(buffer), [](char value) { return value == 0; }));
+    std::array<char, sizeof(payload)> recovery{};
+    Require(sceNetRecv(receiver, recovery.data(), recovery.size(), 0) == static_cast<std::int64_t>(sizeof(payload)));
+    Require(std::memcmp(recovery.data(), payload, sizeof(payload)) == 0);
     send();
     waitForPacket();
     message.name = reinterpret_cast<void*>(0x10);
