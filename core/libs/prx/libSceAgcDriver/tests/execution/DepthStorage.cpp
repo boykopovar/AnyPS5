@@ -455,7 +455,7 @@ void RunRoundTrips(Context context, std::uint8_t* block) {
     SetDepthTransferPasses(true);
 }
 
-void RunLayeredUpload(Context context, std::uint8_t* block) {
+bool RunLayeredUpload(Context context, std::uint8_t* block) {
     context.depthUploadImage = true;
     context.maintenance8 = false;
     constexpr std::uint32_t side = 128;
@@ -486,7 +486,7 @@ void RunLayeredUpload(Context context, std::uint8_t* block) {
     const auto uploads = DepthUploadCount();
     Require(DepthSurfaceStoreBack(context, *storage), "the native layered storage image was not stored back");
     submit();
-    Require(DepthUploadCount() == uploads + 2u, "the native layered store-back did not use each slice's upload image");
+    const bool uploadedBothSlices = DepthUploadCount() == uploads + 2u;
     Require(DepthSurfaceStorage(context, {}, resource, 0) == storage, "the native layered storage image was not reused");
     storage->MarkDirty();
     storage->WriteBack();
@@ -496,6 +496,7 @@ void RunLayeredUpload(Context context, std::uint8_t* block) {
         Require(std::memcmp(block + BlockBytes * layer, expected.data(), BlockBytes) == 0, "the native layered storage image wrote incorrect depth");
     }
     ClearDepthSurfaces(context.device);
+    return uploadedBothSlices;
 }
 
 }
@@ -527,14 +528,16 @@ int main(int argc, char** argv) {
         }
         auto* upload = UploadStorage.data() + (BlockBytes - reinterpret_cast<std::uintptr_t>(UploadStorage.data()) % BlockBytes) % BlockBytes;
         GuestAllocations::Mutation().Add(upload, BlockBytes * 2, true, true, true);
+        bool uploadedBothSlices = false;
         {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-            RunLayeredUpload(context, upload);
+            uploadedBothSlices = RunLayeredUpload(context, upload);
         }
         GuestAllocations::Mutation().Remove(upload);
         const bool passesOff = std::getenv("APS5_NO_DEPTH_TRANSFER_PASS") != nullptr;
         Require(passesOff ? DepthTransferPassCount() == 0 : !context.pushDescriptors || DepthTransferPassCount() > 0, passesOff ? "a depth plane transfer ran in shader passes with APS5_NO_DEPTH_TRANSFER_PASS set" : "the device enables VK_KHR_push_descriptor but no depth plane transfer ran in shader passes");
         GuestAllocations::Mutation().Remove(block);
+        Require(uploadedBothSlices, "the native layered store-back did not use each slice's upload image");
         std::cout << "depth surface storage access tests passed\n";
         return 0;
     } catch (const std::exception& error) {
