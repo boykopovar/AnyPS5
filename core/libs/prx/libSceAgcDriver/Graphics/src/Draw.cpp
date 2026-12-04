@@ -4790,7 +4790,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             noteShapeMemoVerified(true);
         }
         const bool repeated = pipeline != nullptr;
-        if (!repeated && DefersPipelineBuild(shaders)) {
+        if (!repeated && DefersDrawPipelineBuild(context, pipelineState, shaders)) {
             pipeline = ResidentPipelineOrDeferredBuild(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, &storeHash);
             if (pipeline == nullptr) {
                 report(" pipeline building in the background");
