@@ -1056,6 +1056,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
     }
     try {
         std::vector<VkPipelineShaderStageCreateInfo> stages(shaders.size());
+        PipelineLibraryShaderBytes shaderBytes;
         std::vector<PipelineSpecialization> specializations;
         specializations.reserve(shaders.size());
         const VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT meshSubgroup{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT, nullptr, 32u};
@@ -1067,7 +1068,8 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             const bool fragment = shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment;
             const auto patched = forwardsLayer && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexLayerOutput(shader.spirv.Words()) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i]) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(shader.spirv.Words()) : std::vector<std::uint32_t>{};
             const auto words = patched.empty() ? shader.spirv.Words() : std::span<const std::uint32_t>(patched);
-            _modules[i] = CreateShaderModule(context, words.data(), words.size() * sizeof(std::uint32_t), "vkCreateShaderModule graphics");
+            _modules[i] = CreateShaderModule(context, words.data(), words.size_bytes(), "vkCreateShaderModule graphics");
+            (fragment ? shaderBytes.fragment : shaderBytes.preRasterization) += words.size_bytes();
             const auto stage = VulkanStage(shaders[i].stage);
             stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
             stages[i].stage = stage;
@@ -1333,7 +1335,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         }
         if (prebuilding) {
             if (PipelineBuildStartLogging()) LogPipelineBuildStart("graphics prebuild libraries", shaders);
-            static_cast<void>(LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, &optimized, true, _modules));
+            static_cast<void>(LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, shaderBytes, &optimized, true, _modules));
             for (const auto module : _modules) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
             _modules.clear();
             prebuilt = true;
@@ -1341,15 +1343,14 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         }
         const VkPipelineCache pipelineCache = (state.stages.tessellation || barycentricPatches || state.rectList) && !context.tessellationPipelineCache ? VK_NULL_HANDLE : context.pipelineCache;
         if (PipelineBuildStartLogging()) LogPipelineBuildStart(libraries ? std::string("graphics libraries") : "graphics, libraries refused: " + std::string(PipelineLibraryPathName(libraryPath)), shaders);
-        std::uint64_t spirvBytes = 0;
-        for (const auto& shader : shaders) spirvBytes += shader.program != nullptr ? shader.program->spirv.size() * sizeof(std::uint32_t) : 0u;
+        const auto spirvBytes = shaderBytes.preRasterization + (staticDiscard ? 0u : shaderBytes.fragment);
         const auto create = [&](VkPipeline* created) {
             Check(PipelineCompileMemory().Compile(spirvBytes, "vkCreateGraphicsPipelines", [&] {
                 auto pipelineCacheLock = context.LockPipelineCacheForUse();
                 return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, created);
             }), "vkCreateGraphicsPipelines");
         };
-        if (libraries) pipeline = LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, &optimized, false, _modules);
+        if (libraries) pipeline = LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, shaderBytes, &optimized, false, _modules);
         else create(&pipeline);
         if (alternateAlpha) {
             blend.pAttachments = secondChannels.data();
