@@ -22,6 +22,7 @@
 namespace AgcDriver::DriverDetail {
 
 class DrawPipeline {
+    friend struct DrawPipelineReportProbe;
 public:
     using Commit = std::function<void()>;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
@@ -47,7 +48,12 @@ public:
     static std::size_t Depth();
     static std::size_t ResumeDepth();
     static std::size_t QueuedItems();
-    static bool& Active();
+    class ActiveFlag {
+    public:
+        operator bool() const;
+        ActiveFlag& operator=(bool active);
+    };
+    static ActiveFlag Active() { return {}; }
     static std::atomic<std::uint64_t>& EpochToken();
     static void FollowEpoch(std::uint64_t token);
     static void NoteEpochSince(std::uint64_t token, std::uint64_t since);
@@ -103,6 +109,7 @@ private:
     void enqueue(Item item);
     void run();
     void rethrowFailure();
+    void reportIfDue(std::chrono::steady_clock::time_point now);
     void report(std::chrono::steady_clock::time_point now);
     void countWrites(const std::vector<Range>& writes, bool added);
     void releaseWatch(Watch& watch);
