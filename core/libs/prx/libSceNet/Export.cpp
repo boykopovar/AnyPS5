@@ -2258,7 +2258,7 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         if (!nameOutput.Open() || !GuestWritable_nid_no_patch(header.name, nameBytes)) {
             char probe{};
             const auto probed = native_transfer(*socket.native, flags, false, [&](int) {
-                return ::recvfrom(socket.native->value, &probe, sizeof(probe), MSG_PEEK, nullptr, nullptr);
+                return ::recvfrom(socket.native->value, &probe, sizeof(probe), MSG_PEEK | native_message_flags(flags), nullptr, nullptr);
             });
 #ifdef _WIN32
             if (probed < 0 && WSAGetLastError() != WSAEMSGSIZE) return fail(native_error());

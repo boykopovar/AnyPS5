@@ -1598,9 +1598,21 @@ static void CheckRecvmsgNameFaults() {
     Require(Failed(sceNetRecvmsg(receiver, &message, 0), 35));
 #endif
     Require(message.name_length == 16 && message.flags == -1);
-#ifdef _WIN32
     const int blocking = 0;
     Require(sceNetSetsockopt(receiver, 0xffff, 0x1200, &blocking, sizeof(blocking)) == 0);
+    const int receiveTimeout = 2000000;
+    Require(sceNetSetsockopt(receiver, 0xffff, 0x1106, &receiveTimeout, sizeof(receiveTimeout)) == 0);
+    const auto dontWaitStart = std::chrono::steady_clock::now();
+    Require(Failed(sceNetRecvmsg(receiver, &message, 0x80), 35));
+    Require(std::chrono::steady_clock::now() - dontWaitStart < std::chrono::seconds(1));
+    Require(message.name_length == 16 && message.flags == -1);
+    Require(std::all_of(name, name + 16, [](std::uint8_t byte) { return byte == 0xa5; }));
+    const int noTimeout = 0;
+    Require(sceNetSetsockopt(receiver, 0xffff, 0x1106, &noTimeout, sizeof(noTimeout)) == 0);
+    Require(sceNetSetsockopt(receiver, 0xffff, 0x1200, &nonblocking, sizeof(nonblocking)) == 0);
+#if defined(_WIN32)
+    const int blockingReceiveOption = 0;
+    Require(sceNetSetsockopt(receiver, 0xffff, 0x1200, &blockingReceiveOption, sizeof(blockingReceiveOption)) == 0);
     std::atomic<bool> blockingReceiveStarted{false};
     std::atomic<bool> blockingReceiveFinished{false};
     std::atomic<int> blockingReceiveErrno{-1};
