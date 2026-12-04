@@ -1,5 +1,8 @@
 #pragma once
 #include "prx/libSceIcu/include/LegacyExports.hpp"
+#include "prx/libSceIcu/include/StringPiece.hpp"
+#include "prx/libSceIcu/include/StringPieceInline.hpp"
+#include "prx/libSceIcu/include/Char16Ptr.hpp"
 #include "ConstrainedFieldPosition.hpp"
 #include "TerminateBuffer.hpp"
 #include "Mutex.hpp"
@@ -14,6 +17,7 @@
 #include "Utf8.hpp"
 #include "Numeric.hpp"
 #include "Set.hpp"
+#include "HashTable.hpp"
 #include "Version.hpp"
 #include "RecoveredInventory.hpp"
 #include "ConverterCallbacks.hpp"
@@ -35,7 +39,9 @@
 #include "Bidi.hpp"
 #include "CharsetDetection.hpp"
 #include "Normalization.hpp"
+#include "ClassIds.hpp"
 #include "Normalizer2Accessors.hpp"
+#include "FilteredNormalizerQueries.hpp"
 #include "CodePoints.hpp"
 #include "Identified.hpp"
 
