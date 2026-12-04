@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -452,12 +453,35 @@ void Dispatches(std::span<std::uint32_t> output, bool applies) {
     CheckSplitTableCall128();
 }
 
+void Oversized(std::span<std::uint32_t> output) {
+#ifdef _WIN32
+    Require(_putenv_s("APS5_SKIP_REFUSED_DISPATCHES", "1") == 0, "cannot set APS5_SKIP_REFUSED_DISPATCHES");
+    Require(_putenv_s("APS5_MAX_COMPUTE_SPIRV_WORDS", "1") == 0, "cannot set APS5_MAX_COMPUTE_SPIRV_WORDS");
+#else
+    Require(setenv("APS5_SKIP_REFUSED_DISPATCHES", "1", 1) == 0, "cannot set APS5_SKIP_REFUSED_DISPATCHES");
+    Require(setenv("APS5_MAX_COMPUTE_SPIRV_WORDS", "1", 1) == 0, "cannot set APS5_MAX_COMPUTE_SPIRV_WORDS");
+#endif
+    Require(AgcDriver::DriverDetail::SkipRefusedDispatches() && AgcDriver::DriverDetail::MaxComputeSpirvWords() == 1u, "the oversized check runs with an earlier APS5_MAX_COMPUTE_SPIRV_WORDS");
+    const std::vector<std::uint32_t> untouched(output.size(), Untouched);
+    AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::SplitWaveGroups, false);
+    Same(Run(output, {LineCode, {256, 1, 1}, Rsrc2(1, 0), 4, 0x41u}), untouched, "a refused dispatch above APS5_MAX_COMPUTE_SPIRV_WORDS");
+    AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
+    const auto ahead = AgcDriver::VulkanDevice::ComputePipelineCounts().ahead;
+    const auto split = AgcDriver::VulkanDevice::SplitWaveDispatches();
+    AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::SplitWaveGroups, true);
+    Same(Run(output, {PlaneCode, {16, 16, 1}, Rsrc2(2, 0), 4, 0x41u}), untouched, "a refused 16x16 dispatch above APS5_MAX_COMPUTE_SPIRV_WORDS");
+    AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
+    AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::SplitWaveGroups, false);
+    Require(AgcDriver::VulkanDevice::ComputePipelineCounts().ahead == ahead, "a split-wave form above APS5_MAX_COMPUTE_SPIRV_WORDS was built in the background");
+    Require(AgcDriver::VulkanDevice::SplitWaveDispatches() == split, "a split-wave form above APS5_MAX_COMPUTE_SPIRV_WORDS was dispatched");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
         const std::string mode = argc == 2 ? argv[1] : "";
-        Require(argc == 1 || mode == "--forms" || mode == "--dispatch", "usage: agc_driver_split_wave_groups_tests [--forms|--dispatch]");
+        Require(argc == 1 || mode == "--forms" || mode == "--dispatch" || mode == "--oversized", "usage: agc_driver_split_wave_groups_tests [--forms|--dispatch|--oversized]");
 #ifdef _WIN32
         Require(_putenv_s("APS5_SPLIT_TABLE_CALLS", "1") == 0, "cannot set APS5_SPLIT_TABLE_CALLS");
 #else
@@ -471,12 +495,11 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
             applies = SplitApplies(*device);
             if (argc == 1 || mode == "--forms") Forms(*device);
-            if (runDispatch) {
-                output = GuestOutput();
-                ChunkBoundary(*device, output, applies);
-            }
+            if (runDispatch || mode == "--oversized") output = GuestOutput();
+            if (runDispatch) ChunkBoundary(*device, output, applies);
         }
         if (runDispatch) Dispatches(output, applies);
+        if (mode == "--oversized") Oversized(output);
         AgcDriverShutdown_nid_postfix();
         std::puts("split wave group tests passed");
         return 0;
