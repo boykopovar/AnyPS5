@@ -198,9 +198,18 @@ std::int32_t APS5_VABI ungetwc_nid_postfix(std::int32_t value, FileStream* strea
         bytes[count++] = static_cast<unsigned char>(0x80 | (code & 0x3f));
     }
     const std::size_t total = count;
+    const bool wasLive = stream->PushbackLive();
     int result = 0;
     while (count != 0 && result != -1) result = stream->PushBack(bytes[--count]);
     stream->SyncStatus();
+    if (stream->IsRegularFile()) {
+        const std::size_t first = result == -1 ? count + 1 : count;
+        bool live = wasLive;
+        for (std::size_t index = total; index > first; --index) {
+            stream->NotePushedBackByte(static_cast<char>(bytes[index - 1]), live);
+            live = true;
+        }
+    }
     if (result == -1) {
         if (low != 0 && count + 1 == total) stream->SetLowSurrogate(low);
         return -1;

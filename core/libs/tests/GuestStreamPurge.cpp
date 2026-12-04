@@ -174,6 +174,17 @@ void CheckRepeatedPurgeWithMultipleBytes() {
     Require(fpurge_nid_postfix(&file.stream) == 0 && fgetc_nid_postfix(&file.stream) == 'e', "consumed multi-byte pushback does not return");
 }
 
+void CheckWidePushback() {
+    BufferedStream file;
+    Require(std::fwrite("abcdef", 1, 6, file.native) == 6 && std::fflush(file.native) == 0, "prepare wide pushback input");
+    Require(std::fseek(file.native, 0, SEEK_SET) == 0, "rewind wide pushback input");
+    for (const char expected : {'a', 'b', 'c', 'd'}) Require(fgetwc_nid_postfix(&file.stream) == expected, "read wide input before pushback");
+    Require(ungetwc_nid_postfix(0x00e9, &file.stream) == 0x00e9, "push back a wide character");
+    Require(fpurge_nid_postfix(&file.stream) == 0, "purge a wide pushback");
+    Require(fgetwc_nid_postfix(&file.stream) == 0x00e9, "the wide pushback survives the purge");
+    Require(fgetwc_nid_postfix(&file.stream) == 'e', "the wide read after the pushback continues in order");
+}
+
 void CheckInvalid() {
     BufferedStream file;
     Require(file.stream.Close() == 0, "close stream");
@@ -195,6 +206,7 @@ int main() {
     CheckLineBuffered();
     CheckRepeatedPurge();
     CheckRepeatedPurgeWithMultipleBytes();
+    CheckWidePushback();
     CheckPipe();
     CheckInvalid();
     std::puts("stream purge tests passed");
