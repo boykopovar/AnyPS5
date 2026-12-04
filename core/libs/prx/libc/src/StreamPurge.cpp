@@ -58,9 +58,6 @@ extern "C" int APS5_VABI fpurge_nid_postfix(FileStream* stream) {
             if (descriptor >= 0 && logical < descriptor) resume = logical;
         }
     }
-#if defined(__linux__)
-    if (resume >= 0 && !SeekDescriptor(native, resume)) return -1;
-#endif
     stream->ClearPushback();
     bool synchronized = true;
 #ifdef _WIN32
@@ -69,7 +66,7 @@ extern "C" int APS5_VABI fpurge_nid_postfix(FileStream* stream) {
     state->count = 0;
 #elif defined(__linux__)
     if (resume < 0) ::__fpurge(native);
-    else synchronized = std::fflush(native) == 0;
+    else synchronized = SeekDescriptor(native, resume) && std::fflush(native) == 0;
 #else
     if (::fpurge(native) != 0) return -1;
 #endif

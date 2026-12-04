@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <stdio_ext.h>
 
 namespace {
 
@@ -15,6 +16,8 @@ int restoreCalls = 0;
 int rejectedCalls = 0;
 std::FILE* syncFailureTarget = nullptr;
 int rejectedSyncCalls = 0;
+std::FILE* seekFailureTarget = nullptr;
+int rejectedSeekCalls = 0;
 
 void Require(bool condition, const char* message) {
     if (!condition) {
@@ -47,8 +50,21 @@ extern "C" int fflush(std::FILE* native) {
     return original(native);
 }
 
+extern "C" int fseeko(std::FILE* native, off_t position, int origin) {
+    static const auto original = reinterpret_cast<int (*)(std::FILE*, off_t, int)>(::dlsym(RTLD_NEXT, "fseeko"));
+    Require(original != nullptr, "resolve native input seek");
+    if (native == seekFailureTarget) {
+        Require(position == 3 && origin == SEEK_SET, "seek to the saved input position");
+        ++rejectedSeekCalls;
+        ::__fpurge(native);
+        errno = EIO;
+        return -1;
+    }
+    return original(native, position, origin);
+}
+
 int main(int argc, char** argv) {
-    Require(argc == 2 && std::strlen(argv[1]) == 1 && argv[1][0] >= '0' && argv[1][0] <= '3', "select success, restore rejection or synchronization rejection");
+    Require(argc == 2 && std::strlen(argv[1]) == 1 && argv[1][0] >= '0' && argv[1][0] <= '4', "select success, restore rejection, synchronization rejection or seek rejection");
     failureCall = argv[1][0] - '0';
     auto* native = TemporaryFile::Open();
     Require(native != nullptr, "open temporary stream");
@@ -56,15 +72,30 @@ int main(int argc, char** argv) {
     Require(std::setvbuf(native, nullptr, _IOFBF, 4096) == 0, "select native buffering before I/O");
     Require(std::fwrite("abcdef", 1, 6, native) == 6 && std::fflush(native) == 0 && std::fseek(native, 0, SEEK_SET) == 0, "prepare buffered input");
     for (const char expected : {'a', 'b', 'c'}) Require(fgetc_nid_postfix(&stream) == expected, "read before pushback");
+    if (failureCall == 4) Require(std::fflush(native) == 0, "set the descriptor to the saved input position");
     Require(ungetc_nid_postfix('X', &stream) == 'X' && ungetc_nid_postfix('Y', &stream) == 'Y', "push back two bytes");
 
     restoreTarget = native;
     if (failureCall == 3) syncFailureTarget = native;
+    if (failureCall == 4) seekFailureTarget = native;
     errno = 123;
     const int result = fpurge_nid_postfix(&stream);
     const int savedErrno = errno;
     restoreTarget = nullptr;
     syncFailureTarget = nullptr;
+    seekFailureTarget = nullptr;
+    if (failureCall == 4) {
+        Require(rejectedSeekCalls == 1, "reach the rejected input seek");
+        Require(result == -1 && savedErrno == EIO, "report the input seek failure");
+        Require(restoreCalls == 0 && rejectedCalls == 0, "skip pushback restoration after a rejected seek");
+        Require(stream.PushedBackBytes().empty() && !stream.PushbackLive(), "clear pushback invalidated by a rejected seek");
+        Require(stream.GuestState().position == stream.GuestState().buffer, "reset the guest buffer position after a rejected seek");
+        Require(fpurge_nid_postfix(&stream) == 0, "purge again after the seek failure");
+        Require(fgetc_nid_postfix(&stream) == 'd', "the next file byte survives a purge after the seek failure");
+        Require(stream.Close() == 0, "close stream after the seek failure");
+        std::puts("stream purge seek failure test passed");
+        return 0;
+    }
     if (failureCall == 3) {
         Require(rejectedSyncCalls == 1, "attempt input synchronization before restoring bytes");
         Require(result == -1 && savedErrno == EIO, "report input synchronization failure");
