@@ -375,6 +375,14 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
         if (*size % 8 != 0) fail("Unaligned guest lifecycle array size");
         mapped(*address, *size, 4);
         const auto fileOffset = translate(*address, *size);
+        auto overlapping = relocationTargets.lower_bound(*address);
+        if (overlapping != relocationTargets.begin() && std::prev(overlapping)->second > *address)
+            --overlapping;
+        const auto arrayEnd = *address + *size;
+        for (; overlapping != relocationTargets.end() && overlapping->first < arrayEnd; ++overlapping) {
+            if (overlapping->first < *address || (overlapping->first - *address) % 8 != 0)
+                fail("Misaligned guest lifecycle relocation");
+        }
         std::unordered_map<std::uint64_t, std::vector<std::pair<const std::vector<std::uint8_t>*, std::size_t>>> relocationsAt;
         for (const auto* table : {&image.Dynamic.RelaData, &image.Dynamic.RelaPltData})
             for (std::size_t position = 0; position < table->size(); position += 24)
