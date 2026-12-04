@@ -449,6 +449,21 @@ void TestPunctuation() {
     currentLocale = nullptr;
 }
 
+void TestSingleFacetLocales() {
+    PunctuatedLocale facets;
+    auto numpunctOnly = Install(Classic(), &facets.numpunct.base, _ZNSt3__18numpunctIcE2idE_nid_postfix);
+    currentLocale = &numpunctOnly;
+    ExpectDouble(1234.5, Fixed, "1.234,50", 2);
+    ExpectLong(-1234, Dec, "-1.234");
+    auto ctypeOnly = Install(Classic(), &facets.ctype.base, _ZNSt3__15ctypeIcE2idE_nid_postfix);
+    currentLocale = &ctypeOnly;
+    ExpectLong(-1234, Dec, "~1234");
+    ExpectDouble(-0.5, 0, "~0.5");
+    currentLocale = nullptr;
+    _ZNSt3__16localeD1Ev_nid_postfix(&ctypeOnly);
+    _ZNSt3__16localeD1Ev_nid_postfix(&numpunctOnly);
+}
+
 void TestFailures() {
     Buffer buffer;
     InitBuffer(buffer);
@@ -864,6 +879,7 @@ int main() {
     TestBool();
     TestFloating();
     TestPunctuation();
+    TestSingleFacetLocales();
     TestFailures();
     TestFacetObject();
     TestInserters();

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -248,16 +249,12 @@ LibcxxLocale LocaleOf(const LibcxxIosBase* ios) {
     return locale;
 }
 
-bool IsClassic(const LibcxxLocale& locale) {
-    return _ZNKSt3__16localeeqERKS0__nid_postfix(&locale, _ZNSt3__16locale7classicEv_nid_postfix());
-}
-
 const LibcxxFacet* Ctype(const LibcxxLocale& locale) {
-    return IsClassic(locale) ? nullptr : _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(&locale, &_ZNSt3__15ctypeIcE2idE_nid_postfix);
+    return LibcxxProvidedFacet_nid_no_patch(&locale, &_ZNSt3__15ctypeIcE2idE_nid_postfix);
 }
 
 const LibcxxFacet* Numpunct(const LibcxxLocale& locale) {
-    return IsClassic(locale) ? nullptr : _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(&locale, &_ZNSt3__18numpunctIcE2idE_nid_postfix);
+    return LibcxxProvidedFacet_nid_no_patch(&locale, &_ZNSt3__18numpunctIcE2idE_nid_postfix);
 }
 
 char Widen(const LibcxxFacet* ctype, char value) {
@@ -279,11 +276,9 @@ std::string CallString(const LibcxxFacet* numpunct, StringMethod NumpunctVtable:
         if (bytes[0] >> 1 >= sizeof(result) - 1) Inaccessible("libc++ numpunct: invalid short string");
         return std::string(reinterpret_cast<const char*>(bytes) + 1, bytes[0] >> 1);
     }
-    auto* const data = reinterpret_cast<void*>(result[2]);
+    const std::unique_ptr<void, decltype(&_ZdlPv_nid_postfix)> data(reinterpret_cast<void*>(result[2]), &_ZdlPv_nid_postfix);
     std::string text(result[1], char{});
-    const bool copied = GuestCopyIn_nid_no_patch(text.data(), data, text.size());
-    _ZdlPv_nid_postfix(data);
-    if (!copied) Inaccessible("libc++ numpunct: unreadable long string");
+    if (!GuestCopyIn_nid_no_patch(text.data(), data.get(), text.size())) Inaccessible("libc++ numpunct: unreadable long string");
     return text;
 }
 
