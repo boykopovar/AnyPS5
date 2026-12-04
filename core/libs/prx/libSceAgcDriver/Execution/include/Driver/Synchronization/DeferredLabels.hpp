@@ -15,6 +15,7 @@ struct DeferredLabel {
     static constexpr std::size_t Capacity = 32;
     std::uint64_t address;
     std::size_t size;
+    std::size_t width;
     std::array<std::byte, Capacity> bytes;
 };
 
