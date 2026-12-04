@@ -19,6 +19,7 @@
 #include <iostream>
 #include <functional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -116,6 +117,32 @@ void Check(const AgcDriver::Graphics::Context& context, bool sparse) {
     std::printf("upload cache: %s with a unit unreadable at one upload is read again at the next\n", name.c_str());
 }
 
+bool flushFailed = false;
+
+void FailingFlush(std::uint64_t, std::size_t) {
+    if (flushFailed) return;
+    flushFailed = true;
+    throw std::runtime_error("upload cache: the test's flush failed");
+}
+
+void FlushFailure(const AgcDriver::Graphics::Context& context) {
+    GuestBlock block(RangeBytes);
+    const auto previous = AgcDriver::GuestMemory::CurrentFlushHook();
+    AgcDriver::GuestMemory::SetFlushHook(&FailingFlush);
+    std::string thrown;
+    try {
+        AgcDriver::Graphics::GuestBufferMemory memory(context);
+        memory.AddWritable(block.Address(), RangeBytes);
+        memory.Upload(false);
+    } catch (const std::runtime_error& error) {
+        thrown = error.what();
+    }
+    AgcDriver::GuestMemory::SetFlushHook(previous);
+    Require(flushFailed, "upload cache: the upload of a written range did not go through the flush hook");
+    Require(thrown == "upload cache: the test's flush failed", "upload cache: a flush failure over a readable written range did not reach the caller" + (thrown.empty() ? std::string() : ": " + thrown));
+    std::puts("upload cache: a flush failure over a readable written range reaches the caller");
+}
+
 }
 
 #endif
@@ -134,6 +161,7 @@ int main() {
         context.hostImportAlignment = 0;
         Check(context, false);
         Check(context, true);
+        FlushFailure(context);
         std::puts("upload cache unreadable piece tests passed");
         return 0;
 #else
