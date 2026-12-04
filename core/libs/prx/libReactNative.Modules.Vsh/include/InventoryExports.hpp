@@ -5,6 +5,25 @@
 
 extern "C" {
 
+struct ReactNativeRsaKeyMaterial {
+    const unsigned char* e;
+    const unsigned char* n;
+    const unsigned char* p;
+    const unsigned char* q;
+    const unsigned char* dp;
+    const unsigned char* dq;
+    const unsigned char* qinv;
+    const unsigned char* d;
+    int eLength;
+    int nLength;
+    int pLength;
+    int qLength;
+    int reserved50;
+    int dpdqLength;
+    int dLength;
+    int qinvLength;
+};
+
 int APS5_VABI CreateWebApiLibCtx();
 int APS5_VABI CryptographyDecryptAES128CBC(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* key, const unsigned char* iv);
 int APS5_VABI CryptographyDecryptAES128CBC_HS256(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* authData, int authDataLength, const unsigned char* keyMaterial, const unsigned char* hmacKey, const unsigned char* tag);
@@ -82,12 +101,12 @@ int APS5_VABI PSNowRequestClientId();
 int APS5_VABI InitializeAsmNetLib();
 int APS5_VABI PSNowSetFeedbackResult();
 int APS5_VABI sceRemotePlayClientShowControlCenter();
-int APS5_VABI CryptographyDecryptRSA_OAEP_256();
+int APS5_VABI CryptographyDecryptRSA_OAEP_256(unsigned char* out, const unsigned char* in, int inLength, const ReactNativeRsaKeyMaterial* key);
 int APS5_VABI PSNowCancelRequestGame();
 int APS5_VABI TerminateAsmNetLib();
 int APS5_VABI sceRemotePlayClientShowQuickMenu();
 int APS5_VABI PSNowTestConnection();
-int APS5_VABI CryptographyEncryptRSA_OAEP_256();
+int APS5_VABI CryptographyEncryptRSA_OAEP_256(unsigned char* out, const unsigned char* in, int inLength, const ReactNativeRsaKeyMaterial* key);
 int APS5_VABI sceRemotePlayClientWaitConnectionAsync();
 int APS5_VABI libReactNativeModulesVshInventory_bbsP8_minus_e8GZA_nid_no_patch();
 int APS5_VABI PSNowShouldAskFeedback();

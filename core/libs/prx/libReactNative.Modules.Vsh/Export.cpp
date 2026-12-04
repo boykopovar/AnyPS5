@@ -10,7 +10,10 @@
 #include "prx/libSceShare/include/Api.hpp"
 #include "prx/libSceSsl/include/Ssl.hpp"
 #include "prx/libSceSysmodule/include/Api.hpp"
+#include <cstddef>
+#include <cstdint>
 #include <mutex>
+#include <vector>
 
 namespace {
 
@@ -93,6 +96,48 @@ constexpr int RN_EVP_CTRL_GCM_GET_TAG = 0x10;
 constexpr int RN_EVP_CTRL_GCM_SET_TAG = 0x11;
 constexpr int RN_GCM_IV_LENGTH = 12;
 constexpr int RN_GCM_TAG_LENGTH = 16;
+constexpr int RN_RSA_NO_PADDING = 3;
+constexpr int RN_RSA_OAEP_OVERHEAD = 66;
+
+bool StageIn_nid_no_patch(std::vector<unsigned char>& staged, const unsigned char* guest, std::size_t size) {
+    if (!guest) return false;
+    if (size == 0) {
+        staged.clear();
+        return true;
+    }
+    try {
+        staged.assign(size, 0);
+    } catch (const std::exception&) {
+        return false;
+    }
+    return GuestCopyIn_nid_no_patch(staged.data(), guest, size);
+}
+
+bool Mgf1Sha256_nid_no_patch(unsigned char* out, int outLength, const unsigned char* seed, int seedLength) {
+    Sha256Context context;
+    unsigned char digest[32];
+    std::uint32_t counter = 0;
+    int done = 0;
+    while (done < outLength) {
+        unsigned char encoded[4];
+        encoded[0] = static_cast<unsigned char>(counter >> 24);
+        encoded[1] = static_cast<unsigned char>(counter >> 16);
+        encoded[2] = static_cast<unsigned char>(counter >> 8);
+        encoded[3] = static_cast<unsigned char>(counter);
+        if (SHA256_Init_nid_postfix(&context) != 1 ||
+            SHA256_Update_nid_postfix(&context, seed, static_cast<std::size_t>(seedLength)) != 1 ||
+            SHA256_Update_nid_postfix(&context, encoded, sizeof(encoded)) != 1 ||
+            SHA256_Final_nid_postfix(digest, &context) != 1) {
+            return false;
+        }
+        int take = outLength - done;
+        if (take > 32) take = 32;
+        for (int i = 0; i < take; ++i) out[done + i] = digest[i];
+        done += take;
+        ++counter;
+    }
+    return true;
+}
 
 bool Hs256Mac_nid_no_patch(unsigned char tag[16], const unsigned char* hmacKey, const unsigned char* partA, int partALength, const unsigned char* partB, const unsigned char* partC, int partCLength) {
     HmacContext context;
@@ -114,6 +159,89 @@ bool Hs256Mac_nid_no_patch(unsigned char tag[16], const unsigned char* hmacKey, 
     return true;
 }
 
+bool OaepEncode_nid_no_patch(unsigned char* em, int keyLength, const unsigned char* in, int inLength) {
+    static const unsigned char empty = 0;
+    if (inLength > keyLength - RN_RSA_OAEP_OVERHEAD) return false;
+    const int dbLength = keyLength - 33;
+    std::vector<unsigned char> db(static_cast<std::size_t>(dbLength), 0);
+    std::vector<unsigned char> seed(32, 0);
+    Sha256Context context;
+    if (SHA256_Init_nid_postfix(&context) != 1 ||
+        SHA256_Update_nid_postfix(&context, &empty, 0) != 1 ||
+        SHA256_Final_nid_postfix(db.data(), &context) != 1 ||
+        RAND_bytes_nid_postfix(seed.data(), 32) != 1) {
+        return false;
+    }
+    for (int i = 0; i < inLength; ++i) db[dbLength - inLength + i] = in[i];
+    db[dbLength - inLength - 1] = 0x01;
+    std::vector<unsigned char> masked(static_cast<std::size_t>(dbLength), 0);
+    if (!Mgf1Sha256_nid_no_patch(masked.data(), dbLength, seed.data(), 32)) return false;
+    for (int i = 0; i < dbLength; ++i) masked[i] ^= db[i];
+    unsigned char maskedSeed[32];
+    if (!Mgf1Sha256_nid_no_patch(maskedSeed, 32, masked.data(), dbLength)) return false;
+    em[0] = 0;
+    for (int i = 0; i < 32; ++i) em[1 + i] = static_cast<unsigned char>(seed[i] ^ maskedSeed[i]);
+    for (int i = 0; i < dbLength; ++i) em[33 + i] = masked[i];
+    return true;
+}
+
+int OaepDecode_nid_no_patch(unsigned char* out, const unsigned char* em, int keyLength) {
+    static const unsigned char empty = 0;
+    if (keyLength < 67) return 0;
+    std::vector<unsigned char> seed(32, 0);
+    std::vector<unsigned char> db(static_cast<std::size_t>(keyLength - 33), 0);
+    if (!Mgf1Sha256_nid_no_patch(seed.data(), 32, em + 33, keyLength - 33)) return 0;
+    for (int i = 0; i < 32; ++i) seed[i] ^= em[1 + i];
+    if (!Mgf1Sha256_nid_no_patch(db.data(), keyLength - 33, seed.data(), 32)) return 0;
+    for (int i = 0; i < keyLength - 33; ++i) db[i] ^= em[33 + i];
+    Sha256Context context;
+    unsigned char expected[32];
+    if (SHA256_Init_nid_postfix(&context) != 1 ||
+        SHA256_Update_nid_postfix(&context, &empty, 0) != 1 ||
+        SHA256_Final_nid_postfix(expected, &context) != 1) {
+        return 0;
+    }
+    unsigned int difference = 0;
+    for (int i = 0; i < 16; ++i) difference |= static_cast<unsigned int>(db[i] ^ expected[i]);
+    if (difference != 0) return 0;
+    int index = 32;
+    const int end = keyLength - 33;
+    int found = 0;
+    for (; index < end; ++index) {
+        const unsigned char byte = db[index];
+        if (byte == 0) continue;
+        if (byte == 0x01) {
+            found = 1;
+            ++index;
+            break;
+        }
+        return 0;
+    }
+    if (!found) return 0;
+    const int length = end - index;
+    if (length == 0) return 0;
+    for (int i = 0; i < length; ++i) out[i] = db[index + i];
+    return length;
+}
+
+LibreSslRsa* RsaFromParts_nid_no_patch(const std::vector<unsigned char>& n, const std::vector<unsigned char>& e, const std::vector<unsigned char>& d, const std::vector<unsigned char>& p, const std::vector<unsigned char>& q, const std::vector<unsigned char>& dp, const std::vector<unsigned char>& dq, const std::vector<unsigned char>& qinv, bool requirePrivate) {
+    LibreSslRsa* rsa = RSA_new_nid_postfix();
+    if (!rsa) return nullptr;
+    rsa->n = BN_bin2bn_nid_postfix(n.empty() ? nullptr : n.data(), static_cast<int>(n.size()), nullptr);
+    rsa->e = BN_bin2bn_nid_postfix(e.empty() ? nullptr : e.data(), static_cast<int>(e.size()), nullptr);
+    rsa->d = BN_bin2bn_nid_postfix(d.empty() ? nullptr : d.data(), static_cast<int>(d.size()), nullptr);
+    rsa->p = BN_bin2bn_nid_postfix(p.empty() ? nullptr : p.data(), static_cast<int>(p.size()), nullptr);
+    rsa->q = BN_bin2bn_nid_postfix(q.empty() ? nullptr : q.data(), static_cast<int>(q.size()), nullptr);
+    rsa->dmp1 = BN_bin2bn_nid_postfix(dp.empty() ? nullptr : dp.data(), static_cast<int>(dp.size()), nullptr);
+    rsa->dmq1 = BN_bin2bn_nid_postfix(dq.empty() ? nullptr : dq.data(), static_cast<int>(dq.size()), nullptr);
+    rsa->iqmp = BN_bin2bn_nid_postfix(qinv.empty() ? nullptr : qinv.data(), static_cast<int>(qinv.size()), nullptr);
+    if (!rsa->n || !rsa->e || (requirePrivate && !rsa->d)) {
+        RSA_free_nid_postfix(rsa);
+        return nullptr;
+    }
+    return rsa;
+}
+
 }
 
 extern "C" {
@@ -122,113 +250,156 @@ int APS5_VABI CreateWebApiLibCtx() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI CryptographyDecryptAES128CBC(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* key, const unsigned char* iv) {
-    if (!out || !in || !key || !iv) return 0;
+int CbcCrypt_nid_no_patch(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* key, const unsigned char* iv, bool encrypt) {
+    LibreSslEvpCipherCtx* ctx = EVP_CIPHER_CTX_new_nid_postfix();
+    if (!ctx) return 0;
+    const LibreSslEvpCipher* cipher =
+        reinterpret_cast<const LibreSslEvpCipher*>(EVP_aes_128_cbc_nid_postfix());
+    int length = 0;
+    bool ok = encrypt ? EVP_EncryptInit_ex_nid_postfix(ctx, cipher, nullptr, nullptr, nullptr) == 1
+                      : EVP_DecryptInit_ex_nid_postfix(ctx, cipher, nullptr, nullptr, nullptr) == 1;
+    if (ok) ok = encrypt ? EVP_EncryptInit_ex_nid_postfix(ctx, nullptr, nullptr, key, iv) == 1
+                         : EVP_DecryptInit_ex_nid_postfix(ctx, nullptr, nullptr, key, iv) == 1;
+    if (ok) ok = encrypt ? EVP_EncryptUpdate_nid_postfix(ctx, out, &length, in, inLength) == 1
+                         : EVP_DecryptUpdate_nid_postfix(ctx, out, &length, in, inLength) == 1;
+    int total = 0;
+    if (ok) {
+        total = length;
+        ok = encrypt ? EVP_EncryptFinal_ex_nid_postfix(ctx, out + total, &length) == 1
+                     : EVP_DecryptFinal_ex_nid_postfix(ctx, out + total, &length) == 1;
+        if (ok) total += length;
+    }
+    EVP_CIPHER_CTX_free_nid_postfix(ctx);
+    return ok ? total : 0;
+}
+
+int GcmCrypt_nid_no_patch(unsigned char* out, unsigned char* tag, const unsigned char* in, int inLength, const unsigned char* aad, int aadLength, const unsigned char* key, const unsigned char* iv, bool encrypt) {
     LibreSslEvpCipherCtx* ctx = EVP_CIPHER_CTX_new_nid_postfix();
     if (!ctx) return 0;
     int length = 0;
-    if (EVP_DecryptInit_ex_nid_postfix(ctx, reinterpret_cast<const LibreSslEvpCipher*>(EVP_aes_128_cbc_nid_postfix()), nullptr, nullptr, nullptr) != 1 ||
-        EVP_DecryptInit_ex_nid_postfix(ctx, nullptr, nullptr, key, iv) != 1 ||
-        EVP_DecryptUpdate_nid_postfix(ctx, out, &length, in, inLength) != 1) {
-        EVP_CIPHER_CTX_free_nid_postfix(ctx);
-        return 0;
+    bool ok = encrypt ? EVP_EncryptInit_ex_nid_postfix(ctx, EVP_aes_128_gcm_nid_postfix(), nullptr, nullptr, nullptr) == 1
+                      : EVP_DecryptInit_ex_nid_postfix(ctx, EVP_aes_128_gcm_nid_postfix(), nullptr, nullptr, nullptr) == 1;
+    if (ok) ok = EVP_CIPHER_CTX_ctrl_nid_postfix(ctx, RN_EVP_CTRL_GCM_SET_IVLEN, RN_GCM_IV_LENGTH, nullptr) == 1;
+    if (ok) ok = encrypt ? EVP_EncryptInit_ex_nid_postfix(ctx, nullptr, nullptr, key, iv) == 1
+                         : EVP_DecryptInit_ex_nid_postfix(ctx, nullptr, nullptr, key, iv) == 1;
+    if (ok) ok = encrypt ? EVP_EncryptUpdate_nid_postfix(ctx, nullptr, &length, aad, aadLength) == 1
+                         : EVP_DecryptUpdate_nid_postfix(ctx, nullptr, &length, aad, aadLength) == 1;
+    if (ok) ok = encrypt ? EVP_EncryptUpdate_nid_postfix(ctx, out, &length, in, inLength) == 1
+                         : EVP_DecryptUpdate_nid_postfix(ctx, out, &length, in, inLength) == 1;
+    int total = 0;
+    if (ok) {
+        total = length;
+        if (encrypt) {
+            ok = EVP_EncryptFinal_ex_nid_postfix(ctx, out + total, &length) == 1;
+            if (ok) {
+                total += length;
+                ok = EVP_CIPHER_CTX_ctrl_nid_postfix(ctx, RN_EVP_CTRL_GCM_GET_TAG, RN_GCM_TAG_LENGTH, tag) == 1;
+            }
+        } else {
+            ok = EVP_CIPHER_CTX_ctrl_nid_postfix(ctx, RN_EVP_CTRL_GCM_SET_TAG, RN_GCM_TAG_LENGTH, tag) == 1;
+            if (ok) {
+                ok = EVP_DecryptFinal_ex_nid_postfix(ctx, out + total, &length) == 1;
+                if (ok) total += length;
+            }
+        }
     }
-    int total = length;
-    if (EVP_DecryptFinal_ex_nid_postfix(ctx, out + total, &length) != 1) {
-        EVP_CIPHER_CTX_free_nid_postfix(ctx);
-        return 0;
-    }
-    total += length;
     EVP_CIPHER_CTX_free_nid_postfix(ctx);
+    return ok ? total : 0;
+}
+
+int HmacSha256_nid_no_patch(unsigned char* out, const unsigned char* data, int dataLength, const unsigned char* key, int keyLength) {
+    std::uint32_t length = 0x20;
+    return HMAC_nid_postfix(EVP_sha256_nid_postfix(), key, keyLength, data, static_cast<std::size_t>(dataLength), out, &length) == out ? 1 : 0;
+}
+
+int APS5_VABI CryptographyDecryptAES128CBC(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* key, const unsigned char* iv) {
+    if (!out || !in || !key || !iv || inLength < 0) return 0;
+    std::vector<unsigned char> hostIn, hostKey, hostIv, hostOut(static_cast<std::size_t>(inLength) + 32, 0);
+    if (!StageIn_nid_no_patch(hostIn, in, static_cast<std::size_t>(inLength)) ||
+        !StageIn_nid_no_patch(hostKey, key, 16) || !StageIn_nid_no_patch(hostIv, iv, 16)) {
+        return 0;
+    }
+    const int total = CbcCrypt_nid_no_patch(hostOut.data(), hostIn.data(), inLength, hostKey.data(), hostIv.data(), false);
+    if (total == 0 || !GuestCopyOut_nid_no_patch(out, hostOut.data(), static_cast<std::size_t>(total))) return 0;
     return total;
 }
 
 int APS5_VABI CryptographyDecryptAES128CBC_HS256(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* authData, int authDataLength, const unsigned char* keyMaterial, const unsigned char* hmacKey, const unsigned char* tag) {
-    if (!out || !in || !authData || !keyMaterial || !hmacKey || !tag) return 0;
+    if (!out || !in || !authData || !keyMaterial || !hmacKey || !tag || inLength < 0 || authDataLength < 0) return 0;
+    std::vector<unsigned char> hostIn, hostAuth, hostKey, hostHmac, hostTag, hostOut;
+    if (!StageIn_nid_no_patch(hostIn, in, static_cast<std::size_t>(inLength)) ||
+        !StageIn_nid_no_patch(hostAuth, authData, static_cast<std::size_t>(authDataLength)) ||
+        !StageIn_nid_no_patch(hostKey, keyMaterial, 32) ||
+        !StageIn_nid_no_patch(hostHmac, hmacKey, 16) ||
+        !StageIn_nid_no_patch(hostTag, tag, 16)) {
+        return 0;
+    }
+    hostOut.assign(static_cast<std::size_t>(inLength) + 32, 0);
     unsigned char computed[16];
-    if (!Hs256Mac_nid_no_patch(computed, hmacKey, authData, authDataLength, hmacKey, in, inLength)) return 0;
+    if (!Hs256Mac_nid_no_patch(computed, hostHmac.data(), hostAuth.data(), authDataLength, hostHmac.data(), hostIn.data(), inLength)) return 0;
     unsigned int difference = 0;
-    for (int i = 0; i < 16; ++i) difference |= static_cast<unsigned int>(computed[i] ^ tag[i]);
+    for (int i = 0; i < 16; ++i) difference |= static_cast<unsigned int>(computed[i] ^ hostTag[i]);
     if (difference != 0) return 0;
-    return CryptographyDecryptAES128CBC(out, in, inLength, keyMaterial + 16, hmacKey);
+    const int total = CbcCrypt_nid_no_patch(hostOut.data(), hostIn.data(), inLength, hostKey.data() + 16, hostHmac.data(), false);
+    if (total == 0 || !GuestCopyOut_nid_no_patch(out, hostOut.data(), static_cast<std::size_t>(total))) return 0;
+    return total;
 }
 
 int APS5_VABI CryptographyDecryptAES128GCM(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* aad, int aadLength, const unsigned char* key, const unsigned char* iv, const unsigned char* tag) {
-    if (!out || !in || !aad || !key || !iv || !tag) return 0;
-    LibreSslEvpCipherCtx* ctx = EVP_CIPHER_CTX_new_nid_postfix();
-    if (!ctx) return 0;
-    int length = 0;
-    if (EVP_DecryptInit_ex_nid_postfix(ctx, EVP_aes_128_gcm_nid_postfix(), nullptr, nullptr, nullptr) != 1 ||
-        EVP_CIPHER_CTX_ctrl_nid_postfix(ctx, RN_EVP_CTRL_GCM_SET_IVLEN, RN_GCM_IV_LENGTH, nullptr) != 1 ||
-        EVP_DecryptInit_ex_nid_postfix(ctx, nullptr, nullptr, key, iv) != 1 ||
-        EVP_DecryptUpdate_nid_postfix(ctx, nullptr, &length, aad, aadLength) != 1 ||
-        EVP_DecryptUpdate_nid_postfix(ctx, out, &length, in, inLength) != 1) {
-        EVP_CIPHER_CTX_free_nid_postfix(ctx);
+    if (!out || !in || !aad || !key || !iv || !tag || inLength < 0 || aadLength < 0) return 0;
+    std::vector<unsigned char> hostIn, hostAad, hostKey, hostIv, hostTag, hostOut;
+    if (!StageIn_nid_no_patch(hostIn, in, static_cast<std::size_t>(inLength)) ||
+        !StageIn_nid_no_patch(hostAad, aad, static_cast<std::size_t>(aadLength)) ||
+        !StageIn_nid_no_patch(hostKey, key, 16) || !StageIn_nid_no_patch(hostIv, iv, 16) ||
+        !StageIn_nid_no_patch(hostTag, tag, 16)) {
         return 0;
     }
-    int total = length;
-    if (EVP_CIPHER_CTX_ctrl_nid_postfix(ctx, RN_EVP_CTRL_GCM_SET_TAG, RN_GCM_TAG_LENGTH, const_cast<unsigned char*>(tag)) != 1 ||
-        EVP_DecryptFinal_ex_nid_postfix(ctx, out + total, &length) != 1) {
-        EVP_CIPHER_CTX_free_nid_postfix(ctx);
-        return 0;
-    }
-    total += length;
-    EVP_CIPHER_CTX_free_nid_postfix(ctx);
+    hostOut.assign(static_cast<std::size_t>(inLength) + 32, 0);
+    const int total = GcmCrypt_nid_no_patch(hostOut.data(), hostTag.data(), hostIn.data(), inLength, hostAad.data(), aadLength, hostKey.data(), hostIv.data(), false);
+    if (total == 0 || !GuestCopyOut_nid_no_patch(out, hostOut.data(), static_cast<std::size_t>(total))) return 0;
     return total;
 }
 
 int APS5_VABI CryptographyEncryptAES128CBC(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* key, const unsigned char* iv) {
-    if (!out || !in || !key || !iv) return 0;
-    LibreSslEvpCipherCtx* ctx = EVP_CIPHER_CTX_new_nid_postfix();
-    if (!ctx) return 0;
-    int length = 0;
-    if (EVP_EncryptInit_ex_nid_postfix(ctx, reinterpret_cast<const LibreSslEvpCipher*>(EVP_aes_128_cbc_nid_postfix()), nullptr, nullptr, nullptr) != 1 ||
-        EVP_EncryptInit_ex_nid_postfix(ctx, nullptr, nullptr, key, iv) != 1 ||
-        EVP_EncryptUpdate_nid_postfix(ctx, out, &length, in, inLength) != 1) {
-        EVP_CIPHER_CTX_free_nid_postfix(ctx);
+    if (!out || !in || !key || !iv || inLength < 0) return 0;
+    std::vector<unsigned char> hostIn, hostKey, hostIv, hostOut(static_cast<std::size_t>(inLength) + 32, 0);
+    if (!StageIn_nid_no_patch(hostIn, in, static_cast<std::size_t>(inLength)) ||
+        !StageIn_nid_no_patch(hostKey, key, 16) || !StageIn_nid_no_patch(hostIv, iv, 16)) {
         return 0;
     }
-    int total = length;
-    if (EVP_EncryptFinal_ex_nid_postfix(ctx, out + total, &length) != 1) {
-        EVP_CIPHER_CTX_free_nid_postfix(ctx);
-        return 0;
-    }
-    total += length;
-    EVP_CIPHER_CTX_free_nid_postfix(ctx);
+    const int total = CbcCrypt_nid_no_patch(hostOut.data(), hostIn.data(), inLength, hostKey.data(), hostIv.data(), true);
+    if (total == 0 || !GuestCopyOut_nid_no_patch(out, hostOut.data(), static_cast<std::size_t>(total))) return 0;
     return total;
 }
 
 int APS5_VABI CryptographyEncryptAES128GCM(unsigned char* out, unsigned char* tag, const unsigned char* in, int inLength, const unsigned char* aad, int aadLength, const unsigned char* key, const unsigned char* iv) {
-    if (!out || !tag || !in || !aad || !key || !iv) return 0;
-    LibreSslEvpCipherCtx* ctx = EVP_CIPHER_CTX_new_nid_postfix();
-    if (!ctx) return 0;
-    int length = 0;
-    if (EVP_EncryptInit_ex_nid_postfix(ctx, EVP_aes_128_gcm_nid_postfix(), nullptr, nullptr, nullptr) != 1 ||
-        EVP_CIPHER_CTX_ctrl_nid_postfix(ctx, RN_EVP_CTRL_GCM_SET_IVLEN, RN_GCM_IV_LENGTH, nullptr) != 1 ||
-        EVP_EncryptInit_ex_nid_postfix(ctx, nullptr, nullptr, key, iv) != 1 ||
-        EVP_EncryptUpdate_nid_postfix(ctx, nullptr, &length, aad, aadLength) != 1 ||
-        EVP_EncryptUpdate_nid_postfix(ctx, out, &length, in, inLength) != 1) {
-        EVP_CIPHER_CTX_free_nid_postfix(ctx);
+    if (!out || !tag || !in || !aad || !key || !iv || inLength < 0 || aadLength < 0) return 0;
+    std::vector<unsigned char> hostIn, hostAad, hostKey, hostIv, hostTag(16, 0), hostOut;
+    if (!StageIn_nid_no_patch(hostIn, in, static_cast<std::size_t>(inLength)) ||
+        !StageIn_nid_no_patch(hostAad, aad, static_cast<std::size_t>(aadLength)) ||
+        !StageIn_nid_no_patch(hostKey, key, 16) || !StageIn_nid_no_patch(hostIv, iv, 16)) {
         return 0;
     }
-    int total = length;
-    if (EVP_EncryptFinal_ex_nid_postfix(ctx, out + total, &length) != 1) {
-        EVP_CIPHER_CTX_free_nid_postfix(ctx);
+    hostOut.assign(static_cast<std::size_t>(inLength) + 32, 0);
+    const int total = GcmCrypt_nid_no_patch(hostOut.data(), hostTag.data(), hostIn.data(), inLength, hostAad.data(), aadLength, hostKey.data(), hostIv.data(), true);
+    if (total == 0) return 0;
+    if (!GuestCopyOut_nid_no_patch(tag, hostTag.data(), hostTag.size()) ||
+        !GuestCopyOut_nid_no_patch(out, hostOut.data(), static_cast<std::size_t>(total))) {
         return 0;
     }
-    total += length;
-    if (EVP_CIPHER_CTX_ctrl_nid_postfix(ctx, RN_EVP_CTRL_GCM_GET_TAG, RN_GCM_TAG_LENGTH, tag) != 1) {
-        EVP_CIPHER_CTX_free_nid_postfix(ctx);
-        return 0;
-    }
-    EVP_CIPHER_CTX_free_nid_postfix(ctx);
     return total;
 }
 
 int APS5_VABI CryptographyGenerateHmacSha256(unsigned char* out, const unsigned char* data, int dataLength, const unsigned char* key, int keyLength) {
-    if (!out || !data || !key) return 0;
-    std::uint32_t length = 0x20;
-    return HMAC_nid_postfix(EVP_sha256_nid_postfix(), key, keyLength, data, static_cast<std::size_t>(dataLength), out, &length) == out ? 1 : 0;
+    if (!out || !data || !key || dataLength < 0 || keyLength < 0) return 0;
+    std::vector<unsigned char> hostData, hostKey, hostOut(32, 0);
+    if (!StageIn_nid_no_patch(hostData, data, static_cast<std::size_t>(dataLength)) ||
+        !StageIn_nid_no_patch(hostKey, key, static_cast<std::size_t>(keyLength))) {
+        return 0;
+    }
+    if (HmacSha256_nid_no_patch(hostOut.data(), hostData.data(), dataLength, hostKey.data(), keyLength) != 1) return 0;
+    if (!GuestCopyOut_nid_no_patch(out, hostOut.data(), hostOut.size())) return 0;
+    return 1;
 }
 
 int APS5_VABI DestroyWebApiLibCtx() {
@@ -504,8 +675,70 @@ int APS5_VABI sceRemotePlayClientShowControlCenter() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI CryptographyDecryptRSA_OAEP_256() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI CryptographyDecryptRSA_OAEP_256(unsigned char* out, const unsigned char* in, int inLength, const ReactNativeRsaKeyMaterial* key) {
+    if (!out || !in || !key || inLength < 0) return 0;
+    ReactNativeRsaKeyMaterial params{};
+    if (!GuestCopyIn_nid_no_patch(&params, key, sizeof(params))) return 0;
+    if (params.nLength < 0 || params.eLength < 0 || params.dLength < 0 || params.pLength < 0 || params.qLength < 0 ||
+        params.dpdqLength < 0 || params.qinvLength < 0) {
+        return 0;
+    }
+    std::vector<unsigned char> n, e, d, p, q, dp, dq, qinv;
+    if (!StageIn_nid_no_patch(n, params.n, static_cast<std::size_t>(params.nLength)) ||
+        !StageIn_nid_no_patch(e, params.e, static_cast<std::size_t>(params.eLength)) ||
+        !StageIn_nid_no_patch(d, params.d, static_cast<std::size_t>(params.dLength)) ||
+        !StageIn_nid_no_patch(p, params.p, static_cast<std::size_t>(params.pLength)) ||
+        !StageIn_nid_no_patch(q, params.q, static_cast<std::size_t>(params.qLength)) ||
+        !StageIn_nid_no_patch(dp, params.dp, static_cast<std::size_t>(params.dpdqLength)) ||
+        !StageIn_nid_no_patch(dq, params.dq, static_cast<std::size_t>(params.dpdqLength)) ||
+        !StageIn_nid_no_patch(qinv, params.qinv, static_cast<std::size_t>(params.qinvLength))) {
+        return 0;
+    }
+    LibreSslRsa* rsa = RsaFromParts_nid_no_patch(n, e, d, p, q, dp, dq, qinv, true);
+    if (!rsa) return 0;
+    const int keySize = RSA_size_nid_postfix(rsa);
+    int result = 0;
+    if (keySize > 0) {
+        std::vector<unsigned char> cipher(static_cast<std::size_t>(keySize), 0);
+        std::vector<unsigned char> plain(static_cast<std::size_t>(keySize), 0);
+        if (StageIn_nid_no_patch(cipher, in, static_cast<std::size_t>(keySize)) &&
+            RSA_private_decrypt_nid_postfix(keySize, cipher.data(), plain.data(), rsa, RN_RSA_NO_PADDING) == keySize) {
+            std::vector<unsigned char> message(static_cast<std::size_t>(keySize), 0);
+            const int length = OaepDecode_nid_no_patch(message.data(), plain.data(), keySize);
+            if (length > 0 && GuestCopyOut_nid_no_patch(out, message.data(), static_cast<std::size_t>(length))) result = length;
+        }
+    }
+    RSA_free_nid_postfix(rsa);
+    return result;
+}
+
+int APS5_VABI CryptographyEncryptRSA_OAEP_256(unsigned char* out, const unsigned char* in, int inLength, const ReactNativeRsaKeyMaterial* key) {
+    if (!out || !in || !key || inLength < 0) return 0;
+    ReactNativeRsaKeyMaterial params{};
+    if (!GuestCopyIn_nid_no_patch(&params, key, sizeof(params))) return 0;
+    if (params.nLength < 0 || params.eLength < 0) return 0;
+    std::vector<unsigned char> n, e, input;
+    if (!StageIn_nid_no_patch(n, params.n, static_cast<std::size_t>(params.nLength)) ||
+        !StageIn_nid_no_patch(e, params.e, static_cast<std::size_t>(params.eLength)) ||
+        !StageIn_nid_no_patch(input, in, static_cast<std::size_t>(inLength))) {
+        return 0;
+    }
+    const std::vector<unsigned char> empty;
+    LibreSslRsa* rsa = RsaFromParts_nid_no_patch(n, e, empty, empty, empty, empty, empty, empty, false);
+    if (!rsa) return 0;
+    const int keySize = RSA_size_nid_postfix(rsa);
+    int result = 0;
+    if (keySize > 0 && inLength <= keySize - RN_RSA_OAEP_OVERHEAD) {
+        std::vector<unsigned char> encoded(static_cast<std::size_t>(keySize), 0);
+        std::vector<unsigned char> cipher(static_cast<std::size_t>(keySize), 0);
+        if (OaepEncode_nid_no_patch(encoded.data(), keySize, input.data(), inLength) &&
+            RSA_public_encrypt_nid_postfix(keySize, encoded.data(), cipher.data(), rsa, RN_RSA_NO_PADDING) == keySize &&
+            GuestCopyOut_nid_no_patch(out, cipher.data(), cipher.size())) {
+            result = keySize;
+        }
+    }
+    RSA_free_nid_postfix(rsa);
+    return result;
 }
 
 int APS5_VABI PSNowCancelRequestGame() {
@@ -521,10 +754,6 @@ int APS5_VABI sceRemotePlayClientShowQuickMenu() {
 }
 
 int APS5_VABI PSNowTestConnection() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI CryptographyEncryptRSA_OAEP_256() {
     NotImplemented_nid_no_patch(__func__);
 }
 
