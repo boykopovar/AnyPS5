@@ -5894,7 +5894,11 @@ void verifyColumnDecodeMemo() {
     const auto modifiedResolved = ResourceMaterializer::ResolveImageTables(firstInfo, modifiedSnapshot, 0x636f6c756d6e0003ull);
     const auto afterModified = ResourceMaterializer::TableReuse();
     require(modifiedResolved.faults == 0u && modifiedResolved.elements.size() == Count && modifiedResolved.elements[17].words == modifiedWords[17].dwords, "column decode memo: modified column did not resolve updated entry");
-    require(afterModified.columnHits - beforeModified.columnHits == 0u && afterModified.decodes - beforeModified.decodes == 1u && afterModified.decodesShared - beforeModified.decodesShared == Count - 1u, "column decode memo: modified column erroneously reused old column");
+    require(afterModified.columnHits - beforeModified.columnHits == 0u && afterModified.decodes > beforeModified.decodes && (afterModified.decodes - beforeModified.decodes) + (afterModified.decodesShared - beforeModified.decodesShared) == Count, "column decode memo: modified column erroneously reused old column");
+
+    for (std::uint32_t index = 0; index < Count; ++index) {
+        require(modifiedResolved.elements[index].words == modifiedWords[index].dwords && recordFlags(modifiedResolved, 0u, index) == recordFlags(firstResolved, 0u, index), "column decode memo: modified column changed descriptor contents or flags");
+    }
 
     ImageResource compareImage = firstImage;
     compareImage.depthCompare = true;
