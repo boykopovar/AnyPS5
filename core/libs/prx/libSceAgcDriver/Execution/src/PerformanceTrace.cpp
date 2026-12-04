@@ -539,6 +539,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     buffering.store(false, std::memory_order_relaxed);
 #ifdef _WIN32
     const auto windowAllocations = AllocationTotals();
+    const auto windowTransfers = TransferredBytes();
 #endif
     recording.store(state.interval.has_value(), std::memory_order_relaxed);
 
@@ -566,7 +567,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
 #ifdef _WIN32
     summary.allocations = AllocationsSince(windowAllocations, state.windowAllocations);
     summary.submitWaits = SubmitWaitCountsSince(windowSubmitWaits, state.windowSubmitWaits);
-    summary.transferBytes = TransferBytesSince(TransferredBytes(), state.windowTransfers);
+    summary.transferBytes = TransferBytesSince(windowTransfers, state.windowTransfers);
 #endif
     summary.window = state.window->Describe();
     summary.firstPresent = state.firstPresent;

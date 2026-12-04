@@ -28,11 +28,24 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+
+namespace AgcDriver {
+
+struct PerformanceTraceTestAccess {
+    static std::mutex& GpuMutex() { return PerformanceTrace::gpuMutex; }
+    static bool Buffering() { return PerformanceTrace::buffering.load(); }
+};
+
+}
 
 namespace {
 
@@ -282,14 +295,59 @@ void CheckSummaryLine(const TransferBytes& moved) {
     check(line.find(perPresent) != std::string::npos, std::string("the summary line has no ") + perPresent + ": " + line);
 }
 
+int ClosingWindow() {
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-transfer-bytes-closing-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+#ifdef _WIN32
+    check(_wputenv_s(L"APS5_TRACE_DIR", directory.c_str()) == 0, "cannot set the trace directory");
+#else
+    check(setenv("APS5_TRACE_DIR", directory.c_str(), 1) == 0, "cannot set the trace directory");
+#endif
+    const auto device = OpenVulkanTestDevice();
+    double gpuNs = 0;
+    std::chrono::steady_clock::time_point cpu;
+    if (!device || !device->CalibrateClock(gpuNs, cpu)) {
+        std::puts("transfer bytes summary: no device with calibrated timestamps, so a closing window cannot be held; skipped");
+        std::filesystem::remove_all(directory);
+        return VulkanTestSkipped;
+    }
+    PerformanceTrace::Present(1, 1, device.get());
+    check(PerformanceTrace::Recording() && AgcDriver::PerformanceTraceTestAccess::Buffering(), "the first present did not open the window");
+    const auto before = PerformanceTrace::TransferredBytes();
+    PerformanceTrace::Transferred(TransferReason::StagingCopyIn, 4096);
+    {
+        std::unique_lock hold(AgcDriver::PerformanceTraceTestAccess::GpuMutex());
+        std::jthread presenter([&] { PerformanceTrace::Present(1, 1, device.get()); });
+        while (AgcDriver::PerformanceTraceTestAccess::Buffering()) std::this_thread::yield();
+        PerformanceTrace::Transferred(TransferReason::StagingCopyIn, 512);
+        hold.unlock();
+    }
+    const auto moved = AgcDriver::TransferBytesSince(PerformanceTrace::TransferredBytes(), before);
+    check(at(moved, TransferReason::StagingCopyIn) == 4608, "the copy made while the window closed was not counted:" + describe(moved));
+    PerformanceTrace::StopOutput();
+    std::string line;
+    {
+        std::ifstream file(directory / "aps5-summary.jsonl");
+        std::getline(file, line);
+    }
+    check(line.find("\"transfer_bytes\":{") != std::string::npos && line.find("\"staging_copy_in\":4096,") != std::string::npos && line.find("\"total\":4096}") != std::string::npos, "the closed window's line does not count exactly the 4096 bytes copied inside it: " + line);
+    std::filesystem::remove_all(directory);
+    std::puts("transfer bytes closing window test passed");
+    return 0;
 }
 
-int main() {
+}
+
+int main(int argc, char** argv) {
 #ifndef _WIN32
     std::puts("transfer bytes summary: the transfer counters are Windows only; skipped");
     return VulkanTestSkipped;
 #endif
     try {
+        if (argc > 1) {
+            check(std::string(argv[1]) == "closing", std::string("unknown mode ") + argv[1]);
+            return ClosingWindow();
+        }
 #ifdef _WIN32
         _putenv_s("APS5_WRITTEN_SHADOW_MIN_KIB", "0");
 #else
