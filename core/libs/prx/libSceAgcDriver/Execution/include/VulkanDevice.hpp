@@ -93,7 +93,7 @@ public:
     Graphics::ComputePipelineReplayStatus ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop = {});
     bool HasComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
     bool ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const;
-    void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0);
+    void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0, bool background = true);
     enum class PipelineAhead { Built, Building, Start, Unavailable };
     PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
     void AbandonComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);

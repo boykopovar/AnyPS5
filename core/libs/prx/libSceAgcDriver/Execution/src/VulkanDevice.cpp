@@ -3390,10 +3390,10 @@ struct PipelineWaitClockPause {
 };
 }
 
-void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress) {
+void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, bool background) {
     std::optional<ComputePipelineKey> key;
     const auto settle = [&](bool failed) {
-        if (!key || key->identity.Empty()) return;
+        if (!background || !key || key->identity.Empty()) return;
         std::lock_guard pipelines(state->computePipelinesMutex);
         state->computePipelinesQueued.erase(*key);
         if (failed) state->computePipelinesFailed.insert(*key);
@@ -3416,42 +3416,45 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
             settle(false);
             return;
         }
-        const auto stop = state->prebuildStop.get_token();
-        const CompileBudget::Hold hold(BackgroundCompileBudget(state->driverId), shader.spirv.size() * sizeof(std::uint32_t), stop);
+        std::optional<CompileBudget::Hold> hold;
         std::optional<CompileMemory::Background> admission;
-        {
-            struct AdmissionWait {
-                State& state;
-                const ComputePipelineKey& key;
-                AdmissionWait(State& state, const ComputePipelineKey& key) : state(state), key(key) {
-                    std::lock_guard pipelines(state.computePipelinesMutex);
-                    state.computePipelinesAdmitting.insert(key);
-                }
-                ~AdmissionWait() {
-                    std::lock_guard pipelines(state.computePipelinesMutex);
-                    state.computePipelinesAdmitting.erase(key);
-                }
-            } waiting(*state, *key);
-            admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t), stop);
-        }
-        if (stop.stop_requested() || HasComputePipeline(shader)) {
-            settle(false);
-            return;
-        }
-        if (!admission->Admitted()) {
-            settle(true);
-            return;
+        if (background) {
+            const auto stop = state->prebuildStop.get_token();
+            hold.emplace(BackgroundCompileBudget(state->driverId), shader.spirv.size() * sizeof(std::uint32_t), stop);
+            {
+                struct AdmissionWait {
+                    State& state;
+                    const ComputePipelineKey& key;
+                    AdmissionWait(State& state, const ComputePipelineKey& key) : state(state), key(key) {
+                        std::lock_guard pipelines(state.computePipelinesMutex);
+                        state.computePipelinesAdmitting.insert(key);
+                    }
+                    ~AdmissionWait() {
+                        std::lock_guard pipelines(state.computePipelinesMutex);
+                        state.computePipelinesAdmitting.erase(key);
+                    }
+                } waiting(*state, *key);
+                admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t), stop);
+            }
+            if (stop.stop_requested() || HasComputePipeline(shader)) {
+                settle(false);
+                return;
+            }
+            if (!admission->Admitted()) {
+                settle(true);
+                return;
+            }
         }
         const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
-        buildingAhead = true;
+        const auto previous = std::exchange(buildingAhead, background);
         std::shared_ptr<ComputePipelineObjects> built;
         try {
             built = computePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushStages, programAddress);
         } catch (...) {
-            buildingAhead = false;
+            buildingAhead = previous;
             throw;
         }
-        buildingAhead = false;
+        buildingAhead = previous;
         settle(built == nullptr);
     } catch (...) {
         settle(true);
@@ -7392,6 +7395,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
         }
         computePipelinesJoined.fetch_add(1, std::memory_order_relaxed);
         const PipelineWaitClockPause pause;
+        const CompileBudget::Idle slot;
         const CompileMemory::Idle idle;
         const HostStall::Scope stall(!buildingAhead);
         if (buildingAhead || !other.background) return other.result.get();

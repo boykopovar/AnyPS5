@@ -1706,10 +1706,6 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
     return compiled;
 }
 
-void ForEachSplitTableCallPart(std::size_t count, const std::function<void(std::size_t)>& work) {
-    RunParallel(count, work);
-}
-
 namespace {
 
 struct PendingPreparation {
