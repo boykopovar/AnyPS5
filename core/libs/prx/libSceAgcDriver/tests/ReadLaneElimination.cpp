@@ -385,6 +385,36 @@ int main() {
         return stats.rewrittenReads == 0u && el.read->Opcode() == IrOpcode::ReadLane;
     });
 
+
+    passed &= run("an election readlane with a false-everywhere ballot predicate rewrites with the last-lane sentinel", [] {
+        Election el;
+        auto& b = el.b;
+        el.value = &b.unknown();
+        auto& falsehood = b.emit(IrOpcode::IEqual32, IrType::Bool, {&b.constant(0u), &b.constant(1u)});
+        auto& ballot = b.emit(IrOpcode::Ballot, IrType::Vec4U32, {&falsehood});
+        auto& maskLo = b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&ballot, &b.constant(0u)});
+        auto& maskHi = b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&ballot, &b.constant(1u)});
+        auto& lsbLo = b.emit(IrOpcode::FindILsb32, IrType::U32, {&maskLo});
+        auto& lsbHi = b.emit(IrOpcode::FindILsb32, IrType::U32, {&maskHi});
+        auto& anyLo = b.emit(IrOpcode::INotEqual32, IrType::Bool, {&maskLo, &b.constant(0u)});
+        auto& anyHi = b.emit(IrOpcode::INotEqual32, IrType::Bool, {&maskHi, &b.constant(0u)});
+        auto& hiPlus = b.emit(IrOpcode::IAdd32, IrType::U32, {&lsbHi, &b.constant(32u)});
+        auto& inner = b.emit(IrOpcode::SelectU32, IrType::U32, {&anyHi, &hiPlus, &b.constant(0xffffffffu)});
+        auto& elect = b.emit(IrOpcode::SelectU32, IrType::U32, {&anyLo, &lsbLo, &inner});
+        el.read = &b.emit(IrOpcode::ReadLane, IrType::U32, {el.value, &elect});
+        b.keep(*el.read);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u, 64u);
+        if (stats.rewrittenReads != 1u || el.read->Opcode() != IrOpcode::Identity) return false;
+        if (el.read->Argument(0)->Resolve()->Opcode() != IrOpcode::ReadFirstLane) return false;
+        bool sentinel = false;
+        for (const IrValue* instruction : el.read->Parent()->Instructions()) {
+            if (instruction->Opcode() != IrOpcode::IEqual32 || instruction->ArgumentCount() != 2u) continue;
+            const IrValue* right = instruction->Argument(1)->Resolve();
+            if (right->HasImmediate() && right->ImmediateU32() == 63u) sentinel = true;
+        }
+        return sentinel;
+    });
+
     if (!passed) return 1;
     std::puts("read lane elimination tests passed");
     return 0;

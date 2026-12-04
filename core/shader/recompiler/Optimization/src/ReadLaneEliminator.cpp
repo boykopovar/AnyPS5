@@ -592,7 +592,7 @@ IrValue& electionBitTest(IrProgram& program, IrBlock* block, IrValue* before, Ir
     return bit;
 }
 
-IrValue& buildElectionReadFirstLane(IrProgram& program, IrBlock* block, IrValue* inst, const ElectionMatch& election) {
+IrValue& buildElectionReadFirstLane(IrProgram& program, IrBlock* block, IrValue* inst, const ElectionMatch& election, std::uint32_t waveSize) {
     IrValue& laneId = program.CreateValue(IrOpcode::LaneId, IrType::U32);
     block->InsertInstructionBefore(inst, &laneId);
     IrValue& laneBit = program.CreateValue(IrOpcode::BitwiseAnd32, IrType::U32);
@@ -614,9 +614,39 @@ IrValue& buildElectionReadFirstLane(IrProgram& program, IrBlock* block, IrValue*
         selected.AddArgument(&bitHi);
         participation = &selected;
     }
+    IrValue* maskAny = election.maskLo;
+    if (election.maskHi != nullptr) {
+        IrValue& either = program.CreateValue(IrOpcode::BitwiseOr32, IrType::U32);
+        block->InsertInstructionBefore(inst, &either);
+        either.AddArgument(election.maskLo);
+        either.AddArgument(election.maskHi);
+        maskAny = &either;
+    }
+    IrValue& maskEmpty = program.CreateValue(IrOpcode::IEqual32, IrType::Bool);
+    block->InsertInstructionBefore(inst, &maskEmpty);
+    maskEmpty.AddArgument(maskAny);
+    maskEmpty.AddArgument(&immediate(program, 0u));
+    IrValue& isLastLane = program.CreateValue(IrOpcode::IEqual32, IrType::Bool);
+    block->InsertInstructionBefore(inst, &isLastLane);
+    isLastLane.AddArgument(&laneId);
+    isLastLane.AddArgument(&immediate(program, waveSize - 1u));
+    IrValue& sentinelBit = program.CreateValue(IrOpcode::SelectU32, IrType::U32);
+    block->InsertInstructionBefore(inst, &sentinelBit);
+    sentinelBit.AddArgument(&isLastLane);
+    sentinelBit.AddArgument(&immediate(program, 1u));
+    sentinelBit.AddArgument(&immediate(program, 0u));
+    IrValue& sentinelOnEmpty = program.CreateValue(IrOpcode::SelectU32, IrType::U32);
+    block->InsertInstructionBefore(inst, &sentinelOnEmpty);
+    sentinelOnEmpty.AddArgument(&maskEmpty);
+    sentinelOnEmpty.AddArgument(&sentinelBit);
+    sentinelOnEmpty.AddArgument(&immediate(program, 0u));
+    IrValue& combined = program.CreateValue(IrOpcode::BitwiseOr32, IrType::U32);
+    block->InsertInstructionBefore(inst, &combined);
+    combined.AddArgument(participation);
+    combined.AddArgument(&sentinelOnEmpty);
     IrValue& nonzero = program.CreateValue(IrOpcode::INotEqual32, IrType::Bool);
     block->InsertInstructionBefore(inst, &nonzero);
-    nonzero.AddArgument(participation);
+    nonzero.AddArgument(&combined);
     nonzero.AddArgument(&immediate(program, 0u));
     IrValue& rfl = program.CreateValue(IrOpcode::ReadFirstLane, IrType::U32);
     block->InsertInstructionBefore(inst, &rfl);
@@ -653,7 +683,7 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
                     IrValue* ballotLo = nullptr;
                     IrValue* ballotHi = nullptr;
                     if (singleBallotMask(election.maskLo, ballotLo) && (election.maskHi == nullptr || (singleBallotMask(election.maskHi, ballotHi) && ballotHi == ballotLo))) {
-                        IrValue& rfl = buildElectionReadFirstLane(program, block.get(), inst, election);
+                        IrValue& rfl = buildElectionReadFirstLane(program, block.get(), inst, election, waveSize);
                         inst->ReplaceUsesWith(&rfl, true);
                         stats.rewrittenReads++;
                     }
