@@ -5,7 +5,7 @@ if(NOT APPLE)
     target_link_options(libSceAudioIn PRIVATE LINKER:--exclude-libs,ALL)
 endif()
 configure_windows_unwind(libSceAudioIn)
-target_link_libraries(libSceAudioIn PRIVATE libScePad libkernel_sys)
+target_link_libraries(libSceAudioIn PRIVATE libScePad libkernel libkernel_sys)
 
 if(BUILD_TESTING)
     add_test_executable(audio_in_default_input_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/AudioInDefaultInput.cpp ${CMAKE_CURRENT_SOURCE_DIR}/Export.cpp)
