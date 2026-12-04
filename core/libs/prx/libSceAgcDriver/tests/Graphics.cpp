@@ -10698,6 +10698,28 @@ void framebufferOwnerTests() {
         fragment.spirv = makeModule({.fragment = true});
         const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
         Pipeline pipeline(context, state, VertexInputLayout{}, PipelineSetLayouts{}, shaders);
+        {
+            Context rectContext = context;
+            rectContext.tessellationShader = true;
+            rectContext.limits.maxTessellationPatchSize = 4u;
+            State rectState = state;
+            rectState.rectList = true;
+            const auto rawVertex = makeModule({});
+            static std::atomic<unsigned> materializeCount{0u};
+            materializeCount.store(0u, std::memory_order_relaxed);
+            const auto compressedWords = std::make_shared<std::vector<std::uint32_t>>(rawVertex);
+            const auto countingMaterialize = +[](std::span<const std::byte> bytes, std::size_t wordCount, ShaderRecompiler::SpirvContentHash, std::array<std::uint32_t, 2>, bool) -> std::shared_ptr<const ShaderRecompiler::SharedSpirv::Buffer> {
+                materializeCount.fetch_add(1u, std::memory_order_relaxed);
+                auto copy = std::make_unique_for_overwrite<std::uint32_t[]>(wordCount);
+                std::memcpy(copy.get(), bytes.data(), wordCount * sizeof(std::uint32_t));
+                return std::make_shared<const ShaderRecompiler::SharedSpirv::Buffer>(ShaderRecompiler::SharedSpirv::Buffer{std::move(copy), wordCount});
+            };
+            ShaderRecompiler::RecompileResult compressedVertex;
+            compressedVertex.spirv = ShaderRecompiler::SharedSpirv(compressedWords, std::as_bytes(std::span<const std::uint32_t>(*compressedWords)), compressedWords->size(), ShaderRecompiler::HashSpirvContent(*compressedWords), {(*compressedWords)[0], (*compressedWords)[1]}, false, countingMaterialize);
+            const std::array<CompiledShader, 2> rectShaders{{{ShaderRecompiler::ShaderStage::Vertex, &compressedVertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+            Pipeline rectPipeline(rectContext, rectState, VertexInputLayout{}, PipelineSetLayouts{}, rectShaders);
+            Require(materializeCount.load(std::memory_order_relaxed) == 1u, "Pipeline::Pipeline decompressed a compressed vertex shader more than once when DemoteVertexLayerOutput returned no patch");
+        }
         const std::array<VkImageView, 1> views{makeHandle<VkImageView>()};
         std::array<std::shared_ptr<void>, 1> owners{std::make_shared<int>(1)};
         const std::weak_ptr<void> firstOwner = owners[0];

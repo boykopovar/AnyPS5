@@ -8,10 +8,14 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
 namespace ShaderRecompiler {
+
+[[nodiscard]] bool DeclaresAtomicLockTable(std::span<const std::uint32_t> words);
 
 class BufferSubstituteTable {
 public:
@@ -40,6 +44,7 @@ struct CompiledVariant {
     CompiledBindingLayout bindings;
     CompiledShaderArtifact artifact;
     std::shared_ptr<BufferSubstituteTable> substitutes;
+    std::optional<bool> atomicLockTable;
 };
 
 }
