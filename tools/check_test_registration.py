@@ -438,6 +438,8 @@ def folded_run_lines(lines, content_indent):
 def workflow_condition_value(lines, start, indent, value):
     value = _HASH_COMMENT.split(value, 1)[0].strip()
     block = re.fullmatch(r"[|>](?:[1-9][+-]?|[+-][1-9]?)?", value) is not None
+    explicit = _YAML_INDENT.search(value) if block else None
+    content_indent = indent + int(explicit[0]) if explicit else None
     parts = [] if block else [value]
     end = start
     while end < len(lines):
@@ -447,18 +449,21 @@ def workflow_condition_value(lines, start, indent, value):
             if not block and text.startswith("#"):
                 end += 1
                 continue
-            if len(line) - len(text) <= indent:
+            line_indent = len(line) - len(text)
+            if line_indent <= indent or (content_indent is not None and line_indent < content_indent):
                 break
+            if block and content_indent is None:
+                content_indent = line_indent
             parts.append(text if block else _HASH_COMMENT.split(text, 1)[0])
         end += 1
-    return ("\n" if block else " ").join(parts), end
+    value = ("\n" if block else " ").join(parts).strip()
+    if not block and len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1]
+    return value, end
 
 
 def workflow_condition_is_false(value):
-    value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-        value = value[1:-1].strip()
-    return re.fullmatch(r"false|\$\{\{\s*false\s*\}\}", value, re.IGNORECASE) is not None
+    return re.fullmatch(r"false|\$\{\{\s*false\s*\}\}", value.strip(), re.IGNORECASE) is not None
 
 
 def workflow_run_lines(content):

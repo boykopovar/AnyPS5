@@ -116,6 +116,30 @@ class CheckTestRegistrationTests(unittest.TestCase):
         lines = list(check_test_registration.workflow_run_lines(content))
         self.assertEqual(lines, ["python3 tools/test_live.py", "python3 tools/test_block_text.py"])
 
+    def test_workflow_run_lines_excludes_comments_outside_condition_blocks(self):
+        for header in (">-", ">4-", "|-4"):
+            with self.subTest(header=header):
+                content = (
+                    "jobs:\n  build:\n    steps:\n"
+                    f"      - if: {header}\n"
+                    "            false\n"
+                    "          # disabled temporarily\n"
+                    "        run: python3 tools/test_disabled.py\n"
+                    "      - run: python3 tools/test_live.py\n"
+                )
+                self.assertEqual(list(check_test_registration.workflow_run_lines(content)),
+                                 ["python3 tools/test_live.py"])
+
+    def test_workflow_run_lines_keeps_quotes_inside_condition_blocks(self):
+        content = (
+            "jobs:\n  build:\n    steps:\n"
+            "      - if: >-\n          'false'\n"
+            "        run: python3 tools/test_truthy.py\n"
+            "      - if: 'false'\n"
+            "        run: python3 tools/test_disabled.py\n"
+        )
+        self.assertEqual(list(check_test_registration.workflow_run_lines(content)), ["python3 tools/test_truthy.py"])
+
 
 if __name__ == "__main__":
     unittest.main()
