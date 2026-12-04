@@ -304,7 +304,7 @@ std::optional<TFloat> UnscaledHexadecimal(const char* text, char** end) {
 }
 
 template<typename TFloat>
-TFloat ScaledFloat(const char* text, char** end, std::int64_t pten, int* error, TFloat (APS5_VABI *parse)(const char*, char**), const char* function) {
+TFloat ScaledFloat(const char* text, char** end, std::int64_t pten, int* error, TFloat (*parse)(const char*, char**), const char* function) {
     int& guestErrno = *__error_nid_postfix();
     const int saved = guestErrno;
     if (error != nullptr) *error = 0;
@@ -542,15 +542,15 @@ short ScaleProduct(TFloat& value, TFloat factor, TFloat multiplier, std::int64_t
 extern "C" {
 
 double APS5_VABI _Stodx_nid_postfix(const char* text, char** end, std::int64_t pten, int* error) {
-    return ScaledFloat<double>(text, end, pten, error, strtod_nid_postfix, "_Stodx (hexadecimal text with a power-of-ten scale)");
+    return ScaledFloat<double>(text, end, pten, error, SonyStrtodHost_nid_no_patch, "_Stodx (hexadecimal text with a power-of-ten scale)");
 }
 
 float APS5_VABI _Stofx_nid_postfix(const char* text, char** end, std::int64_t pten, int* error) {
-    return ScaledFloat<float>(text, end, pten, error, strtof_nid_postfix, "_Stofx (hexadecimal text with a power-of-ten scale)");
+    return ScaledFloat<float>(text, end, pten, error, SonyStrtofHost_nid_no_patch, "_Stofx (hexadecimal text with a power-of-ten scale)");
 }
 
 long double APS5_VABI _Stoldx_nid_postfix(const char* text, char** end, std::int64_t pten, int* error) {
-    return ScaledFloat<long double>(text, end, pten, error, strtold_nid_postfix, "_Stoldx (hexadecimal text with a power-of-ten scale)");
+    return ScaledFloat<long double>(text, end, pten, error, SonyStrtoldHost_nid_no_patch, "_Stoldx (hexadecimal text with a power-of-ten scale)");
 }
 
 double APS5_VABI _Stod_nid_postfix(const char* text, char** end, std::int64_t pten) {
