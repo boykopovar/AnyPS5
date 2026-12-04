@@ -1177,6 +1177,8 @@ bool copiedImportTailTests(const Device& device, Recorder& recorder) {
     } release{context, recorder, block, unit};
     std::memset(block, 0x31, unit);
     std::memset(block + unit, 0x73, size - unit);
+    std::array<std::byte, 32> expectedCrossing{};
+    std::memcpy(expectedCrossing.data(), block + unit - 16, expectedCrossing.size());
     GuestAllocations::Mutation().Add(block, unit, true, false, true, true);
     GuestAllocations::Mutation().Add(block + unit, size - unit, true, false, true, true);
     SetHostImportWindow(unit / 2);
@@ -1211,7 +1213,7 @@ bool copiedImportTailTests(const Device& device, Recorder& recorder) {
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
     recorder.Sync();
     memory.WriteBack();
-    Require(std::memcmp(readback.Bytes().data(), block + unit - 16, 32) == 0, "the GPU read different bytes across the import boundary");
+    Require(std::equal(expectedCrossing.begin(), expectedCrossing.end(), readback.Bytes().begin()), "the GPU read different bytes across the import boundary");
     std::uint32_t word = 0;
     std::memcpy(&word, block + size - 4, sizeof(word));
     Require(copied == unit + 3 * page, "the copied span did not end after the last crossing buffer view and snapshot");
