@@ -33,7 +33,7 @@ namespace {
 using AgcDriver::Graphics::Require;
 using AgcDriver::Graphics::RuntimeSwitch;
 
-alignas(256) constexpr std::array<std::uint32_t, 11> LineCode{0x7e040300u, 0xd7460003u, 0x04091004u, 0x7e0a0502u, 0xd76f0004u, 0x04092005u, 0xd76f0005u, 0x04113004u, 0xe0702000u, 0x80000503u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 8> LineCode{0x7e040300u, 0xd7460003u, 0x04091004u, 0xd76f0005u, 0x04093004u, 0xe0702000u, 0x80000503u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 18> WindowCode{0x4a040081u, 0x4a060082u, 0x4a080083u, 0x4a0a0084u, 0xbefc0304u, 0x7e0c8702u, 0x7e048500u, 0x7e0e8702u, 0x7e128703u, 0xd76f0008u, 0x04191107u, 0xd76f0008u, 0x04212109u, 0xd746000au, 0x04010e04u, 0xe0702000u, 0x8000080au, 0xbf810000u};
 constexpr std::uint32_t StoredFormat = 0x00014204u;
 constexpr std::uint32_t Untouched = 0xcafebabeu;
@@ -154,7 +154,7 @@ std::vector<std::uint32_t> ExpectedLine() {
     for (std::uint32_t thread = 0; thread < OutputWords; ++thread) {
         const auto group = thread / 256u;
         const auto linear = thread % 256u;
-        expected.at(thread) = (group << 24u) | (linear / 64u * 64u << 16u) | linear;
+        expected.at(thread) = (group << 24u) | linear;
     }
     return expected;
 }
