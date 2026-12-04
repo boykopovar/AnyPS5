@@ -9,6 +9,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vulkan/vulkan_core.h>
 
@@ -88,6 +89,7 @@ public:
 
     static constexpr std::uint64_t HostBytesPerSpirvByte = 448;
     static constexpr std::uint64_t ReportedSkips = 16;
+    static constexpr std::chrono::milliseconds RetryDrainTimeout{1000};
 
     static std::uint64_t EstimateHostBytes(std::uint64_t spirvBytes) { return spirvBytes * HostBytesPerSpirvByte; }
 
@@ -183,8 +185,8 @@ public:
             ++retrying;
             leave.retrying = true;
             ++retries;
-            std::fprintf(stderr, "[pipeline-compile] %s returned %d for %llu SPIR-V bytes; retrying once after %llu background compiles finish\n", what, static_cast<int>(result), static_cast<unsigned long long>(spirvBytes), static_cast<unsigned long long>(background));
-            changed.wait(lock, [&] { return background == 0; });
+            std::fprintf(stderr, "[pipeline-compile] %s returned %d for %llu SPIR-V bytes; waiting up to %lld ms for %llu background compiles before retrying once\n", what, static_cast<int>(result), static_cast<unsigned long long>(spirvBytes), static_cast<long long>(RetryDrainTimeout.count()), static_cast<unsigned long long>(background));
+            changed.wait_for(lock, RetryDrainTimeout, [&] { return background == 0; });
         }
         return create();
     }
@@ -229,12 +231,9 @@ private:
     std::uint64_t skipped = 0;
 };
 
+std::optional<std::uint64_t> CgroupHeadroom(const std::string& root, std::string leaf, const std::function<std::optional<std::uint64_t>(const std::string&)>& readNumber);
 std::optional<std::uint64_t> HostCompileHeadroom();
-
-inline CompileMemory& PipelineCompileMemory() {
-    static CompileMemory memory(HostCompileHeadroom, std::chrono::milliseconds(500), CompileReserveFor(std::getenv("APS5_COMPILE_RESERVE_MB")));
-    return memory;
-}
+CompileMemory& PipelineCompileMemory();
 
 }
 

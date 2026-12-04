@@ -1941,9 +1941,11 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     const auto length = pipelineKey(storage, context, state, vertexInput, resources, shaders, attachmentLayout, narrowLibraryKeys);
     const std::span<const std::byte> key(storage.data(), length);
     if (key.empty()) {
-        std::lock_guard lock(store.mutex);
-        ++store.uncached;
-        ++store.totals.uncached;
+        {
+            std::lock_guard lock(store.mutex);
+            ++store.uncached;
+            ++store.totals.uncached;
+        }
         return std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
     }
     const auto hash = hashKey(key);
@@ -1969,10 +1971,10 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     };
     std::vector<std::byte> buildKey;
     std::shared_ptr<std::mutex> buildMutex;
+    bool collision = false;
     {
         std::lock_guard lock(store.mutex);
         reportPipelines(store);
-        bool collision = false;
         if (auto pipeline = lookup(collision)) {
             ++store.hits;
             ++store.totals.hits;
@@ -1983,15 +1985,16 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             // A different configuration with the same hash keeps the resident entry; this one stays private.
             ++store.uncached;
             ++store.totals.uncached;
-            return std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
-        }
-        buildKey.assign(key.begin(), key.end());
-        if (const auto found = store.builds.find(buildKey); found != store.builds.end()) buildMutex = found->second.lock();
-        if (!buildMutex) {
-            buildMutex = std::make_shared<std::mutex>();
-            store.builds.insert_or_assign(buildKey, buildMutex);
+        } else {
+            buildKey.assign(key.begin(), key.end());
+            if (const auto found = store.builds.find(buildKey); found != store.builds.end()) buildMutex = found->second.lock();
+            if (!buildMutex) {
+                buildMutex = std::make_shared<std::mutex>();
+                store.builds.insert_or_assign(buildKey, buildMutex);
+            }
         }
     }
+    if (collision) return std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
     struct PipelineBuild {
         PipelineStore& store;
         const std::vector<std::byte>& key;
@@ -2005,7 +2008,6 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     build.lock = std::unique_lock(*build.mutex);
     {
         std::lock_guard lock(store.mutex);
-        bool collision = false;
         if (auto pipeline = lookup(collision)) {
             ++store.hits;
             ++store.totals.hits;
@@ -2028,7 +2030,6 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             ++store.totals.uncached;
             return pipeline;
         }
-        bool collision = false;
         if (auto raced = lookup(collision)) {
             if (storeHash != nullptr) *storeHash = hash;
             return raced;
