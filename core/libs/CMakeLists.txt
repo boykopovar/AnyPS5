@@ -1076,6 +1076,14 @@ if(BUILD_TESTING)
         set_tests_properties(windows_crash_thread_name PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "on thread [0-9]+ 'a+Z'[^~]*thread [0-9]+ 'c+Y':"
             FAIL_REGULAR_EXPRESSION "thread [0-9]+ 'a+Z[^']|thread [0-9]+ 'c+Y[^']|did not fault")
+        add_test_executable(windows_timed_dump_tests tests/WindowsTimedDump.cpp)
+        add_dependencies(windows_timed_dump_tests libc)
+        configure_host_test_executable(windows_timed_dump_tests)
+        add_test(NAME windows_timed_dump COMMAND windows_timed_dump_tests $<TARGET_FILE:libc>)
+        set_tests_properties(windows_timed_dump PROPERTIES TIMEOUT 20
+            ENVIRONMENT "APS5_HANG_DUMP_SECS=1"
+            PASS_REGULAR_EXPRESSION "timed dump after 1 s[^~]*all threads:[^~]*thread [0-9]+ 'idleworker':"
+            FAIL_REGULAR_EXPRESSION "did not end the process")
         add_test_executable(windows_crash_text_tests tests/WindowsCrashText.cpp)
         add_dependencies(windows_crash_text_tests libc)
         if(MINGW)
@@ -1181,6 +1189,16 @@ if(BUILD_TESTING)
     add_test(NAME guest_vr_tracker_devices COMMAND guest_vr_tracker_devices_tests)
     if(WIN32)
         set_tests_properties(guest_vr_tracker_devices PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVrTracker>")
+    endif()
+
+    add_test_executable(guest_vr_tracker_tests tests/GuestVrTracker.cpp)
+    target_include_directories(guest_vr_tracker_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(guest_vr_tracker_tests PRIVATE libSceVrTracker libkernel libc)
+    configure_windows_unwind(guest_vr_tracker_tests)
+    add_test(NAME guest_vr_tracker COMMAND guest_vr_tracker_tests)
+    if(WIN32)
+        set_tests_properties(guest_vr_tracker PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVrTracker>")
     endif()
 
@@ -1955,6 +1973,7 @@ endif()
 
 include(prx/libfreetype/NewGlyph.cmake)
 include(prx/libSceFreeType/CurveBounds.cmake)
+include(prx/libSceFreeType/LibraryObject.cmake)
 target_sources(libwebrtc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/prx/libwebrtc/src/FileWrapper.cpp)
 
 if(BUILD_TESTING)
