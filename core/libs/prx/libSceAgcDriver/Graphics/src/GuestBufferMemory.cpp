@@ -5356,8 +5356,8 @@ HostImportUse MeasureHostImportUse() {
             use.knownZero += entry.knownZeroBytes;
         }
         use.imports = state.imports.size();
+        use.retiredPinned = retiredPinnedBytes.load(std::memory_order_acquire);
     }
-    use.retiredPinned = retiredPinnedBytes.load(std::memory_order_acquire);
     std::sort(spans.begin(), spans.end());
     std::vector<std::uintptr_t> bounds;
     bounds.reserve(spans.size() * 2);
