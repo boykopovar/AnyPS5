@@ -11,7 +11,9 @@
 #include <array>
 #include <bit>
 #include <map>
+#include <mutex>
 #include <new>
+#include <unordered_set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -28,6 +30,22 @@ static bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     const bool ok = GuestCopyOut_nid_no_patch(dst, src, size);
     errno = preserved;
     return ok;
+}
+
+static std::mutex& CharSetMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+static std::unordered_set<const FcCharSet*>& LiveCharSets() {
+    static std::unordered_set<const FcCharSet*> sets;
+    return sets;
+}
+
+static bool IsLiveCharSet(const FcCharSet* set) {
+    if (!set) return false;
+    std::lock_guard lock(CharSetMutex());
+    return LiveCharSets().contains(set);
 }
 
 static bool IsSubset(const FcCharSet& subset, const FcCharSet& superset) {
@@ -95,7 +113,7 @@ FcPattern* APS5_VABI FcFontMatch(FcConfig* config, FcPattern* pattern, FcResult*
 }
 
 uint32_t APS5_VABI FcCharSetSubtractCount(const FcCharSet* first, const FcCharSet* second) {
-    if (!first || !second) return 0;
+    if (!IsLiveCharSet(first) || !IsLiveCharSet(second)) return 0;
     uint32_t count = 0;
     for (const auto& [number, leaf] : first->leaves) {
         const auto found = second->leaves.find(number);
@@ -116,7 +134,7 @@ FcFontSet* APS5_VABI FcFontSort(FcConfig* config, FcPattern* pattern, FcBool, Fc
 }
 
 int APS5_VABI FcCharSetMerge(FcCharSet* target, const FcCharSet* source, int* changed) {
-    if (!target || !source) return 0;
+    if (!IsLiveCharSet(target) || !IsLiveCharSet(source)) return 0;
     if (changed) {
         const int didChange = !IsSubset(*source, *target);
         if (!CopyGuestOut(changed, &didChange, sizeof(didChange))) return 0;
@@ -134,11 +152,31 @@ int APS5_VABI FcCharSetMerge(FcCharSet* target, const FcCharSet* source, int* ch
 }
 
 void APS5_VABI FcCharSetDestroy(FcCharSet* set) {
-    if (set && set->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete set;
+    if (!set) return;
+    bool destroy = false;
+    {
+        std::lock_guard lock(CharSetMutex());
+        auto& live = LiveCharSets();
+        if (!live.contains(set)) return;
+        if (set->references.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            live.erase(set);
+            destroy = true;
+        }
+    }
+    if (destroy) delete set;
 }
 
 FcCharSet* APS5_VABI FcCharSetCreate() {
-    return new (std::nothrow) FcCharSet;
+    auto* set = new (std::nothrow) FcCharSet;
+    if (!set) return nullptr;
+    std::lock_guard lock(CharSetMutex());
+    try {
+        LiveCharSets().insert(set);
+    } catch (const std::bad_alloc&) {
+        delete set;
+        return nullptr;
+    }
+    return set;
 }
 
 std::uint32_t APS5_VABI FcFreeTypeCharIndex(FreeType::GuestFaceRec* face, std::uint32_t character) {
@@ -162,7 +200,7 @@ std::uint32_t APS5_VABI FcFreeTypeCharIndex(FreeType::GuestFaceRec* face, std::u
 }
 
 int APS5_VABI FcCharSetAddChar(FcCharSet* set, uint32_t character) {
-    if (!set) return 0;
+    if (!IsLiveCharSet(set)) return 0;
     const uint16_t number = static_cast<uint16_t>(character >> 8);
     if (character > 0x00ffffff && !set->leaves.contains(number)) return 0;
     try {
