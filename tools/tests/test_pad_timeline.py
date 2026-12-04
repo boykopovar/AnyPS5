@@ -294,6 +294,48 @@ class TimelineTests(unittest.TestCase):
             self.assertIn("sequence is exhausted", result.stderr)
             self.assertEqual(output.read_text(encoding="utf-8"), original)
 
+    def test_cli_writes_the_command_target_without_replacing_its_alias(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timeline = root / "sequence.json"
+            timeline.write_text(json.dumps(self.document), encoding="utf-8")
+            target = root / "active.cmd"
+            link = root / "controller.cmd"
+            try:
+                link.symlink_to(target.name)
+            except (OSError, NotImplementedError):
+                self.skipTest("symbolic links are unavailable")
+            target.write_bytes(b"18446744073709550000 16384 300\n")
+            result = self.run_cli(timeline, link)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(os.readlink(link), target.name)
+            self.assertEqual(target.read_bytes(), pad_timeline.compile_timeline(
+                self.document, 18446744073709550001).encode("ascii"))
+
+            target.unlink()
+            result = self.run_cli(timeline, link)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(link.is_symlink())
+            self.assertTrue(target.read_bytes().startswith(b"APS5_PAD_TIMELINE 1 "))
+
+    def test_cli_refuses_to_write_through_a_link_to_the_timeline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timeline = root / "sequence.json"
+            original = json.dumps(self.document)
+            timeline.write_text(original, encoding="utf-8")
+            link = root / "controller.cmd"
+            try:
+                link.symlink_to(timeline.name)
+            except (OSError, NotImplementedError):
+                self.skipTest("symbolic links are unavailable")
+            result = self.run_cli(timeline, link)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("command file must be separate", result.stderr)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(timeline.read_text(encoding="utf-8"), original)
+
     def test_symbolic_link_loops_are_usage_errors(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
