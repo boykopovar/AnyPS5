@@ -26,7 +26,7 @@ struct Handle {
         std::int32_t status = 0;
         guest = udatpg_open_nid_postfix(locale, &status);
         std::int32_t expected = 0;
-        native = PatternOracleOpen(locale, &expected);
+        native = PatternOracleOpen(locale ? locale : uloc_getDefault(), &expected);
         Require(guest && native && status == expected && status <= 0, "guest generator matches native open and status");
     }
     ~Handle() {
@@ -80,6 +80,14 @@ void Literal(const char* locale, const char16_t* skeleton, std::u16string_view e
 }
 
 void Literals() {
+    const auto* saved = uloc_getDefault();
+    std::int32_t status = 0;
+    for (const auto& [locale, expected] : {std::pair{"de_DE", u"d.M.y"}, std::pair{"en_US", u"M/d/y"}}) {
+        uloc_setDefault_nid_postfix(locale, &status);
+        Require(status == 0, "set guest default for date patterns");
+        Literal(nullptr, u"yMd", expected);
+    }
+    uloc_setDefault_nid_postfix(saved, &status);
     Literal("en_US", u"yMd", u"M/d/y");
     Literal("de_DE", u"yMd", u"d.M.y");
     Literal("ja_JP", u"yMd", u"y/M/d");

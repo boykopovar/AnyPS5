@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
+#include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/DateTimePatternGeneratorBackend.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
@@ -155,9 +156,9 @@ UDateTimePatternGenerator* APS5_VABI udatpg_open_nid_postfix(const char* locale,
     const auto before = ReadStatus(error);
     if (before > 0) return nullptr;
     try {
-        const auto input = locale ? ReadLocale(locale) : std::string();
+        const std::string input = locale ? ReadLocale(locale) : Icu::DefaultLocaleName();
         auto status = before;
-        Native native(IcuPatternBackend::Open_nid_no_patch(locale ? input.c_str() : nullptr, &status), IcuPatternBackend::Close_nid_no_patch);
+        Native native(IcuPatternBackend::Open_nid_no_patch(input.c_str(), &status), IcuPatternBackend::Close_nid_no_patch);
         if (!native) {
             WriteStatus(error, before, status);
             return nullptr;
