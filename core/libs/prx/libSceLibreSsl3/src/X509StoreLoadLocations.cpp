@@ -53,7 +53,6 @@ constexpr int IntegerType = 2;
 constexpr int BitStringType = 3;
 constexpr int OctetStringType = 4;
 constexpr int Utf8StringType = 12;
-constexpr int SequenceType = 16;
 constexpr int NumericStringType = 18;
 constexpr int PrintableStringType = 19;
 constexpr int T61StringType = 20;
@@ -448,7 +447,6 @@ Asn1String* DecodeNameValue(const Tlv& value) {
 
 LibreSsl3Asn1Type* DecodeAnyType(const Tlv& value) {
     void* decoded = nullptr;
-    int typeId = value.tag;
     if (value.tag == NullTag) {
         if (!value.content.empty()) {
             PutAsn1Error(SequenceLengthMismatch);
@@ -462,9 +460,6 @@ LibreSsl3Asn1Type* DecodeAnyType(const Tlv& value) {
         decoded = NewString(OctetStringType, value.content);
     } else if (value.tag == ObjectTag) {
         decoded = NewObject(value.content);
-    } else if (value.tag == SequenceTag) {
-        typeId = SequenceType;
-        decoded = NewString(SequenceType, value.encoded);
     } else if (IsStringTag(value.tag)) {
         decoded = NewString(value.tag, value.content);
     } else {
@@ -481,7 +476,7 @@ LibreSsl3Asn1Type* DecodeAnyType(const Tlv& value) {
         PutAsn1Error(MallocFailure);
         return nullptr;
     }
-    type->type = typeId;
+    type->type = value.tag;
     type->value = decoded;
     return type;
 }
