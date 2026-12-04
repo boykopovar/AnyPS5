@@ -725,12 +725,13 @@ class ProgressHistoryTests(unittest.TestCase):
                     "shaders": {"done": 1, "total": 1, "percent": 100.0}}
         points = [point("2026-01-01", 100), point("2026-01-03", 150), point("2026-01-05", 170),
                   point("2026-01-09", 400), point("2026-01-11", 430)]
-        self.assertEqual(progress_history.gained(points, 7), 280)
-        self.assertEqual(progress_history.gained(points, 30), 330)
-        self.assertEqual(progress_history.gained(points[:1], 7), 0)
+        self.assertEqual(progress_history.gain_window(points, 7), (8, 280))
+        self.assertEqual(progress_history.gain_window(points, 30), (10, 330))
+        self.assertEqual(progress_history.gain_window(points[:1], 7), (0, 0))
         badge = progress_history.weekly_badge(points)
-        self.assertIn('aria-label="implemented in 7 days: +280 functions"', badge)
+        self.assertIn('aria-label="implemented in 8 days: +280 functions"', badge)
         ET.fromstring(badge)
+        self.assertIn("Last 8 days +280", progress_history.daily(points))
 
     def test_short_history_labels_the_measured_span(self):
         points = [
@@ -743,6 +744,24 @@ class ProgressHistoryTests(unittest.TestCase):
         chart = progress_history.daily(points)
         self.assertIn("Last 3 days +20", chart)
         self.assertIn("Last 2-day interval +15", chart)
+        self.assertIn("2026-01-02 to 2026-01-04: +15 implemented", chart)
+        self.assertIn("between measurements", ET.fromstring(chart).attrib["aria-label"])
+
+    def test_cli_writes_actual_gap_measurements_to_html_and_the_badge(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            commit(root, "2026-01-01", "one", "int APS5_VABI A() { return 0; }\n")
+            commit(root, "2026-01-09", "two", "int APS5_VABI A() { return 0; }\nint APS5_VABI B() { return 0; }\n")
+            output = root / "reports"
+            with patch.multiple(progress, ROOT=root, PRX=root / "core/libs/prx", OPCODES=root / OPCODES), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                progress_history.main([str(output)])
+            html = (output / "history.html").read_text(encoding="utf-8")
+            self.assertIn("2026-01-01 to 2026-01-09: +1 implemented", html)
+            self.assertIn("between measurements", html)
+            badge = ET.parse(output / "badge-week.svg").getroot()
+            self.assertEqual(badge.attrib["aria-label"], "implemented in 8 days: +1 functions")
 
     def test_daily_bars_show_gains_and_drops(self):
         def point(day, done):
