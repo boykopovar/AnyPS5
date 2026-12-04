@@ -514,6 +514,78 @@ void testHostOrder(const std::filesystem::path& directory) {
 #endif
 }
 
+std::uint64_t freeHostAddress(std::size_t bytes) {
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    check(arenaSize != 0, "the guest arena is not reserved");
+    progress();
+    constexpr std::size_t Span = std::size_t{1} << 30;
+#ifdef _WIN32
+    void* const reserved = VirtualAlloc(nullptr, Span, MEM_RESERVE, PAGE_NOACCESS);
+    check(reserved != nullptr, "host reservation failed");
+    check(VirtualFree(reserved, 0, MEM_RELEASE) != 0, "host reservation release failed");
+#elif defined(__linux__)
+    void* const reserved = mmap(nullptr, Span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(reserved != MAP_FAILED, "host reservation failed");
+    check(munmap(reserved, Span) == 0, "host reservation release failed");
+#endif
+#if defined(_WIN32) || defined(__linux__)
+    const auto middle = address(reserved) + Span / 2;
+    check(bytes <= Span / 2 && !GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(middle)), bytes), "the host reservation is inside the guest arena");
+    return middle;
+#else
+    static_cast<void>(bytes);
+    throw std::runtime_error("host ranges are replayed on Windows and Linux only");
+#endif
+}
+
+void testGpuHostRanges(const std::filesystem::path& directory, const std::vector<std::uint64_t>& addresses) {
+    constexpr std::uint64_t Bytes = 0x10000;
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    std::vector<std::vector<std::byte>> contents;
+    FrameCaptureWriter writer(directory);
+    for (std::size_t index = 0; index < addresses.size(); ++index) {
+        auto& bytes = contents.emplace_back(Bytes);
+        for (std::size_t at = 0; at < bytes.size(); ++at) bytes[at] = static_cast<std::byte>(at * 7 + index * 13 + 1);
+        writer.WriteRange(addresses[index], Bytes, FrameRangeKind::Host, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu);
+        writer.WriteSnapshot(addresses[index], bytes);
+    }
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+    const FrameCaptureReader reader(directory);
+    const auto skipped = restoreMemory(reader);
+    check(skipped.bytes == 0, "a GPU-visible host range was skipped");
+    for (std::size_t index = 0; index < addresses.size(); ++index) {
+        check(std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(addresses[index])), contents[index].data(), Bytes) == 0, "a GPU-visible host range does not hold its captured contents");
+        const auto owner = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(addresses[index]), false);
+        check(owner != nullptr && owner->address <= addresses[index] && addresses[index] + Bytes <= owner->address + owner->bytes && owner->gpu && owner->writable && owner->gpuWritable,
+              "a restored GPU-visible host range has no writable GPU owner");
+    }
+}
+
+std::uint64_t arenaHostAddress() {
+    constexpr std::size_t Bytes = 0x10000;
+    auto* const reserved = GuestArena::GuestArenaAllocate_nid_postfix(Bytes, 65536);
+    check(reserved != nullptr, "guest allocation failed");
+    GuestArena::GuestArenaRelease_nid_postfix(reserved, Bytes);
+    return address(reserved);
+}
+
+void testMapperHostRange(const std::filesystem::path& directory) {
+    testGpuHostRanges(directory, {arenaHostAddress()});
+}
+
+void testHostOwner(const std::filesystem::path& directory) {
+    testGpuHostRanges(directory, {freeHostAddress(0x10000)});
+}
+
+void testUnsortedHostRanges(const std::filesystem::path& directory) {
+    const auto first = freeHostAddress(0x40000);
+    testGpuHostRanges(directory, {first + 0x20000, first});
+}
+
 void testUnwatched() {
     auto* recorder = AgcDriver::FrameRecorder::Active();
     check(recorder != nullptr, "frame recorder is disabled");
@@ -1604,6 +1676,9 @@ int main(int argc, char** argv) {
             if (!testUntouchedGpuOwner(directory)) return 77;
         }
         else if (mode == "host_neighbors") testHostNeighbors(directory);
+        else if (mode == "mapper_host_range") testMapperHostRange(directory);
+        else if (mode == "host_owner") testHostOwner(directory);
+        else if (mode == "unsorted_host_ranges") testUnsortedHostRanges(directory);
         else if (mode == "unwatched") testUnwatched();
         else if (mode == "once") testPagesCollectedOnce(directory);
         else if (mode == "pending_result") testPendingResultRead(directory);
