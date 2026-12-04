@@ -387,18 +387,28 @@ std::vector<FrameRecorder::Range> FrameRecorder::newRanges() {
     const auto current = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     if (current == allocationsGeneration) return {};
     allocationsGeneration = current;
-    std::map<std::uint64_t, std::uint64_t> covered;
-    for (const auto& range : ranges) {
-        auto& end = covered[range.address];
-        end = std::max(end, range.address + range.bytes);
+    struct Covered {
+        std::uint64_t end = 0;
+        std::size_t index = 0;
+    };
+    std::map<std::uint64_t, Covered> covered;
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        auto& entry = covered[ranges[index].address];
+        const auto end = ranges[index].address + ranges[index].bytes;
+        if (end > entry.end) entry = {end, index};
     }
     std::vector<Range> added;
     for (const auto& range : committedRanges()) {
         const auto end = range.address + range.bytes;
         for (auto at = range.address; at < end;) {
             const auto next = covered.upper_bound(at);
-            if (next != covered.begin() && std::prev(next)->second > at) {
-                at = std::prev(next)->second;
+            if (next != covered.begin() && std::prev(next)->second.end > at) {
+                auto& stored = ranges[std::prev(next)->second.index];
+                if ((stored.access | range.access) != stored.access) {
+                    stored.access |= range.access;
+                    writer->WriteRange(stored.address, stored.bytes, stored.kind, stored.protection, stored.access);
+                }
+                at = std::prev(next)->second.end;
                 continue;
             }
             auto piece = range;

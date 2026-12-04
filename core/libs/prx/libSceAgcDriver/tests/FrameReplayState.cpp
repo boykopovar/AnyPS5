@@ -614,6 +614,75 @@ void testRecordedGpuWriteAccess(const std::filesystem::path& directory) {
     check(accessAt(gpuReadOnly) == (FrameRangeAccess::Readable | FrameRangeAccess::Gpu), "a GPU-read-only allocation was not recorded as GPU-read-only");
 }
 
+void testRecordedAccessUpgrade(const std::filesystem::path& directory) {
+    constexpr std::size_t Size = 1u << 20;
+    auto* const bytes = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(Size, 65536));
+    check(bytes != nullptr, "guest allocation failed");
+    GuestArena::GuestArenaCommit_nid_postfix(bytes, Size, 0x04, Size);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(bytes, Size, true, false, true, false);
+    }
+    auto* recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Protect(bytes, Size, true, true, true, true, [] {});
+    }
+    recorder->FrameBoundary();
+    const FrameCaptureReader reader(directory);
+    std::size_t matches = 0;
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind != FrameMemoryKind::Range || chunk.address > address(bytes) || address(bytes) >= chunk.address + chunk.bytes) continue;
+        ++matches;
+        check(chunk.access == GpuReadWrite, "a range that became GPU-writable during the capture keeps its old access");
+    }
+    check(matches == 1, "an access upgrade did not merge into the captured range");
+}
+
+void testUnregisteredRange(const std::filesystem::path& directory) {
+    constexpr std::size_t Size = 65536;
+    auto* const bytes = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(Size, 65536));
+    check(bytes != nullptr, "guest allocation failed");
+    GuestArena::GuestArenaCommit_nid_postfix(bytes, Size, 0x04, Size);
+    std::fill_n(bytes, Size, std::byte{0x55});
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    FrameCaptureWriter writer(directory);
+    writer.WriteRange(address(bytes), Size, FrameRangeKind::Host, ReadWrite, GpuReadWrite);
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + ",\"gpu_write_access\":1}");
+    const FrameCaptureReader reader(directory);
+    bool refused = false;
+    try {
+        restoreMemory(reader);
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    check(refused, "a GPU range over a writable mapping without a guest allocation was accepted");
+    check(std::all_of(bytes, bytes + Size, [](std::byte value) { return value == std::byte{0x55}; }), "a writable mapping without a guest allocation was overwritten");
+}
+
+void testRegisteredRangeAccess(const std::filesystem::path& directory) {
+    constexpr std::size_t Size = 65536;
+    auto* const bytes = allocate(Size, false);
+    const std::vector<std::byte> captured(Size, std::byte{0x3c});
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    FrameCaptureWriter writer(directory);
+    writer.WriteRange(address(bytes), Size, FrameRangeKind::Watched, ReadWrite, GpuReadWrite);
+    writer.WriteSnapshot(address(bytes), captured);
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + ",\"gpu_write_access\":1}");
+    const FrameCaptureReader reader(directory);
+    const auto skipped = restoreMemory(reader);
+    check(skipped.bytes == 0, "a GPU range over a registered allocation was skipped");
+    check(std::equal(captured.begin(), captured.end(), bytes), "a registered allocation does not hold its captured contents");
+    const auto owner = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(bytes), false);
+    check(owner != nullptr && owner->gpu && owner->gpuWritable, "a registered allocation did not gain the captured GPU write access");
+}
+
 void testHostOwner(const std::filesystem::path& directory) {
     testGpuHostRanges(directory, {freeHostAddress(0x10000)});
 }
@@ -1718,6 +1787,9 @@ int main(int argc, char** argv) {
         else if (mode == "unsorted_host_ranges") testUnsortedHostRanges(directory);
         else if (mode == "gpu_only_range" || mode == "gpu_read_only_range" || mode == "legacy_gpu_range") testGpuWriteAccess(directory, mode);
         else if (mode == "recorded_gpu_write_access") testRecordedGpuWriteAccess(directory);
+        else if (mode == "recorded_access_upgrade") testRecordedAccessUpgrade(directory);
+        else if (mode == "unregistered_range") testUnregisteredRange(directory);
+        else if (mode == "registered_range_access") testRegisteredRangeAccess(directory);
         else if (mode == "unwatched") testUnwatched();
         else if (mode == "once") testPagesCollectedOnce(directory);
         else if (mode == "pending_result") testPendingResultRead(directory);
