@@ -9,6 +9,7 @@
 */
 
 #include "prx/libSceIcu/CurrencyBackend.hpp"
+#include "prx/libSceIcu/ResourceLocale.hpp"
 #include "prx/libc/include/General.hpp"
 #include "unicode/ucurr.h"
 #include "unicode/uenum.h"
@@ -344,13 +345,6 @@ HistoricalResult Historical(const char* locale, double date, std::int32_t index,
 
 }
 
-void SetDefault_nid_no_patch(const char* locale, std::int32_t& error) {
-    if (error > 0 || std::strcmp(uloc_getDefault(), locale) == 0) return;
-    auto status = static_cast<UErrorCode>(error);
-    uloc_setDefault(locale, &status);
-    error = status;
-}
-
 CodeResult ForLocale_nid_no_patch(const char* locale, std::int32_t capacity, std::int32_t& error) {
     auto status = static_cast<UErrorCode>(error);
     CodeResult result;
@@ -367,8 +361,9 @@ CodeResult ForLocaleAndDate_nid_no_patch(const char* locale, double date, std::i
     return result;
 }
 
-NameResult Name_nid_no_patch(const char* locale, std::int32_t style, bool pluralName, bool choice, CurrencyReader currency, PluralReader plural, void* context, std::int32_t& error) {
+NameResult Name_nid_no_patch(const char* locale, const char* guestDefault, std::int32_t style, bool pluralName, bool choice, CurrencyReader currency, PluralReader plural, void* context, std::int32_t& error) {
     auto status = static_cast<UErrorCode>(error);
+    const Icu::ResourceLocale scope(guestDefault);
     auto result = pluralName ? PluralName(locale, choice, currency, plural, context, status)
         : BasicName(locale, style, choice, currency, context, status);
     error = status;

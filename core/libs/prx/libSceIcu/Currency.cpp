@@ -1,5 +1,6 @@
 #include "prx/libSceIcu/Currency.hpp"
 #include "prx/libSceIcu/CurrencyBackend.hpp"
+#include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/Enumeration.hpp"
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "prx/libc/include/General.hpp"
@@ -85,10 +86,8 @@ std::array<char16_t, 4> Prefix(const char16_t* currency, bool metadata, bool fai
     return result;
 }
 
-std::string Locale(const char* locale, Status& status) {
-    const auto defaultLocale = ReadString(uloc_getDefault());
-    IcuCurrency::SetDefault_nid_no_patch(defaultLocale.c_str(), status.value);
-    return locale ? ReadString(locale) : defaultLocale;
+std::string Locale(const char* locale) {
+    return locale ? ReadString(locale) : Icu::DefaultLocaleName();
 }
 
 std::int32_t PublishCode(const IcuCurrency::CodeResult& result, char16_t* output, Status& status) {
@@ -163,9 +162,10 @@ const char16_t* Name(const char16_t* currency, const char* locale, std::int32_t 
         status.value = 1;
         return status.Finish(static_cast<const char16_t*>(nullptr));
     }
-    const auto localeName = Locale(locale, status);
+    const auto* guestDefault = Icu::DefaultLocaleName();
+    const auto localeName = locale ? ReadString(locale) : guestDefault;
     NameInput input{currency, plural, length != nullptr};
-    const auto result = IcuCurrency::Name_nid_no_patch(localeName.c_str(), style, pluralName, choice != nullptr, ReadNameCurrency, ReadNamePlural, &input, status.value);
+    const auto result = IcuCurrency::Name_nid_no_patch(localeName.c_str(), guestDefault, style, pluralName, choice != nullptr, ReadNameCurrency, ReadNamePlural, &input, status.value);
     if (length && result.length != INT32_MIN) Probe(length, sizeof(*length));
     if (choice && result.choice != -1) Probe(choice, sizeof(*choice));
     status.ProbeChanged();
@@ -293,7 +293,7 @@ std::int32_t APS5_VABI ucurr_forLocale_nid_postfix(const char* locale, char16_t*
         status.value = 1;
         return status.Finish(0);
     }
-    const auto localeName = Locale(locale, status);
+    const auto localeName = Locale(locale);
     return PublishCode(IcuCurrency::ForLocale_nid_no_patch(localeName.c_str(), capacity, status.value), output, status);
 }
 
@@ -344,7 +344,7 @@ std::int32_t APS5_VABI ucurr_countCurrencies_nid_postfix(const char* locale, dou
     if (!output) return 0;
     Status status(output);
     if (status.value > 0) return 0;
-    const auto localeName = Locale(locale, status);
+    const auto localeName = Locale(locale);
     return status.Finish(IcuCurrency::CountCurrencies_nid_no_patch(localeName.c_str(), date, status.value));
 }
 
@@ -358,7 +358,7 @@ std::int32_t APS5_VABI ucurr_forLocaleAndDate_nid_postfix(const char* locale, do
         status.value = 1;
         return status.Finish(0);
     }
-    const auto localeName = Locale(locale, status);
+    const auto localeName = Locale(locale);
     return PublishCode(IcuCurrency::ForLocaleAndDate_nid_no_patch(localeName.c_str(), date, index, capacity, status.value), output, status);
 }
 
@@ -379,7 +379,7 @@ UEnumeration* APS5_VABI ucurr_getKeywordValuesForLocale_nid_postfix(const char*,
     const std::lock_guard lock(CurrencyMutex);
     Status status(output);
     if (status.value > 0) return nullptr;
-    const auto localeName = Locale(locale, status);
+    const auto localeName = Locale(locale);
     auto* result = OpenEnumeration([&](std::int32_t& error) { return IcuCurrency::OpenKeywords_nid_no_patch(localeName.c_str(), commonlyUsed, error); }, status.value);
     try {
         return status.Finish(result);
@@ -395,7 +395,7 @@ UCurrRegistryKey APS5_VABI ucurr_register_nid_postfix(const char16_t* currency, 
     if (!output) return nullptr;
     Status status(output);
     if (status.value > 0) return nullptr;
-    const auto localeName = Locale(locale, status);
+    const auto localeName = Locale(locale);
     const auto code = currency ? Prefix(currency, false) : std::array<char16_t, 4>{};
     status.ProbeOutput();
     const auto result = IcuCurrency::Register_nid_no_patch(currency ? code.data() : nullptr, localeName.c_str(), status.value);

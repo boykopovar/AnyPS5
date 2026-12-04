@@ -35,6 +35,7 @@ struct EnumerationResult {
     std::int32_t unicodeEndLength;
 };
 
+const char* ResourcePath();
 void SetDefault(const char*);
 ScalarResult Scalar(unsigned, const char16_t*, const char*, std::int32_t, double, double, std::int32_t);
 CodeResult Code(const char*, double, std::int32_t, std::int32_t, std::int32_t, bool);

@@ -3,9 +3,14 @@
 #include "unicode/ucurr.h"
 #include "unicode/uenum.h"
 #include "unicode/uloc.h"
+#include "ureslocs.h"
 #include <stdexcept>
 
 namespace CurrencyOracle {
+
+const char* ResourcePath() {
+    return U_ICUDATA_CURR;
+}
 
 void SetDefault(const char* locale) {
     UErrorCode status = U_ZERO_ERROR;

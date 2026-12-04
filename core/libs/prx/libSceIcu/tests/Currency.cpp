@@ -580,6 +580,16 @@ void HistoryBatch() {
     Require(std::cin.eof());
 }
 
+std::u16string TableName(const char* locale) {
+    std::int32_t status = 0;
+    std::int32_t length = 0;
+    const auto* text = uloc_getTableStringWithFallback_nid_postfix(
+        CurrencyOracle::ResourcePath(), locale, "CurrencyPlurals", "USD", "other", &length, &status);
+    if (!text && status == 2) return std::u16string{};
+    Require(text && length > 0 && status <= 0);
+    return std::u16string(text, length);
+}
+
 struct Memory {
     std::size_t calls = 0;
     std::size_t allocations = 0;
@@ -587,12 +597,18 @@ struct Memory {
     std::size_t failAt = 0;
     std::size_t reentries = 0;
     bool reenter = false;
+    bool inspectLocale = false;
+    std::u16string observedLocaleName;
     bool invalid = false;
 };
 
 void* APS5_VABI AllocateCurrency(const void* context, std::size_t size) {
     auto& memory = *static_cast<Memory*>(const_cast<void*>(context));
     if (++memory.calls == memory.failAt) return nullptr;
+    if (memory.inspectLocale) {
+        memory.inspectLocale = false;
+        memory.observedLocaleName = TableName(nullptr);
+    }
     if (memory.reenter) {
         std::int32_t status = 0;
         if (ucurr_unregister_nid_postfix(nullptr, &status) != 0 || status != 0) memory.invalid = true;
@@ -765,6 +781,45 @@ void DefaultState() {
     }
 }
 
+void DefaultIsolation() {
+    Memory memory;
+    std::int32_t status = 0;
+    u_setMemoryFunctions_nid_postfix(&memory, AllocateCurrency, ReallocateCurrency, FreeCurrency, &status);
+    Require(status == 0);
+    const auto original = TableName(nullptr);
+    const char* guest = original == TableName("fr_FR") ? "sv_SE" : "fr_FR";
+    Require(original != TableName(guest));
+    uloc_setDefault_nid_postfix(guest, &status);
+    Require(status == 0 && std::string_view(uloc_getDefault()) == guest);
+
+    Api(0);
+    Require(TableName(nullptr) == original);
+    for (bool plural : {false, true}) {
+        auto name = [&](const char* locale, std::int32_t& error) {
+            std::int32_t length = 0;
+            const auto* text = plural
+                ? ucurr_getPluralName_nid_postfix(u"USD", locale, nullptr, "other", &length, &error)
+                : ucurr_getName_nid_postfix(u"USD", locale, 1, nullptr, &length, &error);
+            Require(text && length > 0 && error <= 0);
+            return std::u16string(text, length);
+        };
+        status = 0;
+        const auto expected = name(guest, status);
+        status = 0;
+        Require(name(nullptr, status) == expected);
+        status = 0;
+        Require(name("zz_ZZ", status) == expected && status == -127);
+        Require(TableName(nullptr) == original);
+    }
+    const std::string longLocale = std::string(guest) + "@x=" + std::string(200, 'a');
+    std::int32_t length = 0;
+    status = 0;
+    memory.inspectLocale = true;
+    Require(ucurr_getName_nid_postfix(u"USD", longLocale.c_str(), 1, nullptr, &length, &status));
+    Require(status <= 0 && !memory.inspectLocale && memory.observedLocaleName == original);
+    u_cleanup_nid_postfix();
+}
+
 void EnumerationLifetime() {
     std::int32_t status = 0;
     auto* enumeration = ucurr_openISOCurrencies_nid_postfix(AllCurrencies, &status);
@@ -846,6 +901,7 @@ int main(int argc, char** argv) {
         else if (mode == "allocation_registry") AllocationRegistry();
         else if (mode == "allocation_name") AllocationName();
         else if (mode == "default_state") DefaultState();
+        else if (mode == "default_isolation") DefaultIsolation();
         else if (mode == "enumeration_lifetime") EnumerationLifetime();
         else if (mode == "concurrent_registry") ConcurrentRegistry();
         else if (mode == "history_batch") HistoryBatch();

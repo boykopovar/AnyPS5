@@ -8,6 +8,7 @@
 //   Corporation and others.  All Rights Reserved.
 
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libSceIcu/ResourceLocale.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -53,16 +54,19 @@ void Release(void* memory) {
 }
 
 void* U_CALLCONV NativeAllocate(const void*, std::size_t size) {
+    const Icu::ResourceLocale scope(nullptr);
     const MemoryFunctions functions = CurrentMemory();
     return functions.allocate(functions.context, size);
 }
 
 void* U_CALLCONV NativeReallocate(const void*, void* pointer, std::size_t size) {
+    const Icu::ResourceLocale scope(nullptr);
     const MemoryFunctions functions = CurrentMemory();
     return functions.reallocate(functions.context, pointer, size);
 }
 
 void U_CALLCONV NativeRelease(const void*, void* pointer) {
+    const Icu::ResourceLocale scope(nullptr);
     const MemoryFunctions functions = CurrentMemory();
     functions.release(functions.context, pointer);
 }
