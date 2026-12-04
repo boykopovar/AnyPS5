@@ -939,6 +939,22 @@ RelinkResult RelinkerPipeline::Relink() {
         appendRela(dynSection.RelaData, relocation.Target, R_X86_64_RELATIVE, relocation.Addend);
     if (!localAbsoluteRelocations.empty()) {
         std::map<std::uint64_t, std::uint64_t> relocatedRanges;
+        const auto insertRange = [&relocatedRanges](std::uint64_t start, std::uint64_t finish) {
+            auto next = relocatedRanges.lower_bound(start);
+            if (next != relocatedRanges.begin()) {
+                const auto prev = std::prev(next);
+                if (prev->second >= start) {
+                    start = prev->first;
+                    finish = std::max(finish, prev->second);
+                    next = relocatedRanges.erase(prev);
+                }
+            }
+            while (next != relocatedRanges.end() && next->first <= finish) {
+                finish = std::max(finish, next->second);
+                next = relocatedRanges.erase(next);
+            }
+            relocatedRanges.emplace(start, finish);
+        };
         for (const auto* table : {&dynSection.RelaData, &dynSection.RelaPltData}) {
             for (std::size_t entry = 0; entry + 24 <= table->size(); entry += 24) {
                 std::uint64_t target = 0;
@@ -948,11 +964,8 @@ RelinkResult RelinkerPipeline::Relink() {
                 const auto type = static_cast<std::uint32_t>(info);
                 if (type == R_X86_64_NONE) continue;
                 const std::uint64_t width = (type == R_X86_64_PC32 || type == R_X86_64_32) ? 4 : 8;
-                if (target <= std::numeric_limits<std::uint64_t>::max() - width) {
-                    const auto end = target + width;
-                    const auto [it, inserted] = relocatedRanges.emplace(target, end);
-                    if (!inserted && it->second < end) it->second = end;
-                }
+                if (target <= std::numeric_limits<std::uint64_t>::max() - width)
+                    insertRange(target, target + width);
             }
         }
         for (const auto& relocation : localAbsoluteRelocations) {
@@ -960,7 +973,7 @@ RelinkResult RelinkerPipeline::Relink() {
             if ((next != relocatedRanges.end() && next->first < relocation.Target + 8)
                 || (next != relocatedRanges.begin() && std::prev(next)->second > relocation.Target))
                 throw RelinkerException("Overlapping relocation target for absolute defined symbol", relocation.Target);
-            relocatedRanges.emplace(relocation.Target, relocation.Target + 8);
+            insertRange(relocation.Target, relocation.Target + 8);
             std::vector<std::uint8_t> bytes(8);
             std::memcpy(bytes.data(), &relocation.Value, sizeof(relocation.Value));
             patches.push_back({relocation.FileOffset, std::move(bytes)});

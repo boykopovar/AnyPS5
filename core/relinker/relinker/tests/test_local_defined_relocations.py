@@ -243,6 +243,13 @@ def main():
         run_case("abs-overlap-r32", overlap_r32, [],
                  expected_error="Overlapping relocation target for absolute defined symbol")
 
+        overlap_nested_r64_r32 = build_image(
+            1, 0, 0, sym_type=1, section=SHN_ABS, value=0x1234, slot=0x308,
+            extra_relocations=((0x301, (2 << 32) | 1, 0), (0x304, (2 << 32) | 10, 0)),
+        )
+        run_case("abs-overlap-nested-r64-r32", overlap_nested_r64_r32, [],
+                 expected_error="Overlapping relocation target for absolute defined symbol")
+
         filter_image = make_image(b"\0lib.so\0local_fn\0ext\0dead\0")
         struct.pack_into("<IBBHQQ", filter_image, 0x638, 8, (0 << 4) | 2, 2, 1, 0x220, 0)
         struct.pack_into("<IBBHQQ", filter_image, 0x650, 17, (1 << 4) | 2, 0, 0, 0, 0)
