@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -973,6 +974,49 @@ void RunZeroKeyRepresentative(AgcDriver::VulkanDevice& device, const GuestBlock&
     Expect(before, 0, 0, 0, "a 504-byte variant with one DCC key byte requesting a clear and a 252-byte representative with none");
 }
 
+void RunCachedWriteExtent(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    using AgcDriver::Graphics::StorageTexture;
+    namespace GuestMemory = AgcDriver::GuestMemory;
+
+    auto* texels = block.Texels(0);
+    std::fill_n(texels, Spanning * Height, 0.25f);
+    Entries entries{};
+    const auto narrowImage = Image(texels, Narrow);
+    const auto wideImage = Image(texels, Spanning);
+    std::copy(narrowImage.begin(), narrowImage.end(), entries[0].begin());
+    std::copy(wideImage.begin(), wideImage.end(), entries[1].begin());
+    const auto program = TableProgram(entries);
+    const CompiledShader shader{ShaderStage::Compute, &program, 0};
+    const auto context = device.graphicsContext();
+
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    const auto narrow = StorageTexture::Create(context, *context.detiler, AgcDriver::Graphics::DecodeTextureResource(entries[0]), 0);
+    const auto wide = StorageTexture::Create(context, *context.detiler, AgcDriver::Graphics::DecodeTextureResource(entries[1]), 0);
+    narrow->MarkDirty();
+    wide->MarkDirty();
+    narrow->MarkDirty();
+    GuestMemory::BumpCollectEpoch();
+    Require(ShaderResources::EpochProofs() && GuestMemory::CollectEpoch() != 0, "image table variants: the epoch proof is disabled");
+
+    ShaderResources resources(context, shader);
+    const auto& textures = resources.SampledTextures();
+    Require(textures.size() == 1u && textures.front()->StorageSource() == narrow.get(), "image table variants: the table did not borrow from the narrow storage image");
+    const auto proofState = [] {
+        return std::array{GuestMemory::CollectEpoch(), GuestMemory::ProofSerial(), StorageTexture::PendingSerial(), AgcDriver::Graphics::RetiredImportSerial()};
+    };
+    const auto before = proofState();
+    Require(resources.Revalidate(shader) && proofState() == before, "image table variants: the initial validation did not settle within the epoch");
+    Require(wide->Dirty(), "image table variants: the wide storage image lost its pending write");
+    wide->MarkDirty();
+    const auto write = StorageTexture::LastWrite(AddressOf(texels));
+    Require(write.has_value() && write->width == Spanning && proofState() == before, "image table variants: the wide write did not change just the write record");
+    Require(!resources.Revalidate(shader), "image table variants: the epoch proof kept the narrow representative after the wide storage write");
+
+    ShaderResources rebuilt(context, shader);
+    const auto& rebuiltTextures = rebuilt.SampledTextures();
+    Require(rebuiltTextures.size() == 1u && rebuiltTextures.front()->StorageSource() == wide.get(), "image table variants: the rebuilt table did not borrow from the wide storage image");
+}
+
 void RunThreadDimensions(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     Prepare(block);
     const auto result = Compile(device, block, TableCode, {~0u, ~0u, ~0u}, 0u);
@@ -1037,6 +1081,7 @@ int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
     const bool proofMode = mode == "--fast-revalidate" || mode == "--table-index";
     SetSwitch("APS5_NO_FAST_REVALIDATE", !proofMode);
+    if (mode == "--epoch-write-extent") SetSwitch("APS5_DRAW_PIPELINE");
     if (mode == "--pending-copy-tail") SetSwitch("APS5_CPU_COPIES");
     if (mode == "--table-index") SetSwitch("APS5_TABLE_INDEX");
     try {
@@ -1049,6 +1094,8 @@ int main(int argc, char** argv) {
         }
         if (mode.empty()) {
             RunTests(*device, block);
+        } else if (mode == "--epoch-write-extent") {
+            RunCachedWriteExtent(*device, block);
         } else if (mode == "--fast-revalidate") {
             RunCachedNarrowClear(*device, block);
             RunCachedWideTail(*device, block);
