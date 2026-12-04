@@ -4,6 +4,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -148,6 +149,27 @@ void Warn(std::string_view message) {
 
 std::string Character(int character) {
     return std::string(1, static_cast<char>(character));
+}
+
+char ReadCharacter(const char* place, const char* function) {
+    char character = '\0';
+    CopyIn(&character, place, sizeof(character), std::string(function) + ": unreadable string");
+    return character;
+}
+
+const char* FindCharacter(const char* string, int character, const char* function) {
+    const char target = static_cast<char>(character);
+    std::array<char, 256> buffer;
+    for (const char* cursor = string;;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(cursor);
+        const std::size_t length = std::min<std::size_t>(buffer.size(), 4096 - address % 4096);
+        CopyIn(buffer.data(), cursor, length, std::string(function) + ": unreadable string");
+        for (std::size_t index = 0; index < length; ++index) {
+            if (buffer[index] == target) return cursor + index;
+            if (buffer[index] == '\0') return nullptr;
+        }
+        cursor += length;
+    }
 }
 
 char* ReadArgumentPointer(char* const* arguments, int index, const char* function) {
@@ -440,67 +462,54 @@ int GetoptInternal(
 extern "C" {
 
 int APS5_VABI getopt_nid_postfix(int count, char* const* arguments, const char* options) {
+    constexpr const char* Function = "getopt";
     if (!options) throw std::invalid_argument("getopt: null option string");
-    const std::string optionSpec = CopyGuestCString(options, "getopt: unreadable option string");
-
-    std::string tailStorage;
-    if (optreset_nid_postfix || ReadGuestChar(g_shortPlace, "getopt: unreadable argument") == '\0') {
-        if (optind_nid_postfix >= count) {
-            optreset_nid_postfix = 0;
-            g_shortPlace = g_emptyMessage;
-            return -1;
-        }
-        char* const arg = Argument(arguments, optind_nid_postfix, "getopt");
-        const std::string argText = CopyGuestCString(arg, "getopt: unreadable argument");
+    if (optreset_nid_postfix || optind_nid_postfix >= count || ReadCharacter(g_shortPlace, Function) == '\0') {
         optreset_nid_postfix = 0;
-        if (argText.empty() || argText[0] != '-') {
+        if (optind_nid_postfix >= count) {
             g_shortPlace = g_emptyMessage;
             return -1;
         }
-        if (argText.size() == 1) {
+        g_shortPlace = Argument(arguments, optind_nid_postfix, Function);
+        if (ReadCharacter(g_shortPlace++, Function) != '-') {
             g_shortPlace = g_emptyMessage;
-            if (optionSpec.find('-') == std::string::npos) return -1;
+            return -1;
+        }
+        optopt_nid_postfix = static_cast<signed char>(ReadCharacter(g_shortPlace++, Function));
+        if (optopt_nid_postfix == '-' && ReadCharacter(g_shortPlace, Function) == '\0') {
+            ++optind_nid_postfix;
+            g_shortPlace = g_emptyMessage;
+            return -1;
+        }
+        if (optopt_nid_postfix == 0) {
+            g_shortPlace = g_emptyMessage;
+            if (!FindCharacter(options, '-', Function)) return -1;
             optopt_nid_postfix = '-';
-        } else {
-            optopt_nid_postfix = static_cast<signed char>(argText[1]);
-            if (optopt_nid_postfix == '-' && argText.size() == 2) {
-                ++optind_nid_postfix;
-                g_shortPlace = g_emptyMessage;
-                return -1;
-            }
-            g_shortPlace = arg + 2;
-            tailStorage = argText.substr(2);
         }
     } else {
-        const std::string placeText = CopyGuestCString(g_shortPlace, "getopt: unreadable argument");
-        optopt_nid_postfix = static_cast<signed char>(placeText[0]);
-        ++g_shortPlace;
-        tailStorage = placeText.substr(1);
+        optopt_nid_postfix = static_cast<signed char>(ReadCharacter(g_shortPlace++, Function));
     }
 
-    const std::size_t found = optopt_nid_postfix == ':'
-        ? std::string::npos
-        : optionSpec.find(static_cast<char>(optopt_nid_postfix));
-    if (optopt_nid_postfix == ':' || found == std::string::npos) {
-        if (tailStorage.empty()) ++optind_nid_postfix;
-        if (opterr_nid_postfix && (optionSpec.empty() || optionSpec[0] != ':'))
-            Warn("illegal option -- " + Character(optopt_nid_postfix));
+    const char* found = nullptr;
+    if (optopt_nid_postfix == ':' || (found = FindCharacter(options, optopt_nid_postfix, Function)) == nullptr) {
+        if (ReadCharacter(g_shortPlace, Function) == '\0') ++optind_nid_postfix;
+        if (opterr_nid_postfix && ReadCharacter(options, Function) != ':') Warn("illegal option -- " + Character(optopt_nid_postfix));
         return BadCharacter;
     }
 
-    if (found + 1 >= optionSpec.size() || optionSpec[found + 1] != ':') {
+    if (ReadCharacter(found + 1, Function) != ':') {
         optarg_nid_postfix = nullptr;
-        if (tailStorage.empty()) ++optind_nid_postfix;
+        if (ReadCharacter(g_shortPlace, Function) == '\0') ++optind_nid_postfix;
     } else {
-        if (!tailStorage.empty()) {
+        if (ReadCharacter(g_shortPlace, Function)) {
             optarg_nid_postfix = g_shortPlace;
-        } else if (found + 2 < optionSpec.size() && optionSpec[found + 2] == ':') {
+        } else if (ReadCharacter(found + 2, Function) == ':') {
             optarg_nid_postfix = nullptr;
         } else if (count > ++optind_nid_postfix) {
-            optarg_nid_postfix = ReadArgumentPointer(arguments, optind_nid_postfix, "getopt");
+            optarg_nid_postfix = ReadArgumentPointer(arguments, optind_nid_postfix, Function);
         } else {
             g_shortPlace = g_emptyMessage;
-            if (!optionSpec.empty() && optionSpec[0] == ':') return ':';
+            if (ReadCharacter(options, Function) == ':') return ':';
             if (opterr_nid_postfix) Warn("option requires an argument -- " + Character(optopt_nid_postfix));
             return BadCharacter;
         }

@@ -3,6 +3,10 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
 #include <sys/mman.h>
@@ -11,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -369,6 +374,55 @@ void TestGuardedPointers() {
         std::size_t index = 0;
         std::uint8_t out[64]{};
         RequireInvalidArgument([&] { Slot<Create>(app, 3)(&app, out, &index, sizeof(out), nullptr, nullptr); });
+    }
+    {
+        GuardedPage guardPage;
+        guardPage.SetInaccessible();
+        GuardedPage roPage;
+        roPage.SetReadOnly();
+
+        const std::vector<std::uint8_t> packet = Packet(30, 0x54455354u, 8);
+        WebRtcRtcpApp validApp = Default();
+        Require(ParsePacket(validApp, packet));
+        WebRtcBuffer built{};
+        const int allocsBefore = allocations;
+        const int freesBefore = frees;
+        errno = 57;
+
+        RequireInvalidArgument([&] {
+            _ZNK6webrtc4rtcp10RtcpPacket5BuildEv_nid_postfix(guardPage.As<WebRtcBuffer>(), &validApp);
+        });
+        RequireInvalidArgument([&] {
+            _ZNK6webrtc4rtcp10RtcpPacket5BuildEv_nid_postfix(roPage.As<WebRtcBuffer>(), &validApp);
+        });
+        RequireInvalidArgument([&] {
+            _ZNK6webrtc4rtcp10RtcpPacket5BuildEv_nid_postfix(&built, guardPage.As<void>());
+        });
+
+        const void* badVtablePtr = guardPage.As<void>();
+        RequireInvalidArgument([&] {
+            _ZNK6webrtc4rtcp10RtcpPacket5BuildEv_nid_postfix(&built, &badVtablePtr);
+        });
+
+        const void* nonExecVtable[4] = {nullptr, nullptr, roPage.As<void>(), roPage.As<void>()};
+        const void* nonExecObj = nonExecVtable;
+        RequireInvalidArgument([&] {
+            _ZNK6webrtc4rtcp10RtcpPacket5BuildEv_nid_postfix(&built, &nonExecObj);
+        });
+
+        const void* halfNonExecVtable[4] = {
+            nullptr, nullptr,
+            const_cast<void*>(static_cast<const void* const*>(validApp.vtable)[2]),
+            roPage.As<void>()
+        };
+        const void* halfNonExecObj = halfNonExecVtable;
+        RequireInvalidArgument([&] {
+            _ZNK6webrtc4rtcp10RtcpPacket5BuildEv_nid_postfix(&built, &halfNonExecObj);
+        });
+
+        Require(errno == 57);
+        Require(allocations - frees == allocsBefore - freesBefore);
+        _ZN6webrtc4rtcp3AppD1Ev_nid_postfix(&validApp);
     }
 }
 

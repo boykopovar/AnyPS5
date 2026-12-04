@@ -1,5 +1,9 @@
 # Environment variables
 
+Run `python3 tools/env_reference.py --check` from the repository root to check this table locally.
+It reports missing rows, stale rows and wildcard names found in recognized computed reads. Reads through identifiers
+with no unique known value may be skipped. `--table` prints rows for the reads the scanner found.
+
 The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetting`, `MaskFromEnvironment`, `EnvInt`, `GetEnvironmentVariableA`, `GetEnvironmentVariableW` and `_wgetenv` with a wide literal, `configured`, `PipelineSwitch`, `environmentCount`, `EnvironmentNumber`, `MebibytesFromEnvironment` and `addWideString` (the wide names the Windows entry stub reads). This table lists every `APS5_*` and `ANYPS5_*` name it reads, its kind, the value used when it is unset and what it does, one table per library. Regenerate the names with `python3 tools/env_reference.py --table`; the Conventions check fails when a name the code reads has no row here, or a row's name is no longer read.
 
 ### core/libs
@@ -267,6 +271,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `APS5_SPARSE_FIXTURE_LAYOUT` | path | `core/libs/prx/libSceAgcDriver/tests/execution/UploadCacheReadOnlyFlush.cpp` | | file of page-aligned offset and length pairs used by the optional sparse Vulkan replay |
 | `APS5_UPLOAD_CACHE_MIB` | integer | `core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp` | 512 | budget in MiB for the read-only guest buffer uploads reused across builds; `0` disables the cache |
 | `APS5_IGNORE_DEPTH_TEST` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/State.cpp` |  | renders depth- and stencil-tested draws without a depth target as if the tests always passed |
+| `APS5_HOST_IMAGE_POOL_MIB` | integer | `core/libs/prx/libSceAgcDriver/Graphics/src/BufferPool.cpp` | `1024` | size in MiB of the released image memory in a host memory type (placed there because the device-local heap was over its budget) that the buffer pool keeps for reuse by memory type and exact size, least recently released first out; a device-local heap over its budget does not flush it; `0` frees such memory at once |
 | `APS5_IMAGE_POOL_MIB` | integer | `core/libs/prx/libSceAgcDriver/Graphics/src/BufferPool.cpp` |  | size in MiB of the released image memory the buffer pool keeps for reuse by memory type and size while the device-local heap is under its reported budget, including at most one empty image slab; a quarter of the device tier's budget by default; `0` frees released image memory at once |
 | `APS5_INDEX_IN_PLACE_BEHIND_WRITER` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/RuntimeSwitches.cpp` |  | binds the index range of a draw without mesh stage or primitive restart in place from its host import behind a pending GPU writer, with a barrier before the draw, instead of waiting for the writer and copying the range; the draw then reads each vertex attribute from its whole buffer descriptor, as an indirect draw does, because its highest index is not known on the CPU; APS5_AB can toggle it; with APS5_PROFILE_DRAW it prints one `[index-behind-writer]` line per 10 s summed over every thread, counting each outcome of an attempt (taken, no writer, index limit, mesh stage, primitive restart, vertex offset, unit shadow, pending storage, label or store, copied writer, no import, refused, off) |
 | `APS5_INDIRECT_VERTEX_MIB` | integer | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Draw/IndirectDraw.cpp` | 64 | cap in MiB on a vertex attribute extent, above which a GPU-side indirect draw resolves on the CPU |
@@ -691,7 +696,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `APS5_VERIFY_KNOWN_VALUES` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Memory/BufferCopy.cpp` |  | serves known values through the hook too and counts mismatches |
 | `APS5_VERIFY_OWNED_DRAW_INPUTS` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/Recorder.cpp` |  | compares reused owned input bytes and throws if they differ while the proof still holds |
 | `APS5_VERIFY_PASS_ATTACHMENTS` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp` |  | looks up the attachments of every pass attachment memo hit anew as well, prints the first twenty that differ and counts the checked hits on the `[pass-attachments]` line of `APS5_PIPELINE_STATS` or `APS5_PROFILE_DRAW`; on those draws the target memo does not serve either, so the check is against a full lookup, unless `APS5_VERIFY_TARGET_MEMO` is also set, whose own full lookup the check then uses |
-| `APS5_VERIFY_PROOFS` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp` |  | runs the full walk beside every own-object refresh proof and aborts on a different decision |
+| `APS5_VERIFY_PROOFS` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp` |  | runs the full walk beside every own-object refresh proof and aborts on a different decision; a walk that views a storage image with no results pending where the proof keeps a snapshot of the same surface, or that uploads memory the CPU wrote during the walk, is reported as the same texels instead |
 | `APS5_VERIFY_RECIPE` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | makes the ordinary prepare path beside a recipe hit and compares the answers |
 | `APS5_VERIFY_REGISTER_KEYS` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Draw/DrawRegisterKey.cpp` |  | checks the incremental register fingerprint against the full state |
 | `APS5_VERIFY_SET_LAYOUTS` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp` |  | checks the draw's set layouts against those described from the shaders |
@@ -750,6 +755,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
+| `APS5_GNM_ORDER_COMPUTE_GRAPHICS` | presence | `core/libs/prx/libSceGnmDriver/Export.cpp` |  | makes each `sceGnmDingDong` wait for the work already queued, and the next command buffer submission after it wait for that compute work, so graphics and compute queue passes that share GDS run in submission order; serializes the queues and can stall up to 5 seconds per wait |
 | `APS5_GNM_SUBMIT_WAIT_IDLE` | presence | `core/libs/prx/libSceGnmDriver/Export.cpp` |  | makes each command buffer submission after the first wait for the work already queued, so the GPU trails the title by at most one submission |
 
 ### libSceIme
@@ -830,6 +836,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 |------|------|--------|---------|-------------|
 | `ANYPS5_DISPLAY_INDEX` | integer | `core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp` | 0 | SDL display index used for the initial window size and centered position; invalid or unavailable indices fail window creation; selection does not guarantee the window will not activate |
 | `ANYPS5_FULLSCREEN` | string | `core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp` | windowed | `1` or `borderless` opens the display window fullscreen at the desktop resolution, `0` or `windowed` (or empty) keeps it windowed; any other non-empty value opens it fullscreen as before and prints a warning naming the value; F11 switches in either case |
+| `ANYPS5_HEADLESS` | presence | `core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp` |  | on Linux, selects SDL's offscreen video driver and presents through `VK_EXT_headless_surface` instead of a visible Vulkan window |
 | `ANYPS5_WINDOW_MODE` | string | `core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp` | windowed | `borderless` starts the display window borderless, sized to its display, unless `ANYPS5_FULLSCREEN` opens it fullscreen; any other value, or unset, starts it as a normal window; F2 switches borderless on and off in either case |
 | `ANYPS5_INPUT_CONFIG` | string | `core/libs/prx/libSceVideoOut/src/InputMapping.cpp` |  | path of the input mapping file that binds host keys and mouse to guest pad actions |
 | `ANYPS5_AUDIO_DEVICE` | string | `core/libs/prx/libSceAudioOut/src/AudioOut.cpp` |  | the exact name of a host output device to play the title's audio on; a name that is not listed is refused with the list of output devices in the log, and the default device is used |

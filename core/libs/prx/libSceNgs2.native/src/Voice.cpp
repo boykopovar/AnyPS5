@@ -150,6 +150,20 @@ void Ngs2Voice::SetEvent(std::uint32_t eventId) {
             if (state == Ngs2PlayState::Empty || state == Ngs2PlayState::Stopped) {
                 Ngs2ClearCustomReverb(*this);
                 Ngs2ResetCustomFilterHistory(*this);
+                for (auto& delay : customDelay) {
+                    for (auto& ring : delay.ring) std::fill(ring.begin(), ring.end(), 0.0f);
+                    delay.writePos = 0;
+                }
+                for (auto& conv : customConvolution) {
+                    for (auto& partitions : conv.fdlReal) {
+                        for (auto& partition : partitions) std::fill(partition.begin(), partition.end(), 0.0f);
+                    }
+                    for (auto& partitions : conv.fdlImag) {
+                        for (auto& partition : partitions) std::fill(partition.begin(), partition.end(), 0.0f);
+                    }
+                    for (auto& overlap : conv.overlap) std::fill(overlap.begin(), overlap.end(), 0.0f);
+                    conv.fdlCursor = 0;
+                }
                 if (IsSampler()) {
                     Ngs2ReplaySampler(*this);
                     Ngs2ResetFilterHistory(*this);
@@ -655,6 +669,10 @@ static Ngs2SamplerVoiceFilterParam SamplerFilterParam(const Ngs2VoiceParamHeader
 }
 
 static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
+    if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_DELAY) {
+        Ngs2CheckDelayControl(voice, param);
+        return CopyParam(param);
+    }
     if (param.id == SCE_NGS2_VOICE_PARAM_EVENT) {
         const auto event = ParamAs<Ngs2VoiceEventParam>(param).event_id;
         ValidateDeferredEvent(voice, event);
@@ -697,6 +715,9 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
         const auto index = param.id & 0x1fu;
         if (index >= voice.customPitchShift.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_PITCH_SHIFT) APS5_INVALID_ARG_EX;
         return ParamAs<Ngs2CustomVoicePitchShiftParam>(param);
+    }
+    if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION) {
+        return Ngs2CaptureConvolutionControl(voice, param);
     }
     if (voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER && param.id == SCE_NGS2_SUBMIXER_VOICE_PARAM_USER_FX)
         return ParamAs<Ngs2SubmixerVoiceUserFxParam>(param);
@@ -863,6 +884,9 @@ void Ngs2Voice::ApplyPendingControls() {
                         port.detachedDest = 0;
                         port.destInput = patch.dest_input_id;
                     } else ApplyParam(*this, param);
+                } else if constexpr (std::is_same_v<TValue, Ngs2ConvolutionControl>) {
+                    applyEvents();
+                    Ngs2ApplyConvolutionControl(*this, std::move(value));
                 } else Ngs2ApplyCustomParam(*this, value.header);
             }, control);
             ++applied;
