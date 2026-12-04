@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceLibreSsl/include/Evp.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 
@@ -38,7 +39,13 @@ void CopyGuestBytesOutPreservingErrno(void* guestAddress, const void* hostAddres
 }
 
 void RequireGuestWritablePreservingErrno(void* guestAddress, std::size_t size, const char* caller) {
-    const bool ok = GuestWritable_nid_no_patch(guestAddress, size);
+    const int savedErrno = errno;
+    bool ok = false;
+    {
+        const GuestArena::HostWrite guard(guestAddress, size);
+        ok = guard.Open() && GuestWritable_nid_no_patch(guestAddress, size);
+    }
+    errno = savedErrno;
     if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 

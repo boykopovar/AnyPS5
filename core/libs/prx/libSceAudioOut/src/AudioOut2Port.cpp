@@ -2,6 +2,7 @@
 #include "prx/libSceAudioOut/include/InventoryExports.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -89,6 +90,7 @@ static void AccumulatePadPort(const AudioOut2Port& port, const void* data, Audio
 }
 
 static void AccumulatePort(const AudioOut2Port& port, const void* data, float* out, std::uint32_t frames, const float* volume, float gain) {
+    if (gain == 0.0f) return;
     const auto& fold = *port.fold;
     float in[AUDIO_OUT2_PORT_CHANNELS_MAX];
     for (std::uint32_t frame = 0; frame < frames; frame++) {
@@ -97,6 +99,7 @@ static void AccumulatePort(const AudioOut2Port& port, const void* data, float* o
         float right = 0.0f;
         for (std::uint32_t c = 0; c < port.channels; c++) {
             const float sample = in[c] * volume[c];
+            if (!std::isfinite(sample)) continue;
             if (fold.left[c] != 0.0f) left += sample * fold.left[c];
             if (fold.right[c] != 0.0f) right += sample * fold.right[c];
         }
