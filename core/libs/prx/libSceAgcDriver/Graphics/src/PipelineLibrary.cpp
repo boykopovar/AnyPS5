@@ -2,6 +2,7 @@
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
 #include <array>
@@ -292,11 +293,10 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         }
         VkPipeline handle = VK_NULL_HANDLE;
         lock.unlock();
-        VkResult created;
-        {
+        const VkResult created = PipelineCompileMemory().Compile(0, "vkCreateGraphicsPipelines library", [&] {
             auto pipelineCacheLock = context.LockPipelineCacheForUse();
-            created = context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &handle);
-        }
+            return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &handle);
+        });
         lock.lock();
         Check(created, "vkCreateGraphicsPipelines library");
         cache.emplace(key, handle);
@@ -338,10 +338,10 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
     create.layout = info.layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
     lock.unlock();
-    {
+    Check(PipelineCompileMemory().Compile(0, "vkCreateGraphicsPipelines link", [&] {
         auto pipelineCacheLock = context.LockPipelineCacheForUse();
-        Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &pipeline), "vkCreateGraphicsPipelines link");
-    }
+        return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &pipeline);
+    }), "vkCreateGraphicsPipelines link");
     lock.lock();
     ++device.counters.linked;
     if (GuestMemory::GpuMutex().HeldByThisThread()) ++device.counters.linkedLocked;

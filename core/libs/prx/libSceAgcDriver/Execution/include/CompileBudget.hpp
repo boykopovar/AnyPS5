@@ -1,10 +1,16 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_COMPILEBUDGET_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_COMPILEBUDGET_HPP
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <mutex>
+#include <optional>
+#include <utility>
+#include <vulkan/vulkan_core.h>
 
 namespace AgcDriver {
 
@@ -70,6 +76,164 @@ inline std::uint64_t BackgroundCompileLimitFor(const char* configured) {
 inline CompileBudget& BackgroundCompileBudget() {
     static CompileBudget budget(BackgroundCompileLimitFor(std::getenv("APS5_BACKGROUND_COMPILE_KIB")));
     return budget;
+}
+
+inline std::uint64_t CompileReserveFor(const char* configured) {
+    return (configured != nullptr ? std::strtoull(configured, nullptr, 10) : 0) << 20u;
+}
+
+class CompileMemory {
+public:
+    using Headroom = std::function<std::optional<std::uint64_t>()>;
+
+    static constexpr std::uint64_t HostBytesPerSpirvByte = 448;
+    static constexpr std::uint64_t ReportedSkips = 16;
+
+    static std::uint64_t EstimateHostBytes(std::uint64_t spirvBytes) { return spirvBytes * HostBytesPerSpirvByte; }
+
+    class Idle;
+
+    class Background {
+    public:
+        Background(CompileMemory& memory, std::uint64_t spirvBytes) : memory(memory), bytes(EstimateHostBytes(spirvBytes)), outer(current) {
+            std::unique_lock lock(memory.mutex);
+            for (;;) {
+                if (memory.retrying == 0) {
+                    const auto available = memory.headroom();
+                    if (!available || (*available >= memory.reserve && bytes + memory.backgroundBytes + memory.foregroundBytes <= *available - memory.reserve)) break;
+                    if (memory.background == 0 && memory.foreground == 0) {
+                        if (++memory.skipped <= ReportedSkips) std::fprintf(stderr, "[pipeline-compile] background compile skipped: it needs about %llu MiB of host memory and %llu MiB are available, %llu MiB of them reserved\n", static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(*available >> 20u), static_cast<unsigned long long>(memory.reserve >> 20u));
+                        return;
+                    }
+                }
+                memory.changed.wait_for(lock, memory.poll);
+            }
+            admitted = true;
+            ++memory.background;
+            memory.backgroundBytes += bytes;
+            current = this;
+        }
+
+        ~Background() {
+            if (!admitted) return;
+            current = outer;
+            memory.leave(memory.background, memory.backgroundBytes, bytes);
+        }
+
+        Background(const Background&) = delete;
+        Background& operator=(const Background&) = delete;
+
+        bool Admitted() const { return admitted; }
+
+    private:
+        friend class CompileMemory;
+        friend class Idle;
+        CompileMemory& memory;
+        std::uint64_t bytes;
+        Background* outer;
+        bool admitted = false;
+    };
+
+    class Idle {
+    public:
+        Idle() : held(current) {
+            if (held != nullptr) held->memory.leave(held->memory.background, held->memory.backgroundBytes, held->bytes);
+        }
+
+        ~Idle() {
+            if (held == nullptr) return;
+            std::lock_guard lock(held->memory.mutex);
+            ++held->memory.background;
+            held->memory.backgroundBytes += held->bytes;
+        }
+
+        Idle(const Idle&) = delete;
+        Idle& operator=(const Idle&) = delete;
+
+    private:
+        Background* held;
+    };
+
+    explicit CompileMemory(Headroom headroom, std::chrono::milliseconds poll = std::chrono::milliseconds(500), std::uint64_t reserve = 0) : headroom(std::move(headroom)), poll(poll), reserve(reserve) {}
+
+    VkResult Compile(std::uint64_t spirvBytes, const char* what, const std::function<VkResult()>& create) {
+        if (current != nullptr && &current->memory == this) return create();
+        const auto bytes = EstimateHostBytes(spirvBytes);
+        {
+            std::lock_guard lock(mutex);
+            ++foreground;
+            foregroundBytes += bytes;
+        }
+        struct Leave {
+            CompileMemory& memory;
+            std::uint64_t bytes;
+            bool retrying = false;
+            ~Leave() {
+                if (retrying) {
+                    std::lock_guard lock(memory.mutex);
+                    --memory.retrying;
+                }
+                memory.leave(memory.foreground, memory.foregroundBytes, bytes);
+            }
+        } leave{*this, bytes};
+        const auto result = create();
+        if (result != VK_ERROR_UNKNOWN && result != VK_ERROR_OUT_OF_HOST_MEMORY) return result;
+        {
+            std::unique_lock lock(mutex);
+            ++retrying;
+            leave.retrying = true;
+            ++retries;
+            std::fprintf(stderr, "[pipeline-compile] %s returned %d for %llu SPIR-V bytes; retrying once after %llu background compiles finish\n", what, static_cast<int>(result), static_cast<unsigned long long>(spirvBytes), static_cast<unsigned long long>(background));
+            changed.wait(lock, [&] { return background == 0; });
+        }
+        return create();
+    }
+
+    std::uint64_t BackgroundInFlight() const {
+        std::lock_guard lock(mutex);
+        return background;
+    }
+
+    std::uint64_t Retries() const {
+        std::lock_guard lock(mutex);
+        return retries;
+    }
+
+    std::uint64_t Skipped() const {
+        std::lock_guard lock(mutex);
+        return skipped;
+    }
+
+private:
+    void leave(std::uint64_t& count, std::uint64_t& total, std::uint64_t bytes) {
+        {
+            std::lock_guard lock(mutex);
+            --count;
+            total -= bytes;
+        }
+        changed.notify_all();
+    }
+
+    static inline thread_local Background* current = nullptr;
+    mutable std::mutex mutex;
+    std::condition_variable changed;
+    Headroom headroom;
+    std::chrono::milliseconds poll;
+    std::uint64_t reserve;
+    std::uint64_t background = 0;
+    std::uint64_t backgroundBytes = 0;
+    std::uint64_t foreground = 0;
+    std::uint64_t foregroundBytes = 0;
+    std::uint64_t retrying = 0;
+    std::uint64_t retries = 0;
+    std::uint64_t skipped = 0;
+};
+
+std::optional<std::uint64_t> HostCompileHeadroom();
+
+inline CompileMemory& PipelineCompileMemory() {
+    static CompileMemory memory(HostCompileHeadroom, std::chrono::milliseconds(500), CompileReserveFor(std::getenv("APS5_COMPILE_RESERVE_MB")));
+    return memory;
 }
 
 }
