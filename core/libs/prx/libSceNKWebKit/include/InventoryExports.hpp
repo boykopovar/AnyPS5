@@ -105,7 +105,6 @@ int APS5_VABI WKBundlePageListenForLayoutMilestones();
 int APS5_VABI WKBundlePageNumberForElementById();
 int APS5_VABI WKBundlePageOverlayClear();
 int APS5_VABI WKBundlePageOverlayCreate();
-int APS5_VABI WKBundlePageOverlayFractionFadedIn();
 int APS5_VABI WKBundlePageOverlaySetAccessibilityClient();
 int APS5_VABI WKBundlePageOverlaySetNeedsDisplay();
 int APS5_VABI WKBundlePagePostMessageIgnoringFullySynchronousMode();

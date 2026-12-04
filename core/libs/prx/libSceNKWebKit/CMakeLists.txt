@@ -38,6 +38,28 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKit>")
     endif()
 
+    add_test_executable(guest_nkwebkit_cairo_refs_tests ${LIBS_INCLUDE_DIR}/tests/GuestNKWebKitCairoRefs.cpp)
+    target_include_directories(guest_nkwebkit_cairo_refs_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_nkwebkit_cairo_refs_tests PRIVATE libSceNKWebKit libcairo libc)
+    configure_windows_unwind(guest_nkwebkit_cairo_refs_tests)
+    add_test(NAME guest_nkwebkit_cairo_refs COMMAND guest_nkwebkit_cairo_refs_tests)
+    set_tests_properties(guest_nkwebkit_cairo_refs PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_nkwebkit_cairo_refs PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKit>")
+    endif()
+
+    add_test_executable(guest_nkwebkit_page_overlay_tests ${LIBS_INCLUDE_DIR}/tests/GuestNKWebKitPageOverlay.cpp)
+    target_include_directories(guest_nkwebkit_page_overlay_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_nkwebkit_page_overlay_tests PRIVATE libSceNKWebKit libc)
+    configure_windows_unwind(guest_nkwebkit_page_overlay_tests)
+    add_test(NAME guest_nkwebkit_page_overlay COMMAND guest_nkwebkit_page_overlay_tests)
+    set_tests_properties(guest_nkwebkit_page_overlay PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_nkwebkit_page_overlay PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKit>")
+    endif()
+
     add_test_executable(guest_nkwebkit_numbers_tests ${LIBS_INCLUDE_DIR}/tests/GuestNKWebKitNumbers.cpp)
     target_include_directories(guest_nkwebkit_numbers_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_nkwebkit_numbers_tests PRIVATE libSceNKWebKit libc)
