@@ -67,5 +67,23 @@ class CheckTestRegistrationTests(unittest.TestCase):
         self.assertEqual(lines, ["python3 a.py", "python3 b.py", "echo hi"])
 
 
+    def test_workflow_run_lines_ignores_disabled_jobs_and_steps(self):
+        content = (
+            "jobs:\n  always_off:\n    steps:\n"
+            "      - run: python3 tools/test_disabled_job.py\n"
+            "    if: false\n"
+            "  build:\n    steps:\n"
+            "      - if: ${{ false }}\n        run: python3 tools/test_disabled_before.py\n"
+            "      - run: >-\n          python3\n          tools/test_disabled_after.py\n"
+            "        if: 'false' # disabled for now\n"
+            "      - if: runner.os == 'Linux'\n        run: python3 tools/test_conditional.py\n"
+            "      - run: python3 tools/test_unconditional.py\n"
+            "  off_first:\n    if: ${{ false }}\n    steps:\n"
+            "      - run: |\n          python3 tools/test_disabled_early_job.py\n"
+        )
+        lines = [line.strip() for line in check_test_registration.workflow_run_lines(content)]
+        self.assertEqual(lines, ["python3 tools/test_conditional.py", "python3 tools/test_unconditional.py"])
+
+
 if __name__ == "__main__":
     unittest.main()
