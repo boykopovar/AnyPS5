@@ -8,6 +8,10 @@
 
 - [sceOpusDecCtl](../../../core/libs/prx/libSceOpusDec/Export.cpp) (libSceOpusDec, also sceOpusCeltDecCtl): the effect of requests 4012/4013, 4028, 4029, 4031, 4034/4045, 4046/4047 and 4050/4051 on decoding is not measured; their numbers match libopus's CTLs. Their argument checks, error codes, initial values, stored values and reset follow libSceOpusDec.sprx and libSceOpusCeltDec.sprx (firmware 13.42, run on a PC with AJM stubbed, not measured on a console). Gain and phase inversion go to libopus, and the final range is libopus's; that the AJM decoder scales and reports them the same way is not measured. Reset checks the AJM result words, which the host decoder has none of. Request -1 returns those words: it writes 0 to both before the first decode and throws after one. 4050 set to 1 is stored until reset, but its effect is unknown, so decoding with it set throws. In-band FEC is stored but is not applied to a later packet.
 
+## add Functional
+
+- [libSceOpusDec](../../../core/libs/prx/libSceOpusDec/Export.cpp) (libSceOpusDec) - the host context registry is shared by the single-stream and multistream exports, so a context id is interchangeable between them and either export can terminate the other's idle context; the console's owner and API-family scoping are unverified
+
 # libSceOpusCeltDec
 
 ## change [sceOpusCeltDecDecode]
