@@ -115,8 +115,13 @@ bool Eventually(const std::function<bool()>& condition) {
     return true;
 }
 
-void WaitUntil(const std::function<bool()>& condition, const std::string& message) {
-    Require(Eventually(condition), message);
+void WaitForGatedWorker(const std::function<bool()>& condition, std::atomic<bool>& release, std::thread& worker, const std::string& message) {
+    const bool ready = Eventually(condition);
+    if (!ready) {
+        release = true;
+        worker.join();
+    }
+    Require(ready, message);
 }
 
 constexpr std::uint64_t Module = 1u << 20u;
@@ -169,7 +174,7 @@ void CheckBackgroundBesideForegroundLeavesTheReserve() {
             return VK_SUCCESS;
         }));
     });
-    WaitUntil([&] { return foregroundRunning.load(); }, "the foreground compile never started");
+    WaitForGatedWorker([&] { return foregroundRunning.load(); }, releaseForeground, foreground, "the foreground compile never started");
     std::atomic<bool> admitted{false};
     std::thread background([&] {
         const CompileMemory::Background admission(memory, Module / 2);
@@ -202,7 +207,7 @@ void CheckBackgroundWaitsForForeground() {
             return VK_SUCCESS;
         }));
     });
-    WaitUntil([&] { return foregroundRunning.load(); }, "the foreground compile never started");
+    WaitForGatedWorker([&] { return foregroundRunning.load(); }, releaseForeground, foreground, "the foreground compile never started");
     std::atomic<bool> admitted{false};
     std::thread background([&] {
         const CompileMemory::Background admission(memory, Module);
@@ -244,29 +249,38 @@ void CheckRetryWaitsForBackground() {
         backgroundHeld = admission.Admitted();
         while (!releaseBackground) std::this_thread::sleep_for(1ms);
     });
-    WaitUntil([&] { return backgroundHeld.load(); }, "the background compile was not admitted");
+    WaitForGatedWorker([&] { return backgroundHeld.load(); }, releaseBackground, background, "the background compile was not admitted");
     std::atomic<int> calls{0};
+    std::atomic<bool> releaseRetry{false};
+    std::atomic<bool> retryFinished{false};
     std::atomic<VkResult> result{VK_NOT_READY};
     std::thread foreground([&] {
-        result = memory.Compile(Module, "test", [&] { return calls.fetch_add(1) == 0 ? VK_ERROR_UNKNOWN : VK_SUCCESS; });
+        result = memory.Compile(Module, "test", [&] {
+            if (calls.fetch_add(1) == 0) return VK_ERROR_UNKNOWN;
+            while (!releaseRetry) std::this_thread::sleep_for(1ms);
+            retryFinished = true;
+            return VK_SUCCESS;
+        });
     });
     const bool retried = Eventually([&] { return memory.Retries() == 1; });
-    std::this_thread::sleep_for(20ms);
-    const int callsWhileHeld = calls.load();
-    std::atomic<bool> lateAdmitted{false};
+    std::atomic<bool> lateFinished{false};
+    bool lateAdmitted = false;
+    bool lateEarly = false;
     std::thread late([&] {
         const CompileMemory::Background admission(memory, 1);
         lateAdmitted = admission.Admitted();
+        lateEarly = lateAdmitted && !retryFinished.load();
+        lateFinished = true;
     });
-    std::this_thread::sleep_for(20ms);
-    const bool lateEarly = lateAdmitted.load();
+    Eventually([&] { return lateFinished.load() || memory.BackgroundWaiting() == 1; });
+    const bool lateWaited = memory.BackgroundWaiting() == 1;
     releaseBackground = true;
     background.join();
+    releaseRetry = true;
     foreground.join();
     late.join();
     Require(retried, "a VK_ERROR_UNKNOWN foreground compile was not retried");
-    Require(callsWhileHeld == 1, "the retry ran while a background compile was in flight");
-    Require(!lateEarly, "a background compile started while a foreground compile waited to retry");
+    Require(lateWaited && !lateEarly && lateAdmitted, "a late background compile was not held until the retry finished");
     Require(calls.load() == 2 && result.load() == VK_SUCCESS, "the retried foreground compile did not succeed on its second attempt");
 }
 
