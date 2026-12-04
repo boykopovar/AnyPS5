@@ -879,6 +879,42 @@ int RunAsPs4Process(const char* program) {
     return status;
 }
 
+void CheckObjectSpatializationAndFlush() {
+    Audio3dOpenParameters parameters = Defaults();
+    std::uint32_t id = 7;
+    Require(Open(parameters, &id) == 0 && id == 0, "open for object mixing");
+    std::uint32_t obj = 0;
+    Require(sceAudio3dObjectReserve(0, &obj) == 0 && obj == 1, "reserve object for mixing");
+
+    float pos[3] = {1.0f, 0.0f, 0.0f};
+    float gain = 0.75f;
+    float spread = 0.25f;
+    std::uint32_t priority = 2;
+    std::vector<float> objPcm(parameters.granularity, 0.5f);
+    Audio3dPcm pcmDesc{1, objPcm.data(), parameters.granularity};
+    Audio3dAttribute attrs[5] = {
+        {3, 0, pos, sizeof(pos)},
+        {5, 0, &gain, sizeof(gain)},
+        {4, 0, &spread, sizeof(spread)},
+        {2, 0, &priority, sizeof(priority)},
+        {1, 0, &pcmDesc, sizeof(pcmDesc)},
+    };
+    Require(sceAudio3dObjectSetAttributes(0, obj, 5, attrs) == 0, "set spatial attributes and float pcm");
+
+    std::vector<std::int16_t> bedPcm(parameters.granularity * 2, 1000);
+    Require(sceAudio3dBedWrite(0, 2, 0, bedPcm.data(), parameters.granularity) == 0, "queue bed with object");
+    Require(sceAudio3dPortAdvance(0) == 0, "advance mixes bed and object");
+    RequireLevel(1, 1, "one mixed frame queued");
+
+    Audio3dAttribute resetAttr{7, 0, nullptr, 0};
+    Require(sceAudio3dObjectSetAttributes(0, obj, 1, &resetAttr) == 0, "reset object state");
+    Require(sceAudio3dPortFlush(0) == 0, "flush drains queued frame");
+    RequireLevel(0, 2, "queue empty after flush");
+
+    Require(sceAudio3dObjectUnreserve(0, obj) == 0, "unreserve object");
+    Require(sceAudio3dPortClose(0) == 0, "close port");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -904,6 +940,7 @@ int main(int argc, char** argv) {
     CheckRejectedOpenKeepsFrameSize();
     CheckObjectAttributes();
     CheckObjectAttributeGuestMemory();
+    CheckObjectSpatializationAndFlush();
     CheckBed();
     CheckBedQueue();
     CheckReportHandlers();

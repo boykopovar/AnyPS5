@@ -37,6 +37,28 @@ inline float ReadSample(const Source& source, std::uint32_t frame, std::uint32_t
     return static_cast<float>(static_cast<const std::int16_t*>(source.samples)[index]) / 32768.0f;
 }
 
+inline void SpatializeObject(float x, float y, float z, float gain, float spread, float downmixSpreadRadius, bool heightAware, bool passthrough, float& outGain, float& outPan) {
+    if (passthrough) {
+        outGain = gain;
+        outPan = 0.0f;
+        return;
+    }
+    const float distance = std::sqrt(x * x + y * y + z * z);
+    if (!std::isfinite(distance) || distance <= 1e-6f) {
+        outGain = gain;
+        outPan = 0.0f;
+        return;
+    }
+    const float attenuation = distance <= 1.0f ? 1.0f : (1.0f / distance);
+    const float zNorm = z / distance;
+    const float rearFactor = zNorm < 0.0f ? (0.85f + 0.15f * (1.0f + zNorm)) : 1.0f;
+    const float horiz = heightAware ? distance : std::sqrt(x * x + z * z);
+    const float rawPan = horiz > 1e-6f ? std::clamp(x / horiz, -1.0f, 1.0f) : 0.0f;
+    const float spreadAmount = std::clamp(spread * downmixSpreadRadius, 0.0f, 1.0f);
+    outPan = rawPan * (1.0f - spreadAmount);
+    outGain = gain * attenuation * rearFactor;
+}
+
 inline void MixFrame(const Source* sources, std::size_t count, std::uint32_t granularity, std::vector<std::int16_t>& out) {
     std::vector<float> mix(static_cast<std::size_t>(granularity) * 2, 0.0f);
     for (std::size_t source_index = 0; source_index < count; ++source_index) {

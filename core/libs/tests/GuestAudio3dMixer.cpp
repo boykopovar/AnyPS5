@@ -1,5 +1,6 @@
 #include "Mixer.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -224,6 +225,35 @@ int main() {
     Audio3dInternal::MixFrame(&panned_inf, 1, 1, panned_inf_out);
     Require(panned_inf_out.size() == 2 && panned_inf_out[0] == 0 && panned_inf_out[1] == 16384,
             "hard right pan over left infinity sanitizes zero-multiplied NaN");
+
+    float g = 0.0f;
+    float p = 0.0f;
+    Audio3dInternal::SpatializeObject(-1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, false, false, g, p);
+    Require(std::fabs(g - 1.0f) < 1e-4f && std::fabs(p - (-1.0f)) < 1e-4f, "left position pans hard left");
+    Audio3dInternal::SpatializeObject(1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, false, false, g, p);
+    Require(std::fabs(g - 1.0f) < 1e-4f && std::fabs(p - 1.0f) < 1e-4f, "right position pans hard right");
+    Audio3dInternal::SpatializeObject(0.0f, 0.0f, 2.0f, 1.0f, 0.0f, 1.0f, false, false, g, p);
+    Require(std::fabs(g - 0.5f) < 1e-4f && std::fabs(p) < 1e-4f, "front distance 2 attenuates by half and centers");
+    Audio3dInternal::SpatializeObject(0.0f, 0.0f, -2.0f, 1.0f, 0.0f, 1.0f, false, false, g, p);
+    Require(g < 0.5f && g > 0.3f && std::fabs(p) < 1e-4f, "rear position attenuates slightly more than front");
+    Audio3dInternal::SpatializeObject(1.0f, 0.0f, 0.0f, 0.8f, 0.5f, 1.0f, false, false, g, p);
+    Require(std::fabs(g - 0.8f) < 1e-4f && std::fabs(p - 0.5f) < 1e-4f, "spread pulls pan toward center");
+    Audio3dInternal::SpatializeObject(1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, true, false, g, p);
+    Require(p > 0.6f && p < 0.8f, "height aware reduces pan with elevation");
+    Audio3dInternal::SpatializeObject(5.0f, 0.0f, 0.0f, 0.6f, 0.0f, 1.0f, false, true, g, p);
+    Require(std::fabs(g - 0.6f) < 1e-4f && std::fabs(p) < 1e-4f, "passthrough bypasses spatialization");
+
+    std::int16_t bed_samples[2] = {4000, 4000};
+    std::int16_t obj_samples[1] = {8000};
+    Audio3dInternal::SpatializeObject(1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, false, false, g, p);
+    Audio3dInternal::Source combined[2] = {
+        {bed_samples, 1, 2, false, 1.0f, 0.0f},
+        {obj_samples, 1, 1, false, g, p},
+    };
+    std::vector<std::int16_t> combined_out;
+    Audio3dInternal::MixFrame(combined, 2, 1, combined_out);
+    Require(combined_out.size() == 2 && combined_out[0] == 4000 && combined_out[1] == 12000,
+            "bed and hard-right object mix simultaneously");
 
     return 0;
 }
