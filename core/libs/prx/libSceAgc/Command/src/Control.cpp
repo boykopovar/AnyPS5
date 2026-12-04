@@ -23,8 +23,9 @@ std::uint32_t* WritePredication(CommandBuffer* buffer, std::uint8_t condition, s
 std::uint32_t* WriteMemSemaphore(CommandBuffer* buffer, const volatile void* address, std::uint8_t waitForMailbox, std::uint8_t signalType, std::uint8_t operation, bool asyncCompute, const char* function) {
     const auto prefix = sceAgcDriverUserDataGetPacketSize(4);
     const auto suffix = sceAgcDriverUserDataGetPacketSize(0);
-    if (!TryReserve(buffer, prefix + suffix + 4, function)) return nullptr;
-    auto* result = Allocate(buffer, prefix + 4 + ((operation == 6 || operation == 7) ? suffix : 0), function);
+    const auto count = prefix + 4 + ((operation == 6 || operation == 7) ? suffix : 0);
+    auto* result = TryAllocateQueuePacket(buffer, prefix + suffix + 4, count, function);
+    if (result == nullptr) return nullptr;
     const auto guestAddress = reinterpret_cast<std::uintptr_t>(address);
     const auto low = static_cast<std::uint32_t>(guestAddress);
     const auto high = static_cast<std::uint32_t>(guestAddress >> 32u);

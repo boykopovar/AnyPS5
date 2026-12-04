@@ -12,7 +12,9 @@
 
 #include <algorithm>
 #include <array>
+#include <barrier>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -29,6 +31,7 @@
 #include <new>
 #include <stdexcept>
 #include <span>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -325,6 +328,55 @@ bool APS5_VABI growQueue_nid_no_patch(CommandBuffer* buffer, std::uint32_t count
     return state.reported;
 }
 
+void testConcurrentQueueMemSemaphore(QueueMemSemaphore write) {
+    constexpr std::size_t workers = 4;
+    constexpr unsigned rounds = 1024;
+    constexpr std::uint32_t sentinel = 0xdeadbeefu;
+    constexpr std::size_t packetWords = 11;
+    struct Trial {
+        std::array<std::uint32_t, packetWords + 1> words;
+        QueueAllocation growth;
+        CommandBuffer buffer;
+        std::array<std::uint32_t*, workers> packets{};
+        std::array<bool, workers> threw{};
+    };
+    std::vector<Trial> trials(rounds);
+    for (auto& trial : trials) {
+        trial.words.fill(sentinel);
+        auto* begin = trial.words.data();
+        auto* end = begin + packetWords;
+        trial.buffer = {begin, end, begin, end, growQueue_nid_no_patch, &trial.growth, 0};
+    }
+
+    std::barrier start(static_cast<std::ptrdiff_t>(workers));
+    std::array<std::thread, workers> threads;
+    for (std::size_t worker = 0; worker < workers; ++worker) {
+        threads[worker] = std::thread([&, worker] {
+            for (auto& trial : trials) {
+                start.arrive_and_wait();
+                try {
+                    trial.packets[worker] = write(&trial.buffer, reinterpret_cast<const volatile void*>(8), 0, 1, 6);
+                } catch (const std::exception&) {
+                    trial.threw[worker] = true;
+                }
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+
+    for (const auto& trial : trials) {
+        check(std::none_of(trial.threw.begin(), trial.threw.end(), [](bool threw) { return threw; }),
+              "a concurrent semaphore reservation threw instead of returning null");
+        check(std::count(trial.packets.begin(), trial.packets.end(), trial.words.data()) == 1 &&
+              std::count(trial.packets.begin(), trial.packets.end(), nullptr) == static_cast<std::ptrdiff_t>(workers - 1),
+              "a buffer with room for one semaphore did not have exactly one producer");
+        check(trial.buffer.cursor_up == trial.words.data() + packetWords && trial.words.back() == sentinel,
+              "concurrent semaphore emission advanced past its packet");
+        check(trial.growth.calls == workers - 1 && trial.growth.requested == packetWords,
+              "short concurrent semaphore allocations called growth with the wrong count");
+    }
+}
+
 void testQueueMemSemaphore(QueueMemSemaphore write) {
     const bool asyncCompute = write == sceAgcAcbMemSemaphore;
     constexpr std::uint32_t sentinel = 0xdeadbeefu;
@@ -402,6 +454,8 @@ int main() {
         testMemSemaphoreExecution();
         testQueueMemSemaphore(sceAgcAcbMemSemaphore);
         testQueueMemSemaphore(sceAgcDcbMemSemaphore);
+        testConcurrentQueueMemSemaphore(sceAgcAcbMemSemaphore);
+        testConcurrentQueueMemSemaphore(sceAgcDcbMemSemaphore);
         testLabelRejections();
         testRepeatedRegistration();
         storage.reset();
