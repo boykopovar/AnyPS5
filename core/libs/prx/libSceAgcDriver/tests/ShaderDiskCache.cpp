@@ -2565,23 +2565,25 @@ void verifyLegacyIdentityAndNonDensePlans() {
         plan.denseValueIds = true;
         plan.srtPlanComplete = true;
         plan.resourceTrackingComplete = true;
-        plan.valueStorage.Reserve(2u);
+        plan.valueStorage.Reserve(3u);
         auto* first = plan.valueStorage.Create(IrOpcode::Void, IrType::U32, 5u);
         first->SetImmediateU32(0x1111u);
         auto* second = plan.valueStorage.Create(IrOpcode::Void, IrType::U32, 9u);
         second->SetImmediateU32(0x2222u);
+        auto* sum = plan.valueStorage.Create(IrOpcode::IAdd32, IrType::U32, 17u);
+        sum->SetDetachedOperands({first, second}, {});
         DescriptorSource source{};
         source.dwordCount = 2u;
         source.dwords[0] = first;
-        source.dwords[1] = second;
+        source.dwords[1] = sum;
         plan.descriptorSources.push_back(source);
         const auto bytes = encodedPlan(plan);
         IrResourcePlan decoded;
         require(ShaderDiskCache::DecodePlan(bytes, decoded), "a non-dense plan with denseValueIds set failed to decode");
-        require(!decoded.denseValueIds && decoded.compact.values.empty() && decoded.valueStorage.Size() == 2u, "a non-dense plan kept denseValueIds or built compact storage");
+        require(!decoded.denseValueIds && decoded.compact.values.empty() && decoded.valueStorage.Size() == 3u, "a non-dense plan kept denseValueIds or built compact storage");
         DescriptorValue value;
         SrtWalker{}.EvaluateDescriptorSource(decoded, 0u, SrtRuntime{}, value);
-        require(value.dwordCount == 2u && value.dwords[0] == 0x1111u && value.dwords[1] == 0x2222u, "a non-dense plan did not evaluate safely through the fallback cache");
+        require(value.dwordCount == 2u && value.dwords[0] == 0x1111u && value.dwords[1] == 0x3333u, "a non-dense plan did not evaluate safely through the fallback cache");
     }
 }
 
@@ -2614,6 +2616,18 @@ void verifyPlanRoundTrip() {
     place(handSrt, 0, bufferWords(PlanOutputAddress, 0u, 16u));
     handFixture.regions = {{PlanSrtAddress, handSrt}, {PlanPayloadAddress, {0x3f800000u}}};
     static_cast<void>(verifyRoundTripRuntimes(handBuilt, handDecoded, handFixture, 7u, "hand-built plan"));
+    auto compactHand = handBuiltPlan();
+    compactHand.denseValueIds = true;
+    const auto expandedBytes = encodedPlan(compactHand);
+    ResourceMaterializer::CompactPlan(compactHand);
+    require(!compactHand.compact.values.empty(), "the dense hand-built plan did not compact");
+    require(encodedPlan(compactHand) == expandedBytes, "compact and expanded encoders disagree for Phi, guarded SRT and uniform fill");
+    ResourceMaterializer::DropIrStorage(compactHand);
+    require(compactHand.valueStorage.Size() == 0u && encodedPlan(compactHand) == expandedBytes, "dropping IR changed the serialized plan");
+    IrResourcePlan compactDecoded;
+    require(ShaderDiskCache::DecodePlan(expandedBytes, compactDecoded), "the expanded dense fixture did not decode");
+    static_cast<void>(verifyRoundTripRuntimes(handBuilt, compactHand, handFixture, 7u, "compact hand-built plan"));
+    static_cast<void>(verifyRoundTripRuntimes(handBuilt, compactDecoded, handFixture, 7u, "decoded dense hand-built plan"));
     verifyPlanPayloadDamage(handBuilt, "hand-built plan");
     verifyMalformedPlans();
 
