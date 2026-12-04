@@ -191,7 +191,7 @@ void Driver::execute(Submission& submission) {
         }
         void Finish() {
             if (!working) return;
-            const auto workSerial = driver.submitFlipWork(queue);
+            const auto workSerial = driver.submitFlipWork(queue, SubmitCause::EndOfSubmission);
             working = false;
             driver.finishFlipWork(work, workSerial);
         }
@@ -676,7 +676,7 @@ void Driver::execute(Submission& submission) {
             const bool holdsFlip = std::exchange(flipHold.working, false);
             DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::SubmitEnd, [this, holdsFlip, flipWork = submission.flipWork, progress = submission.progress] {
                 if (holdsFlip) {
-                    finishFlipWork(flipWork, submitFlipWork(0));
+                    finishFlipWork(flipWork, submitFlipWork(0, SubmitCause::OpenWork));
                 } else {
                     const PerformanceTrace::SubmitCauseScope cause(SubmitCause::OpenWork);
                     submitOpenWork(progress);

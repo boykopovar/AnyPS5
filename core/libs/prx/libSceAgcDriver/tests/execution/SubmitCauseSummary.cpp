@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
@@ -15,11 +16,13 @@
 #include <windows.h>
 #endif
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -59,6 +62,9 @@ constexpr std::size_t BlockBytes = 65536;
 constexpr std::size_t LabelOffset = 4096;
 constexpr std::size_t UnwrittenOffset = 8192;
 constexpr std::uint32_t ComputeQueue = 0x20;
+constexpr std::uint32_t OutputHandle = 7;
+
+alignas(4) std::atomic<std::uint32_t> Gate = 0;
 
 alignas(256) std::array<std::uint32_t, 5> StoreOne{0x34020082u, 0x4a040081u, 0xe0701000u, 0x80000201u, 0xbf810000u};
 
@@ -532,6 +538,85 @@ int RunRewind() {
     return 0;
 }
 
+class Request final : public AgcDriver::IFlipRequest {
+public:
+    explicit Request(std::atomic<int>& ready) : ready(ready) {}
+    void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>&) override { ++ready; }
+    void Fail(std::exception_ptr) noexcept override {}
+
+private:
+    std::atomic<int>& ready;
+};
+
+class Output final : public AgcDriver::IVideoOutput {
+public:
+    std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo&) override { return std::make_shared<Request>(ready); }
+    void Fail(std::exception_ptr) noexcept override {}
+    std::atomic<int> ready = 0;
+};
+
+void Flip(std::vector<std::uint32_t>& words) {
+    words.insert(words.end(), {AgcDriver::FlipPacketHeader, OutputHandle, 0xfffffffeu, 1, 0, 0});
+}
+
+void RequireFlipCounts(const SubmitWaitCounts& counts, std::uint64_t openWork, const std::string& what) {
+    const auto flips = counts.submits[static_cast<std::size_t>(SubmitCause::Other)];
+    const auto opens = counts.submits[static_cast<std::size_t>(SubmitCause::OpenWork)];
+    const auto ends = counts.submits[static_cast<std::size_t>(SubmitCause::EndOfSubmission)];
+    const auto expected = "one other submit at the flip, " + std::to_string(openWork) + " open_work submits and one end_of_submission submit";
+    Require(flips == 1 && opens == openWork && ends == 1 && Total(counts) == 2 + openWork, "submit causes: " + what + " did not count " + expected + ":" + Describe(counts));
+    std::cout << "submit causes: " << what << " counted " << expected << '\n';
+}
+
+int RunFlip(const std::string& mode) {
+    auto probe = OpenVulkanTestDevice();
+    if (!probe) return VulkanTestSkipped;
+    probe.reset();
+    const bool rewind = mode == "flip_rewind";
+    const bool skipped = mode == "flip_end_skipped";
+    GuestBlock block;
+    const auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, output);
+    std::vector<std::uint32_t> warm;
+    StoreDispatch(warm, Slot(block, 0));
+    SubmitGraphics(warm, Slot(block, 0));
+    Require(*Slot(block, 0) == 1, "submit causes: the warm-up graphics dispatch did not store");
+    PerformanceTrace::SetOverlayTotals(true);
+
+    std::vector<std::uint32_t> words;
+    StoreDispatch(words, Slot(block, 1));
+    Flip(words);
+    if (skipped) WaitEqual(words, reinterpret_cast<volatile std::uint32_t*>(&Gate), 1);
+    StoreDispatch(words, Slot(block, 2));
+    if (rewind) {
+        words.insert(words.end(), {0xc0005900u, AgcDriver::Pm4::RewindValid});
+        StoreDispatch(words, Slot(block, 3));
+    }
+    const auto before = PerformanceTrace::SubmitWaits();
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&packet) == 0, "submit causes: the flip submit failed");
+    if (skipped) {
+        std::array<std::uint32_t, 2> nop{0xc0001000u, 0};
+        Packet behind{nop.data(), static_cast<std::uint32_t>(nop.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&behind) == 0, "submit causes: the submit behind the gated flip failed");
+        Gate.store(1, std::memory_order_release);
+    }
+    AgcDriverWaitIdle_nid_postfix();
+    const auto counts = Since(before);
+    Require(output->ready.load() == 1, "submit causes: the flip did not reach the video output");
+    for (std::size_t index = 1; index < (rewind ? 4u : 3u); ++index) {
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Slot(block, index)), 4);
+        Require(*Slot(block, index) == 1, "submit causes: dispatch " + std::to_string(index) + " of the flip submission did not store");
+    }
+    RequireFlipCounts(counts, rewind ? 1 : 0, rewind ? "a rewound queue-0 submission that holds a flip" : skipped ? "a submission that holds a flip with another one queued behind it" : "a submission that holds a flip and completes on the draw pipeline");
+
+    PerformanceTrace::SetOverlayTotals(false);
+    AgcDriverUnregisterVideoOutput_nid_postfix(OutputHandle, output);
+    AgcDriverShutdown_nid_postfix();
+    std::cout << "submit cause flip tests passed\n";
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -541,6 +626,7 @@ int main(int argc, char** argv) {
         if (mode == "guest") return RunGuest();
         if (mode == "graphics") return RunGraphics();
         if (mode == "rewind") return RunRewind();
+        if (mode == "flip" || mode == "flip_rewind" || mode == "flip_end_skipped") return RunFlip(mode);
         if (mode == "window") return RunSummaryLine(false);
         if (mode == "interval") return RunSummaryLine(true);
         throw std::runtime_error("submit causes: unknown mode " + mode);
@@ -548,7 +634,7 @@ int main(int argc, char** argv) {
         std::cerr << error.what() << '\n';
         try {
             PerformanceTrace::StopOutput();
-            if (mode == "guest" || mode == "graphics" || mode == "rewind") AgcDriverShutdown_nid_postfix();
+            if (mode == "guest" || mode == "graphics" || mode == "rewind" || mode.starts_with("flip")) AgcDriverShutdown_nid_postfix();
             else DriverTestAccess::Stop();
         } catch (const std::exception& stopError) {
             std::cerr << stopError.what() << '\n';
