@@ -77,14 +77,15 @@ bool PipelineBuildStartLogging() {
 namespace {
 
 std::string buildStartStage(std::uint32_t stage, const ShaderRecompiler::RecompileResult& shader) {
+    const auto words = shader.spirv.Words();
     std::uint64_t fingerprint = 0xcbf29ce484222325ull;
-    for (const auto byte : std::as_bytes(std::span<const std::uint32_t>(shader.spirv.data(), shader.spirv.size()))) {
+    for (const auto byte : std::as_bytes(std::span<const std::uint32_t>(words))) {
         fingerprint ^= static_cast<std::uint8_t>(byte);
         fingerprint *= 0x100000001b3ull;
     }
     const auto identity = DescribedPipelineIdentity(shader);
     char text[160];
-    std::snprintf(text, sizeof(text), " stage %u module %016llx%016llx spirv %zu words fnv %016llx", static_cast<unsigned>(stage), static_cast<unsigned long long>(identity.high), static_cast<unsigned long long>(identity.low), static_cast<std::size_t>(shader.spirv.size()), static_cast<unsigned long long>(fingerprint));
+    std::snprintf(text, sizeof(text), " stage %u module %016llx%016llx spirv %zu words fnv %016llx", static_cast<unsigned>(stage), static_cast<unsigned long long>(identity.high), static_cast<unsigned long long>(identity.low), words.size(), static_cast<unsigned long long>(fingerprint));
     return text;
 }
 
@@ -538,8 +539,7 @@ std::pair<float, float> HostDepthBounds(const Context& context, const State& sta
     return {minBound, maxBound};
 }
 
-std::vector<std::uint32_t> QuantizeFragmentDepth16(const CompiledShader& shader) {
-    const auto words = shader.program->spirv.Words();
+std::vector<std::uint32_t> QuantizeFragmentDepth16(const CompiledShader& shader, std::span<const std::uint32_t> words) {
     Require(words.size() >= 5 && words[0] == spv::MagicNumber && words[3] != 0, "invalid fragment SPIR-V header");
     std::uint32_t glslStd450Id = 0;
     std::uint32_t entryPointId = 0;
@@ -997,8 +997,9 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         for (std::uint32_t i = 0; i < shaders.size(); ++i) {
             const auto& shader = *shaders[i].program;
             const bool fragment = shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment;
-            const auto patched = (barycentricPatches || state.rectList) && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? DemoteVertexLayerOutput(shader.spirv.Words()) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i]) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(shader.spirv.Words()) : std::vector<std::uint32_t>{};
-            const auto words = patched.empty() ? shader.spirv.Words() : std::span<const std::uint32_t>(patched);
+            const auto leased = shader.spirv.Words();
+            const auto patched = (barycentricPatches || state.rectList) && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? DemoteVertexLayerOutput(leased) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i], leased) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(leased) : std::vector<std::uint32_t>{};
+            const std::span<const std::uint32_t> words = patched.empty() ? std::span<const std::uint32_t>(leased) : std::span<const std::uint32_t>(patched);
             _modules[i] = CreateShaderModule(context, words.data(), words.size() * sizeof(std::uint32_t), "vkCreateShaderModule graphics");
             const auto stage = VulkanStage(shaders[i].stage);
             stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
