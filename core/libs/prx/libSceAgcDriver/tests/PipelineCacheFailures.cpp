@@ -474,6 +474,24 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (mode == "read-retry") initialBytes = 32768;
+    const auto* intervalMode = std::getenv("APS5_PIPELINE_CACHE_SAVE_INTERVAL_S");
+    if (mode == "worker" && intervalMode && (std::strcmp(intervalMode, "1") == 0 || std::strcmp(intervalMode, "0") == 0)) {
+        const bool intervalOn = intervalMode[0] == '1';
+        auto cache = std::make_unique<PipelineCache>(context, properties);
+        const auto saved = [&] {
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+                if (entry.path().extension() == ".bin") return true;
+            }
+            return false;
+        };
+        const auto deadline = std::chrono::steady_clock::now() + (intervalOn ? 5s : 12s);
+        while (!saved() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(20ms);
+        Check(saved() == intervalOn, intervalOn ? "the cache did not save at the shorter interval" : "the cache saved with the periodic timer disabled");
+        cache.reset();
+        Check(saved(), "device teardown did not save the cache");
+        Check(caches.empty(), "the interval test leaked Vulkan objects");
+        return 0;
+    }
     auto cache = std::make_unique<PipelineCache>(context, properties);
     cache->SaveNow();
     std::filesystem::path file;
