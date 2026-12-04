@@ -192,21 +192,26 @@ int main() {
         storing.depthTest = true;
         storing.depthCompare = VK_COMPARE_OP_ALWAYS;
         storing.stencil = always;
+        for (const auto shaderControl : {EarlyZThenLateZ, 0u}) {
+            const std::string order = shaderControl == 0u ? "late-Z" : "early-Z";
+            storing.shaderControl = shaderControl;
+            Draw(*device, storing);
+            Check([](std::uint32_t x, std::uint32_t y) { return Covered(0x1, x, y); }, "the storing " + order + " pixel program under quad pixel mask 1");
+            for (std::uint32_t pixel = 0; pixel < Width * Height; ++pixel) {
+                const auto expected = Covered(0x1, pixel % Width, pixel / Width) ? 1u : 0u;
+                Require(Stores[pixel] == expected, "the storing " + order + " pixel program under quad pixel mask 1 stored " + std::to_string(Stores[pixel]) + " at pixel " + std::to_string(pixel) + ", expected " + std::to_string(expected));
+            }
+        }
+        storing.shaderControl = EarlyZThenLateZ;
+        storing.depthWrite = true;
         try {
             Draw(*device, storing);
         } catch (const std::exception& error) {
-            Require(std::string(error.what()).find("differs between the pixels of a quad") != std::string::npos, std::string("a storing early-Z pixel program under a quad mask failed for another reason: ") + error.what());
-            storing.shaderControl = 0u;
-            Draw(*device, storing);
-            Check([](std::uint32_t x, std::uint32_t y) { return Covered(0x1, x, y); }, "the storing late-Z pixel program under quad pixel mask 1");
-            for (std::uint32_t pixel = 0; pixel < Width * Height; ++pixel) {
-                const auto expected = Covered(0x1, pixel % Width, pixel / Width) ? 1u : 0u;
-                Require(Stores[pixel] == expected, "the storing pixel program under quad pixel mask 1 stored " + std::to_string(Stores[pixel]) + " at pixel " + std::to_string(pixel) + ", expected " + std::to_string(expected));
-            }
+            Require(std::string(error.what()).find("for this draw that writes depth or stencil") != std::string::npos, std::string("a storing early-Z pixel program with depth writes under a quad mask failed for another reason: ") + error.what());
             std::puts("quad sample mask depth and stencil tests passed");
             return 0;
         }
-        Require(false, "a quad-masked early-Z pixel program that stores to memory was drawn with depth tests");
+        Require(false, "a quad-masked early-Z pixel program that stores to memory was drawn with depth writes");
         return 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
