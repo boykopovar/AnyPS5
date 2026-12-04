@@ -3447,8 +3447,28 @@ std::map<std::uint64_t, std::size_t>& clearedHtiles() {
     return *cleared;
 }
 
+struct HtileFillState {
+    std::uint64_t serial = 0u;
+    bool pending = false;
+};
+
+std::map<std::uint64_t, HtileFillState>& htileFillStates() {
+    static auto* states = new std::map<std::uint64_t, HtileFillState>();
+    return *states;
+}
+
+std::uint64_t htileFillSerial = 0u;
+
+bool pendingHtileFill(std::uint64_t address) {
+    const auto& states = htileFillStates();
+    const auto found = states.find(address);
+    return found != states.end() && found->second.pending;
+}
+
 void publishRegisteredHtileFills() {
-    registeredHtileFills.store(clearedHtiles().size(), std::memory_order_release);
+    const auto& cleared = clearedHtiles();
+    std::erase_if(htileFillStates(), [&](const auto& state) { return !cleared.contains(state.first); });
+    registeredHtileFills.store(cleared.size(), std::memory_order_release);
 }
 
 std::map<std::uint64_t, std::size_t>::iterator findClearedHtile(const DepthTarget& target) {
@@ -5137,7 +5157,9 @@ void NoteCopyDestination(std::uint64_t address, std::size_t bytes) {
     if (ranges.size() > 256u) ranges.erase(ranges.begin());
 }
 
-bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes) {
+namespace {
+
+bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes, HtileFillNote* pending) {
     forgetCopiesInside(htileAddress, bytes);
     std::lock_guard lock(surfacesMutex());
     forgetHtileReads(htileAddress, bytes);
@@ -5170,10 +5192,62 @@ bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
         existing = true;
     }
     if (!existing) {
-        clearedHtiles()[htileAddress] = bytes;
+        auto& cleared = clearedHtiles();
+        auto& state = htileFillStates()[htileAddress];
+        if (pending != nullptr) {
+            const auto previous = cleared.find(htileAddress);
+            *pending = {htileAddress, ++htileFillSerial, previous != cleared.end() ? std::optional(previous->second) : std::nullopt, state.serial, state.pending};
+            state = {pending->serial, true};
+        } else {
+            state = {++htileFillSerial, false};
+        }
+        cleared[htileAddress] = bytes;
         publishRegisteredHtileFills();
     }
     return completionCandidate;
+}
+
+}
+
+bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes) {
+    return noteHtileDepthClear(htileAddress, bytes, nativeBytes, nullptr);
+}
+
+bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes, HtileFillNote& pending) {
+    DropHtileFill(pending);
+    return noteHtileDepthClear(htileAddress, bytes, nativeBytes, &pending);
+}
+
+void CommitHtileFill(HtileFillNote& note) {
+    if (note.serial == 0u) return;
+    {
+        std::lock_guard lock(surfacesMutex());
+        auto& states = htileFillStates();
+        if (const auto found = states.find(note.address); found != states.end() && found->second.serial == note.serial) found->second.pending = false;
+    }
+    note = {};
+}
+
+void DropHtileFill(HtileFillNote& note) noexcept {
+    if (note.serial == 0u) return;
+    {
+        std::lock_guard lock(surfacesMutex());
+        auto& states = htileFillStates();
+        if (const auto found = states.find(note.address); found != states.end() && found->second.serial == note.serial) {
+            if (note.previousBytes.has_value()) {
+                clearedHtiles()[note.address] = *note.previousBytes;
+                found->second = {note.previousSerial, note.previousPending};
+            } else {
+                clearedHtiles().erase(note.address);
+            }
+            publishRegisteredHtileFills();
+        }
+    }
+    note = {};
+}
+
+std::size_t RegisteredHtileFillCount() {
+    return registeredHtileFills.load(std::memory_order_acquire);
 }
 
 HtileSample SampledHtileClear(const GuestTextureResource& resource) {
@@ -5184,7 +5258,7 @@ HtileSample SampledHtileClear(const GuestTextureResource& resource) {
     const auto covered = [&] {
         std::lock_guard lock(surfacesMutex());
         const auto& cleared = clearedHtiles();
-        return std::any_of(cleared.begin(), cleared.end(), [&](const auto& entry) { return HtileFillCovers(resource.dccAddress, {resource.width, resource.height}, entry.first, entry.second); });
+        return std::any_of(cleared.begin(), cleared.end(), [&](const auto& entry) { return !pendingHtileFill(entry.first) && HtileFillCovers(resource.dccAddress, {resource.width, resource.height}, entry.first, entry.second); });
     };
     if (!covered()) return HtileSample::Unknown;
     if (resource.dimension == TextureDimension::kCube || resource.dimension == TextureDimension::k3D || resource.baseArray != 0u || resource.samples != 1u || ((resource.dimension == TextureDimension::k2DArray || resource.dimension == TextureDimension::k1DArray) && resource.depthOrLastArray > resource.baseArray)) return HtileSample::Unknown;
