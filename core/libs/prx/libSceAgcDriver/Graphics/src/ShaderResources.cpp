@@ -2942,9 +2942,23 @@ bool TableCurrent(ReusedTable& table) {
     }
     if (collect) {
         const auto collectWrites = transferred ? GuestMemory::CollectWritesUncached : GuestMemory::CollectWrites;
-        for (const auto& query : table.queries) {
-            if (!HostOnlySampleRanges(query.address, query.bytes).empty() || !FlushDepthPlanes(query.address, query.bytes).empty()) return false;
-            if (collectWrites(query.address, query.bytes) == 0) return false;
+        const auto guarded = [](std::uint64_t address, std::size_t bytes) {
+            return !HostOnlySampleRanges(address, bytes).empty() || !FlushDepthPlanes(address, bytes).empty();
+        };
+        bool collected = !table.mappingRanges.empty() && table.mappingRanges.size() < table.queries.size();
+        if (collected) {
+            for (const auto& [begin, end] : table.mappingRanges) {
+                const auto bytes = static_cast<std::size_t>(end - begin);
+                if (guarded(begin, bytes)) return false;
+                if (collectWrites(begin, bytes) != 0) continue;
+                collected = false;
+                break;
+            }
+        }
+        if (!collected) {
+            for (const auto& query : table.queries) {
+                if (guarded(query.address, query.bytes) || collectWrites(query.address, query.bytes) == 0) return false;
+            }
         }
     }
     const auto serial = StorageTexture::PendingSerial();
