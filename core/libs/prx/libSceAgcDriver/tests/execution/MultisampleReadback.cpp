@@ -38,7 +38,6 @@ PipelineCacheSynchronization* pipelineCacheSynchronization = nullptr;
 std::uint32_t checkedPipelineCacheUses = 0u;
 
 VKAPI_ATTR VkResult VKAPI_CALL CheckedCreateComputePipelines(VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkComputePipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
-    // The device takes the cache use lock only on drivers whose snapshots must exclude pipeline creation.
     if (pipelineCacheSynchronization != nullptr) {
         bool snapshotAvailable = false;
         std::thread probe([&] {
