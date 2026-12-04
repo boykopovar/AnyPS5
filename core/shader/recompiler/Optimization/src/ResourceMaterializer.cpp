@@ -2380,15 +2380,16 @@ std::shared_ptr<ColumnDecode> columnDecode(const SharedValues<DescriptorValue>& 
     if (installed != entries.end()) {
         chosen = *installed;
         entries.erase(installed);
+        entries.insert(entries.begin(), chosen);
     } else {
         try {
             chosen = std::make_shared<ColumnDecode>(words, interfaceId);
+            entries.insert(entries.begin(), chosen);
         } catch (const std::bad_alloc&) {
             return {};
         }
         tableReuseTotals().columnInsertions.fetch_add(1u, std::memory_order_relaxed);
     }
-    entries.insert(entries.begin(), chosen);
     std::size_t kept = 0;
     std::size_t total = 0;
     while (kept < entries.size() && kept < ColumnDecodeEntries) {
