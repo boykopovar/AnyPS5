@@ -59,6 +59,7 @@ struct FrameRangeAccess {
     static constexpr std::uint32_t Readable = 1;
     static constexpr std::uint32_t Writable = 2;
     static constexpr std::uint32_t Gpu = 4;
+    static constexpr std::uint32_t GpuWritable = 8;
 };
 
 struct FrameMemoryChunk {
