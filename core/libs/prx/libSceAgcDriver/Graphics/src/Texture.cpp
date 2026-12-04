@@ -1748,6 +1748,7 @@ VkFormat StorageFormatOrUndefined(const Context& context, VkFormat format) {
 
 VkFormat UintStorageViewFormat(VkFormat format) {
     switch (format) {
+        case VK_FORMAT_R8_SINT: return VK_FORMAT_R8_UINT;
         case VK_FORMAT_R8_UNORM:
         case VK_FORMAT_R8_SNORM: return VK_FORMAT_R8_UINT;
         case VK_FORMAT_R8G8_UNORM:
