@@ -18,6 +18,7 @@
 #include <initializer_list>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -207,6 +208,11 @@ void RequireData(Bio* bio, const std::string& expected) {
     Require(expected.empty() || (bytes && std::memcmp(bytes, expected.data(), expected.size()) == 0), "buffer data bytes");
     Require(BIO_ctrl_nid_postfix(bio, 10, 0, nullptr) == static_cast<std::int64_t>(expected.size()), "pending bytes");
     Require(BIO_ctrl_nid_postfix(bio, 2, 0, nullptr) == expected.empty(), "EOF flag");
+}
+
+std::filesystem::path UniqueTempPath(const char* name) {
+    static const std::string prefix = std::to_string(std::random_device{}()) + "-";
+    return std::filesystem::temp_directory_path() / (prefix + name);
 }
 
 void TestWritable() {
@@ -934,7 +940,19 @@ void TestFileAndSocket() {
     Require(::close(descriptors[0]) == 0, "close pipe reader");
 #endif
 
-    Require(BIO_new_socket_nid_postfix(-1, 0) == nullptr, "reject negative guest socket");
+    for (const int closeFlag : {0, 1}) {
+        Bio* negative = BIO_new_socket_nid_postfix(-1, closeFlag);
+        Require(negative && negative->initialized && negative->number == -1, "socket BIO around a negative descriptor");
+        Require(negative->method && negative->method->type == 0x405, "negative descriptor BIO uses the socket method");
+        Require(BIO_ctrl_nid_postfix(negative, 8, 0, nullptr) == closeFlag, "negative descriptor BIO keeps its close flag");
+        char byte = 0;
+        Require(negative->method->read(negative, &byte, 1) == -1, "read on a negative descriptor fails");
+        Require(negative->method->write(negative, "x", 1) == -1, "write on a negative descriptor fails");
+        Require(BIO_free_nid_postfix(negative) == 1, "free socket BIO around a negative descriptor");
+    }
+    Bio* lowest = BIO_new_socket_nid_postfix(std::numeric_limits<int>::min(), 0);
+    Require(lowest && lowest->number == std::numeric_limits<int>::min(), "socket BIO keeps any descriptor value");
+    Require(BIO_free_nid_postfix(lowest) == 1, "free socket BIO around the lowest descriptor");
     Bio* socket = BIO_new_socket_nid_postfix(42, 0);
     Require(socket && socket->initialized && socket->number == 42, "guest socket BIO descriptor");
     Require(socket->method && socket->method->type == 0x405, "socket BIO method descriptor");
@@ -1092,8 +1110,8 @@ void TestPrivateKeyFilenameControl(const std::filesystem::path& path, const std:
 
 void TestPrivateKeyFileErrorPaths() {
     constexpr int SslFileTypePem = 1;
-    const auto path = std::filesystem::temp_directory_path() / "anyps5-libressl-private-key-test.pem";
-    const auto missingPath = std::filesystem::temp_directory_path() / "anyps5-libressl-private-key-missing.pem";
+    const auto path = UniqueTempPath("anyps5-libressl-private-key-test.pem");
+    const auto missingPath = UniqueTempPath("anyps5-libressl-private-key-missing.pem");
     constexpr const char* AliasPrefix = "/anyps5-privatekey-test";
     const std::string guestFilename = std::string(AliasPrefix) + "/" + path.filename().string();
     const std::string guestMissingFilename = std::string(AliasPrefix) + "/" + missingPath.filename().string();
@@ -1161,8 +1179,8 @@ void AddChainFilePriorErrors() {
 }
 
 void TestCertificateChainFileErrorPaths() {
-    const auto path = std::filesystem::temp_directory_path() / "anyps5-libressl-certificate-chain-test.pem";
-    const auto missingPath = std::filesystem::temp_directory_path() / "anyps5-libressl-certificate-chain-missing.pem";
+    const auto path = UniqueTempPath("anyps5-libressl-certificate-chain-test.pem");
+    const auto missingPath = UniqueTempPath("anyps5-libressl-certificate-chain-missing.pem");
     constexpr const char* AliasPrefix = "/anyps5-chainfile-test";
     const std::string guestFilename = std::string(AliasPrefix) + "/" + path.filename().string();
     const std::string guestMissingFilename = std::string(AliasPrefix) + "/" + missingPath.filename().string();
@@ -1275,7 +1293,7 @@ void TestCertificateFileLoadPaths() {
     constexpr int BioControlSetFilename = 108;
     constexpr int BioClose = 0x01;
     constexpr int SslFileTypePem = 1;
-    const auto path = std::filesystem::temp_directory_path() / "anyps5-libressl-certificate-test.pem";
+    const auto path = UniqueTempPath("anyps5-libressl-certificate-test.pem");
     const auto directory = path.parent_path().string();
     AddPathAlias_nid_no_patch("/anyps5-cert-test", directory.c_str());
     const std::string filename = "/anyps5-cert-test/" + path.filename().string();
