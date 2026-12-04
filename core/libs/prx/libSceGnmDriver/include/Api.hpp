@@ -58,7 +58,7 @@ std::uint32_t APS5_VABI sceGnmLogicalCuMaskToPhysicalCuMask(std::uint32_t, std::
 int APS5_VABI sceGnmMapComputeQueue(std::uint32_t pipe, std::uint32_t queue, void* ring, std::uint32_t ringSizeInDwords, void* readOffset);
 int APS5_VABI sceGnmRequestFlipAndSubmitDone();
 int APS5_VABI sceGnmRequestMipStatsReportAndReset();
-int APS5_VABI sceGnmSetGsRingSizes();
+int APS5_VABI sceGnmSetGsRingSizes(std::uint32_t esgsRingSize, std::uint32_t gsvsRingSize);
 int APS5_VABI sceGnmSetupMipStatsReport();
 int APS5_VABI sceGnmUnmapComputeQueue(std::uint32_t id);
 int APS5_VABI sceGnmSetEmbeddedPsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t, std::uint32_t shaderId, std::uint32_t);
@@ -98,5 +98,22 @@ int APS5_VABI sceGnmUpdateHsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uin
 int APS5_VABI sceGnmUpdatePsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs);
 int APS5_VABI sceGnmUpdatePsShader350_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs);
 int APS5_VABI sceGnmUpdateVsShader_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, const std::uint32_t* regs, std::uint32_t modifier);
+int APS5_VABI sceGnmRegisterOwner_nid_disambig1(void* handle, const char* name);
+int APS5_VABI sceGnmSetResourceRegistrationUserMemory_nid_disambig1(void);
+int APS5_VABI sceGnmGetResourceShaderGuid_nid_disambig1(void);
+int APS5_VABI sceGnmGetResourceName_nid_disambig1(void);
+int APS5_VABI sceGnmGetResourceType_nid_disambig1(void);
+int APS5_VABI sceGnmRegisterGdsResource_nid_disambig1(void);
+int APS5_VABI sceGnmGetOwnerName_nid_disambig1(void);
+int APS5_VABI sceGnmRegisterResource_nid_disambig1(void);
+int APS5_VABI sceGnmUnregisterAllResourcesForOwner_nid_disambig1(void);
+int APS5_VABI sceGnmUnregisterResource_nid_disambig1(void);
+int APS5_VABI sceGnmSetResourceUserData_nid_disambig1(void);
+int APS5_VABI sceGnmQueryResourceRegistrationUserMemoryRequirements_nid_disambig1(void);
+int APS5_VABI sceGnmGetResourceBaseAddressAndSizeInBytes_nid_disambig1(void);
+int APS5_VABI sceGnmFindResourcesPublic_nid_disambig1(void);
+int APS5_VABI sceGnmGetResourceUserData_nid_disambig1(void);
+int APS5_VABI sceGnmUnregisterOwnerAndResources_nid_disambig1(void);
+int APS5_VABI sceGnmRegisterOwnerForSystem_nid_disambig1(void);
 
 }
