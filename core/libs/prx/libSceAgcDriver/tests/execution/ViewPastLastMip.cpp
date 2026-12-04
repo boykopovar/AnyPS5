@@ -47,12 +47,21 @@ alignas(256) constexpr std::array<std::uint32_t, 7> StoreLastCode{
 constexpr std::uint32_t LoadLayers = 64;
 constexpr std::uint32_t WordsPerLane = 32;
 constexpr std::uint32_t ResultWord = 8;
+constexpr std::uint32_t WrittenMip = 5;
+constexpr std::array<std::uint32_t, 4> WrittenTexel{0x52050010u, 0x52050021u, 0x52050032u, 0x52050043u};
 
 alignas(256) constexpr std::array<std::uint32_t, 16> LoadArrayCode{
     0x34020087, 0x7e040280, 0x7e060280, 0x7e080300,
     0xf0001f28, 0x00010c02, 0xbf8c3f70,
     0xe0701020, 0x80000c01, 0xe0701024, 0x80000d01, 0xe0701028, 0x80000e01, 0xe070102c, 0x80000f01,
     0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 14> StoreArrayCode{
+    0x7e040280, 0x7e060280, 0x7e080300,
+    0x7e1802ff, WrittenTexel[0], 0x7e1a02ff, WrittenTexel[1],
+    0x7e1c02ff, WrittenTexel[2], 0x7e1e02ff, WrittenTexel[3],
+    0xf0201f28, 0x00010c02, 0xbf810000,
 };
 
 std::array<std::uint32_t, 8> TextureDescriptor(const std::uint32_t* texels, std::uint32_t level) {
@@ -150,18 +159,28 @@ void CheckSampledExtraMip(AgcDriver::VulkanDevice& device) {
         static_cast<std::uint32_t>(resultAddress), static_cast<std::uint32_t>((resultAddress >> 32u) & 0xffffu),
         sizeof(result), 0x31016facu,
     };
-    for (const auto level : {5u, 6u}) {
+    const auto bindMip = [&](std::uint32_t level) {
         texture[3] = (texture[3] & ~0xff000u) | (level << 12u) | (level << 16u);
         std::copy(texture.begin(), texture.end(), userData.begin() + 4);
+    };
+    const auto checkLoad = [&](std::uint32_t level, bool afterStore) {
+        bindMip(level);
         result.fill(0u);
         Dispatch(device, LoadArrayCode, userData, LoadLayers);
         for (std::uint32_t layer = 0; layer < LoadLayers; ++layer) {
             for (std::uint32_t channel = 0; channel < 4u; ++channel) {
                 const auto read = result[layer * WordsPerLane + ResultWord + channel];
-                Require(read == value(level, layer, channel), "image_load did not return guest mip " + std::to_string(level) + " at layer " + std::to_string(layer) + ", channel " + std::to_string(channel) + ": " + std::to_string(read));
+                const auto expected = afterStore && level == WrittenMip ? WrittenTexel[channel] : value(level, layer, channel);
+                Require(read == expected, std::string(afterStore ? "image_load after storage write" : "initial image_load") +
+                    " returned an unexpected value at guest mip " + std::to_string(level) + ", layer " + std::to_string(layer) +
+                    ", channel " + std::to_string(channel) + ": " + std::to_string(read));
             }
         }
-    }
+    };
+    for (const auto level : {5u, 6u}) checkLoad(level, false);
+    bindMip(WrittenMip);
+    Dispatch(device, StoreArrayCode, userData, LoadLayers);
+    for (const auto level : {5u, 6u}) checkLoad(level, true);
 }
 
 }
