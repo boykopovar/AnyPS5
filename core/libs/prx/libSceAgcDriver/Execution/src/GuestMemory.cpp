@@ -15,6 +15,7 @@
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include <cerrno>
+#include <deque>
 #include <unordered_set>
 #include <condition_variable>
 #include <mutex>
@@ -330,6 +331,57 @@ std::atomic<std::uint64_t> collectEpochBumps{0};
 std::atomic<std::uint64_t> prefetchRanges{0};
 std::atomic<std::uint64_t> prefetchWalks{0};
 std::atomic<std::uint64_t> unwatchSerial{0};
+
+struct UnwatchChange {
+    std::uint64_t serial;
+    std::uint64_t begin;
+    std::uint64_t end;
+};
+
+struct UnwatchLog {
+    std::mutex mutex;
+    std::deque<UnwatchChange> entries;
+    std::uint64_t incompleteThrough = 0;
+};
+
+UnwatchLog& unwatchLog() {
+    static auto* log = new UnwatchLog;
+    return *log;
+}
+
+void bumpUnwatchSerial(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
+    constexpr std::size_t LogEntries = 4096;
+#ifdef _WIN32
+    constexpr std::uint64_t page = 4096;
+#else
+    const auto page = std::max<std::uint64_t>(4096, ::getpagesize());
+#endif
+    auto& log = unwatchLog();
+    const std::lock_guard lock(log.mutex);
+    const auto serial = unwatchSerial.fetch_add(1, std::memory_order_release) + 1;
+    try {
+        for (const auto& [begin, end] : spans) {
+            if (end < begin || end > std::numeric_limits<std::uint64_t>::max() - (page - 1)) {
+                log.incompleteThrough = serial;
+                continue;
+            }
+            if (begin == end) continue;
+            log.entries.push_back({serial, begin & ~(page - 1), (end + page - 1) & ~(page - 1)});
+        }
+    } catch (const std::bad_alloc&) {
+        log.incompleteThrough = serial;
+    }
+    while (log.entries.size() > LogEntries) {
+        log.incompleteThrough = std::max(log.incompleteThrough, log.entries.front().serial);
+        log.entries.pop_front();
+    }
+}
+
+void bumpUnwatchSerial(std::uint64_t address, std::size_t bytes) {
+    const bool wraps = bytes > std::numeric_limits<std::uint64_t>::max() - address;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, wraps ? 0 : address + bytes}}};
+    bumpUnwatchSerial(span);
+}
 // Walks that reported at least one written page (the ones the probe pass used to double), and the
 // tracker mutex acquisitions that had to wait (APS5_PROFILE_DRAW; see lockTracker).
 std::atomic<std::uint64_t> collectDirty{0};
@@ -2096,7 +2148,7 @@ void watchPrivateMapping(std::uintptr_t address, std::size_t bytes, std::uint64_
         if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
         tracker.stamp(block, tracker.generation, StampKind::Cpu);
     }
-    unwatchSerial.fetch_add(1, std::memory_order_release);
+    bumpUnwatchSerial(address, bytes);
 }
 #endif
 
@@ -2677,6 +2729,16 @@ std::uint64_t UnwatchSerial() {
     return unwatchSerial.load(std::memory_order_acquire);
 }
 
+bool UnwatchChangesSince(std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t& current) {
+    auto& log = unwatchLog();
+    const std::lock_guard lock(log.mutex);
+    current = UnwatchSerial();
+    if (since < log.incompleteThrough || since > current) return false;
+    const auto first = std::upper_bound(log.entries.begin(), log.entries.end(), since, [](std::uint64_t value, const UnwatchChange& entry) { return value < entry.serial; });
+    for (auto it = first; it != log.entries.end(); ++it) spans.emplace_back(it->begin, it->end);
+    return true;
+}
+
 void AdoptLatestCollectEpoch() {
     const auto latest = lastBumpedEpoch.load(std::memory_order_acquire);
     if (latest > HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get()) HostThreadSlot<std::uint64_t, CollectEpochSlot>::Set(latest);
@@ -2829,7 +2891,7 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
 #ifdef _WIN32
     tracker.startHints(address, bytes);
     if (tracker.coverage.Exclude(address, bytes, GuestArena::GuestArenaCommitGeneration_nid_postfix())) {
-        unwatchSerial.fetch_add(1, std::memory_order_release);
+        bumpUnwatchSerial(address, bytes);
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);
     }
@@ -2841,7 +2903,7 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
     }
 #else
     if (GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(address), bytes)) {
-        unwatchSerial.fetch_add(1, std::memory_order_release);
+        bumpUnwatchSerial(address, bytes);
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);
     }
@@ -2982,7 +3044,7 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
         }
         restored = true;
     }
-    if (restored) unwatchSerial.fetch_add(1, std::memory_order_release);
+    if (restored) bumpUnwatchSerial(ranges);
 #else
     static_cast<void>(ranges);
 #endif
