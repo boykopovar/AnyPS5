@@ -3,6 +3,8 @@
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +13,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -222,6 +225,95 @@ void tableDecodeMatchesTexelOffsets() {
     }
 }
 
+void srgbEncodeLutMatchesReference() {
+    const auto reference = [](float linear) -> std::uint8_t {
+        if (!(linear > 0.0f)) return 0u;
+        const float v = std::min(linear, 1.0f);
+        const float encoded = v <= 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+        return static_cast<std::uint8_t>(std::floor(encoded * 255.0f + 0.5f));
+    };
+    const auto& lut = AgcDriver::SrgbEncodeLut();
+    bool exact = true;
+    for (const float edge : {-std::numeric_limits<float>::infinity(), -1.0f, -0.0f, 0.0f, std::numeric_limits<float>::denorm_min(), 0.0031308f, 1.0f, 2.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        exact = exact && AgcDriver::SrgbEncode8(edge) == reference(edge);
+    }
+    for (const auto bits : lut.threshold) {
+        for (int delta = -2; delta <= 2; ++delta) {
+            const auto candidate = static_cast<std::uint32_t>(static_cast<std::int64_t>(bits) + delta);
+            const float value = std::bit_cast<float>(candidate);
+            exact = exact && AgcDriver::SrgbEncode8(value) == reference(value);
+        }
+    }
+    Expect(exact, "the sRGB encode LUT differs from the reference transfer function");
+    for (const float whiteNits : {100.0f, 203.0f, 800.0f, 1000.0f, 4000.0f}) {
+        const AgcDriver::PqToSdrConverter converter(whiteNits);
+        bool pqSame = true;
+        for (std::uint32_t r = 0; pqSame && r < 1024u; r += 37u) {
+            for (std::uint32_t g = 0; pqSame && g < 1024u; g += 53u) {
+                for (std::uint32_t b = 0; pqSame && b < 1024u; b += 71u) {
+                    const std::uint32_t word = r | (g << 10u) | (b << 20u) | (3u << 30u);
+                    pqSame = converter.Convert(word, true) == AgcDriver::PqToSdrPixel(word, true, whiteNits)
+                        && converter.Convert(word, false) == AgcDriver::PqToSdrPixel(word, false, whiteNits);
+                }
+            }
+        }
+        Expect(pqSame, "the PQ to SDR converter differs from PqToSdrPixel");
+    }
+}
+
+void displayBufferCacheAndBoundaries() {
+    resetHost();
+    const auto rejectBuffer = [](const AgcDriver::DisplayBuffer& buffer) {
+        try {
+            static_cast<void>(AgcDriver::DisplayBufferSize(buffer));
+            return false;
+        } catch (const std::exception&) {
+            return true;
+        }
+    };
+    Expect(rejectBuffer({65536, 0x8000000000000000ull, 0, 16, 0, 0}), "zero display width was accepted");
+    Expect(rejectBuffer({65536, 0x8000000000000000ull, 16, 0, 0, 0}), "zero display height was accepted");
+    Expect(rejectBuffer({65536, 0x8000000000000000ull, 128, 16, 1, 64}), "linear pitch smaller than width was accepted");
+    Expect(rejectBuffer({65536, 0x8000000000000000ull, 256, 16, AgcDriver::DisplayTilingGcn, 128, 0, 0, 4096}), "GCN pitch smaller than width was accepted");
+
+    struct Shape {
+        std::uint64_t format;
+        std::uint32_t width;
+        std::uint32_t height;
+        std::uint32_t tiling;
+        std::uint32_t pitch;
+        std::uint32_t alignment;
+    };
+    const std::array<Shape, 7> drsShapes{{
+        {0x8000000000000000ull, 131, 67, 0, 0, 65536},
+        {0x8000000022000000ull, 133, 69, 0, 0, 65536},
+        {0x8100070422000000ull, 137, 71, 0, 0, 65536},
+        {0x8000000000000000ull, 139, 73, AgcDriver::DisplayTilingGcn, 256, 4096},
+        {0x8000000022000000ull, 141, 75, AgcDriver::DisplayTilingGcn, 256, 4096},
+        {0x8000000000000000ull, 143, 77, 1, 160, 65536},
+        {0x8000000000000000ull, 131, 67, 0, 0, 65536},
+    }};
+    bool threadOk = true;
+    std::thread worker([&] {
+        for (int pass = 0; pass < 2 && threadOk; ++pass) {
+            for (const auto& shape : drsShapes) {
+                AgcDriver::DisplayBuffer buffer{65536, shape.format, shape.width, shape.height, shape.tiling, shape.pitch};
+                buffer.alignment = shape.alignment;
+                std::vector<std::byte> source(AgcDriver::DisplayBufferSize(buffer));
+                for (std::size_t i = 0; i < source.size(); ++i) source[i] = static_cast<std::byte>((i * 2246822519u) >> 17u);
+                const auto raw = AgcDriver::DisplayBufferTexels(buffer, source);
+                for (std::uint32_t y = 0; threadOk && y < shape.height; y += 7u) {
+                    for (std::uint32_t x = 0; threadOk && x < shape.width; x += 11u) {
+                        threadOk = std::memcmp(raw.data() + (static_cast<std::size_t>(y) * shape.width + x) * 4u, source.data() + AgcDriver::DisplayBufferOffset(buffer, x, y), 4) == 0;
+                    }
+                }
+            }
+        }
+    });
+    worker.join();
+    Expect(threadOk, "worker thread DRS cache cycling produced mismatched display texels");
+}
+
 }
 
 int main() {
@@ -233,6 +325,8 @@ int main() {
     reportedWhiteLevel();
     forceSdr();
     tableDecodeMatchesTexelOffsets();
+    srgbEncodeLutMatchesReference();
+    displayBufferCacheAndBoundaries();
     if (failures != 0) return 1;
     std::puts("host HDR tests passed");
     return 0;
