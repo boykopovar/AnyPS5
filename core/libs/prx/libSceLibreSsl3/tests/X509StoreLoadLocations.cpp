@@ -325,7 +325,7 @@ Codes ErrorsOf(const std::string& path, std::uint64_t earlier, int expectedResul
     Require(X509_STORE_load_locations_nid_postfix(store, path.c_str(), nullptr) == expectedResult);
     const Codes codes = Drain();
     Require(ObjectCount(store) == expectedObjects);
-    Throws([store] { X509_STORE_free_nid_postfix(store); });
+    X509_STORE_free_nid_postfix(store);
     return codes;
 }
 
@@ -514,7 +514,7 @@ void TestHashedDirectory() {
     LibreSslX509Object kept{};
     Require(bySubject(partialLookup, LibreSslX509LookupX509, &name, &kept) == 1);
     Require(ObjectCount(partial) == 1 && kept.data == StoredObject(partial, 0)->data);
-    Require(Throws([partial] { X509_STORE_free_nid_postfix(partial); }));
+    X509_STORE_free_nid_postfix(partial);
     RemovePathAlias_nid_no_patch("/ca-partial");
     std::filesystem::remove_all(partialDirectory, ignored);
 
