@@ -2,14 +2,17 @@
 #include "prx/libSceAgcDriver/Graphics/src/MappedCacheFile.hpp"
 #include "AllocationFailure.hpp"
 #include "ShaderCacheDirectory.hpp"
+#include "ShaderDiskCache.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -58,6 +61,9 @@ std::atomic<bool> pauseSnapshot{false};
 std::atomic<unsigned> queries{0};
 std::atomic<unsigned> faults{0};
 std::atomic<unsigned> creations{0};
+std::atomic<bool> failMerge{false};
+std::atomic<unsigned> merges{0};
+std::uint32_t payloadDevice = 42;
 std::atomic<unsigned> fills{0};
 std::atomic<bool> truncateData{false};
 std::size_t initialBytes = 64;
@@ -65,7 +71,7 @@ constexpr std::size_t TruncatedHeaderBytes = 20;
 
 std::vector<std::byte> Payload() {
     std::vector<std::byte> bytes(initialBytes);
-    const std::array<std::uint32_t, 4> header{32, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 13, 42};
+    const std::array<std::uint32_t, 4> header{32, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 13, payloadDevice};
     std::memcpy(bytes.data(), header.data(), sizeof(header));
     return bytes;
 }
@@ -99,6 +105,11 @@ VKAPI_ATTR VkResult VKAPI_CALL Merge(VkDevice, VkPipelineCache destination, std:
     if (merged.size() < source.size()) merged.resize(source.size());
     for (std::size_t index = 32; index < source.size(); ++index) {
         if (source[index] != std::byte{0}) merged[index] = source[index];
+    }
+    ++merges;
+    if (failMerge.exchange(false)) {
+        ++faults;
+        AgcDriver::Tests::SetAllocationFailureCountdown(0);
     }
     return VK_SUCCESS;
 }
@@ -475,6 +486,211 @@ int RunMapped(bool lowMemory, std::unique_ptr<PipelineCache> cache, const std::f
 }
 #endif
 
+std::string VersionFolder() {
+    char version[17];
+    std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::SourceVersion()));
+    return version;
+}
+
+std::string FileName() {
+    return "vk-pipelines-000d-002a-00000000-" + std::string(2 * VK_UUID_SIZE, '0') + ".bin";
+}
+
+std::string Text(const std::filesystem::path& path) {
+    const auto bytes = Read(path);
+    return std::string(bytes.begin(), bytes.end());
+}
+
+std::size_t CacheSize(VkPipelineCache cache) {
+    std::lock_guard lock(mutex);
+    return caches.at(cache).size();
+}
+
+void SetEnvironment(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value == nullptr ? "" : value);
+#else
+    if (value != nullptr) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+void SetAge(const std::filesystem::path& file, std::chrono::hours age) {
+    std::filesystem::last_write_time(file, std::filesystem::file_time_type::clock::now() - age);
+}
+
+std::filesystem::path MakeSibling(const std::filesystem::path& root, const Context& context, VkPhysicalDeviceProperties properties, const std::string& folder, std::size_t bytes, std::uint32_t device = 42) {
+    SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", "1");
+    properties.deviceID = device;
+    payloadDevice = device;
+    {
+        PipelineCache writer(context, properties);
+        Grow(writer.Handle(), bytes);
+        writer.SaveNow();
+    }
+    payloadDevice = 42;
+    SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", nullptr);
+    const auto sibling = root / folder;
+    std::filesystem::rename(root / VersionFolder(), sibling);
+    for (const auto& entry : std::filesystem::directory_iterator(sibling)) {
+        if (entry.path().extension() == ".bin" && entry.path().filename() != FileName()) std::filesystem::rename(entry.path(), sibling / FileName());
+    }
+    Check(std::filesystem::exists(sibling / FileName()), "the sibling folder has no cache file");
+    return sibling / FileName();
+}
+
+constexpr std::array<std::string_view, 11> SeedingModes{"own-file", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-truncated", "seed-optout", "seed-alloc", "seed-unloaded", "seed-concurrent-writer"};
+
+int RunSeeding(std::string_view mode, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
+    const auto own = root / VersionFolder() / FileName();
+    auto marker = own;
+    marker += ".seeded";
+    const std::string older = "0000000000000001";
+    const std::string newer = "0000000000000002";
+    if (mode == "seed-concurrent-writer") {
+        const auto sibling = MakeSibling(root, context, properties, older, 4096);
+        const auto before = Read(sibling);
+        {
+            PipelineCache seeded(context, properties);
+            PipelineCache concurrent(context, properties);
+            Check(CacheSize(seeded.Handle()) == 4096 && CacheSize(concurrent.Handle()) == 64, "the newer key was not seeded once");
+            Grow(concurrent.Handle(), 8192);
+            Mark(concurrent.Handle(), 100, std::byte{0});
+            Mark(concurrent.Handle(), 8191, std::byte{0x42});
+            seeded.SaveNow();
+            concurrent.SaveNow();
+        }
+        const auto saved = Read(own);
+        Check(saved.size() == 24 + 8192 && before[24 + 100] != 0 && saved[24 + 100] == before[24 + 100] && saved.back() == 0x42,
+              "the concurrent writer lost the seeded cache or its own entry");
+        Check(Read(sibling) == before && caches.empty(), "the concurrent writer modified the sibling or leaked a cache");
+        return 0;
+    }
+    if (mode == "own-file") {
+        {
+            PipelineCache cache(context, properties);
+            Check(merges == 0 && CacheSize(cache.Handle()) == 64, "a folder with no sibling was seeded");
+            Check(Text(marker) == "none\n", "a folder with no sibling left no marker");
+            Grow(cache.Handle());
+            cache.SaveNow();
+            Check(Read(own).size() == 24 + 128, "the folder's own cache was not saved");
+        }
+        merges = 0;
+        PipelineCache again(context, properties);
+        Check(merges == 0 && CacheSize(again.Handle()) == 128, "the folder's own cache did not load again as saved");
+        Check(Text(marker) == "none\n", "the marker changed on a second start");
+        std::puts("own-file: a folder with no sibling still loads and saves its own cache");
+        return 0;
+    }
+    if (mode == "seed-merge") {
+        const auto sibling = MakeSibling(root, context, properties, older, 4096);
+        const auto before = Read(sibling);
+        merges = 0;
+        {
+            PipelineCache cache(context, properties);
+            Check(merges == 1, "the sibling was not merged exactly once");
+            Check(CacheSize(cache.Handle()) == 4096, "the sibling's entries are not in the live cache");
+            Check(Text(marker) == older + "\n", "the marker does not name the sibling");
+            Check(!std::filesystem::exists(own), "seeding wrote the folder's own cache file itself");
+            cache.SaveNow();
+            Check(Read(own).size() == 24 + 4096, "the merged cache was not saved to the folder's own file");
+        }
+        Check(Read(sibling) == before, "seeding changed the sibling's file");
+        Check(caches.empty(), "seeding leaked Vulkan objects");
+        std::puts("seed-merge: merged the sibling's cache, saved it to the folder's own file and left the sibling alone");
+        return 0;
+    }
+    if (mode == "seed-newest" || mode == "seed-once") {
+        const auto olderFile = MakeSibling(root, context, properties, older, 2048);
+        const auto newerFile = MakeSibling(root, context, properties, newer, 8192);
+        const bool once = mode == "seed-once";
+        SetAge(once ? newerFile : olderFile, 2h);
+        SetAge(once ? olderFile : newerFile, 0h);
+        const std::size_t expected = once ? 2048 : 8192;
+        merges = 0;
+        {
+            PipelineCache cache(context, properties);
+            Check(merges == 1 && CacheSize(cache.Handle()) == expected, "the newest sibling was not the one merged");
+            Check(Text(marker) == (once ? older : newer) + "\n", "the marker names another sibling");
+        }
+        if (once) {
+            SetAge(newerFile, -1h);
+            merges = 0;
+            PipelineCache again(context, properties);
+            Check(merges == 0, "a folder already seeded merged a sibling again");
+            Check(CacheSize(again.Handle()) == expected, "the folder's own cache did not load after seeding");
+            Check(Text(marker) == older + "\n", "a second start rewrote the marker");
+            std::puts("seed-once: the marker stopped a second merge and the folder's own file loaded");
+        } else std::puts("seed-newest: merged the sibling with the newest cache file");
+        return 0;
+    }
+    if (mode == "seed-invalid" || mode == "seed-foreign" || mode == "seed-truncated") {
+        const auto good = MakeSibling(root, context, properties, newer, 4096);
+        const auto bad = MakeSibling(root, context, properties, older, 4096, mode == "seed-foreign" ? 99 : 42);
+        if (mode == "seed-invalid") {
+            std::fstream file(bad, std::ios::binary | std::ios::in | std::ios::out);
+            const std::array<char, 4> zero{};
+            Check(static_cast<bool>(file.write(zero.data(), zero.size())), "could not corrupt the sibling");
+        }
+        if (mode == "seed-truncated") std::filesystem::resize_file(bad, 100);
+        SetAge(good, 2h);
+        merges = 0;
+        for (int start = 0; start < 2; ++start) {
+            PipelineCache cache(context, properties);
+            Check(merges == 0, "a sibling that is not valid for this device was merged");
+            Check(CacheSize(cache.Handle()) == 64, "the live cache changed although the sibling was not valid");
+            Check(Text(marker) == "refused " + older + "\n", "an ignored sibling left no marker");
+        }
+        std::printf("%.*s: ignored the sibling, left a marker and did not look again\n", static_cast<int>(mode.size()), mode.data());
+        return 0;
+    }
+    if (mode == "seed-optout") {
+        MakeSibling(root, context, properties, older, 4096);
+        SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", "1");
+        merges = 0;
+        {
+            PipelineCache cache(context, properties);
+            Check(merges == 0 && CacheSize(cache.Handle()) == 64, "the opt-out switch did not stop seeding");
+            Check(!std::filesystem::exists(marker), "the opt-out switch left a marker");
+        }
+        SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", nullptr);
+        merges = 0;
+        PipelineCache again(context, properties);
+        Check(merges == 1 && CacheSize(again.Handle()) == 4096, "seeding did not run once the switch was removed");
+        std::puts("seed-optout: the switch disabled seeding and left the folder open to it");
+        return 0;
+    }
+    if (mode == "seed-unloaded") {
+        MakeSibling(root, context, properties, older, 4096);
+        merges = 0;
+        PipelineCache cache(context, properties, false);
+        Check(merges == 0 && CacheSize(cache.Handle()) == 64, "a cache that does not load its file was seeded");
+        Check(!std::filesystem::exists(marker), "a cache that does not load its file left a marker");
+        std::puts("seed-unloaded: a cache that does not load its file is not seeded");
+        return 0;
+    }
+    MakeSibling(root, context, properties, older, 4096);
+    merges = 0;
+    failMerge = true;
+    bool failed = false;
+    try {
+        PipelineCache attempt(context, properties);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    Check(failed && faults == 1, "the allocation failure during seeding was not propagated");
+    Check(caches.empty(), "the failed seeding leaked a Vulkan pipeline cache");
+    Check(!std::filesystem::exists(marker), "the failed seeding left a marker");
+    {
+        PipelineCache retry(context, properties);
+        Check(CacheSize(retry.Handle()) == 4096, "seeding could not retry after the allocation failure");
+        Check(Text(marker) == older + "\n", "the retry left no marker");
+    }
+    Check(caches.empty(), "the retry leaked a Vulkan pipeline cache");
+    std::puts("seed-alloc: propagated the allocation failure, released the cache and seeded on the retry");
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -483,7 +699,8 @@ int main(int argc, char** argv) {
     const std::string_view writer = concurrentSave ? argv[2] : "";
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
+    const bool seedingMode = std::find(SeedingModes.begin(), SeedingModes.end(), mode) != SeedingModes.end();
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting" || seedingMode, "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -548,6 +765,8 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceProperties properties{};
     properties.vendorID = 13;
     properties.deviceID = 42;
+    if (seedingMode) return RunSeeding(mode, root, context, properties);
+    SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", "1");
     if (mode == "startup") {
         failStartup = true;
         bool failed = false;
