@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstdint>
@@ -25,6 +26,14 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+
+extern char** environ;
+#endif
 
 namespace {
 
@@ -194,6 +203,27 @@ struct OwnCacheRoot {
     }
 };
 
+bool RunPrebuildFixture(const std::filesystem::path& self) {
+#ifdef _WIN32
+    const auto executable = self.wstring();
+    const auto argument = L"\"" + executable + L"\"";
+    const wchar_t* arguments[]{argument.c_str(), nullptr};
+    return _wspawnv(_P_WAIT, executable.c_str(), arguments) == 0;
+#else
+    auto executable = self.string();
+    char* arguments[]{executable.data(), nullptr};
+    pid_t child = 0;
+    Require(posix_spawnp(&child, executable.c_str(), nullptr, nullptr, arguments, environ) == 0, "could not start the prebuild fixture");
+    int status = 0;
+    pid_t waited = 0;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    Require(waited == child, "could not wait for the prebuild fixture");
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
+}
+
 int WarmedRootTests(const char* self) {
     const OwnCacheRoot shared;
     {
@@ -204,8 +234,7 @@ int WarmedRootTests(const char* self) {
     SetEnvironment("APS5_NO_PIPELINE_JOURNAL", "0");
     SetEnvironment("APS5_PIPELINE_JOURNAL_WAIT", "1");
     for (int run = 0; run < 2; ++run) {
-        const auto status = std::system((std::string("\"") + self + "\"").c_str());
-        Require(status == 0, "the prebuild fixture failed on a cache root an earlier run of it used");
+        Require(RunPrebuildFixture(self), "the prebuild fixture failed on a cache root an earlier run of it used");
         Require(std::filesystem::is_empty(shared.root), "the prebuild fixture wrote into its inherited cache root");
     }
     std::cout << "graphics queue pipeline prebuild test passed (twice on one shared cache root)\n";
