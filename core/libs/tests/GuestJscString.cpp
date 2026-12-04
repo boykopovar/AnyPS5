@@ -453,6 +453,9 @@ static void GuestPointerHardening() {
     errno = 71;
     Require(!JSStringIsEqual(valid, guardHandle) && errno == 71);
     errno = 71;
+    Require(!JSStringIsEqual(guardHandle, guardHandle) && errno == 71);
+    Require(JSStringIsEqual(valid, valid));
+    errno = 71;
     Require(!JSStringIsEqualToUTF8CString(guardHandle, nullptr) && errno == 71);
     errno = 71;
     Require(!JSStringIsEqualToUTF8CString(guardHandle, "ok") && errno == 71);

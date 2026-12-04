@@ -157,10 +157,12 @@ std::unique_ptr<GuestJSString> Decode(const char* text) {
 }
 
 bool Equal(const GuestJSString* first, const GuestJSString* second) {
-    if (first == second) return true;
+    if (!first && !second) return true;
     const auto* checkedFirst = ReadableString(first);
+    if (!checkedFirst) return false;
+    if (first == second) return true;
     const auto* checkedSecond = ReadableString(second);
-    if (!checkedFirst || !checkedSecond) return false;
+    if (!checkedSecond) return false;
     return checkedFirst->nullString == checkedSecond->nullString && checkedFirst->characters == checkedSecond->characters;
 }
 
