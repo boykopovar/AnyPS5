@@ -485,6 +485,35 @@ void testHostNeighbors(const std::filesystem::path& directory) {
 #endif
 }
 
+void testHostOrder(const std::filesystem::path& directory) {
+#ifdef _WIN32
+    constexpr std::size_t Granularity = 64u * 1024u;
+    constexpr std::size_t Page = 4096u;
+    void* region = VirtualAlloc(nullptr, 4 * Granularity, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS);
+    check(region != nullptr, "host region reservation failed");
+    const auto low = address(region);
+    const auto high = low + 2 * Granularity;
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    FrameCaptureWriter writer(directory);
+    writer.WriteRange(high, Page, FrameRangeKind::Host, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable);
+    writer.WriteRange(low, Page, FrameRangeKind::Host, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable);
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+    const FrameCaptureReader reader(directory);
+    check(VirtualFree(region, 0, MEM_RELEASE) != 0, "host region release failed");
+    const auto skipped = restoreMemory(reader);
+    check(skipped.bytes == 0, "a host range listed after a higher one was skipped");
+    for (const auto page : {low, high}) {
+        MEMORY_BASIC_INFORMATION info{};
+        check(VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(page)), &info, sizeof(info)) != 0, "host range query failed");
+        check(info.State == MEM_COMMIT, "a host range listed in descending order is not committed");
+    }
+#else
+    static_cast<void>(directory);
+#endif
+}
+
 void testUnwatched() {
     auto* recorder = AgcDriver::FrameRecorder::Active();
     check(recorder != nullptr, "frame recorder is disabled");
@@ -1533,6 +1562,7 @@ int main(int argc, char** argv) {
         else if (mode == "store_window_stopped") testStoreWindowStopped(directory);
 #ifdef _WIN32
         else if (mode == "fresh_note") testFreshNote(directory);
+        else if (mode == "host_order") testHostOrder(directory);
 #endif
         else if (mode == "gpu_write_before_delta") testGpuWriteBeforeDelta(directory);
         else if (mode == "calls_v1") testVersionOneRefused(directory);
