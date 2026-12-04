@@ -245,19 +245,94 @@ void srgbEncodeLutMatchesReference() {
         }
     }
     Expect(exact, "the sRGB encode LUT differs from the reference transfer function");
+    const auto directPqToSdr = [&](std::uint32_t word, bool redLow, float whiteNits) -> std::array<std::uint8_t, 4> {
+        const auto& nits = AgcDriver::PqEotfNits();
+        const float referenceWhite = AgcDriver::PqReferenceWhite(whiteNits);
+        const float low = nits[word & 0x3ffu] / referenceWhite;
+        const float green = nits[(word >> 10u) & 0x3ffu] / referenceWhite;
+        const float high = nits[(word >> 20u) & 0x3ffu] / referenceWhite;
+        const float r2020 = redLow ? low : high;
+        const float b2020 = redLow ? high : low;
+        std::array<float, 3> rgb{
+            std::max(1.6604910f * r2020 - 0.5876411f * green - 0.0728499f * b2020, 0.0f),
+            std::max(-0.1245505f * r2020 + 1.1328999f * green - 0.0083494f * b2020, 0.0f),
+            std::max(-0.0181508f * r2020 - 0.1005789f * green + 1.1187297f * b2020, 0.0f)};
+        const float luminance = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
+        if (luminance > 0.0f) {
+            float mapped = luminance;
+            if (luminance > AgcDriver::PqToneMapKnee) {
+                const float t = (luminance - AgcDriver::PqToneMapKnee) / (1.0f - AgcDriver::PqToneMapKnee);
+                const float w = (whiteNits / referenceWhite - AgcDriver::PqToneMapKnee) / (1.0f - AgcDriver::PqToneMapKnee);
+                mapped = AgcDriver::PqToneMapKnee + (1.0f - AgcDriver::PqToneMapKnee) * t * (1.0f + t / (w * w)) / (1.0f + t);
+            }
+            const float scale = mapped / luminance;
+            for (auto& channel : rgb) channel = std::min(channel * scale, 1.0f);
+        }
+        return {reference(rgb[2]), reference(rgb[1]), reference(rgb[0]), 0xff};
+    };
     for (const float whiteNits : {100.0f, 203.0f, 800.0f, 1000.0f, 4000.0f}) {
         const AgcDriver::PqToSdrConverter converter(whiteNits);
         bool pqSame = true;
-        for (std::uint32_t r = 0; pqSame && r < 1024u; r += 37u) {
-            for (std::uint32_t g = 0; pqSame && g < 1024u; g += 53u) {
-                for (std::uint32_t b = 0; pqSame && b < 1024u; b += 71u) {
+        for (std::uint32_t code = 0; pqSame && code < 1024u; ++code) {
+            const std::uint32_t word = code | (code << 10u) | (code << 20u) | (3u << 30u);
+            pqSame = converter.Convert(word, true) == directPqToSdr(word, true, whiteNits)
+                && converter.Convert(word, false) == directPqToSdr(word, false, whiteNits);
+        }
+        for (std::uint32_t r = 500u; pqSame && r < 1024u; r += 11u) {
+            for (std::uint32_t g = 500u; pqSame && g < 1024u; g += 13u) {
+                for (std::uint32_t b = 500u; pqSame && b < 1024u; b += 17u) {
                     const std::uint32_t word = r | (g << 10u) | (b << 20u) | (3u << 30u);
-                    pqSame = converter.Convert(word, true) == AgcDriver::PqToSdrPixel(word, true, whiteNits)
-                        && converter.Convert(word, false) == AgcDriver::PqToSdrPixel(word, false, whiteNits);
+                    pqSame = converter.Convert(word, true) == directPqToSdr(word, true, whiteNits)
+                        && converter.Convert(word, false) == directPqToSdr(word, false, whiteNits);
                 }
             }
         }
-        Expect(pqSame, "the PQ to SDR converter differs from PqToSdrPixel");
+        Expect(pqSame, "the PQ to SDR converter differs from direct t / (w * w) reference on highlights");
+    }
+}
+
+void goldenDecodeValues() {
+    resetHost();
+    const auto checkPixel = [](const std::vector<std::byte>& decoded, std::uint32_t width, std::uint32_t x, std::uint32_t y, std::array<std::uint8_t, 4> expected) {
+        const auto base = (static_cast<std::size_t>(y) * width + x) * 4u;
+        return std::to_integer<std::uint8_t>(decoded[base]) == expected[0]
+            && std::to_integer<std::uint8_t>(decoded[base + 1u]) == expected[1]
+            && std::to_integer<std::uint8_t>(decoded[base + 2u]) == expected[2]
+            && std::to_integer<std::uint8_t>(decoded[base + 3u]) == expected[3];
+    };
+    const auto verifyFormat = [&](std::uint64_t format, std::uint32_t tiling, std::uint32_t width, std::uint32_t height, std::uint32_t pitch, std::uint32_t alignment, const void* texelA, const void* texelB, std::size_t texelBytes, std::array<std::uint8_t, 4> expectedA, std::array<std::uint8_t, 4> expectedB) {
+        AgcDriver::DisplayBuffer buffer{65536, format, width, height, tiling, pitch};
+        buffer.alignment = alignment;
+        std::vector<std::byte> source(AgcDriver::DisplayBufferSize(buffer), std::byte{0});
+        const std::uint32_t ax = width > 1u ? 1u : 0u;
+        const std::uint32_t ay = height > 1u ? 1u : 0u;
+        const std::uint32_t bx = width - 1u;
+        const std::uint32_t by = height - 1u;
+        std::memcpy(source.data() + AgcDriver::DisplayBufferOffset(buffer, ax, ay), texelA, texelBytes);
+        std::memcpy(source.data() + AgcDriver::DisplayBufferOffset(buffer, bx, by), texelB, texelBytes);
+        const auto decoded = AgcDriver::DecodeDisplayBuffer(buffer, source);
+        return checkPixel(decoded, width, ax, ay, expectedA) && checkPixel(decoded, width, bx, by, expectedB);
+    };
+
+    const std::array<std::uint8_t, 4> unormA{0x12u, 0x34u, 0x56u, 0x78u};
+    const std::array<std::uint8_t, 4> unormB{0xfeu, 0xdcu, 0xbau, 0x98u};
+    for (const auto [tiling, pitch, align] : {std::array{1u, 160u, 65536u}, std::array{0u, 0u, 65536u}, std::array{AgcDriver::DisplayTilingGcn, 256u, 4096u}}) {
+        Expect(verifyFormat(0x8000000000000000ull, tiling, 131u, 67u, pitch, align, unormA.data(), unormB.data(), 4u, {0x12u, 0x34u, 0x56u, 0x78u}, {0xfeu, 0xdcu, 0xbau, 0x98u}), "golden Bgra8Unorm decode mismatch");
+        Expect(verifyFormat(0x8000000022000000ull, tiling, 131u, 67u, pitch, align, unormA.data(), unormB.data(), 4u, {0x56u, 0x34u, 0x12u, 0x78u}, {0xbau, 0xdcu, 0xfeu, 0x98u}), "golden Rgba8Unorm decode mismatch");
+    }
+
+    const std::uint32_t tenBitA = 0x3acu | (0x255u << 10u) | (0x17bu << 20u) | (0x1u << 30u);
+    const std::uint32_t tenBitB = 0x004u | (0x3ffu << 10u) | (0x200u << 20u) | (0x2u << 30u);
+    for (const auto [tiling, pitch, align] : {std::array{1u, 160u, 65536u}, std::array{0u, 0u, 65536u}, std::array{AgcDriver::DisplayTilingGcn, 256u, 4096u}}) {
+        Expect(verifyFormat(0x8100000022000000ull, tiling, 131u, 67u, pitch, align, &tenBitA, &tenBitB, 4u, {0x5eu, 0x95u, 0xebu, 0xffu}, {0x80u, 0xffu, 0x01u, 0xffu}), "golden Rgb10A2Unorm decode mismatch");
+        Expect(verifyFormat(0x8100000000000000ull, tiling, 131u, 67u, pitch, align, &tenBitA, &tenBitB, 4u, {0xebu, 0x95u, 0x5eu, 0xffu}, {0x01u, 0xffu, 0x80u, 0xffu}), "golden Bgr10A2Unorm decode mismatch");
+    }
+
+    const std::array<std::uint16_t, 4> halfA{0x3400u, 0x3800u, 0x3c00u, 0x3800u};
+    const std::array<std::uint16_t, 4> halfB{0x0000u, 0x3400u, 0x3800u, 0x3c00u};
+    for (const auto [tiling, pitch, align] : {std::array{1u, 160u, 65536u}, std::array{0u, 0u, 65536u}}) {
+        Expect(verifyFormat(0xc001000622000000ull, tiling, 131u, 67u, pitch, align, halfA.data(), halfB.data(), 8u, {0xffu, 0xbcu, 0x89u, 0x80u}, {0xbcu, 0x89u, 0x00u, 0xffu}), "golden Rgba16Float decode mismatch");
+        Expect(verifyFormat(0xc001000600000000ull, tiling, 131u, 67u, pitch, align, halfA.data(), halfB.data(), 8u, {0x89u, 0xbcu, 0xffu, 0x80u}, {0x00u, 0x89u, 0xbcu, 0xffu}), "golden Bgra16Float decode mismatch");
     }
 }
 
@@ -326,6 +401,7 @@ int main() {
     forceSdr();
     tableDecodeMatchesTexelOffsets();
     srgbEncodeLutMatchesReference();
+    goldenDecodeValues();
     displayBufferCacheAndBoundaries();
     if (failures != 0) return 1;
     std::puts("host HDR tests passed");

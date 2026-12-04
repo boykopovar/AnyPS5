@@ -117,11 +117,11 @@ inline std::uint8_t SrgbEncode8(float linear) {
 struct PqToSdrConverter {
     std::array<float, PqCodes> scaledNits{};
     const SrgbEncodeTable& srgb;
-    float invW2;
+    float w2;
 
     explicit PqToSdrConverter(float whiteNits)
         : srgb(SrgbEncodeLut()),
-          invW2(1.0f / (((whiteNits / PqReferenceWhite(whiteNits) - PqToneMapKnee) / (1.0f - PqToneMapKnee)) * ((whiteNits / PqReferenceWhite(whiteNits) - PqToneMapKnee) / (1.0f - PqToneMapKnee)))) {
+          w2(((whiteNits / PqReferenceWhite(whiteNits) - PqToneMapKnee) / (1.0f - PqToneMapKnee)) * ((whiteNits / PqReferenceWhite(whiteNits) - PqToneMapKnee) / (1.0f - PqToneMapKnee))) {
         const auto& nits = PqEotfNits();
         const float referenceWhite = PqReferenceWhite(whiteNits);
         for (std::uint32_t i = 0; i < PqCodes; ++i) scaledNits[i] = nits[i] / referenceWhite;
@@ -139,7 +139,7 @@ struct PqToSdrConverter {
         const float luminance = 0.2126f * r + 0.7152f * g + 0.0722f * b;
         if (luminance > PqToneMapKnee) {
             const float t = (luminance - PqToneMapKnee) / (1.0f - PqToneMapKnee);
-            const float mapped = PqToneMapKnee + (1.0f - PqToneMapKnee) * t * (1.0f + t * invW2) / (1.0f + t);
+            const float mapped = PqToneMapKnee + (1.0f - PqToneMapKnee) * t * (1.0f + t / w2) / (1.0f + t);
             const float scale = mapped / luminance;
             r = std::min(r * scale, 1.0f);
             g = std::min(g * scale, 1.0f);
