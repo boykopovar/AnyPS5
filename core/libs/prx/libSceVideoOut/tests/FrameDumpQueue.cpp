@@ -58,7 +58,11 @@ public:
         const auto name = frameName(index);
         check(mkfifo(name.c_str(), 0600) == 0, "a frame dump pipe could not be created");
         descriptor = open(name.c_str(), O_RDWR);
-        check(descriptor >= 0 && descriptor < FD_SETSIZE, "a frame dump pipe could not be opened");
+        check(descriptor >= 0, "a frame dump pipe could not be opened");
+        if (descriptor >= FD_SETSIZE) {
+            close(descriptor);
+            check(false, "a frame dump pipe descriptor is out of select range");
+        }
     }
 
     ~HeldDump() { close(descriptor); }
