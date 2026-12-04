@@ -127,6 +127,12 @@ int main() {
     Require(_ZN3sce7Toolkit2NP2V24Core12ResponseBase14getServerErrorEv(responseBuf) == nullptr);
     Require(_ZN3sce7Toolkit2NP2V24Core8ResponseINS3_5EmptyEE5resetEv(nullptr) == kErrorIncorrectArguments);
     Require(_ZN3sce7Toolkit2NP2V24Core8ResponseINS3_5EmptyEE5resetEv(reinterpret_cast<void*>(0x10)) == kErrorIncorrectArguments);
+    std::uint8_t unregisteredBuf[16] = {};
+    _ZN3sce7Toolkit2NP2V24Core12ResponseBase13setReturnCodeEi(unregisteredBuf, 456);
+    _ZN3sce7Toolkit2NP2V24Core12ResponseBase9setLockedEb(unregisteredBuf, true);
+    Require(_ZN3sce7Toolkit2NP2V24Core12ResponseBase13getReturnCodeEv(unregisteredBuf) == 0);
+    Require(!_ZN3sce7Toolkit2NP2V24Core12ResponseBase8isLockedEv(unregisteredBuf));
+    Require(_ZN3sce7Toolkit2NP2V24Core8ResponseINS3_5EmptyEE5resetEv(unregisteredBuf) == 0);
     Require(errno == 71 && *__error_nid_postfix() == 71);
 
     Require(_ZN3sce7Toolkit2NP2V27NpUtils17checkAvailabilityERKNS3_7Request17CheckAvailabilityEPNS2_4Core8ResponseINS8_5EmptyEEE(nullptr, responseBuf) == kErrorIncorrectArguments);

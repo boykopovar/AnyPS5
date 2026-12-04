@@ -74,30 +74,34 @@ void UnregisterResponse(void* self) {
     g_responses.erase(self);
 }
 
-int ValidateRequestAndResponse(const void* request, void* response) {
+int SubmitOfflineRequest(const void* request, void* response) {
     {
         std::lock_guard lock(g_stateMutex);
         if (!g_initialized) return kErrorNotInitialized;
     }
     if (!ProbeReadable(request) || !ProbeReadable(response)) return kErrorIncorrectArguments;
     std::lock_guard lock(g_stateMutex);
+    if (!g_initialized) return kErrorNotInitialized;
     const auto it = g_responses.find(response);
-    if (it != g_responses.end() && it->second.locked) return kErrorLockedResponse;
-    return 0;
-}
-
-int SubmitOfflineRequest(const void* request, void* response) {
-    const int status = ValidateRequestAndResponse(request, response);
-    if (status != 0) return status;
-    std::lock_guard lock(g_stateMutex);
-    const auto it = g_responses.find(response);
-    if (it != g_responses.end()) it->second.returnCode = kNpErrorSignedOut;
+    if (it != g_responses.end()) {
+        if (it->second.locked) return kErrorLockedResponse;
+        it->second.returnCode = kNpErrorSignedOut;
+    }
     return kNpErrorSignedOut;
 }
 
 int SubmitUnimplementedTrophyRequest(const void* request, void* response, const char* funcName) {
-    const int status = ValidateRequestAndResponse(request, response);
-    if (status != 0) return status;
+    {
+        std::lock_guard lock(g_stateMutex);
+        if (!g_initialized) return kErrorNotInitialized;
+    }
+    if (!ProbeReadable(request) || !ProbeReadable(response)) return kErrorIncorrectArguments;
+    {
+        std::lock_guard lock(g_stateMutex);
+        if (!g_initialized) return kErrorNotInitialized;
+        const auto it = g_responses.find(response);
+        if (it != g_responses.end() && it->second.locked) return kErrorLockedResponse;
+    }
     NotImplemented_nid_no_patch(funcName);
 }
 
@@ -258,7 +262,8 @@ int APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase13getReturnCodeEv(const vo
 void APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase13setReturnCodeEi(void* self, const int returnCode) {
     if (!ProbeReadable(self)) return;
     std::lock_guard lock(g_stateMutex);
-    g_responses[self].returnCode = returnCode;
+    const auto it = g_responses.find(self);
+    if (it != g_responses.end()) it->second.returnCode = returnCode;
 }
 
 bool APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase8isLockedEv(const void* self) {
@@ -271,7 +276,8 @@ bool APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase8isLockedEv(const void* s
 void APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase9setLockedEb(void* self, const bool locked) {
     if (!ProbeReadable(self)) return;
     std::lock_guard lock(g_stateMutex);
-    g_responses[self].locked = locked;
+    const auto it = g_responses.find(self);
+    if (it != g_responses.end()) it->second.locked = locked;
 }
 
 void* APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase14getServerErrorEv(const void* self) {
@@ -284,13 +290,15 @@ void* APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase14getServerErrorEv(const
 void APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase14setServerErrorEPNS3_11ServerErrorE(void* self, void* serverError) {
     if (!ProbeReadable(self)) return;
     std::lock_guard lock(g_stateMutex);
-    g_responses[self].serverError = serverError;
+    const auto it = g_responses.find(self);
+    if (it != g_responses.end()) it->second.serverError = serverError;
 }
 
 void APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase11resetValuesEv(void* self) {
     if (!ProbeReadable(self)) return;
     std::lock_guard lock(g_stateMutex);
-    g_responses[self] = ResponseState{};
+    const auto it = g_responses.find(self);
+    if (it != g_responses.end()) it->second = ResponseState{};
 }
 
 void APS5_VABI _ZN3sce7Toolkit2NP2V24Core8ResponseINS3_5EmptyEEC1Ev(void* self) {
@@ -312,9 +320,10 @@ void APS5_VABI _ZN3sce7Toolkit2NP2V24Core8ResponseINS3_5EmptyEED2Ev(void* self) 
 int APS5_VABI _ZN3sce7Toolkit2NP2V24Core8ResponseINS3_5EmptyEE5resetEv(void* self) {
     if (!ProbeReadable(self)) return kErrorIncorrectArguments;
     std::lock_guard lock(g_stateMutex);
-    auto& state = g_responses[self];
-    if (state.locked) return kErrorLockedResponse;
-    state = ResponseState{};
+    const auto it = g_responses.find(self);
+    if (it == g_responses.end()) return 0;
+    if (it->second.locked) return kErrorLockedResponse;
+    it->second = ResponseState{};
     return 0;
 }
 
