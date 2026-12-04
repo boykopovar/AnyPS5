@@ -760,6 +760,17 @@ void testNormalizedConstantsDeclineTruncatedMemoryOperands() {
     check(NormalizeSpirvConstants(words) != words, "normalization declined a complete aligned load");
 }
 
+void testNormalizedConstantsDeclineIncompleteSwitchCases() {
+    auto words = constantUseModule(7u, 4u, 9u);
+    words[3] = 15u;
+    words.insert(words.end() - 2, {spirvOp(3, spv::OpSelectionMerge), 14u, spv::SelectionControlMaskNone,
+                                  spirvOp(3, spv::OpSwitch), 7u, 14u, spirvOp(2, spv::OpLabel), 14u});
+    check(NormalizeSpirvConstants(words) != words, "normalization declined a switch with no cases");
+    words[words.size() - 7u] = spirvOp(4, spv::OpSwitch);
+    words.insert(words.end() - 4, 0u);
+    check(NormalizeSpirvConstants(words) == words, "normalization rewrote a module with an incomplete switch case");
+}
+
 void testSpecializedIdentitiesFold() {
     SpirvModule module;
     module.EmitCapability(spv::CapabilityShader);
@@ -1249,6 +1260,7 @@ void testUntypedResultsAtTheBoundAreRejected() {
 
 int main() {
     testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder();
+    testNormalizedConstantsDeclineIncompleteSwitchCases();
     testNormalizedConstantsDeclineTruncatedMemoryOperands();
     testNormalizedIdsStayBelowTheInputBound();
     testNormalizedWordsIgnoreTheInputBoundAndAreIdempotent();

@@ -454,10 +454,13 @@ bool VisitIdOperands(const TInstruction& instruction, std::uint32_t switchLitera
     case spv::OpBranchConditional:
         only({1, 2, 3});
         return true;
-    case spv::OpSwitch:
+    case spv::OpSwitch: {
+        const auto caseWords = static_cast<std::size_t>(switchLiteralWords) + 1u;
+        if (size < 3u || (size - 3u) % caseWords != 0u) return false;
         only({1, 2});
-        for (std::size_t index = 3; index + switchLiteralWords < size; index += switchLiteralWords + 1u) visit(index + switchLiteralWords);
+        for (std::size_t index = 3; index < size; index += caseWords) visit(index + switchLiteralWords);
         return true;
+    }
     case spv::OpImageSampleImplicitLod:
     case spv::OpImageSampleExplicitLod:
     case spv::OpImageSampleProjImplicitLod:
