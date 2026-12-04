@@ -546,6 +546,8 @@ void GuestPointers(const Key& key) {
         "wrong short signature length returns 0 without reading guard signature");
     Require(EVP_DigestVerifyFinal_nid_postfix(&context, guard.Guard(), validSig.size() + 1000000) == 0,
         "wrong oversized signature length returns 0 without reading guard signature");
+    Require(EVP_DigestVerifyFinal_nid_postfix(&context, guard.Guard(), (std::size_t {1} << 32) + validSig.size()) == 0,
+        "narrowed 32-bit-wrapped signature length returns 0 without reading guard signature");
     Require(EVP_MD_CTX_cleanup_nid_postfix(&context) == 1, "cleanup after watched pctx");
     Require(References(key) == 1, "guest pointer checks leave one key reference");
 }

@@ -175,6 +175,9 @@ int APS5_VABI RsaVerify(PkeyContext* context, const unsigned char* signature, st
     const int modulusSize = RSA_size_nid_postfix(rsa);
     if (method.digest) {
         if (method.padding == PaddingPkcs1) {
+            if (signatureLength > static_cast<std::size_t>(std::numeric_limits<unsigned int>::max())) {
+                return RSA_verify_nid_postfix(method.digest->type, data, static_cast<unsigned int>(dataLength), nullptr, 0, rsa);
+            }
             std::vector<unsigned char> signatureCopy;
             const unsigned char* verifySignature = signature;
             if (modulusSize > 0 && signatureLength == static_cast<std::size_t>(modulusSize)) {
@@ -189,6 +192,9 @@ int APS5_VABI RsaVerify(PkeyContext* context, const unsigned char* signature, st
         NotImplemented_nid_no_patch("EVP_DigestVerifyFinal with RSA X9.31 padding");
     }
     if (!SetupTemporaryBuffer(method, *rsa, "pkey_rsa_verify")) return -1;
+    if (signatureLength > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return RSA_public_decrypt_nid_postfix(0, nullptr, method.buffer, rsa, method.padding) > 0 ? 0 : 0;
+    }
     std::vector<unsigned char> signatureCopy;
     const unsigned char* decryptSignature = signature;
     if (modulusSize > 0 && signatureLength == static_cast<std::size_t>(modulusSize)) {
@@ -399,8 +405,16 @@ PkeyContext* DuplicateContext(PkeyContext* context) {
     copy->key = localContext.key;
     copy->peerKey = localContext.peerKey;
     copy->operation = localContext.operation;
-    if (localContext.method->copy(copy, context) > 0) return copy;
-    FreeContext(copy);
+    struct CopyGuard {
+        PkeyContext* value;
+        ~CopyGuard() {
+            if (value) FreeContext(value);
+        }
+    } copyGuard {copy};
+    if (localContext.method->copy(copy, context) > 0) {
+        copyGuard.value = nullptr;
+        return copy;
+    }
     return nullptr;
 }
 
@@ -538,10 +552,17 @@ int APS5_VABI EVP_DigestVerifyFinal_nid_postfix(EvpMdContext* context, unsigned 
     CopyIn(&localPkeyContext, pkeyContext, sizeof(localPkeyContext), std::string(__func__) + ": unreadable key context");
     RequireOurMethod(localPkeyContext, __func__);
     EvpMdContext copy {};
+    struct MdCopyGuard {
+        EvpMdContext* value;
+        ~MdCopyGuard() {
+            if (value) EVP_MD_CTX_cleanup_nid_postfix(value);
+        }
+    } mdCopyGuard {&copy};
     if (!CopyContext_nid_no_patch(copy, localContext, __func__)) return -1;
     unsigned char digest[MaxDigestSize];
     std::uint32_t digestLength = 0;
     const int finalized = EVP_DigestFinal_ex_nid_postfix(&copy, digest, &digestLength);
+    mdCopyGuard.value = nullptr;
     EVP_MD_CTX_cleanup_nid_postfix(&copy);
     if (!finalized) return finalized;
     return VerifyWithKey(pkeyContext, signature, signatureLength, digest, digestLength);
