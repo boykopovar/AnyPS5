@@ -8,4 +8,18 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(${tests} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    if(NOT ANYPS5_AGC_EXECUTION_TESTS OR "SkippedDispatchPrebuild" IN_LIST ANYPS5_AGC_EXECUTION_TESTS)
+        add_test(NAME agc_driver_skipped_dispatch_prebuild_warm COMMAND ${CMAKE_COMMAND}
+            "-DTEST=$<TARGET_FILE:agc_driver_skipped_dispatch_prebuild_tests>"
+            "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
+            "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_skipped_dispatch_prebuild_tests>"
+            -P "${CMAKE_CURRENT_LIST_DIR}/../SkippedDispatchWarm.cmake")
+        set_tests_properties(agc_driver_skipped_dispatch_prebuild_warm PROPERTIES
+            ENVIRONMENT "APS5_NO_GPU_INDIRECT=1" TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            SKIP_REGULAR_EXPRESSION "skipped dispatch warm fixture requires Vulkan"
+            FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+        if(WIN32)
+            set_tests_properties(agc_driver_skipped_dispatch_prebuild_warm PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
 endif()

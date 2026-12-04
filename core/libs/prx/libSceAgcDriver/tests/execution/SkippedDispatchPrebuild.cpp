@@ -248,6 +248,33 @@ int BeforeDevice() {
     return 0;
 }
 
+int JournalRecord() {
+    WarmUp();
+    AgcDriverWaitForPipelineJournal_nid_postfix();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    const auto before = AgcDriver::Graphics::PipelineJournalTotals();
+    SkipUntilPrebuilt(CounterProgram(Main));
+    Require(Prebuilds().prebuilt == 1, "the only skipped dispatch did not prebuild its pipeline: " + Describe(Prebuilds()));
+    AgcDriver::Graphics::FlushPipelineJournal();
+    const auto after = AgcDriver::Graphics::PipelineJournalTotals();
+    Require(after.recordedCompute == before.recordedCompute + 1 && after.writeFailures == 0, "the skipped dispatch did not add its one compute pipeline to the journal");
+    return 0;
+}
+
+int JournalReplay() {
+    WarmUp();
+    AgcDriverWaitForPipelineJournal_nid_postfix();
+    const auto journal = AgcDriver::Graphics::PipelineJournalTotals();
+    Require(journal.loadedRecipes != 0 && journal.replayedCompute + journal.replayPresent == journal.loadedRecipes
+        && journal.replayFailed == 0 && journal.replayRejected == 0 && journal.replayMemoryRefused == 0,
+        "the next device did not replay the warmed compute journal");
+    const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    RunIndirect(CounterProgram(Main), Counted, "the first counted use of the skipped pipeline");
+    const auto after = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    Require(after.created == before.created && Prebuilds().submitted == 0, "the first counted dispatch did not reuse the replayed pipeline");
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -258,7 +285,11 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
         }
         Setup();
-        const int status = mode == "--before-device" ? BeforeDevice() : PrebuildBeforeUse(mode == "--off");
+        int status = 1;
+        if (mode.empty() || mode == "--off") status = PrebuildBeforeUse(mode == "--off");
+        else if (mode == "--before-device") status = BeforeDevice();
+        else if (mode == "--journal-record") status = JournalRecord();
+        else if (mode == "--journal-replay") status = JournalReplay();
         AgcDriverShutdown_nid_postfix();
         return status;
     } catch (const std::exception& error) {

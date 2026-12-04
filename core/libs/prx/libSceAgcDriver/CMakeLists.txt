@@ -1208,6 +1208,9 @@ configure_windows_unwind(agc_pipeline_warm)
 if(WIN32)
     target_compile_definitions(agc_pipeline_warm PRIVATE _WIN32_WINNT=0x0602)
 endif()
+if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "SkippedDispatchPrebuild" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
+    add_dependencies(agc_driver_skipped_dispatch_prebuild_tests agc_pipeline_warm)
+endif()
 
 add_library(agc_oracle_support STATIC tools/OracleCodeObject.cpp tools/OracleDispatch.cpp)
 target_include_directories(agc_oracle_support PUBLIC
