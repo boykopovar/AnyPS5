@@ -5,6 +5,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) readonly buffer Source { uint sourceWords[]; };
 layout(set = 0, binding = 1) writeonly buffer Destination { uint destinationWords[]; };
 layout(set = 0, binding = 2) buffer Fault { uint faultWords[]; };
+layout(set = 0, binding = 3) readonly buffer D16S8D24Lookup { uint depthCodes[]; };
 
 layout(push_constant) uniform Push {
     uint sourceBase;
@@ -75,6 +76,7 @@ uint d32ToD16(uint bits) {
 }
 
 uint toDepth(uint value) {
+    if (push.mode == 4u) return depthCodes[value & 0xffffu];
     if (push.mode == 0u) return d16ToD24(value);
     return floatBitsToUint(float(value) * uintBitsToFloat(0x37800080u));
 }
@@ -88,7 +90,7 @@ void main() {
     const uint pair = gl_GlobalInvocationID.x;
     const uint row = gl_GlobalInvocationID.y;
     if (pair >= push.pairCount || row >= push.rows) return;
-    if (push.mode == 0u || push.mode == 1u) {
+    if (push.mode == 0u || push.mode == 1u || push.mode == 4u) {
         const uint sourceIndex = push.sourceBase + row * push.sourceRowWords + pair;
         const uint packed = sourceWords[sourceIndex];
         const uint destinationIndex = push.destinationBase + row * push.destinationRowWords + pair * 2u;
