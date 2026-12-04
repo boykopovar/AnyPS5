@@ -5,6 +5,9 @@
 using NpStateCallback = void (APS5_VABI *)(int userId, uint32_t state, NpId* npId, void* userdata);
 
 using NpStateCallbackA = void (APS5_VABI *)(int userId, uint32_t state, void* userdata);
+using NpReachabilityStateCallback = void (APS5_VABI *)(int userId, uint32_t state, void* userdata);
+
+using NpStateCallbackForToolkit = void (APS5_VABI *)(int userId, uint32_t state, void* userdata);
 
 struct SceNpOnlineId {
     char data[16];
@@ -273,6 +276,11 @@ int APS5_VABI sceNpInGameMessageTerminate(std::int32_t libCtxId);
 int APS5_VABI sceNpSnsFacebookCreateRequest();
 int APS5_VABI sceNpSnsFacebookDeleteRequest();
 int APS5_VABI sceNpSnsFacebookGetAccessToken();
+int APS5_VABI sceNpTpipAbortRequest();
+int APS5_VABI sceNpTpipCheckPlus();
+int APS5_VABI sceNpTpipCheckPremium();
+int APS5_VABI sceNpTpipCreateRequest();
+int APS5_VABI sceNpTpipDeleteRequest();
 
 int APS5_VABI _ZN3sce2np10NpOnlineId13GetNpOnlineIdERKNS0_4UserEP13SceNpOnlineId(const UserObject* user, SceNpOnlineId* out);
 int APS5_VABI _ZN3sce2np10NpOnlineId13GetNpOnlineIdERKNS0_4UserEPS1_(const UserObject* user, NpOnlineIdObject* out);
@@ -455,7 +463,7 @@ int APS5_VABI sceNpPushStopNotificationA(void);
 int APS5_VABI sceNpPushTerm(void);
 int APS5_VABI sceNpPushUnregisterExtendedDataFilter(void);
 int APS5_VABI sceNpPushUnregisterNotificationCallback(void);
-int APS5_VABI sceNpRegisterStateCallbackForToolkit(void);
+int APS5_VABI sceNpRegisterStateCallbackForToolkit(NpStateCallbackForToolkit callback, void* userdata);
 int APS5_VABI sceNpServiceClientInit(void);
 int APS5_VABI sceNpServiceClientTerm(void);
 int APS5_VABI sceNpSetAdditionalScope(void);
