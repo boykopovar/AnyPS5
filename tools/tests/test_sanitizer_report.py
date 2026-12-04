@@ -41,6 +41,15 @@ class SanitizerReportTests(unittest.TestCase):
             code = sanitizer_report.main([str(arg) for arg in args])
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_main_uses_one_junit_parse_for_outcomes_and_diagnostics(self):
+        path = self.write(suite(case("broken", "fail", '<system-err>ERROR: AddressSanitizer: sample</system-err>')))
+        original_parse = sanitizer_report.ET.parse
+        with unittest.mock.patch.object(sanitizer_report.ET, "parse", wraps=original_parse) as parse:
+            code, stdout, stderr = self.run_main(path, "--json")
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertEqual(json.loads(stdout)["tests"][0]["report"], "ERROR: AddressSanitizer: sample")
+        parse.assert_called_once_with(path)
+
     def test_classifies_passed_skipped_failed_and_not_run_tests(self):
         path = self.write(suite(
             case("passes"),
@@ -359,6 +368,17 @@ class SanitizerReportTests(unittest.TestCase):
         self.assertTrue(failing)
         self.assertIn(r"| `unexpected` | stack&lt;Foo&gt;&#92;\|Bar &amp; Baz |", text)
         self.assertIn(r"| `known` | guest&lt;arg&gt;&#92;\|host &amp; fallback |", text)
+
+    def test_cell_collapses_whitespace_and_escapes_pipes(self):
+        self.assertEqual(sanitizer_report.cell("  foo \n  bar | baz  "), r"foo bar \| baz")
+        self.assertEqual(sanitizer_report.cell("plain text"), "plain text")
+        self.assertEqual(sanitizer_report.cell("a | b | c"), r"a \| b \| c")
+
+    def test_detail_cell_escapes_html_and_consecutive_pipe_backslashes(self):
+        self.assertEqual(sanitizer_report.detail_cell('  <foo> & "bar" | baz  '), '&lt;foo&gt; &amp; "bar" \\| baz')
+        self.assertEqual(sanitizer_report.detail_cell(r"foo \| bar"), r"foo &#92;\| bar")
+        self.assertEqual(sanitizer_report.detail_cell(r"foo \\| bar"), r"foo &#92;&#92;\| bar")
+        self.assertEqual(sanitizer_report.detail_cell(r"C:\dir\file.cpp:10"), r"C:\dir\file.cpp:10")
 
     def test_names_remain_literal_in_every_summary_table(self):
         names = ("one|two", "`fence`", "line\nnext\rreturn", "carriage\rreturn", "\\|<script>&中文*_")
