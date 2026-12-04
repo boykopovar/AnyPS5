@@ -176,6 +176,7 @@ void CheckRepeatedPurgeWithMultipleBytes() {
 
 void CheckWidePushback() {
     BufferedStream file;
+    Require(std::setvbuf(file.native, nullptr, _IOFBF, 4096) == 0, "use a CRT-owned buffer for wide pushback");
     Require(std::fwrite("abcdef", 1, 6, file.native) == 6 && std::fflush(file.native) == 0, "prepare wide pushback input");
     Require(std::fseek(file.native, 0, SEEK_SET) == 0, "rewind wide pushback input");
     for (const char expected : {'a', 'b', 'c', 'd'}) Require(fgetwc_nid_postfix(&file.stream) == expected, "read wide input before pushback");
