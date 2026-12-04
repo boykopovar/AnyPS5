@@ -77,6 +77,8 @@ struct TableCallSplit {
     std::vector<std::uint32_t> vectors;
 };
 
+[[nodiscard]] std::uint32_t RewriteLaneIndexedMoves(RdnaProgram& program, std::uint32_t waveSize);
+
 [[nodiscard]] std::optional<TableCallSplit> SplitTableCall(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, std::uint32_t waveSize, std::string& refusal);
 
 struct SplitTableCallProgram {

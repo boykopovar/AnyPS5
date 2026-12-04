@@ -176,6 +176,7 @@ struct RdnaInstruction {
     bool offen = false;
     bool lds = false;
     std::uint32_t branchTarget = 0;
+    std::uint32_t laneIndexRegister = 0xffffffffu;
     bool exportValidMask = false;
     std::string_view unsupportedReason{};
 };
