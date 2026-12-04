@@ -226,8 +226,26 @@ void Memory() {
     *length = 0x55;
     Require(uenum_next_nid_postfix(enumeration, length, status) && *length > 0, "mapped resultLength written through callback");
     Require(sceKernelMprotect(data + page, page, 1) == 0);
+    std::int32_t nativeStatus = 0;
+    auto* native = NumberingOracleEnumeration(&nativeStatus);
+    Require(native && NumberingOracleNext(native, nullptr, &nativeStatus), "native cursor has consumed the first name");
     Refuses([&] { uenum_next_nid_postfix(enumeration, length, status); });
+    Refuses([&] { uenum_unext_nid_postfix(enumeration, length, status); });
     Require(sceKernelMprotect(data + page, page, 3) == 0);
+    const auto* expectedWide = NumberingOracleUNext(native, nullptr, &nativeStatus);
+    const auto* wide = uenum_unext_nid_postfix(enumeration, length, status);
+    Require(wide && expectedWide && std::u16string_view(wide, *length) == expectedWide, "a UTF-16 retry returns the unpublished name");
+    Require(sceKernelMprotect(data + page, page, 1) == 0);
+    Refuses([&] { uenum_unext_nid_postfix(enumeration, length, status); });
+    const auto* expected = NumberingOracleNext(native, nullptr, &nativeStatus);
+    const auto* narrow = uenum_next_nid_postfix(enumeration, nullptr, status);
+    Require(narrow && expected && std::string_view(narrow) == expected, "a narrow retry without a length returns the unpublished name");
+    Refuses([&] { uenum_next_nid_postfix(enumeration, length, status); });
+    enumeration->reset(enumeration, status);
+    NumberingOracleReset(native, &nativeStatus);
+    Require(std::string_view(uenum_next_nid_postfix(enumeration, nullptr, status)) == NumberingOracleNext(native, nullptr, &nativeStatus),
+        "reset after a refused write restarts at the first name");
+    NumberingOracleEnumClose(native);
     uenum_close_nid_postfix(enumeration);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(data), bytes) == 0);
     Require(sceKernelReleaseDirectMemory(physical, bytes) == 0);
