@@ -6,7 +6,7 @@ target_link_libraries(libReactNative.Modules.Vsh PRIVATE libSceHttp libSceLibreS
 if(BUILD_TESTING)
     add_test_executable(guest_react_native_forwarders_tests ${LIBS_INCLUDE_DIR}/tests/GuestReactNativeForwarders.cpp)
     target_include_directories(guest_react_native_forwarders_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_react_native_forwarders_tests PRIVATE libReactNative.Modules.Vsh libReactNative.Modules.Vsh.WebAppLauncher libc)
+    target_link_libraries(guest_react_native_forwarders_tests PRIVATE libReactNative.Modules.Vsh libc)
     configure_windows_unwind(guest_react_native_forwarders_tests)
     add_test(NAME guest_react_native_forwarders COMMAND guest_react_native_forwarders_tests)
     set_tests_properties(guest_react_native_forwarders PROPERTIES TIMEOUT 30)

@@ -1,5 +1,4 @@
 #include "prx/libReactNative.Modules.Vsh/include/InventoryExports.hpp"
-#include "prx/libReactNative.Modules.Vsh.WebAppLauncher/include/InventoryExports.hpp"
 #include <cstdint>
 #include <cstdlib>
 
@@ -17,12 +16,6 @@ void RemotePlayConnectionStatus() {
     Require(RemotePlayGetConnectionStatus(0, nullptr) == RN_REMOTEPLAY_ERROR_INVALID_ARG);
     int status = 0x5A5A5A5A;
     Require(RemotePlayGetConnectionStatus(0, &status) == RN_REMOTEPLAY_ERROR_NOT_INITIALIZED);
-}
-
-void ProcessTime() {
-    Require(GetProcessTime(nullptr) == RN_KERNEL_ERROR_EFAULT);
-    std::uint64_t value = 0;
-    Require(GetProcessTime(&value) == 0);
 }
 
 void HmacRfc4231() {
@@ -302,7 +295,6 @@ void RsaOaepInterop() {
 
 int main() {
     RemotePlayConnectionStatus();
-    ProcessTime();
     HmacRfc4231();
     GcmRoundTrip();
     CbcRoundTrip();

@@ -37,6 +37,11 @@ int APS5_VABI NpWebReadData(std::int64_t requestId, void* data, std::size_t size
 int APS5_VABI NpWebTerminate();
 int APS5_VABI OpenClosedCaptionAdvancedSettings();
 int APS5_VABI OpenClosedCaptionSettings();
+int APS5_VABI ShareFeaturePermit(std::uint32_t featureFlags, char* message);
+int APS5_VABI ShareFeatureProhibit(std::uint32_t featureFlags, char* message);
+int APS5_VABI ShareGetCurrentStatus(std::uint32_t featureFlag, char* status, char* message);
+int APS5_VABI ShareInitialize();
+int APS5_VABI ShareTerminate();
 int APS5_VABI SoundInitialize();
 int APS5_VABI SoundLoad();
 int APS5_VABI SoundPlay();
