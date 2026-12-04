@@ -3843,9 +3843,9 @@ void CheckUniformPlanesWithoutHtile(Context context, std::uint32_t samples) {
         auto invalid = target;
         std::string_view reason;
         switch (field) {
-            case 0u: memory.Data()[MultisampleTextureLayout(TextureTileMode::kZ64KBX, 4u, samples, extent.width, extent.height, 1u, 0u).Offset(extent.width - 1u, extent.height - 1u, 0u, samples - 1u) + 3u] = std::byte{0x3f}; reason = "does not hold one depth value"; break;
-            case 1u: fill(2.0f, 0x5au); reason = "does not hold one depth value"; break;
-            case 2u: stencil.Data()[MultisampleTextureLayout(TextureTileMode::kZ64KBX, 1u, samples, extent.width, extent.height, 1u, 0u).Offset(extent.width - 1u, extent.height - 1u, 0u, samples - 1u)] = std::byte{0x5b}; reason = "does not hold one stencil value"; break;
+            case 0u: memory.Data()[MultisampleTextureLayout(TextureTileMode::kZ64KBX, 4u, samples, extent.width, extent.height, 1u, 0u).Offset(extent.width - 1u, extent.height - 1u, 0u, samples - 1u) + 3u] = std::byte{0x3f}; reason = "importing an uneven native multisample depth plane requires"; break;
+            case 1u: fill(2.0f, 0x5au); reason = "holds a sample other than +0 or a normal depth in (0, 1]"; break;
+            case 2u: stencil.Data()[MultisampleTextureLayout(TextureTileMode::kZ64KBX, 1u, samples, extent.width, extent.height, 1u, 0u).Offset(extent.width - 1u, extent.height - 1u, 0u, samples - 1u)] = std::byte{0x5b}; reason = "importing an uneven native multisample stencil plane requires"; break;
             case 3u: invalid.htileStencil = true; reason = "stencil import"; break;
             case 4u: invalid.stencilAddress = memory.Address() + 65536u; reason = "overlap"; break;
         }
@@ -4154,7 +4154,7 @@ void CheckUnevenPlanesWithStencil(Context context, std::uint32_t samples) {
     const bool draws = writes && context.sampleRateShading && offers(VK_FORMAT_R8_UINT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0u) && (context.limits.framebufferStencilSampleCounts & samples) != 0u;
     store(flat, mixed);
     if (!draws) {
-        TargetRefuses([&] { lookup(); }, "does not hold one stencil value");
+        TargetRefuses([&] { lookup(); }, "importing an uneven native multisample stencil plane requires");
         clear();
         store(flat, same);
         requireDepth(flat, "the depth plane of a D32S8 target without HTILE over a stencil plane with one value in its samples");
@@ -4168,7 +4168,7 @@ void CheckUnevenPlanesWithStencil(Context context, std::uint32_t samples) {
     clear();
     store(linear, same, 0xc3u);
     if (!importsDepth) {
-        TargetRefuses([&] { lookup(); }, "does not hold one depth value");
+        TargetRefuses([&] { lookup(); }, "importing an uneven native multisample depth plane requires");
         clear();
         std::printf("Native D32S8 without HTILE, samples=%u: uneven stencil plane imported sample by sample, uneven depth planes refused without the depth import\n", samples);
         return;
@@ -4189,7 +4189,7 @@ void CheckUnevenPlanesWithStencil(Context context, std::uint32_t samples) {
     for (std::size_t index = 0u; index < outsideWords.size(); ++index) outside[firstOutside + index] = std::bit_cast<float>(outsideWords[index]);
     store(outside, mixed);
     if (!copies) {
-        TargetRefuses([&] { lookup(); }, "does not hold one depth value");
+        TargetRefuses([&] { lookup(); }, "holds a sample other than +0 or a normal depth in (0, 1]");
     } else {
         requireDepth(outside, "a depth plane of a D32S8 target with samples outside (0, 1]", firstOutside + definedOutside, firstOutside + outsideWords.size());
         requireStencil(mixed, "an uneven stencil plane beside a depth plane with samples outside (0, 1]");
@@ -4709,7 +4709,7 @@ void CheckOverwrittenPlanes(Context context, std::uint32_t samples, OverwrittenP
     if (mode == OverwrittenPlanes::GuestWrite) memory.Data()[depthLayout.Offset(3u, 2u, 0u, 0u)] ^= std::byte{0x10};
     if (mode == OverwrittenPlanes::Partial || mode == OverwrittenPlanes::OtherValue || mode == OverwrittenPlanes::GuestWrite || mode == OverwrittenPlanes::PendingStorage) {
         Require(DepthSurfaceView(context, target) == view, "a refused owner over uneven planes was not reused by its next draw");
-        TargetRefuses([&] { lookup(); }, "native multisample depth plane without HTILE does not hold one depth value in [0, 1]");
+        TargetRefuses([&] { lookup(); }, "native multisample depth plane without HTILE holds a sample other than +0 or a normal depth in (0, 1]");
         if (mode == OverwrittenPlanes::PendingStorage) Require(!StorageTexture::AnyPendingOverlaps(written) && std::all_of(memory.Data(), memory.Data() + depthBytes, [](std::byte value) { return value == std::byte{0x3c}; }), "storage results recorded over the planes before the proof were not stored to them");
         std::printf("Native depth overwritten planes samples=%u mode=%u: the import stays refused\n", samples, static_cast<std::uint32_t>(mode));
         return;
