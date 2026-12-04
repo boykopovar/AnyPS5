@@ -61,9 +61,10 @@ struct GuestImage {
     std::uint64_t Fini = 0;
     bool HasFini = false;
     std::uint64_t Got = 0;
-    bool UsePlatformTlsResolver = true;
+    std::set<std::size_t> PlatformTlsResolverImports;
     bool Symbolic = false;
     bool FunctionSymbolRoots = false;
+    std::uint64_t IgnoredGlobDatAddends = 0;
     std::vector<std::size_t> NamedImports;
 };
 

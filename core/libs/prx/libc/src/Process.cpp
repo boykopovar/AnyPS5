@@ -131,6 +131,20 @@ extern "C" void LibcSetEndFlush_nid_no_patch(void (*flush)()) {
     std::call_once(installed, [] { previousAbortHandler = std::signal(SIGABRT, FlushOnAbort); });
 }
 
+namespace {
+
+std::atomic<const char*> crashHint{nullptr};
+
+}
+
+extern "C" void LibcSetCrashHint_nid_no_patch(const char* text) {
+    crashHint.store(text, std::memory_order_release);
+}
+
+extern "C" const char* LibcCrashHint_nid_no_patch() {
+    return crashHint.load(std::memory_order_acquire);
+}
+
 extern "C" void LibcRunEndFlush_nid_no_patch() {
     if (const auto flush = endFlush.load(std::memory_order_acquire)) flush();
     LogFileFlush_nid_no_patch();
@@ -287,10 +301,9 @@ int APS5_VABI at_quick_exit_nid_postfix(GuestExitCallback func) {
 }
 
 int APS5_VABI daemon_nid_postfix(int noChdir, int noClose) {
-    (void)noChdir;
     (void)noClose;
-    NotImplemented_nid_no_patch("daemon: forking into the background");
-    return -1;
+    if (!noChdir && chdir_nid_postfix("/") != 0) return -1;
+    return 0;
 }
 
 #ifdef _WIN32
@@ -302,6 +315,7 @@ struct ChildProcess {
 
 std::mutex childProcessMutex;
 std::vector<ChildProcess> childProcesses;
+ChildProcessTimes reapedChildProcessTimes{};
 
 int ChildProcessWaitStatus(DWORD code) {
     switch (code) {
@@ -322,6 +336,11 @@ int ChildProcessWaitStatus(DWORD code) {
 extern "C" void RegisterChildProcess_nid_no_patch(std::int32_t processId, std::int64_t processHandle) {
     std::lock_guard lock(childProcessMutex);
     childProcesses.push_back({processId, processHandle});
+}
+
+extern "C" ChildProcessTimes GetReapedChildProcessTimes_nid_no_patch() {
+    std::lock_guard lock(childProcessMutex);
+    return reapedChildProcessTimes;
 }
 
 extern "C" std::int64_t WaitChildProcess_nid_no_patch(std::int32_t processId, unsigned options, int* status, ChildProcessTimes* times) {
@@ -346,15 +365,20 @@ extern "C" std::int64_t WaitChildProcess_nid_no_patch(std::int32_t processId, un
                     *__error_nid_postfix() = 14;
                     return -1;
                 }
-                if (times != nullptr) {
-                    FILETIME creation{};
-                    FILETIME exitTime{};
-                    FILETIME kernel{};
-                    FILETIME user{};
-                    if (!GetProcessTimes(handle, &creation, &exitTime, &kernel, &user))
-                        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "wait4: GetProcessTimes failed");
-                    times->user = (static_cast<std::uint64_t>(user.dwHighDateTime) << 32) | user.dwLowDateTime;
-                    times->kernel = (static_cast<std::uint64_t>(kernel.dwHighDateTime) << 32) | kernel.dwLowDateTime;
+                FILETIME creation{};
+                FILETIME exitTime{};
+                FILETIME kernel{};
+                FILETIME user{};
+                if (GetProcessTimes(handle, &creation, &exitTime, &kernel, &user)) {
+                    const ChildProcessTimes childTimes{
+                        (static_cast<std::uint64_t>(user.dwHighDateTime) << 32) | user.dwLowDateTime,
+                        (static_cast<std::uint64_t>(kernel.dwHighDateTime) << 32) | kernel.dwLowDateTime,
+                    };
+                    reapedChildProcessTimes.user += childTimes.user;
+                    reapedChildProcessTimes.kernel += childTimes.kernel;
+                    if (times != nullptr) *times = childTimes;
+                } else if (times != nullptr) {
+                    throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "wait4: GetProcessTimes failed");
                 }
                 encoded = ChildProcessWaitStatus(code);
                 CloseHandle(handle);

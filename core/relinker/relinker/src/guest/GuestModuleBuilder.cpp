@@ -1,9 +1,10 @@
 #include <relinker/guest/GuestImage.hpp>
-#include <relinker/analysis/RelativeJumpTables.hpp>
+#include <relinker/analysis/PathconfImport.hpp>
 #include <relinker/analysis/ReplacedPltStubs.hpp>
 #include <relinker/analysis/SceCodeExtent.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
 #include <elfpatcher/general/GuestModuleWriter.hpp>
+#include <elfpatcher/general/ElfConstants.hpp>
 #include <codegen/IAmd64OnlyConverter.hpp>
 #include <domain/ImportModule.hpp>
 #include <io/NativePath.hpp>
@@ -25,9 +26,43 @@ namespace Relinker {
 
 namespace {
 
+std::optional<Domain::VirtualAddress> FindGuestPathconfImportAddress(const GuestImage& image) {
+    std::optional<Domain::VirtualAddress> candidate;
+    for (const auto* table : {&image.Dynamic.RelaPltData, &image.Dynamic.RelaData}) {
+        for (std::size_t position = 0; position + 24 <= table->size(); position += 24) {
+            const auto info = Io::ReadU64(*table, position + 8);
+            const unsigned rank = PathconfRelocationRank(static_cast<std::uint32_t>(info));
+            if (rank == 0) {
+                continue;
+            }
+            const auto addend = static_cast<std::int64_t>(Io::ReadU64(*table, position + 16));
+            if (addend != 0) {
+                continue;
+            }
+            const auto symbolIndex = static_cast<std::size_t>(info >> 32);
+            if (symbolIndex >= image.Symbols.size()) {
+                continue;
+            }
+            const auto& symbol = image.Symbols[symbolIndex];
+            if (symbol.Section != 0 || !IsPathconfImportSymbolType(symbol.Info & 0x0F) || !IsPathconfImportLibrary(symbol.Library) || !IsPathconfImportName(symbol.Name)) {
+                continue;
+            }
+            const auto target = Io::ReadU64(*table, position);
+            if (rank == 3) {
+                return target;
+            }
+            if (!candidate) {
+                candidate = target;
+            }
+        }
+    }
+    return candidate;
+}
+
 struct GuestExport {
     std::size_t Provider;
     std::uint8_t Type;
+    bool HostInvisible;
 };
 
 std::vector<std::string> ReadNeededNames(const Domain::SysVDynamicSection& dynamic) {
@@ -158,12 +193,17 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             if (symbol.Section == 0 || symbol.Section == AbsoluteSection || (symbol.Info >> 4) == 0 || symbol.Visibility == 1 || symbol.Visibility == 2) continue;
             auto& providers = exports[symbol.Name];
             const bool repeated = !providers.empty() && providers.back().Provider == images.size();
-            if (!repeated) providers.push_back({images.size(), static_cast<std::uint8_t>(symbol.Info & 15)});
+            const auto type = static_cast<std::uint8_t>(symbol.Info & 15);
+            const bool hostInvisible = !windows && !macos && symbol.Value == 0 && type != 6 && (type != 2 || symbol.Section >= 0xff00);
+            if (!repeated) providers.push_back({images.size(), type, hostInvisible});
             if (!windows && providers.size() > 1)
                 for (const auto& provider : providers) sharedExports[symbol.Name].insert(provider.Provider);
         }
         images.push_back(std::move(image));
     }
+    for (const auto& image : images)
+        if (image.IgnoredGlobDatAddends != 0)
+            progress.Message("Note: " + Io::Utf8Path(image.SourcePath) + ": GLOB_DAT addends ignored per the x86-64 psABI: " + std::to_string(image.IgnoredGlobDatAddends));
     std::map<std::string, std::size_t> guestNames;
     std::map<std::string, std::size_t> windowsGuestFiles;
     for (std::size_t index = 0; index < images.size(); ++index) {
@@ -203,11 +243,11 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
     };
     for (const auto& name : missingNeeded) resolveIdentity(name);
     for (const auto& image : images) for (const auto& name : image.Dependencies) resolveIdentity(name);
-    const auto rejectSharedImport = [&](const std::string& name, const std::string& importer) {
+    const auto rejectSharedImport = [&](const std::string& name, const std::string& importer, const std::set<std::size_t>* scope = nullptr) {
         const auto shared = sharedExports.find(name);
         if (shared == sharedExports.end()) return;
         std::string providers;
-        for (const auto provider : shared->second) providers += " " + Io::Utf8Path(images[provider].SourcePath);
+        for (const auto provider : shared->second) if (scope == nullptr || scope->contains(provider)) providers += " " + Io::Utf8Path(images[provider].SourcePath);
         throw Domain::RelinkerException("Ambiguous guest import " + name + " in " + importer + ": exported by" + providers);
     };
     const auto rename = [](std::vector<std::uint8_t>& symbols, std::vector<std::uint8_t>& strings, std::size_t index, const std::string& name) {
@@ -216,8 +256,13 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         Io::AppendString(strings, name + GuestSymbolSuffix);
     };
     const auto bindingName = [&](const std::string& name, const std::size_t provider) {
-        if (windows || macos || !sharedExports.contains(name)) return name;
+        if (windows || !sharedExports.contains(name)) return name;
         return name + "#module" + std::to_string(provider);
+    };
+    const auto rejectHostInvisible = [&](const GuestExport& provider, const std::string& name, const std::string& importer) {
+        if (!provider.HostInvisible) return;
+        throw Domain::RelinkerException("Guest import " + name + " in " + importer + " binds to an export at address 0 in " +
+                                        Io::Utf8Path(images[provider.Provider].SourcePath) + " that the Linux loader skips");
     };
     const auto declaresHost = [&](const std::string& library) { return !windows && !library.empty() && findGuest(library) == guestNames.end(); };
     if (dynamic.DynSymData.size() % 24 != 0) throw Domain::RelinkerException("Invalid executable symbol table");
@@ -264,9 +309,9 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             const auto candidate = std::find_if(found->second.begin(), found->second.end(), [&](const auto& entry) { return entry.Provider == declared->second; });
             if (candidate != found->second.end()) declaredProvider = &*candidate;
         }
-        if (needed != 1 && (macos || declaredProvider == nullptr)) rejectSharedImport(base, Io::Utf8Path(inputPath));
+        if (needed != 1 && declaredProvider == nullptr) rejectSharedImport(base, Io::Utf8Path(inputPath));
         if (!windows && found != exports.end() && (declared == guestNames.end() || declaredProvider != nullptr)) {
-            if (!macos && declaredProvider != nullptr) {
+            if (declaredProvider != nullptr) {
                 const auto type = dynamic.DynSymData[offset + 4] & 15;
                 const auto exportType = declaredProvider->Type;
                 if (type != 0 && type != exportType && (exportType != 0 || type == 6)) throw Domain::RelinkerException("Guest import/export type mismatch: " + name);
@@ -274,7 +319,9 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             }
             rename(dynamic.DynSymData, dynamic.DynStrData, offset / 24, declaredProvider != nullptr ? bindingName(name, declared->second) : name);
             if (executableReferences[offset / 24]) {
-                if (!macos && declaredProvider != nullptr) executableProviders.insert(declared->second);
+                if (declaredProvider != nullptr) rejectHostInvisible(*declaredProvider, name, Io::Utf8Path(inputPath));
+                else if (found->second.size() == 1) rejectHostInvisible(found->second.front(), name, Io::Utf8Path(inputPath));
+                if (declaredProvider != nullptr) executableProviders.insert(declared->second);
                 else if (found->second.size() == 1) executableProviders.insert(found->second.front().Provider);
             }
         }
@@ -282,16 +329,35 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
     std::vector<std::set<std::size_t>> dependencies(images.size());
     std::vector<std::set<std::size_t>> systemImports(images.size());
     std::vector<std::map<std::size_t, std::string>> importBindings(images.size());
-    for (auto& image : images) {
-        image.UsePlatformTlsResolver = !windows ? !exports.contains("vNe1w4diLCs") : std::none_of(image.Symbols.begin(), image.Symbols.end(), [](const auto& symbol) {
-            return symbol.Name == "vNe1w4diLCs" && symbol.Section != 0 && symbol.Section != AbsoluteSection && (symbol.Info >> 4) != 0 && symbol.Visibility != 1 && symbol.Visibility != 2;
-        });
-    }
+    const bool hasGuestTlsResolver = exports.contains("vNe1w4diLCs");
     for (std::size_t index = 0; index < images.size(); ++index) {
         for (const auto& name : images[index].Dependencies) {
             const auto found = findGuest(name);
             if (found != guestNames.end() && found->second != index) dependencies[index].insert(found->second);
         }
+    }
+    const auto standardDirectory = [&](const std::size_t index) {
+        const auto directory = images[index].SourcePath.parent_path().lexically_normal();
+        return directory == (root / "sce_module").lexically_normal() || directory == (root / "sce_modules").lexically_normal() || directory == (root / "prx").lexically_normal();
+    };
+    const auto isRuntime = [&](const std::size_t index) {
+        return (executableLoadsModules && standardDirectory(index)) ||
+            std::find(runtimeDirectories.begin(), runtimeDirectories.end(), images[index].SourcePath.parent_path().lexically_normal()) != runtimeDirectories.end();
+    };
+    std::vector<std::set<std::size_t>> importScopes(images.size());
+    for (std::size_t index = 0; index < images.size(); ++index) {
+        auto& scope = importScopes[index];
+        std::vector<std::size_t> pending{index};
+        for (std::size_t global = 0; global < images.size(); ++global)
+            if (standardDirectory(index) || !isRuntime(index) || standardDirectory(global) || !isRuntime(global)) pending.push_back(global);
+        while (!pending.empty()) {
+            const auto dependency = pending.back();
+            pending.pop_back();
+            if (!scope.insert(dependency).second) continue;
+            pending.insert(pending.end(), dependencies[dependency].begin(), dependencies[dependency].end());
+        }
+    }
+    for (std::size_t index = 0; index < images.size(); ++index) {
         std::set<std::size_t> referencedSymbols;
         for (const auto* table : {&images[index].Dynamic.RelaData, &images[index].Dynamic.RelaPltData}) {
             for (std::size_t offset = 0; offset < table->size(); offset += 24) {
@@ -306,27 +372,45 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 systemImports[index].insert(symbolIndex);
                 continue;
             }
+            const bool scopedImport = symbol.Library.empty() && symbol.QualifiedName == symbol.Name;
             const auto declared = symbol.Library.empty() ? guestNames.end() : findGuest(symbol.Library);
             const auto shared = sharedExports.find(symbol.Name);
-            if (shared == sharedExports.end() || declared == guestNames.end() || !shared->second.contains(declared->second))
+            if (!scopedImport && (shared == sharedExports.end() || declared == guestNames.end() || !shared->second.contains(declared->second)))
                 rejectSharedImport(symbol.Name, Io::Utf8Path(images[index].SourcePath));
             const auto found = exports.find(symbol.Name);
             const GuestExport* provider = nullptr;
             if (found != exports.end()) {
                 for (const auto& candidate : found->second) {
                     if (!symbol.Library.empty() && (declared == guestNames.end() || declared->second != candidate.Provider)) continue;
-                    if (provider != nullptr) throw Domain::RelinkerException("Ambiguous guest import after stripping #: " + symbol.Name);
+                    if (scopedImport && !importScopes[index].contains(candidate.Provider)) continue;
+                    if (provider != nullptr) {
+                        rejectSharedImport(symbol.Name, Io::Utf8Path(images[index].SourcePath), &importScopes[index]);
+                        throw Domain::RelinkerException("Ambiguous guest import after stripping #: " + symbol.Name);
+                    }
                     provider = &candidate;
                 }
             }
             if (provider != nullptr) {
+                if (macos && scopedImport) rejectSharedImport(symbol.Name, Io::Utf8Path(images[index].SourcePath));
+                if (windows && symbol.Library.empty() && !scopedImport)
+                    images[index].Symbols[symbolIndex].Library = Io::Utf8Path(images[provider->Provider].SourcePath.filename());
                 if ((symbol.Info & 15) != 0 && (symbol.Info & 15) != provider->Type) throw Domain::RelinkerException("Guest import/export type mismatch: " + symbol.Name);
                 if (provider->Type == 6 && (symbol.Info & 15) == 0 && referencedSymbols.contains(symbolIndex)) throw Domain::RelinkerException("Non-TLS relocation against guest TLS export: " + symbol.Name);
+                if (referencedSymbols.contains(symbolIndex)) rejectHostInvisible(*provider, symbol.Name, Io::Utf8Path(images[index].SourcePath));
                 if (provider->Provider != index && referencedSymbols.contains(symbolIndex)) dependencies[index].insert(provider->Provider);
-                if (!windows && !macos && declared != guestNames.end() && sharedExports.contains(symbol.Name))
+                if (!windows && sharedExports.contains(symbol.Name))
                     importBindings[index].emplace(symbolIndex, bindingName(symbol.Name, provider->Provider));
             } else if (windows && (symbol.Info & 15) == 6) throw Domain::RelinkerException("Windows guest TLS import requires a guest TLS export: " + symbol.Name);
             if (provider == nullptr) systemImports[index].insert(symbolIndex);
+        }
+        if (!windows) {
+            auto& image = images[index];
+            for (const auto symbolIndex : systemImports[index]) {
+                const auto& symbol = image.Symbols[symbolIndex];
+                const bool scoped = symbol.Library.empty() && symbol.QualifiedName == symbol.Name;
+                if (symbol.Name == "vNe1w4diLCs" && (scoped || !hasGuestTlsResolver))
+                    image.PlatformTlsResolverImports.insert(symbolIndex);
+            }
         }
     }
     std::vector<bool> required(images.size());
@@ -334,14 +418,6 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (required[index]) return;
         required[index] = true;
         for (const auto dependency : dependencies[index]) require(dependency);
-    };
-    const auto standardDirectory = [&](const std::size_t index) {
-        const auto directory = images[index].SourcePath.parent_path().lexically_normal();
-        return directory == (root / "sce_module").lexically_normal() || directory == (root / "sce_modules").lexically_normal() || directory == (root / "prx").lexically_normal();
-    };
-    const auto isRuntime = [&](const std::size_t index) {
-        return (executableLoadsModules && standardDirectory(index)) ||
-            std::find(runtimeDirectories.begin(), runtimeDirectories.end(), images[index].SourcePath.parent_path().lexically_normal()) != runtimeDirectories.end();
     };
     for (const auto& name : neededNames) {
         const auto found = findGuest(name);
@@ -377,7 +453,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                     rename(image.Dynamic.DynSymData, image.Dynamic.DynStrData, index, bound == importBindings[module].end() ? symbol.Name : bound->second);
                 }
                 const auto shared = sharedExports.find(symbol.Name);
-                if (!macos && exported && shared != sharedExports.end() && shared->second.contains(module))
+                if (exported && shared != sharedExports.end() && shared->second.contains(module))
                     image.BindingAliases.emplace_back(index, symbol.Name + "#module" + std::to_string(module) + GuestSymbolSuffix);
             }
             if (!macos) BindNamedImportsByNid(image, executableExports);
@@ -483,19 +559,16 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         progress.Report({Domain::ProgressStage::Modules, Io::Utf8Path(image.SourcePath), artifacts.size(), order.size()});
         std::vector<Domain::ProgramHeader> codeHeaders;
         for (const auto& header : image.Headers) if (header.Type == 1 && (header.Flags & 1) != 0) codeHeaders.push_back(header);
-        if (toIntel) {
-            auto converted = Codegen::MakeAmd64OnlyConverter(target, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Lowering, Io::Utf8Path(image.SourcePath), completed, total}); })->Convert(std::move(image.Bytes), image.Headers);
-            image.Trampolines = std::move(converted.Trampolines);
-            image.Bytes = std::move(converted.Bytes);
-            if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.Reports = converted.Reports, .Trampolines = image.Trampolines});
-        }
-        if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.RelaData = image.Dynamic.RelaData, .RelaPltData = image.Dynamic.RelaPltData});
         const bool sceImage = std::any_of(image.Headers.begin(), image.Headers.end(), [](const Domain::ProgramHeader& header) { return header.Type == 0x61000000; });
         const bool hasEhFrame = sceImage || std::any_of(image.Headers.begin(), image.Headers.end(), [](const Domain::ProgramHeader& header) { return header.Type == 0x6474e550; });
         const auto unwindFunctions = hasEhFrame ? UnusedNidFilter::ReadExceptionFunctions(image.Bytes, image.Headers, {}, {}) : std::vector<UnusedNidFilter::StrictCodeRegion>{};
-        std::vector<std::pair<VirtualAddress, VirtualAddress>> unwindRanges;
-        for (const auto& function : unwindFunctions) unwindRanges.emplace_back(function.Begin, function.End);
-        std::sort(unwindRanges.begin(), unwindRanges.end());
+        const auto dataTables = DataTableRanges(image.Bytes, image.Headers, unwindFunctions, image.Got, image.Dynamic.RelaPltData.size());
+        const auto loweringTarget = toIntel ? target : Codegen::Amd64OnlyTarget::FlushOnly;
+        auto converted = Codegen::MakeAmd64OnlyConverter(loweringTarget, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Lowering, Io::Utf8Path(image.SourcePath), completed, total}); }, windows || macos)->Convert(std::move(image.Bytes), image.Headers, dataTables);
+        image.Trampolines = std::move(converted.Trampolines);
+        image.Bytes = std::move(converted.Bytes);
+        if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.Reports = converted.Reports, .Trampolines = image.Trampolines});
+        if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.RelaData = image.Dynamic.RelaData, .RelaPltData = image.Dynamic.RelaPltData});
         for (const auto& header : codeHeaders) {
             std::vector<std::uint8_t> code(image.Bytes.begin() + header.Offset, image.Bytes.begin() + header.Offset + header.FileSize);
             if (sceImage)
@@ -511,18 +584,16 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 progress.Message(DescribeReplacedPltStub(stub, target, import));
             }
             auto scanCode = code;
-            for (const auto& table : FindRelativeJumpTables(code, header.MappedAddress, unwindRanges)) {
-                if (table.Begin >= header.MappedAddress && table.End >= table.Begin) {
-                    const auto maskEnd = std::min<std::size_t>(table.End - header.MappedAddress, scanCode.size());
-                    const auto maskBegin = std::min<std::size_t>(table.Begin - header.MappedAddress, maskEnd);
-                    std::fill(scanCode.begin() + static_cast<std::ptrdiff_t>(maskBegin), scanCode.begin() + static_cast<std::ptrdiff_t>(maskEnd), std::uint8_t{0x90});
-                }
-            }
+            for (const auto& table : dataTables)
+                if (table.Begin >= header.MappedAddress && table.End <= header.MappedAddress + scanCode.size())
+                    std::fill(scanCode.begin() + static_cast<std::ptrdiff_t>(table.Begin - header.MappedAddress), scanCode.begin() + static_cast<std::ptrdiff_t>(table.End - header.MappedAddress), std::uint8_t{0x90});
             const auto scanUnwindRanges = sceImage ? SceUnwindRanges(code, header.MappedAddress, unwindFunctions) : std::vector<CodeRange>{};
+            std::vector<RoutedSyscallStub> routedStubs;
             std::vector<std::size_t> syscallTraps;
             try {
-                syscallTraps = syscallScanner.ScanCodeSectionForSyscalls(scanCode, header.MappedAddress, scanCode.size(), Io::Utf8Path(image.SourcePath), scanUnwindRanges);
+                syscallTraps = syscallScanner.ScanCodeSectionForSyscalls(scanCode, header.MappedAddress, scanCode.size(), Io::Utf8Path(image.SourcePath), scanUnwindRanges, &routedStubs);
             } catch (const Domain::RelinkerException& error) {
+                if (!error.HasFailureOffset) throw;
                 const auto cause = DescribeReplacedPltStubReaching(replacedStubs, code, header.MappedAddress, error.FailureOffset);
                 if (cause.empty()) throw;
                 Domain::RelinkerException explained(error.what() + cause, error.FailureOffset);
@@ -539,15 +610,63 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 image.Bytes[header.Offset + offset] = 0x0F;
                 image.Bytes[header.Offset + offset + 1] = 0x0B;
             }
+
+            for (const auto& routed : routedStubs) {
+                if (routed.SyscallNumber == 191) {
+                    const auto pathconfTarget = FindGuestPathconfImportAddress(image);
+                    if (pathconfTarget.has_value()) {
+                        const Domain::VirtualAddress stubVAddr = header.MappedAddress + routed.StubOffset;
+                        if (routed.StubOffset + routed.StubLength > code.size())
+                            throw Domain::RelinkerException("Syscall route patch exceeds guest executable segment", stubVAddr);
+                        const Domain::VirtualAddress ripAfterDisp = stubVAddr + 6;
+                        const std::int64_t disp = static_cast<std::int64_t>(*pathconfTarget) - static_cast<std::int64_t>(ripAfterDisp);
+                        if (disp < std::numeric_limits<std::int32_t>::min() || disp > std::numeric_limits<std::int32_t>::max())
+                            throw Domain::RelinkerException("Syscall stub relocation distance exceeds 32-bit displacement", stubVAddr);
+                        const auto disp32 = static_cast<std::uint32_t>(static_cast<std::int32_t>(disp));
+                        const std::array<std::uint8_t, 13> patchBytes = {
+                            0xFF, 0x25,
+                            static_cast<std::uint8_t>(disp32 & 0xFF),
+                            static_cast<std::uint8_t>((disp32 >> 8) & 0xFF),
+                            static_cast<std::uint8_t>((disp32 >> 16) & 0xFF),
+                            static_cast<std::uint8_t>((disp32 >> 24) & 0xFF),
+                            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+                        };
+                        if (!image.PatchedRanges.empty()) {
+                            const GamePatch::WriterRange route{header.Offset + routed.StubOffset, 13, "syscall route"};
+                            GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.Traps = std::span<const GamePatch::WriterRange>(&route, 1)});
+                        }
+                        std::copy(patchBytes.begin(), patchBytes.end(), image.Bytes.begin() + static_cast<std::ptrdiff_t>(header.Offset + routed.StubOffset));
+                    } else if (syscallScanner.TrapsSdkStubs()) {
+                        const std::size_t opcodeOffset = routed.StubOffset + 10u;
+                        if (opcodeOffset > code.size() || code.size() - opcodeOffset < 2u)
+                            throw Domain::RelinkerException("Syscall trap patch exceeds guest executable segment", header.MappedAddress + opcodeOffset);
+                        if (!image.PatchedRanges.empty()) {
+                            const GamePatch::WriterRange trap{header.Offset + opcodeOffset, 2, "syscall trap"};
+                            GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.Traps = std::span<const GamePatch::WriterRange>(&trap, 1)});
+                        }
+                        image.Bytes[header.Offset + opcodeOffset] = 0x0F;
+                        image.Bytes[header.Offset + opcodeOffset + 1] = 0x0B;
+                    } else {
+                        throw Domain::RelinkerException("Homebrew ps5-payload-dev syscall stub 191 cannot be routed: missing libkernel pathconf import in " + Io::Utf8Path(image.SourcePath), header.MappedAddress + routed.StubOffset);
+                    }
+                }
+            }
         }
         const auto relativeDirectory = appDirectory(image);
         const auto destination = outputDirectory / relativeDirectory;
         const auto target = destination / image.OutputName;
         if (target.lexically_normal() == outputPath.lexically_normal()) throw Domain::RelinkerException("Guest output collides with the executable output");
         Domain::GuestRuntime runtime;
-        runtime.UsePlatformTlsResolver = image.UsePlatformTlsResolver;
         runtime.Path = relativeDirectory + "/" + image.OutputName;
         runtime.Names = {Io::Utf8Path(image.SourcePath.filename()), image.Soname};
+        if (windows) {
+            runtime.UsePlatformTlsResolver = std::none_of(image.Symbols.begin(), image.Symbols.end(), [](const auto& symbol) {
+                return symbol.Name == "vNe1w4diLCs" && symbol.Section != 0 && symbol.Section != AbsoluteSection &&
+                    (symbol.Info >> 4) != 0 && symbol.Visibility != 1 && symbol.Visibility != 2;
+            });
+            for (const auto dependency : importScopes[index])
+                runtime.ImportScope.push_back(appDirectory(images[dependency]) + "/" + images[dependency].OutputName);
+        }
         runtime.DeferInitialization = deferred(index);
         if (runtime.DeferInitialization) runtime.DeferredSweep = deferredSweep;
         if (runtime.DeferInitialization) for (const auto dependency : dependencies[index]) if (deferred(dependency)) runtime.DeferredDependencies.push_back(images[dependency].OutputName);
