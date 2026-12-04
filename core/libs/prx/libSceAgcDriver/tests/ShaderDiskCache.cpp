@@ -1572,12 +1572,12 @@ std::string computeEntryName() {
     return ShaderDiskCache::EntryName(key);
 }
 
-void verifyTraceSwitchKeepsKey(const char* self) {
+void verifyTraceSwitchKeepsKey(const std::filesystem::path& self) {
     clearEnvironment("APS5_TRACE_SPECIALIZATION_VARIANTS");
     const auto expected = computeEntryName();
     setEnvironment("APS5_TRACE_SPECIALIZATION_VARIANTS", "1");
-    const std::string command = "\"" + std::string(self) + "\" --entry-name " + expected;
-    const auto status = std::system(command.c_str());
+    const auto command = "--entry-name " + expected;
+    const auto status = RunSelf(self, command.c_str());
     clearEnvironment("APS5_TRACE_SPECIALIZATION_VARIANTS");
     require(status == 0, "APS5_TRACE_SPECIALIZATION_VARIANTS=1 changed the shader disk-cache key");
 }
@@ -3203,7 +3203,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized();
         if (argc == 2 && std::string_view(argv[1]).starts_with("--load-plan")) return runPlanLoadingProcess(argv[1]);
         if (argc == 3 && std::string_view(argv[1]) == "--entry-name") return computeEntryName() == argv[2] ? 0 : 1;
-        verifyTraceSwitchKeepsKey(argv[0]);
+        verifyTraceSwitchKeepsKey(ArgumentPath(argv, 0));
         verifySpecializationConstantNames();
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-shader-disk-cache-test-" + std::to_string(std::random_device{}()));
         std::filesystem::remove_all(directory);
