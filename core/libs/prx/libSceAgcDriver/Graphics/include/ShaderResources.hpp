@@ -117,6 +117,7 @@ struct VariantKeySpan {
     std::uint64_t dccAddress = 0;
     std::uint64_t bytes = 0;
     DccKeys keys = DccKeys::Uncompressed;
+    bool requireSameKeys = false;
 };
 struct VariantWrite {
     std::uint64_t base = 0;

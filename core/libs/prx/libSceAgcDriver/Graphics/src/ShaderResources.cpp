@@ -523,18 +523,28 @@ DccKeys provedVariantKeys(std::uint64_t dccAddress, std::uint64_t guestBytes) {
 
 void noteVariantKeySpan(std::vector<VariantKeySpan>& spans, const VariantKeySpan& span) {
     if (span.bytes == 0) return;
-    const auto held = std::find_if(spans.begin(), spans.end(), [&](const VariantKeySpan& entry) { return entry.dccAddress == span.dccAddress && entry.keys == span.keys; });
+    const auto held = std::find_if(spans.begin(), spans.end(), [&](const VariantKeySpan& entry) {
+        return entry.dccAddress == span.dccAddress && entry.keys == span.keys && entry.requireSameKeys == span.requireSameKeys && (!span.requireSameKeys || entry.bytes == span.bytes);
+    });
     if (held == spans.end()) spans.push_back(span);
     else held->bytes = std::max(held->bytes, span.bytes);
 }
 
-void noteVariantWrite(std::vector<VariantWrite>& writes, std::uint64_t base) {
-    if (std::none_of(writes.begin(), writes.end(), [&](const VariantWrite& write) { return write.base == base; })) writes.push_back({base, StorageTexture::LastWrite(base)});
+bool keySpansHold(std::span<const VariantKeySpan> spans) {
+    return std::all_of(spans.begin(), spans.end(), [](const VariantKeySpan& span) { return provedVariantKeys(span.dccAddress, span.bytes) == span.keys; });
+}
+
+void noteVariantWrite(std::vector<VariantWrite>& writes, const VariantWrite& record) {
+    if (std::none_of(writes.begin(), writes.end(), [&](const VariantWrite& write) { return write.base == record.base; })) writes.push_back(record);
 }
 
 bool sameWriteExtent(const std::optional<StorageTexture::WriteRecord>& left, const std::optional<StorageTexture::WriteRecord>& right) {
     if (!left || !right) return left.has_value() == right.has_value();
     return left->width == right->width && left->height == right->height && left->tileMode == right->tileMode && left->dimension == right->dimension && BytesPerElement(left->format) == BytesPerElement(right->format);
+}
+
+bool writeExtentsHold(std::span<const VariantWrite> writes) {
+    return std::all_of(writes.begin(), writes.end(), [](const VariantWrite& write) { return sameWriteExtent(StorageTexture::LastWrite(write.base), write.write); });
 }
 
 const ImageMemoEntry& decodedImage(VkDevice device, std::span<const std::uint32_t> words) {
@@ -2750,7 +2760,12 @@ TableState CurrentTableState() {
 
 constexpr auto NoRepresentative = std::numeric_limits<std::uint32_t>::max();
 
-std::vector<std::uint32_t> variantRepresentatives(const Context& context, const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity, bool* mixedExtents = nullptr);
+struct VariantProof {
+    std::vector<VariantKeySpan> keys;
+    std::vector<VariantWrite> writes;
+};
+
+std::vector<std::uint32_t> variantRepresentatives(const Context& context, const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity, VariantProof* proof = nullptr);
 bool variantKeysShared(const Context& context, const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t chosen, std::uint32_t member, std::uint64_t dccAddress, VariantKeySpan* span = nullptr);
 std::vector<std::uint32_t> arrayPartners(const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity);
 
@@ -2784,6 +2799,7 @@ struct ReusedTable {
     std::vector<std::string> bound;
     bool replayable = false;
     std::vector<std::uint32_t> representatives;
+    VariantProof variantProof;
     std::vector<std::list<CachedTexture>::iterator> cachedEntries;
     std::uint64_t cachedErasures = std::numeric_limits<std::uint64_t>::max();
     std::vector<std::uint32_t> order;
@@ -2811,6 +2827,7 @@ ReusedTable* FindReusedTable(VkDevice device, const ShaderRecompiler::Descriptor
 }
 
 bool TableCurrent(ReusedTable& table) {
+    if (!keySpansHold(table.variantProof.keys) || !writeExtentsHold(table.variantProof.writes)) return false;
     const auto serial = StorageTexture::PendingSerial();
     if (serial != table.pendingSerial) {
         if (StorageTexture::AnyPendingOverlaps(table.ranges) || StorageTexture::PendingSerial() != serial) return false;
@@ -4483,11 +4500,11 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
 }
 
 bool ShaderResources::variantKeySpansHold() const {
-    return std::all_of(variantKeySpans.begin(), variantKeySpans.end(), [](const VariantKeySpan& span) { return provedVariantKeys(span.dccAddress, span.bytes) == span.keys; });
+    return keySpansHold(variantKeySpans);
 }
 
 bool ShaderResources::variantWritesHold() const {
-    return std::all_of(variantWrites.begin(), variantWrites.end(), [](const VariantWrite& write) { return sameWriteExtent(StorageTexture::LastWrite(write.base), write.write); });
+    return writeExtentsHold(variantWrites);
 }
 
 bool ShaderResources::fastRevalidateEach() {
@@ -5049,7 +5066,7 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
         const auto proof = GuestMemory::ProofSerial();
         const auto pending = StorageTexture::PendingSerial();
         const auto retired = RetiredImportSerial();
-        if (epoch != 0 && provedEpoch == epoch && provedProof == proof && provedPending == pending && provedRetired == retired && variantWritesHold()) {
+        if (epoch != 0 && provedEpoch == epoch && provedProof == proof && provedPending == pending && provedRetired == retired && variantWritesHold() && variantKeySpansHold()) {
             static const bool verify = std::getenv("APS5_VERIFY_DRAW_PIPELINE") != nullptr;
             thread_local std::uint64_t reuses = 0;
             if (verify && ++reuses % 64u == 0u) {
@@ -5208,9 +5225,10 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
             if (table.elementTextures.empty()) continue;
             const auto* images = tableImages(shaders, table.stage);
             if (images == nullptr || images->count != table.elementTextures.size()) return miss("image table of another size at texture", textureIndex);
+            if (!table.representatives.empty() && table.representatives != variantRepresentatives(context, *images, table.elementBase, context.imageTableCapacity)) return miss("image table variants at texture", textureIndex);
             std::vector<std::shared_ptr<Texture>> cached;
             if (auto* reused = partial ? nullptr : FindReusedTable(context.device, *images, CurrentTableState()); reused != nullptr && TableCurrent(*reused) && CachedTableTextures(*reused, cached)) {
-                if (!reused->representatives.empty() && reused->representatives != variantRepresentatives(context, *images, table.elementBase, context.imageTableCapacity)) return false;
+                if (reused->representatives != table.representatives) return false;
                 logTableLookups(*reused, cached);
                 auto next = cached.begin();
                 bool same = true;
@@ -5246,7 +5264,6 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
                 TextureCounts().tablesReused.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
-            if (!table.representatives.empty() && table.representatives != variantRepresentatives(context, *images, table.elementBase, context.imageTableCapacity)) return miss("image table variants at texture", textureIndex);
             const bool hasArrayEntry = std::find(images->imageShapes.begin(), images->imageShapes.end(), ShaderRecompiler::DescriptorImageShape::Image2DArray) != images->imageShapes.end();
             const auto partners = images->count > 1 && hasArrayEntry ? arrayPartners(*images, table.elementBase, context.imageTableCapacity) : std::vector<std::uint32_t>{};
             std::vector<std::uint32_t> order;
@@ -5281,15 +5298,16 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
         }
         if (textureIndex != textures.size()) return miss("texture count", textureIndex);
         if (storageIndex != storageTextures.size()) return miss("storage image count", storageIndex, true);
+        if (!variantWritesHold()) return miss("variant write extent at texture", textureIndex);
         if (!partial) {
             std::vector<VariantKeySpan> provedSpans;
             for (auto span : variantKeySpans) {
-                span.keys = provedVariantKeys(span.dccAddress, span.bytes);
-                if (span.keys == DccKeys::Mixed || span.keys == DccKeys::Unreadable) return miss("variant DCC keys at texture", textureIndex);
+                const auto keys = provedVariantKeys(span.dccAddress, span.bytes);
+                if (span.requireSameKeys ? keys != span.keys : keys == DccKeys::Mixed || keys == DccKeys::Unreadable) return miss("variant DCC keys at texture", textureIndex);
+                span.keys = keys;
                 noteVariantKeySpan(provedSpans, span);
             }
             variantKeySpans = std::move(provedSpans);
-            for (auto& write : variantWrites) write.write = StorageTexture::LastWrite(write.base);
         }
         // The walk proved every object current again: the records move to what it proved, or one
         // spurious stamp (a label sharing a 64 KiB block with a surface's edge) would keep this
@@ -7066,15 +7084,15 @@ bool variantKeysShared(const Context& context, const ShaderRecompiler::Descripto
         const auto wider = std::max(chosenBytes, memberBytes);
         CompletePendingCpuWrites(context, dccAddress, DccKeyBytes(wider));
         const auto keys = provedVariantKeys(dccAddress, wider);
-        if (keys == DccKeys::Mixed || keys == DccKeys::Unreadable) return false;
-        if (span != nullptr) *span = {dccAddress, wider, keys};
-        return true;
+        const bool shared = keys != DccKeys::Mixed && keys != DccKeys::Unreadable;
+        if (span != nullptr) *span = {dccAddress, wider, keys, !shared};
+        return shared;
     } catch (const std::runtime_error&) {
         return false;
     }
 }
 
-std::vector<std::uint32_t> variantRepresentatives(const Context& context, const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity, bool* mixedExtents) {
+std::vector<std::uint32_t> variantRepresentatives(const Context& context, const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity, VariantProof* proof) {
     struct Member {
         std::uint32_t element;
         GuestTextureResource resource;
@@ -7096,12 +7114,14 @@ std::vector<std::uint32_t> variantRepresentatives(const Context& context, const 
         const auto& first = members.front().resource;
         const auto otherExtent = [&](const Member& member) { return member.resource.width != first.width || member.resource.height != first.height; };
         if (std::none_of(members.begin(), members.end(), otherExtent)) continue;
-        if (mixedExtents) *mixedExtents = true;
+        if (representatives.empty()) representatives.assign(binding.count, NoRepresentative);
         const auto withExtent = [&](std::uint32_t width, std::uint32_t height) {
             return std::find_if(members.begin(), members.end(), [&](const Member& member) { return member.resource.width == width && member.resource.height == height; });
         };
         auto chosen = members.end();
-        if (const auto record = StorageTexture::LastWrite(first.baseAddress); record && record->tileMode == first.tileMode && (record->dimension == first.dimension || record->dimension == StorageDimension(first)) && BytesPerElement(record->format) == BytesPerElement(first.format)) chosen = withExtent(record->width, record->height);
+        const auto record = StorageTexture::LastWrite(first.baseAddress);
+        if (proof != nullptr) noteVariantWrite(proof->writes, {first.baseAddress, record});
+        if (record && record->tileMode == first.tileMode && (record->dimension == first.dimension || record->dimension == StorageDimension(first)) && BytesPerElement(record->format) == BytesPerElement(first.format)) chosen = withExtent(record->width, record->height);
         if (chosen == members.end()) {
             if (const auto depth = ActiveDepthExtent(context.device, first.baseAddress)) chosen = withExtent(depth->width, depth->height);
         }
@@ -7124,9 +7144,9 @@ std::vector<std::uint32_t> variantRepresentatives(const Context& context, const 
         for (const auto& member : members) {
             if (member.resource.width == chosen->resource.width && member.resource.height == chosen->resource.height) continue;
             if (binding.imageShapes.at(member.element) != binding.imageShapes.at(chosen->element) || binding.imageDepthCompare.at(member.element) != binding.imageDepthCompare.at(chosen->element)) continue;
-            if (!variantKeysShared(context, binding, chosen->element, member.element, first.dccAddress)) continue;
-            if (representatives.empty()) representatives.assign(binding.count, NoRepresentative);
-            representatives[member.element] = chosen->element;
+            VariantKeySpan span;
+            if (variantKeysShared(context, binding, chosen->element, member.element, first.dccAddress, &span)) representatives[member.element] = chosen->element;
+            else if (proof != nullptr) noteVariantKeySpan(proof->keys, span);
         }
     }
     return representatives;
@@ -7184,13 +7204,13 @@ bool sameLayout(const ImageTableLayout& entry, const ShaderRecompiler::Descripto
 
 void resolveTableLayout(const Context& context, const ShaderRecompiler::DescriptorBinding& binding,
                         std::uint64_t base, std::uint64_t capacity,
-                        std::vector<std::uint32_t>& representatives, std::vector<std::uint32_t>& partners) {
+                        std::vector<std::uint32_t>& representatives, std::vector<std::uint32_t>& partners, VariantProof& proof) {
     if (binding.count <= 1) return;
     constexpr std::size_t maxElements = 16384;
     if (binding.count > maxElements || binding.guestDescriptor.size() > 8 * maxElements ||
         binding.imageShapes.size() > maxElements || binding.imageWritten.size() > maxElements ||
         binding.imageDepthCompare.size() > maxElements) {
-        representatives = variantRepresentatives(context, binding, base, capacity);
+        representatives = variantRepresentatives(context, binding, base, capacity, &proof);
         partners = arrayPartners(binding, base, capacity);
         return;
     }
@@ -7203,17 +7223,16 @@ void resolveTableLayout(const Context& context, const ShaderRecompiler::Descript
     });
     if (found != entries.end()) {
         entries.splice(entries.begin(), entries, found);
-        if (found->mixedExtents) representatives = variantRepresentatives(context, binding, base, capacity);
+        if (found->mixedExtents) representatives = variantRepresentatives(context, binding, base, capacity, &proof);
         else representatives.clear();
         partners = found->partners;
         return;
     }
-    bool mixedExtents = false;
-    representatives = variantRepresentatives(context, binding, base, capacity, &mixedExtents);
+    representatives = variantRepresentatives(context, binding, base, capacity, &proof);
     partners = arrayPartners(binding, base, capacity);
     if (entries.size() == 8) entries.pop_back();
     entries.push_front({binding.count, visible, gcn, binding.guestDescriptor, binding.imageShapes,
-                        binding.imageWritten, binding.imageDepthCompare, mixedExtents, partners});
+                        binding.imageWritten, binding.imageDepthCompare, !representatives.empty(), partners});
 }
 
 }
@@ -7231,6 +7250,16 @@ void ShaderResources::resolveImageTables() {
         auto* item = tableBindings[table.set] != std::numeric_limits<std::size_t>::max() ? &bindings[tableBindings[table.set]] : nullptr;
         const auto& binding = *table.images;
         const auto faults = table.map[ShaderRecompiler::ImageTableAbi::HeaderElementFaults];
+        VariantProof variantProof;
+        const auto recordVariantProof = [&] {
+            for (const auto& span : variantProof.keys) noteVariantKeySpan(variantKeySpans, span);
+            for (const auto& write : variantProof.writes) noteVariantWrite(variantWrites, write);
+        };
+        const auto noteRejectedSampledKeys = [&](const GuestTextureResource& resource, std::uint64_t guestBytes) {
+            if (resource.dccAddress == 0 || DccKeyBytes(guestBytes) == 0) return;
+            if (std::none_of(variantProof.writes.begin(), variantProof.writes.end(), [&](const VariantWrite& write) { return write.base == resource.baseAddress; })) return;
+            noteVariantKeySpan(variantProof.keys, {resource.dccAddress, guestBytes, provedVariantKeys(resource.dccAddress, guestBytes), true});
+        };
         const auto stageSamplers = std::span<const std::shared_ptr<Sampler>>(samplers).subspan(table.firstSampler, table.samplerCount);
         table.elementTextures.assign(binding.count, std::numeric_limits<std::size_t>::max());
         const auto capacityMessage = [&] { return "the image table exceeds the device's capacity of " + std::to_string(context.imageTableCapacity) + " images"; };
@@ -7273,6 +7302,7 @@ void ShaderResources::resolveImageTables() {
         const auto bind = [&](std::uint32_t element, std::span<const std::uint32_t> words, std::shared_ptr<Texture> texture, const GuestTextureResource& resource, std::uint64_t guestBytes, bool firstLayer) -> std::string {
             auto message = refusal(element, words, texture, resource);
             if (!message.empty()) {
+                noteRejectedSampledKeys(resource, guestBytes);
                 table.map[faults + element] = rejectTableElement(table, words, message);
                 return message;
             }
@@ -7355,6 +7385,7 @@ void ShaderResources::resolveImageTables() {
             try {
                 texture = lookupSampled(element, sampled);
             } catch (const std::runtime_error& error) {
+                noteRejectedSampledKeys(sampled.resource, sampled.guestBytes);
                 table.map[faults + element] = rejectTableElement(table, words, error.what());
                 return error.what();
             }
@@ -7388,12 +7419,16 @@ void ShaderResources::resolveImageTables() {
             for (const auto& entry : reused->elements) {
                 if (!entry.rejected && CompletePendingCpuWrites(context, entry.resource.baseAddress, static_cast<std::size_t>(entry.guestBytes))) landed = true;
             }
+            for (const auto& span : reused->variantProof.keys) {
+                if (CompletePendingCpuWrites(context, span.dccAddress, DccKeyBytes(span.bytes))) landed = true;
+            }
             if (landed && CurrentTableState() != state) reused = nullptr;
         }
         if (reused != nullptr && !reused->representatives.empty() && reused->representatives != variantRepresentatives(context, binding, table.elementBase, context.imageTableCapacity)) reused = nullptr;
         if (reused != nullptr && TableCurrent(*reused) && CachedTableTextures(*reused, cached)) {
             logTableLookups(*reused, cached);
             table.representatives = reused->representatives;
+            variantProof = reused->variantProof;
             const bool replay = TableReplay() && reused->replayable && reused->imageSamplers == binding.imageSamplers && reused->samplers == samplerKey;
             if (!replay) reused->bound.assign(binding.count, {});
             flushTableKeys([&](std::uint32_t element) { return reused->elements[element].live; });
@@ -7445,7 +7480,9 @@ void ShaderResources::resolveImageTables() {
                 const auto representativeWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(entry.representative) * 8u, 8u);
                 const auto index = table.elementTextures[entry.representative];
                 VariantKeySpan span;
-                if (index != std::numeric_limits<std::size_t>::max() && !variantKeysShared(context, binding, entry.representative, element, entry.representativeResource.dccAddress, &span)) {
+                const bool shared = variantKeysShared(context, binding, entry.representative, element, entry.representativeResource.dccAddress, &span);
+                noteVariantKeySpan(variantProof.keys, span);
+                if (!shared) {
                     table.representatives[element] = NoRepresentative;
                     resolvedAlone = true;
                     static_cast<void>(resolveLive(element, words));
@@ -7460,13 +7497,12 @@ void ShaderResources::resolveImageTables() {
                 table.elementTextures[element] = index;
                 item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
                 counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
-                noteVariantKeySpan(variantKeySpans, span);
                 borrowed.emplace_back(entry.representativeResource, entry.representative);
             }
             for (const auto& [resource, representative] : borrowed) {
                 noteVariantSurface(resource, table.representatives, table.elementTextures, representative);
-                noteVariantWrite(variantWrites, resource.baseAddress);
             }
+            recordVariantProof();
             if (!replay) {
                 reused->imageSamplers = binding.imageSamplers;
                 reused->samplers = samplerKey;
@@ -7480,7 +7516,7 @@ void ShaderResources::resolveImageTables() {
         fresh.bound.assign(binding.count, {});
         bool reusable = state.epoch != 0;
         std::vector<std::uint32_t> partners;
-        resolveTableLayout(context, binding, table.elementBase, context.imageTableCapacity, table.representatives, partners);
+        resolveTableLayout(context, binding, table.elementBase, context.imageTableCapacity, table.representatives, partners, variantProof);
         const auto& representatives = table.representatives;
         std::vector<bool> representativeNeeded(representatives.size(), false);
         for (const auto representative : representatives) {
@@ -7613,6 +7649,7 @@ void ShaderResources::resolveImageTables() {
             try {
                 texture = lookupSampled(element, sampled);
             } catch (const std::runtime_error& error) {
+                noteRejectedSampledKeys(sampled.resource, sampled.guestBytes);
                 table.map[faults + element] = rejectTableElement(table, words, error.what());
                 if (reusable) record(element) = isCandidate(element) ? candidateEntry(element) : ReusedTableElement{{}, {}, {}, 0, false, true, error.what()};
                 continue;
@@ -7640,7 +7677,10 @@ void ShaderResources::resolveImageTables() {
             const auto index = table.elementTextures[representative];
             const auto source = representativeSources.find(representative);
             VariantKeySpan span;
-            if (index != std::numeric_limits<std::size_t>::max() && source != representativeSources.end() && !variantKeysShared(context, binding, representative, element, source->second.dccAddress, &span)) {
+            const auto dccAddress = source == representativeSources.end() ? DecodeTextureResource(words).dccAddress : source->second.dccAddress;
+            const bool shared = variantKeysShared(context, binding, representative, element, dccAddress, &span);
+            noteVariantKeySpan(variantProof.keys, span);
+            if (!shared) {
                 reusable = false;
                 table.representatives[element] = NoRepresentative;
                 fresh.bound[element] = resolveLive(element, std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u));
@@ -7659,13 +7699,12 @@ void ShaderResources::resolveImageTables() {
             table.elementTextures[element] = index;
             item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
             counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
-            noteVariantKeySpan(variantKeySpans, span);
             borrowed.emplace_back(source->second, representative);
         }
         for (const auto& [resource, representative] : borrowed) {
             noteVariantSurface(resource, table.representatives, table.elementTextures, representative);
-            noteVariantWrite(variantWrites, resource.baseAddress);
         }
+        recordVariantProof();
         counters.tablesResolved.fetch_add(1, std::memory_order_relaxed);
         const bool anyKept = std::any_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) { return !element.live && !element.partner; });
         if (reusable && anyKept && CurrentTableState() == state) {
@@ -7678,6 +7717,7 @@ void ShaderResources::resolveImageTables() {
                 fresh.samplers = std::move(samplerKey);
                 fresh.replayable = static_cast<std::uint64_t>(table.elementBase) + binding.count <= context.imageTableCapacity;
                 fresh.representatives = table.representatives;
+                fresh.variantProof = std::move(variantProof);
                 fresh.order = std::move(order);
                 RememberTable(std::move(fresh), binding);
             }

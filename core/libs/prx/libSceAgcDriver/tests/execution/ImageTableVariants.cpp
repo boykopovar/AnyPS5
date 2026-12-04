@@ -982,6 +982,43 @@ bool RunZeroKeyRepresentative(AgcDriver::VulkanDevice& device, const GuestBlock&
     return true;
 }
 
+void RunRejectedVariant(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    namespace GuestMemory = AgcDriver::GuestMemory;
+    using namespace AgcDriver::Graphics;
+    constexpr auto format = static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format6E4Float);
+    auto* texels = block.Texels(0);
+    auto* keys = block.KeyBytes();
+    const Entries entries{CompressedImage(texels, Narrow, format, keys, false), CompressedImage(texels, Spanning, format, keys, false)};
+    const auto narrowBytes = SurfaceGuestBytes(DecodeTextureResource(entries[0]));
+    const auto wideBytes = SurfaceGuestBytes(DecodeTextureResource(entries[1]));
+    const auto narrowKeys = DccKeyBytes(narrowBytes);
+    const auto wideKeys = DccKeyBytes(wideBytes);
+    Require(narrowKeys != 0 && narrowKeys < wideKeys && GuestMemory::Accessible(texels, wideBytes) && GuestMemory::Accessible(keys, wideKeys), "image table variants: the 6E4 variants need different mapped DCC key spans");
+    std::memset(texels, 0, wideBytes);
+    std::fill_n(keys, narrowKeys, std::uint8_t{0xc0});
+    std::fill(keys + narrowKeys, keys + wideKeys, std::uint8_t{0xff});
+    const auto program = TableProgram(entries);
+    const CompiledShader shader{ShaderStage::Compute, &program, 0};
+    const auto context = device.graphicsContext();
+    GuestMemory::BumpCollectEpoch();
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    ShaderResources resources(context, shader);
+    Require(resources.SampledTextures().size() == 1u && resources.ReadsImageRange(AddressOf(texels) + wideBytes - 1u, 1u), "image table variants: only the wide 6E4 entry should resolve under mixed keys");
+    Require(resources.Revalidate(shader), "image table variants: the initial rejection did not validate");
+    const auto before = ImageTableReuses();
+    const ShaderResources replayed(context, shader);
+    const auto replay = ImageTableReuses();
+    Require(replayed.SampledTextures().size() == 1u && replay.reused == before.reused + 1u, "image table variants: the initial rejection was not replayed within the epoch");
+
+    const auto epoch = GuestMemory::CollectEpoch();
+    const std::vector<std::byte> uncompressed(narrowKeys, std::byte{0xff});
+    GuestMemory::Write(AddressOf(keys), uncompressed);
+    const ShaderResources rebuilt(context, shader);
+    Require(GuestMemory::CollectEpoch() == epoch, "image table variants: rewriting DCC keys changed the epoch");
+    Require(rebuilt.SampledTextures().size() == 1u && ImageTableReuses().variantSubstituted == replay.variantSubstituted + 1u, "image table variants: the memo kept the rejected narrow 6E4 entry after its keys became uncompressed");
+    Require(!resources.Revalidate(shader), "image table variants: the cached rejection survived a change to the narrow 6E4 entry's keys");
+}
+
 void RunCachedWriteExtent(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     using AgcDriver::Graphics::StorageTexture;
     namespace GuestMemory = AgcDriver::GuestMemory;
@@ -1088,7 +1125,7 @@ int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
     const bool proofMode = mode == "--fast-revalidate" || mode == "--table-index";
     SetSwitch("APS5_NO_FAST_REVALIDATE", !proofMode);
-    if (mode == "--epoch-write-extent") SetSwitch("APS5_DRAW_PIPELINE");
+    if (mode == "--epoch-write-extent" || mode == "--rejected-variant") SetSwitch("APS5_DRAW_PIPELINE");
     if (mode == "--pending-copy-tail") SetSwitch("APS5_CPU_COPIES");
     if (mode == "--table-index") SetSwitch("APS5_TABLE_INDEX");
     try {
@@ -1103,6 +1140,8 @@ int main(int argc, char** argv) {
             RunTests(*device, block);
         } else if (mode == "--epoch-write-extent") {
             RunCachedWriteExtent(*device, block);
+        } else if (mode == "--rejected-variant") {
+            RunRejectedVariant(*device, block);
         } else if (mode == "--fast-revalidate") {
             RunCachedNarrowClear(*device, block);
             RunCachedWideTail(*device, block);
