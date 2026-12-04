@@ -26,6 +26,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
             const auto type = static_cast<std::uint32_t>(info);
             const auto symbolIndex = info >> 32;
             const auto& symbol = guest.Symbols.at(symbolIndex);
+            const bool legacyQualified = symbol.QualifiedName != symbol.Name;
             const bool ownTls = symbolIndex == 0 || (symbol.Section == 0 && symbol.Name.empty() && symbol.Info == 6);
             const bool imported = symbolIndex != 0 && symbol.Section == 0 && !ownTls;
             const auto rva = image.GetRva(target, 8);
@@ -44,12 +45,12 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
             } else if (type == 16) {
                 if (imported) {
                     image.WritePointer(target, 0);
-                    runtime.Imports.push_back({symbol.Name, rva, 0, 16, symbol.Library});
+                    runtime.Imports.push_back({symbol.Name, rva, 0, 16, symbol.Library, false, false, legacyQualified});
                 } else tlsModules.emplace_back(target, rva);
             } else if (type == 17) {
                 if (imported) {
                     image.WritePointer(target, 0);
-                    runtime.Imports.push_back({symbol.Name, rva, addend, 17, symbol.Library});
+                    runtime.Imports.push_back({symbol.Name, rva, addend, 17, symbol.Library, false, false, legacyQualified});
                 } else image.WritePointer(target, symbol.Value + addend);
             } else if (type == 18) {
                 const auto tls = std::find_if(guest.Headers.begin(), guest.Headers.end(), [](const auto& header) { return header.Type == 7; });
@@ -63,7 +64,9 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
                     relocations.push_back(rva);
                 } else {
                     image.WritePointer(target, 0);
-                    runtime.Imports.push_back({symbol.Name, rva, addend, 1, symbol.Library, type == 7 || (type == 6 && (symbol.Info & 15) == 2), (symbol.Info >> 4) == 2});
+                    runtime.Imports.push_back({symbol.Name, rva, addend, 1, symbol.Library,
+                                               type == 7 || (type == 6 && (symbol.Info & 15) == 2),
+                                               (symbol.Info >> 4) == 2, legacyQualified});
                 }
             } else throw Domain::RelinkerException("Unsupported Windows guest relocation " + std::to_string(type), target);
         }

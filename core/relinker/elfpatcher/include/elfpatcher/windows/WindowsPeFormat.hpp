@@ -62,6 +62,7 @@ struct PeImport {
 struct WindowsTlsLayout {
     std::uint32_t TemplateRva = 0;
     std::uint32_t IndexRva = 0;
+    bool LegacyQualified = false;
 };
 
 struct PeRelocations {

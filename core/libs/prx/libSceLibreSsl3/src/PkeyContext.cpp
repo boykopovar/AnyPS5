@@ -530,6 +530,7 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -581,6 +582,10 @@ constexpr int ReasonSaltLengthTooSmall = 164;
 constexpr int ReasonInvalidDigestLength = 143;
 constexpr int ReasonInputNotInitialized = 111;
 constexpr int ReasonNoDefaultDigest = 158;
+constexpr int ReasonInvalidDigestType = 138;
+constexpr int EcdsaWithSha1Type = 416;
+
+bool IsLibreSslOnlyPkeyMethod(int keyType);
 
 constexpr int Asn1MethodFlags = 4;
 constexpr int DefaultDigestNid = 672;
@@ -624,6 +629,50 @@ void QueueRsaError(int reason) {
 
 const LibreSsl3PkeyMethod* MethodOf(const LibreSsl3PkeyContext* context) {
     return static_cast<const LibreSsl3PkeyMethod*>(context->method);
+}
+
+template <typename T>
+bool CopyGuestInPreservingErrno(T& destination, const T* source) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(&destination, source, sizeof(T));
+    errno = savedErrno;
+    return ok;
+}
+
+template <typename T>
+bool CopyGuestOutPreservingErrno(T* destination, const T& value) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
+    errno = savedErrno;
+    return ok;
+}
+
+template <typename T>
+T CopyIn(const T* source, const char* function) {
+    T value{};
+    if (!CopyGuestInPreservingErrno(value, source))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    return value;
+}
+
+LibreSsl3PkeyContext ContextIn(const LibreSsl3PkeyContext* context, const char* function) {
+    return context ? CopyIn(context, function) : LibreSsl3PkeyContext{};
+}
+
+void SetOperation(LibreSsl3PkeyContext* context, std::int32_t operation, const char* function) {
+    if (!CopyGuestOutPreservingErrno(&context->operation, operation))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+void RequireWritablePeerKey(LibreSsl3PkeyContext* context, const char* function) {
+    if (!GuestWritable_nid_no_patch(&context->peerKey, sizeof(context->peerKey)))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+void SetPeerKey(LibreSsl3PkeyContext* context, LibreSsl3EvpPkey* peer, const char* function) {
+    void* const value = peer;
+    if (!CopyGuestOutPreservingErrno(&context->peerKey, value))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
 LibreSsl3RsaKeyContext* RsaContextData(const LibreSsl3PkeyContext* context) {
@@ -1156,15 +1205,103 @@ const LibreSsl3PkeyMethod RsaPssMethod {
     nullptr,
 };
 
+struct EcKeyContext {
+    const DigestMethod* digest;
+};
+
+EcKeyContext* EnsureEcContextData(LibreSsl3PkeyContext* context) {
+    if (context->data) return static_cast<EcKeyContext*>(context->data);
+    auto* ecContext = static_cast<EcKeyContext*>(calloc_nid_postfix(1, sizeof(EcKeyContext)));
+    if (!ecContext) {
+        LibreSslPutError_nid_no_patch(EcLibrary, AnyFunction, AllocationFailure);
+        return nullptr;
+    }
+    context->data = ecContext;
+    return ecContext;
+}
+
+bool IsAllowedEcDigest(int type) {
+    switch (type) {
+    case Sha1Type:
+    case EcdsaWithSha1Type:
+    case Sha224Type:
+    case Sha256Type:
+    case Sha384Type:
+    case Sha512Type:
+    case Sha3_224Type:
+    case Sha3_256Type:
+    case Sha3_384Type:
+    case Sha3_512Type:
+        return true;
+    default:
+        return false;
+    }
+}
+
 int APS5_VABI EcContextInitialize(LibreSsl3PkeyContext*) {
     return 1;
 }
 
-void APS5_VABI EcContextClear(LibreSsl3PkeyContext*) {}
+void APS5_VABI EcContextClear(LibreSsl3PkeyContext* context) {
+    if (!context->data) return;
+    free_nid_postfix(context->data);
+    context->data = nullptr;
+}
 
-int APS5_VABI EcControl(LibreSsl3PkeyContext*, int command, int, void*) {
-    if (command == LibreSsl3PkeyControlPeerKey) return 1;
-    return -2;
+int APS5_VABI EcContextCopy(LibreSsl3PkeyContext* destination, LibreSsl3PkeyContext* source) {
+    if (!source->data) {
+        EcContextClear(destination);
+        return 1;
+    }
+    auto* ecContext = EnsureEcContextData(destination);
+    if (!ecContext) return 0;
+    ecContext->digest = static_cast<const EcKeyContext*>(source->data)->digest;
+    return 1;
+}
+
+int APS5_VABI EcVerify(LibreSsl3PkeyContext* context, const unsigned char* signature, std::size_t signatureLength,
+    const unsigned char* content, std::size_t contentLength) {
+    const auto* ecContext = static_cast<const EcKeyContext*>(context->data);
+    const int type = ecContext && ecContext->digest ? ecContext->digest->type : Sha1Type;
+    const auto* key = static_cast<const LibreSsl3EvpPkey*>(context->key);
+    auto* ecKey = key ? static_cast<EcKey*>(key->key) : nullptr;
+    if (!ecKey) NotImplemented_nid_no_patch("EVP_PKEY_CTX verify without a native EC key");
+    if (signatureLength > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        contentLength > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        Reject("EVP_PKEY_verify EC input length exceeds int range");
+    }
+    return ECDSA_verify_nid_postfix(type, content, static_cast<int>(contentLength), signature,
+        static_cast<int>(signatureLength), ecKey);
+}
+
+int APS5_VABI EcControl(LibreSsl3PkeyContext* context, int command, int, void* second) {
+    switch (command) {
+    case LibreSsl3PkeyControlMessageDigest: {
+        const auto* digest = static_cast<const DigestMethod*>(second);
+        if (!digest) Reject("EVP_PKEY_CTX_ctrl set EC digest without a digest");
+        if (!IsAllowedEcDigest(digest->type)) {
+            LibreSslPutError_nid_no_patch(EcLibrary, AnyFunction, ReasonInvalidDigestType);
+            return 0;
+        }
+        auto* ecContext = EnsureEcContextData(context);
+        if (!ecContext) return 0;
+        ecContext->digest = digest;
+        return 1;
+    }
+    case LibreSsl3PkeyControlGetMessageDigest: {
+        if (!second) Reject("EVP_PKEY_CTX_ctrl get digest without an output");
+        const auto* ecContext = static_cast<const EcKeyContext*>(context->data);
+        *static_cast<const DigestMethod**>(second) = ecContext ? ecContext->digest : nullptr;
+        return 1;
+    }
+    case LibreSsl3PkeyControlPeerKey:
+    case LibreSsl3PkeyControlDigestInit:
+    case LibreSsl3PkeyControlPkcs7Sign:
+    case LibreSsl3PkeyControlCmsSign:
+        return 1;
+    default:
+        return -2;
+    }
 }
 
 int APS5_VABI EcDerive(LibreSsl3PkeyContext* context, unsigned char* output, std::size_t* outputLength) {
@@ -1214,14 +1351,14 @@ const LibreSsl3PkeyMethod EcMethod {
     LibreSsl3PkeyEc,
     0,
     &EcContextInitialize,
-    nullptr,
+    &EcContextCopy,
     &EcContextClear,
     nullptr,
     nullptr,
     nullptr,
     nullptr,
     nullptr,
-    nullptr,
+    &EcVerify,
     nullptr,
     nullptr,
     nullptr,
@@ -1392,46 +1529,69 @@ int DigestInitialize(LibreSsl3::DigestContext* context, const DigestMethod* type
     return type->init(context);
 }
 
-int DigestSignInitialize(LibreSsl3::DigestContext* ctx,
-    LibreSsl3PkeyContext** pctx, const DigestMethod* type, LibreSsl3EvpPkey* pkey) {
-    if (!ctx->keyContext)
+const DigestMethod* DefaultDigestForKey(LibreSsl3EvpPkey* pkey, const char* function) {
+    if (!pkey) Reject(std::string(function) + " requires a key when digest is null");
+    int nid = 0;
+    if (pkey->method) {
+        const auto* keyAsn1 = static_cast<const LibreSsl3PkeyAsn1Method*>(pkey->method);
+        if (!keyAsn1->keyControl ||
+            keyAsn1->keyControl(pkey, LibreSsl3Asn1PkeyControlDefaultDigestNid, 0, &nid) <= 0) {
+            QueueEvpError(ReasonNoDefaultDigest);
+            return nullptr;
+        }
+    } else if (pkey->type == LibreSsl3PkeyEc) {
+        nid = Sha1Type;
+    } else {
+        QueueEvpError(ReasonNoDefaultDigest);
+        return nullptr;
+    }
+    if (nid == Sha256Type) return reinterpret_cast<const DigestMethod*>(EVP_sha256_nid_postfix());
+    if (nid == Sha1Type) return reinterpret_cast<const DigestMethod*>(EVP_sha1_nid_postfix());
+    NotImplemented_nid_no_patch((std::string(function) + " default digest lookup for non-SHA1/SHA256").c_str());
+}
+
+int DoSigVerInitialize(LibreSsl3::DigestContext* ctx, LibreSsl3PkeyContext** pctx,
+    const DigestMethod* type, LibreSsl3EvpPkey* pkey, bool verify) {
+    const char* const function = verify ? "EVP_DigestVerifyInit" : "EVP_DigestSignInit";
+    if (!ctx) Reject(std::string(function) + " requires a digest context");
+    if (!ctx->keyContext) {
+        if (verify && pkey && IsLibreSslOnlyPkeyMethod(pkey->type))
+            NotImplemented_nid_no_patch("EVP_DigestVerifyInit for non-RSA/EC key type");
         ctx->keyContext = EVP_PKEY_CTX_new_nid_postfix(pkey, nullptr);
+    }
     if (!ctx->keyContext) return 0;
 
-    const auto* method = MethodOf(static_cast<LibreSsl3PkeyContext*>(ctx->keyContext));
-    const bool hasSignCtxCustom = (method->flags & LibreSsl3PkeyMethodFlagSignatureContextCustom) != 0;
-    if (!hasSignCtxCustom) {
-        if (type == nullptr) {
-            int nid = 0;
-            const auto* keyAsn1 = static_cast<const LibreSsl3PkeyAsn1Method*>(pkey->method);
-            if (!keyAsn1 || keyAsn1->keyControl(pkey, LibreSsl3Asn1PkeyControlDefaultDigestNid, 0,
-                    &nid) <= 0) {
-                QueueEvpError(ReasonNoDefaultDigest);
-                return 0;
-            }
-            if (nid == DefaultDigestNid) {
-                type = reinterpret_cast<const DigestMethod*>(EVP_sha256_nid_postfix());
-            } else {
-                NotImplemented_nid_no_patch("EVP_DigestSignInit default digest lookup for non-SHA256");
-            }
-        }
+    auto* keyContext = static_cast<LibreSsl3PkeyContext*>(ctx->keyContext);
+    const auto* method = MethodOf(keyContext);
+    if (!method || FindNativePkeyMethod_nid_no_patch(method->keyType) != method)
+        NotImplemented_nid_no_patch((std::string(function) + " with a foreign EVP_PKEY_CTX").c_str());
+
+    const bool hasSigCtxCustom = (method->flags & LibreSsl3PkeyMethodFlagSignatureContextCustom) != 0;
+    if (!hasSigCtxCustom && type == nullptr) {
+        type = DefaultDigestForKey(pkey, function);
+        if (!type) return 0;
     }
 
-    if (method->signatureContextInitialize) NotImplemented_nid_no_patch("EVP_DigestSignInit with a signctx_init method");
-    if (method->digestSignature) NotImplemented_nid_no_patch("EVP_DigestSignInit with a digestsign method");
-    if (EVP_PKEY_sign_init_nid_postfix(static_cast<LibreSsl3PkeyContext*>(ctx->keyContext)) <= 0)
-        return 0;
+    if (verify) {
+        if (method->digestVerification)
+            NotImplemented_nid_no_patch("EVP_DigestVerifyInit with a digestverify method");
+        if (EVP_PKEY_verify_init_nid_postfix(keyContext) <= 0) return 0;
+    } else {
+        if (method->signatureContextInitialize)
+            NotImplemented_nid_no_patch("EVP_DigestSignInit with a signctx_init method");
+        if (method->digestSignature)
+            NotImplemented_nid_no_patch("EVP_DigestSignInit with a digestsign method");
+        if (EVP_PKEY_sign_init_nid_postfix(keyContext) <= 0) return 0;
+    }
 
-    if (EVP_PKEY_CTX_ctrl_nid_postfix(static_cast<LibreSsl3PkeyContext*>(ctx->keyContext), -1,
-            LibreSsl3PkeyOperationTypeSignature, LibreSsl3PkeyControlMessageDigest, 0,
+    if (EVP_PKEY_CTX_ctrl_nid_postfix(keyContext, -1, LibreSsl3PkeyOperationTypeSignature,
+            LibreSsl3PkeyControlMessageDigest, 0,
             static_cast<void*>(const_cast<DigestMethod*>(type))) <= 0)
         return 0;
 
-    if (pctx) *pctx = static_cast<LibreSsl3PkeyContext*>(ctx->keyContext);
+    if (pctx) *pctx = keyContext;
 
-    if (!hasSignCtxCustom) {
-        if (!DigestInitialize(ctx, type)) return 0;
-    }
+    if (!hasSigCtxCustom && !DigestInitialize(ctx, type)) return 0;
     return 1;
 }
 
@@ -1502,6 +1662,18 @@ int DigestFinal(LibreSsl3::DigestContext* ctx, unsigned char* md, unsigned int* 
     return ret;
 }
 
+int FinalizeDigestCopy(LibreSsl3::DigestContext* ctx, unsigned char* digest, unsigned int& digestLength,
+    int copyFailureReturn) {
+    LibreSsl3::DigestContext copy = {};
+    if (!DigestCopy(&copy, ctx)) {
+        if (copy.data) free_nid_postfix(copy.data);
+        return copyFailureReturn;
+    }
+    const int finalized = DigestFinal(&copy, digest, &digestLength);
+    if (copy.data) free_nid_postfix(copy.data);
+    return finalized;
+}
+
 } // namespace
 
 const LibreSsl3PkeyMethod* FindNativePkeyMethod_nid_no_patch(std::int32_t keyType) {
@@ -1562,9 +1734,11 @@ extern "C" {
 
 LibreSsl3PkeyContext* APS5_VABI EVP_PKEY_CTX_new_nid_postfix(LibreSsl3EvpPkey* key, void* engine) {
     (void) engine;
-    if (!key || (!key->method && key->type != LibreSsl3PkeyEc)) return nullptr;
-    const auto* asn1Method = static_cast<const LibreSsl3PkeyAsn1Method*>(key->method);
-    const auto* method = key->type == LibreSsl3PkeyEc ? &EcMethod :
+    if (!key) return nullptr;
+    const auto guestKey = CopyIn(key, __func__);
+    if (!guestKey.method && guestKey.type != LibreSsl3PkeyEc) return nullptr;
+    const auto* asn1Method = static_cast<const LibreSsl3PkeyAsn1Method*>(guestKey.method);
+    const auto* method = guestKey.type == LibreSsl3PkeyEc ? &EcMethod :
         FindNativePkeyMethod_nid_no_patch(asn1Method->keyType);
     if (!method) {
         QueueEvpError(ReasonUnsupportedAlgorithm);
@@ -1586,63 +1760,70 @@ LibreSsl3PkeyContext* APS5_VABI EVP_PKEY_CTX_new_id_nid_postfix(int keyType, voi
 }
 
 int APS5_VABI EVP_PKEY_derive_init_nid_postfix(LibreSsl3PkeyContext* context) {
-    const auto* method = context ? MethodOf(context) : nullptr;
+    const auto guest = ContextIn(context, __func__);
+    const auto* method = MethodOf(&guest);
     if (!context || !method || !method->derivation) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
-    context->operation = LibreSsl3PkeyOperationDerive;
+    SetOperation(context, LibreSsl3PkeyOperationDerive, __func__);
     if (!method->derivationInitialize) return 1;
     const int result = method->derivationInitialize(context);
-    if (result <= 0) context->operation = LibreSsl3PkeyOperationUndefined;
+    if (result <= 0) SetOperation(context, LibreSsl3PkeyOperationUndefined, __func__);
     return result;
 }
 
 int APS5_VABI EVP_PKEY_derive_set_peer_nid_postfix(LibreSsl3PkeyContext* context, LibreSsl3EvpPkey* peer) {
-    const auto* method = context ? MethodOf(context) : nullptr;
+    const auto guest = ContextIn(context, __func__);
+    const auto* method = MethodOf(&guest);
     if (!context || !method || (!method->derivation && !method->encryption && !method->decryption) ||
         !method->control) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
-    if (context->operation != LibreSsl3PkeyOperationDerive &&
-        context->operation != LibreSsl3PkeyOperationEncrypt && context->operation != LibreSsl3PkeyOperationDecrypt) {
+    if (guest.operation != LibreSsl3PkeyOperationDerive &&
+        guest.operation != LibreSsl3PkeyOperationEncrypt && guest.operation != LibreSsl3PkeyOperationDecrypt) {
         QueueEvpError(ReasonOperationNotInitialized);
         return -1;
     }
     int result = method->control(context, LibreSsl3PkeyControlPeerKey, 0, peer);
     if (result <= 0) return result;
-    if (!context->key) {
+    const auto current = CopyIn(context, __func__);
+    if (!current.key) {
         QueueEvpError(ReasonNoKeySet);
         return -1;
     }
-    if (!peer || static_cast<LibreSsl3EvpPkey*>(context->key)->type != peer->type) {
+    const auto own = peer ? CopyIn(static_cast<const LibreSsl3EvpPkey*>(current.key), __func__) : LibreSsl3EvpPkey{};
+    const auto guestPeer = peer ? CopyIn(peer, __func__) : LibreSsl3EvpPkey{};
+    if (!peer || own.type != guestPeer.type) {
         QueueEvpError(ReasonDifferentKeyTypes);
         return -1;
     }
-    if (peer->type == LibreSsl3PkeyEc) {
-        const auto* ownKey = static_cast<const EcKey*>(static_cast<LibreSsl3EvpPkey*>(context->key)->key);
-        const auto* peerKey = static_cast<const EcKey*>(peer->key);
+    if (guestPeer.type == LibreSsl3PkeyEc) {
+        const auto* ownKey = static_cast<const EcKey*>(own.key);
+        const auto* peerKey = static_cast<const EcKey*>(guestPeer.key);
         if (ownKey && peerKey && ownKey->group && peerKey->group &&
             ownKey->group->curve.nid != peerKey->group->curve.nid) {
             QueueEvpError(ReasonDifferentParameters);
             return -1;
         }
     }
-    EVP_PKEY_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3EvpPkey*>(context->peerKey));
-    context->peerKey = peer;
+    RequireWritablePeerKey(context, __func__);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3EvpPkey*>(current.peerKey));
+    SetPeerKey(context, peer, __func__);
     EVP_PKEY_up_ref_nid_postfix(peer);
     return 1;
 }
 
 int APS5_VABI EVP_PKEY_derive_nid_postfix(LibreSsl3PkeyContext* context, unsigned char* key,
     std::size_t* keyLength) {
-    const auto* method = context ? MethodOf(context) : nullptr;
+    const auto guest = ContextIn(context, __func__);
+    const auto* method = MethodOf(&guest);
     if (!context || !method || !method->derivation) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
-    if (context->operation != LibreSsl3PkeyOperationDerive) {
+    if (guest.operation != LibreSsl3PkeyOperationDerive) {
         QueueEvpError(ReasonOperationNotInitialized);
         return -1;
     }
@@ -1651,26 +1832,29 @@ int APS5_VABI EVP_PKEY_derive_nid_postfix(LibreSsl3PkeyContext* context, unsigne
 
 void APS5_VABI EVP_PKEY_CTX_free_nid_postfix(LibreSsl3PkeyContext* context) {
     if (!context) return;
-    const auto* method = MethodOf(context);
+    const auto guest = CopyIn(context, __func__);
+    const auto* method = MethodOf(&guest);
     if (method != nullptr && method->clear != nullptr) method->clear(context);
-    EVP_PKEY_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3EvpPkey*>(context->key));
-    EVP_PKEY_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3EvpPkey*>(context->peerKey));
+    const auto cleared = CopyIn(context, __func__);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3EvpPkey*>(cleared.key));
+    EVP_PKEY_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3EvpPkey*>(cleared.peerKey));
     free_nid_postfix(context);
 }
 
 int APS5_VABI EVP_PKEY_CTX_ctrl_nid_postfix(LibreSsl3PkeyContext* context, int keyType, int operationType, int command,
     int first, void* second) {
-    const auto* method = context ? MethodOf(context) : nullptr;
+    const auto guest = ContextIn(context, __func__);
+    const auto* method = MethodOf(&guest);
     if (!context || !method || !method->control) {
         QueueEvpError(ReasonCommandNotSupported);
         return -2;
     }
     if (keyType != -1 && method->keyType != keyType) return -1;
-    if (context->operation == LibreSsl3PkeyOperationUndefined) {
+    if (guest.operation == LibreSsl3PkeyOperationUndefined) {
         QueueEvpError(ReasonNoOperationSet);
         return -1;
     }
-    if (operationType != -1 && (context->operation & operationType) == 0) {
+    if (operationType != -1 && (guest.operation & operationType) == 0) {
         QueueEvpError(ReasonInvalidOperation);
         return -1;
     }
@@ -1680,23 +1864,25 @@ int APS5_VABI EVP_PKEY_CTX_ctrl_nid_postfix(LibreSsl3PkeyContext* context, int k
 }
 
 int APS5_VABI EVP_PKEY_encrypt_init_nid_postfix(LibreSsl3PkeyContext* context) {
-    const auto* method = context ? MethodOf(context) : nullptr;
+    const auto guest = ContextIn(context, __func__);
+    const auto* method = MethodOf(&guest);
     if (!context || !method || !method->encryption) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
-    context->operation = LibreSsl3PkeyOperationEncrypt;
+    SetOperation(context, LibreSsl3PkeyOperationEncrypt, __func__);
     return 1;
 }
 
 int APS5_VABI EVP_PKEY_encrypt_nid_postfix(LibreSsl3PkeyContext* context, unsigned char* output,
     std::size_t* outputLength, const unsigned char* input, std::size_t inputLength) {
-    const auto* method = context ? MethodOf(context) : nullptr;
+    const auto guest = ContextIn(context, __func__);
+    const auto* method = MethodOf(&guest);
     if (!context || !method || !method->encryption) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
-    if (context->operation != LibreSsl3PkeyOperationEncrypt) {
+    if (guest.operation != LibreSsl3PkeyOperationEncrypt) {
         QueueEvpError(ReasonOperationNotInitialized);
         return -1;
     }
@@ -1707,23 +1893,25 @@ int APS5_VABI EVP_PKEY_encrypt_nid_postfix(LibreSsl3PkeyContext* context, unsign
 }
 
 int APS5_VABI EVP_PKEY_decrypt_init_nid_postfix(LibreSsl3PkeyContext* context) {
-    const auto* method = context ? MethodOf(context) : nullptr;
+    const auto guest = ContextIn(context, __func__);
+    const auto* method = MethodOf(&guest);
     if (!context || !method || !method->decryption) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
-    context->operation = LibreSsl3PkeyOperationDecrypt;
+    SetOperation(context, LibreSsl3PkeyOperationDecrypt, __func__);
     return 1;
 }
 
 int APS5_VABI EVP_PKEY_decrypt_nid_postfix(LibreSsl3PkeyContext* context, unsigned char* output,
     std::size_t* outputLength, const unsigned char* input, std::size_t inputLength) {
-    const auto* method = context ? MethodOf(context) : nullptr;
+    const auto guest = ContextIn(context, __func__);
+    const auto* method = MethodOf(&guest);
     if (!context || !method || !method->decryption) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
-    if (context->operation != LibreSsl3PkeyOperationDecrypt) {
+    if (guest.operation != LibreSsl3PkeyOperationDecrypt) {
         QueueEvpError(ReasonOperationNotInitialized);
         return -1;
     }
@@ -1734,26 +1922,28 @@ int APS5_VABI EVP_PKEY_decrypt_nid_postfix(LibreSsl3PkeyContext* context, unsign
 }
 
 int APS5_VABI EVP_PKEY_sign_init_nid_postfix(LibreSsl3PkeyContext* context) {
-    const auto* method = context ? MethodOf(context) : nullptr;
+    const auto guest = ContextIn(context, __func__);
+    const auto* method = MethodOf(&guest);
     if (!context || !method || !method->signature) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
-    context->operation = LibreSsl3PkeyOperationSign;
+    SetOperation(context, LibreSsl3PkeyOperationSign, __func__);
     if (!method->signatureInitialize) return 1;
     const int ret = method->signatureInitialize(context);
-    if (ret <= 0) context->operation = LibreSsl3PkeyOperationUndefined;
+    if (ret <= 0) SetOperation(context, LibreSsl3PkeyOperationUndefined, __func__);
     return ret;
 }
 
 int APS5_VABI EVP_PKEY_sign_nid_postfix(LibreSsl3PkeyContext* context, unsigned char* signature,
     std::size_t* signatureLength, const unsigned char* content, std::size_t contentLength) {
-    const auto* method = context ? MethodOf(context) : nullptr;
+    const auto guest = ContextIn(context, __func__);
+    const auto* method = MethodOf(&guest);
     if (!context || !method || !method->signature) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
-    if (context->operation != LibreSsl3PkeyOperationSign) {
+    if (guest.operation != LibreSsl3PkeyOperationSign) {
         QueueEvpError(ReasonOperationNotInitialized);
         return -1;
     }
@@ -1764,26 +1954,28 @@ int APS5_VABI EVP_PKEY_sign_nid_postfix(LibreSsl3PkeyContext* context, unsigned 
 }
 
 int APS5_VABI EVP_PKEY_verify_init_nid_postfix(LibreSsl3PkeyContext* context) {
-    const auto* method = context ? MethodOf(context) : nullptr;
+    const auto guest = ContextIn(context, __func__);
+    const auto* method = MethodOf(&guest);
     if (!context || !method || !method->verification) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
-    context->operation = LibreSsl3PkeyOperationVerify;
+    SetOperation(context, LibreSsl3PkeyOperationVerify, __func__);
     if (!method->verificationInitialize) return 1;
     const int ret = method->verificationInitialize(context);
-    if (ret <= 0) context->operation = LibreSsl3PkeyOperationUndefined;
+    if (ret <= 0) SetOperation(context, LibreSsl3PkeyOperationUndefined, __func__);
     return ret;
 }
 
 int APS5_VABI EVP_PKEY_verify_nid_postfix(LibreSsl3PkeyContext* context, const unsigned char* signature,
     std::size_t signatureLength, const unsigned char* content, std::size_t contentLength) {
-    const auto* method = context ? MethodOf(context) : nullptr;
+    const auto guest = ContextIn(context, __func__);
+    const auto* method = MethodOf(&guest);
     if (!context || !method || !method->verification) {
         QueueEvpError(ReasonOperationNotSupported);
         return -2;
     }
-    if (context->operation != LibreSsl3PkeyOperationVerify) {
+    if (guest.operation != LibreSsl3PkeyOperationVerify) {
         QueueEvpError(ReasonOperationNotInitialized);
         return -1;
     }
@@ -1803,29 +1995,62 @@ int APS5_VABI EVP_DigestSignInit_nid_postfix(LibreSsl3::DigestContext* ctx,
     LibreSsl3PkeyContext** pctx, const LibreSsl3::DigestMethod* type, void* engine,
     LibreSsl3EvpPkey* pkey) {
     if (engine) NotImplemented_nid_no_patch("EVP_DigestSignInit with engine");
-    return DigestSignInitialize(ctx, pctx, type, pkey);
+    return DoSigVerInitialize(ctx, pctx, type, pkey, false);
 }
 
 int APS5_VABI EVP_DigestSignFinal_nid_postfix(LibreSsl3::DigestContext* ctx,
     unsigned char* sigret, std::size_t* siglen) {
-    auto* pctx = static_cast<LibreSsl3PkeyContext*>(ctx->keyContext);
+    const auto guest = CopyIn(ctx, __func__);
+    auto* pctx = static_cast<LibreSsl3PkeyContext*>(guest.keyContext);
     if (!pctx) NotImplemented_nid_no_patch("EVP_DigestSignFinal without an EVP_PKEY_CTX");
-    const auto* method = MethodOf(pctx);
+    const auto keyContext = CopyIn(pctx, __func__);
+    const auto* method = MethodOf(&keyContext);
     if (method->flags & LibreSsl3PkeyMethodFlagSignatureContextCustom)
         NotImplemented_nid_no_patch("EVP_DigestSignFinal with a custom signature context");
     if (method->signatureContext) NotImplemented_nid_no_patch("EVP_DigestSignFinal with a signctx method");
+    if (!guest.digest) {
+        QueueEvpError(ReasonInputNotInitialized);
+        return 0;
+    }
     if (sigret == nullptr) {
-        const auto size = ctx->digest->digestSize;
+        const auto size = guest.digest->digestSize;
         if (size < 0) return 0;
         return EVP_PKEY_sign_nid_postfix(pctx, nullptr, siglen, nullptr, static_cast<std::size_t>(size)) > 0;
     }
-    LibreSsl3::DigestContext copy = {};
-    unsigned char digest[LibreSsl3MaximumDigestSize];
+    unsigned char digest[LibreSsl3MaximumDigestSize] {};
     unsigned int digestLength = 0;
     auto result = 0;
-    if (DigestCopy(&copy, ctx) && DigestFinal(&copy, digest, &digestLength))
+    if (FinalizeDigestCopy(ctx, digest, digestLength, 0) > 0)
         result = EVP_PKEY_sign_nid_postfix(pctx, sigret, siglen, digest, digestLength) > 0;
-    if (copy.data) free_nid_postfix(copy.data);
+    for (unsigned int i = 0; i < digestLength; ++i) digest[i] = 0;
+    return result;
+}
+
+int APS5_VABI EVP_DigestVerifyInit_nid_disambig1_nid_postfix(LibreSsl3::DigestContext* ctx,
+    LibreSsl3PkeyContext** pctx, const LibreSsl3::DigestMethod* type, void* engine,
+    LibreSsl3EvpPkey* pkey) {
+    if (engine) NotImplemented_nid_no_patch("EVP_DigestVerifyInit with engine");
+    return DoSigVerInitialize(ctx, pctx, type, pkey, true);
+}
+
+int APS5_VABI EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(LibreSsl3::DigestContext* ctx,
+    const unsigned char* sig, std::size_t siglen) {
+    if (!ctx) Reject("EVP_DigestVerifyFinal requires a digest context");
+    auto* pctx = static_cast<LibreSsl3PkeyContext*>(ctx->keyContext);
+    if (!pctx) NotImplemented_nid_no_patch("EVP_DigestVerifyFinal without an EVP_PKEY_CTX");
+    const auto* method = MethodOf(pctx);
+    if (!method || FindNativePkeyMethod_nid_no_patch(method->keyType) != method)
+        NotImplemented_nid_no_patch("EVP_DigestVerifyFinal with a foreign EVP_PKEY_CTX");
+    if (method->flags & LibreSsl3PkeyMethodFlagSignatureContextCustom)
+        NotImplemented_nid_no_patch("EVP_DigestVerifyFinal with a custom signature context");
+    if (method->digestVerification)
+        NotImplemented_nid_no_patch("EVP_DigestVerifyFinal with a digestverify method");
+    unsigned char digest[LibreSsl3MaximumDigestSize] {};
+    unsigned int digestLength = 0;
+    const int status = FinalizeDigestCopy(ctx, digest, digestLength, -1);
+    int result = status;
+    if (status > 0)
+        result = EVP_PKEY_verify_nid_postfix(pctx, sig, siglen, digest, digestLength);
     for (unsigned int i = 0; i < digestLength; ++i) digest[i] = 0;
     return result;
 }
@@ -1842,6 +2067,7 @@ int APS5_VABI EVP_SignFinal_nid_postfix(LibreSsl3::DigestContext* ctx, unsigned 
 
     const unsigned int zero = 0;
     if (!GuestCopyOut_nid_no_patch(siglen, &zero, sizeof(zero))) return 0;
+    const LibreSsl3::DigestContext guest = ctx ? CopyIn(ctx, __func__) : LibreSsl3::DigestContext{};
 
     if (!DigestCopy(&copy, ctx)) goto err;
     if (!DigestFinal(&copy, digest, &digestLength)) goto err;
@@ -1853,7 +2079,7 @@ int APS5_VABI EVP_SignFinal_nid_postfix(LibreSsl3::DigestContext* ctx, unsigned 
     if (EVP_PKEY_sign_init_nid_postfix(pkctx) <= 0) goto err;
     if (EVP_PKEY_CTX_ctrl_nid_postfix(pkctx, -1, LibreSsl3PkeyOperationTypeSignature,
             LibreSsl3PkeyControlMessageDigest, 0,
-            static_cast<void*>(const_cast<DigestMethod*>(ctx->digest))) <= 0)
+            static_cast<void*>(const_cast<DigestMethod*>(guest.digest))) <= 0)
         goto err;
     if (EVP_PKEY_sign_nid_postfix(pkctx, sigret, &sltmp, digest, digestLength) <= 0) goto err;
     written = static_cast<unsigned int>(sltmp);
@@ -1873,6 +2099,7 @@ int APS5_VABI EVP_VerifyFinal_nid_postfix(LibreSsl3::DigestContext* ctx,
     LibreSsl3::DigestContext copy = {};
     LibreSsl3PkeyContext* pkctx = nullptr;
     int ret = 0;
+    const LibreSsl3::DigestContext guest = ctx ? CopyIn(ctx, __func__) : LibreSsl3::DigestContext{};
 
     if (!DigestCopy(&copy, ctx)) goto err;
     if (!DigestFinal(&copy, digest, &digestLength)) goto err;
@@ -1883,7 +2110,7 @@ int APS5_VABI EVP_VerifyFinal_nid_postfix(LibreSsl3::DigestContext* ctx,
     if (EVP_PKEY_verify_init_nid_postfix(pkctx) <= 0) goto err;
     if (EVP_PKEY_CTX_ctrl_nid_postfix(pkctx, -1, LibreSsl3PkeyOperationTypeSignature,
             LibreSsl3PkeyControlMessageDigest, 0,
-            static_cast<void*>(const_cast<DigestMethod*>(ctx->digest))) <= 0)
+            static_cast<void*>(const_cast<DigestMethod*>(guest.digest))) <= 0)
         goto err;
     ret = EVP_PKEY_verify_nid_postfix(pkctx, sigbuf, siglen, digest, digestLength);
 
