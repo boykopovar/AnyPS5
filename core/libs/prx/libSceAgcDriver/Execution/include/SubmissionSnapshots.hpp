@@ -18,7 +18,7 @@ using FaultToken = std::uint32_t;
 enum class FaultStage : std::uint32_t { unknown = 0, graphics = 1, compute = 2, mesh = 3, task = 4, copy = 5 };
 
 struct FaultTokenEntry {
-    alignas(std::atomic_ref<FaultToken>::required_alignment) mutable FaultToken token = 0;
+    FaultToken token = 0;
     std::uint64_t submitSerial = 0;
     std::uint64_t programAddress = 0;
     std::uint64_t variantId = 0;
@@ -29,6 +29,8 @@ struct FaultTokenEntry {
     std::uint32_t argStride = 0;
     std::uint32_t argWords[4] = {};
     std::uint32_t argCount = 0;
+    std::uint32_t queue = 0;
+    std::uint64_t recorderId = 0;
 };
 
 struct SubmitBracket {
@@ -49,64 +51,102 @@ public:
     FaultTokenRing(const FaultTokenRing&) = delete;
     FaultTokenRing& operator=(const FaultTokenRing&) = delete;
     FaultToken Claim() noexcept {
-        for (;;) {
-            FaultToken candidate = next.fetch_add(1, std::memory_order_relaxed);
-            if (candidate == 0) continue;
-            std::atomic_ref<FaultToken>(entries[static_cast<std::size_t>(candidate) % Capacity].token).store(0, std::memory_order_release);
-            return candidate;
-        }
+        std::lock_guard lock(mutex);
+        if (next == 0) ++next;
+        const FaultToken candidate = next++;
+        const auto index = static_cast<std::size_t>(candidate) % Capacity;
+        claims[index] = candidate;
+        entries[index].token = 0;
+        return candidate;
     }
-    FaultTokenEntry* Mutable(FaultToken token) noexcept {
-        if (token == 0) return nullptr;
-        return &entries[static_cast<std::size_t>(token) % Capacity];
+    bool Publish(FaultToken token, FaultTokenEntry entry) noexcept {
+        std::lock_guard lock(mutex);
+        const auto index = static_cast<std::size_t>(token) % Capacity;
+        if (token == 0 || claims[index] != token) return false;
+        entry.token = token;
+        entries[index] = entry;
+        return true;
     }
     std::optional<FaultTokenEntry> Find(FaultToken token) const noexcept {
+        if (token == 0) return std::nullopt;
+        std::lock_guard lock(mutex);
+        const auto& slot = entries[static_cast<std::size_t>(token) % Capacity];
+        if (slot.token != token) return std::nullopt;
+        return slot;
+    }
+    std::vector<FaultTokenEntry> Recorded() const noexcept {
+        std::vector<FaultTokenEntry> found;
         try {
-            if (token == 0) return std::nullopt;
-            const FaultTokenEntry& slot = entries[static_cast<std::size_t>(token) % Capacity];
-            if (std::atomic_ref<FaultToken>(slot.token).load(std::memory_order_acquire) != token) return std::nullopt;
-            FaultTokenEntry copy;
-            copy.submitSerial = slot.submitSerial;
-            copy.programAddress = slot.programAddress;
-            copy.variantId = slot.variantId;
-            for (std::size_t i = 0; i < 48; ++i) copy.desc[i] = slot.desc[i];
-            copy.stage = slot.stage;
-            copy.argBuffer = slot.argBuffer;
-            copy.argOffset = slot.argOffset;
-            copy.argStride = slot.argStride;
-            for (std::size_t i = 0; i < 4; ++i) copy.argWords[i] = slot.argWords[i];
-            copy.argCount = slot.argCount;
-            if (std::atomic_ref<FaultToken>(slot.token).load(std::memory_order_acquire) != token) return std::nullopt;
-            copy.token = token;
-            return copy;
+            found.reserve(Capacity);
+            std::lock_guard lock(mutex);
+            const std::size_t oldest = static_cast<std::size_t>(next) % Capacity;
+            for (std::size_t i = 0; i < Capacity; ++i) {
+                const FaultTokenEntry& slot = entries[(oldest + i) % Capacity];
+                if (slot.token != 0) found.push_back(slot);
+            }
         } catch (...) {
-            return std::nullopt;
+            found.clear();
         }
+        return found;
     }
 private:
-    std::atomic<FaultToken> next{1};
+    mutable std::mutex mutex;
+    FaultToken next = 1;
+    std::array<FaultToken, Capacity> claims{};
     std::array<FaultTokenEntry, Capacity> entries{};
 };
 
 inline FaultToken ClaimBatchBeginToken(FaultTokenRing& ring, std::uint64_t submitSerial) noexcept {
     const FaultToken token = ring.Claim();
-    if (FaultTokenEntry* entry = ring.Mutable(token)) {
-        entry->submitSerial = submitSerial;
-        entry->programAddress = 0;
-        entry->variantId = 0;
-        for (char& character : entry->desc) character = 0;
-        constexpr char description[] = "batch begin";
-        for (std::size_t i = 0; i + 1 < sizeof(description); ++i) entry->desc[i] = description[i];
-        entry->stage = static_cast<std::uint32_t>(FaultStage::unknown);
-        entry->argBuffer = 0;
-        entry->argOffset = 0;
-        entry->argStride = 0;
-        for (std::uint32_t& word : entry->argWords) word = 0;
-        entry->argCount = 0;
-        std::atomic_ref<FaultToken>(entry->token).store(token, std::memory_order_release);
-    }
-    return token;
+    FaultTokenEntry entry;
+    entry.submitSerial = submitSerial;
+    constexpr char description[] = "batch begin";
+    for (std::size_t i = 0; i < sizeof(description); ++i) entry.desc[i] = description[i];
+    return ring.Publish(token, entry) ? token : 0;
 }
+
+class StalledBatches {
+public:
+    StalledBatches() = default;
+    StalledBatches(const StalledBatches&) = delete;
+    StalledBatches& operator=(const StalledBatches&) = delete;
+    void NoteTimeout(std::uint64_t waited, std::uint64_t firstUnfinished) noexcept {
+        if (waited == 0) return;
+        std::uint64_t current = waitedSerial.load(std::memory_order_acquire);
+        while ((current == 0 || waited < current) && !waitedSerial.compare_exchange_weak(current, waited, std::memory_order_acq_rel)) {
+        }
+        NoteFirstUnfinished(firstUnfinished);
+    }
+    void NoteReached(std::uint64_t completed) noexcept {
+        NoteFirstUnfinished(completed + 1);
+    }
+    void NoteFinished(std::uint64_t finished) noexcept {
+        std::uint64_t current = waitedSerial.load(std::memory_order_relaxed);
+        while (current != 0 && current <= finished && !waitedSerial.compare_exchange_weak(current, 0, std::memory_order_acq_rel)) {
+        }
+    }
+    void NoteSubmitted(std::uint64_t serial) noexcept {
+        submittedSerial.store(serial, std::memory_order_release);
+    }
+    std::uint64_t Waited() const noexcept {
+        return waitedSerial.load(std::memory_order_acquire);
+    }
+    std::uint64_t FirstUnfinished() const noexcept {
+        return firstUnfinishedSerial.load(std::memory_order_acquire);
+    }
+    std::uint64_t Submitted() const noexcept {
+        return submittedSerial.load(std::memory_order_acquire);
+    }
+private:
+    void NoteFirstUnfinished(std::uint64_t serial) noexcept {
+        std::uint64_t current = firstUnfinishedSerial.load(std::memory_order_relaxed);
+        while (serial > current && !firstUnfinishedSerial.compare_exchange_weak(current, serial, std::memory_order_acq_rel)) {
+        }
+    }
+    std::atomic<std::uint64_t> waitedSerial{0};
+    std::atomic<std::uint64_t> firstUnfinishedSerial{0};
+    std::atomic<std::uint64_t> submittedSerial{0};
+};
 
 struct SubmissionSnapshot {
     std::uint64_t submitSerial = 0;
