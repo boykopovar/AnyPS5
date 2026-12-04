@@ -6,8 +6,6 @@
 
 - [Later callable exports](../../../core/libs/prx/libSceOpusDec/Export.cpp) - the function exports of `libSceOpusDec` listed below throw through `NotImplemented_nid_no_patch` on every call; their names, parameter lists, return types and behavior are unknown, and the parameterless `int` declarations only resolve imports. The [PS5 13.60 export inventory](https://github.com/xdCloudy/PS5-13.60-Function-Stub-Library/blob/ba1933f305f1934ed2a12c94479a977844bdbe5a/data/firmware-13.60/libsceopusdec-69c895457e.jsonl) lists them as function exports of the 13.60-labelled image only, not of its 3.20 reference; the label does not authenticate retail firmware. `tools/nid_names.py` resolves none of them, so each uses a literal NID alias.
 
-| Name | NID |
-| --- | --- |
 | `Unknown` | `ewfq1d5iJhU` |
 
 ### Unknown function info

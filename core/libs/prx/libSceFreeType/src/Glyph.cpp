@@ -142,25 +142,36 @@ Glyph& Register(GuestLibrary* library, bool isBitmap, std::size_t pointCount) {
 }
 
 template <typename TOperation> FT_Error Replace(GuestGlyphRec** glyph, bool destroy, const char* function, TOperation operation) {
-    if (!glyph) return operation(nullptr);
+    const FT_Bool nativeDestroy = destroy ? 1 : 0;
+    if (!glyph) return operation(nullptr, nativeDestroy);
     if (!*glyph) {
         FT_Glyph empty = nullptr;
-        return operation(&empty);
+        return operation(&empty, nativeDestroy);
     }
     std::lock_guard lock(glyphMutex);
     auto* oldRoot = *glyph;
     auto& oldOwner = Find(oldRoot, function);
     oldOwner.Sync(function);
     const auto oldLibrary = oldOwner.library;
-    FT_Glyph result = oldOwner.host.get();
-    const FT_Error error = operation(&result);
-    if (error) return error;
+    const FT_Glyph oldHost = oldOwner.host.get();
+    FT_Glyph result = oldHost;
+    const FT_Error error = operation(&result, nativeDestroy);
+    if (error) {
+        if (result && result != oldHost) NotImplemented_nid_no_patch(function);
+        oldOwner.Publish(function);
+        if (!result) *glyph = nullptr;
+        return error;
+    }
     if (!result) NotImplemented_nid_no_patch(function);
-    if (result == oldOwner.host.get()) {
+    if (result == oldHost) {
         oldOwner.Publish(function);
         return error;
     }
     std::unique_ptr<FT_GlyphRec, decltype(&FT_Done_Glyph)> resultOwner(result, &FT_Done_Glyph);
+    if (destroy) {
+        static_cast<void>(oldOwner.host.release());
+        glyphs.erase(oldRoot);
+    }
     auto replacement = std::make_unique<Glyph>();
     replacement->library = oldLibrary;
     replacement->isBitmap = result->format == FT_GLYPH_FORMAT_BITMAP;
@@ -174,7 +185,6 @@ template <typename TOperation> FT_Error Replace(GuestGlyphRec** glyph, bool dest
     auto* newRoot = replacement->Root();
     const bool inserted = glyphs.emplace(newRoot, std::move(replacement)).second;
     if (!inserted) NotImplemented_nid_no_patch(function);
-    if (destroy) glyphs.erase(oldRoot);
     *glyph = newRoot;
     return error;
 }
@@ -294,18 +304,18 @@ int APS5_VABI FT_Glyph_Copy_nid_postfix(GuestGlyphRec* source, GuestGlyphRec** t
     return 0;
 }
 
-void APS5_VABI FT_Glyph_Get_CBox_nid_postfix(GuestGlyphRec* glyph, std::uint32_t mode, GuestBBox* box) {
+void APS5_VABI FreeTypeGlyphGetCBox_nid_no_patch(GuestGlyphRec* glyph, std::uint32_t mode, GuestBBox* box) {
     if (!box) return;
     *box = {};
     if (!glyph || !glyph->clazz) return;
     std::lock_guard lock(glyphMutex);
-    auto& owner = Find(glyph, __func__, false);
+    auto& owner = Find(glyph, "FT_Glyph_Get_CBox_nid_postfix", false);
     if (owner.isBitmap) {
         const auto& image = owner.bitmap;
         const auto fits = [](std::int32_t bearing) {
             return bearing >= std::numeric_limits<std::int32_t>::min() / 64 && bearing <= std::numeric_limits<std::int32_t>::max() / 64;
         };
-        if (!fits(image.left) || !fits(image.top)) NotImplemented_nid_no_patch(__func__);
+        if (!fits(image.left) || !fits(image.top)) NotImplemented_nid_no_patch("FT_Glyph_Get_CBox_nid_postfix");
         box->xMin = static_cast<std::int64_t>(image.left) * 64;
         box->xMax = box->xMin + static_cast<std::int64_t>(image.bitmap.width * std::uint32_t{64});
         box->yMax = static_cast<std::int64_t>(image.top) * 64;
@@ -330,20 +340,14 @@ void APS5_VABI FT_Glyph_Get_CBox_nid_postfix(GuestGlyphRec* glyph, std::uint32_t
     }
 }
 
+void APS5_VABI FT_Glyph_Get_CBox_nid_postfix(GuestGlyphRec* glyph, std::uint32_t mode, GuestBBox* box) {
+    FreeTypeGlyphGetCBox_nid_no_patch(glyph, mode, box);
+}
+
 void APS5_VABI FT_Done_Glyph_nid_postfix(GuestGlyphRec* glyph) {
     if (!glyph) return;
     std::lock_guard lock(glyphMutex);
-    auto& owner = Find(glyph, __func__);
-    if (owner.isBitmap) {
-        if (owner.bitmap.bitmap.buffer != reinterpret_cast<FT_BitmapGlyph>(owner.host.get())->bitmap.buffer) NotImplemented_nid_no_patch(__func__);
-    } else {
-        const auto& outline = owner.outline.outline;
-        const auto& native = reinterpret_cast<FT_OutlineGlyph>(owner.host.get())->outline;
-        if (outline.points != (owner.points.empty() ? nullptr : owner.points.data()) ||
-            static_cast<const void*>(outline.tags) != static_cast<const void*>(native.tags) ||
-            static_cast<const void*>(outline.contours) != static_cast<const void*>(native.contours) ||
-            (outline.flags & FT_OUTLINE_OWNER) != (native.flags & FT_OUTLINE_OWNER)) NotImplemented_nid_no_patch(__func__);
-    }
+    Find(glyph, __func__);
     glyphs.erase(glyph);
 }
 
@@ -357,8 +361,8 @@ extern "C" int FreeType::FreeTypeGlyphMutationToBitmapHost_nid_no_patch(GuestGly
         nativeOrigin = {Count<FT_Pos>(origin->x, function), Count<FT_Pos>(origin->y, function)};
         nativeOriginPointer = &nativeOrigin;
     }
-    return Replace(glyph, destroy != 0, function, [&](FT_Glyph* native) {
-        return FT_Glyph_To_Bitmap(native, static_cast<FT_Render_Mode>(renderMode), nativeOriginPointer, 0);
+    return Replace(glyph, destroy != 0, function, [&](FT_Glyph* native, FT_Bool nativeDestroy) {
+        return FT_Glyph_To_Bitmap(native, static_cast<FT_Render_Mode>(renderMode), nativeOriginPointer, nativeDestroy);
     });
 }
 
@@ -387,14 +391,14 @@ extern "C" int FreeType::FreeTypeGlyphMutationTransformHost_nid_no_patch(GuestGl
 }
 
 extern "C" int FreeType::FreeTypeGlyphMutationStrokeHost_nid_no_patch(GuestGlyphRec** glyph, void* stroker, std::uint8_t destroy, const char* function) {
-    return Replace(glyph, destroy != 0, function, [&](FT_Glyph* native) {
-        return FT_Glyph_Stroke(native, static_cast<FT_Stroker>(stroker), 0);
+    return Replace(glyph, destroy != 0, function, [&](FT_Glyph* native, FT_Bool nativeDestroy) {
+        return FT_Glyph_Stroke(native, static_cast<FT_Stroker>(FreeTypeHostStroker_nid_no_patch(stroker)), nativeDestroy);
     });
 }
 
 extern "C" int FreeType::FreeTypeGlyphMutationStrokeBorderHost_nid_no_patch(GuestGlyphRec** glyph, void* stroker, std::uint8_t inside,
                                                                std::uint8_t destroy, const char* function) {
-    return Replace(glyph, destroy != 0, function, [&](FT_Glyph* native) {
-        return FT_Glyph_StrokeBorder(native, static_cast<FT_Stroker>(stroker), static_cast<FT_Bool>(inside), 0);
+    return Replace(glyph, destroy != 0, function, [&](FT_Glyph* native, FT_Bool nativeDestroy) {
+        return FT_Glyph_StrokeBorder(native, static_cast<FT_Stroker>(FreeTypeHostStroker_nid_no_patch(stroker)), static_cast<FT_Bool>(inside), nativeDestroy);
     });
 }
