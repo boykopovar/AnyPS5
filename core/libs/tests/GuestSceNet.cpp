@@ -1556,6 +1556,19 @@ static void CheckEmptyReceiveVectors(int receiver, int sender, const std::array<
 }
 
 static void CheckRecvmsgNameFaults() {
+#if defined(_WIN32)
+    {
+        const int unbound = sceNetSocket("recvmsg-name-unbound", 2, 2, 17);
+        Require(unbound >= 0);
+        const int unboundNonblocking = 1;
+        Require(sceNetSetsockopt(unbound, 0xffff, 0x1200, &unboundNonblocking, sizeof(unboundNonblocking)) == 0);
+        NetMsghdr unboundMessage{reinterpret_cast<void*>(0x10), 16, nullptr, 0, nullptr, 123, -1};
+        Require(sceNetRecvmsg(unbound, &unboundMessage, 0) == 0);
+        Require(unboundMessage.name_length == 0 && unboundMessage.flags == 0 && unboundMessage.control_length == 0,
+            "unbound receive without vectors returns zero and leaves the message empty");
+        Require(sceNetSocketClose(unbound) == 0);
+    }
+#endif
     constexpr std::size_t page = 0x4000;
     const int receiver = sceNetSocket("recvmsg-name-receiver", 2, 2, 17);
     const int sender = sceNetSocket("recvmsg-name-sender", 2, 2, 17);
