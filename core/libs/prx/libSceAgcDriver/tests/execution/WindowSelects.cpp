@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -209,12 +210,35 @@ void Dispatches() {
     Staged(output, {LineCode, 256, 4}, ExpectedLine(), false, "a program without a register window");
 }
 
+void Oversized() {
+#ifdef _WIN32
+    Require(_putenv_s("APS5_SKIP_REFUSED_DISPATCHES", "1") == 0, "cannot set APS5_SKIP_REFUSED_DISPATCHES");
+    Require(_putenv_s("APS5_MAX_COMPUTE_SPIRV_WORDS", "1") == 0, "cannot set APS5_MAX_COMPUTE_SPIRV_WORDS");
+#else
+    Require(setenv("APS5_SKIP_REFUSED_DISPATCHES", "1", 1) == 0, "cannot set APS5_SKIP_REFUSED_DISPATCHES");
+    Require(setenv("APS5_MAX_COMPUTE_SPIRV_WORDS", "1", 1) == 0, "cannot set APS5_MAX_COMPUTE_SPIRV_WORDS");
+#endif
+    Require(AgcDriver::DriverDetail::SkipRefusedDispatches() && AgcDriver::DriverDetail::MaxComputeSpirvWords() == 1u, "the oversized check runs with an earlier APS5_MAX_COMPUTE_SPIRV_WORDS");
+    auto output = GuestOutput();
+    AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::WindowSelects, false);
+    Same(Run(output, {LineCode, 256, 4}), std::vector<std::uint32_t>(OutputWords, Untouched), "a refused dispatch above APS5_MAX_COMPUTE_SPIRV_WORDS");
+    AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
+    const auto ahead = AgcDriver::VulkanDevice::ComputePipelineCounts().ahead;
+    const auto selects = AgcDriver::VulkanDevice::WindowSelectDispatches();
+    AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::WindowSelects, true);
+    Same(Run(output, {WindowCode, 128, 4}), std::vector<std::uint32_t>(OutputWords, Untouched), "a refused register-window dispatch above APS5_MAX_COMPUTE_SPIRV_WORDS");
+    AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
+    AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::WindowSelects, false);
+    Require(AgcDriver::VulkanDevice::ComputePipelineCounts().ahead == ahead, "a window-select form above APS5_MAX_COMPUTE_SPIRV_WORDS was built in the background");
+    Require(AgcDriver::VulkanDevice::WindowSelectDispatches() == selects, "a window-select form above APS5_MAX_COMPUTE_SPIRV_WORDS was dispatched");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
         const std::string mode = argc == 2 ? argv[1] : "";
-        Require(argc == 1 || mode == "--forms" || mode == "--dispatch", "usage: agc_driver_window_selects_tests [--forms|--dispatch]");
+        Require(argc == 1 || mode == "--forms" || mode == "--dispatch" || mode == "--oversized", "usage: agc_driver_window_selects_tests [--forms|--dispatch|--oversized]");
         std::weak_ptr<AgcDriver::VulkanDevice> expiredDevice;
         {
             std::shared_ptr<AgcDriver::VulkanDevice> device(OpenVulkanTestDevice());
@@ -225,6 +249,7 @@ int main(int argc, char** argv) {
         }
         Require(expiredDevice.expired(), "the temporary VulkanDevice stayed alive past its scope");
         if (argc == 1 || mode == "--dispatch") Dispatches();
+        if (mode == "--oversized") Oversized();
         AgcDriverShutdown_nid_postfix();
         std::puts("window select tests passed");
         return 0;

@@ -100,8 +100,11 @@ bool DispatchMissItemsEnabled() {
     return Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::PipelineDispatchMisses);
 }
 
-void StartStagedBuild(const std::shared_ptr<VulkanDevice>& device, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& staged, std::uint64_t address) {
-    if (device == nullptr || device->ComputePipelineAhead(*staged) != VulkanDevice::PipelineAhead::Start) return;
+bool StartStagedBuild(const std::shared_ptr<VulkanDevice>& device, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& staged, std::uint64_t address) {
+    if (device == nullptr) return false;
+    if (const auto limit = MaxComputeSpirvWords(); limit != 0 && staged->spirv.size() > limit) return false;
+    const auto ahead = device->ComputePipelineAhead(*staged);
+    if (ahead != VulkanDevice::PipelineAhead::Start) return ahead == VulkanDevice::PipelineAhead::Building || ahead == VulkanDevice::PipelineAhead::Built;
     std::fprintf(stderr, "[staged-form] 0x%llx: building the window-select form in the background; its dispatches run the array form until it is built\n", static_cast<unsigned long long>(address));
     try {
         SubmitComputePrebuild([device, staged, address] {
@@ -119,6 +122,7 @@ void StartStagedBuild(const std::shared_ptr<VulkanDevice>& device, const std::sh
         device->AbandonComputePipelineAhead(*staged);
         throw;
     }
+    return true;
 }
 
 void NoteItemFallback(ItemFallback reason) {
@@ -771,7 +775,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             timing.Mark("capture_resources");
             compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
             if (compiledResult->windowSelects && !localDevice->ComputePipelineReady(*compiledResult)) {
-                StartStagedBuild(localDevice, compiledResult, address);
+                stagedPlain = StartStagedBuild(localDevice, compiledResult, address);
                 request.target.windowSelects = false;
                 request.context.memory = memory;
                 invocation = InvocationFor(snapshot, codeOffset, request, AsyncDrawCompile(), &linking);
@@ -783,7 +787,6 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 captured = shaderMemory->Regions();
                 request.context.memory = captured;
                 compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
-                stagedPlain = true;
             }
             timing.Mark("materialize");
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
