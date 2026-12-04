@@ -31,6 +31,7 @@
 #include <unordered_map>
 #include <atomic>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <string>
@@ -630,9 +631,41 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     const bool emptyIndirectSkip = EmptyIndirectSkip();
     auto& cpuIndirectPrograms = CpuIndirectPrograms();
     const auto recordDraws = [&](const Pm4::DrawArguments& arguments) { return arguments.count != 0 && arguments.instances != 0 && (!drawParameters.indexed || !drawParameters.indirect->indexLimitKnown || arguments.firstVertexOrIndex < drawParameters.indexCount); };
+    const auto recordsUnqueued = [&] {
+        static const bool settledReads = std::getenv("APS5_NO_SETTLED_INDIRECT_READ") == nullptr;
+        const auto& indirect = *drawParameters.indirect;
+        const auto bytes = indirect.RangeBytes();
+        if (!settledReads || bytes == 0 || bytes > std::numeric_limits<std::size_t>::max()) return false;
+        if (bytes > UINT64_MAX - indirect.arguments || (indirect.countIndirect && indirect.countAddress > UINT64_MAX - 4u)) return false;
+        const auto labelOver = [](std::uint64_t address, std::uint64_t length) { return std::ranges::any_of(deferredLabels().labels, [&](const DeferredLabel& label) { return label.address < address + length && address < label.address + label.size; }); };
+        if (labelOver(indirect.arguments, bytes) || (indirect.countIndirect && labelOver(indirect.countAddress, 4))) return false;
+        auto& pipeline = DrawPipeline::Queue0();
+        if (DrawPipeline::Active() && pipeline.Busy() && (pipeline.Overlaps(indirect.arguments, static_cast<std::size_t>(bytes)) || (indirect.countIndirect && pipeline.Overlaps(indirect.countAddress, 4)))) return false;
+        return !DrawFinisher::Busy();
+    };
     if (emptyIndirectSkip && drawParameters.indirect && !programs.empty()) {
         const auto known = cpuIndirectPrograms.find(programs.front().binary.codeAddress);
-        if (known != cpuIndirectPrograms.end() && known->second) {
+        if (known == cpuIndirectPrograms.end() || !known->second) {
+            const auto& indirect = *drawParameters.indirect;
+            const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if (recordsUnqueued()) {
+                GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+                std::unique_lock settledLock(GuestMemory::GpuMutex(), std::try_to_lock);
+                if (settledLock.owns_lock() && !Graphics::LeaseWritesMayBePending() && localDevice->CpuReadSettled(indirect.arguments, static_cast<std::size_t>(indirect.RangeBytes())) && (!indirect.countIndirect || localDevice->CpuReadSettled(indirect.countAddress, 4))) {
+                    const auto count = std::min(indirect.countIndirect ? Pm4::ReadDrawCount(indirect) : indirect.count, indirect.count);
+                    bool any = false;
+                    for (std::uint32_t record = 0; record < count && !any; ++record) {
+                        const auto arguments = Pm4::ReadDrawArguments(indirect, record);
+                        any = arguments.count != 0 && arguments.instances != 0;
+                    }
+                    if (!any) {
+                        if (profile) Graphics::CountEmptyIndirectDraw(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count());
+                        timing.Mark("empty_indirect_skipped");
+                        return drawn();
+                    }
+                }
+            }
+        } else {
             const auto& indirect = *drawParameters.indirect;
             recordQueuedLabelsBeforeRead(submission.queue);
             const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
