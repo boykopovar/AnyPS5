@@ -1,6 +1,15 @@
 #include "prx/libpng16/include/Exports.hpp"
 #include <png.h>
 
+namespace {
+
+png_structp Fresh(png_structp png) {
+    if (png != nullptr) GuestPngForgetJump_nid_no_patch(png);
+    return png;
+}
+
+}
+
 extern "C" {
 
 png_voidp APS5_VABI png_calloc_nid_postfix(png_const_structp png_ptr, png_alloc_size_t size) {
@@ -12,19 +21,19 @@ png_infop APS5_VABI png_create_info_struct_nid_postfix(png_const_structp png_ptr
 }
 
 png_structp APS5_VABI png_create_read_struct_nid_postfix(png_const_charp user_png_ver, png_voidp error_ptr, png_error_ptr error_fn, png_error_ptr warn_fn) {
-    return png_create_read_struct(user_png_ver, error_ptr, error_fn, warn_fn);
+    return Fresh(png_create_read_struct(user_png_ver, error_ptr, error_fn, warn_fn));
 }
 
 png_structp APS5_VABI png_create_read_struct_2_nid_postfix(png_const_charp user_png_ver, png_voidp error_ptr, png_error_ptr error_fn, png_error_ptr warn_fn, png_voidp mem_ptr, png_malloc_ptr malloc_fn, png_free_ptr free_fn) {
-    return png_create_read_struct_2(user_png_ver, error_ptr, error_fn, warn_fn, mem_ptr, malloc_fn, free_fn);
+    return Fresh(png_create_read_struct_2(user_png_ver, error_ptr, error_fn, warn_fn, mem_ptr, malloc_fn, free_fn));
 }
 
 png_structp APS5_VABI png_create_write_struct_nid_postfix(png_const_charp user_png_ver, png_voidp error_ptr, png_error_ptr error_fn, png_error_ptr warn_fn) {
-    return png_create_write_struct(user_png_ver, error_ptr, error_fn, warn_fn);
+    return Fresh(png_create_write_struct(user_png_ver, error_ptr, error_fn, warn_fn));
 }
 
 png_structp APS5_VABI png_create_write_struct_2_nid_postfix(png_const_charp user_png_ver, png_voidp error_ptr, png_error_ptr error_fn, png_error_ptr warn_fn, png_voidp mem_ptr, png_malloc_ptr malloc_fn, png_free_ptr free_fn) {
-    return png_create_write_struct_2(user_png_ver, error_ptr, error_fn, warn_fn, mem_ptr, malloc_fn, free_fn);
+    return Fresh(png_create_write_struct_2(user_png_ver, error_ptr, error_fn, warn_fn, mem_ptr, malloc_fn, free_fn));
 }
 
 void APS5_VABI png_data_freer_nid_postfix(png_const_structp png_ptr, png_infop info_ptr, int freer, png_uint_32 mask) {

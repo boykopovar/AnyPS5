@@ -257,4 +257,5 @@ void APS5_VABI png_write_sig_nid_postfix(png_structp png_ptr);
 
 }
 
+void GuestPngForgetJump_nid_no_patch(const void* png);
 std::size_t GuestPngJumpCount_nid_no_patch();

@@ -24,6 +24,9 @@ struct Stream {
 
 int errors = 0;
 int allocations = 0;
+bool failRelease = false;
+bool abandonAllocation = false;
+std::array<std::uint64_t, GuestJumpWords> abandoned{};
 
 void Require(bool condition, const char* what) {
     if (!condition) {
@@ -61,10 +64,18 @@ void APS5_VABI Jump(jmp_buf environment, int value) {
 
 png_voidp APS5_VABI Allocate(png_structp, png_alloc_size_t size) {
     ++allocations;
+    if (abandonAllocation) {
+        abandonAllocation = false;
+        longjmp_nid_postfix(abandoned.data(), 3);
+    }
     return std::malloc(size);
 }
 
-void APS5_VABI Release(png_structp, png_voidp pointer) {
+void APS5_VABI Release(png_structp png, png_voidp pointer) {
+    if (failRelease) {
+        failRelease = false;
+        png_error_nid_postfix(png, "release failed");
+    }
     std::free(pointer);
 }
 
@@ -161,6 +172,35 @@ void JumpRecordsAreReleased() {
     Require(GuestPngJumpCount_nid_no_patch() == 0, "write destroy releases the jump record");
 }
 
+void TeardownError() {
+    png_structp png = png_create_read_struct_2_nid_postfix(PNG_LIBPNG_VER_STRING, nullptr, OnError, OnWarning, nullptr, Allocate, Release);
+    png_infop info = png_create_info_struct_nid_postfix(png);
+    jmp_buf* environment = png_set_longjmp_fn_nid_postfix(png, Jump, GuestJumpWords * sizeof(std::uint64_t));
+    Require(environment != nullptr, "teardown jump buffer");
+    const int jumped = setjmp_nid_postfix(reinterpret_cast<std::uint64_t*>(*environment));
+    if (jumped == 0) {
+        failRelease = true;
+        png_destroy_read_struct_nid_postfix(&png, &info, nullptr);
+        Require(false, "teardown error was ignored");
+    }
+    Require(jumped == 7, "teardown error reached the guest jump");
+    Require(GuestPngJumpCount_nid_no_patch() == 1, "interrupted destroy keeps the jump record");
+    png_destroy_read_struct_nid_postfix(&png, &info, nullptr);
+    Require(png == nullptr && GuestPngJumpCount_nid_no_patch() == 0, "second destroy releases the jump record");
+}
+
+void AbandonedRegistration() {
+    png_structp png = png_create_write_struct_2_nid_postfix(PNG_LIBPNG_VER_STRING, nullptr, OnError, OnWarning, nullptr, Allocate, Release);
+    if (setjmp_nid_postfix(abandoned.data()) == 0) {
+        abandonAllocation = true;
+        png_set_longjmp_fn_nid_postfix(png, Jump, 512);
+        Require(false, "allocation was not abandoned");
+    }
+    Require(png_set_longjmp_fn_nid_postfix(png, Jump, GuestJumpWords * sizeof(std::uint64_t)) != nullptr, "registration after an abandoned one");
+    png_destroy_write_struct_nid_postfix(&png, nullptr);
+    Require(GuestPngJumpCount_nid_no_patch() == 0, "abandoned registration leaves no record");
+}
+
 void GuestFiles() {
     const char* path = "libpng16-guest-stream.png";
     FileStream* file = fopen_nid_postfix(path, "wb");
@@ -229,6 +269,8 @@ int main() {
     Decode(stream);
     DecodeTruncated(stream);
     JumpRecordsAreReleased();
+    TeardownError();
+    AbandonedRegistration();
     GuestFiles();
     Require(remove_nid_postfix("libpng16-guest-stream.png") == 0, "guest file cleanup");
     SimplifiedFiles();
