@@ -1,3 +1,4 @@
+#include "prx/libSceLibcInternal/include/InventoryExports.hpp"
 #include "prx/libSceLibcInternal/include/TimeGetFields.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
@@ -5,27 +6,45 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 extern "C" {
 extern GuestLocale::Implementation* _ZSt21_sceLibcClassicLocale_nid_postfix;
 extern std::uint64_t _ZNSt5ctypeIwE2idE_nid_postfix;
+void APS5_VABI sceLibcInternalUnknown6_110_IuFImJ5pkTk_nid_no_patch(void* self, const void* info, std::size_t refs);
 }
 
 namespace {
+
+struct WideTimeGetView {
+    GuestLocale::Facet base;
+    const char16_t* days;
+    const char16_t* months;
+    const char16_t* amPm;
+    std::int32_t dateOrder;
+    std::uint32_t reserved;
+};
 
 struct WideTimeGetStorage {
     GuestLocale::Facet base;
@@ -42,6 +61,7 @@ struct TimePutCharStorage {
     GuestLocale::TimeInfo names;
 };
 
+static_assert(sizeof(WideTimeGetView) == 0x30);
 static_assert(sizeof(WideTimeGetStorage) == 0x60);
 static_assert(sizeof(TimePutCharStorage) == 0xb8);
 
@@ -68,19 +88,25 @@ int APS5_VABI OverflowWide(GuestLocale::Streambuf* self, int character) {
 const GuestLocale::StreambufVtable g_narrowOutVtable{{}, OverflowNarrow};
 const GuestLocale::StreambufVtable g_wideOutVtable{{}, OverflowWide};
 
+void* g_lastFreed = nullptr;
+std::size_t g_freeCount = 0;
 #ifdef _WIN32
 HMODULE g_library = nullptr;
 #else
 void* g_library = nullptr;
 #endif
 
-void* APS5_VABI HeapAllocate(std::size_t size) { return std::malloc(size); }
-void APS5_VABI TestHeapFree(void* pointer) { std::free(pointer); }
-void* APS5_VABI HeapCalloc(std::size_t count, std::size_t size) { return std::calloc(count, size); }
-void* APS5_VABI HeapReallocate(void* pointer, std::size_t size) { return std::realloc(pointer, size); }
-void* APS5_VABI HeapAlign(std::size_t, std::size_t size) { return std::malloc(size); }
-void* APS5_VABI HeapRealign(void* pointer, std::size_t size, std::size_t) { return std::realloc(pointer, size); }
-int APS5_VABI HeapPosixAlign(void** pointer, std::size_t, std::size_t size) {
+void* APS5_VABI TestHeapAllocate(std::size_t size) { return std::malloc(size); }
+void APS5_VABI TestHeapFree(void* pointer) {
+    g_lastFreed = pointer;
+    ++g_freeCount;
+    std::free(pointer);
+}
+void* APS5_VABI TestHeapCalloc(std::size_t count, std::size_t size) { return std::calloc(count, size); }
+void* APS5_VABI TestHeapReallocate(void* pointer, std::size_t size) { return std::realloc(pointer, size); }
+void* APS5_VABI TestHeapAlign(std::size_t, std::size_t size) { return std::malloc(size); }
+void* APS5_VABI TestHeapRealign(void* pointer, std::size_t size, std::size_t) { return std::realloc(pointer, size); }
+int APS5_VABI TestHeapPosixAlign(void** pointer, std::size_t, std::size_t size) {
     *pointer = std::malloc(size);
     return *pointer != nullptr ? 0 : 12;
 }
@@ -110,6 +136,191 @@ bool Throws(TCall&& call) {
     } catch (...) {
         return true;
     }
+}
+
+void CheckB2AdditionalCtorsAndGetcat(bool hasLibrary) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
+    GuestLocale::LocinfoStorage info{};
+    _ZNSt8_LocinfoC1EPKc_nid_postfix(&info, "C");
+    const GuestLocale::TimeInfo* expectedTimes = _Getptimes_nid_postfix();
+
+    const std::size_t largeRefs = (std::size_t{0x23456789u} << 32) | 9u;
+    for (const bool complete : {true, false}) {
+        WideTimeGetStorage storage{};
+        storage.untouchedSuffix.fill(std::byte{0x5a});
+        const auto expectedSuffix = storage.untouchedSuffix;
+        if (complete) {
+            _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(&storage.base, largeRefs);
+        } else {
+            _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(&storage.base, largeRefs);
+        }
+        Require(storage.base.vtable != nullptr && storage.base.references == 9 && storage.base.reserved == 0x23456789u, "wide time_get refs ctor stores full 64-bit refs");
+        Require(storage.dateOrder == 2 && storage.reserved == 0 && storage.untouchedSuffix == expectedSuffix, "wide time_get refs ctor sets 0x30 layout without suffix write");
+    }
+
+    for (const bool complete : {true, false}) {
+        WideTimeGetStorage storage{};
+        storage.untouchedSuffix.fill(std::byte{0x3c});
+        const auto expectedSuffix = storage.untouchedSuffix;
+        if (complete) {
+            _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix(&storage.base, &info, largeRefs);
+        } else {
+            _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix(&storage.base, &info, largeRefs);
+        }
+        Require(storage.base.vtable != nullptr && storage.base.references == 9 && storage.base.reserved == 0x23456789u, "wide time_get locinfo ctor stores full 64-bit refs");
+        Require(storage.dateOrder == 2 && storage.reserved == 0 && storage.untouchedSuffix == expectedSuffix, "wide time_get locinfo ctor sets 0x30 layout");
+    }
+
+    {
+        auto* heapWideGet = static_cast<WideTimeGetStorage*>(_Znwm_nid_postfix(sizeof(WideTimeGetStorage)));
+        std::memset(heapWideGet, 0, sizeof(*heapWideGet));
+        _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(&heapWideGet->base, 1);
+        const std::size_t freesBefore = g_freeCount;
+        g_lastFreed = nullptr;
+        _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED0Ev_nid_postfix(&heapWideGet->base);
+        Require(g_freeCount == freesBefore + 1 && g_lastFreed == heapWideGet, "wide time_get D0 frees object");
+    }
+
+    {
+        auto* heapCharGet = static_cast<GuestLocale::Facet*>(_Znwm_nid_postfix(sizeof(GuestLocale::Facet)));
+        std::memset(heapCharGet, 0, sizeof(*heapCharGet));
+        const std::size_t freesBefore = g_freeCount;
+        g_lastFreed = nullptr;
+        libSceLibcInternalInventory_183_nid_no_patch(heapCharGet);
+        Require(g_freeCount == freesBefore + 1 && g_lastFreed == heapCharGet, "char time_get D0 frees object");
+
+        GuestLocale::Facet charFacet{};
+        charFacet.references = 3;
+        const std::size_t freesBeforeD1 = g_freeCount;
+        libSceLibcInternalInventory_184_nid_no_patch(&charFacet);
+        Require(charFacet.vtable == nullptr && charFacet.references == 3 && charFacet.reserved == 0 && g_freeCount == freesBeforeD1, "char time_get D1 leaves the facet and frees nothing");
+
+        WideTimeGetStorage wideStorage{};
+        wideStorage.untouchedSuffix.fill(std::byte{0x6b});
+        const auto expectedSuffix = wideStorage.untouchedSuffix;
+        _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(&wideStorage.base, 4);
+        const void* const wideVtable = wideStorage.base.vtable;
+        const char16_t* const wideDays = wideStorage.days;
+        libSceLibcInternalInventory_192_nid_no_patch(&wideStorage.base);
+        Require(wideStorage.base.vtable == wideVtable && wideStorage.base.references == 4 && wideStorage.days == wideDays && wideStorage.untouchedSuffix == expectedSuffix
+                && g_freeCount == freesBeforeD1,
+            "wide time_get D1 leaves the facet and frees nothing");
+    }
+
+    {
+        GuestLocale::Implementation classicLoc{{nullptr, 1, 0}, nullptr, 0, 5, false, "C"};
+        GuestLocale::Implementation* classicPtr = &classicLoc;
+        GuestLocale::Facet* catFacet = nullptr;
+        const std::size_t catMask = _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(&catFacet, &classicPtr);
+        Require(catMask == 5 && catFacet != nullptr && catFacet->references == 0, "wide time_get _Getcat allocates C facet with 0 refs");
+        GuestLocale::Facet* const savedCatFacet = catFacet;
+        const std::size_t freesBeforeReuse = g_freeCount;
+        Require(_ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(&catFacet, &classicPtr) == 5, "wide time_get _Getcat preserves existing non-null facet");
+        Require(catFacet == savedCatFacet && g_freeCount == freesBeforeReuse, "wide time_get _Getcat leaves existing pointer untouched");
+        Require(_ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(nullptr, nullptr) == 5, "wide time_get _Getcat returns mask when facet pointer is null");
+        const auto* wideView = reinterpret_cast<const WideTimeGetView*>(catFacet);
+        Require(wideView->dateOrder == 2 && std::u16string_view(wideView->days).starts_with(u":Sun:"), "wide time_get _Getcat initializes fields");
+        catFacet->vtable->deleteObject(catFacet);
+
+        GuestLocale::Implementation badLoc{{nullptr, 1, 0}, nullptr, 0, 5, false, "fr_FR"};
+        GuestLocale::Implementation* badPtr = &badLoc;
+        GuestLocale::Facet* badFacet = nullptr;
+        const std::size_t freesBefore = g_freeCount;
+        Require(Throws([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(&badFacet, &badPtr); }), "wide time_get _Getcat rejects non-C locale");
+        Require(badFacet == nullptr && g_freeCount == freesBefore + 1, "wide time_get _Getcat frees allocation on error without writing output");
+    }
+
+    {
+        auto* heapPutChar = static_cast<TimePutCharStorage*>(_Znwm_nid_postfix(sizeof(TimePutCharStorage)));
+        std::memset(heapPutChar, 0, sizeof(*heapPutChar));
+        _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix(&heapPutChar->base, 7);
+        Require(heapPutChar->base.vtable != nullptr && heapPutChar->base.references == 7, "time_put<char> C1Em initializes facet header");
+        Require(std::memcmp(&heapPutChar->names, expectedTimes, sizeof(*expectedTimes)) == 0, "time_put<char> C1Em initializes TimeInfo");
+
+        const void* savedVtable = heapPutChar->base.vtable;
+        heapPutChar->base.references = 42;
+        std::memset(&heapPutChar->names, 0, sizeof(heapPutChar->names));
+        _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE5_InitERKSt8_Locinfo_nid_postfix(&heapPutChar->base, &info);
+        Require(heapPutChar->base.vtable == savedVtable && heapPutChar->base.references == 42, "time_put<char> _Init preserves vtable and refs");
+        Require(std::memcmp(&heapPutChar->names, expectedTimes, sizeof(*expectedTimes)) == 0, "time_put<char> _Init populates TimeInfo");
+
+        const std::size_t freesBefore = g_freeCount;
+        g_lastFreed = nullptr;
+        _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED0Ev_nid_postfix(&heapPutChar->base);
+        Require(g_freeCount == freesBefore + 1 && g_lastFreed == heapPutChar, "time_put<char> D0 frees object");
+    }
+
+    Require(Throws([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(nullptr, 0); }), "wide time_get C1Em null throws");
+    Require(Throws([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(nullptr, 0); }), "wide time_get C2Em null throws");
+    Require(Throws([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix(nullptr, &info, 0); }), "wide time_get C1Locinfo null self throws");
+    WideTimeGetStorage tmpWide{};
+    Require(Throws([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix(&tmpWide.base, nullptr, 0); }), "wide time_get C1Locinfo null locinfo throws");
+    Require(Throws([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix(&tmpWide.base, nullptr, 0); }), "wide time_get C2Locinfo null locinfo throws");
+    Require(Throws([] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED0Ev_nid_postfix(nullptr); }), "wide time_get D0 null throws");
+    Require(Throws([] { libSceLibcInternalInventory_183_nid_no_patch(nullptr); }), "char time_get D0 null throws");
+    Require(Throws([] { libSceLibcInternalInventory_184_nid_no_patch(nullptr); }), "char time_get D1 null throws");
+    Require(Throws([] { libSceLibcInternalInventory_192_nid_no_patch(nullptr); }), "wide time_get D1 null throws");
+    GuestLocale::Facet* nullCat = nullptr;
+    Require(Throws([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(&nullCat, nullptr); }), "wide time_get _Getcat null locale throws");
+    Require(Throws([] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix(nullptr, 0); }), "char time_put C1Em null throws");
+    TimePutCharStorage tmpPutChar{};
+    Require(Throws([&] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE5_InitERKSt8_Locinfo_nid_postfix(nullptr, &info); }), "char time_put _Init null self throws");
+    Require(Throws([&] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE5_InitERKSt8_Locinfo_nid_postfix(&tmpPutChar.base, nullptr); }), "char time_put _Init null locinfo throws");
+    Require(Throws([] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED0Ev_nid_postfix(nullptr); }), "char time_put D0 null throws");
+    Require(Throws([] { libSceLibcInternalInventory_197_nid_no_patch(); }), "unsupported wide time_put constructor remains throwing");
+    Require(Throws([] { libSceLibcInternalInventory_198_nid_no_patch(); }), "unsupported wide time_put constructor remains throwing");
+    Require(NotImplementedCalls_nid_no_patch() > before, "B2 error paths reported");
+
+    if (hasLibrary) {
+        using GetcatFn = std::size_t (APS5_VABI*)(GuestLocale::Facet**, const GuestLocale::Implementation* const*);
+        using RefsCtorFn = void (APS5_VABI*)(GuestLocale::Facet*, std::size_t);
+        using LocinfoCtorFn = void (APS5_VABI*)(GuestLocale::Facet*, const GuestLocale::LocinfoStorage*, std::size_t);
+        using InitFn = void (APS5_VABI*)(GuestLocale::Facet*, const GuestLocale::LocinfoStorage*);
+        using DtorFn = void (APS5_VABI*)(GuestLocale::Facet*);
+
+        const auto nidGetcat = ResolveExport<GetcatFn>("_ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix");
+        const auto nidGetC1Loc = ResolveExport<LocinfoCtorFn>("_ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix");
+        const auto nidGetC1Refs = ResolveExport<RefsCtorFn>("_ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix");
+        const auto nidGetC2Loc = ResolveExport<LocinfoCtorFn>("_ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix");
+        const auto nidGetC2Refs = ResolveExport<RefsCtorFn>("_ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix");
+        const auto nidGetD0 = ResolveExport<DtorFn>("_ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED0Ev_nid_postfix");
+        const auto nidPutInit = ResolveExport<InitFn>("_ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE5_InitERKSt8_Locinfo_nid_postfix");
+        const auto nidPutC1Refs = ResolveExport<RefsCtorFn>("_ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix");
+        const auto nidPutD0 = ResolveExport<DtorFn>("_ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED0Ev_nid_postfix");
+        const auto nidWidePutInit = ResolveExport<InitFn>("_ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix");
+
+        GuestLocale::Implementation classicLoc{{nullptr, 1, 0}, nullptr, 0, 5, false, "C"};
+        GuestLocale::Implementation* classicPtr = &classicLoc;
+        GuestLocale::Facet* facet = nullptr;
+        Require(nidGetcat(&facet, &classicPtr) == 5 && facet != nullptr, "NID _Getcat works");
+        nidGetD0(facet);
+
+        for (const auto fn : {nidGetC1Refs, nidGetC2Refs}) {
+            auto* obj = static_cast<WideTimeGetStorage*>(_Znwm_nid_postfix(sizeof(WideTimeGetStorage)));
+            fn(&obj->base, 2);
+            Require(obj->dateOrder == 2 && obj->base.references == 2, "NID wide time_get refs ctor");
+            nidGetD0(&obj->base);
+        }
+        for (const auto fn : {nidGetC1Loc, nidGetC2Loc}) {
+            auto* obj = static_cast<WideTimeGetStorage*>(_Znwm_nid_postfix(sizeof(WideTimeGetStorage)));
+            fn(&obj->base, &info, 3);
+            Require(obj->dateOrder == 2 && obj->base.references == 3, "NID wide time_get locinfo ctor");
+            nidGetD0(&obj->base);
+        }
+
+        auto* charPut = static_cast<TimePutCharStorage*>(_Znwm_nid_postfix(sizeof(TimePutCharStorage)));
+        nidPutC1Refs(&charPut->base, 4);
+        std::memset(&charPut->names, 0, sizeof(charPut->names));
+        nidPutInit(&charPut->base, &info);
+        Require(std::memcmp(&charPut->names, expectedTimes, sizeof(*expectedTimes)) == 0, "NID time_put<char> _Init");
+        nidPutD0(&charPut->base);
+
+        GuestLocale::Facet widePutFacet{nullptr, 5, 0};
+        nidWidePutInit(&widePutFacet, &info);
+        Require(widePutFacet.vtable != nullptr && widePutFacet.references == 5, "NID ZolDcuDSD0Q installs wide time_put vtable");
+    }
+
+    _ZNSt8_LocinfoD1Ev_nid_postfix(&info);
 }
 
 void CheckGroup1ConstructionAndLifetime() {
@@ -163,6 +374,14 @@ void CheckGroup1ConstructionAndLifetime() {
     Require(putDefault.base.vtable != nullptr && putDefault.base.references == 1, "time_put<char> C2 default ctor");
     Require(std::memcmp(&putDefault.names, expectedTimes, sizeof(*expectedTimes)) == 0, "time_put<char> C2 populates TimeInfo");
 
+    TimePutCharStorage putBaseFromLocinfo{};
+    sceLibcInternalUnknown6_110_IuFImJ5pkTk_nid_no_patch(&putBaseFromLocinfo.base, &info, 4);
+    Require(putBaseFromLocinfo.base.vtable == putFromLocinfo.base.vtable && putBaseFromLocinfo.base.references == 4 && putBaseFromLocinfo.base.reserved == 0,
+        "time_put<char> C2 locinfo ctor sets the facet header as C1 does");
+    Require(std::memcmp(&putBaseFromLocinfo.names, expectedTimes, sizeof(*expectedTimes)) == 0, "time_put<char> C2 locinfo ctor populates TimeInfo");
+    Require(Throws([&] { sceLibcInternalUnknown6_110_IuFImJ5pkTk_nid_no_patch(nullptr, &info, 0); }), "time_put<char> C2 locinfo ctor null self throws");
+    Require(Throws([&] { sceLibcInternalUnknown6_110_IuFImJ5pkTk_nid_no_patch(&putBaseFromLocinfo.base, nullptr, 0); }), "time_put<char> C2 locinfo ctor null locinfo throws");
+
     GuestTm tm{};
     tm.tm_year = 126;
     tm.tm_mon = 10;
@@ -203,7 +422,13 @@ void CheckGroup1ConstructionAndLifetime() {
     Require(Throws([&] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1ERKSt8_Locinfom_nid_postfix(&putFromLocinfo.base, nullptr, 0); }), "char time_put C1 null locinfo throws");
     Require(Throws([] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2Em_nid_postfix(nullptr, 0); }), "char time_put C2 null self throws");
     Require(Throws([] { _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(nullptr, 0); }), "wide time_put C1 null self throws");
-    Require(Throws([&] { _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(&putWideGuarded.base, &info); }), "wide time_put _Init still throws");
+    GuestLocale::Facet reinitWideFacet{nullptr, 4, 0};
+    _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(&reinitWideFacet, &info);
+    Require(reinitWideFacet.vtable == &putWideVtable->facet && reinitWideFacet.references == 4, "wide time_put _Init installs vtable without touching references");
+    _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(&putWideGuarded.base, &info);
+    Require(putWideGuarded.base.vtable != nullptr && putWideGuarded.base.references == 4 && putWideGuarded.guard == expectedGuard, "wide time_put _Init preserves guarded storage");
+    Require(Throws([&] { _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(nullptr, &info); }), "wide time_put _Init null self throws");
+    Require(Throws([&] { _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(&putWideGuarded.base, nullptr); }), "wide time_put _Init null locinfo throws");
     Require(NotImplementedCalls_nid_no_patch() > before, "error paths reported via NotImplemented");
 }
 
@@ -221,9 +446,13 @@ struct InputStreambuf {
     GuestLocale::InputIterator Begin() {
         return GuestLocale::InputIterator{{reinterpret_cast<std::uint64_t>(&buffer), 0}};
     }
-    char RemainingFirst() const {
-        if (next != nullptr && next < end) return *next;
-        return index < storage.size() ? static_cast<char>(storage[index]) : '\0';
+    TChar RemainingFirst() const {
+        TChar value{};
+        if (next != nullptr && next < end) {
+            std::memcpy(&value, next, sizeof(TChar));
+            return value;
+        }
+        return index < storage.size() ? storage[index] : value;
     }
 };
 
@@ -457,6 +686,16 @@ void CheckGroup3Typed(const GuestLocale::Facet* facet, TGetTimeFn getTime, TGetY
             std::int32_t state = 0;
             getTime(facet, sb.Begin(), EndIter(), &ios, &state, &tm);
             Require(state == 3 && tm.tm_sec == 55, "do_get_time truncated at second separator sets eofbit|failbit");
+        }
+        {
+            sb.Setup(Ascii<TChar>("12:34:56"), buffered);
+            GuestTm tm{};
+            tm.tm_hour = 5;
+            tm.tm_min = 44;
+            tm.tm_sec = 33;
+            std::int32_t state = 2;
+            getTime(facet, sb.Begin(), EndIter(), &ios, &state, &tm);
+            Require(state == 2 && tm.tm_hour == 12 && tm.tm_min == 44 && tm.tm_sec == 33 && sb.RemainingFirst() == ':', "do_get_time with incoming failbit stores the hour and stops at the first separator");
         }
 
         const struct {
@@ -1051,8 +1290,228 @@ void CheckGroup5RemainingTimeGet(bool hasLibrary) {
     Require(NotImplementedCalls_nid_no_patch() > before, "Group 5 error paths reported");
 }
 
-void CheckGroup6Getloctxt(bool hasLibrary) {
-    using GetloctxtFn = int (APS5_VABI*)(GuestLocale::InputIterator*, GuestLocale::InputIterator, std::size_t, const char*);
+template<typename TCall>
+void RequireInvalid(TCall call, const char* text) {
+    bool threw = false;
+    errno = 71;
+    try {
+        call();
+    } catch (const std::invalid_argument& error) {
+        threw = std::strstr(error.what(), text) != nullptr;
+    }
+    Require(threw && errno == 71, text);
+}
+
+class GuardedPages {
+public:
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        memory = static_cast<std::byte*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(memory != nullptr, "guarded allocation succeeds");
+        DWORD previous = 0;
+        Require(VirtualProtect(memory + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0, "guard page protection succeeds");
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0, "host page size is available");
+        pageSize = static_cast<std::size_t>(size);
+        void* allocation = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(allocation != MAP_FAILED, "guarded allocation succeeds");
+        memory = static_cast<std::byte*>(allocation);
+        Require(mprotect(memory + pageSize, pageSize, PROT_NONE) == 0, "guard page protection succeeds");
+#endif
+    }
+
+    ~GuardedPages() {
+#ifdef _WIN32
+        VirtualFree(memory, 0, MEM_RELEASE);
+#else
+        munmap(memory, pageSize * 2);
+#endif
+    }
+
+    GuardedPages(const GuardedPages&) = delete;
+    GuardedPages& operator=(const GuardedPages&) = delete;
+
+    template<typename TElement>
+    TElement* Last(std::size_t count) { return reinterpret_cast<TElement*>(memory + pageSize) - count; }
+
+    void ReadOnly() {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(memory, pageSize, PAGE_READONLY, &previous) != 0, "read-only protection succeeds");
+#else
+        Require(mprotect(memory, pageSize, PROT_READ) == 0, "read-only protection succeeds");
+#endif
+    }
+
+private:
+    std::byte* memory = nullptr;
+    std::size_t pageSize = 0;
+};
+
+template<typename TPointer>
+TPointer Inaccessible() {
+    return reinterpret_cast<TPointer>(std::uintptr_t{0x10});
+}
+
+void CheckGroup6GuestMemory() {
+    constexpr auto getInt = _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetintERS3_S5_iiRiRKSt5ctypeIwE_nid_postfix;
+    constexpr auto getTime = _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE11do_get_timeES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix;
+    constexpr auto getYear = _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE11do_get_yearES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix;
+    constexpr auto getMonth = _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE16do_get_monthnameES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix;
+    constexpr auto get = _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE3getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKwSE__nid_postfix;
+    constexpr auto getFmt = _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetfmtES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKc_nid_postfix;
+    WideTimeGetStorage facet{};
+    _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1EPKcm_nid_postfix(&facet.base, "C", 0);
+    WideCtypeFixture ctype = MakeWideCtype();
+    InputStreambuf<char16_t> sb{};
+    GuestLocale::IosBase ios{};
+    GuestTm tm{};
+    std::int32_t state = 0;
+    int val = -1;
+
+    sb.Setup(u"42", true);
+    auto first = sb.Begin();
+    auto last = EndIter();
+    RequireInvalid([&] { getInt(&facet.base, Inaccessible<GuestLocale::InputIterator*>(), &last, 0, 99, &val, &ctype.base); }, "unreadable iterator");
+    RequireInvalid([&] { getInt(&facet.base, &first, Inaccessible<GuestLocale::InputIterator*>(), 0, 99, &val, &ctype.base); }, "unreadable iterator");
+    RequireInvalid([&] { getInt(&facet.base, &first, &last, 0, 99, Inaccessible<int*>(), &ctype.base); }, "unwritable value");
+    sb.Setup(u"xyz", true);
+    first = sb.Begin();
+    Require(getInt(&facet.base, &first, &last, 0, 99, Inaccessible<int*>(), &ctype.base) == 2, "_Getint leaves an unwritable value alone when it fails");
+    GuardedPages iteratorPages;
+    auto* guardedLast = iteratorPages.Last<GuestLocale::InputIterator>(1);
+    *guardedLast = EndIter();
+    iteratorPages.ReadOnly();
+    sb.Setup(u"42", true);
+    first = sb.Begin();
+    Require(getInt(&facet.base, &first, guardedLast, 0, 99, &val, &ctype.base) == 1 && val == 42, "_Getint accepts an end iterator it does not change in read-only memory");
+    sb.Setup(u"42", true);
+    first = sb.Begin();
+    val = 5;
+    Require(getInt(&facet.base, &first, &first, 0, 99, &val, &ctype.base) == 3 && val == 5, "_Getint treats an aliased first and last as one iterator");
+
+    sb.Setup(u"12:34:56", true);
+    RequireInvalid([&] { getTime(&facet.base, sb.Begin(), EndIter(), &ios, Inaccessible<std::int32_t*>(), &tm); }, "unreadable state");
+    sb.Setup(u"12:34:56", true);
+    RequireInvalid([&] { getTime(&facet.base, sb.Begin(), EndIter(), &ios, &state, Inaccessible<GuestTm*>()); }, "unwritable time");
+    sb.Setup(u"xx", true);
+    state = 0;
+    getTime(&facet.base, sb.Begin(), EndIter(), &ios, &state, Inaccessible<GuestTm*>());
+    Require(state == 2, "do_get_time leaves an unwritable tm alone when the hour fails");
+    GuardedPages statePages;
+    auto* readOnlyState = statePages.Last<std::int32_t>(1);
+    statePages.ReadOnly();
+    sb.Setup(u"2026", true);
+    RequireInvalid([&] { getYear(&facet.base, sb.Begin(), EndIter(), &ios, readOnlyState, &tm); }, "unwritable state");
+    sb.Setup(u"Feb", true);
+    RequireInvalid([&] { getMonth(Inaccessible<GuestLocale::Facet*>(), sb.Begin(), EndIter(), &ios, &state, &tm); }, "unreadable facet vtable");
+    sb.Setup(u"Feb", true);
+    RequireInvalid([&] { getMonth(&facet.base, sb.Begin(), EndIter(), &ios, &state, Inaccessible<GuestTm*>()); }, "unwritable time");
+    sb.Setup(u"Feb", true);
+    tm = {};
+    Require(getMonth(&facet.base, sb.Begin(), EndIter(), &ios, &state, &tm).words[0] == 0 && tm.tm_mon == 1, "do_get_monthname reads the months table of a constructed facet");
+
+    DispatchFacet dispatch{{&g_mockWideTimeGetVtable.facet, 1, 0}, {}, false};
+    GuardedPages formatPages;
+    auto* format = formatPages.Last<std::uint16_t>(2);
+    format[0] = u'a';
+    format[1] = u'b';
+    sb.Setup(u"ab", true);
+    state = 0;
+    get(&dispatch.base, sb.Begin(), EndIter(), &ios, &state, &tm, format, format + 2);
+    Require(state == 0, "get reads a format that ends at a guard page");
+    sb.Setup(u"abc", true);
+    RequireInvalid([&] { get(&dispatch.base, sb.Begin(), EndIter(), &ios, &state, &tm, format, format + 3); }, "unreadable format");
+    sb.Setup(u"a", true);
+    state = 0;
+    get(&dispatch.base, sb.Begin(), EndIter(), &ios, &state, &tm, format, format + (std::size_t{1} << 40));
+    Require(state == 3, "get with an oversized format reads only what it matches");
+    sb.Setup(u"ab", true);
+    RequireInvalid([&] { get(Inaccessible<GuestLocale::Facet*>(), sb.Begin(), EndIter(), &ios, &state, &tm, format, format + 2); }, "unreadable facet vtable");
+    RequireInvalid([&] { get(&dispatch.base, sb.Begin(), EndIter(), &ios, Inaccessible<std::int32_t*>(), &tm, format, format + 2); }, "unwritable state");
+    const GuestLocale::Facet broken{Inaccessible<const GuestLocale::FacetVtable*>(), 1, 0};
+    const std::u16string directive = u"%H";
+    sb.Setup(u"12", true);
+    RequireInvalid([&] { get(&broken, sb.Begin(), EndIter(), &ios, &state, &tm, reinterpret_cast<const std::uint16_t*>(directive.data()), reinterpret_cast<const std::uint16_t*>(directive.data() + directive.size())); }, "unreadable facet vtable");
+
+    auto* narrow = formatPages.Last<char>(2);
+    narrow[0] = 'a';
+    narrow[1] = '\0';
+    sb.Setup(u"a", true);
+    state = 0;
+    getFmt(&dispatch.base, sb.Begin(), EndIter(), &ios, &state, &tm, narrow);
+    Require(state == 1, "_Getfmt reads a format whose terminator ends at a guard page");
+    narrow[1] = 'b';
+    sb.Setup(u"ab", true);
+    RequireInvalid([&] { getFmt(&dispatch.base, sb.Begin(), EndIter(), &ios, &state, &tm, narrow); }, "unreadable format");
+    sb.Setup(u"x", true);
+    RequireInvalid([&] { getFmt(&dispatch.base, sb.Begin(), EndIter(), &ios, Inaccessible<std::int32_t*>(), &tm, "a"); }, "unreadable state");
+    sb.Setup(u"a", true);
+    state = 0;
+    getFmt(&broken, sb.Begin(), EndIter(), &ios, &state, &tm, "a");
+    Require(state == 1, "_Getfmt reads no vtable slot for a literal format");
+    sb.Setup(u"12", true);
+    RequireInvalid([&] { getFmt(&broken, sb.Begin(), EndIter(), &ios, &state, &tm, "%H"); }, "unreadable facet vtable");
+
+    RequireInvalid([&] { _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(Inaccessible<GuestLocale::Facet*>(), 1); }, "unwritable facet");
+
+    constexpr auto charGetInt = _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE7_GetintERS3_S5_iiRiRKSt5ctypeIcE_nid_postfix;
+    constexpr auto charWeekday = _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE14do_get_weekdayES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix;
+    constexpr auto wideDate = _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE11do_get_dateES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix;
+    constexpr auto wideDoGet = _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmcc_nid_postfix;
+    GuestLocale::CtypeFacet charCtype{{nullptr, 1, 0}, _Getpctype_nid_postfix(), nullptr, nullptr, 0, 0};
+    InputStreambuf<char> narrowSb{};
+    narrowSb.Setup("42", true);
+    auto narrowFirst = narrowSb.Begin();
+    RequireInvalid([&] { charGetInt(&facet.base, Inaccessible<GuestLocale::InputIterator*>(), &last, 0, 99, &val, &charCtype.base); }, "unreadable iterator");
+    RequireInvalid([&] { charGetInt(&facet.base, &narrowFirst, &last, 0, 99, Inaccessible<int*>(), &charCtype.base); }, "unwritable value");
+    narrowSb.Setup("Tue", true);
+    RequireInvalid([&] { charWeekday(&facet.base, narrowSb.Begin(), EndIter(), &ios, &state, Inaccessible<GuestTm*>()); }, "unwritable time");
+    narrowSb.Setup("Xyz", true);
+    RequireInvalid([&] { charWeekday(&facet.base, narrowSb.Begin(), EndIter(), &ios, Inaccessible<std::int32_t*>(), &tm); }, "unreadable state");
+
+    sb.Setup(u"2/3/2026", true);
+    RequireInvalid([&] { wideDate(&facet.base, sb.Begin(), EndIter(), &ios, &state, Inaccessible<GuestTm*>()); }, "unreadable time");
+    sb.Setup(u"2/3/2026", true);
+    RequireInvalid([&] { wideDate(&facet.base, sb.Begin(), EndIter(), &ios, Inaccessible<std::int32_t*>(), &tm); }, "unreadable state");
+    sb.Setup(u"2/3/2026", true);
+    RequireInvalid([&] { wideDate(&broken, sb.Begin(), EndIter(), &ios, &state, &tm); }, "unreadable facet vtable");
+    sb.Setup(u"2/3/2026", true);
+    tm = {};
+    state = 0;
+    wideDate(&facet.base, sb.Begin(), EndIter(), &ios, &state, &tm);
+    Require(state == 1 && tm.tm_mon == 1 && tm.tm_mday == 3 && tm.tm_year == 126, "do_get_date parses through the guest-memory helpers");
+
+    sb.Setup(u"12", true);
+    RequireInvalid([&] { wideDoGet(&facet.base, sb.Begin(), EndIter(), &ios, &state, Inaccessible<GuestTm*>(), 'H', '\0'); }, "unwritable time");
+    sb.Setup(u"12", true);
+    RequireInvalid([&] { wideDoGet(&facet.base, sb.Begin(), EndIter(), &ios, Inaccessible<std::int32_t*>(), &tm, 'H', '\0'); }, "unwritable state");
+    sb.Setup(u"PM", true);
+    RequireInvalid([&] { wideDoGet(&facet.base, sb.Begin(), EndIter(), &ios, &state, Inaccessible<GuestTm*>(), 'p', '\0'); }, "unreadable time");
+    sb.Setup(u"Feb", true);
+    RequireInvalid([&] { wideDoGet(&broken, sb.Begin(), EndIter(), &ios, &state, &tm, 'b', '\0'); }, "unreadable facet vtable");
+
+    WideTimeGetStorage unreadableTables{};
+    _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1EPKcm_nid_postfix(&unreadableTables.base, "C", 0);
+    unreadableTables.months = Inaccessible<const char16_t*>();
+    sb.Setup(u"Feb", true);
+    RequireInvalid([&] { getMonth(&unreadableTables.base, sb.Begin(), EndIter(), &ios, &state, &tm); }, "unreadable facet table");
+    RequireInvalid([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1EPKcm_nid_postfix(Inaccessible<GuestLocale::Facet*>(), "C", 0); }, "unwritable facet");
+}
+
+void WarmUpHostExceptionRuntime() {
+    try {
+        throw std::runtime_error("warm-up");
+    } catch (const std::runtime_error&) {
+    }
+}
+
+void CheckGroup7Getloctxt(bool hasLibrary) {
+    using GetloctxtFn = int (APS5_VABI*)(GuestLocale::InputIterator*, GuestLocale::InputIterator*, std::size_t, const char*);
     GetloctxtFn fn = &_ZSt10_GetloctxtIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEiRT0_S5_mPKT__nid_postfix;
     if (hasLibrary) {
         auto resolved = ResolveExport<GetloctxtFn>("_ZSt10_GetloctxtIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEiRT0_S5_mPKT__nid_postfix");
@@ -1068,7 +1527,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("Feb", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, monthsTable);
+        int res = fn(&first, &endIter, 0, monthsTable);
         Require(res == 2, "_Getloctxt Feb -> 2");
         Require((first.words[1] & 0xffu) == 0, "Feb cache flag 0");
         Require(first.words[0] == 0, "Feb iterator at eof");
@@ -1078,7 +1537,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("feb", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, monthsTable);
+        int res = fn(&first, &endIter, 0, monthsTable);
         Require(res == 2, "_Getloctxt feb -> 2");
     }
 
@@ -1086,7 +1545,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("FEB", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, monthsTable);
+        int res = fn(&first, &endIter, 0, monthsTable);
         Require(res == 2, "_Getloctxt FEB -> 2");
     }
 
@@ -1094,7 +1553,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("February", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, monthsTable);
+        int res = fn(&first, &endIter, 0, monthsTable);
         Require(res == 3, "_Getloctxt February -> 3");
     }
 
@@ -1102,7 +1561,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("Febx", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, monthsTable);
+        int res = fn(&first, &endIter, 0, monthsTable);
         Require(res == 2, "_Getloctxt Febx -> 2");
         Require((first.words[1] & 0xffu) != 0, "Febx cached flag set");
         Require(static_cast<char>((first.words[1] >> 8) & 0xffu) == 'x', "Febx cached x");
@@ -1112,7 +1571,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("Feb 3", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, monthsTable);
+        int res = fn(&first, &endIter, 0, monthsTable);
         Require(res == 2, "_Getloctxt Feb 3 -> 2");
         Require((first.words[1] & 0xffu) != 0, "Feb 3 cached flag set");
         Require(static_cast<char>((first.words[1] >> 8) & 0xffu) == ' ', "Feb 3 cached space");
@@ -1122,7 +1581,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("Febru", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, monthsTable);
+        int res = fn(&first, &endIter, 0, monthsTable);
         Require(res == -1, "_Getloctxt Febru -> -1");
     }
 
@@ -1130,7 +1589,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("Janua", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, monthsTable);
+        int res = fn(&first, &endIter, 0, monthsTable);
         Require(res == -1, "_Getloctxt Janua -> -1");
     }
 
@@ -1138,7 +1597,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("Ja", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, monthsTable);
+        int res = fn(&first, &endIter, 0, monthsTable);
         Require(res == -1, "_Getloctxt Ja -> -1");
     }
 
@@ -1146,7 +1605,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("Xyz", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, monthsTable);
+        int res = fn(&first, &endIter, 0, monthsTable);
         Require(res == -2, "_Getloctxt Xyz -> -2");
         Require((first.words[1] & 0xffu) != 0, "Xyz cached flag set");
         Require(static_cast<char>((first.words[1] >> 8) & 0xffu) == 'X', "Xyz cached X");
@@ -1156,13 +1615,13 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, monthsTable);
+        int res = fn(&first, &endIter, 0, monthsTable);
         Require(res == -2, "_Getloctxt empty buffer -> -2");
     }
 
     {
         GuestLocale::InputIterator nullIter{{0, 0}};
-        int res = fn(&nullIter, endIter, 0, monthsTable);
+        int res = fn(&nullIter, &endIter, 0, monthsTable);
         Require(res == -2, "_Getloctxt null buffer -> -2");
         Require(nullIter.words[0] == 0 && nullIter.words[1] == 0, "null buffer unchanged");
     }
@@ -1171,7 +1630,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("mar", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, ":MAR:Apr");
+        int res = fn(&first, &endIter, 0, ":MAR:Apr");
         Require(res == 0, "_Getloctxt mar -> 0");
     }
 
@@ -1179,7 +1638,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("pm", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, ":AM:PM");
+        int res = fn(&first, &endIter, 0, ":AM:PM");
         Require(res == 1, "_Getloctxt pm -> 1");
     }
 
@@ -1187,7 +1646,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("p", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, ":AM:PM");
+        int res = fn(&first, &endIter, 0, ":AM:PM");
         Require(res == -1, "_Getloctxt p -> -1");
     }
 
@@ -1195,7 +1654,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("ab", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, ",a,ab,abc");
+        int res = fn(&first, &endIter, 0, ",a,ab,abc");
         Require(res == 1, "_Getloctxt ab -> 1");
     }
 
@@ -1203,7 +1662,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("abc", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, ",a,ab,abc");
+        int res = fn(&first, &endIter, 0, ",a,ab,abc");
         Require(res == 2, "_Getloctxt abc -> 2");
     }
 
@@ -1211,7 +1670,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("abd", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, ",a,ab,abc");
+        int res = fn(&first, &endIter, 0, ",a,ab,abc");
         Require(res == 1, "_Getloctxt abd -> 1");
         Require((first.words[1] & 0xffu) != 0, "abd cached flag set");
         Require(static_cast<char>((first.words[1] >> 8) & 0xffu) == 'd', "abd cached d");
@@ -1221,7 +1680,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("a", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, ",a,ab,abc");
+        int res = fn(&first, &endIter, 0, ",a,ab,abc");
         Require(res == 0, "_Getloctxt a -> 0");
     }
 
@@ -1229,7 +1688,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("\xc9t\xe9", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, ":\xe9t\xe9:\xc9t\xe9");
+        int res = fn(&first, &endIter, 0, ":\xe9t\xe9:\xc9t\xe9");
         Require(res == 1, "_Getloctxt accented match -> 1");
     }
 
@@ -1237,7 +1696,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("\xe9t\xe9", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, ":\xc9t\xe9");
+        int res = fn(&first, &endIter, 0, ":\xc9t\xe9");
         Require(res == -2, "_Getloctxt accented mismatch -> -2");
     }
 
@@ -1245,7 +1704,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("Feb", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, "");
+        int res = fn(&first, &endIter, 0, "");
         Require(res == -2, "_Getloctxt empty table -> -2");
     }
 
@@ -1253,7 +1712,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("Feb", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, ":");
+        int res = fn(&first, &endIter, 0, ":");
         Require(res == 0, "_Getloctxt table : -> 0");
     }
 
@@ -1261,7 +1720,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("Jan", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 0, "Jan:Feb");
+        int res = fn(&first, &endIter, 0, "Jan:Feb");
         Require(res == -2, "_Getloctxt Jan:Feb separator J -> -2");
     }
 
@@ -1269,7 +1728,7 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("Jan", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 2, ":Jan:January");
+        int res = fn(&first, &endIter, 2, ":Jan:January");
         Require(res == 0, "_Getloctxt count 2 -> 0");
     }
 
@@ -1277,23 +1736,214 @@ void CheckGroup6Getloctxt(bool hasLibrary) {
         InputStreambuf<char> sb{};
         sb.Setup("Jan", true);
         GuestLocale::InputIterator first = sb.Begin();
-        int res = fn(&first, endIter, 5, ":Jan:January");
+        int res = fn(&first, &endIter, 5, ":Jan:January");
         Require(res == 0, "_Getloctxt count 5 -> 0");
     }
 
     {
-        InputStreambuf<char> sb{};
-        sb.Setup("Jan", true);
-        GuestLocale::InputIterator first = sb.Begin();
-        Require(fn(nullptr, endIter, 0, monthsTable) == -2, "null first -> -2");
-        Require(fn(&first, endIter, 0, nullptr) == -2, "null ptr -> -2");
+        static constexpr char boolTable[] = "\0false\0true";
+        static constexpr char emptyFirst[] = "\0\0on";
+        struct MarkedCase {
+            const char* table;
+            std::size_t count;
+            const char* input;
+            int result;
+            char next;
+        };
+        for (const MarkedCase& item : {MarkedCase{boolTable, 2, "false", 0, '\0'}, MarkedCase{boolTable, 2, "true", 1, '\0'}, MarkedCase{boolTable, 2, "TRUE", 1, '\0'},
+                 MarkedCase{boolTable, 2, "False", 0, '\0'}, MarkedCase{boolTable, 2, "truex", 1, 'x'}, MarkedCase{boolTable, 2, "false 1", 0, ' '},
+                 MarkedCase{boolTable, 2, "tru", -1, '\0'}, MarkedCase{boolTable, 2, "f", -1, '\0'}, MarkedCase{boolTable, 2, "trux", -1, 'x'},
+                 MarkedCase{boolTable, 2, "yes", -2, 'y'}, MarkedCase{boolTable, 0, "true", -2, 't'}, MarkedCase{boolTable, 1, "true", -2, 't'},
+                 MarkedCase{boolTable, 1, "false", 0, '\0'}, MarkedCase{emptyFirst, 2, "x", 0, 'x'}, MarkedCase{emptyFirst, 2, "on", 1, '\0'},
+                 MarkedCase{emptyFirst, 2, "o", -1, '\0'}}) {
+            InputStreambuf<char> sb{};
+            sb.Setup(item.input, true);
+            GuestLocale::InputIterator first = sb.Begin();
+            Require(fn(&first, &endIter, item.count, item.table) == item.result, "_Getloctxt NUL-marked table result");
+            Require(sb.RemainingFirst() == item.next, "_Getloctxt NUL-marked table consumption");
+        }
     }
 
     {
         InputStreambuf<char> sb{};
         sb.Setup("Jan", true);
         GuestLocale::InputIterator first = sb.Begin();
-        Require(Throws([&] { fn(&first, endIter, SIZE_MAX, ":Jan"); }), "SIZE_MAX throws length_error");
+        Require(fn(nullptr, &endIter, 0, monthsTable) == -2, "null first -> -2");
+        Require(fn(&first, &endIter, 0, nullptr) == -2, "null ptr -> -2");
+        Require(fn(&first, nullptr, 0, monthsTable) == -2, "null last -> -2");
+    }
+
+    {
+        InputStreambuf<char> sb{};
+        sb.Setup("Jan", true);
+        GuestLocale::InputIterator first = sb.Begin();
+        Require(Throws([&] { fn(&first, &endIter, SIZE_MAX, ":Jan"); }), "SIZE_MAX throws length_error");
+    }
+
+    {
+        InputStreambuf<char> sb{};
+        sb.Setup("Jan", true);
+        RequireInvalid([&] { fn(Inaccessible<GuestLocale::InputIterator*>(), &endIter, 0, monthsTable); }, "unreadable iterator");
+        GuestLocale::InputIterator first = sb.Begin();
+        RequireInvalid([&] { fn(&first, Inaccessible<GuestLocale::InputIterator*>(), 0, monthsTable); }, "unreadable iterator");
+        GuardedPages iteratorPages;
+        auto* readOnlyFirst = iteratorPages.Last<GuestLocale::InputIterator>(1);
+        *readOnlyFirst = sb.Begin();
+        iteratorPages.ReadOnly();
+        RequireInvalid([&] { fn(readOnlyFirst, &endIter, 0, monthsTable); }, "unwritable iterator");
+    }
+
+    {
+        GuardedPages tablePages;
+        constexpr std::string_view terminatedTable{":Jan:Feb", 9};
+        char* tableAtGuard = tablePages.Last<char>(terminatedTable.size());
+        std::memcpy(tableAtGuard, terminatedTable.data(), terminatedTable.size());
+        InputStreambuf<char> sb{};
+        sb.Setup("Feb", true);
+        GuestLocale::InputIterator first = sb.Begin();
+        Require(fn(&first, &endIter, 0, tableAtGuard) == 1, "_Getloctxt reads a table that ends at a guard page");
+        char* unterminatedTable = tablePages.Last<char>(4);
+        std::memcpy(unterminatedTable, ":Jan", 4);
+        sb.Setup("Jan", true);
+        first = sb.Begin();
+        RequireInvalid([&] { fn(&first, &endIter, 0, unterminatedTable); }, "unreadable facet table");
+        constexpr std::string_view markedTable{"\0false\0true", 12};
+        char* markedAtGuard = tablePages.Last<char>(markedTable.size());
+        std::memcpy(markedAtGuard, markedTable.data(), markedTable.size());
+        sb.Setup("true", true);
+        first = sb.Begin();
+        Require(fn(&first, &endIter, 2, markedAtGuard) == 1, "_Getloctxt reads a NUL-marked table that ends at a guard page");
+        char* unterminatedMarked = tablePages.Last<char>(10);
+        std::memcpy(unterminatedMarked, markedTable.data(), 10);
+        sb.Setup("true", true);
+        first = sb.Begin();
+        RequireInvalid([&] { fn(&first, &endIter, 2, unterminatedMarked); }, "unreadable facet table");
+        GuestLocale::InputIterator nullIter{{0, 0}};
+        Require(fn(&nullIter, &endIter, 0, Inaccessible<const char*>()) == -2, "_Getloctxt null buffer does not read the table");
+        Require(fn(&nullIter, &endIter, 0, unterminatedTable) == -2, "_Getloctxt null buffer does not read past the table");
+        sb.Setup("Jan", true);
+        first = sb.Begin();
+        RequireInvalid([&] { fn(&first, &endIter, 0, Inaccessible<const char*>()); }, "unreadable facet table");
+        Require(sb.RemainingFirst() == 'J', "_Getloctxt unreadable table consumes nothing");
+    }
+}
+
+void CheckGroup6WideGetloctxt(bool hasLibrary) {
+    using WideGetloctxtFn = int (APS5_VABI*)(GuestLocale::InputIterator*, GuestLocale::InputIterator*, std::size_t, const std::uint16_t*);
+    using MixedGetloctxtFn = int (APS5_VABI*)(GuestLocale::InputIterator*, GuestLocale::InputIterator*, std::size_t, const char*);
+    WideGetloctxtFn wide = &_ZSt10_GetloctxtIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEiRT0_S5_mPKT__nid_postfix;
+    MixedGetloctxtFn mixed = &_ZSt10_GetloctxtIcSt19istreambuf_iteratorIwSt11char_traitsIwEEEiRT0_S5_mPKT__nid_postfix;
+    if (hasLibrary) {
+        if (auto resolved = ResolveExport<WideGetloctxtFn>("_ZSt10_GetloctxtIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEiRT0_S5_mPKT__nid_postfix")) wide = resolved;
+        if (auto resolved = ResolveExport<MixedGetloctxtFn>("_ZSt10_GetloctxtIcSt19istreambuf_iteratorIwSt11char_traitsIwEEEiRT0_S5_mPKT__nid_postfix")) mixed = resolved;
+    }
+    const auto units = [](const char16_t* text) { return reinterpret_cast<const std::uint16_t*>(text); };
+    GuestLocale::InputIterator endIter = EndIter();
+
+    static constexpr char16_t wideBoolTable[] = u"\0false\0true";
+    struct WideCase {
+        const char16_t* table;
+        std::size_t count;
+        const char16_t* input;
+        int result;
+        char16_t next;
+    };
+    for (const WideCase& item : {WideCase{u":Jan:Feb:Mar", 0, u"Feb", 1, u'\0'}, WideCase{u":Jan:Feb:Mar", 0, u"feb", 1, u'\0'},
+             WideCase{u":Jan:Feb:Mar", 0, u"MAR", 2, u'\0'}, WideCase{u":Jan:Feb:Mar", 0, u"Febx", 1, u'x'},
+             WideCase{u":Jan:Feb:Mar", 0, u"Ma", -1, u'\0'}, WideCase{u":Jan:Feb:Mar", 0, u"Xyz", -2, u'X'},
+             WideCase{u":Jan:Feb:Mar", 0, u"", -2, u'\0'}, WideCase{u",a,ab,abc", 0, u"abd", 1, u'd'},
+             WideCase{u":\u00e9t\u00e9:\u0416", 0, u"\u0416", 1, u'\0'}, WideCase{u":\u00e9t\u00e9", 0, u"\u00c9t\u00e9", -2, u'\u00c9'},
+             WideCase{u":Feb", 0, u"\u0146eb", -2, u'\u0146'}, WideCase{u"", 0, u"Feb", -2, u'F'},
+             WideCase{u"Jan:Feb", 0, u"Jan", -2, u'J'}, WideCase{u":Jan:January", 5, u"Jan", 0, u'\0'},
+             WideCase{wideBoolTable, 2, u"true", 1, u'\0'}, WideCase{wideBoolTable, 2, u"tru", -1, u'\0'},
+             WideCase{wideBoolTable, 0, u"true", -2, u't'}}) {
+        for (bool buffered : {true, false}) {
+            InputStreambuf<char16_t> sb{};
+            sb.Setup(item.input, buffered);
+            GuestLocale::InputIterator first = sb.Begin();
+            Require(wide(&first, &endIter, item.count, units(item.table)) == item.result, "wide _Getloctxt result");
+            Require(sb.RemainingFirst() == item.next, "wide _Getloctxt consumption");
+        }
+    }
+
+    static constexpr char charBoolTable[] = "\0false\0true";
+    struct MixedCase {
+        const char* table;
+        std::size_t count;
+        const char16_t* input;
+        int result;
+        char16_t next;
+    };
+    for (const MixedCase& item : {MixedCase{":Jan:Feb:Mar", 0, u"Feb", 1, u'\0'}, MixedCase{":Jan:Feb:Mar", 0, u"FEB", 1, u'\0'},
+             MixedCase{":Jan:Feb:Mar", 0, u"Febx", 1, u'x'}, MixedCase{":Jan:Feb:Mar", 0, u"Ma", -1, u'\0'},
+             MixedCase{":Jan:Feb:Mar", 0, u"Xyz", -2, u'X'}, MixedCase{":Feb", 0, u"\u0146eb", -2, u'\u0146'},
+             MixedCase{":\xe9t\xe9", 0, u"\u00e9t\u00e9", -2, u'\u00e9'}, MixedCase{":AM:PM", 0, u"pm", 1, u'\0'},
+             MixedCase{charBoolTable, 2, u"false", 0, u'\0'}, MixedCase{charBoolTable, 2, u"TRUEx", 1, u'x'},
+             MixedCase{"", 0, u"Feb", -2, u'F'}}) {
+        for (bool buffered : {true, false}) {
+            InputStreambuf<char16_t> sb{};
+            sb.Setup(item.input, buffered);
+            GuestLocale::InputIterator first = sb.Begin();
+            Require(mixed(&first, &endIter, item.count, item.table) == item.result, "mixed _Getloctxt result");
+            Require(sb.RemainingFirst() == item.next, "mixed _Getloctxt consumption");
+        }
+    }
+
+    {
+        InputStreambuf<char16_t> sb{};
+        sb.Setup(u"Jan", true);
+        GuestLocale::InputIterator first = sb.Begin();
+        GuestLocale::InputIterator nullIter{{0, 0}};
+        Require(wide(nullptr, &endIter, 0, units(u":Jan")) == -2, "wide null first -> -2");
+        Require(wide(&first, nullptr, 0, units(u":Jan")) == -2, "wide null last -> -2");
+        Require(wide(&first, &endIter, 0, nullptr) == -2, "wide null ptr -> -2");
+        Require(wide(&nullIter, &endIter, 0, units(u":Jan")) == -2, "wide null buffer -> -2");
+        Require(mixed(nullptr, &endIter, 0, ":Jan") == -2, "mixed null first -> -2");
+        Require(mixed(&first, nullptr, 0, ":Jan") == -2, "mixed null last -> -2");
+        Require(mixed(&first, &endIter, 0, nullptr) == -2, "mixed null ptr -> -2");
+        Require(mixed(&nullIter, &endIter, 0, ":Jan") == -2, "mixed null buffer -> -2");
+        Require(sb.RemainingFirst() == u'J', "null arguments consume nothing");
+        Require(Throws([&] { wide(&first, &endIter, SIZE_MAX, units(u":Jan")); }), "wide SIZE_MAX throws length_error");
+        Require(Throws([&] { mixed(&first, &endIter, SIZE_MAX, ":Jan"); }), "mixed SIZE_MAX throws length_error");
+    }
+
+    {
+        GuestLocale::InputIterator nullIter{{0, 0}};
+        Require(wide(&nullIter, &endIter, 0, Inaccessible<const std::uint16_t*>()) == -2, "wide null buffer does not read the table");
+        Require(mixed(&nullIter, &endIter, 0, Inaccessible<const char*>()) == -2, "mixed null buffer does not read the table");
+        InputStreambuf<char16_t> sb{};
+        sb.Setup(u"Jan", true);
+        GuestLocale::InputIterator first = sb.Begin();
+        RequireInvalid([&] { wide(&first, &endIter, 0, Inaccessible<const std::uint16_t*>()); }, "unreadable facet table");
+        RequireInvalid([&] { mixed(&first, &endIter, 0, Inaccessible<const char*>()); }, "unreadable facet table");
+        RequireInvalid([&] { wide(Inaccessible<GuestLocale::InputIterator*>(), &endIter, 0, units(u":Jan")); }, "unreadable iterator");
+        RequireInvalid([&] { mixed(&first, Inaccessible<GuestLocale::InputIterator*>(), 0, ":Jan"); }, "unreadable iterator");
+        Require(sb.RemainingFirst() == u'J', "unreadable wide and mixed arguments consume nothing");
+
+        GuardedPages tablePages;
+        constexpr std::u16string_view wideTable{u":Jan:Feb", 9};
+        auto* wideAtGuard = tablePages.Last<std::uint16_t>(wideTable.size());
+        std::memcpy(wideAtGuard, wideTable.data(), wideTable.size() * sizeof(char16_t));
+        sb.Setup(u"Feb", true);
+        first = sb.Begin();
+        Require(wide(&first, &endIter, 0, wideAtGuard) == 1, "wide _Getloctxt reads a table that ends at a guard page");
+        auto* wideUnterminated = tablePages.Last<std::uint16_t>(4);
+        std::memcpy(wideUnterminated, u":Jan", 4 * sizeof(char16_t));
+        sb.Setup(u"Jan", true);
+        first = sb.Begin();
+        RequireInvalid([&] { wide(&first, &endIter, 0, wideUnterminated); }, "unreadable facet table");
+
+        constexpr std::string_view mixedTable{":Jan:Feb", 9};
+        char* mixedAtGuard = tablePages.Last<char>(mixedTable.size());
+        std::memcpy(mixedAtGuard, mixedTable.data(), mixedTable.size());
+        sb.Setup(u"Feb", true);
+        first = sb.Begin();
+        Require(mixed(&first, &endIter, 0, mixedAtGuard) == 1, "mixed _Getloctxt reads a table that ends at a guard page");
+        char* mixedUnterminated = tablePages.Last<char>(4);
+        std::memcpy(mixedUnterminated, ":Jan", 4);
+        sb.Setup(u"Jan", true);
+        first = sb.Begin();
+        RequireInvalid([&] { mixed(&first, &endIter, 0, mixedUnterminated); }, "unreadable facet table");
     }
 }
 
@@ -1306,7 +1956,7 @@ int main(int argc, char** argv) {
     bool hasLibrary = false;
     if (argc >= 2) {
 #ifdef _WIN32
-        g_library = LoadLibraryA(argv[1]);
+        g_library = LoadLibraryW(ArgumentPath(argv, 1).c_str());
 #else
         g_library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
 #endif
@@ -1314,20 +1964,24 @@ int main(int argc, char** argv) {
         hasLibrary = true;
     }
     std::array<void*, 10> api{
-        reinterpret_cast<void*>(&HeapAllocate),
+        reinterpret_cast<void*>(&TestHeapAllocate),
         reinterpret_cast<void*>(&TestHeapFree),
-        reinterpret_cast<void*>(&HeapCalloc),
-        reinterpret_cast<void*>(&HeapReallocate),
-        reinterpret_cast<void*>(&HeapAlign),
-        reinterpret_cast<void*>(&HeapRealign),
-        reinterpret_cast<void*>(&HeapPosixAlign),
+        reinterpret_cast<void*>(&TestHeapCalloc),
+        reinterpret_cast<void*>(&TestHeapReallocate),
+        reinterpret_cast<void*>(&TestHeapAlign),
+        reinterpret_cast<void*>(&TestHeapRealign),
+        reinterpret_cast<void*>(&TestHeapPosixAlign),
     };
     ApplicationHeapRegister_nid_no_patch(api.data());
     CheckGroup1ConstructionAndLifetime();
+    CheckB2AdditionalCtorsAndGetcat(hasLibrary);
     CheckGroup2GetInt();
     CheckGroup3Fields();
     CheckGroup4GetAndGetFmt();
     CheckGroup5RemainingTimeGet(hasLibrary);
-    CheckGroup6Getloctxt(hasLibrary);
+    WarmUpHostExceptionRuntime();
+    CheckGroup6GuestMemory();
+    CheckGroup7Getloctxt(hasLibrary);
+    CheckGroup6WideGetloctxt(hasLibrary);
     return 0;
 }
