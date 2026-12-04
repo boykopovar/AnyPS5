@@ -1703,16 +1703,14 @@ std::uint32_t AtomicFloatCompareSwap(SpirvEmitterState& state, std::uint32_t old
 bool srtGuardChecked(SpirvEmitterState& state, std::uint32_t guard) {
     if (state.bdaStopsInvocations || !state.faultCheckDedup || state.currentBlock == nullptr || state.module.InHelperFunction()) return false;
     auto& blocks = state.checkedSrtGuards[guard];
-    for (const IrBlock* dominator : blocks) {
-        const IrBlock* cursor = state.currentBlock;
-        while (cursor != nullptr) {
-            if (cursor == dominator) return true;
-            const auto found = state.faultDominators.find(cursor);
-            if (found == state.faultDominators.end() || found->second == cursor) break;
-            cursor = found->second;
-        }
+    const IrBlock* cursor = state.currentBlock;
+    while (cursor != nullptr) {
+        if (blocks.contains(cursor)) return true;
+        const auto found = state.faultDominators.find(cursor);
+        if (found == state.faultDominators.end() || found->second == cursor) break;
+        cursor = found->second;
     }
-    blocks.push_back(state.currentBlock);
+    blocks.insert(state.currentBlock);
     return false;
 }
 
