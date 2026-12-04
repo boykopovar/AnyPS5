@@ -11,6 +11,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/RemoveTree.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
@@ -989,6 +990,27 @@ void CheckAmmMapperCalls() {
     }
     Require(MapperCallThrows([&] { sceKernelCallIndirectBuffer(3, commands.data(), bytes); }));
     Require(MapperCallThrows([&] { sceKernelCallIndirectBuffer3(0, nullptr, bytes, &thirdId); }));
+    Require(sceKernelCallIndirectBuffer2(0, commands.data(), bytes, nullptr, nullptr) == 0);
+    Require(sceKernelCallIndirectBuffer3(0, commands.data(), bytes, nullptr) == 0);
+    Require(sceKernelCallIndirectBuffer2(0, commands.data(), bytes, reinterpret_cast<KernelMapperSubmitResult*>(0x10), &id) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelCallIndirectBuffer2(0, commands.data(), bytes, &result, reinterpret_cast<std::uint32_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelCallIndirectBuffer3(0, commands.data(), bytes, reinterpret_cast<std::uint32_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        auto* watchedPage = reinterpret_cast<void*>(first);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(watchedPage, page);
+        const auto noop = [](void*, std::uintptr_t, std::uintptr_t) {};
+        auto* watchedResult = reinterpret_cast<KernelMapperSubmitResult*>(first);
+        auto* watchedId = reinterpret_cast<std::uint32_t*>(first + sizeof(KernelMapperSubmitResult));
+        *watchedResult = {7, 7};
+        *watchedId = 0;
+        Require(GuestWriteWatch::GuestWriteWatchCollectArmed_nid_postfix(first, page, noop, nullptr));
+        Require(sceKernelCallIndirectBuffer2(1, commands.data(), bytes, watchedResult, watchedId) == 0 && watchedResult->result == 0 && watchedResult->errorOffset == 0 && *watchedId != 0);
+        Require(sceKernelWaitCommandBufferCompletion(*watchedId) == 0);
+        Require(GuestWriteWatch::GuestWriteWatchCollectArmed_nid_postfix(first, page, noop, nullptr));
+        Require(sceKernelCallIndirectBuffer3(2, commands.data(), bytes, watchedId) == 0 && *watchedId > id);
+        Require(sceKernelWaitCommandBufferCompletion(*watchedId) == 0);
+        Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(watchedPage, page));
+    }
 }
 
 void CheckAmmWaitConcurrentSubmits() {
@@ -2105,6 +2127,8 @@ int main() {
     Require(openat_nid_postfix(base, "missing.bin", SCE_KERNEL_O_RDONLY) == -1 && Error() == 2);
     Require(openat_nid_postfix(base, "file.txt", SCE_KERNEL_O_ACCMODE) == -1 && Error() == 22);
     Require(openat_nid_postfix(base, "absent.bin", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL | SCE_KERNEL_O_DIRECTORY, 0644) == -1 && Error() == 22);
+    Require(openat_nid_postfix(base, "absent.bin", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_DIRECTORY, 0644) == -1 && Error() == 2);
+    Require(!std::filesystem::exists(root / "absent.bin"));
     Require(openat_nid_postfix(base, nullptr, SCE_KERNEL_O_ACCMODE) == -1 && Error() == 22);
     Require(openat_nid_postfix(base, "", SCE_KERNEL_O_ACCMODE) == -1 && Error() == 22);
     Require(openat_nid_postfix(9999, "", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL | SCE_KERNEL_O_DIRECTORY, 0644) == -1 && Error() == 22);
@@ -2121,6 +2145,17 @@ int main() {
     byte = 0;
     Require(aliased >= 0 && sceKernelRead(aliased, &byte, 1) == 1 && byte == 'x');
     Require(sceKernelClose(aliased) == 0);
+    constexpr int sharedNonblocking = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_NONBLOCK;
+    const int lockedAt = openat_nid_postfix(base, "file.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_EXLOCK);
+    Require(lockedAt >= 0);
+    Require(openat_nid_postfix(base, "file.txt", sharedNonblocking) == -1 && Error() == 35);
+    Require(_openat_nid_postfix(base, "file.txt", sharedNonblocking) == -1 && Error() == 35);
+    Require(sceKernelClose(lockedAt) == 0);
+    const int sharedAt = openat_nid_postfix(base, "file.txt", sharedNonblocking);
+    const int otherSharedAt = _openat_nid_postfix(base, "file.txt", sharedNonblocking);
+    Require(sharedAt >= 0 && otherSharedAt >= 0);
+    Require(openat_nid_postfix(base, "file.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_EXLOCK | SCE_KERNEL_O_NONBLOCK) == -1 && Error() == 35);
+    Require(sceKernelClose(sharedAt) == 0 && sceKernelClose(otherSharedAt) == 0);
     const int aliasMade = _openat_nid_postfix(base, "alias.bin", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0600);
     Require(aliasMade >= 0 && sceKernelClose(aliasMade) == 0 && std::filesystem::is_regular_file(root / "alias.bin"));
 #ifndef _WIN32
@@ -2468,6 +2503,7 @@ int main() {
     Require(fstatat_nid_postfix(base, "", &stat, 0) == -1 && Error() == 2);
     Require(fstatat_nid_postfix(base, "file.txt", nullptr, 0) == -1 && Error() == 14);
     Require(fstatat_nid_postfix(base, "file.txt", nullptr, 0x0200) == -1 && Error() == 14);
+    Require(fstatat_nid_postfix(base, "missing.bin", nullptr, 0x0200) == -1 && Error() == 2);
     Require(fstatat_nid_postfix(base, "file.txt", reinterpret_cast<FileStat*>(0x800000000000), 0) == -1 && Error() == 14);
     Require(fstatat_nid_postfix(base, "file.txt", reinterpret_cast<FileStat*>(0x800000000000), 0x0200) == -1 && Error() == 14);
     Require(fstatat_nid_postfix(base, "file.txt", &stat, 0x4000) == -1 && Error() == 22);
