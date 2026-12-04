@@ -125,7 +125,7 @@ static_assert(sizeof(FrameRecord) == NameOffset);
         int end = start;
         while (end < written && trace[end] != '\n') ++end;
         ++entry;
-        if (entry > 2) {
+        if (entry > 2 && end < written && trace[end] == '\n') {
             int cursor = start;
             while (cursor + 1 < end && !(trace[cursor] == '0' && trace[cursor + 1] == 'x')) ++cursor;
             if (cursor + 1 < end) {
