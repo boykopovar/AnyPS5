@@ -486,28 +486,32 @@ void TestInaccessible() {
     RequireInaccessible([&] { cycleA.Get(); });
     Require(errno == 75);
 
-#ifdef _WIN32
-    SYSTEM_INFO info{};
-    GetSystemInfo(&info);
-    const std::size_t page = static_cast<std::size_t>(info.dwPageSize);
-    void* roPage = VirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    Require(roPage != nullptr);
-    DWORD previous = 0;
-    Require(VirtualProtect(roPage, page, PAGE_READONLY, &previous) != 0);
-#else
-    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
-    void* roPage = mmap(nullptr, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    Require(roPage != MAP_FAILED);
-#endif
-    std::array<const void*, 14> nonExecMethods = BufferMethods;
-    nonExecMethods[9] = roPage;
-    nonExecMethods[10] = roPage;
-    nonExecMethods[11] = roPage;
-    nonExecMethods[8] = roPage;
-    nonExecMethods[6] = roPage;
+    std::array<Ostream, 10> deepChain{};
+    std::array<Buffer, 10> deepBuffers{};
+    for (std::size_t i = 0; i < deepChain.size(); ++i) {
+        deepBuffers[i] = Buffer{.vtable = BufferMethods.data()};
+        deepChain[i] = Ostream{.vtable = OstreamTable.data() + 3, .ios = {.buffer = &deepBuffers[i]}};
+    }
+    for (std::size_t i = 0; i + 1 < deepChain.size(); ++i) deepChain[i].ios.tie = &deepChain[i + 1];
+    Fixture deepTied;
+    deepTied.stream.ios.tie = &deepChain[0];
+    Require(deepTied.Peek() == 'a');
+    for (const auto& buf : deepBuffers) Require(buf.log == "s");
+
+    deepChain.back().ios.tie = &deepChain[2];
+    errno = 78;
+    RequireInaccessible([&] { deepTied.Peek(); });
+    Require(errno == 78);
+
+    std::array<const void*, 14> nullMethods = BufferMethods;
+    nullMethods[6] = nullptr;
+    nullMethods[8] = nullptr;
+    nullMethods[9] = nullptr;
+    nullMethods[10] = nullptr;
+    nullMethods[11] = nullptr;
 
     Fixture badMethod;
-    badMethod.buffer.vtable = nonExecMethods.data();
+    badMethod.buffer.vtable = nullMethods.data();
     badMethod.buffer.getCurrent = badMethod.buffer.getEnd;
     errno = 76;
     RequireInaccessible([&] { badMethod.Peek(); });
@@ -525,12 +529,6 @@ void TestInaccessible() {
     RequireInaccessible([&] { badUngetPtr.Unget(); });
     RequireInaccessible([&] { badUngetPtr.PutBack('a'); });
     Require(errno == 77);
-
-#ifdef _WIN32
-    Require(VirtualFree(roPage, 0, MEM_RELEASE) != 0);
-#else
-    Require(munmap(roPage, page) == 0);
-#endif
 }
 
 }

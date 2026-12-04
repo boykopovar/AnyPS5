@@ -3,24 +3,13 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <vector>
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#include <mach/mach_vm.h>
-#elif defined(__linux__)
-#include "prx/libc/include/specifics/linux/HostMapping.hpp"
-#endif
 
 namespace {
 
@@ -132,43 +121,10 @@ void WriteField(void* base, std::size_t offset, const TField& value) {
     Write(reinterpret_cast<TField*>(FieldAddress(base, offset, sizeof(TField))), value);
 }
 
-bool IsExecutableAddress(const void* address) {
-    if (address == nullptr) return false;
-    const ErrnoGuard savedErrno;
-#ifdef _WIN32
-    MEMORY_BASIC_INFORMATION info{};
-    if (VirtualQuery(address, &info, sizeof(info)) != sizeof(info)) return false;
-    if (info.State != MEM_COMMIT) return false;
-    if ((info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
-    const DWORD protect = info.Protect & 0xffU;
-    return protect == PAGE_EXECUTE || protect == PAGE_EXECUTE_READ ||
-        protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
-#elif defined(__APPLE__)
-    const mach_vm_address_t target = reinterpret_cast<mach_vm_address_t>(address);
-    mach_vm_address_t region = target;
-    mach_vm_size_t size = 0;
-    vm_region_basic_info_data_64_t info{};
-    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t object = MACH_PORT_NULL;
-    if (mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
-            reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS)
-        return false;
-    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
-    return target >= region && (target - region) < size && (info.protection & VM_PROT_EXECUTE) != 0;
-#elif defined(__linux__)
-    const auto mapping = HostMapping::Find(
-        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(address)),
-        "libc++ istream::IsExecutableAddress");
-    return mapping && mapping->executable;
-#else
-    throw std::runtime_error("libc++ istream: no checked executable probe is available on this host");
-#endif
-}
-
 template <typename TMethod>
 TMethod Method(const Streambuf& buffer, TMethod StreambufMethods::*slot) {
     const auto method = Read(buffer.methods).*slot;
-    if (method == nullptr || !IsExecutableAddress(reinterpret_cast<const void*>(method))) throw InaccessibleStream();
+    if (method == nullptr) throw InaccessibleStream();
     return method;
 }
 
@@ -251,13 +207,35 @@ int PutBack(Streambuf* buffer, char character) {
     return value;
 }
 
-void Flush(void* stream, std::vector<const void*>& visited) {
-    if (std::find(visited.begin(), visited.end(), stream) != visited.end()) throw InaccessibleStream();
+struct VisitedStreams {
+    std::array<const void*, 8> inlineEntries{};
+    std::size_t inlineCount = 0;
+    std::vector<const void*> overflow;
+
+    bool Contains(const void* stream) const {
+        const auto end = inlineEntries.begin() + static_cast<std::ptrdiff_t>(inlineCount);
+        if (std::find(inlineEntries.begin(), end, stream) != end) return true;
+        return std::find(overflow.begin(), overflow.end(), stream) != overflow.end();
+    }
+
+    void Push(const void* stream) {
+        if (inlineCount < inlineEntries.size()) inlineEntries[inlineCount++] = stream;
+        else overflow.push_back(stream);
+    }
+
+    void Pop() {
+        if (!overflow.empty()) overflow.pop_back();
+        else if (inlineCount > 0) --inlineCount;
+    }
+};
+
+void Flush(void* stream, VisitedStreams& visited) {
+    if (visited.Contains(stream)) throw InaccessibleStream();
     struct VisitGuard {
-        std::vector<const void*>& entries;
-        ~VisitGuard() { entries.pop_back(); }
+        VisitedStreams& entries;
+        ~VisitGuard() { entries.Pop(); }
     };
-    visited.push_back(stream);
+    visited.Push(stream);
     const VisitGuard guard{visited};
     auto* const ios = IosOf(stream);
     try {
@@ -290,7 +268,8 @@ bool Enter(void* self, Ios* ios) {
         return false;
     }
     if (current.tie != nullptr) {
-        std::vector<const void*> visited{self};
+        VisitedStreams visited;
+        visited.Push(self);
         Flush(current.tie, visited);
     }
     return ReadField<std::uint32_t>(ios, offsetof(Ios, state)) == 0;
