@@ -1133,6 +1133,35 @@ void testNormalizationReadsSixtyFourBitSwitchLiterals() {
     check(switches.size() == 1u && constants.contains(switches[0][1]) && constants.at(switches[0][1]) == std::vector<std::uint32_t>{5u, 0u}, "the 64-bit switch selector does not name its canonical constant");
 }
 
+void testNormalizationKeepsUnclassifiedSwitchSelectors() {
+    SpirvModule declarations;
+    declarations.EmitCapability(spv::CapabilityArbitraryPrecisionIntegersINTEL);
+    declarations.EmitExtension("SPV_INTEL_arbitrary_precision_integers");
+    const auto preamble = declarations.Finalize();
+    const auto module = [&](std::uint32_t middle) {
+        auto words = computeModule(60u, {
+            spirvOp(4, spv::OpTypeInt), 30u, 96u, 0u,
+            spirvOp(6, spv::OpConstant), 30u, 31u, 0u, 32u, 0u,
+            spirvOp(4, spv::OpConstant), 2u, middle, 3u,
+        }, {
+            spirvOp(3, spv::OpSelectionMerge), 40u, 0u,
+            spirvOp(7, spv::OpSwitch), 31u, 40u, 0u, middle, 0u, 41u,
+            spirvOp(2, spv::OpLabel), 41u,
+            spirvOp(3, spv::OpStore), 9u, middle,
+            spirvOp(2, spv::OpBranch), 40u,
+            spirvOp(2, spv::OpLabel), 40u,
+        });
+        words.insert(words.begin() + 7, preamble.begin() + 5, preamble.end());
+        return words;
+    };
+    const auto first = module(32u);
+    const auto second = module(33u);
+    const auto normalizedFirst = normalizedOrEmpty(first, "a module with a 96-bit switch was rejected");
+    const auto normalizedSecond = normalizedOrEmpty(second, "a module with a 96-bit switch was rejected");
+    check(normalizedFirst != normalizedSecond, "96-bit switch cases with different middle literal words normalized to the same words");
+    check(normalizedFirst == first && normalizedSecond == second, "normalization rewrote a module with a 96-bit switch");
+}
+
 void testTruncatedNamesAreRejected() {
     const auto module = computeModule(20u, {spirvOp(1, spv::OpName), spirvOp(4, spv::OpConstant), 2u, 5u, 1u}, {spirvOp(5, spv::OpIAdd), 2u, 12u, 5u, 5u, spirvOp(3, spv::OpStore), 9u, 12u});
     bool rejected = false;
@@ -1173,6 +1202,7 @@ int main() {
     testNormalizationKeepsUnclassifiedOperands();
     testNormalizationDecodesEmittedExtensionOpcodes();
     testNormalizationReadsSixtyFourBitSwitchLiterals();
+    testNormalizationKeepsUnclassifiedSwitchSelectors();
     testTruncatedNamesAreRejected();
     testUntypedResultsAtTheBoundAreRejected();
     testFoldedBitcastsAndNanTests();

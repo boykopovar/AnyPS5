@@ -1073,7 +1073,12 @@ std::vector<std::uint32_t> NormalizeSpirvConstants(std::span<const std::uint32_t
     const auto visit = [&](const Line& line, const auto& use) {
         const std::span<const std::uint32_t> instruction(words.data() + line.at, line.count);
         std::uint32_t switchLiteralWords = 1u;
-        if (line.op == spv::OpSwitch && line.count > 1u && intWidths[checkId(resultTypes[checkId(instruction[1])])] == 64u) switchLiteralWords = 2u;
+        if (line.op == spv::OpSwitch) {
+            if (line.count < 3u) return false;
+            const auto width = intWidths[checkId(resultTypes[checkId(instruction[1])])];
+            if (width == 64u) switchLiteralWords = 2u;
+            else if (width != 8u && width != 16u && width != 32u) return false;
+        }
         return VisitIdOperands(instruction, switchLiteralWords, extInstImports, [&](std::size_t index) {
             if (index != line.result) use(line.at + index);
         });
