@@ -1473,7 +1473,7 @@ void traceSpecializationVariant(std::span<const std::uint64_t> key, std::span<co
     }
     if (count > 48u) changes += " ...";
     const auto sameSpirv = module == nullptr || neighbour == nullptr ? "unknown" : module->hash == neighbour->hash ? "same" : "different";
-    std::fprintf(stderr, "[specialization-variant] variant %016llx: a new module (%s SPIR-V as its nearest variant) differs in %zu of %zu values:%s\n", static_cast<unsigned long long>(key[0]), sameSpirv, count, values.size(), changes.c_str());
+    std::fprintf(stderr, "[specialization-variant] compiled variant %016llx: a new specialization differs from the nearest one in %zu of %zu values (%s SPIR-V):%s\n", static_cast<unsigned long long>(key[0]), count, values.size(), sameSpirv, changes.c_str());
 }
 
 SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
