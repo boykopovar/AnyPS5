@@ -388,6 +388,7 @@ private:
         append(key, value.tessellation);
         append(key, value.nonConstantImageOffsets);
         append(key, value.srgbDecodeFormats);
+        append(key, value.storageReadFormats);
         append(key, value.maxImageArrayLayers);
         append(key, value.narrowSubgroupClock);
         append(key, value.fragmentBarycentricBuiltins);
@@ -420,6 +421,8 @@ private:
         append(key, value.float16HostNans);
         append(key, value.meshInlineFunctions);
         append(key, value.spannedShuffleThroughMemory);
+        append(key, value.spannedUnreachableStays);
+        append(key, value.spannedUnreachableVerify);
     }
 };
 
