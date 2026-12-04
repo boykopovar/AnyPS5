@@ -63,6 +63,11 @@ constexpr std::size_t LabelOffset = 4096;
 constexpr std::size_t UnwrittenOffset = 8192;
 constexpr std::uint32_t ComputeQueue = 0x20;
 constexpr std::uint32_t OutputHandle = 7;
+#ifdef _WIN32
+constexpr bool Counted = true;
+#else
+constexpr bool Counted = false;
+#endif
 
 alignas(4) std::atomic<std::uint32_t> Gate = 0;
 
@@ -360,10 +365,15 @@ void RequireSummaryCounts(const std::string& line, const SubmitWaitCounts& count
     std::cout << "submit causes: the " << what << " line carries " << Total(counts) << " submits and " << counts.gpuWriteWaits << " GPU-write waits\n";
 }
 
+void RequireNoSummaryCounts(const std::string& line, const std::string& what) {
+    for (const char* field : {"\"submits\"", "\"submits_per_present\"", "\"gpu_write_waits\"", "\"gpu_write_waits_per_present\""}) Require(line.find(field) == std::string::npos, "submit causes: the " + what + " line has " + field + " on a host that does not count submits: " + line);
+    std::cout << "submit causes: the " << what << " line has no submit or GPU-write wait counts\n";
+}
+
 void SubmitsBetweenPresents(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     OpenBatch(device, block);
     Finish(device);
-    static_cast<void>(GpuWriteWait(device, block));
+    if (Counted) static_cast<void>(GpuWriteWait(device, block));
 }
 
 int RunSummaryLine(bool interval) {
@@ -381,11 +391,14 @@ int RunSummaryLine(bool interval) {
         const auto before = PerformanceTrace::SubmitWaits();
         SubmitsBetweenPresents(*device, block);
         const auto counts = Since(before);
-        Require(Total(counts) != 0, "submit causes: nothing was submitted between the presents");
+        if (Counted) Require(Total(counts) != 0, "submit causes: nothing was submitted between the presents");
+        else RequireNone(counts, "a traced submit on a host that does not count submits");
         if (interval) std::this_thread::sleep_for(std::chrono::milliseconds(1100));
         PerformanceTrace::Present(1, 1, device.get());
         PerformanceTrace::StopOutput();
-        RequireSummaryCounts(LastSummaryLine(directory), counts, interval ? "interval summary" : "window summary");
+        const std::string what = interval ? "interval summary" : "window summary";
+        if (Counted) RequireSummaryCounts(LastSummaryLine(directory), counts, what);
+        else RequireNoSummaryCounts(LastSummaryLine(directory), what);
     }
     device.reset();
     DriverTestAccess::Stop();
@@ -622,6 +635,10 @@ int RunFlip(const std::string& mode) {
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "direct";
     try {
+        if (!Counted && mode != "window" && mode != "interval") {
+            std::cout << "submit causes: the submit and wait counters are Windows only; skipped\n";
+            return VulkanTestSkipped;
+        }
         if (mode == "direct") return RunDirect();
         if (mode == "guest") return RunGuest();
         if (mode == "graphics") return RunGraphics();

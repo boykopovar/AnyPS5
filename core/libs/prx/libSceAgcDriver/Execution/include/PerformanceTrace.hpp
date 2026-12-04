@@ -1080,11 +1080,19 @@ public:
     };
 
     static void Submitted() {
-        if (Recording()) AddSubmitted();
+        if (CountsSubmitWaits()) AddSubmitted();
     }
 
     static void WaitedForGpuWrite(std::chrono::steady_clock::duration waited) {
-        if (Recording()) AddGpuWriteWait(waited);
+        if (CountsSubmitWaits()) AddGpuWriteWait(waited);
+    }
+
+    static bool CountsSubmitWaits() {
+#ifdef _WIN32
+        return Recording();
+#else
+        return false;
+#endif
     }
 
     static SubmitWaitCounts SubmitWaits();
