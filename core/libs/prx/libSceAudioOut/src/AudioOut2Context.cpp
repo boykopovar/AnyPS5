@@ -412,6 +412,7 @@ int APS5_VABI sceAudioOut2ContextDestroy(AudioOut2ContextHandle ctx) try {
     }
     CloseDevice(device);
     AudioOut2ReleasePorts(*context);
+    AudioOut2DrainPcmTrace();
     delete context;
     return 0;
 } catch (const ProcessShutdown&) {

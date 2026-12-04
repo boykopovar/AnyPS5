@@ -1,0 +1,189 @@
+#include "AudioOut2Internal.hpp"
+#include "prx/libc/include/HostThread.hpp"
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+namespace {
+
+constexpr std::size_t MaxFileBytes = 1u << 20;
+constexpr std::size_t MaxQueuedBytes = 64u << 10;
+
+struct RestoreErrno {
+    int saved = errno;
+    ~RestoreErrno() { errno = saved; }
+};
+
+bool PinTraceModule() {
+#ifdef _WIN32
+    HMODULE module = nullptr;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                              reinterpret_cast<LPCWSTR>(&AudioOut2DrainPcmTrace), &module) != 0;
+#else
+    Dl_info info{};
+    return dladdr(reinterpret_cast<const void*>(&AudioOut2DrainPcmTrace), &info) != 0 &&
+           dlopen(info.dli_fname, RTLD_NOW) != nullptr;
+#endif
+}
+
+class PcmTraceSink {
+public:
+    explicit PcmTraceSink(const char* path) : path(path) {}
+
+    void Start() {
+        Libc::StartHostThread([this] { Run(); }).detach();
+    }
+
+    void Post(std::string_view text) noexcept {
+        std::lock_guard lock(mutex);
+        if (stopped || text.size() > MaxQueuedBytes - queuedBytes) return;
+        try {
+            queue.emplace_back(text);
+        } catch (...) {
+            return;
+        }
+        queuedBytes += text.size();
+        ready.notify_one();
+    }
+
+    void Drain() noexcept {
+        std::unique_lock lock(mutex);
+        idle.wait_for(lock, std::chrono::milliseconds(100), [this] { return stopped || (queue.empty() && !writing); });
+    }
+
+private:
+    bool WriteRecord(std::string_view text) {
+        std::error_code error;
+        const auto status = std::filesystem::status(path, error);
+        if (error && error != std::errc::no_such_file_or_directory) return false;
+        std::uintmax_t written = 0;
+        if (std::filesystem::exists(status)) {
+            if (!std::filesystem::is_regular_file(status)) return false;
+            written = std::filesystem::file_size(path, error);
+            if (error || written >= MaxFileBytes) return false;
+        }
+        if (text.size() > MaxFileBytes - written) return false;
+#ifdef _WIN32
+        auto* opened = _wfopen(path.c_str(), L"ab");
+#else
+        auto* opened = std::fopen(path.c_str(), "ab");
+#endif
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> file(opened, std::fclose);
+        return file && std::fwrite(text.data(), 1, text.size(), file.get()) == text.size() && std::fflush(file.get()) == 0;
+    }
+
+    void Write() {
+        for (;;) {
+            std::string text;
+            {
+                std::unique_lock lock(mutex);
+                ready.wait(lock, [this] { return !queue.empty(); });
+                text = std::move(queue.front());
+                queue.pop_front();
+                queuedBytes -= text.size();
+                writing = true;
+            }
+            if (!WriteRecord(text)) return;
+            {
+                std::lock_guard lock(mutex);
+                writing = false;
+            }
+            idle.notify_all();
+        }
+    }
+
+    void Run() noexcept {
+        try {
+            Write();
+        } catch (...) {
+        }
+        std::lock_guard lock(mutex);
+        stopped = true;
+        queue.clear();
+        queuedBytes = 0;
+        idle.notify_all();
+    }
+
+    std::filesystem::path path;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::condition_variable idle;
+    std::deque<std::string> queue;
+    std::size_t queuedBytes = 0;
+    bool writing = false;
+    bool stopped = false;
+};
+
+PcmTraceSink* Sink() noexcept {
+    static auto* const sink = []() noexcept -> PcmTraceSink* {
+        const char* path = std::getenv("APS5_TRACE_AUDIOOUT2_PCM_FILE");
+        if (path == nullptr || *path == '\0') return nullptr;
+        try {
+            auto created = std::make_unique<PcmTraceSink>(path);
+            if (!PinTraceModule()) return nullptr;
+            created->Start();
+            return created.release();
+        } catch (...) {
+            return nullptr;
+        }
+    }();
+    return sink;
+}
+
+}
+
+void AudioOut2TracePcm(const char* stage, std::size_t handle, const AudioOut2Port& port, const void* data, std::uint32_t frames) noexcept {
+    const RestoreErrno restore;
+    auto* sink = Sink();
+    if (sink == nullptr) return;
+    const auto* samples = static_cast<const std::byte*>(data);
+    const auto count = static_cast<std::size_t>(frames) * port.channels;
+    double peak = 0.0;
+    double squares = 0.0;
+    std::size_t nonfinite = 0;
+    for (std::size_t index = 0; index < count; ++index) {
+        double sample = 0.0;
+        if (port.int16) {
+            std::int16_t value = 0;
+            std::memcpy(&value, samples + index * sizeof(value), sizeof(value));
+            sample = value / 32768.0;
+        } else {
+            float value = 0.0f;
+            std::memcpy(&value, samples + index * sizeof(value), sizeof(value));
+            sample = value;
+        }
+        if (!std::isfinite(sample)) {
+            ++nonfinite;
+            continue;
+        }
+        peak = std::max(peak, std::abs(sample));
+        squares += sample * sample;
+    }
+    const auto finite = count - nonfinite;
+    const double rms = finite == 0 ? 0.0 : std::sqrt(squares / static_cast<double>(finite));
+    char text[256];
+    const int size = std::snprintf(text, sizeof(text), "[audioout2-pcm] stage=%s port=%zu rate=%u channels=%u format=%s frames=%u peak=%g rms=%g nonfinite=%zu\n",
+                                   stage, handle, port.samplingFreq, port.channels, port.int16 ? "s16" : "f32", frames, peak, rms, nonfinite);
+    if (size > 0 && static_cast<std::size_t>(size) < sizeof(text)) sink->Post({text, static_cast<std::size_t>(size)});
+}
+
+void AudioOut2DrainPcmTrace() noexcept {
+    const RestoreErrno restore;
+    if (auto* sink = Sink()) sink->Drain();
+}

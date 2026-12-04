@@ -144,6 +144,8 @@ void AudioOut2DestroyAllContexts();
 std::uint32_t AudioOut2MixPorts(const AudioOut2Context& context, const AudioOut2Grain& grain, float* out, float* padOut, std::uint32_t frames);
 AudioOut2Grain AudioOut2CaptureGrain(const AudioOut2Context& context, bool snapshot = false);
 bool AudioOut2HasPadPorts(const AudioOut2Context& context);
+void AudioOut2TracePcm(const char* stage, std::size_t handle, const AudioOut2Port& port, const void* data, std::uint32_t frames) noexcept;
+void AudioOut2DrainPcmTrace() noexcept;
 // Forgets the ports of a context being destroyed.
 void AudioOut2ReleasePorts(const AudioOut2Context& context);
 
