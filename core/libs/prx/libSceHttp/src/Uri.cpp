@@ -419,7 +419,21 @@ int APS5_VABI sceHttpUriParse(SceHttpUriElement* out, const char* src_url, void*
     const size_t spaces[] = {parts.scheme.size(), parts.username.size(), parts.password.size(), parts.hostname.size(), parts.pathSpace, parts.query.size(),
         parts.fragment.size()};
     const size_t size = poolSize(parts);
-    if (write && prepare < size) return ERROR_OUT_OF_MEMORY;
+    if (write && prepare < size) {
+        char* cursor = static_cast<char*>(pool);
+        size_t left = prepare;
+        for (size_t i = 0; i < 7 && spaces[i] + 1 <= left; ++i) {
+            std::string segment(fields[i].data(), fields[i].size());
+            segment.push_back('\0');
+            const int savedErrno = errno;
+            const bool written = GuestCopyOut_nid_no_patch(cursor, segment.data(), segment.size());
+            errno = savedErrno;
+            if (!written) return ERROR_INVALID_VALUE;
+            cursor += spaces[i] + 1;
+            left -= spaces[i] + 1;
+        }
+        return ERROR_OUT_OF_MEMORY;
+    }
     if (require) {
         const int savedErrno = errno;
         const bool written = GuestCopyOut_nid_no_patch(require, &size, sizeof(size));

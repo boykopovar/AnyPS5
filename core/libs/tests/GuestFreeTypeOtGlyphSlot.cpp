@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <stdexcept>
 
 namespace {
 
@@ -28,6 +30,7 @@ struct Recorder {
     int failAt = 0;
     GuestGlyphSlotRec* rejectedSlot = nullptr;
     bool internalClearedBeforeSlotFree = false;
+    bool throwAllocation = false;
 };
 
 Recorder* Owner(GuestMemoryRec* memory) {
@@ -38,6 +41,7 @@ void* APS5_VABI RecordAlloc(GuestMemoryRec* memory, std::int64_t size) {
     auto* recorder = Owner(memory);
     ++recorder->allocs;
     recorder->lastSize = size;
+    if (recorder->throwAllocation) throw std::runtime_error("bitmap allocation failure");
     if (recorder->fail || recorder->allocs == recorder->failAt) return nullptr;
     void* block = std::malloc(static_cast<std::size_t>(size));
     std::memset(block, 0xAA, static_cast<std::size_t>(size));
@@ -119,6 +123,38 @@ void AllocationErrors() {
     nullMemory.face.memory = nullptr;
     Require(ft_glyphslot_alloc_bitmap_nid_postfix(&nullMemory.slot, 0) == 0, "alloc_bitmap of 0 bytes does not read a null memory");
     Require(!nullMemory.slot.bitmap.buffer && nullMemory.internal.flags == FreeType::GlyphOwnBitmap, "alloc_bitmap of 0 bytes with a null memory stores null");
+}
+
+void AllocationException() {
+    for (const bool owned : {false, true}) {
+        Fixture fixture;
+        unsigned char borrowed[4]{1, 2, 3, 4};
+        fixture.internal.flags = 0x40;
+        if (owned) Require(ft_glyphslot_alloc_bitmap_nid_postfix(&fixture.slot, 4) == 0, "prepare an owned bitmap");
+        else fixture.slot.bitmap.buffer = borrowed;
+        auto* previous = fixture.slot.bitmap.buffer;
+        fixture.recorder.throwAllocation = true;
+        bool threw = false;
+        try {
+            ft_glyphslot_alloc_bitmap_nid_postfix(&fixture.slot, 8);
+        } catch (const std::runtime_error& failure) {
+            Require(std::strcmp(failure.what(), "bitmap allocation failure") == 0, "the original allocation exception propagates");
+            threw = true;
+        }
+        Require(threw, "a throwing bitmap allocator propagates its exception");
+        Require(fixture.internal.flags == (0x40 | (owned ? FreeType::GlyphOwnBitmap : 0)), "a failed allocation does not claim a borrowed bitmap");
+        Require(fixture.slot.bitmap.buffer == (owned ? nullptr : borrowed), "allocation failure keeps a borrowed bitmap and clears a released owned bitmap");
+        Require(fixture.recorder.frees == (owned ? 1 : 0), "allocation failure releases only a previously owned bitmap");
+        if (owned) Require(fixture.recorder.lastFreed == previous, "allocation failure releases the original owned pointer");
+        ft_glyphslot_free_bitmap_nid_postfix(&fixture.slot);
+        ft_glyphslot_free_bitmap_nid_postfix(&fixture.slot);
+        Require(fixture.recorder.frees == (owned ? 1 : 0) && !fixture.slot.bitmap.buffer && fixture.internal.flags == 0x40, "cleanup after allocation failure never frees a borrowed bitmap or releases twice");
+        Require(borrowed[0] == 1 && borrowed[3] == 4, "allocation failure and cleanup preserve borrowed pixels");
+        fixture.recorder.throwAllocation = false;
+        Require(ft_glyphslot_alloc_bitmap_nid_postfix(&fixture.slot, 4) == 0 && Zeroed(fixture.slot.bitmap.buffer, 4), "allocation succeeds after a throwing callback");
+        ft_glyphslot_free_bitmap_nid_postfix(&fixture.slot);
+        Require(fixture.recorder.allocs == (owned ? 3 : 2) && fixture.recorder.frees == (owned ? 2 : 1), "retry releases exactly its owned allocation");
+    }
 }
 
 void Release() {
@@ -209,6 +245,70 @@ void OwnershipErrors() {
     fixture.slot.bitmap.rows = 0;
     Require(sceFreeTypeOtGlyphSlotOwnBitmap_nid_no_patch(&fixture.slot) == 0, "Own_Bitmap of an empty bitmap succeeds");
     Require(!fixture.slot.bitmap.buffer && fixture.internal.flags == FreeType::GlyphOwnBitmap, "Own_Bitmap of an empty bitmap stores null and marks it owned");
+}
+
+void OwnershipGuestPointerErrors() {
+    auto rejectsRuntime = [](auto&& call) {
+        errno = 71;
+        bool threw = false;
+        try {
+            call();
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        Require(threw && errno == 71, "Own_Bitmap rejects bad guest pointer and preserves errno");
+    };
+
+    rejectsRuntime([] {
+        sceFreeTypeOtGlyphSlotOwnBitmap_nid_no_patch(reinterpret_cast<GuestGlyphSlotRec*>(std::uintptr_t{0x10}));
+    });
+
+    {
+        Fixture fixture;
+        fixture.slot.format = FreeType::GlyphFormatBitmap;
+        fixture.slot.internal = reinterpret_cast<void*>(std::uintptr_t{0x10});
+        rejectsRuntime([&] { sceFreeTypeOtGlyphSlotOwnBitmap_nid_no_patch(&fixture.slot); });
+
+        fixture.slot.internal = &fixture.internal;
+        fixture.slot.library = reinterpret_cast<void*>(std::uintptr_t{0x10});
+        rejectsRuntime([&] { sceFreeTypeOtGlyphSlotOwnBitmap_nid_no_patch(&fixture.slot); });
+
+        fixture.slot.library = &fixture.library;
+        auto* badPixels = reinterpret_cast<unsigned char*>(std::uintptr_t{0x10});
+        fixture.slot.bitmap = {2, 4, 4, badPixels, 256, 2, 0, nullptr};
+        rejectsRuntime([&] { sceFreeTypeOtGlyphSlotOwnBitmap_nid_no_patch(&fixture.slot); });
+        Require(fixture.recorder.allocs == 1 && fixture.recorder.frees == 1, "Own_Bitmap frees allocation when pixel copy-in fails");
+        Require(fixture.slot.bitmap.buffer == badPixels && fixture.internal.flags == 0, "Own_Bitmap leaves slot unchanged when pixel copy-in fails");
+    }
+
+    {
+        static Recorder roRecorder{{nullptr, RecordAlloc, RecordFree, RecordRealloc}};
+        static GuestBitmapLibrary roLibrary{&roRecorder.memory};
+        static GuestSlotInternalRec roInternal{};
+        static unsigned char roPixels[8]{1, 2, 3, 4, 5, 6, 7, 8};
+        static const GuestGlyphSlotRec readOnlySlot{
+            .library = &roLibrary,
+            .format = FreeType::GlyphFormatBitmap,
+            .bitmap = {2, 4, 4, roPixels, 256, 2, 0, nullptr},
+            .internal = &roInternal,
+        };
+        roRecorder.memory.user = &roRecorder;
+        rejectsRuntime([&] { sceFreeTypeOtGlyphSlotOwnBitmap_nid_no_patch(const_cast<GuestGlyphSlotRec*>(&readOnlySlot)); });
+        Require(roRecorder.allocs == 1 && roRecorder.frees == 1, "Own_Bitmap frees allocation when slot write-back fails");
+        Require(roInternal.flags == 0, "Own_Bitmap does not mark read-only slot internal flags owned");
+    }
+
+    {
+        static const GuestSlotInternalRec readOnlyInternal{};
+        Fixture fixture;
+        unsigned char pixels[8]{1, 2, 3, 4, 5, 6, 7, 8};
+        fixture.slot.format = FreeType::GlyphFormatBitmap;
+        fixture.slot.internal = const_cast<GuestSlotInternalRec*>(&readOnlyInternal);
+        fixture.slot.bitmap = {2, 4, 4, pixels, 256, 2, 0, nullptr};
+        rejectsRuntime([&] { sceFreeTypeOtGlyphSlotOwnBitmap_nid_no_patch(&fixture.slot); });
+        Require(fixture.recorder.allocs == 1 && fixture.recorder.frees == 1, "Own_Bitmap frees allocation when internal flags write-back fails");
+        Require(fixture.slot.bitmap.buffer == pixels, "Own_Bitmap restores slot bitmap when internal flags write-back fails");
+    }
 }
 
 struct SlotCalls {
@@ -468,11 +568,13 @@ void GuestPointers() {
 int main() {
     Allocation();
     AllocationErrors();
+    AllocationException();
     Release();
     Replacement();
     Ownership();
     OwnershipSkips();
     OwnershipErrors();
+    OwnershipGuestPointerErrors();
     NewSlot();
     NewSlotWithoutOutlines();
     NewSlotArguments();

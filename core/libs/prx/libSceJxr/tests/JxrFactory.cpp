@@ -4,6 +4,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -130,6 +131,9 @@ void Codecs() {
     }
     Require(codec == reinterpret_cast<void*>(1), "unknown IID writes the codec");
     RequireInvalidArgument([&] { factory->createCodec(nullptr, &codec); }, "null IID is accepted");
+    errno = 71;
+    RequireInvalidArgument([&] { factory->createCodec(reinterpret_cast<const std::uint32_t*>(0x10), &codec); }, "bad IID is accepted");
+    Require(errno == 71, "bad IID clobbers errno");
     RequireInvalidArgument([&] {
         const std::uint32_t iid = 1;
         factory->createCodec(&iid, nullptr);
