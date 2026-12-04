@@ -930,6 +930,18 @@ void APS5_VABI _sceNpHeapFree(NpHeap* heap, void* pointer) {
     if (pointer != nullptr && heap->mspace != nullptr) sceLibcMspaceFree_nid_postfix(heap->mspace, pointer);
 }
 
+void* APS5_VABI _sceNpHeapMalloc_nid_postfix(NpHeap* heap, std::size_t size) {
+    return _sceNpHeapMalloc(heap, size);
+}
+
+void* APS5_VABI _sceNpHeapRealloc_nid_postfix(NpHeap* heap, void* pointer, std::size_t size) {
+    return _sceNpHeapRealloc(heap, pointer, size);
+}
+
+void APS5_VABI _sceNpHeapFree_nid_postfix(NpHeap* heap, void* pointer) {
+    _sceNpHeapFree(heap, pointer);
+}
+
 char* APS5_VABI _sceNpHeapStrdup(NpHeap* heap, const char* text) {
     if (heap->mspace == nullptr) return nullptr;
     const std::size_t size = std::strlen(text) + 1;
@@ -1031,7 +1043,15 @@ void APS5_VABI _ZN3sce2np6ObjectdaEPv(void* object) {
 int APS5_VABI sceNpAllocateKernelMemoryNoAlignment(std::uint64_t size, const char* name, void** address, NpKernelMemory* memory) {
     if (memory == nullptr) return NP_ERROR_NULL_OBJECT;
     const int result = MapKernelMemory(memory, size, name);
-    if (result >= 0 && address != nullptr) *address = memory->address;
+    if (result >= 0 && address != nullptr) {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(address, &memory->address, sizeof(memory->address));
+        errno = savedErrno;
+        if (!copied) {
+            sceNpFreeKernelMemory(memory);
+            return NP_ERROR_INVALID_ARGUMENT;
+        }
+    }
     return result;
 }
 
