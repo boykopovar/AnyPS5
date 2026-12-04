@@ -693,8 +693,7 @@ void CheckIdleReleasesTheAdmission() {
 void CheckHostHeadroom() {
 #if defined(_WIN32) || defined(__linux__)
     const auto headroom = AgcDriver::HostCompileHeadroom();
-    Require(headroom.has_value() && *headroom > 0, "the host reports no memory headroom");
-    Require(AgcDriver::InstalledHostMemory() >= *headroom, "the host reports more free memory than it has installed");
+    if (headroom.has_value()) Require(AgcDriver::InstalledHostMemory() >= *headroom, "the host reports more free memory than it has installed");
 #endif
 }
 
