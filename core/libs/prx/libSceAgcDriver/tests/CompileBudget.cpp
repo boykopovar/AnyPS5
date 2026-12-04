@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -274,6 +275,51 @@ void CheckRetryOnlyOnce() {
     Require(result == VK_ERROR_OUT_OF_DEVICE_MEMORY && calls == 1 && memory.Retries() == 1, "a compile out of device memory was retried");
 }
 
+void CheckRetryWithBackgroundStillHeld() {
+    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 4}; });
+    std::atomic<VkResult> result{VK_NOT_READY};
+    int calls = 0;
+    std::thread foreground;
+    bool completed = false;
+    {
+        const CompileMemory::Background admission(memory, Module);
+        Require(admission.Admitted(), "the background compile was not admitted");
+        foreground = std::thread([&] {
+            result = memory.Compile(Module, "test", [&] { return ++calls == 1 ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS; });
+        });
+        completed = Eventually([&] { return result.load() != VK_NOT_READY; });
+    }
+    foreground.join();
+    Require(completed && result == VK_SUCCESS && calls == 2, "the foreground compile did not retry while background still held its admission");
+}
+
+void CheckCgroupHeadroom() {
+    const std::string root = "/fake-cgroup";
+    std::map<std::string, std::uint64_t> files{
+        {root + "/user.slice/app.scope/memory.current", 100},
+        {root + "/user.slice/memory.max", 1000},
+        {root + "/user.slice/memory.current", 800},
+        {root + "/memory.max", 2000},
+        {root + "/memory.current", 1500},
+    };
+    const auto readNumber = [&](const std::string& path) -> std::optional<std::uint64_t> {
+        const auto found = files.find(path);
+        if (found == files.end()) return std::nullopt;
+        return found->second;
+    };
+    const auto headroom = [&] { return AgcDriver::CgroupHeadroom(root, "/user.slice/app.scope/", readNumber); };
+    Require(headroom() == 200u, "an unlimited leaf hid its parent's available memory");
+    files[root + "/user.slice/app.scope/memory.max"] = 250u;
+    Require(headroom() == 150u, "a tighter leaf allowance was ignored");
+    files[root + "/memory.current"] = 1950u;
+    Require(headroom() == 50u, "a tighter root allowance was ignored");
+    Require(AgcDriver::CgroupHeadroom(root, "/../outside", readNumber) == 50u, "the walk did not stay inside the mount root");
+    files[root + "/memory.current"] = 2500u;
+    Require(headroom() == 0u, "usage above the limit did not leave zero headroom");
+    files.clear();
+    Require(!headroom(), "a cgroup without readable limits reported headroom");
+}
+
 void CheckCompileInsideBackgroundRunsDirectly() {
     CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost}; }, 1ms);
     const CompileMemory::Background admission(memory, Module);
@@ -321,6 +367,8 @@ int main() {
         CheckBackgroundWaitsForHeadroom();
         CheckRetryWaitsForBackground();
         CheckRetryOnlyOnce();
+        CheckRetryWithBackgroundStillHeld();
+        CheckCgroupHeadroom();
         CheckCompileInsideBackgroundRunsDirectly();
         CheckIdleReleasesTheAdmission();
         CheckHostHeadroom();

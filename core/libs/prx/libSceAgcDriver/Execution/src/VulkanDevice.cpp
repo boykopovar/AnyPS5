@@ -3079,21 +3079,22 @@ std::uint64_t VulkanDevice::ComputePipelinesCreated() const {
     return state->computePipelinesCreated.load(std::memory_order_relaxed);
 }
 
-bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
+Graphics::ComputePipelineReplayStatus VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
+    using enum Graphics::ComputePipelineReplayStatus;
     ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
     const auto key = ComputePipelineKey::Of(shader, pushConstants);
-    if (key.identity.Empty()) return false;
+    if (key.identity.Empty()) return Present;
     {
         std::lock_guard pipelines(state->computePipelinesMutex);
-        if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return false;
+        if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return Present;
     }
     const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
     const CompileMemory::Background admission(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t));
-    if (!admission.Admitted()) return false;
+    if (!admission.Admitted()) return MemoryRefused;
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
     {
         std::lock_guard pipelines(state->computePipelinesMutex);
-        if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return false;
+        if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return Present;
         state->computePipelinesBuilding.emplace(key, building.get_future().share());
     }
     std::shared_ptr<ComputePipelineObjects> objects;
@@ -3116,7 +3117,7 @@ bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult
         std::rethrow_exception(error);
     }
     building.set_value(std::move(objects));
-    return true;
+    return Built;
 }
 
 bool VulkanDevice::HasComputePipeline(const ShaderRecompiler::RecompileResult& shader) const {

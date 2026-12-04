@@ -5,7 +5,6 @@
 #include <psapi.h>
 #elif defined(__linux__)
 #include <fstream>
-#include <string>
 #endif
 
 namespace AgcDriver {
@@ -25,16 +24,29 @@ std::optional<std::uint64_t> cgroupHeadroom() {
     std::string line;
     while (std::getline(cgroups, line)) {
         if (line.rfind("0::", 0) != 0) continue;
-        const auto directory = "/sys/fs/cgroup" + line.substr(3);
-        const auto limit = readNumber(directory + "/memory.max");
-        const auto used = readNumber(directory + "/memory.current");
-        if (!limit || !used) return std::nullopt;
-        return *limit > *used ? *limit - *used : 0;
+        return CgroupHeadroom("/sys/fs/cgroup", line.substr(3), readNumber);
     }
     return std::nullopt;
 }
 #endif
 
+}
+
+std::optional<std::uint64_t> CgroupHeadroom(const std::string& root, std::string leaf, const std::function<std::optional<std::uint64_t>(const std::string&)>& readNumber) {
+    if (!leaf.starts_with('/') || leaf.ends_with("/..") || leaf.find("/../") != std::string::npos) leaf.clear();
+    std::optional<std::uint64_t> lowest;
+    for (;;) {
+        while (!leaf.empty() && leaf.back() == '/') leaf.pop_back();
+        const auto directory = root + leaf;
+        const auto limit = readNumber(directory + "/memory.max");
+        const auto used = readNumber(directory + "/memory.current");
+        if (limit && used) {
+            const auto room = *limit > *used ? *limit - *used : 0;
+            lowest = lowest ? std::min(*lowest, room) : room;
+        }
+        if (leaf.empty()) return lowest;
+        leaf.resize(leaf.rfind('/'));
+    }
 }
 
 std::optional<std::uint64_t> HostCompileHeadroom() {
@@ -65,12 +77,16 @@ std::optional<std::uint64_t> HostCompileHeadroom() {
         }
         meminfo.ignore(64, '\n');
     }
-    if (!headroom) return std::nullopt;
-    if (const auto group = cgroupHeadroom()) headroom = std::min(*headroom, *group);
+    if (const auto group = cgroupHeadroom()) headroom = headroom ? std::min(*headroom, *group) : *group;
     return headroom;
 #else
     return std::nullopt;
 #endif
+}
+
+CompileMemory& PipelineCompileMemory() {
+    static CompileMemory memory(HostCompileHeadroom, std::chrono::milliseconds(500), CompileReserveFor(std::getenv("APS5_COMPILE_RESERVE_MB")));
+    return memory;
 }
 
 }
