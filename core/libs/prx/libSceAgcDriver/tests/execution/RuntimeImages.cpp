@@ -99,6 +99,68 @@ void RunMixedAlpha(AgcDriver::VulkanDevice& device, std::uint32_t pushBytes) {
     }
 }
 
+
+void RunTwoImageSelectors(AgcDriver::VulkanDevice& device, std::uint32_t pushBytes) {
+    constexpr std::array program{
+        0x7e3c02ffu, 0x3fa00000u, 0x7e3e02ffu, 0x3f000000u,
+        0xf0800808u, 0x00610a1eu,
+        0x34060082u, 0xe0701000u, 0x80000a03u,
+        0xf0800808u, 0x00640a1eu,
+        0xe0701080u, 0x80000a03u, 0xbf810000u
+    };
+    constexpr auto one = std::bit_cast<std::uint32_t>(1.0f);
+    constexpr auto firstValue = std::bit_cast<std::uint32_t>(0.5f);
+    constexpr auto secondValue = std::bit_cast<std::uint32_t>(0.25f);
+    textures[0].fill(firstValue);
+    textures[1].fill(secondValue);
+    std::array<std::uint32_t, 24> userData{};
+    const auto buffer = reinterpret_cast<std::uintptr_t>(output.data());
+    userData[0] = static_cast<std::uint32_t>(buffer);
+    userData[1] = static_cast<std::uint32_t>(buffer >> 32u);
+    userData[2] = static_cast<std::uint32_t>(sizeof(output));
+    userData[3] = 0x31016facu;
+    userData[12] = 0x92u;
+    const auto bind = [&](std::size_t slot, std::size_t image, std::uint32_t selectors) {
+        const auto address = reinterpret_cast<std::uintptr_t>(textures[image].data());
+        userData[slot] = static_cast<std::uint32_t>(address >> 8u);
+        userData[slot + 1] = static_cast<std::uint32_t>(address >> 40u) | (22u << 20u) | (3u << 30u);
+        userData[slot + 2] = 7u;
+        userData[slot + 3] = 0x90000000u | selectors;
+    };
+    bind(4u, 0u, 0x9acu);
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{32u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    std::shared_ptr<const ShaderRecompiler::SourceHandle> prepared;
+    ShaderRecompiler::PipelineIdentity firstIdentity{};
+    const auto before = device.ComputePipelineCounts().created;
+    for (const bool constant : {true, false}) {
+        bind(16u, 1u, constant ? 0x3acu : 0x9acu);
+        output.fill(0xdeadbeefu);
+        ShaderRecompiler::RecompileRequest request{{ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(program.data()), program, 0u, {}}, {32u, 0u, userData, compute, std::nullopt, std::nullopt, {}}, device.Target(), {0u, 0u, 0u, pushBytes}};
+        if (!prepared) prepared = ShaderRecompiler::PrepareShader(request);
+        const auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(request, prepared);
+        Require(invocation.has_value(), "second image selectors stopped matching the prepared artifact");
+        ShaderRecompiler::SrtRuntime runtime;
+        runtime.userData = userData;
+        runtime.shaderBase = request.shader.codeAddress;
+        const auto captured = invocation->Capture(runtime);
+        Require(captured != nullptr, "two-image shader capture failed");
+        const auto shader = invocation->Materialize(*captured);
+        Require(shader != nullptr, "two-image shader materialization failed");
+        Require(shader->pushConstants.empty() == (pushBytes == 0u), "two-image shader used the wrong dispatch data path");
+        const auto identity = AgcDriver::Graphics::DescribedPipelineIdentity(*shader);
+        Require(!identity.Empty(), "two-image shader has no compute pipeline identity");
+        if (constant) firstIdentity = identity;
+        else Require(identity == firstIdentity, "changing the second image selectors changed the pipeline identity");
+        device.Dispatch(*shader, 1u, 1u, 1u);
+        device.WaitIdle();
+        for (std::size_t lane = 0; lane < 32u; ++lane) {
+            Require(output[lane] == firstValue, "first image read used the wrong selector word");
+            Require(output[lane + 32u] == (constant ? one : secondValue), "second image read used the wrong selector word");
+        }
+    }
+    Require(device.ComputePipelineCounts().created - before == 1u, "two-image selector change created another native pipeline");
+}
+
 }
 
 int main() {
@@ -108,6 +170,8 @@ int main() {
         Run(*device);
         RunMixedAlpha(*device, 128u);
         RunMixedAlpha(*device, 0u);
+        RunTwoImageSelectors(*device, 128u);
+        RunTwoImageSelectors(*device, 0u);
         std::cout << "runtime image and sampler tests passed\n";
         return 0;
     } catch (const std::exception& error) {
