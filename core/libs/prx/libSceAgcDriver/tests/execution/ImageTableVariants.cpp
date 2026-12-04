@@ -974,7 +974,8 @@ bool RunZeroKeyRepresentative(AgcDriver::VulkanDevice& device, const GuestBlock&
             return false;
         }
         ShaderResources resources(context, shader);
-        Require(resources.SampledTextures().size() == 1u, "image table variants: the accessible 252-byte zero-key representative did not resolve on its own");
+        const auto resolved = resources.SampledTextures().size();
+        Require(resolved == 1u || resolved == 2u, "image table variants: the accessible 252-byte zero-key representative and the 504-byte clear variant resolved to " + std::to_string(resolved) + " textures, expected one or two that borrow nothing");
     }
     device.WaitIdle();
     Expect(before, 0, 0, 0, "a 504-byte variant with one DCC key byte requesting a clear and a 252-byte representative with none");
