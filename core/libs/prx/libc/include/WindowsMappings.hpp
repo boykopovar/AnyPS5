@@ -211,6 +211,7 @@ public:
                 shared->aliases.push_back(base);
                 const auto created = views.emplace(base, View{shared, protection, {}, 0, false, 0, owned, offset + done, 0, 0, false, slot, hostPages(viewBytes)}).first;
                 if (shared->comparedWhenShared) created->second.unreported = allSubpages;
+                created->second.file = true;
                 remember(freshRanges, base, base + pageBytes);
                 invalidate(*shared);
                 done += pageBytes;
@@ -584,6 +585,38 @@ public:
             if (watchWrites(0, reinterpret_cast<void*>(block), ownedBlockBytes, written.data(), &reported, &granularity) != 0 || reported != 0) {
                 ownedWords.erase(found);
                 return false;
+            }
+        }
+        return true;
+    }
+
+    bool AliasRanges(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count) {
+        std::lock_guard lock(mutex);
+        *count = 0;
+        const auto end = address + bytes;
+        const auto add = [&](std::uintptr_t begin, std::uintptr_t stop) {
+            for (std::size_t index = 0; index < *count; ++index) {
+                auto& first = ranges[2 * index];
+                auto& last = ranges[2 * index + 1];
+                if (begin > last || first > stop) continue;
+                first = std::min(first, begin);
+                last = std::max(last, stop);
+                return true;
+            }
+            if (*count == capacity) return false;
+            ranges[2 * *count] = begin;
+            ranges[2 * *count + 1] = stop;
+            ++*count;
+            return true;
+        };
+        if (!add(address, end)) return false;
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
+            if (it->second.resident) continue;
+            if (it->second.file || it->second.page == nullptr) return false;
+            const auto from = std::max(address, it->first) - it->first;
+            const auto to = std::min(end, it->first + pageBytes) - it->first;
+            for (const auto alias : it->second.page->aliases) {
+                if (alias != it->first && !add(alias + from, alias + to)) return false;
             }
         }
         return true;
@@ -1254,6 +1287,7 @@ private:
         std::uint32_t hostImports = 0;
         bool aliasDemoted = false;
         std::uint8_t unreported = 0;
+        bool file = false;
     };
     struct Run {
         std::uintptr_t end;

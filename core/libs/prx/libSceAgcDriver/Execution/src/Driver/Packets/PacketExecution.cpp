@@ -143,6 +143,7 @@ const char* packetDrainSite(std::span<const std::uint32_t> packet, std::uint32_t
 }
 
 void Driver::deliverGuestEopInterrupt(std::uint32_t queue, std::uint32_t context) {
+    GuestMemory::NoteGuestSignal();
     AgcDriverDeliverEopInterrupt(queue, context);
 }
 
