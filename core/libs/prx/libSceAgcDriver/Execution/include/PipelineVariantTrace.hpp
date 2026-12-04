@@ -464,7 +464,7 @@ private:
         [[nodiscard]] Result Take(const std::filesystem::path& path) {
             Release();
 #ifdef _WIN32
-            handle = _wfsopen(path.c_str(), L"ab", _SH_DENYRW);
+            handle = _wfsopen(path.c_str(), L"abN", _SH_DENYRW);
             if (handle != Closed) return Result::Held;
             unsigned long code = 0;
             _get_doserrno(&code);
