@@ -485,11 +485,6 @@ int APS5_VABI SSL_library_init_nid_postfix(void) {
 
 void APS5_VABI SSL_load_error_strings_nid_postfix(void) {}
 
-int APS5_VABI SSL_set_bio_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI SSL_set_session_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -562,11 +557,6 @@ int APS5_VABI X509_get_pubkey_nid_postfix(void) {
 }
 
 int APS5_VABI X509_load_crl_file_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI X509_print_ex_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
