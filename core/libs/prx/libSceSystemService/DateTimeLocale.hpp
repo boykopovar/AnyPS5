@@ -2,8 +2,10 @@
 #define CORE_LIBS_PRX_LIBSCESYSTEMSERVICE_DATETIMELOCALE_HPP
 
 #include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -28,6 +30,19 @@ constexpr int DATE_FORMAT_DDMMYYYY = 1;
 constexpr int DATE_FORMAT_MMDDYYYY = 2;
 constexpr int TIME_FORMAT_12HOUR = 0;
 constexpr int TIME_FORMAT_24HOUR = 1;
+
+struct ConsoleTimeZone {
+    int minutes;
+    bool summer;
+};
+
+inline ConsoleTimeZone ToConsoleTimeZone(std::time_t now, const std::tm& local) {
+    const std::chrono::sys_days date = std::chrono::year{local.tm_year + 1900} / std::chrono::month{static_cast<unsigned>(local.tm_mon + 1)} / std::chrono::day{static_cast<unsigned>(local.tm_mday)};
+    const auto localSeconds = date.time_since_epoch() + std::chrono::hours{local.tm_hour} + std::chrono::minutes{local.tm_min} + std::chrono::seconds{local.tm_sec};
+    const auto offset = std::chrono::duration_cast<std::chrono::minutes>(localSeconds - std::chrono::seconds{now});
+    const bool summer = local.tm_isdst > 0;
+    return {static_cast<int>(offset.count()) - (summer ? 60 : 0), summer};
+}
 
 namespace Detail {
 
