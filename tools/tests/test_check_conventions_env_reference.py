@@ -153,6 +153,26 @@ class EnvReferenceDiffTests(unittest.TestCase):
         self.assertEqual(self.run_case(base, head), [("env-reference", SAMPLE, 2,
                                                     f"APS5_NEW_READ is read here but has no row in {DOC}")])
 
+    def test_switch_on_addition_works_from_a_subdirectory_with_git_color(self):
+        base = {DOC: DOC_TEXT, SAMPLE: "int unrelated;\n"}
+        head = {SAMPLE: 'auto value = SwitchOn("APS5_NEW_READ");\n'}
+        root = self.create_repository(base, head)
+        subprocess.run(["git", "config", "color.grep", "always"], cwd=root, check=True)
+        expected = [("env-reference", SAMPLE, 1, f"APS5_NEW_READ is read here but has no row in {DOC}")]
+        self.assertEqual(findings_of(root, base, head, directory="core"), expected)
+
+    def test_a_wrapped_getenv_keeps_a_name_after_switch_on_is_removed(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn("APS5_DOCUMENTED");\n',
+                "core/Other.cpp": 'auto value = std::getenv(\n    "APS5_DOCUMENTED");\n'}
+        head = {SAMPLE: "int unrelated;\n"}
+        self.assertEqual(self.run_case(base, head), [])
+
+    def test_switch_on_in_a_comment_does_not_keep_a_row(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn("APS5_DOCUMENTED");\n'}
+        head = {SAMPLE: '// SwitchOn("APS5_DOCUMENTED");\n'}
+        self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
+                                                    "APS5_DOCUMENTED has a row but the code no longer reads it")])
+
     def test_removing_the_last_multiline_switch_on_read_reports_its_row(self):
         base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn(\n    "APS5_DOCUMENTED");\n'}
         head = {SAMPLE: "int unrelated;\n"}

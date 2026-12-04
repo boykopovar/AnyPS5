@@ -618,8 +618,9 @@ class Check:
             if not CONVENTIONAL.match(subject):
                 self.report("commit-subject", "", 0, f"{sha} {subject}")
 
-    def switch_source_paths(self, ref):
-        result = subprocess.run(["git", "grep", "-F", "-l", "-z", "-e", "SwitchOn", ref, "--", ":(top)core"],
+    def environment_source_paths(self, ref, tokens):
+        patterns = [arg for token in tokens for arg in ("-e", token)]
+        result = subprocess.run(["git", "grep", "--no-color", "--full-name", "-F", "-l", "-z", *patterns, ref, "--", ":(top)core"],
                                 capture_output=True, encoding="utf-8", errors="replace")
         if result.returncode not in (0, 1):
             result.check_returncode()
@@ -662,8 +663,8 @@ class Check:
                 path = line[6:].removesuffix("\t")
         changed_core = {path for path in self.status.keys() | self.renamed_from
                         if path.startswith("core/") and PurePosixPath(path).suffix in CPP}
-        head_switches = self.switch_source_paths(self.head) if changed_core or dropped else set()
-        base_switches = self.switch_source_paths(self.base) if changed_core else set()
+        head_switches = self.environment_source_paths(self.head, ("SwitchOn",)) if changed_core or dropped else set()
+        base_switches = self.environment_source_paths(self.base, ("SwitchOn",)) if changed_core else set()
         previous = self.switch_literals(base_switches & changed_core, lambda path: git("show", f"{self.base}:{path}"))
         current = self.switch_literals(head_switches & changed_core, self.show)
         removed_switches = previous.keys() - current.keys()
@@ -680,7 +681,15 @@ class Check:
                                      self.head, "--", ":(top)core"],
                                     capture_output=True, encoding="utf-8", errors="replace")
             for line in result.stdout.split("\n"):
-                reads.update(match.group("name") for _, match in env_reference.line_reads(line))
+                reads.update(match.group("name") for reader, match in env_reference.line_reads(line) if reader != "SwitchOn")
+        missing = (removed_switches | (dropped if head_switches else set())) - reads
+        if missing:
+            tokens = sorted(missing) if len(missing) <= 64 else env_reference.PREFIXES
+            paths = self.environment_source_paths(self.head, tokens)
+            self.read(paths)
+            for source in paths:
+                text = env_reference.cpp_reads(self.show(source))
+                reads.update(match.group("name") for _, match in env_reference.line_reads(text))
         if head_switches and (removed_switches | dropped) - reads:
             candidates = [PurePosixPath(path) for path in self.objects if path.startswith("core/") and PurePosixPath(path).suffix in CPP]
             reads.update(env_reference.reads_with_includes(
