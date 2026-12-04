@@ -2,6 +2,7 @@
 #include "prx/libSceSysmodule/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceSysmodule/ModuleTable.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -691,6 +692,19 @@ int main(int argc, char** argv) {
     errno = 71;
     Require(ThrowsRuntimeError([] { sceSysmoduleMapLibcForLibkernel(reinterpret_cast<int*>(0x10)); }));
     Require(errno == 71);
+    {
+        static int hostWriteCalls = 0;
+        hostWriteCalls = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t, std::size_t) {
+            ++hostWriteCalls;
+            errno = 99;
+        });
+        errno = 71;
+        Require(ThrowsRuntimeError([] { sceSysmoduleMapLibcForLibkernel(reinterpret_cast<int*>(0x10)); }));
+        Require(hostWriteCalls > 0);
+        Require(errno == 71);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
     Require(sceSysmodulePreloadModuleForLibkernel() == 0);
     Require(sceSysmoduleMapLibcForLibkernel(&libcHandle) == 0);
     Require(libcHandle > 0);
