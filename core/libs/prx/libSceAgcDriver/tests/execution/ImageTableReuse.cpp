@@ -752,6 +752,38 @@ bool RunRetiredDepthSurface(AgcDriver::VulkanDevice& device, const GuestBlock& b
     return true;
 }
 
+bool RunScopedTableDrops(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes)) return false;
+    const auto result = CompileTable(device, block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Dispatch(device, result, 5) == Row(block.Texels(5)), "image table reuse: the initial table sampled the wrong texels");
+
+    auto before = AgcDriver::Graphics::ImageTableReuses();
+    {
+        GuestBlock other(UnimportableBytes);
+        Require(Dispatch(device, result, 7) == Row(block.Texels(7)), "image table reuse: a disjoint mapping changed the sampled texels");
+        Expect(before, 1, 0, "a disjoint mapping");
+
+        before = AgcDriver::Graphics::ImageTableReuses();
+        AgcDriver::GuestMemory::Unwatch(AddressOf(other.Texels(0)), 4096);
+        Require(!AgcDriver::GuestMemory::Watched(AddressOf(other.Texels(0)), 4096), "image table reuse: the disjoint unwatch left the memory watched");
+        Require(Dispatch(device, result, 9) == Row(block.Texels(9)), "image table reuse: a disjoint unwatch changed the sampled texels");
+        Expect(before, 1, 0, "a disjoint unwatch");
+    }
+
+    before = AgcDriver::Graphics::ImageTableReuses();
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(AddressOf(block.Texels(13)), TextureBytes);
+    Require(Dispatch(device, result, 13) == Row(block.Texels(13)), "image table reuse: a table rebuilt after a mapping change sampled the wrong texels");
+    Expect(before, 0, 1, "an intersecting mapping change");
+
+    before = AgcDriver::Graphics::ImageTableReuses();
+    AgcDriver::GuestMemory::Unwatch(AddressOf(block.Texels(20)), 4096);
+    Require(!AgcDriver::GuestMemory::Watched(AddressOf(block.Texels(20)), 4096), "image table reuse: the intersecting unwatch left the memory watched");
+    Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: a table rebuilt after an unwatch sampled the wrong texels");
+    Expect(before, 0, 1, "an intersecting unwatch");
+    return true;
+}
+
 bool RunSharedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes)) return false;
     Fill(block, Moved, 0.5f);
@@ -944,6 +976,13 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
             if (!RunReusedTableRecords(*device, shared, plain)) return VulkanTestSkipped;
             std::puts("image table reuse record tests passed");
+            return 0;
+        }
+        if (selected == "--scoped-table-drops") {
+            GuestBlock block(UnimportableBytes);
+            const auto device = OpenVulkanTestDevice();
+            if (!device || !RunScopedTableDrops(*device, block)) return VulkanTestSkipped;
+            std::puts("image table reuse: the scoped table drops test passed");
             return 0;
         }
         GuestBlock block;
