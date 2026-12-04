@@ -246,6 +246,7 @@ void Driver::stop() {
             worker.queued.store(0, std::memory_order_release);
         }
     }
+    if (const auto active = device.Load()) active->DisablePipelineCacheCheckpoints();
     changed.notify_all();
     for (auto& [queue, worker] : workers) {
         if (worker.thread.joinable()) worker.thread.join();
@@ -258,7 +259,6 @@ void Driver::stop() {
     DrawPipeline::Queue0().ReleaseRetired();
     DrawFinisher::Get().ReleaseRan();
     StopWorkerSampler();
-    if (const auto active = device.Load()) active->DisablePipelineCacheCheckpoints();
     CloseRegistrationPreparation();
     Graphics::StopPipelineLibraryWorker();
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
