@@ -2,6 +2,7 @@
 #include "prx/libSceJsc/include/InventoryExports.hpp"
 #include "prx/libSceJsc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
 #include <atomic>
@@ -19,41 +20,57 @@
 
 namespace {
 
-bool GuestTextLength(const char* text, std::size_t& length) {
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool CopyGuestText(const char* text, std::string& output) {
+    if (!text) return false;
+    output.clear();
+    const auto base = reinterpret_cast<std::uintptr_t>(text);
     char chunk[4096];
     for (std::size_t offset = 0;;) {
-        const auto address = reinterpret_cast<std::uintptr_t>(text) + offset;
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) return false;
+        const auto address = base + offset;
         const std::size_t count = sizeof(chunk) - address % sizeof(chunk);
-        const int savedErrno = errno;
-        const bool read = GuestCopyIn_nid_no_patch(chunk, text + offset, count);
-        errno = savedErrno;
+        bool read = false;
+        {
+            const ErrnoGuard savedErrno;
+            read = GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), count);
+        }
         if (!read) return false;
         if (const void* end = std::memchr(chunk, 0, count)) {
-            length = offset + static_cast<std::size_t>(static_cast<const char*>(end) - chunk);
+            const std::size_t piece = static_cast<std::size_t>(static_cast<const char*>(end) - chunk);
+            if (!GuestJSStringValidLength<char8_t>(output.size() + piece))
+                throw std::length_error("JSString: UTF-8 length above the string limit");
+            output.append(chunk, piece);
             return true;
         }
+        if (!GuestJSStringValidLength<char8_t>(output.size() + count))
+            throw std::length_error("JSString: UTF-8 length above the string limit");
+        output.append(chunk, count);
         offset += count;
     }
 }
 
-bool GuestBufferReadable(const void* address, std::size_t size) {
-    if (size == 0) return true;
-    if (size - 1 > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(address)) return false;
-    char chunk[4096];
-    for (std::size_t offset = 0; offset < size;) {
-        const auto current = reinterpret_cast<std::uintptr_t>(address) + offset;
-        const std::size_t step = std::min(sizeof(chunk) - current % sizeof(chunk), size - offset);
-        const int savedErrno = errno;
-        const bool read = GuestCopyIn_nid_no_patch(chunk, static_cast<const char*>(address) + offset, step);
-        errno = savedErrno;
-        if (!read) return false;
-        offset += step;
-    }
-    return true;
+const GuestJSString* ReadableString(const GuestJSString* string) {
+    if (!string) return nullptr;
+    const auto address = reinterpret_cast<std::uintptr_t>(string);
+    if (sizeof(GuestJSString) - 1 > std::numeric_limits<std::uintptr_t>::max() - address) return nullptr;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(string, sizeof(GuestJSString));
+    return GuestReadable_nid_no_patch(string, sizeof(GuestJSString)) ? string : nullptr;
 }
 
-const GuestJSString* ReadableString(const GuestJSString* string) {
-    return string && GuestBufferReadable(string, sizeof(GuestJSString)) ? string : nullptr;
+GuestJSString* WritableString(GuestJSString* string) {
+    if (!string) return nullptr;
+    const auto address = reinterpret_cast<std::uintptr_t>(string);
+    if (sizeof(GuestJSString) - 1 > std::numeric_limits<std::uintptr_t>::max() - address) return nullptr;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(string, sizeof(GuestJSString));
+    return GuestReadable_nid_no_patch(string, sizeof(GuestJSString)) &&
+           GuestWritable_nid_no_patch(string, sizeof(GuestJSString)) ? string : nullptr;
 }
 
 void ZeroGuestObject(void* self, std::size_t size, const char* function) {
@@ -76,16 +93,13 @@ std::unique_ptr<GuestJSString> NullString() {
     return result;
 }
 
-std::unique_ptr<GuestJSString> Decode(const char* text) {
-    if (!text) return NullString();
-    std::size_t length = 0;
-    if (!GuestTextLength(text, length)) return NullString();
-    if (!GuestJSStringValidLength<char8_t>(length)) throw std::length_error("JSString: UTF-8 length above the string limit");
+std::unique_ptr<GuestJSString> DecodeUtf8(const std::string& utf8) {
+    if (!GuestJSStringValidLength<char8_t>(utf8.size())) throw std::length_error("JSString: UTF-8 length above the string limit");
     auto result = std::make_unique<GuestJSString>();
     bool ascii = true;
-    const auto* cursor = reinterpret_cast<const unsigned char*>(text);
-    while (*cursor) {
-        std::uint32_t codepoint = *cursor++;
+    std::size_t index = 0;
+    while (index < utf8.size()) {
+        std::uint32_t codepoint = static_cast<unsigned char>(utf8[index++]);
         if (codepoint >= 0x80) ascii = false;
         unsigned following = 0;
         std::uint32_t minimum = 0;
@@ -107,11 +121,17 @@ std::unique_ptr<GuestJSString> Decode(const char* text) {
         }
         while (following > 0) {
             --following;
-            if ((*cursor & 0xC0) != 0x80) {
+            if (index >= utf8.size()) {
                 result->nullString = true;
                 break;
             }
-            codepoint = codepoint << 6 | (*cursor++ & 0x3F);
+            const auto continuation = static_cast<unsigned char>(utf8[index]);
+            if ((continuation & 0xC0) != 0x80) {
+                result->nullString = true;
+                break;
+            }
+            ++index;
+            codepoint = codepoint << 6 | (continuation & 0x3F);
         }
         if (result->nullString || codepoint < minimum || codepoint > 0x10FFFF || (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
             result->nullString = true;
@@ -129,10 +149,19 @@ std::unique_ptr<GuestJSString> Decode(const char* text) {
     return result;
 }
 
+std::unique_ptr<GuestJSString> Decode(const char* text) {
+    if (!text) return NullString();
+    std::string utf8;
+    if (!CopyGuestText(text, utf8)) return NullString();
+    return DecodeUtf8(utf8);
+}
+
 bool Equal(const GuestJSString* first, const GuestJSString* second) {
     if (first == second) return true;
-    if (!first || !second) return false;
-    return first->nullString == second->nullString && first->characters == second->characters;
+    const auto* checkedFirst = ReadableString(first);
+    const auto* checkedSecond = ReadableString(second);
+    if (!checkedFirst || !checkedSecond) return false;
+    return checkedFirst->nullString == checkedSecond->nullString && checkedFirst->characters == checkedSecond->characters;
 }
 
 }
@@ -142,10 +171,20 @@ extern "C" {
 GuestJSString* APS5_VABI JSStringCreateWithCharacters_nid_postfix(const std::uint16_t* characters, std::size_t count) {
     if (!characters) return NullString().release();
     if (!GuestJSStringValidLength<char16_t>(count)) throw std::length_error("JSStringCreateWithCharacters: length above the string limit");
-    if (count && !GuestBufferReadable(characters, count * sizeof(std::uint16_t))) return NullString().release();
     auto string = std::make_unique<GuestJSString>();
-    string->characters.assign(characters, characters + count);
-    string->characters.push_back(0);
+    if (count > 0) {
+        const std::size_t bytes = count * sizeof(std::uint16_t);
+        const auto address = reinterpret_cast<std::uintptr_t>(characters);
+        if (bytes - 1 > std::numeric_limits<std::uintptr_t>::max() - address) return NullString().release();
+        const ErrnoGuard savedErrno;
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(characters, bytes);
+        if (!GuestReadable_nid_no_patch(characters, bytes)) return NullString().release();
+        string->characters.resize(count + 1);
+        if (!GuestCopyInUnsynced_nid_no_patch(string->characters.data(), characters, bytes)) return NullString().release();
+        string->characters[count] = 0;
+    } else {
+        string->characters.push_back(0);
+    }
     return string.release();
 }
 
@@ -155,7 +194,7 @@ GuestJSString* APS5_VABI JSStringCreateWithUTF8CString_nid_postfix(const char* t
 
 GuestJSString* APS5_VABI JSStringRetain_nid_postfix(GuestJSString* string) {
     if (!string) throw std::invalid_argument("JSStringRetain: null string");
-    auto* checked = const_cast<GuestJSString*>(ReadableString(string));
+    auto* checked = WritableString(string);
     if (!checked) throw std::invalid_argument("JSStringRetain: unreadable string");
     checked->references.fetch_add(1, std::memory_order_relaxed);
     return checked;
@@ -163,7 +202,9 @@ GuestJSString* APS5_VABI JSStringRetain_nid_postfix(GuestJSString* string) {
 
 void APS5_VABI JSStringRelease_nid_postfix(GuestJSString* string) {
     if (!string) throw std::invalid_argument("JSStringRelease: null string");
-    if (string->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete string;
+    auto* checked = WritableString(string);
+    if (!checked) throw std::invalid_argument("JSStringRelease: unreadable string");
+    if (checked->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete checked;
 }
 
 std::size_t APS5_VABI JSStringGetLength_nid_postfix(const GuestJSString* string) {
@@ -178,12 +219,15 @@ const std::uint16_t* APS5_VABI JSStringGetCharactersPtr_nid_postfix(const GuestJ
 
 std::size_t APS5_VABI JSStringGetMaximumUTF8CStringSize_nid_postfix(const GuestJSString* string) {
     if (!string) throw std::invalid_argument("JSStringGetMaximumUTF8CStringSize: null string");
-    const auto length = static_cast<std::uint32_t>(string->characters.size() - 1);
+    const auto* checked = ReadableString(string);
+    if (!checked) throw std::invalid_argument("JSStringGetMaximumUTF8CStringSize: unreadable string");
+    const auto length = static_cast<std::uint32_t>(checked->characters.size() - 1);
     return static_cast<std::uint32_t>(length * 3u + 1u);
 }
 
 std::size_t APS5_VABI JSStringGetUTF8CString_nid_postfix(const GuestJSString* string, char* buffer, std::size_t bufferSize) {
-    if (!string || !buffer || !bufferSize) return 0;
+    const auto* checked = ReadableString(string);
+    if (!checked || !buffer || !bufferSize) return 0;
     std::array<char, 4096> staging{};
     std::size_t pending = 0;
     std::size_t written = 0;
@@ -193,25 +237,24 @@ std::size_t APS5_VABI JSStringGetUTF8CString_nid_postfix(const GuestJSString* st
         if (written > std::numeric_limits<std::uintptr_t>::max() - base) return false;
         const auto address = base + written;
         if (pending > std::numeric_limits<std::uintptr_t>::max() - address) return false;
-        const int savedErrno = errno;
+        const ErrnoGuard savedErrno;
         const bool copied = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(address), staging.data(), pending);
-        errno = savedErrno;
         if (!copied) return false;
         written += pending;
         pending = 0;
         return true;
     };
-    const auto count = string->characters.size() - 1;
+    const auto count = checked->characters.size() - 1;
     bool failed = false;
     for (std::size_t index = 0; index < count; ++index) {
-        std::uint32_t codepoint = string->characters[index];
+        std::uint32_t codepoint = checked->characters[index];
         if (codepoint >= 0xD800 && codepoint <= 0xDBFF) {
-            const bool paired = index + 1 < count && string->characters[index + 1] >= 0xDC00 && string->characters[index + 1] <= 0xDFFF;
+            const bool paired = index + 1 < count && checked->characters[index + 1] >= 0xDC00 && checked->characters[index + 1] <= 0xDFFF;
             if (!paired) {
                 failed = true;
                 break;
             }
-            const auto low = string->characters[index + 1];
+            const auto low = checked->characters[index + 1];
             codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + low - 0xDC00;
             ++index;
         } else if (codepoint >= 0xDC00 && codepoint <= 0xDFFF) {
@@ -240,11 +283,13 @@ bool APS5_VABI JSStringIsEqual(const GuestJSString* first, const GuestJSString* 
 }
 
 bool APS5_VABI JSStringIsEqualToUTF8CString(const GuestJSString* string, const char* text) {
-    if (!text) return string && string->nullString;
-    std::size_t length = 0;
-    if (!GuestTextLength(text, length)) return false;
-    const auto other = Decode(text);
-    return Equal(string, other.get());
+    const auto* checked = ReadableString(string);
+    if (!checked) return false;
+    if (!text) return checked->nullString;
+    std::string utf8;
+    if (!CopyGuestText(text, utf8)) return false;
+    const auto other = DecodeUtf8(utf8);
+    return Equal(checked, other.get());
 }
 
 int APS5_VABI _ZN3JSC7JSProxy13visitChildrenEPNS_6JSCellERNS_11SlotVisitorE() {

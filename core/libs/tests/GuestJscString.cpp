@@ -1,4 +1,5 @@
 #include "prx/libSceJsc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <algorithm>
@@ -16,6 +17,12 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 
 
@@ -327,6 +334,209 @@ static void Ownership() {
     JSStringRelease_nid_postfix(retained);
 }
 
+static std::size_t PageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return static_cast<std::size_t>(info.dwPageSize);
+#else
+    return static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+struct MappedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 0;
+    std::size_t totalBytes = 0;
+
+    explicit MappedPages(std::size_t count) : pageSize(PageSize()), totalBytes(pageSize * count) {
+#ifdef _WIN32
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, totalBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+#else
+        void* mapped = mmap(nullptr, totalBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+#endif
+    }
+
+    ~MappedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        Require(VirtualFree(base, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(base, totalBytes) == 0);
+#endif
+    }
+
+    unsigned char* Page(std::size_t index) const {
+        return base + index * pageSize;
+    }
+
+    void ProtectNoAccess(std::size_t index) const {
+        ProtectRange(Page(index), pageSize, false, false);
+    }
+
+    void ProtectReadOnly(std::size_t index) const {
+        ProtectRange(Page(index), pageSize, true, false);
+    }
+
+    void ProtectReadWrite(std::size_t index) const {
+        ProtectRange(Page(index), pageSize, true, true);
+    }
+
+    static void ProtectRange(void* address, std::size_t bytes, bool readable, bool writable) {
+#ifdef _WIN32
+        DWORD mode = PAGE_NOACCESS;
+        if (readable && writable) mode = PAGE_READWRITE;
+        else if (readable) mode = PAGE_READONLY;
+        DWORD previous = 0;
+        Require(VirtualProtect(address, bytes, mode, &previous) != 0);
+#else
+        int mode = PROT_NONE;
+        if (readable) mode |= PROT_READ;
+        if (writable) mode |= PROT_WRITE;
+        Require(mprotect(address, bytes, mode) == 0);
+#endif
+    }
+};
+
+struct AccessHookState {
+    std::uintptr_t targetStart = 0;
+    std::uintptr_t targetEnd = 0;
+    void* page = nullptr;
+    std::size_t pageSize = 0;
+    unsigned hits = 0;
+};
+
+static AccessHookState* activeReadHook = nullptr;
+static AccessHookState* activeWriteHook = nullptr;
+
+static void TestReadHook(std::uintptr_t address, std::size_t bytes) {
+    if (!activeReadHook || bytes == 0) return;
+    if (address < activeReadHook->targetEnd && address + bytes > activeReadHook->targetStart) {
+        ++activeReadHook->hits;
+        MappedPages::ProtectRange(activeReadHook->page, activeReadHook->pageSize, true, true);
+    }
+}
+
+static void TestWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (!activeWriteHook || bytes == 0) return;
+    if (address < activeWriteHook->targetEnd && address + bytes > activeWriteHook->targetStart) {
+        ++activeWriteHook->hits;
+        MappedPages::ProtectRange(activeWriteHook->page, activeWriteHook->pageSize, true, true);
+    }
+}
+
+static void GuestPointerHardening() {
+    MappedPages pages(4);
+    const std::size_t pageSize = pages.pageSize;
+    pages.ProtectNoAccess(1);
+
+    auto* guardHandle = reinterpret_cast<GuestJSString*>(pages.Page(1));
+    auto* valid = JSStringCreateWithUTF8CString_nid_postfix("ok");
+    std::array<char, 8> output;
+    output.fill('?');
+
+    errno = 71;
+    Require(Faults([guardHandle] { JSStringRelease_nid_postfix(guardHandle); }) && errno == 71);
+    errno = 71;
+    Require(Faults([guardHandle] { JSStringGetMaximumUTF8CStringSize_nid_postfix(guardHandle); }) && errno == 71);
+    errno = 71;
+    Require(JSStringGetUTF8CString_nid_postfix(guardHandle, output.data(), output.size()) == 0 && errno == 71);
+    Require(output[0] == '?');
+    errno = 71;
+    Require(!JSStringIsEqual(guardHandle, valid) && errno == 71);
+    errno = 71;
+    Require(!JSStringIsEqual(valid, guardHandle) && errno == 71);
+    errno = 71;
+    Require(!JSStringIsEqualToUTF8CString(guardHandle, nullptr) && errno == 71);
+    errno = 71;
+    Require(!JSStringIsEqualToUTF8CString(guardHandle, "ok") && errno == 71);
+
+    auto* roHandle = reinterpret_cast<GuestJSString*>(pages.Page(2));
+    std::memset(pages.Page(2), 0, sizeof(GuestJSString));
+    pages.ProtectReadOnly(2);
+    errno = 71;
+    Require(Faults([roHandle] { JSStringRetain_nid_postfix(roHandle); }) && errno == 71);
+    errno = 71;
+    Require(Faults([roHandle] { JSStringRelease_nid_postfix(roHandle); }) && errno == 71);
+    pages.ProtectReadWrite(2);
+
+    std::memset(pages.Page(0), 'a', pageSize);
+    errno = 71;
+    auto* truncatedUtf8 = JSStringCreateWithUTF8CString_nid_postfix(reinterpret_cast<const char*>(pages.Page(0)));
+    Require(errno == 71 && JSStringGetLength_nid_postfix(truncatedUtf8) == 0 && JSStringGetCharactersPtr_nid_postfix(truncatedUtf8) == nullptr);
+    JSStringRelease_nid_postfix(truncatedUtf8);
+
+    auto* utf16Units = reinterpret_cast<std::uint16_t*>(pages.Page(0));
+    const std::size_t unitsPerPage = pageSize / sizeof(std::uint16_t);
+    for (std::size_t i = 0; i < unitsPerPage; ++i) utf16Units[i] = 'b';
+    errno = 71;
+    auto* truncatedUtf16 = JSStringCreateWithCharacters_nid_postfix(utf16Units, unitsPerPage + 1);
+    Require(errno == 71 && JSStringGetLength_nid_postfix(truncatedUtf16) == 0 && JSStringGetCharactersPtr_nid_postfix(truncatedUtf16) == nullptr);
+    JSStringRelease_nid_postfix(truncatedUtf16);
+
+    auto* trappedChars = reinterpret_cast<std::uint16_t*>(pages.Page(2));
+    trappedChars[0] = 'h';
+    trappedChars[1] = 'i';
+    pages.ProtectNoAccess(2);
+    AccessHookState readState{
+        reinterpret_cast<std::uintptr_t>(trappedChars),
+        reinterpret_cast<std::uintptr_t>(trappedChars) + 2 * sizeof(std::uint16_t),
+        pages.Page(2),
+        pageSize,
+        0,
+    };
+    activeReadHook = &readState;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&TestReadHook);
+    auto* fromTrappedChars = JSStringCreateWithCharacters_nid_postfix(trappedChars, 2);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    activeReadHook = nullptr;
+    Require(readState.hits == 1);
+    Require(JSStringIsEqualToUTF8CString(fromTrappedChars, "hi"));
+    JSStringRelease_nid_postfix(fromTrappedChars);
+
+    auto* trappedUtf8 = reinterpret_cast<char*>(pages.Page(2));
+    std::memcpy(trappedUtf8, "hi", 3);
+    pages.ProtectNoAccess(2);
+    AccessHookState utf8ReadState{
+        reinterpret_cast<std::uintptr_t>(trappedUtf8),
+        reinterpret_cast<std::uintptr_t>(trappedUtf8) + 3,
+        pages.Page(2),
+        pageSize,
+        0,
+    };
+    activeReadHook = &utf8ReadState;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&TestReadHook);
+    auto* fromTrappedUtf8 = JSStringCreateWithUTF8CString_nid_postfix(trappedUtf8);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    activeReadHook = nullptr;
+    Require(utf8ReadState.hits == 1);
+    Require(JSStringIsEqualToUTF8CString(fromTrappedUtf8, "hi"));
+    JSStringRelease_nid_postfix(fromTrappedUtf8);
+
+    auto* watchedOut = reinterpret_cast<char*>(pages.Page(3));
+    std::memset(watchedOut, '?', 8);
+    pages.ProtectReadOnly(3);
+    AccessHookState writeState{
+        reinterpret_cast<std::uintptr_t>(watchedOut),
+        reinterpret_cast<std::uintptr_t>(watchedOut) + 3,
+        pages.Page(3),
+        pageSize,
+        0,
+    };
+    activeWriteHook = &writeState;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&TestWriteHook);
+    Require(JSStringGetUTF8CString_nid_postfix(valid, watchedOut, 8) == 3);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    activeWriteHook = nullptr;
+    Require(writeState.hits == 1);
+    Require(std::memcmp(watchedOut, "ok", 3) == 0 && watchedOut[3] == '?');
+
+    JSStringRelease_nid_postfix(valid);
+}
+
 int main() {
     Unicode();
     Boundaries();
@@ -339,4 +549,5 @@ int main() {
     Limits();
     MaximumSize();
     Ownership();
+    GuestPointerHardening();
 }
