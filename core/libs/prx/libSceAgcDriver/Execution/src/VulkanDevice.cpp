@@ -3567,7 +3567,10 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
     return 0;
 }
 
-void VulkanDevice::ReapAfterEarlyLabel() {
+void VulkanDevice::ReapAfterEarlyLabel(std::uint32_t queue) {
+    if (queue != 0) {
+        return;
+    }
     if (std::exchange(state->earlyLabelReapOwed, false)) {
         ReapRecorded();
     }

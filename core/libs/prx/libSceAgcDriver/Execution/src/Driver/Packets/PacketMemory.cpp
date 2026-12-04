@@ -105,7 +105,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 if (reason == 7) {
                     deliverGuestEopInterrupt(submission.queue, *interrupt);
                     interruptDeferred = true;
-                    localDevice->ReapAfterEarlyLabel();
+                    localDevice->ReapAfterEarlyLabel(submission.queue);
                 }
             }
         }
@@ -148,7 +148,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 if (wroteOnGpu) noteLabelStore(label->address, bytes, stamp, submission.queue);
                 Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
                 if (reason == 7) {
-                    localDevice->ReapAfterEarlyLabel();
+                    localDevice->ReapAfterEarlyLabel(submission.queue);
                 }
                 countLabelOutcome(reason);
                 ++immediateLabels;
@@ -208,7 +208,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 }
                 Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
                 if (reason == 7) {
-                    localDevice->ReapAfterEarlyLabel();
+                    localDevice->ReapAfterEarlyLabel(submission.queue);
                 }
             }
         }
@@ -505,7 +505,7 @@ void Driver::commitStore(std::uint32_t queue, std::uint64_t address, std::span<c
     }
     Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
     if (reason == 7) {
-        localDevice->ReapAfterEarlyLabel();
+        localDevice->ReapAfterEarlyLabel(queue);
     }
 }
 
@@ -597,7 +597,7 @@ void Driver::commitLabel(std::uint32_t queue, std::uint64_t address, std::span<c
         if (!deferred) deliverGuestEopInterrupt(queue, context);
     }
     if (reason == 7) {
-        localDevice->ReapAfterEarlyLabel();
+        localDevice->ReapAfterEarlyLabel(queue);
     }
     submitDueAfterCommit(localDevice.get());
 }

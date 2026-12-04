@@ -161,7 +161,7 @@ int StoreLabel(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint
         AgcDriver::GuestMemory::Write(address, bytes, 4);
     }
     if (reason == 7) {
-        device.ReapAfterEarlyLabel();
+        device.ReapAfterEarlyLabel(0);
     }
     return reason;
 }
@@ -236,7 +236,9 @@ int main() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             Require(!recorder->SubmittedWorkRunning(), "the early label's batch did not finish");
-            device->ReapAfterEarlyLabel();
+            device->ReapAfterEarlyLabel(0x20);
+            Require(!recorder->Idle(), "a compute-queue label group reaped the batch of a graphics-queue early label");
+            device->ReapAfterEarlyLabel(0);
             const bool reapEnabled = std::getenv("APS5_NO_OPPORTUNISTIC_REAP") == nullptr;
             Require(recorder->Idle() == reapEnabled, "the early label's batch did not follow the opportunistic reap setting");
             Require(recorder->Submissions() == submissions + 1, "the early label's batch was submitted twice");
