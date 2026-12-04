@@ -293,6 +293,14 @@ void RsaOaepInterop() {
     Require(CryptographyEncryptRSA_OAEP_256(nullptr, kMsg, 26, &key) == 0);
 }
 
+void WebApiCycle() {
+    Require(DestroyWebApiLibCtx(-1) == 0);
+    const int libCtx = CreateWebApiLibCtx();
+    Require(libCtx > 0);
+    Require(DestroyWebApiLibCtx(libCtx) == 0);
+    Require(DestroyWebApiLibCtx(libCtx) == 0);
+}
+
 int main() {
     RemotePlayConnectionStatus();
     HmacRfc4231();
@@ -302,4 +310,5 @@ int main() {
     RsaOaepInterop();
     NetLibCycle();
     NpStateLifecycle();
+    WebApiCycle();
 }

@@ -31,9 +31,30 @@ void WalShare() {
     Require(libReactNativeWebAppLauncherShareTerminate_nid_no_patch() == 0);
 }
 
+void AccountBasics() {
+    std::uint64_t accountId = 0x5A5A5A5A5A5A5A5Au;
+    Require(GetAccountIdA(&accountId) != 0);
+    char online[0x11] = {};
+    Require(GetOnlineId(online) != 0);
+    char country[4] = {};
+    Require(GetAccountCountryA(country) != 0);
+    char language[0x24] = {};
+    Require(GetAccountLanguage2(language) != 0);
+    std::uint8_t age = 0x5A;
+    Require(GetAccountAgeA(&age) != 0);
+    bool member = true;
+    Require(GetAccountPsPlusStatus(&member) == 0);
+    Require(!member);
+    Require(GetAccountPsPlusStatus(nullptr) == 0);
+    char code[0x81] = {};
+    int issuer = 0;
+    Require(GetAuthorizationCode("x", nullptr, code, &issuer) != 0);
+}
+
 }
 
 int main() {
     ProcessTime();
     WalShare();
+    AccountBasics();
 }

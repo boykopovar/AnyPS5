@@ -4,15 +4,19 @@
 #include "prx/libSceLoginMgrServer/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceHttp/include/Http.hpp"
+#include "prx/libSceHttp2/include/Http2.hpp"
 #include "prx/libSceNet/include/Net.hpp"
 #include "prx/libSceNpManager/include/Api.hpp"
+#include "prx/libSceNpWebApi2/include/Api.hpp"
 #include "prx/libSceRemoteplay/include/Api.hpp"
 #include "prx/libSceRtc/include/Rtc.hpp"
 #include "prx/libSceShare/include/Api.hpp"
 #include "prx/libSceSsl/include/Ssl.hpp"
+#include "prx/libSceSsl/include/Ssl.hpp"
 #include "prx/libSceSysmodule/include/Api.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <mutex>
 #include <vector>
 
@@ -108,6 +112,61 @@ void APS5_VABI NpStateForward_nid_no_patch(int userId, std::uint32_t state, void
     NpState& current = NpStateInstance_nid_no_patch();
     std::lock_guard lock(current.mutex);
     for (const auto& entry : current.callbacks) entry.callback(userId, state, entry.userdata);
+}
+
+struct WebApiNetNode {
+    int pool = -1;
+    int ssl = -1;
+    int http2 = -1;
+};
+
+struct WebApiContext {
+    int http2Id = -1;
+    int libCtxId = -1;
+};
+
+std::list<WebApiNetNode>& WebApiNetNodes_nid_no_patch() {
+    static std::list<WebApiNetNode> nodes;
+    return nodes;
+}
+
+std::list<WebApiContext>& WebApiContexts_nid_no_patch() {
+    static std::list<WebApiContext> contexts;
+    return contexts;
+}
+
+int WebApiNetCreate_nid_no_patch() {
+    WebApiNetNode node;
+    const int pool = sceNetPoolCreate("SceNpCommerce", 0x10000, 0);
+    if (pool < 0) return pool;
+    node.pool = pool;
+    const int ssl = sceSslInit_nid_postfix(0x60000);
+    if (ssl < 0) {
+        sceNetPoolDestroy(node.pool);
+        return ssl;
+    }
+    node.ssl = ssl;
+    const int http2 = sceHttp2Init(pool, ssl, 0x80000, 2);
+    if (http2 < 0) {
+        if (node.ssl >= 0) sceSslTerm_nid_postfix(node.ssl);
+        sceNetPoolDestroy(node.pool);
+        return http2;
+    }
+    node.http2 = http2;
+    WebApiNetNodes_nid_no_patch().push_back(node);
+    return http2;
+}
+
+void WebApiNetDestroy_nid_no_patch(int http2) {
+    auto& nodes = WebApiNetNodes_nid_no_patch();
+    for (auto it = nodes.begin(); it != nodes.end(); ++it) {
+        if (it->http2 != http2) continue;
+        if (it->http2 >= 0) sceHttp2Term(it->http2);
+        if (it->ssl >= 0) sceSslTerm_nid_postfix(it->ssl);
+        if (it->pool != 0) sceNetPoolDestroy(it->pool);
+        nodes.erase(it);
+        return;
+    }
 }
 
 }
@@ -272,7 +331,20 @@ LibreSslRsa* RsaFromParts_nid_no_patch(const std::vector<unsigned char>& n, cons
 extern "C" {
 
 int APS5_VABI CreateWebApiLibCtx() {
-    NotImplemented_nid_no_patch(__func__);
+    auto& contexts = WebApiContexts_nid_no_patch();
+    WebApiContext fresh;
+    fresh.http2Id = WebApiNetCreate_nid_no_patch();
+    if (fresh.http2Id < 0) return fresh.http2Id;
+    NpWebApi2IntInitializeArgs init{};
+    init.lib_http_ctx_id = fresh.http2Id;
+    init.pool_size = 0x20000;
+    init.name = "SceReactNativeModulesVsh";
+    init.struct_size = sizeof(NpWebApi2IntInitializeArgs);
+    const int libCtx = sceNpWebApi2IntInitialize(&init);
+    if (libCtx < 0) return libCtx;
+    fresh.libCtxId = libCtx;
+    contexts.push_back(fresh);
+    return libCtx;
 }
 
 int CbcCrypt_nid_no_patch(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* key, const unsigned char* iv, bool encrypt) {
@@ -427,8 +499,16 @@ int APS5_VABI CryptographyGenerateHmacSha256(unsigned char* out, const unsigned 
     return 1;
 }
 
-int APS5_VABI DestroyWebApiLibCtx() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI DestroyWebApiLibCtx(int context) {
+    auto& contexts = WebApiContexts_nid_no_patch();
+    for (auto it = contexts.begin(); it != contexts.end(); ++it) {
+        if (it->libCtxId != context) continue;
+        if (it->libCtxId >= 0) sceNpWebApi2Terminate(it->libCtxId);
+        WebApiNetDestroy_nid_no_patch(it->http2Id);
+        contexts.erase(it);
+        return 0;
+    }
+    return 0;
 }
 
 int APS5_VABI GetLibHttpCtxId() {

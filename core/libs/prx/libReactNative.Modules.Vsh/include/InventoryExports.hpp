@@ -32,7 +32,7 @@ int APS5_VABI CryptographyDecryptAES128GCM(unsigned char* out, const unsigned ch
 int APS5_VABI CryptographyEncryptAES128CBC(unsigned char* out, const unsigned char* in, int inLength, const unsigned char* key, const unsigned char* iv);
 int APS5_VABI CryptographyEncryptAES128GCM(unsigned char* out, unsigned char* tag, const unsigned char* in, int inLength, const unsigned char* aad, int aadLength, const unsigned char* key, const unsigned char* iv);
 int APS5_VABI CryptographyGenerateHmacSha256(unsigned char* out, const unsigned char* data, int dataLength, const unsigned char* key, int keyLength);
-int APS5_VABI DestroyWebApiLibCtx();
+int APS5_VABI DestroyWebApiLibCtx(int context);
 int APS5_VABI GetLibHttpCtxId();
 int APS5_VABI GetPs4AppCategoryForTitleId();
 int APS5_VABI InetStatGetResultNative();
