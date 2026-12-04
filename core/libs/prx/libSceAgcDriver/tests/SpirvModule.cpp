@@ -11,6 +11,7 @@
 #include <set>
 #include <string>
 #include <spirv/unified1/spirv.hpp>
+#include <utility>
 #include <vector>
 
 using namespace ShaderRecompiler;
@@ -688,8 +689,10 @@ void testDeferredPhiValidation() {
     check(threwExcess, "PatchDeferredPhi beyond registered incoming count did not throw");
 }
 
-std::vector<std::uint32_t> constantUseModule(std::uint32_t dead, std::uint32_t operand, std::uint32_t live) {
+std::vector<std::uint32_t> constantUseModule(std::uint32_t dead, std::uint32_t operand, std::uint32_t live, bool reverse = false) {
     const auto op = [](std::uint32_t count, spv::Op code) { return (count << 16u) | static_cast<std::uint32_t>(code); };
+    std::array declarations{std::pair{7u, 3u}, std::pair{8u, live}};
+    if (reverse) std::swap(declarations[0], declarations[1]);
     return {
         spv::MagicNumber, 0x00010300u, 0u, 14u, 0u,
         op(2, spv::OpCapability), spv::CapabilityShader,
@@ -703,8 +706,8 @@ std::vector<std::uint32_t> constantUseModule(std::uint32_t dead, std::uint32_t o
         op(3, spv::OpTypeFunction), 4u, 1u,
         op(4, spv::OpConstant), 2u, 5u, dead,
         op(4, spv::OpConstant), 2u, 6u, 3u,
-        op(4, spv::OpConstant), 2u, 7u, 3u,
-        op(4, spv::OpConstant), 2u, 8u, live,
+        op(4, spv::OpConstant), 2u, declarations[0].first, declarations[0].second,
+        op(4, spv::OpConstant), 2u, declarations[1].first, declarations[1].second,
         op(4, spv::OpTypeArray), 13u, 2u, 6u,
         op(4, spv::OpVariable), 3u, 9u, spv::StorageClassPrivate,
         op(5, spv::OpFunction), 1u, 10u, 0u, 4u,
@@ -718,8 +721,8 @@ std::vector<std::uint32_t> constantUseModule(std::uint32_t dead, std::uint32_t o
 
 void testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder() {
     const auto first = NormalizeSpirvConstants(constantUseModule(7u, 6u, 9u));
-    const auto second = NormalizeSpirvConstants(constantUseModule(1u, 7u, 9u));
-    check(first == second, "modules with the same live code and different dead or duplicate constants were not normalized to the same words");
+    const auto second = NormalizeSpirvConstants(constantUseModule(1u, 7u, 9u, true));
+    check(first == second, "modules with the same live code and different constant declarations were not normalized to the same words");
     check(NormalizeSpirvConstants(constantUseModule(7u, 6u, 10u)) != first, "modules whose live constants differ were normalized to the same words");
     std::map<std::uint32_t, std::uint32_t> constants;
     std::vector<std::uint32_t> addends;
@@ -821,20 +824,20 @@ void testSpecializedIdentitiesFold() {
     check(producers.contains(signedValue) && producers.at(signedValue) == spv::OpIAdd, "an addition of zero whose operand type differs from its result type was replaced by the operand");
 }
 
-std::vector<std::uint32_t> computeModule(std::uint32_t bound, std::initializer_list<std::uint32_t> globals, std::initializer_list<std::uint32_t> body) {
+std::vector<std::uint32_t> computeModule(std::uint32_t bound, std::initializer_list<std::uint32_t> globals, std::initializer_list<std::uint32_t> body, std::uint32_t voidType = 1u) {
     std::vector<std::uint32_t> words{
         spv::MagicNumber, 0x00010300u, 0u, bound, 0u,
         spirvOp(2, spv::OpCapability), spv::CapabilityShader,
         spirvOp(3, spv::OpMemoryModel), spv::AddressingModelLogical, spv::MemoryModelGLSL450,
         spirvOp(5, spv::OpEntryPoint), spv::ExecutionModelGLCompute, 10u, 0x6e69616du, 0u,
         spirvOp(6, spv::OpExecutionMode), 10u, spv::ExecutionModeLocalSize, 1u, 1u, 1u,
-        spirvOp(2, spv::OpTypeVoid), 1u,
+        spirvOp(2, spv::OpTypeVoid), voidType,
         spirvOp(4, spv::OpTypeInt), 2u, 32u, 0u,
         spirvOp(4, spv::OpTypePointer), 3u, spv::StorageClassPrivate, 2u,
-        spirvOp(3, spv::OpTypeFunction), 4u, 1u,
+        spirvOp(3, spv::OpTypeFunction), 4u, voidType,
     };
     words.insert(words.end(), globals);
-    for (const auto word : {spirvOp(4, spv::OpVariable), 3u, 9u, static_cast<std::uint32_t>(spv::StorageClassPrivate), spirvOp(5, spv::OpFunction), 1u, 10u, 0u, 4u, spirvOp(2, spv::OpLabel), 11u}) words.push_back(word);
+    for (const auto word : {spirvOp(4, spv::OpVariable), 3u, 9u, static_cast<std::uint32_t>(spv::StorageClassPrivate), spirvOp(5, spv::OpFunction), voidType, 10u, 0u, 4u, spirvOp(2, spv::OpLabel), 11u}) words.push_back(word);
     words.insert(words.end(), body);
     words.push_back(spirvOp(1, spv::OpReturn));
     words.push_back(spirvOp(1, spv::OpFunctionEnd));
@@ -946,15 +949,16 @@ void testNormalizationDecodesSpecConstantOperations() {
         spirvOp(4, spv::OpTypeVector), 20u, 2u, 2u,
         spirvOp(4, spv::OpConstant), 2u, 22u, 1u,
         spirvOp(5, spv::OpConstantComposite), 20u, 21u, 22u, 22u,
-        spirvOp(8, spv::OpSpecConstantOp), 20u, 23u, spv::OpVectorShuffle, 21u, 21u, 0u, 0xffffffffu,
-        spirvOp(6, spv::OpSpecConstantOp), 2u, 24u, spv::OpCompositeExtract, 23u, 25u,
-        spirvOp(4, spv::OpConstant), 2u, 25u, 1u,
-    }, {spirvOp(5, spv::OpIAdd), 2u, 12u, 24u, 25u, spirvOp(3, spv::OpStore), 9u, 12u});
+        spirvOp(8, spv::OpSpecConstantOp), 20u, 23u, spv::OpVectorShuffle, 21u, 21u, 0xffffffffu, 0u,
+        spirvOp(6, spv::OpSpecConstantOp), 2u, 24u, spv::OpCompositeExtract, 23u, 1u,
+        spirvOp(4, spv::OpConstant), 2u, 1u, 1u,
+    }, {spirvOp(5, spv::OpIAdd), 2u, 12u, 24u, 1u, spirvOp(3, spv::OpStore), 9u, 12u}, 25u);
     const auto normalized = normalizedOrEmpty(module, "a module with spec constant operations was not normalized");
     const auto operations = instructionsOf(normalized, spv::OpSpecConstantOp);
-    check(operations.size() == 2u && operations[0][7] == 0xffffffffu && operations[1][5] == 25u, "a literal of a spec constant operation was rewritten");
+    check(operations.size() == 2u && operations[0][6] == 0xffffffffu && operations[1][5] == 1u, "a literal of a spec constant operation was rewritten");
     const auto adds = instructionsOf(normalized, spv::OpIAdd);
     check(adds.size() == 1u && adds[0][4] == 22u, "a constant named only by a spec constant operation's literal index was pinned instead of merged");
+    check(!constantsOf(normalized).contains(1u), "the duplicate constant whose id matches the extract index was kept");
     try {
         static_cast<void>(ShaderRecompiler::SpecializeSpirv(module));
     } catch (const std::exception& error) {
