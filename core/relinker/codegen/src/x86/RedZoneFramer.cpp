@@ -375,10 +375,13 @@ void frameSegment(
         code.resize(code.size() + 15, 0xcc);
         std::vector<Insn> body;
         bool invalid = false;
-        for (const auto& match : scanner->ScanCodeSection(code, 0, code.size())) {
+        const auto matches = scanner->ScanCodeSection(code, 0, code.size());
+        const auto int3 = [&](const auto& match) { return code[match.Offset] == 0xcc && match.Length == 1; };
+        for (std::size_t m = 0; m < matches.size(); ++m) {
+            const auto& match = matches[m];
             const auto address = start + static_cast<std::size_t>(match.Offset);
             if (address >= limit) break;
-            if (code[match.Offset] == 0xcc && match.Length == 1) break;
+            if (int3(match) && std::all_of(matches.begin() + static_cast<std::ptrdiff_t>(m), matches.end(), int3)) break;
             const auto info = decoder.DecodeInstruction(code.data() + match.Offset, match.Length);
             const bool crossing = address + match.Length > limit;
             if (crossing) {

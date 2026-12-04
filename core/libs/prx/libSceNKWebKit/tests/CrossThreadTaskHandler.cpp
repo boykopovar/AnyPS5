@@ -81,8 +81,11 @@ struct Callable {
 static void APS5_VABI CallableCompleteDestructor(VoidCallableWrapper*) { Require(false); }
 static void APS5_VABI CallableDeletingDestructor(VoidCallableWrapper* self) {
     auto* callable = reinterpret_cast<Callable*>(self);
-    if (!callable->quiet) Log("delete:" + callable->name + ":" + Where());
-    --liveCallables;
+    {
+        std::lock_guard lock(logMutex);
+        --liveCallables;
+        if (!callable->quiet) eventLog.push_back("delete:" + callable->name + ":" + Where());
+    }
     delete callable;
 }
 static void APS5_VABI CallableCall(VoidCallableWrapper* self) {
