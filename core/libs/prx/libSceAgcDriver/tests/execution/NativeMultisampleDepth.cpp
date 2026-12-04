@@ -5551,10 +5551,14 @@ void CheckStoredRepeatFill(Context context, std::uint32_t samples) {
             for (std::size_t offset = 0u; offset + 4u <= bytes; offset += 4u) std::memcpy(metadata.Data() + offset, &word, 4u);
         });
     };
-    const auto sample = [&](float expected) {
+    const auto sample = [&](float expected, std::uint64_t pendingFill = 0u) {
         Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a native HTILE depth target with a repeated fill has no attachment view");
         auto texture = CachedSampledTexture(context, words);
         Require(texture != nullptr, "a native HTILE depth target with a repeated fill was not imported");
+        if (pendingFill != 0u) {
+            Require(CachedSampledTexture(context, words) == texture, "sampling again after a recorded fill did not keep the native attachment");
+            Require(recorder.OpenWriteOverlaps(pendingFill, 4u), "sampling a recorded fill submitted its previously queued write");
+        }
         recorder.Sync();
         const auto count = extent.width * extent.height * samples;
         Buffer output(context, (count + 2u) * 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -5626,14 +5630,14 @@ void CheckStoredRepeatFill(Context context, std::uint32_t samples) {
     NoteDepthMetadataFill(target.htileAddress, metadataBytes, one);
     QueueTargetWordFill(context, recorder, target.htileAddress, metadataBytes, one);
     NoteDepthMetadataFill(target.htileAddress, metadataBytes, one);
-    sample(1.0f);
+    sample(1.0f, target.htileAddress);
 
     reset(0.0f);
     QueueTargetWordFill(context, recorder, stencil.Address(), stencilBytes, 0u);
     NoteDepthMetadataFill(stencil.Address(), stencilBytes, 0u);
     QueueTargetWordFill(context, recorder, stencil.Address(), stencilBytes, 0u);
     NoteDepthMetadataFill(stencil.Address(), stencilBytes, 0u);
-    sample(0.0f);
+    sample(0.0f, stencil.Address());
     std::printf("Native D32S8 with HTILE, samples=%u: a stored whole-HTILE fill was accepted, an unstored or partially stored one was refused, a stored refill after a draw was accepted, a superseding fill was applied and repeated recorded HTILE and stencil fills were consumed before a sync\n", samples);
 }
 

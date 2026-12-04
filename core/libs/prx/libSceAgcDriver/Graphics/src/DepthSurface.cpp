@@ -1133,9 +1133,6 @@ public:
             plane.generation = generation;
             RebasePublication(2u);
             stencilClearGeneration = 0u;
-            stencilClearValue.reset();
-            stencilFillNote = 0u;
-            stencilStored = false;
             sampling.unprovenStencil.reset();
         }
         if (clearGeneration != 0u) {
@@ -1169,9 +1166,6 @@ public:
                 if (clearedPlane(index)) RebasePublication(index);
             }
             clearGeneration = 0u;
-            clearPattern.reset();
-            clearFillNote = 0u;
-            clearStored = false;
             clearAspects = 0u;
             clearPlaneGeneration = {};
             pendingClear = 0u;
