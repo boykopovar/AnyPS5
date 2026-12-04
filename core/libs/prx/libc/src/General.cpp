@@ -988,7 +988,7 @@ static bool WritableRun(std::uintptr_t address, std::uintptr_t* end) {
     *end = std::min(*end, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
     return (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0 || WatchedWritable(address, end);
 #elif defined(__linux__)
-    const auto mapping = HostMapping::Find(address, "GuestWritable");
+    const auto mapping = HostMapping::FindProtection(address, "GuestWritable");
     if (!mapping) return false;
     *end = std::min(*end, static_cast<std::uintptr_t>(mapping->end));
     return mapping->writable || WatchedWritable(address, end);
@@ -1316,6 +1316,16 @@ extern "C" [[noreturn]] void NotImplementedAt_nid_no_patch(const char* funcName,
     notImplementedCalls.fetch_add(1, std::memory_order_relaxed);
     LibcRunReportMissingFunction_nid_no_patch(funcName, file, line);
     throw std::runtime_error(std::string(funcName) + " not implemented");
+}
+
+extern "C" [[noreturn]] void (GuestFault_nid_no_patch)(const char* funcName) {
+    GuestFaultAt_nid_no_patch(funcName, "", 0);
+}
+
+extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char* funcName, const char* file, int line) {
+    std::string message = std::string(funcName) + " called with an input the console module faults on";
+    if (file != nullptr && *file != '\0') message += std::string(" at ") + file + ":" + std::to_string(line);
+    throw std::runtime_error(message);
 }
 
 extern "C" std::uint64_t NotImplementedCalls_nid_no_patch() {
