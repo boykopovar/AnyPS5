@@ -693,10 +693,11 @@ class Check:
                 strip_comments = env_reference.python_reads if PurePosixPath(source).suffix == ".py" else env_reference.cpp_reads
                 text = strip_comments(self.show(source))
                 reads.update(match.group("name") for _, match in env_reference.line_reads(text))
-        if head_switches and verify_in_source - reads:
+        if set(need_reads) - reads:
+            readers = self.environment_source_paths(self.head, env_reference.IDENTIFIER_READERS)
             candidates = [PurePosixPath(path) for path in self.objects if path.startswith("core/") and PurePosixPath(path).suffix in CPP]
             reads.update(env_reference.reads_with_includes(
-                map(PurePosixPath, head_switches), candidates, lambda path: self.show(path.as_posix())))
+                map(PurePosixPath, readers), candidates, lambda path: self.show(path.as_posix())))
         pattern = env_reference.documented_pattern(env_reference.PREFIXES)
         documented = set(pattern.findall(self.show(doc))) if doc in self.tree else set()
         if git("ls-tree", "--full-tree", "--name-only", self.target, "--", doc).strip() == doc:

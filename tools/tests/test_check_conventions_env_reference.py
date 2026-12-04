@@ -209,6 +209,16 @@ class EnvReferenceDiffTests(unittest.TestCase):
         }
         self.assertEqual(self.run_case(base, head), [])
 
+    def test_getenv_through_an_included_constant_keeps_a_name_after_the_last_switch_on_is_removed(self):
+        base = {
+            DOC: DOC_TEXT,
+            SAMPLE: 'auto value = SwitchOn("APS5_DOCUMENTED");\n',
+            "core/Other.cpp": '#include "Settings.hpp"\nauto value = std::getenv(ReadName);\n',
+            "core/Settings.hpp": '#include "Name.hpp"\n',
+            "core/Name.hpp": 'inline constexpr const char* ReadName = "APS5_DOCUMENTED";\n',
+        }
+        self.assertEqual(self.run_case(base, {SAMPLE: "int unrelated;\n"}), [])
+
     def test_switch_on_read_through_a_constant_keeps_its_required_row(self):
         base = {DOC: DOC_TEXT,
                 SAMPLE: 'constexpr auto SwitchName = "APS5_DOCUMENTED";\nauto value = SwitchOn(SwitchName);\n'}
