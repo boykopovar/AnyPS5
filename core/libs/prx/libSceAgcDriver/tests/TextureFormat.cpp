@@ -6,11 +6,14 @@
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -580,6 +583,138 @@ void htileFillDropTests() {
     Require(RegisteredHtileFillCount() == base, "the fill drop tests must leave the registry as they found it");
 }
 
+void htileDescriptorProofTests() {
+    constexpr VkExtent2D extent{64, 64};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> storage(bytes / 4u + 16u);
+    const std::span words(storage.data() + 8u, bytes / 4u);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    GuestTextureResource descriptor{};
+    descriptor.width = extent.width;
+    descriptor.height = extent.height;
+    descriptor.mipCount = 1u;
+    descriptor.allocatedMipCount = 1u;
+    descriptor.format = 7u;
+    descriptor.dimension = TextureDimension::k2D;
+    descriptor.tileMode = TextureTileMode::kZ64KBX;
+    descriptor.dccPipeAligned = true;
+    descriptor.dccAddress = address;
+    const auto forget = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(address - 32u), bytes + 64u);
+    };
+    const auto forgetCopies = [&] {
+        NoteHtileDepthClear(address - 32u, bytes + 64u);
+        forget();
+    };
+    const auto keysOf = [&](const GuestTextureResource& resource, std::uint32_t word) {
+        std::fill(words.begin(), words.end(), word);
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        return TextureClearKeys(resource, extent.width * extent.height * BytesPerElement(resource.format));
+    };
+    const auto stored = [&](const GuestTextureResource& resource, const std::string& what) {
+        Require(keysOf(resource, 0xfffffff0u) == DccKeys::Uncompressed, what + " must read the texels as stored, not the depth-only clear to 1.0");
+        Require(keysOf(resource, 0xfffc0000u) == DccKeys::Uncompressed, what + " must read the texels as stored, not the stencil-layout clear to 1.0");
+    };
+    forgetCopies();
+    for (const std::uint32_t format : {7u, 22u}) {
+        auto resource = descriptor;
+        resource.format = format;
+        const auto name = std::string(format == 7u ? "an R16 unorm" : "an R32 float") + " pipe-aligned Z descriptor without a fill";
+        Require(keysOf(resource, 0xfffffff0u) == DccKeys::Clear1111, name + " over depth-only words of a clear to 1.0 must sample 1.0");
+        Require(keysOf(resource, 0xfffc0000u) == DccKeys::Clear1111, name + " over stencil-layout words of a clear to 1.0 must sample 1.0");
+        Require(keysOf(resource, 0u) == DccKeys::Clear0000, name + " over words of a clear to 0.0 must sample 0.0");
+        Require(keysOf(resource, 0xfffc000fu) == DccKeys::Uncompressed, name + " over expanded words must read the texels as stored");
+        std::fill(words.begin(), words.end(), 0xfffffff0u);
+        words[words.size() / 2u] = 0xfffc000fu;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            Require(TextureClearKeys(resource, extent.width * extent.height * BytesPerElement(format)) == DccKeys::Uncompressed, name + " with one expanded word must read the texels as stored");
+        }
+        std::fill(words.begin(), words.end(), 0xfffc0000u);
+        Require(TextureClearKeys(resource, extent.width * extent.height * BytesPerElement(format)) == DccKeys::Uncompressed, name + " read without the GPU lock must read the texels as stored");
+    }
+    {
+        auto resource = descriptor;
+        resource.format = 56u;
+        stored(resource, "a colour format on a pipe-aligned Z descriptor");
+    }
+    for (const auto mode : {TextureTileMode::kR64KBX, TextureTileMode::kD64KBX, TextureTileMode::kS64KBX, TextureTileMode::kStandard64KB, TextureTileMode::kLinear}) {
+        auto resource = descriptor;
+        resource.tileMode = mode;
+        stored(resource, "a pipe-aligned descriptor of tile mode " + std::to_string(static_cast<int>(mode)));
+    }
+    {
+        auto resource = descriptor;
+        resource.dccPipeAligned = false;
+        stored(resource, "a Z descriptor whose metadata is not pipe-aligned");
+    }
+    {
+        auto resource = descriptor;
+        resource.dimension = TextureDimension::k2DArray;
+        resource.depthOrLastArray = 3u;
+        stored(resource, "a layered pipe-aligned Z descriptor");
+        resource.depthOrLastArray = 0u;
+        stored(resource, "a single-layer array pipe-aligned Z descriptor");
+        resource.dimension = TextureDimension::k2D;
+        resource.depthOrLastArray = 3u;
+        stored(resource, "a 2D pipe-aligned Z descriptor with a last-array field");
+        resource.depthOrLastArray = 2u;
+        resource.baseArray = 2u;
+        stored(resource, "a pipe-aligned Z view of a later layer");
+    }
+    for (const auto dimension : {TextureDimension::kCube, TextureDimension::k3D, TextureDimension::k2DMsaa, TextureDimension::k1D}) {
+        auto resource = descriptor;
+        resource.dimension = dimension;
+        stored(resource, "a pipe-aligned Z descriptor of dimension " + std::to_string(static_cast<int>(dimension)));
+    }
+    {
+        auto resource = descriptor;
+        resource.mipCount = 3u;
+        resource.allocatedMipCount = 3u;
+        stored(resource, "a multi-level pipe-aligned Z descriptor");
+        resource.mipCount = 1u;
+        stored(resource, "a one-level view of a multi-level pipe-aligned Z allocation");
+        resource.allocatedMipCount = 1u;
+        resource.lastLevel = 2u;
+        stored(resource, "a pipe-aligned Z view exposing several levels");
+        resource.lastLevel = 1u;
+        resource.baseLevel = 1u;
+        stored(resource, "a pipe-aligned Z view of a later level");
+    }
+    for (const std::uint32_t samples : {2u, 4u, 8u}) {
+        auto resource = descriptor;
+        resource.samples = samples;
+        stored(resource, "a pipe-aligned Z descriptor of " + std::to_string(samples) + " samples");
+    }
+
+    NoteCopyDestination(address + bytes / 2u, 16u);
+    stored(descriptor, "a pipe-aligned Z descriptor with copied metadata words in the middle");
+    stored(descriptor, "a pipe-aligned Z descriptor read again after a copy and no clear");
+    NoteHtileDepthClear(address, bytes / 2u);
+    forget();
+    stored(descriptor, "a pipe-aligned Z descriptor whose copied words a later fill of the other half did not cover");
+    NoteHtileDepthClear(address, bytes);
+    forget();
+    Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill over the whole metadata after a partial copy must give the descriptor its clear again");
+    NoteCopyDestination(address + bytes - 4u, 4u);
+    stored(descriptor, "a copy into the metadata after a fill");
+    forgetCopies();
+
+    NoteCopyDestination(address - 16u, 32u);
+    stored(descriptor, "a copy straddling the start of the metadata");
+    NoteHtileDepthClear(address, bytes);
+    forget();
+    stored(descriptor, "a copy straddling the start of the metadata that a fill of the metadata alone does not contain");
+    forgetCopies();
+    Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill containing the straddling copy must give the descriptor its clear again");
+
+    NoteCopyDestination(address - 32u, 16u);
+    NoteCopyDestination(address + bytes + 16u, 16u);
+    Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "copies next to the metadata but outside it must not stop the proof");
+    forgetCopies();
+}
+
 void packedFloatDccClearTests() {
     for (const bool alphaOnMsb : {false, true}) {
         for (const auto keys : {DccKeys::Clear0000, DccKeys::Clear0001, DccKeys::Clear1110, DccKeys::Clear1111}) {
@@ -739,6 +874,7 @@ void RunTextureFormatTests() {
     htileDepthSampleKeysTests();
     htileR16DepthSampleKeysTests();
     htileFillDropTests();
+    htileDescriptorProofTests();
     packedFloatDccClearTests();
     fillContractTests();
     gcnBufferFormatTests();

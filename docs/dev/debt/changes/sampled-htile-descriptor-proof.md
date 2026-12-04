@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Sampled depth HTILE proved from a pipe-aligned Z descriptor](../../../core/libs/prx/libSceAgcDriver/Graphics/src/DepthSurface.cpp) (libSceAgcDriver): that the metadata address of a single-sample, single-level 2D R32 float or R16 unorm texture with a pipe-aligned GFX10 Z-swizzle (SW_64KB_Z_X) descriptor holds an HTILE the texture unit applies, whether or not a fill is registered, is inferred from PPSA38500's save loading, not measured on the console; a colour texture with that swizzle and pipe-aligned DCC would match the same rule. The span read is the size of an HTILE that is not pipe-aligned (`HtileMetadataBytes`); the pipe-aligned layout and size are not checked. Copied words read the stored texels until a fill contains the whole copy; only the newest 256 copy ranges are kept, so an older copy no longer blocks the proof. Pending GPU writes over the span are waited for or read as stored. The proof scans the span on every lookup of such a texture; its cost is not measured.
