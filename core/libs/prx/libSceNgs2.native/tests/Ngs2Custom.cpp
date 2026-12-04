@@ -177,8 +177,8 @@ static uintptr_t Sampler(uintptr_t system, const std::vector<std::int16_t>& pcm)
     return voice;
 }
 
-static std::vector<float> Render(uintptr_t system) {
-    std::vector<float> out(Grain * 2, -1.0f);
+static std::vector<float> Render(uintptr_t system, std::uint32_t grain = Grain) {
+    std::vector<float> out(grain * 2, -1.0f);
     const Ngs2RenderBufferInfo info{out.data(), out.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 2};
     Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
     return out;
@@ -682,7 +682,13 @@ static void TestCustomRackChecks() {
     Require(create(BuiltInRackOption(userFx2, SCE_NGS2_CUSTOM_MODULE_ID_PITCH_SHIFT, &pitchShiftWord, pitchShiftState)) == SCE_NGS2_ERROR_INVALID_PITCH_SHIFT_OPTION);
 
     const ModuleOptionWords convolution{64, {}};
-    Require(CreateThrows<std::runtime_error>(BuiltInRackOption(userFx2, SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION, &convolution, 64)));
+    {
+        const auto convOption = BuiltInRackOption(userFx2, SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION, &convolution, 64);
+        Ngs2ContextBufferInfo convQuery{};
+        Require(sceNgs2RackQueryBufferSize(SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER, &convOption.custom_rack_option.rack_option, &convQuery) == SCE_NGS2_OK);
+        Require(convQuery.host_buffer_size != 0);
+    }
+    Require(create(BuiltInRackOption(userFx2, SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION, &convolution, 4)) == SCE_NGS2_ERROR_INVALID_STATE_SIZE);
     option = BuiltInRackOption(userFx2, SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION, &convolution, 64);
     option.custom_rack_option.module[0].dest_buffer_id = 1;
     Require(create(option) == SCE_NGS2_ERROR_INVALID_BUFFER_INDEX);
@@ -993,31 +999,54 @@ static void TestCustomDelay(std::uint32_t count, const DelayOption& delay) {
     for (std::uint32_t grain = 0; grain < 3; ++grain) checkGrain(grain);
 
 #ifndef APS5_NGS2_PS4_LIBRARY
-    LegacyUserFxState state{};
     for (std::uint32_t index = 0; index < 256; ++index) {
-        Ngs2CustomVoiceUserFxParam param{{sizeof(Ngs2CustomVoiceUserFxParam), 0, 0x40001d00 | index},
-                                       ProcessLegacy, reinterpret_cast<std::uintptr_t>(&state), 123, 456};
+        Ngs2CustomVoiceDelayParam param{{sizeof(Ngs2CustomVoiceDelayParam), 0, 0x40001d00 | index}, 0, 1.0f, 0.0f, 0.0f, 1.0f};
         if ((index & 0xe0u) == 0 && index >= count) {
             Require(sceNgs2VoiceControl(custom, &param.header) == SCE_NGS2_ERROR_INVALID_PARAM_ID);
             continue;
         }
-        bool rejected = false;
-        try {
-            sceNgs2VoiceControl(custom, &param.header);
-
-        } catch (const std::runtime_error& error) {
-            const std::string message = error.what();
-            rejected = message.find("Delay") != std::string::npos && message.find("not implemented") != std::string::npos;
+        if ((index & 0xe0u) != 0) {
+            bool rejected = false;
+            try {
+                sceNgs2VoiceControl(custom, &param.header);
+            } catch (const std::runtime_error&) {
+                rejected = true;
+            }
+            Require(rejected);
         }
-        Require(rejected);
     }
 #endif
     checkGrain(3);
-#ifndef APS5_NGS2_PS4_LIBRARY
-    Require(state.calls == 0);
-#endif
     Event(sampler, SCE_NGS2_VOICE_EVENT_STOP_IMM);
     for (const float sample : Render(system)) Require(sample == 0.0f);
+
+#ifndef APS5_NGS2_PS4_LIBRARY
+    if (count == 1 && delay.maxLength >= 10.0f) {
+        for (const float delayMs : {0.0f, 1.0f}) {
+            const auto delaySystem = CreateSystem();
+            const auto delayMaster = Mastering(delaySystem, 2);
+            auto delayOpt = DelayRackOption(delay, 1);
+            const auto delayRack = CustomRack(delaySystem, delayOpt);
+            const auto delayVoice = Voice(delayRack);
+            Control(delayVoice, SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, Ngs2CustomSubmixerVoiceSetupParam{{}, 2, 2, 0, 0});
+            Patch(delayVoice, delayMaster);
+            Event(delayVoice, SCE_NGS2_VOICE_EVENT_PLAY);
+            Control(delayVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_DELAY, Ngs2CustomVoiceDelayParam{{}, 0, delayMs, 0.0f, 0.5f, 0.0f});
+            std::vector<std::int16_t> impulse(Grain * 2 * 2, 0);
+            impulse[0] = 16384;
+            impulse[1] = 16384;
+            const auto impSampler = Sampler(delaySystem, impulse);
+            Patch(impSampler, delayVoice);
+            Event(impSampler, SCE_NGS2_VOICE_EVENT_PLAY);
+            const auto out = Render(delaySystem);
+            const std::size_t tapSample = delayMs == 0.0f ? 3 : 3 + 48;
+            Require(std::fabs(out[tapSample * 2] - 0.25f) < 1e-3f);
+            Require(std::fabs(out[(tapSample - 1) * 2]) < 1e-4f);
+            Require(sceNgs2RackDestroy(delayRack, nullptr) == SCE_NGS2_OK);
+            Require(sceNgs2SystemDestroy(delaySystem, nullptr) == SCE_NGS2_OK);
+        }
+    }
+#endif
 
     option.custom_rack_option.module[0].state_size = 4;
     Require(CreateThrows<std::runtime_error>(option));
@@ -1039,6 +1068,79 @@ static void TestCustomDelay(std::uint32_t count, const DelayOption& delay) {
     }
     Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
+static void TestCustomConvolution(std::uint32_t grain) {
+#ifndef APS5_NGS2_PS4_LIBRARY
+    const auto system = CreateSystem();
+    Require(sceNgs2SystemSetGrainSamples(system, grain) == SCE_NGS2_OK);
+    const auto master = Mastering(system, 2);
+    Ngs2CustomSubmixerRackOption option{};
+    option.custom_rack_option.rack_option.size = sizeof(option);
+    option.custom_rack_option.rack_option.max_grain_samples = grain;
+    option.custom_rack_option.rack_option.max_voices = 1;
+    option.custom_rack_option.rack_option.max_ports = 1;
+    option.custom_rack_option.rack_option.max_matrices = 1;
+    option.custom_rack_option.num_buffers = 1;
+    option.custom_rack_option.num_modules = 1;
+    option.custom_rack_option.state_size = SCE_NGS2_CUSTOM_SUBMIXER_MIN_STATE_SIZE;
+    option.custom_rack_option.module[0].module_id = SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION;
+    option.custom_rack_option.module[0].state_size = 64;
+    option.max_channels = 2;
+    option.max_inputs = 1;
+    const struct {
+        Ngs2CustomModuleOption header;
+        std::uint8_t extra;
+    } unsupportedOption{{5}, 0};
+    option.custom_rack_option.module[0].option = &unsupportedOption.header;
+    Require(CreateThrows<std::runtime_error>(option));
+    option.custom_rack_option.module[0].option = nullptr;
+    const auto rack = CustomRack(system, option);
+    const auto convVoice = Voice(rack);
+    Control(convVoice, SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, Ngs2CustomSubmixerVoiceSetupParam{{}, 2, 2, 0, 0});
+    Patch(convVoice, master);
+    Event(convVoice, SCE_NGS2_VOICE_EVENT_PLAY);
+
+    std::vector<float> ir(grain + 10, 0.0f);
+    ir[10] = 0.5f;
+    ir[grain + 9] = -0.25f;
+    Control(convVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION, Ngs2CustomVoiceConvolutionParam{{}, ir.data(), static_cast<std::uint32_t>(ir.size()), 1.0f, 0.0f});
+    const auto* unreadableIr = reinterpret_cast<const float*>(std::uintptr_t{0x10});
+    Require(ControlThrows<std::runtime_error>(convVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION,
+            Ngs2CustomVoiceConvolutionParam{{}, unreadableIr, 16u * 48000u + 1u, 1.0f, 0.0f}));
+    Require(ControlThrows<std::invalid_argument>(convVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION,
+            Ngs2CustomVoiceConvolutionParam{{}, unreadableIr, 1, 1.0f, 0.0f}));
+
+    std::vector<std::int16_t> impulse(grain * 2 * 3, 0);
+    const std::uint32_t impulseSample = grain - 8;
+    impulse[impulseSample * 2] = 16384;
+    impulse[impulseSample * 2 + 1] = 16384;
+    const auto sampler = Sampler(system, impulse);
+    Patch(sampler, convVoice);
+    Event(sampler, SCE_NGS2_VOICE_EVENT_PLAY);
+    for (std::uint32_t frame = 0; frame < 3; ++frame) {
+        const auto out = Render(system, grain);
+        for (std::uint32_t sample = 0; sample < grain; ++sample) {
+            const auto absolute = frame * grain + sample;
+            float expected = 0.0f;
+            if (absolute == impulseSample + 3 + 10) expected = 0.25f;
+            if (absolute == impulseSample + 3 + grain + 9) expected = -0.125f;
+            Require(std::fabs(out[sample * 2] - expected) < 1e-3f);
+            Require(std::fabs(out[sample * 2 + 1] - expected) < 1e-3f);
+        }
+    }
+    Event(sampler, SCE_NGS2_VOICE_EVENT_STOP_IMM);
+    Event(sampler, SCE_NGS2_VOICE_EVENT_PLAY);
+    Render(system, grain);
+    Event(sampler, SCE_NGS2_VOICE_EVENT_STOP_IMM);
+    Event(convVoice, SCE_NGS2_VOICE_EVENT_STOP_IMM);
+    Event(convVoice, SCE_NGS2_VOICE_EVENT_PLAY);
+    for (std::uint32_t frame = 0; frame < 2; ++frame) {
+        for (const float sample : Render(system, grain)) Require(std::fabs(sample) < 1e-3f);
+    }
+    Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+#endif
 }
 
 static void TestCustomSamplerGain() {
@@ -1767,6 +1869,8 @@ int main() {
             TestCustomDelay(count, delay);
         }
     }
+    TestCustomConvolution(Grain);
+    TestCustomConvolution(192);
     TestUserFxChain();
     TestWideCustomSubmixer();
     TestRackOptions();
