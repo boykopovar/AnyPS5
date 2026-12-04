@@ -1034,6 +1034,13 @@ void RunTextureTilingTests() {
         levels.mipCount = 1u;
         levels.lastLevel = 0u;
         Require(!DescribeSurface(levels).levelMajor && ViewedArrayWindow(levels, false).baseAddress == levels.baseAddress + DescribeSurface(levels).layerBytes && ViewedArrayWindow(levels, false).depthOrLastArray == 1u, "a view past slice 0 of a single-level PS4 array starts at its slice");
+        auto banked = levels;
+        banked.tileMode = TextureTileMode::kGcnThin2D;
+        banked.width = GcnTiling(banked.tileMode, 4u).blockWidth * 4u;
+        banked.height = GcnTiling(banked.tileMode, 4u).blockHeight * 4u;
+        banked.gcnPitch = banked.width;
+        banked.depthOrLastArray = 5u;
+        Require(!DescribeSurface(banked).levelMajor && GcnLayerBankXor(GcnTiling(banked.tileMode, 4u), 1u) != 0u && ViewedArrayWindow(banked, false).baseAddress == banked.baseAddress && ViewedArrayWindow(banked, false).baseArray == 1u && ViewedArrayWindow(banked, false).depthOrLastArray == 5u, "a view past slice 0 of a PS4 macro-tiled array, whose slices take their bank XOR from their index, keeps its descriptor");
 
         auto compressed = array;
         compressed.dccAddress = 0x20000000ull;

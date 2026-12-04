@@ -1843,7 +1843,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     const auto viewedBytes = guestBytes != 0 ? guestBytes : SurfaceGuestBytes(viewed);
     RequireNoMultisampleTarget(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), "a storage image access", DepthReadCause::Reuse);
     if (allowDepthStorage) {
-        if (auto depth = DepthSurfaceStorage(context, words, viewed, mip)) return depth;
+        if (auto depth = DepthSurfaceStorage(context, words, ArrayLayerWindow(requested, context.limits.maxImageArrayLayers), mip)) return depth;
     }
     if (viewedBytes >= (1ull << 30u)) {
         static std::atomic<std::uint64_t> large{0};
