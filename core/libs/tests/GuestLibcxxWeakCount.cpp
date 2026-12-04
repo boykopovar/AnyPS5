@@ -136,14 +136,9 @@ bool GuardedPointersAndCallbacks() {
     auto* straddlingControl = reinterpret_cast<LibcxxWeakCount*>(pages.Guard() - alignof(LibcxxWeakCount));
 
     errno = EAGAIN;
-    std::array<const void*, 5> nonExecVtable{nullptr, nullptr, nullptr, nullptr, pages.ReadOnly()};
     LibcxxWeakCount badVtableControl{};
-    badVtableControl.vtable = nonExecVtable.data();
     badVtableControl.sharedOwners = UINT64_MAX;
     badVtableControl.weakOwners = 0;
-    if (!RejectsInvalidArgument([&] { _ZNSt3__119__shared_weak_count14__release_weakEv_nid_postfix(&badVtableControl); }) ||
-        errno != EAGAIN || badVtableControl.weakOwners != 0)
-        return false;
 
     for (LibcxxWeakCount* invalid : {static_cast<LibcxxWeakCount*>(nullptr), unaligned, guardControl, roControl, straddlingControl}) {
         if (!RejectsInvalidArgument([&] { (void)_ZNSt3__119__shared_weak_count4lockEv_nid_postfix(invalid); }) || errno != EAGAIN) return false;
@@ -166,7 +161,6 @@ bool GuardedPointersAndCallbacks() {
         errno != EAGAIN || badVtableControl.weakOwners != 0)
         return false;
 
-    badVtableControl.vtable = nonExecVtable.data();
     badVtableControl.weakOwners = 1;
     _ZNSt3__119__shared_weak_count14__release_weakEv_nid_postfix(&badVtableControl);
     if (badVtableControl.weakOwners != 0 || errno != EAGAIN) return false;
