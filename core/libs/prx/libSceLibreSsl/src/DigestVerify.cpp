@@ -8,9 +8,11 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -137,6 +139,52 @@ const RsaPkeyContext& RequireRsaContextData(const PkeyContext& context, const ch
     return RequireRsaContextData(const_cast<PkeyContext&>(context), function);
 }
 
+struct RsaDigestSnapshot {
+    const EvpMd* source = nullptr;
+    EvpMd value {};
+};
+
+std::mutex gRsaDigestSnapshotsMutex;
+std::unordered_map<const RsaPkeyContext*, RsaDigestSnapshot> gRsaDigestSnapshots;
+
+void StoreRsaDigestSnapshot(const RsaPkeyContext* data, const EvpMd* source, const EvpMd* snapshot) {
+    const std::lock_guard<std::mutex> lock(gRsaDigestSnapshotsMutex);
+    if (!source || !snapshot) {
+        gRsaDigestSnapshots.erase(data);
+        return;
+    }
+    gRsaDigestSnapshots[data] = RsaDigestSnapshot {source, *snapshot};
+}
+
+void CopyRsaDigestSnapshot(const RsaPkeyContext* target, const RsaPkeyContext* source) {
+    const std::lock_guard<std::mutex> lock(gRsaDigestSnapshotsMutex);
+    const auto it = gRsaDigestSnapshots.find(source);
+    if (it == gRsaDigestSnapshots.end()) {
+        gRsaDigestSnapshots.erase(target);
+        return;
+    }
+    gRsaDigestSnapshots[target] = it->second;
+}
+
+void EraseRsaDigestSnapshot(const RsaPkeyContext* data) {
+    const std::lock_guard<std::mutex> lock(gRsaDigestSnapshotsMutex);
+    gRsaDigestSnapshots.erase(data);
+}
+
+void CopyIn(void* destination, const void* source, std::size_t bytes, const std::string& message);
+
+std::optional<EvpMd> ResolveRsaDigest(const RsaPkeyContext& data, const char* function) {
+    if (!data.digest) return std::nullopt;
+    {
+        const std::lock_guard<std::mutex> lock(gRsaDigestSnapshotsMutex);
+        const auto it = gRsaDigestSnapshots.find(&data);
+        if (it != gRsaDigestSnapshots.end() && it->second.source == data.digest) return it->second.value;
+    }
+    EvpMd digest {};
+    CopyIn(&digest, data.digest, sizeof(digest), std::string(function) + ": unreadable digest");
+    return digest;
+}
+
 int APS5_VABI RsaContextCopy(PkeyContext* target, PkeyContext* source) {
     if (!RsaContextInit(target)) return 0;
     const auto& from = RequireRsaContextData(*source, "pkey_rsa_copy");
@@ -145,6 +193,7 @@ int APS5_VABI RsaContextCopy(PkeyContext* target, PkeyContext* source) {
     to.bits = from.bits;
     to.padding = from.padding;
     to.digest = from.digest;
+    CopyRsaDigestSnapshot(&to, &from);
     return 1;
 }
 
@@ -173,10 +222,11 @@ int APS5_VABI RsaVerify(PkeyContext* context, const unsigned char* signature, st
     } rsaGuard {KeyOf(*context, "pkey_rsa_verify")};
     auto* rsa = rsaGuard.value;
     const int modulusSize = RSA_size_nid_postfix(rsa);
-    if (method.digest) {
+    const auto digest = ResolveRsaDigest(method, "pkey_rsa_verify");
+    if (digest) {
         if (method.padding == PaddingPkcs1) {
             if (signatureLength > static_cast<std::size_t>(std::numeric_limits<unsigned int>::max())) {
-                return RSA_verify_nid_postfix(method.digest->type, data, static_cast<unsigned int>(dataLength), nullptr, 0, rsa);
+                return RSA_verify_nid_postfix(digest->type, data, static_cast<unsigned int>(dataLength), nullptr, 0, rsa);
             }
             std::vector<unsigned char> signatureCopy;
             const unsigned char* verifySignature = signature;
@@ -184,7 +234,7 @@ int APS5_VABI RsaVerify(PkeyContext* context, const unsigned char* signature, st
                 CopyGuestBytes(signature, signatureLength, signatureCopy, "EVP_DigestVerifyFinal: unreadable signature");
                 verifySignature = signatureCopy.data();
             }
-            return RSA_verify_nid_postfix(method.digest->type, data, static_cast<unsigned int>(dataLength), verifySignature,
+            return RSA_verify_nid_postfix(digest->type, data, static_cast<unsigned int>(dataLength), verifySignature,
                 static_cast<unsigned int>(signatureLength), rsa);
         }
         if (method.padding == PaddingPss) NotImplemented_nid_no_patch("EVP_DigestVerifyFinal with RSA-PSS padding");
@@ -197,7 +247,7 @@ int APS5_VABI RsaVerify(PkeyContext* context, const unsigned char* signature, st
     }
     std::vector<unsigned char> signatureCopy;
     const unsigned char* decryptSignature = signature;
-    if (modulusSize > 0 && signatureLength == static_cast<std::size_t>(modulusSize)) {
+    if (modulusSize > 0 && signatureLength > 0 && signatureLength <= static_cast<std::size_t>(modulusSize)) {
         CopyGuestBytes(signature, signatureLength, signatureCopy, "EVP_DigestVerifyFinal: unreadable signature");
         decryptSignature = signatureCopy.data();
     }
@@ -216,10 +266,20 @@ bool CheckPaddingDigest(const EvpMd* digest, int padding) {
 int APS5_VABI RsaControl(PkeyContext* context, int command, int argument, void* pointer) {
     auto& data = RequireRsaContextData(*context, "pkey_rsa_ctrl");
     switch (command) {
-    case ControlMd:
-        if (!CheckPaddingDigest(static_cast<const EvpMd*>(pointer), data.padding)) return 0;
-        data.digest = static_cast<const EvpMd*>(pointer);
+    case ControlMd: {
+        const auto* digestPointer = static_cast<const EvpMd*>(pointer);
+        if (!digestPointer) {
+            data.digest = nullptr;
+            EraseRsaDigestSnapshot(&data);
+            return 1;
+        }
+        EvpMd digestSnapshot {};
+        CopyIn(&digestSnapshot, digestPointer, sizeof(digestSnapshot), "pkey_rsa_ctrl: unreadable digest");
+        if (!CheckPaddingDigest(&digestSnapshot, data.padding)) return 0;
+        data.digest = digestPointer;
+        StoreRsaDigestSnapshot(&data, digestPointer, &digestSnapshot);
         return 1;
+    }
     case ControlDigestInit:
         return 1;
     default:
@@ -234,6 +294,7 @@ int APS5_VABI RsaContextInit(PkeyContext* context) {
     data->bits = DefaultKeyBits;
     data->padding = PaddingPkcs1;
     data->saltLength = LongestSalt;
+    EraseRsaDigestSnapshot(data);
     context->data = data;
     context->generationInformation = data->generationInformation;
     context->generationInformationCount = 2;
@@ -244,6 +305,7 @@ void APS5_VABI RsaContextCleanup(PkeyContext* context) {
     auto* data = static_cast<RsaPkeyContext*>(context->data);
     if (!data) return;
     if (data->publicExponent) NotImplemented_nid_no_patch("pkey_rsa_cleanup of a key context with a keygen public exponent");
+    EraseRsaDigestSnapshot(data);
     free_nid_postfix(data->buffer);
     free_nid_postfix(data);
     context->data = nullptr;
@@ -483,9 +545,11 @@ int APS5_VABI EVP_DigestVerifyInit_nid_postfix(EvpMdContext* context, void** pct
     CopyIn(&localContext, context, sizeof(localContext), std::string(__func__) + ": unreadable digest context");
     if (!localContext.pkeyContext && !pkey) return 0;
     if (engine) NotImplemented_nid_no_patch((std::string(__func__) + ": ENGINE").c_str());
+    std::optional<EvpMd> localType;
     if (type) {
-        EvpMd localType {};
-        CopyIn(&localType, type, sizeof(localType), std::string(__func__) + ": unreadable digest");
+        EvpMd snapshot {};
+        CopyIn(&snapshot, type, sizeof(snapshot), std::string(__func__) + ": unreadable digest");
+        localType = snapshot;
     }
     CheckedWrite contextWrite;
     contextWrite.OpenOrThrow(context, sizeof(EvpMdContext), std::string(__func__) + ": unwritable digest context");
@@ -531,6 +595,10 @@ int APS5_VABI EVP_DigestVerifyInit_nid_postfix(EvpMdContext* context, void** pct
         }
     }
     if (ControlContext(pkeyContext, -1, OperationTypeSign, ControlMd, 0, const_cast<EvpMd*>(digest)) <= 0) return 0;
+    if (localType && method == &RsaMethod) {
+        auto& rsaData = RequireRsaContextData(*pkeyContext, __func__);
+        StoreRsaDigestSnapshot(&rsaData, digest, &*localType);
+    }
     if (pctx) {
         void* outPkeyContext = pkeyContext;
         pctxWrite.WriteOrThrow(&outPkeyContext, std::string(__func__) + ": unwritable pkey context output");

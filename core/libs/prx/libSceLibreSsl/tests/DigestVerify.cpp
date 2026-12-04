@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include "prx/libSceLibreSsl/include/PkeyContext.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -549,6 +550,26 @@ void GuestPointers(const Key& key) {
     Require(EVP_DigestVerifyFinal_nid_postfix(&context, guard.Guard(), (std::size_t {1} << 32) + validSig.size()) == 0,
         "narrowed 32-bit-wrapped signature length returns 0 without reading guard signature");
     Require(EVP_MD_CTX_cleanup_nid_postfix(&context) == 1, "cleanup after watched pctx");
+
+    EvpMd mutableDigest = *EVP_sha256_nid_postfix();
+    void* mutablePctx = nullptr;
+    Require(EVP_DigestVerifyInit_nid_postfix(&context, &mutablePctx, &mutableDigest, nullptr, key.pkey) == 1,
+        "init with guest copy of digest succeeds");
+    Require(EVP_DigestUpdate_nid_postfix(&context, Message, std::strlen(Message)) == 1,
+        "update with guest copy of digest succeeds");
+    mutableDigest.type = 999999;
+    Require(EVP_DigestVerifyFinal_nid_postfix(&context, const_cast<unsigned char*>(validSig.data()), validSig.size()) == 1,
+        "final uses retained validated digest snapshot after guest digest mutation");
+    auto* rsaPkeyCtx = static_cast<PkeyContext*>(mutablePctx);
+    auto* rsaData = static_cast<RsaPkeyContext*>(rsaPkeyCtx->data);
+    Require(rejectsKeepingErrno([&] {
+        PkeyContextControl_nid_no_patch(rsaPkeyCtx, -1, 1 << 4, 1, 0, guard.Guard());
+    }), "PkeyContextControl rejects unreadable digest");
+    rsaData->digest = guardMd;
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyFinal_nid_postfix(&context, const_cast<unsigned char*>(validSig.data()), validSig.size());
+    }), "final rejects tampered unreadable RsaPkeyContext digest");
+    Require(EVP_MD_CTX_cleanup_nid_postfix(&context) == 1, "cleanup after digest snapshot checks");
     Require(References(key) == 1, "guest pointer checks leave one key reference");
 }
 
