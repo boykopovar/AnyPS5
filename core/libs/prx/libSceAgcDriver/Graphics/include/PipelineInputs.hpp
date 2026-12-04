@@ -85,6 +85,12 @@ struct PipelineInputsContents {
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& compute);
 [[nodiscard]] PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path);
 
+[[nodiscard]] bool PipelineInputsEnabled();
+[[nodiscard]] std::filesystem::path PipelineInputsPath();
+void RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
+                                const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceCapture* capture);
+void FlushPipelineInputs();
+
 }
 
 #endif
