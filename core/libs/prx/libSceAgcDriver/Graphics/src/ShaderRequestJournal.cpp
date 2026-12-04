@@ -1402,6 +1402,8 @@ namespace {
 
 constexpr std::size_t MaxQueuedBytes = 64u * 1024u * 1024u;
 
+std::atomic<unsigned> runningWorkers{0u};
+
 class Journal {
 public:
     static Journal& Instance() {
@@ -1410,14 +1412,27 @@ public:
     }
 
     static Journal* Existing() {
-        return created().load(std::memory_order_acquire);
+        auto& state = lifecycle();
+        std::lock_guard lock(state.mutex);
+        return state.created;
+    }
+
+    static void ShutdownGlobal() {
+        Journal* journal = nullptr;
+        {
+            auto& state = lifecycle();
+            std::lock_guard lock(state.mutex);
+            state.stopped = true;
+            journal = state.created;
+        }
+        if (journal != nullptr) journal->Shutdown();
     }
 
     [[nodiscard]] bool Enabled() const { return enabled; }
     [[nodiscard]] const std::filesystem::path& Path() const { return path; }
 
     void Record(const ShaderRecompiler::RecompileRequest& request) {
-        if (!enabled) return;
+        if (!enabled || stopped.load(std::memory_order_acquire)) return;
         if (writer->capReached.load(std::memory_order_relaxed)) {
             writer->capStopped.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -1428,6 +1443,7 @@ public:
         pending.prepared = std::move(prepared);
         {
             std::lock_guard lock(mutex);
+            if (stopping) return;
             if (seenRequests.contains(pending.prepared.requestId)) {
                 fastDuplicates.fetch_add(1, std::memory_order_relaxed);
                 return;
@@ -1468,6 +1484,36 @@ public:
         idle.wait(lock, [&] { return startupDone && queue.empty() && !writing; });
     }
 
+    void Shutdown() {
+        if (!enabled) return;
+        if (workerId != std::thread::id{} && workerId == std::this_thread::get_id()) {
+            {
+                std::lock_guard lock(mutex);
+                stopping = true;
+                stopped.store(true, std::memory_order_release);
+                if (worker.joinable()) worker.detach();
+            }
+            wake.notify_all();
+            idle.notify_all();
+            return;
+        }
+        std::lock_guard stopLock(stopMutex);
+        std::thread toJoin;
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+            stopped.store(true, std::memory_order_release);
+            toJoin = std::move(worker);
+        }
+        wake.notify_all();
+        if (toJoin.joinable()) toJoin.join();
+        {
+            std::lock_guard lock(mutex);
+            startupDone = true;
+        }
+        idle.notify_all();
+    }
+
     ShaderRequestJournalCounters Totals() const {
         if (!enabled || writer == nullptr) return {};
         auto result = writer->totals();
@@ -1482,18 +1528,25 @@ private:
         std::size_t accountedBytes = 0u;
     };
 
-    static std::atomic<Journal*>& created() {
-        static std::atomic<Journal*> pointer{nullptr};
-        return pointer;
+    struct Lifecycle {
+        std::mutex mutex;
+        Journal* created = nullptr;
+        bool stopped = false;
+    };
+
+    static Lifecycle& lifecycle() {
+        static auto* state = new Lifecycle();
+        return *state;
     }
 
     static Journal* Create() {
-        auto* journal = new Journal();
-        created().store(journal, std::memory_order_release);
-        return journal;
+        auto& state = lifecycle();
+        std::lock_guard lock(state.mutex);
+        state.created = new Journal(state.stopped);
+        return state.created;
     }
 
-    Journal() {
+    explicit Journal(bool preStopped) {
         const char* flag = std::getenv("APS5_SHADER_REQUEST_JOURNAL");
         if (flag == nullptr || *flag == '\0' || std::strcmp(flag, "0") == 0) return;
         auto directory = ShaderRecompiler::ShaderCacheDirectory();
@@ -1503,25 +1556,61 @@ private:
         const auto maxBytes = configured("APS5_SHADER_REQUEST_JOURNAL_MAX_MIB", DefaultMaxMiB, std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
         writer = std::make_unique<JournalStore>(path, maxBytes);
         enabled = true;
-        Libc::StartHostThread([this] { run(); }).detach();
+        stopping = preStopped;
+        stopped.store(preStopped, std::memory_order_release);
+        if (stopping) {
+            startupDone = true;
+            return;
+        }
+        runningWorkers.fetch_add(1u, std::memory_order_acq_rel);
+        try {
+            worker = Libc::StartHostThread([this] { run(); });
+            workerId = worker.get_id();
+        } catch (...) {
+            runningWorkers.fetch_sub(1u, std::memory_order_acq_rel);
+            stopping = true;
+            stopped.store(true, std::memory_order_release);
+            startupDone = true;
+            throw;
+        }
     }
 
     void run() {
-        try {
-            if (writer->ensureIndexed()) {
-                std::set<Hash128> diskCodes;
-                std::set<Hash128> diskRequests;
-                const auto epoch = writer->snapshotIndex(diskCodes, diskRequests);
-                std::lock_guard lock(mutex);
-                syncedEpoch = epoch;
-                for (const auto& codeId : diskCodes) {
-                    confirmedCodes.insert(codeId);
-                    inflightCodes.erase(codeId);
+        struct ExitGuard {
+            Journal& self;
+            ~ExitGuard() {
+                {
+                    std::lock_guard lock(self.mutex);
+                    self.startupDone = true;
+                    self.writing = false;
                 }
-                seenRequests.merge(diskRequests);
+                self.idle.notify_all();
+                runningWorkers.fetch_sub(1u, std::memory_order_acq_rel);
             }
-        } catch (const std::exception& error) {
-            std::fprintf(stderr, "[shader-request-journal] initial index of %s failed: %s\n", path.string().c_str(), error.what());
+        } exitGuard{*this};
+
+        bool skipIndex = false;
+        {
+            std::lock_guard lock(mutex);
+            skipIndex = stopping && queue.empty();
+        }
+        if (!skipIndex) {
+            try {
+                if (writer->ensureIndexed()) {
+                    std::set<Hash128> diskCodes;
+                    std::set<Hash128> diskRequests;
+                    const auto epoch = writer->snapshotIndex(diskCodes, diskRequests);
+                    std::lock_guard lock(mutex);
+                    syncedEpoch = epoch;
+                    for (const auto& codeId : diskCodes) {
+                        confirmedCodes.insert(codeId);
+                        inflightCodes.erase(codeId);
+                    }
+                    seenRequests.merge(diskRequests);
+                }
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "[shader-request-journal] initial index of %s failed: %s\n", path.string().c_str(), error.what());
+            }
         }
         {
             std::lock_guard lock(mutex);
@@ -1532,7 +1621,11 @@ private:
             Pending pending;
             {
                 std::unique_lock lock(mutex);
-                wake.wait(lock, [&] { return !queue.empty(); });
+                wake.wait(lock, [&] { return !queue.empty() || stopping; });
+                if (queue.empty()) {
+                    idle.notify_all();
+                    break;
+                }
                 pending = std::move(queue.front());
                 queue.pop_front();
                 queuedBytes = queuedBytes >= pending.accountedBytes ? queuedBytes - pending.accountedBytes : 0u;
@@ -1585,6 +1678,7 @@ private:
     bool enabled = false;
     std::filesystem::path path;
     std::unique_ptr<JournalStore> writer;
+    std::mutex stopMutex;
     std::mutex mutex;
     std::condition_variable wake;
     std::condition_variable idle;
@@ -1596,6 +1690,10 @@ private:
     std::set<Hash128> seenRequests;
     bool startupDone = false;
     bool writing = false;
+    bool stopping = false;
+    std::atomic<bool> stopped{false};
+    std::thread worker;
+    std::thread::id workerId{};
     std::atomic<std::uint64_t> fastDuplicates{0u};
     std::atomic<bool> queueLimitReported{false};
 };
@@ -1617,6 +1715,14 @@ void RecordShaderRequest(const ShaderRecompiler::RecompileRequest& request) {
 void FlushShaderRequestJournal() {
     auto* journal = Journal::Existing();
     if (journal != nullptr && journal->Enabled()) journal->Flush();
+}
+
+void ShutdownShaderRequestJournal() {
+    Journal::ShutdownGlobal();
+}
+
+unsigned ShaderRequestJournalWorkers() {
+    return runningWorkers.load(std::memory_order_acquire);
 }
 
 ShaderRequestJournalCounters ShaderRequestJournalTotals() {
