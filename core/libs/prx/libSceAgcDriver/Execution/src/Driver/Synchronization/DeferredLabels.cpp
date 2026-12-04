@@ -259,6 +259,13 @@ bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegio
                 i = last;
                 continue;
             }
+            for (std::size_t at = i; at <= last; ++at) {
+                const auto outcome = GuestMemory::CompareMapped(regions[at].guestAddress, regions[at].bytes);
+                if (outcome == GuestMemory::Compare::Differs) return true;
+                if (mark && outcome == GuestMemory::Compare::Equal) compared[at].compared = true;
+            }
+            i = last;
+            continue;
         }
 #endif
         const auto outcome = GuestMemory::CompareMapped(regions[i].guestAddress, regions[i].bytes);
