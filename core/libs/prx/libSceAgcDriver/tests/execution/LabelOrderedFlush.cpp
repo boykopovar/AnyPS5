@@ -263,11 +263,17 @@ int main(int argc, char** argv) {
             const auto layout = AgcDriver::Graphics::DescribeSurface(descriptor);
             Require(layout.guestBytes == LargeSurfaceBytes && layout.guestBytes > StorageTexture::SmallStoreBytes && layout.guestBytes <= StorageTexture::OccasionalStoreBytes, "label ordered flush: the edge surface is outside the bounded tiled readback size");
             Require(descriptor.baseAddress % Block == LargeSurfaceOffset && (descriptor.baseAddress + layout.guestBytes) % Block != 0, "label ordered flush: the edge surface does not cross two partial 64 KiB writeback units");
+            const auto occasional = StorageTexture::OccasionalLabelStores();
+            const auto completion = StorageTexture::CompletionLabelStores();
             auto* label = &words[0];
             *label = 0;
             LabelAfterStore(surface, label, 256, 256, TileStandard4KB, StoreRowsCode, Stored, 256, 256, LargeSurfaceBytes / sizeof(std::uint32_t));
+            Require(StorageTexture::OccasionalLabelStores() == occasional + 1u && StorageTexture::CompletionLabelStores() == completion,
+                    "label ordered flush: the initial store was not counted only as occasional");
             *label = 0;
             LabelAfterStore(surface, label, 256, 256, TileStandard4KB, StoreRowsAgainCode, StoredAgain, 256, 256, LargeSurfaceBytes / sizeof(std::uint32_t));
+            Require(StorageTexture::OccasionalLabelStores() == occasional + 1u && StorageTexture::CompletionLabelStores() == completion + 1u,
+                    "label ordered flush: the repeated store was not counted only as a completion readback");
             auto* surfaceBytes = reinterpret_cast<std::uint8_t*>(surface.Texels());
             std::uint8_t firstValue = 0;
             std::memcpy(&firstValue, &Stored, 1);

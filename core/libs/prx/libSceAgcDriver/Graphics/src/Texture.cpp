@@ -5281,6 +5281,7 @@ std::optional<StorageTexture::WriteRecord> StorageTexture::LastWrite(std::uint64
 namespace {
 std::atomic<std::uint64_t> flipSerial{0};
 std::atomic<std::uint64_t> occasionalLabelStores{0};
+std::atomic<std::uint64_t> completionLabelStores{0};
 }
 
 void StorageTexture::NoteFlip() {
@@ -5293,6 +5294,10 @@ std::uint64_t StorageTexture::FlipSerial() {
 
 std::uint64_t StorageTexture::OccasionalLabelStores() {
     return occasionalLabelStores.load(std::memory_order_relaxed);
+}
+
+std::uint64_t StorageTexture::CompletionLabelStores() {
+    return completionLabelStores.load(std::memory_order_relaxed);
 }
 
 void StorageTexture::noteGpuWrite(std::uint32_t first, std::uint32_t count) {
@@ -6624,7 +6629,12 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         ~OrderedScope() { GpuOrderedFlush() = previous; }
     } ordered{gpuOrdered};
     std::vector<std::pair<std::uint64_t, std::size_t>> ranges;
-    std::vector<std::pair<std::uint64_t, std::size_t>> occasional;
+    struct TiledReadback {
+        std::uint64_t address;
+        std::size_t bytes;
+        bool completionOnly;
+    };
+    std::vector<TiledReadback> tiled;
     const auto hasPartialWritebackEdges = [](const StorageTexture* texture) {
         constexpr std::uint64_t writebackUnitBytes = 64 * 1024;
         const auto begin = texture->descriptor.baseAddress;
@@ -6720,11 +6730,16 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
             const bool writtenOccasionally = texture->writtenOccasionally.exchange(false, std::memory_order_relaxed);
             if (!writtenOccasionally && !(completionLabel && hasPartialWritebackEdges(texture))) continue;
             if (writtenOccasionally) occasionalLabelStores.fetch_add(1, std::memory_order_relaxed);
-            occasional.emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
+            tiled.push_back({texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes), !writtenOccasionally});
         }
     }
     for (const auto& [address, bytes] : ranges) static_cast<void>(FlushPending(address, bytes, nullptr, reason));
-    for (const auto& [address, bytes] : occasional) static_cast<void>(FlushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, device));
+    for (const auto& [address, bytes, completionOnly] : tiled) {
+        if (FlushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, device) && completionOnly) {
+            completionLabelStores.fetch_add(1, std::memory_order_relaxed);
+            CaptureTrace::Log("completion-label-storage flip=%llu image=%llx bytes=%zu", static_cast<unsigned long long>(FlipSerial()), static_cast<unsigned long long>(address), bytes);
+        }
+    }
 }
 
 std::size_t StorageTexture::StoreDrawnLinear(const char* reason) {
