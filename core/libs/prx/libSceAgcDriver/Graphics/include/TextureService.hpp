@@ -133,6 +133,7 @@ public:
         std::uint64_t unmapped = 0;
         std::uint64_t evicted = 0;
         std::uint64_t fullEvictions = 0;
+        std::uint64_t servingEvictions = 0;
         std::uint64_t serves = 0;
         std::uint64_t serveNanoseconds = 0;
         std::uint64_t presentWaits = 0;
@@ -246,7 +247,8 @@ private:
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder);
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
-    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes);
+    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, std::span<const std::uint64_t> kept = {});
+    bool evictUnserved(Recorder& recorder, std::size_t wanted);
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Recorder& recorder, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
@@ -275,6 +277,7 @@ private:
     std::map<VkSampler, SlotRef> samplerSlots;
     std::map<const void*, OwnerRef> owners;
     std::set<DeviceImageKeys::Key> retiring;
+    std::vector<std::uint64_t> serving;
     std::set<DeviceImageKeys::Key> perUseKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
     std::set<std::string> reportedReasons;
