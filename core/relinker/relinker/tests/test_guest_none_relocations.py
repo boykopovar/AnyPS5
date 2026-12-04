@@ -473,6 +473,36 @@ def main():
                 result, artifact, output = convert(f"{sce}-identical-dynamic-tag-strtab", "linux", image)
                 assert result.returncode == 0, (sce, result.stdout, result.stderr)
                 check_output(artifact.read_bytes(), "linux", [RELATIVE], [], UNCHANGED)
+
+                backup_case = work / f"{sce}-misaligned-lifecycle-backup" / "linux"
+                backup_modules = backup_case / "sce_module"
+                backup_modules.mkdir(parents=True)
+                valid_lifecycle = insert_dynamic_tag(module([RELATIVE], sce=sce, lifecycle=True, initial=0), 14, 1)
+                misaligned_backup = insert_dynamic_tag(module([(TARGET + 4, 8, FUNCTION)], sce=sce, lifecycle=True, initial=0), 14, 1)
+                (backup_modules / "module.prx").write_bytes(valid_lifecycle)
+                (backup_modules / "module.prx.esbak").write_bytes(misaligned_backup)
+                backup_source = backup_case / "input.elf"
+                backup_source.write_bytes(main_fixture())
+                backup_output = backup_case / "output.elf"
+                result = subprocess.run([str(relinker), str(backup_source), str(backup_output)],
+                                        capture_output=True, text=True, timeout=10)
+                assert result.returncode == 0, (sce, result.stdout, result.stderr)
+                assert "Skipping backup copy: sce_module/module.prx.esbak (same SONAME as sce_module/module.prx)" in result.stdout, result.stdout
+                assert (backup_case / "app0" / "sce_module" / "module.prx.guest.prx").is_file()
+                assert not (backup_case / "app0" / "sce_module" / "module.prx.esbak.guest.prx").exists()
+
+                non_backup_case = work / f"{sce}-misaligned-lifecycle-non-backup" / "linux"
+                non_backup_modules = non_backup_case / "sce_module"
+                non_backup_modules.mkdir(parents=True)
+                (non_backup_modules / "module.prx").write_bytes(module([RELATIVE], sce=sce, lifecycle=True, initial=0))
+                (non_backup_modules / "module.prx.esbak").write_bytes(misaligned_backup)
+                non_backup_source = non_backup_case / "input.elf"
+                non_backup_source.write_bytes(main_fixture())
+                non_backup_output = non_backup_case / "output.elf"
+                result = subprocess.run([str(relinker), str(non_backup_source), str(non_backup_output)],
+                                        capture_output=True, text=True, timeout=10)
+                assert result.returncode == 2 and "Misaligned guest lifecycle relocation" in result.stderr, (sce, result.returncode, result.stderr)
+                assert not non_backup_output.exists()
     print(f"Guest no-op relocation {group} tests passed")
 
 
