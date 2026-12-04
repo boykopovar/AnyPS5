@@ -326,9 +326,20 @@ struct SharedBackingScope {
 };
 #endif
 
+constexpr std::uint64_t GcnAddressLimit = std::uint64_t{1} << 40u;
+#if !defined(_WIN32) && defined(MAP_FIXED_NOREPLACE)
+#ifdef ANYPS5_ENABLE_ASAN
+constexpr std::uintptr_t FirstLowHint = 0x60000000;
+constexpr std::uintptr_t LowHintStep = std::uintptr_t{1} << 24u;
+#else
+constexpr std::uintptr_t FirstLowHint = std::uintptr_t{1} << 32u;
+constexpr std::uintptr_t LowHintStep = std::uintptr_t{1} << 32u;
+#endif
+#endif
+
 class TargetMemory {
 public:
-    explicit TargetMemory(std::size_t bytes, bool registerAllocation = false, bool initialise = true) : bytes(bytes), registered(registerAllocation) {
+    explicit TargetMemory(std::size_t bytes, bool registerAllocation = false, bool initialise = true, bool gcnAddressable = false) : bytes(bytes), registered(registerAllocation) {
 #ifdef _WIN32
         pointer = GuestArena::GuestArenaAllocate_nid_postfix(bytes, 65536u);
         GuestArena::GuestArenaCommit_nid_postfix(pointer, bytes, PAGE_READWRITE, bytes);
@@ -340,10 +351,17 @@ public:
             close(backing);
             Require(false, "cannot size or seal the native HTILE backing");
         }
-        void* raw = mmap(nullptr, bytes + 65536u, PROT_READ | PROT_WRITE, MAP_SHARED, backing, 0);
-        if (raw == MAP_FAILED) close(backing);
+        const auto map = [&](void* at, int flags) { return mmap(at, bytes + 65536u, PROT_READ | PROT_WRITE, MAP_SHARED | flags, backing, 0); };
 #else
-        void* raw = mmap(nullptr, bytes + 65536u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        const auto map = [&](void* at, int flags) { return mmap(at, bytes + 65536u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | flags, -1, 0); };
+#endif
+        void* raw = MAP_FAILED;
+#ifdef MAP_FIXED_NOREPLACE
+        for (std::uintptr_t hint = FirstLowHint; gcnAddressable && raw == MAP_FAILED && hint + bytes + 65536u <= GcnAddressLimit; hint += LowHintStep) raw = map(reinterpret_cast<void*>(hint), MAP_FIXED_NOREPLACE);
+#endif
+        if (raw == MAP_FAILED) raw = map(nullptr, 0);
+#ifdef __linux__
+        if (raw == MAP_FAILED) close(backing);
 #endif
         Require(raw != MAP_FAILED, "cannot allocate multisample target fixture");
         const auto begin = reinterpret_cast<std::uintptr_t>(raw);
@@ -357,6 +375,7 @@ public:
         GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(pointer, bytes);
 #endif
         Require(pointer != nullptr, "multisample target fixture allocation failed");
+        Require(!gcnAddressable || Address() + bytes <= GcnAddressLimit, "cannot place a PS4 depth fixture below 2^40");
         if (initialise) std::memset(pointer, 0xa5, bytes);
         if (registered) GuestAllocations::Mutation().Add(pointer, bytes, true, true, true);
     }
@@ -6373,7 +6392,7 @@ void CheckPs4Target(Context context, std::uint32_t samples, bool depthOnly) {
     const auto stencilBytes = static_cast<std::size_t>(stencilLayout.Bytes());
     const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
     Require(depthBytes == extent.width * extent.height * 4u * samples && stencilBytes == extent.width * extent.height * samples && metadataBytes == 16384u, "the PS4 depth fixture is not one 128x128 macro tile with one 16 KiB HTILE block");
-    TargetMemory memory(depthBytes, true), stencil(stencilBytes, true), metadata(65536u, true);
+    TargetMemory memory(depthBytes, true, true, true), stencil(stencilBytes, true, true, true), metadata(65536u, true, true, true);
     std::memset(stencil.Data(), 0x5a, stencilBytes);
     std::memset(metadata.Data(), 0, metadataBytes);
     const auto target = Ps4Target(memory.Address(), stencil.Address(), metadata.Address(), extent, samples, planes);
@@ -6455,7 +6474,7 @@ void CheckPs4Target(Context context, std::uint32_t samples, bool depthOnly) {
 
 void CheckPs4Refusals(Context context, std::uint32_t samples) {
     constexpr VkExtent2D extent{128u, 128u};
-    TargetMemory memory(extent.width * extent.height * 4u * samples, true), stencil(extent.width * extent.height * samples, true), metadata(65536u, true);
+    TargetMemory memory(extent.width * extent.height * 4u * samples, true, true, true), stencil(extent.width * extent.height * samples, true, true, true), metadata(65536u, true, true, true);
     std::memset(metadata.Data(), 0, 16384u);
     Recorder recorder(context);
     recorder.Activate();
