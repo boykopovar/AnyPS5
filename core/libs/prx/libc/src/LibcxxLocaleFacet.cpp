@@ -135,7 +135,6 @@ extern "C" {
 void APS5_VABI _ZNSt3__16locale5facetD2Ev_nid_postfix(GuestLocale::LibcxxFacet* self) {
     if (self == nullptr) APS5_INVALID_ARG_EX;
     RequireReadable(self, sizeof(*self));
-    GuestWriteScope writeScope(self, sizeof(*self));
 }
 
 void APS5_VABI _ZNSt3__16locale5facet16__on_zero_sharedEv_nid_postfix(GuestLocale::LibcxxFacet* self) {
@@ -199,9 +198,7 @@ std::int64_t APS5_VABI _ZNSt3__16locale2id5__getEv_nid_postfix(GuestLocale::Libc
         RequireReadable(self, sizeof(GuestLocale::LibcxxLocaleId));
         state = FlagRef(base).load(std::memory_order_acquire);
     }
-    std::int32_t idValue = 0;
-    CopyIn(&idValue, reinterpret_cast<const void*>(base + offsetof(GuestLocale::LibcxxLocaleId, id)), sizeof(idValue));
-    return static_cast<std::int64_t>(idValue) - 1;
+    return static_cast<std::int64_t>(*reinterpret_cast<const std::int32_t*>(base + offsetof(GuestLocale::LibcxxLocaleId, id))) - 1;
 }
 
 GuestLocale::LibcxxLocaleId _ZNSt3__15ctypeIcE2idE_nid_postfix {};

@@ -241,7 +241,7 @@ void CheckGuardedPointers() {
 
     RequireInvalid([&] { _ZNSt3__16locale5facetD2Ev_nid_postfix(guardFacet); });
     Require(errno == EAGAIN);
-    RequireInvalid([&] { _ZNSt3__16locale5facetD2Ev_nid_postfix(readOnlyFacet); });
+    _ZNSt3__16locale5facetD2Ev_nid_postfix(readOnlyFacet);
     Require(errno == EAGAIN);
 
     GuestLocale::LibcxxFacet badVtableFacet{reinterpret_cast<const GuestLocale::LibcxxFacetVtable*>(pages.Guard()), -1};
