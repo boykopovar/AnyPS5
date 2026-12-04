@@ -284,9 +284,13 @@ public:
             }
             if (_publication.load(std::memory_order_acquire)) {
                 bool opened = false;
+                bool consistent = true;
                 for (;;) {
                     const auto before = _publicationRunsGeneration.load(std::memory_order_acquire);
-                    if ((before & 1u) != 0u) continue;
+                    if ((before & 1u) != 0u) {
+                        consistent = false;
+                        break;
+                    }
                     const auto count = _publicationRunCount.load(std::memory_order_acquire);
                     opened = false;
                     for (std::size_t index = 0; index < count; ++index) {
@@ -301,7 +305,7 @@ public:
                     const auto after = _publicationRunsGeneration.load(std::memory_order_acquire);
                     if (before == after) break;
                 }
-                if (!opened) return publicationPageWritable(address);
+                if (consistent && !opened) return publicationPageWritable(address);
             } else {
                 if (publicationPageWritable(address)) return true;
                 if (_publication.load(std::memory_order_acquire) || _publicationRecovery.load(std::memory_order_acquire)) continue;
