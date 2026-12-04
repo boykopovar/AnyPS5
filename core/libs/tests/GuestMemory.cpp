@@ -3756,26 +3756,48 @@ static bool ChildExitsWithin(pid_t child, std::chrono::milliseconds limit) {
     return false;
 }
 
+static std::atomic<bool> scanForkArmed{false};
+static std::atomic<bool> scanForkPreparing{false};
+static std::atomic<bool> scanForkForked{false};
+
+static bool WaitFor(const std::atomic<bool>& flag, std::chrono::milliseconds limit) {
+    for (const auto deadline = std::chrono::steady_clock::now() + limit; !flag.load();) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
 static void CheckHostMappingForkDuringScan() {
+    static const bool hooked = [] {
+        HostMapping::ScanLock();
+        return pthread_atfork([] { if (scanForkArmed.load()) scanForkPreparing.store(true); },
+                              [] { if (scanForkArmed.load()) scanForkForked.store(true); }, nullptr) == 0;
+    }();
+    Require(hooked);
+    scanForkPreparing.store(false);
+    scanForkForked.store(false);
     std::atomic<bool> scanning{false};
-    std::atomic<bool> forking{false};
+    bool overlapped = false;
     std::thread scanner([&] {
         HostMapping::ScanLines("CheckHostMappingForkDuringScan", [&](const char*, std::size_t) {
             scanning.store(true);
-            while (!forking.load()) std::this_thread::yield();
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            overlapped = WaitFor(scanForkPreparing, std::chrono::seconds(10));
+            WaitFor(scanForkForked, std::chrono::milliseconds(200));
             return false;
         });
     });
     while (!scanning.load()) std::this_thread::yield();
-    forking.store(true);
+    scanForkArmed.store(true);
     const pid_t child = fork();
     if (child == 0) {
         int local = 0;
         _exit(HostMapping::ScanMaps(reinterpret_cast<std::uint64_t>(&local), "CheckHostMappingForkDuringScan").has_value() ? 0 : 1);
     }
+    scanForkArmed.store(false);
     scanner.join();
     Require(child > 0);
+    Require(overlapped);
     Require(ChildExitsWithin(child, std::chrono::seconds(10)));
     int local = 0;
     Require(HostMapping::ScanMaps(reinterpret_cast<std::uint64_t>(&local), "CheckHostMappingForkDuringScan").has_value());
