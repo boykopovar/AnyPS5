@@ -8336,7 +8336,16 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
     return result;
 }
 
+namespace {
+std::atomic<std::uint64_t> drawSetWrites{0};
+}
+
+std::uint64_t ShaderResources::DrawSetWrites() {
+    return drawSetWrites.load(std::memory_order_relaxed);
+}
+
 void ShaderResources::writeDrawSets(DrawBindings& result, const BdaResources* faultRecord) const {
+    drawSetWrites.fetch_add(1, std::memory_order_relaxed);
     Require(context.descriptorCache != nullptr, "draw snapshots require a descriptor cache");
     std::array<bool, 2> described{};
     for (const auto& binding : bindings) described[setOf(binding)] = true;

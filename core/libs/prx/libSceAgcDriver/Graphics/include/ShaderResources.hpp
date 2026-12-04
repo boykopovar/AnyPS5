@@ -372,6 +372,7 @@ public:
     bool RetakeSpace() { return guestMemory.RetakeSpace(); }
     bool RebaseSpace();
     bool SpaceRebased() const { return spaceRebased; }
+    static std::uint64_t DrawSetWrites();
     bool SpaceHeld() const { return guestMemory.SpaceHeld(); }
     SnapshotService SnapshotsServedInPlace(std::span<const GuestMemorySnapshot> snapshots) const { return guestMemory.SnapshotsServedInPlace(snapshots); }
     std::shared_ptr<const void> ReleaseSpace() { return guestMemory.ReleaseSpace(); }

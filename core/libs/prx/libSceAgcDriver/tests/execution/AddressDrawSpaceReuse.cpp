@@ -537,6 +537,9 @@ void MappedRead(Scene& scene) {
     scene.Store(scene.constants, 0, 70);
     scene.PointThrough(Slot, scene.constants.Address());
     Require(scene.DrawnColor() == 70 && scene.DrawnColor() == 70, "address draw space reuse: the draws through a pointer before the mapping did not read the guest constant");
+    const auto plainSets = AgcDriver::Graphics::ShaderResources::DrawSetWrites();
+    Require(scene.DrawnColor() == 70 && scene.DrawnColor() == 70, "address draw space reuse: the repeated draws through a pointer before the mapping did not read the guest constant");
+    const auto plainHits = AgcDriver::Graphics::ShaderResources::DrawSetWrites() - plainSets;
     scene.Point(scene.constants.Address());
     Require(scene.DrawnColor() == 70 && scene.DrawnColor() == 70, "address draw space reuse: the direct draws before the mapping did not read the guest constant");
     Pages mapped{BlockBytes};
@@ -561,7 +564,13 @@ void MappedRead(Scene& scene) {
     } else {
         Require(outcomes[AddressDrawReuse::SpaceChanged] == 1 && outcomes.Total() == 1 && Builds() == built + 1, "address draw space reuse: with APS5_NO_SPACE_REBASE a cached draw after another draw built the new address space counted " + outcomes.Text() + ", expected one refusal for a space change and a build");
     }
-    Require(scene.DrawnColor() == 130, "address draw space reuse: the repeated draw through the pointer into the mapped allocation did not read it");
+    {
+        const auto sets = AgcDriver::Graphics::ShaderResources::DrawSetWrites();
+        const auto built = Builds();
+        Require(scene.DrawnColor() == 130 && scene.DrawnColor() == 130, "address draw space reuse: the repeated draws through the pointer into the mapped allocation did not read it");
+        const auto hits = AgcDriver::Graphics::ShaderResources::DrawSetWrites() - sets;
+        if (Rebasing() && !Transitions()) Require(Builds() == built && hits <= plainHits, "address draw space reuse: two repeated draws rebased onto the new address space wrote " + std::to_string(hits) + " draw descriptor sets and " + std::to_string(Builds() - built) + " builds, expected no build and no more than the " + std::to_string(plainHits) + " sets of two repeated draws before the mapping");
+    }
     scene.Point(scene.constants.Address());
     Require(scene.DrawnColor() == 70, "address draw space reuse: the direct draw after the mapped reads did not read the guest constant");
     scene.Wait();
