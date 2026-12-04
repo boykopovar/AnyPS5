@@ -278,8 +278,14 @@ int main() {
         return entryUndefined && backedgeStore;
     });
 
-    passed &= run("an election readlane over ballot masks rewrites to readfirstlane of the participation mask", [] {
+    passed &= run("an election readlane whose ballot is in a different block than the read is not rewritten", [] {
         auto el = electionRead(false, false);
+        const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u, 64u);
+        return stats.rewrittenReads == 0u && el.read->Opcode() == IrOpcode::ReadLane;
+    });
+
+    passed &= run("an election readlane over ballot masks in the same block rewrites to readfirstlane of the participation mask", [] {
+        auto el = electionShaped(false, false, 0xffffffffu, 32u, false, IrType::U32);
         const auto stats = ReadLaneEliminator{}.Eliminate(el.b.program, 64u, 64u);
         if (stats.rewrittenReads != 1u || el.read->Opcode() != IrOpcode::Identity) return false;
         const IrValue* rfl = el.read->Argument(0)->Resolve();
@@ -312,7 +318,7 @@ int main() {
     });
 
     passed &= run("an election readlane use in the memory read offset two levels below the descriptor is rewritten", [] {
-        auto el = electionRead(false, false);
+        auto el = electionShaped(false, false, 0xffffffffu, 32u, false, IrType::U32);
         auto& b = el.b;
         auto& scaled = b.emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {el.read, &b.constant(4u)});
         auto& base = b.unknown();

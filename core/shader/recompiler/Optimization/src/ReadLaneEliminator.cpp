@@ -682,7 +682,7 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
                     if (election.matched && waveSize == hostSubgroupSize) {
                     IrValue* ballotLo = nullptr;
                     IrValue* ballotHi = nullptr;
-                    if (singleBallotMask(election.maskLo, ballotLo) && (election.maskHi == nullptr || (singleBallotMask(election.maskHi, ballotHi) && ballotHi == ballotLo))) {
+                    if (singleBallotMask(election.maskLo, ballotLo) && ballotLo->Parent() == inst->Parent() && (election.maskHi == nullptr || (singleBallotMask(election.maskHi, ballotHi) && ballotHi == ballotLo))) {
                         IrValue& rfl = buildElectionReadFirstLane(program, block.get(), inst, election, waveSize);
                         inst->ReplaceUsesWith(&rfl, true);
                         stats.rewrittenReads++;
