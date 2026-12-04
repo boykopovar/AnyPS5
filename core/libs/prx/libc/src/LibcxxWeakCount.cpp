@@ -61,6 +61,12 @@ bool CopyIn(const void* source, T& out) {
         GuestCopyIn_nid_no_patch(&out, source, sizeof(T));
 }
 
+void CheckControlBlock(LibcxxWeakCount* self) {
+    const ErrnoGuard savedErrno;
+    if (reinterpret_cast<std::uintptr_t>(self) % alignof(LibcxxWeakCount) != 0 || !GuestWritable_nid_no_patch(self, sizeof(*self)))
+        throw std::invalid_argument("libc++ weak reference: invalid control block");
+}
+
 bool IsExecutableAddress(const void* address) {
     if (!address) return false;
     const ErrnoGuard savedErrno;
@@ -99,15 +105,8 @@ bool IsExecutableAddress(const void* address) {
 extern "C" {
 
 LibcxxWeakCount* APS5_VABI _ZNSt3__119__shared_weak_count4lockEv_nid_postfix(LibcxxWeakCount* self) {
-    const ErrnoGuard savedErrno;
-    if (!self || reinterpret_cast<std::uintptr_t>(self) % alignof(LibcxxWeakCount) != 0 ||
-        !ValidSpan(self, sizeof(*self)))
-        throw std::invalid_argument("libc++ weak reference: invalid control block");
-    const GuestArena::HostWrite write(self, sizeof(*self));
-    if (!write.Open() || !GuestWritable_nid_no_patch(self, sizeof(*self)))
-        throw std::invalid_argument("libc++ weak reference: invalid control block");
-    const auto base = reinterpret_cast<std::uintptr_t>(self);
-    std::atomic_ref owners(*reinterpret_cast<std::uint64_t*>(base + offsetof(LibcxxWeakCount, sharedOwners)));
+    CheckControlBlock(self);
+    std::atomic_ref owners(self->sharedOwners);
     auto count = owners.load();
     while (count != UINT64_MAX) {
         if (owners.compare_exchange_weak(count, count + 1)) return self;
@@ -116,18 +115,12 @@ LibcxxWeakCount* APS5_VABI _ZNSt3__119__shared_weak_count4lockEv_nid_postfix(Lib
 }
 
 void APS5_VABI _ZNSt3__119__shared_weak_count14__release_weakEv_nid_postfix(LibcxxWeakCount* self) {
+    CheckControlBlock(self);
+    std::atomic_ref owners(self->weakOwners);
+    if (owners.fetch_sub(1, std::memory_order_acq_rel) != 0) return;
     void (APS5_VABI* cleanup)(LibcxxWeakCount*) = nullptr;
     {
         const ErrnoGuard savedErrno;
-        if (!self || reinterpret_cast<std::uintptr_t>(self) % alignof(LibcxxWeakCount) != 0 ||
-            !ValidSpan(self, sizeof(*self)))
-            throw std::invalid_argument("libc++ weak reference: invalid control block");
-        const GuestArena::HostWrite write(self, sizeof(*self));
-        if (!write.Open() || !GuestWritable_nid_no_patch(self, sizeof(*self)))
-            throw std::invalid_argument("libc++ weak reference: invalid control block");
-        const auto base = reinterpret_cast<std::uintptr_t>(self);
-        std::atomic_ref owners(*reinterpret_cast<std::int64_t*>(base + offsetof(LibcxxWeakCount, weakOwners)));
-        if (owners.fetch_sub(1, std::memory_order_acq_rel) != 0) return;
         struct WeakCountRollback {
             std::atomic_ref<std::int64_t> counter;
             bool active = true;
@@ -137,7 +130,7 @@ void APS5_VABI _ZNSt3__119__shared_weak_count14__release_weakEv_nid_postfix(Libc
         } rollback{owners};
         const void* vtablePointer = nullptr;
         LibcxxWeakCountVtable vtable{};
-        if (!CopyIn(reinterpret_cast<const void*>(base + offsetof(LibcxxWeakCount, vtable)), vtablePointer) ||
+        if (!CopyIn(&self->vtable, vtablePointer) ||
             !vtablePointer || !CopyIn(vtablePointer, vtable) || !vtable.onZeroSharedWeak ||
             !IsExecutableAddress(reinterpret_cast<const void*>(vtable.onZeroSharedWeak)))
             throw std::invalid_argument("libc++ weak reference: invalid cleanup callback");
