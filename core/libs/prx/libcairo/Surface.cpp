@@ -74,7 +74,7 @@ CairoSurface* APS5_VABI cairo_surface_create_similar(CairoSurface* other, int co
 CairoSurface* APS5_VABI cairo_surface_create_for_rectangle(CairoSurface* target,
                                                            double x, double y,
                                                            double width, double height) {
-    if (!target && width >= 0 && height >= 0) GuestFault_nid_no_patch(__func__);
+    if (!target && !(width < 0 || height < 0)) GuestFault_nid_no_patch(__func__);
     return Guest(aps5_cairo_surface_create_for_rectangle(Backend(target), x, y, width, height));
 }
 
