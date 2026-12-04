@@ -3003,8 +3003,9 @@ void APS5_VABI _ZN3sce4Json5ArrayC1Ev(Array* self) {
 void APS5_VABI _ZN3sce4Json5ArrayC1ERKS1_(Array* self, const Array* other) {
     const auto source = LoadGuest<Array>(other, __func__);
     RequireGuestWritable<Array>(self, __func__);
-    if (GuestRangesOverlap(self, sizeof(Array), other, sizeof(Array))) NotImplemented_nid_no_patch(__func__);
+    const bool aliased = GuestRangesOverlap(self, sizeof(Array), other, sizeof(Array));
     StoreGuest(self, Array{}, __func__);
+    if (aliased) return;
     if (!source.items) return;
     Array local{};
     Construct(local, self, __func__);
@@ -3057,7 +3058,6 @@ struct ScopedArrayIteratorState {
 ArrayIterator* APS5_VABI _ZN3sce4Json5Array6insertERKNS1_8iteratorERKNS0_5ValueE(ArrayIterator* result, Array* self, const ArrayIterator* position, const Value* value) {
     const auto array = LoadGuest<Array>(self, __func__);
     RequireGuestWritable<ArrayIterator>(result, __func__);
-    if (GuestRangesOverlap(result, sizeof(ArrayIterator), self, sizeof(Array))) NotImplemented_nid_no_patch(__func__);
     if (!array.items) {
         ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
         if (out.state) out.state->position = nullptr;
@@ -3071,11 +3071,6 @@ ArrayIterator* APS5_VABI _ZN3sce4Json5Array6insertERKNS1_8iteratorERKNS0_5ValueE
     if (!hasPosState || !posState.position || !array.items->head) NotImplemented_nid_no_patch(__func__);
     Value item{};
     if (!GuestCopyIn_nid_no_patch(&item, value, sizeof(item))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    if (GuestRangesOverlap(result, sizeof(ArrayIterator), position, sizeof(ArrayIterator)) ||
-        GuestRangesOverlap(result, sizeof(ArrayIterator), pos.state, sizeof(ArrayIteratorState)) ||
-        GuestRangesOverlap(result, sizeof(ArrayIterator), value, sizeof(Value))) {
-        NotImplemented_nid_no_patch(__func__);
-    }
     ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
     if (out.state) out.state->position = nullptr;
     ArrayLink* inserted;
@@ -3105,7 +3100,11 @@ void APS5_VABI _ZN3sce4Json5Array9push_backERKNS0_5ValueE(Array* self, const Val
 ArrayIterator* APS5_VABI _ZNK3sce4Json5Array5beginEv(ArrayIterator* result, const Array* self) {
     const auto array = LoadGuest<Array>(self, __func__);
     RequireGuestWritable<ArrayIterator>(result, __func__);
-    if (GuestRangesOverlap(result, sizeof(ArrayIterator), self, sizeof(Array))) NotImplemented_nid_no_patch(__func__);
+    if (GuestRangesOverlap(result, sizeof(ArrayIterator), self, sizeof(Array))) {
+        const ScopedArrayIteratorState discarded{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
+        StoreGuest(result, ArrayIterator{}, __func__);
+        return result;
+    }
     ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
     if (out.state) out.state->position = array.items && array.items->head ? array.items->head->next : nullptr;
     if (array.items && (!array.items->head || !array.items->head->next)) out.Reset();
@@ -3115,7 +3114,11 @@ ArrayIterator* APS5_VABI _ZNK3sce4Json5Array5beginEv(ArrayIterator* result, cons
 ArrayIterator* APS5_VABI _ZNK3sce4Json5Array3endEv(ArrayIterator* result, const Array* self) {
     const auto array = LoadGuest<Array>(self, __func__);
     RequireGuestWritable<ArrayIterator>(result, __func__);
-    if (GuestRangesOverlap(result, sizeof(ArrayIterator), self, sizeof(Array))) NotImplemented_nid_no_patch(__func__);
+    if (GuestRangesOverlap(result, sizeof(ArrayIterator), self, sizeof(Array))) {
+        const ScopedArrayIteratorState discarded{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
+        StoreGuest(result, ArrayIterator{}, __func__);
+        return result;
+    }
     ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
     if (out.state) out.state->position = array.items ? array.items->head : nullptr;
     if (array.items && !array.items->head) out.Reset();
@@ -3155,7 +3158,6 @@ void APS5_VABI _ZN3sce4Json5Array8pop_backEv(Array* self) {
 ArrayIterator* APS5_VABI _ZN3sce4Json5Array5eraseERKNS1_8iteratorE(ArrayIterator* result, Array* self, const ArrayIterator* position) {
     const auto array = LoadGuest<Array>(self, __func__);
     RequireGuestWritable<ArrayIterator>(result, __func__);
-    if (GuestRangesOverlap(result, sizeof(ArrayIterator), self, sizeof(Array))) NotImplemented_nid_no_patch(__func__);
     if (!array.items) {
         ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
         if (out.state) out.state->position = nullptr;
@@ -3167,10 +3169,6 @@ ArrayIterator* APS5_VABI _ZN3sce4Json5Array5eraseERKNS1_8iteratorE(ArrayIterator
     ArrayIteratorState posState{};
     const bool hasPosState = hasPos && pos.state && GuestCopyIn_nid_no_patch(&posState, pos.state, sizeof(posState));
     if (!hasPosState || !posState.position || posState.position == array.items->head) NotImplemented_nid_no_patch(__func__);
-    if (GuestRangesOverlap(result, sizeof(ArrayIterator), position, sizeof(ArrayIterator)) ||
-        GuestRangesOverlap(result, sizeof(ArrayIterator), pos.state, sizeof(ArrayIteratorState))) {
-        NotImplemented_nid_no_patch(__func__);
-    }
     ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
     if (out.state) out.state->position = nullptr;
     auto* link = posState.position;
@@ -3237,7 +3235,8 @@ void APS5_VABI _ZN3sce4Json5Array8iteratorC1ERKS2_(ArrayIterator* self, const Ar
     RequireGuestWritable<ArrayIterator>(self, __func__);
     if (GuestRangesOverlap(self, sizeof(ArrayIterator), other, sizeof(ArrayIterator)) ||
         (source.state && GuestRangesOverlap(self, sizeof(ArrayIterator), source.state, sizeof(ArrayIteratorState)))) {
-        NotImplemented_nid_no_patch(__func__);
+        StoreGuest(self, ArrayIterator{}, __func__);
+        return;
     }
     ScopedArrayIteratorState out{source.state ? static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState))) : nullptr};
     if (out.state) *out.state = sourceState;
