@@ -139,8 +139,7 @@ bool SelectCpuSets(HANDLE thread, const CpuTopology::CpuSet& set, const std::vec
     using SetCpuSets = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
     static const auto setSelected = ThreadName::Resolve<SetCpuSets>("SetThreadSelectedCpuSets");
     if (setSelected == nullptr) return false;
-    std::vector<ULONG> ids(allowed.begin(), allowed.end());
-    if (ids.empty()) ids.push_back(set.id);
+    const std::vector<ULONG> ids = allowed.empty() ? std::vector<ULONG>(1, set.id) : std::vector<ULONG>(allowed.begin(), allowed.end());
     return setSelected(thread, ids.data(), static_cast<ULONG>(ids.size())) != 0;
 }
 #else
