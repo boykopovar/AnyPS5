@@ -3389,10 +3389,11 @@ static void copyOwnBytes(std::uint64_t address, std::span<const std::byte> sourc
     std::memcpy(reinterpret_cast<void*>(address), source.data(), source.size());
 }
 
-std::uint64_t StoreOwnBytes(std::uint64_t address, std::span<const std::byte> source) {
+std::uint64_t StoreOwnBytes(std::uint64_t address, std::span<const std::byte> source, const std::function<void()>& stored) {
     return StoreOwnBytes(address, source.size(), [&](std::span<std::byte> image) {
         copyOwnBytes(address, source);
         if (!image.empty()) std::memcpy(image.data(), source.data(), source.size());
+        if (stored) stored();
     });
 }
 
@@ -4681,7 +4682,7 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
     return lost;
 }
 
-void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment) {
+void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment, const std::function<void()>& stored) {
     if (source.empty()) return;
     // A store, as in WriteChanged.
     const ReadSiteScope site(ReadSite::Store);
@@ -4695,6 +4696,7 @@ void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t
         if (source.size() >= PageBytes) copyOwnBytes(address, source);
         else std::memcpy(destination, source.data(), source.size());
         if (!image.empty()) std::memcpy(image.data(), source.data(), source.size());
+        if (stored) stored();
     });
 }
 

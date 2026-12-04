@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Execution/include/DisplayBuffer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "SceShaders.hpp"
 #include "SceTypes.hpp"
@@ -51,6 +52,9 @@ public:
     }
     static void NoteGpuFill(std::uint64_t address, std::uint64_t bytes, const std::array<std::uint32_t, 4>& pattern) {
         if (notingGpuStores.load(std::memory_order_relaxed)) Active()->noteGpuFill(address, bytes, pattern);
+    }
+    static void StoreGpuBytes(std::uint64_t address, std::span<const std::byte> bytes, std::size_t alignment = 1) {
+        GuestMemory::Write(address, bytes, alignment, [&] { NoteGpuStore(address, bytes); });
     }
     void RewindTailFlips(std::uint64_t flips);
     static void MergeOverlappingBlocks(std::vector<std::pair<std::uint64_t, std::uint64_t>>& blocks);
