@@ -183,8 +183,7 @@ int main(int argc, char** argv) {
             "Initialize creates the lock");
     Require(std::all_of(freshLock + 8, freshLock + 16, [](auto b) { return b == 0; }), "Initialize clears both codec flags");
     Require(std::all_of(freshLock + 16, fresh + sizeof(fresh), [](auto b) { return b == 0xa5; }), "Initialize writes nothing past the flags");
-    Require(scePthreadRwlockDestroy(&freshRwlock) == 0 && sceAjmiFinalize(freshAjmi) == 0 && sceAjmFinalize(freshAjm) == 0,
-            "release the caller context");
+    Require(sceAudiodecTerminate(fresh) == 0, "release the caller context");
     Require(sceAudiodecInitialize(reinterpret_cast<void*>(0x10)) == static_cast<int>(0x80930005u), "Initialize unwritable context");
 
     bool termNullCaught = false;
@@ -387,6 +386,23 @@ int main(int argc, char** argv) {
     aacCtrl.pAuInfo = &au;
     aacCtrl.pPcmItem = &pcm;
 
+    Require(sceAudiodecDeleteDecoderEx(reference.data(), static_cast<std::uint32_t>(handle)) == ErrorInvalidHandle,
+            "DeleteDecoderEx preserves a native decoder owned by another context");
+    au.p_au_addr = reinterpret_cast<void*>(0x10);
+    errno = 71;
+    Require(sceAudiodecDecode2Ex(liveCtx, static_cast<std::uint32_t>(handle), &aacCtrl) == ErrorInvalidAuPointer && errno == 71,
+            "Decode2Ex rejects unreadable AU input and preserves errno");
+    au.p_au_addr = const_cast<std::uint8_t*>(AAC_ADTS);
+    au.ui_au_size = 1024 * 1024 + 1;
+    bool oversizedAuCaught = false;
+    try {
+        sceAudiodecDecode2Ex(liveCtx, static_cast<std::uint32_t>(handle), &aacCtrl);
+    } catch (const std::runtime_error&) {
+        oversizedAuCaught = true;
+    }
+    Require(oversizedAuCaught, "Decode2Ex refuses an oversized AU before copying it");
+    au.ui_au_size = sizeof(AAC_ADTS);
+
     Require(sceAudiodecDecodeEx(liveCtx, static_cast<std::uint32_t>(handle), &aacCtrl) == 0, "DecodeEx M4AAC succeeds");
     Require(au.ui_au_size > 0 && pcm.ui_pcm_size > 0, "DecodeEx consumes input and produces PCM");
 
@@ -464,9 +480,14 @@ int main(int argc, char** argv) {
 
     std::uint32_t liveAjmContext = 0;
     Require(sceAudiodecGetAjmContext(liveCtx, nullptr, &liveAjmContext) == 0, "Get live AJM context");
+    alignas(8) unsigned char savedContext[sizeof(liveCtx)];
+    std::memcpy(savedContext, liveCtx, sizeof(savedContext));
     Require(sceAudiodecTerminate(liveCtx) == 0, "Terminate live context");
     Require(sceAjmInstanceDestroy(liveAjmContext, static_cast<std::uint32_t>(mp3Handle)) == static_cast<int>(0x80930003u),
             "Terminate releases the live decoder's AJM instance");
+    Require(sceAudiodecCreateDecoderEx(savedContext, &mp3Ctrl, 2) == static_cast<int>(0x80930002u),
+            "CreateDecoderEx rejects a copy of the terminated context");
+    Require(sceAudiodecTerminate(savedContext) == 0, "Repeated termination leaves the context retired");
 
     Require(sceAudiodecRegisterCodec(reference.data(), 3) == 0, "Register M4AAC on module context");
     const int modHandle = sceAudiodecCreateDecoderEx(reference.data(), &aacCtrl, 3);

@@ -53,6 +53,8 @@ constexpr int AudiodecErrorAlreadyRegistered = static_cast<int>(0x80930009u);
 constexpr int AudiodecErrorNotRegistered = static_cast<int>(0x8093000Au);
 constexpr int AjmRetry = static_cast<int>(0x80931007u);
 constexpr int AjmInvalidParameter = static_cast<int>(0x80930008u);
+constexpr int AjmInvalidContextPointer = static_cast<int>(0x80930005u);
+constexpr int AjmInvalidContext = static_cast<int>(0x80930002u);
 constexpr int AjmInvalidInstance = static_cast<int>(0x80930003u);
 constexpr std::uint32_t TypeAt9 = 1;
 constexpr std::uint32_t TypeMp3 = 2;
@@ -61,6 +63,7 @@ constexpr std::uint32_t M4aacConfigAdts = 0;
 constexpr std::uint32_t M4aacConfigRaw = 1;
 constexpr std::int32_t M4aacResultDecodeError = static_cast<std::int32_t>(0x80000001u);
 constexpr std::int32_t M4aacResultInsufficientData = static_cast<std::int32_t>(0x80000004u);
+constexpr std::size_t MaxDecode2InputBytes = 1024 * 1024;
 using ContextIds = std::array<std::uint32_t, 2>;
 
 union ParamBuffer {
@@ -89,8 +92,16 @@ struct NativeInstance {
     Audiodec::DecodeResult pendingResult{};
 };
 
+struct NativeContext {
+    std::uint32_t ajmiId;
+    PthreadRwlock* lock;
+    bool terminating = false;
+};
+
+std::mutex g_contextsMutex;
+std::unordered_map<std::uint32_t, NativeContext> g_contexts;
 std::mutex g_instancesMutex;
-std::unordered_map<std::uint32_t, NativeInstance> g_instances;
+std::unordered_map<std::uint32_t, std::shared_ptr<NativeInstance>> g_instances;
 
 constexpr int MaxRetries = 1000;
 
@@ -122,18 +133,10 @@ struct ModuleContext {
     ModuleStorage storage{};
     int status;
 
-    ModuleContext() {
-        status = RetryService([&] { return sceAjmiInitialize(0, &storage.ids[0]); });
-        if (status < 0) return;
-        status = RetryService([&] { return sceAjmInitialize(0, &storage.ids[1]); });
-        if (status < 0) return;
-        status = scePthreadRwlockInit(&storage.lock, nullptr, nullptr);
-    }
+    ModuleContext() : status(sceAudiodecInitialize(storage.ids.data())) {}
 
     ~ModuleContext() {
-        if (storage.lock) scePthreadRwlockDestroy(&storage.lock);
-        if (storage.ids[0]) RetryService([&] { return sceAjmFinalize(storage.ids[0]); });
-        if (storage.ids[1]) RetryService([&] { return sceAjmFinalize(storage.ids[1]); });
+        if (status == 0) sceAudiodecTerminate(storage.ids.data());
     }
 
     const unsigned char* data() const {
@@ -305,17 +308,19 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
     if (pcmItem.ui_pcm_size == 0 || pcmItem.ui_pcm_size == 0xFFFFFFFFu) return AudiodecErrorInvalidPcmSize;
     if (auInfo.ui_size != 0x18) return AudiodecErrorInvalidAuInfoSize;
     if (pcmItem.ui_size != 0x18) return AudiodecErrorInvalidPcmItemSize;
-    if (static_cast<std::uint32_t>(priority - 20) > 80u) return AudiodecErrorInvalidPriority;
+    if (priority < 20 || priority > 100) return AudiodecErrorInvalidPriority;
 
     std::uint32_t ajmContext = 0;
     if (!ReadAjmContextId(context, ajmContext)) return AudiodecErrorArgument;
 
-    std::lock_guard lock(g_instancesMutex);
+    std::unique_lock lock(g_instancesMutex);
     const auto instIter = g_instances.find(handle);
-    if (instIter == g_instances.end() || instIter->second.ownerAjmContext != ajmContext || !instIter->second.decoder) {
+    if (instIter == g_instances.end() || instIter->second->ownerAjmContext != ajmContext || !instIter->second->decoder) {
         return AudiodecErrorInvalidHandle;
     }
-    NativeInstance& instance = instIter->second;
+    const auto entry = instIter->second;
+    NativeInstance& instance = *entry;
+    if (decode2 != 0) lock.unlock();
 
     InfoBuffer info{};
     if (const int status = LoadDecodeInfo(localCtrl, instance.codecType, info); status != 0) return status;
@@ -324,8 +329,16 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
     const auto* au = static_cast<const std::uint8_t*>(auInfo.p_au_addr);
     std::vector<std::uint8_t> auData;
     if (decode2 != 0) {
+        if (auInfo.ui_au_size > MaxDecode2InputBytes) NotImplemented_nid_no_patch(__func__);
+        const int savedErrno = errno;
+        const bool readable = GuestReadable_nid_no_patch(au, auInfo.ui_au_size);
+        errno = savedErrno;
+        if (!readable) return AudiodecErrorInvalidAuPointer;
         auData.resize(auInfo.ui_au_size);
         if (!CopyInBytes(auData.data(), au, auData.size())) return AudiodecErrorInvalidAuPointer;
+        lock.lock();
+        const auto current = g_instances.find(handle);
+        if (current == g_instances.end() || current->second != entry) return AudiodecErrorInvalidHandle;
     } else {
         for (std::size_t wanted; (wanted = instance.decoder->InputBytes(auData.data(), auData.size(), auInfo.ui_au_size)) > auData.size();) {
             const std::size_t old = auData.size();
@@ -406,6 +419,7 @@ int DecodeOnModule(std::uint32_t handle, AudiodecCtrl* ctrl, std::int32_t priori
 }
 
 int UpdateSharedCodecRegistration(const void* context, std::uint32_t codecType, bool registering) {
+    const std::lock_guard contextsLock(g_contextsMutex);
     const auto address = reinterpret_cast<std::uintptr_t>(context);
     if (address > UINTPTR_MAX - 0x1Fu) return AudiodecErrorArgument;
     auto* const lock = reinterpret_cast<PthreadRwlock*>((address + 0xFu) & ~static_cast<std::uintptr_t>(7u));
@@ -418,6 +432,10 @@ int UpdateSharedCodecRegistration(const void* context, std::uint32_t codecType, 
     if (!ReadGuest(lockVal, lock) || !ReadGuest(selfFlag, selfAddress) || !ReadGuest(otherFlag, otherAddress) ||
         !ReadGuest(ajmContext, reinterpret_cast<const std::uint32_t*>(address + 4u))) {
         return AudiodecErrorArgument;
+    }
+    if (ajmContext != 0) {
+        const auto tracked = g_contexts.find(ajmContext);
+        if (tracked == g_contexts.end() || tracked->second.terminating) return AudiodecErrorArgument;
     }
     if (registering && selfFlag != 0) return AudiodecErrorAlreadyRegistered;
     if (!registering && selfFlag == 0) return AudiodecErrorNotRegistered;
@@ -466,12 +484,12 @@ int APS5_VABI sceAudiodecClearContextEx(void* context, std::uint32_t handle) {
     if (!ReadAjmContextId(context, ajmContext)) return AudiodecErrorArgument;
     std::lock_guard lock(g_instancesMutex);
     const auto found = g_instances.find(handle);
-    if (found == g_instances.end() || found->second.ownerAjmContext != ajmContext || !found->second.decoder) {
+    if (found == g_instances.end() || found->second->ownerAjmContext != ajmContext || !found->second->decoder) {
         return AudiodecErrorInvalidHandle;
     }
-    found->second.decoder->Reset();
-    found->second.pendingAu.clear();
-    found->second.pendingPcm.clear();
+    found->second->decoder->Reset();
+    found->second->pendingAu.clear();
+    found->second->pendingPcm.clear();
     return 0;
 }
 
@@ -517,8 +535,11 @@ int APS5_VABI sceAudiodecCreateDecoderEx(void* context, AudiodecCtrl* ctrl, std:
     if (!CopyInBytes(&info, localCtrl.pBsiInfo, bsiInfoSize)) return AudiodecErrorInvalidBsiInfoPointer;
     if (const int wordStatus = ValidateWordSize(param.mp3.i_bw_pcm, codecType); wordStatus != 0) return wordStatus;
 
+    const std::lock_guard contextsLock(g_contextsMutex);
     std::uint32_t ajmContext = 0;
     if (!ReadAjmContextId(context, ajmContext)) return AudiodecErrorArgument;
+    const auto tracked = g_contexts.find(ajmContext);
+    if (tracked == g_contexts.end() || tracked->second.terminating) return AjmInvalidContext;
     const std::uint32_t ajmCodec = codecType == TypeAt9 ? 1u : (codecType == TypeMp3 ? 0u : 2u);
     std::uint32_t handle = 0;
     const int createStatus = RetryService([&] {
@@ -542,7 +563,8 @@ int APS5_VABI sceAudiodecCreateDecoderEx(void* context, AudiodecCtrl* ctrl, std:
     };
     AjmInstanceGuard guard{ajmContext, handle};
 
-    NativeInstance instance{};
+    auto entry = std::make_shared<NativeInstance>();
+    NativeInstance& instance = *entry;
     instance.ownerAjmContext = ajmContext;
     instance.codecType = codecType;
     if (codecType == TypeAt9) {
@@ -559,7 +581,7 @@ int APS5_VABI sceAudiodecCreateDecoderEx(void* context, AudiodecCtrl* ctrl, std:
 
     {
         std::lock_guard lock(g_instancesMutex);
-        g_instances.emplace(handle, std::move(instance));
+        g_instances.insert_or_assign(handle, std::move(entry));
         guard.armed = false;
     }
     return static_cast<int>(handle);
@@ -595,6 +617,7 @@ int APS5_VABI sceAudiodecDecodeWithPriorityEx(void* context, std::uint32_t handl
 
 int APS5_VABI sceAudiodecDeleteDecoderEx(void* context, std::uint32_t handle) {
     if (context == nullptr) return AudiodecErrorArgument;
+    const std::lock_guard contextsLock(g_contextsMutex);
     const auto codec = sceAjmInstanceCodecType(handle);
     const bool native = codec == 0 || codec == 1 || codec == 2 || codec == 24;
     const auto address = reinterpret_cast<std::uintptr_t>(context);
@@ -602,12 +625,13 @@ int APS5_VABI sceAudiodecDeleteDecoderEx(void* context, std::uint32_t handle) {
     if (address > UINTPTR_MAX - offset) return AudiodecErrorArgument;
     std::uint32_t owner = 0;
     if (!ReadGuest(owner, reinterpret_cast<const std::uint32_t*>(address + offset))) return AudiodecErrorArgument;
+    const std::lock_guard instancesLock(g_instancesMutex);
     const int status = RetryService([&] {
         return native ? sceAjmInstanceDestroy(owner, handle) : sceAjmiInstanceDestroy(owner, handle);
     });
-    if (status == 0) {
-        std::lock_guard lock(g_instancesMutex);
-        g_instances.erase(handle);
+    if (native && (status == 0 || status == AjmInvalidInstance)) {
+        const auto found = g_instances.find(handle);
+        if (found != g_instances.end() && found->second->ownerAjmContext == owner) g_instances.erase(found);
     }
     return status == AjmInvalidInstance ? AudiodecErrorInvalidHandle : status;
 }
@@ -642,16 +666,27 @@ int APS5_VABI sceAudiodecInitialize(void* context) {
     if (context == nullptr) return AudiodecErrorArgument;
     const auto address = reinterpret_cast<std::uintptr_t>(context);
     if (address > UINTPTR_MAX - 0x1Fu) return AudiodecErrorArgument;
-    auto* const ids = static_cast<std::uint32_t*>(context);
-    const int ajmiStatus = RetryService([&] { return sceAjmiInitialize(0, &ids[0]); });
-    if (ajmiStatus < 0) return ajmiStatus;
-    const int ajmStatus = RetryService([&] { return sceAjmInitialize(0, &ids[1]); });
-    if (ajmStatus < 0) return ajmStatus;
-    const auto lock = (address + 0xFu) & ~static_cast<std::uintptr_t>(7u);
-    scePthreadRwlockInit(reinterpret_cast<PthreadRwlock*>(lock), nullptr, nullptr);
-    const std::array<std::uint32_t, 2> flags{};
-    if (!WriteGuest(reinterpret_cast<std::array<std::uint32_t, 2>*>(lock + 8u), flags)) return AudiodecErrorArgument;
-    return ajmStatus;
+    const std::lock_guard contextsLock(g_contextsMutex);
+    ContextIds ids{};
+    const int status = [&] {
+        if (const int result = RetryService([&] { return sceAjmiInitialize(0, &ids[0]); }); result != 0) return result;
+        if (const int result = RetryService([&] { return sceAjmInitialize(0, &ids[1]); }); result != 0) return result;
+        if (!WriteGuest(static_cast<ContextIds*>(context), ids)) return AjmInvalidContextPointer;
+        const auto lockAddress = (address + 0xFu) & ~static_cast<std::uintptr_t>(7u);
+        const std::array<std::uint32_t, 2> flags{};
+        if (!WriteGuest(reinterpret_cast<std::array<std::uint32_t, 2>*>(lockAddress + 8u), flags)) return AudiodecErrorArgument;
+        auto* const lock = reinterpret_cast<PthreadRwlock*>(lockAddress);
+        const auto [entry, inserted] = g_contexts.try_emplace(ids[1], NativeContext{ids[0], lock});
+        if (!inserted) return AjmInvalidContext;
+        const int result = scePthreadRwlockInit(lock, nullptr, nullptr);
+        if (result != 0) g_contexts.erase(entry);
+        return result;
+    }();
+    if (status != 0) {
+        if (ids[0] != 0) RetryService([&] { return sceAjmiFinalize(ids[0]); });
+        if (ids[1] != 0) RetryService([&] { return sceAjmFinalize(ids[1]); });
+    }
+    return status;
 }
 
 int APS5_VABI sceAudiodecRegisterCodec(void* context, std::uint32_t codecType) {
@@ -692,15 +727,18 @@ int APS5_VABI sceAudiodecRegisterCodec(void* context, std::uint32_t codecType) {
 
 int APS5_VABI sceAudiodecTerminate(void* context) {
     if (context == nullptr) return 0;
-    const auto address = reinterpret_cast<std::uintptr_t>(context);
-    if (address > UINTPTR_MAX - 0x1Fu) return AudiodecErrorArgument;
-    std::uint32_t ids[2]{};
-    if (!CopyInBytes(ids, context, sizeof(ids))) return AudiodecErrorArgument;
+    const std::lock_guard contextsLock(g_contextsMutex);
+    std::uint32_t ajmContext = 0;
+    if (!ReadAjmContextId(context, ajmContext)) return AudiodecErrorArgument;
+    const auto tracked = g_contexts.find(ajmContext);
+    if (tracked == g_contexts.end()) return 0;
+    auto& state = tracked->second;
+    state.terminating = true;
     {
-        std::lock_guard lock(g_instancesMutex);
+        const std::lock_guard instancesLock(g_instancesMutex);
         for (auto it = g_instances.begin(); it != g_instances.end();) {
-            if (it->second.ownerAjmContext == ids[1]) {
-                const int destroyStatus = RetryService([&] { return sceAjmInstanceDestroy(ids[1], it->first); });
+            if (it->second->ownerAjmContext == ajmContext) {
+                const int destroyStatus = RetryService([&] { return sceAjmInstanceDestroy(ajmContext, it->first); });
                 if (destroyStatus < 0 && destroyStatus != AjmInvalidInstance) return destroyStatus;
                 it = g_instances.erase(it);
             } else {
@@ -708,20 +746,18 @@ int APS5_VABI sceAudiodecTerminate(void* context) {
             }
         }
     }
-    auto* const lockPtr = reinterpret_cast<PthreadRwlock*>((address + 0xFu) & ~static_cast<std::uintptr_t>(7u));
-    PthreadRwlock lockVal = nullptr;
-    if (ReadGuest(lockVal, lockPtr) && lockVal != nullptr && WritableGuest(lockPtr, sizeof(*lockPtr))) {
-        scePthreadRwlockDestroy(lockPtr);
+    if (state.lock != nullptr) {
+        const int status = scePthreadRwlockDestroy(state.lock);
+        if (status != 0) return status;
+        state.lock = nullptr;
     }
-    int status = 0;
-    if (ids[0] != 0) {
-        const int ajmiStatus = RetryService([&] { return sceAjmiFinalize(ids[0]); });
-        if (ajmiStatus < 0) status = ajmiStatus;
+    if (state.ajmiId != 0) {
+        const int status = RetryService([&] { return sceAjmiFinalize(state.ajmiId); });
+        if (status != 0) return status;
+        state.ajmiId = 0;
     }
-    if (ids[1] != 0) {
-        const int ajmStatus = RetryService([&] { return sceAjmFinalize(ids[1]); });
-        if (ajmStatus < 0 && status == 0) status = ajmStatus;
-    }
+    const int status = RetryService([&] { return sceAjmFinalize(ajmContext); });
+    if (status == 0) g_contexts.erase(tracked);
     return status;
 }
 
