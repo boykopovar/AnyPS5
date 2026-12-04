@@ -540,7 +540,9 @@ std::uint64_t freeHostAddress(std::size_t bytes) {
 #endif
 }
 
-void testGpuHostRanges(const std::filesystem::path& directory, const std::vector<std::uint64_t>& addresses) {
+constexpr std::uint32_t GpuReadWrite = FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu | FrameRangeAccess::GpuWritable;
+
+void testGpuHostRanges(const std::filesystem::path& directory, const std::vector<std::uint64_t>& addresses, std::uint32_t access = GpuReadWrite, bool recorded = true, bool expectGpuWritable = true) {
     constexpr std::uint64_t Bytes = 0x10000;
     std::uintptr_t base = 0;
     std::size_t arenaSize = 0;
@@ -550,18 +552,19 @@ void testGpuHostRanges(const std::filesystem::path& directory, const std::vector
     for (std::size_t index = 0; index < addresses.size(); ++index) {
         auto& bytes = contents.emplace_back(Bytes);
         for (std::size_t at = 0; at < bytes.size(); ++at) bytes[at] = static_cast<std::byte>(at * 7 + index * 13 + 1);
-        writer.WriteRange(addresses[index], Bytes, FrameRangeKind::Host, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu);
+        writer.WriteRange(addresses[index], Bytes, FrameRangeKind::Host, ReadWrite, access);
         writer.WriteSnapshot(addresses[index], bytes);
     }
-    writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + (recorded ? ",\"gpu_write_access\":1}" : "}"));
     const FrameCaptureReader reader(directory);
     const auto skipped = restoreMemory(reader);
     check(skipped.bytes == 0, "a GPU-visible host range was skipped");
     for (std::size_t index = 0; index < addresses.size(); ++index) {
         check(std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(addresses[index])), contents[index].data(), Bytes) == 0, "a GPU-visible host range does not hold its captured contents");
         const auto owner = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(addresses[index]), false);
-        check(owner != nullptr && owner->address <= addresses[index] && addresses[index] + Bytes <= owner->address + owner->bytes && owner->gpu && owner->writable && owner->gpuWritable,
-              "a restored GPU-visible host range has no writable GPU owner");
+        check(owner != nullptr && owner->address <= addresses[index] && addresses[index] + Bytes <= owner->address + owner->bytes && owner->gpu, "a restored GPU-visible host range has no GPU owner");
+        check(owner->readable == ((access & FrameRangeAccess::Readable) != 0) && owner->writable == ((access & FrameRangeAccess::Writable) != 0), "a restored GPU-visible host range lost its CPU access");
+        check(owner->gpuWritable == expectGpuWritable, expectGpuWritable ? "a restored GPU-visible host range has no writable GPU owner" : "a restored GPU-read-only host range became GPU-writable");
     }
 }
 
@@ -575,6 +578,40 @@ std::uint64_t arenaHostAddress() {
 
 void testMapperHostRange(const std::filesystem::path& directory) {
     testGpuHostRanges(directory, {arenaHostAddress()});
+}
+
+void testGpuWriteAccess(const std::filesystem::path& directory, const std::string& mode) {
+    if (mode == "gpu_only_range") testGpuHostRanges(directory, {arenaHostAddress()}, FrameRangeAccess::Gpu | FrameRangeAccess::GpuWritable);
+    else if (mode == "gpu_read_only_range") testGpuHostRanges(directory, {arenaHostAddress()}, FrameRangeAccess::Readable | FrameRangeAccess::Gpu, true, false);
+    else testGpuHostRanges(directory, {arenaHostAddress()}, FrameRangeAccess::Gpu, false, true);
+}
+
+void testRecordedGpuWriteAccess(const std::filesystem::path& directory) {
+    constexpr std::size_t Size = 1u << 20;
+    auto* const gpuOnly = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(Size, 65536));
+    auto* const gpuReadOnly = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(Size, 65536));
+    check(gpuOnly != nullptr && gpuReadOnly != nullptr, "guest allocation failed");
+    GuestArena::GuestArenaCommit_nid_postfix(gpuOnly, Size, 0x04, Size);
+    GuestArena::GuestArenaCommit_nid_postfix(gpuReadOnly, Size, 0x04, Size);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(gpuOnly, Size, false, false, true, true);
+        mutation.Add(gpuReadOnly, Size, true, false, true, false);
+    }
+    auto* recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    recorder->FrameBoundary();
+    const FrameCaptureReader reader(directory);
+    check(reader.Header().find("\"gpu_write_access\":1") != std::string::npos, "the capture header does not say that it records GPU write access");
+    const auto accessAt = [&](const std::byte* pointer) {
+        for (const auto& chunk : reader.Chunks()) {
+            if (chunk.kind == FrameMemoryKind::Range && chunk.address <= address(pointer) && address(pointer) < chunk.address + chunk.bytes) return chunk.access;
+        }
+        throw std::runtime_error("an allocation is not among the captured ranges");
+    };
+    check(accessAt(gpuOnly) == (FrameRangeAccess::Gpu | FrameRangeAccess::GpuWritable), "a GPU-only allocation was not recorded as GPU-writable without CPU access");
+    check(accessAt(gpuReadOnly) == (FrameRangeAccess::Readable | FrameRangeAccess::Gpu), "a GPU-read-only allocation was not recorded as GPU-read-only");
 }
 
 void testHostOwner(const std::filesystem::path& directory) {
@@ -1679,6 +1716,8 @@ int main(int argc, char** argv) {
         else if (mode == "mapper_host_range") testMapperHostRange(directory);
         else if (mode == "host_owner") testHostOwner(directory);
         else if (mode == "unsorted_host_ranges") testUnsortedHostRanges(directory);
+        else if (mode == "gpu_only_range" || mode == "gpu_read_only_range" || mode == "legacy_gpu_range") testGpuWriteAccess(directory, mode);
+        else if (mode == "recorded_gpu_write_access") testRecordedGpuWriteAccess(directory);
         else if (mode == "unwatched") testUnwatched();
         else if (mode == "once") testPagesCollectedOnce(directory);
         else if (mode == "pending_result") testPendingResultRead(directory);

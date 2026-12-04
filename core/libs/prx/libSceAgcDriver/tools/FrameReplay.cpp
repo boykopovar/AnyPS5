@@ -337,11 +337,23 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
     const auto host = mapHostRanges(reader, skipped);
     std::vector<bool> owned;
     for (const auto& chunk : reader.Chunks()) owned.push_back(chunk.kind == FrameMemoryKind::Range && !hostOnly(chunk) && committedWritable(chunk.address, chunk.bytes));
+    const bool gpuWritesRecorded = reader.Header().find("\"gpu_write_access\":1") != std::string::npos;
+    std::uint64_t assumedRanges = 0;
+    std::uint64_t assumedBytes = 0;
+    const auto gpuWritable = [&](const FrameMemoryChunk& chunk) {
+        if ((chunk.access & FrameRangeAccess::Gpu) == 0) return false;
+        if (gpuWritesRecorded) return (chunk.access & FrameRangeAccess::GpuWritable) != 0;
+        if ((chunk.access & FrameRangeAccess::Writable) == 0) {
+            ++assumedRanges;
+            assumedBytes += chunk.bytes;
+        }
+        return true;
+    };
     {
         GuestAllocations::Mutation mutation;
         for (const auto* chunk : host) {
             if ((chunk->access & FrameRangeAccess::Gpu) == 0) continue;
-            mutation.Add(reinterpret_cast<void*>(static_cast<std::uintptr_t>(chunk->address)), static_cast<std::size_t>(chunk->bytes), (chunk->access & FrameRangeAccess::Readable) != 0, (chunk->access & FrameRangeAccess::Writable) != 0, true);
+            mutation.Add(reinterpret_cast<void*>(static_cast<std::uintptr_t>(chunk->address)), static_cast<std::size_t>(chunk->bytes), (chunk->access & FrameRangeAccess::Readable) != 0, (chunk->access & FrameRangeAccess::Writable) != 0, true, gpuWritable(*chunk));
         }
         for (std::size_t index = 0; index < reader.Chunks().size(); ++index) {
             const auto& chunk = reader.Chunks()[index];
@@ -371,8 +383,12 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
 #ifdef __linux__
             if (chunk.rangeKind == FrameRangeKind::Watched) requireWatch(chunk);
 #endif
-            mutation.Add(pointer, bytes, (chunk.access & FrameRangeAccess::Readable) != 0, (chunk.access & FrameRangeAccess::Writable) != 0, gpu);
+            mutation.Add(pointer, bytes, (chunk.access & FrameRangeAccess::Readable) != 0, (chunk.access & FrameRangeAccess::Writable) != 0, gpu, gpuWritable(chunk));
         }
+    }
+    if (assumedRanges != 0) {
+        std::fprintf(stderr, "[frame-replay] the capture does not record which GPU ranges the GPU may write; %llu GPU ranges (%.1f MiB) without CPU write access are restored as GPU-writable\n",
+                     static_cast<unsigned long long>(assumedRanges), static_cast<double>(assumedBytes) / (1024.0 * 1024.0));
     }
     restoreSnapshot(reader, skipped);
     return skipped;
