@@ -484,12 +484,12 @@ int main() {
         Run(*device, block.Data(), TileR64KBX);
         Run(*device, block.Data(), static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::D64KBX));
         for (std::uint32_t slice = 1; slice < Layers; ++slice) Run(*device, block.Data(), TileR64KBX, true, slice);
+        SampleArrayBaseSlice(*device, block.Data());
         UnregisteredUnusedLayer(*device, 0u);
         UnregisteredUnusedLayer(*device, Layers - 1u);
         RetiredArrayLayer(*device);
         UncommittedUnusedLayers(*device, 0u);
         UncommittedUnusedLayers(*device, Layers - 1u);
-        SampleArrayBaseSlice(*device, block.Data());
         std::puts("array layer target tests passed");
         return 0;
     } catch (const std::exception& error) {
