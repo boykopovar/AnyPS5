@@ -3,6 +3,7 @@
 
 #include "Recompiler.hpp"
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -87,6 +88,8 @@ void RecordShaderRequest(const ShaderRecompiler::RecompileRequest& request);
 void FlushShaderRequestJournal();
 void ShutdownShaderRequestJournal();
 [[nodiscard]] unsigned ShaderRequestJournalWorkers();
+void SetShaderRequestJournalFailResizeForTest(bool fail);
+[[nodiscard]] std::size_t ShaderRequestJournalInflightCodesForTest();
 [[nodiscard]] ShaderRequestJournalCounters ShaderRequestJournalTotals();
 [[nodiscard]] bool IsShaderRequestJournalFile(const std::filesystem::path& path);
 [[nodiscard]] bool LoadShaderRequestJournal(const std::filesystem::path& path, std::vector<JournaledShaderRequest>& out, ShaderRequestJournalLoadStats* stats = nullptr);

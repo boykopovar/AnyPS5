@@ -205,6 +205,47 @@ int main(int argc, char** argv) {
         AgcShaderPrecompile::ScanBuffer(twoShaderBlob, AgcShaderPrecompile::StageFilter::Compute, limitSeen, limitDiscovered, limitTotals, 1u);
         Require(limitDiscovered.size() == 1u, "ScanBuffer did not enforce maxDiscovered limit");
         Require(limitTotals.candidatesSeen == 1u, "ScanBuffer did not stop scanning after reaching maxDiscovered");
+
+        {
+            std::vector<std::byte> paddedBlob(29u, std::byte{0x5a});
+            paddedBlob.insert(paddedBlob.end(), syntheticBlob.begin(), syntheticBlob.end());
+            paddedBlob.insert(paddedBlob.end(), 13u, std::byte{0x3c});
+            paddedBlob.insert(paddedBlob.end(), validHeaderWave64.begin(), validHeaderWave64.end());
+            paddedBlob.insert(paddedBlob.end(), codeBytes.begin(), codeBytes.end());
+            const auto chunkedFile = cacheRoot.path / "chunked_scan.bin";
+            WriteBytes(chunkedFile, paddedBlob);
+
+            std::set<std::array<std::uint64_t, 2>> refSeen;
+            std::vector<AgcShaderPrecompile::DiscoveredShader> refDiscovered;
+            AgcShaderPrecompile::ScanTotals refTotals;
+            AgcShaderPrecompile::ScanBuffer(paddedBlob, AgcShaderPrecompile::StageFilter::Compute, refSeen, refDiscovered, refTotals);
+            Require(refDiscovered.size() == 2u && refTotals.candidatesSeen == 3u && refTotals.duplicatesSkipped == 1u, "reference chunk scan fixture mismatch");
+
+            const std::array<std::size_t, 6> chunkSizes{16u, 32u, 64u, sizeof(Shader) + 7u, 256u, AgcShaderPrecompile::DefaultScanChunkBytes};
+            for (const auto chunkSize : chunkSizes) {
+                std::set<std::array<std::uint64_t, 2>> fileSeen;
+                std::vector<AgcShaderPrecompile::DiscoveredShader> fileDiscovered;
+                AgcShaderPrecompile::ScanTotals fileTotals;
+                AgcShaderPrecompile::ScanFile(chunkedFile, AgcShaderPrecompile::StageFilter::Compute, fileSeen, fileDiscovered, fileTotals, 0u, chunkSize);
+                Require(fileTotals.filesScanned == 1u, "chunked ScanFile did not count scanned file");
+                Require(fileTotals.bytesScanned == paddedBlob.size(), "chunked ScanFile bytesScanned mismatch");
+                Require(fileTotals.candidatesSeen == refTotals.candidatesSeen, "chunked ScanFile candidatesSeen mismatch");
+                Require(fileTotals.duplicatesSkipped == refTotals.duplicatesSkipped, "chunked ScanFile duplicatesSkipped mismatch");
+                Require(fileDiscovered.size() == refDiscovered.size(), "chunked ScanFile discovered count mismatch");
+                for (std::size_t idx = 0u; idx < refDiscovered.size(); ++idx) {
+                    Require(fileDiscovered[idx].type == refDiscovered[idx].type, "chunked ScanFile shader type mismatch");
+                    Require(fileDiscovered[idx].header == refDiscovered[idx].header, "chunked ScanFile shader header mismatch");
+                    Require(fileDiscovered[idx].code == refDiscovered[idx].code, "chunked ScanFile shader code mismatch");
+                }
+            }
+
+            std::set<std::array<std::uint64_t, 2>> limitedFileSeen;
+            std::vector<AgcShaderPrecompile::DiscoveredShader> limitedFileDiscovered;
+            AgcShaderPrecompile::ScanTotals limitedFileTotals;
+            AgcShaderPrecompile::ScanFile(chunkedFile, AgcShaderPrecompile::StageFilter::Compute, limitedFileSeen, limitedFileDiscovered, limitedFileTotals, 1u, 32u);
+            Require(limitedFileTotals.filesScanned == 1u, "limited chunked ScanFile did not count scanned file");
+            Require(limitedFileDiscovered.size() == 1u && limitedFileTotals.candidatesSeen == 1u, "limited chunked ScanFile did not stop at maxDiscovered");
+        }
         Require(!AgcShaderPrecompile::MatchesStageFilter(static_cast<std::uint8_t>(1u), AgcShaderPrecompile::StageFilter::Geometry), "geometry filter accepted raw fragment shader");
         Require(AgcShaderPrecompile::MatchesStageFilter(static_cast<std::uint8_t>(2u), AgcShaderPrecompile::StageFilter::Geometry), "geometry filter rejected raw geometry shader");
         Require(AgcShaderPrecompile::MatchesStageFilter(static_cast<std::uint8_t>(1u), AgcShaderPrecompile::StageFilter::Graphics), "graphics filter rejected raw fragment shader");

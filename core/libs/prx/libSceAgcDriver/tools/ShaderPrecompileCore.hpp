@@ -22,12 +22,14 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace AgcShaderPrecompile {
@@ -115,15 +117,21 @@ inline bool ValidateRelativeOffset(std::span<const std::byte> header, std::size_
     return true;
 }
 
+inline constexpr std::size_t DefaultScanChunkBytes = 4u * 1024u * 1024u;
+
+inline bool ValidateAgcHeaderFields(const Shader& header, std::uint64_t availableBytes) {
+    if (header.file_header != 0x34333231u || header.version != 0x18u) return false;
+    if (header.type > 8u) return false;
+    if (header.header_size < sizeof(Shader) || header.header_size > 1024u * 1024u) return false;
+    if (header.shader_size == 0 || (header.shader_size & 3u) != 0 || header.shader_size > 32u * 1024u * 1024u) return false;
+    const auto totalBytes = static_cast<std::uint64_t>(header.header_size) + static_cast<std::uint64_t>(header.shader_size);
+    return totalBytes <= availableBytes;
+}
+
 inline bool ValidateAgcHeader(std::span<const std::byte> file, std::size_t offset, Shader& outHeader) {
     if (offset + sizeof(Shader) > file.size()) return false;
     std::memcpy(&outHeader, file.data() + offset, sizeof(Shader));
-    if (outHeader.file_header != 0x34333231u || outHeader.version != 0x18u) return false;
-    if (outHeader.type > 8u) return false;
-    if (outHeader.header_size < sizeof(Shader) || outHeader.header_size > 1024u * 1024u) return false;
-    if (outHeader.shader_size == 0 || (outHeader.shader_size & 3u) != 0 || outHeader.shader_size > 32u * 1024u * 1024u) return false;
-    const auto totalBytes = static_cast<std::uint64_t>(outHeader.header_size) + static_cast<std::uint64_t>(outHeader.shader_size);
-    if (totalBytes > file.size() - offset) return false;
+    if (!ValidateAgcHeaderFields(outHeader, file.size() - offset)) return false;
     const auto header = file.subspan(offset, outHeader.header_size);
     std::size_t userDataTarget = 0;
     if (!ValidateRelativeOffset(header, offsetof(Shader, user_data), sizeof(ShaderUserData), 0, true, &userDataTarget)) return false;
@@ -150,6 +158,34 @@ inline std::array<std::uint64_t, 2> ShaderFingerprint(std::uint8_t type, std::sp
     return {h2, h3 ^ (static_cast<std::uint64_t>(header.size()) << 32u) ^ static_cast<std::uint64_t>(code.size())};
 }
 
+inline bool RecordValidatedShader(
+    const Shader& header,
+    std::span<const std::byte> headerSpan,
+    std::span<const std::byte> codeSpan,
+    StageFilter filter,
+    std::set<std::array<std::uint64_t, 2>>& seen,
+    std::vector<DiscoveredShader>& discovered,
+    ScanTotals& totals,
+    std::size_t maxDiscovered) {
+    ++totals.candidatesSeen;
+    if (header.type < totals.byType.size()) ++totals.byType[header.type];
+    if (MatchesStageFilter(header.type, filter)) {
+        const auto fp = ShaderFingerprint(header.type, headerSpan, codeSpan);
+        if (seen.insert(fp).second) {
+            DiscoveredShader entry;
+            entry.type = header.type;
+            entry.header.assign(headerSpan.begin(), headerSpan.end());
+            entry.code.resize(header.shader_size / sizeof(std::uint32_t));
+            std::memcpy(entry.code.data(), codeSpan.data(), header.shader_size);
+            discovered.push_back(std::move(entry));
+            if (maxDiscovered != 0 && discovered.size() >= maxDiscovered) return true;
+        } else {
+            ++totals.duplicatesSkipped;
+        }
+    }
+    return false;
+}
+
 inline void ScanBuffer(
     std::span<const std::byte> bytes,
     StageFilter filter,
@@ -174,26 +210,121 @@ inline void ScanBuffer(
             cursor = match + 4;
             continue;
         }
-        ++totals.candidatesSeen;
-        if (header.type < totals.byType.size()) ++totals.byType[header.type];
         const auto headerSpan = bytes.subspan(offset, header.header_size);
         const auto codeSpan = bytes.subspan(offset + header.header_size, header.shader_size);
-        if (MatchesStageFilter(header.type, filter)) {
-            const auto fp = ShaderFingerprint(header.type, headerSpan, codeSpan);
-            if (seen.insert(fp).second) {
-                DiscoveredShader entry;
-                entry.type = header.type;
-                entry.header.assign(headerSpan.begin(), headerSpan.end());
-                entry.code.resize(header.shader_size / sizeof(std::uint32_t));
-                std::memcpy(entry.code.data(), codeSpan.data(), header.shader_size);
-                discovered.push_back(std::move(entry));
-                if (maxDiscovered != 0 && discovered.size() >= maxDiscovered) break;
-            } else {
-                ++totals.duplicatesSkipped;
-            }
-        }
+        if (RecordValidatedShader(header, headerSpan, codeSpan, filter, seen, discovered, totals, maxDiscovered)) break;
         cursor = match + header.header_size + header.shader_size;
     }
+}
+
+inline void ScanFile(
+    const std::filesystem::path& path,
+    StageFilter filter,
+    std::set<std::array<std::uint64_t, 2>>& seen,
+    std::vector<DiscoveredShader>& discovered,
+    ScanTotals& totals,
+    std::size_t maxDiscovered = 0,
+    std::size_t chunkBytes = DefaultScanChunkBytes) {
+    if (maxDiscovered != 0 && discovered.size() >= maxDiscovered) return;
+    std::error_code error;
+    const auto fileSize = std::filesystem::file_size(path, error);
+    if (error || fileSize < sizeof(Shader)) return;
+    std::ifstream file(path, std::ios::binary);
+    if (!file) throw std::runtime_error("cannot open input file: " + path.string());
+
+    static constexpr std::array<std::byte, 8> Magic{
+        std::byte{'1'}, std::byte{'2'}, std::byte{'3'}, std::byte{'4'},
+        std::byte{0x18}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
+    };
+    const std::size_t stepBytes = std::max<std::size_t>(chunkBytes, Magic.size());
+    std::vector<std::byte> chunk;
+    std::vector<std::byte> candidate;
+    std::uint64_t streamPos = 0u;
+    std::uint64_t furthestRead = 0u;
+    const auto readExact = [&](std::uint64_t offset, std::byte* dst, std::size_t count) {
+        if (count == 0u) return;
+        if (streamPos != offset) {
+            file.clear();
+            file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (!file) throw std::runtime_error("cannot read input file: " + path.string());
+            streamPos = offset;
+        }
+        file.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(count));
+        if (file.gcount() != static_cast<std::streamsize>(count)) {
+            throw std::runtime_error("cannot read input file: " + path.string());
+        }
+        streamPos += count;
+        if (streamPos > furthestRead) furthestRead = streamPos;
+    };
+
+    ++totals.filesScanned;
+    std::uint64_t filePos = 0u;
+    bool limitReached = false;
+    while (filePos < fileSize && !limitReached) {
+        const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(fileSize - filePos, stepBytes));
+        chunk.resize(take);
+        readExact(filePos, chunk.data(), take);
+
+        std::size_t localCursor = 0u;
+        bool jumped = false;
+        while (localCursor < take) {
+            const auto* begin = chunk.data();
+            const auto* end = begin + take;
+            const auto* match = std::search(begin + localCursor, end, Magic.begin(), Magic.end());
+            if (match == end) break;
+            const auto localOffset = static_cast<std::size_t>(match - begin);
+            const std::uint64_t matchFileOffset = filePos + localOffset;
+            if (fileSize - matchFileOffset < sizeof(Shader)) {
+                filePos = fileSize;
+                jumped = true;
+                break;
+            }
+            Shader header{};
+            if (localOffset + sizeof(Shader) <= take) {
+                std::memcpy(&header, chunk.data() + localOffset, sizeof(Shader));
+            } else {
+                readExact(matchFileOffset, reinterpret_cast<std::byte*>(&header), sizeof(Shader));
+            }
+            if (!ValidateAgcHeaderFields(header, fileSize - matchFileOffset)) {
+                localCursor = localOffset + 4u;
+                continue;
+            }
+            const auto totalBytes = static_cast<std::uint64_t>(header.header_size) + static_cast<std::uint64_t>(header.shader_size);
+            std::span<const std::byte> recordSpan;
+            if (localOffset + totalBytes <= take) {
+                recordSpan = std::span<const std::byte>(chunk.data() + localOffset, static_cast<std::size_t>(totalBytes));
+            } else {
+                candidate.resize(static_cast<std::size_t>(totalBytes));
+                const std::size_t avail = take - localOffset;
+                std::memcpy(candidate.data(), chunk.data() + localOffset, avail);
+                readExact(matchFileOffset + avail, candidate.data() + avail, static_cast<std::size_t>(totalBytes - avail));
+                recordSpan = candidate;
+            }
+            Shader validated{};
+            if (!ValidateAgcHeader(recordSpan, 0u, validated)) {
+                localCursor = localOffset + 4u;
+                continue;
+            }
+            const auto headerSpan = recordSpan.subspan(0u, validated.header_size);
+            const auto codeSpan = recordSpan.subspan(validated.header_size, validated.shader_size);
+            if (RecordValidatedShader(validated, headerSpan, codeSpan, filter, seen, discovered, totals, maxDiscovered)) {
+                limitReached = true;
+                break;
+            }
+            if (localOffset + totalBytes <= take) {
+                localCursor = static_cast<std::size_t>(localOffset + totalBytes);
+            } else {
+                filePos = matchFileOffset + totalBytes;
+                jumped = true;
+                break;
+            }
+        }
+        if (limitReached || jumped) continue;
+        if (filePos + take >= fileSize) break;
+        const std::uint64_t overlapBase = filePos + take - std::min<std::size_t>(take, Magic.size() - 1u);
+        filePos = std::max<std::uint64_t>(filePos + localCursor, overlapBase);
+    }
+    totals.bytesScanned += limitReached ? furthestRead : fileSize;
 }
 
 namespace Detail {
