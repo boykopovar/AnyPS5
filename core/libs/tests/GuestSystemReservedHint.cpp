@@ -64,6 +64,31 @@ int main() {
     Require(sceKernelReserveVirtualRange(&fixedOver, bufferBytes, 0x10, 0) == SCE_KERNEL_ERROR_ENOMEM);
     Require(munmap_nid_postfix(reserved, bufferBytes) == 0);
 
+    constexpr std::size_t stepBytes = 1u << 20;
+    void* replaced = mmap_nid_postfix(buffer, stepBytes, 3, 0x1012, -1, 0);
+    std::fprintf(stderr, "System reserved hint: replaced=%p\n", replaced);
+    Require(replaced == buffer);
+    Require(buffer[bufferBytes - 1] == 0x32);
+    Require(mmap_nid_postfix(buffer + bufferBytes - stepBytes, 2 * stepBytes, 3, 0x1012, -1, 0) == failed);
+    Require(buffer[bufferBytes - 1] == 0x32);
+    Require(mmap_nid_postfix(reinterpret_cast<void*>(0xB00000000ull), stepBytes, 3, 0x1012, -1, 0) == failed);
+
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, 4 * stepBytes, 0, 0, &physical) == 0);
+    void* direct = reinterpret_cast<void*>(0xC00000000ull);
+    Require(sceKernelMapDirectMemory(&direct, 2 * stepBytes, 3, 0, physical, 0) == 0);
+    std::fprintf(stderr, "System reserved hint: direct=%p\n", direct);
+    Require(direct == reinterpret_cast<void*>(0xC00000000ull));
+    auto* const directBytes = static_cast<unsigned char*>(direct);
+    directBytes[2 * stepBytes - 1] = 0x33;
+    void* directReplaced = direct;
+    Require(sceKernelMapDirectMemory(&directReplaced, stepBytes, 3, 0x10, physical, 0) == 0 && directReplaced == direct);
+    void* directPast = directBytes + stepBytes;
+    Require(sceKernelMapDirectMemory(&directPast, 2 * stepBytes, 3, 0x10, physical, 0) == SCE_KERNEL_ERROR_ENOMEM);
+    Require(directBytes[2 * stepBytes - 1] == 0x33);
+    Require(munmap_nid_postfix(direct, 2 * stepBytes) == 0);
+    Require(sceKernelReleaseDirectMemory(physical, 4 * stepBytes) == 0);
+
     Require(munmap_nid_postfix(buffer, bufferBytes) == 0);
     auto* again = static_cast<unsigned char*>(mmap_nid_postfix(bufferHint, bufferBytes, 3, 0x1002, -1, 0));
     Require(again == bufferHint);
