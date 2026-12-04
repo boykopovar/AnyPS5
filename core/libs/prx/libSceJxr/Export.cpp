@@ -45,6 +45,7 @@
 #include "prx/libc/include/General.hpp"
 
 extern "C" std::int64_t PKImageEncode_Transcode_impl_nid_no_patch(void* encoder, void* converter, void* rectangle);
+extern "C" std::int64_t JxrFormatConverterEnumConversions_nid_no_patch(const void* sourcePF, std::uint32_t index, const void** targetPF);
 
 namespace {
 constexpr std::int64_t WmpErrSuccess = 0;
@@ -331,8 +332,15 @@ std::int64_t APS5_VABI PKFormatConverter_Copy_nid_postfix(JxrGuestFormatConverte
     return result;
 }
 
-int APS5_VABI PKFormatConverter_EnumConversions_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+std::int64_t APS5_VABI PKFormatConverter_EnumConversions_nid_postfix(const JxrGuestGuid* sourcePF, std::uint32_t index, const JxrGuestGuid** targetPF) {
+    if (!sourcePF || !targetPF) APS5_INVALID_ARG_EX;
+    JxrGuestGuid localSource{};
+    if (!GuestCopyIn_nid_no_patch(&localSource, sourcePF, sizeof(localSource))) APS5_INVALID_ARG_EX;
+    const void* nativeTarget = nullptr;
+    const auto result = JxrFormatConverterEnumConversions_nid_no_patch(&localSource, index, &nativeTarget);
+    const auto* guestTarget = reinterpret_cast<const JxrGuestGuid*>(nativeTarget);
+    if (!GuestCopyOut_nid_no_patch(targetPF, &guestTarget, sizeof(guestTarget))) APS5_INVALID_ARG_EX;
+    return result;
 }
 
 std::int64_t APS5_VABI PKFormatConverter_GetPixelFormat_nid_postfix(JxrGuestFormatConverter* converter, JxrGuestGuid* pixelFormat) {
