@@ -56,6 +56,11 @@
 #include <unordered_set>
 #include <utility>
 #include "prx/libc/include/GuestAllocations.hpp"
+#ifdef _WIN32
+#include "prx/libSceAgcDriver/Execution/include/HostMemorySplit.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include <windows.h>
+#endif
 
 namespace AgcDriver::Graphics {
 namespace {
@@ -1525,7 +1530,35 @@ std::shared_ptr<Texture> provedSampledLookup(const Context& context, SampledLook
     return texture;
 }
 
+#ifdef _WIN32
+void reportHostResidency() {
+    static const bool enabled = std::getenv("APS5_TRACE_HOST_MEMORY") != nullptr;
+    if (!enabled || sampledCacheHeld != 0 || storageCacheHeld != 0) return;
+    static std::atomic<std::int64_t> last{-1000};
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto previous = last.load(std::memory_order_relaxed);
+    if (now - previous < 1000 || !last.compare_exchange_strong(previous, now, std::memory_order_relaxed)) return;
+    SnapshotsHeld held;
+    std::uint64_t spareBytes;
+    {
+        auto& cache = Textures();
+        std::unique_lock lock(cache.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        held = snapshotsHeld(cache);
+        spareBytes = cache.spareBytes;
+    }
+    HostMemoryRange arena{};
+    GuestArena::GuestArenaRange_nid_postfix(&arena.base, &arena.bytes);
+    const auto split = MeasureHostMemorySplit(std::span(&arena, 1), reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)));
+    std::fprintf(stderr, "%s\n", FormatHostMemorySplit(split).c_str());
+    std::fprintf(stderr, "[hostmem] sampled snapshot copies %llu bytes, page digests %llu bytes, spare buffers %llu bytes\n", static_cast<unsigned long long>(held.copyBytes), static_cast<unsigned long long>(held.digestBytes), static_cast<unsigned long long>(spareBytes));
+}
+#endif
+
 std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows) {
+#ifdef _WIN32
+    reportHostResidency();
+#endif
     auto& memo = ShaderRecompiler::ThreadOwned(sampledLookupMemoSlot);
     struct Nesting {
         std::uint32_t& depth;
