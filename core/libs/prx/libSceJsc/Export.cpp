@@ -163,7 +163,9 @@ GuestJSString* APS5_VABI JSStringRetain_nid_postfix(GuestJSString* string) {
 
 void APS5_VABI JSStringRelease_nid_postfix(GuestJSString* string) {
     if (!string) throw std::invalid_argument("JSStringRelease: null string");
-    if (string->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete string;
+    auto* checked = const_cast<GuestJSString*>(ReadableString(string));
+    if (!checked) throw std::invalid_argument("JSStringRelease: unreadable string");
+    if (checked->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete checked;
 }
 
 std::size_t APS5_VABI JSStringGetLength_nid_postfix(const GuestJSString* string) {

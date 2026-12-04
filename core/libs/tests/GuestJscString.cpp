@@ -176,6 +176,14 @@ static void Invalid() {
         JSStringRelease_nid_postfix(string);
     }
     JSStringRelease_nid_postfix(empty);
+    errno = 71;
+    bool released = false;
+    try {
+        JSStringRelease_nid_postfix(reinterpret_cast<GuestJSString*>(std::uintptr_t{0x10}));
+    } catch (const std::invalid_argument& error) {
+        released = errno == 71 && std::string(error.what()) == "JSStringRelease: unreadable string";
+    }
+    Require(released);
 }
 
 static void NullText() {
