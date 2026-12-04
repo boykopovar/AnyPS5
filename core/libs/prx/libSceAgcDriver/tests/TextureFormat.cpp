@@ -443,6 +443,12 @@ void RunTextureFormatTests() {
     Require(IsConvertedTextureFormat(131) && !IsRepackedTextureFormat(131), "format 131 must be converted in the shader and have no repacked copy");
     Require(ShaderRecompiler::SampledTextureNumericClass(ShaderRecompiler::IrBufferFormat::Format6E4Float) == ShaderRecompiler::IrTextureNumericClass::Uint, "format 131 must be read as unsigned integer words");
     Require(ShaderRecompiler::RemapTextureFormat(ShaderRecompiler::IrBufferFormat::Format6E4Float) == ShaderRecompiler::IrBufferFormat::Format32UInt && ShaderRecompiler::RemapStorageTextureFormat(ShaderRecompiler::IrBufferFormat::Format6E4Float) == ShaderRecompiler::IrBufferFormat::Format32UInt, "format 131 must remap to a 32-bit unsigned integer format");
+    for (const auto format : {32u, 33u, 39u, 40u, 46u, 47u}) {
+        Require(ResolveTextureFormat(format) == VK_FORMAT_R32_UINT && BytesPerElement(format) == 4u && !IsBlockCompressed(format), "packed scaled format " + std::to_string(format) + " must be held in a four-byte R32_UINT image");
+        Require(IsConvertedTextureFormat(format) && !IsRepackedTextureFormat(format), "packed scaled format " + std::to_string(format) + " must be converted in the shader and have no repacked copy");
+        Require(ShaderRecompiler::SampledTextureNumericClass(static_cast<ShaderRecompiler::IrBufferFormat>(format)) == ShaderRecompiler::IrTextureNumericClass::Float, "packed scaled format " + std::to_string(format) + " must be read as floating-point words");
+        Require(ShaderRecompiler::RemapTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(format)) == ShaderRecompiler::IrBufferFormat::Format32UInt, "packed scaled format " + std::to_string(format) + " must remap to a 32-bit unsigned integer format");
+    }
     for (std::uint32_t format = 0; format < 512u; ++format) {
         const auto remapped = static_cast<std::uint32_t>(ShaderRecompiler::RemapTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(format)));
         if (remapped == format) continue;
