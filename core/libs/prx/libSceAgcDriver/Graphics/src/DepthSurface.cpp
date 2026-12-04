@@ -1719,13 +1719,19 @@ public:
         copyPlane(stencilPlane, storage, true, true);
     }
 
-    bool StoreBackCovering(const StorageTexture& candidate) {
+    bool Covers(const StorageTexture& candidate) const {
+        return CoversPlane(candidate, false) || CoversPlane(candidate, true);
+    }
+
+    bool StoreBackCovering(const StorageTexture& candidate, bool keepClear) {
         for (const bool stencil : {false, true}) {
             if (!CoversPlane(candidate, stencil)) continue;
+            const auto aspect = stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (keepClear && (pendingClear & aspect) != 0u) return false;
             auto& plane = stencil ? stencilPlane : depthPlane;
             const auto source = std::const_pointer_cast<StorageTexture>(candidate.shared_from_this());
             copyPlane(plane, source, stencil, false);
-            ForgetClear(stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
+            ForgetClear(aspect);
             written = ++depthWrites;
             NoteHostWrite();
             return true;
@@ -4480,9 +4486,10 @@ RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_
     forgetHtileReads(address, bytes);
     std::erase_if(clearedHtiles(), [&](const auto& cleared) { return cleared.first < end && address < cleared.first + cleared.second; });
     for (const auto& surface : surfaces()) {
-        if (surface->retired || !surfaceFootprintOverlaps(*surface, address, end)) continue;
+        if (!surfaceFootprintOverlaps(*surface, address, end)) continue;
         surface->active->store(false, std::memory_order_release);
         surface->hostWritten->store(false, std::memory_order_release);
+        if (surface->retired) continue;
         retired.planes += surface->AnyStale() || surface->stencilStale;
         ++retired.surfaces;
         retire(*surface);
@@ -5789,13 +5796,22 @@ bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage
         }
         return true;
     }
+    const DepthSurface* backing = nullptr;
     for (const auto& surface : surfaces()) {
-        if (surface->active->load(std::memory_order_acquire) && surface->context.device == context.device && surface->StoreBack(storage)) return true;
+        if (!surface->active->load(std::memory_order_acquire) || surface->context.device != context.device || !surface->StoreBack(storage)) continue;
+        backing = surface.get();
+        break;
     }
-    for (auto surface = surfaces().rbegin(); surface != surfaces().rend(); ++surface) {
-        if ((*surface)->context.device == context.device && (*surface)->StoreBackCovering(storage)) return true;
+    const DepthSurface* newest = nullptr;
+    if (backing == nullptr) {
+        const auto found = std::find_if(surfaces().rbegin(), surfaces().rend(), [&](const auto& surface) { return surface->context.device == context.device && surface->active->load(std::memory_order_acquire) && surface->Covers(storage); });
+        if (found != surfaces().rend()) newest = found->get();
     }
-    return false;
+    bool stored = backing != nullptr;
+    for (const auto& surface : surfaces()) {
+        if (surface.get() != backing && surface->context.device == context.device && surface->active->load(std::memory_order_acquire)) stored = surface->StoreBackCovering(storage, surface.get() != newest) || stored;
+    }
+    return stored;
 }
 
 bool DepthSurfaceAt(std::uint64_t address) {
