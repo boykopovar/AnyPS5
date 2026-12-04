@@ -112,6 +112,9 @@ std::vector<std::uint8_t> MacOsMachOPatcher::Patch(std::vector<std::uint8_t> sou
             input.Dylibs.push_back(library);
     if (kernel && std::find(input.Dylibs.begin(), input.Dylibs.end(), "@rpath/libkernel_sys.prx") == input.Dylibs.end())
         input.Dylibs.push_back("@rpath/libkernel_sys.prx");
+    for (const auto& name : dynamicSection.ModulesOnExecutable)
+        if (const auto library = Domain::NeededLibraryName(name); std::find(input.Dylibs.begin(), input.Dylibs.end(), "@rpath/" + library) != input.Dylibs.end())
+            throw Domain::RelinkerException("Needed module " + name + " resolved on the executable (--executable-module) is also a host library: " + library);
     input.RunPaths = MachORunPaths(runPath, "@executable_path");
     input.EntryRva = image.GetEntryRva();
     input.Trampolines = &trampolines;
