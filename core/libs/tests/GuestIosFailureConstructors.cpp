@@ -74,8 +74,8 @@ static void CheckInvalidArguments() {
     try {
         LibcException::SystemErrorObject failure {};
         _ZNSt8ios_base7failureC1EPKcRKSt10error_code_nid_postfix(&failure, "stream", nullptr);
-    } catch (const std::invalid_argument&) {
-        nullCode = true;
+    } catch (const std::runtime_error& error) {
+        nullCode = std::strstr(error.what(), "the console module faults on") != nullptr;
     }
     Require(nullCode, 20);
     bool nullCategory = false;

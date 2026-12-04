@@ -1,6 +1,7 @@
 #include "LibcxxRegexErrorMessage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include <atomic>
 #include <cstdio>
@@ -681,7 +682,7 @@ void APS5_VABI _ZNSt8ios_base7failureD2Ev_nid_postfix(LibcException::ExceptionOb
 void APS5_VABI _ZNSt8ios_base7failureD0Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DeleteMessage(self); }
 const char* APS5_VABI _ZNKSt8ios_base7failure4whatEv_nid_postfix(const LibcException::ExceptionObject* self) { return LibcException::MessageWhat(self); }
 void APS5_VABI _ZNSt8ios_base7failureC1EPKcRKSt10error_code_nid_postfix(LibcException::SystemErrorObject* self, const char* message, const LibcException::ErrorCode* code) {
-    if (!code) throw std::invalid_argument(std::string(__func__) + ": null error_code");
+    if (!code) GuestFault_nid_no_patch(__func__);
     LibcExceptionConstructSystemError_nid_no_patch(self, *code, message);
     self->base.vtable = &_ZTVNSt8ios_base7failureE_nid_postfix.destroy;
 }
