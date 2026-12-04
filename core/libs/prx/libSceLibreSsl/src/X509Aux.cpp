@@ -251,7 +251,7 @@ int GetObject(const unsigned char** in, std::int64_t* length, int* tag, int* obj
     };
     const unsigned char* p = *in;
     std::int64_t maximum = limit;
-    if (!maximum) return headerError();
+    if (maximum <= 0) return headerError();
     int result = *p & Constructed;
     const int objectClassNumber = *p & ClassMask;
     const int low = *p & HighTag;

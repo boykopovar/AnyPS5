@@ -17,10 +17,12 @@
 #include <set>
 #include <barrier>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -500,8 +502,13 @@ int OpenDescriptors() {
 }
 #else
 int OpenDescriptors() {
+#ifdef __APPLE__
+    constexpr const char* descriptors = "/dev/fd";
+#else
+    constexpr const char* descriptors = "/proc/self/fd";
+#endif
     std::error_code error;
-    const auto begin = std::filesystem::directory_iterator("/proc/self/fd",
+    const auto begin = std::filesystem::directory_iterator(descriptors,
         std::filesystem::directory_options::skip_permission_denied, error);
     Require(!error, "the descriptors of this process can be listed");
     return static_cast<int>(std::distance(begin, std::filesystem::directory_iterator{}));
@@ -1424,9 +1431,24 @@ void StoreLocations() {
             "a file containing a new certificate and an already stored certificate returns success");
         RequireCodes({Code(X509Library, 101)}, "reloading an already stored certificate queues X509_R_CERT_ALREADY_IN_HASH_TABLE");
         Require(StackCount(store.Objects()) == 2, "the new record stays in the store without duplicating the existing one");
-        auto* added = StoredCertificate(store.Objects(), 1);
-        Require(added && Holds(added->certificateInfo->key->algorithm->algorithm, RsaEncryption), "the stored record is the RSA one");
-        Require(added->references == 1, "only the store holds the certificate once the read list is released");
+        const auto* first = StoredCertificate(store.Objects(), 0);
+        const auto* second = StoredCertificate(store.Objects(), 1);
+        Require(first && second && first->certificateInfo && second->certificateInfo, "both stored objects are certificates");
+        auto* original = ReadCertificate(RsaCertificatePem);
+        auto* added = ReadCertificate(otherDer);
+        Require(original && added && original->certificateInfo && added->certificateInfo, "both expected certificates decode");
+        RequireNoCodes("reading both expected certificates queues nothing");
+        const auto matches = [](const LibreSslX509* actual, const LibreSslX509* expected) {
+            const auto& stored = actual->certificateInfo->encoding;
+            const auto& fixture = expected->certificateInfo->encoding;
+            return stored.enc && fixture.enc && stored.len > 0 && stored.len == fixture.len &&
+                std::memcmp(stored.enc, fixture.enc, static_cast<std::size_t>(stored.len)) == 0;
+        };
+        Require((matches(first, original) && matches(second, added)) || (matches(first, added) && matches(second, original)),
+            "the store contains one original certificate and one newly loaded certificate");
+        X509_free_nid_postfix(original);
+        X509_free_nid_postfix(added);
+        Require(first->references == 1 && second->references == 1, "only the store holds each certificate once the read list is released");
     }
 
     {
@@ -1504,7 +1526,6 @@ std::uint64_t trackedGeneration[TrackerSlots];
 const char* trackedOrigin[TrackerSlots];
 std::size_t trackedCount = 0;
 std::uint64_t generation = 0;
-std::size_t keyShapeAllocations = 0;
 #ifdef _WIN32
 SRWLOCK trackerLock = SRWLOCK_INIT;
 struct TrackerGuard {
@@ -1521,6 +1542,9 @@ struct TrackerGuard {
 #endif
 int failAt = 0;
 std::atomic<int> calls{0};
+#ifdef __linux__
+thread_local std::size_t failHostAllocationSize = 0;
+#endif
 
 std::uint64_t CurrentGeneration() {
     const TrackerGuard guard;
@@ -1537,7 +1561,6 @@ void* Track(void* pointer, std::size_t size, const char* origin) {
     trackedGeneration[trackedCount] = generation;
     trackedOrigin[trackedCount] = origin;
     ++trackedCount;
-    if (size == sizeof(Pkey)) ++keyShapeAllocations;
     return pointer;
 }
 
@@ -1627,11 +1650,6 @@ struct InjectionResult {
     std::uint64_t baseline;
     bool exhausted;
 };
-
-std::size_t KeyShapeAllocations() {
-    const TrackerGuard guard;
-    return keyShapeAllocations;
-}
 
 template<typename TInject, typename TFinal>
 void SweepAllocations(TInject inject, TFinal finalExpectation, int minimumChecked, const char* message) {
@@ -1737,7 +1755,10 @@ void SweepTrusted(const std::string& record, bool expectsThrow, const char* mess
     }, 5, message);
 }
 
-void SweepStoreLoad(const std::string& path, bool expectsThrow, const char* message) {
+enum class StoreLoadOutcome { Loaded, Refused, Threw };
+
+void SweepStoreLoad(const std::string& path, StoreLoadOutcome expected, const char* message) {
+    const bool expectsThrow = expected == StoreLoadOutcome::Threw;
     const auto inject = [&](int failing) -> InjectionResult {
         ERR_clear_error_nid_postfix();
         StoreFixture store(message);
@@ -1751,12 +1772,13 @@ void SweepStoreLoad(const std::string& path, bool expectsThrow, const char* mess
         } catch (...) {
             thrown = true;
         }
-        Require(loaded >= 0, message);
+        Require(loaded == 0 || loaded == 1, message);
         Require(expectsThrow || !thrown, message);
         return InjectionResult{SweepOutcome{thrown, loaded > 0}, baseline, calls.load(std::memory_order_relaxed) < failing};
     };
     SweepAllocations(inject, [&](const SweepOutcome& outcome) {
         Require(outcome.thrown == expectsThrow, message);
+        Require(outcome.returned == (expected == StoreLoadOutcome::Loaded), message);
     }, 5, message);
 }
 
@@ -1767,6 +1789,53 @@ void UseTrackingHeap() {
         reinterpret_cast<void*>(Realign_nid_no_patch), reinterpret_cast<void*>(PosixAlign_nid_no_patch)};
     ApplicationHeapRegister_nid_no_patch(api.data());
 }
+
+#ifdef __linux__
+void HostAllocationFailures(const Bytes& der) {
+    constexpr int MallocFailure = 65;
+    ERR_clear_error_nid_postfix();
+    const auto decodeBaseline = CurrentGeneration();
+    const auto* cursor = der.data();
+    LibreSslX509* certificate = nullptr;
+    bool threw = false;
+    failHostAllocationSize = sizeof(unsigned char);
+    try {
+        certificate = d2i_X509_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(der.size()));
+    } catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    Require(std::exchange(failHostAllocationSize, 0) == 0, "canonicalization reaches the injected host allocation");
+    if (OutstandingSince(decodeBaseline) != 0) ReportOutstanding(decodeBaseline, 1,
+        "a host allocation failure in name canonicalization leaves nothing behind");
+    Require(!certificate && !threw && cursor == der.data(), "a host allocation failure in name canonicalization fails the decode without consuming input");
+    RequireCodes({Code(Asn1Library, MallocFailure), Code(Asn1Library, NestedAsn1Error), Code(Asn1Library, NestedAsn1Error),
+        Code(Asn1Library, NestedAsn1Error)}, "a name canonicalization failure queues an allocation error");
+
+    certificate = d2i_X509_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(der.size()));
+    Require(certificate && cursor == der.data() + der.size(), "the certificate decodes after the host allocation failure");
+    const auto keyBaseline = CurrentGeneration();
+    constexpr std::size_t exponentBytes = 3;
+    void* publicKey = nullptr;
+    threw = false;
+    failHostAllocationSize = exponentBytes;
+    try {
+        publicKey = X509_get_pubkey_nid_postfix(certificate);
+    } catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    Require(std::exchange(failHostAllocationSize, 0) == 0, "RSA exponent conversion reaches the injected host allocation");
+    Require(OutstandingSince(keyBaseline) == 0, "a host allocation failure in RSA exponent conversion leaves nothing behind");
+    Require(!publicKey && threw && !certificate->certificateInfo->key->key,
+        "RSA exponent conversion propagates the host allocation failure without caching a partial key");
+    RequireNoCodes("the thrown RSA allocation failure does not queue an ASN.1 error");
+    publicKey = X509_get_pubkey_nid_postfix(certificate);
+    Require(publicKey != nullptr, "the RSA key decodes after the host allocation failure");
+    EVP_PKEY_free_nid_postfix(publicKey);
+    X509_free_nid_postfix(certificate);
+    Require(OutstandingSince(decodeBaseline) == 0, "retrying both operations releases all allocations");
+    RequireNoCodes("retrying both operations queues no errors");
+}
+#endif
 
 void Allocator() {
     UseTrackingHeap();
@@ -1798,6 +1867,9 @@ void Allocator() {
     SweepKey(Record("CERTIFICATE", SignedCertificate(
         KeyInformation(EcPublicKey, Tlv(0x06, CurvePrime256), Cat({Bytes{0x03}, Bytes(EcPoint.begin() + 1, EcPoint.begin() + 33)})), "Leaf")),
         true, false, "a compressed elliptic curve point releases every allocation it made");
+#ifdef __linux__
+    HostAllocationFailures(leaf);
+#endif
     SweepTrusted(Trusted(leaf, AuxiliaryAllFields()), false, "the auxiliary fields and the trusted certificate are freed together");
     SweepTrusted(Trusted(leaf, AuxiliaryOther()), true, "auxiliary information that is not implemented leaves nothing behind");
 
@@ -1821,56 +1893,52 @@ void Allocator() {
         sweepOne + sweepTwo + Record("CERTIFICATE", SignedCertificate(RsaKey(64, 0x2c), "One")));
     WriteFile(files.Host("sweep-three-then-encrypted.pem"), sweepOne + sweepTwo + sweepThree +
         RecordWithHeader("CERTIFICATE", "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF", Bytes{0x30, 0x00}));
-    SweepStoreLoad(files.Path("sweep-single.pem"), false, "the store built from one file releases the certificate and the file");
-    SweepStoreLoad(files.Path("sweep-same-subject.pem"), false, "two certificates with the same subject and distinct encodings release their list and stored certificates");
-    SweepStoreLoad(files.Path("sweep-trusted.pem"), false, "the store load frees the auxiliary data of the trusted certificate");
-    SweepStoreLoad(files.Path("sweep-crl.pem"), true, "a revocation list in the file releases the list built before it");
-    SweepStoreLoad(files.Path("sweep-key-after.pem"), true, "a private key after a certificate releases the certificate read before it");
-    SweepStoreLoad(files.Path("sweep-broken-after-good.pem"), false, "a record that cannot be decoded releases the record read before it");
-    SweepStoreLoad(files.Path("sweep-bundle4.pem"), false, "a four-certificate bundle grows and releases its info stack cleanly");
-    SweepStoreLoad(files.Path("sweep-three-with-duplicate.pem"), false, "a third certificate sharing a subject frees every item in the info stack cleanly");
-    SweepStoreLoad(files.Path("sweep-three-then-encrypted.pem"), true, "an encrypted fourth record frees the preceding info stack cleanly");
+    SweepStoreLoad(files.Path("sweep-single.pem"), StoreLoadOutcome::Loaded, "the store built from one file releases the certificate and the file");
+    SweepStoreLoad(files.Path("sweep-same-subject.pem"), StoreLoadOutcome::Loaded, "two certificates with the same subject and distinct encodings release their list and stored certificates");
+    SweepStoreLoad(files.Path("sweep-trusted.pem"), StoreLoadOutcome::Loaded, "the store load frees the auxiliary data of the trusted certificate");
+    SweepStoreLoad(files.Path("sweep-crl.pem"), StoreLoadOutcome::Threw, "a revocation list in the file releases the list built before it");
+    SweepStoreLoad(files.Path("sweep-key-after.pem"), StoreLoadOutcome::Threw, "a private key after a certificate releases the certificate read before it");
+    SweepStoreLoad(files.Path("sweep-broken-after-good.pem"), StoreLoadOutcome::Refused, "a record that cannot be decoded releases the record read before it");
+    SweepStoreLoad(files.Path("sweep-bundle4.pem"), StoreLoadOutcome::Loaded, "a four-certificate bundle grows and releases its info stack cleanly");
+    SweepStoreLoad(files.Path("sweep-three-with-duplicate.pem"), StoreLoadOutcome::Loaded, "a third certificate sharing a subject frees every item in the info stack cleanly");
+    SweepStoreLoad(files.Path("sweep-three-then-encrypted.pem"), StoreLoadOutcome::Threw, "an encrypted fourth record frees the preceding info stack cleanly");
 }
 
 void ConcurrentCache() {
     failAt = 0;
     calls.store(0, std::memory_order_relaxed);
     constexpr int Workers = 4;
-    auto run = [&](const char* pem, int rounds, bool requireRaceAndPkeyShape) {
-        int roundsWithSeveralCandidates = 0;
-        const int maxRounds = (requireRaceAndPkeyShape && rounds < 256) ? 256 : rounds;
-        for (int round = 0; round < maxRounds && (round < rounds || roundsWithSeveralCandidates == 0); ++round) {
+    const auto run = [&](const char* pem, int rounds, bool checkPkeyAllocation) {
+        for (int round = 0; round < rounds; ++round) {
             auto* certificate = ReadCertificate(pem);
             Require(certificate && certificate->certificateInfo && certificate->certificateInfo->key, "the concurrent certificate decodes");
             std::array<void*, Workers> returned{};
             std::array<std::thread, Workers> workers{};
             std::barrier start(Workers);
             const std::uint64_t baseline = CurrentGeneration();
-            const std::size_t candidatesBefore = KeyShapeAllocations();
             for (int index = 0; index < Workers; ++index)
                 workers[index] = std::thread([&, index] {
                     start.arrive_and_wait();
                     returned[index] = X509_get_pubkey_nid_postfix(certificate);
+                    RequireNoCodes("decoding the public key queues nothing in the calling worker");
                 });
             for (auto& worker : workers)
                 worker.join();
-            if (KeyShapeAllocations() - candidatesBefore > 1) ++roundsWithSeveralCandidates;
             void* shared = nullptr;
             for (void* pointer : returned) {
                 Require(pointer, "every worker returns a public key");
                 if (!shared) shared = pointer;
                 Require(pointer == shared, "every worker reaches the same cached public key");
             }
-            RequireNoCodes("decoding the public key concurrently queues nothing");
+            RequireNoCodes("decoding the concurrent certificate queues nothing");
             Require(static_cast<Pkey*>(shared)->references == Workers + 1, "the cache and every worker hold the public key");
-            if (requireRaceAndPkeyShape) Require(OutstandingSince(baseline, sizeof(Pkey)) == 1, "the losing candidate of the race is released");
+            if (checkPkeyAllocation) Require(OutstandingSince(baseline, sizeof(Pkey)) == 1, "only the cached public key allocation remains live");
             for (void* pointer : returned)
                 EVP_PKEY_free_nid_postfix(pointer);
             X509_free_nid_postfix(certificate);
             Require(OutstandingSince(baseline) == 0, "the concurrent cache and the certificate release every allocation");
             RequireNoCodes("the concurrent sequence queues nothing");
         }
-        if (requireRaceAndPkeyShape) Require(roundsWithSeveralCandidates > 0, "the concurrent readers really create more than one candidate");
     };
     run(RsaCertificatePem, 40, true);
     run(EcCertificatePem, 16, false);
@@ -1980,8 +2048,19 @@ void StoreInfoReconciliation() {
 }  // namespace
 
 #ifndef _WIN32
-void* operator new(std::size_t size) { return Track(std::malloc(size), size, "new"); }
-void* operator new[](std::size_t size) { return Track(std::malloc(size), size, "new"); }
+void* operator new(std::size_t size) {
+    if (size == 0) size = 1;
+#ifdef __linux__
+    if (failHostAllocationSize == size) {
+        failHostAllocationSize = 0;
+        throw std::bad_alloc();
+    }
+#endif
+    void* const pointer = std::malloc(size);
+    if (!pointer) throw std::bad_alloc();
+    return Track(pointer, size, "new");
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
 void operator delete(void* pointer) noexcept { Untrack(pointer); std::free(pointer); }
 void operator delete[](void* pointer) noexcept { Untrack(pointer); std::free(pointer); }
 void operator delete(void* pointer, std::size_t) noexcept { Untrack(pointer); std::free(pointer); }

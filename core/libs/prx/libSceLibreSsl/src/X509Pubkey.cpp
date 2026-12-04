@@ -130,6 +130,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -279,7 +280,7 @@ int GetObject(const unsigned char** in, std::int64_t* length, int* tag, int* obj
     };
     const unsigned char* p = *in;
     std::int64_t maximum = limit;
-    if (!maximum) return headerError();
+    if (maximum <= 0) return headerError();
     int result = *p & Constructed;
     const int objectClassNumber = *p & ClassMask;
     const int low = *p & HighTag;
@@ -529,15 +530,11 @@ LibreSslRsa* DecodePublicKey(const unsigned char* input, std::int64_t limit) {
         Asn1Queue(SequenceNotConstructed);
         return nullptr;
     }
-    auto* rsa = RSA_new_nid_postfix();
+    std::unique_ptr<LibreSslRsa, decltype(&RSA_free_nid_postfix)> rsa(RSA_new_nid_postfix(), RSA_free_nid_postfix);
     if (!rsa) {
         Asn1Queue(MallocFailure);
         return nullptr;
     }
-    auto release = [&] {
-        RSA_free_nid_postfix(rsa);
-        return nullptr;
-    };
     bool indefiniteContent = indefinite != 0;
     std::int64_t remaining = length;
     Numbers numbers;
@@ -548,7 +545,7 @@ LibreSslRsa* DecodePublicKey(const unsigned char* input, std::int64_t limit) {
         if (CheckEoc(&p, remaining)) {
             if (!indefiniteContent) {
                 Asn1Queue(UnexpectedEoc);
-                return release();
+                return nullptr;
             }
             remaining -= p - q;
             indefiniteContent = false;
@@ -556,43 +553,38 @@ LibreSslRsa* DecodePublicKey(const unsigned char* input, std::int64_t limit) {
         }
         if (!DecodeBignum(&p, remaining, &numbers.items[index], &cache)) {
             Asn1Queue(NestedAsn1Error);
-            return release();
+            return nullptr;
         }
         remaining -= p - q;
     }
     if (indefiniteContent && !CheckEoc(&p, remaining)) {
         Asn1Queue(MissingEoc);
-        return release();
+        return nullptr;
     }
     if (!indefiniteContent && remaining) {
         Asn1Queue(SequenceLengthMismatch);
-        return release();
+        return nullptr;
     }
     if (index < 2) {
         Asn1Queue(FieldMissing);
-        return release();
+        return nullptr;
     }
     rsa->n = numbers.items[0];
     rsa->e = numbers.items[1];
     numbers.items[0] = numbers.items[1] = nullptr;
-    return rsa;
+    return rsa.release();
 }
 
 bool RsaPubDecode(void* pkey, LibreSslX509PublicKey* key) {
     const unsigned char* data = key->publicKey->data;
     const std::int64_t length = key->publicKey->length;
     if (!data && length != 0) throw std::invalid_argument("X509_get_pubkey: public key bits without content");
-    auto* rsa = DecodePublicKey(data, length);
+    std::unique_ptr<LibreSslRsa, decltype(&RSA_free_nid_postfix)> rsa(DecodePublicKey(data, length), RSA_free_nid_postfix);
     if (!rsa) {
         Queue(RsaLibrary, RsaLibraryError);
         return false;
     }
-    if (!EVP_PKEY_set1_RSA_nid_postfix(pkey, rsa)) {
-        RSA_free_nid_postfix(rsa);
-        return false;
-    }
-    RSA_free_nid_postfix(rsa);
-    return true;
+    return EVP_PKEY_set1_RSA_nid_postfix(pkey, rsa.get()) != 0;
 }
 
 bool EcType2Param(LibreSslX509PublicKey* key, EcKey** result) {

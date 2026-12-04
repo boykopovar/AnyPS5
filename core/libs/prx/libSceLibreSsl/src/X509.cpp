@@ -128,6 +128,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -887,7 +889,7 @@ int GetObject(const unsigned char** in, std::int64_t* length, int* tag, int* tag
     };
     const unsigned char* p = *in;
     std::int64_t max = limit;
-    if (!max) return headerError();
+    if (max <= 0) return headerError();
     int result = *p & Constructed;
     const int objectClass = *p & ClassMask;
     const int low = *p & HighTag;
@@ -1585,9 +1587,11 @@ bool CanonicalString(const Asn1String& in, CanonicalValue& out) {
     }
     out.type = Utf8String;
     out.flags = 0;
-    unsigned char* text = nullptr;
-    const int length = ASN1_STRING_to_UTF8_nid_postfix(&text, const_cast<Asn1String*>(&in));
+    unsigned char* buffer = nullptr;
+    const int length = ASN1_STRING_to_UTF8_nid_postfix(&buffer, const_cast<Asn1String*>(&in));
+    const std::unique_ptr<unsigned char, decltype(&free_nid_postfix)> textOwner(buffer, free_nid_postfix);
     if (length == -1) return false;
+    const unsigned char* text = textOwner.get();
     int start = 0;
     int remaining = length;
     while (remaining > 0 && !(text[start] & 0x80) && IsSpace(text[start])) {
@@ -1616,7 +1620,6 @@ bool CanonicalString(const Asn1String& in, CanonicalValue& out) {
             ++index;
         }
     }
-    free_nid_postfix(text);
     return true;
 }
 
@@ -1739,7 +1742,12 @@ int NameDecode(Value* value, const unsigned char** in, std::int64_t length, int 
     }
     StackFree(sets);
     internal = nullptr;
-    result = Canonicalize(name);
+    try {
+        result = Canonicalize(name);
+    } catch (const std::bad_alloc&) {
+        Asn1Error(MallocFailure);
+        return fail();
+    }
     if (!result) return fail();
     name->modified = 0;
     *value = created;

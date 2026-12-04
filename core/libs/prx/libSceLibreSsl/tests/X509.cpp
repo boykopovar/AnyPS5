@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -205,17 +206,23 @@ void Ber() {
     X509_free_nid_postfix(certificate);
 }
 
-void Fails(const Bytes& encoded, std::initializer_list<int> reasons, const char* message) {
+void Fails(const Bytes& encoded, std::int64_t length, std::initializer_list<int> reasons, const char* message) {
     ERR_clear_error_nid_postfix();
     const unsigned char* in = encoded.data();
-    Require(!d2i_X509_nid_postfix(nullptr, &in, static_cast<std::int64_t>(encoded.size())) && in == encoded.data(), message);
+    Require(!d2i_X509_nid_postfix(nullptr, &in, length) && in == encoded.data(), message);
     for (const int reason : reasons) Require(ERR_get_error_nid_postfix() == Asn1Code(reason), message);
     Require(ERR_get_error_nid_postfix() == 0, message);
+}
+
+void Fails(const Bytes& encoded, std::initializer_list<int> reasons, const char* message) {
+    Fails(encoded, static_cast<std::int64_t>(encoded.size()), reasons, message);
 }
 
 void Errors() {
     Fails({}, {123, 102, 58}, "empty input");
     const Bytes encoded = Signed(Info());
+    Fails(encoded, -1, {123, 102, 58}, "a negative input length does not consume the certificate");
+    Fails(encoded, std::numeric_limits<std::int64_t>::min(), {123, 102, 58}, "the minimum input length does not consume the certificate");
     Fails(Bytes(encoded.begin(), encoded.end() - 1), {155, 102, 58}, "a truncated certificate");
     Fails(Signed(Tlv(0x30, Cat({Tlv(0x02, {0x01}), Algorithm(), Issuer(), Validity(), Subject("Leaf")}))), {121, 58}, "a missing public key");
     Fails(Signed(Tlv(0x30, Cat({Tlv(0x02, {0x01}), Algorithm(), Issuer(), Validity(), Subject("Leaf"), PublicKey(), Tlv(0x05, {})}))), {168, 58, 58}, "trailing data in the signed part");

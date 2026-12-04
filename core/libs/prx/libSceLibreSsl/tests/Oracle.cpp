@@ -585,9 +585,10 @@ void CompareCertificates() {
         faulty = Chance(60);
         Der der = Certificate();
         if (faulty && Chance(70)) der = Mutate(der);
-        std::size_t length = der.size();
-        if (Fault(6)) length = Pick(static_cast<unsigned>(der.size() + 1));
+        const bool truncate = Fault(6);
+        const std::size_t truncatedLength = truncate ? Pick(static_cast<unsigned>(der.size() + 1)) : 0;
         if (Chance(3)) der.push_back(static_cast<unsigned char>(generator()));
+        const std::size_t length = truncate ? truncatedLength : der.size();
         der.resize(der.size() + 32);
         const bool reuse = Chance(10);
         LibreSslX509* mine = nullptr;
@@ -658,11 +659,12 @@ bool SameSubject(const LibreSslX509Name* left, const LibreSslX509Name* right) {
 
 void CompareStores() {
     faulty = false;
+    constexpr unsigned maxAttempts = 256;
     for (int round = 0; round < 3000; ++round) {
         std::vector<LibreSslX509*> mine;
         std::vector<void*> theirs;
         const unsigned wanted = 1 + Pick(14);
-        while (mine.size() < wanted) {
+        for (unsigned attempt = 0; attempt < maxAttempts && mine.size() < wanted; ++attempt) {
             const Der der = Certificate();
             const unsigned char* in = der.data();
             LibreSslX509* certificate = d2i_X509_nid_postfix(nullptr, &in, static_cast<std::int64_t>(der.size()));
@@ -678,6 +680,16 @@ void CompareStores() {
         }
         ERR_clear_error_nid_postfix();
         LibreSslReference::ErrClearError();
+        if (mine.size() != wanted) {
+            Record("X509_STORE_add_cert", false, [&] {
+                return "store fixture round " + std::to_string(round + 1) + " produced " + std::to_string(mine.size()) +
+                    " of " + std::to_string(wanted) + " required certificate pairs in " + std::to_string(maxAttempts) +
+                    " attempts; remaining store rounds aborted";
+            });
+            for (auto* certificate : mine) X509_free_nid_postfix(certificate);
+            for (void* certificate : theirs) LibreSslReference::X509Free(certificate);
+            return;
+        }
         const std::vector<const LibreSslX509*> mineView(mine.begin(), mine.end());
         std::vector<const LibreSslX509*> theirView;
         for (void* certificate : theirs) theirView.push_back(static_cast<const LibreSslX509*>(certificate));
