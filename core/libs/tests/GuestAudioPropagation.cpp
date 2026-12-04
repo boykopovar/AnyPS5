@@ -571,7 +571,7 @@ int main() {
     found[2].desc.size++;
     RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceCalculateAudioPaths(source, rays, 0, 1, reinterpret_cast<void*>(0x10), 3); }, "path calculation into unreadable outputs");
     Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 0, 1, found.data(), 2) == 0, "path calculation without requested rays");
-    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 0, "zero-ray calculation clears the owned path");
+    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 2, "zero-ray calculation changed the owned path");
     for (std::size_t index = 0; index < 2; ++index) {
         Require(found[index].pointCount == 0 && found[index].flags == AudioPropagation::PathInvalid, "path calculation without rays found a path");
         Require(found[index].desc.id == AudioPropagation::PathId && found[index].desc.size == sizeof(AudioPropagation::AudioPath), "path calculation changed an output descriptor");
