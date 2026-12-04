@@ -85,6 +85,8 @@ private:
 [[nodiscard]] std::filesystem::path ShaderRequestJournalPath();
 void RecordShaderRequest(const ShaderRecompiler::RecompileRequest& request);
 void FlushShaderRequestJournal();
+void ShutdownShaderRequestJournal();
+[[nodiscard]] unsigned ShaderRequestJournalWorkers();
 [[nodiscard]] ShaderRequestJournalCounters ShaderRequestJournalTotals();
 [[nodiscard]] bool IsShaderRequestJournalFile(const std::filesystem::path& path);
 [[nodiscard]] bool LoadShaderRequestJournal(const std::filesystem::path& path, std::vector<JournaledShaderRequest>& out, ShaderRequestJournalLoadStats* stats = nullptr);
