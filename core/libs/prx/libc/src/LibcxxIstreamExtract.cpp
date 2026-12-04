@@ -183,6 +183,7 @@ void Flush(void* stream, std::vector<void*>& visited) {
         } catch (const InaccessibleStream&) {
             throw;
         } catch (...) {
+            SetStateNothrow(ios, BadBit);
         }
     } catch (const InaccessibleStream&) {
         throw;
@@ -584,7 +585,7 @@ void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERb_nid_postfix
             out = true;
         } else {
             out = true;
-            state |= FailBit;
+            state = FailBit;
         }
     });
 }

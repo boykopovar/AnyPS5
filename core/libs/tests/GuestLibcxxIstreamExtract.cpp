@@ -14,6 +14,7 @@
 
 namespace {
 
+constexpr std::uint32_t BadBit = 0x1;
 constexpr std::uint32_t EofBit = 0x2;
 constexpr std::uint32_t FailBit = 0x4;
 constexpr std::uint32_t BoolAlpha = 0x0001;
@@ -21,6 +22,7 @@ constexpr std::uint32_t Dec = 0x0002;
 constexpr std::uint32_t Hex = 0x0008;
 constexpr std::uint32_t Oct = 0x0040;
 constexpr std::uint32_t SkipWs = 0x1000;
+constexpr std::uint32_t UnitBuffered = 0x2000;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
@@ -54,6 +56,7 @@ struct Buffer {
     int syncCalls = 0;
     int syncResult = 0;
     Buffer** detachOnSync{};
+    int throwOnSyncCall = 0;
 };
 
 bool Refill(Buffer* buffer) {
@@ -70,6 +73,7 @@ bool Refill(Buffer* buffer) {
 int APS5_VABI Sync(Buffer* buffer) {
     ++buffer->syncCalls;
     if (buffer->detachOnSync != nullptr) *buffer->detachOnSync = nullptr;
+    if (buffer->throwOnSyncCall != 0 && buffer->syncCalls == buffer->throwOnSyncCall) throw std::runtime_error("sync failed");
     return buffer->syncResult;
 }
 
@@ -213,6 +217,20 @@ void TestSentry() {
         Require(!sentry.ok);
         Require(s.stream.ios.state == (FailBit | EofBit));
     }
+    {
+        TestStream s("10");
+        Buffer tieBuf{BufferMethods.data()};
+        tieBuf.throwOnSyncCall = 2;
+        Ostream tied{OstreamVtable.data() + 3, {}};
+        tied.ios.buffer = &tieBuf;
+        tied.ios.flags = UnitBuffered;
+        s.stream.ios.tie = &tied;
+        Sentry sentry{false};
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE6sentryC1ERS3_b_nid_postfix(&sentry, &s.stream, false);
+        Require(sentry.ok);
+        Require(tieBuf.syncCalls == 2);
+        Require(tied.ios.state == BadBit);
+    }
 }
 
 void TestIntegers() {
@@ -326,14 +344,21 @@ void TestBoolAndPointer() {
         Require(!a);
         Require(b);
         Require(c);
-        Require(s.stream.ios.state == (FailBit | EofBit));
+        Require(s.stream.ios.state == FailBit);
+    }
+    {
+        TestStream s("1");
+        bool value = false;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERb_nid_postfix(&s.stream, &value);
+        Require(value);
+        Require(s.stream.ios.state == EofBit);
     }
     {
         TestStream s("9223372036854775808");
         bool value = false;
         _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERb_nid_postfix(&s.stream, &value);
         Require(value);
-        Require(s.stream.ios.state == (FailBit | EofBit));
+        Require(s.stream.ios.state == FailBit);
     }
     {
         TestStream s("abc");
@@ -384,6 +409,21 @@ void TestFloats() {
         TestStream s("1e500");
         double d = 1.0;
         _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERd_nid_postfix(&s.stream, &d);
+        Require(std::isinf(d) && d > 0.0);
+        Require(s.stream.ios.state == (FailBit | EofBit));
+    }
+    {
+        TestStream s("-1e500");
+        double d = 1.0;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERd_nid_postfix(&s.stream, &d);
+        Require(std::isinf(d) && d < 0.0);
+        Require(s.stream.ios.state == (FailBit | EofBit));
+    }
+    {
+        TestStream s("-1e50");
+        float f = 1.0f;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERf_nid_postfix(&s.stream, &f);
+        Require(std::isinf(f) && f < 0.0f);
         Require(s.stream.ios.state == (FailBit | EofBit));
     }
     {
