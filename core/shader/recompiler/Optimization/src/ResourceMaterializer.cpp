@@ -2372,16 +2372,8 @@ std::shared_ptr<ColumnDecode> columnDecode(const SharedValues<DescriptorValue>& 
     static std::vector<std::shared_ptr<ColumnDecode>> entries;
     if (interfaceId == 0u || words.size() > (ColumnDecodeBytes - sizeof(ColumnDecode)) / ColumnDecodeEntryBytes) return {};
     const auto hash = words.Hash();
-    std::vector<std::shared_ptr<ColumnDecode>> candidates;
-    {
-        std::lock_guard lock(mutex);
-        for (const auto& entry : entries) {
-            if (entry->interfaceId == interfaceId && entry->words.size() == words.size() && entry->words.Hash() == hash) candidates.push_back(entry);
-        }
-    }
-    auto found = std::ranges::find_if(candidates, [&](const auto& entry) { return entry->words == words; });
-    auto chosen = found != candidates.end() ? *found : std::make_shared<ColumnDecode>(words, interfaceId);
     std::lock_guard lock(mutex);
+    std::shared_ptr<ColumnDecode> chosen;
     const auto installed = std::ranges::find_if(entries, [&](const auto& entry) {
         return entry->interfaceId == interfaceId && entry->words.size() == words.size() && entry->words.Hash() == hash && entry->words == words;
     });
@@ -2389,6 +2381,11 @@ std::shared_ptr<ColumnDecode> columnDecode(const SharedValues<DescriptorValue>& 
         chosen = *installed;
         entries.erase(installed);
     } else {
+        try {
+            chosen = std::make_shared<ColumnDecode>(words, interfaceId);
+        } catch (const std::bad_alloc&) {
+            return {};
+        }
         tableReuseTotals().columnInsertions.fetch_add(1u, std::memory_order_relaxed);
     }
     entries.insert(entries.begin(), chosen);
