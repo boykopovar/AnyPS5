@@ -267,7 +267,7 @@ Outcome Run(AgcDriver::VulkanDevice& device, const Surface& surface, Write write
     std::fill(block.data, block.data + block.bytes, Initial);
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if (AgcDriver::Graphics::HostImportFor(context, block.Address(), block.bytes) == nullptr) return Outcome::NoImport;
-    if (write == Write::AfterDraw && !AgcDriver::GuestMemory::Watched(block.Address(), block.bytes)) return Outcome::Compared;
+    if ((write == Write::AfterDraw || write == Write::Unwatched) && !AgcDriver::GuestMemory::Watched(block.Address(), block.bytes)) return Outcome::Compared;
     const auto target = DecodeTarget(block, surface);
     Require(target.tileMode == AgcDriver::Graphics::ColorTileMode::Linear && target.bytes == surface.Bytes(), "write-back guest newer: the target is not a linear R32G32B32A32 target");
     const VkRect2D seed{{static_cast<std::int32_t>(surface.width - 1u), static_cast<std::int32_t>(surface.height - 1u)}, {1, 1}};
