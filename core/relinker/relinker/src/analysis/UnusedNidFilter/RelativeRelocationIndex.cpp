@@ -65,7 +65,9 @@ void collectRelativeEntries(
     std::uint64_t tableAddress,
     std::uint64_t tableSize,
     bool sceTable,
+    bool hasSceDynlibData,
     std::uint64_t sceTableBase,
+    std::uint64_t sceTableSize,
     std::unordered_map<VirtualAddress, VirtualAddress>& out
 ) {
     if (tableSize == 0 && !sceTable) return;
@@ -74,6 +76,8 @@ void collectRelativeEntries(
 
     if (sceTable && tableAddress > std::numeric_limits<std::uint64_t>::max() - sceTableBase)
         throw RelinkerException("Relocation table file offset overflow", tableAddress);
+    if (sceTable && hasSceDynlibData && (tableAddress > sceTableSize || tableSize > sceTableSize - tableAddress))
+        throw RelinkerException("Relocation table is outside PT_SCE_DYNLIBDATA", sceTableBase + tableAddress);
     std::uint64_t tableFileOff = sceTable ? sceTableBase + tableAddress : vaddrToFileOffset(loads, tableAddress, tableSize);
     if (tableFileOff > elfBytes.size())
         throw RelinkerException("Relocation table out of bounds", tableFileOff);
@@ -152,6 +156,7 @@ std::unique_ptr<IRelativeRelocationIndex> BuildRelativeRelocationIndex(
 
     std::vector<LoadSegment> loads;
     std::uint64_t sceTableBase = 0;
+    std::uint64_t sceTableSize = 0;
     bool hasSceDynlibData = false;
     for (std::uint16_t i = 0; i < phCount; ++i) {
         std::size_t phPos = static_cast<std::size_t>(phOff) + i * phEntSize;
@@ -161,8 +166,8 @@ std::unique_ptr<IRelativeRelocationIndex> BuildRelativeRelocationIndex(
             if (hasSceDynlibData) throw RelinkerException("Multiple PT_SCE_DYNLIBDATA segments", phPos);
             hasSceDynlibData = true;
             sceTableBase = read64(elfBytes, phPos + 8);
-            std::uint64_t sceSize = read64(elfBytes, phPos + 32);
-            if (sceTableBase > elfBytes.size() || sceSize > elfBytes.size() - sceTableBase)
+            sceTableSize = read64(elfBytes, phPos + 32);
+            if (sceTableBase > elfBytes.size() || sceTableSize > elfBytes.size() - sceTableBase)
                 throw RelinkerException("PT_SCE_DYNLIBDATA segment out of bounds", phPos);
         }
     }
@@ -316,9 +321,9 @@ std::unique_ptr<IRelativeRelocationIndex> BuildRelativeRelocationIndex(
             throw RelinkerException("Unsupported DT_PLTREL type: " + std::to_string(*pltrel) + "; expected DT_RELA (7)");
 
         if (relaVa.has_value())
-            collectRelativeEntries(elfBytes, loads, *relaVa, *relaSz, hasOsRela, sceTableBase, targets);
+            collectRelativeEntries(elfBytes, loads, *relaVa, *relaSz, hasOsRela, hasSceDynlibData, sceTableBase, sceTableSize, targets);
         if (jmprelVa.has_value())
-            collectRelativeEntries(elfBytes, loads, *jmprelVa, *pltrelsz, hasOsJmprel, sceTableBase, targets);
+            collectRelativeEntries(elfBytes, loads, *jmprelVa, *pltrelsz, hasOsJmprel, hasSceDynlibData, sceTableBase, sceTableSize, targets);
         for (const auto& [target, addend] : ReadRelrRelocations(elfBytes, headers, relrTags)) {
             if (addend > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
                 throw RelinkerException("Relative relocation target address is negative", target);
