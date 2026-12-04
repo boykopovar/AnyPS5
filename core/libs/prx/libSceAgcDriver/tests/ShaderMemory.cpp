@@ -5732,6 +5732,30 @@ void verifySharedDecodeMemo() {
         require(secondResolved.faults == 0u && (recordFlags(secondResolved, 0u) >> Abi::ModeShift) == 0u, "shared decode memo: distinct mode ordering collided in the decode cache");
         require(after.decodes - before.decodes == 2u && after.decodesShared - before.decodesShared == 0u, "shared decode memo: distinct mode lists shared a cache entry");
     }
+    for (const bool atomicField : {false, true}) {
+        ImageResource base;
+        base.resourceClass = atomicField ? ImageResourceClass::Storage : ImageResourceClass::Sampled;
+        base.dimension = RdnaImageDimension::Dim2D;
+        base.numericClass = atomicField ? IrTextureNumericClass::Uint : IrTextureNumericClass::Float;
+        base.read = true;
+        base.table = 0u;
+        base.tableOperation = TableOperation::Supported;
+        const DescriptorValue words{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x260000000ull}), TableFormat32UInt, TableType2D), 8u, 0xffu};
+        const auto snapshot = makeSnapshot(1u, 0u, words);
+        const auto before = ResourceMaterializer::TableReuse();
+        for (const bool enabled : {false, true}) {
+            auto image = base;
+            if (atomicField) image.atomic = enabled;
+            else image.depthCompare = enabled;
+            ShaderInfo info;
+            info.images.push_back(image);
+            info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+            ResourceMaterializer::ResolveImageTables(info, snapshot, 0x6465636f64650050ull + atomicField * 2u + enabled);
+        }
+        const auto after = ResourceMaterializer::TableReuse();
+        require(after.decodes - before.decodes == 2u && after.decodesShared == before.decodesShared, "shared decode memo: isolated interface flag collided");
+    }
+
 }
 
 void verifyImageTableResolutionGrowth() {

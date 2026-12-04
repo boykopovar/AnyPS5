@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -2307,14 +2308,18 @@ struct DecodeInterface {
     ImageResource image;
     std::vector<ImageResource> modes;
     bool gcn = false;
-    std::uint32_t id = 0;
+    std::uint64_t id = 0;
+    std::uint64_t hash = 0;
 };
 
-std::uint32_t decodeInterface(const ImageResource& source, std::span<const ImageResource> modes) {
+std::uint64_t decodeInterface(const ImageResource& source, std::span<const ImageResource> modes, bool gcn) {
+    constexpr std::size_t MaxEntries = 4096u;
+    constexpr std::size_t MaxBytes = 4u << 20u;
     static std::mutex mutex;
-    static std::unordered_multimap<std::uint64_t, DecodeInterface> interfaces;
+    static std::list<DecodeInterface> interfaces;
+    static std::uint64_t nextId = 1u;
+    static std::size_t bytes = 0u;
     const auto image = decodeInterfaceImage(source);
-    const bool gcn = GcnGuestShaders();
     std::uint64_t hash = 0xcbf29ce484222325ull;
     hash ^= static_cast<std::uint64_t>(gcn);
     hash *= 0x100000001b3ull;
@@ -2323,20 +2328,33 @@ std::uint32_t decodeInterface(const ImageResource& source, std::span<const Image
     hash *= 0x100000001b3ull;
     for (const auto& mode : modes) hashDecodeImage(hash, decodeInterfaceImage(mode));
     std::lock_guard lock(mutex);
-    const auto [first, last] = interfaces.equal_range(hash);
-    for (auto entry = first; entry != last; ++entry) {
-        const auto& known = entry->second;
-        if (known.gcn == gcn && known.image == image && std::ranges::equal(known.modes, modes, [](const ImageResource& left, const ImageResource& right) { return left == decodeInterfaceImage(right); })) return known.id;
+    for (auto entry = interfaces.begin(); entry != interfaces.end(); ++entry) {
+        const auto& known = *entry;
+        if (known.hash == hash && known.gcn == gcn && known.image == image && std::ranges::equal(known.modes, modes, [](const ImageResource& left, const ImageResource& right) { return left == decodeInterfaceImage(right); })) {
+            const auto id = known.id;
+            interfaces.splice(interfaces.begin(), interfaces, entry);
+            return id;
+        }
     }
-    DecodeInterface added{image, {}, gcn, static_cast<std::uint32_t>(interfaces.size()) + 1u};
+    if (modes.size() > (MaxBytes - sizeof(DecodeInterface)) / sizeof(ImageResource)) return 0u;
+    if (nextId == std::numeric_limits<std::uint64_t>::max()) return 0u;
+    DecodeInterface added{image, {}, gcn, nextId++, hash};
     added.modes.reserve(modes.size());
     for (const auto& mode : modes) added.modes.push_back(decodeInterfaceImage(mode));
-    return interfaces.emplace(hash, std::move(added))->second.id;
+    const auto footprint = sizeof(DecodeInterface) + added.modes.capacity() * sizeof(ImageResource);
+    if (footprint > MaxBytes) return 0u;
+    while (!interfaces.empty() && (interfaces.size() >= MaxEntries || bytes > MaxBytes - footprint)) {
+        bytes -= sizeof(DecodeInterface) + interfaces.back().modes.capacity() * sizeof(ImageResource);
+        interfaces.pop_back();
+    }
+    interfaces.push_front(std::move(added));
+    bytes += footprint;
+    return interfaces.front().id;
 }
 
 struct SharedDecodeSlot {
     std::array<std::uint32_t, 8> words{};
-    std::uint32_t interfaceId = 0;
+    std::uint64_t interfaceId = 0;
     std::uint32_t value = 0;
 };
 
@@ -2344,7 +2362,7 @@ constexpr std::size_t SharedDecodeSlots = std::size_t{1} << 20u;
 constexpr std::size_t SharedDecodeLocks = 256u;
 
 struct SharedDecodes {
-    std::vector<SharedDecodeSlot> slots{SharedDecodeSlots};
+    std::array<std::unique_ptr<SharedDecodeSlot[]>, SharedDecodeLocks> slots;
     std::array<std::mutex, SharedDecodeLocks> locks;
 };
 
@@ -2353,7 +2371,7 @@ SharedDecodes& sharedDecodes() {
     return decodes;
 }
 
-std::size_t sharedDecodeSlot(const std::array<std::uint32_t, 8>& words, std::uint32_t interfaceId) {
+std::size_t sharedDecodeSlot(const std::array<std::uint32_t, 8>& words, std::uint64_t interfaceId) {
     std::uint64_t hash = interfaceId;
     for (std::size_t index = 0; index < words.size(); index += 2u) {
         hash = (hash ^ (static_cast<std::uint64_t>(words[index + 1u]) << 32u | words[index])) * 0x9e3779b97f4a7c15ull;
@@ -2366,28 +2384,31 @@ constexpr std::uint32_t DecodeFailed = 0x80000000u;
 
 RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn);
 
-std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const ImageResource> modes, const DescriptorValue& words, std::uint32_t interfaceId, std::uint64_t& decodes, std::uint64_t& decodesShared) {
+std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const ImageResource> modes, const DescriptorValue& words, std::uint64_t interfaceId, bool gcn, std::uint64_t& decodes, std::uint64_t& decodesShared) {
     if (interfaceId != 0u && words.dwordCount == 8u) {
         auto& cache = sharedDecodes();
         const auto index = sharedDecodeSlot(words.dwords, interfaceId);
-        auto& slot = cache.slots[index];
-        auto& mutex = cache.locks[index & (SharedDecodeLocks - 1u)];
+        const auto stripe = index & (SharedDecodeLocks - 1u);
+        auto& shard = cache.slots[stripe];
+        auto& mutex = cache.locks[stripe];
         {
             std::lock_guard lock(mutex);
+            if (!shard) shard = std::make_unique<SharedDecodeSlot[]>(SharedDecodeSlots / SharedDecodeLocks);
+            const auto& slot = shard[index / SharedDecodeLocks];
             if (slot.interfaceId == interfaceId && slot.words == words.dwords) {
                 ++decodesShared;
                 return slot.value;
             }
         }
         ++decodes;
-        const auto match = ResourceMaterializer::TryRuntimeImageMode(image, words, modes);
+        const auto match = tryRuntimeImageMode(image, words, modes, gcn);
         const auto value = match.mode.has_value() ? *match.mode : DecodeFailed | static_cast<std::uint32_t>(match.reason);
         std::lock_guard lock(mutex);
-        slot = {words.dwords, interfaceId, value};
+        shard[index / SharedDecodeLocks] = {words.dwords, interfaceId, value};
         return value;
     }
     ++decodes;
-    const auto match = ResourceMaterializer::TryRuntimeImageMode(image, words, modes);
+    const auto match = tryRuntimeImageMode(image, words, modes, gcn);
     return match.mode.has_value() ? *match.mode : DecodeFailed | static_cast<std::uint32_t>(match.reason);
 }
 
@@ -2677,10 +2698,10 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
     const auto reducingSampler = reducingSamplers(info, snapshot);
     std::uint64_t decodes = 0;
     std::uint64_t decodesShared = 0;
-    std::vector<std::uint32_t> interfaces(memoKey != 0u ? info.images.size() : 0u, 0u);
+    std::vector<std::uint64_t> interfaces(memoKey != 0u ? info.images.size() : 0u, 0u);
     const auto interfaceOf = [&](std::uint32_t resource) {
-        if (resource >= interfaces.size()) return 0u;
-        if (interfaces[resource] == 0u) interfaces[resource] = decodeInterface(info.images[resource], info.runtimeImageModes[resource]);
+        if (resource >= interfaces.size()) return std::uint64_t{0};
+        if (interfaces[resource] == 0u) interfaces[resource] = decodeInterface(info.images[resource], info.runtimeImageModes[resource], gcn);
         return interfaces[resource];
     };
     const auto imageRecord = [&](std::uint32_t resource, const DescriptorValue& words) {
@@ -2694,7 +2715,7 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
             out.map.insert(out.map.end(), record.begin(), record.end());
             return offset;
         }
-        const auto decoded = decodeTableEntry(image, modes, words, interfaceOf(resource), decodes, decodesShared);
+        const auto decoded = decodeTableEntry(image, modes, words, interfaceOf(resource), gcn, decodes, decodesShared);
         if ((decoded & DecodeFailed) != 0u) {
             record[Abi::ImageRecordFlags] = poison(resource, static_cast<PoisonReason>(decoded & ~DecodeFailed), &words);
         } else {
