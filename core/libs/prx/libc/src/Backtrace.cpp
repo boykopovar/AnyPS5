@@ -114,10 +114,11 @@ static_assert(sizeof(FrameRecord) == NameOffset);
     return frames;
 #else
     std::vector<Frame> frames;
-    char trace[4096] = {};
-    int written = emscripten_get_callstack(EM_LOG_C_STACK, trace, static_cast<int>(sizeof(trace)));
+    const int required = emscripten_get_callstack(EM_LOG_C_STACK, nullptr, 0);
+    std::vector<char> trace(static_cast<std::size_t>(required > 0 ? required : 0) + 1024);
+    int written = emscripten_get_callstack(EM_LOG_C_STACK, trace.data(), static_cast<int>(trace.size()));
     if (written < 0) written = 0;
-    if (written > static_cast<int>(sizeof(trace)) - 1) written = static_cast<int>(sizeof(trace)) - 1;
+    if (written > static_cast<int>(trace.size()) - 1) written = static_cast<int>(trace.size()) - 1;
     int entry = 0;
     int start = 0;
     while (start < written && (limit < 0 || static_cast<int>(frames.size()) < limit)) {
