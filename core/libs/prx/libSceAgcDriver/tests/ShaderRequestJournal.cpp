@@ -475,26 +475,20 @@ void TestDedupAndTornTail(const std::filesystem::path& dir) {
     }
 }
 
-struct ReadOnlyFileGuard {
-    std::filesystem::path target;
-    explicit ReadOnlyFileGuard(std::filesystem::path file) : target(std::move(file)) {
-        std::error_code error;
-        std::filesystem::permissions(
-            target,
-            std::filesystem::perms::owner_write | std::filesystem::perms::group_write | std::filesystem::perms::others_write,
-            std::filesystem::perm_options::remove,
-            error);
+struct FailResizeGuard {
+    bool active = true;
+    FailResizeGuard() {
+        AgcDriver::Graphics::SetShaderRequestJournalFailResizeForTest(true);
     }
-    ~ReadOnlyFileGuard() {
+    ~FailResizeGuard() {
         Release();
     }
-    ReadOnlyFileGuard(const ReadOnlyFileGuard&) = delete;
-    ReadOnlyFileGuard& operator=(const ReadOnlyFileGuard&) = delete;
+    FailResizeGuard(const FailResizeGuard&) = delete;
+    FailResizeGuard& operator=(const FailResizeGuard&) = delete;
     void Release() {
-        if (target.empty()) return;
-        std::error_code error;
-        std::filesystem::permissions(target, std::filesystem::perms::owner_write, std::filesystem::perm_options::add, error);
-        target.clear();
+        if (!active) return;
+        AgcDriver::Graphics::SetShaderRequestJournalFailResizeForTest(false);
+        active = false;
     }
 };
 
@@ -534,29 +528,23 @@ void TestTornTailResizeFailureAndReinitIndexReset(const std::filesystem::path& d
     }
     const auto tornSize = std::filesystem::file_size(resizeFailPath);
 
-    bool resizeBlocked = false;
     {
-        ReadOnlyFileGuard guard(resizeFailPath);
-        std::error_code probeError;
-        std::filesystem::resize_file(resizeFailPath, tornSize, probeError);
-        if (probeError) {
-            resizeBlocked = true;
-            const auto failuresBefore = writer.Totals().writeFailures;
-            Require(!writer.Record(reqC), "append must fail when torn-tail resize fails");
-            Require(writer.Totals().writeFailures == failuresBefore + 1u, "failed torn-tail resize must increment writeFailures");
-        }
+        FailResizeGuard guard;
+        const auto failuresBefore = writer.Totals().writeFailures;
+        Require(!writer.Record(reqC), "append must fail when torn-tail resize fails");
+        Require(writer.Totals().writeFailures == failuresBefore + 1u, "failed torn-tail resize must increment writeFailures");
         guard.Release();
     }
 
-    if (resizeBlocked) {
-        Require(std::filesystem::file_size(resizeFailPath) == tornSize, "failed torn-tail resize modified journal file size");
+    Require(std::filesystem::file_size(resizeFailPath) == tornSize, "failed torn-tail resize modified journal file size");
+    {
         std::vector<JournaledShaderRequest> loaded;
         ShaderRequestJournalLoadStats stats{};
         Require(LoadShaderRequestJournal(resizeFailPath, loaded, &stats), "journal prefix should remain readable after failed resize");
         Require(loaded.size() == 2u && stats.codeRecords == 1u && stats.validBytes == validSizeBeforeTear && stats.droppedRecords == 1u, "journal prefix altered by failed resize");
     }
 
-    Require(writer.Record(reqC), "retry append after restoring write permission failed");
+    Require(writer.Record(reqC), "retry append after clearing resize failure failed");
     {
         std::vector<JournaledShaderRequest> loaded;
         ShaderRequestJournalLoadStats stats{};
@@ -683,28 +671,6 @@ void TestCorruptAndOutOfRangeRejection(const std::filesystem::path& dir) {
     AppendValue<std::uint32_t>(badCodePayload, 99u);
     AppendValue<std::uint32_t>(badCodePayload, 0xbf810000u);
 
-    std::vector<std::byte> badStageCanonical;
-    AppendValue(badStageCanonical, fakeCodeId[0]);
-    AppendValue(badStageCanonical, fakeCodeId[1]);
-    AppendValue<std::uint64_t>(badStageCanonical, 0x1000ull);
-    AppendValue<std::uint8_t>(badStageCanonical, 0u);
-    AppendValue<std::uint8_t>(badStageCanonical, 99u);
-    AppendValue<std::uint32_t>(badStageCanonical, 64u);
-    AppendValue<std::uint32_t>(badStageCanonical, 0u);
-    AppendValue<std::uint32_t>(badStageCanonical, 0u);
-    AppendValue<std::uint32_t>(badStageCanonical, 0u);
-    AppendValue<std::uint32_t>(badStageCanonical, 0u);
-    AppendValue<std::uint32_t>(badStageCanonical, 0u);
-    AppendValue<std::uint32_t>(badStageCanonical, 0u);
-    AppendValue<std::uint32_t>(badStageCanonical, 0u);
-    AppendValue<std::uint32_t>(badStageCanonical, 0u);
-    AppendValue<std::uint32_t>(badStageCanonical, 0u);
-    const auto badReqId = ShaderRecompiler::HashBytes<2>(badStageCanonical, {0x5eed0001ull, 0x5eed0002ull});
-    std::vector<std::byte> badReqPayload;
-    AppendValue(badReqPayload, badReqId[0]);
-    AppendValue(badReqPayload, badReqId[1]);
-    badReqPayload.insert(badReqPayload.end(), badStageCanonical.begin(), badStageCanonical.end());
-
     const std::array<std::uint32_t, 1> goodCode{0xbf810000u};
     const auto goodCodeId = ShaderRecompiler::HashBytes<2>(std::as_bytes(std::span<const std::uint32_t>(goodCode)), {0x5eed0001ull, 0x5eed0002ull});
     std::vector<std::byte> goodCodePayload;
@@ -713,6 +679,33 @@ void TestCorruptAndOutOfRangeRejection(const std::filesystem::path& dir) {
     AppendValue<std::uint32_t>(goodCodePayload, 1u);
     AppendValue<std::uint32_t>(goodCodePayload, 0u);
     AppendValue<std::uint32_t>(goodCodePayload, goodCode[0]);
+
+    const auto makeStageRequestPayload = [](const std::array<std::uint64_t, 2>& codeId, std::uint8_t stage) {
+        std::vector<std::byte> canonical;
+        AppendValue(canonical, codeId[0]);
+        AppendValue(canonical, codeId[1]);
+        AppendValue<std::uint64_t>(canonical, 0x1000ull);
+        AppendValue<std::uint8_t>(canonical, 0u);
+        AppendValue<std::uint8_t>(canonical, stage);
+        AppendValue<std::uint32_t>(canonical, 64u);
+        AppendValue<std::uint32_t>(canonical, 0u);
+        AppendValue<std::uint32_t>(canonical, 0u);
+        AppendValue<std::uint32_t>(canonical, 0u);
+        AppendValue<std::uint32_t>(canonical, 0u);
+        AppendValue<std::uint32_t>(canonical, 0u);
+        AppendValue<std::uint32_t>(canonical, 0u);
+        AppendValue<std::uint32_t>(canonical, 0u);
+        AppendValue<std::uint32_t>(canonical, 0u);
+        AppendValue<std::uint32_t>(canonical, 0u);
+        const auto reqId = ShaderRecompiler::HashBytes<2>(canonical, {0x5eed0001ull, 0x5eed0002ull});
+        std::vector<std::byte> payload;
+        AppendValue(payload, reqId[0]);
+        AppendValue(payload, reqId[1]);
+        payload.insert(payload.end(), canonical.begin(), canonical.end());
+        return payload;
+    };
+    const auto badReqPayload = makeStageRequestPayload(goodCodeId, 99u);
+    const auto controlReqPayload = makeStageRequestPayload(goodCodeId, static_cast<std::uint8_t>(ShaderRecompiler::ShaderStage::Compute));
 
     std::vector<std::byte> badInterpCanonical;
     AppendValue(badInterpCanonical, goodCodeId[0]);
@@ -738,11 +731,13 @@ void TestCorruptAndOutOfRangeRejection(const std::filesystem::path& dir) {
     WriteRawJournal(badEnumsPath, FileHeaderRaw{ShaderRequestJournalMagic, ShaderRequestJournalFormat, 0u, 0u, {0u, 0u}}, {
         {1u, goodCodePayload},
         {1u, badCodePayload},
+        {2u, controlReqPayload},
         {2u, badReqPayload},
         {2u, badInterpPayload},
     });
     Require(LoadShaderRequestJournal(badEnumsPath, loaded, &stats), "framed corrupt records should still parse header");
-    Require(loaded.empty() && stats.codeRecords == 1u && stats.droppedRecords == 3u, "out-of-range encoding, stage, and interpolator records were not dropped");
+    Require(loaded.size() == 1u && stats.codeRecords == 1u && stats.requestRecords == 1u && stats.droppedRecords == 3u, "control request was not accepted or out-of-range encoding, stage, and interpolator records were not dropped");
+    Require(loaded[0].codeId == goodCodeId && loaded[0].stage == ShaderRecompiler::ShaderStage::Compute && loaded[0].codeAddress == 0x1000ull, "control stage request payload mismatch");
 }
 
 void TestMaxBytesLimit(const std::filesystem::path& dir) {
@@ -883,6 +878,7 @@ void TestRetryAfterFailedAppendAndQueueBudget() {
     const auto afterFail = ShaderRequestJournalTotals();
     Require(afterFail.writeFailures == beforeFail.writeFailures + 1u, "failed append did not increment writeFailures");
     Require(afterFail.recordedRequests == beforeFail.recordedRequests, "failed append unexpectedly recorded request");
+    Require(ShaderRequestJournalInflightCodesForTest() == 0u, "failed append leaked expired inflight code entry");
 
     Require(std::filesystem::remove(lockPath), "failed removing blocking lock directory");
     RecordShaderRequest(retryReq);
@@ -925,6 +921,47 @@ void TestRetryAfterFailedAppendAndQueueBudget() {
 
     const auto afterBudgetRetry = ShaderRequestJournalTotals();
     Require(afterBudgetRetry.recordedRequests == afterDrain.recordedRequests + 1u, "request skipped by queue budget was not retryable after queue drained");
+
+    {
+        ExclusiveTestLock sharedBlocker(lockPath);
+        Require(sharedBlocker.Held(), "failed acquiring exclusive lock for shared ISA queue budget test");
+        const auto beforeShared = ShaderRequestJournalTotals();
+        std::vector<std::uint32_t> sharedCode(3u * 1024u * 1024u, 0xbf800000u);
+        sharedCode.back() = 0xbf810000u;
+        for (std::uint32_t i = 0u; i < 5u; ++i) {
+            sharedCode[0] = 0xbf801000u + i;
+            RecompileRequest firstVariant{};
+            firstVariant.shader = {ShaderStage::Compute, 0xa1000000ull + i * 0x1000ull, sharedCode, 0u, {}};
+            firstVariant.context.waveSize = 64u;
+            firstVariant.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 1100u + i, {}, false, 1u, {}};
+            firstVariant.layout = {0u, 0u, 0u, 128u};
+            RecordShaderRequest(firstVariant);
+
+            RecompileRequest secondVariant = firstVariant;
+            secondVariant.context.compute->ldsSizeDwords = 1200u + i;
+            RecordShaderRequest(secondVariant);
+        }
+        const auto afterFiveShared = ShaderRequestJournalTotals();
+        Require(afterFiveShared.writeFailures == beforeShared.writeFailures, "shared ISA variants unexpectedly exceeded queue budget");
+
+        sharedCode[0] = 0xbf801000u + 5u;
+        RecompileRequest sixthCodeReq{};
+        sixthCodeReq.shader = {ShaderStage::Compute, 0xa1005000ull, sharedCode, 0u, {}};
+        sixthCodeReq.context.waveSize = 64u;
+        sixthCodeReq.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 1105u, {}, false, 1u, {}};
+        sixthCodeReq.layout = {0u, 0u, 0u, 128u};
+        RecordShaderRequest(sixthCodeReq);
+
+        const auto afterSixth = ShaderRequestJournalTotals();
+        Require(afterSixth.writeFailures == beforeShared.writeFailures + 1u, "shared ISA buffer was released from queue budget while variant remained queued");
+
+        sharedBlocker.Release();
+        FlushShaderRequestJournal();
+
+        const auto afterSharedDrain = ShaderRequestJournalTotals();
+        Require(afterSharedDrain.recordedRequests == beforeShared.recordedRequests + 10u, "shared ISA queued variants were not all recorded after drain");
+        Require(ShaderRequestJournalInflightCodesForTest() == 0u, "inflight codes map was not cleared after queue drain");
+    }
 }
 
 void TestShutdownDrainsAndJoinsWorker() {

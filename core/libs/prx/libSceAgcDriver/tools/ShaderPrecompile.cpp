@@ -9,7 +9,6 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -93,27 +92,6 @@ TUnsigned ParseUnsigned(std::string_view text, TUnsigned minimum, TUnsigned maxi
         throw std::runtime_error(std::string("invalid ") + label);
     }
     return value;
-}
-
-void ScanFile(
-    const std::filesystem::path& path,
-    AgcShaderPrecompile::StageFilter filter,
-    std::set<std::array<std::uint64_t, 2>>& seen,
-    std::vector<AgcShaderPrecompile::DiscoveredShader>& discovered,
-    AgcShaderPrecompile::ScanTotals& totals,
-    std::size_t maxDiscovered = 0) {
-    if (maxDiscovered != 0 && discovered.size() >= maxDiscovered) return;
-    std::error_code error;
-    const auto size = std::filesystem::file_size(path, error);
-    if (error || size < sizeof(Shader)) return;
-    std::ifstream file(path, std::ios::binary);
-    if (!file) throw std::runtime_error("cannot open input file: " + path.string());
-    std::vector<std::byte> buffer(static_cast<std::size_t>(size));
-    file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
-    if (!file) throw std::runtime_error("cannot read input file: " + path.string());
-    ++totals.filesScanned;
-    totals.bytesScanned += size;
-    AgcShaderPrecompile::ScanBuffer(buffer, filter, seen, discovered, totals, maxDiscovered);
 }
 
 void CollectInputFiles(const std::filesystem::path& input, std::vector<std::filesystem::path>& files) {
@@ -228,7 +206,7 @@ int Run(int argc, TChar** argv) {
         const auto scanStart = std::chrono::steady_clock::now();
         for (const auto& file : rawFiles) {
             if (options.limit != 0 && discovered.size() >= options.limit) break;
-            ScanFile(file, options.stageFilter, seen, discovered, scanTotals, options.limit);
+            AgcShaderPrecompile::ScanFile(file, options.stageFilter, seen, discovered, scanTotals, options.limit);
         }
         for (const auto& journal : journalFiles) {
             if (options.limit != 0 && discovered.size() + journaledRequests.size() >= options.limit) break;
