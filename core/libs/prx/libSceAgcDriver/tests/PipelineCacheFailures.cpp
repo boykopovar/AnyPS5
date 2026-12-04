@@ -419,6 +419,12 @@ void SetEnvironment(const char* name, const char* value) {
 #endif
 }
 
+std::atomic<std::chrono::steady_clock::rep> busyTicks{0};
+
+std::chrono::steady_clock::time_point BusyNow() {
+    return std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(busyTicks.load()));
+}
+
 template <typename TCondition>
 bool WaitFor(TCondition condition, std::chrono::milliseconds limit) {
     const auto deadline = std::chrono::steady_clock::now() + limit;
@@ -545,10 +551,10 @@ int RunBusyBounded(const std::filesystem::path& root, const Context& context, co
         cache.SaveUnlessBusy();
         Check(Read(file).size() == 24 + 256 && PipelineCache::AlongsideSaves() == alongside + 1, "busy-bounded: the save after pipeline use was released did not write the whole cache");
     }
+    PipelineCacheTestAccess::SetBusyClock(&BusyNow);
     {
         PipelineCache cache(context, properties);
         const auto alongside = PipelineCache::AlongsideSaves();
-        const auto firstSkip = std::chrono::steady_clock::now();
         {
             PipelineCreation creation(cache);
             const auto skipped = PipelineCache::BusySkippedSaves();
@@ -557,16 +563,19 @@ int RunBusyBounded(const std::filesystem::path& root, const Context& context, co
         }
         cache.SaveUnlessBusy();
         Check(Read(file).size() == 24 + 256 && PipelineCache::AlongsideSaves() == alongside, "busy-bounded: a save that found nothing new wrote the file");
-        std::this_thread::sleep_until(firstSkip + 3500ms);
+        busyTicks += std::chrono::duration_cast<std::chrono::steady_clock::duration>(3500ms).count();
         PipelineCreation creation(cache);
         Grow(cache.Handle(), 288);
         const auto skipped = PipelineCache::BusySkippedSaves();
         cache.SaveUnlessBusy();
         Check(WaitFor([&] { return PipelineCache::BusySkippedSaves() > skipped + 5; }, 5s) && PipelineCache::AlongsideSaves() == alongside && Read(file).size() == 24 + 256, "busy-bounded: a save that found nothing new did not start the bound again");
+        busyTicks += std::chrono::duration_cast<std::chrono::steady_clock::duration>(3s).count();
+        Check(WaitFor([&] { return PipelineCache::AlongsideSaves() == alongside + 1; }, 5s) && Read(file).size() == 24 + 288, "busy-bounded: no save completed alongside pipeline creation once the restarted bound had passed");
         creation.Release();
         cache.SaveUnlessBusy();
-        Check(Read(file).size() == 24 + 288, "busy-bounded: the save after a restarted bound and released pipeline use did not write the cache");
+        Check(Read(file).size() == 24 + 288 && PipelineCache::AlongsideSaves() == alongside + 1, "busy-bounded: the save after the restarted bound and released pipeline use changed the cache file");
     }
+    PipelineCacheTestAccess::SetBusyClock(nullptr);
     SetEnvironment("APS5_PIPELINE_CACHE_SAVE_BUSY_SECONDS", "0");
     {
         PipelineCache cache(context, properties);
@@ -596,7 +605,7 @@ int RunBusyBounded(const std::filesystem::path& root, const Context& context, co
         Check(Read(file).size() == 24 + 352, "busy-bounded: with the largest bound the save after pipeline use was released did not write the cache");
     }
     Check(caches.empty(), "busy-bounded: leaked Vulkan objects");
-    std::puts("busy-bounded: 60 s by default and 0 on Intel; a cache skipped inside the bound, merged another writer's file alongside locked pipeline use past it and skipped again after; a cache loaded from its file saved alongside past the bound the part returned when it grew between the size query and the copy; a save that found nothing new started the bound again; with the bound off or at the largest value saves kept skipping");
+    std::puts("busy-bounded: 60 s by default and 0 on Intel; a cache skipped inside the bound, merged another writer's file alongside locked pipeline use past it and skipped again after; a cache loaded from its file saved alongside past the bound the part returned when it grew between the size query and the copy; a save that found nothing new started the bound again, and a save went alongside once the restarted bound had passed (on a test clock); with the bound off or at the largest value saves kept skipping");
     return 0;
 }
 

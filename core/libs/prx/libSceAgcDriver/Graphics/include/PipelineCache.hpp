@@ -52,6 +52,7 @@ private:
         bool operator==(const FileHeader&) const = default;
     };
     enum class FileState { Missing, Unreadable, Invalid, Valid };
+    using BusyClock = std::chrono::steady_clock::time_point (*)();
     struct File {
         FileState state = FileState::Missing;
         const char* invalidReason = nullptr;
@@ -66,7 +67,9 @@ private:
     void save(bool final, bool waitForPipelines);
     static std::chrono::seconds SaveInterval();
     void run();
+    static std::chrono::steady_clock::time_point busyNow();
 
+    static inline std::atomic<BusyClock> busyClock{nullptr};
     Context context;
     VkPhysicalDeviceProperties properties{};
     VkPipelineCache cache = VK_NULL_HANDLE;
@@ -92,6 +95,9 @@ struct PipelineCacheTestAccess {
     }
     static bool HasHeader(const PipelineCache& cache) {
         return cache.readHeader().has_value();
+    }
+    static void SetBusyClock(PipelineCache::BusyClock clock) {
+        PipelineCache::busyClock.store(clock, std::memory_order_release);
     }
 };
 

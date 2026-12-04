@@ -277,7 +277,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
     const auto snapshot = [&] { return waitForPipelines ? synchronization.LockForSnapshot() : synchronization.TryLockForSnapshot(); };
     const auto busyLimit = SaveBusySeconds(properties.vendorID, std::getenv("APS5_PIPELINE_CACHE_SAVE_BUSY_SECONDS"));
-    const bool alongside = !waitForPipelines && busyLimit != 0 && busySince.has_value() && static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - *busySince).count()) >= busyLimit;
+    const bool alongside = !waitForPipelines && busyLimit != 0 && busySince.has_value() && static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(busyNow() - *busySince).count()) >= busyLimit;
     bool unlocked = false;
     const auto busy = [&](const PipelineCacheSynchronization::SnapshotLock& lock) {
         if (lock.owns_lock()) return false;
@@ -287,7 +287,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             unlocked = true;
             return false;
         }
-        if (!busySince.has_value()) busySince = std::chrono::steady_clock::now();
+        if (!busySince.has_value()) busySince = busyNow();
         ++busyPutOff;
         busySkips.fetch_add(1, std::memory_order_relaxed);
         skipped();
@@ -451,7 +451,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     settle(header);
     if (source == cache) holdsFile = true;
     const auto busyBefore = busyPutOff;
-    const auto busyFor = busySince.has_value() ? std::chrono::duration<double>(std::chrono::steady_clock::now() - *busySince).count() : 0.0;
+    const auto busyFor = busySince.has_value() ? std::chrono::duration<double>(busyNow() - *busySince).count() : 0.0;
     notBusy();
     if (unlocked) alongsideSaves.fetch_add(1, std::memory_order_relaxed);
     std::string busyNote;
@@ -488,6 +488,11 @@ std::optional<std::uint64_t> PipelineCache::ParseSetting(std::string_view text, 
 
 std::uint64_t PipelineCache::SaveBusySeconds(std::uint32_t vendorID, const char* text) {
     return setting("APS5_PIPELINE_CACHE_SAVE_BUSY_SECONDS", text, 0u, 3u).value_or(vendorID == IntelVendorId ? 0u : DefaultSaveBusySeconds);
+}
+
+std::chrono::steady_clock::time_point PipelineCache::busyNow() {
+    const auto clock = busyClock.load(std::memory_order_acquire);
+    return clock != nullptr ? clock() : std::chrono::steady_clock::now();
 }
 
 std::uint64_t PipelineCache::PostponedSaves() {
