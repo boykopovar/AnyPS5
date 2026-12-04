@@ -498,7 +498,21 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     };
     if (const auto rsrc1 = queue.shader.find(0x212); !fromAhead && rsrc1 != queue.shader.end()) {
         const auto vectorGranule = request.context.waveSize == 32u ? 8u : 4u;
-        if (const auto split = SplitTableCallPartsFor(request, ((rsrc1->second & 0x3fu) + 1u) * vectorGranule)) {
+        std::shared_ptr<SplitTableCallParts> split;
+        try {
+            split = SplitTableCallPartsFor(request, ((rsrc1->second & 0x3fu) + 1u) * vectorGranule);
+        } catch (const std::exception& error) {
+            if (resolving) throw;
+            std::string reason = error.what();
+            if (SkipRefusedDispatches()) {
+                ReportRefusedDispatch(address, reason);
+                return;
+            }
+            char where[64];
+            std::snprintf(where, sizeof(where), "compute shader 0x%llx: ", static_cast<unsigned long long>(address));
+            throw std::runtime_error(where + reason);
+        }
+        if (split != nullptr) {
             if (resolving) return;
             dispatchSplitTableCall(queue, packet, submission, indirectArguments, *split, request, memory, address, compute, threadGroup, localDevice);
             return;
@@ -585,7 +599,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     if (traceCache) {
         std::lock_guard traceLock(dispatchCacheMutex);
         struct Last { std::vector<std::uint32_t> userData; std::map<std::uint32_t, std::uint32_t> shader; std::uint64_t key; };
-        static std::map<std::uint64_t, Last> last;
+        static auto& last = *new std::map<std::uint64_t, Last>;
         static int reports = 0;
         auto& previous = last[address];
         if (previous.key != 0 && previous.key != key && reports < 200) {
