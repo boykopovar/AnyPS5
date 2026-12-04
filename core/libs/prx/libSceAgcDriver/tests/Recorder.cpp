@@ -1153,7 +1153,7 @@ void copiedDirectOrderingTests(const Device& device, Recorder& recorder) {
 
 bool copiedImportTailTests(const Device& device, Recorder& recorder) {
     auto context = device.GetContext();
-    if (context.hostImportAlignment == 0 || !context.bufferDeviceAddress) return false;
+    if (context.hostImportAlignment == 0 || !context.bufferDeviceAddress || !AgcDriver::GuestMemory::WriteWatched()) return false;
     recorder.Sync();
     const auto unit = static_cast<std::size_t>(std::max<VkDeviceSize>(65536, context.hostImportAlignment));
     const auto size = 5 * unit;
