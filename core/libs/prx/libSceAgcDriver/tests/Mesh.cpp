@@ -238,6 +238,9 @@ void DrawMesh(AgcDriver::VulkanDevice& device, const MeshDraw& setup) {
 constexpr ShaderRecompiler::MeshConfiguration SmallSubgroup{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u};
 constexpr ShaderRecompiler::MeshConfiguration WideSubgroup{4u, 32u, 96u, 96u, 32u, 128u, 2048u, 0u, 4u};
 constexpr ShaderRecompiler::MeshConfiguration FastLaunchSubgroup{1u, 1u, 1u, 3u, 1u, 32u, 128u, 0u, 4u};
+constexpr std::uint32_t RectListPrimitiveType = 17u;
+constexpr ShaderRecompiler::MeshConfiguration RectListSubgroup{RectListPrimitiveType, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u};
+constexpr ShaderRecompiler::MeshConfiguration SingleRectSubgroup{RectListPrimitiveType, 1u, 3u, 3u, 1u, 64u, 1024u, 0u, 4u};
 
 std::size_t FanPixel(float angle, float radius) {
     const auto x = static_cast<std::uint32_t>((radius * std::cos(angle) + 1.0f) * 0.5f * Width);
@@ -383,6 +386,15 @@ int main() {
             ClearPixels();
             DrawMesh(device, {subgroup, {0, static_cast<std::uint32_t>(Ordered.size()), 0, 1, 0, false}, VertexBufferDescriptor(Ordered.data(), static_cast<std::uint32_t>(Ordered.size())), ShaderRecompiler::MeshDrawPushOffsetBytes, false, 32u});
             CheckTriangles("non-indexed wave32 triangle list");
+        }
+
+        for (const auto& [name, subgroup] : {std::pair{"one subgroup", RectListSubgroup}, std::pair{"one rectangle per subgroup", SingleRectSubgroup}}) {
+            ClearPixels();
+            DrawMesh(device, {subgroup, {reinterpret_cast<std::uintptr_t>(Indices.data()), 6u, 2, 1, 0, true}, VertexBufferDescriptor(Scrambled.data(), static_cast<std::uint32_t>(Scrambled.size())), ShaderRecompiler::MeshDrawPushOffsetBytes, false, 64u, VK_CULL_MODE_NONE, {}, 0x2030u});
+            for (std::uint32_t triangle = 0; triangle < Triangles; ++triangle) {
+                const auto offset = CellPixel(triangle);
+                Require(PixelIs(offset, triangle < 2u ? TriangleColor(triangle) : Background), std::string("indexed rect list of two rectangles, ") + name + ": triangle " + std::to_string(triangle) + " pixel " + PixelText(offset));
+            }
         }
 
         ClearPixels();
