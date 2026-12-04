@@ -128,7 +128,11 @@ int WorkingSet(bool shared, bool limited) {
             }
         }
         const auto kept = limited ? 128u : shared ? count : 2048u;
-        for (std::uint32_t i = 0; i < count; ++i) Require(images[i].expired() == (i < count - kept), "storage cache retained an unexpected surface at index " + std::to_string(i));
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto image = images[i].lock();
+            const bool cached = image != nullptr && image->Cached();
+            Require(cached == (i >= count - kept), "unexpected storage cache membership at surface " + std::to_string(i));
+        }
         if (shared) {
             std::lock_guard lock(gpu);
             for (std::uint32_t i = 0; i < count; ++i) Require(store(i) == images[i].lock(), "the next GPU hold recreated an active storage surface");
