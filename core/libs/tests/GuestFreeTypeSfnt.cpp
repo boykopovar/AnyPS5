@@ -17,6 +17,18 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace FreeType;
 
@@ -289,6 +301,74 @@ int main() {
         errno = 71;
         Require(FT_Load_Sfnt_Table_nid_postfix(face.guest, 0x54455354u, 0, reinterpret_cast<unsigned char*>(std::uintptr_t{0x10}), &fourBytes) ==
                 FT_Err_Invalid_Argument && errno == 71);
+        {
+            static const std::uint64_t readOnlyOut = 0x1122334455667788ull;
+            std::uint64_t writableOut = 0xCAFEBABE00001234ull;
+            auto* unmappedOut = reinterpret_cast<std::uint64_t*>(std::uintptr_t{0x10});
+            errno = 71;
+            Require(FT_Sfnt_Table_Info_nid_postfix(face.guest, 0, unmappedOut, &writableOut) == FT_Err_Invalid_Argument &&
+                    errno == 71 && writableOut == 0xCAFEBABE00001234ull);
+            errno = 71;
+            Require(FT_Sfnt_Table_Info_nid_postfix(face.guest, 0, &writableOut, unmappedOut) == FT_Err_Invalid_Argument &&
+                    errno == 71 && writableOut == 0xCAFEBABE00001234ull);
+            errno = 71;
+            Require(FT_Sfnt_Table_Info_nid_postfix(face.guest, 0, const_cast<std::uint64_t*>(&readOnlyOut), &writableOut) ==
+                    FT_Err_Invalid_Argument && errno == 71 && writableOut == 0xCAFEBABE00001234ull &&
+                    readOnlyOut == 0x1122334455667788ull);
+            errno = 71;
+            Require(FT_Sfnt_Table_Info_nid_postfix(face.guest, 0, &writableOut, const_cast<std::uint64_t*>(&readOnlyOut)) ==
+                    FT_Err_Invalid_Argument && errno == 71 && writableOut == 0xCAFEBABE00001234ull &&
+                    readOnlyOut == 0x1122334455667788ull);
+
+            std::size_t pageSize = 0;
+#ifdef _WIN32
+            SYSTEM_INFO sysInfo{};
+            GetSystemInfo(&sysInfo);
+            pageSize = static_cast<std::size_t>(sysInfo.dwPageSize);
+            auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            Require(page != nullptr);
+            DWORD oldProtect = 0;
+            Require(VirtualProtect(page, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+            pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+            void* mapped = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            Require(mapped != MAP_FAILED);
+            auto* page = static_cast<unsigned char*>(mapped);
+            Require(mprotect(page, pageSize, PROT_READ) == 0);
+#endif
+            struct HookState {
+                unsigned char* page = nullptr;
+                std::size_t pageSize = 0;
+                int hits = 0;
+            };
+            static HookState* activeHook = nullptr;
+            HookState state{page, pageSize, 0};
+            activeHook = &state;
+            GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) {
+                if (!activeHook || bytes == 0) return;
+                const auto pageBegin = reinterpret_cast<std::uintptr_t>(activeHook->page);
+                if (address < pageBegin + activeHook->pageSize && address + bytes > pageBegin) {
+                    ++activeHook->hits;
+#ifdef _WIN32
+                    DWORD prev = 0;
+                    Require(VirtualProtect(activeHook->page, activeHook->pageSize, PAGE_READWRITE, &prev) != 0);
+#else
+                    Require(mprotect(activeHook->page, activeHook->pageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+                }
+            });
+            std::uint64_t loadLen = 4;
+            errno = 71;
+            Require(FT_Load_Sfnt_Table_nid_postfix(face.guest, 0x54455354u, 0, page, &loadLen) == 0 && errno == 71);
+            GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+            activeHook = nullptr;
+            Require(state.hits >= 1 && page[0] == 11 && page[1] == 22 && page[2] == 33 && page[3] == 44);
+#ifdef _WIN32
+            VirtualFree(page, 0, MEM_RELEASE);
+#else
+            munmap(page, pageSize);
+#endif
+        }
         std::array<std::uint64_t, 8> alias{};
         alias.fill(0xA5A5A5A5A5A5A5A5ull);
         alias[0] = 16;

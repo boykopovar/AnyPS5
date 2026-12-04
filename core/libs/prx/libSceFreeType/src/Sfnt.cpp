@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -16,26 +18,64 @@ using namespace FreeType;
 
 namespace {
 
-bool GuestWritablePreservingErrno(void* destination, std::size_t size) {
-    const int savedErrno = errno;
-    const bool ok = GuestWritable_nid_no_patch(destination, size);
-    errno = savedErrno;
-    return ok;
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
 }
 
 bool GuestCopyInPreservingErrno(void* destination, const void* source, std::size_t size) {
-    const int savedErrno = errno;
-    const bool ok = GuestCopyIn_nid_no_patch(destination, source, size);
-    errno = savedErrno;
-    return ok;
+    if (size == 0) return true;
+    if (!ValidSpan(source, size)) return false;
+    const ErrnoGuard savedErrno;
+    return GuestCopyIn_nid_no_patch(destination, source, size);
 }
 
 bool GuestCopyOutPreservingErrno(void* destination, const void* source, std::size_t size) {
-    const int savedErrno = errno;
-    const bool ok = GuestCopyOut_nid_no_patch(destination, source, size);
-    errno = savedErrno;
-    return ok;
+    if (size == 0) return true;
+    if (!ValidSpan(destination, size)) return false;
+    const ErrnoGuard savedErrno;
+    return GuestCopyOut_nid_no_patch(destination, source, size);
 }
+
+class CheckedWrite {
+public:
+    bool Open(void* target, std::size_t size) {
+        if (size == 0) {
+            destination = target;
+            bytes = 0;
+            return true;
+        }
+        if (!ValidSpan(target, size)) return false;
+        const ErrnoGuard savedErrno;
+        writeGuard.emplace(target, size);
+        if (!writeGuard->Open() || !GuestWritable_nid_no_patch(target, size)) {
+            writeGuard.reset();
+            return false;
+        }
+        destination = target;
+        bytes = size;
+        return true;
+    }
+
+    bool Write(const void* source) const {
+        if (bytes == 0) return true;
+        if (!destination) return false;
+        const ErrnoGuard savedErrno;
+        return GuestCopyOut_nid_no_patch(destination, source, bytes);
+    }
+
+private:
+    std::optional<GuestArena::HostWrite> writeGuard;
+    void* destination = nullptr;
+    std::size_t bytes = 0;
+};
 
 FT_Error QueryTableLength(FT_Face face, std::uint64_t tag, FT_ULong& length) {
     length = 0;
@@ -58,11 +98,20 @@ int APS5_VABI FT_Sfnt_Table_Info_nid_postfix(GuestFaceRec* face, std::uint32_t t
     FT_ULong nativeLength = 0;
     const auto error = FT_Sfnt_Table_Info(owner ? owner->host : nullptr, tableIndex, tag ? &nativeTag : nullptr, length ? &nativeLength : nullptr);
     if (error == 0) {
-        GuestArena::HostWrite tagWrite(tag, tag ? sizeof(*tag) : 0);
-        GuestArena::HostWrite lengthWrite(length, length ? sizeof(*length) : 0);
-        if ((tag && !tagWrite.Open()) || (length && !lengthWrite.Open())) return FT_Err_Invalid_Argument;
-        if (tag) *tag = nativeTag;
-        if (length) *length = nativeLength;
+        CheckedWrite tagWrite;
+        CheckedWrite lengthWrite;
+        if ((tag && !tagWrite.Open(tag, sizeof(*tag))) || (length && !lengthWrite.Open(length, sizeof(*length)))) {
+            return FT_Err_Invalid_Argument;
+        }
+        std::uint64_t previousTag = 0;
+        const bool havePreviousTag = tag && length && tag != length && GuestCopyInPreservingErrno(&previousTag, tag, sizeof(previousTag));
+        const std::uint64_t guestTag = nativeTag;
+        const std::uint64_t guestLength = nativeLength;
+        if (tag && !tagWrite.Write(&guestTag)) return FT_Err_Invalid_Argument;
+        if (length && !lengthWrite.Write(&guestLength)) {
+            if (havePreviousTag) tagWrite.Write(&previousTag);
+            return FT_Err_Invalid_Argument;
+        }
     }
     return error;
 }
@@ -109,13 +158,14 @@ int APS5_VABI FT_Load_Sfnt_Table_nid_postfix(GuestFaceRec* face, std::uint64_t t
     }
     FT_ULong nativeLength = static_cast<FT_ULong>(std::min(requested, static_cast<std::uint64_t>(std::numeric_limits<FT_ULong>::max())));
     const std::size_t writableBytes = static_cast<std::size_t>(std::min<std::uint64_t>(nativeLength, fileSize));
-    if (buffer && !GuestWritablePreservingErrno(buffer, writableBytes)) return FT_Err_Invalid_Argument;
+    CheckedWrite bufferWrite;
+    if (buffer && !bufferWrite.Open(buffer, writableBytes)) return FT_Err_Invalid_Argument;
     std::vector<unsigned char> staging(buffer ? writableBytes : 0);
     if (buffer && writableBytes > 0 && !GuestCopyInPreservingErrno(staging.data(), buffer, writableBytes)) {
         return FT_Err_Invalid_Argument;
     }
     const auto readError = FT_Load_Sfnt_Table(native, nativeTag, nativeOffset, buffer ? staging.data() : nullptr, &nativeLength);
-    if (buffer && writableBytes > 0 && !GuestCopyOutPreservingErrno(buffer, staging.data(), writableBytes)) {
+    if (buffer && writableBytes > 0 && !bufferWrite.Write(staging.data())) {
         return FT_Err_Invalid_Argument;
     }
     if (readError == 0 && requested > std::numeric_limits<FT_ULong>::max()) return FT_Err_Invalid_Stream_Operation;
