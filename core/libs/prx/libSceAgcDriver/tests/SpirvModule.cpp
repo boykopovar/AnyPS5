@@ -1091,6 +1091,55 @@ void testNormalizationKeepsUnclassifiedOperands() {
     }
 }
 
+void testNormalizationKeepsIdOperands() {
+    constexpr std::array<std::uint32_t, 4> values{spv::ScopeWorkgroup, 4u, 8u, 16u};
+    const auto normalize = [&](const std::array<std::uint32_t, 4>& operands, std::uint32_t copy) {
+        auto words = computeModule(60u, {
+            spirvOp(4, spv::OpConstant), 2u, 20u, operands[0],
+            spirvOp(4, spv::OpConstant), 2u, 21u, operands[1],
+            spirvOp(4, spv::OpConstant), 2u, 22u, operands[2],
+            spirvOp(4, spv::OpConstant), 2u, 23u, operands[3],
+            spirvOp(4, spv::OpConstant), 2u, copy, values[0],
+            spirvOp(4, spv::OpConstant), 2u, copy + 1u, values[1],
+            spirvOp(4, spv::OpConstant), 2u, copy + 2u, values[2],
+            spirvOp(4, spv::OpConstant), 2u, copy + 3u, values[3],
+        }, {
+            spirvOp(5, spv::OpIAdd), 2u, 12u, copy, copy + 1u,
+            spirvOp(5, spv::OpIAdd), 2u, 13u, copy + 2u, copy + 3u,
+            spirvOp(3, spv::OpStore), 9u, 12u,
+            spirvOp(3, spv::OpStore), 9u, 13u,
+        });
+        const auto mode = std::ranges::find(words, spirvOp(6, spv::OpExecutionMode));
+        const std::array modeId{spirvOp(6, spv::OpExecutionModeId), 10u, static_cast<std::uint32_t>(spv::ExecutionModeLocalSizeId), 21u, 22u, 23u};
+        std::ranges::copy(modeId, mode);
+        words.insert(mode + modeId.size(), {spirvOp(4, spv::OpDecorateId), 9u, spv::DecorationUniformId, 20u});
+        words.insert(words.begin() + 7, {spirvOp(2, spv::OpCapability), spv::CapabilityUniformDecoration});
+        return normalizedOrEmpty(words, "a module with OpDecorateId and OpExecutionModeId was rejected");
+    };
+    const auto normalized = normalize(values, 30u);
+    check(!normalized.empty() && normalized == normalize(values, 40u), "renumbering function constants changed a module with annotation and execution mode IDs");
+    const auto decorations = instructionsOf(normalized, spv::OpDecorateId);
+    const auto modes = instructionsOf(normalized, spv::OpExecutionModeId);
+    const auto adds = instructionsOf(normalized, spv::OpIAdd);
+    const auto constants = constantsOf(normalized);
+    check(decorations.size() == 1u && modes.size() == 1u && adds.size() == 2u, "normalization lost an ID-bearing instruction");
+    if (decorations.size() == 1u && modes.size() == 1u && adds.size() == 2u) {
+        const std::array ids{decorations[0][3], modes[0][3], modes[0][4], modes[0][5]};
+        check(ids == std::array{adds[0][3], adds[0][4], adds[1][3], adds[1][4]}, "function operands did not remap to the constants used by UniformId and LocalSizeId");
+        check(constants.size() == ids.size(), "normalization retained duplicate constants or lost ID operands");
+        for (std::size_t index = 0; index < ids.size(); ++index) {
+            const auto found = constants.find(ids[index]);
+            check(found != constants.end() && found->second == std::vector<std::uint32_t>{values[index]}, "an annotation or execution mode ID lost its constant");
+        }
+    }
+    for (std::size_t index = 0; index < values.size(); ++index) {
+        auto changed = values;
+        ++changed[index];
+        const auto distinct = normalize(changed, 30u);
+        check(!distinct.empty() && distinct != normalized, "changing an annotation or execution mode constant did not change the normalized module");
+    }
+}
+
 void testNormalizationDecodesEmittedExtensionOpcodes() {
     const auto module = [](std::uint32_t addend, std::uint32_t scope) {
         auto words = computeModule(60u, {
@@ -1200,6 +1249,7 @@ int main() {
     testNormalizationDecodesKnownExtendedInstructions();
     testNormalizationKeepsConditionalDecorationOperands();
     testNormalizationKeepsUnclassifiedOperands();
+    testNormalizationKeepsIdOperands();
     testNormalizationDecodesEmittedExtensionOpcodes();
     testNormalizationReadsSixtyFourBitSwitchLiterals();
     testNormalizationKeepsUnclassifiedSwitchSelectors();
