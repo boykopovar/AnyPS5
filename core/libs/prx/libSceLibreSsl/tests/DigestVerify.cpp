@@ -541,6 +541,11 @@ void GuestPointers(const Key& key) {
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     activeWriteHook = nullptr;
     Require(writeState.hits >= 1 && *watchedPctx == context.pkeyContext && *watchedPctx != nullptr, "watched pctx written");
+    Require(EVP_DigestUpdate_nid_postfix(&context, Message, std::strlen(Message)) == 1, "update before wrong-length guard signature");
+    Require(EVP_DigestVerifyFinal_nid_postfix(&context, guard.Guard(), validSig.size() - 1) == 0,
+        "wrong short signature length returns 0 without reading guard signature");
+    Require(EVP_DigestVerifyFinal_nid_postfix(&context, guard.Guard(), validSig.size() + 1000000) == 0,
+        "wrong oversized signature length returns 0 without reading guard signature");
     Require(EVP_MD_CTX_cleanup_nid_postfix(&context) == 1, "cleanup after watched pctx");
     Require(References(key) == 1, "guest pointer checks leave one key reference");
 }

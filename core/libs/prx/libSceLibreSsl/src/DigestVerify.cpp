@@ -161,32 +161,43 @@ int SetupTemporaryBuffer(RsaPkeyContext& data, const LibreSslRsa& rsa, const cha
     return data.buffer ? 1 : 0;
 }
 
+void CopyGuestBytes(const unsigned char* source, std::size_t bytes, std::vector<unsigned char>& destination, const std::string& message);
+
 int APS5_VABI RsaVerify(PkeyContext* context, const unsigned char* signature, std::size_t signatureLength, const unsigned char* data, std::size_t dataLength) {
     auto& method = RequireRsaContextData(*context, "pkey_rsa_verify");
-    auto* rsa = KeyOf(*context, "pkey_rsa_verify");
+    struct RsaGuard {
+        LibreSslRsa* value;
+        ~RsaGuard() {
+            if (value) RSA_free_nid_postfix(value);
+        }
+    } rsaGuard {KeyOf(*context, "pkey_rsa_verify")};
+    auto* rsa = rsaGuard.value;
+    const int modulusSize = RSA_size_nid_postfix(rsa);
     if (method.digest) {
         if (method.padding == PaddingPkcs1) {
-            const int result = RSA_verify_nid_postfix(method.digest->type, data, static_cast<unsigned int>(dataLength), signature,
+            std::vector<unsigned char> signatureCopy;
+            const unsigned char* verifySignature = signature;
+            if (modulusSize > 0 && signatureLength == static_cast<std::size_t>(modulusSize)) {
+                CopyGuestBytes(signature, signatureLength, signatureCopy, "EVP_DigestVerifyFinal: unreadable signature");
+                verifySignature = signatureCopy.data();
+            }
+            return RSA_verify_nid_postfix(method.digest->type, data, static_cast<unsigned int>(dataLength), verifySignature,
                 static_cast<unsigned int>(signatureLength), rsa);
-            RSA_free_nid_postfix(rsa);
-            return result;
         }
-        RSA_free_nid_postfix(rsa);
         if (method.padding == PaddingPss) NotImplemented_nid_no_patch("EVP_DigestVerifyFinal with RSA-PSS padding");
         if (method.padding != PaddingX931) return -1;
         NotImplemented_nid_no_patch("EVP_DigestVerifyFinal with RSA X9.31 padding");
     }
-    if (!SetupTemporaryBuffer(method, *rsa, "pkey_rsa_verify")) {
-        RSA_free_nid_postfix(rsa);
-        return -1;
+    if (!SetupTemporaryBuffer(method, *rsa, "pkey_rsa_verify")) return -1;
+    std::vector<unsigned char> signatureCopy;
+    const unsigned char* decryptSignature = signature;
+    if (modulusSize > 0 && signatureLength == static_cast<std::size_t>(modulusSize)) {
+        CopyGuestBytes(signature, signatureLength, signatureCopy, "EVP_DigestVerifyFinal: unreadable signature");
+        decryptSignature = signatureCopy.data();
     }
-    const int length = RSA_public_decrypt_nid_postfix(static_cast<int>(signatureLength), signature, method.buffer, rsa, method.padding);
-    if (length == 0) {
-        RSA_free_nid_postfix(rsa);
-        return 0;
-    }
+    const int length = RSA_public_decrypt_nid_postfix(static_cast<int>(signatureLength), decryptSignature, method.buffer, rsa, method.padding);
+    if (length == 0) return 0;
     const bool same = static_cast<std::size_t>(length) == dataLength && std::memcmp(method.buffer, data, static_cast<std::size_t>(length)) == 0;
-    RSA_free_nid_postfix(rsa);
     return same ? 1 : 0;
 }
 
@@ -533,9 +544,7 @@ int APS5_VABI EVP_DigestVerifyFinal_nid_postfix(EvpMdContext* context, unsigned 
     const int finalized = EVP_DigestFinal_ex_nid_postfix(&copy, digest, &digestLength);
     EVP_MD_CTX_cleanup_nid_postfix(&copy);
     if (!finalized) return finalized;
-    std::vector<unsigned char> signatureCopy;
-    CopyGuestBytes(signature, signatureLength, signatureCopy, std::string(__func__) + ": unreadable signature");
-    return VerifyWithKey(pkeyContext, signatureCopy.empty() ? signature : signatureCopy.data(), signatureLength, digest, digestLength);
+    return VerifyWithKey(pkeyContext, signature, signatureLength, digest, digestLength);
 }
 
 }
