@@ -565,9 +565,9 @@ RelinkResult RelinkerPipeline::Relink() {
                         throw RelinkerException("Defined symbol relocation address underflow", pos);
                     resolved = value - sub;
                 }
+                if (rOffset > std::numeric_limits<std::uint64_t>::max() - 8)
+                    throw RelinkerException("Relocation target address overflow", pos);
                 if (section == SHN_ABS) {
-                    if (rOffset > std::numeric_limits<std::uint64_t>::max() - 8)
-                        throw RelinkerException("Relocation target address overflow", pos);
                     std::optional<FileByteOffset> targetFileOffset;
                     for (const auto& ph : programHeaders) {
                         if (ph.Type != PT_LOAD || (ph.Flags & PF_W) == 0) continue;
@@ -802,6 +802,11 @@ RelinkResult RelinkerPipeline::Relink() {
         if (!inserted && it->second != target)
             throw RelinkerException("Conflicting local defined relocation targets for slot", relocation.Target);
     }
+    for (const auto& relocation : localAbsoluteRelocations) {
+        const auto [it, inserted] = localPointers.emplace(relocation.Target, relocation.Value);
+        if (!inserted && it->second != relocation.Value)
+            throw RelinkerException("Conflicting local defined relocation targets for slot", relocation.Target);
+    }
 
     if (unusedFilterLevel == 2) {
         if (executableSegments.size() > 1)
@@ -935,9 +940,7 @@ RelinkResult RelinkerPipeline::Relink() {
     extractLocal(dynJmpRelOffset, dynJmpRelSize, true);
     for (const auto& [target, addend] : relrRelocations)
         appendRela(dynSection.RelaData, target, R_X86_64_RELATIVE, static_cast<std::int64_t>(addend));
-    for (const auto& relocation : localRelativeRelocations)
-        appendRela(dynSection.RelaData, relocation.Target, R_X86_64_RELATIVE, relocation.Addend);
-    if (!localAbsoluteRelocations.empty()) {
+    if (!localRelativeRelocations.empty() || !localAbsoluteRelocations.empty()) {
         std::map<std::uint64_t, std::uint64_t> relocatedRanges;
         const auto insertRange = [&relocatedRanges](std::uint64_t start, std::uint64_t finish) {
             auto next = relocatedRanges.lower_bound(start);
@@ -955,23 +958,39 @@ RelinkResult RelinkerPipeline::Relink() {
             }
             relocatedRanges.emplace(start, finish);
         };
+        const auto insertRelocation = [&insertRange](const std::uint64_t target, const std::uint32_t type) {
+            if (type == R_X86_64_NONE) return;
+            const std::uint64_t width = (type == R_X86_64_PC32 || type == R_X86_64_32) ? 4 : 8;
+            const auto end = target <= std::numeric_limits<std::uint64_t>::max() - width
+                ? target + width
+                : std::numeric_limits<std::uint64_t>::max();
+            if (target < end)
+                insertRange(target, end);
+        };
+        const auto overlaps = [&relocatedRanges](const std::uint64_t start, const std::uint64_t finish) {
+            const auto next = relocatedRanges.lower_bound(start);
+            return (next != relocatedRanges.end() && next->first < finish)
+                || (next != relocatedRanges.begin() && std::prev(next)->second > start);
+        };
+        for (const auto& ref : originalNidRefs)
+            insertRelocation(ref.RelocationAddress, ref.RelocationTypeValue);
         for (const auto* table : {&dynSection.RelaData, &dynSection.RelaPltData}) {
             for (std::size_t entry = 0; entry + 24 <= table->size(); entry += 24) {
                 std::uint64_t target = 0;
                 std::uint64_t info = 0;
                 std::memcpy(&target, table->data() + entry, sizeof(target));
                 std::memcpy(&info, table->data() + entry + 8, sizeof(info));
-                const auto type = static_cast<std::uint32_t>(info);
-                if (type == R_X86_64_NONE) continue;
-                const std::uint64_t width = (type == R_X86_64_PC32 || type == R_X86_64_32) ? 4 : 8;
-                if (target <= std::numeric_limits<std::uint64_t>::max() - width)
-                    insertRange(target, target + width);
+                insertRelocation(target, static_cast<std::uint32_t>(info));
             }
         }
+        for (const auto& relocation : localRelativeRelocations) {
+            if (overlaps(relocation.Target, relocation.Target + 8))
+                throw RelinkerException("Overlapping relocation target for defined symbol", relocation.Target);
+            insertRange(relocation.Target, relocation.Target + 8);
+            appendRela(dynSection.RelaData, relocation.Target, R_X86_64_RELATIVE, relocation.Addend);
+        }
         for (const auto& relocation : localAbsoluteRelocations) {
-            const auto next = relocatedRanges.lower_bound(relocation.Target);
-            if ((next != relocatedRanges.end() && next->first < relocation.Target + 8)
-                || (next != relocatedRanges.begin() && std::prev(next)->second > relocation.Target))
+            if (overlaps(relocation.Target, relocation.Target + 8))
                 throw RelinkerException("Overlapping relocation target for absolute defined symbol", relocation.Target);
             insertRange(relocation.Target, relocation.Target + 8);
             std::vector<std::uint8_t> bytes(8);

@@ -94,9 +94,50 @@ def pe_base_relocations(data):
     return rvas
 
 
-def pe_read_u64(data, elf_vaddr):
-    rva = WINDOWS_LOAD_RVA + elf_vaddr
+def pe_read_u64(data, elf_vaddr, load_base=0):
+    rva = WINDOWS_LOAD_RVA + elf_vaddr - load_base
     return struct.unpack_from("<Q", data, pe_file_offset(data, rva))[0]
+
+
+def build_strict_filter_image(section, init_array=False):
+    image = bytearray(0x3000)
+    image[:16] = b"\x7fELF\x02\x01\x01" + bytes(9)
+    struct.pack_into("<HHIQQQIHHHHHH", image, 16,
+                     3, 62, 1, 0x1000, 64, 0, 0, 64, 56, 4, 64, 0, 0)
+    strings = b"\0lib.so\0local_fn\0ext\0dead\0"
+    image[0x2600:0x2600 + len(strings)] = strings
+    sym_type = 1 if section == SHN_ABS else 2
+    struct.pack_into("<IBBHQQ", image, 0x2638, 8, (0 << 4) | sym_type, 2, section, 0x1020, 0)
+    struct.pack_into("<IBBHQQ", image, 0x2650, 17, (1 << 4) | 2, 0, 0, 0, 0)
+    struct.pack_into("<IBBHQQ", image, 0x2668, 21, (1 << 4) | 2, 0, 0, 0, 0)
+    relocs = [
+        (0x2100, (1 << 32) | 1, 0),
+        (0x2108, (2 << 32) | 6, 0),
+        (0x2110, (3 << 32) | 6, 0),
+    ]
+    for index, entry in enumerate(relocs):
+        struct.pack_into("<QQq", image, 0x2700 + index * 24, *entry)
+    tags = [
+        (1, 1), (0x61000035, 0x2600), (0x61000037, len(strings)), (0x61000039, 0x2620),
+        (0x6100003b, 24), (0x6100003f, 96), (0x6100002f, 0x2700), (0x61000031, len(relocs) * 24),
+        (0x61000033, 24),
+    ]
+    if init_array:
+        tags.extend([(25, 0x2100), (27, 8)])
+    tags.append((0, 0))
+    for index, tag in enumerate(tags):
+        struct.pack_into("<qQ", image, 0x2400 + index * 16, *tag)
+    struct.pack_into("<IIQQQQQQ", image, 64, 1, 5, 0x1000, 0x1000, 0x1000, 0x1000, 0x1000, 0x1000)
+    struct.pack_into("<IIQQQQQQ", image, 120, 1, 6, 0x2000, 0x2000, 0x2000, 0x400, 0x400, 0x1000)
+    struct.pack_into("<IIQQQQQQ", image, 176, 2, 6, 0x2400, 0x2400, 0x2400, len(tags) * 16, len(tags) * 16, 8)
+    struct.pack_into("<IIQQQQQQ", image, 232, 0x61000000, 0, 0, 0, 0, len(image), len(image), 1)
+    image[0x1000:0x1020] = b"\xcc" * 0x20
+    if init_array:
+        image[0x1000] = 0xc3
+    else:
+        image[0x1000:0x1007] = b"\xff\x15" + struct.pack("<i", 0x2100 - 0x1006) + b"\xc3"
+    image[0x1020:0x1027] = b"\xff\x15" + struct.pack("<i", 0x2108 - 0x1026) + b"\xc3"
+    return image
 
 
 def main():
@@ -250,6 +291,38 @@ def main():
         run_case("abs-overlap-nested-r64-r32", overlap_nested_r64_r32, [],
                  expected_error="Overlapping relocation target for absolute defined symbol")
 
+        rel_overlap_import = build_image(
+            1, 0, 0, sym_type=2, section=1, value=0x200, slot=0x308,
+            extra_relocations=((0x308, (2 << 32) | 6, 0),),
+        )
+        run_case("rel-overlap-import-unfiltered", rel_overlap_import, [],
+                 expected_error="Overlapping relocation target for defined symbol",
+                 extra_args=("unused-filter=0",))
+
+        rel_overlap_r32 = build_image(
+            1, 0, 0, sym_type=2, section=1, value=0x200, slot=0x308,
+            extra_relocations=((0x305, (2 << 32) | 10, 0),),
+        )
+        run_case("rel-overlap-r32-unfiltered", rel_overlap_r32, [],
+                 expected_error="Overlapping relocation target for defined symbol",
+                 extra_args=("unused-filter=0",))
+
+        rel_adjacent_r32 = build_image(
+            1, 0, 0, sym_type=2, section=1, value=0x200, slot=0x308,
+            extra_relocations=((0x304, (2 << 32) | 10, 0),),
+        )
+        data, registry = run_case("rel-adjacent-r32", rel_adjacent_r32, [], extra_args=("unused-filter=0",))
+        rela, _ = linux_relocations(data)
+        assert (DEFAULT_BASE + 0x308, 8, 0, DEFAULT_BASE + 0x200) in rela, rela
+        assert [entry["nid"] for entry in registry] == ["ext"], registry
+
+        rel_overlap_local = build_image(
+            1, 0, 0, sym_type=2, section=1, value=0x200,
+            extra_relocations=((SLOT + 4, (1 << 32) | 1, 0),),
+        )
+        run_case("rel-overlap-local", rel_overlap_local, [],
+                 expected_error="Overlapping relocation target for defined symbol")
+
         filter_image = make_image(b"\0lib.so\0local_fn\0ext\0dead\0")
         struct.pack_into("<IBBHQQ", filter_image, 0x638, 8, (0 << 4) | 2, 2, 1, 0x220, 0)
         struct.pack_into("<IBBHQQ", filter_image, 0x650, 17, (1 << 4) | 2, 0, 0, 0, 0)
@@ -280,6 +353,32 @@ def main():
                 assert (DEFAULT_BASE + SLOT, 8, 0, DEFAULT_BASE + 0x220) in rela, rela
                 assert any(entry[0] == DEFAULT_BASE + SECOND_SLOT and entry[1] == 6 for entry in rela), rela
                 assert all(entry[0] != DEFAULT_BASE + third_slot for entry in rela), rela
+
+        for mode_name, init_array in (("init-array", True), ("indirect-call", False)):
+            abs_filter_image = build_strict_filter_image(SHN_ABS, init_array=init_array)
+            for filter_level in ("1", "2"):
+                for target, options, magic in TARGETS:
+                    data, registry = run_case(
+                        f"filter-abs-{mode_name}-l{filter_level}-{target}",
+                        abs_filter_image,
+                        options,
+                        extra_args=(f"unused-filter={filter_level}",),
+                    )
+                    assert data.startswith(magic), (mode_name, filter_level, target)
+                    assert [entry["nid"] for entry in registry] == ["ext"], (mode_name, filter_level, target, registry)
+                    if target == "linux":
+                        rela, _ = linux_relocations(data)
+                        assert all(entry[0] != DEFAULT_BASE + 0x2100 for entry in rela), rela
+                        assert linux_read_u64(data, DEFAULT_BASE + 0x2100) == 0x1020
+                        assert any(entry[0] == DEFAULT_BASE + 0x2108 and entry[1] == 6 for entry in rela), rela
+                        assert all(entry[0] != DEFAULT_BASE + 0x2110 for entry in rela), rela
+                    elif target == "pie":
+                        rela, _ = linux_relocations(data)
+                        assert all(entry[0] != 0x2100 for entry in rela), rela
+                        assert linux_read_u64(data, 0x2100) == 0x1020
+                    elif target == "windows":
+                        assert pe_read_u64(data, 0x2100, load_base=0x1000) == 0x1020
+                        assert (WINDOWS_LOAD_RVA + 0x1100) not in pe_base_relocations(data)
 
     print(f"Local defined relocation tests passed: {case_id} cases")
 
