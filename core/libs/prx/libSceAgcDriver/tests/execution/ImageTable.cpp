@@ -954,10 +954,10 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     constexpr std::size_t afterAdjustedSample = sample + 4u;
     constexpr std::array ordinarySampleAndMerge{0xf09c8f08u, 0x01090a01u, 0x38081504u, 0x380a1705u, 0x380c1906u, 0x380e1b07u};
     std::array<std::uint32_t, adjustedCode.size() + ordinarySampleAndMerge.size()> mixedCode{};
-    const auto tail = adjustedCode.begin() + afterAdjustedSample;
-    auto next = std::copy(adjustedCode.begin(), tail, mixedCode.begin());
+    const auto adjustedTail = adjustedCode.begin() + afterAdjustedSample;
+    auto next = std::copy(adjustedCode.begin(), adjustedTail, mixedCode.begin());
     next = std::copy(ordinarySampleAndMerge.begin(), ordinarySampleAndMerge.end(), next);
-    std::copy(tail, adjustedCode.end(), next);
+    std::copy(adjustedTail, adjustedCode.end(), next);
     auto plainMixedCode = mixedCode;
     plainMixedCode[sample] = 0xbf800000u;
     plainMixedCode[sample + 1u] = 0xbf800000u;
