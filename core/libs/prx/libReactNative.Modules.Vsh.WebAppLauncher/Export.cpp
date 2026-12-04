@@ -174,7 +174,7 @@ int APS5_VABI OpenClosedCaptionSettings() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ShareFeaturePermit(std::uint32_t featureFlags, char* message) {
+int APS5_VABI libReactNativeWebAppLauncherShareFeaturePermit_nid_no_patch(std::uint32_t featureFlags, char* message) {
     if ((featureFlags & 2u) != 0 && shareLogReady) {
         shareFeature2Hidden = false;
         return 0;
@@ -186,8 +186,9 @@ int APS5_VABI ShareFeaturePermit(std::uint32_t featureFlags, char* message) {
     }
     return ShareReportError_nid_no_patch(message, result, true);
 }
+APS5_EXPORT("wTMarn0GErU", libReactNativeWebAppLauncherShareFeaturePermit_nid_no_patch);
 
-int APS5_VABI ShareFeatureProhibit(std::uint32_t featureFlags, char* message) {
+int APS5_VABI libReactNativeWebAppLauncherShareFeatureProhibit_nid_no_patch(std::uint32_t featureFlags, char* message) {
     const int result = sceShareFeatureProhibit(featureFlags);
     if (result == 0) {
         if ((featureFlags & 2u) != 0) shareFeature2Hidden = true;
@@ -195,8 +196,9 @@ int APS5_VABI ShareFeatureProhibit(std::uint32_t featureFlags, char* message) {
     }
     return ShareReportError_nid_no_patch(message, result, false);
 }
+APS5_EXPORT("4Lx3K-A682o", libReactNativeWebAppLauncherShareFeatureProhibit_nid_no_patch);
 
-int APS5_VABI ShareGetCurrentStatus(std::uint32_t featureFlag, char* status, char* message) {
+int APS5_VABI libReactNativeWebAppLauncherShareGetCurrentStatus_nid_no_patch(std::uint32_t featureFlag, char* status, char* message) {
     ShareCurrentStatus current{};
     const int result = sceShareGetCurrentStatus(featureFlag, &current);
     if (result != 0) {
@@ -231,15 +233,18 @@ int APS5_VABI ShareGetCurrentStatus(std::uint32_t featureFlag, char* status, cha
     if (!GuestCopyOut_nid_no_patch(status, &value, 1)) return RN_SHARE_ERROR_INVALID_PARAM;
     return 0;
 }
+APS5_EXPORT("EZb6o3iQ36c", libReactNativeWebAppLauncherShareGetCurrentStatus_nid_no_patch);
 
-int APS5_VABI ShareInitialize() {
+int APS5_VABI libReactNativeWebAppLauncherShareInitialize_nid_no_patch() {
     if (sceSysmoduleLoadModule(0x10F) != 0) return -1;
     return sceShareInitialize(0x20000, 0x2BC, 0x1FFF);
 }
+APS5_EXPORT("+GG9O5nkoLg", libReactNativeWebAppLauncherShareInitialize_nid_no_patch);
 
-int APS5_VABI ShareTerminate() {
+int APS5_VABI libReactNativeWebAppLauncherShareTerminate_nid_no_patch() {
     return sceShareTerminate();
 }
+APS5_EXPORT("9PxZzPbFSAo", libReactNativeWebAppLauncherShareTerminate_nid_no_patch);
 
 int APS5_VABI SoundInitialize() {
     NotImplemented_nid_no_patch(__func__);

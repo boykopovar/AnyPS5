@@ -17,18 +17,18 @@ void ProcessTime() {
 }
 
 void WalShare() {
-    Require(ShareTerminate() == 0);
-    Require(ShareFeaturePermit(1, nullptr) == 0);
-    Require(ShareFeatureProhibit(1, nullptr) == 0);
+    Require(libReactNativeWebAppLauncherShareTerminate_nid_no_patch() == 0);
+    Require(libReactNativeWebAppLauncherShareFeaturePermit_nid_no_patch(1, nullptr) == 0);
+    Require(libReactNativeWebAppLauncherShareFeatureProhibit_nid_no_patch(1, nullptr) == 0);
     char status = static_cast<char>(0x5A);
-    Require(ShareGetCurrentStatus(1, &status, nullptr) == 0);
+    Require(libReactNativeWebAppLauncherShareGetCurrentStatus_nid_no_patch(1, &status, nullptr) == 0);
     Require(status == 0);
-    Require(ShareGetCurrentStatus(4, &status, nullptr) == 0);
+    Require(libReactNativeWebAppLauncherShareGetCurrentStatus_nid_no_patch(4, &status, nullptr) == 0);
     Require(status == 0);
-    Require(ShareGetCurrentStatus(9, &status, nullptr) == 0);
+    Require(libReactNativeWebAppLauncherShareGetCurrentStatus_nid_no_patch(9, &status, nullptr) == 0);
     Require(status == 0);
-    Require(ShareInitialize() == 0);
-    Require(ShareTerminate() == 0);
+    Require(libReactNativeWebAppLauncherShareInitialize_nid_no_patch() == 0);
+    Require(libReactNativeWebAppLauncherShareTerminate_nid_no_patch() == 0);
 }
 
 }
