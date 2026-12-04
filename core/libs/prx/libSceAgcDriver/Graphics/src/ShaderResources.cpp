@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
@@ -6302,6 +6303,25 @@ void ShaderResources::writeDataWords(VkCommandBuffer commands, std::size_t alloc
     context.Resolved(&DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, buffer.Handle(), 0, size, patched.data());
 }
 
+bool ShaderResources::dataBufferHolds(std::size_t allocation, std::span<const std::uint32_t> words) const {
+    const auto& item = allocations[allocation];
+    const auto held = item.buffer->Bytes();
+    const auto fresh = std::as_bytes(words);
+    Require(held.size() >= item.size && fresh.size() == item.size, "data buffer compared with words of another size");
+    InlineList<std::uint32_t, 8> patched;
+    for (const auto& patch : dataPatches) {
+        if (patch.allocation == allocation && patch.byte < item.size) patched.EmplaceBack(patch.byte);
+    }
+    auto bytes = patched.Span();
+    std::sort(bytes.begin(), bytes.end());
+    std::size_t at = 0;
+    for (const auto byte : bytes) {
+        if (byte > at && std::memcmp(held.data() + at, fresh.data() + at, byte - at) != 0) return false;
+        at = std::max<std::size_t>(at, static_cast<std::size_t>(byte) + 1);
+    }
+    return std::memcmp(held.data() + at, fresh.data() + at, item.size - at) == 0;
+}
+
 void ShaderResources::PrecollectSurfaces() const {
     for (const auto& range : describedRanges) GuestMemory::CollectWrites(range.address, static_cast<std::size_t>(range.bytes));
 }
@@ -7693,7 +7713,7 @@ ShaderResources::DrawBindings::~DrawBindings() {
     release(fragmentLayout, fragmentAllocation);
 }
 
-std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target, bool* patchedData) const {
+std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const {
     std::vector<MovedBuffer> moved;
     std::size_t movedBytes = 0;
     if ((_set == VK_NULL_HANDLE && fragment.set == VK_NULL_HANDLE) || (usesBda && !spaceReuse)) return moved;
@@ -7706,13 +7726,8 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedR
                 const auto index = kept->allocations.front();
                 const auto& item = allocations[index];
                 if (item.guest || item.buffer == nullptr || item.size != binding.guestDescriptor.size() * sizeof(std::uint32_t)) return std::nullopt;
-                const bool patched = std::any_of(dataPatches.begin(), dataPatches.end(), [&](const DataPatch& patch) { return patch.allocation == index; });
-                const bool same = !item.dataWords.empty() ? item.dataWords == binding.guestDescriptor : !patched && std::memcmp(item.buffer->Bytes().data(), binding.guestDescriptor.data(), item.size) == 0;
+                const bool same = !item.dataWords.empty() ? item.dataWords == binding.guestDescriptor : dataBufferHolds(index, binding.guestDescriptor);
                 if (same) continue;
-                if (item.dataWords.empty() && patched) {
-                    if (patchedData != nullptr) *patchedData = true;
-                    return std::nullopt;
-                }
                 if (moved.empty()) moved.reserve(allocations.size());
                 moved.push_back({index, 0, item.size, binding.guestDescriptor});
                 continue;
@@ -7786,6 +7801,17 @@ bool ShaderResources::movedInPlace(Recorder& recorder, const Allocation& item, s
     return true;
 }
 
+namespace {
+
+bool OldRangePending(std::uint64_t address, std::uint64_t size, std::uint32_t adjustment) {
+    const auto begin = address - adjustment;
+    const auto bytes = static_cast<std::size_t>(GuestBufferMemory::ViewBytes(size, adjustment));
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{begin, begin + bytes}}};
+    return StorageTexture::AnyPendingOverlaps(range) || AnyShadowedOverlaps(begin, bytes);
+}
+
+}
+
 const char* ShaderResources::MoveRefusalName(MoveRefusal refusal) {
     switch (refusal) {
         case MoveRefusal::None: return "none";
@@ -7796,6 +7822,7 @@ const char* ShaderResources::MoveRefusalName(MoveRefusal refusal) {
         case MoveRefusal::Inaccessible: return "unmapped";
         case MoveRefusal::Overlap: return "pending write";
         case MoveRefusal::Bindings: return "no bindings made";
+        case MoveRefusal::OldInputPending: return "old input pending";
         case MoveRefusal::Count: break;
     }
     return "?";
@@ -7828,6 +7855,7 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedD
             if (item.address == address && item.size == size) continue;
             const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
             if (written || empty || item.written) return refuse(MoveRefusal::Written);
+            if (OldRangePending(item.address, item.size, item.adjustment)) return refuse(MoveRefusal::OldInputPending);
             if (size > context.limits.maxStorageBufferRange) return refuse(MoveRefusal::Limit);
             MovedBuffer entry{kept->allocations[element], address, static_cast<std::size_t>(size)};
             bool inPlace = false;
@@ -7853,6 +7881,23 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedD
         }
     }
     return moved;
+}
+
+bool ShaderResources::MovedInputsPending(const CompiledShader& shader) const {
+    if (shader.program == nullptr || usesBda || _set == VK_NULL_HANDLE) return false;
+    for (const auto& binding : shader.program->bindings) {
+        if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
+        const auto kept = std::find_if(bindings.begin(), bindings.end(), [&](const Binding& item) { return item.layout.binding == binding.binding; });
+        if (kept == bindings.end() || kept->allocations.size() != binding.count || binding.guestDescriptor.size() != static_cast<std::size_t>(binding.count) * 4u) return false;
+        for (std::uint32_t element = 0; element < binding.count; ++element) {
+            const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
+            const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
+            const auto& item = allocations[kept->allocations[element]];
+            if (!item.guest || (item.address == descriptor.Base48() && item.size == guestBufferBytes(std::span<const std::uint32_t>(words, 4)))) continue;
+            if (OldRangePending(item.address, item.size, item.adjustment)) return true;
+        }
+    }
+    return false;
 }
 
 std::size_t ShaderResources::MaxDrawSnapshotBytes() {

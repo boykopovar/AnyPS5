@@ -184,6 +184,32 @@ void TestFloat() {
     _ZN6webrtc9WavReader5CloseEv_nid_postfix(&reader);
 }
 
+void TestTruncatedPayload() {
+    const unsigned char partialSample = 0;
+    const auto partialBytes = WithHeader(&partialSample, sizeof(partialSample));
+    const DataFile partialFile(partialBytes.data(), partialBytes.size());
+    for (const std::int32_t format : {1, 3}) {
+        auto reader = Reader(partialFile, format, 1);
+        std::int16_t out = 123;
+        RequireThrows<std::runtime_error>([&] {
+            _ZN6webrtc9WavReader11ReadSamplesEmPs_nid_postfix(&reader, 1, &out);
+        });
+        Require(out == 123 && reader.numUnreadSamples == 1);
+        _ZN6webrtc9WavReader5CloseEv_nid_postfix(&reader);
+    }
+
+    const std::int16_t pcm[] = {10, 20};
+    const auto bytes = WithHeader(pcm, sizeof(pcm));
+    const DataFile file(bytes.data(), bytes.size());
+    auto reader = Reader(file, 1, 3);
+    std::int16_t out[] = {0, 0, 123};
+    Require(_ZN6webrtc9WavReader11ReadSamplesEmPs_nid_postfix(&reader, 3, out) == 2);
+    Require(out[0] == 10 && out[1] == 20 && out[2] == 123);
+    Require(_ZN6webrtc9WavReader11ReadSamplesEmPs_nid_postfix(&reader, 1, out + 2) == 0);
+    Require(out[2] == 123);
+    _ZN6webrtc9WavReader5CloseEv_nid_postfix(&reader);
+}
+
 void TestGuestPointerGuards() {
     const std::int16_t pcm[4] = {10, 20, 30, 40};
     const auto bytes = WithHeader(pcm, sizeof(pcm));
@@ -260,6 +286,8 @@ void TestGuestPointerGuards() {
 int main() {
     TestPcm();
     TestFloat();
+    TestTruncatedPayload();
     TestGuestPointerGuards();
+    std::puts("libwebrtc WavReader tests passed");
     return 0;
 }

@@ -5,6 +5,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -79,42 +80,116 @@ struct Tlv {
     std::span<const unsigned char> encoded;
 };
 
-bool ReadTlv(std::span<const unsigned char>& input, Tlv& value) {
-    if (input.size() < 2) {
-        PutError(BadObjectHeader);
-        return false;
+enum class HeaderResult { Ok, Bad, Unsupported };
+
+struct Header {
+    HeaderResult result = HeaderResult::Bad;
+    std::size_t offset = 0;
+    std::size_t length = 0;
+    std::size_t extent = 0;
+};
+
+Header ReadHeader(const unsigned char* data, std::size_t size, bool report) {
+    Header header;
+    header.extent = std::min<std::size_t>(size, 2);
+    if (size < 2) {
+        if (report) PutError(BadObjectHeader);
+        return header;
     }
-    if ((input[0] & TagNumberMask) == TagNumberMask)
-        NotImplemented_nid_no_patch("d2i_PKCS7: high tag number");
-    if (input[1] == 0x80)
-        NotImplemented_nid_no_patch("d2i_PKCS7: indefinite length");
-    std::size_t offset = 2;
-    std::size_t length = input[1];
-    if (length & 0x80) {
-        const std::size_t count = length & 0x7f;
-        if (count == 0x7f || input.size() < 2 + count) {
-            PutError(BadObjectHeader);
-            return false;
+    if ((data[0] & TagNumberMask) == TagNumberMask) {
+        header.result = HeaderResult::Unsupported;
+        return header;
+    }
+    if (data[1] == 0x80) {
+        header.result = HeaderResult::Unsupported;
+        return header;
+    }
+    header.offset = 2;
+    header.length = data[1];
+    if (header.length & 0x80) {
+        const std::size_t count = header.length & 0x7f;
+        if (count == 0x7f || size < 2 + count) {
+            if (report) PutError(BadObjectHeader);
+            return header;
         }
-        length = 0;
+        header.length = 0;
         for (std::size_t index = 0; index < count; ++index) {
-            if (length > (std::numeric_limits<std::size_t>::max() >> 8)) {
-                PutError(BadObjectHeader);
-                return false;
+            if (header.length > (std::numeric_limits<std::size_t>::max() >> 8)) {
+                if (report) PutError(BadObjectHeader);
+                header.extent = 2 + index;
+                return header;
             }
-            length = (length << 8) | input[2 + index];
+            header.length = (header.length << 8) | data[2 + index];
         }
-        offset += count;
+        header.offset += count;
+        header.extent = 2 + count;
     }
-    if (length > input.size() - offset) {
-        PutError(TooLong);
-        return false;
+    if (header.length > size - header.offset) {
+        if (report) PutError(TooLong);
+        header.extent = header.offset;
+        return header;
     }
+    header.extent = header.offset + header.length;
+    header.result = HeaderResult::Ok;
+    return header;
+}
+
+bool ReadTlv(std::span<const unsigned char>& input, Tlv& value) {
+    const Header header = ReadHeader(input.data(), input.size(), true);
+    if (header.result == HeaderResult::Unsupported) {
+        if ((input[0] & TagNumberMask) == TagNumberMask)
+            NotImplemented_nid_no_patch("d2i_PKCS7: high tag number");
+        NotImplemented_nid_no_patch("d2i_PKCS7: indefinite length");
+    }
+    if (header.result != HeaderResult::Ok) return false;
     value.tag = input[0];
-    value.content = input.subspan(offset, length);
-    value.encoded = input.first(offset + length);
-    input = input.subspan(offset + length);
+    value.content = input.subspan(header.offset, header.length);
+    value.encoded = input.first(header.offset + header.length);
+    input = input.subspan(header.offset + header.length);
     return true;
+}
+
+std::size_t GuestDecodeExtent(const unsigned char* cursor, std::size_t count) {
+    unsigned char header[128]{};
+    const std::size_t first = std::min<std::size_t>(count, 2);
+    if (!GuestCopyIn_nid_no_patch(header, cursor, first))
+        throw std::invalid_argument("d2i_PKCS7: unreadable guest pointer");
+    if (count >= 2 && (header[1] & 0x80) != 0) {
+        const std::size_t bytes = header[1] & 0x7f;
+        if (bytes != 0x7f && count >= 2 + bytes && !GuestCopyIn_nid_no_patch(header + 2, cursor + 2, bytes))
+            throw std::invalid_argument("d2i_PKCS7: unreadable guest pointer");
+    }
+    return ReadHeader(header, count, false).extent;
+}
+
+bool RestoreOutput(LibreSsl3Pkcs7** output, LibreSsl3Pkcs7* previous) {
+    const int savedErrno = errno;
+    bool restored = false;
+    try {
+        GuestCopyOut_nid_no_patch(output, &previous, sizeof(previous));
+        LibreSsl3Pkcs7* current = nullptr;
+        if (GuestCopyIn_nid_no_patch(&current, output, sizeof(current)))
+            restored = current == previous;
+    } catch (...) {
+        restored = false;
+    }
+    errno = savedErrno;
+    return restored;
+}
+
+bool RestoreCursor(const unsigned char** input, const unsigned char* cursor) {
+    const int savedErrno = errno;
+    bool restored = false;
+    try {
+        GuestCopyOut_nid_no_patch(input, &cursor, sizeof(cursor));
+        const unsigned char* current = nullptr;
+        if (GuestCopyIn_nid_no_patch(&current, input, sizeof(current)))
+            restored = current == cursor;
+    } catch (...) {
+        restored = false;
+    }
+    errno = savedErrno;
+    return restored;
 }
 
 bool Next(std::span<const unsigned char>& input, unsigned char tag, Tlv& value) {
@@ -612,21 +687,82 @@ extern "C" {
 LibreSsl3Pkcs7* APS5_VABI d2i_PKCS7_nid_postfix(LibreSsl3Pkcs7** output, const unsigned char** input, std::int64_t length) {
     if (!input) throw std::invalid_argument(std::string(__func__) + ": null input");
     if (length < 0) return nullptr;
-    if (!*input && length > 0) throw std::invalid_argument(std::string(__func__) + ": null input data");
-    std::span<const unsigned char> remaining(*input, static_cast<std::size_t>(length));
+    const unsigned char* cursor = nullptr;
+    int savedErrno = errno;
+    const bool cursorReadable = GuestCopyIn_nid_no_patch(&cursor, input, sizeof(cursor));
+    errno = savedErrno;
+    if (!cursorReadable) throw std::invalid_argument("d2i_PKCS7: unreadable guest pointer");
+    if (!cursor && length > 0) throw std::invalid_argument(std::string(__func__) + ": null input data");
+    const std::size_t count = static_cast<std::size_t>(length);
+    std::size_t extent = 0;
+    if (count != 0) {
+        extent = GuestDecodeExtent(cursor, count);
+        if (!GuestReadable_nid_no_patch(cursor, extent))
+            throw std::invalid_argument("d2i_PKCS7: unreadable guest pointer");
+    }
+    LibreSsl3Pkcs7* previous = nullptr;
+    if (output) {
+        savedErrno = errno;
+        const bool outputReadable = GuestCopyIn_nid_no_patch(&previous, output, sizeof(previous));
+        errno = savedErrno;
+        if (!outputReadable) throw std::invalid_argument("d2i_PKCS7: unreadable guest pointer");
+        savedErrno = errno;
+        const bool outputWritable = GuestCopyOut_nid_no_patch(output, &previous, sizeof(previous));
+        errno = savedErrno;
+        if (!outputWritable) throw std::invalid_argument("d2i_PKCS7: unwritable guest pointer");
+    }
+    std::span<const unsigned char> remaining(cursor, extent);
     LibreSsl3Pkcs7* pkcs7 = DecodePkcs7(remaining, 1);
     if (!pkcs7) {
         if (output) {
-            FreePkcs7(*output);
-            *output = nullptr;
+            LibreSsl3Pkcs7* cleared = nullptr;
+            try {
+                savedErrno = errno;
+                const bool clearedStored = GuestCopyOut_nid_no_patch(output, &cleared, sizeof(cleared));
+                errno = savedErrno;
+                if (!clearedStored) throw std::invalid_argument("d2i_PKCS7: unwritable guest pointer");
+            } catch (...) {
+                if (!RestoreOutput(output, previous))
+                    throw std::runtime_error("d2i_PKCS7: the output slot could not be restored");
+                throw;
+            }
+            FreePkcs7(previous);
         }
         return nullptr;
     }
+    const unsigned char* advanced = cursor + (extent - remaining.size());
     if (output) {
-        FreePkcs7(*output);
-        *output = pkcs7;
+        try {
+            savedErrno = errno;
+            const bool stored = GuestCopyOut_nid_no_patch(output, &pkcs7, sizeof(pkcs7));
+            errno = savedErrno;
+            if (!stored) throw std::invalid_argument("d2i_PKCS7: unwritable guest pointer");
+            savedErrno = errno;
+            const bool advancedStored = GuestCopyOut_nid_no_patch(input, &advanced, sizeof(advanced));
+            errno = savedErrno;
+            if (!advancedStored) throw std::invalid_argument("d2i_PKCS7: unwritable guest pointer");
+        } catch (...) {
+            const bool restored = RestoreOutput(output, previous);
+            const bool cursorRestored = RestoreCursor(input, cursor);
+            if (!restored) throw std::runtime_error("d2i_PKCS7: the output slot could not be restored");
+            FreePkcs7(pkcs7);
+            if (!cursorRestored) throw std::runtime_error("d2i_PKCS7: the input cursor could not be restored");
+            throw;
+        }
+        FreePkcs7(previous);
+    } else {
+        try {
+            savedErrno = errno;
+            const bool advancedStored = GuestCopyOut_nid_no_patch(input, &advanced, sizeof(advanced));
+            errno = savedErrno;
+            if (!advancedStored) throw std::invalid_argument("d2i_PKCS7: unwritable guest pointer");
+        } catch (...) {
+            const bool cursorRestored = RestoreCursor(input, cursor);
+            FreePkcs7(pkcs7);
+            if (!cursorRestored) throw std::runtime_error("d2i_PKCS7: the input cursor could not be restored");
+            throw;
+        }
     }
-    *input += static_cast<std::size_t>(length) - remaining.size();
     return pkcs7;
 }
 
