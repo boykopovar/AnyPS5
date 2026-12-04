@@ -443,6 +443,14 @@ class FrameReplaySweepTests(unittest.TestCase):
         self.assertIn("1 / 1 | 0 / 1 | exit 3 (1) | complete", result.stdout)
         self.assertIn("1 / 1 | 0 / 0 | none recorded | incomplete", result.stdout)
 
+    def test_rejects_labels_that_only_differ_in_edge_spaces(self):
+        first = self.bundle("first")
+        second = self.bundle("second")
+        result = self.sweep(("padded case", first), (" padded case ", second))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("distinct", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_refuses_different_capture_or_baseline_settings(self):
         matching = self.bundle("matching")
         other_capture = self.bundle("other-capture", capture=b"different")

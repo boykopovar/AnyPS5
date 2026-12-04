@@ -115,9 +115,9 @@ def main(argv=None):
                         help="label a comparison bundle, once for each case")
     args = parser.parse_args(argv)
     labels = [label for label, _ in args.case]
-    if (len(labels) < 2 or len(set(labels)) != len(labels)
-            or any(not label.strip() or not label.isprintable() for label in labels)):
-        parser.error("supply at least two cases with distinct, printable labels")
+    trimmed = {label.strip() for label in labels}
+    if len(labels) < 2 or len(trimmed) != len(labels) or "" in trimmed or any(not label.isprintable() for label in labels):
+        parser.error("supply at least two printable case labels that are distinct after trimming edge whitespace")
     try:
         cases = [(label, Path(bundle).absolute()) for label, bundle in args.case]
         if len({bundle.resolve() for _, bundle in cases}) != len(cases):
