@@ -37,6 +37,23 @@
 #include <unistd.h>
 #endif
 
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static std::uint64_t Accept(std::uint64_t submissions) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.mutex);
+        return std::exchange(driver.accepted, driver.accepted + submissions);
+    }
+    static void Complete(std::uint64_t serial) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.mutex);
+        driver.markCompleted(serial);
+    }
+};
+
+}
+
 namespace {
 
 using AgcDriver::FrameCallKind;
@@ -602,6 +619,23 @@ void testWaitingRecorderReportsProgress() {
     check(log.find("[frame-capture] started") == std::string::npos && !std::filesystem::exists(directory / FrameCaptureWriter::MemoryName), "the capture started although the driver never went idle");
 }
 
+void testOutOfOrderCompletionsCountAsProgress() {
+    using AgcDriver::DriverDetail::DriverTestAccess;
+    AgcDriverWaitIdle_nid_postfix();
+    auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    const auto before = driver.WorkProgress();
+    const auto first = DriverTestAccess::Accept(2);
+    DriverTestAccess::Complete(first + 2);
+    const auto ahead = driver.WorkProgress();
+    const auto serialsAhead = driver.SerialProgress();
+    DriverTestAccess::Complete(first + 1);
+    const auto caughtUp = driver.WorkProgress();
+    const auto serialsCaughtUp = driver.SerialProgress();
+    check(ahead.first == before.first + 1, "a submission that completed out of order did not count as progress");
+    check(serialsAhead.second == first, "a submission that completed out of order moved the in-order serial");
+    check(caughtUp.first == before.first + 2 && serialsCaughtUp.second == first + 2, "the progress count changed wrongly when the earlier submission completed");
+}
+
 void testStallStopsOnlyWithoutProgress() {
     auto* const recorder = AgcDriver::FrameRecorder::Active();
     check(recorder != nullptr, "the frame recorder is not active");
@@ -643,6 +677,7 @@ void testStallStopsOnlyWithoutProgress() {
     const auto began = std::chrono::steady_clock::now();
     const bool idle = AgcDriver::FrameRecorder::WaitWhileProgressing([&](std::chrono::milliseconds timeout) { return driver.WaitIdleFor(timeout); }, [&] { return driver.WorkProgress(); }, Stall);
     check(idle && std::chrono::steady_clock::now() - began < Stall, "the idle driver did not end the wait at once");
+    testOutOfOrderCompletionsCountAsProgress();
 }
 
 int main(int argc, char** argv) {
