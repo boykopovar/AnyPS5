@@ -101,6 +101,22 @@ struct PipelineJournalHooks {
     bool computeOnly = false;
 };
 
+class PipelineJournalUse {
+public:
+    enum class Mode { Shared, Exclusive };
+    [[nodiscard]] static std::unique_ptr<PipelineJournalUse> TryAcquire(const std::filesystem::path& directory, Mode mode);
+    ~PipelineJournalUse();
+    PipelineJournalUse(const PipelineJournalUse&) = delete;
+    PipelineJournalUse& operator=(const PipelineJournalUse&) = delete;
+
+private:
+    struct Lock;
+    explicit PipelineJournalUse(std::unique_ptr<Lock> lock);
+    std::unique_ptr<Lock> lock;
+};
+
+[[nodiscard]] std::filesystem::path PipelineJournalDirectory();
+
 // The journal belongs to the device that wrote it, named by the same properties as the driver's
 // pipeline cache file; a replay for another device starts the file over.
 [[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties);
