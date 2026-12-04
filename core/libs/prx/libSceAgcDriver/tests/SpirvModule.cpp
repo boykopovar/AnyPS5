@@ -750,6 +750,16 @@ constexpr std::uint32_t spirvOp(std::uint32_t count, spv::Op code) {
     return (count << 16u) | static_cast<std::uint32_t>(code);
 }
 
+void testNormalizedConstantsDeclineTruncatedMemoryOperands() {
+    auto words = constantUseModule(7u, 4u, 9u);
+    words[3] = 15u;
+    words.insert(words.end() - 2, {spirvOp(5, spv::OpLoad), 2u, 14u, 9u, spv::MemoryAccessAlignedMask});
+    check(NormalizeSpirvConstants(words) == words, "normalization rewrote a module with a truncated memory operand");
+    words[words.size() - 7u] = spirvOp(6, spv::OpLoad);
+    words.insert(words.end() - 2, 4u);
+    check(NormalizeSpirvConstants(words) != words, "normalization declined a complete aligned load");
+}
+
 void testSpecializedIdentitiesFold() {
     SpirvModule module;
     module.EmitCapability(spv::CapabilityShader);
@@ -1239,6 +1249,7 @@ void testUntypedResultsAtTheBoundAreRejected() {
 
 int main() {
     testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder();
+    testNormalizedConstantsDeclineTruncatedMemoryOperands();
     testNormalizedIdsStayBelowTheInputBound();
     testNormalizedWordsIgnoreTheInputBoundAndAreIdempotent();
     testNormalizationKeepsDecoratedConstants();

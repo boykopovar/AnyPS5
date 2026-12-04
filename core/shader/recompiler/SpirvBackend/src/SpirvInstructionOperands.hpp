@@ -143,7 +143,9 @@ bool VisitIdOperands(const TInstruction& instruction, std::uint32_t switchLitera
         for (auto index = first; index < size;) {
             const auto mask = instruction[index++];
             if ((mask & ~knownMemoryAccess) != 0u) return false;
-            index += static_cast<std::size_t>(std::popcount(mask & operandMemoryAccess));
+            const auto operands = static_cast<std::size_t>(std::popcount(mask & operandMemoryAccess));
+            if (operands > size - index) return false;
+            index += operands;
         }
         only(ids);
         for (auto index = first; index < size;) {
