@@ -501,6 +501,7 @@ VkShaderStageFlags pushStagesOf(const Context& context) {
 constexpr std::size_t MaxColorWriteMasks = 8;
 
 constexpr VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT PixelWave32Subgroup{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT, nullptr, 32u};
+constexpr VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT MeshWave32Subgroup{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT, nullptr, 32u};
 
 using ColorWriteMasks = std::array<VkColorComponentFlags, MaxColorWriteMasks>;
 
@@ -998,6 +999,28 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
 
 }
 
+GraphicsStageCreateInfos GraphicsStageInfos(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
+    GraphicsStageCreateInfos infos;
+    infos.specializations.reserve(shaders.size());
+    for (const auto& shader : shaders) {
+        Require(shader.program != nullptr, "a graphics stage has no compiled program");
+        infos.specializations.emplace_back(*shader.program, context.atomicLockTable, state.meshLayerBase, state.meshLayerCount);
+    }
+    for (std::size_t i = 0; i < shaders.size(); ++i) {
+        if (state.rasterizerDiscard && shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment) continue;
+        const auto& shader = *shaders[i].program;
+        VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        stage.stage = VulkanStage(shaders[i].stage);
+        stage.pName = "main";
+        if (shaders[i].stage == ShaderRecompiler::ShaderStage::Mesh && context.meshWave32 && shader.hostSubgroupSize == 32u) stage.pNext = &MeshWave32Subgroup;
+        if (shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment && context.pixelWave32 && shader.hostSubgroupSize == 32u) stage.pNext = &PixelWave32Subgroup;
+        stage.pSpecializationInfo = infos.specializations[i].Info();
+        infos.stages.push_back(stage);
+        infos.shaders.push_back(i);
+    }
+    return infos;
+}
+
 Pipeline::Pipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const ShaderResources& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) : Pipeline(context, state, vertexInput, resources.SetLayouts(), shaders, attachmentLayout) {}
 
 Pipeline::Pipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) : context(context), _modules(shaders.size()), attachments(state.colors.size() + (state.depth ? 1u : 0u)), colorAttachments(state.colors.size()), depthBounds(state.depth.has_value() && state.depthBoundsTest && !state.rasterizerDiscard), depthBias(state.depth.has_value() && state.depthBias), dynamicColorWriteMask(context.dynamicColorWriteMask && !AvoidsInterlockEpilog(context, shaders) && !state.rasterizerDiscard), staticDiscard(state.rasterizerDiscard), dynamicRendering(context.graphicsPipelineLibrary) {
@@ -1055,10 +1078,8 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         for (const auto& shader : shaders) Require(shader.program->pushConstants.empty() || (shader.pushConstantOffset >= PipelinePushSlotBytes) == (shader.stage == ShaderRecompiler::ShaderStage::Fragment), "a stage's push constants lie outside its push constant slot");
     }
     try {
-        std::vector<VkPipelineShaderStageCreateInfo> stages(shaders.size());
-        std::vector<PipelineSpecialization> specializations;
-        specializations.reserve(shaders.size());
-        const VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT meshSubgroup{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT, nullptr, 32u};
+        auto stageInfos = GraphicsStageInfos(context, state, shaders);
+        auto& stages = stageInfos.stages;
         const bool quantizeDepth16 = QuantizesDepth16(context, state);
         const bool maskAfterEarlyTests = SampleMaskAfterEarlyTests(context, state, shaders);
         Require(!quantizeDepth16 || !maskAfterEarlyTests, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is not implemented on a 16-bit depth target with stencil that the device stores in another depth format");
@@ -1068,20 +1089,12 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             const auto patched = forwardsLayer && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexLayerOutput(shader.spirv.Words()) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i]) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(shader.spirv.Words()) : std::vector<std::uint32_t>{};
             const auto words = patched.empty() ? shader.spirv.Words() : std::span<const std::uint32_t>(patched);
             _modules[i] = CreateShaderModule(context, words.data(), words.size() * sizeof(std::uint32_t), "vkCreateShaderModule graphics");
-            const auto stage = VulkanStage(shaders[i].stage);
-            stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-            stages[i].stage = stage;
-            stages[i].module = _modules[i];
-            stages[i].pName = "main";
-            if (shaders[i].stage == ShaderRecompiler::ShaderStage::Mesh && context.meshWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &meshSubgroup;
-            if (shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment && context.pixelWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &PixelWave32Subgroup;
-            specializations.emplace_back(shader, context.atomicLockTable, state.meshLayerBase, state.meshLayerCount);
-            stages[i].pSpecializationInfo = specializations.back().Info();
         }
+        for (std::size_t index = 0; index < stages.size(); ++index) stages[index].module = _modules[stageInfos.shaders[index]];
         if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && !shader.program->stencilReferences.empty(); })) {
-            for (std::size_t i = 0; i < shaders.size(); ++i) {
-                if (shaders[i].stage != ShaderRecompiler::ShaderStage::Vertex) continue;
-                Require(stages[i].flags == 0u && stages[i].pNext == nullptr, "stencil replay vertex stage allows varying subgroup size");
+            for (std::size_t index = 0; index < stages.size(); ++index) {
+                if (shaders[stageInfos.shaders[index]].stage != ShaderRecompiler::ShaderStage::Vertex) continue;
+                Require(stages[index].flags == 0u && stages[index].pNext == nullptr, "stencil replay vertex stage allows varying subgroup size");
             }
         }
         // A descriptor set layout with the same bindings as this one is compatible with the pipeline
@@ -1299,7 +1312,6 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         std::copy(state.blendConstants.begin(), state.blendConstants.end(), blend.blendConstants);
         VkGraphicsPipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         pipelineInfo.flags = context.pipelineExecutableInfo ? VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0;
-        if (staticDiscard) std::erase_if(stages, [](const VkPipelineShaderStageCreateInfo& stage) { return stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT; });
         pipelineInfo.stageCount = static_cast<std::uint32_t>(stages.size());
         pipelineInfo.pStages = stages.data();
         VkPipelineTessellationStateCreateInfo tessellation{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
@@ -1963,6 +1975,46 @@ void traceFirstGraphicsUse(const PipelineIdText& id, const char* result) noexcep
     }
 }
 
+const char* tracedStageName(ShaderRecompiler::ShaderStage stage) noexcept {
+    switch (stage) {
+        case ShaderRecompiler::ShaderStage::Vertex: return "vs";
+        case ShaderRecompiler::ShaderStage::Local: return "ls";
+        case ShaderRecompiler::ShaderStage::TessellationControl: return "tcs";
+        case ShaderRecompiler::ShaderStage::TessellationEvaluation: return "tes";
+        case ShaderRecompiler::ShaderStage::Geometry: return "gs";
+        case ShaderRecompiler::ShaderStage::Mesh: return "ms";
+        case ShaderRecompiler::ShaderStage::Fragment: return "ps";
+        case ShaderRecompiler::ShaderStage::Compute: return "cs";
+    }
+    return "unknown";
+}
+
+std::uint64_t tracedSpecialization(const VkSpecializationInfo* info) {
+    if (info == nullptr) return 0;
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    const auto* data = static_cast<const std::byte*>(info->pData);
+    for (std::uint32_t index = 0; index < info->mapEntryCount; ++index) {
+        const auto& entry = info->pMapEntries[index];
+        std::uint32_t value = 0;
+        std::memcpy(&value, data + entry.offset, std::min<std::size_t>(entry.size, sizeof(value)));
+        for (const std::uint64_t word : {std::uint64_t{entry.constantID}, std::uint64_t{value}}) hash = (hash ^ word) * 0x100000001b3ull;
+    }
+    return hash;
+}
+
+}
+
+std::string TracedGraphicsStages(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
+    std::string text;
+    const auto infos = GraphicsStageInfos(context, state, shaders);
+    for (std::size_t index = 0; index < infos.stages.size(); ++index) {
+        const auto& shader = shaders[infos.shaders[index]];
+        const auto module = shader.program->spirv.ContentHash();
+        char stage[64];
+        std::snprintf(stage, sizeof(stage), " %s=m%016llx/s%016llx", tracedStageName(shader.stage), static_cast<unsigned long long>(module.low), static_cast<unsigned long long>(tracedSpecialization(infos.stages[index].pSpecializationInfo)));
+        text += stage;
+    }
+    return text.empty() ? text : " stages" + text;
 }
 
 std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const ShaderResources& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) {
@@ -1996,7 +2048,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             if (how == nullptr) return;
             char detail[96];
             std::snprintf(detail, sizeof(detail), "(in game, %s%s, %.0f ms)", deferredBuildWorker ? "deferred worker, " : "", how, milliseconds);
-            TracePipelineId("create", id.data(), "built", detail);
+            TracePipelineId("create", id.data(), "built", (detail + TracedGraphicsStages(context, state, shaders)).c_str());
         } catch (...) {
         }
     };
