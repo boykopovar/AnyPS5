@@ -7856,10 +7856,10 @@ void ShaderResources::resolveImageTables() {
                 fresh.pendingSerial = serial;
                 fresh.collectEpoch = buildEpoch;
                 fresh.collectSince = buildSince;
-                fresh.shareable &= !fresh.queries.empty() && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
+                fresh.shareable &= !mixedExtents && !fresh.queries.empty() && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
                     return element.rejected || element.substitute || element.partner;
                 });
-                if (fresh.shareable && !mixedExtents && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
+                if (fresh.shareable && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
                     return element.resource.fmaskCmaskAddress != 0;
                 })) {
                     fresh.mappingRanges = MergedTableRanges(fresh.ranges);
