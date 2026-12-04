@@ -59,8 +59,33 @@ void CheckTranslation(std::uint32_t opcode, std::uint32_t components, std::uint3
 
 }
 
+void CheckSubdwordDiscard(std::uint32_t opcode, IrOpcode widenedOpcode) {
+    const std::array<std::uint32_t, 2> code{
+        (0x38u << 26u) | (opcode << 18u) | (1u << 12u),
+        (10u << 24u) | (4u << 16u) | (5u << 8u) | 2u
+    };
+    const RdnaInstruction instruction = DecodeRdnaMubuf(0u, code, 0u);
+    Require(instruction.destination.reg == 5u, "the subdword destination register does not decode");
+    IrProgram program;
+    auto& block = program.CreateBlock();
+    program.SetEntryBlock(block);
+    TranslationContext context(program, block, 256);
+    context.TranslateInstruction(instruction);
+    const IrValue* select = nullptr;
+    for (const auto* value : block.Instructions()) {
+        if (value->Opcode() == IrOpcode::SelectU32 && value->ArgumentCount() == 3u && value->Argument(1)->Opcode() == IrOpcode::GetVectorRegister) select = value;
+    }
+    Require(select != nullptr, "a discarded subdword load does not keep the destination VGPR");
+    Require(select->Argument(1)->Argument(0)->Register().index == 5u, "the discarded subdword load keeps another register");
+    Require(select->Argument(2)->Opcode() == widenedOpcode, "the discarded subdword load does not widen the loaded value");
+}
+
 int main() {
     CheckTranslation(0x81u, 2u, 5u);
     CheckTranslation(0x82u, 3u, 5u);
+    CheckSubdwordDiscard(0x08u, IrOpcode::ConvertU32U8);
+    CheckSubdwordDiscard(0x0au, IrOpcode::ConvertU32U16);
+    CheckSubdwordDiscard(0x09u, IrOpcode::BitFieldSExtract);
+    CheckSubdwordDiscard(0x0bu, IrOpcode::BitFieldSExtract);
     return 0;
 }
