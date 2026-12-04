@@ -31,6 +31,7 @@ constexpr std::size_t NoFailure = std::numeric_limits<std::size_t>::max();
 std::size_t allocationsUntilFailure = NoFailure;
 std::size_t pkcsSizedAllocations = 0;
 std::size_t throwOnPkcsSizedAllocation = NoFailure;
+bool throwOnNextReallocation = false;
 
 bool AllocationFails() {
     if (allocationsUntilFailure == NoFailure) return false;
@@ -86,6 +87,10 @@ void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
 
 void* APS5_VABI Reallocate_nid_no_patch(void* pointer, std::size_t size) {
     if (!pointer) return Allocate_nid_no_patch(size);
+    if (throwOnNextReallocation) {
+        throwOnNextReallocation = false;
+        throw std::runtime_error("injected stack reallocation failure");
+    }
     if (AllocationFails()) return nullptr;
     if (allocations.erase(pointer) == 0) std::abort();
     void* result = std::realloc(pointer, size ? size : 1);
@@ -1838,6 +1843,100 @@ void TestConstructedSignerFields() {
         fields[3].encoded));
 }
 
+void TestNonMinimalDelegatedPolicy() {
+    const std::vector<unsigned char> certAndCrl(std::begin(CertificateAndCrl), std::end(CertificateAndCrl));
+    const auto crlFields = EnvelopeFields(certAndCrl);
+    const auto crl = Elements(crlFields[4].content)[0];
+    const auto crlParts = Elements(crl.content);
+    const auto crlTbsParts = Elements(crlParts[0].content);
+    std::vector<std::vector<unsigned char>> nonMinimalCrlTbs{WrapLong(0x02, crlTbsParts[0].content, 1)};
+    for (std::size_t index = 1; index < crlTbsParts.size(); ++index) nonMinimalCrlTbs.push_back(crlTbsParts[index].encoded);
+    const std::vector<unsigned char> nonMinimalCrl = WrapLong(0x30,
+        Concat({WrapLong(0x30, Concat(nonMinimalCrlTbs), 2), crlParts[1].encoded, crlParts[2].encoded}), 2);
+    const auto withCrl = [&](const std::vector<unsigned char>& encodedCrl) {
+        return ContentInfo(Pkcs7Oid(2),
+            Wrap(0x30, Concat({crlFields[0].encoded, crlFields[1].encoded, crlFields[2].encoded, Wrap(0xa1, encodedCrl),
+                crlFields[5].encoded})));
+    };
+    LibreSsl3Pkcs7* pkcs7 = DecodeClean(withCrl(nonMinimalCrl));
+    const auto* crlSigned = static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d);
+    Require(crlSigned != nullptr && crlSigned->crl != nullptr && crlSigned->crl->num == 1);
+    Require(At<LibreSsl3X509Crl>(crlSigned->crl, 0)->references == 1);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    RequireUnsupported(withCrl(WrapIndef(0x30, crl.content)));
+    RequireUnsupported(withCrl(Wrap(0x30, Concat({crlParts[0].encoded, crlParts[1].encoded, Wrap(0x23, Wrap(0x03, crlParts[2].content))}))));
+    std::vector<std::vector<unsigned char>> badCrlTbs{Wrap(0x22, crlTbsParts[0].encoded)};
+    for (std::size_t index = 1; index < crlTbsParts.size(); ++index) badCrlTbs.push_back(crlTbsParts[index].encoded);
+    RequireRefused(withCrl(Wrap(0x30, Concat({Wrap(0x30, Concat(badCrlTbs)), crlParts[1].encoded, crlParts[2].encoded}))), 231);
+
+    const std::vector<unsigned char> message(std::begin(SignedMessage), std::end(SignedMessage));
+    const auto fields = EnvelopeFields(message);
+    const auto certificate = Elements(Elements(fields[3].content)[0].content);
+    const auto toBeSigned = Elements(certificate[0].content);
+    const std::vector<unsigned char> nestedNonMinimalParam = Wrap(0x30, WrapLong(0x02, {0x05}, 1));
+    const std::vector<unsigned char> algorWithNestedNonMinimal =
+        Wrap(0x30, Joined(Wrap(0x06, {0x2a, 0x03}), nestedNonMinimalParam));
+    const auto withSignedAlgorAndCert = [&](const std::vector<unsigned char>& mdAlgs, const std::vector<unsigned char>& certs) {
+        return ContentInfo(Pkcs7Oid(2),
+            Wrap(0x30, Concat({fields[0].encoded, mdAlgs, fields[2].encoded, certs, Wrap(0x31, {})})));
+    };
+
+    pkcs7 = DecodeClean(withSignedAlgorAndCert(Wrap(0x31, algorWithNestedNonMinimal), fields[3].encoded));
+    const auto* signedAlg = static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d);
+    Require(signedAlg != nullptr && signedAlg->mdAlgs != nullptr && signedAlg->mdAlgs->num == 1);
+    const auto* alg = At<LibreSsl3X509Algor>(signedAlg->mdAlgs, 0);
+    Require(alg->parameter != nullptr && alg->parameter->type == 16);
+    RequireBytes(static_cast<const Asn1String*>(alg->parameter->value), nestedNonMinimalParam);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    std::vector<std::vector<unsigned char>> certTbs;
+    for (std::size_t index = 0; index < toBeSigned.size(); ++index)
+        certTbs.push_back(index == 2 ? algorWithNestedNonMinimal : toBeSigned[index].encoded);
+    const std::vector<unsigned char> certWithNestedNonMinimal = Wrap(0xa0,
+        Wrap(0x30, Concat({Wrap(0x30, Concat(certTbs)), algorWithNestedNonMinimal, certificate[2].encoded})));
+    pkcs7 = DecodeClean(withSignedAlgorAndCert(fields[1].encoded, certWithNestedNonMinimal));
+    const auto* signedCert = static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d);
+    Require(signedCert != nullptr && signedCert->cert != nullptr && signedCert->cert->num == 1);
+    const auto* decodedCert = At<LibreSsl3Certificate>(signedCert->cert, 0);
+    Require(decodedCert->sigAlg != nullptr && decodedCert->sigAlg->parameter != nullptr &&
+            decodedCert->sigAlg->parameter->type == 16);
+    RequireBytes(static_cast<const Asn1String*>(decodedCert->sigAlg->parameter->value), nestedNonMinimalParam);
+    const auto* tbsSig = static_cast<const LibreSsl3X509Algor*>(decodedCert->certInfo->signature);
+    Require(tbsSig != nullptr && tbsSig->parameter != nullptr && tbsSig->parameter->type == 16);
+    RequireBytes(static_cast<const Asn1String*>(tbsSig->parameter->value), nestedNonMinimalParam);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    const auto makeCertWithAlgor = [&](const std::vector<unsigned char>& algor) {
+        return Wrap(0xa0, Wrap(0x30, Concat({certificate[0].encoded, algor, certificate[2].encoded})));
+    };
+    const std::vector<unsigned char> nonMinimalOuterParam =
+        Wrap(0x30, Joined(Wrap(0x06, {0x2a, 0x03}), WrapLong(0x30, Wrap(0x02, {0x05}), 1)));
+    const std::vector<unsigned char> indefInsideParam =
+        Wrap(0x30, Joined(Wrap(0x06, {0x2a, 0x03}), Wrap(0x30, WrapIndef(0x30, {}))));
+    const std::vector<unsigned char> constructedInsideParam =
+        Wrap(0x30, Joined(Wrap(0x06, {0x2a, 0x03}), Wrap(0x30, Wrap(0x24, Wrap(0x04, {'a'})))));
+    const std::vector<unsigned char> primitiveOnlyInsideParam =
+        Wrap(0x30, Joined(Wrap(0x06, {0x2a, 0x03}), Wrap(0x30, Wrap(0x22, Wrap(0x02, {0x05})))));
+    for (const auto& rejectedAlgor : {nonMinimalOuterParam, indefInsideParam, constructedInsideParam}) {
+        RequireUnsupported(withSignedAlgorAndCert(Wrap(0x31, rejectedAlgor), fields[3].encoded));
+        RequireUnsupported(withSignedAlgorAndCert(fields[1].encoded, makeCertWithAlgor(rejectedAlgor)));
+    }
+    RequireRefused(withSignedAlgorAndCert(Wrap(0x31, primitiveOnlyInsideParam), fields[3].encoded), 231);
+    RequireRefused(withSignedAlgorAndCert(fields[1].encoded, makeCertWithAlgor(primitiveOnlyInsideParam)), 231);
+
+    std::vector<std::vector<unsigned char>> nonMinimalSerialTbs;
+    for (std::size_t index = 0; index < toBeSigned.size(); ++index) {
+        nonMinimalSerialTbs.push_back(
+            index == 1 ? WrapLong(0x02, toBeSigned[index].content, 2) : toBeSigned[index].encoded);
+    }
+    RequireUnsupported(withSignedAlgorAndCert(fields[1].encoded,
+        Wrap(0xa0, Wrap(0x30, Concat({Wrap(0x30, Concat(nonMinimalSerialTbs)), certificate[1].encoded, certificate[2].encoded})))));
+}
+
 std::vector<unsigned char> NestedIndef(int levels) {
     std::vector<unsigned char> nested = WrapIndef(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)),
         WrapIndef(0xa0, Wrap(0x04, {0x01}))));
@@ -1973,6 +2072,28 @@ void TestExceptionOwnership() {
     RequireThrows([&recipListThrows] { Decode(recipListThrows); });
     ERR_clear_error_nid_postfix();
     Require(allocations.empty());
+
+    const auto keyAlgorithm = Elements(recipient[2].content);
+    Require(!keyAlgorithm.empty());
+    const auto unsupportedAlgorithm = Wrap(0x30, Joined(keyAlgorithm[0].encoded, Wrap(0x31, {})));
+    const auto unsupportedRecipient = Wrap(0x30, Concat({
+        recipient[0].encoded, recipient[1].encoded, unsupportedAlgorithm, recipient[3].encoded,
+    }));
+    const auto unsupportedList = ContentInfo(Pkcs7Oid(3), Wrap(0x30, Concat({
+        envFields[0].encoded, Wrap(0x31, Joined(validRecipient, unsupportedRecipient)), envFields[2].encoded,
+    })));
+    RequireThrowsRuntime([&] { Decode(unsupportedList); });
+    Require(allocations.empty());
+
+    const auto fourRecipients = ContentInfo(Pkcs7Oid(3), Wrap(0x30, Concat({
+        envFields[0].encoded,
+        Wrap(0x31, Concat({validRecipient, validRecipient, validRecipient, validRecipient})),
+        envFields[2].encoded,
+    })));
+    throwOnNextReallocation = true;
+    RequireThrowsRuntime([&] { Decode(fourRecipients); });
+    Require(!throwOnNextReallocation);
+    Require(allocations.empty());
 }
 
 void TestUnsupported() {
@@ -2032,5 +2153,6 @@ int main() {
     TestIndefiniteNesting();
     TestExceptionOwnership();
     TestUnsupported();
+    TestNonMinimalDelegatedPolicy();
     std::puts("LibreSSL3 d2i_PKCS7 tests passed");
 }

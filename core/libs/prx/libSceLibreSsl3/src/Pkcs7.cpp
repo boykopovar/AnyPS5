@@ -264,12 +264,14 @@ bool NextSet(std::span<const unsigned char>& input, unsigned char tag, Tlv& valu
 
 enum class Encoding { Der, Ber, NotPrimitive };
 
+enum class NonMinimalPolicy { Reject, AllowInAlgorParam, AllowAlgorParamContent, AllowAll };
+
 bool IsPrimitiveOnly(int type) {
     return type == BooleanType || type == IntegerType || type == NullType || type == ObjectType || type == RealType ||
            type == EnumeratedType || type == RelativeObjectType || type == TimeType;
 }
 
-Encoding ScanEncoding(std::span<const unsigned char>& input, int depth) {
+Encoding ScanEncoding(std::span<const unsigned char>& input, int depth, NonMinimalPolicy policy) {
     if (input.size() < 2 || (input[0] & TagNumberMask) == TagNumberMask) {
         input = {};
         return Encoding::Der;
@@ -311,15 +313,29 @@ Encoding ScanEncoding(std::span<const unsigned char>& input, int depth) {
         return Encoding::Der;
     }
     if (primitiveOnly) return Encoding::NotPrimitive;
-    if (nonMinimal) return Encoding::Ber;
+    if (nonMinimal && policy != NonMinimalPolicy::AllowAll) return Encoding::Ber;
     std::span<const unsigned char> content = input.subspan(offset, length);
     input = input.subspan(offset + length);
     if (!constructed) return Encoding::Der;
     if ((tag & ClassMask) == 0 && number != SequenceType && number != SetType) return Encoding::Ber;
     if (depth >= MaxNesting) return Encoding::Der;
+    const bool allowAlgorSequence = policy == NonMinimalPolicy::AllowInAlgorParam && tag == SequenceTag;
+    const NonMinimalPolicy childDefault =
+        policy == NonMinimalPolicy::AllowAlgorParamContent || policy == NonMinimalPolicy::AllowAll
+            ? NonMinimalPolicy::AllowAll
+            : policy;
+    bool startsWithOid = false;
+    std::size_t childIndex = 0;
     while (!content.empty()) {
-        const Encoding encoding = ScanEncoding(content, depth + 1);
+        NonMinimalPolicy childPolicy = childDefault;
+        if (allowAlgorSequence) {
+            if (childIndex == 0) startsWithOid = content[0] == ObjectTag;
+            else if (childIndex == 1 && startsWithOid && content[0] == SequenceTag)
+                childPolicy = NonMinimalPolicy::AllowAlgorParamContent;
+        }
+        const Encoding encoding = ScanEncoding(content, depth + 1, childPolicy);
         if (encoding != Encoding::Der) return encoding;
+        ++childIndex;
     }
     return Encoding::Der;
 }
@@ -336,8 +352,8 @@ bool Accepts(Encoding encoding, const char* name) {
     return true;
 }
 
-bool IsDer(std::span<const unsigned char> input, const char* name) {
-    return Accepts(ScanEncoding(input, 0), name);
+bool IsDer(std::span<const unsigned char> input, const char* name, NonMinimalPolicy policy) {
+    return Accepts(ScanEncoding(input, 0, policy), name);
 }
 
 bool IsDerName(std::span<const unsigned char> input) {
@@ -358,9 +374,13 @@ bool IsDerName(std::span<const unsigned char> input) {
     if (!indefinite && length > input.size() - offset) return true;
     std::span<const unsigned char> content = indefinite ? input.subspan(offset) : input.subspan(offset, length);
     while (content.size() >= 2 && (content[0] != 0x00 || content[1] != 0x00)) {
-        if (!Accepts(ScanEncoding(content, 1), "d2i_PKCS7: BER encoding in a Name")) return false;
+        if (!Accepts(ScanEncoding(content, 1, NonMinimalPolicy::Reject), "d2i_PKCS7: BER encoding in a Name")) return false;
     }
     return true;
+}
+
+void FreeMemory(void* pointer) {
+    free_nid_postfix(pointer);
 }
 
 Asn1String* NewString(int type, std::span<const unsigned char> content) {
@@ -368,20 +388,20 @@ Asn1String* NewString(int type, std::span<const unsigned char> content) {
         PutError(TooLong);
         return nullptr;
     }
-    auto* value = static_cast<Asn1String*>(malloc_nid_postfix(sizeof(Asn1String)));
+    std::unique_ptr<Asn1String, decltype(&FreeMemory)> value(
+        static_cast<Asn1String*>(malloc_nid_postfix(sizeof(Asn1String))), FreeMemory);
     if (!value) {
         PutError(MallocFailure);
         return nullptr;
     }
     auto* data = static_cast<unsigned char*>(calloc_nid_postfix(content.size() + 1, 1));
     if (!data) {
-        free_nid_postfix(value);
         PutError(MallocFailure);
         return nullptr;
     }
     if (!content.empty()) std::memcpy(data, content.data(), content.size());
     *value = {static_cast<std::int32_t>(content.size()), type, data, 0};
-    return value;
+    return value.release();
 }
 
 Asn1String* NewInteger(std::span<const unsigned char> encoded) {
@@ -434,20 +454,20 @@ Asn1Object_nid_no_patch* NewObject(std::span<const unsigned char> content) {
         PutError(TooLong);
         return nullptr;
     }
-    auto* data = static_cast<unsigned char*>(malloc_nid_postfix(content.size()));
+    std::unique_ptr<unsigned char, decltype(&FreeMemory)> data(
+        static_cast<unsigned char*>(malloc_nid_postfix(content.size())), FreeMemory);
     if (!data) {
         PutError(MallocFailure);
         return nullptr;
     }
-    std::memcpy(data, content.data(), content.size());
+    std::memcpy(data.get(), content.data(), content.size());
     auto* object = static_cast<Asn1Object_nid_no_patch*>(calloc_nid_postfix(1, sizeof(Asn1Object_nid_no_patch)));
     if (!object) {
-        free_nid_postfix(data);
         PutError(MallocFailure);
         return nullptr;
     }
     object->length = static_cast<int>(content.size());
-    object->data = data;
+    object->data = data.release();
     object->flags = ObjectDynamic | ObjectDynamicData;
     return object;
 }
@@ -527,14 +547,18 @@ Asn1String* NextOctetString(std::span<const unsigned char>& input, bool enclosed
     return NewString(OctetStringType, value.content);
 }
 
+void FreeTypeValue(int type, void* value) {
+    if (type == ObjectType) {
+        FreeObject(static_cast<Asn1Object_nid_no_patch*>(value));
+    } else if (type != BooleanType && type != NullType) {
+        FreeString(static_cast<Asn1String*>(value));
+    }
+}
+
 void FreeType(void* element) {
     auto* type = static_cast<LibreSsl3Asn1Type*>(element);
     if (!type) return;
-    if (type->type == ObjectType) {
-        FreeObject(static_cast<Asn1Object_nid_no_patch*>(type->value));
-    } else if (type->type != BooleanType && type->type != NullType) {
-        FreeString(static_cast<Asn1String*>(type->value));
-    }
+    FreeTypeValue(type->type, type->value);
     free_nid_postfix(type);
 }
 
@@ -554,9 +578,8 @@ LibreSsl3Stack* NewStack() {
     return stack;
 }
 
-bool Push(LibreSsl3Stack* stack, void* element, void (*release)(void*)) {
+bool Push(LibreSsl3Stack* stack, void* element) {
     if (sk_push_nid_postfix(reinterpret_cast<LibreSslStack*>(stack), element)) return true;
-    release(element);
     PutError(MallocFailure);
     return false;
 }
@@ -725,13 +748,13 @@ void* NewStringValue(int type, std::span<const unsigned char> content) {
 
 LibreSsl3Asn1Type* NewType(int type, void* decoded, unsigned char boolean) {
     if (type != BooleanType && type != NullType && !decoded) return nullptr;
+    struct DecodedValueGuard {
+        int type;
+        void* value;
+        ~DecodedValueGuard() { FreeTypeValue(type, value); }
+    } guard{type, decoded};
     auto* result = static_cast<LibreSsl3Asn1Type*>(calloc_nid_postfix(1, sizeof(LibreSsl3Asn1Type)));
     if (!result) {
-        if (type == ObjectType) {
-            FreeObject(static_cast<Asn1Object_nid_no_patch*>(decoded));
-        } else if (type != BooleanType && type != NullType) {
-            FreeString(static_cast<Asn1String*>(decoded));
-        }
         PutError(MallocFailure);
         return nullptr;
     }
@@ -739,7 +762,8 @@ LibreSsl3Asn1Type* NewType(int type, void* decoded, unsigned char boolean) {
     if (type == BooleanType) {
         *reinterpret_cast<int*>(&result->value) = boolean;
     } else {
-        result->value = decoded;
+        result->value = guard.value;
+        guard.value = nullptr;
     }
     return result;
 }
@@ -788,12 +812,13 @@ LibreSsl3Asn1Type* DecodeAny(std::span<const unsigned char>& input, bool enclose
 }
 
 LibreSsl3X509Algor* DecodeAlgor(std::span<const unsigned char>& input) {
-    if (!IsDer(input, "d2i_PKCS7: BER encoding in an AlgorithmIdentifier")) return nullptr;
+    if (!IsDer(input, "d2i_PKCS7: BER encoding in an AlgorithmIdentifier", NonMinimalPolicy::AllowInAlgorParam))
+        return nullptr;
     return DecodeAlgor_nid_no_patch(input);
 }
 
 LibreSsl3Certificate* DecodeCertificate(std::span<const unsigned char>& input) {
-    if (!IsDer(input, "d2i_PKCS7: BER encoding in a certificate")) return nullptr;
+    if (!IsDer(input, "d2i_PKCS7: BER encoding in a certificate", NonMinimalPolicy::AllowInAlgorParam)) return nullptr;
     return DecodeCertificate_nid_no_patch(input);
 }
 
@@ -803,8 +828,9 @@ LibreSsl3Stack* DecodeList(std::span<const unsigned char> content, Decode decode
     std::unique_ptr<LibreSsl3Stack, decltype(freeStack)> stack(NewStack(), freeStack);
     if (!stack) return nullptr;
     while (!content.empty()) {
-        Element* element = decode(content);
-        if (!element || !Push(stack.get(), element, release)) return nullptr;
+        std::unique_ptr<Element, void (*)(void*)> element(decode(content), release);
+        if (!element || !Push(stack.get(), element.get())) return nullptr;
+        element.release();
     }
     return stack.release();
 }
@@ -949,7 +975,7 @@ LibreSsl3Pkcs7SignerInfo* DecodeSignerInfo(std::span<const unsigned char>& input
 }
 
 LibreSsl3X509Crl* DecodeCrl(std::span<const unsigned char>& input) {
-    if (!IsDer(input, "d2i_PKCS7: BER encoding in a CRL")) return nullptr;
+    if (!IsDer(input, "d2i_PKCS7: BER encoding in a CRL", NonMinimalPolicy::AllowAll)) return nullptr;
     const unsigned char* cursor = input.data();
     LibreSsl3X509Crl* crl = d2i_X509_CRL_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(input.size()));
     if (crl) input = input.subspan(static_cast<std::size_t>(cursor - input.data()));
