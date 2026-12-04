@@ -14,9 +14,24 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 std::unordered_map<void*, std::size_t> allocations;
+unsigned char* allocationWatchPage = nullptr;
+unsigned char* allocationWatchSecondPage = nullptr;
+unsigned char* allocationWatchNonePage = nullptr;
+
+void ProtectReadOnly(unsigned char* base);
+void ProtectNone(unsigned char* base);
 
 void* APS5_VABI Allocate_nid_no_patch(std::size_t size) {
     void* result = std::malloc(size ? size : 1);
@@ -31,6 +46,21 @@ void APS5_VABI Free_nid_no_patch(void* pointer) {
 }
 
 void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
+    if (allocationWatchPage) {
+        unsigned char* const page = allocationWatchPage;
+        allocationWatchPage = nullptr;
+        ProtectReadOnly(page);
+    }
+    if (allocationWatchSecondPage) {
+        unsigned char* const page = allocationWatchSecondPage;
+        allocationWatchSecondPage = nullptr;
+        ProtectReadOnly(page);
+    }
+    if (allocationWatchNonePage) {
+        unsigned char* const page = allocationWatchNonePage;
+        allocationWatchNonePage = nullptr;
+        ProtectNone(page);
+    }
     void* result = std::calloc(count ? count : 1, size ? size : 1);
     if (result) allocations.emplace(result, count * size);
     return result;
@@ -64,6 +94,103 @@ void RequireThrows(TAction action, std::source_location location = std::source_l
         return;
     }
     Require(false, location);
+}
+
+template <typename TAction>
+void RequireThrowsRuntime(TAction action, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::runtime_error&) {
+        return;
+    } catch (...) {
+    }
+    Require(false, location);
+}
+
+template <typename TAction>
+void RequireThrowsInvalid(TAction action, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::invalid_argument&) {
+        return;
+    } catch (...) {
+    }
+    Require(false, location);
+}
+
+std::size_t PageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    return static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+unsigned char* ReservePage() {
+#ifdef _WIN32
+    auto* base = static_cast<unsigned char*>(VirtualAlloc(nullptr, PageSize(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    auto* base = static_cast<unsigned char*>(mmap(nullptr, PageSize(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (base == MAP_FAILED) base = nullptr;
+#endif
+    Require(base != nullptr);
+    return base;
+}
+
+unsigned char* ReservePages(std::size_t pages) {
+#ifdef _WIN32
+    auto* base = static_cast<unsigned char*>(VirtualAlloc(nullptr, PageSize() * pages, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    auto* base = static_cast<unsigned char*>(mmap(nullptr, PageSize() * pages, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (base == MAP_FAILED) base = nullptr;
+#endif
+    Require(base != nullptr);
+    return base;
+}
+
+void ProtectReadOnly(unsigned char* base) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(base, PageSize(), PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(base, PageSize(), PROT_READ) == 0);
+#endif
+}
+
+void ProtectReadWrite(unsigned char* base) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(base, PageSize(), PAGE_READWRITE, &previous) != 0);
+#else
+    Require(mprotect(base, PageSize(), PROT_READ | PROT_WRITE) == 0);
+#endif
+}
+
+void ProtectNone(unsigned char* base) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(base, PageSize(), PAGE_NOACCESS, &previous) != 0);
+#else
+    Require(mprotect(base, PageSize(), PROT_NONE) == 0);
+#endif
+}
+
+void ReleasePage(unsigned char* base) {
+#ifdef _WIN32
+    VirtualFree(base, 0, MEM_RELEASE);
+#else
+    munmap(base, PageSize());
+#endif
+}
+
+void ReleasePages(unsigned char* base, std::size_t pages) {
+#ifdef _WIN32
+    VirtualFree(base, 0, MEM_RELEASE);
+#else
+    munmap(base, PageSize() * pages);
+#endif
 }
 
 constexpr unsigned char SignedMessage[] = {
@@ -263,6 +390,8 @@ void TestSignedMessage() {
     }
     const auto* capabilities = static_cast<const Asn1String*>(At<LibreSsl3Asn1Type>(At<LibreSsl3X509Attribute>(signer->authAttr, 3)->set, 0)->value);
     Require(capabilities->length == 108 && capabilities->data[0] == 0x30);
+    const auto* key = X509_get0_pubkey_nid_postfix(reinterpret_cast<const LibreSsl3Certificate*>(certificate));
+    Require(key != nullptr && X509_get0_pubkey_nid_postfix(reinterpret_cast<const LibreSsl3Certificate*>(certificate)) == key);
     PKCS7_free_nid_postfix(pkcs7);
     Require(allocations.empty());
 }
@@ -352,6 +481,334 @@ void TestOutputAndErrors() {
     Require(allocations.empty());
 }
 
+std::vector<unsigned char> WrapLong(unsigned char tag, const std::vector<unsigned char>& content, std::size_t lengthBytes) {
+    std::vector<unsigned char> result{tag, static_cast<unsigned char>(0x80 | lengthBytes)};
+    for (std::size_t index = lengthBytes; index != 0; --index) {
+        const std::size_t shift = (index - 1) * 8;
+        result.push_back(shift < sizeof(std::size_t) * 8 ? static_cast<unsigned char>(content.size() >> shift) : 0);
+    }
+    result.insert(result.end(), content.begin(), content.end());
+    return result;
+}
+
+std::vector<unsigned char> Content(const std::vector<unsigned char>& der) {
+    std::size_t header = 2;
+    if (der[1] & 0x80) header += der[1] & 0x7f;
+    return std::vector<unsigned char>(der.data() + header, der.data() + der.size());
+}
+
+std::vector<unsigned char> Joined(std::vector<unsigned char> first, const std::vector<unsigned char>& second) {
+    first.insert(first.end(), second.begin(), second.end());
+    return first;
+}
+
+std::vector<std::uint64_t> DrainErrors() {
+    std::vector<std::uint64_t> errors;
+    for (std::uint64_t code = ERR_get_error_nid_postfix(); code != 0; code = ERR_get_error_nid_postfix()) errors.push_back(code);
+    return errors;
+}
+
+LibreSsl3Pkcs7* DecodeClean(const std::vector<unsigned char>& der, std::source_location location = std::source_location::current()) {
+    ERR_clear_error_nid_postfix();
+    LibreSsl3Pkcs7* pkcs7 = Decode(der);
+    Require(pkcs7 != nullptr, location);
+    Require(ERR_get_error_nid_postfix() == 0, location);
+    return pkcs7;
+}
+
+void RequireRefused(const std::vector<unsigned char>& der, unsigned reason, std::source_location location = std::source_location::current()) {
+    const unsigned char* cursor = der.data();
+    ERR_clear_error_nid_postfix();
+    Require(d2i_PKCS7_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(der.size())) == nullptr, location);
+    Require(cursor == der.data(), location);
+    Require(ERR_get_error_nid_postfix() == (0x0dfff000u | reason), location);
+    ERR_clear_error_nid_postfix();
+    Require(allocations.empty(), location);
+}
+
+void RequireData(const LibreSsl3Pkcs7* pkcs7, std::source_location location = std::source_location::current()) {
+    Require(IsPkcs7Type(pkcs7->type, 1) && pkcs7->d != nullptr, location);
+    const auto* content = static_cast<const Asn1String*>(pkcs7->d);
+    Require(content->type == 4 && content->length == 2 && std::memcmp(content->data, "ab", 2) == 0, location);
+}
+
+std::vector<unsigned char> SignedData(std::size_t lengthBytes) {
+    const auto encode = [lengthBytes](unsigned char tag, const std::vector<unsigned char>& content) {
+        return lengthBytes ? WrapLong(tag, content, lengthBytes) : Wrap(tag, content);
+    };
+    const std::vector<unsigned char> empty = encode(0x31, {});
+    const std::vector<unsigned char> inner =
+        encode(0x30, Joined(encode(0x06, Pkcs7Oid(1)), encode(0xa0, encode(0x04, {0x07}))));
+    const std::vector<unsigned char> body = Joined(Joined(Joined(encode(0x02, {0x01}), empty), inner), empty);
+    return encode(0x30, Joined(encode(0x06, Pkcs7Oid(2)), encode(0xa0, encode(0x30, body))));
+}
+
+void TestLongFormLengths() {
+    const std::size_t forms[] = {1, 2, 3, 8, 9, 126};
+    const std::vector<unsigned char> octets = Wrap(0x04, {'a', 'b'});
+    const std::vector<unsigned char> reference = ContentInfo(Pkcs7Oid(1), octets);
+    const std::vector<unsigned char> body = Content(reference);
+    Require(Wrap(0x30, body) == reference && body.size() < 0x80);
+    LibreSsl3Pkcs7* pkcs7 = DecodeClean(reference);
+    RequireData(pkcs7);
+    PKCS7_free_nid_postfix(pkcs7);
+
+    for (const std::size_t form : forms) {
+        pkcs7 = DecodeClean(WrapLong(0x30, body, form));
+        RequireData(pkcs7);
+        PKCS7_free_nid_postfix(pkcs7);
+
+        const std::vector<unsigned char> inner = Joined(WrapLong(0x06, Pkcs7Oid(1), form),
+            WrapLong(0xa0, WrapLong(0x04, {'a', 'b'}, form), form));
+        pkcs7 = DecodeClean(WrapLong(0x30, inner, form));
+        RequireData(pkcs7);
+        PKCS7_free_nid_postfix(pkcs7);
+        Require(allocations.empty());
+    }
+
+    pkcs7 = DecodeClean(Wrap(0x30, Joined(WrapLong(0x06, Pkcs7Oid(1), 1), Wrap(0xa0, octets))));
+    RequireData(pkcs7);
+    PKCS7_free_nid_postfix(pkcs7);
+    pkcs7 = DecodeClean(Wrap(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)), WrapLong(0xa0, octets, 2))));
+    RequireData(pkcs7);
+    PKCS7_free_nid_postfix(pkcs7);
+    pkcs7 = DecodeClean(Wrap(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)), Wrap(0xa0, WrapLong(0x04, {'a', 'b'}, 3)))));
+    RequireData(pkcs7);
+    PKCS7_free_nid_postfix(pkcs7);
+
+    pkcs7 = DecodeClean({0x30, 0x81, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01});
+    Require(IsPkcs7Type(pkcs7->type, 1) && pkcs7->d == nullptr);
+    PKCS7_free_nid_postfix(pkcs7);
+
+    std::vector<unsigned char> trailing = WrapLong(0x30, body, 2);
+    trailing.push_back(0x5a);
+    const unsigned char* cursor = trailing.data();
+    ERR_clear_error_nid_postfix();
+    pkcs7 = d2i_PKCS7_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(trailing.size()));
+    Require(pkcs7 != nullptr && cursor == trailing.data() + trailing.size() - 1);
+    Require(ERR_get_error_nid_postfix() == 0);
+    RequireData(pkcs7);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    for (const std::size_t form : {std::size_t{0}, std::size_t{1}, std::size_t{2}, std::size_t{9}, std::size_t{126}}) {
+        pkcs7 = DecodeClean(SignedData(form));
+        Require(IsPkcs7Type(pkcs7->type, 2));
+        const auto* data = static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d);
+        Require(data != nullptr && data->version->length == 1 && data->version->data[0] == 1);
+        Require(data->mdAlgs->num == 0 && data->signerInfo->num == 0 && data->cert == nullptr && data->crl == nullptr);
+        Require(IsPkcs7Type(data->contents->type, 1));
+        const auto* content = static_cast<const Asn1String*>(data->contents->d);
+        Require(content != nullptr && content->type == 4 && content->length == 1 && content->data[0] == 0x07);
+        PKCS7_free_nid_postfix(pkcs7);
+        Require(allocations.empty());
+    }
+
+    const std::vector<unsigned char> message(std::begin(SignedMessage), std::end(SignedMessage));
+    ERR_clear_error_nid_postfix();
+    pkcs7 = Decode(message);
+    Require(pkcs7 != nullptr);
+    const std::vector<std::uint64_t> messageErrors = DrainErrors();
+    PKCS7_free_nid_postfix(pkcs7);
+    for (const std::size_t form : {std::size_t{3}, std::size_t{8}, std::size_t{9}, std::size_t{126}}) {
+        pkcs7 = Decode(WrapLong(0x30, Content(message), form));
+        Require(pkcs7 != nullptr && IsPkcs7Type(pkcs7->type, 2));
+        Require(DrainErrors() == messageErrors);
+        const auto* data = static_cast<const LibreSsl3Pkcs7Signed*>(pkcs7->d);
+        Require(data->mdAlgs->num == 1 && data->cert->num == 1 && data->signerInfo->num == 1);
+        const auto* content = static_cast<const Asn1String*>(data->contents->d);
+        Require(content->type == 4 && content->length == 5 && std::memcmp(content->data, "hello", 5) == 0);
+        const auto* signer = At<LibreSsl3Pkcs7SignerInfo>(data->signerInfo, 0);
+        Require(signer->authAttr->num == 4 && signer->encDigest->length == 71);
+        PKCS7_free_nid_postfix(pkcs7);
+        Require(allocations.empty());
+    }
+
+    const std::vector<unsigned char> sequence = WrapLong(0x30, Wrap(0x02, {0x05}), 2);
+    pkcs7 = DecodeClean(ContentInfo({0x2a, 0x03}, sequence));
+    const auto* any = static_cast<const LibreSsl3Asn1Type*>(pkcs7->d);
+    const auto* encoded = static_cast<const Asn1String*>(any->value);
+    Require(any->type == 16 && encoded->length == 7 && std::memcmp(encoded->data, sequence.data(), 7) == 0);
+    PKCS7_free_nid_postfix(pkcs7);
+
+    pkcs7 = DecodeClean(ContentInfo({0x2a, 0x03}, WrapLong(0x01, {0xff}, 1)));
+    any = static_cast<const LibreSsl3Asn1Type*>(pkcs7->d);
+    Require(any->type == 1 && *reinterpret_cast<const int*>(&any->value) == 0xff);
+    PKCS7_free_nid_postfix(pkcs7);
+
+    pkcs7 = DecodeClean(ContentInfo({0x2a, 0x03}, WrapLong(0x02, {0x05}, 2)));
+    any = static_cast<const LibreSsl3Asn1Type*>(pkcs7->d);
+    encoded = static_cast<const Asn1String*>(any->value);
+    Require(any->type == 2 && encoded->type == 2 && encoded->length == 1 && encoded->data[0] == 0x05);
+    PKCS7_free_nid_postfix(pkcs7);
+
+    pkcs7 = DecodeClean(ContentInfo({0x2a, 0x03}, WrapLong(0x0a, {0xff}, 3)));
+    any = static_cast<const LibreSsl3Asn1Type*>(pkcs7->d);
+    Require(any->type == 10 && static_cast<const Asn1String*>(any->value)->type == (10 | 0x100));
+    PKCS7_free_nid_postfix(pkcs7);
+
+    pkcs7 = DecodeClean(ContentInfo({0x2a, 0x03}, WrapLong(0x81, {0x07}, 1)));
+    any = static_cast<const LibreSsl3Asn1Type*>(pkcs7->d);
+    Require(any->type == -3 && static_cast<const Asn1String*>(any->value)->length == 4);
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty());
+
+    const unsigned char bodySize = static_cast<unsigned char>(body.size());
+    std::vector<unsigned char> reserved{0x30, 0xff};
+    reserved.insert(reserved.end(), 126, 0x00);
+    reserved.push_back(bodySize);
+    RequireRefused(Joined(reserved, body), 102);
+    RequireRefused(Joined({0x30, 0x89, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, bodySize}, body), 102);
+    RequireRefused(Joined({0x30, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, body), 155);
+    RequireRefused(Joined({0x30, 0x88, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, body), 155);
+    RequireRefused(Joined({0x30, 0x81, static_cast<unsigned char>(bodySize + 1)}, body), 155);
+    RequireRefused(Joined({0x30, 0x82, 0x00, static_cast<unsigned char>(bodySize + 1)}, body), 155);
+    RequireRefused(Joined(Wrap(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)), {0xa0, 0x82, 0x00})), Joined({0x04}, octets)), 102);
+    RequireRefused(Wrap(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)), {0xa0, 0x81})), 102);
+    RequireRefused({0x30, 0x82, 0x00}, 102);
+    RequireRefused({0x30, 0x81}, 102);
+    RequireRefused({0x30}, 102);
+    RequireRefused(Wrap(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)),
+        Joined({0xa0, 0x89, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04}, octets))), 102);
+    RequireRefused(Wrap(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)), Joined({0xa0, 0x81, 0x05}, octets))), 155);
+    RequireRefused(Wrap(0x30, Joined(Wrap(0x06, Pkcs7Oid(1)), Joined({0xa0, 0xff}, octets))), 102);
+}
+
+void TestGuestPointerProbes() {
+    const std::vector<unsigned char> der = {
+        0x30, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0xa0, 0x03, 0x04, 0x01, 0x78,
+    };
+
+    unsigned char* const inputSlotPage = ReservePage();
+    ProtectNone(inputSlotPage);
+    const unsigned char** const inputSlot = reinterpret_cast<const unsigned char**>(inputSlotPage);
+    RequireThrows([&] { d2i_PKCS7_nid_postfix(nullptr, inputSlot, static_cast<std::int64_t>(der.size())); });
+    ReleasePage(inputSlotPage);
+
+    unsigned char* const outputPage = ReservePage();
+    LibreSsl3Pkcs7** const outputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(outputPage);
+    *outputSlot = nullptr;
+    ProtectReadOnly(outputPage);
+    const unsigned char* outputCursor = der.data();
+    RequireThrows([&] { d2i_PKCS7_nid_postfix(outputSlot, &outputCursor, static_cast<std::int64_t>(der.size())); });
+    Require(outputCursor == der.data());
+    ReleasePage(outputPage);
+
+    unsigned char* const dataPage = ReservePage();
+    ProtectNone(dataPage);
+    const unsigned char* dataCursor = dataPage;
+    RequireThrows([&] { d2i_PKCS7_nid_postfix(nullptr, &dataCursor, static_cast<std::int64_t>(der.size())); });
+    Require(dataCursor == dataPage);
+    ReleasePage(dataPage);
+
+    unsigned char* const cursorPage = ReservePage();
+    const unsigned char** const cursorSlot = reinterpret_cast<const unsigned char**>(cursorPage);
+    *cursorSlot = der.data();
+    ProtectReadOnly(cursorPage);
+    RequireThrows([&] { d2i_PKCS7_nid_postfix(nullptr, cursorSlot, static_cast<std::int64_t>(der.size())); });
+    Require(*cursorSlot == der.data());
+    Require(allocations.empty());
+    ProtectReadWrite(cursorPage);
+    ReleasePage(cursorPage);
+
+    unsigned char* const lateOutputPage = ReservePage();
+    LibreSsl3Pkcs7** const lateOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(lateOutputPage);
+    *lateOutputSlot = nullptr;
+    const unsigned char* lateCursor = der.data();
+    allocationWatchPage = lateOutputPage;
+    RequireThrows([&] { d2i_PKCS7_nid_postfix(lateOutputSlot, &lateCursor, static_cast<std::int64_t>(der.size())); });
+    Require(lateCursor == der.data());
+    Require(*lateOutputSlot == nullptr);
+    Require(allocations.empty());
+    ProtectReadWrite(lateOutputPage);
+    ReleasePage(lateOutputPage);
+
+    unsigned char* const splitOutputPages = ReservePages(2);
+    unsigned char* const splitOutputSecond = splitOutputPages + PageSize();
+    LibreSsl3Pkcs7** const splitOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(splitOutputSecond - 4);
+    *splitOutputSlot = nullptr;
+    const unsigned char* splitOutputCursor = der.data();
+    allocationWatchPage = splitOutputSecond;
+    RequireThrowsInvalid([&] { d2i_PKCS7_nid_postfix(splitOutputSlot, &splitOutputCursor, static_cast<std::int64_t>(der.size())); });
+    Require(splitOutputCursor == der.data());
+    Require(*splitOutputSlot == nullptr);
+    Require(allocations.empty());
+    ProtectReadWrite(splitOutputSecond);
+    ReleasePages(splitOutputPages, 2);
+
+    unsigned char* const splitCursorPages = ReservePages(2);
+    unsigned char* const splitCursorSecond = splitCursorPages + PageSize();
+    const unsigned char** const splitCursorSlot = reinterpret_cast<const unsigned char**>(splitCursorSecond - 4);
+    *splitCursorSlot = der.data();
+    unsigned char* const splitCursorOutputPage = ReservePage();
+    LibreSsl3Pkcs7** const splitCursorOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(splitCursorOutputPage);
+    *splitCursorOutputSlot = nullptr;
+    allocationWatchPage = splitCursorSecond;
+    RequireThrowsInvalid([&] { d2i_PKCS7_nid_postfix(splitCursorOutputSlot, splitCursorSlot, static_cast<std::int64_t>(der.size())); });
+    Require(*splitCursorSlot == der.data());
+    Require(*splitCursorOutputSlot == nullptr);
+    Require(allocations.empty());
+    ProtectReadWrite(splitCursorSecond);
+    ReleasePages(splitCursorPages, 2);
+    ReleasePage(splitCursorOutputPage);
+
+    LibreSsl3Pkcs7* const retained = Decode(ContentInfo(Pkcs7Oid(1), Wrap(0x04, {'a'})));
+    const std::vector<unsigned char> malformed = ContentInfo(Pkcs7Oid(1), Wrap(0x02, {0x01}));
+    unsigned char* const unverifiedOutputPages = ReservePages(2);
+    unsigned char* const unverifiedOutputSecond = unverifiedOutputPages + PageSize();
+    LibreSsl3Pkcs7** const unverifiedOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(unverifiedOutputSecond - 4);
+    *unverifiedOutputSlot = retained;
+    const unsigned char* unverifiedOutputCursor = malformed.data();
+    allocationWatchNonePage = unverifiedOutputSecond;
+    RequireThrowsRuntime([&] {
+        d2i_PKCS7_nid_postfix(unverifiedOutputSlot, &unverifiedOutputCursor, static_cast<std::int64_t>(malformed.size()));
+    });
+    Require(unverifiedOutputCursor == malformed.data());
+    ProtectReadWrite(unverifiedOutputSecond);
+    Require(*unverifiedOutputSlot == retained);
+    PKCS7_free_nid_postfix(retained);
+    Require(allocations.empty());
+    ReleasePages(unverifiedOutputPages, 2);
+
+    unsigned char* const unverifiedCursorPages = ReservePages(2);
+    unsigned char* const unverifiedCursorSecond = unverifiedCursorPages + PageSize();
+    const unsigned char** const unverifiedCursorSlot = reinterpret_cast<const unsigned char**>(unverifiedCursorSecond - 4);
+    *unverifiedCursorSlot = der.data();
+    unsigned char* const unverifiedCursorOutputPage = ReservePage();
+    LibreSsl3Pkcs7** const unverifiedCursorOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(unverifiedCursorOutputPage);
+    *unverifiedCursorOutputSlot = nullptr;
+    allocationWatchNonePage = unverifiedCursorSecond;
+    RequireThrowsRuntime([&] {
+        d2i_PKCS7_nid_postfix(unverifiedCursorOutputSlot, unverifiedCursorSlot, static_cast<std::int64_t>(der.size()));
+    });
+    ProtectReadWrite(unverifiedCursorSecond);
+    Require(*unverifiedCursorSlot == der.data());
+    Require(*unverifiedCursorOutputSlot == nullptr);
+    Require(allocations.empty());
+    ReleasePages(unverifiedCursorPages, 2);
+    ReleasePage(unverifiedCursorOutputPage);
+
+    unsigned char* const extentPages = ReservePages(2);
+    std::memcpy(extentPages, der.data(), der.size());
+    ProtectNone(extentPages + PageSize());
+    const unsigned char* extentCursor = extentPages;
+    bool extentThrew = false;
+    LibreSsl3Pkcs7* extentDecoded = nullptr;
+    try {
+        extentDecoded = d2i_PKCS7_nid_postfix(nullptr, &extentCursor, static_cast<std::int64_t>(PageSize() * 2));
+    } catch (...) {
+        extentThrew = true;
+    }
+    Require(!extentThrew && extentDecoded != nullptr);
+    Require(extentCursor == extentPages + der.size());
+    PKCS7_free_nid_postfix(extentDecoded);
+    Require(allocations.empty());
+    ProtectReadWrite(extentPages + PageSize());
+    ReleasePages(extentPages, 2);
+
+    Require(allocations.empty());
+}
+
 void TestUnsupported() {
     RequireThrows([] { Decode(ContentInfo(Pkcs7Oid(3), Wrap(0x30, {}))); });
     RequireThrows([] { Decode({0x30, 0x80, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0x00, 0x00}); });
@@ -373,10 +830,12 @@ int main() {
         reinterpret_cast<void*>(UnexpectedAlign_nid_no_patch), reinterpret_cast<void*>(UnexpectedRealign_nid_no_patch),
         reinterpret_cast<void*>(UnexpectedPosixAlign_nid_no_patch)};
     ApplicationHeapRegister_nid_no_patch(api.data());
+    TestGuestPointerProbes();
     TestSignedMessage();
     TestCertificatesAndCrl();
     TestDataAndOtherTypes();
     TestOutputAndErrors();
+    TestLongFormLengths();
     TestUnsupported();
     std::puts("LibreSSL3 d2i_PKCS7 tests passed");
 }
