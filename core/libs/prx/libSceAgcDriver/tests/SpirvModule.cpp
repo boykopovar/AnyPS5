@@ -1032,42 +1032,63 @@ void testNormalizationDecodesKnownExtendedInstructions() {
     check(instructions.size() == 2u && instructions[0][5] == dead && instructions[0][6] == dead && instructions[1][5] == format && instructions[1][6] == dead, "GLSL or NonSemantic extended instruction operands were not rewritten");
 }
 
-void testNormalizationLeavesUnclassifiedOperandsAlone() {
-    const auto module = computeModule(40u, {
-        spirvOp(4, spv::OpConstant), 2u, 6u, 3u,
-        spirvOp(4, spv::OpConstant), 2u, 7u, 3u,
-        spirvOp(4, spv::OpConstant), 2u, 8u, 4u,
-        spirvOp(4, spv::OpConstant), 2u, 20u, 4u,
-    }, {
-        spirvOp(5, spv::OpIAdd), 2u, 12u, 7u, 6u,
-        spirvOp(6, spv::OpCooperativeMatrixMulAddKHR), 2u, 13u, 7u, 7u, 7u,
-        spirvOp(3, spv::OpLifetimeStart), 9u, 20u,
-        spirvOp(5, spv::OpIAdd), 2u, 14u, 20u, 8u,
-        spirvOp(3, spv::OpStore), 9u, 14u,
-    });
-    const auto normalized = normalizedOrEmpty(module, "a module with unclassified operands was not normalized");
-    const auto constants = constantsOf(normalized);
-    const auto unclassified = instructionsOf(normalized, spv::OpCooperativeMatrixMulAddKHR);
-    const auto lifetime = instructionsOf(normalized, spv::OpLifetimeStart);
-    const auto adds = instructionsOf(normalized, spv::OpIAdd);
-    check(unclassified.size() == 1u && unclassified[0][3] == 7u && constants.contains(7u) && constants.at(7u) == std::vector<std::uint32_t>{3u}, "an instruction whose operands are not classified was rewritten or lost its constant");
-    check(lifetime.size() == 1u && lifetime[0][2] == 20u, "the size literal of OpLifetimeStart was rewritten");
-    check(adds.size() == 2u && adds[0][3] == 7u && adds[0][4] == 7u && !constants.contains(6u) && adds[1][3] == adds[1][4] && adds[1][3] != 20u, "classified uses next to an unclassified one were not merged");
+void testNormalizationKeepsConditionalDecorationOperands() {
+    const auto module = [](spv::Op condition) {
+        SpirvModule spirv;
+        spirv.EmitCapability(spv::CapabilityShader);
+        spirv.EmitCapability(spv::CapabilitySpecConditionalINTEL);
+        spirv.EmitExtension("SPV_INTEL_function_variants");
+        spirv.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+        const auto voidType = spirv.Type(spv::OpTypeVoid);
+        const auto uintType = spirv.Type(spv::OpTypeInt, 32u, 0u);
+        const auto boolType = spirv.Type(spv::OpTypeBool);
+        const auto ptrType = spirv.Type(spv::OpTypePointer, spv::StorageClassPrivate, uintType);
+        const auto conditionId = spirv.Constant(condition, boolType);
+        const auto value = spirv.Constant(spv::OpConstant, uintType, 9u);
+        const auto functionType = spirv.Type(spv::OpTypeFunction, voidType);
+        const auto output = spirv.DefineGlobalVariable(ptrType, spv::StorageClassPrivate);
+        const auto main = spirv.AllocateId();
+        spirv.EmitEntryPoint(spv::ExecutionModelGLCompute, main, "main", {});
+        spirv.AddExecutionMode(main, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+        spirv.AddAnnotation(spv::OpDecorate, main, spv::DecorationConditionalINTEL, conditionId);
+        spirv.AddFunction(spv::OpFunction, voidType, main, spv::FunctionControlMaskNone, functionType);
+        spirv.AddFunction(spv::OpLabel, spirv.AllocateId());
+        spirv.AddFunction(spv::OpStore, output, value);
+        spirv.AddFunction(spv::OpReturn);
+        spirv.AddFunction(spv::OpFunctionEnd);
+        return spirv.Finalize();
+    };
+    const auto normalize = [&](spv::Op condition) {
+        const auto normalized = normalizedOrEmpty(module(condition), "a module with a conditional decoration was not normalized");
+        const auto decorations = instructionsOf(normalized, spv::OpDecorate);
+        const auto definitions = instructionsOf(normalized, condition);
+        check(decorations.size() == 1u && definitions.size() == 1u && decorations[0][3] == definitions[0][2], "normalization lost the constant named by ConditionalINTEL");
+        return normalized;
+    };
+    check(normalize(spv::OpConstantTrue) != normalize(spv::OpConstantFalse), "modules with different decoration conditions normalized to the same words");
 }
 
-void testCanonicalIdsAvoidUnclassifiedLiterals() {
-    const auto module = computeModule(40u, {
-        spirvOp(4, spv::OpConstant), 2u, 30u, 3u,
-        spirvOp(4, spv::OpConstant), 2u, 31u, 4u,
-    }, {
-        spirvOp(5, spv::OpIAdd), 2u, 12u, 30u, 31u,
-        spirvOp(7, spv::OpCooperativeMatrixMulAddKHR), 2u, 13u, 12u, 12u, 12u, 6u,
-        spirvOp(3, spv::OpStore), 9u, 12u,
-    });
-    const auto once = normalizedOrEmpty(module, "a module with an unclassified literal was not normalized");
-    const auto constants = constantsOf(once);
-    check(!constants.contains(6u), "a canonical constant took the id that an unclassified instruction's literal names");
-    check(!once.empty() && normalizedOrEmpty(once, "a module with an unclassified literal was not normalized again") == once, "an unclassified literal made normalization change a normalized module");
+void testNormalizationKeepsUnclassifiedOperands() {
+    const auto module = [](std::initializer_list<std::uint32_t> instruction) {
+        auto words = computeModule(40u, {
+            spirvOp(4, spv::OpConstant), 2u, 30u, 3u,
+            spirvOp(4, spv::OpConstant), 2u, 31u, 4u,
+        }, {
+            spirvOp(5, spv::OpIAdd), 2u, 12u, 30u, 31u,
+            spirvOp(3, spv::OpStore), 9u, 12u,
+        });
+        words.insert(words.begin() + 21, instruction);
+        return words;
+    };
+    constexpr std::uint32_t unknownDecoration = 0xfffeu;
+    for (const auto& words : {
+        module({spirvOp(4, spv::OpDecorate), 9u, unknownDecoration, 30u}),
+        module({spirvOp(4, spv::OpDecorateId), 9u, unknownDecoration, 30u}),
+        module({spirvOp(5, spv::OpMemberDecorate), 9u, 0u, unknownDecoration, 30u}),
+        module({spirvOp(6, spv::OpCooperativeMatrixMulAddKHR), 2u, 13u, 30u, 30u, 31u}),
+    }) {
+        check(normalizedOrEmpty(words, "an unclassified instruction or decoration was rejected") == words, "a module with unclassified operand kinds was normalized");
+    }
 }
 
 void testNormalizationDecodesEmittedExtensionOpcodes() {
@@ -1148,8 +1169,8 @@ int main() {
     testNormalizationDecodesSpecConstantOperations();
     testNormalizationKeepsUnclassifiedExtendedInstructions();
     testNormalizationDecodesKnownExtendedInstructions();
-    testNormalizationLeavesUnclassifiedOperandsAlone();
-    testCanonicalIdsAvoidUnclassifiedLiterals();
+    testNormalizationKeepsConditionalDecorationOperands();
+    testNormalizationKeepsUnclassifiedOperands();
     testNormalizationDecodesEmittedExtensionOpcodes();
     testNormalizationReadsSixtyFourBitSwitchLiterals();
     testTruncatedNamesAreRejected();
