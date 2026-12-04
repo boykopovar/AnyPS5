@@ -276,6 +276,7 @@ int main() {
     Require(sceOpusMultistreamDecTerminate(&multistreamContext) == 0);
     RequireThrows([&] { sceOpusMultistreamDecTerminate(&multistreamContext); });
     RequireThrows([&] { sceOpusMultistreamDecTerminate(nullptr); });
+    RequireThrows([&] { sceOpusMultistreamDecTerminate(reinterpret_cast<const std::uint32_t*>(0x10)); });
     std::uint32_t liveContext = 0;
     Require(sceOpusDecInitialize(&liveContext) == 0);
     std::array<std::uint8_t, 640> liveState{};
