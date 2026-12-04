@@ -1,3 +1,5 @@
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include "prx/libSceLibreSsl3/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -54,10 +56,6 @@ int APS5_VABI SSL_CTX_set_max_early_data_nid_postfix(void* ctx, std::uint32_t ma
     return 1;
 }
 
-int APS5_VABI i2d_PUBKEY_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 void APS5_VABI SSL_set_quic_use_legacy_codepoint_nid_postfix(void* ssl, int useLegacy) {
     (void)ssl;
     (void)useLegacy;
@@ -97,10 +95,6 @@ void APS5_VABI EC_POINT_clear_free_nid_postfix(EcPoint* point) {
     EC_POINT_free_nid_postfix(point);
 }
 
-int APS5_VABI ECDSA_do_sign_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 
 int APS5_VABI SSL_provide_quic_data_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
@@ -111,10 +105,6 @@ int APS5_VABI ECDSA_do_verify_nid_postfix() {
 }
 
 int APS5_VABI X509_add1_ext_i2d_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI EC_POINT_dup_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -137,8 +127,15 @@ int APS5_VABI SSL_is_quic_nid_postfix() {
 
 int APS5_VABI EVP_MD_block_size_nid_postfix(const void* md) {
     if (!md) return -1;
-    if (md == EVP_sha1_nid_postfix() || md == EVP_sha224_nid_postfix()) return static_cast<const LibreSsl3::DigestMethod*>(md)->blockSize;
-    return static_cast<const EvpMd*>(md)->blockSize;
+    const std::size_t offset = md == EVP_sha1_nid_postfix() || md == EVP_sha224_nid_postfix()
+        ? offsetof(LibreSsl3::DigestMethod, blockSize)
+        : offsetof(EvpMd, blockSize);
+    std::int32_t blockSize = 0;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&blockSize, static_cast<const std::byte*>(md) + offset, sizeof(blockSize));
+    errno = savedErrno;
+    if (!copied) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return blockSize;
 }
 
 }

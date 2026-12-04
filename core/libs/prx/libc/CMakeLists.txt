@@ -76,6 +76,16 @@ if(BUILD_TESTING)
     target_link_libraries(guest_stream_purge_tests PRIVATE libc)
     configure_windows_unwind(guest_stream_purge_tests)
     add_test(NAME guest_stream_purge COMMAND guest_stream_purge_tests)
+    add_test_executable(guest_wctob_tests ${LIBS_INCLUDE_DIR}/tests/GuestWctob.cpp)
+    target_include_directories(guest_wctob_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_wctob_tests PRIVATE libc)
+    configure_windows_unwind(guest_wctob_tests)
+    add_test(NAME guest_wctob COMMAND guest_wctob_tests)
+    set_tests_properties(guest_wctob PROPERTIES TIMEOUT 10)
+    if(WIN32)
+        set_tests_properties(guest_wctob PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     set_tests_properties(guest_stream_purge PROPERTIES TIMEOUT 10)
     if(WIN32)
         set_tests_properties(guest_stream_purge PROPERTIES ENVIRONMENT_MODIFICATION
@@ -178,6 +188,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringSearch.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/GetSubOpt.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxToStringFloat.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringbufSet.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VectorAlgorithms.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Math.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/MathGamma.cpp
@@ -198,9 +209,11 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Backtrace.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/DinkumwareAtomics.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/DinkumwareInternals.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIosBase.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxNextPrime.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxWeakCount.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSort.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstream.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxThreadState.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Time.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/TimeExtras.cpp
@@ -251,11 +264,13 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VersionedFilesystemCalls.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AtomicWait.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxMutex.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIosInit.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Rename.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Errors.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Syslog.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/RealPath.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/CxxAbiSupport.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxErrorCategory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Threads.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxCondition.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Backtrace.cpp
@@ -438,6 +453,7 @@ endif()
 target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/FloatingPoint.cpp)
 target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/CodecvtUtf.cpp)
 target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxLocaleFacet.cpp)
+target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxLocale.cpp)
 
 if(BUILD_TESTING)
     add_test_executable(guest_memset_extent_tests ${LIBS_INCLUDE_DIR}/tests/GuestMemsetExtent.cpp)
@@ -791,7 +807,7 @@ if(BUILD_TESTING)
         set_tests_properties(guest_time_conversion PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
         add_test(NAME guest_time_startup_errno COMMAND guest_time_conversion_tests --startup-errno)
         set_tests_properties(guest_time_startup_errno PROPERTIES TIMEOUT 20 ENVIRONMENT
             "TZ=:${CMAKE_CURRENT_BINARY_DIR}/anyps5-missing-startup-time-zone;APS5_NO_WRITE_WATCH=1;APS5_REPORT=0")
@@ -2635,8 +2651,9 @@ if(BUILD_TESTING)
             add_test(NAME linux_crash_report COMMAND linux_crash_report_tests $<TARGET_FILE:libc> basic)
             add_test(NAME linux_crash_report_handlers COMMAND linux_crash_report_tests $<TARGET_FILE:libc> handlers)
             add_test(NAME linux_crash_report_logging COMMAND linux_crash_report_tests $<TARGET_FILE:libc> logging)
-            set_tests_properties(linux_crash_report linux_crash_report_handlers linux_crash_report_logging PROPERTIES TIMEOUT 30)
-            foreach(test linux_crash_report linux_crash_report_handlers linux_crash_report_logging)
+            add_test(NAME linux_crash_report_hang COMMAND linux_crash_report_tests $<TARGET_FILE:libc> hang)
+            set_tests_properties(linux_crash_report linux_crash_report_handlers linux_crash_report_logging linux_crash_report_hang PROPERTIES TIMEOUT 30)
+            foreach(test linux_crash_report linux_crash_report_handlers linux_crash_report_logging linux_crash_report_hang)
                 add_asan_test_options(${test} handle_segv=0:handle_sigbus=0:handle_sigfpe=0:use_sigaltstack=0:detect_stack_use_after_return=0)
             endforeach()
         endif()
