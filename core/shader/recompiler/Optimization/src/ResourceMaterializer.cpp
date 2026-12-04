@@ -2393,17 +2393,23 @@ std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const Image
         auto& mutex = cache.locks[stripe];
         {
             std::lock_guard lock(mutex);
-            if (!shard) shard = std::make_unique<SharedDecodeSlot[]>(SharedDecodeSlots / SharedDecodeLocks);
-            const auto& slot = shard[index / SharedDecodeLocks];
-            if (slot.interfaceId == interfaceId && slot.words == words.dwords) {
-                ++decodesShared;
-                return slot.value;
+            if (shard) {
+                const auto& slot = shard[index / SharedDecodeLocks];
+                if (slot.interfaceId == interfaceId && slot.words == words.dwords) {
+                    ++decodesShared;
+                    return slot.value;
+                }
             }
         }
         ++decodes;
         const auto match = tryRuntimeImageMode(image, words, modes, gcn);
         const auto value = match.mode.has_value() ? *match.mode : DecodeFailed | static_cast<std::uint32_t>(match.reason);
         std::lock_guard lock(mutex);
+        try {
+            if (!shard) shard = std::make_unique<SharedDecodeSlot[]>(SharedDecodeSlots / SharedDecodeLocks);
+        } catch (const std::bad_alloc&) {
+            return value;
+        }
         shard[index / SharedDecodeLocks] = {words.dwords, interfaceId, value};
         return value;
     }
