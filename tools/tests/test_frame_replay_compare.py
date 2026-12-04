@@ -497,6 +497,24 @@ class RunnerTests(ReplayFixture):
                 with self.assertRaisesRegex(ValueError, "missing planned runs: " + prefix):
                     runner._offline_report(bundle)
 
+    def test_offline_complete_report_rejects_unplanned_trial_pair(self):
+        bundle = self.root / "evidence"
+        self.assertTrue(self.run_comparison(bundle)["complete"])
+        comparison_path = bundle / "comparison.json"
+        original = json.loads(comparison_path.read_text(encoding="utf-8"))
+        original["recipe"]["trials"] = 1
+        runner._write_json(comparison_path, original)
+        report_path = bundle / "report.json"
+        metadata = json.loads(report_path.read_text(encoding="utf-8"))
+        metadata["artifacts"] = runner.evidence.replay_tree_manifest(bundle, exclude=("report.json", "report.md"))
+        runner._write_json(report_path, metadata)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.assertEqual(runner.main(["report", str(bundle), "--json"]), 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("unexpected runs: runs/trial-02-baseline, runs/trial-02-candidate", stderr.getvalue())
+
     def test_requested_validation_requires_loader_evidence_live_and_offline(self):
         self.recipe["warmups"] = 0
         self.recipe["trials"] = 1
