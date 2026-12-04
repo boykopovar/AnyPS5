@@ -5088,16 +5088,30 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
     const auto element = address + 4096;
     constexpr std::size_t elementBytes = 1u << 20u;
     std::vector<std::unique_ptr<GuestBufferMemory>> kept;
-    const auto use = [&](Recorder& target) {
+    const auto useAt = [&](Recorder& target, std::uint64_t at, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach) {
         auto& memory = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
         memory.AllowDeviceStaging();
-        memory.AddWritable(element, elementBytes, false, true);
+        memory.AddWritable(at, elementBytes, false, true);
         memory.Upload(false);
         Require(memory.InPlaceReads().empty(), "a read and written 1 MiB element was bound in place");
         memory.RecordCopyBacks(target);
         target.NotePendingWrites(memory.Writes());
+        if (!reach.empty()) target.NotePendingWrites(reach);
         memory.MarkDirectWrites();
-        memory.NoteCarriedShadows(target);
+        memory.NoteCarriedShadows(target, reach);
+    };
+    const auto use = [&](Recorder& target, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}) { useAt(target, element, reach); };
+    const auto carriedAfter = [&](const std::function<void()>& between) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        use(recorder);
+        use(recorder);
+        between();
+        const auto before = GuestBufferMemory::CarriedShadowCopies();
+        use(recorder);
+        const bool carried = GuestBufferMemory::CarriedShadowCopies() != before;
+        recorder.Sync();
+        kept.clear();
+        return carried;
     };
     AgcDriver::GuestMemory::BumpCollectEpoch();
     static_cast<void>(AgcDriver::GuestMemory::CollectWrites(element, elementBytes));
@@ -5115,6 +5129,254 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
     Require(GuestBufferMemory::CarriedShadowCopies() == beforeWrite, "a staged region the CPU wrote since its last use was copied in from that use's device shadow");
     recorder.Sync();
     kept.clear();
+    if (void* view = AllocateWatched(elementBytes, 65536); view != nullptr) {
+        if (GuestWriteWatch::GuestWriteWatchAlias_nid_postfix(reinterpret_cast<void*>(element), view, elementBytes)) {
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            use(recorder);
+            use(recorder);
+            const auto linked = GuestBufferMemory::CarriedShadowCopies();
+            use(recorder);
+            Require(GuestBufferMemory::CarriedShadowCopies() == linked + 1, "a staged region with a second guest view was not copied in from its last use's device shadow");
+            recorder.NotePendingWrite(reinterpret_cast<std::uint64_t>(view) + 8192, 4096);
+            const auto beforeView = GuestBufferMemory::CarriedShadowCopies();
+            use(recorder);
+            Require(GuestBufferMemory::CarriedShadowCopies() == beforeView, "a staged region whose second guest view a GPU write reached since its last use was copied in from that use's device shadow");
+            recorder.Sync();
+            kept.clear();
+            const auto viewAddress = reinterpret_cast<std::uint64_t>(view);
+            Require(carriedAfter([] {}), "a staged region with a linked second guest view was not carried with nothing written");
+            Require(!carriedAfter([&] {
+                std::memset(static_cast<std::byte*>(view) + 8192, 0x5a, 4096);
+                AgcDriver::GuestMemory::BumpCollectEpoch();
+            }), "a staged region whose second guest view the CPU wrote since its last use was copied in from that use's device shadow");
+            Require(!carriedAfter([&] {
+                void* temporary = AllocateWatched(elementBytes, 65536);
+                Require(temporary != nullptr, "cannot allocate the temporary guest view");
+                Require(GuestWriteWatch::GuestWriteWatchAlias_nid_postfix(reinterpret_cast<void*>(element), temporary, elementBytes), "cannot link the temporary guest view");
+                recorder.NotePendingWrite(reinterpret_cast<std::uint64_t>(temporary) + 8192, 4096);
+                GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(temporary, elementBytes);
+                ReleaseWatched(temporary, elementBytes);
+            }), "a staged region that a since-unmapped guest view's GPU write reached was copied in from its last use's device shadow");
+            {
+                AgcDriver::GuestMemory::BumpCollectEpoch();
+                use(recorder);
+                use(recorder);
+                const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> through{std::pair{viewAddress + 8192, viewAddress + 12288}};
+                use(recorder, through);
+                const auto beforeBlessed = GuestBufferMemory::CarriedShadowCopies();
+                use(recorder);
+                Require(GuestBufferMemory::CarriedShadowCopies() == beforeBlessed, "a device shadow whose own use also wrote through another guest view of its range was carried into the next use");
+                recorder.Sync();
+                kept.clear();
+            }
+            {
+                AgcDriver::GuestMemory::BumpCollectEpoch();
+                use(recorder);
+                recorder.Sync();
+                kept.clear();
+                recorder.OpenBatch();
+                const int owner = 0;
+                const std::array<const void*, 1> owners{&owner};
+                const std::array<Recorder::RunAccess, 1> written{Recorder::RunAccess{viewAddress + 8192, viewAddress + 12288, Recorder::RunAccessWritten}};
+                recorder.DeferDispatchBarrier(1, owners, written);
+                Require(recorder.RunOpen(), "the test dispatch run did not open");
+                Recorder::SetDispatchOrder(1, true);
+                auto& staged = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
+                staged.AllowDeviceStaging();
+                staged.AddWritable(element, elementBytes, false, true);
+                staged.Upload(false);
+                Recorder::SetDispatchOrder(0, false);
+                Require(!recorder.RunOpen(), "a staging copy-in joined an unordered dispatch run that wrote another guest view of its range");
+                staged.RecordCopyBacks(recorder);
+                recorder.NotePendingWrites(staged.Writes());
+                staged.MarkDirectWrites();
+                recorder.Sync();
+                kept.clear();
+            }
+            {
+                const auto readAt = element + 4;
+                auto& control = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
+                control.AllowDeviceStaging();
+                control.AddReadable(readAt, 64);
+                control.Upload(false);
+                Require(!recorder.PendingReadOverlaps(readAt, 64), "a misaligned read-only copy-in with no pending writer was not snapshotted on the CPU");
+                recorder.Sync();
+                kept.clear();
+                recorder.NotePendingWrite(viewAddress, 4096);
+                auto& reader = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
+                reader.AllowDeviceStaging();
+                reader.AddReadable(readAt, 64);
+                reader.Upload(false);
+                Require(recorder.PendingReadOverlaps(readAt, 64), "a read-only copy-in was snapshotted on the CPU while a GPU write through another guest view of its range was pending");
+                recorder.Sync();
+                kept.clear();
+                auto& written = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
+                written.AllowDeviceStaging();
+                written.AddWritable(element, elementBytes, false, true);
+                written.Upload(false);
+                Require(recorder.PendingReadOverlaps(viewAddress + 8192, 4096), "a written staged copy-in did not note its import read over another guest view of its range");
+                written.RecordCopyBacks(recorder);
+                recorder.NotePendingWrites(written.Writes());
+                written.MarkDirectWrites();
+                recorder.Sync();
+                kept.clear();
+                recorder.NotePendingWrite(element, 4096);
+                auto& behind = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
+                behind.AllowDeviceStaging();
+                behind.AddReadable(readAt, 64);
+                behind.Upload(false);
+                Require(recorder.PendingReadOverlaps(viewAddress + 4, 64), "a copy-in behind a pending writer at its own range did not note its import read over another guest view of its range");
+                recorder.Sync();
+                kept.clear();
+            }
+            if (void* third = AllocateWatched(elementBytes, 65536); third != nullptr) {
+                Require(GuestWriteWatch::GuestWriteWatchAlias_nid_postfix(view, third, elementBytes), "cannot link the third guest view to the second");
+                Require(carriedAfter([] {}), "a staged region with a chain of guest views was not carried with nothing written");
+                Require(!carriedAfter([&] { recorder.NotePendingWrite(reinterpret_cast<std::uint64_t>(third) + 8192, 4096); }), "a staged region whose guest view two links away a GPU write reached since its last use was copied in from that use's device shadow");
+                Require(!carriedAfter([&] {
+                    std::memset(static_cast<std::byte*>(third) + 8192, 0x5b, 4096);
+                    AgcDriver::GuestMemory::BumpCollectEpoch();
+                }), "a staged region whose guest view two links away the CPU wrote since its last use was copied in from that use's device shadow");
+                GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(third, elementBytes);
+                ReleaseWatched(third, elementBytes);
+            }
+            std::cout << "carried shadows over linked guest views: checked\n";
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(view, elementBytes);
+        } else {
+            std::cout << "guest views are not linked by the write watch here: a carried shadow over a second view not tested\n";
+        }
+        ReleaseWatched(view, elementBytes);
+    }
+#ifdef _WIN32
+    {
+        constexpr std::size_t sharedBytes = 2u << 20u;
+        HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, static_cast<DWORD>(sharedBytes), nullptr);
+        Require(section != nullptr, "cannot create the shared guest view backing");
+        auto* first = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocateAtOrAbove_nid_postfix(address + bytes + 65536, sharedBytes, 65536));
+        Require(first != nullptr, "cannot allocate the first shared guest view");
+        auto* second = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocateAtOrAbove_nid_postfix(reinterpret_cast<std::uintptr_t>(first) + sharedBytes + 65536, sharedBytes, 65536));
+        Require(second != nullptr, "cannot allocate the second shared guest view");
+        GuestArena::GuestArenaMap_nid_postfix(first, sharedBytes, section, 0, PAGE_READWRITE);
+        GuestArena::GuestArenaMap_nid_postfix(second, sharedBytes, section, 0, PAGE_READWRITE);
+        std::memset(first, 0x11, sharedBytes);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(first, sharedBytes, true, true, true);
+            mutation.Add(second, sharedBytes, true, true, true);
+        }
+        struct SharedCleanup {
+            const Context& context;
+            std::uint8_t* first;
+            std::uint8_t* second;
+            HANDLE section;
+            ~SharedCleanup() {
+                {
+                    GuestAllocations::Mutation mutation;
+                    mutation.Remove(first);
+                    mutation.Remove(second);
+                }
+                HostImportFor(context, reinterpret_cast<std::uint64_t>(first), sharedBytes);
+                HostImportFor(context, reinterpret_cast<std::uint64_t>(second), sharedBytes);
+                for (auto* view : {first, second}) {
+                    GuestArena::GuestArenaReset_nid_postfix(view, sharedBytes);
+                    GuestArena::GuestArenaRelease_nid_postfix(view, sharedBytes);
+                }
+                GuestArena::GuestArenaForgetSection_nid_postfix(section);
+                CloseHandle(section);
+            }
+        } sharedCleanup{context, first, second, section};
+        const auto firstElement = reinterpret_cast<std::uint64_t>(first) + 65536;
+        const auto secondElement = reinterpret_cast<std::uint64_t>(second) + 65536;
+        std::array<std::uintptr_t, 64> ranges{};
+        std::size_t count = 0;
+        std::uint64_t stamp = 0;
+        Require(GuestArena::GuestArenaAliasRanges_nid_no_patch(firstElement, elementBytes, ranges.data(), ranges.size() / 2, &count, &stamp), "the two guest views of one section were not listed");
+        Require(count == 2 && ranges[0] == firstElement && ranges[1] == firstElement + elementBytes && ranges[2] == secondElement && ranges[3] == secondElement + elementBytes && stamp != 0, "the 64 pages of the second guest view were not merged into one listed range");
+        HANDLE fileSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 65536, nullptr);
+        Require(fileSection != nullptr, "cannot create the file view backing");
+        auto* fileView = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(65536, 65536));
+        Require(fileView != nullptr, "cannot allocate the file view");
+        GuestArena::GuestArenaMapFile_nid_postfix(fileView, 65536, fileSection, 0, PAGE_READWRITE, PAGE_READWRITE, 65536);
+        count = 1;
+        Require(!GuestArena::GuestArenaAliasRanges_nid_no_patch(reinterpret_cast<std::uintptr_t>(fileView), 65536, ranges.data(), ranges.size() / 2, &count, &stamp) && count == 0, "the guest views of a file view were listed");
+        GuestArena::GuestArenaReset_nid_postfix(fileView, 65536);
+        GuestArena::GuestArenaRelease_nid_postfix(fileView, 65536);
+        GuestArena::GuestArenaForgetSection_nid_postfix(fileSection);
+        CloseHandle(fileSection);
+        HANDLE directSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, 65536, nullptr);
+        Require(directSection != nullptr, "cannot create the resident view backing");
+        auto* direct = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(65536, 65536));
+        auto* directAlias = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(65536, 65536));
+        Require(direct != nullptr && directAlias != nullptr, "cannot allocate the resident views");
+        GuestArena::GuestArenaMapDirect_nid_postfix(direct, 65536, directSection, 0, PAGE_READWRITE);
+        Require(GuestArena::GuestArenaAliasRanges_nid_no_patch(reinterpret_cast<std::uintptr_t>(direct), 65536, ranges.data(), ranges.size() / 2, &count, &stamp) && count == 1 && stamp == 0, "a resident run was not listed as its own single view");
+        GuestArena::GuestArenaMap_nid_postfix(directAlias, 65536, directSection, 0, PAGE_READWRITE);
+        const auto coverage = [](std::vector<std::pair<std::uintptr_t, std::uintptr_t>> spans) {
+            std::sort(spans.begin(), spans.end());
+            std::vector<std::pair<std::uintptr_t, std::uintptr_t>> merged;
+            for (const auto& span : spans) {
+                if (!merged.empty() && span.first <= merged.back().second) merged.back().second = std::max(merged.back().second, span.second);
+                else merged.push_back(span);
+            }
+            return merged;
+        };
+        const auto directBegin = reinterpret_cast<std::uintptr_t>(direct);
+        const auto aliasBegin = reinterpret_cast<std::uintptr_t>(directAlias);
+        const auto bothViews = coverage({{directBegin, directBegin + 65536}, {aliasBegin, aliasBegin + 65536}});
+        for (const auto from : {directBegin, aliasBegin}) {
+            Require(GuestArena::GuestArenaAliasRanges_nid_no_patch(from, 65536, ranges.data(), ranges.size() / 2, &count, &stamp) && stamp != 0, "a resident run mapped a second time was not listed");
+            std::vector<std::pair<std::uintptr_t, std::uintptr_t>> listed;
+            for (std::size_t index = 0; index < count; ++index) listed.emplace_back(ranges[2 * index], ranges[2 * index + 1]);
+            Require(coverage(std::move(listed)) == bothViews, "a resident run mapped a second time was not listed with its new view");
+        }
+        for (auto* view : {directAlias, direct}) {
+            GuestArena::GuestArenaReset_nid_postfix(view, 65536);
+            GuestArena::GuestArenaRelease_nid_postfix(view, 65536);
+        }
+        GuestArena::GuestArenaForgetSection_nid_postfix(directSection);
+        CloseHandle(directSection);
+        Require(HostImportFor(context, firstElement, elementBytes) != nullptr && HostImportFor(context, secondElement, elementBytes) != nullptr && AgcDriver::GuestMemory::Watched(firstElement, elementBytes), "the shared guest views were not imported or not watched, so a carried shadow over a shared view could not be tested");
+        {
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            useAt(recorder, firstElement, {});
+            useAt(recorder, firstElement, {});
+            const auto shared = GuestBufferMemory::CarriedShadowCopies();
+            useAt(recorder, firstElement, {});
+            Require(GuestBufferMemory::CarriedShadowCopies() == shared + 1, "a staged region with a second shared guest view was not copied in from its last use's device shadow");
+            const auto* secondImport = HostImportFor(context, secondElement, elementBytes);
+            Require(secondImport != nullptr, "the second shared guest view lost its import");
+            const auto commands = recorder.Commands();
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, secondImport->buffer, HostImportOffset(*secondImport, secondElement + 8192), 4096, 0x44444444u);
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+            recorder.NotePendingWrite(secondElement + 8192, 4096);
+            const auto beforeShared = GuestBufferMemory::CarriedShadowCopies();
+            useAt(recorder, firstElement, {});
+            Require(GuestBufferMemory::CarriedShadowCopies() == beforeShared, "a staged region whose second shared guest view a GPU write reached since its last use was copied in from that use's device shadow");
+            recorder.Sync();
+            Require(std::all_of(first + 65536 + 8192, first + 65536 + 12288, [](std::uint8_t value) { return value == 0x44; }), "a GPU write through the second shared guest view was not consumed through the first");
+            kept.clear();
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            useAt(recorder, firstElement, {});
+            useAt(recorder, firstElement, {});
+            const auto beforeControl = GuestBufferMemory::CarriedShadowCopies();
+            useAt(recorder, firstElement, {});
+            Require(GuestBufferMemory::CarriedShadowCopies() == beforeControl + 1, "a staged region with a second shared guest view was not copied in from its last use's device shadow before a temporary view was mapped");
+            auto* temporary =static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(sharedBytes, 65536));
+            Require(temporary != nullptr, "cannot allocate the temporary shared guest view");
+            GuestArena::GuestArenaMap_nid_postfix(temporary, sharedBytes, section, 0, PAGE_READWRITE);
+            recorder.NotePendingWrite(reinterpret_cast<std::uint64_t>(temporary) + 65536 + 8192, 4096);
+            GuestArena::GuestArenaReset_nid_postfix(temporary, sharedBytes);
+            GuestArena::GuestArenaRelease_nid_postfix(temporary, sharedBytes);
+            const auto beforeTemporary = GuestBufferMemory::CarriedShadowCopies();
+            useAt(recorder, firstElement, {});
+            Require(GuestBufferMemory::CarriedShadowCopies() == beforeTemporary, "a staged region that a since-unmapped shared guest view's GPU write reached was copied in from its last use's device shadow");
+            recorder.Sync();
+            kept.clear();
+            std::cout << "carried shadows over shared guest views: checked\n";
+        }
+    }
+#endif
     use(recorder);
     const auto serial = HostImportSerial(context, element, elementBytes, false);
     Require(serial != 0 && recorder.NewestWriteNote(element, elementBytes) != 0, "the remap case lacks an import or a pending write note");
