@@ -3465,7 +3465,7 @@ void verifyGuardedDescriptorSources() {
         require(capture->snapshot.images.size() == 1u && std::ranges::all_of(capture->snapshot.images[0].dwords, [](std::uint32_t word) { return word == 0u; }), "guarded sources: a valid T# behind a skipped branch was read");
     }
 
-    const std::vector<std::uint32_t> storeCode{0xf4000400u, 0xfa000050u, 0xbf8cc07fu, 0xbf068010u, 0xbf850006u, 0xf40c0100u, 0xfa000000u, 0xbf8cc07fu, 0xf0200f08u, 0x00010004u, 0xbf820005u, 0xf40c0100u, 0xfa000000u, 0xbf8cc07fu, 0xf0200f10u, 0x00010004u, 0xbf810000u};
+    const std::vector<std::uint32_t> storeCode{0xf4000400u, 0xfa000050u, 0xbf8cc07fu, 0xbf068010u, 0xbf850006u, 0xf40c0100u, 0xfa000000u, 0xbf8cc07fu, 0xf0200f08u, 0x00010004u, 0xbf820005u, 0xf40c0100u, 0xfa000000u, 0xbf8cc07fu, 0xf0200f20u, 0x00010004u, 0xbf810000u};
     auto storeRequest = request;
     storeRequest.shader = {ShaderStage::Compute, 0x23000u, storeCode, 0, {}};
     const auto compileStore = [&](std::uint32_t mode) {
@@ -8104,7 +8104,8 @@ void verifyFusedExactArithmetic() {
 void verifyHalfWaveReduction() {
     using namespace ShaderRecompiler;
     static constexpr std::array<std::uint32_t, 5> capabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic, spv::CapabilityClipDistance};
-    const auto pixel = [](std::span<const std::uint32_t> code, std::uint32_t subgroupSize, bool arithmetic) {
+    static constexpr std::array<std::uint32_t, 6> quadCapabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic, spv::CapabilityGroupNonUniformQuad, spv::CapabilityClipDistance};
+    const auto pixelWith = [](std::span<const std::uint32_t> code, std::uint32_t subgroupSize, std::span<const std::uint32_t> supported) {
         ShaderPixelStageInfo info{};
         info.inputAddr = PixelInputBit(PixelInput::PositionX);
         info.posX = true;
@@ -8117,10 +8118,13 @@ void verifyHalfWaveReduction() {
         request.target.vulkanVersion = 0x00401000u;
         request.target.spirvVersion = 0x00010300u;
         request.target.subgroupSize = subgroupSize;
-        if (arithmetic) request.target.supportedCapabilities = capabilities;
+        request.target.supportedCapabilities = supported;
         request.layout.pushConstantSizeBytes = 128;
         request.useCache = false;
         return Recompile(request).spirv;
+    };
+    const auto pixel = [&pixelWith](std::span<const std::uint32_t> code, std::uint32_t subgroupSize, bool arithmetic) {
+        return pixelWith(code, subgroupSize, arithmetic ? std::span<const std::uint32_t>(capabilities) : std::span<const std::uint32_t>());
     };
     const auto reductions = [](std::span<const std::uint32_t> spirv, spv::Op opcode) {
         std::uint32_t count = 0;
@@ -8314,6 +8318,27 @@ void verifyHalfWaveReduction() {
     compared.insert(compared.begin() + 3, {0xd4c50006u, 0x00021680u});
     expectFailure([&] { static_cast<void>(pixel(compared, 32u, true)); }, lane63, "half-wave reduction: a scan selected by a compare under the all-lanes EXEC read lane 63");
     expectFailure([&] { static_cast<void>(pixel(umin, 8u, true)); }, "v_permlanex16_b32 from lanes 16-31 is outside the 8-lane host subgroup", "half-wave reduction: the scan built on an 8-lane subgroup");
+    const auto quadBroadcasts = [](std::span<const std::uint32_t> spirv) {
+        std::uint32_t count = 0;
+        for (std::size_t cursor = 5; cursor < spirv.size() && (spirv[cursor] >> 16u) != 0u; cursor += spirv[cursor] >> 16u) {
+            if ((spirv[cursor] & 0xffffu) == static_cast<std::uint32_t>(spv::OpGroupNonUniformQuadBroadcast)) ++count;
+        }
+        return count;
+    };
+    const auto underWqm = [](std::vector<std::uint32_t> code) {
+        code.insert(code.begin(), {0x7c0800ffu, 0xbf800000u, 0x87fe6a7eu, 0xbefe0a7eu});
+        return code;
+    };
+    const auto wqmUmin = pixelWith(underWqm(umin), 32u, quadCapabilities);
+    require(reductions(wqmUmin, spv::OpGroupNonUniformUMin) == 1u && quadBroadcasts(wqmUmin) >= 4u, "half-wave reduction: a UMin scan of keys under an s_wqm_b64 mask was not combined across each quad and reduced on 32 lanes");
+    const auto wqmOr = pixelWith(underWqm(scan(0u, 0x38000000u, 0x88000000u)), 32u, quadCapabilities);
+    require(reductions(wqmOr, spv::OpGroupNonUniformBitwiseOr) == 1u && quadBroadcasts(wqmOr) >= 4u, "half-wave reduction: an OR scan of keys under an s_wqm_b64 mask was not combined across each quad and reduced on 32 lanes");
+    expectFailure([&] { static_cast<void>(pixelWith(underWqm(scan(0u, 0x4a000000u, 0x80000000u)), 32u, quadCapabilities)); }, lane63, "half-wave reduction: an IAdd scan of keys under an s_wqm_b64 mask, which a quad combine would count more than once, read lane 63");
+    auto wqmUpperAll = underWqm(umin);
+    wqmUpperAll.insert(wqmUpperAll.begin() + 7, 0xbe8703c1u);
+    expectFailure([&] { static_cast<void>(pixelWith(wqmUpperAll, 32u, quadCapabilities)); }, lane63, "half-wave reduction: keys under an s_wqm_b64 mask whose upper word was set to every lane read lane 63");
+    expectFailure([&] { static_cast<void>(pixelWith(helperLoop, 32u, quadCapabilities)); }, lane63, "half-wave reduction: a loop initialized with every lane read lane 63 on a device with quad operations");
+    expectFailure([&] { static_cast<void>(pixelWith(compared, 32u, quadCapabilities)); }, lane63, "half-wave reduction: a scan selected by a compare under the all-lanes EXEC read lane 63 on a device with quad operations");
 }
 
 void verifyEntryLaneProofBudget() {
@@ -12948,6 +12973,7 @@ public:
             if (op == spv::OpImageQuerySizeLod) querySize = words[cursor + 2];
             if (op == spv::OpIEqual) comparisons.push_back({words[cursor + 3], words[cursor + 4]});
             if (op == spv::OpCompositeExtract) extracted[words[cursor + 2]] = words[cursor + 3];
+            if (op == spv::OpSelect) selected[words[cursor + 2]] = words[cursor + 4];
             if (op == spv::OpConstant && length == 4u) constants[words[cursor + 2]] = words[cursor + 3];
             if (op == spv::OpBitcast || op == spv::OpFSub || op == spv::OpISub || op == spv::OpConvertUToF || op == spv::OpConvertFToU) sources[words[cursor + 2]] = words[cursor + 3];
             for (std::size_t operand = 3; (op == spv::OpCompositeConstruct || op == spv::OpConstantComposite) && operand < length; ++operand) composites[words[cursor + 2]].push_back(words[cursor + operand]);
@@ -12999,7 +13025,8 @@ public:
     bool QueryReportsDepth() const {
         return std::ranges::any_of(composites, [&](const auto& composite) {
             if (composite.second.size() != 4u) return false;
-            const auto extract = extracted.find(composite.second[2]);
+            const auto chosen = selected.find(composite.second[2]);
+            const auto extract = extracted.find(chosen != selected.end() ? chosen->second : composite.second[2]);
             return extract != extracted.end() && extract->second == querySize;
         });
     }
@@ -13016,6 +13043,7 @@ private:
     std::map<std::uint32_t, std::uint32_t> constants;
     std::map<std::uint32_t, std::uint32_t> sources;
     std::map<std::uint32_t, std::uint32_t> extracted;
+    std::map<std::uint32_t, std::uint32_t> selected;
     std::map<std::uint32_t, std::vector<std::uint32_t>> composites;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> comparisons;
     std::uint32_t querySize = 0u;
@@ -13660,6 +13688,26 @@ void verifyArrayVolumeStoreMode() {
     expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(store, uintDescriptor, ResourceMaterializer::RuntimeImageModes(store))); }, "incompatible with the static runtime image interface", "3D image atomic on a 2D-array T# was accepted");
 }
 
+void verifyPlaneVolumeStoreMode() {
+    using namespace ShaderRecompiler;
+    const DescriptorValue descriptor{{0x11800100u, 0xc1600000u, 0x0001c001u, 0x90000facu, 0u, 0u, 0u, 0u}, 8u};
+    ImageResource store{};
+    store.resourceClass = ImageResourceClass::Storage;
+    store.dimension = RdnaImageDimension::Dim3D;
+    store.written = true;
+    store.fmaskCompatible = false;
+    const auto modes = ResourceMaterializer::RuntimeImageModes(store);
+    require(modes.size() < ImageTableAbi::MaxModes, "3D image store reaches the image table mode limit");
+    require(modes[ResourceMaterializer::RuntimeImageMode(store, descriptor, modes)].dimension == RdnaImageDimension::Dim2D, "3D image store on a 2D T# did not select a plane runtime mode");
+    store.read = true;
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(store, descriptor, ResourceMaterializer::RuntimeImageModes(store))); }, "incompatible with the static runtime image interface", "3D image load and store on a 2D T# was accepted");
+    store.read = false;
+    const DescriptorValue uintDescriptor{{0x11800100u, 0xc1400000u, 0x0001c001u, 0x90000facu, 0u, 0u, 0u, 0u}, 8u};
+    require(modes[ResourceMaterializer::RuntimeImageMode(store, uintDescriptor, modes)].dimension == RdnaImageDimension::Dim2D, "3D image store on a 2D UINT T# did not select a plane runtime mode");
+    store.atomic = true;
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(store, uintDescriptor, ResourceMaterializer::RuntimeImageModes(store))); }, "incompatible with the static runtime image interface", "3D image atomic on a 2D UINT T# was accepted");
+}
+
 void verifySrgbDepthCompareModes() {
     using namespace ShaderRecompiler;
     for (const auto decodeFormats : {0u, 1u, 2u, 3u}) {
@@ -14254,6 +14302,7 @@ int main(int argc, char** argv) {
         verifyShortCubeMode();
         verifyVolumeArrayLoadMode();
         verifyArrayVolumeStoreMode();
+        verifyPlaneVolumeStoreMode();
         verifyMultisamplePlaneReadMode();
         verifyMsaaDimensionQueryModes();
         verifyOneFragmentMultisampleRead();

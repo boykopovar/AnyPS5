@@ -1,8 +1,11 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "unicode/ucnv.h"
 #include "unicode/ucnv_cb.h"
 #include "unicode/ucnv_err.h"
+#include "ucnv_bld.h"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -13,10 +16,16 @@
 
 #undef ucnv_setFromUCallBack
 #undef ucnv_setToUCallBack
+#undef ucnv_cbFromUWriteBytes
 
 namespace {
 
 constexpr std::int32_t IllegalArgument = 1;
+
+struct RestoreCallbackErrno {
+    int saved = errno;
+    ~RestoreCallbackErrno() { errno = saved; }
+};
 
 void ValidateReason(std::int32_t reason) {
     if (reason < 0 || reason > 7) APS5_INVALID_ARG_EX;
@@ -173,7 +182,11 @@ void WriteOutput(void* destination, const void* source, std::size_t bytes, const
 
 void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
     const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(destination, bytes);
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(destination, bytes);
+        writable = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
     errno = savedErrno;
     if (!writable) NotImplemented_nid_no_patch(caller);
 }
@@ -216,6 +229,43 @@ GuestToU TranslateToU(UConverterToUCallback action, const void* context) {
 }
 
 extern "C" {
+
+void APS5_VABI ucnv_cbFromUWriteBytes(Icu::ConverterFromUnicodeArgs* arguments, const char* source,
+                                     std::int32_t length, std::int32_t offsetIndex, std::int32_t* error) {
+    const RestoreCallbackErrno restore;
+    std::int32_t status = 0;
+    if (!GuestCopyIn_nid_no_patch(&status, error, sizeof(status))) APS5_INVALID_ARG_EX;
+    if (status > 0) return;
+    if (!arguments) APS5_INVALID_ARG_EX;
+    if (length <= 0) return;
+
+    UConverterFromUnicodeArgs native{};
+    if (!GuestCopyIn_nid_no_patch(&native, arguments, sizeof(native))) APS5_INVALID_ARG_EX;
+    const auto start = reinterpret_cast<std::uintptr_t>(native.target);
+    const auto limit = reinterpret_cast<std::uintptr_t>(native.targetLimit);
+    if (limit < start) APS5_INVALID_ARG_EX;
+    const auto requested = static_cast<std::size_t>(length);
+    const auto transferred = (std::min)(requested, static_cast<std::size_t>(limit - start));
+    const auto remaining = requested - transferred;
+    const bool bufferRemainder = remaining > 0 && native.converter;
+    if (bufferRemainder && remaining > sizeof(UConverter::charErrorBuffer)) APS5_INVALID_ARG_EX;
+    const GuestArena::HostWrite argumentAccess(arguments, sizeof(native));
+    const GuestArena::HostWrite targetAccess(native.target, transferred);
+    const GuestArena::HostWrite offsetAccess(native.offsets, native.offsets ? transferred * sizeof(std::int32_t) : 0);
+    const GuestArena::HostWrite converterAccess(native.converter, bufferRemainder ? sizeof(UConverter) : 0);
+    const GuestArena::HostWrite errorAccess(error, remaining ? sizeof(*error) : 0);
+    if (!argumentAccess.Open() || !targetAccess.Open() || !offsetAccess.Open() ||
+        !converterAccess.Open() || !errorAccess.Open() ||
+        !GuestWritable_nid_no_patch(arguments, sizeof(native)) ||
+        (bufferRemainder && !GuestWritable_nid_no_patch(native.converter, sizeof(UConverter)))) APS5_INVALID_ARG_EX;
+    if (!GuestReadable_nid_no_patch(source, bufferRemainder ? requested : transferred) ||
+        !GuestWritable_nid_no_patch(native.target, transferred) ||
+        (native.offsets && !GuestWritable_nid_no_patch(native.offsets, transferred * sizeof(std::int32_t))) ||
+        (remaining && !GuestWritable_nid_no_patch(error, sizeof(*error)))) APS5_INVALID_ARG_EX;
+
+    U_ICU_ENTRY_POINT_RENAME(ucnv_cbFromUWriteBytes)(reinterpret_cast<UConverterFromUnicodeArgs*>(arguments),
+                                                   source, length, offsetIndex, reinterpret_cast<UErrorCode*>(error));
+}
 
 void APS5_VABI UCNV_FROM_U_CALLBACK_STOP_nid_postfix(const void*, Icu::ConverterFromUnicodeArgs*, const char16_t*, std::int32_t, std::int32_t codePoint, std::int32_t reason, std::int32_t* error) {
     ValidateReason(reason);

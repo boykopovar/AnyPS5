@@ -1,4 +1,5 @@
 import argparse
+import bisect
 import io
 import itertools
 import json
@@ -138,6 +139,7 @@ class Check:
         self.base = git("merge-base", base, head).strip()
         self.findings = []
         self.added = defaultdict(list)
+        self.deletions = defaultdict(list)
         self.status = {}
         self.renamed_from = set()
         self.numstat = {}
@@ -181,7 +183,10 @@ class Check:
             if line.startswith("diff --git "):
                 path, number = next(paths), None
             elif line.startswith("@@"):
-                number = int(re.search(r"\+(\d+)", line).group(1))
+                start, count = re.search(r"\+(\d+)(?:,(\d+))?", line).groups()
+                number = int(start)
+                if path and count == "0":
+                    self.deletions[path].append(number)
             elif path and number is not None and line.startswith("+"):
                 self.added[path].append((number, line[1:]))
                 number += 1
@@ -277,10 +282,10 @@ class Check:
                     exports[match.group(1)] = (path, number)
                     if match.group(1).startswith("sce") and STUB_BODY.match(body):
                         if debt is None:
-                            debt = [entry for debt_path in sorted(self.tree) if is_debt(debt_path)
-                                    for entry in silent_stub_debt(self.show(debt_path), debt_path)]
+                            debt = self.stub_debt()
                         if not listed(debt, match.group(1), path):
                             self.report("silent-stub", path, number, match.group(1))
+        self.touched_stubs(debt)
         self.duplicates(exports)
         self.unknown_nids(unknowns, symbols)
         for path, lines in self.files(lambda p: p.suffix in (".py", ".cmake") or p.name == "CMakeLists.txt"):
@@ -293,6 +298,54 @@ class Check:
                     self.report("comment", path, number)
         if self.changes_debt():
             self.findings = [finding for finding in self.findings if finding[0] != "comment"]
+
+    def touched_stubs(self, debt):
+        seen = {(path, line) for rule, path, line, _ in self.findings if rule == "silent-stub"}
+        for path in sorted(set(self.added) | set(self.deletions)):
+            if PurePosixPath(path).suffix not in CPP or not path.startswith("core/libs/prx/") or "tests" in PurePosixPath(path).parts or path not in self.tree:
+                continue
+            source = self.show(path).split("\n")
+            expanded = expand_abi_aliases(cpp_text("\n".join(source))).split("\n")
+            starts = [index for index, bare in enumerate(expanded) if EXPORT.search(bare)]
+            ranges = [(number - 1, number - 1) for number, _ in self.added.get(path, ())]
+            ranges += [(number - 1, number) for number in self.deletions.get(path, ()) if number > 0]
+            spans = {}
+            for first, last in ranges:
+                position = bisect.bisect_right(starts, first) - 1
+                if position < 0:
+                    continue
+                start = starts[position]
+                if start not in spans:
+                    spans[start] = function_span(source, start)
+                if spans[start] is None or last > spans[start][1]:
+                    continue
+                name = EXPORT.search(expanded[start]).group(1)
+                if (path, start + 1) in seen or not name.startswith("sce") or name.endswith(("_nid_no_patch", "_nid_no_patch_cut")):
+                    continue
+                seen.add((path, start + 1))
+                if not STUB_BODY.match(spans[start][0]):
+                    continue
+                if debt is None:
+                    debt = self.stub_debt()
+                if not listed(debt, name, path):
+                    self.report("silent-stub", path, start + 1, name)
+
+    def stub_debt(self):
+        texts = {path: self.show(path) for path in sorted(self.tree) if is_debt(path)}
+        fragments = [path for path in sorted(self.tree) if is_debt_fragment(path)]
+        if fragments:
+            import debt_fold
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for path in list(texts) + fragments:
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_bytes(self.blob(path))
+                try:
+                    folded, _ = debt_fold.fold(root, write=False)
+                except debt_fold.FoldError:
+                    folded = {}
+            texts.update({debt_fold.debt_file(library): text for library, text in folded.items()})
+        return [entry for path, text in texts.items() for entry in silent_stub_debt(text, path)]
 
     def duplicates(self, exports):
         if not exports:
@@ -1178,10 +1231,12 @@ def over_aligned(text, constants=((), ()), offset=0):
     return None
 
 
-def function_body(lines, start):
-    body, depth = None, 0
+def function_span(lines, start):
+    body, depth, end = None, 0, start
     for piece in cpp_pieces("\n".join(lines[start:start + 400])):
         for character in piece:
+            if character == "\n":
+                end += 1
             if body is None:
                 if character == ";":
                     return None
@@ -1190,9 +1245,14 @@ def function_body(lines, start):
                 continue
             depth += {"{": 1, "}": -1}.get(character, 0)
             if depth == 0:
-                return re.sub(r"\s+", " ", "".join(body)).replace(" ", "")
+                return re.sub(r"\s+", " ", "".join(body)).replace(" ", ""), end
             body.append(character)
     return None
+
+
+def function_body(lines, start):
+    span = function_span(lines, start)
+    return None if span is None else span[0]
 
 
 def output(check, repo):
