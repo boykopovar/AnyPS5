@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -67,12 +66,7 @@ constexpr MeasuredParameter RegistryParameters[] = {
     {208, 0}, {209, 1}, {210, 71}, {211, 0}, {212, 0}, {213, 0}, {300, 0},
 };
 
-struct ConsoleTimeZone {
-    int minutes;
-    bool summer;
-};
-
-ConsoleTimeZone HostTimeZone() {
+SystemServiceDateTime::ConsoleTimeZone HostTimeZone() {
     const std::time_t now = std::time(nullptr);
     std::tm local{};
 #if defined(_WIN32)
@@ -81,18 +75,7 @@ ConsoleTimeZone HostTimeZone() {
     const bool converted = localtime_r(&now, &local) != nullptr;
 #endif
     if (!converted) throw std::runtime_error("sceSystemServiceParamGetInt: the host local time is unavailable");
-    const std::chrono::sys_days date = std::chrono::year{local.tm_year + 1900} / std::chrono::month{static_cast<unsigned>(local.tm_mon + 1)} / std::chrono::day{static_cast<unsigned>(local.tm_mday)};
-    const auto localSeconds = date.time_since_epoch() + std::chrono::hours{local.tm_hour} + std::chrono::minutes{local.tm_min} + std::chrono::seconds{local.tm_sec};
-    const auto offset = std::chrono::duration_cast<std::chrono::minutes>(localSeconds - std::chrono::seconds{now});
-    const bool summer = local.tm_isdst > 0;
-#if defined(_WIN32)
-    long daylightBias = 0;
-    _get_dstbias(&daylightBias);
-    const int summerMinutes = summer ? static_cast<int>(-daylightBias / 60) : 0;
-#else
-    const int summerMinutes = summer ? 60 : 0;
-#endif
-    return {static_cast<int>(offset.count()) - summerMinutes, summer};
+    return SystemServiceDateTime::ToConsoleTimeZone(now, local);
 }
 
 std::mutex appSuspendBlockMutex;

@@ -198,6 +198,7 @@ public:
     void LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool fenced, const PassAccess& access, std::function<void(CommandState&)> afterPass = {}, bool secondaryContents = false);
     void AfterRenderPass(std::function<void(Recorder&)> work);
     void SealPassWriteOnly();
+    static bool HasWriteOnlyHazards();
     // DCC "uncompressed" key stores (DccMetadata.cpp StoreUncompressedOnGpu): queued on the open
     // batch and recorded as one run (one barrier pair for every queued fill) at Submit, before a
     // label store (RecordStore), or before a command that writes or reads a queued range (the
@@ -303,6 +304,22 @@ public:
     void NoteStampedWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static constexpr std::int16_t ReachValue = -2;
     void NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    struct WriteSource {
+        std::uint64_t program = 0;
+        std::uint32_t queue = 0;
+        bool indirect = false;
+    };
+    class WriterProgramScope {
+    public:
+        WriterProgramScope(std::uint64_t program, bool indirect);
+        ~WriterProgramScope();
+        WriterProgramScope(const WriterProgramScope&) = delete;
+        WriterProgramScope& operator=(const WriterProgramScope&) = delete;
+
+    private:
+        std::uint64_t previousProgram;
+        bool previousIndirect;
+    };
     bool PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
     bool PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) const;
     // Whether no unfinished batch writes the range any more: no open-batch overlap, and every
@@ -377,8 +394,11 @@ public:
         std::uint64_t rangeBegin;
         std::uint64_t rangeEnd;
         std::size_t batchesToFinish;
+        bool reachOnly = false;
+        WriteSource writer;
+        std::uint64_t reachBytes = 0;
     };
-    std::optional<PendingWriteInfo> DescribePendingWrite(std::uint64_t address, std::size_t bytes) const;
+    std::optional<PendingWriteInfo> DescribePendingWrite(std::uint64_t address, std::size_t bytes, bool classifyReach = false) const;
     // Ends and submits the open batch without waiting.
     void Submit();
     void HoldNextSubmit(VkSemaphore semaphore, std::uint64_t value);
@@ -834,6 +854,7 @@ private:
         std::vector<std::uint64_t> stampedNotes;
         std::vector<std::int16_t> writeValues;
         std::vector<std::int64_t> writeWords;
+        std::vector<WriteSource> writeSources;
         // In-place reads (see NotePendingRead), dying with the batch: a finished batch's reads are done.
         struct Read {
             std::uint64_t begin;
@@ -1239,6 +1260,8 @@ private:
     std::shared_ptr<Buffer> containingDrawSnapshot(std::uint64_t address, std::size_t bytes, VkDeviceSize* offset);
     mutable std::weak_ptr<const WriteRanges> publishedWriteRanges;
     mutable bool publishedWriteRangesValid = false;
+    void setWriteOnlyHazards(bool present);
+    bool hasWriteOnlyHazards = false;
 };
 
 inline void EmitNvCheckpointToken(VkCommandBuffer commands, AgcDriver::FaultToken token, PFN_vkCmdSetCheckpointNV setCheckpoint) noexcept {
