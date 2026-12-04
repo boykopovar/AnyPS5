@@ -11,10 +11,15 @@ namespace {
 constexpr char BlockedReport[] = "failure report callback blocked\n";
 constexpr char BlockedOutput[] = "diagnostic output pipe is full\n";
 constexpr char ReturnedDuringDump[] = "SIGABRT returned during timed dump\n";
+constexpr char Flushed[] = "end flush callback ran\n";
 constexpr DWORD DeadlineExit = 0xc0000409;
 
-enum class Mode { Abort, AbortReturn, TimedDump, TimedDumpOutput, OverlappingReports };
+enum class Mode { Abort, AbortReturn, TimedDump, TimedDumpOutput, OverlappingReports, TimedDumpFlush, TimedDumpBlockedFlush };
 HANDLE g_dumpCallbackStarted = nullptr;
+
+bool IsTimedDump(Mode mode) {
+    return mode != Mode::Abort && mode != Mode::AbortReturn;
+}
 
 void BlockReport() noexcept {
     DWORD written = 0;
@@ -23,10 +28,19 @@ void BlockReport() noexcept {
     Sleep(INFINITE);
 }
 
+void Flush() {
+    DWORD written = 0;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), Flushed, sizeof(Flushed) - 1, &written, nullptr);
+}
+
+void BlockFlush() {
+    Flush();
+    Sleep(INFINITE);
+}
+
 int Child(const char* libc, Mode mode) {
-    const bool timedDump = mode != Mode::Abort && mode != Mode::AbortReturn;
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-    if (_putenv_s("APS5_HANG_DUMP_SECS", timedDump ? "2" : "") != 0) return 1;
+    if (_putenv_s("APS5_HANG_DUMP_SECS", IsTimedDump(mode) ? "2" : "") != 0) return 1;
     if (_putenv_s("ANYPS5_LOG_FILE", "") != 0) return 1;
     const HMODULE module = LoadLibraryExA(libc, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (module == nullptr) return 1;
@@ -74,7 +88,12 @@ int Child(const char* libc, Mode mode) {
             if (!WriteFile(GetStdHandle(STD_ERROR_HANDLE), ReturnedDuringDump, sizeof(ReturnedDuringDump) - 1, &written, nullptr)) return 1;
         }
     }
-    if (!timedDump) std::abort();
+    if (mode == Mode::TimedDumpFlush || mode == Mode::TimedDumpBlockedFlush) {
+        const auto setEndFlush = reinterpret_cast<void (*)(void (*)())>(GetProcAddress(module, "LibcSetEndFlush_nid_no_patch"));
+        if (setEndFlush == nullptr) return 1;
+        setEndFlush(mode == Mode::TimedDumpFlush ? Flush : BlockFlush);
+    }
+    if (mode == Mode::Abort) std::abort();
     Sleep(INFINITE);
     return 1;
 }
@@ -88,6 +107,8 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[2], "timed_dump") == 0) mode = Mode::TimedDump;
     else if (std::strcmp(argv[2], "timed_dump_output") == 0) mode = Mode::TimedDumpOutput;
     else if (std::strcmp(argv[2], "overlapping_reports") == 0) mode = Mode::OverlappingReports;
+    else if (std::strcmp(argv[2], "timed_dump_flush") == 0) mode = Mode::TimedDumpFlush;
+    else if (std::strcmp(argv[2], "timed_dump_blocked_flush") == 0) mode = Mode::TimedDumpBlockedFlush;
     else if (std::strcmp(argv[2], "abort") != 0) return 2;
     if (argc == 4) return Child(argv[1], mode);
 
@@ -133,7 +154,7 @@ int main(int argc, char** argv) {
     CloseHandle(child.hProcess);
     reader.join();
     CloseHandle(read);
-    const bool timedDump = mode != Mode::Abort && mode != Mode::AbortReturn;
+    const bool timedDump = IsTimedDump(mode);
     const char* report = timedDump ? "FATAL: timed dump" : "FATAL: abort() (SIGABRT)";
     const auto header = output.find(report);
     if (wait == WAIT_OBJECT_0) {
@@ -141,11 +162,14 @@ int main(int argc, char** argv) {
         if (code == DeadlineExit && elapsed >= (timedDump ? 11000 : 9000) && elapsed <= 18000) {
             if (mode == Mode::TimedDumpOutput && output.find(BlockedOutput) != std::string::npos) return 0;
             const auto blocked = output.find(BlockedReport, header);
+            const auto flushed = output.find(Flushed);
             if (mode == Mode::OverlappingReports) {
                 const auto abortHeader = output.find("FATAL: abort() (SIGABRT)", blocked);
                 if (abortHeader != std::string::npos && output.find(ReturnedDuringDump, abortHeader) != std::string::npos) return 0;
+            } else if (mode == Mode::TimedDumpBlockedFlush) {
+                if (flushed != std::string::npos && header == std::string::npos && output.find(BlockedReport) == std::string::npos) return 0;
             } else if (blocked != std::string::npos) {
-                return 0;
+                if (mode != Mode::TimedDumpFlush || flushed < header) return 0;
             }
         }
     }
