@@ -204,6 +204,22 @@ std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const Shade
     return red;
 }
 
+std::vector<std::uint32_t> DispatchOnQueue(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& program, std::uint32_t element) {
+    std::vector<std::uint32_t> row;
+    std::exception_ptr failure;
+    std::thread queue([&] {
+        try {
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            row = Dispatch(device, program, element);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    });
+    queue.join();
+    if (failure) std::rethrow_exception(failure);
+    return row;
+}
+
 std::vector<std::uint32_t> Row(const float* texels) {
     std::vector<std::uint32_t> row(Lanes);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) row[lane] = std::bit_cast<std::uint32_t>(texels[lane % Width]);
@@ -448,7 +464,7 @@ void RunViewedStore(AgcDriver::VulkanDevice& device, const GuestBlock& block, co
     std::vector<float> stored(Width);
     for (std::uint32_t x = 0; x < Width; ++x) stored[x] = -4.0f - static_cast<float>(x);
     const auto before = AgcDriver::Graphics::ImageTableReuses();
-    Require(Dispatch(device, result, 23) == Row(stored.data()), "image table reuse: a table reused over a storage-viewed entry an image store left pending sampled the old texels");
+    Require(DispatchOnQueue(device, result, 23) == Row(stored.data()), "image table reuse: a table used on another queue sampled stale texels from a storage-viewed entry with a pending write");
     Store(device, block, 23, RestoreCode);
     std::vector<float> restored(Width);
     for (std::uint32_t x = 0; x < Width; ++x) restored[x] = 4.0f - static_cast<float>(x);
@@ -711,38 +727,23 @@ bool RunSharedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes)) return false;
     Fill(block, Moved, 0.5f);
     const auto result = CompileTable(device, block);
-    const auto dispatchOnQueue = [&](const auto& program, std::uint32_t element) {
-        std::vector<std::uint32_t> row;
-        std::exception_ptr failure;
-        std::thread queue([&] {
-            try {
-                AgcDriver::GuestMemory::BumpCollectEpoch();
-                row = Dispatch(device, program, element);
-            } catch (...) {
-                failure = std::current_exception();
-            }
-        });
-        queue.join();
-        if (failure) std::rethrow_exception(failure);
-        return row;
-    };
 
     AgcDriver::GuestMemory::BumpCollectEpoch();
     Require(Dispatch(device, result, 5) == Row(block.Texels(5)), "image table reuse: the initial queue sampled the wrong texels");
     auto before = AgcDriver::Graphics::ImageTableReuses();
-    Require(dispatchOnQueue(result, 9) == Row(block.Texels(9)), "image table reuse: the next queue sampled the wrong texels");
+    Require(DispatchOnQueue(device, result, 9) == Row(block.Texels(9)), "image table reuse: the next queue sampled the wrong texels");
     Expect(before, 1, 0, "an exact table used from another queue");
 
     before = AgcDriver::Graphics::ImageTableReuses();
     SetRecord(block, 19, Moved);
     const auto moved = Compile(device, block);
-    Require(dispatchOnQueue(moved, 19) == Row(block.Texels(Moved)), "image table reuse: a changed table key sampled the old descriptor");
-    Require(dispatchOnQueue(result, 19) == Row(block.Texels(19)), "image table reuse: the original key sampled the changed descriptor");
+    Require(DispatchOnQueue(device, moved, 19) == Row(block.Texels(Moved)), "image table reuse: a changed table key sampled the old descriptor");
+    Require(DispatchOnQueue(device, result, 19) == Row(block.Texels(19)), "image table reuse: the original key sampled the changed descriptor");
     Expect(before, 1, 1, "two table keys that differ in one descriptor word");
 
     before = AgcDriver::Graphics::ImageTableReuses();
     Fill(block, 17, 0.875f);
-    Require(dispatchOnQueue(result, 17) == Row(block.Texels(17)), "image table reuse: a new queue sampled texels from before a CPU write");
+    Require(DispatchOnQueue(device, result, 17) == Row(block.Texels(17)), "image table reuse: a new queue sampled texels from before a CPU write");
     Expect(before, 0, 1, "a tracked CPU write before a different queue samples the table");
     return true;
 }
