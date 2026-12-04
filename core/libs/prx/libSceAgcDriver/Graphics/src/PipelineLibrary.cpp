@@ -249,7 +249,7 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         // another thread's build, and builds from several threads (the registration prebuild, the
         // journal replay) run at once; a part another thread built meanwhile is kept, this one dropped.
         lock.unlock();
-        const VkResult created = PipelineCompileMemory().Compile(partBytes[part], "vkCreateGraphicsPipelines library", [&] {
+        const VkResult created = PipelineCompileMemory(context.compileMemory).Compile(partBytes[part], "vkCreateGraphicsPipelines library", [&] {
             auto pipelineCacheLock = context.LockPipelineCacheForUse();
             return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &handle);
         });
@@ -299,7 +299,7 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
     create.layout = info.layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
     lock.unlock();
-    Check(PipelineCompileMemory().Compile(0, "vkCreateGraphicsPipelines link", [&] {
+    Check(PipelineCompileMemory(context.compileMemory).Compile(0, "vkCreateGraphicsPipelines link", [&] {
         auto pipelineCacheLock = context.LockPipelineCacheForUse();
         return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &pipeline);
     }), "vkCreateGraphicsPipelines link");
