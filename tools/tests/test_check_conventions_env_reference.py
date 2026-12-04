@@ -167,6 +167,15 @@ class EnvReferenceDiffTests(unittest.TestCase):
         head = {SAMPLE: "int unrelated;\n"}
         self.assertEqual(self.run_case(base, head), [])
 
+    def test_a_python_read_keeps_its_row_when_a_cpp_read_is_removed(self):
+        base = {
+            DOC: DOC_TEXT,
+            SAMPLE: 'auto value = std::getenv("APS5_DOCUMENTED");\n',
+            "core/Other.cpp": 'auto value = SwitchOn("APS5_GONE");\n',
+            "core/settings.py": 'import os\nvalue = os.getenv("APS5_DOCUMENTED")\n',
+        }
+        self.assertEqual(self.run_case(base, {SAMPLE: "int unrelated;\n"}), [])
+
     def test_switch_on_in_a_comment_does_not_keep_a_row(self):
         base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn("APS5_DOCUMENTED");\n'}
         head = {SAMPLE: '// SwitchOn("APS5_DOCUMENTED");\n'}
