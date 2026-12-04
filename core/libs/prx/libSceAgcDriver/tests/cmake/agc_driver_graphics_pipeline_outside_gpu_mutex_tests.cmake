@@ -1,0 +1,11 @@
+add_test(NAME agc_driver_graphics_pipeline_outside_gpu_mutex_inline COMMAND agc_driver_graphics_pipeline_outside_gpu_mutex_tests inline)
+add_test(NAME agc_driver_graphics_pipeline_outside_gpu_mutex_inline_transitions COMMAND agc_driver_graphics_pipeline_outside_gpu_mutex_tests inline)
+set_tests_properties(agc_driver_graphics_pipeline_outside_gpu_mutex_inline agc_driver_graphics_pipeline_outside_gpu_mutex_inline_transitions PROPERTIES
+    ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_PIPELINED_DRAWS=0"
+    SKIP_RETURN_CODE 77
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_property(TEST agc_driver_graphics_pipeline_outside_gpu_mutex_inline_transitions APPEND PROPERTY ENVIRONMENT "APS5_DRAW_TRANSITIONS=1")
+if(WIN32)
+    set_tests_properties(agc_driver_graphics_pipeline_outside_gpu_mutex_inline agc_driver_graphics_pipeline_outside_gpu_mutex_inline_transitions PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+endif()
