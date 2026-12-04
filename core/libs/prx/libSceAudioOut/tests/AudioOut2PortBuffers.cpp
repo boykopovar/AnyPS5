@@ -15,6 +15,7 @@
 #include <functional>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <string>
 #include <thread>
@@ -344,6 +345,43 @@ void TestBufferReusedAcrossPortsKeepsEachPortsGrain(bool advanced) {
     RequirePlayed(played, {&voice});
 }
 
+void TestNonFiniteContributionsDoNotPoisonStereoMix() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float infinity = std::numeric_limits<float>::infinity();
+    const auto voice = Grain(0.01f);
+    auto effects = Grain(0.02f);
+    effects[0] = nan;
+    effects[3] = infinity;
+    effects[4] = -infinity;
+    auto expected = voice;
+    for (std::size_t sample = 0; sample < effects.size(); ++sample) {
+        if (std::isfinite(effects[sample])) expected[sample] += effects[sample];
+    }
+
+    for (const bool invalidGain : {false, true}) {
+        if (invalidGain) expected = voice;
+        const auto played = Play([&](AudioOut2ContextHandle context, AudioOut2PortHandle port) {
+            AudioOut2PortParam params{};
+            params.port_type = portTypeMain;
+            params.data_format = formatStereoFloat;
+            params.sampling_freq = frequency;
+            AudioOut2PortHandle other = 0;
+            Require(sceAudioOut2PortCreate(context, &params, &other) == 0);
+            if (invalidGain) {
+                const std::array<float, 2> volume{nan, infinity};
+                const AudioOut2Attribute attribute{1, 0, volume.data(), sizeof(volume)};
+                Require(sceAudioOut2PortSetAttributes(other, &attribute, 1) == 0);
+            }
+            SetData(port, voice.data());
+            SetData(other, effects.data());
+            Require(sceAudioOut2ContextAdvance(context) == 0);
+            Require(sceAudioOut2ContextPush(context, 1) == 0);
+            Require(sceAudioOut2PortDestroy(other) == 0);
+        }, true);
+        RequirePlayed(played, {&expected});
+    }
+}
+
 void TestSetAttributesRejectsUnreadablePointers() {
     constexpr int errorInvalidArgument = static_cast<int>(0x80260502);
     AudioOut2ContextParam params{};
@@ -393,6 +431,7 @@ int main() {
     TestRenderingSizedByLevelStaysWithinQueueDepth();
     TestBufferReusedAcrossPortsKeepsEachPortsGrain(false);
     TestBufferReusedAcrossPortsKeepsEachPortsGrain(true);
+    TestNonFiniteContributionsDoNotPoisonStereoMix();
     TestSetAttributesRejectsUnreadablePointers();
     return 0;
 }
