@@ -135,6 +135,46 @@ class EnvReferenceDiffTests(unittest.TestCase):
         self.assertEqual(self.run_case(base, head), [("env-reference", SAMPLE, 2,
                                                     f"APS5_NEW_READ is read here but has no row in {DOC}")])
 
+    def test_a_new_switch_on_literal_is_reported_at_its_line(self):
+        base = {DOC: DOC_TEXT, SAMPLE: "int unrelated;\n"}
+        head = {SAMPLE: base[SAMPLE] + 'auto value = SwitchOn ("APS5_NEW_READ");\n'
+                'auto unrelated = MySwitchOn("APS5_OTHER_READ");\n'}
+        self.assertEqual(self.run_case(base, head), [("env-reference", SAMPLE, 2,
+                                                    f"APS5_NEW_READ is read here but has no row in {DOC}")])
+
+    def test_wrapping_a_switch_on_call_keeps_its_documented_name(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn("APS5_DOCUMENTED");\n'}
+        head = {SAMPLE: 'auto value = SwitchOn(\n    "APS5_DOCUMENTED");\n'}
+        self.assertEqual(self.run_case(base, head), [])
+
+    def test_a_new_multiline_switch_on_read_is_reported_at_the_call(self):
+        base = {DOC: DOC_TEXT, SAMPLE: "int unrelated;\n"}
+        head = {SAMPLE: base[SAMPLE] + 'auto value = SwitchOn(\n    "APS5_NEW_READ");\n'}
+        self.assertEqual(self.run_case(base, head), [("env-reference", SAMPLE, 2,
+                                                    f"APS5_NEW_READ is read here but has no row in {DOC}")])
+
+    def test_removing_the_last_multiline_switch_on_read_reports_its_row(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn(\n    "APS5_DOCUMENTED");\n'}
+        head = {SAMPLE: "int unrelated;\n"}
+        self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
+                                                    "APS5_DOCUMENTED has a row but the code no longer reads it")])
+
+    def test_switch_on_read_through_an_included_constant_keeps_its_documented_name(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn("APS5_DOCUMENTED");\n'}
+        head = {
+            SAMPLE: '#include "Settings.hpp"\nauto value = SwitchOn(SwitchName);\n',
+            "core/libs/prx/libSceExample/Settings.hpp": '#include "SwitchName.hpp"\n',
+            "core/libs/prx/libSceExample/SwitchName.hpp": 'inline constexpr const char* SwitchName = "APS5_DOCUMENTED";\n',
+        }
+        self.assertEqual(self.run_case(base, head), [])
+
+    def test_switch_on_read_through_a_constant_keeps_its_required_row(self):
+        base = {DOC: DOC_TEXT,
+                SAMPLE: 'constexpr auto SwitchName = "APS5_DOCUMENTED";\nauto value = SwitchOn(SwitchName);\n'}
+        head = {DOC: "| `APS5_GONE` | presence |\n"}
+        self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
+                                                    "APS5_DOCUMENTED is still read by the code but this pull request removes its row")])
+
     def test_a_new_read_in_a_path_with_spaces_is_reported_at_its_exact_path(self):
         spaced = "core/my dir/a b.cpp"
         base = {DOC: DOC_TEXT, SAMPLE: "int unrelated;\n"}
