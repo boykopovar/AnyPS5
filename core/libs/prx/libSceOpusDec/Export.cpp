@@ -126,14 +126,9 @@ int CheckMultistreamDecode(const void* state, const void* data, std::uint32_t by
 
 extern "C" {
 
-int APS5_VABI sceOpusMultistreamDecInitialize(std::uint32_t* context) {
-    if (context == nullptr) return static_cast<int>(ErrorBase + 0x0d);
-    NotImplemented_nid_no_patch(__func__);
-}
+int APS5_VABI sceOpusMultistreamDecInitialize(std::uint32_t* context) { return library.Initialize(context); }
 
-int APS5_VABI sceOpusMultistreamDecTerminate() {
-    NotImplemented_nid_no_patch(__func__);
-}
+int APS5_VABI sceOpusMultistreamDecTerminate(const std::uint32_t* context) { return library.Terminate(context); }
 
 int APS5_VABI sceOpusMultistreamDecGetSize(std::int32_t channels, std::int32_t streams, std::int32_t coupledStreams) {
     if (channels < 1 || channels > 12) return static_cast<int>(ErrorBase + 0x03);
