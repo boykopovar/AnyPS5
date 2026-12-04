@@ -4454,6 +4454,7 @@ namespace {
 struct DigestMemoCounters {
     std::atomic<std::uint64_t> hits{0}, verified{0}, mismatches{0}, unequal{0};
     std::atomic<std::uint64_t> first{0}, epoch{0}, storesOver{0}, storesAnywhere{0}, unwatched{0}, mapping{0}, hostWritesOver{0}, hostWritesAnywhere{0}, signals{0}, pending{0}, noEpoch{0}, openWrites{0}, unlisted{0};
+    std::atomic<std::uint64_t> aliasesReused{0}, aliasesListed{0}, aliasesVerified{0}, aliasesWrong{0}, aliasesKeptListed{0};
 };
 
 DigestMemoCounters& digestMemoCounters() {
@@ -4490,26 +4491,66 @@ DigestMemoMode DigestEpochMemo() {
 
 enum class AliasWrites { None, Pending, Unlisted };
 
-static AliasWrites aliasWritePending(std::uint64_t address, std::size_t bytes, bool (*writePendingOver)(std::uint64_t, std::size_t)) {
-    std::array<std::uintptr_t, 8> ranges{};
+static bool listAliases(std::uint64_t address, std::size_t bytes, DigestAliases& aliases) {
+    aliases = {};
+    aliases.serial = GuestArena::GuestArenaAliasSerial_nid_no_patch();
     std::size_t count = 0;
+    if (!GuestArena::GuestArenaAliasRanges_nid_no_patch(static_cast<std::uintptr_t>(address), bytes, aliases.ranges.data(), aliases.ranges.size() / 2, &count)) {
+        aliases = {};
+        return false;
+    }
+    aliases.count = count;
+    return true;
+}
+
+static bool verifyAliasMemo() {
+    static const bool verify = std::getenv("APS5_VERIFY_DIGEST_ALIAS_MEMO") != nullptr;
+    return verify;
+}
+
+static AliasWrites aliasWritePending(std::uint64_t address, std::size_t bytes, bool (*writePendingOver)(std::uint64_t, std::size_t), DigestAliases& aliases, bool reuse, std::atomic<std::uint64_t>& listings) {
     if (writePendingOver == nullptr) {
 #if defined(__linux__)
+        std::array<std::uintptr_t, 8> ranges{};
+        std::size_t count = 0;
         if (!GuestWriteWatch::GuestWriteWatchAliasRanges_nid_postfix(static_cast<std::uintptr_t>(address), bytes, ranges.data(), ranges.size() / 2, &count, nullptr) && count != 0) return AliasWrites::Unlisted;
 #endif
         return AliasWrites::None;
     }
-    if (!GuestArena::GuestArenaAliasRanges_nid_no_patch(static_cast<std::uintptr_t>(address), bytes, ranges.data(), ranges.size() / 2, &count)) return AliasWrites::Unlisted;
-    for (std::size_t index = 0; index < count; ++index) {
-        const auto first = ranges[2 * index];
-        const auto last = ranges[2 * index + 1];
+    auto& counters = digestMemoCounters();
+    if (reuse && aliases.serial != 0 && aliases.serial == GuestArena::GuestArenaAliasSerial_nid_no_patch()) {
+        counters.aliasesReused.fetch_add(1, std::memory_order_relaxed);
+        if (verifyAliasMemo()) {
+            DigestAliases listed;
+            const auto serial = GuestArena::GuestArenaAliasSerial_nid_no_patch();
+            const bool relisted = listAliases(address, bytes, listed);
+            if (serial == aliases.serial && GuestArena::GuestArenaAliasSerial_nid_no_patch() == aliases.serial) {
+                counters.aliasesVerified.fetch_add(1, std::memory_order_relaxed);
+                if (!relisted || listed.ranges != aliases.ranges || listed.count != aliases.count) {
+                    const auto wrong = counters.aliasesWrong.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (wrong <= 16 || (wrong & (wrong - 1)) == 0) std::fprintf(stderr, "[digest-memo] APS5_VERIFY_DIGEST_ALIAS_MEMO: 0x%llx+%zu kept %zu alias ranges under alias serial %llu, but listing them again with no mapping change since %s; %llu such reuses\n", static_cast<unsigned long long>(address), bytes, aliases.count, static_cast<unsigned long long>(aliases.serial), relisted ? "gives different ranges" : "fails", static_cast<unsigned long long>(wrong));
+                }
+            }
+            if (!relisted) {
+                aliases = {};
+                return AliasWrites::Unlisted;
+            }
+            aliases = listed;
+        }
+    } else {
+        listings.fetch_add(1, std::memory_order_relaxed);
+        if (!listAliases(address, bytes, aliases)) return AliasWrites::Unlisted;
+    }
+    for (std::size_t index = 0; index < aliases.count; ++index) {
+        const auto first = aliases.ranges[2 * index];
+        const auto last = aliases.ranges[2 * index + 1];
         if (first == address && last - first == bytes) continue;
         if (writePendingOver(first, static_cast<std::size_t>(last - first))) return AliasWrites::Pending;
     }
     return AliasWrites::None;
 }
 
-bool EqualsCommittedDigestsOnce(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests, DigestMemo& memo, bool gpuWritePending, bool (*writePendingOver)(std::uint64_t, std::size_t)) {
+bool EqualsCommittedDigestsOnce(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests, DigestMemo& memo, bool gpuWritePending, bool (*writePendingOver)(std::uint64_t, std::size_t), bool reuseAliases) {
     const auto mode = DigestEpochMemo();
     if (mode == DigestMemoMode::Off) return EqualsCommittedDigests(address, bytes, digests);
     auto& counters = digestMemoCounters();
@@ -4517,10 +4558,11 @@ bool EqualsCommittedDigestsOnce(std::uint64_t address, std::size_t bytes, std::s
     const auto now = currentDigestMemo(address, bytes);
     auto unwritten = memo;
     unwritten.writes = now.writes;
+    unwritten.aliases = now.aliases;
     const auto end = static_cast<std::uintptr_t>(bytes > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + bytes);
     const bool candidate = now.epoch != 0 && !gpuWritePending && unwritten == now;
     const int written = candidate ? GuestArena::GuestArenaWrittenOverSince_nid_no_patch(memo.writes, now.writes, static_cast<std::uintptr_t>(address), end) : GuestArena::NotWritten;
-    const auto aliases = candidate && written == GuestArena::NotWritten ? aliasWritePending(address, bytes, writePendingOver) : AliasWrites::None;
+    const auto aliases = candidate && written == GuestArena::NotWritten ? aliasWritePending(address, bytes, writePendingOver, memo.aliases, reuseAliases, counters.aliasesListed) : AliasWrites::None;
     if (aliases == AliasWrites::Pending) gpuWritePending = true;
     if (candidate && written == GuestArena::NotWritten && aliases == AliasWrites::None) {
         memo.writes = now.writes;
@@ -4538,19 +4580,23 @@ bool EqualsCommittedDigestsOnce(std::uint64_t address, std::size_t bytes, std::s
     if (!equal) counters.unequal.fetch_add(1, std::memory_order_relaxed);
     memo = {};
     if (!equal || now.epoch == 0 || gpuWritePending) return equal;
-    if (const auto kept = aliasWritePending(address, bytes, writePendingOver); kept != AliasWrites::None) {
+    DigestAliases listed;
+    if (const auto kept = aliasWritePending(address, bytes, writePendingOver, listed, false, counters.aliasesKeptListed); kept != AliasWrites::None) {
         if (kept == AliasWrites::Unlisted) counters.unlisted.fetch_add(1, std::memory_order_relaxed);
         return equal;
     }
     if (GuestArena::GuestArenaWriteOpenOver_nid_no_patch(static_cast<std::uintptr_t>(address), end)) counters.openWrites.fetch_add(1, std::memory_order_relaxed);
-    else memo = now;
+    else {
+        memo = now;
+        memo.aliases = listed;
+    }
     return equal;
 }
 
 DigestMemoCounts DigestMemoCounted() {
     const auto& counters = digestMemoCounters();
     const auto load = [](const std::atomic<std::uint64_t>& value) { return value.load(std::memory_order_relaxed); };
-    DigestMemoCounts counts{load(counters.hits), load(counters.verified), load(counters.mismatches), load(counters.unequal), load(counters.first), load(counters.epoch), load(counters.storesOver), load(counters.storesAnywhere), load(counters.unwatched), load(counters.mapping), load(counters.hostWritesOver), load(counters.hostWritesAnywhere), load(counters.signals), load(counters.pending), load(counters.noEpoch), load(counters.openWrites), load(counters.unlisted), GuestArena::GuestArenaWriteSerial_nid_no_patch(), 0, 0, 0, load(guestSignalSerial) - 1};
+    DigestMemoCounts counts{load(counters.hits), load(counters.verified), load(counters.mismatches), load(counters.unequal), load(counters.first), load(counters.epoch), load(counters.storesOver), load(counters.storesAnywhere), load(counters.unwatched), load(counters.mapping), load(counters.hostWritesOver), load(counters.hostWritesAnywhere), load(counters.signals), load(counters.pending), load(counters.noEpoch), load(counters.openWrites), load(counters.unlisted), GuestArena::GuestArenaWriteSerial_nid_no_patch(), 0, 0, 0, load(guestSignalSerial) - 1, load(counters.aliasesReused), load(counters.aliasesListed), load(counters.aliasesVerified), load(counters.aliasesWrong), load(counters.aliasesKeptListed)};
     GuestArena::GuestArenaWriteLogCounts_nid_no_patch(&counts.hostWriteNotes, &counts.hostWriteNotesAnywhere, &counts.aliasedNotes);
     return counts;
 }
@@ -4559,9 +4605,11 @@ std::string DigestMemoReport() {
     const auto counts = DigestMemoCounted();
     const auto site = [](StoreSite which) { return static_cast<unsigned long long>(storeSiteBumps[static_cast<std::size_t>(which)].load(std::memory_order_relaxed)); };
     const auto value = [](std::uint64_t count) { return static_cast<unsigned long long>(count); };
-    char line[1536];
+    char line[2048];
     const auto written = std::snprintf(line, sizeof(line), "[digest-memo] (cumulative, mode %d): %llu hits (%llu verified, %llu mismatches), %llu compares answered changed; misses: first %llu, collect epoch %llu, store overlapping %llu, store anywhere %llu, host write overlapping %llu, host write anywhere (overflow or unknown) %llu, unwatch %llu, mapping %llu, ordering signal %llu, pending GPU write %llu, no epoch %llu; %llu matches not kept while a host write or driver store was open over them; %llu checks with aliases that could not be listed (a file view, more than four ranges, off Windows); serials: %llu collect epochs, %llu write records, %llu host write begins and ends (%llu recorded anywhere), %llu records widened over aliases, %llu ordering signals", static_cast<int>(DigestEpochMemo()), value(counts.hits), value(counts.verified), value(counts.mismatches), value(counts.unequal), value(counts.first), value(counts.epoch), value(counts.storesOver), value(counts.storesAnywhere), value(counts.hostWritesOver), value(counts.hostWritesAnywhere), value(counts.unwatched), value(counts.mapping), value(counts.signals), value(counts.pending), value(counts.noEpoch), value(counts.openWrites), value(counts.unlisted), value(CollectEpochBumps()), value(counts.writeBumps), value(counts.hostWriteNotes), value(counts.hostWriteNotesAnywhere), value(counts.aliasedNotes), value(counts.signalBumps));
     if (written > 0 && static_cast<std::size_t>(written) < sizeof(line)) std::snprintf(line + written, sizeof(line) - static_cast<std::size_t>(written), "; store records by site: driver %llu, non-draw pipeline item %llu, copied draw writers %llu, completion labels %llu, resource write-backs %llu; %llu ranged stores recorded as stores anywhere (their aliases could not be listed: a file view, more than four ranges, or off Windows)\n", site(StoreSite::Driver), site(StoreSite::NonDraw), site(StoreSite::CopiedWriters), site(StoreSite::CompletionLabel), site(StoreSite::WriteBack), value(sharedStores.load(std::memory_order_relaxed)));
+    const auto length = std::strlen(line);
+    if (length != 0 && line[length - 1] == '\n' && length + 1 < sizeof(line)) std::snprintf(line + length - 1, sizeof(line) - length + 1, "; alias lists for GPU-write checks: at memo hit checks %llu reused while no guest view was mapped, unmapped or demoted since and %llu listed (verify relists not counted), %llu listed when keeping a match after a compare; %llu reuses checked by a relist with the alias serial unchanged across it (%llu wrong)\n", value(counts.aliasesReused), value(counts.aliasesListed), value(counts.aliasesKeptListed), value(counts.aliasesVerified), value(counts.aliasesWrong));
     return line;
 }
 

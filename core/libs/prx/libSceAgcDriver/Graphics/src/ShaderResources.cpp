@@ -1319,7 +1319,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
                 if (it->slabs.has_value()) return equalsCommittedSlabs(address, *it->slabs, it->bytes);
                 if (!digested) return GuestMemory::EqualsCommitted(address, it->bytes);
                 counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
-                return GuestMemory::EqualsCommittedDigestsOnce(address, bytes, it->digests, it->digestMemo, gpuWritePending, &Recorder::SnapshotWriteOverlaps);
+                return GuestMemory::EqualsCommittedDigestsOnce(address, bytes, it->digests, it->digestMemo, gpuWritePending, &Recorder::SnapshotWriteOverlaps, !RuntimeSwitches::Set(RuntimeSwitch::NoDigestAliasMemo));
             };
             const auto unchanged = [&] {
                 if (it->committed != committed) return false;
