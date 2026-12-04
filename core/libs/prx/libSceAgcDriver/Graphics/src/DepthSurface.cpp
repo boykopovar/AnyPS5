@@ -1133,6 +1133,9 @@ public:
             plane.generation = generation;
             RebasePublication(2u);
             stencilClearGeneration = 0u;
+            stencilClearValue.reset();
+            stencilFillNote = 0u;
+            stencilStored = false;
             sampling.unprovenStencil.reset();
         }
         if (clearGeneration != 0u) {
@@ -1166,6 +1169,9 @@ public:
                 if (clearedPlane(index)) RebasePublication(index);
             }
             clearGeneration = 0u;
+            clearPattern.reset();
+            clearFillNote = 0u;
+            clearStored = false;
             clearAspects = 0u;
             clearPlaneGeneration = {};
             pendingClear = 0u;
@@ -3568,17 +3574,16 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
     } scope{publicationInProgress};
     publicationInProgress = true;
     if (publicationFailure) std::rethrow_exception(publicationFailure);
-    if (!clearPending && (clearGeneration != 0u || stencilClearGeneration != 0u) &&
-        target.format == VK_FORMAT_D32_SFLOAT_S8_UINT && hostFormat == target.format &&
-        publication.size() == (uniformPlaneTarget(target) ? 2u : 3u) &&
-        sampling.refusal.empty() && sampleable && context.detiler != nullptr) {
-        CheckCurrent();
-        if (publicationFailure) std::rethrow_exception(publicationFailure);
-    }
     const bool bare = bareDepthTarget(target);
     const bool htile = !uniformPlaneTarget(target) && !bare;
     const bool stencilOwner = target.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
     const bool publishable = bare ? publication.size() == 1u : (stencilOwner || target.format == VK_FORMAT_D32_SFLOAT) && publication.size() == (stencilOwner && htile ? 3u : 2u);
+    if (!clearPending && (clearGeneration != 0u || stencilClearGeneration != 0u) &&
+        publishable && hostFormat == target.format &&
+        sampling.refusal.empty() && sampleable && context.detiler != nullptr) {
+        CheckCurrent();
+        if (publicationFailure) std::rethrow_exception(publicationFailure);
+    }
     Require(publishable && hostFormat == target.format, "sample-preserving guest publication of native multisample depth is not implemented for this owner");
     Require(sampling.refusal.empty(), sampling.refusal);
     if (stencilOwner) RequireStencilProven();
@@ -3793,6 +3798,26 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
 
 std::vector<std::shared_ptr<std::atomic<bool>>> publishWrittenDepth(std::span<const std::shared_ptr<std::atomic<bool>>> written, DepthReadCause cause) {
     std::lock_guard gpu(GuestMemory::GpuMutex());
+    if (!Recorder::InCompletion()) {
+        std::vector<std::pair<Recorder*, std::pair<std::uint64_t, std::size_t>>> pendingHtileClears;
+        {
+            std::lock_guard lock(surfacesMutex());
+            for (const auto& flag : written) {
+                if (!flag->load(std::memory_order_acquire)) continue;
+                const auto found = std::ranges::find_if(surfaces(), [&](const auto& surface) { return surface->hostWritten == flag && surface->active->load(std::memory_order_acquire); });
+                if (found == surfaces().end()) continue;
+                const auto& surface = **found;
+                if (!surface.samplingActive || surface.clearGeneration == 0u || !surface.clearCompletionQueued || !surface.sampling.refusal.empty() || surface.sampling.initial.size() <= 1u) continue;
+                if (auto* recorder = RecorderFor(surface.context)) {
+                    const auto& range = surface.sampling.initial[1];
+                    if (recorder->PendingWriteOverlaps(range.address, range.bytes)) pendingHtileClears.emplace_back(recorder, std::pair{range.address, range.bytes});
+                }
+            }
+        }
+        for (const auto& [recorder, metadata] : pendingHtileClears) {
+            if (recorder->PendingWriteOverlaps(metadata.first, metadata.second)) recorder->SyncThrough(metadata.first, metadata.second);
+        }
+    }
     std::lock_guard lock(surfacesMutex());
     std::vector<std::shared_ptr<std::atomic<bool>>> tookGuest;
     for (const auto& flag : written) {
