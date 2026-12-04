@@ -3175,8 +3175,12 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
         }
         const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
         const CompileMemory::Background admission(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t));
-        if (!admission.Admitted() || HasComputePipeline(shader)) {
+        if (HasComputePipeline(shader)) {
             settle(false);
+            return;
+        }
+        if (!admission.Admitted()) {
+            settle(true);
             return;
         }
         const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
