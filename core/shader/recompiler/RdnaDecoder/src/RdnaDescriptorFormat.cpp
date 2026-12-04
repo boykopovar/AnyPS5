@@ -178,8 +178,12 @@ bool IsConvertedUnormTextureFormat(IrBufferFormat format) {
     return format == IrBufferFormat::Format11_11_10UNorm || format == IrBufferFormat::Format10_11_11UNorm || format == IrBufferFormat::Format2_10_10_10UNorm;
 }
 
+bool IsConvertedScaledTextureFormat(IrBufferFormat format) {
+    return format == IrBufferFormat::Format11_11_10UScaled || format == IrBufferFormat::Format11_11_10SScaled || format == IrBufferFormat::Format10_11_11UScaled || format == IrBufferFormat::Format10_11_11SScaled || format == IrBufferFormat::Format2_10_10_10UScaled || format == IrBufferFormat::Format2_10_10_10SScaled;
+}
+
 IrBufferFormat RemapTextureFormat(IrBufferFormat format) {
-    if (format == IrBufferFormat::Format11_11_10UScaled || format == IrBufferFormat::Format11_11_10SScaled || format == IrBufferFormat::Format10_11_11UScaled || format == IrBufferFormat::Format10_11_11SScaled || format == IrBufferFormat::Format2_10_10_10UScaled || format == IrBufferFormat::Format2_10_10_10SScaled) return IrBufferFormat::Format32UInt;
+    if (IsConvertedScaledTextureFormat(format)) return IrBufferFormat::Format32UInt;
     return IsConvertedUnormTextureFormat(format) || format == IrBufferFormat::Format10_11_11UInt || format == IrBufferFormat::Format2_10_10_10UInt || format == IrBufferFormat::Format11_11_10UInt || format == IrBufferFormat::Format11_11_10Float || format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format6E4Float ? IrBufferFormat::Format32UInt : format;
 }
 
