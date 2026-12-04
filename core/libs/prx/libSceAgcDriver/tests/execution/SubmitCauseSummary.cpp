@@ -35,6 +35,15 @@
 #include <thread>
 #include <vector>
 
+namespace AgcDriver {
+
+struct PerformanceTraceTestAccess {
+    static std::mutex& GpuMutex() { return PerformanceTrace::gpuMutex; }
+    static bool Buffering() { return PerformanceTrace::buffering.load(); }
+};
+
+}
+
 namespace AgcDriver::DriverDetail {
 
 struct DriverTestAccess {
@@ -407,6 +416,39 @@ int RunSummaryLine(bool interval) {
     return 0;
 }
 
+int RunClosingWindow() {
+    const auto directory = TraceDirectory("aps5-submit-causes-closing");
+    std::shared_ptr<AgcDriver::VulkanDevice> device = OpenVulkanTestDevice();
+    double gpuNs = 0;
+    std::chrono::steady_clock::time_point cpu;
+    if (device == nullptr || !device->CalibrateClock(gpuNs, cpu)) {
+        std::cout << "submit causes: no device with calibrated timestamps, so a closing window cannot be held; skipped\n";
+        std::filesystem::remove_all(directory);
+        return VulkanTestSkipped;
+    }
+    PerformanceTrace::Present(1, 1, device.get());
+    Require(PerformanceTrace::Recording() && AgcDriver::PerformanceTraceTestAccess::Buffering(), "submit causes: the first present did not open the window");
+    const auto before = PerformanceTrace::SubmitWaits();
+    PerformanceTrace::Submitted();
+    PerformanceTrace::WaitedForGpuWrite(std::chrono::milliseconds(1));
+    const auto counts = Since(before);
+    {
+        std::unique_lock hold(AgcDriver::PerformanceTraceTestAccess::GpuMutex());
+        std::jthread presenter([&] { PerformanceTrace::Present(1, 1, device.get()); });
+        while (AgcDriver::PerformanceTraceTestAccess::Buffering()) std::this_thread::yield();
+        PerformanceTrace::Submitted();
+        PerformanceTrace::WaitedForGpuWrite(std::chrono::milliseconds(1));
+        hold.unlock();
+    }
+    Require(Total(Since(before)) == 2, "submit causes: the submit while the window closed was not counted");
+    PerformanceTrace::StopOutput();
+    RequireSummaryCounts(LastSummaryLine(directory), counts, "closing window summary");
+    device.reset();
+    std::filesystem::remove_all(directory);
+    std::cout << "submit cause closing window test passed\n";
+    return 0;
+}
+
 std::uint32_t Low(const volatile void* pointer) {
     return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(pointer));
 }
@@ -645,6 +687,7 @@ int main(int argc, char** argv) {
         if (mode == "rewind") return RunRewind();
         if (mode == "flip" || mode == "flip_rewind" || mode == "flip_end_skipped") return RunFlip(mode);
         if (mode == "window") return RunSummaryLine(false);
+        if (mode == "closing") return RunClosingWindow();
         if (mode == "interval") return RunSummaryLine(true);
         throw std::runtime_error("submit causes: unknown mode " + mode);
     } catch (const std::exception& error) {

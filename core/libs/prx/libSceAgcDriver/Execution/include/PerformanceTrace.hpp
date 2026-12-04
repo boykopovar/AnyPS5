@@ -1103,6 +1103,7 @@ public:
     static void StopOutput();
 
 private:
+    friend struct PerformanceTraceTestAccess;
     friend bool ::AgcDriverTraceRecording_nid_postfix();
     friend TraceThread* ::AgcDriverTraceThread_nid_postfix();
     friend void ::AgcDriverTraceCount_nid_postfix(const char* scope);

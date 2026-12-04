@@ -412,6 +412,9 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     presentCount.fetch_add(1, std::memory_order_relaxed);
     if (edge != TraceWindow::Edge::Close) return;
     state.windowOpen = false;
+#ifdef _WIN32
+    const auto windowSubmitWaits = SubmitWaits();
+#endif
     buffering.store(false, std::memory_order_relaxed);
 #ifdef _WIN32
     const auto windowAllocations = AllocationTotals();
@@ -438,7 +441,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     summary.ownedDrawUnbound = OwnedDrawUnbound() - state.windowOwnedUnbound;
 #ifdef _WIN32
     summary.allocations = AllocationsSince(windowAllocations, state.windowAllocations);
-    summary.submitWaits = SubmitWaitCountsSince(SubmitWaits(), state.windowSubmitWaits);
+    summary.submitWaits = SubmitWaitCountsSince(windowSubmitWaits, state.windowSubmitWaits);
 #endif
     summary.window = state.window->Describe();
     summary.firstPresent = state.firstPresent;
