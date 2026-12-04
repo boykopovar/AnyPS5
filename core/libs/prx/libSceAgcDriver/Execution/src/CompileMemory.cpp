@@ -160,7 +160,8 @@ std::optional<std::uint64_t> HostCompileHeadroom() {
         }
         meminfo.ignore(64, '\n');
     }
-    if (const auto group = cgroupHeadroom()) headroom = headroom ? std::min(*headroom, *group) : *group;
+    if (!headroom) return std::nullopt;
+    if (const auto group = cgroupHeadroom()) return std::min(*headroom, *group);
     return headroom;
 #else
     return std::nullopt;
