@@ -68,7 +68,7 @@ extern "C" int APS5_VABI fpurge_nid_postfix(FileStream* stream) {
     if (resume < 0) ::__fpurge(native);
     else synchronized = SeekDescriptor(native, resume) && std::fflush(native) == 0;
 #else
-    if (::fpurge(native) != 0) return -1;
+    if (resume < 0 && ::fpurge(native) != 0) return -1;
 #endif
     const int syncError = errno;
     std::size_t restored = 0;
