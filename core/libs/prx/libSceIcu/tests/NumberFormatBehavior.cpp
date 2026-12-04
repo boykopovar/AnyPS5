@@ -130,6 +130,18 @@ void Literal(UNumberFormat* guest, double number, std::u16string_view expected) 
 }
 
 void Open() {
+    const auto* saved = uloc_getDefault();
+    std::int32_t defaultStatus = 0;
+    for (const auto& [locale, expected] : {std::pair{"de_DE", u"1.234,5"}, std::pair{"en_US", u"1,234.5"}}) {
+        uloc_setDefault_nid_postfix(locale, &defaultStatus);
+        Require(defaultStatus == 0, "set guest default for number formatting");
+        auto status = defaultStatus;
+        auto* inferred = unum_open_nid_postfix(1, nullptr, -1, nullptr, nullptr, &status);
+        Require(inferred && status <= 0, "null locale opens a formatter");
+        Literal(inferred, 1234.5, expected);
+        unum_close_nid_postfix(inferred);
+    }
+    uloc_setDefault_nid_postfix(saved, &defaultStatus);
     std::fputs("classic number fixture: valid decimal unum_open\n", stderr);
     Pair decimal(1, "en_US");
     Compare(decimal.guest, decimal.native, 0);

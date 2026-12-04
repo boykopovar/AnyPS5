@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
+#include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/NumberFormatBackend.hpp"
 #include "prx/libSceIcu/Enumeration.hpp"
 #include "prx/libSceIcu/Status.hpp"
@@ -196,8 +197,7 @@ UNumberFormat* APS5_VABI unum_open_nid_postfix(std::int32_t style, const char16_
     const auto before = ReadStatus(status);
     if (before > 0) return nullptr;
     if (style < 0 || style >= 17) { WriteStatus(status, before, Icu::UnsupportedError); return nullptr; }
-    if (!locale) NotImplemented_nid_no_patch(__func__);
-    const auto name = ReadString(locale, -1);
+    const std::string name = locale ? ReadString(locale, -1) : Icu::DefaultLocaleName();
     const bool patterned = style == 0 || style == 9;
     const auto text = patterned ? ReadString(pattern, patternLength) : std::u16string{};
     Backend::Parse parse;
