@@ -938,14 +938,10 @@ void RunIndexedDraw(AgcDriver::VulkanDevice& device, const GuestBlock& block, Na
     device.WaitIdle();
 }
 
-void RunZeroKeyRepresentative(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
-    const auto context = device.graphicsContext();
-    VkFormatProperties properties{};
-    if (context.formatProperties != nullptr) context.formatProperties(context.physical, VK_FORMAT_R32G32B32_SFLOAT, &properties);
-    constexpr VkFormatFeatureFlags Needed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-    if ((properties.optimalTilingFeatures & Needed) != Needed) {
-        std::puts("zero-key representative case skipped: the device cannot sample and upload the optimal-tiled R32G32B32_SFLOAT image the 32_32_32 representative's lookup creates");
-        return;
+bool RunZeroKeyRepresentative(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    if (!device.SupportsImageFormat(VK_FORMAT_R32G32B32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+        std::puts("skipped, the device does not support sampling and uploading optimal-tiled R32G32B32_SFLOAT");
+        return false;
     }
     constexpr std::uint32_t Short = 21;
     constexpr std::uint32_t Long = 2 * Short;
@@ -964,14 +960,25 @@ void RunZeroKeyRepresentative(AgcDriver::VulkanDevice& device, const GuestBlock&
     block.KeyBytes()[0] = 0u;
     const auto program = TableProgram(entries);
     const CompiledShader shader{ShaderStage::Compute, &program, 0};
+    const auto context = device.graphicsContext();
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto before = AgcDriver::Graphics::ImageTableReuses();
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto resource = AgcDriver::Graphics::DecodeTextureResource(entries[0]);
+        try {
+            const AgcDriver::Graphics::Texture uploaded(context, *context.detiler, resource, {}, std::as_bytes(std::span(texels, Short * 12u)));
+        } catch (const std::runtime_error& error) {
+            if (!std::string_view(error.what()).ends_with("unsupported element size for texture detiling")) throw;
+            std::puts("skipped, the device does not have a supported AGC upload path for 96-bit texels");
+            return false;
+        }
         ShaderResources resources(context, shader);
+        Require(resources.SampledTextures().size() == 1u, "image table variants: the accessible 252-byte zero-key representative did not resolve on its own");
     }
     device.WaitIdle();
     Expect(before, 0, 0, 0, "a 504-byte variant with one DCC key byte requesting a clear and a 252-byte representative with none");
+    return true;
 }
 
 void RunCachedWriteExtent(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
@@ -1063,7 +1070,6 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     RunUncompressedSpans(device, block);
     RunNarrowRepresentative(device, block);
     RunPendingStorageTail(device, block);
-    RunZeroKeyRepresentative(device, block);
 }
 
 void SetSwitch(const char* name, bool enabled = true) {
@@ -1110,6 +1116,8 @@ int main(int argc, char** argv) {
             RunIndexedDraw(*device, block, NarrowStore::SameBytesAfterWide);
         } else if (mode == "--pending-copy-tail") {
             if (!RunPendingTail(*device, block)) return VulkanTestSkipped;
+        } else if (mode == "--zero-key-representative") {
+            if (!RunZeroKeyRepresentative(*device, block)) return VulkanTestSkipped;
         } else {
             throw std::runtime_error("image table variants: unknown mode " + std::string(mode));
         }
