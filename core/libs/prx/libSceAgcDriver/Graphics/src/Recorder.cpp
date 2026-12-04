@@ -5264,6 +5264,7 @@ std::unique_ptr<Recorder::Batch> Recorder::sealOpen() {
         for (const auto& [begin, end] : notedReads(*open)) open->readGeneration = std::max(open->readGeneration, GuestMemory::CollectWrites(begin, end - begin));
     }
     auto batch = std::move(open);
+    setWriteOnlyHazards(false);
     const DiscardUnsealed discardUnsealed{*this, batch};
     if (const auto reason = failureOf(*batch)) {
         poisonedBatches.fetch_add(1, std::memory_order_relaxed);
@@ -5350,7 +5351,6 @@ std::uint64_t Recorder::queue(std::unique_ptr<Batch> batch) {
         unqueued(std::move(batch), std::current_exception());
         throw;
     }
-    setWriteOnlyHazards(false);
     struct DiscardUnsubmitted {
         Recorder& recorder;
         std::unique_ptr<Batch>& batch;
