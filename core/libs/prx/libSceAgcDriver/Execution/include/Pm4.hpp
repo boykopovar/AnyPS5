@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <vector>
 #include <optional>
+#include <memory>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -21,6 +22,8 @@ bool ImportableGdsRequested();
 bool GdsShared();
 bool GdsImportable();
 void RejectGdsImport();
+
+struct DrawArguments;
 
 struct DrawParameters {
     std::uint64_t indexAddress;
@@ -62,6 +65,7 @@ struct DrawParameters {
         std::int32_t baseVertexSgpr = -1;
         std::int32_t startInstanceSgpr = -1;
         std::int32_t drawIndexSgpr = -1;
+        std::shared_ptr<const std::vector<DrawArguments>> capturedRecords {};
         // Bytes of the record range: (count - 1) * stride + recordBytes, or 0 for no records.
         std::uint64_t RangeBytes() const { return count == 0 ? 0 : static_cast<std::uint64_t>(count - 1) * stride + recordBytes; }
         std::uint32_t VertexDwordOffset() const { return recordBytes == 20 ? 12u : 8u; }
@@ -84,6 +88,7 @@ struct DrawArguments {
 DrawArguments ReadDrawArguments(const DrawParameters::IndirectDraw& indirect, std::uint32_t record);
 std::uint32_t ReadDrawCount(const DrawParameters::IndirectDraw& indirect);
 DrawArguments ReadDrawArgumentsUnsynced(const DrawParameters::IndirectDraw& indirect, std::uint32_t record);
+std::uint32_t ReadDrawCountUnsynced(const DrawParameters::IndirectDraw& indirect);
 inline bool IndirectDrawOpcode(std::uint32_t opcode) { return opcode == 0x24 || opcode == 0x25 || opcode == 0x2c || opcode == 0x38; }
 inline bool DrawOpcode(std::uint32_t opcode) { return opcode == 0x27 || opcode == 0x2d || opcode == 0x35 || IndirectDrawOpcode(opcode); }
 

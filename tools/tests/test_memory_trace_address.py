@@ -158,6 +158,22 @@ class SelectionTests(FeatureRequired):
         output = trace.render_events(self.events, "run.log", 0x4000, 1, 40)
         self.assertIn("No traced mapping operations overlap", output)
 
+    def test_overlaps_checks_boundary_conditions(self):
+        event = trace.MappingEvent(1, "map anon", 0x1000, 0x1000, "detail")
+        self.assertFalse(trace.overlaps(event, 0x0, 0x1000))
+        self.assertTrue(trace.overlaps(event, 0x0, 0x1001))
+        self.assertTrue(trace.overlaps(event, 0x1500, 0x100))
+        self.assertTrue(trace.overlaps(event, 0x500, 0x2000))
+        self.assertTrue(trace.overlaps(event, 0x1800, 0x1000))
+        self.assertFalse(trace.overlaps(event, 0x2000, 0x1000))
+
+    def test_render_without_limit_truncation(self):
+        output = trace.render_events(self.events, "run.log", 0x1800, 0x100, 10)
+        self.assertNotIn("Showing the last", output)
+        self.assertIn("APS5_TRACE_MEMORY events overlapping 0x1800+0x100 in run.log", output)
+        self.assertIn("line 1: map anon 0x1000+0x1000 prot=0x3 flags=0x0", output)
+        self.assertIn("line 2: protect 0x1800+0x100 prot=0x1", output)
+
 
 class CliTests(FeatureRequired):
     def test_cli_streams_the_trace_when_limiting_matches(self):
@@ -259,6 +275,16 @@ class CliTests(FeatureRequired):
                 self.assertEqual(result.stdout, "")
                 self.assertIn("error:", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
+
+    def test_cli_identifies_the_file_of_a_corrupt_mapping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "corrupt-memory.log"
+            path.write_text("[memory] unmap invalid\n", encoding="utf-8")
+            result = subprocess.run([sys.executable, str(TOOL), str(path), "--address", "0x1000"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=10)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(path.name, result.stderr)
+            self.assertIn("line 1", result.stderr)
 
 
 if __name__ == "__main__":
