@@ -7,7 +7,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -286,9 +285,17 @@ std::string CallString(const LibcxxFacet* numpunct, StringMethod NumpunctVtable:
         if (bytes[0] >> 1 >= sizeof(result) - 1) Inaccessible("libc++ numpunct: invalid short string");
         return std::string(reinterpret_cast<const char*>(bytes) + 1, bytes[0] >> 1);
     }
-    const std::unique_ptr<void, decltype(&_ZdlPv_nid_postfix)> data(reinterpret_cast<void*>(result[2]), &_ZdlPv_nid_postfix);
-    std::string text(result[1], char{});
-    if (!GuestCopyIn_nid_no_patch(text.data(), data.get(), text.size())) Inaccessible("libc++ numpunct: unreadable long string");
+    auto* const data = reinterpret_cast<void*>(result[2]);
+    std::string text;
+    try {
+        text.assign(result[1], char{});
+    } catch (...) {
+        _ZdlPv_nid_postfix(data);
+        throw;
+    }
+    const bool copied = GuestCopyIn_nid_no_patch(text.data(), data, text.size());
+    _ZdlPv_nid_postfix(data);
+    if (!copied) Inaccessible("libc++ numpunct: unreadable long string");
     return text;
 }
 
