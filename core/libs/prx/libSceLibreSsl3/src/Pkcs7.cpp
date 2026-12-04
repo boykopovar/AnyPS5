@@ -208,25 +208,29 @@ bool Peek(std::span<const unsigned char> input, unsigned char tag) {
     return !input.empty() && input[0] == tag;
 }
 
+void FreeMemory(void* pointer) {
+    free_nid_postfix(pointer);
+}
+
 Asn1String* NewString(int type, std::span<const unsigned char> content) {
     if (content.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
         PutError(TooLong);
         return nullptr;
     }
-    auto* value = static_cast<Asn1String*>(malloc_nid_postfix(sizeof(Asn1String)));
+    std::unique_ptr<Asn1String, decltype(&FreeMemory)> value(
+        static_cast<Asn1String*>(malloc_nid_postfix(sizeof(Asn1String))), FreeMemory);
     if (!value) {
         PutError(MallocFailure);
         return nullptr;
     }
     auto* data = static_cast<unsigned char*>(calloc_nid_postfix(content.size() + 1, 1));
     if (!data) {
-        free_nid_postfix(value);
         PutError(MallocFailure);
         return nullptr;
     }
     if (!content.empty()) std::memcpy(data, content.data(), content.size());
     *value = {static_cast<std::int32_t>(content.size()), type, data, 0};
-    return value;
+    return value.release();
 }
 
 Asn1String* NewInteger(std::span<const unsigned char> encoded) {
@@ -279,20 +283,20 @@ Asn1Object_nid_no_patch* NewObject(std::span<const unsigned char> content) {
         PutError(TooLong);
         return nullptr;
     }
-    auto* data = static_cast<unsigned char*>(malloc_nid_postfix(content.size()));
+    std::unique_ptr<unsigned char, decltype(&FreeMemory)> data(
+        static_cast<unsigned char*>(malloc_nid_postfix(content.size())), FreeMemory);
     if (!data) {
         PutError(MallocFailure);
         return nullptr;
     }
-    std::memcpy(data, content.data(), content.size());
+    std::memcpy(data.get(), content.data(), content.size());
     auto* object = static_cast<Asn1Object_nid_no_patch*>(calloc_nid_postfix(1, sizeof(Asn1Object_nid_no_patch)));
     if (!object) {
-        free_nid_postfix(data);
         PutError(MallocFailure);
         return nullptr;
     }
     object->length = static_cast<int>(content.size());
-    object->data = data;
+    object->data = data.release();
     object->flags = ObjectDynamic | ObjectDynamicData;
     return object;
 }
@@ -307,14 +311,18 @@ void FreeObject(Asn1Object_nid_no_patch* object) {
     ASN1_OBJECT_free_nid_postfix(object);
 }
 
+void FreeTypeValue(int type, void* value) {
+    if (type == ObjectType) {
+        FreeObject(static_cast<Asn1Object_nid_no_patch*>(value));
+    } else if (type != BooleanType && type != NullType) {
+        FreeString(static_cast<Asn1String*>(value));
+    }
+}
+
 void FreeType(void* element) {
     auto* type = static_cast<LibreSsl3Asn1Type*>(element);
     if (!type) return;
-    if (type->type == ObjectType) {
-        FreeObject(static_cast<Asn1Object_nid_no_patch*>(type->value));
-    } else if (type->type != BooleanType && type->type != NullType) {
-        FreeString(static_cast<Asn1String*>(type->value));
-    }
+    FreeTypeValue(type->type, type->value);
     free_nid_postfix(type);
 }
 
@@ -328,15 +336,19 @@ void FreeStack(LibreSsl3Stack* stack, void (*release)(void*)) {
     sk_free_nid_postfix(reinterpret_cast<LibreSslStack*>(stack));
 }
 
+struct StackDeleter {
+    void (*release)(void*);
+    void operator()(LibreSsl3Stack* stack) const { FreeStack(stack, release); }
+};
+
 LibreSsl3Stack* NewStack() {
     auto* stack = reinterpret_cast<LibreSsl3Stack*>(sk_new_nid_postfix(nullptr));
     if (!stack) PutError(MallocFailure);
     return stack;
 }
 
-bool Push(LibreSsl3Stack* stack, void* element, void (*release)(void*)) {
+bool Push(LibreSsl3Stack* stack, void* element) {
     if (sk_push_nid_postfix(reinterpret_cast<LibreSslStack*>(stack), element)) return true;
-    release(element);
     PutError(MallocFailure);
     return false;
 }
@@ -367,15 +379,18 @@ void FreeEncContent(LibreSsl3Pkcs7EncContent* data) {
     free_nid_postfix(data);
 }
 
+void FreeIssuerAndSerial(LibreSsl3Pkcs7IssuerAndSerial* value) {
+    if (!value) return;
+    FreeName_nid_no_patch(value->issuer);
+    FreeString(value->serial);
+    free_nid_postfix(value);
+}
+
 void FreeRecipInfo(void* element) {
     auto* info = static_cast<LibreSsl3Pkcs7RecipInfo*>(element);
     if (!info) return;
     FreeString(info->version);
-    if (info->issuerAndSerial) {
-        FreeName_nid_no_patch(info->issuerAndSerial->issuer);
-        FreeString(info->issuerAndSerial->serial);
-        free_nid_postfix(info->issuerAndSerial);
-    }
+    FreeIssuerAndSerial(info->issuerAndSerial);
     FreeAlgor_nid_no_patch(info->keyEncAlgor);
     FreeString(info->encKey);
     FreeCertificateElement(info->cert);
@@ -395,11 +410,7 @@ void FreeSignerInfo(void* element) {
     if (!info) return;
     if (info->pkey) NotImplemented_nid_no_patch("PKCS7_free: signer private key");
     FreeString(info->version);
-    if (info->issuerAndSerial) {
-        FreeName_nid_no_patch(info->issuerAndSerial->issuer);
-        FreeString(info->issuerAndSerial->serial);
-        free_nid_postfix(info->issuerAndSerial);
-    }
+    FreeIssuerAndSerial(info->issuerAndSerial);
     FreeAlgor_nid_no_patch(info->digestAlg);
     FreeStack(info->authAttr, FreeAttribute);
     FreeAlgor_nid_no_patch(info->digestEncAlg);
@@ -533,14 +544,13 @@ LibreSsl3Asn1Type* DecodeAny(const Tlv& value) {
         decoded = NewString(type, value.content);
     }
     if (type != BooleanType && type != NullType && !decoded) return nullptr;
+    struct DecodedValueGuard {
+        int typeId;
+        void* data;
+        ~DecodedValueGuard() { FreeTypeValue(typeId, data); }
+    } guard{type, decoded};
     auto* result = static_cast<LibreSsl3Asn1Type*>(calloc_nid_postfix(1, sizeof(LibreSsl3Asn1Type)));
     if (!result) {
-        LibreSsl3Asn1Type temporary{type, decoded};
-        if (type == ObjectType) {
-            FreeObject(static_cast<Asn1Object_nid_no_patch*>(temporary.value));
-        } else if (type != BooleanType && type != NullType) {
-            FreeString(static_cast<Asn1String*>(temporary.value));
-        }
         PutError(MallocFailure);
         return nullptr;
     }
@@ -548,30 +558,30 @@ LibreSsl3Asn1Type* DecodeAny(const Tlv& value) {
     if (type == BooleanType) {
         *reinterpret_cast<int*>(&result->value) = value.content[0];
     } else {
-        result->value = decoded;
+        result->value = guard.data;
+        guard.data = nullptr;
     }
     return result;
 }
 
 template <typename Element, typename Decode>
 LibreSsl3Stack* DecodeList(std::span<const unsigned char> content, Decode decode, void (*release)(void*)) {
-    LibreSsl3Stack* stack = NewStack();
+    std::unique_ptr<LibreSsl3Stack, StackDeleter> stack(NewStack(), StackDeleter{release});
     if (!stack) return nullptr;
     while (!content.empty()) {
-        Element* element = decode(content);
-        if (!element || !Push(stack, element, release)) {
-            FreeStack(stack, release);
-            return nullptr;
-        }
+        std::unique_ptr<Element, void (*)(void*)> element(decode(content), release);
+        if (!element || !Push(stack.get(), element.get())) return nullptr;
+        element.release();
     }
-    return stack;
+    return stack.release();
 }
 
 LibreSsl3X509Attribute* DecodeAttribute(std::span<const unsigned char>& input) {
     Tlv sequence;
     if (!Next(input, SequenceTag, sequence)) return nullptr;
     std::span<const unsigned char> body = sequence.content;
-    auto* attribute = static_cast<LibreSsl3X509Attribute*>(calloc_nid_postfix(1, sizeof(LibreSsl3X509Attribute)));
+    std::unique_ptr<LibreSsl3X509Attribute, decltype(&FreeAttribute)> attribute(
+        static_cast<LibreSsl3X509Attribute*>(calloc_nid_postfix(1, sizeof(LibreSsl3X509Attribute))), FreeAttribute);
     if (!attribute) {
         PutError(MallocFailure);
         return nullptr;
@@ -591,8 +601,7 @@ LibreSsl3X509Attribute* DecodeAttribute(std::span<const unsigned char>& input) {
         PutError(SequenceLengthMismatch);
         ok = false;
     }
-    if (ok) return attribute;
-    FreeAttribute(attribute);
+    if (ok) return attribute.release();
     return nullptr;
 }
 
@@ -604,7 +613,9 @@ LibreSsl3Pkcs7IssuerAndSerial* DecodeIssuerAndSerial(std::span<const unsigned ch
     Tlv sequence;
     if (!Next(input, SequenceTag, sequence)) return nullptr;
     std::span<const unsigned char> body = sequence.content;
-    auto* value = static_cast<LibreSsl3Pkcs7IssuerAndSerial*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7IssuerAndSerial)));
+    std::unique_ptr<LibreSsl3Pkcs7IssuerAndSerial, decltype(&FreeIssuerAndSerial)> value(
+        static_cast<LibreSsl3Pkcs7IssuerAndSerial*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7IssuerAndSerial))),
+        FreeIssuerAndSerial);
     if (!value) {
         PutError(MallocFailure);
         return nullptr;
@@ -617,10 +628,7 @@ LibreSsl3Pkcs7IssuerAndSerial* DecodeIssuerAndSerial(std::span<const unsigned ch
         PutError(SequenceLengthMismatch);
         ok = false;
     }
-    if (ok) return value;
-    FreeName_nid_no_patch(value->issuer);
-    FreeString(value->serial);
-    free_nid_postfix(value);
+    if (ok) return value.release();
     return nullptr;
 }
 
@@ -628,7 +636,8 @@ LibreSsl3Pkcs7RecipInfo* DecodeRecipInfo(std::span<const unsigned char>& input) 
     Tlv sequence;
     if (!Next(input, SequenceTag, sequence)) return nullptr;
     std::span<const unsigned char> body = sequence.content;
-    auto* info = static_cast<LibreSsl3Pkcs7RecipInfo*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7RecipInfo)));
+    std::unique_ptr<LibreSsl3Pkcs7RecipInfo, decltype(&FreeRecipInfo)> info(
+        static_cast<LibreSsl3Pkcs7RecipInfo*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7RecipInfo))), FreeRecipInfo);
     if (!info) {
         PutError(MallocFailure);
         return nullptr;
@@ -643,8 +652,7 @@ LibreSsl3Pkcs7RecipInfo* DecodeRecipInfo(std::span<const unsigned char>& input) 
         PutError(SequenceLengthMismatch);
         ok = false;
     }
-    if (ok) return info;
-    FreeRecipInfo(info);
+    if (ok) return info.release();
     return nullptr;
 }
 
@@ -683,7 +691,8 @@ LibreSsl3Pkcs7SignerInfo* DecodeSignerInfo(std::span<const unsigned char>& input
     Tlv sequence;
     if (!Next(input, SequenceTag, sequence)) return nullptr;
     std::span<const unsigned char> body = sequence.content;
-    auto* info = static_cast<LibreSsl3Pkcs7SignerInfo*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7SignerInfo)));
+    std::unique_ptr<LibreSsl3Pkcs7SignerInfo, decltype(&FreeSignerInfo)> info(
+        static_cast<LibreSsl3Pkcs7SignerInfo*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7SignerInfo))), FreeSignerInfo);
     if (!info) {
         PutError(MallocFailure);
         return nullptr;
@@ -704,8 +713,7 @@ LibreSsl3Pkcs7SignerInfo* DecodeSignerInfo(std::span<const unsigned char>& input
         PutError(SequenceLengthMismatch);
         ok = false;
     }
-    if (ok) return info;
-    FreeSignerInfo(info);
+    if (ok) return info.release();
     return nullptr;
 }
 
@@ -793,7 +801,8 @@ LibreSsl3Pkcs7Signed* DecodeSigned(std::span<const unsigned char>& input, int de
     Tlv sequence;
     if (!Next(input, SequenceTag, sequence)) return nullptr;
     std::span<const unsigned char> body = sequence.content;
-    auto* data = static_cast<LibreSsl3Pkcs7Signed*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7Signed)));
+    std::unique_ptr<LibreSsl3Pkcs7Signed, decltype(&FreeSigned)> data(
+        static_cast<LibreSsl3Pkcs7Signed*>(calloc_nid_postfix(1, sizeof(LibreSsl3Pkcs7Signed))), FreeSigned);
     if (!data) {
         PutError(MallocFailure);
         return nullptr;
@@ -815,8 +824,7 @@ LibreSsl3Pkcs7Signed* DecodeSigned(std::span<const unsigned char>& input, int de
         PutError(SequenceLengthMismatch);
         ok = false;
     }
-    if (ok) return data;
-    FreeSigned(data);
+    if (ok) return data.release();
     return nullptr;
 }
 
