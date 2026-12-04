@@ -1,4 +1,5 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceJsc/libSceJsc.hpp"
 #include "prx/libSceJsc/src/WtfStringAbi.hpp"
 
@@ -17,6 +18,18 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using Jsc::WtfAbi::CStringBuffer;
 using Jsc::WtfAbi::CStringBuffer;
@@ -358,6 +371,270 @@ void DecodeStrings() {
     activeAllocatorState = nullptr;
 }
 
+std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return static_cast<std::size_t>(info.dwPageSize);
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return static_cast<std::size_t>(size > 0 ? size : 4096);
+#endif
+}
+
+struct GuardedPages {
+    std::uint8_t* base = nullptr;
+    std::size_t pageSize = 0;
+    std::size_t totalBytes = 0;
+
+    explicit GuardedPages(std::size_t count) : pageSize(HostPageSize()), totalBytes(pageSize * count) {
+#ifdef _WIN32
+        base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, totalBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Check(base != nullptr, __LINE__);
+#else
+        void* mapped = mmap(nullptr, totalBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        Check(mapped != MAP_FAILED, __LINE__);
+        base = static_cast<std::uint8_t*>(mapped);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        Check(VirtualFree(base, 0, MEM_RELEASE) != 0, __LINE__);
+#else
+        Check(munmap(base, totalBytes) == 0, __LINE__);
+#endif
+    }
+
+    std::uint8_t* Page(std::size_t index) const { return base + index * pageSize; }
+
+    static void ProtectRange(void* address, std::size_t bytes, bool readable, bool writable) {
+#ifdef _WIN32
+        DWORD mode = PAGE_NOACCESS;
+        if (readable && writable) mode = PAGE_READWRITE;
+        else if (readable) mode = PAGE_READONLY;
+        DWORD previous = 0;
+        Check(VirtualProtect(address, bytes, mode, &previous) != 0, __LINE__);
+#else
+        int mode = PROT_NONE;
+        if (readable) mode |= PROT_READ;
+        if (writable) mode |= PROT_WRITE;
+        Check(mprotect(address, bytes, mode) == 0, __LINE__);
+#endif
+    }
+
+    void ProtectNoAccess(std::size_t index) const { ProtectRange(Page(index), pageSize, false, false); }
+    void ProtectReadOnly(std::size_t index) const { ProtectRange(Page(index), pageSize, true, false); }
+    void ProtectReadWrite(std::size_t index) const { ProtectRange(Page(index), pageSize, true, true); }
+};
+
+struct AccessHookState {
+    std::uintptr_t targetStart = 0;
+    std::uintptr_t targetEnd = 0;
+    void* page = nullptr;
+    std::size_t pageSize = 0;
+    unsigned hits = 0;
+};
+
+AccessHookState* activeReadHook = nullptr;
+AccessHookState* activeWriteHook = nullptr;
+
+void TestReadHook(std::uintptr_t address, std::size_t bytes) {
+    if (!activeReadHook || bytes == 0) return;
+    if (address < activeReadHook->targetEnd && address + bytes > activeReadHook->targetStart) {
+        ++activeReadHook->hits;
+        GuardedPages::ProtectRange(activeReadHook->page, activeReadHook->pageSize, true, true);
+    }
+}
+
+void TestWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (!activeWriteHook || bytes == 0) return;
+    if (address < activeWriteHook->targetEnd && address + bytes > activeWriteHook->targetStart) {
+        ++activeWriteHook->hits;
+        GuardedPages::ProtectRange(activeWriteHook->page, activeWriteHook->pageSize, true, true);
+    }
+}
+
+void PersistenceGuestPointers() {
+    GuardedPages pages(6);
+    const std::size_t pageSize = pages.pageSize;
+    pages.ProtectNoAccess(1);
+
+    TestAllocatorState state{};
+    activeAllocatorState = &state;
+    const PersistenceAllocator allocator{&TestAllocate, &TestDeallocate};
+    RegisterPersistenceAllocator_nid_no_patch(&allocator);
+
+    auto* guardDecoder = reinterpret_cast<PersistenceDecoder*>(pages.Page(1));
+    errno = 71;
+    Check(ThrowsInvalidArgument([&] {
+        (void)_ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6decodeERNS0_7DecoderE(guardDecoder);
+    }), __LINE__);
+    Check(errno == 71, __LINE__);
+
+    PersistenceDecoder badBufDecoder{};
+    badBufDecoder.buffer = pages.Page(1);
+    badBufDecoder.bufferPosition = pages.Page(1);
+    badBufDecoder.bufferEnd = pages.Page(1) + 20;
+    badBufDecoder.sha1 = Make({InitialHash, {}, 0, ""});
+    errno = 72;
+    Check(ThrowsInvalidArgument([&] {
+        (void)_ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6decodeERNS0_7DecoderE(&badBufDecoder);
+    }), __LINE__);
+    Check(errno == 72 && badBufDecoder.bufferPosition == pages.Page(1), __LINE__);
+
+    const std::vector<std::uint8_t> validDigestBytes(20, 0x3C);
+    auto* roDecoder = reinterpret_cast<PersistenceDecoder*>(pages.Page(2));
+    *roDecoder = Decoder(validDigestBytes);
+    pages.ProtectReadOnly(2);
+    errno = 73;
+    Check(ThrowsInvalidArgument([&] {
+        (void)_ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6decodeERNS0_7DecoderE(roDecoder);
+    }), __LINE__);
+    Check(errno == 73 && roDecoder->bufferPosition == validDigestBytes.data(), __LINE__);
+    pages.ProtectReadWrite(2);
+
+    auto* guardEncoder = reinterpret_cast<PersistenceEncoder*>(pages.Page(1));
+    const SHA1Digest sampleDigest{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+    errno = 74;
+    Check(ThrowsInvalidArgument([&] {
+        _ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6encodeERNS0_7EncoderERKS3_(guardEncoder, &sampleDigest);
+    }), __LINE__);
+    Check(errno == 74, __LINE__);
+
+    PersistenceEncoder validEncoder{};
+    ResetEncoder(validEncoder, Make({InitialHash, {}, 0, ""}));
+    const auto* guardDigest = reinterpret_cast<const SHA1Digest*>(pages.Page(1));
+    errno = 75;
+    Check(ThrowsInvalidArgument([&] {
+        _ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6encodeERNS0_7EncoderERKS3_(&validEncoder, guardDigest);
+    }), __LINE__);
+    Check(errno == 75 && validEncoder.size == 0, __LINE__);
+
+    validEncoder.buffer = pages.Page(2);
+    validEncoder.capacity = static_cast<unsigned>(pageSize);
+    validEncoder.size = 0;
+    std::memset(pages.Page(2), 0xCC, 32);
+    pages.ProtectReadOnly(2);
+    errno = 76;
+    Check(ThrowsInvalidArgument([&] {
+        _ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6encodeERNS0_7EncoderERKS3_(&validEncoder, &sampleDigest);
+    }), __LINE__);
+    Check(errno == 76 && validEncoder.size == 0 && pages.Page(2)[0] == 0xCC, __LINE__);
+    pages.ProtectReadWrite(2);
+
+    GuardedPages encPages(3);
+    auto* roEncoder = reinterpret_cast<PersistenceEncoder*>(encPages.Page(0));
+    ResetEncoder(*roEncoder, Make({InitialHash, {}, 0, ""}), 4080);
+    std::uint8_t* roEncBuf = roEncoder->buffer;
+    GuardedPages::ProtectRange(encPages.Page(0), encPages.totalBytes, true, false);
+    const std::size_t allocsBeforeRoEnc = state.allocateCalls;
+    errno = 77;
+    Check(ThrowsInvalidArgument([&] {
+        _ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6encodeERNS0_7EncoderERKS3_(roEncoder, &sampleDigest);
+    }), __LINE__);
+    Check(errno == 77 && state.allocateCalls == allocsBeforeRoEnc && roEncoder->buffer == roEncBuf && roEncoder->size == 4080, __LINE__);
+    GuardedPages::ProtectRange(encPages.Page(0), encPages.totalBytes, true, true);
+
+    const auto cstrStream = Stream({Word(4), Bytes("test")});
+    auto cstrDecoder = Decoder(cstrStream);
+    auto* guardCstrResult = reinterpret_cast<OptionalCString*>(pages.Page(1));
+    const std::size_t allocsBeforeCstr = state.allocateCalls;
+    errno = 78;
+    Check(ThrowsInvalidArgument([&] {
+        (void)_ZN3WTF11Persistence5CoderINS_7CStringEE6decodeERNS0_7DecoderE(guardCstrResult, &cstrDecoder);
+    }), __LINE__);
+    Check(errno == 78 && state.allocateCalls == allocsBeforeCstr && cstrDecoder.bufferPosition == cstrStream.data(), __LINE__);
+
+    OptionalCString cstrOut{};
+    const auto straddlingHeader = Word(static_cast<std::uint32_t>(pageSize));
+    std::memcpy(pages.Page(1) - 8, straddlingHeader.data(), 4);
+    std::memset(pages.Page(1) - 4, 'z', 4);
+    PersistenceDecoder straddlingCstrDec{};
+    straddlingCstrDec.buffer = pages.Page(1) - 8;
+    straddlingCstrDec.bufferPosition = pages.Page(1) - 8;
+    straddlingCstrDec.bufferEnd = pages.Page(1) - 8 + 4 + pageSize;
+    straddlingCstrDec.sha1 = Make({InitialHash, {}, 0, ""});
+    errno = 79;
+    Check(ThrowsInvalidArgument([&] {
+        (void)_ZN3WTF11Persistence5CoderINS_7CStringEE6decodeERNS0_7DecoderE(&cstrOut, &straddlingCstrDec);
+    }), __LINE__);
+    Check(errno == 79 && state.allocateCalls == allocsBeforeCstr && straddlingCstrDec.bufferPosition == pages.Page(1) - 8, __LINE__);
+
+    const auto strStream = Stream({Word(2), {1}, Bytes("ok")});
+    auto strDecoder = Decoder(strStream);
+    auto* guardStrResult = reinterpret_cast<OptionalString*>(pages.Page(1));
+    errno = 80;
+    Check(ThrowsInvalidArgument([&] {
+        (void)_ZN3WTF11Persistence5CoderINS_6StringEE6decodeERNS0_7DecoderE(guardStrResult, &strDecoder);
+    }), __LINE__);
+    Check(errno == 80 && state.allocateCalls == allocsBeforeCstr && strDecoder.bufferPosition == strStream.data(), __LINE__);
+
+    OptionalString strOut{};
+    std::memcpy(pages.Page(1) - 9, straddlingHeader.data(), 4);
+    pages.Page(1)[-5] = 1;
+    std::memset(pages.Page(1) - 4, 'q', 4);
+    PersistenceDecoder straddlingStrDec{};
+    straddlingStrDec.buffer = pages.Page(1) - 9;
+    straddlingStrDec.bufferPosition = pages.Page(1) - 9;
+    straddlingStrDec.bufferEnd = pages.Page(1) - 9 + 5 + pageSize;
+    straddlingStrDec.sha1 = Make({InitialHash, {}, 0, ""});
+    errno = 81;
+    Check(ThrowsInvalidArgument([&] {
+        (void)_ZN3WTF11Persistence5CoderINS_6StringEE6decodeERNS0_7DecoderE(&strOut, &straddlingStrDec);
+    }), __LINE__);
+    Check(errno == 81 && state.allocateCalls == allocsBeforeCstr && straddlingStrDec.bufferPosition == pages.Page(1) - 9, __LINE__);
+
+    std::memcpy(pages.Page(3), strStream.data(), strStream.size());
+    pages.ProtectNoAccess(3);
+    PersistenceDecoder trappedStrDec{};
+    trappedStrDec.buffer = pages.Page(3);
+    trappedStrDec.bufferPosition = pages.Page(3);
+    trappedStrDec.bufferEnd = pages.Page(3) + strStream.size();
+    trappedStrDec.sha1 = Make({InitialHash, {}, 0, ""});
+    AccessHookState readState{
+        reinterpret_cast<std::uintptr_t>(pages.Page(3)),
+        reinterpret_cast<std::uintptr_t>(pages.Page(3)) + strStream.size(),
+        pages.Page(3),
+        pageSize,
+        0,
+    };
+    activeReadHook = &readState;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&TestReadHook);
+    OptionalString trappedStrOut{};
+    Check(_ZN3WTF11Persistence5CoderINS_6StringEE6decodeERNS0_7DecoderE(&trappedStrOut, &trappedStrDec) == &trappedStrOut, __LINE__);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    activeReadHook = nullptr;
+    Check(readState.hits >= 1 && trappedStrOut.hasValue && trappedStrOut.value != nullptr, __LINE__);
+    Check(trappedStrOut.value->length == 2 && std::memcmp(trappedStrOut.value->data, "ok", 2) == 0, __LINE__);
+    TestDeallocate(trappedStrOut.value);
+
+    auto* watchedRes = reinterpret_cast<OptionalCString*>(pages.Page(4));
+    std::memset(watchedRes, 0x5A, sizeof(OptionalCString));
+    pages.ProtectReadOnly(4);
+    AccessHookState writeState{
+        reinterpret_cast<std::uintptr_t>(watchedRes),
+        reinterpret_cast<std::uintptr_t>(watchedRes) + sizeof(OptionalCString),
+        pages.Page(4),
+        pageSize,
+        0,
+    };
+    activeWriteHook = &writeState;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&TestWriteHook);
+    auto watchedDec = Decoder(cstrStream);
+    Check(_ZN3WTF11Persistence5CoderINS_7CStringEE6decodeERNS0_7DecoderE(watchedRes, &watchedDec) == watchedRes, __LINE__);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    activeWriteHook = nullptr;
+    Check(writeState.hits >= 1 && watchedRes->hasValue && watchedRes->value.buffer != nullptr, __LINE__);
+    Check(std::memcmp(watchedRes->value.buffer + 1, "test", 5) == 0, __LINE__);
+    TestDeallocate(watchedRes->value.buffer);
+
+    Check(state.liveAllocations.empty(), __LINE__);
+    RegisterPersistenceAllocator_nid_no_patch(nullptr);
+    activeAllocatorState = nullptr;
+}
+
 }
 
 int main() {
@@ -670,5 +947,6 @@ int main() {
     }
     DecodeCStrings();
     DecodeStrings();
+    PersistenceGuestPointers();
     return 0;
 }
