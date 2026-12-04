@@ -357,6 +357,19 @@ jobs:
           repeat=until-pass:2
           if [ "$RUNNER_OS" = Windows ]; then repeat=until-pass:3; fi
           ctest --test-dir build-relinker --output-on-failure --timeout 120 --parallel 4 --no-tests=error --repeat "$repeat" --output-log ctest.log
+      - name: List failed tests
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          [ -f ctest.log ] || exit 0
+          awk '{ sub(/\r$/, "") }
+            /^The following tests FAILED:/ { listing = 1; next }
+            listing && /^[ \t]+[0-9]+ - / { name = $0; sub(/^[ \t]+[0-9]+ - /, "", name); sub(/\)[^)]*$/, "", name)
+              match(name, /.* \(/); why = substr(name, RLENGTH + 1); name = substr(name, 1, RLENGTH - 2)
+              if (!count++) printf "### Failed tests on %s\n\n", ENVIRON["RUNNER_OS"] >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "- `%s` (%s)\n", name, why >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "::error title=Failed test::%s (%s) on %s\n", name, why, ENVIRON["RUNNER_OS"]; next }
+            { listing = 0 }' ctest.log
       - name: Report slow and flaky tests
         if: ${{ !cancelled() }}
         run: |
@@ -612,6 +625,28 @@ jobs:
           ccache --show-config
           dpkg-query -W mesa-vulkan-drivers
           grep -m1 '^model name' /proc/cpuinfo
+      - name: Check CMake and CTest on the Linux runner
+        shell: bash
+        env:
+          CMAKE_VERSION: 4.2.3
+          CMAKE_SHA256: 5bb505d5e0cca0480a330f7f27ccf52c2b8b5214c5bba97df08899f5ef650c23
+        run: |
+          probe=$(mktemp "$RUNNER_TEMP/ctest-probe.XXXXXX")
+          trap 'rm -f "$probe"' EXIT
+          cat > "$probe" <<'CMAKE'
+          execute_process(COMMAND "${CMAKE_CTEST_COMMAND}" --version COMMAND_ERROR_IS_FATAL ANY)
+          CMAKE
+          if cmake -P "$probe"; then exit 0; fi
+
+          echo "::warning::The runner CMake or its companion CTest could not start. Using the Kitware bundle."
+          dir=$(mktemp -d "$RUNNER_TEMP/anyps5-cmake.XXXXXX")
+          name=cmake-$CMAKE_VERSION-linux-x86_64.tar.gz
+          curl -fsSL --retry 3 -o "$dir/$name" "https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION/$name"
+          echo "$CMAKE_SHA256  $dir/$name" | sha256sum -c -
+          tar -xzf "$dir/$name" --strip-components=1 -C "$dir"
+          rm "$dir/$name"
+          "$dir/bin/cmake" -P "$probe"
+          echo "$dir/bin" >> "$GITHUB_PATH"
       - name: Install the wild linker
         shell: bash
         env:
@@ -734,6 +769,19 @@ jobs:
       - name: Report compiler cache statistics
         if: ${{ !cancelled() }}
         run: ccache --show-stats
+      - name: List failed tests
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          [ -f ctest.log ] || exit 0
+          awk '{ sub(/\r$/, "") }
+            /^The following tests FAILED:/ { listing = 1; next }
+            listing && /^[ \t]+[0-9]+ - / { name = $0; sub(/^[ \t]+[0-9]+ - /, "", name); sub(/\)[^)]*$/, "", name)
+              match(name, /.* \(/); why = substr(name, RLENGTH + 1); name = substr(name, 1, RLENGTH - 2)
+              if (!count++) printf "### Failed tests on %s\n\n", ENVIRON["RUNNER_OS"] >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "- `%s` (%s)\n", name, why >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "::error title=Failed test::%s (%s) on %s\n", name, why, ENVIRON["RUNNER_OS"]; next }
+            { listing = 0 }' ctest.log
       - name: Report tests slower than 30 s
         if: ${{ !cancelled() }}
         shell: bash
@@ -858,7 +906,7 @@ jobs:
           fi
           echo "$(cygpath -w "$(dirname "$dll")")" >> "$GITHUB_PATH"
           echo "loader: $dll"
-      - uses: hendrikmuhs/ccache-action@v1.2.24
+      - uses: hendrikmuhs/ccache-action@v1.2.26
         with:
           key: ${{ github.event_name == 'workflow_dispatch' && 'dispatch-windows' || 'windows' }}
           restore-keys: ${{ github.event_name == 'workflow_dispatch' && 'windows' || '' }}
@@ -962,7 +1010,7 @@ jobs:
         run: python tools/check_skips.py build/video_out.xml --job windows --require-tests
       - name: Upload the video output test report
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: video-out-report
           path: |
@@ -993,6 +1041,19 @@ jobs:
       - name: Report compiler cache statistics
         if: ${{ !cancelled() }}
         run: ccache --show-stats
+      - name: List failed tests
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          [ -f ctest.log ] || exit 0
+          awk '{ sub(/\r$/, "") }
+            /^The following tests FAILED:/ { listing = 1; next }
+            listing && /^[ \t]+[0-9]+ - / { name = $0; sub(/^[ \t]+[0-9]+ - /, "", name); sub(/\)[^)]*$/, "", name)
+              match(name, /.* \(/); why = substr(name, RLENGTH + 1); name = substr(name, 1, RLENGTH - 2)
+              if (!count++) printf "### Failed tests on %s\n\n", ENVIRON["RUNNER_OS"] >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "- `%s` (%s)\n", name, why >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "::error title=Failed test::%s (%s) on %s\n", name, why, ENVIRON["RUNNER_OS"]; next }
+            { listing = 0 }' ctest.log
       - name: Report slow and flaky tests
         if: ${{ !cancelled() }}
         shell: bash
