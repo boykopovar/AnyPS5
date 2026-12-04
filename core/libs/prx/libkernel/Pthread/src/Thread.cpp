@@ -638,9 +638,14 @@ std::unique_lock<std::mutex> LockMainGuestThread_nid_no_patch(PthreadPrivate*& t
 }
 
 PthreadPrivate::~PthreadPrivate() {
-    auto& registry = CpuClocks();
-    std::lock_guard lock(registry.lock);
-    registry.threads.erase(cpuClockThread);
+    {
+        auto& registry = CpuClocks();
+        std::lock_guard lock(registry.lock);
+        registry.threads.erase(cpuClockThread);
+    }
+#ifdef __linux__
+    if (TimedWait::BoundPendingRaise() == &pendingException) TimedWait::BindPendingRaise(nullptr);
+#endif
 }
 
 void* PthreadPrivate::operator new(std::size_t bytes) {
@@ -945,6 +950,9 @@ static void finishThread(PthreadPrivate* self, void* retval) {
         throw std::runtime_error("Finishing an unregistered guest thread");
     if (CurrentGuestState().finishing)
         throw std::runtime_error("Guest thread is already finishing");
+#ifdef __linux__
+    TimedWait::DeliverDeferred();
+#endif
     CurrentGuestState().finishing = true;
     CurrentGuestState().exiting = true;
     UnregisterStack(self);
@@ -955,6 +963,14 @@ static void finishThread(PthreadPrivate* self, void* retval) {
     {
         std::unique_lock<std::mutex> lk(self->_join_mtx);
         self->_retval = retval;
+#ifdef __linux__
+        while (TimedWait::PendingRaiseDeliverable()) {
+            lk.unlock();
+            TimedWait::DeliverDeferred();
+            lk.lock();
+        }
+        TimedWait::BindPendingRaise(nullptr);
+#endif
         self->_finished.store(true, std::memory_order_release);
     }
     self->_join_cv.NotifyAll();
@@ -1027,6 +1043,9 @@ static void RunThread(std::unique_ptr<ThreadArgs> args) {
     PthreadPrivate* self = args->self;
     BindHostCpuClock(self);
     TimedWait::BindThreadWaitState(&self->waitCount);
+#ifdef __linux__
+    TimedWait::BindPendingRaise(&self->pendingException);
+#endif
     CurrentGuestState().current = self;
     asm volatile("fldcw %0" : : "m"(GUEST_THREAD_FPU_CONTROL));
     RegisterStack(self);
@@ -1048,6 +1067,7 @@ static void RunThread(std::unique_ptr<ThreadArgs> args) {
     pthread_sigmask(SIG_SETMASK, &hostMask, nullptr);
 #else
     pthread_sigmask(SIG_SETMASK, &signalMask, nullptr);
+    TimedWait::DeliverDeferred();
 #endif
 #endif
     finishThread(self, Aps5CallGuestEntry_nid_no_patch(entry, arg));
@@ -1548,6 +1568,9 @@ Pthread APS5_VABI scePthreadSelf() {
         adoptedThread->threadId = std::this_thread::get_id();
         adoptedThread->hostThread = pthread_self();
         SetStackFromHost(adoptedThread.get());
+#ifdef __linux__
+        TimedWait::BindPendingRaise(&adoptedThread->pendingException);
+#endif
         CurrentGuestState().current = adoptedThread.get();
     }
 #endif
@@ -1563,7 +1586,9 @@ void APS5_VABI scePthreadYield() {
         spins = 0;
     }
     lastTsc = now;
-    if (SwitchToThread()) {
+    const BOOL switched = SwitchToThread();
+    TimedWait::ReapDeliveryDrain();
+    if (switched) {
         spins = 0;
         return;
     }
@@ -1573,8 +1598,12 @@ void APS5_VABI scePthreadYield() {
     }
     spins = 0;
     Sleep(1);
+    TimedWait::ReapDeliveryDrain();
     lastTsc = __rdtsc();
 #else
+#ifdef __linux__
+    const TimedWait::DeliveryAllowance allowance;
+#endif
     std::this_thread::yield();
 #endif
 }
@@ -1751,7 +1780,7 @@ int APS5_VABI scePthreadSetprio(Pthread thread, int prio) {
 }
 
 static std::mutex sceOnceMutex;
-static std::condition_variable sceOnceChanged;
+static TimedWait::Condition sceOnceChanged;
 static std::unordered_set<int32_t*> sceOnceRunning;
 
 static bool ReadSceOnceState(const int32_t* once, int32_t& state) {
@@ -1775,7 +1804,7 @@ static void APS5_VABI ResetOnce(void* once) {
         WriteSceOnceState(control, 0);
         sceOnceRunning.erase(control);
     }
-    sceOnceChanged.notify_all();
+    sceOnceChanged.NotifyAll();
 }
 
 int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
@@ -1784,7 +1813,7 @@ int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
     constexpr int32_t Done = 1;
     constexpr int32_t Running = 2;
     std::unique_lock lock(sceOnceMutex);
-    sceOnceChanged.wait(lock, [&] {
+    sceOnceChanged.Wait(lock, [&] {
         return !sceOnceRunning.contains(once);
     });
     int32_t state = Never;
@@ -1795,7 +1824,7 @@ int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
     if (!WriteSceOnceState(once, Running)) {
         sceOnceRunning.erase(once);
         lock.unlock();
-        sceOnceChanged.notify_all();
+        sceOnceChanged.NotifyAll();
         return SCE_KERNEL_ERROR_EFAULT;
     }
     lock.unlock();
@@ -1815,7 +1844,7 @@ int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
     const bool updated = WriteSceOnceState(once, Done);
     sceOnceRunning.erase(once);
     lock.unlock();
-    sceOnceChanged.notify_all();
+    sceOnceChanged.NotifyAll();
     return updated ? SCE_OK : SCE_KERNEL_ERROR_EFAULT;
 }
 

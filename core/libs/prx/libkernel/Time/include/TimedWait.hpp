@@ -14,6 +14,10 @@
 #include <semaphore.h>
 #endif
 
+#if defined(__linux__) && defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 35))
+#define LIBKERNEL_EXCEPTION_FIND_OBJECT 1
+#endif
+
 namespace TimedWait {
 
 bool Coarse();
@@ -39,12 +43,46 @@ public:
 
 void DeliverDeferred();
 
+#ifndef _WIN32
+class DeliveryAllowance {
+public:
+    DeliveryAllowance();
+    ~DeliveryAllowance();
+    DeliveryAllowance(const DeliveryAllowance&) = delete;
+    DeliveryAllowance& operator=(const DeliveryAllowance&) = delete;
+
+private:
+    int depth;
+};
+#endif
+
+#ifdef __linux__
+void BindPendingRaise(std::atomic<int>* pending);
+std::atomic<int>* BoundPendingRaise();
+bool DeliveryDeferred();
+bool DeliveryAllowed();
+bool PendingRaiseDeliverable();
+
+class DeliveryRun {
+public:
+    DeliveryRun();
+    ~DeliveryRun();
+    DeliveryRun(const DeliveryRun&) = delete;
+    DeliveryRun& operator=(const DeliveryRun&) = delete;
+
+private:
+    int depth;
+};
+#endif
+
 #ifdef _WIN32
 void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, void (*run)(void*), void* argument);
 void ReapDeliveryDrain();
 std::size_t DeliveryDrainPending();
 void SetDeliveryDrainPostHook(void (*hook)());
+#endif
 
+#if defined(_WIN32) || defined(__linux__)
 constexpr unsigned PARK_SPINS = 1000;
 
 void SpinPause();
@@ -73,7 +111,7 @@ bool ParkAcquire(const void* key, TTryLock tryLock, const std::uint64_t* deadlin
 
 template <class TTryLock, class TTryLockFor>
 bool AcquireUntil(const void* key, std::uint64_t deadlineNanos, TTryLock tryLock, TTryLockFor tryLockFor) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     if (!Coarse()) return ParkAcquire(key, tryLock, &deadlineNanos);
 #endif
     static_cast<void>(key);
@@ -93,7 +131,7 @@ public:
 
     template <class TLock>
     void Wait(TLock& lock) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
         if (!Coarse()) {
             Waiter* waiter = enqueue();
             lock.unlock();
@@ -108,7 +146,7 @@ public:
 
     template <class TLock>
     bool WaitUntil(TLock& lock, std::uint64_t deadlineNanos) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
         if (!Coarse()) {
             Waiter* waiter = enqueue();
             lock.unlock();
@@ -141,7 +179,7 @@ private:
         ~CoarseWaiter() { count.fetch_sub(1, std::memory_order_release); }
     };
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     Waiter* enqueue();
     void unlink(Waiter* waiter);
     void waitSignal(Waiter* waiter);
@@ -158,7 +196,9 @@ private:
 #ifdef _WIN32
 using SingleWaiterCondition = Condition;
 #else
+#ifndef __linux__
 bool DeferDelivery(int signum);
+#endif
 
 class SingleWaiterCondition {
 public:

@@ -41,9 +41,6 @@
 #include <string_view>
 #include <dlfcn.h>
 #include <link.h>
-#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 35))
-#define LIBKERNEL_EXCEPTION_FIND_OBJECT 1
-#endif
 #endif
 
 #ifdef _WIN32
@@ -1174,8 +1171,7 @@ void ToHost(const GuestMcontext& m, mcontext_t& host) {
 }
 #endif
 
-void Deliver(int signum, siginfo_t*, void* context) {
-    if (TimedWait::DeferDelivery(signum)) return;
+GuestExceptionHandler DeliveredHandler() {
     const auto handler = Handler(RaisedSignal);
     if (handler == nullptr) {
         static constexpr char message[] = "sceKernelRaiseException: the handler was removed before the signal was delivered\n";
@@ -1183,12 +1179,23 @@ void Deliver(int signum, siginfo_t*, void* context) {
         (void)written;
         std::abort();
     }
+    return handler;
+}
+
+void RunHandler(GuestExceptionHandler handler, void* context) {
     auto& host = static_cast<ucontext_t*>(context)->uc_mcontext;
     GuestUcontext ucontext{};
     FromHost(host, ucontext.mcontext);
     CallHandler(handler, RaisedSignal, ucontext);
     ToHost(ucontext.mcontext, host);
 }
+
+#ifndef __linux__
+void Deliver(int signum, siginfo_t*, void* context) {
+    if (TimedWait::DeferDelivery(signum)) return;
+    RunHandler(DeliveredHandler(), context);
+}
+#endif
 
 #ifdef __linux__
 constexpr std::array<int, 4> FaultSignals{SIGSEGV, SIGBUS, SIGILL, SIGFPE};
@@ -1257,6 +1264,27 @@ bool GuestCode(std::uintptr_t rip) {
     return name.empty() || name.ends_with(GuestModuleSuffix);
 }
 
+bool RaisePlaced(std::uintptr_t rip) {
+#ifdef LIBKERNEL_EXCEPTION_FIND_OBJECT
+    return TimedWait::DeliveryAllowed() || GuestCode(rip);
+#else
+    static_cast<void>(rip);
+    return true;
+#endif
+}
+
+void Deliver(int, siginfo_t*, void* context) {
+    const int savedErrno = errno;
+    auto* pending = TimedWait::BoundPendingRaise();
+    const auto rip = static_cast<std::uintptr_t>(static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_RIP]);
+    if (pending != nullptr && pending->load(std::memory_order_acquire) != 0 && !TimedWait::DeliveryDeferred() && RaisePlaced(rip)
+        && pending->exchange(0, std::memory_order_acq_rel) != 0) {
+        const TimedWait::DeliveryRun running;
+        RunHandler(DeliveredHandler(), context);
+    }
+    errno = savedErrno;
+}
+
 void ChainFault(int hostSignal, siginfo_t* info, void* context) {
     for (std::size_t i = 0; i < FaultSignals.size(); ++i) {
         if (FaultSignals[i] != hostSignal) continue;
@@ -1310,6 +1338,7 @@ void InstallFaultDelivery() {
 
 void InstallDelivery() {
     static const bool installed = [] {
+        static_cast<void>(TimedWait::Coarse());
         struct sigaction action{};
         action.sa_sigaction = Deliver;
         action.sa_flags = SA_SIGINFO | SA_RESTART;
@@ -1344,6 +1373,103 @@ private:
     sigset_t previous;
 };
 
+#ifdef __linux__
+constexpr auto ResendFirst = std::chrono::microseconds(50);
+constexpr auto ResendLongest = std::chrono::milliseconds(1);
+
+struct PendingRaise {
+    Pthread thread;
+    std::int64_t tid;
+
+    friend bool operator==(const PendingRaise&, const PendingRaise&) = default;
+};
+
+void AddOnce(std::vector<PendingRaise>& raises, const PendingRaise& raise) {
+    if (std::find(raises.begin(), raises.end(), raise) == raises.end()) raises.push_back(raise);
+}
+
+bool Resend(const PendingRaise& raise) {
+    const auto live = LockLiveGuestThread(raise.thread);
+    if (!live.owns_lock() || raise.thread->tid != raise.tid) return false;
+    if (raise.thread->suspended.load(std::memory_order_acquire)) return true;
+    std::lock_guard lock(raise.thread->_join_mtx);
+    if (raise.thread->_finished.load(std::memory_order_acquire) || raise.thread->pendingException.load(std::memory_order_acquire) == 0) return false;
+    return Send(raise.thread);
+}
+
+class RaiseDeliverer {
+public:
+    void Add(PendingRaise raise) {
+        {
+            std::lock_guard lock(mutex);
+            AddOnce(pending, raise);
+            if (!started) {
+                started = true;
+                std::thread([this] { run(); }).detach();
+            }
+        }
+        wake.notify_one();
+    }
+
+private:
+    void run() {
+        sigset_t blocked;
+        sigfillset(&blocked);
+        pthread_sigmask(SIG_BLOCK, &blocked, nullptr);
+        std::vector<PendingRaise> sweep;
+        auto delay = ResendFirst;
+        for (;;) {
+            {
+                std::unique_lock lock(mutex);
+                if (sweep.empty()) wake.wait(lock, [this] { return !pending.empty(); });
+                if (!pending.empty()) delay = ResendFirst;
+                for (const auto& raise : pending) AddOnce(sweep, raise);
+                pending.clear();
+            }
+            std::this_thread::sleep_for(delay);
+            delay = std::min<std::chrono::microseconds>(delay * 2, ResendLongest);
+            try {
+                std::erase_if(sweep, [](const PendingRaise& raise) { return !Resend(raise); });
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "[exception] signal 0x%x: %s\n", RaisedSignal, error.what());
+                std::abort();
+            }
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::vector<PendingRaise> pending;
+    bool started = false;
+};
+
+RaiseDeliverer& Deliverer() {
+    static auto& deliverer = *new RaiseDeliverer();
+    return deliverer;
+}
+
+bool RaiseOn(Pthread thread) {
+    InstallDelivery();
+    if (thread == scePthreadSelf()) {
+        thread->pendingException.store(HostSignal, std::memory_order_release);
+        TimedWait::DeliverDeferred();
+        return true;
+    }
+    std::int64_t tid = 0;
+    {
+        HostSignalBlock block;
+        const auto live = LockLiveGuestThread(thread);
+        if (!live.owns_lock()) return false;
+        std::lock_guard lock(thread->_join_mtx);
+        if (thread->_finished.load(std::memory_order_acquire)) return false;
+        thread->pendingException.store(HostSignal, std::memory_order_release);
+        if (!Send(thread)) return false;
+        tid = thread->tid;
+    }
+    Deliverer().Add({thread, tid});
+    return true;
+}
+#else
 bool RaiseOn(Pthread thread) {
     InstallDelivery();
     if (thread == scePthreadSelf()) return Send(thread);
@@ -1354,6 +1480,7 @@ bool RaiseOn(Pthread thread) {
     if (thread->_finished.load(std::memory_order_acquire)) return false;
     return Send(thread);
 }
+#endif
 #endif
 
 }

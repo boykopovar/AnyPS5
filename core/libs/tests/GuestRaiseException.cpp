@@ -4,6 +4,8 @@
 #include "prx/libkernel/Semaphore/include/Semaphore.hpp"
 #include "prx/libkernel/Pthread/include/Rwlock.hpp"
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
+#include "prx/libkernel/Pthread/include/Cond.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
@@ -15,15 +17,22 @@
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #ifdef _WIN32
 #include <windows.h>
+#endif
+#ifdef __linux__
+#include <dlfcn.h>
+#include <link.h>
+#include <vector>
 #endif
 
 static constexpr int GUEST_SIGUSR1 = 30;
 static constexpr int Repeats = 50;
 static constexpr std::size_t R12Offset = 0xa0;
 static constexpr std::size_t R13Offset = 0xa8;
+static constexpr std::size_t RipOffset = 0xe0;
 static constexpr std::size_t Xmm8Offset = 0x140 + 160 + 8 * 16;
 static constexpr std::size_t MxcsrOffset = 0x140 + 24;
 static constexpr std::size_t FpformatOffset = 0x110;
@@ -42,6 +51,7 @@ static void Require(bool value) { if (!value) std::abort(); }
 static std::atomic<int> calls{0};
 static std::atomic<std::thread::id> handlerThread;
 static std::atomic<std::uint64_t> handlerRsp{0};
+static std::atomic<std::uint64_t> handlerRip{0};
 static std::atomic<std::uintptr_t> handlerFrame{0};
 static std::atomic<Pthread> handlerSelf{nullptr};
 static std::atomic<bool> clobberVectors{false};
@@ -56,6 +66,9 @@ static void APS5_VABI Handler(int signum, void* context) {
     auto* bytes = static_cast<unsigned char*>(context);
     std::uint64_t rsp = 0;
     std::memcpy(&rsp, bytes + 0xf8, sizeof(rsp));
+    std::uint64_t rip = 0;
+    std::memcpy(&rip, bytes + RipOffset, sizeof(rip));
+    handlerRip.store(rip);
     std::uint64_t fpformat = 0;
     std::uint64_t ownedfp = 0;
     std::memcpy(&fpformat, bytes + FpformatOffset, sizeof(fpformat));
@@ -152,14 +165,41 @@ static std::atomic<int> hostAcquired{0};
 static void* APS5_VABI HostBlocked(void* arg) {
     auto& worker = *static_cast<Worker*>(arg);
     worker.id = std::this_thread::get_id();
+    volatile std::uint64_t spins = 0;
     for (int round = 0; round < HostRounds; ++round) {
-        while (hostRound.load() != round) std::this_thread::yield();
+        while (hostRound.load() != round) spins = spins + 1;
         worker.started.store(true);
         std::lock_guard lock(hostLock);
         hostAcquired.store(round + 1);
     }
+    while (hostRound.load() != HostRounds) spins = spins + 1;
     return nullptr;
 }
+
+#ifdef LIBKERNEL_EXCEPTION_FIND_OBJECT
+static bool InExecutable(std::uint64_t address) {
+    Dl_info info{};
+    link_map* map = nullptr;
+    if (dladdr1(reinterpret_cast<const void*>(address), &info, reinterpret_cast<void**>(&map), RTLD_DL_LINKMAP) == 0 || map == nullptr) return false;
+    return map->l_name == nullptr || map->l_name[0] == '\0';
+}
+
+static constexpr std::size_t HostBusyBytes = 64u << 20u;
+static std::atomic<int> hostBusyRound{-1};
+
+static void* APS5_VABI HostBusy(void* arg) {
+    auto& worker = *static_cast<Worker*>(arg);
+    worker.id = std::this_thread::get_id();
+    std::vector<unsigned char> buffer(HostBusyBytes, 0);
+    volatile std::uint64_t spins = 0;
+    for (int round = 0; round < HostRounds; ++round) {
+        hostBusyRound.store(round);
+        Require(std::memchr(buffer.data(), 1, buffer.size()) == nullptr);
+        while (hostBusyRound.load() == round) spins = spins + 1;
+    }
+    return nullptr;
+}
+#endif
 
 static constexpr int LeavingRounds = 100;
 static std::atomic<int> leavingRound{0};
@@ -339,7 +379,8 @@ static void* APS5_VABI Spinning(void* arg) {
 static std::atomic<bool> startingRelease{false};
 
 static void* APS5_VABI Starting(void*) {
-    while (!startingRelease.load()) std::this_thread::yield();
+    volatile std::uint64_t spins = 0;
+    while (!startingRelease.load()) spins = spins + 1;
     return nullptr;
 }
 
@@ -490,12 +531,16 @@ static void RequireInRound(bool value, const char* name, int round, const char* 
     std::abort();
 }
 
-static void HandlerLeavesAddressLock(PthreadEntry entry, const char* name) {
+static bool WakeOtherAddress() {
+    return sceKernelSyncOnAddressWake(&otherAddressWord, 1) == 0;
+}
+
+static void HandlerLeavesLock(PthreadEntry entry, const char* name, int rounds, bool (*probe)(), std::chrono::milliseconds limit) {
     Worker worker;
     Pthread thread = nullptr;
     Require(scePthreadCreate(&thread, nullptr, entry, &worker, name) == 0);
     while (!worker.started.load()) std::this_thread::yield();
-    for (int round = 0; round < AddressRounds; ++round) {
+    for (int round = 0; round < rounds; ++round) {
         holdingEntered.store(false);
         holdingLeft.store(false);
         holdingRelease.store(false);
@@ -504,18 +549,235 @@ static void HandlerLeavesAddressLock(PthreadEntry entry, const char* name) {
         RequireInRound(holdingThread.load() == worker.id, name, round, "the handler ran on another thread");
         std::atomic<bool> woke{false};
         std::thread waker([&] {
-            Require(sceKernelSyncOnAddressWake(&otherAddressWord, 1) == 0);
+            Require(probe());
             woke.store(true);
         });
-        const bool returned = AwaitWithin(woke, std::chrono::milliseconds(500));
+        const bool returned = AwaitWithin(woke, limit);
         holdingRelease.store(true);
         waker.join();
-        RequireInRound(returned, name, round, "a wake on another address blocked for 500 ms while the handler ran");
+        RequireInRound(returned, name, round, "another thread's call on the lock the target used blocked while the handler ran");
         RequireInRound(AwaitWithin(holdingLeft, std::chrono::seconds(5)), name, round, "the handler did not return within 5 s of its release");
     }
     worker.stop.store(true);
     Require(scePthreadJoin(thread, nullptr) == 0);
 }
+
+static KernelSema nestedSema = nullptr;
+
+static void APS5_VABI NestedSemaHandler(int signum, void*) {
+    Require(signum == GUEST_SIGUSR1);
+    nestedEntered.store(true);
+    KernelUseconds timeout = nestedTimeout;
+    nestedResult.store(sceKernelWaitSema(nestedSema, 1, &timeout));
+    nestedCalls.fetch_add(1);
+}
+
+static void NestedConditionKeepsOuterWake() {
+    KernelSema sem = nullptr;
+    Require(sceKernelCreateSema(&sem, "nested condition outer", 0, 0, 1, nullptr) == 0);
+    Require(sceKernelCreateSema(&nestedSema, "nested condition inner", 0, 0, 1, nullptr) == 0);
+    SemaWaiter waiter;
+    Pthread thread = nullptr;
+    StartSemaWaiter(&thread, waiter, sem, "nested condition");
+    nestedTimeout = 200000;
+    nestedEntered.store(false);
+    const int before = nestedCalls.load();
+    Require(sceKernelRaiseException(thread, GUEST_SIGUSR1) == 0);
+    RequireInRound(AwaitWithin(nestedEntered, std::chrono::seconds(5)), "nested condition", 0, "the handler did not run within 5 s while the thread waited");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(sceKernelSignalSema(sem, 1) == 0);
+    ExpectNestedDone(before);
+    ExpectReturned(waiter);
+    Require(scePthreadJoin(thread, nullptr) == 0);
+    Require(sceKernelDeleteSema(nestedSema) == 0);
+    Require(sceKernelDeleteSema(sem) == 0);
+}
+
+static constexpr int SemaRounds = 300;
+static constexpr int SemaMaximum = 0x7fffffff;
+static constexpr int GuestSpins = 200;
+static KernelSema lockedSema = nullptr;
+
+static void* APS5_VABI SemaLooping(void* arg) {
+    auto& worker = *static_cast<Worker*>(arg);
+    worker.id = std::this_thread::get_id();
+    worker.started.store(true);
+    while (!worker.stop.load()) {
+        Require(sceKernelSignalSema(lockedSema, 1) == 0);
+        const int polled = sceKernelPollSema(lockedSema, 1);
+        Require(polled == 0 || polled == SCE_KERNEL_ERROR_EBUSY);
+        volatile int spins = 0;
+        while (spins < GuestSpins) spins = spins + 1;
+    }
+    return nullptr;
+}
+
+static bool SignalLockedSema() {
+    return sceKernelSignalSema(lockedSema, 1) == 0;
+}
+
+static void APS5_VABI SemaHandler(int signum, void*) {
+    Require(signum == GUEST_SIGUSR1);
+    holdingThread.store(std::this_thread::get_id());
+    Require(sceKernelSignalSema(lockedSema, 1) == 0);
+    const int polled = sceKernelPollSema(lockedSema, 1);
+    Require(polled == 0 || polled == SCE_KERNEL_ERROR_EBUSY);
+    holdingLeft.store(true);
+}
+
+static void HandlerTakesInterruptedLock() {
+    Worker worker;
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, SemaLooping, &worker, "semaphore handler") == 0);
+    while (!worker.started.load()) std::this_thread::yield();
+    for (int round = 0; round < SemaRounds; ++round) {
+        holdingLeft.store(false);
+        RequireInRound(sceKernelRaiseException(thread, GUEST_SIGUSR1) == 0, "semaphore handler", round, "the raise failed");
+        RequireInRound(AwaitWithin(holdingLeft, std::chrono::seconds(5)), "semaphore handler", round, "a handler that signals and polls the semaphore the target used did not finish within 5 s");
+        RequireInRound(holdingThread.load() == worker.id, "semaphore handler", round, "the handler ran on another thread");
+    }
+    worker.stop.store(true);
+    Require(scePthreadJoin(thread, nullptr) == 0);
+}
+
+static constexpr int RelockRounds = 10;
+static PthreadMutex relockMutex = nullptr;
+static std::atomic<bool> relockEntered{false};
+static std::atomic<bool> relockLeft{false};
+static std::atomic<int> relockResult{-1};
+
+static void APS5_VABI RelockingHandler(int signum, void*) {
+    Require(signum == GUEST_SIGUSR1);
+    relockEntered.store(true);
+    Require(scePthreadMutexLock(&relockMutex) == 0);
+    Require(scePthreadMutexUnlock(&relockMutex) == 0);
+    relockLeft.store(true);
+}
+
+static void* APS5_VABI LockRelockMutex(void* arg) {
+    auto& started = *static_cast<std::atomic<bool>*>(arg);
+    started.store(true);
+    const int result = scePthreadMutexLock(&relockMutex);
+    if (result == 0) Require(scePthreadMutexUnlock(&relockMutex) == 0);
+    relockResult.store(result);
+    return nullptr;
+}
+
+static void HandlerTakesParkedMutex() {
+    Require(scePthreadMutexInit(&relockMutex, nullptr, "raise relock") == 0);
+    for (int round = 0; round < RelockRounds; ++round) {
+        relockEntered.store(false);
+        relockLeft.store(false);
+        relockResult.store(-1);
+        Require(scePthreadMutexLock(&relockMutex) == 0);
+        std::atomic<bool> started{false};
+        Pthread thread = nullptr;
+        Require(scePthreadCreate(&thread, nullptr, LockRelockMutex, &started, "parked mutex") == 0);
+        while (!started.load()) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        RequireInRound(sceKernelRaiseException(thread, GUEST_SIGUSR1) == 0, "parked mutex", round, "the raise failed");
+        RequireInRound(AwaitWithin(relockEntered, std::chrono::seconds(5)), "parked mutex", round, "the handler did not run within 5 s while the thread waited for the mutex");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Require(scePthreadMutexUnlock(&relockMutex) == 0);
+        RequireInRound(AwaitWithin(relockLeft, std::chrono::seconds(5)), "parked mutex", round, "a handler that locks the mutex its thread waits for did not get it within 5 s of its release");
+        Require(scePthreadJoin(thread, nullptr) == 0);
+        RequireInRound(relockResult.load() == 0, "parked mutex", round, "the interrupted lock failed");
+    }
+    Require(scePthreadMutexDestroy(&relockMutex) == 0);
+}
+
+#ifdef __linux__
+static constexpr int PassOnRounds = 5;
+static PthreadMutex passOnMutex = nullptr;
+static PthreadCond passOnCond = nullptr;
+static int passOnTokens = 0;
+static std::atomic<bool> passOnEntered{false};
+static std::atomic<bool> passOnRelease{false};
+static std::atomic<bool> passOnYield{false};
+
+static void APS5_VABI PassOnHandler(int signum, void*) {
+    Require(signum == GUEST_SIGUSR1);
+    passOnEntered.store(true);
+    volatile std::uint64_t spins = 0;
+    while (!passOnRelease.load()) {
+        if (passOnYield.load()) scePthreadYield();
+        else spins = spins + 1;
+    }
+}
+
+struct PassOnWaiter {
+    std::atomic<bool> started{false};
+    std::atomic<bool> acquired{false};
+    int result = -1;
+};
+
+static void* APS5_VABI LockPassOnMutex(void* arg) {
+    auto& waiter = *static_cast<PassOnWaiter*>(arg);
+    waiter.started.store(true);
+    waiter.result = scePthreadMutexLock(&passOnMutex);
+    waiter.acquired.store(true);
+    if (waiter.result == 0) Require(scePthreadMutexUnlock(&passOnMutex) == 0);
+    return nullptr;
+}
+
+static void* APS5_VABI TakePassOnToken(void* arg) {
+    auto& waiter = *static_cast<PassOnWaiter*>(arg);
+    Require(scePthreadMutexLock(&passOnMutex) == 0);
+    waiter.started.store(true);
+    int result = 0;
+    while (result == 0 && passOnTokens == 0) result = scePthreadCondWait(&passOnCond, &passOnMutex);
+    if (result == 0) --passOnTokens;
+    waiter.result = result;
+    waiter.acquired.store(true);
+    Require(scePthreadMutexUnlock(&passOnMutex) == 0);
+    return nullptr;
+}
+
+static void GiveToken() {
+    Require(scePthreadMutexLock(&passOnMutex) == 0);
+    ++passOnTokens;
+    Require(scePthreadCondSignal(&passOnCond) == 0);
+    Require(scePthreadMutexUnlock(&passOnMutex) == 0);
+}
+
+static void StartPassOnWaiter(Pthread* thread, PthreadEntry entry, PassOnWaiter& waiter, const char* name, int round) {
+    Require(scePthreadCreate(thread, nullptr, entry, &waiter, "pass on") == 0);
+    RequireInRound(AwaitWithin(waiter.started, std::chrono::seconds(5)), name, round, "a waiter did not start within 5 s");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+}
+
+static void HandlerKeepsWakeForOthers(bool condition, bool yield, const char* name) {
+    Require(scePthreadMutexInit(&passOnMutex, nullptr, "raise pass on") == 0);
+    if (condition) Require(scePthreadCondInit(&passOnCond, nullptr, "raise pass on") == 0);
+    const PthreadEntry entry = condition ? TakePassOnToken : LockPassOnMutex;
+    for (int round = 0; round < PassOnRounds; ++round) {
+        passOnEntered.store(false);
+        passOnRelease.store(false);
+        passOnYield.store(yield);
+        passOnTokens = 0;
+        if (!condition) Require(scePthreadMutexLock(&passOnMutex) == 0);
+        PassOnWaiter first;
+        PassOnWaiter second;
+        Pthread firstThread = nullptr;
+        Pthread secondThread = nullptr;
+        StartPassOnWaiter(&firstThread, entry, first, name, round);
+        RequireInRound(sceKernelRaiseException(firstThread, GUEST_SIGUSR1) == 0, name, round, "the raise failed");
+        RequireInRound(AwaitWithin(passOnEntered, std::chrono::seconds(5)), name, round, "the handler did not run within 5 s while the thread waited");
+        StartPassOnWaiter(&secondThread, entry, second, name, round);
+        if (condition) GiveToken();
+        else Require(scePthreadMutexUnlock(&passOnMutex) == 0);
+        const bool passed = AwaitWithin(second.acquired, std::chrono::seconds(5));
+        passOnRelease.store(true);
+        RequireInRound(passed, name, round, "the wake went to the waiter whose handler ran and another waiter stayed asleep for 5 s");
+        if (condition) GiveToken();
+        Require(scePthreadJoin(secondThread, nullptr) == 0);
+        Require(scePthreadJoin(firstThread, nullptr) == 0);
+        RequireInRound(first.result == 0 && second.result == 0, name, round, "a wait failed");
+    }
+    if (condition) Require(scePthreadCondDestroy(&passOnCond) == 0);
+    Require(scePthreadMutexDestroy(&passOnMutex) == 0);
+}
+#endif
 
 static std::uint32_t idleWord = 0;
 
@@ -608,7 +870,307 @@ static void ExpectDeliveryWhileLockHeld(int (*lock)(), int (*unlock)(), int befo
     Require(scePthreadJoin(thread, nullptr) == 0);
 }
 
-int main() {
+static constexpr int BlockedRounds = 10;
+static constexpr std::uint32_t EVF_WAITMODE_OR = 0x02;
+static constexpr int UserEventId = 7;
+static constexpr KernelUseconds LongSleep = 2000000;
+static constexpr KernelUseconds ShortSleep = 100;
+
+struct BlockedWaiter {
+    std::atomic<bool> entered{false};
+    std::atomic<bool> stop{false};
+    std::atomic<bool> returned{false};
+    std::thread::id id;
+    int result = -1;
+};
+
+static KernelEventFlag blockedFlag = nullptr;
+static PthreadCond blockedCond = nullptr;
+static bool condReady = false;
+static KernelEqueue blockedQueue = 0;
+static PthreadBarrierPrivate* blockedBarrier = nullptr;
+static PthreadSpinlockPrivate* blockedSpinlock = nullptr;
+static std::int32_t blockedOnce = 0;
+static KernelSema onceRelease = nullptr;
+static std::atomic<bool> onceRunning{false};
+
+static void Enter(BlockedWaiter& waiter) {
+    waiter.id = std::this_thread::get_id();
+    waiter.entered.store(true);
+}
+
+static void* APS5_VABI WaitFlagBlocked(void* arg) {
+    auto& waiter = *static_cast<BlockedWaiter*>(arg);
+    Enter(waiter);
+    std::uint64_t pattern = 0;
+    waiter.result = sceKernelWaitEventFlag(blockedFlag, 1, EVF_WAITMODE_OR, &pattern, nullptr);
+    waiter.returned.store(true);
+    return nullptr;
+}
+
+static void* APS5_VABI WaitCondBlocked(void* arg) {
+    auto& waiter = *static_cast<BlockedWaiter*>(arg);
+    Require(scePthreadMutexLock(&guestMutex) == 0);
+    Enter(waiter);
+    int result = 0;
+    while (result == 0 && !condReady) result = scePthreadCondWait(&blockedCond, &guestMutex);
+    waiter.result = result;
+    Require(scePthreadMutexUnlock(&guestMutex) == 0);
+    waiter.returned.store(true);
+    return nullptr;
+}
+
+static void* APS5_VABI WaitQueueBlocked(void* arg) {
+    auto& waiter = *static_cast<BlockedWaiter*>(arg);
+    Enter(waiter);
+    KernelEvent event{};
+    int count = 0;
+    waiter.result = sceKernelWaitEqueue(blockedQueue, &event, 1, &count, nullptr);
+    Require(waiter.result != 0 || (count == 1 && event.ident == UserEventId));
+    waiter.returned.store(true);
+    return nullptr;
+}
+
+static void* APS5_VABI WaitBarrierBlocked(void* arg) {
+    auto& waiter = *static_cast<BlockedWaiter*>(arg);
+    Enter(waiter);
+    const int result = pthread_barrier_wait_nid_postfix(&blockedBarrier);
+    waiter.result = result == -1 ? 0 : result;
+    waiter.returned.store(true);
+    return nullptr;
+}
+
+static void* APS5_VABI WaitSpinlockBlocked(void* arg) {
+    auto& waiter = *static_cast<BlockedWaiter*>(arg);
+    Enter(waiter);
+    waiter.result = pthread_spin_lock_nid_postfix(&blockedSpinlock);
+    waiter.returned.store(true);
+    Require(pthread_spin_unlock_nid_postfix(&blockedSpinlock) == 0);
+    return nullptr;
+}
+
+static void APS5_VABI BlockingOnceInit() {
+    onceRunning.store(true);
+    Require(sceKernelWaitSema(onceRelease, 1, nullptr) == 0);
+}
+
+static void* APS5_VABI RunBlockingOnce(void*) {
+    Require(scePthreadOnce(&blockedOnce, BlockingOnceInit) == 0);
+    return nullptr;
+}
+
+static void* APS5_VABI WaitOnceBlocked(void* arg) {
+    auto& waiter = *static_cast<BlockedWaiter*>(arg);
+    Enter(waiter);
+    waiter.result = scePthreadOnce(&blockedOnce, BlockingOnceInit);
+    waiter.returned.store(true);
+    return nullptr;
+}
+
+static void* APS5_VABI SleepBlocked(void* arg) {
+    auto& waiter = *static_cast<BlockedWaiter*>(arg);
+    Enter(waiter);
+    waiter.result = sceKernelUsleep_nid_postfix(LongSleep);
+    waiter.returned.store(true);
+    return nullptr;
+}
+
+static void* APS5_VABI SleepLooping(void* arg) {
+    auto& waiter = *static_cast<BlockedWaiter*>(arg);
+    Enter(waiter);
+    int result = 0;
+    while (result == 0 && !waiter.stop.load()) result = sceKernelUsleep_nid_postfix(ShortSleep);
+    waiter.result = result;
+    return nullptr;
+}
+
+static void SetBlockedFlag(BlockedWaiter&) {
+    Require(sceKernelSetEventFlag(blockedFlag, 1) == 0);
+}
+
+static void SignalBlockedCond(BlockedWaiter&) {
+    Require(scePthreadMutexLock(&guestMutex) == 0);
+    condReady = true;
+    Require(scePthreadCondSignal(&blockedCond) == 0);
+    Require(scePthreadMutexUnlock(&guestMutex) == 0);
+}
+
+static void TriggerBlockedQueue(BlockedWaiter&) {
+    Require(sceKernelTriggerUserEvent(blockedQueue, UserEventId, nullptr) == 0);
+}
+
+static void* APS5_VABI YieldLooping(void* arg) {
+    auto& waiter = *static_cast<BlockedWaiter*>(arg);
+    Enter(waiter);
+    while (!waiter.stop.load()) scePthreadYield();
+    waiter.result = 0;
+    return nullptr;
+}
+
+#ifdef _WIN32
+struct YieldDrain {
+    std::atomic<bool> entered{false};
+    std::atomic<bool> stop{false};
+    std::atomic<DWORD> id{0};
+    std::atomic<DWORD> ranOn{0};
+    std::atomic<int> ran{0};
+};
+
+static void RunYieldDrain(void* argument) {
+    auto& drain = *static_cast<YieldDrain*>(argument);
+    drain.ranOn.store(GetCurrentThreadId());
+    drain.ran.fetch_add(1);
+}
+
+static void* APS5_VABI YieldUntilStopped(void* arg) {
+    auto& drain = *static_cast<YieldDrain*>(arg);
+    drain.id.store(GetCurrentThreadId());
+    drain.entered.store(true);
+    while (!drain.stop.load()) scePthreadYield();
+    return nullptr;
+}
+
+static void YieldTakesQueuedDelivery() {
+    YieldDrain drain;
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, YieldUntilStopped, &drain, "yield drain") == 0);
+    while (!drain.entered.load()) std::this_thread::yield();
+    for (int round = 0; round < BlockedRounds; ++round) {
+        const int before = drain.ran.load();
+        TimedWait::QueueForDeliveryDrain(drain.id.load(), nullptr, &RunYieldDrain, &drain);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (drain.ran.load() == before && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        RequireInRound(drain.ran.load() == before + 1, "yield drain", round, "a delivery queued for the thread did not run within 5 s while it yielded");
+        RequireInRound(drain.ranOn.load() == drain.id.load(), "yield drain", round, "the queued delivery ran on another thread");
+    }
+    drain.stop.store(true);
+    Require(scePthreadJoin(thread, nullptr) == 0);
+    Require(TimedWait::DeliveryDrainPending() == 0);
+}
+#endif
+
+static void PassBlockedBarrier(BlockedWaiter&) {
+    const int result = pthread_barrier_wait_nid_postfix(&blockedBarrier);
+    Require(result == 0 || result == -1);
+}
+
+static void UnlockBlockedSpinlock(BlockedWaiter&) {
+    Require(pthread_spin_unlock_nid_postfix(&blockedSpinlock) == 0);
+}
+
+static void ReleaseBlockedOnce(BlockedWaiter&) {
+    Require(sceKernelSignalSema(onceRelease, 1) == 0);
+}
+
+static void LetSleepEnd(BlockedWaiter&) {}
+
+static void StopLooping(BlockedWaiter& waiter) {
+    waiter.stop.store(true);
+}
+
+static void ExpectDeliveryWhileBlocked(PthreadEntry entry, const char* name, void (*release)(BlockedWaiter&), bool blocked) {
+    BlockedWaiter waiter;
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, entry, &waiter, name) == 0);
+    while (!waiter.entered.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    for (int round = 0; round < BlockedRounds; ++round) {
+        const int before = calls.load();
+        RequireInRound(sceKernelRaiseException(thread, GUEST_SIGUSR1) == 0, name, round, "the raise failed");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (calls.load() == before && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        RequireInRound(calls.load() == before + 1, name, round, "the handler did not run once within 5 s while the thread waited");
+        RequireInRound(handlerThread.load() == waiter.id, name, round, "the handler ran on another thread");
+        RequireInRound(!blocked || !waiter.returned.load(), name, round, "the wait returned before the handler ran");
+    }
+    release(waiter);
+    Require(scePthreadJoin(thread, nullptr) == 0);
+    RequireInRound(waiter.result == 0, name, BlockedRounds, "the wait failed");
+}
+
+static void BlockedWaitPhases() {
+    Require(sceKernelInstallExceptionHandler(GUEST_SIGUSR1, reinterpret_cast<void*>(&Handler)) == 0);
+    Require(scePthreadMutexInit(&guestMutex, nullptr, "raise cond") == 0);
+    Require(scePthreadCondInit(&blockedCond, nullptr, "raise") == 0);
+    ExpectDeliveryWhileBlocked(WaitCondBlocked, "cond wait", SignalBlockedCond, true);
+    Require(scePthreadCondDestroy(&blockedCond) == 0);
+    Require(scePthreadMutexDestroy(&guestMutex) == 0);
+    Require(sceKernelCreateEventFlag(&blockedFlag, "raise", 0, 0, nullptr) == 0);
+    ExpectDeliveryWhileBlocked(WaitFlagBlocked, "event flag wait", SetBlockedFlag, true);
+    Require(sceKernelDeleteEventFlag(blockedFlag) == 0);
+    Require(sceKernelCreateEqueue(&blockedQueue, "raise") == 0);
+    Require(sceKernelAddUserEvent(blockedQueue, UserEventId) == 0);
+    ExpectDeliveryWhileBlocked(WaitQueueBlocked, "equeue wait", TriggerBlockedQueue, true);
+    Require(sceKernelDeleteEqueue(blockedQueue) == 0);
+    Require(pthread_barrier_init_nid_postfix(&blockedBarrier, nullptr, 2) == 0);
+    ExpectDeliveryWhileBlocked(WaitBarrierBlocked, "barrier wait", PassBlockedBarrier, true);
+    Require(pthread_barrier_destroy_nid_postfix(&blockedBarrier) == 0);
+#ifdef __linux__
+    Require(pthread_spin_init_nid_postfix(&blockedSpinlock, 0) == 0);
+    Require(pthread_spin_lock_nid_postfix(&blockedSpinlock) == 0);
+    ExpectDeliveryWhileBlocked(WaitSpinlockBlocked, "spin lock", UnlockBlockedSpinlock, true);
+    Require(pthread_spin_destroy_nid_postfix(&blockedSpinlock) == 0);
+#endif
+    Require(sceKernelCreateSema(&onceRelease, "raise once", 0, 0, 1, nullptr) == 0);
+    Pthread onceRunner = nullptr;
+    Require(scePthreadCreate(&onceRunner, nullptr, RunBlockingOnce, nullptr, "once runner") == 0);
+    while (!onceRunning.load()) std::this_thread::yield();
+    ExpectDeliveryWhileBlocked(WaitOnceBlocked, "once wait", ReleaseBlockedOnce, true);
+    Require(scePthreadJoin(onceRunner, nullptr) == 0);
+    Require(sceKernelDeleteSema(onceRelease) == 0);
+    ExpectDeliveryWhileBlocked(SleepBlocked, "long sleep", LetSleepEnd, true);
+    ExpectDeliveryWhileBlocked(SleepLooping, "short sleeps", StopLooping, false);
+    ExpectDeliveryWhileBlocked(YieldLooping, "yield loop", StopLooping, false);
+#ifdef _WIN32
+    YieldTakesQueuedDelivery();
+#endif
+    Require(sceKernelRemoveExceptionHandler(GUEST_SIGUSR1) == 0);
+
+    Require(sceKernelInstallExceptionHandler(GUEST_SIGUSR1, reinterpret_cast<void*>(&NestedSemaHandler)) == 0);
+    NestedConditionKeepsOuterWake();
+    Require(sceKernelRemoveExceptionHandler(GUEST_SIGUSR1) == 0);
+}
+
+#ifndef __APPLE__
+static void LockPhases() {
+    Require(sceKernelInstallExceptionHandler(GUEST_SIGUSR1, reinterpret_cast<void*>(&HoldingHandler)) == 0);
+    Require(sceKernelCreateSema(&lockedSema, "raise lock", 0, 0, SemaMaximum, nullptr) == 0);
+#if !defined(__linux__) || defined(LIBKERNEL_EXCEPTION_FIND_OBJECT)
+    HandlerLeavesLock(SemaLooping, "semaphore lock", SemaRounds, SignalLockedSema, std::chrono::seconds(2));
+#endif
+    Require(sceKernelRemoveExceptionHandler(GUEST_SIGUSR1) == 0);
+#if !defined(__linux__) || defined(LIBKERNEL_EXCEPTION_FIND_OBJECT)
+    Require(sceKernelInstallExceptionHandler(GUEST_SIGUSR1, reinterpret_cast<void*>(&SemaHandler)) == 0);
+    HandlerTakesInterruptedLock();
+    Require(sceKernelRemoveExceptionHandler(GUEST_SIGUSR1) == 0);
+#endif
+    Require(sceKernelInstallExceptionHandler(GUEST_SIGUSR1, reinterpret_cast<void*>(&RelockingHandler)) == 0);
+    HandlerTakesParkedMutex();
+    Require(sceKernelRemoveExceptionHandler(GUEST_SIGUSR1) == 0);
+#ifdef __linux__
+    Require(sceKernelInstallExceptionHandler(GUEST_SIGUSR1, reinterpret_cast<void*>(&PassOnHandler)) == 0);
+    HandlerKeepsWakeForOthers(false, false, "mutex wake past a spinning handler");
+    HandlerKeepsWakeForOthers(false, true, "mutex wake past a yielding handler");
+    HandlerKeepsWakeForOthers(true, false, "cond wake past a spinning handler");
+    Require(sceKernelRemoveExceptionHandler(GUEST_SIGUSR1) == 0);
+#endif
+    Require(sceKernelDeleteSema(lockedSema) == 0);
+}
+#endif
+
+int main(int argc, char** argv) {
+    const std::string_view group = argc > 1 ? argv[1] : "";
+    if (group == "waits") {
+        BlockedWaitPhases();
+        return 0;
+    }
+#ifndef __APPLE__
+    if (group == "locks") {
+        LockPhases();
+        return 0;
+    }
+#endif
+    Require(group.empty());
     Require(sceKernelRaiseException(scePthreadSelf(), 11) == SCE_KERNEL_ERROR_EINVAL);
     bool rejected = false;
     try {
@@ -657,8 +1219,15 @@ int main() {
         while (!blocked.started.load()) std::this_thread::yield();
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         Require(sceKernelRaiseException(blockedThread, GUEST_SIGUSR1) == 0);
+#ifdef LIBKERNEL_EXCEPTION_FIND_OBJECT
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        RequireInRound(calls.load() == 1 + 2 * Repeats + round, "host blocked", round, "the handler ran inside a host lock wait");
+#endif
         hostLock.unlock();
         ExpectDelivery(1 + 2 * Repeats + round, blocked.id);
+#ifdef LIBKERNEL_EXCEPTION_FIND_OBJECT
+        RequireInRound(InExecutable(handlerRip.load()), "host blocked", round, "the handler did not run in guest code");
+#endif
         while (hostAcquired.load() != round + 1) std::this_thread::yield();
         hostLock.lock();
         blocked.started.store(false);
@@ -834,6 +1403,21 @@ int main() {
     Require(scePthreadJoin(settledThread, nullptr) == 0);
 #endif
 
+#ifdef LIBKERNEL_EXCEPTION_FIND_OBJECT
+    Worker hostBusy;
+    Pthread hostBusyThread = nullptr;
+    Require(scePthreadCreate(&hostBusyThread, nullptr, HostBusy, &hostBusy, "host busy") == 0);
+    for (int round = 0; round < HostRounds; ++round) {
+        while (hostBusyRound.load() != round) std::this_thread::yield();
+        const int before = calls.load();
+        Require(sceKernelRaiseException(hostBusyThread, GUEST_SIGUSR1) == 0);
+        ExpectDelivery(before, hostBusy.id);
+        RequireInRound(InExecutable(handlerRip.load()), "host busy", round, "the handler ran inside host code");
+        hostBusyRound.store(round + HostRounds);
+    }
+    Require(scePthreadJoin(hostBusyThread, nullptr) == 0);
+#endif
+
     SpinState spin;
     Pthread spinningThread = nullptr;
     Require(scePthreadCreate(&spinningThread, nullptr, Spinning, &spin, "spinning") == 0);
@@ -886,8 +1470,8 @@ int main() {
     Require(sceKernelRemoveExceptionHandler(GUEST_SIGUSR1) == 0);
 
     Require(sceKernelInstallExceptionHandler(GUEST_SIGUSR1, reinterpret_cast<void*>(&HoldingHandler)) == 0);
-    HandlerLeavesAddressLock(AddressWaking, "address waking");
-    HandlerLeavesAddressLock(AddressWaiting, "address waiting");
+    HandlerLeavesLock(AddressWaking, "address waking", AddressRounds, WakeOtherAddress, std::chrono::milliseconds(500));
+    HandlerLeavesLock(AddressWaiting, "address waiting", AddressRounds, WakeOtherAddress, std::chrono::milliseconds(500));
     HandlerRunsInUnboundedAddressWait();
     Require(sceKernelRemoveExceptionHandler(GUEST_SIGUSR1) == 0);
 }
