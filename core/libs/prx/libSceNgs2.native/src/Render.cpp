@@ -789,7 +789,10 @@ void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo
             const bool wasPaused = (voice->stateFlags & SCE_NGS2_VOICE_STATE_FLAG_PAUSED) != 0;
             voice->stateFlags = static_cast<std::uint32_t>(voice->state);
             if (wasPaused && voice->state == Ngs2PlayState::Paused && voice->IsSampler()) voice->stateFlags |= SCE_NGS2_VOICE_STATE_FLAG_PLAYING;
-            if (voice->state == Ngs2PlayState::Playing && voice->IsSampler() && voice->samplerStarved && voice->acceptsBlocks) voice->stateFlags |= SCE_NGS2_VOICE_STATE_FLAG_EMPTY;
+            if (voice->state == Ngs2PlayState::Playing && voice->IsSampler() && voice->samplerStarved && voice->acceptsBlocks) {
+                voice->stateFlags |= SCE_NGS2_VOICE_STATE_FLAG_EMPTY;
+                if (PS4_LIBRARY) voice->stateFlags &= ~SCE_NGS2_VOICE_STATE_FLAG_PLAYING;
+            }
             Ngs2PublishSamplerState(*voice);
         }
         std::vector<std::pair<Ngs2Voice*, Ngs2QueuedCallback>> events;

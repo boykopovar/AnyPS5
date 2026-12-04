@@ -1,0 +1,9 @@
+# libSceNgs2.native
+
+## change [NGS2 closed waveforms]
+
+- [NGS2 closed waveforms](../../../core/libs/prx/libSceNgs2.native/src/Voice.cpp) (libSceNgs2.native) - a `RESET` add of one block to a closed, playing voice queues and plays the block here, where PS5 firmware 3.20 and 4.03 returned 0 without playing it (seen once: flags 4 ended the voice, flags 5 left it at state flags 0x23). A one-block add to a never-set-up voice throws in the PS5 build, also with `RESET` on a closed waveform, where PS5 returns 0 for flags 4 to 7 and 0xC. PS4 11.00 reports state flags 0x21 when a sampler drains PCM I16L `CONTINUE` data, while PS5 reports 0x23; the PS4 library now clears PLAYING for this measured open-stream waiting state. Other open-waveform waiting cases remain unmeasured. The PS4 library returns `0x804A0151` for a closed waveform, a full queue and a one-block add to a never-set-up voice, as PS4 11.00 does (PS4 SDK `ngs2_errors.h`). Measured with PS5 3.20/4.03 and PS4 11.00 modules on a PC; console results are unverified.
+
+## change [NGS2 sampler voice state flag EMPTY]
+
+- [NGS2 sampler voice state flag EMPTY](../../../core/libs/prx/libSceNgs2.native/src/Render.cpp) (libSceNgs2.native) - a playing sampler voice that still accepts blocks (`CONTINUE`) and has played all queued blocks reports `INUSE|EMPTY` (0x21) in the PS4 library for the measured PCM I16L starvation case, and `INUSE|PLAYING|EMPTY` (0x23) in the PS5 library; both keep playing internally so blocks added later play on. PPSA18391 (engine: Clickteam Fusion) reads `state_flags & 0x22 != 2` from `sceNgs2VoiceGetState` as the end of a sound and only then reuses the voice. Whether the PS4 console sets and clears EMPTY the same way for other waveform formats and whether it reports EMPTY for other voice types are unverified on hardware.
