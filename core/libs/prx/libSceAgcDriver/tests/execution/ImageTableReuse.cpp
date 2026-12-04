@@ -791,6 +791,46 @@ bool RunScopedTableDrops(AgcDriver::VulkanDevice& device, const GuestBlock& bloc
     return true;
 }
 
+bool RunDccSnapshotKeys(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes)) return false;
+    static_cast<void>(CompileTable(device, block));
+    const auto keyAddress = AddressOf(block.Table()) + 4096u;
+    auto* words = block.Table() + 4u;
+    words[6] = (1u << 21u) | (static_cast<std::uint32_t>((keyAddress >> 8u) & 0xffu) << 24u);
+    words[7] = static_cast<std::uint32_t>(keyAddress >> 16u);
+    const auto resource = AgcDriver::Graphics::DecodeTextureResource(std::span(words, 8u));
+    Require(resource.dccAddress == keyAddress, "image table reuse: the DCC fixture does not name its key range");
+    const auto guestBytes = AgcDriver::Graphics::SurfaceGuestBytes(resource);
+    const auto keyBytes = AgcDriver::Graphics::DccKeyBytes(guestBytes);
+    std::memset(reinterpret_cast<void*>(keyAddress), 0xff, keyBytes);
+    auto program = Compile(device, block);
+    const auto images = std::find_if(program.bindings.begin(), program.bindings.end(), [](const auto& binding) {
+        return binding.role == ShaderRecompiler::DescriptorRole::ImageTable;
+    });
+    std::copy_n(words, 8, images->guestDescriptor.begin());
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &program, 0};
+    const auto build = [&] {
+        return std::make_shared<AgcDriver::Graphics::ShaderResources>(device.graphicsContext(), shader);
+    };
+    for (std::uint64_t dispatch = 0; dispatch <= CpuWriteResolutions; ++dispatch) {
+        Require(build()->SampledTextures().size() == Records, "image table reuse: the DCC fixture did not bind every entry");
+    }
+    const auto before = AgcDriver::Graphics::ImageTableReuses();
+    const auto kept = build();
+    Expect(before, 1, 0, "a DCC snapshot with unchanged keys");
+    const std::vector<std::byte> clear(keyBytes);
+    AgcDriver::GuestMemory::Write(keyAddress, clear);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(AgcDriver::Graphics::TextureClearKeys(resource, guestBytes) == AgcDriver::Graphics::DccKeys::Clear0000, "image table reuse: the DCC fixture did not change its clear code");
+    const auto changed = AgcDriver::Graphics::ImageTableReuses();
+    const auto rebuilt = build();
+    Expect(changed, 0, 1, "a DCC key write changing the sampled value");
+    Require(rebuilt->SampledTextures().size() == Records && rebuilt->SampledTextures().front() != kept->SampledTextures().front(), "image table reuse: changed DCC keys left the previous snapshot bound");
+    return true;
+}
+
 #ifdef _WIN32
 bool RunRewatchedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes)) return false;
@@ -957,6 +997,13 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
 int main(int argc, char** argv) {
     try {
         const std::string selected = argc > 1 ? argv[1] : "";
+        if (selected == "--dcc-snapshot-keys") {
+            GuestBlock block(UnimportableBytes);
+            const auto device = OpenVulkanTestDevice();
+            if (!device || !RunDccSnapshotKeys(*device, block)) return VulkanTestSkipped;
+            std::puts("image table reuse: the DCC snapshot keys test passed");
+            return 0;
+        }
 #ifdef _WIN32
         if (selected == "--rewatched-table") {
             GuestBlock block(UnimportableBytes);
