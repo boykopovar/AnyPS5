@@ -228,9 +228,17 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
     const auto refuse = [&](const char* reason) {
         return InputWriteResult{observeInputStore(disk, false), reason};
     };
+    const auto duplicate = [&] {
+        if (index.size != index.validBytes) {
+            std::filesystem::resize_file(path, index.validBytes);
+            index.size = index.validBytes;
+            index.stamp = std::filesystem::last_write_time(path);
+        }
+        return InputWriteResult{observeInputStore({index.stamp, index.size}, false)};
+    };
     const auto computeKey = compute ? ComputeKey{compute->id, compute->output, compute->pushConstants} : ComputeKey{};
-    if (compute && index.compute.contains(computeKey)) return {observeInputStore(disk, false)};
-    if (graphics && index.graphics.contains(graphics->id)) return {observeInputStore(disk, false)};
+    if (compute && index.compute.contains(computeKey)) return duplicate();
+    if (graphics && index.graphics.contains(graphics->id)) return duplicate();
     const auto recipe = graphics ? PipelineInputRecipeId(graphics->recipe) : PipelineInputId{};
     const auto recordedGraphics = index.graphicsByRecipe.find(recipe);
     const auto graphicsCount = recordedGraphics == index.graphicsByRecipe.end() ? 0u : recordedGraphics->second;
@@ -263,7 +271,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
     })) {
         return refuse("a graphics recipe refers to a stage input the writer did not store");
     }
-    if (additions.empty() && !compute && !graphics) return {observeInputStore(disk, false)};
+    if (additions.empty() && !compute && !graphics) return duplicate();
     if (index.validBytes == 0) records.push_back(EncodePipelineInputsHeader());
     for (const auto* request : additions) records.push_back(EncodePipelineInputRequest(*request));
     if (compute) records.push_back(EncodePipelineInputCompute(*compute));
