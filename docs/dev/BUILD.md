@@ -186,7 +186,7 @@ Project switches accept `ON` or `OFF`:
 | `-DANYPS5_ENABLE_TSAN=ON`       | `OFF`   | Build with ThreadSanitizer on Linux and link executables dynamically. Cannot be combined with `-DANYPS5_ENABLE_ASAN=ON` or `-DANYPS5_BUILD_FUZZERS=ON`. |
 | `-DANYPS5_USE_SYSTEM_DEPS=ON`    | `OFF`   | Resolve SDL2, freetype, Vulkan-Headers, SPIRV-Headers, glslang and SPIRV-Tools from the system instead of the submodules. |
 | `-DANYPS5_RELINKER_CLI=OFF`     | `ON`    | Skip the native relinker command line (`ANYPS5_BUILD_WASM` turns it off). |
-| `-DAPS5_ENABLE_TIMING_LOG=ON`    | `OFF`   | Compile frame timing logging.                    |
+| `-DAPS5_ENABLE_TIMING_LOG=ON`    | `OFF`   | Compile frame timing logging: each flip appends a `[FrameTiming]` line to `frame-timing.log` in the game's working directory. `python3 tools/frame_timing_report.py frame-timing.log --from S --to S` ranks its stages by milliseconds per frame, with inclusive bounds in seconds after the first logged flip. |
 | `-DAPS5_ENABLE_TRACY=ON`         | `OFF`   | Build the [Tracy](#tracy) profiler client into the agc driver. |
 | `-DAGC_BUILD_VISUAL_TEST=ON`     | `OFF`   | Build the standalone AGC SPIR-V visual test.     |
 | `-DAPS5_AGC_CREATE_LOG=OFF`      | `ON`    | Stop logging the status of successful `sceAgcCreateShader` calls (`libSceAgcVsh`). |
