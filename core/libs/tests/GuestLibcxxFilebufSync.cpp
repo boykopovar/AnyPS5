@@ -531,8 +531,12 @@ void CheckSetbuf() {
             buffer.putBegin == nullptr && buffer.putCurrent == nullptr && buffer.putEnd == nullptr,
             "setbuf clears the get and put areas");
     Require(buffer.openMode == (In | Out) && buffer.currentMode == In &&
-            buffer.externalCurrent == caller + 2 && buffer.externalEnd == caller + 3,
-            "retain mode and conversion cursors while setting buffer storage");
+            buffer.externalCurrent == nullptr && buffer.externalEnd == nullptr,
+            "retain the mode and clear pending input when the external storage changes");
+    buffer.externalCurrent = small + 2;
+    buffer.externalEnd = small + 3;
+    Require(Setbuf(&buffer, nullptr, 8) == &buffer && buffer.externalCurrent == small + 2 &&
+            buffer.externalEnd == small + 3, "retain pending input when the external storage is unchanged");
     Filebuf writing{.externalCurrent = caller + 2, .externalEnd = caller + 3, .openMode = Out, .currentMode = Out,
                     .noConversion = 1};
     Require(Setbuf(&writing, caller, 8) == &writing && writing.externalCurrent == nullptr &&
