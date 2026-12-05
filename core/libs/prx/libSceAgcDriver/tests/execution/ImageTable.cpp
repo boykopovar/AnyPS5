@@ -1029,7 +1029,13 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
         Require(!Faulted(inactiveImage) && Group(inactiveImage, 0) == Group(direct, 0), name + ": an inactive integer T# poisoned the float-border pair:\n" + inactiveImage.log);
         Keys[0] = 1;
         Keys[1] = 0;
-        requireFault(RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage), "border color numeric class disagrees", name + " active integer T#");
+        const auto activeImage = RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage);
+        if (activeImage.bindlessHeap) {
+            Require(!Faulted(activeImage), name + ": the bindless heap failed to pair the direct border S# with the integer T#:\n" + activeImage.log);
+            RequireRed(activeImage, 0, Lanes, [](std::uint32_t x) { return UintTexels[x]; }, name + " heap direct S#/integer table T# texels");
+        } else {
+            requireFault(activeImage, "border color numeric class disagrees", name + " active integer T#");
+        }
         const auto uintImage = Image(UintTexels.data(), Format32UInt);
         const auto sintImage = Image(SintTexels.data(), Format32SInt);
         const auto directUint = RunDirect(device, PointClamp, uintImage);
@@ -1055,6 +1061,10 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
             Keys[0] = 1;
             Keys[1] = 0;
             const auto activeFloatSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, floatImage) : RunDirectCode(device, TableSamplerCode, PointClamp, floatImage);
+            if (activeFloatSampler.bindlessHeap && border == 2u) {
+                requireFault(activeFloatSampler, "opaque white border needs texture-format-aware border conversion", pair + " single-channel float border");
+                continue;
+            }
             Require(!Faulted(activeFloatSampler) && Group(activeFloatSampler, 0) == Group(direct, 0), pair + " float: active border S# faulted or returned wrong texels:\n" + activeFloatSampler.log);
             const auto borderFloat = tableImage ? RunDirectCode(device, borderTableCode, PointClamp, floatImage) : RunDirectCode(device, borderTableSamplerCode, PointClamp, floatImage);
             Require(!Faulted(borderFloat), pair + " float border: faulted:\n" + borderFloat.log);

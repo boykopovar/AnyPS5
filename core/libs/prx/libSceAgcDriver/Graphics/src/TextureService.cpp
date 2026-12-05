@@ -43,7 +43,7 @@ double Milliseconds(std::uint64_t nanoseconds) {
     return static_cast<double>(nanoseconds) / 1.0e6;
 }
 
-constexpr std::array<const char*, static_cast<std::size_t>(BindlessRefusalKind::Count)> RefusalKindNames{"storage", "msaa", "compare", "unmapped", "no-mode", "sampler", "interface", "other"};
+constexpr std::array<const char*, static_cast<std::size_t>(BindlessRefusalKind::Count)> RefusalKindNames{"storage", "msaa", "compare", "unmapped", "no-mode", "sampler", "interface", "border-table", "other"};
 
 static_assert(TextureService::MaxRejectionDetails + 1u < Abi::FaultFlag, "a fault record must be able to name every retained rejection");
 
@@ -53,6 +53,15 @@ std::string RejectionDetail(const DeviceImageKeys::Key& key, const std::string& 
         char text[12];
         std::snprintf(text, sizeof(text), " %08x", key[word]);
         message += text;
+    }
+    if (key[Abi::SamplerClassWord] != Heap::NoSamplerClass) {
+        char text[40];
+        std::snprintf(text, sizeof(text), ", sampler class 0x%08x, S#", key[Abi::SamplerClassWord]);
+        message += text;
+        for (std::uint32_t word = 0; word < Abi::SamplerWords; ++word) {
+            std::snprintf(text, sizeof(text), " %08x", key[Abi::SamplerWord + word]);
+            message += text;
+        }
     }
     return message + "): rejected by the driver: " + reason;
 }
@@ -92,6 +101,7 @@ BindlessRefusalKind ClassifyBindlessRefusal(std::string_view reason) {
     if (has("is not mapped")) return BindlessRefusalKind::Unmapped;
     if (has("matches no runtime mode")) return BindlessRefusalKind::NoMode;
     if (has("which no compiled program registered")) return BindlessRefusalKind::Interface;
+    if (has("reads border color table entry")) return BindlessRefusalKind::BorderTable;
     if (has("sampler") || has("ANISO_OVERRIDE")) return BindlessRefusalKind::Sampler;
     return BindlessRefusalKind::Other;
 }

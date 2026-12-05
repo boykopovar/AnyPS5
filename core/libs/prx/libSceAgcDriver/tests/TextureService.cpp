@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
@@ -1356,6 +1357,97 @@ void driverTests(const Device& device) {
         Require(texture != nullptr && texture->HasSrgbView(), "the test image has no sRGB view");
         Require(linear.view != srgb.view && srgb.view == texture->SrgbView(false, false),
             "the force-degamma sampler did not resolve to the texture's sRGB view");
+    }
+    {
+        constexpr std::uint32_t Format32UInt = 20u;
+        constexpr std::uint32_t Format32Float = 22u;
+        constexpr std::uint32_t Format11_11_10UInt = 34u;
+        constexpr std::uint32_t Format32_32_32_32UInt = 75u;
+        constexpr std::uint32_t Format32_32_32_32Float = 77u;
+        constexpr std::uint32_t WideSide = 64u;
+        const auto floatDescriptor = GuestDescriptor(block.Surface(0u), GuestBlock::SurfaceSide, Format32Float);
+        const auto uintDescriptor = GuestDescriptor(block.Surface(1u), GuestBlock::SurfaceSide, Format32UInt);
+        const auto float4Descriptor = GuestDescriptor(block.Surface(2u), WideSide, Format32_32_32_32Float);
+        const auto uint4Descriptor = GuestDescriptor(block.Surface(3u), WideSide, Format32_32_32_32UInt);
+        const auto packedDescriptor = GuestDescriptor(block.Surface(4u), GuestBlock::SurfaceSide, Format11_11_10UInt);
+        auto constantAlphaDescriptor = float4Descriptor;
+        constantAlphaDescriptor[3] = (constantAlphaDescriptor[3] & ~(7u << 9u)) | (1u << 9u);
+        std::vector<std::uint32_t> borderRecords;
+        for (const auto& descriptor : {floatDescriptor, uintDescriptor, float4Descriptor, uint4Descriptor, packedDescriptor, constantAlphaDescriptor}) borderRecords.insert(borderRecords.end(), descriptor.begin(), descriptor.end());
+        const std::array<std::uint32_t, 4> plainSampler{0x92u, 0u, 1u << 24u, 0u};
+        const std::array<std::uint32_t, 4> blackSampler{0x1b6u, 0u, 1u << 24u, 0u};
+        const std::array<std::uint32_t, 4> whiteSampler{0x1b6u, 0u, 1u << 24u, 2u << 30u};
+        const std::array<std::uint32_t, 4> halfBorderSampler{0x1b4u, 0u, 1u << 24u, 0u};
+        const std::array<std::uint32_t, 4> opaqueBlackHalfBorderSampler{0x1b4u, 0u, 1u << 24u, 1u << 30u};
+        const std::array<std::uint32_t, 4> colorTableHalfBorderSampler{0x1b4u, 0u, 1u << 24u, 3u << 30u};
+        AgcDriver::Graphics::SamplerCache samplerCache;
+        auto cached = context;
+        cached.samplerCache = &samplerCache;
+        BindlessTable borderTable(cached, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 1024u), std::min(capacities.storageImages, 64u)});
+        TextureService::Options options;
+        options.worker = false;
+        TextureService borderService(borderTable, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(cached), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+        auto serving = cached;
+        serving.textureService = &borderService;
+        const std::array<BindlessTableRegistration, 1> borderTables{BindlessTableRegistration{
+            reinterpret_cast<std::uint64_t>(borderRecords.data()),
+            6u,
+            32u,
+            {
+                BindlessUse{Interface, Abi::TableSamplerClass, plainSampler},
+                BindlessUse{Interface, Abi::TableSamplerClass, blackSampler},
+                BindlessUse{Interface, Abi::TableSamplerClass, whiteSampler},
+                BindlessUse{Interface, Abi::TableSamplerClass, halfBorderSampler},
+                BindlessUse{Interface, Abi::TableSamplerClass, opaqueBlackHalfBorderSampler},
+                BindlessUse{Interface, Abi::TableSamplerClass, colorTableHalfBorderSampler},
+            },
+        }};
+        AgcDriver::Graphics::PrimeBindlessTables(serving, borderTables);
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, borderTables);
+        const auto find = [&](const std::array<std::uint32_t, 8>& descriptor, const std::array<std::uint32_t, 4>& sampler) {
+            return borderService.Find(Abi::MakeKey(std::span<const std::uint32_t, 8>(descriptor), Interface, Abi::TableSamplerClass, sampler));
+        };
+        const auto samplerSlot = [&](const std::array<std::uint32_t, 8>& descriptor, const std::array<std::uint32_t, 4>& sampler, const std::string& what) {
+            const auto value = find(descriptor, sampler);
+            Require(value.has_value(), what + " was not primed");
+            Require(value->fault == 0u && value->slot != 0u && value->samplerSlot != 0u, what + " did not resolve into image and sampler slots: " + borderService.Rejection(value->fault).value_or("no rejection"));
+            return value->samplerSlot;
+        };
+        const auto rejection = [&](const std::array<std::uint32_t, 8>& descriptor, const std::array<std::uint32_t, 4>& sampler, const std::string& what) {
+            const auto value = find(descriptor, sampler);
+            Require(value.has_value() && value->fault != 0u, what + " was not refused");
+            return borderService.Rejection(value->fault).value_or("");
+        };
+        const auto plainSlot = samplerSlot(floatDescriptor, plainSampler, "a clamp-to-edge table S# with a 32_FLOAT T#");
+        Require(samplerSlot(uintDescriptor, plainSampler, "a clamp-to-edge table S# with a 32_UINT T#") == plainSlot, "a table S# without a border took separate sampler slots for float and integer T#s");
+        const auto floatBlack = samplerSlot(floatDescriptor, blackSampler, "a transparent-black table S# with a 32_FLOAT T#");
+        const auto uintBlack = samplerSlot(uintDescriptor, blackSampler, "a transparent-black table S# with a 32_UINT T#");
+        Require(floatBlack != uintBlack && floatBlack != plainSlot && uintBlack != plainSlot, "a transparent-black table S# did not take one sampler slot for float and another for integer T#s");
+        Require(samplerSlot(float4Descriptor, blackSampler, "a transparent-black table S# with a 32_32_32_32_FLOAT T#") == floatBlack && samplerSlot(uint4Descriptor, blackSampler, "a transparent-black table S# with a 32_32_32_32_UINT T#") == uintBlack, "a transparent-black table S# took another sampler slot for a T# of the same numeric class");
+        Require(samplerSlot(packedDescriptor, blackSampler, "a transparent-black table S# with an 11_11_10_UINT T#") == uintBlack, "a transparent-black table S# with an 11_11_10_UINT T# did not take the integer border sampler of its R32_UINT view");
+        const auto floatWhite = samplerSlot(float4Descriptor, whiteSampler, "an opaque-white table S# with a 32_32_32_32_FLOAT T#");
+        const auto uintWhite = samplerSlot(uint4Descriptor, whiteSampler, "an opaque-white table S# with a 32_32_32_32_UINT T#");
+        Require(floatWhite != uintWhite && floatWhite != floatBlack && uintWhite != uintBlack, "an opaque-white table S# did not take one sampler slot for float and another for integer T#s");
+        constexpr std::string_view whiteReason = "a sampler table entry with an opaque white border needs texture-format-aware border conversion, which is not implemented";
+        for (const auto& [descriptor, name] : {std::pair{floatDescriptor, "32_FLOAT"}, std::pair{uintDescriptor, "32_UINT"}, std::pair{packedDescriptor, "11_11_10_UINT"}, std::pair{constantAlphaDescriptor, "32_32_32_32_FLOAT with a constant DST_SEL_W"}}) {
+            const auto what = std::string("an opaque-white table S# with a ") + name + " T#";
+            Require(rejection(descriptor, whiteSampler, what).find(whiteReason) != std::string::npos, what + " was not refused with its reason");
+        }
+        const auto halfBorder = rejection(floatDescriptor, halfBorderSampler, "a half-border table S#");
+        char keyed[96];
+        std::snprintf(keyed, sizeof(keyed), ", sampler class 0x%08x, S# %08x %08x %08x %08x): rejected by the driver", Abi::TableSamplerClass, halfBorderSampler[0], halfBorderSampler[1], halfBorderSampler[2], halfBorderSampler[3]);
+        Require(halfBorder.find("a sampler table entry using half-border or mirrored-border addressing needs guest border coordinate handling, which is not implemented") != std::string::npos, "a half-border table S# was not refused with its reason: " + halfBorder);
+        Require(halfBorder.find(keyed) != std::string::npos, "a refused table S#'s detail does not name its sampler class and S# words (" + std::string(keyed) + "): " + halfBorder);
+        const auto opaqueBlack = rejection(floatDescriptor, opaqueBlackHalfBorderSampler, "an opaque-black half-border table S#");
+        Require(opaqueBlack.find("a sampler table entry with an opaque black border needs dynamic texture BC-swizzle pairing, which is not implemented") != std::string::npos, "an opaque-black half-border table S# was not refused with its first reason: " + opaqueBlack);
+        const auto colorTable = rejection(floatDescriptor, colorTableHalfBorderSampler, "a border-color-table half-border table S#");
+        Require(colorTable.find("a sampler that reads border color table entry 0 through the bindless heap is not implemented") != std::string::npos, "a border-color-table half-border table S# was not refused with its first reason: " + colorTable);
+        const auto borderTotals = borderService.Totals();
+        const auto samplerRefusals = borderTotals.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::Sampler)];
+        const auto tableRefusals = borderTotals.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::BorderTable)];
+        Require(samplerRefusals == 16u && tableRefusals == 6u, "table S# border refusals were not counted as 16 sampler and 6 border-table refusals: " + std::to_string(samplerRefusals) + " and " + std::to_string(tableRefusals));
+        recorder.Sync();
+        std::cout << "driver table S# borders: clamp-to-edge shares 1 sampler slot across numeric classes, transparent black and opaque white take a float and an integer slot each, " << samplerRefusals << " sampler and " << tableRefusals << " border-table refusals\n";
     }
     recorder.Sync();
     recorder.FlushDeferredReleases();

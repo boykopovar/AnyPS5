@@ -40,7 +40,7 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-enum class BindlessRefusalKind : std::uint32_t { Storage, Multisample, ColorCompare, Unmapped, NoMode, Sampler, Interface, Other, Count };
+enum class BindlessRefusalKind : std::uint32_t { Storage, Multisample, ColorCompare, Unmapped, NoMode, Sampler, Interface, BorderTable, Other, Count };
 
 BindlessRefusalKind ClassifyBindlessRefusal(std::string_view reason);
 
