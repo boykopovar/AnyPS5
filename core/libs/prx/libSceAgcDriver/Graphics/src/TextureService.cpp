@@ -1051,6 +1051,15 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
 
 void TextureService::retireNow(Recorder& recorder) {
     if (retiring.empty()) return;
+    for (const auto& key : retiring) {
+        const auto found = entries.find(key);
+        if (found == entries.end()) continue;
+        const auto& resolution = found->second.resolution;
+        if (resolution.owner != nullptr)
+            Require(recorder.KeepWithOutstanding(resolution.owner), "could not retain an outstanding bindless image");
+        if (resolution.samplerOwner != nullptr)
+            Require(recorder.KeepWithOutstanding(resolution.samplerOwner), "could not retain an outstanding bindless sampler");
+    }
     const auto dropped = table.Retire([&](const DeviceImageKeys::Key& key, const DeviceImageValue&) { return retiring.contains(key); });
     static_cast<void>(dropped);
     for (const auto& key : retiring) {
