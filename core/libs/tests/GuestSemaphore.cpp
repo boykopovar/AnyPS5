@@ -1,14 +1,23 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Semaphore/include/Semaphore.hpp"
 #include "SceTypes.hpp"
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
 #include <string>
 #include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static constexpr int SCE_OK = 0;
 
@@ -169,6 +178,69 @@ int main() {
     Require(sceKernelWaitSema(sem, 4, &remaining) == SCE_KERNEL_ERROR_EINVAL && remaining == 1000);
     Require(sceKernelWaitSema(sem, 0, &remaining) == SCE_KERNEL_ERROR_EINVAL && remaining == 1000);
     Require(sceKernelWaitSema(sem, -1, &remaining) == SCE_KERNEL_ERROR_EINVAL && remaining == 1000);
+
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t pageSize = sysInfo.dwPageSize;
+    auto* const guardedPage = static_cast<char*>(VirtualAlloc(nullptr, 2 * pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(guardedPage != nullptr);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(guardedPage + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+    const long rawPageSize = sysconf(_SC_PAGESIZE);
+    Require(rawPageSize > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(rawPageSize);
+    auto* const guardedPage = static_cast<char*>(mmap(nullptr, 2 * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(guardedPage != MAP_FAILED);
+    Require(mprotect(guardedPage + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    auto* const roTimeouts = reinterpret_cast<KernelUseconds*>(guardedPage);
+    roTimeouts[0] = 1000;
+    roTimeouts[1] = 2000000;
+#ifdef _WIN32
+    Require(VirtualProtect(guardedPage, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    Require(mprotect(guardedPage, pageSize, PROT_READ) == 0);
+#endif
+    static std::atomic<int> semaHookHits{0};
+    const auto semaHook = [](std::uintptr_t, std::size_t) {
+        semaHookHits.fetch_add(1, std::memory_order_relaxed);
+        errno = 99;
+    };
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(semaHook);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(semaHook);
+
+    semaHookHits = 0;
+    errno = 71;
+    Require(sceKernelWaitSema(sem, 1, reinterpret_cast<KernelUseconds*>(0x10)) == SCE_KERNEL_ERROR_EFAULT && semaHookHits > 0 && errno == 71);
+    semaHookHits = 0;
+    errno = 71;
+    Require(sceKernelWaitSema(sem, 1, reinterpret_cast<KernelUseconds*>(guardedPage + pageSize)) == SCE_KERNEL_ERROR_EFAULT && semaHookHits > 0 && errno == 71);
+    semaHookHits = 0;
+    errno = 71;
+    Require(sceKernelWaitSema(sem, 1, roTimeouts) == SCE_KERNEL_ERROR_EFAULT && semaHookHits > 0 && errno == 71);
+
+    semaHookHits = 0;
+    int wokenResult = -1;
+    std::thread roWaiter([&] {
+        errno = 71;
+        wokenResult = sceKernelWaitSema(sem, 1, roTimeouts + 1);
+        Require(errno == 71);
+    });
+    for (int i = 0; i < 5000 && WaiterCount(sem) != 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(WaiterCount(sem) == 1);
+    Require(sceKernelSignalSema(sem, 1) == SCE_OK);
+    roWaiter.join();
+    Require(wokenResult == SCE_OK && semaHookHits > 0);
+    Require(sceKernelPollSema(sem, 1) == SCE_KERNEL_ERROR_EBUSY);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+#ifdef _WIN32
+    Require(VirtualFree(guardedPage, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(guardedPage, 2 * pageSize) == 0);
+#endif
 
     Require(sceKernelSignalSema(sem, 1) == SCE_OK);
     Require(sceKernelWaitSema(sem, 1, nullptr) == SCE_OK);
