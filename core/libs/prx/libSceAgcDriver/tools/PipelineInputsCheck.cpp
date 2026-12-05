@@ -17,8 +17,12 @@ PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& 
         if (request.stage != ShaderRecompiler::ShaderStage::Compute || request.sourceVersion != journal->sourceVersion ||
             request.output.Empty() || request.id != Graphics::PipelineRequestInputId(request)) return;
         try {
-            const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
-            if (decoded.request.shader.stage == ShaderRecompiler::ShaderStage::Compute) computeRequests.emplace(request.id, request.output);
+            auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
+            bool gcnGuestShaders = false;
+            if (decoded.request.shader.stage != ShaderRecompiler::ShaderStage::Compute ||
+                !Graphics::ApplyPipelineInputTarget(request.target, decoded.request.target, gcnGuestShaders).empty() ||
+                !Graphics::ApplyPipelineInputContext(request.context, decoded.request.context).empty()) return;
+            computeRequests.emplace(request.id, request.output);
         } catch (const std::exception&) {
         }
     });
