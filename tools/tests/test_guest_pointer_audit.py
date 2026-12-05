@@ -414,6 +414,11 @@ class PointerParameterTests(unittest.TestCase):
         self.assertEqual(guest_pointer_audit.pointer_parameters("int count, const char* text, uint32_t* out, int& ref"),
                          ["text", "out"])
 
+    def test_pointer_parameters_accept_qualifiers_after_the_asterisk(self):
+        self.assertEqual(guest_pointer_audit.pointer_parameters("int* __restrict p, char* __restrict__ q"), ["p", "q"])
+        self.assertEqual(guest_pointer_audit.pointer_parameters("int* restrict a, int* volatile b, int* const __restrict c"),
+                         ["a", "b", "c"])
+
     def test_pointer_parameters_ignores_defaults_and_function_pointers(self):
         self.assertEqual(guest_pointer_audit.pointer_parameters("int* fallback = nullptr, void (*callback)(int), int value"),
                          ["fallback"])
