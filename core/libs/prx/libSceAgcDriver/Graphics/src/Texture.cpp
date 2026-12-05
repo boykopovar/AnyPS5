@@ -5286,6 +5286,7 @@ std::optional<StorageTexture::WriteRecord> StorageTexture::LastWrite(std::uint64
 namespace {
 std::atomic<std::uint64_t> flipSerial{0};
 std::atomic<std::uint64_t> occasionalLabelStores{0};
+std::atomic<std::uint64_t> completionLabelStores{0};
 }
 
 void StorageTexture::NoteFlip() {
@@ -5298,6 +5299,17 @@ std::uint64_t StorageTexture::FlipSerial() {
 
 std::uint64_t StorageTexture::OccasionalLabelStores() {
     return occasionalLabelStores.load(std::memory_order_relaxed);
+}
+
+std::uint64_t StorageTexture::CompletionLabelStores() {
+    return completionLabelStores.load(std::memory_order_relaxed);
+}
+
+bool StorageTexture::hasTiledReadbackEdges() const {
+    if (descriptor.tileMode == TextureTileMode::kLinear || guestBytes <= SmallStoreBytes || guestBytes > OccasionalStoreBytes) return false;
+    constexpr std::uint64_t writebackUnitBytes = 64 * 1024;
+    const auto end = descriptor.baseAddress + guestBytes;
+    return descriptor.baseAddress % writebackUnitBytes != 0 || end % writebackUnitBytes != 0;
 }
 
 void StorageTexture::noteGpuWrite(std::uint32_t first, std::uint32_t count) {
@@ -5398,7 +5410,7 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
     }
 }
 
-void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count) {
+void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count, bool countForFlip) {
     if (anyUnmapped.load(std::memory_order_acquire)) {
         auto& pending = Pending();
         std::lock_guard lock(pending.mutex);
@@ -5435,9 +5447,15 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count)
     const auto recorded = NextRecordOrder();
     for (std::uint32_t layer = first; layer < first + count && layer < layerRecorded.size(); ++layer) layerRecorded[layer] = recorded;
     static const bool eager = std::getenv("APS5_EAGER_WRITEBACK") != nullptr || std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
-    if (const auto flip = flipSerial.load(std::memory_order_relaxed); writes == 1u || flip != writtenFlip) {
-        writtenOccasionally = writes == 1u || flip - writtenFlip > OccasionalWriteFlips;
-        writtenFlip = flip;
+    if (countForFlip) {
+        const auto flip = flipSerial.load(std::memory_order_relaxed);
+        if (writes == 1u || flip != writtenFlip) {
+            writtenOccasionally = writes == 1u || flip - writtenFlip > OccasionalWriteFlips;
+            repeatedWriteThisFlip.store(false, std::memory_order_relaxed);
+            writtenFlip = flip;
+        } else {
+            repeatedWriteThisFlip.store(true, std::memory_order_relaxed);
+        }
     }
     std::optional<MapImportGate::PublishHold> publication;
     if (!layerPending.Any()) publication.emplace(descriptor.baseAddress, guestBytes);
@@ -5958,11 +5976,12 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         return false;
     }
     std::unique_lock<GuestMemory::GpuMutexType> drawnHold;
-    if (auto& drawnPending = Pending(); drawnPending.drawnCount.load(std::memory_order_acquire) != 0 && !GuestMemory::GpuMutex().HeldByThisThread()) {
+    auto& pending = Pending();
+    if (pending.drawnCount.load(std::memory_order_acquire) != 0 && !GuestMemory::GpuMutex().HeldByThisThread()) {
         bool overlap = false;
         {
-            std::lock_guard lock(drawnPending.mutex);
-            overlap = std::any_of(drawnPending.drawn.begin(), drawnPending.drawn.end(), [&](const PendingWrites::Drawn& entry) { return entry.texture->dirty && entry.texture->overlaps(address, bytes); });
+            std::lock_guard lock(pending.mutex);
+            overlap = std::any_of(pending.drawn.begin(), pending.drawn.end(), [&](const PendingWrites::Drawn& entry) { return entry.texture->dirty && entry.texture->overlaps(address, bytes); });
         }
         if (overlap) {
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
@@ -5974,7 +5993,6 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
     std::vector<std::shared_ptr<StorageTexture>> flush;
     std::vector<std::uint64_t> ownNotes;
     {
-        auto& pending = Pending();
         std::unique_lock lock(pending.mutex);
         while (pending.selectionExcluders != 0 && !GuestMemory::GpuMutex().HeldByThisThread()) {
             lock.unlock();
@@ -5983,6 +6001,18 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             lock.lock();
         }
         const auto* exempt = Refreshing::Get();
+        if (!GuestMemory::GpuMutex().HeldByThisThread() && pending.textures.MayOverlap(address, bytes)) {
+            const bool serializeTiled = std::any_of(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) {
+                return texture != except && texture != exempt && (device == VK_NULL_HANDLE || texture->context.device == device) &&
+                       texture->overlaps(address, bytes) && texture->hasTiledReadbackEdges();
+            });
+            if (serializeTiled) {
+                lock.unlock();
+                GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
+                drawnHold = std::unique_lock(GuestMemory::GpuMutex());
+                lock.lock();
+            }
+        }
         for (auto it = pending.textures.MayOverlap(address, bytes) ? pending.textures.begin() : pending.textures.end(); it != pending.textures.end();) {
             auto* texture = *it;
             if (texture != except && texture != exempt && (device == VK_NULL_HANDLE || texture->context.device == device) && texture->overlaps(address, bytes)) {
@@ -6619,7 +6649,7 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
 }
 #endif
 
-void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice device) {
+void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice device, bool completionLabel) {
     static const bool disabled = std::getenv("APS5_NO_LABEL_READBACK_STORE") != nullptr;
     if (disabled) return;
     static const bool gpuOrdered = std::getenv("APS5_NO_FLUSH_GPU_ORDERED") == nullptr;
@@ -6629,7 +6659,12 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         ~OrderedScope() { GpuOrderedFlush() = previous; }
     } ordered{gpuOrdered};
     std::vector<std::pair<std::uint64_t, std::size_t>> ranges;
-    std::vector<std::pair<std::uint64_t, std::size_t>> occasional;
+    struct TiledReadback {
+        std::uint64_t address;
+        std::size_t bytes;
+        bool completionOnly;
+    };
+    std::vector<TiledReadback> tiled;
 #if defined(__linux__) || defined(_WIN32)
     std::vector<std::shared_ptr<StorageTexture>> imported;
     if (LabelTrapsEnabled()) {
@@ -6716,13 +6751,19 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
             const auto coversTrapped = [&](const StorageTexture* other) { return other != texture && other->readTrapped.load(std::memory_order_acquire) && other->overlaps(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); };
             if (trap && std::any_of(pending.textures.begin(), pending.textures.end(), coversTrapped)) continue;
 #endif
-            if (!texture->writtenOccasionally.exchange(false, std::memory_order_relaxed)) continue;
-            occasionalLabelStores.fetch_add(1, std::memory_order_relaxed);
-            occasional.emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
+            const bool writtenOccasionally = texture->writtenOccasionally.exchange(false, std::memory_order_relaxed);
+            if (!writtenOccasionally && !(completionLabel && texture->repeatedWriteThisFlip.load(std::memory_order_relaxed) && texture->hasTiledReadbackEdges())) continue;
+            if (writtenOccasionally) occasionalLabelStores.fetch_add(1, std::memory_order_relaxed);
+            tiled.push_back({texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes), !writtenOccasionally});
         }
     }
     for (const auto& [address, bytes] : ranges) static_cast<void>(FlushPending(address, bytes, nullptr, reason));
-    for (const auto& [address, bytes] : occasional) static_cast<void>(FlushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, device));
+    for (const auto& [address, bytes, completionOnly] : tiled) {
+        if (FlushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, device) && completionOnly) {
+            completionLabelStores.fetch_add(1, std::memory_order_relaxed);
+            CaptureTrace::Log("completion-label-storage flip=%llu image=%llx bytes=%zu", static_cast<unsigned long long>(FlipSerial()), static_cast<unsigned long long>(address), bytes);
+        }
+    }
 }
 
 std::size_t StorageTexture::StoreDrawnLinear(const char* reason) {
@@ -8300,11 +8341,13 @@ void StorageTexture::MarkUnitsWritten(const std::vector<bool>& units) {
         for (auto unit = first; unit < first + count; ++unit) layerGeneration[unit] = collected;
     }
     refreshGeneration();
+    bool countForFlip = true;
     for (const auto& [begin, end] : runs) {
         const auto first = static_cast<std::uint32_t>(begin / trackedLayerBytes);
         const auto count = static_cast<std::uint32_t>((end - begin + trackedLayerBytes - 1) / trackedLayerBytes);
         forgetBorrowed(first, count);
-        markLayersPending(first, count);
+        markLayersPending(first, count, countForFlip);
+        countForFlip = false;
     }
 }
 
