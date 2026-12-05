@@ -907,7 +907,10 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
         const bool recoverInputHeader = argc == 2 && std::string_view(argv[1]) == "--compute-input-recover-header";
         const bool computeInput = recoverInputHeader || (argc == 2 && std::string_view(argv[1]) == "--compute-input");
-        if (computeInput) SetEnvironment("APS5_PIPELINE_INPUTS", "1");
+        if (computeInput) {
+            SetEnvironment("APS5_PIPELINE_INPUTS", "1");
+            SetEnvironment("APS5_PIPELINE_INPUTS_MAX_MIB", "4");
+        }
         struct Cleanup {
             std::filesystem::path directory;
             ~Cleanup() {
@@ -926,7 +929,10 @@ int main(int argc, char** argv) {
                     std::filesystem::create_directories(path.parent_path());
                     std::ofstream partialHeader(path, std::ios::binary);
                     const auto header = EncodePipelineInputsHeader();
-                    Require(static_cast<bool>(partialHeader.put(static_cast<char>(header.front()))), "could not seed the incomplete input store header");
+                    partialHeader.put(static_cast<char>(header.front()));
+                    partialHeader.close();
+                    Require(static_cast<bool>(partialHeader) && std::filesystem::file_size(path) == 1,
+                            "could not seed the incomplete input store header");
                 }
                 Block block(BlockBytes);
                 const auto words = AddressWords(block);
