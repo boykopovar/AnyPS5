@@ -521,7 +521,7 @@ int main() {
         const char* name;
         void (*run)();
     };
-    constexpr std::array<Check, 24> checks{{
+    constexpr std::array<Check, 25> checks{{
         {"encodings", verifyEncodings}, {"reads", verifyReads}, {"dynamicWrites", verifyDynamicWrites},
         {"partialOverwrite", verifyDynamicWriteSurvivesPartialOverwrite}, {"immediateWrites", verifyImmediateWrites},
         {"denormalImmediateWrites", verifyDenormalImmediateWrites}, {"roundInstruction", verifyRoundInstruction},
