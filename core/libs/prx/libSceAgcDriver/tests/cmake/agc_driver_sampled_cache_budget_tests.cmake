@@ -52,9 +52,10 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_sampled_lookup_memo_proofs_off PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_SAMPLED_LOOKUP_MEMO=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
     add_test(NAME agc_driver_sampled_lookup_memo_proofs_import COMMAND agc_driver_sampled_cache_budget_tests lookup-memo-proofs-import)
     add_test(NAME agc_driver_sampled_lookup_memo_proofs_pending COMMAND agc_driver_sampled_cache_budget_tests lookup-memo-proofs-pending)
-    set_tests_properties(agc_driver_sampled_lookup_memo_proofs_import agc_driver_sampled_lookup_memo_proofs_pending PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_test(NAME agc_driver_sampled_lookup_memo_proofs_unorm_view COMMAND agc_driver_sampled_cache_budget_tests lookup-memo-proofs-unorm-view)
+    set_tests_properties(agc_driver_sampled_lookup_memo_proofs_import agc_driver_sampled_lookup_memo_proofs_pending agc_driver_sampled_lookup_memo_proofs_unorm_view PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
     if(WIN32)
-        set_tests_properties(agc_driver_sampled_lookup_memo_proofs agc_driver_sampled_lookup_memo_proofs_off agc_driver_sampled_lookup_memo_proofs_import agc_driver_sampled_lookup_memo_proofs_pending PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_driver_sampled_lookup_memo_proofs agc_driver_sampled_lookup_memo_proofs_off agc_driver_sampled_lookup_memo_proofs_import agc_driver_sampled_lookup_memo_proofs_pending agc_driver_sampled_lookup_memo_proofs_unorm_view PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_driver_resource_cache_storage_admission COMMAND agc_driver_sampled_cache_budget_tests resource-admission)
