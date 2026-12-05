@@ -317,7 +317,6 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         std::ranges::none_of(shader.buffers, [](const auto& buffer) { return buffer.written || buffer.atomic; }) &&
         std::ranges::none_of(shader.images, [](const auto& image) { return image.written || image.atomic; });
     const auto supports = [&](spv::Capability capability) { return std::ranges::find(target.supportedCapabilities, static_cast<std::uint32_t>(capability)) != target.supportedCapabilities.end(); };
-    state.bindlessWaveUniform = state.bindlessImages && program.Resources().stage == IrShaderStage::Compute && !HostSubgroupSingleLane(state) && supports(spv::CapabilityGroupNonUniformBallot);
     state.bindlessQuadUniform = state.bindlessImages && target.bindlessFragmentSubgroups && program.Resources().stage == IrShaderStage::Pixel && !HostSubgroupSingleLane(state) && supports(spv::CapabilityGroupNonUniformQuad) && supports(spv::CapabilityGroupNonUniformBallot);
     if (state.bindlessQuadUniform) {
         state.requirements.subgroupBallot = true;
