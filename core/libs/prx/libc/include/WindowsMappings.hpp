@@ -315,6 +315,25 @@ public:
         }
     }
 
+    bool CompareWhenUnshared(std::uintptr_t address, std::size_t bytes) {
+        if (bytes == 0 || bytes > UINTPTR_MAX - address) return false;
+        std::lock_guard lock(mutex);
+        const auto end = address + bytes;
+        if (hasSharedViews(address, end)) return false;
+        collectableRanges.clear();
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
+            it->second.comparedWhenShared = true;
+        }
+        return true;
+    }
+
+    bool SharedViewsOverlap(std::uintptr_t address, std::size_t bytes) {
+        if (bytes == 0) return false;
+        if (bytes > UINTPTR_MAX - address) return true;
+        std::lock_guard lock(mutex);
+        return hasSharedViews(address, address + bytes);
+    }
+
     void ComparedPages(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool unreported) {
         std::lock_guard lock(mutex);
         const auto capacity = *count;
@@ -653,8 +672,12 @@ public:
         if (reportEnd > reportStart) zero(context, reportStart, reportEnd);
     }
 
-    bool Collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection = Collection::All) {
+    bool Collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection = Collection::All, bool privateOnly = false) {
         std::lock_guard lock(mutex);
+        if (privateOnly && (bytes == 0 || bytes > UINTPTR_MAX - address || hasSharedViews(address, address + bytes) || !collectable(address, address + bytes))) {
+            *count = 0;
+            return false;
+        }
         const auto capacity = *count;
         if (!collect(address, bytes, pages, count, clear, collection)) return false;
         addHostWrites(address, address + bytes, pages, count, capacity);
@@ -662,6 +685,13 @@ public:
     }
 
 private:
+    bool hasSharedViews(std::uintptr_t address, std::uintptr_t end) const {
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
+            if (!it->second.resident) return true;
+        }
+        return false;
+    }
+
     void addHostWrites(std::uintptr_t address, std::uintptr_t end, void** pages, std::size_t* count, std::size_t capacity) const {
         if (ownedHostStores.empty() || !overlapsOwnedRange(ownedHostStores, address, end)) return;
         std::vector<std::uintptr_t> merged;
