@@ -308,6 +308,36 @@ def recorded_span(trace, tid, frames, full_at):
             "top": [{"name": name, "ms_per_frame": us / 1000.0 / count} for name, us in leaders.most_common(2)]}
 
 
+def slowest_frames(trace, frames, worst):
+    ranked = sorted(frames, key=lambda frame: frame[1] - frame[2])[:worst]
+    if not ranked:
+        return []
+    chronological = sorted(ranked)
+    slices_by_frame = {index: collections.Counter() for index, _, _, _ in ranked}
+    for tid, slices in trace.slices.items():
+        thread = trace.name(tid)
+        first = 0
+        for ts, dur, name, _, _ in slices:
+            while first < len(chronological) and chronological[first][2] <= ts:
+                first += 1
+            if first == len(chronological):
+                break
+            finish = ts + dur
+            candidate = first
+            while candidate < len(chronological):
+                index, begin, end, _ = chronological[candidate]
+                if begin >= finish:
+                    break
+                overlap = min(finish, end) - max(ts, begin)
+                if overlap > 0:
+                    slices_by_frame[index][(name, thread)] += overlap
+                candidate += 1
+    return [{"present": present, "ms": (end - begin) / 1000.0, "at_ms": begin / 1000.0,
+             "slices": [{"name": name, "thread": thread, "ms": us / 1000.0}
+                        for (name, thread), us in slices_by_frame[index].most_common(4)]}
+            for index, begin, end, present in ranked]
+
+
 def digest(trace, summary=None, stacks=None, worst=5, top=10):
     window_end = None
     if summary:
@@ -326,17 +356,7 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
         result["event_loss"] = [{"thread": trace.name(tid), "at_ms": ts / 1000.0, "events_lost": lost, **recorded_span(trace, tid, frames, ts)}
                                 for tid, ts, lost in trace.losses]
 
-    slowest = []
-    for index, begin, end, present in sorted(frames, key=lambda frame: frame[1] - frame[2])[:worst]:
-        inside = collections.Counter()
-        for tid, slices in trace.slices.items():
-            for ts, dur, name, _, _ in slices:
-                overlap = min(ts + dur, end) - max(ts, begin)
-                if overlap > 0:
-                    inside[(name, trace.name(tid))] += overlap
-        slowest.append({"present": present, "ms": (end - begin) / 1000.0, "at_ms": begin / 1000.0,
-                        "slices": [{"name": name, "thread": thread, "ms": us / 1000.0} for (name, thread), us in inside.most_common(4)]})
-    result["slowest_frames"] = slowest
+    result["slowest_frames"] = slowest_frames(trace, frames, worst)
 
     durations = [(end - begin) / 1000.0 for _, begin, end, _ in frames]
     result["persistent_spikes"] = [{"present": frames[index][3], "ms": durations[index], "at_ms": frames[index][1] / 1000.0, "persistence_ms": persistence}
