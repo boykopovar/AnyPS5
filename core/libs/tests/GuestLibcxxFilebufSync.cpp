@@ -1,8 +1,10 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <new>
 #include <stdexcept>
 #include <string_view>
 
@@ -166,6 +168,7 @@ int APS5_VABI Length(const void*, ConversionState* state, const char* first, con
 
 constexpr auto Sync = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4syncEv_nid_postfix;
 constexpr auto WriteOverflow = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix;
+constexpr auto Setbuf = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix;
 const FilebufMethods Methods{.overflow = Overflow};
 const CodecvtMethods ConversionMethods{.out = ConvertOut, .unshift = Unshift, .encoding = Encoding, .length = Length};
 
@@ -186,8 +189,11 @@ void CheckRawOverflow(const char* path) {
     char input[2]{};
     auto* const file = fopen_nid_postfix(path, "w+b");
     Require(file != nullptr, "open buffered output");
-    Filebuf buffer{.getBegin = input, .getCurrent = input, .getEnd = input + 2, .external = external,
-                   .externalSize = sizeof(external), .file = file, .currentMode = In, .noConversion = 1};
+    Filebuf buffer{.file = file, .currentMode = In, .noConversion = 1};
+    Require(Setbuf(&buffer, external, sizeof(external)) == &buffer, "configure the borrowed output buffer");
+    buffer.getBegin = input;
+    buffer.getCurrent = input;
+    buffer.getEnd = input + 2;
     Require(WriteOverflow(&buffer, 0x141) == 0x141, "return the input int and write its character value");
     Require(buffer.currentMode == Out && buffer.getBegin == nullptr && buffer.getCurrent == nullptr &&
             buffer.getEnd == nullptr, "enter output mode and discard the get area");
@@ -246,6 +252,68 @@ void CheckSyncWithOverflow(const char* path) {
                    .codecvt = &codecvt, .currentMode = Out};
     Require(Sync(&buffer) == 0 && buffer.putCurrent == internal, "synchronize through concrete overflow");
     RequireBytes(file, "ABxy");
+}
+
+void CheckSetbuf() {
+    char caller[32]{};
+    Filebuf buffer{.getBegin = caller, .getCurrent = caller + 1, .getEnd = caller + 5,
+                   .putBegin = caller, .putCurrent = caller + 1, .putEnd = caller + 5,
+                   .externalCurrent = caller + 2, .externalEnd = caller + 3,
+                   .openMode = In | Out, .currentMode = In, .noConversion = 1};
+    auto* const small = reinterpret_cast<char*>(buffer.smallBuffer);
+
+    Require(Setbuf(&buffer, caller, 8) == &buffer, "setbuf returns the original streambuf");
+    Require(buffer.getBegin == nullptr && buffer.getCurrent == nullptr && buffer.getEnd == nullptr &&
+            buffer.putBegin == nullptr && buffer.putCurrent == nullptr && buffer.putEnd == nullptr,
+            "setbuf clears the get and put areas");
+    Require(buffer.openMode == (In | Out) && buffer.currentMode == In &&
+            buffer.externalCurrent == caller + 2 && buffer.externalEnd == caller + 3,
+            "retain mode and conversion cursors while setting buffer storage");
+    Require(buffer.external == small && buffer.externalSize == 8 && !buffer.ownsExternal &&
+            buffer.internal == nullptr && buffer.internalSize == 0 && !buffer.ownsInternal,
+            "use embedded storage for small nonconverting buffers");
+
+    Require(Setbuf(&buffer, caller, 24) == &buffer && buffer.external == caller &&
+            buffer.externalSize == 24 && !buffer.ownsExternal && buffer.internal == nullptr,
+            "borrow a large caller buffer for nonconverting I/O");
+    Require(Setbuf(&buffer, nullptr, 24) == &buffer && buffer.external != nullptr && buffer.external != caller &&
+            buffer.externalSize == 24 && buffer.ownsExternal && buffer.internal == nullptr,
+            "allocate external storage when the caller gives no buffer");
+
+    buffer.noConversion = 0;
+    Require(Setbuf(&buffer, caller, 24) == &buffer && buffer.external != nullptr && buffer.external != caller &&
+            buffer.externalSize == 24 && buffer.ownsExternal && buffer.internal == caller &&
+            buffer.internalSize == 24 && !buffer.ownsInternal,
+            "keep conversion output separate from borrowed internal storage");
+    Require(Setbuf(&buffer, caller, 2) == &buffer && buffer.external == small && buffer.externalSize == 8 &&
+            !buffer.ownsExternal && buffer.internal != nullptr && buffer.internal != caller &&
+            buffer.internalSize == 8 && buffer.ownsInternal,
+            "allocate an eight-byte internal buffer for small converting I/O");
+    Require(Setbuf(&buffer, nullptr, 24) == &buffer && buffer.external != nullptr && buffer.internal != nullptr &&
+            buffer.external != buffer.internal && buffer.externalSize == 24 && buffer.internalSize == 24 &&
+            buffer.ownsExternal && buffer.ownsInternal,
+            "allocate independent external and internal buffers for converting I/O");
+    buffer.noConversion = 1;
+    Require(Setbuf(&buffer, nullptr, 0) == &buffer && buffer.external == small && buffer.internal == nullptr &&
+            !buffer.ownsExternal && !buffer.ownsInternal, "return from two owned allocations to embedded storage");
+}
+
+void CheckSetbufOwnership() {
+    Filebuf buffer{.noConversion = 1};
+    Require(Setbuf(&buffer, nullptr, 32) == &buffer && buffer.ownsExternal, "allocate a reusable buffer");
+    auto* const owned = buffer.external;
+    Require(Setbuf(&buffer, owned, 24) == &buffer && buffer.external == owned &&
+            buffer.externalSize == 24 && buffer.ownsExternal, "retain ownership when reusing a complete allocation");
+
+    bool rejected = false;
+    try {
+        Setbuf(&buffer, nullptr, -1);
+    } catch (const std::bad_alloc&) {
+        rejected = true;
+    }
+    Require(rejected && buffer.external == owned && buffer.externalSize == 24 && buffer.ownsExternal,
+            "preserve the owned buffer when the requested capacity cannot be allocated");
+    Require(Setbuf(&buffer, nullptr, 0) == &buffer && !buffer.ownsExternal, "release the retained allocation");
 }
 
 void CheckOutput(const char* path) {
@@ -341,6 +409,13 @@ void CheckInput(const char* path, const InputCase& fixture) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && (std::string_view(argv[1]) == "--setbuf" || std::string_view(argv[1]) == "--setbuf-ownership")) {
+        ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
+        if (std::string_view(argv[1]) == "--setbuf") CheckSetbuf();
+        else CheckSetbufOwnership();
+        std::puts("PASS: libc++ filebuf setbuf storage and ownership");
+        return 0;
+    }
     if (argc == 3 && std::string_view(argv[2]) == "--overflow") {
         Filebuf closed;
         Require(WriteOverflow(&closed, 'x') == EOF && WriteOverflow(&closed, EOF) == EOF,
