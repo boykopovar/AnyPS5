@@ -1579,7 +1579,8 @@ int main(int argc, char** argv) {
         const bool recoverInputHeader = argc == 2 && std::string_view(argv[1]) == "--compute-input-recover-header";
         const bool computeInput = recoverInputHeader || (argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--compute-input");
         const bool stageRetry = argc == 2 && std::string_view(argv[1]) == "--graphics-input-stage-retry";
-        const bool graphicsInput = stageRetry || (argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--graphics-input");
+        const bool unclampedMask = argc == 3 && std::string_view(argv[1]) == "--unclamped-mask-input";
+        const bool graphicsInput = stageRetry || unclampedMask || (argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--graphics-input");
         const bool verifyRetranslation = argc == 3 && std::string_view(argv[1]) == "--verify-retranslated-compute";
         const bool verifyGraphics = argc == 3 && std::string_view(argv[1]) == "--verify-retranslated-graphics";
         const bool externalDirectory = argc == 3 && (computeInput || graphicsInput || verifyRetranslation || verifyGraphics);
@@ -1725,12 +1726,37 @@ int main(int argc, char** argv) {
                     Require(read.headerValid && read.requests.size() == contents.requests.size() && read.graphics.empty(),
                             "a graphics record whose stage disagrees with its recipe on being generated was accepted");
                 }
+                const auto inputs = PipelineInputsPath();
+                const auto writeStore = [&](const PipelineInputGraphics& record, std::size_t requests) {
+                    std::ofstream out(inputs, std::ios::binary | std::ios::trunc);
+                    const auto write = [&](const std::vector<std::byte>& bytes) {
+                        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                    };
+                    write(EncodePipelineInputsHeader());
+                    for (std::size_t index = 0; index < requests; ++index) write(EncodePipelineInputRequest(contents.requests[index]));
+                    write(EncodePipelineInputGraphics(record));
+                    out.close();
+                    Require(out.good(), "the graphics input fixture could not write the input store");
+                };
+                if (unclampedMask) {
+                    Require(recipe.state.colors.size() == 1, "the mask fixture needs a single colour target");
+                    auto& color = recipe.state.colors.front();
+                    auto& blend = recipe.state.blends.at(color.exportIndex);
+                    Require(blend.colorWriteMask != 0, "the mask fixture needs a written colour output");
+                    color.partialWriteMask = UnclampedBlendMask;
+                    blend.colorWriteMask = 0;
+                    auto record = graphics;
+                    record.recipe = EncodeGraphicsPipelineRecipe(recipe);
+                    for (auto& stage : recipe.stages) stage.identity = {};
+                    record.id = GraphicsPipelineInputId(record.stages, EncodeGraphicsPipelineRecipe(recipe));
+                    writeStore(record, contents.requests.size());
+                    return 0;
+                }
                 if (externalDirectory) {
-                    const auto path = PipelineInputsPath();
                     auto older = contents.requests.front();
                     --older.sourceVersion;
                     older.output.low ^= 1u;
-                    std::ofstream source(path, std::ios::binary | std::ios::trunc);
+                    std::ofstream source(inputs, std::ios::binary | std::ios::trunc);
                     for (const auto& record : {EncodePipelineInputsHeader(), EncodePipelineInputRequest(older),
                                               EncodePipelineInputRequest(contents.requests[0]), EncodePipelineInputRequest(contents.requests[1]),
                                               EncodePipelineInputGraphics(graphics)}) {
@@ -1738,11 +1764,10 @@ int main(int argc, char** argv) {
                     }
                     source.close();
                     Require(source.good(), "could not write multiple recorded outputs for the same graphics request");
-                    AppendLargeSavedRequests(path, contents.requests.front());
+                    AppendLargeSavedRequests(inputs, contents.requests.front());
                     return 0;
                 }
                 const auto journal = PipelineJournalPath();
-                const auto inputs = PipelineInputsPath();
                 const auto check = [&] { return AgcDriver::Tools::CheckPipelineInputs({inputs, journal}); };
                 const auto strict = check();
                 Require(strict.readable && strict.graphics == contents.graphics.size() && strict.graphicsMatched == contents.graphics.size() && strict.graphicsSubstituted == 0,
@@ -1827,22 +1852,11 @@ int main(int argc, char** argv) {
                 substituted.stages.front().substitution = PipelineInputSubstitution::StandIn;
                 for (auto& stage : recipe.stages) stage.identity = {};
                 substituted.id = GraphicsPipelineInputId(substituted.stages, EncodeGraphicsPipelineRecipe(recipe));
-                const auto writeStore = [&](std::size_t requests) {
-                    std::ofstream out(inputs, std::ios::binary | std::ios::trunc);
-                    const auto write = [&](const std::vector<std::byte>& bytes) {
-                        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-                    };
-                    write(EncodePipelineInputsHeader());
-                    for (std::size_t index = 0; index < requests; ++index) write(EncodePipelineInputRequest(contents.requests[index]));
-                    write(EncodePipelineInputGraphics(substituted));
-                    out.close();
-                    Require(out.good(), "the graphics input fixture could not write the input store");
-                };
-                writeStore(contents.requests.size());
+                writeStore(substituted, contents.requests.size());
                 const auto standIn = check();
                 Require(standIn.readable && standIn.graphics == contents.graphics.size() && standIn.graphicsMatched == 0 && standIn.graphicsSubstituted == 1,
                         "a substituted graphics input was mistaken for a matching capture");
-                writeStore(0);
+                writeStore(substituted, 0);
                 const auto missing = check();
                 Require(missing.readable && missing.graphics == contents.graphics.size() && missing.graphicsMatched == 0 && missing.graphicsSubstituted == 0,
                         "the checker accepted graphics stages with missing requests");
