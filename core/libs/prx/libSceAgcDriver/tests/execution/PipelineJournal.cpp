@@ -1486,6 +1486,16 @@ int main(int argc, char** argv) {
                     device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
                     device->WaitIdle();
                     FlushPipelineJournal();
+                    auto older = input;
+                    --older.sourceVersion;
+                    older.output.low ^= 1u;
+                    std::ofstream source(path, std::ios::binary | std::ios::trunc);
+                    for (const auto& record : {EncodePipelineInputsHeader(), EncodePipelineInputRequest(older),
+                                              EncodePipelineInputRequest(input), EncodePipelineInputCompute(contents.compute.front())}) {
+                        source.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size()));
+                    }
+                    source.close();
+                    Require(source.good(), "could not write multiple recorded outputs for the same compute request");
                     AppendLargeSavedRequests(path, input);
                 }
                 return 0;
