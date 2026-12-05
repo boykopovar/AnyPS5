@@ -4343,7 +4343,14 @@ bool EqualsCommitted(std::uint64_t address, std::span<const std::byte> bytes) {
 
 bool RepeatsCommitted(std::uint64_t address, std::uint64_t stride, std::size_t count, std::span<const std::byte> element) {
     if (count == 0 || element.empty()) return true;
+    if (stride == 0 || count == 1) {
+        count = 1;
+        stride = element.size();
+    }
+    constexpr auto Limit = std::numeric_limits<std::uint64_t>::max();
+    require(count - 1 <= (Limit - element.size()) / stride, "repeated guest range overflows");
     const auto span = static_cast<std::size_t>(stride * (count - 1) + element.size());
+    require(address <= Limit - span, "repeated guest range wraps the address space");
     GuardRead(address, span);
     FlushGpuWrites(address, span);
     const TimedAccess timed(CounterCompare, span);

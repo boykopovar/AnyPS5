@@ -7,6 +7,7 @@
 #include <cstring>
 #include <atomic>
 #include <exception>
+#include <stdexcept>
 #include <memory>
 #include <thread>
 #include <array>
@@ -341,6 +342,17 @@ void RunUnmappedGapTests() {
     const auto repeatedAddress = reinterpret_cast<std::uint64_t>(repeated.data());
     Require(GuestMemory::RepeatsCommitted(repeatedAddress, 256, 160, element), "an element repeated at every stride is not reported");
     Require(GuestMemory::RepeatsCommitted(repeatedAddress, 256, 0, element), "an empty repeat is not reported equal");
+    Require(GuestMemory::RepeatsCommitted(repeatedAddress, 0, 3, element), "a zero stride does not compare the element once");
+    repeated[1] = std::byte{9};
+    Require(!GuestMemory::RepeatsCommitted(repeatedAddress, 0, 3, element), "a zero stride ignores a difference in the element");
+    repeated[1] = std::byte{2};
+    bool rejected = false;
+    try {
+        static_cast<void>(GuestMemory::RepeatsCommitted(repeatedAddress, std::uint64_t{1} << 63, 3, element));
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    Require(rejected, "a repeated range whose extent overflows is not rejected");
     repeated[256 * 159 + 3] = std::byte{9};
     Require(!GuestMemory::RepeatsCommitted(repeatedAddress, 256, 160, element), "a difference in the last repeated element is not reported");
     Require(GuestMemory::RepeatsCommitted(repeatedAddress, 256, 159, element), "bytes after the last compared element changed the result");
