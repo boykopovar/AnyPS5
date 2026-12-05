@@ -4891,20 +4891,20 @@ static bool flushesResultsIn(const Surface& surface, std::uint64_t begin, std::u
         const auto [stencilBegin, stencilEnd] = staleStencilRange(surface);
         if (stencilBegin < end && begin < stencilEnd) return true;
     }
-    if (!surface.AnyStale()) return false;
+    const bool pendingDepthClear = (surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
+    if (!pendingDepthClear && !surface.AnyStale()) return false;
     const auto plane = surface.target.address;
     const auto planeBytes = surface.MirrorBytes();
     if (plane >= end || begin >= plane + planeBytes) return false;
-    return (surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 || surface.AnyStaleIn(planeBytes, begin, end);
+    return pendingDepthClear || surface.AnyStaleIn(planeBytes, begin, end);
 }
 
 void DepthSurfacesPendingResultsOverlap(std::span<DepthResultsQuery> queries) {
     auto& planes = stalePlanes();
     const auto hullBegin = planes.begin.load(std::memory_order_acquire);
     const auto hullEnd = planes.end.load(std::memory_order_acquire);
-    if (hullBegin >= hullEnd) return;
     std::vector<std::size_t> candidates;
-    {
+    if (hullBegin < hullEnd) {
         std::lock_guard staleLock(planes.mutex);
         for (std::size_t index = 0; index < queries.size(); ++index) {
             const auto& query = queries[index];
@@ -4912,13 +4912,15 @@ void DepthSurfacesPendingResultsOverlap(std::span<DepthResultsQuery> queries) {
             if (std::any_of(planes.ranges.begin(), planes.ranges.end(), [&](const auto& range) { return query.begin < range.second && range.first < query.end; })) candidates.push_back(index);
         }
     }
-    if (candidates.empty()) return;
     std::lock_guard lock(surfacesMutex());
     for (const auto& surface : surfaces()) {
-        if (!surface->AnyStale() && !surface->stencilStale) continue;
-        for (const auto index : candidates) {
-            auto& query = queries[index];
-            if (!query.over && !surface->ViewsImage(query.sampled) && flushesResultsIn(*surface, query.begin, query.end)) query.over = true;
+        const auto check = [&](DepthResultsQuery& query) {
+            if (!query.over && query.begin < query.end && !surface->ViewsImage(query.sampled) && flushesResultsIn(*surface, query.begin, query.end)) query.over = true;
+        };
+        if ((surface->pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && holdsPendingResults(*surface)) {
+            for (auto& query : queries) check(query);
+        } else if (surface->AnyStale() || surface->stencilStale) {
+            for (const auto index : candidates) check(queries[index]);
         }
     }
 }
