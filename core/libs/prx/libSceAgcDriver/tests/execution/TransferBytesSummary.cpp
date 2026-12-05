@@ -307,7 +307,7 @@ int ClosingWindow() {
     double gpuNs = 0;
     std::chrono::steady_clock::time_point cpu;
     if (!device || !device->CalibrateClock(gpuNs, cpu)) {
-        std::puts("transfer bytes summary: no device with calibrated timestamps, so a closing window cannot be held; skipped");
+        if (device) std::puts("transfer bytes summary: skipped, the device does not report calibrated timestamps, so a closing window cannot be held");
         std::filesystem::remove_all(directory);
         return VulkanTestSkipped;
     }
@@ -339,10 +339,6 @@ int ClosingWindow() {
 }
 
 int main(int argc, char** argv) {
-#ifndef _WIN32
-    std::puts("transfer bytes summary: the transfer counters are Windows only; skipped");
-    return VulkanTestSkipped;
-#endif
     try {
         if (argc > 1) {
             check(std::string(argv[1]) == "closing", std::string("unknown mode ") + argv[1]);
@@ -360,7 +356,7 @@ int main(int argc, char** argv) {
             StorageImage(*device);
             PerformanceTrace::SetOverlayTotals(false);
             if (device->graphicsContext().hostImportAlignment == 0) {
-                std::puts("transfer bytes summary: the device cannot import host memory, so written buffers are not staged; skipping the buffer checks");
+                std::puts("transfer bytes summary: skipped, the device has no host memory import, so written buffers are not staged");
                 return VulkanTestSkipped;
             }
         }
