@@ -1,6 +1,6 @@
 if(BUILD_TESTING)
     add_test_executable(agc_compile_budget_tests tests/CompileBudget.cpp Execution/src/CompileMemory.cpp)
-    target_include_directories(agc_compile_budget_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/Vulkan-Headers/include)
+    target_include_directories(agc_compile_budget_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
     target_link_libraries(agc_compile_budget_tests PRIVATE libc)
     configure_windows_unwind(agc_compile_budget_tests)
     add_test(NAME agc_compile_budget COMMAND agc_compile_budget_tests)
