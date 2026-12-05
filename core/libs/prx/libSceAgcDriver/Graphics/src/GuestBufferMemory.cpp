@@ -345,6 +345,7 @@ struct ImportSettle {
     std::array<SettleBatch, settleBatchCount> batches{};
 #else
     std::optional<HostImport> pendingSource;
+    PFN_vkGetFenceStatus pendingFenceStatus = nullptr;
 #endif
 };
 
@@ -584,6 +585,22 @@ void destroyImport(const Context& context, const HostImport& entry) {
 }
 
 #ifndef _WIN32
+void releasePendingSettleSource(VkDevice device, ImportSettle& settle) {
+    if (!settle.pendingSource) return;
+    settle.settleDestroyBuffer(device, settle.pendingSource->buffer, nullptr);
+    MemoryAccounting::Free(settle.settleFreeMemory, device, settle.pendingSource->memory);
+    settle.pendingSource.reset();
+}
+
+bool reapPendingSettle(VkDevice device, ImportSettle& settle) {
+    if (!settle.pendingSource) return false;
+    const auto status = settle.pendingFenceStatus(device, settle.settleFence);
+    if (status != VK_SUCCESS && status != VK_ERROR_DEVICE_LOST) return false;
+    releasePendingSettleSource(device, settle);
+    settle.failedDrain = status;
+    return true;
+}
+
 void discardFailedImport(const Context& context, HostImport& entry) {
     if (entry.buffer != VK_NULL_HANDLE || entry.memory != VK_NULL_HANDLE) destroyImport(context, entry);
     entry.buffer = VK_NULL_HANDLE;
@@ -746,6 +763,17 @@ bool releaseSettleRetired(HostImports& state, std::uint64_t begin, std::uint64_t
         }
     }
     return !released.empty();
+}
+#else
+bool releaseSettleRetired(HostImports& state, std::uint64_t begin, std::uint64_t end) {
+    std::lock_guard lock(state.mutex);
+    bool released = false;
+    for (auto& [device, settle] : state.settles) {
+        if (settle.pendingSource && holdsRangeOver(*settle.pendingSource, begin, end)) {
+            if (reapPendingSettle(device, settle)) released = true;
+        }
+    }
+    return released;
 }
 #endif
 
@@ -1297,10 +1325,13 @@ std::atomic<std::uint64_t> settledImports{0};
 const char* settleImport(const Context& context, HostImports& state, HostImport& entry, VkResult& result, VkResult* drainFailure = nullptr) {
     std::unique_lock queueLock(*context.settleQueueMutex);
     auto& settle = settleFor(context, state);
+#ifndef _WIN32
+    reapPendingSettle(context.device, settle);
+#endif
     if (drainFailure != nullptr && settle.failedDrain != VK_SUCCESS) {
         result = settle.failedDrain;
         *drainFailure = result;
-        return "vkQueueWaitIdle (settle)";
+        return "vkQueueWaitIdle (previous settle)";
     }
     if (settle.settleTarget == VK_NULL_HANDLE) {
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -1383,7 +1414,10 @@ const char* settleImport(const Context& context, HostImports& state, HostImport&
             *drainFailure = drained;
             result = drained;
 #ifndef _WIN32
-            if (drained != VK_ERROR_DEVICE_LOST) settle.pendingSource.emplace(std::exchange(entry, HostImport{}));
+            if (drained != VK_ERROR_DEVICE_LOST) {
+                settle.pendingFenceStatus = context.Function<PFN_vkGetFenceStatus>("vkGetFenceStatus");
+                settle.pendingSource.emplace(std::exchange(entry, HostImport{}));
+            }
 #endif
             return "vkQueueWaitIdle (settle)";
         }
@@ -4614,9 +4648,7 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
         auto& imports = Imports();
         if (releaseParkedImports(imports, address, end)) retiredImport = true;
         if (retireImportsOver(imports, address, end)) retiredImport = true;
-#ifdef _WIN32
         if (releaseSettleRetired(imports, address, end)) retiredImport = true;
-#endif
         if (retiredImport && recorder != nullptr && !recorder->Idle()) {
             Recorder::CountSync(4);
             recorder->Sync();
@@ -4674,9 +4706,7 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
                 drained = true;
             }
         }
-#ifdef _WIN32
         if (releaseSettleRetired(imports, address, end)) retiredImport = true;
-#endif
     }
     auto& state = Leases();
     std::lock_guard lock(state.mutex);
@@ -4887,12 +4917,9 @@ void ClearHostImports(VkDevice device) {
         releaseSettleBatches(device, found->second);
         std::erase_if(state.pendingSettles, [device](const auto& settle) { return settle.second.phase == SettlePhase::Submitted && settle.second.device == device; });
 #endif
-        const auto& settle = found->second;
+        auto& settle = found->second;
 #ifndef _WIN32
-        if (settle.pendingSource) {
-            settle.settleDestroyBuffer(device, settle.pendingSource->buffer, nullptr);
-            MemoryAccounting::Free(settle.settleFreeMemory, device, settle.pendingSource->memory);
-        }
+        releasePendingSettleSource(device, settle);
 #endif
         if (settle.settleFence != VK_NULL_HANDLE) settle.destroyFence(device, settle.settleFence, nullptr);
         if (settle.settleTarget != VK_NULL_HANDLE) settle.settleDestroyBuffer(device, settle.settleTarget, nullptr);

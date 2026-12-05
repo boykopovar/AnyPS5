@@ -559,11 +559,13 @@ bool DmaBufHostFallback(AgcDriver::VulkanDevice& device, bool settle) {
 }
 
 enum class SettleFault { None, AllocateCommands, CreateFence, DrainLost, DrainPending };
+enum class SettleRecovery { None, Import, Unpin };
 SettleFault lateSettleFault = SettleFault::None;
 VkDevice lateSettleDevice = VK_NULL_HANDLE;
 VkFence lateSettleFence = VK_NULL_HANDLE;
 VkBuffer lateSettleSource = VK_NULL_HANDLE;
 unsigned lateSettleSourceDestroys = 0;
+bool lateSettleHoldFenceStatus = false;
 
 bool isDrainFault() {
     return lateSettleFault == SettleFault::DrainLost || lateSettleFault == SettleFault::DrainPending;
@@ -580,6 +582,12 @@ VKAPI_ATTR VkResult VKAPI_CALL CheckSettleFenceWait(VkDevice device, std::uint32
     if (isDrainFault() && count == 1 && fences[0] == lateSettleFence) return VK_TIMEOUT;
     const auto wait = reinterpret_cast<PFN_vkWaitForFences>(DmaBufOriginalDeviceProc(device, "vkWaitForFences"));
     return wait(device, count, fences, all, timeout);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CheckSettleFenceStatus(VkDevice device, VkFence fence) {
+    if (lateSettleHoldFenceStatus && fence == lateSettleFence) return VK_NOT_READY;
+    const auto status = reinterpret_cast<PFN_vkGetFenceStatus>(DmaBufOriginalDeviceProc(device, "vkGetFenceStatus"));
+    return status(device, fence);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL CheckSettleDrain(VkQueue queue) {
@@ -625,6 +633,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CheckSettleFenceCreation(VkDevice device, const V
 PFN_vkVoidFunction ResolveLateSettleFault(VkDevice device, const char* name) {
     if (std::strcmp(name, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(CheckSettleSubmit);
     if (std::strcmp(name, "vkWaitForFences") == 0) return reinterpret_cast<PFN_vkVoidFunction>(CheckSettleFenceWait);
+    if (std::strcmp(name, "vkGetFenceStatus") == 0) return reinterpret_cast<PFN_vkVoidFunction>(CheckSettleFenceStatus);
     if (std::strcmp(name, "vkQueueWaitIdle") == 0) return reinterpret_cast<PFN_vkVoidFunction>(CheckSettleDrain);
     if (std::strcmp(name, "vkCmdCopyBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(ObserveSettleCopy);
     if (std::strcmp(name, "vkDestroyBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(ObserveSettleSourceDestroy);
@@ -633,7 +642,7 @@ PFN_vkVoidFunction ResolveLateSettleFault(VkDevice device, const char* name) {
     return ResolveDmaBufRefusal(device, name);
 }
 
-bool DmaBufLateSettleFault(AgcDriver::VulkanDevice& device, SettleFault fault) {
+bool DmaBufLateSettleFault(AgcDriver::VulkanDevice& device, SettleFault fault, SettleRecovery recovery = SettleRecovery::None) {
     using namespace AgcDriver::Graphics;
     auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if (!DmaBufImportSelected(context) || !context.hostPointerImport || context.settleQueue == VK_NULL_HANDLE || context.settleQueueMutex == nullptr) {
@@ -668,6 +677,41 @@ bool DmaBufLateSettleFault(AgcDriver::VulkanDevice& device, SettleFault fault) {
         Require(DmaBufHostPointerQueries.load(std::memory_order_relaxed) == 0 && block.Watched(), "a failed drain retried on the same device");
         Require(lateSettleSource != VK_NULL_HANDLE, "the test did not capture the source of the submitted settle copy");
         Require(lateSettleSourceDestroys == (fault == SettleFault::DrainLost ? 1u : 0u), "the source lifetime did not reflect the failed drain result");
+        if (recovery != SettleRecovery::None) {
+            Block next(ResidentBytes, 0, true);
+            configure(next, SettleFault::None);
+            lateSettleHoldFenceStatus = true;
+            try {
+                bool blocked = false;
+                {
+                    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                    try {
+                        HostImportFor(context, next.Address(), next.bytes);
+                    } catch (const std::runtime_error& error) {
+                        blocked = std::string_view(error.what()).find("vkQueueWaitIdle") != std::string_view::npos;
+                    }
+                }
+                Require(blocked && lateSettleSourceDestroys == 0, "the settle queue reused a source whose fence was still pending");
+                lateSettleHoldFenceStatus = false;
+                if (recovery == SettleRecovery::Unpin) {
+                    GuestAllocations::Mutation mutation;
+                    mutation.RequireUnpinned(block.data, block.bytes);
+                    Require(lateSettleSourceDestroys == 1, "the pin waiter did not release the completed settle source");
+                }
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                const auto* imported = HostImportFor(context, next.Address(), next.bytes);
+                Require(imported && imported->dmaBuf && next.Watched(), "watched dma-buf import did not resume after the prior settle completed");
+                Require(lateSettleSourceDestroys == 1, "settle recovery did not release the completed source exactly once");
+            } catch (...) {
+                lateSettleHoldFenceStatus = false;
+                device.WaitIdle();
+                ClearHostImports(context.device);
+                throw;
+            }
+            lateSettleSource = VK_NULL_HANDLE;
+            std::puts("settle fence completion releases the source and allows later watched imports");
+            return true;
+        }
         device.WaitIdle();
         ClearHostImports(context.device);
         Require(lateSettleSourceDestroys == 1, "device cleanup did not release the settle source exactly once");
@@ -840,6 +884,8 @@ int main(int argc, char** argv) {
         if (only == "--dma-buf-settle-fallback" || only == "--dma-buf-descriptor-fallback") return DmaBufHostFallback(*device, only == "--dma-buf-settle-fallback") ? 0 : VulkanTestSkipped;
         if (only == "--dma-buf-settle-drain-lost") return DmaBufLateSettleFault(*device, SettleFault::DrainLost) ? 0 : VulkanTestSkipped;
         if (only == "--dma-buf-settle-drain-pending") return DmaBufLateSettleFault(*device, SettleFault::DrainPending) ? 0 : VulkanTestSkipped;
+        if (only == "--dma-buf-settle-reap-on-import") return DmaBufLateSettleFault(*device, SettleFault::DrainPending, SettleRecovery::Import) ? 0 : VulkanTestSkipped;
+        if (only == "--dma-buf-settle-reap-on-unpin") return DmaBufLateSettleFault(*device, SettleFault::DrainPending, SettleRecovery::Unpin) ? 0 : VulkanTestSkipped;
         if (only == "--dma-buf-settle-setup-retry") return DmaBufLateSettleFault(*device, SettleFault::None) ? 0 : VulkanTestSkipped;
         if (only == "--dma-buf-sparse-failure") return DmaBufSparseFailure(*device) ? 0 : VulkanTestSkipped;
         if (only == "--dma-buf-created" || only == "--dma-buf-refused") return DmaBufColorTarget(*device, only == "--dma-buf-refused") ? 0 : VulkanTestSkipped;
