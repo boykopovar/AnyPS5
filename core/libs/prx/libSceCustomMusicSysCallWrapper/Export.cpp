@@ -228,7 +228,8 @@ int APS5_VABI sceCustomMusicPthreadMutexLock(PthreadMutex* mutex) {
 }
 
 int APS5_VABI sceCustomMusicPthreadSetprio(Pthread thread, int prio) {
-    const int error = scePthreadSetprio(thread, prio + 254);
+    const int error = scePthreadSetprio(
+        thread, static_cast<int>(static_cast<std::uint32_t>(prio) + 254u));
     return error < 0 ? error : 0;
 }
 

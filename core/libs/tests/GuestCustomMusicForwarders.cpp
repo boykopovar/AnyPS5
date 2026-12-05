@@ -120,6 +120,14 @@ int main() {
         Require(belowRange < 0 && belowRange == scePthreadSetprio(self, 255), __LINE__);
         const int aboveRange = sceCustomMusicPthreadSetprio(self, 514);
         Require(aboveRange < 0 && aboveRange == scePthreadSetprio(self, 768), __LINE__);
+        const int atEdge = sceCustomMusicPthreadSetprio(self, 0x7FFFFFFF - 254);
+        Require(atEdge < 0 && atEdge == scePthreadSetprio(self, 0x7FFFFFFF), __LINE__);
+        const int wrappingMax = sceCustomMusicPthreadSetprio(self, 0x7FFFFFFF);
+        const int wrappingMaxArg = static_cast<int>(static_cast<std::uint32_t>(0x7FFFFFFF) + 254u);
+        Require(wrappingMax < 0 && wrappingMax == scePthreadSetprio(self, wrappingMaxArg), __LINE__);
+        const int wrappingMin = sceCustomMusicPthreadSetprio(self, static_cast<int>(0x80000000u));
+        const int wrappingMinArg = static_cast<int>(static_cast<std::uint32_t>(0x80000000u) + 254u);
+        Require(wrappingMin < 0 && wrappingMin == scePthreadSetprio(self, wrappingMinArg), __LINE__);
         Require(scePthreadSetprio(self, saved) == 0, __LINE__);
     }
     Require(sceCustomMusicNetCtlInit() == 0, __LINE__);
