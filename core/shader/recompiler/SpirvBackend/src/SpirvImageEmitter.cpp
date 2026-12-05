@@ -3213,49 +3213,93 @@ BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     return access;
 }
 
-bool BindlessQuadUniform(const SpirvEmitterState& state, const IrValue& inst) {
-    return state.bindlessQuadUniform && (inst.Opcode() == IrOpcode::ImageSampleRaw || inst.Opcode() == IrOpcode::ImageQueryLod);
+bool BindlessQuadUniform(const SpirvEmitterState& state, const IrValue& inst, const MemoryInfo& memory) {
+    return state.bindlessQuadUniform && (inst.Opcode() == IrOpcode::ImageQueryLod ||
+        (inst.Opcode() == IrOpcode::ImageSampleRaw && !ImageSampleExplicitLod(memory.imageSampleFlags, state.program.Resources().stage)));
 }
 
-std::uint32_t BindlessQuadSelector(SpirvEmitterState& state, const BindlessAccess& access) {
-    state.module.EmitCapability(spv::CapabilityGroupNonUniformQuad);
-    state.module.EmitCapability(spv::CapabilityGroupNonUniformBallot);
-    if (state.subgroupLocalInvocationIdVariable == 0) FailEmit("SubgroupLocalInvocationId was not declared for bindless quad fallback");
+struct BindlessQuadLoop {
+    std::uint32_t header;
+    std::uint32_t continuation;
+    std::uint32_t merge;
+    std::uint32_t selector;
+    std::uint32_t pending;
+    std::uint32_t matches;
+    std::uint32_t nextPending;
+    std::uint32_t nextResult;
+};
+
+BindlessQuadLoop BeginBindlessQuadLoop(SpirvValueEmitContext& ctx, const IrValue& inst, const BindlessAccess& access, std::uint32_t result) {
+    auto& state = ctx.state;
+    auto& module = state.module;
+    module.EmitCapability(spv::CapabilityGroupNonUniformQuad);
+    module.EmitCapability(spv::CapabilityGroupNonUniformBallot);
+    if (state.subgroupLocalInvocationIdVariable == 0) FailEmit("SubgroupLocalInvocationId was not declared for bindless quad sampling");
     const auto u32 = TypeU32(state);
     const auto boolean = TypeBool(state);
-    const auto invalid = ConstantU32(state, InvalidTableSelector);
-    const auto hostLane = state.module.AllocateId();
-    state.module.AddFunction(spv::OpLoad, u32, hostLane, state.subgroupLocalInvocationIdVariable);
-    const auto ballot = state.module.AllocateId();
-    state.module.AddFunction(spv::OpGroupNonUniformBallot, TypeU32Vector(state, 4u), ballot, ConstantU32(state, spv::ScopeSubgroup), ConstantBool(state, true));
-    const auto quadBase = Binary(state, spv::OpBitwiseAnd, u32, hostLane, ConstantU32(state, ~3u));
-    const auto broadcast = [&](std::uint32_t value, std::uint32_t lane) {
-        const auto result = state.module.AllocateId();
-        state.module.AddFunction(spv::OpGroupNonUniformQuadBroadcast, u32, result, ConstantU32(state, spv::ScopeSubgroup), value, ConstantU32(state, lane));
-        return result;
-    };
+    const auto tupleType = TypeU32Vector(state, 4u);
+    const auto subgroup = ConstantU32(state, spv::ScopeSubgroup);
+    const auto hostLane = module.AllocateId();
+    module.AddFunction(spv::OpLoad, u32, hostLane, state.subgroupLocalInvocationIdVariable);
+    const auto quadBase = EmitAndConstant(state, hostLane, ~3u);
     const bool sampler = state.tableAccess.samplerElement != 0u;
-    auto fallback = invalid;
-    auto fallbackElement = state.tableAccess.element;
-    auto fallbackSampler = state.tableAccess.samplerElement;
+    const auto tuple = BindlessVector(state, access.selector, state.tableAccess.element, sampler ? state.tableAccess.samplerElement : ConstantU32(state, 0u), state.tableAccess.dword3);
+    const auto entry = state.currentLabel;
+    BindlessQuadLoop loop{};
+    loop.header = module.AllocateId();
+    loop.continuation = module.AllocateId();
+    loop.merge = module.AllocateId();
+    loop.pending = module.AllocateId();
+    loop.nextPending = module.AllocateId();
+    loop.nextResult = module.AllocateId();
+    const auto body = module.AllocateId();
+    module.AddFunction(spv::OpBranch, loop.header);
+    EmitLabel(state, loop.header);
+    module.AddFunction(spv::OpPhi, boolean, loop.pending, access.valid, entry, loop.nextPending, loop.continuation);
+    module.AddFunction(spv::OpPhi, TypeId(state, inst.Type()), result, ZeroResult(ctx, inst), entry, loop.nextResult, loop.continuation);
+    const auto ballot = module.AllocateId();
+    module.AddFunction(spv::OpGroupNonUniformBallot, tupleType, ballot, subgroup, loop.pending);
+    auto chosen = ConstantU32CompositeZero(state, 4u);
+    auto hasPending = ConstantBool(state, false);
     for (std::uint32_t lane = 4u; lane-- > 0u;) {
-        const auto sourceLane = lane == 0u ? quadBase : Binary(state, spv::OpBitwiseOr, u32, quadBase, ConstantU32(state, lane));
-        const auto laneActive = state.module.AllocateId();
-        state.module.AddFunction(spv::OpGroupNonUniformBallotBitExtract, boolean, laneActive, ConstantU32(state, spv::ScopeSubgroup), ballot, sourceLane);
-        const auto neighbour = broadcast(access.selector, lane);
-        const auto neighbourElement = broadcast(state.tableAccess.element, lane);
-        const auto chosen = Binary(state, spv::OpLogicalAnd, boolean, laneActive, Binary(state, spv::OpINotEqual, boolean, neighbour, invalid));
-        fallback = Select(state, u32, chosen, neighbour, fallback);
-        fallbackElement = Select(state, u32, chosen, neighbourElement, fallbackElement);
-        if (sampler) fallbackSampler = Select(state, u32, chosen, broadcast(state.tableAccess.samplerElement, lane), fallbackSampler);
+        const auto source = Binary(state, spv::OpBitwiseOr, u32, quadBase, ConstantU32(state, lane));
+        const auto active = module.AllocateId();
+        module.AddFunction(spv::OpGroupNonUniformBallotBitExtract, boolean, active, subgroup, ballot, source);
+        const auto broadcast = module.AllocateId();
+        module.AddFunction(spv::OpGroupNonUniformQuadBroadcast, tupleType, broadcast, subgroup, tuple, ConstantU32(state, lane));
+        const auto mask = module.AllocateId();
+        module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4u), mask, active, active, active, active);
+        chosen = Select(state, tupleType, mask, broadcast, chosen);
+        hasPending = Binary(state, spv::OpLogicalOr, boolean, hasPending, active);
     }
-    state.tableAccess.element = Select(state, u32, access.valid, state.tableAccess.element, fallbackElement);
+    module.AddFunction(spv::OpLoopMerge, loop.merge, loop.continuation, spv::LoopControlMaskNone);
+    module.AddFunction(spv::OpBranchConditional, hasPending, body, loop.merge);
+    EmitLabel(state, body);
+    loop.selector = BindlessExtract(state, chosen, 0u);
+    state.tableAccess.element = BindlessExtract(state, chosen, 1u);
     DecorateTableNonUniform(state, state.tableAccess.element);
     if (sampler) {
-        state.tableAccess.samplerElement = Select(state, u32, access.valid, state.tableAccess.samplerElement, fallbackSampler);
+        state.tableAccess.samplerElement = BindlessExtract(state, chosen, 2u);
         DecorateTableNonUniform(state, state.tableAccess.samplerElement);
     }
-    return Select(state, u32, access.valid, access.selector, fallback);
+    state.tableAccess.dword3 = BindlessExtract(state, chosen, 3u);
+    const auto same = module.AllocateId();
+    module.AddFunction(spv::OpAll, boolean, same, Binary(state, spv::OpIEqual, TypeBoolVector(state, 4u), tuple, chosen));
+    loop.matches = Binary(state, spv::OpLogicalAnd, boolean, loop.pending, same);
+    return loop;
+}
+
+void EndBindlessQuadLoop(SpirvEmitterState& state, const BindlessQuadLoop& loop, std::uint32_t type, std::uint32_t sampled, std::uint32_t result) {
+    auto& module = state.module;
+    const auto boolean = TypeBool(state);
+    const auto mask = module.AllocateId();
+    module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4u), mask, loop.matches, loop.matches, loop.matches, loop.matches);
+    module.AddFunction(spv::OpSelect, type, loop.nextResult, mask, sampled, result);
+    module.AddFunction(spv::OpLogicalAnd, boolean, loop.nextPending, loop.pending, Unary(state, spv::OpLogicalNot, boolean, loop.matches));
+    module.AddFunction(spv::OpBranch, loop.continuation);
+    EmitLabel(state, loop.continuation);
+    module.AddFunction(spv::OpBranch, loop.header);
+    EmitLabel(state, loop.merge);
 }
 
 std::uint32_t BindlessHash(SpirvEmitterState& state, std::span<const std::uint32_t> key) {
@@ -3815,14 +3859,11 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
     const auto modes = base.table != NoTable ? state.program.Info().runtimeImageModes.at(memory.resource) : ResourceMaterializer::RuntimeImageModes(base);
     std::uint32_t tableSelector = 0u;
     std::uint32_t samplerGuard = 0u;
-    std::uint32_t quadValid = 0u;
+    std::optional<BindlessAccess> quadAccess;
     if (state.bindlessImages && ResourceMaterializer::BindlessImage(state.program.Info(), state.program.Resources().stage, memory.resource)) {
         const auto access = EmitBindlessAccess(ctx, inst, memory);
         tableSelector = access.selector;
-        if (BindlessQuadUniform(state, inst)) {
-            tableSelector = BindlessQuadSelector(state, access);
-            quadValid = access.valid;
-        }
+        if (BindlessQuadUniform(state, inst, memory)) quadAccess = access;
     } else if (tables) {
         const auto access = EmitTableAccess(ctx, inst, memory, base, tableSampler);
         if (access.unsupported) {
@@ -3850,10 +3891,15 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         state.runtimeImage = nullptr;
         return;
     }
-    const auto selector = tables ? tableSelector : state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + memory.resource * PipelineSpecialization::ImageWords, 0u);
     const bool returnsValue = inst.Opcode() != IrOpcode::ImageWrite;
     const auto guardedId = returnsValue ? ctx.Result(inst) : 0u;
     ctx.definitions.Erase(&inst);
+    std::optional<BindlessQuadLoop> quad;
+    if (quadAccess) {
+        quad = BeginBindlessQuadLoop(ctx, inst, *quadAccess, guardedId);
+        tableSelector = quad->selector;
+    }
+    const auto selector = tables ? tableSelector : state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + memory.resource * PipelineSpecialization::ImageWords, 0u);
     const bool exits = !state.continueTarget;
     const auto guardMerge = samplerGuard != 0u ? state.module.AllocateId() : 0u;
     const auto guardSkip = samplerGuard != 0u ? state.module.AllocateId() : 0u;
@@ -3863,7 +3909,7 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         state.module.AddFunction(spv::OpBranchConditional, samplerGuard, guardBody, guardSkip);
         EmitLabel(state, guardBody);
     }
-    const auto resultId = returnsValue && (samplerGuard != 0u || quadValid != 0u) ? state.module.AllocateId() : guardedId;
+    const auto resultId = returnsValue && (samplerGuard != 0u || quad.has_value()) ? state.module.AllocateId() : guardedId;
     const auto merge = state.module.AllocateId();
     const auto invalid = tables || exits ? state.module.AllocateId() : merge;
     const auto undefined = returnsValue && !tables && !exits ? state.module.AllocateId() : 0u;
@@ -3917,11 +3963,7 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         std::vector<std::uint32_t> phi{spv::OpPhi, TypeId(state, inst.Type()), resultId};
         phi.insert(phi.end(), incoming.begin(), incoming.end());
         state.module.AddFunction(phi);
-        if (quadValid != 0u) {
-            const auto mask = state.module.AllocateId();
-            state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4u), mask, quadValid, quadValid, quadValid, quadValid);
-            state.module.AddFunction(spv::OpSelect, TypeId(state, inst.Type()), guardedId, mask, resultId, ConstantU32CompositeZero(state, 4u));
-        }
+        if (quad) EndBindlessQuadLoop(state, *quad, TypeId(state, inst.Type()), resultId, guardedId);
     }
     if (samplerGuard != 0u) {
         state.module.AddFunction(spv::OpBranch, guardMerge);

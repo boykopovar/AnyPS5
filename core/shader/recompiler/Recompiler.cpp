@@ -16,6 +16,7 @@
 #include "VertexInputSpecialization.hpp"
 #include "FragmentOutputSpecialization.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
+#include <spirv/unified1/spirv.hpp>
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "ShaderDiskCache.hpp"
 #include <list>
@@ -184,7 +185,12 @@ std::uint32_t DeviceMemoryLdsBytes(const RecompileRequest& request) {
 }
 
 bool BindlessLowering(const RecompileRequest& request) {
-    return request.target.bindlessImages && !(request.graphics && request.graphics->mesh);
+    if (!request.target.bindlessImages || (request.graphics && request.graphics->mesh)) return false;
+    if (request.shader.stage != ShaderStage::Fragment) return true;
+    const auto supports = [&](spv::Capability capability) {
+        return std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(capability)) != request.target.supportedCapabilities.end();
+    };
+    return HostSubgroupSize(request) >= 4u && supports(spv::CapabilityGroupNonUniformQuad) && supports(spv::CapabilityGroupNonUniformBallot);
 }
 
 bool HardwareFloat32Flush(const RecompileRequest& request) {

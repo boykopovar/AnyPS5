@@ -3157,6 +3157,12 @@ alignas(256) constexpr std::array<std::uint32_t, 24> PixelSampleWaterfallCode{
     0x00660402u, 0x8afe6a2au, 0xbf89fff5u, 0xbefe0428u, 0xbf8c3f70u, 0xf800180fu, 0x07060504u, 0xbf810000u,
 };
 
+alignas(256) constexpr auto PixelSampleQuadCode = [] {
+    auto code = PixelSampleWaterfallCode;
+    code[2] = 0x2c101080u;
+    return code;
+}();
+
 alignas(256) constexpr std::array<std::uint32_t, 31> PixelRuntimePointerCode{
     0xbefe0a7eu, 0x7e100f00u, 0x2c101082u, 0x36101081u, 0x4a101004u, 0x10040010u, 0x10060211u, 0x361c1081u,
     0x341c1c83u, 0xe0341000u, 0x80000c0eu, 0xbf8c0070u, 0xbea8047eu, 0x7e280508u, 0x7e2c050cu, 0x7e2e050du,
@@ -3228,8 +3234,14 @@ struct PixelDraw {
     std::uint32_t quadBroadcasts = 0;
 };
 
-PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV) {
-    const auto target = device.Target();
+PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV, bool quadAvailable = true) {
+    auto target = device.Target();
+    std::vector<std::uint32_t> capabilities;
+    if (!quadAvailable) {
+        capabilities.assign(target.supportedCapabilities.begin(), target.supportedCapabilities.end());
+        std::erase(capabilities, SpirvGroupNonUniformQuad);
+        target.supportedCapabilities = capabilities;
+    }
     std::fill(Pixels.begin(), Pixels.end(), std::byte{0xa5});
     std::vector<std::uint32_t> vertexUserData(4, 0u);
     const auto vertices = VertexBuffer(Triangle.data(), 16u, static_cast<std::uint32_t>(Triangle.size()));
@@ -3303,7 +3315,7 @@ void RequirePixelHeap(const PixelDraw& drawn, const std::string& what, AgcDriver
     const auto capabilities = device.Target().supportedCapabilities;
     const bool quad = std::find(capabilities.begin(), capabilities.end(), SpirvGroupNonUniformQuad) != capabilities.end();
     Require((drawn.quadBroadcasts != 0u) == (BindlessHeap() && quad), what + ": the implicit-LOD heap sample has " + std::to_string(drawn.quadBroadcasts) + " quad broadcasts");
-    Require(drawn.quadBroadcasts == 0u || (drawn.quadBroadcasts >= 8u && drawn.quadBroadcasts % 4u == 0u), what + ": the quad fallback broadcasts " + std::to_string(drawn.quadBroadcasts) + " values, not the mode and the image slot (and the sampler slot) of the chosen lane from each of the 4 lanes");
+    Require(drawn.quadBroadcasts == 0u || drawn.quadBroadcasts == 4u, what + ": the shader must choose one complete descriptor tuple for each quad sampling pass");
     Require(drawn.pixelHeap == BindlessHeap(), what + ": the pixel shader was " + (drawn.pixelHeap ? "" : "not ") + "lowered to the descriptor heap");
     Require(!drawn.vertexHeap, what + ": the table-free vertex shader was lowered to the descriptor heap");
     Require(!BindlessHeap() || !drawn.pixelTableBinding, what + ": the heap-served pixel table kept its image table binding");
@@ -3412,6 +3424,14 @@ void RunPixelSampleTests(AgcDriver::VulkanDevice& device) {
             RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(level), SampleTextureMark(base + ((x >> 2u) & 1u)), 7u, 255u}; }, what);
         }
     }
+    const auto scale = 2.0f / static_cast<float>(SampleSize);
+    const auto quad = DrawPixelTable(device, PixelSampleQuadCode, SampleTable, 0u, SamplePointSampler, scale, scale);
+    RequirePixelHeap(quad, "image table pixel sampling: adjacent pixels use different images", device);
+    RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(1u), SampleTextureMark(x & 1u), 7u, 255u}; }, "image table pixel sampling: adjacent pixels use different images");
+
+    const auto specialized = DrawPixelTable(device, PixelSampleTableCode, SampleTable, 0u, SamplePointSampler, scale, scale, false);
+    Require(!specialized.pixelHeap && specialized.quadBroadcasts == 0u, "an implicit-LOD fragment shader used the descriptor heap without quad support");
+    RequirePixels([&](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(1u), SampleTextureMark(0u), 7u, 255u}; }, "image table pixel sampling: specialized fallback without quad support");
     std::puts("image table pixel sampling: implicit LOD and per-pixel textures passed");
 }
 
