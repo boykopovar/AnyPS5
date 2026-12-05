@@ -2039,6 +2039,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     state->drawIndirectCount = hasExtension(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
     if (state->drawIndirectCount) deviceExtensions.push_back(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
     state->memoryBudget = hasExtension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    if (const auto cap = Graphics::DeviceLocalBudgetCapBytes(); cap != 0) APS5_LOG_OUT("Device-local budget cap %llu MiB (APS5_DEVICE_LOCAL_BUDGET_MIB): the budget code reads every device-local heap's size%s as at most the cap; heap usage and the driver's memory types and limits are unchanged",static_cast<unsigned long long>(cap >> 20u), state->memoryBudget ? " and VK_EXT_memory_budget budget" : " (no VK_EXT_memory_budget)");
     // Guest memory is host memory: importing it lets address-based shaders use it in place instead of
     // copying every registered allocation per draw.
     const bool importsAllowed = std::getenv("APS5_NO_HOST_IMPORT") == nullptr;
@@ -5121,9 +5122,10 @@ std::uint64_t VulkanDevice::StorageBufferRangeLimit() const {
 }
 
 std::uint64_t VulkanDevice::DeviceLocalBytes() const {
+    const auto memory = Graphics::CappedDeviceLocalHeaps(state->memoryProperties);
     std::uint64_t largest = 0;
-    for (std::uint32_t i = 0; i < state->memoryProperties.memoryHeapCount; ++i) {
-        if ((state->memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) largest = std::max<std::uint64_t>(largest, state->memoryProperties.memoryHeaps[i].size);
+    for (std::uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+        if ((memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) largest = std::max<std::uint64_t>(largest, memory.memoryHeaps[i].size);
     }
     return largest;
 }
