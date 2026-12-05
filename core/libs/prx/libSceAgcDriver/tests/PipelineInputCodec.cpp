@@ -103,7 +103,7 @@ int main() try {
             checked.skipped.contains("unreadable: record checksum mismatch") &&
             !checked.skipped.contains("unreadable: torn tail"), "the reader treated a corrupt complete record as a repairable tail");
     const auto graphicsFile = root / "graphics-inputs";
-    GraphicsPipelineRecipe recipe;
+    GraphicsPipelineRecipe recipe{};
     recipe.stages.push_back({ShaderRecompiler::ShaderStage::Vertex, {17u, 19u}, 0, false});
     PipelineInputGraphics graphics;
     graphics.recipeFormat = PipelineInputsRecipeVersion;
@@ -131,9 +131,13 @@ int main() try {
         RequireCodec(static_cast<bool>(out), "could not write the graphics input fixture");
     }
     const auto graphicsContents = ReadPipelineInputs(graphicsFile);
-    RequireCodec(graphicsContents.recordErrors && graphicsContents.graphics.size() == 1 &&
-            graphicsContents.graphics.front().id == graphics.id && graphicsContents.graphics.front().recipe == graphics.recipe,
-            "a rejected graphics record was indexed or hid the valid recipe");
+    if (!graphicsContents.recordErrors || graphicsContents.graphics.size() != 1 ||
+        graphicsContents.graphics.front().id != graphics.id || graphicsContents.graphics.front().recipe != graphics.recipe) {
+        for (const auto& [reason, count] : graphicsContents.skipped) {
+            std::fprintf(stderr, "%s (%llu)\n", reason.c_str(), static_cast<unsigned long long>(count));
+        }
+        throw std::runtime_error("a rejected graphics record was indexed or hid the valid recipe");
+    }
     return 0;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
