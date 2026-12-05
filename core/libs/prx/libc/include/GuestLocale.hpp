@@ -65,6 +65,38 @@ struct LibcxxLocale {
 
 static_assert(sizeof(LibcxxLocale) == 0x8);
 
+using LibcxxIosCallback = void (APS5_VABI*)(int event, void* stream, int index);
+
+struct LibcxxIosBase {
+    const void* vtable;
+    std::uint32_t flags;
+    std::int64_t precision;
+    std::int64_t width;
+    std::uint32_t state;
+    std::uint32_t exceptions;
+    void* buffer;
+    LibcxxLocale locale;
+    const LibcxxIosCallback* callbacks;
+    const int* callbackIndexes;
+    std::uint64_t callbackCount;
+    std::uint64_t callbackCapacity;
+    void* integers;
+    std::uint64_t integerCount;
+    std::uint64_t integerCapacity;
+    void* pointers;
+    std::uint64_t pointerCount;
+    std::uint64_t pointerCapacity;
+};
+
+static_assert(offsetof(LibcxxIosBase, precision) == 0x10);
+static_assert(offsetof(LibcxxIosBase, state) == 0x20);
+static_assert(offsetof(LibcxxIosBase, buffer) == 0x28);
+static_assert(offsetof(LibcxxIosBase, locale) == 0x30);
+static_assert(offsetof(LibcxxIosBase, callbackCount) == 0x48);
+static_assert(offsetof(LibcxxIosBase, integers) == 0x58);
+static_assert(offsetof(LibcxxIosBase, pointers) == 0x70);
+static_assert(sizeof(LibcxxIosBase) == 0x88);
+
 struct CtypeFacet {
     Facet base;
     const std::int16_t* classification;
@@ -440,6 +472,8 @@ extern "C" GuestLocale::OutputIterator LibcPutWideElements_nid_no_patch(GuestLoc
 extern "C" GuestLocale::OutputIterator LibcRepeatWideElement_nid_no_patch(GuestLocale::OutputIterator out, std::uint16_t element, std::size_t count);
 extern "C" GuestLocale::OutputIterator LibcNumPutInteger_nid_no_patch(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const char* digits, std::size_t count);
 extern "C" GuestLocale::OutputIterator LibcTimePutDoPut_nid_no_patch(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const GuestTm* time, char format, char modifier);
+extern "C" GuestLocale::LibcxxFacet* LibcxxNumPutFacet_nid_no_patch();
+extern "C" GuestLocale::LibcxxFacet* LibcxxProvidedFacet_nid_no_patch(const GuestLocale::LibcxxLocale* locale, GuestLocale::LibcxxLocaleId* id);
 extern "C" GuestLocale::String* LibcAssignCString_nid_no_patch(GuestLocale::String* result, const char* source);
 extern "C" GuestLocale::String* LibcAssignWideCString_nid_no_patch(GuestLocale::String* result, const std::uint16_t* source);
 extern "C" void LibcReleaseStringStorage_nid_no_patch(GuestLocale::String* value);
