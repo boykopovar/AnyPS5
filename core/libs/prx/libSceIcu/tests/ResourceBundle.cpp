@@ -234,8 +234,15 @@ void CheckCppBundleUInt() {
     static const std::int32_t readOnlyStatus = 0;
     Require(getUInt(&object, const_cast<std::int32_t*>(&readOnlyStatus)) == 0x0abcdef0);
     Require(readOnlyStatus == 0);
+    const auto* unreadableObject = reinterpret_cast<const void*>(std::uintptr_t{1});
+    errno = 73;
+    Require(getUInt(unreadableObject, nullptr) == UINT32_MAX, "null status skips the unreadable object field");
+    status = U_INVALID_CHAR_FOUND;
+    Require(getUInt(unreadableObject, &status) == UINT32_MAX, "failed status skips the unreadable object field");
+    Require(status == U_INVALID_CHAR_FOUND && errno == 73, "skipping the object preserves status and errno");
+    status = 0;
     RequireThrows([&] { getUInt(nullptr, &status); });
-    RequireThrows([&] { getUInt(reinterpret_cast<const void*>(std::uintptr_t{1}), &status); });
+    RequireThrows([&] { getUInt(unreadableObject, &status); });
     RequireThrows([&] { getUInt(reinterpret_cast<const void*>(UINTPTR_MAX - 4), &status); });
     RequireThrows([&] { getUInt(&object, reinterpret_cast<std::int32_t*>(std::uintptr_t{1})); });
 }
