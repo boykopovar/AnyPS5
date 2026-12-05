@@ -5,6 +5,7 @@
 #include <string>
 #include "prx/libSceLibreSsl3/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -29,7 +30,8 @@ T CopyInPreservingErrno(const void* guest, const char* caller) {
 template <typename T>
 void EnsureWritablePreservingErrno(T* guest, const char* caller) {
     PreservedErrno guard;
-    if (!GuestWritable_nid_no_patch(guest, sizeof(*guest)))
+    const GuestArena::HostWrite write(guest, sizeof(*guest));
+    if (!write.Open() || !GuestWritable_nid_no_patch(guest, sizeof(*guest)))
         NotImplemented_nid_no_patch(caller);
 }
 
