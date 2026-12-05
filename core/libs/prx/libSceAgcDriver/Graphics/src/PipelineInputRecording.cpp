@@ -190,12 +190,12 @@ std::filesystem::path PipelineInputsPath() {
     return path;
 }
 
-void RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
+bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
                                 const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceCapture* capture) {
     try {
-        if (!PipelineInputsEnabled() || translated.shader.stage != ShaderRecompiler::ShaderStage::Compute) return;
+        if (!PipelineInputsEnabled() || translated.shader.stage != ShaderRecompiler::ShaderStage::Compute) return true;
         const auto identity = DescribedPipelineIdentity(result);
-        if (identity.Empty()) return;
+        if (identity.Empty()) return true;
         auto request = translated;
         request.context.memory = memory;
         PipelineInputRequest input;
@@ -220,11 +220,12 @@ void RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& transl
         const std::array<CompiledShader, 1> stages{{{ShaderRecompiler::ShaderStage::Compute, &result, 0}}};
         const PipelineInputCompute compute{ComputePipelineInputId(input.id), input.id, PushConstantStages(stages) != 0, identity};
         const auto bytes = input.request.size() + input.imageViews.size() * sizeof(PipelineInputImageView) + sizeof(PipelineInputRequest);
-        if (!RunOnPipelineJournalWriter([input = std::move(input), compute] { writeComputeInput(input, compute); }, bytes))
-            reportFailure("the pipeline input writer was unavailable or its queue was full");
+        if (RunOnPipelineJournalWriter([input = std::move(input), compute] { writeComputeInput(input, compute); }, bytes)) return true;
+        reportFailure("the pipeline input writer was unavailable or its queue was full");
     } catch (const std::exception& error) {
         reportFailure(error.what());
     }
+    return false;
 }
 
 void FlushPipelineInputs() {
