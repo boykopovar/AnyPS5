@@ -216,6 +216,25 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertFalse(result["available"])
         self.assertEqual(result["reason"], "API unavailable")
 
+    def test_estimate_cleanup_preserves_refs_owned_by_another_run(self):
+        other_ref = f"{progress_prs.REFS}/other-run/base"
+        self.git("update-ref", other_ref, self.base)
+        owned_refs = []
+
+        def collect(repo, root, namespace=progress_prs.REFS):
+            ref = f"{namespace}/base"
+            self.git("update-ref", ref, self.base)
+            owned_refs.append(ref)
+            raise RuntimeError("fetch stopped after base")
+
+        with patch.object(progress_prs, "collect_open_prs", side_effect=collect):
+            for _ in range(2):
+                result = progress_prs.estimate("owner/repo", self.root)
+                self.assertEqual(result["reason"], "fetch stopped after base")
+        self.assertEqual(self.git("rev-parse", other_ref).stdout.strip(), self.base)
+        self.assertNotEqual(*owned_refs)
+        self.assertEqual(self.git("for-each-ref", "--format=%(refname)", progress_prs.REFS).stdout.splitlines(), [other_ref])
+
     def test_unavailable_estimate_survives_missing_checkout_cleanup(self):
         missing = self.root / "missing-checkout"
         self.assertFalse(missing.exists())
