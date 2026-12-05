@@ -511,7 +511,12 @@ LibreSsl3X509Algor* DecodeAlgor(std::span<const unsigned char>& input) {
             FreeAlgor(algor);
             return nullptr;
         }
-        algor->parameter = DecodeAnyType(parameter);
+        try {
+            algor->parameter = DecodeAnyType(parameter);
+        } catch (...) {
+            FreeAlgor(algor);
+            throw;
+        }
         if (!algor->parameter) {
             FreeAlgor(algor);
             return nullptr;

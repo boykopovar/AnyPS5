@@ -126,7 +126,7 @@ std::string ModuleStem(std::string name, const bool windows) {
 
 }
 
-std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, const bool windows, const bool macos, const bool toIntel, const Codegen::Amd64OnlyTarget target, ISyscallScanner& syscallScanner, const bool lazyBinding, const bool omitUnavailableDependencies, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& root, const std::vector<std::filesystem::path>& runtimeDirectories, std::vector<GuestModuleInput> modules, Domain::IProgress& progress, const bool functionSymbolRoots) const {
+std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, const bool windows, const bool macos, const bool toIntel, const Codegen::Amd64OnlyTarget target, ISyscallScanner& syscallScanner, const bool lazyBinding, const bool omitUnavailableDependencies, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& root, const std::vector<std::filesystem::path>& runtimeDirectories, std::vector<GuestModuleInput> modules, Domain::IProgress& progress, const bool functionSymbolRoots, const std::set<std::string>& executableModuleNames) const {
     std::vector<std::filesystem::path> paths;
     std::map<std::filesystem::path, GuestImage> discovered;
     progress.Report({Domain::ProgressStage::Modules, {}, 0, modules.size()});
@@ -255,6 +255,31 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         Io::WriteU32(symbols, index * 24, static_cast<std::uint32_t>(strings.size()));
         Io::AppendString(strings, name + GuestSymbolSuffix);
     };
+    const auto moduleBase = [](const std::string& name) { return name.substr(0, name.size() - Domain::ModuleSuffix(name).size()); };
+    for (const auto& option : executableModuleNames)
+        for (const auto& name : neededNames)
+            if (moduleBase(option) == moduleBase(name)) throw Domain::RelinkerException("--executable-module " + option + " names a library the executable needs: " + name);
+    std::set<std::string> matchedExecutableModules;
+    const auto noteExecutableModule = [&](const std::string& name) {
+        for (const auto& option : executableModuleNames) {
+            if (moduleBase(option) != moduleBase(name)) continue;
+            if (findGuest(name) != guestNames.end()) throw Domain::RelinkerException("--executable-module " + option + " names a bundled module: " + name);
+            matchedExecutableModules.insert(option);
+            if (dynamic.ModulesOnExecutable.insert(name).second) progress.Message("Needed module " + name + " is resolved on the executable (--executable-module " + option + ")");
+        }
+    };
+    for (const auto& image : images) for (const auto& name : image.Dependencies) noteExecutableModule(name);
+    for (const auto& name : executableModuleNames)
+        if (!matchedExecutableModules.contains(name)) progress.Message("Warning: --executable-module " + name + " matches no needed module");
+    const auto onExecutable = [&](const std::string& name) { return dynamic.ModulesOnExecutable.contains(name); };
+    std::map<std::string, std::uint8_t> executableExportTypes;
+    for (std::size_t index = 1; !dynamic.ModulesOnExecutable.empty() && index < dynamic.DynSymData.size() / 24; ++index) {
+        const auto section = Io::ReadU16(dynamic.DynSymData, index * 24 + 6);
+        const auto visibility = dynamic.DynSymData[index * 24 + 5] & 3;
+        if (section == 0 || (windows && section >= 0xff00) || (dynamic.DynSymData[index * 24 + 4] >> 4) == 0 || visibility == 1 || visibility == 2) continue;
+        const auto name = SymbolName(dynamic, index);
+        executableExportTypes.emplace(name.substr(0, name.find('#')), dynamic.DynSymData[index * 24 + 4] & 15);
+    }
     const auto bindingName = [&](const std::string& name, const std::size_t provider) {
         if (windows || !sharedExports.contains(name)) return name;
         return name + "#module" + std::to_string(provider);
@@ -368,6 +393,18 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         for (std::size_t symbolIndex = 0; symbolIndex < images[index].Symbols.size(); ++symbolIndex) {
             const auto& symbol = images[index].Symbols[symbolIndex];
             if (symbol.Section != 0 || symbol.Name.empty()) continue;
+            if (onExecutable(symbol.Library)) {
+                const auto subject = symbol.Name + ", which " + Io::Utf8Path(images[index].SourcePath) + " imports from " + symbol.Library + " (--executable-module)";
+                const auto exported = executableExportTypes.find(symbol.Name);
+                if (referencedSymbols.contains(symbolIndex)) {
+                    if ((symbol.Info & 15) == 6 || (exported != executableExportTypes.end() && exported->second == 6)) throw Domain::RelinkerException("Unsupported TLS import from the executable: " + subject);
+                    if (exported == executableExportTypes.end() && (symbol.Info >> 4) != 2) throw Domain::RelinkerException("The executable does not export " + subject);
+                    if (exported != executableExportTypes.end() && (symbol.Info & 15) != 0 && exported->second != 0 && (symbol.Info & 15) != exported->second)
+                        throw Domain::RelinkerException("Guest import/export type mismatch: " + subject);
+                }
+                systemImports[index].insert(symbolIndex);
+                continue;
+            }
             if (declaresHost(symbol.Library)) {
                 systemImports[index].insert(symbolIndex);
                 continue;
@@ -517,7 +554,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
     for (std::size_t index = 0; index < images.size(); ++index) {
         auto& hosts = moduleHostLibraries[index];
         for (const auto& dependency : images[index].Dependencies) {
-            if (unavailableUnused(index, dependency)) continue;
+            if (onExecutable(dependency) || unavailableUnused(index, dependency)) continue;
             addHost(dependency, windows || !deferred(index));
             if (findGuest(dependency) == guestNames.end()) hosts.push_back(hostLibrary(dependency));
         }
@@ -537,6 +574,13 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         });
         if (available && uniqueHosts.insert(provider).second) hostLibraries.push_back(provider);
     }
+    std::set<std::string> loadedHosts;
+    for (const auto& name : uniqueHosts) loadedHosts.insert(Domain::NeededLibraryName(name));
+    for (const auto& hosts : moduleHostLibraries) for (const auto& name : hosts) loadedHosts.insert(Domain::NeededLibraryName(name));
+    for (std::size_t index = 0; !windows && index < images.size(); ++index)
+        for (const auto& dependency : images[index].Dependencies)
+            if (const auto library = Domain::NeededLibraryName(dependency); onExecutable(dependency) && loadedHosts.contains(library))
+                throw Domain::RelinkerException("Needed module " + dependency + " resolved on the executable (--executable-module) is also a host library: " + library);
     dynamic.NeededLibraries = hostLibraries;
     dynamic.DynamicSegmentData.clear();
     const auto addNeeded = [&](const std::string& name) {
@@ -710,7 +754,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         dynamic.GuestModules.push_back(std::move(runtime));
         std::vector<std::string> neededLibraries;
         for (const auto& name : image.Dependencies)
-            if (findGuest(name) == guestNames.end() && !unavailableUnused(index, name)) neededLibraries.push_back(hostLibrary(name));
+            if (findGuest(name) == guestNames.end() && !onExecutable(name) && !unavailableUnused(index, name)) neededLibraries.push_back(hostLibrary(name));
         artifacts.push_back({target, std::move(output), std::move(imports), image.SourcePath, std::move(neededLibraries)});
         progress.Report({Domain::ProgressStage::Modules, Io::Utf8Path(image.SourcePath), artifacts.size(), order.size()});
     }
