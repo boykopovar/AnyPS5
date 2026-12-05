@@ -27,6 +27,7 @@ UNSUPPORTED_TLS = bytes.fromhex("64 2d 65 6c 66 2e c3")
 INVALID = bytes.fromhex("41 41 41 41 41 41 66 66 66 66 2e 0f 1f 84 00 00 00 00 00")
 TLS_LOAD = bytes.fromhex("64 48 8b 04 25 00 00 00 00 c3")
 FS_SUBTRACT = bytes.fromhex("64 2d 65 6c 66 2e")
+TRAILING_DATA = b"\x5c" * 32 + b"\x36" * 32 + bytes.fromhex("66 0f 78 c0 07 03")
 LATER_FUNCTION = 0x300
 
 
@@ -198,6 +199,14 @@ def lea_into_tls_fixture():
     return image, plt
 
 
+def trailing_data_fixture():
+    image, plt = fixture()
+    data = plt + 0x20
+    image[data:data + 0x30] = b"\x90" * 0x30
+    image[data:data + len(TRAILING_DATA)] = TRAILING_DATA
+    return image, plt
+
+
 def lea_fixture(target, gap_bytes):
     image, plt = fixture(early_function=True, gap_bytes=gap_bytes)
     image[FUNCTION:FUNCTION + 8] = lea_function(target) + b"\xc3"
@@ -232,6 +241,8 @@ def main():
             "Cannot decode instruction")
         for system, flags in (("linux-to-intel", ["--to-intel"]), ("windows-to-intel", ["--windows", "--to-intel"]),
                               ("macos-to-rosetta", ["--macos", "--to-rosetta"])):
+            run(relinker, work, "sce-trailing-data-" + system, trailing_data_fixture(), flags=flags)
+            assert TRAILING_DATA in (work / ("sce-trailing-data-" + system + ".out")).read_bytes(), system
             for name, sce_block in (("sce", True), ("sysv", False)):
                 built = fixture(sce_block=sce_block, gap_embedded_data=True)
                 run(relinker, work, name + "-gap-embedded-data-" + system, built, flags=flags)

@@ -90,8 +90,10 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
         }
         auto tables = Relinker::DataTableRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize);
         if (options.ToIntel) dataTables = tables;
+        auto loweredData = tables;
+        for (const auto& range : Relinker::SceTrailingDataRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize)) loweredData.push_back(range);
         const auto loweringTarget = options.ToIntel ? Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx) : Codegen::Amd64OnlyTarget::FlushOnly;
-        auto converted = Codegen::MakeAmd64OnlyConverter(loweringTarget, [&](auto completed, auto total) { inputProgress.Report({Domain::ProgressStage::Lowering, {}, completed, total}); }, windows || macos)->Convert(reader.TakeBytes(), segments, tables);
+        auto converted = Codegen::MakeAmd64OnlyConverter(loweringTarget, [&](auto completed, auto total) { inputProgress.Report({Domain::ProgressStage::Lowering, {}, completed, total}); }, windows || macos)->Convert(reader.TakeBytes(), segments, loweredData);
         sourceBytes = std::move(converted.Bytes);
         trampolines = std::move(converted.Trampolines);
         GamePatch::CheckOverlaps(options.TargetName, patchedRanges, {.Reports = converted.Reports, .Trampolines = trampolines});

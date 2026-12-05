@@ -74,6 +74,18 @@ std::vector<CodeRange> SceUnwindRanges(std::span<const std::uint8_t> segment, Vi
     return ranges;
 }
 
+std::vector<CodeRange> SceTrailingDataRanges(std::span<const std::uint8_t> image, const std::vector<ProgramHeader>& headers, const std::vector<UnusedNidFilter::StrictCodeRegion>& functions, VirtualAddress pltGot, ByteCount pltRelocationsSize) {
+    std::vector<CodeRange> ranges;
+    if (std::none_of(headers.begin(), headers.end(), [](const ProgramHeader& header) { return header.Type == 0x61000000; })) return ranges;
+    for (const auto& header : headers) {
+        if (header.Type != 1 || (header.Flags & 1) == 0 || header.Offset > image.size() || header.FileSize > image.size() - header.Offset) continue;
+        const auto code = image.subspan(header.Offset, header.FileSize);
+        if (const auto end = FindSceCodeEnd(code, header.MappedAddress, functions, pltGot, pltRelocationsSize); end && *end < header.MappedAddress + header.FileSize)
+            ranges.push_back({*end, header.MappedAddress + header.FileSize});
+    }
+    return ranges;
+}
+
 std::vector<CodeRange> DataTableRanges(std::span<const std::uint8_t> image, const std::vector<ProgramHeader>& headers, const std::vector<UnusedNidFilter::StrictCodeRegion>& functions, VirtualAddress pltGot, ByteCount pltRelocationsSize) {
     std::vector<std::pair<VirtualAddress, VirtualAddress>> unwindRanges;
     for (const auto& function : functions) unwindRanges.emplace_back(function.Begin, function.End);
