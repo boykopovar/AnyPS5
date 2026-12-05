@@ -584,6 +584,12 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     if (refusal.empty()) {
         try {
             fresh = settle(prepared);
+        } catch (const VulkanCallError& error) {
+            if (error.AllocationFailed()) {
+                lock.lock();
+                throw;
+            }
+            refusal = error.what();
         } catch (const std::runtime_error& error) {
             refusal = error.what();
             fresh = {};
@@ -679,6 +685,12 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             if (refusal.empty()) {
                 try {
                     resolution = settle(item);
+                } catch (const VulkanCallError& error) {
+                    if (error.AllocationFailed()) {
+                        lock.lock();
+                        throw;
+                    }
+                    refusal = error.what();
                 } catch (const std::runtime_error& error) {
                     refusal = error.what();
                     resolution = {};
@@ -695,6 +707,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             install(item.key, std::move(resolution), recorder);
         }
     } catch (...) {
+        if (!lock.owns_lock()) lock.lock();
         prepared.erase(prepared.begin(), prepared.begin() + static_cast<std::ptrdiff_t>(index));
         throw;
     }

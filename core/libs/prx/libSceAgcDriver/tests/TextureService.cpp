@@ -556,6 +556,7 @@ public:
     }
     BindlessResolution Commit(const BindlessPrepared& prepared) override {
         ++commits;
+        if (std::exchange(failCommit, false)) Check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "injected heap allocation");
         auto image = *std::static_pointer_cast<std::uint32_t>(prepared.state);
         if (reused.contains(image)) image = (image + Remapped) % DistinctImages;
         BindlessResolution resolution;
@@ -580,6 +581,7 @@ public:
     }
     std::uint64_t Surface(std::uint32_t image) const { return surfaces + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
 
+    bool failCommit = false;
     std::atomic<std::uint64_t> prepares{0};
     std::atomic<std::uint64_t> commits{0};
     std::atomic<std::uint64_t> refreshes{0};
@@ -1548,6 +1550,29 @@ void rejectionCapTests(const Device& device) {
 }
 
 void stateConsistencyTests(const Device& device) {
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+        const auto key = fixture.Key(0u);
+        fixture.resolver->failCommit = true;
+        bool failed = false;
+        try {
+            service.Serve(served, recorder);
+        } catch (const AgcDriver::Graphics::VulkanCallError& error) {
+            failed = error.AllocationFailed();
+        }
+        Require(failed && !service.Find(key).has_value(), "a temporary allocation error was cached as a texture fault");
+        service.Serve(served, recorder);
+        const auto resolved = service.Find(key);
+        Require(resolved && resolved->fault == 0u, "allocation recovery did not retry the pending texture");
+        recorder.Sync();
+    }
     {
         Fixture fixture(device);
         Recorder recorder(fixture.context, device.Timeline());
