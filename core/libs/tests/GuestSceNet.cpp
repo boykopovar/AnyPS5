@@ -2436,6 +2436,31 @@ static void CheckStreamAddressLengths() {
     for (const int descriptor : {second, accepted, client, listener}) Require(sceNetSocketClose(descriptor) == 0);
 }
 
+static void CheckAddressTooLong() {
+    for (const int family : {2, 28}) {
+        if (family == 28 && ipv6Unavailable) continue;
+        std::array<std::uint8_t, 256> address{};
+        address[0] = family == 2 ? 16 : 28;
+        address[1] = static_cast<std::uint8_t>(family);
+        if (family == 2) {
+            address[4] = 127;
+            address[7] = 1;
+        } else {
+            address[23] = 1;
+        }
+        const int stream = sceNetSocket("long-stream", family, 1, 6);
+        const int datagram = sceNetSocket("long-datagram", family, 2, 17);
+        Require(stream >= 0 && datagram >= 0);
+        Require(Failed(sceNetBind_nid_postfix(stream, address.data(), 256), 63));
+        Require(Failed(sceNetConnect(stream, address.data(), 256), 63));
+        Require(Failed(sceNetBind_nid_postfix(datagram, address.data(), UINT32_MAX), 63));
+        Require(Failed(sceNetConnect(datagram, address.data(), 256), 63));
+        Require(Failed(sceNetSendto(datagram, "x", 1, 0, address.data(), 256), 63));
+        Require(Failed(sceNetSendto(datagram, "x", 1, 0, reinterpret_cast<const void*>(0x10), 256), 63));
+        Require(sceNetSocketClose(stream) == 0 && sceNetSocketClose(datagram) == 0);
+    }
+}
+
 static void CheckKernelSocketOption() {
     const int kernel = socket_nid_postfix(2, 1, 0);
     Require(kernel >= 0);
@@ -3401,6 +3426,7 @@ int main(int argc, char** argv) {
     CheckBufferSizes();
     CheckOnesBroadcast();
     CheckKernelSocketOption();
+    CheckAddressTooLong();
     CheckEpollKernelSocket();
 
     const int epoll = sceNetEpollCreate("guest-sce-net", 0);
