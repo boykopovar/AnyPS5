@@ -39,6 +39,8 @@ struct Codecvt {
     const CodecvtMethods* methods{};
     int width{};
     bool fail{};
+    bool stateOnly{};
+    int* unshiftCalls{};
     OutputConversion output = OutputConversion::Partial;
 };
 
@@ -122,9 +124,15 @@ int APS5_VABI ConvertOut(const void* self, ConversionState* state, const char* f
 
 int APS5_VABI Unshift(const void* self, ConversionState* state, char* first, char* last, char** next) {
     Require(first != last, "unshift must receive the external buffer");
-    if (static_cast<const Codecvt*>(self)->fail) {
+    const auto* const facet = static_cast<const Codecvt*>(self);
+    if (facet->fail) {
         *next = first;
         return 2;
+    }
+    if (facet->stateOnly && state->front() == std::byte{}) {
+        *next = first;
+        state->front() = std::byte{1};
+        return 1;
     }
     auto& steps = state->back();
     switch (steps) {
@@ -243,7 +251,7 @@ void CheckSyncWithOverflow(const char* path) {
 void CheckOutput(const char* path) {
     char output[2]{'w', 'z'};
     char external[8]{};
-    const Codecvt codecvt{&ConversionMethods};
+    const Codecvt codecvt{.methods = &ConversionMethods, .stateOnly = true};
     auto* const file = fopen_nid_postfix(path, "w+b");
     Require(file != nullptr, "open output");
     Filebuf buffer{.methods = &Methods, .putBegin = output, .putCurrent = output + 2, .putEnd = output + 2,
@@ -254,6 +262,7 @@ void CheckOutput(const char* path) {
     Require(Sync(&buffer) == -1 && buffer.conversion.back() == std::byte{}, "stop before unshift if overflow fails");
     buffer.methods = &Methods;
     Require(Sync(&buffer) == 0 && buffer.conversion.back() == std::byte{2}, "write partial and final shift bytes");
+    Require(buffer.conversion.front() == std::byte{1}, "keep an unshift step that advanced only the conversion state");
     Require(Sync(&buffer) == 0 && ftello_nid_postfix(file) == 4, "a no-conversion unshift adds no bytes");
     const Codecvt errorCodecvt{&ConversionMethods, 0, true};
     buffer.codecvt = &errorCodecvt;
@@ -263,6 +272,28 @@ void CheckOutput(const char* path) {
     Require(fread_nid_postfix(actual, 1, sizeof(actual), file) == sizeof(actual) &&
             std::string_view(actual, sizeof(actual)) == "wzxy", "write overflow before both conversion fragments");
     Require(fclose_nid_postfix(file) == 0, "close output");
+}
+
+int APS5_VABI UnshiftShortBuffer(const void* self, ConversionState*, char* first, char* last, char** next) {
+    Require(last - first == 8, "use the small external buffer");
+    *next = first;
+    auto& calls = *static_cast<const Codecvt*>(self)->unshiftCalls;
+    return ++calls == 1 ? 1 : 2;
+}
+
+void CheckUnshiftProgress(const char* path) {
+    char external[8]{};
+    const CodecvtMethods methods{.unshift = UnshiftShortBuffer};
+    int calls = 0;
+    const Codecvt shortBuffer{.methods = &methods, .unshiftCalls = &calls};
+    auto* const file = fopen_nid_postfix(path, "w+b");
+    Require(file != nullptr, "open output with the short conversion buffer");
+    Filebuf buffer{.external = external, .externalSize = sizeof(external), .file = file,
+                   .codecvt = &shortBuffer, .currentMode = Out};
+    Require(Sync(&buffer) == -1 && calls == 1 && ftello_nid_postfix(file) == 0,
+            "stop when the same buffer and conversion state cannot make progress");
+    Require(fclose_nid_postfix(file) == 0, "close output with the short conversion buffer");
+    Require(std::remove(path) == 0, "remove the short conversion buffer output");
 }
 
 struct InputCase {
@@ -322,6 +353,11 @@ int main(int argc, char** argv) {
         CheckSyncWithOverflow(argv[1]);
         Require(std::remove(argv[1]) == 0, "remove the overflow temporary file");
         std::puts("PASS: libc++ filebuf overflow output and synchronization");
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[2]) == "--progress-guard") {
+        CheckUnshiftProgress(argv[1]);
+        std::puts("PASS: libc++ filebuf unshift progress check");
         return 0;
     }
     Require(argc == 2, "supply a temporary file path");

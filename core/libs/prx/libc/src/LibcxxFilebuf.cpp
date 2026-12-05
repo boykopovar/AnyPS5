@@ -219,12 +219,14 @@ int SyncOutput(Filebuf* buffer, Filebuf state) {
         auto* const limit = ConversionEnd(buffer, state);
         const auto* const vtable = Read(&state.codecvt->vtable);
         const auto unshift = Callable(Read(vtable).unshift);
+        const auto before = Read(&buffer->conversion);
         char* end = state.external;
         result = unshift(state.codecvt, &buffer->conversion, state.external, limit, &end);
         RequireSameFile(buffer, state.file);
         const auto bytes = static_cast<std::size_t>(ByteCount(state.external, end));
         if (bytes > state.externalSize)
             throw std::invalid_argument("libc++ filebuf: invalid conversion output range");
+        if (result == ConversionPartial && bytes == 0 && Read(&buffer->conversion) == before) return -1;
         if (!WriteBytes(state.file, state.external, end)) return -1;
     } while (result == ConversionPartial);
     return result == ConversionError || fflush_nid_postfix(state.file) != 0 ? -1 : 0;
