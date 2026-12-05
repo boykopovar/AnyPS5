@@ -1217,7 +1217,7 @@ void driverTests(const Device& device) {
         descriptor[1] |= 128u << 8u;
         descriptor[3] |= 1u << 16u;
         descriptor[5] |= 1u << 4u;
-        const auto key = Abi::MakeKey(descriptor, Interface, Abi::NoSamplerClass, {});
+        const auto key = Abi::MakeKey(descriptor, Interface, Abi::NoSamplerClass);
         AgcDriver::Graphics::DriverBindlessResolver resolver(noViewClamp);
         bool refused = false;
         try {
