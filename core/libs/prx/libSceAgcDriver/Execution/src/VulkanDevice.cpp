@@ -464,7 +464,7 @@ AgcDriver::DeviceFaultCheckedWords DeviceFaultCheckedWordsNow(AgcDriver::FaultTo
     return LostDeviceCheckedDispatchArguments::Instance().Read(token, words, count);
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__linux__)
 struct BootFeatureCapture {
     std::vector<std::string> environment;
     std::vector<std::string> redactions;
@@ -3192,6 +3192,9 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
 #ifdef _WIN32
             const auto environment = BootFeatureEnvironment();
             const auto redactions = SystemHostSources().redactions();
+#elif defined(__linux__)
+            std::vector<std::string> redactions;
+            const auto environment = BootFeatureEnvironment(&redactions);
 #else
             if (!bootFeatureCapture.failure.empty()) throw std::runtime_error(bootFeatureCapture.failure);
             const auto& environment = bootFeatureCapture.environment;
