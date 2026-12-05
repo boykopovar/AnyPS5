@@ -2053,16 +2053,21 @@ std::vector<std::byte> SwitchKey(const std::function<const char*(const char*)>& 
     return switchKeyFor(environment);
 }
 
-std::string PipelineJournalName() {
-    const bool compute = PipelineSpecialization::RuntimeDescriptorFields(true);
-    const bool graphics = PipelineSpecialization::RuntimeGraphicsFields(false);
+std::string PipelineJournalNameFor(const std::function<const char*(const char*)>& environment) {
+    const bool compute = PipelineSpecialization::SwitchValueOn(environment(PipelineSpecialization::RuntimeDescriptorFieldsSwitch));
+    const bool graphics = PipelineSpecialization::SwitchValueOn(environment(PipelineSpecialization::RuntimeGraphicsFieldsSwitch));
     if (!compute && !graphics) return "pipelines.journal";
-    static const auto runtimeFields = HashBytes(switchKeyFor([&](const char* name) -> const char* {
+    const auto runtimeFields = HashBytes(switchKeyFor([&](const char* name) -> const char* {
         const std::string_view text(name);
-        if (graphics && text == PipelineSpecialization::RuntimeGraphicsFieldsSwitch) return std::getenv(name);
+        if (graphics && text == PipelineSpecialization::RuntimeGraphicsFieldsSwitch) return environment(name);
         return compute && text == PipelineSpecialization::RuntimeDescriptorFieldsSwitch ? "1" : nullptr;
     }));
     return "pipelines-" + hex(runtimeFields) + ".journal";
+}
+
+std::string PipelineJournalName() {
+    static const auto name = PipelineJournalNameFor([](const char* name) -> const char* { return std::getenv(name); });
+    return name;
 }
 
 std::uint64_t SourceVersionFor(const NanSpeculationConfig& speculation, bool exactF32) {

@@ -291,6 +291,7 @@ function(add_shader_recompiler target runtimeTarget)
             PipelineSpecialization::IsAtomicLockTable
             PipelineSpecialization::IsWorkgroupOffset
             PipelineSpecialization::RuntimeGraphicsFields
+            PipelineSpecialization::RuntimeGraphicsFieldsValue
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput

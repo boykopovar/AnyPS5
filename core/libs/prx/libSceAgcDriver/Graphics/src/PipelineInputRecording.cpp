@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "PipelineSpecialization.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "ShaderCacheSourceVersion.hpp"
 #include "ShaderDiskCache.hpp"
@@ -83,6 +84,9 @@ const PipelineInputSwitches& translationSwitches() {
         const auto add = [&](std::string_view name) {
             const std::string text(name);
             const char* value = std::getenv(text.c_str());
+            if (name == ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFieldsSwitch) {
+                value = ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFieldsValue(value);
+            }
             if (!value) return;
             if (name == RuntimeDescriptorFieldsSwitch) {
                 if (*value == '\0' || std::strcmp(value, "0") == 0) return;
@@ -289,6 +293,15 @@ std::vector<std::uint32_t> generatorParameters(const Context& context, const Sta
     return parameters;
 }
 
+void registerStageInput(StageInputs& registered, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& object,
+                        PipelineInputId id) {
+    if (registered.entries.size() >= registered.pruneAt) {
+        std::erase_if(registered.entries, [](const auto& entry) { return entry.second.object.expired(); });
+        registered.pruneAt = std::max<std::size_t>(4096u, registered.entries.size() * 2u);
+    }
+    registered.entries.insert_or_assign(object.get(), RegisteredInput{object, id});
+}
+
 }
 
 bool PipelineInputsEnabled() {
@@ -342,15 +355,30 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineS
             reportFailure("the pipeline input writer was unavailable or its queue was full");
             return recorded;
         }
-        if (registered.entries.size() >= registered.pruneAt) {
-            std::erase_if(registered.entries, [](const auto& entry) { return entry.second.object.expired(); });
-            registered.pruneAt = std::max<std::size_t>(4096u, registered.entries.size() * 2u);
-        }
-        registered.entries.insert_or_assign(recorded.get(), RegisteredInput{recorded, id});
+        registerStageInput(registered, recorded, id);
         return recorded;
     } catch (const std::exception& error) {
         reportFailure(error.what());
         return result;
+    }
+}
+
+std::shared_ptr<const void> NotePipelineInputCopy(
+    const ShaderRecompiler::RecompileResult& copy, const ShaderRecompiler::RecompileResult& original) {
+    if (!PipelineInputsEnabled() || PipelineJournalReplaying()) return {};
+    try {
+        auto& registered = registeredInputs();
+        std::lock_guard lock(registered.mutex);
+        const auto found = registered.entries.find(&original);
+        if (found == registered.entries.end() || found->second.object.expired()) return {};
+        const auto id = found->second.request;
+        const auto anchor = std::make_shared<std::byte>();
+        const std::shared_ptr<const ShaderRecompiler::RecompileResult> object(anchor, &copy);
+        registerStageInput(registered, object, id);
+        return anchor;
+    } catch (const std::exception& error) {
+        reportFailure(error.what());
+        return {};
     }
 }
 

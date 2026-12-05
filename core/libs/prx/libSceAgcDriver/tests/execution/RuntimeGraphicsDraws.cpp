@@ -4,6 +4,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/DescriptorValidation.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
+#include "ControlFlow/RequestSerializer.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "Recompiler.hpp"
 #include "PipelineSpecialization.hpp"
@@ -11,12 +13,14 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <initializer_list>
@@ -72,7 +76,9 @@ alignas(256) std::array<float, 16> Positions{};
 alignas(256) std::array<std::byte, 1024> ColorMemory{};
 alignas(256) std::array<std::byte, 1024> SecondColorMemory{};
 alignas(256) std::array<std::uint32_t, 12> Records{3u, 1u, 0u, 0u, 3u, 1u, 1u, 0u, 3u, 1u, 2u, 0u};
+alignas(256) std::array<std::uint32_t, 8> SelectorRecords{};
 constexpr std::uint32_t RecordWord = 16;
+constexpr std::uint32_t VertexSelectorWord = 7;
 
 struct Header {
     Shader shader{};
@@ -250,6 +256,7 @@ struct DrawShape {
     bool secondColorTarget = false;
     bool indirectRecords = false;
     std::uint32_t records = 2;
+    bool vertexSelectorRecords = false;
 };
 
 std::vector<std::uint32_t> DrawCommands(const State& state, std::uint32_t values, const DrawShape& shape) {
@@ -304,9 +311,9 @@ std::vector<std::uint32_t> DrawCommands(const State& state, std::uint32_t values
         Append(commands, 0x2d, {3, 2});
         return commands;
     }
-    const auto records = reinterpret_cast<std::uintptr_t>(Records.data());
+    const auto records = reinterpret_cast<std::uintptr_t>(shape.vertexSelectorRecords ? SelectorRecords.data() : Records.data());
     Append(commands, 0x11, {1, static_cast<std::uint32_t>(records), static_cast<std::uint32_t>(records >> 32u)});
-    Append(commands, 0x2c, {0, 0x08c + RecordWord, 0x280, 0x280, shape.records, 0, 0, 16, 2});
+    Append(commands, 0x2c, {0, 0x08c + (shape.vertexSelectorRecords ? VertexSelectorWord : RecordWord), 0x280, 0x280, shape.records, 0, 0, 16, 2});
     return commands;
 }
 
@@ -709,7 +716,18 @@ int main(int argc, char** argv) {
         Require(!record || !runtime, "--record runs with specialized graphics fields, but APS5_RUNTIME_GRAPHICS_FIELDS is on");
         Require(!compare || runtime, "--compare runs with run-time graphics fields, but APS5_RUNTIME_GRAPHICS_FIELDS is off");
         Require(clamp == "none" || clamp == "set-storage-buffers" || clamp == "stage-resources" || clamp == "stage-resources-without-update-after-bind", "--clamp takes none, set-storage-buffers, stage-resources or stage-resources-without-update-after-bind");
-        Require(scene == "states" || scene == "indirect-records" || scene == "indirect-records-over-limit" || scene == "indirect-records-tightened" || scene == "indirect-records-forwarded" || scene == "warm-then-clamp" || scene == "second-color-target", "--scene takes states, indirect-records, indirect-records-over-limit, indirect-records-tightened, indirect-records-forwarded, warm-then-clamp or second-color-target");
+        Require(scene == "states" || scene == "indirect-records" || scene == "indirect-records-over-limit" || scene == "indirect-records-tightened" || scene == "indirect-records-vertex-selector" || scene == "indirect-records-forwarded" || scene == "warm-then-clamp" || scene == "second-color-target", "--scene takes states, indirect-records, indirect-records-over-limit, indirect-records-tightened, indirect-records-vertex-selector, indirect-records-forwarded, warm-then-clamp or second-color-target");
+        if (scene == "indirect-records-vertex-selector") {
+            const auto directory = std::filesystem::current_path() /
+                ("runtime-graphics-inputs-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            Require(std::filesystem::create_directory(directory), "cannot create the indirect-record input store");
+#ifdef _WIN32
+            const bool configured = _putenv_s("ANYPS5_SHADER_CACHE_DIR", directory.string().c_str()) == 0;
+#else
+            const bool configured = setenv("ANYPS5_SHADER_CACHE_DIR", directory.string().c_str(), 1) == 0;
+#endif
+            Require(configured, "cannot set the indirect-record input store directory");
+        }
         Layout layout;
         bool libraries = false;
         {
@@ -730,6 +748,46 @@ int main(int argc, char** argv) {
         if (clamp == "stage-resources-without-update-after-bind") AgcDriver::VulkanDevice::ClampDescriptorLimitsForTest({0u, layout.stageResources, 0u, 0u, layout.stageResources, false});
         std::vector<std::string> lines;
         const bool spills = runtime && !libraries;
+        if (scene == "indirect-records-vertex-selector") {
+            using namespace AgcDriver::Graphics;
+            Require(!runtime && PipelineInputsEnabled(), "the indirect-record input test needs specialized selectors and recording");
+            Require(std::getenv("APS5_DRAW_CACHE_PUSH_WORD") == nullptr, "the indirect-record input test needs to rematerialize the vertex stage");
+            const auto narrow = States().front();
+            const auto wide = States()[1];
+            const auto firstSelector = TextureDescriptor(narrow.vertexDstSel)[3];
+            const auto secondSelector = TextureDescriptor(wide.vertexDstSel)[3];
+            Require(firstSelector != secondSelector, "both records have the same vertex selector");
+            SelectorRecords = {3u, 1u, firstSelector, 0u, 3u, 1u, secondSelector, 0u};
+            const auto outcome = Draw(narrow, layout.values, {false, true, 2u, true});
+            const auto first = Draw(narrow, layout.values);
+            Require(first.covered != 0u && outcome.covered > first.covered && outcome.colors == first.colors,
+                    "the second indirect record did not draw the shape of its vertex selector");
+            FlushPipelineInputs();
+            const auto contents = ReadPipelineInputs(PipelineInputsPath());
+            Require(contents.headerValid, "the indirect records did not produce an input store");
+            std::vector<PipelineInputId> rebuilt;
+            for (const auto& request : contents.requests) {
+                Require(std::ranges::none_of(request.switches, [](const auto& setting) {
+                    return setting.first == ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFieldsSwitch;
+                }), "the disabled graphics switch entered the recorded switch set");
+                if (request.stage != ShaderStage::Vertex) continue;
+                const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
+                if (decoded.userData.size() > VertexSelectorWord && decoded.userData[VertexSelectorWord] == secondSelector) {
+                    Require(request.id == PipelineRequestInputId(request), "the rebuilt vertex request id differs from its stored content");
+                    rebuilt.push_back(request.id);
+                }
+            }
+            Require(rebuilt.size() == 1u, "the store needs one vertex request for the second selector");
+            const auto recorded = std::ranges::count_if(contents.graphics, [&](const PipelineInputGraphics& graphics) {
+                return std::ranges::any_of(graphics.stages, [&](const PipelineInputStage& stage) {
+                    return stage.stage == ShaderStage::Vertex && !stage.Substituted() && stage.request == rebuilt.front();
+                });
+            });
+            Require(recorded == 1, "the second record's graphics recipe did not name the rebuilt vertex input");
+            AgcDriverShutdown_nid_postfix();
+            std::puts("runtime graphics indirect record input passed");
+            return 0;
+        }
         if (scene.starts_with("indirect-records")) {
             const bool over = scene == "indirect-records-over-limit";
             const bool tightened = scene == "indirect-records-tightened";

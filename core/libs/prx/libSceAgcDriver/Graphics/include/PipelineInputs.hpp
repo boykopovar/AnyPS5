@@ -158,6 +158,8 @@ void RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& transl
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineStageInput(
     const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
     const std::shared_ptr<const ShaderRecompiler::RecompileResult>& result, const ShaderRecompiler::ResourceCapture* capture);
+[[nodiscard]] std::shared_ptr<const void> NotePipelineInputCopy(
+    const ShaderRecompiler::RecompileResult& copy, const ShaderRecompiler::RecompileResult& original);
 void RecordGraphicsPipelineInputs(const Context& context, const State& state, const VertexInputLayout& vertexInput,
                                   const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders,
                                   VkImageLayout attachmentLayout, const std::shared_ptr<Pipeline>& pipeline);

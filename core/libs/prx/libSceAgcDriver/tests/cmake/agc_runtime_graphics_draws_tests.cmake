@@ -15,4 +15,14 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(${tests} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_runtime_graphics_recorded_inputs COMMAND agc_driver_runtime_graphics_draws_tests --scene indirect-records-vertex-selector)
+    set_tests_properties(agc_driver_runtime_graphics_recorded_inputs PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=0;APS5_PIPELINE_INPUTS=1;APS5_RUNTIME_GRAPHICS_FIELDS=0;APS5_NO_GPL=1;APS5_NO_GPU_UNFOLDED_INDIRECT=1"
+        SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    set_property(TEST agc_driver_runtime_graphics_recorded_inputs APPEND PROPERTY ENVIRONMENT_MODIFICATION
+        "APS5_NO_PIPELINE_JOURNAL=set:0" "APS5_DRAW_CACHE_PUSH_WORD=unset:")
+    if(WIN32)
+        set_property(TEST agc_driver_runtime_graphics_recorded_inputs APPEND PROPERTY ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()

@@ -58,6 +58,7 @@ struct Counters {
 [[nodiscard]] std::uint64_t SourceVersion();
 [[nodiscard]] std::vector<std::byte> SwitchKey(const std::function<const char*(const char*)>& environment);
 [[nodiscard]] std::string PipelineJournalName();
+[[nodiscard]] std::string PipelineJournalNameFor(const std::function<const char*(const char*)>& environment);
 [[nodiscard]] std::uint64_t SourceVersionFor(const NanSpeculationConfig& speculation, bool exactF32);
 
 void BuildKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, std::vector<std::byte>& key);
