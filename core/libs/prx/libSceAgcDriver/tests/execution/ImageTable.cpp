@@ -715,28 +715,41 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
     if (result.bindlessHeap) {
         RequireMissRingStoresExempt(result.spirv.Words());
         std::set<std::uint32_t> recordingLookup;
+        std::set<std::uint32_t> probeFunctions;
         std::set<std::uint32_t> trueIds;
         ForEachSpirvInstruction(result.spirv.Words(), [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
             if (opcode == spv::OpConstantTrue && instruction.size() == 3u) trueIds.insert(instruction[2]);
             if (opcode != spv::OpName || instruction.size() < 3u) return;
             const auto name = instruction.subspan(2);
-            if (std::string_view(reinterpret_cast<const char*>(name.data()), name.size_bytes()).starts_with("bindless_lookup")) recordingLookup.insert(instruction[1]);
+            const std::string_view functionName(reinterpret_cast<const char*>(name.data()), name.size_bytes());
+            if (functionName.starts_with("bindless_lookup")) recordingLookup.insert(instruction[1]);
+            if (functionName.starts_with("bindless_probe")) probeFunctions.insert(instruction[1]);
         });
         Require(!recordingLookup.empty(), "bindless heap: the module has no recording lookup function");
         ForEachSpirvInstruction(result.spirv.Words(), [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
             if (opcode != spv::OpFunctionCall || instruction.size() != 10u || !recordingLookup.contains(instruction[3])) return;
             Require(trueIds.contains(instruction.back()), "bindless heap: a lane can drop its miss after reconvergence");
         });
-        constexpr std::uint32_t SpirvConstant = 43u;
-        std::set<std::uint32_t> constants;
+        std::map<std::uint32_t, std::uint32_t> constants;
+        std::map<std::uint32_t, std::array<std::uint32_t, 2>> operands;
         ForEachSpirvInstruction(result.spirv.Words(), [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
-            if (opcode == SpirvConstant && instruction.size() == 4u) constants.insert(instruction[3]);
+            if (opcode == spv::OpConstant && instruction.size() == 4u) constants.emplace(instruction[2], instruction[3]);
+            if ((opcode == spv::OpCompositeConstruct || opcode == spv::OpConstantComposite) && instruction.size() == 7u) {
+                operands.emplace(instruction[2], std::array{instruction[3], instruction[4]});
+            }
+        });
+        std::set<std::uint64_t> interfaces;
+        ForEachSpirvInstruction(result.spirv.Words(), [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+            if (opcode != spv::OpFunctionCall || instruction.size() != 10u ||
+                (!recordingLookup.contains(instruction[3]) && !probeFunctions.contains(instruction[3]))) return;
+            const auto& words = operands.at(instruction[7]);
+            interfaces.insert(static_cast<std::uint64_t>(constants.at(words[0])) | (static_cast<std::uint64_t>(constants.at(words[1])) << 32u));
         });
         Require(!expectBindlessTables || !result.bindlessTables.empty(), "bindless heap: the dispatch registered no table with the texture service");
         for (const auto& table : result.bindlessTables) {
             for (const auto& use : table.uses) {
                 Require(ShaderRecompiler::ResourceMaterializer::FindBindlessInterface(use.interfaceId) != nullptr, "bindless heap: the driver registered an interface id that no compiled program registered");
-                Require(constants.contains(static_cast<std::uint32_t>(use.interfaceId)) && constants.contains(static_cast<std::uint32_t>(use.interfaceId >> 32u)), "bindless heap: the shader does not embed the interface id the driver registers");
+                Require(interfaces.contains(use.interfaceId), "bindless heap: the shader does not embed the interface id the driver registers");
             }
         }
     }
