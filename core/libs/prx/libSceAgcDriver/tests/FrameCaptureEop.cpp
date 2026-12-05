@@ -754,13 +754,20 @@ void testParkRefusals() {
     control = submitParkedRewind(block + 16384, labels + 5);
     const std::array<std::uint32_t, 5> written{0xc0033700u, 0x00100200u, low(labels + 6), high(labels + 6), 1u};
     std::memcpy(block + 20480, written.data(), sizeof(written));
-    const std::array<std::uint32_t, 4> whole{0xc0023f00u, low(block + 20480), high(block + 20480), static_cast<std::uint32_t>(written.size())};
+    const std::array<std::uint32_t, 9> whole{0xc0023f00u, low(block + 20480), high(block + 20480), static_cast<std::uint32_t>(written.size()),
+                                              0xc0033700u, 0x00100200u, low(labels + 48), high(labels + 48), 1u};
     submitWords(whole, block + 24576);
     auto state = parkedSubmissions();
     check(state.resumable, "a queued submission whose first packet is an INDIRECT_BUFFER was refused, although a replay submits it whole: " + state.refusal);
-    check(state.parked.size() == 2 && state.parked[0].address == addressOf(control - 1) && state.parked[0].words == 7 && state.parked[1].address == addressOf(block + 24576) && state.parked[1].words == 4 &&
+    check(state.parked.size() == 2 && state.parked[0].address == addressOf(control - 1) && state.parked[0].words == 7 && state.parked[1].address == addressOf(block + 24576) && state.parked[1].words == whole.size() &&
           state.parked[1].serial == state.parked[0].serial + 1 && state.parked[1].park == 0,
           "the parked REWIND and the indirect submission queued behind it are not resumed at the REWIND header and whole, in the order they were accepted");
+    words(20480)[4] = 2;
+    refused(behind, "on command words that guest memory no longer holds", "a changed copied indirect target was accepted");
+    words(20480)[4] = 1;
+    words(24576)[8] = 2;
+    refused(behind, "on command words that guest memory no longer holds", "changed direct commands after an indirect packet were accepted");
+    words(24576)[8] = 1;
     release(control);
     ran(labels + 6, "the indirect submission queued behind the REWIND did not run");
 

@@ -299,6 +299,15 @@ bool Driver::copySegment(Submission& submission, const std::uint32_t* guest, std
 bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::size_t words, std::size_t& budget, std::size_t depth, const std::uint32_t*& chained, std::size_t& chainedWords, const std::uint32_t* origin) {
     require(words <= budget, "command buffer jumps exceed the copy limit (a jump loop?)");
     budget -= words;
+    const auto* source = origin != nullptr ? origin : guest;
+    std::vector<std::uint32_t> copiedCommands;
+    if (submission.captureCommands != nullptr && words != 0) {
+        const auto bytes = words * sizeof(std::uint32_t);
+        require(GuestMemory::Accessible(guest, bytes), "cannot inspect a copied command buffer");
+        copiedCommands.assign(guest, guest + words);
+        submission.captureCommands->push_back({reinterpret_cast<std::uint64_t>(source), bytes, CaptureCommandRange::Hash(std::as_bytes(std::span(copiedCommands)))});
+        guest = copiedCommands.data();
+    }
     std::vector<std::pair<std::size_t, std::size_t>> guarded;
     const auto noteScanned = [&](std::size_t index, std::uint32_t header, std::uint32_t opcode) {
         if (!ScannedPacket(header, opcode)) return;
@@ -313,7 +322,6 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
         });
         for (const auto& range : guarded) require(range.first >= next, "conditional execution range ends inside a packet");
     };
-    const std::uint32_t* source = origin != nullptr ? origin : guest;
     const auto resumeAfter = [&](std::size_t next) {
         if (next < words) submission.rewindReturns.push_back({std::make_shared<const std::vector<std::uint32_t>>(guest + next, guest + words), source + next});
     };
@@ -698,7 +706,7 @@ Driver::ParkResume Driver::resumeAt(const Submission& submission, std::optional<
     const auto refuse = [&](std::uint64_t reason) { return ParkResume{0, reason, submission.serial, 0, 0}; };
     const auto cursor = parked.value_or(0);
     if (submission.suspend || submission.source == nullptr) return refuse(ParkWithoutGuestCommands);
-    if (submission.directWords != std::numeric_limits<std::size_t>::max()) return refuse(ParkInsideIndirect);
+    if (parked && submission.directWords != std::numeric_limits<std::size_t>::max()) return refuse(ParkInsideIndirect);
     if (submission.registerLists.size() != 0) return refuse(ParkWithRegisterLists);
     if (submission.heldAtSubmit.lower_bound(cursor) != submission.heldAtSubmit.end()) return refuse(ParkWithAcceptedWait);
     if (parked && (!KeepsQueueState(std::span(submission.commands).first(cursor)) || !RewindPrefixesKeepQueueState(submission.rewindParent))) return refuse(ParkAfterQueueState);
@@ -718,7 +726,7 @@ Driver::ParkResume Driver::resumeAtRewind(const Submission& stalled) {
 }
 
 const char* Driver::describeParkRefusal(std::uint64_t reason) {
-    if (reason == ParkInsideIndirect) return "in a submission that copied indirect commands or behind a REWIND that returns into an indirect buffer";
+    if (reason == ParkInsideIndirect) return "inside an indirect buffer, behind a REWIND that returns into one, or before copied indirect commands";
     if (reason == ParkWithRegisterLists) return "in a submission with a cached indirect register list";
     if (reason == ParkBeforeReservedFlip) return "ahead of the reserved EOP flip it releases";
     if (reason == ParkWithoutGuestCommands) return "with no command buffer in guest memory (a suspend point, a CPU flip or an empty submission)";
@@ -793,12 +801,32 @@ bool Driver::ParkedSubmissions(std::vector<ParkedSubmission>& parked, std::vecto
         const auto resume = point.rewind ? resumeAtRewind(*point.submission) : resumeAt(*point.submission, point.cursor);
         if (resume.address == 0) return refuse(queue, awaited, resume.words, "the submission");
         if (changed(resume)) return refuse(queue, awaited, ParkWordsChanged, "the submission");
-        ordered.push_back({queue, resume.address, resume.words, resume.serial, fields->generation});
+        ordered.push_back({queue, resume.address, resume.words, resume.serial, fields->generation, {}});
         for (const auto& pending : worker.pending) {
             const auto queued = resumeAt(pending, std::nullopt);
             if (queued.address == 0) return refuse(queue, awaited, queued.words, "a submission queued behind the one");
             if (changed(queued)) return refuse(queue, awaited, ParkWordsChanged, "a submission queued behind the one");
-            ordered.push_back({queue, queued.address, queued.words, queued.serial, 0});
+            ParkedSubmission item{queue, queued.address, queued.words, queued.serial, 0, {}};
+            if (pending.directWords != std::numeric_limits<std::size_t>::max()) {
+                try {
+                    Submission observed{};
+                    observed.captureCommands = &item.commands;
+                    copyCommands(observed, pending.source, pending.sourceWords);
+                    const bool sameTargets = std::ranges::equal(observed.indirectSegments, pending.indirectSegments, [](const auto& a, const auto& b) {
+                        return a.start == b.start && a.target == b.target && a.words == b.words;
+                    });
+                    const bool sameReturns = std::ranges::equal(observed.rewindReturns, pending.rewindReturns, [](const auto& a, const auto& b) {
+                        return a.origin == b.origin && *a.words == *b.words;
+                    });
+                    if (observed.commands != pending.commands || observed.conditionalEnds != pending.conditionalEnds || !sameTargets ||
+                        observed.rewindTail != pending.rewindTail || observed.rewindWords != pending.rewindWords || !sameReturns) {
+                        return refuse(queue, awaited, ParkWordsChanged, "a submission queued behind the one");
+                    }
+                } catch (const std::exception&) {
+                    return refuse(queue, awaited, ParkWordsChanged, "a submission queued behind the one");
+                }
+            }
+            ordered.push_back(std::move(item));
         }
     }
     if (runningWorkers.load(std::memory_order_seq_cst) != 0) {

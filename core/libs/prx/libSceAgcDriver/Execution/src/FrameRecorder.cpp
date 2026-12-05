@@ -540,7 +540,7 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
     writer->WriteCall(call);
 }
 
-void FrameRecorder::snapshot(const Range& range) {
+void FrameRecorder::snapshot(const Range& range, const std::function<void(std::uint64_t, std::span<const std::byte>)>& inspect) {
     writer->WriteRange(range.address, range.bytes, range.kind, range.protection, range.access);
     if (!range.readable) {
         unreadableBytes += range.bytes;
@@ -551,6 +551,7 @@ void FrameRecorder::snapshot(const Range& range) {
         if (abandonIfDiskLow()) return;
         bytes.resize(static_cast<std::size_t>(std::min<std::uint64_t>(SnapshotPieceBytes, range.bytes - at)));
         readGuest(range.address + at, bytes);
+        inspect(range.address + at, bytes);
         if (range.kind == FrameRangeKind::Unwatched) GuestMemory::SeedComparedPages(range.address + at, bytes);
         snapshotBytes += writer->WriteSnapshot(range.address + at, bytes);
     }
@@ -666,8 +667,27 @@ void FrameRecorder::start() {
         if (range.kind == FrameRangeKind::Watched || range.kind == FrameRangeKind::Unwatched) range.since = GuestMemory::CollectWrittenBlocks(range.address, static_cast<std::size_t>(range.bytes), std::numeric_limits<std::uint64_t>::max(), written);
     }
     startGeneration = GuestMemory::TrackerGeneration();
+    struct SnapshotCommandRange {
+        DriverDetail::CaptureCommandRange expected;
+        std::uint64_t read = 0;
+        std::uint64_t hash = DriverDetail::CaptureCommandRange::HashStart;
+    };
+    std::vector<SnapshotCommandRange> checked;
+    for (const auto& item : parked) {
+        for (const auto& range : item.commands) checked.push_back({range});
+    }
+    const std::function<void(std::uint64_t, std::span<const std::byte>)> inspect = [&](std::uint64_t address, std::span<const std::byte> bytes) {
+        for (auto& range : checked) {
+            const auto next = range.expected.address + range.read;
+            const auto end = std::min(address + bytes.size(), range.expected.address + range.expected.bytes);
+            if (next < address || next >= end) continue;
+            const auto piece = bytes.subspan(next - address, end - next);
+            range.hash = DriverDetail::CaptureCommandRange::Hash(piece, range.hash);
+            range.read += piece.size();
+        }
+    };
     for (const auto& range : ranges) {
-        snapshot(range);
+        snapshot(range, inspect);
         if (!writer) return;
     }
     for (const auto page : prologueHostPages) {
@@ -680,7 +700,7 @@ void FrameRecorder::start() {
         const bool writable = GuestMemory::Accessible(address, HostPageBytes, true);
         Range range{page, HostPageBytes, FrameRangeKind::Host, writable ? 0x04u : 0x02u,
             FrameRangeAccess::Readable | (writable ? FrameRangeAccess::Writable : 0u), true};
-        snapshot(range);
+        snapshot(range, inspect);
         if (!writer) return;
         ranges.push_back(range);
     }
@@ -689,14 +709,18 @@ void FrameRecorder::start() {
         std::vector<DriverDetail::ParkedSubmission> still;
         std::string refusal;
         const bool resumable = driver.ParkedSubmissions(still, finished, refusal);
-        if (!resumable || still != parked || finished != finishedBeforeStart) {
+        const bool commandsMatch = std::ranges::all_of(checked, [](const auto& range) {
+            return range.read == range.expected.bytes && range.hash == range.expected.hash;
+        });
+        if (!resumable || still != parked || finished != finishedBeforeStart || !commandsMatch) {
             writer.reset();
             GuestMemory::SetOwnStoreCompare(false);
             GuestMemory::SetLeftWatchCompare(false);
             ranges.clear();
             finishedBeforeStart.clear();
             inFlightAtStart = snapshotBytes = unreadableBytes = hostOnlySampleBytes = 0;
-            refuseStart(StartRefusal::ChangedDuringSnapshot, "a submission in flight changed while the snapshot was read: " + (resumable ? std::string("the parked queues hold other submissions than before it") : refusal));
+            if (resumable) refusal = commandsMatch ? "the parked queues hold other submissions than before it" : "the snapshot does not contain the accepted indirect command words";
+            refuseStart(StartRefusal::ChangedDuringSnapshot, "a submission in flight changed while the snapshot was read: " + refusal);
             return;
         }
     }

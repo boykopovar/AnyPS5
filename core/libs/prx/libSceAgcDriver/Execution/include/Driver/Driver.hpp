@@ -69,6 +69,7 @@ struct ParkedSubmission {
     std::uint64_t words = 0;
     std::uint64_t serial = 0;
     std::uint64_t park = 0;
+    std::vector<CaptureCommandRange> commands;
     bool operator==(const ParkedSubmission&) const = default;
 };
 
