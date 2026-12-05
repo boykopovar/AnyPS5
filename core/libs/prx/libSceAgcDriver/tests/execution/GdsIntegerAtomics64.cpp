@@ -777,7 +777,7 @@ int main(int argc, char** argv) {
             if (mode == "alignment") CheckAlignment(*device, queue, wave);
             if (mode == "mixed-contention") {
                 if (AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).atomicLockTable == 0) {
-                    std::puts("skipped, the device has 64-bit buffer and image atomics, so it binds no atomic lock table");
+                    std::puts("skipped, the device reports 64-bit buffer and image atomics, so it binds no atomic lock table");
                     return VulkanTestSkipped;
                 }
                 CheckMixedContention(*device, queue, wave, false);
