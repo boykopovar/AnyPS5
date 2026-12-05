@@ -4,7 +4,6 @@
 #include <cstdio>
 #include <exception>
 #include <string>
-#include <thread>
 
 using namespace AgcDriver::Graphics;
 
@@ -65,12 +64,14 @@ VkDeviceSize reclaimReturns = 0;
 VkDeviceSize reclaimUsageAfter = 0;
 bool reclaimNewImage = false;
 int reclaimCalls = 0;
+std::chrono::steady_clock::time_point reclaimReturned;
 
 VkDeviceSize mockReclaim(VkDeviceSize bytes, bool newImage) {
     ++reclaimCalls;
     reclaimAsked = bytes;
     reclaimNewImage = newImage;
     reportedUsage = reclaimUsageAfter;
+    reclaimReturned = std::chrono::steady_clock::now();
     return reclaimReturns;
 }
 
@@ -112,11 +113,13 @@ void FruitlessReclaimPauseTests() {
     Context paused = mockContext(true);
     paused.cacheReclaim = mockReclaim;
     choose(paused, "a fruitless reclaim", 0, HostType, 1);
-    choose(paused, "an allocation right after a fruitless reclaim", 0, HostType, 0);
+    Expect(paused.reclaimPausedUntil->load() >= (reclaimReturned + Context::FruitlessReclaimPause).time_since_epoch().count(), "the cooldown started before the reclaim returned");
+    paused.reclaimPausedUntil->store(std::chrono::steady_clock::duration::max().count());
+    choose(paused, "an allocation during the cooldown", 0, HostType, 0);
     Context other = mockContext(true);
     other.cacheReclaim = mockReclaim;
     choose(other, "another context after a fruitless reclaim elsewhere", 0, HostType, 1);
-    std::this_thread::sleep_for(std::chrono::milliseconds(110));
+    paused.reclaimPausedUntil->store(std::chrono::steady_clock::duration::min().count());
     choose(paused, "an allocation after the pause", 64 * MiB, DeviceType, 1);
     choose(paused, "an allocation after a reclaim that freed enough", 64 * MiB, DeviceType, 1);
     choose(paused, "an allocation after a partial release", 32 * MiB, HostType, 1);

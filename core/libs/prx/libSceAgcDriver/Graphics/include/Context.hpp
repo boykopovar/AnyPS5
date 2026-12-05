@@ -467,7 +467,7 @@ struct Context {
             const auto wanted = bytes + (report.usage > report.budget ? report.usage - report.budget : 0u);
             const auto released = cacheReclaim(wanted, true);
             if (released >= wanted) return type;
-            if (released == 0) reclaimPausedUntil->store(now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(FruitlessReclaimPause).count(), std::memory_order_relaxed);
+            if (released == 0) reclaimPausedUntil->store((std::chrono::steady_clock::now() + FruitlessReclaimPause).time_since_epoch().count(), std::memory_order_relaxed);
             if (released != 0) {
                 const auto after = ReportedHeap(heap);
                 if (after.Fits(bytes)) return type;
