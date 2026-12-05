@@ -518,10 +518,15 @@ std::span<const std::byte> at(const Fields& fields, PipelineInputField tag) {
 }
 
 PipelineInputId requestIdOver(std::string_view text, const PipelineInputRequest& request) {
-    Bytes bytes;
-    bytes.Raw(static_cast<std::uint64_t>(text.size())).Span(std::as_bytes(std::span(text.data(), text.size())));
-    bytes.Span(encodeSwitches(request.switches)).Span(encodeNamed(request.target)).Span(encodeNamed(request.context)).Span(encodeImageViews(request.imageViews));
-    return hashId(bytes.out, 0x5049524551000002ull);
+    const auto requestBytes = static_cast<std::uint64_t>(text.size());
+    const auto switches = encodeSwitches(request.switches);
+    const auto target = encodeNamed(request.target);
+    const auto context = encodeNamed(request.context);
+    const auto images = encodeImageViews(request.imageViews);
+    const std::array<std::span<const std::byte>, 6> spans{
+        std::as_bytes(std::span(&requestBytes, 1)), std::as_bytes(std::span(text)), switches, target, context, images};
+    constexpr std::uint64_t seed = 0x5049524551000002ull;
+    return ShaderRecompiler::HashByteSpans<2>(spans, {seed, seed ^ 0x9e3779b97f4a7c15ull});
 }
 
 }
