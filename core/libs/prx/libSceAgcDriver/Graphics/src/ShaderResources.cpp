@@ -7115,8 +7115,14 @@ bool BlockCompressedView(VkFormat format) {
 std::uint64_t viewedTableGuestBytes(const SurfaceGeometry& geometry, std::uint64_t bytes, std::uint32_t levels) {
     std::uint64_t total = 0, viewed = 0;
     for (std::size_t level = 0; level < geometry.mips.size(); ++level) {
-        total += geometry.mips[level].tiledSize;
-        if ((levels & (1u << level)) != 0) viewed += geometry.mips[level].tiledSize;
+        const auto& mip = geometry.mips[level];
+        auto footprint = mip.tiledSize;
+        if (geometry.levelMajor && geometry.thick) {
+            const auto next = level + 1u < geometry.mips.size() ? geometry.mips[level + 1u].tiledOffset : geometry.guestBytes;
+            footprint = next - mip.tiledOffset;
+        }
+        total += footprint;
+        if ((levels & (1u << level)) != 0) viewed += footprint;
     }
     return total == 0 ? bytes : static_cast<std::uint64_t>(static_cast<double>(bytes) * static_cast<double>(viewed) / static_cast<double>(total));
 }
