@@ -1325,6 +1325,12 @@ int main(int argc, char** argv) {
                 const auto extended = ReadPipelineInputs(PipelineInputsPath());
                 Require(extended.graphics.size() == 3 && extended.requests.size() == 4,
                         "the already capped module lost the first exact input of a new pipeline");
+                Draw(*device, color, code, true, true, 3, true);
+                FlushPipelineInputs();
+                Require(PipelineInputLostDraws() == 2, "the module cap should refuse only the first draw of the new input");
+                const auto refused = ReadPipelineInputs(PipelineInputsPath());
+                Require(refused.graphics.size() == extended.graphics.size() && refused.requests.size() == extended.requests.size(),
+                        "the module cap admitted a second input for the blended pipeline");
                 return 0;
             }
             if (graphicsInput) {
