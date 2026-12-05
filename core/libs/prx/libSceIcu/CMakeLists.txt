@@ -15,7 +15,7 @@ target_sources(libSceIcu PRIVATE HashTable.cpp)
 target_sources(libSceIcu PRIVATE Utf8.cpp)
 target_sources(libSceIcu PRIVATE Resource.cpp StringPiece.cpp)
 target_sources(libSceIcu PRIVATE Char16Ptr.cpp StringPieceInline.cpp)
-target_sources(libSceIcu PRIVATE DataInfo.cpp DataOpen.cpp)
+target_sources(libSceIcu PRIVATE DataInfo.cpp DataOpen.cpp DataSwapper.cpp)
 target_sources(libSceIcu PRIVATE ResourceCount.cpp)
 
 if(BUILD_TESTING)
@@ -434,6 +434,19 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_icu_app_data_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/AppData.cpp)
+    target_include_directories(guest_icu_app_data_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_app_data_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_app_data_tests)
+    add_test(NAME guest_icu_app_data COMMAND guest_icu_app_data_tests)
+    set_tests_properties(guest_icu_app_data PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_app_data PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
     add_test_executable(guest_icu_utf_conversions_tests ${LIBS_INCLUDE_DIR}/tests/GuestIcuUtfConversions.cpp)
     target_include_directories(guest_icu_utf_conversions_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_icu_utf_conversions_tests PRIVATE libSceIcu libc)
@@ -547,7 +560,7 @@ endif()
 if(BUILD_TESTING)
     add_test_executable(guest_icu_character_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Character.cpp)
     target_include_directories(guest_icu_character_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_icu_character_tests PRIVATE libSceIcu)
+    target_link_libraries(guest_icu_character_tests PRIVATE libSceIcu libc)
     configure_windows_unwind(guest_icu_character_tests)
     add_test(NAME guest_icu_character COMMAND guest_icu_character_tests)
     set_tests_properties(guest_icu_character PROPERTIES TIMEOUT 30)
@@ -876,6 +889,7 @@ set(ICU_RECOVERED_SOURCES
     FormattedValue.cpp
     Idna.cpp
     ListFormatter.cpp
+    ListFormatterBackend.cpp
     LocaleDisplayNames.cpp
     NumberFormat.cpp
     NumberFormatter.cpp
@@ -1190,6 +1204,19 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_resource_utf8 PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_resource_utf8 PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_data_swapper_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/DataSwapper.cpp)
+    target_include_directories(guest_icu_data_swapper_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_data_swapper_tests PRIVATE libSceIcu libc libkernel)
+    configure_windows_unwind(guest_icu_data_swapper_tests)
+    add_test(NAME guest_icu_data_swapper COMMAND guest_icu_data_swapper_tests)
+    set_tests_properties(guest_icu_data_swapper PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_data_swapper PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
