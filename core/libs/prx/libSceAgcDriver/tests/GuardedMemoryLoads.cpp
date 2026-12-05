@@ -40,7 +40,9 @@ struct LoadCase {
     bool written = false;
 };
 
-std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint32_t offset, std::uint32_t records, bool robust, bool exact = false, bool valid = true) {
+constexpr std::uint32_t FixtureBufferWord3 = 0x30001000u;
+
+std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint32_t offset, std::uint32_t records, bool robust, bool exact = false, bool valid = true, std::uint32_t misalignment = 0) {
     IrProgram program;
     program.SetWaveSize(32);
     program.Resources().stage = test.stage;
@@ -85,8 +87,9 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
         program.Metadata().bindings.pushDataStartDword = 0;
         program.Metadata().bindings.memoryOffsetCount = 1;
         auto& size = constant(records);
-        auto& base = constant(valid ? 0x100u : 0u);
-        auto& handle = emit(IrOpcode::GetBufferResource, IrType::BufferResource, {&base, &zero, &size, &zero});
+        auto& base = constant(valid ? 0x100u + misalignment : 0u);
+        auto& format = constant(FixtureBufferWord3);
+        auto& handle = emit(IrOpcode::GetBufferResource, IrType::BufferResource, {&base, &zero, &size, &format});
         emit(test.opcode, test.type, {&handle, &zero, &address, &zero, &enabled});
     } else {
         if (test.kind == ResourceKind::Gds) program.Metadata().bindings.descriptors.push_back({DescriptorBindingKind::Gds, {0}});
@@ -228,7 +231,7 @@ private:
         case spv::OpSpecConstant: {
             const auto spec = specializations.at(id);
             if (spec == PipelineSpecialization::BufferBase) return 0;
-            if (spec == PipelineSpecialization::BufferBase + 1) return 0x30001000;
+            if (spec == PipelineSpecialization::BufferBase + 1) return FixtureBufferWord3;
             if (spec == PipelineSpecialization::BufferBase + 2) return 0;
             if (spec == PipelineSpecialization::BufferBase + 3) return misalignment;
             if (spec == PipelineSpecialization::PushDataOffset) return 0;
@@ -305,7 +308,7 @@ std::uint32_t ldsLength(const std::vector<std::uint32_t>& words) {
 }
 
 void expectReads(const LoadCase& test, bool robust, bool active, std::uint32_t offset, std::vector<std::uint32_t> expected, std::uint32_t records = 64, std::uint32_t misalignment = 0, bool valid = true) {
-    const auto module = emitLoad(test, active, offset, records, robust, false, valid);
+    const auto module = emitLoad(test, active, offset, records, robust, false, valid, misalignment);
     const auto actual = AccessTrace(module, misalignment).Run();
     if (actual != expected) {
         std::string detail = std::string(robust ? "robust" : "plain") + " guest reads:";
@@ -389,8 +392,8 @@ int main() {
                 for (const std::uint32_t records : {32u, 64u, 128u}) {
                     for (const std::uint32_t misalignment : {0u, 1u, 2u, 3u}) {
                         for (const bool valid : {false, true}) {
-                            const auto checked = emitLoad(test, active, offset, records, true, false, valid);
-                            const auto exact = emitLoad(test, active, offset, records, true, true, valid);
+                            const auto checked = emitLoad(test, active, offset, records, true, false, valid, misalignment);
+                            const auto exact = emitLoad(test, active, offset, records, true, true, valid, misalignment);
                             const auto expected = effective(AccessTrace(checked, misalignment).Run());
                             const auto actual = effective(AccessTrace(exact, misalignment).Run());
                             if (actual != expected) {
