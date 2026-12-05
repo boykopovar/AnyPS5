@@ -90,7 +90,7 @@ NAMESPACE = re.compile(r"\bnamespace\s+((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*(?:inli
 LINKAGE = re.compile(r'\bextern\s*""\s*$')
 ALIGNMENT_LIMIT = 8192
 LINK = re.compile(r"\[[^\]]+\]\((<[^<>\r\n]*>|(?!<)[^)\s]+)")
-FENCE = re.compile(r"^ {0,3}(```|~~~).*?^ {0,3}\1[ \t]*\r?$|^ {0,3}(?:```|~~~).*\Z", re.S | re.M)
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 BACKSLASH_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
 BACKTICKS = re.compile(r"`+")
 INLINE = re.compile(BACKSLASH_ESCAPE.pattern + r"|`+")
@@ -719,9 +719,17 @@ def utf8(data):
 
 def fenced_lines(text):
     inside = set()
-    for match in FENCE.finditer(text):
-        first = text.count("\n", 0, match.start()) + 1
-        inside.update(range(first, first + match.group(0).count("\n") + 1))
+    fence = None
+    for number, line in enumerate(text.split("\n"), 1):
+        if fence is None:
+            match = FENCE.match(line)
+            if match and (match.group(1)[0] == "~" or "`" not in line[match.end():]):
+                fence = match.group(1)
+                inside.add(number)
+        else:
+            inside.add(number)
+            if re.fullmatch(r" {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}[ \t]*\r?", line):
+                fence = None
     return inside
 
 
@@ -729,7 +737,10 @@ def link_syntax(text):
     def blank(value):
         return re.sub(r"[^\r\n]", " ", value)
 
-    text = FENCE.sub(lambda match: blank(match[0]), text)
+    lines = text.split("\n")
+    for number in fenced_lines(text):
+        lines[number - 1] = re.sub(r"[^\r]", " ", lines[number - 1])
+    text = "\n".join(lines)
     parts = []
     cursor = 0
     while match := INLINE.search(text, cursor):

@@ -39,6 +39,10 @@ class HeadingAnchorTests(unittest.TestCase):
         text = "```\n# Not a heading\n```\n\n## Real\n"
         self.assertEqual(feature("heading_anchors")(text), {"real"})
 
+    def test_headings_inside_a_longer_code_fence_are_not_headings(self):
+        text = "````markdown\n```\n# Not a heading\n```\n````\n\n## Real\n"
+        self.assertEqual(feature("heading_anchors")(text), {"real"})
+
 
 class FragmentLinkTests(unittest.TestCase):
     def test_a_link_to_a_markdown_file_with_a_fragment_is_checked(self):
@@ -120,6 +124,16 @@ class DocAnchorCommandTests(unittest.TestCase):
 
     def test_a_removed_heading_linked_only_inside_a_code_block_passes(self):
         base = {"README.md": "```\n[setup](docs/guide.md#setup)\n```\n", "docs/guide.md": "# Guide\n\n## Setup\n"}
+        head = {"docs/guide.md": "# Guide\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_removed_heading_linked_inside_a_longer_code_fence_passes(self):
+        base = {"README.md": "````markdown\n```\n[setup](docs/guide.md#setup)\n```\n````\n",
+                "docs/guide.md": "# Guide\n\n## Setup\n"}
         head = {"docs/guide.md": "# Guide\n"}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
