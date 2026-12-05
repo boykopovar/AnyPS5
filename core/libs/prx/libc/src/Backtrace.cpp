@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "prx/libc/include/General.hpp"
+#include "BacktraceInternal.hpp"
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <dlfcn.h>
@@ -46,11 +47,6 @@ constexpr int MaxFrames = 256;
 constexpr std::size_t NameOffset = 0x10;
 constexpr char GuestSuffix[] = ".guest.prx";
 
-struct Frame {
-    std::uint32_t offset;
-    std::string module;
-};
-
 struct FrameRecord {
     FrameRecord* next;
     std::uint32_t offset;
@@ -58,7 +54,7 @@ struct FrameRecord {
 };
 static_assert(sizeof(FrameRecord) == NameOffset);
 
-[[gnu::noinline]] std::vector<Frame> CaptureFrames(int limit, const void* caller) {
+[[gnu::noinline]] std::vector<LibcBacktrace::Frame> CaptureFramesImpl(int limit, const void* caller) {
     void* addresses[MaxFrames];
 #if defined(__linux__) || defined(__APPLE__)
     const int captured = backtrace(addresses, MaxFrames);
@@ -86,7 +82,7 @@ static_assert(sizeof(FrameRecord) == NameOffset);
         first = index;
         break;
     }
-    std::vector<Frame> frames;
+    std::vector<LibcBacktrace::Frame> frames;
     for (int index = first; index < captured && (limit < 0 || static_cast<int>(frames.size()) < limit); ++index) {
 #if defined(__linux__) || defined(__APPLE__)
         Dl_info info{};
@@ -106,15 +102,20 @@ static_assert(sizeof(FrameRecord) == NameOffset);
         if (module.empty()) continue;
 #endif
         if (const auto slash = module.find_last_of("/\\"); slash != std::string::npos) module.erase(0, slash + 1);
-        if (module.size() > sizeof(GuestSuffix) - 1 && module.compare(module.size() - (sizeof(GuestSuffix) - 1), std::string::npos, GuestSuffix) == 0)
-            module.resize(module.size() - (sizeof(GuestSuffix) - 1));
         frames.push_back({static_cast<std::uint32_t>(offset), std::move(module)});
     }
     return frames;
 }
 
-std::size_t RecordSize(const Frame& frame) {
-    return (NameOffset + frame.module.size() + 1 + 7) & ~std::size_t{7};
+std::string OutputModule(const LibcBacktrace::Frame& frame) {
+    std::string module = frame.module;
+    if (module.size() > sizeof(GuestSuffix) - 1 && module.compare(module.size() - (sizeof(GuestSuffix) - 1), std::string::npos, GuestSuffix) == 0)
+        module.resize(module.size() - (sizeof(GuestSuffix) - 1));
+    return module;
+}
+
+std::size_t RecordSize(const LibcBacktrace::Frame& frame) {
+    return (NameOffset + OutputModule(frame).size() + 1 + 7) & ~std::size_t{7};
 }
 
 void WriteBacktraceOutput(void* destination, const void* source, std::size_t bytes, const char* function) {
@@ -141,11 +142,17 @@ void WriteAtomicOutputs(
 
 }  // namespace
 
+namespace LibcBacktrace {
+std::vector<Frame> CaptureFrames(int limit, const void* caller) {
+    return CaptureFramesImpl(limit, caller);
+}
+}
+
 extern "C" {
 
 int APS5_VABI sceLibcBacktraceGetBufferSize_nid_postfix(int limit, int* count, std::size_t* size) {
     if (count == nullptr || size == nullptr) return 1;
-    const auto frames = CaptureFrames(limit, __builtin_return_address(0));
+    const auto frames = LibcBacktrace::CaptureFrames(limit, __builtin_return_address(0));
     std::size_t total = 0;
     for (const auto& frame : frames) total += RecordSize(frame);
     const int frameCount = static_cast<int>(frames.size());
@@ -155,7 +162,7 @@ int APS5_VABI sceLibcBacktraceGetBufferSize_nid_postfix(int limit, int* count, s
 
 int APS5_VABI sceLibcBacktraceSelf_nid_postfix(int limit, void* buffer, std::size_t size, int* count) {
     if (buffer == nullptr || count == nullptr) return 1;
-    const auto frames = CaptureFrames(limit, __builtin_return_address(0));
+    const auto frames = LibcBacktrace::CaptureFrames(limit, __builtin_return_address(0));
     const auto base = reinterpret_cast<std::uintptr_t>(buffer);
     std::size_t used = 0;
     bool hasPrevious = false;
@@ -163,6 +170,7 @@ int APS5_VABI sceLibcBacktraceSelf_nid_postfix(int limit, void* buffer, std::siz
     int written = 0;
     std::vector<unsigned char> staged;
     for (const auto& frame : frames) {
+        const auto module = OutputModule(frame);
         const auto bytes = RecordSize(frame);
         if (bytes > size - used) break;
         if (used > UINTPTR_MAX - base || bytes > UINTPTR_MAX - base - used)
@@ -171,8 +179,8 @@ int APS5_VABI sceLibcBacktraceSelf_nid_postfix(int limit, void* buffer, std::siz
         const FrameRecord value{nullptr, frame.offset, 0};
         staged.resize(used + bytes, 0);
         std::memcpy(staged.data() + used, &value, sizeof(value));
-        if (!frame.module.empty())
-            std::memcpy(staged.data() + used + NameOffset, frame.module.data(), frame.module.size());
+        if (!module.empty())
+            std::memcpy(staged.data() + used + NameOffset, module.data(), module.size());
         if (hasPrevious) std::memcpy(staged.data() + previousOffset, &record, sizeof(record));
         hasPrevious = true;
         previousOffset = used;
