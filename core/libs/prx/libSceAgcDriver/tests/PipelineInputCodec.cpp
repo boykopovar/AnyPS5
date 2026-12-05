@@ -100,6 +100,21 @@ int main() try {
     Require(checked.headerValid && checked.validBytes == header.size() && checked.recordErrors &&
             checked.skipped.contains("unreadable: record checksum mismatch") &&
             !checked.skipped.contains("unreadable: torn tail"), "the reader treated a corrupt complete record as a repairable tail");
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        const auto header = EncodePipelineInputsHeader();
+        auto oversized = EncodePipelineInputCompute(compute);
+        const std::uint64_t payloadBytes = (std::uint64_t{128} << 20u) + 8;
+        std::memcpy(oversized.data() + 2 * sizeof(std::uint32_t), &payloadBytes, sizeof(payloadBytes));
+        out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+        out.write(reinterpret_cast<const char*>(oversized.data()), static_cast<std::streamsize>(oversized.size()));
+        out.close();
+        Require(static_cast<bool>(out), "could not write an oversized record header");
+        std::filesystem::resize_file(file, header.size() + oversized.size() + payloadBytes);
+        const auto rejected = ReadPipelineInputs(file);
+        Require(rejected.skipped.contains("unreadable: the encoded pipeline input record exceeds 128 MiB"),
+                "the reader did not reject an oversized encoded record before reading its payload");
+    }
     return 0;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
