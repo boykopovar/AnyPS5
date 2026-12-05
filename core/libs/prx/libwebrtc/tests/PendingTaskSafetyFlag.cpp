@@ -1,12 +1,22 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
 #include <stdexcept>
 #include <unordered_map>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -47,38 +57,95 @@ template<typename TAction> void RequireInvalidArgument(TAction action, std::sour
     Require(false, location);
 }
 
+class GuardedPage {
+public:
+    GuardedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size_ = info.dwPageSize;
+        address_ = VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(address_ != nullptr);
+#else
+        size_ = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* mapped = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        address_ = mapped;
+#endif
+    }
+    ~GuardedPage() {
+        if (!address_)
+            return;
+#ifdef _WIN32
+        VirtualFree(address_, 0, MEM_RELEASE);
+#else
+        munmap(address_, size_);
+#endif
+    }
+    template<typename T>
+    T* As() const {
+        return static_cast<T*>(address_);
+    }
+    void SetReadOnly() const {
+#ifdef _WIN32
+        DWORD prev = 0;
+        Require(VirtualProtect(address_, size_, PAGE_READONLY, &prev) != 0);
+#else
+        Require(mprotect(address_, size_, PROT_READ) == 0);
+#endif
+    }
+    void SetInaccessible() const {
+#ifdef _WIN32
+        DWORD prev = 0;
+        Require(VirtualProtect(address_, size_, PAGE_NOACCESS, &prev) != 0);
+#else
+        Require(mprotect(address_, size_, PROT_NONE) == 0);
+#endif
+    }
+
+private:
+    void* address_ = nullptr;
+    std::size_t size_ = 0;
+};
+
 void TestAlive() {
-    WebRtcPendingTaskSafetyFlag flag{1, true};
-    Require(_ZNK6webrtc21PendingTaskSafetyFlag5aliveEv_nid_postfix(&flag));
-    _ZN6webrtc21PendingTaskSafetyFlag11SetNotAliveEv_nid_postfix(&flag);
-    Require(!flag.alive);
-    Require(flag.refCount == 1);
-    Require(!_ZNK6webrtc21PendingTaskSafetyFlag5aliveEv_nid_postfix(&flag));
-    _ZN6webrtc21PendingTaskSafetyFlag11SetNotAliveEv_nid_postfix(&flag);
-    Require(!_ZNK6webrtc21PendingTaskSafetyFlag5aliveEv_nid_postfix(&flag));
+    GuardedPage page;
+    auto* flag = page.As<WebRtcPendingTaskSafetyFlag>();
+    *flag = WebRtcPendingTaskSafetyFlag{1, true};
+    Require(_ZNK6webrtc21PendingTaskSafetyFlag5aliveEv_nid_postfix(flag));
+    _ZN6webrtc21PendingTaskSafetyFlag11SetNotAliveEv_nid_postfix(flag);
+    Require(!flag->alive);
+    Require(flag->refCount == 1);
+    Require(!_ZNK6webrtc21PendingTaskSafetyFlag5aliveEv_nid_postfix(flag));
+    _ZN6webrtc21PendingTaskSafetyFlag11SetNotAliveEv_nid_postfix(flag);
+    Require(!_ZNK6webrtc21PendingTaskSafetyFlag5aliveEv_nid_postfix(flag));
 }
 
 void TestCreate() {
     auto* sentinel = reinterpret_cast<WebRtcPendingTaskSafetyFlag*>(0x1);
-    WebRtcPendingTaskSafetyFlag* first = sentinel;
-    Require(_ZN6webrtc21PendingTaskSafetyFlag6CreateEv_nid_postfix(&first) == &first);
-    Require(first && first != sentinel);
+    GuardedPage firstPage;
+    auto* first = firstPage.As<WebRtcPendingTaskSafetyFlag*>();
+    *first = sentinel;
+    Require(_ZN6webrtc21PendingTaskSafetyFlag6CreateEv_nid_postfix(first) == first);
+    Require(*first && *first != sentinel);
     Require(allocations.size() == 1);
-    Require(allocations.at(first) == sizeof(WebRtcPendingTaskSafetyFlag));
-    Require(first->refCount == 1);
-    Require(first->alive);
-    Require(_ZNK6webrtc21PendingTaskSafetyFlag5aliveEv_nid_postfix(first));
+    Require(allocations.at(*first) == sizeof(WebRtcPendingTaskSafetyFlag));
+    Require((*first)->refCount == 1);
+    Require((*first)->alive);
+    Require(_ZNK6webrtc21PendingTaskSafetyFlag5aliveEv_nid_postfix(*first));
 
-    WebRtcPendingTaskSafetyFlag* second = nullptr;
-    _ZN6webrtc21PendingTaskSafetyFlag6CreateEv_nid_postfix(&second);
-    Require(second && second != first);
-    _ZN6webrtc21PendingTaskSafetyFlag11SetNotAliveEv_nid_postfix(first);
-    Require(!_ZNK6webrtc21PendingTaskSafetyFlag5aliveEv_nid_postfix(first));
-    Require(_ZNK6webrtc21PendingTaskSafetyFlag5aliveEv_nid_postfix(second));
-    Require(second->refCount == 1);
+    GuardedPage secondPage;
+    auto* second = secondPage.As<WebRtcPendingTaskSafetyFlag*>();
+    *second = nullptr;
+    _ZN6webrtc21PendingTaskSafetyFlag6CreateEv_nid_postfix(second);
+    Require(*second && *second != *first);
+    _ZN6webrtc21PendingTaskSafetyFlag11SetNotAliveEv_nid_postfix(*first);
+    Require(!_ZNK6webrtc21PendingTaskSafetyFlag5aliveEv_nid_postfix(*first));
+    Require(_ZNK6webrtc21PendingTaskSafetyFlag5aliveEv_nid_postfix(*second));
+    Require((*second)->refCount == 1);
 
-    _ZdlPv_nid_postfix(first);
-    _ZdlPv_nid_postfix(second);
+    _ZdlPv_nid_postfix(*first);
+    _ZdlPv_nid_postfix(*second);
     Require(allocations.empty());
 }
 
@@ -86,6 +153,43 @@ void TestNullFlag() {
     RequireInvalidArgument([] { _ZN6webrtc21PendingTaskSafetyFlag6CreateEv_nid_postfix(nullptr); });
     RequireInvalidArgument([] { _ZN6webrtc21PendingTaskSafetyFlag11SetNotAliveEv_nid_postfix(nullptr); });
     RequireInvalidArgument([] { _ZNK6webrtc21PendingTaskSafetyFlag5aliveEv_nid_postfix(nullptr); });
+}
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+void TestGuardedFlag() {
+    GuardedPage guard;
+    guard.SetInaccessible();
+    RequireInvalidArgument([&] { _ZN6webrtc21PendingTaskSafetyFlag6CreateEv_nid_postfix(guard.As<WebRtcPendingTaskSafetyFlag*>()); });
+    RequireInvalidArgument([&] { _ZN6webrtc21PendingTaskSafetyFlag11SetNotAliveEv_nid_postfix(guard.As<WebRtcPendingTaskSafetyFlag>()); });
+    RequireInvalidArgument([&] { _ZNK6webrtc21PendingTaskSafetyFlag5aliveEv_nid_postfix(guard.As<const WebRtcPendingTaskSafetyFlag>()); });
+
+    GuardedPage readOnly;
+    readOnly.SetReadOnly();
+    const ScopedHostWriteHook hook;
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.As<WebRtcPendingTaskSafetyFlag*>());
+    g_expectedHostWriteSize = sizeof(WebRtcPendingTaskSafetyFlag*);
+    g_expectedHostWriteHits = 0;
+    errno = 71;
+    RequireInvalidArgument([&] { _ZN6webrtc21PendingTaskSafetyFlag6CreateEv_nid_postfix(readOnly.As<WebRtcPendingTaskSafetyFlag*>()); });
+    Require(g_expectedHostWriteHits == 1 && errno == 71);
 }
 
 }
@@ -98,6 +202,7 @@ int main() {
     TestAlive();
     TestCreate();
     TestNullFlag();
+    TestGuardedFlag();
     Require(allocations.empty());
     std::puts("libwebrtc PendingTaskSafetyFlag tests passed");
 }

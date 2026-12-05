@@ -98,11 +98,29 @@ void PortStateRejectsBadArguments(AudioOut2ContextHandle context) {
 }
 
 void ContextSetAttributesChecksArguments(AudioOut2ContextHandle context) {
-    const AudioOut2Attribute attribute{0, 0, nullptr, 0};
+    constexpr int errorInvalidParam = static_cast<int>(0x80268001);
+    const std::uint32_t one = 1;
+    const AudioOut2Attribute attribute{2, 0, &one, sizeof(one)};
     Require(sceAudioOut2ContextSetAttributes(0, &attribute, 1) == errorInvalidHandle);
-    Require(sceAudioOut2ContextSetAttributes(context, nullptr, 1) == errorInvalidArgument);
-    Require(sceAudioOut2ContextSetAttributes(context, nullptr, 0) == 0);
+    Require(sceAudioOut2ContextSetAttributes(context, nullptr, 1) == errorInvalidParam);
+    Require(sceAudioOut2ContextSetAttributes(context, nullptr, 0) == errorInvalidParam);
     Require(sceAudioOut2ContextSetAttributes(context, &attribute, 1) == 0);
+    const AudioOut2Attribute first{1, 0, &one, sizeof(one)};
+    Require(sceAudioOut2ContextSetAttributes(context, &first, 1) == 0);
+    for (const std::uint32_t id : {0u, 3u, 4u, 0x100u, 0xffffffffu}) {
+        const AudioOut2Attribute refused{id, 0, &one, sizeof(one)};
+        Require(sceAudioOut2ContextSetAttributes(context, &refused, 1) == errorInvalidParam);
+    }
+    for (const std::uint32_t id : {5u, 6u, 0x101u}) {
+        const AudioOut2Attribute unmeasured{id, 0, &one, sizeof(one)};
+        Require(sceAudioOut2ContextSetAttributes(context, &unmeasured, 1) == 0);
+    }
+    const AudioOut2Attribute nullValue{2, 0, nullptr, sizeof(one)};
+    Require(sceAudioOut2ContextSetAttributes(context, &nullValue, 1) == errorInvalidParam);
+    const AudioOut2Attribute emptyValue{2, 0, &one, 0};
+    Require(sceAudioOut2ContextSetAttributes(context, &emptyValue, 1) == errorInvalidParam);
+    const AudioOut2Attribute pair[2]{first, emptyValue};
+    Require(sceAudioOut2ContextSetAttributes(context, pair, 2) == errorInvalidParam);
 }
 
 void SpeakerInfoReportsTheFrontPair() {
@@ -179,6 +197,7 @@ int main() {
     UnsetEnvironment(AUDIO_PAD_SPEAKER_FALLBACK_ENV);
     const auto path = std::filesystem::temp_directory_path() / ("anyps5_audio_out2_device_state-" + std::to_string(std::random_device{}()) + ".raw");
     std::filesystem::remove(path);
+    SetEnvironment("SDL_AUDIODRIVER", "disk");
     SetEnvironment("SDL_DISKAUDIOFILE", path.string());
 
     SpeakerInfoRequiresInitialization();
@@ -201,5 +220,7 @@ int main() {
 
     Require(sceAudioOut2ContextDestroy(context) == 0);
     std::filesystem::remove(path);
+    UnsetEnvironment("SDL_AUDIODRIVER");
+    UnsetEnvironment("SDL_DISKAUDIOFILE");
     return 0;
 }

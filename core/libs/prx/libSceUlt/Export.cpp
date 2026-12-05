@@ -25,11 +25,6 @@
 #include "SceUltTypes.hpp"
 #include "prx/libSceUlt/src/ReaderWriterLock.hpp"
 
-bool CurrentWaitRecord(UltWaitRecord& record, std::int32_t waitValue);
-void RemoveWaitRecord(std::vector<UltWaitRecord>& records, const UltWaitRecord& record);
-int ValidateWaitRecords(const UltWaitingThreadInfo* records, std::uint32_t capacity);
-int WriteWaitRecords(const std::vector<UltWaitRecord>& records, UltWaitingThreadInfo* destination, std::uint32_t capacity);
-
 namespace {
 
 std::mutex gMutex;
@@ -46,7 +41,7 @@ int validateCommonOptParam(const void* optParam) {
     if (optParam == nullptr) return ULT_OK;
     if ((reinterpret_cast<std::uintptr_t>(optParam) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
     UltCommonOptParam value;
-    std::memcpy(&value, optParam, sizeof(value));
+    if (!GuestCopyIn_nid_no_patch(&value, optParam, sizeof(value))) return ULT_ERROR_NULL;
     if (value.header[0] != 0x6C696275 || value.header[1] != 0x6C746D61 || value.header[2] != 0x67696300) return ULT_ERROR_INVALID;
     if (std::any_of(std::begin(value.reserved), std::end(value.reserved), [](std::uint8_t byte) { return byte != 0; })) return ULT_ERROR_INVALID;
     return ULT_OK;
@@ -60,6 +55,13 @@ int semaphoreGetState(void* semaphore, std::shared_ptr<UltSemaphoreState>* out) 
     }
     *out = it->second;
     return ULT_OK;
+}
+
+int semaphoreRequest(void* semaphore, std::int32_t numResource, std::shared_ptr<UltSemaphoreState>* out) {
+    if (semaphore == nullptr) return ULT_ERROR_NULL;
+    if ((reinterpret_cast<std::uintptr_t>(semaphore) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
+    if (numResource <= 0) return ULT_ERROR_RANGE;
+    return semaphoreGetState(semaphore, out);
 }
 
 int queueGetState(void* queue, std::shared_ptr<UltQueueState>* out) {
@@ -99,9 +101,26 @@ int QueueTransfer(void* queue, void* data, const void* source, bool push, bool b
         if (tracked) RemoveWaitRecord(records, record);
         if (!state->_alive) return ULT_ERROR_STATE;
     }
+    const auto slot = push ? pool._free : state->_head;
+    auto& available = push ? pool._spaceAvailable : state->_dataAvailable;
+    const int savedErrno = errno;
+    bool copied;
+    try {
+        copied = push ? GuestCopyIn_nid_no_patch(pool._data.data() + slot * pool._dataSize, source, state->_dataSize)
+                      : GuestCopyOut_nid_no_patch(data, pool._data.data() + slot * pool._dataSize, state->_dataSize);
+    } catch (...) {
+        errno = savedErrno;
+        lock.unlock();
+        available.notify_one();
+        throw;
+    }
+    errno = savedErrno;
+    if (!copied) {
+        lock.unlock();
+        available.notify_one();
+        return ULT_ERROR_NULL;
+    }
     if (push) {
-        const auto slot = pool._free;
-        std::memcpy(pool._data.data() + slot * pool._dataSize, source, state->_dataSize);
         pool._free = pool._next[slot];
         pool._next[slot] = UINT32_MAX;
         if (state->_tail == UINT32_MAX) state->_head = slot;
@@ -109,8 +128,6 @@ int QueueTransfer(void* queue, void* data, const void* source, bool push, bool b
         state->_tail = slot;
         ++state->_queuedItems;
     } else {
-        const auto slot = state->_head;
-        std::memcpy(data, pool._data.data() + slot * pool._dataSize, state->_dataSize);
         state->_head = pool._next[slot];
         if (state->_head == UINT32_MAX) state->_tail = UINT32_MAX;
         pool._next[slot] = pool._free;
@@ -187,11 +204,17 @@ int joinUlthread(void* ulthread, std::int32_t* status, bool blocking) {
         releaseUlthreadJoin(&state);
         return ULT_ERROR_STATE;
     }
-    if (status != nullptr) *status = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(result));
-    std::lock_guard lock(gMutex);
-    const auto it = gUlthreads.find(ulthread);
-    if (it != gUlthreads.end() && it->second == state) gUlthreads.erase(it);
-    return ULT_OK;
+    {
+        std::lock_guard lock(gMutex);
+        const auto it = gUlthreads.find(ulthread);
+        if (it != gUlthreads.end() && it->second == state) gUlthreads.erase(it);
+    }
+    if (status == nullptr) return ULT_OK;
+    const auto exitStatus = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(result));
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(status, &exitStatus, sizeof(exitStatus));
+    errno = savedErrno;
+    return copied ? ULT_OK : ULT_ERROR_NULL;
 }
 
 }
@@ -202,6 +225,13 @@ UltThreadIdentity UltCurrentThreadIdentity_nid_no_patch() {
     std::uintptr_t thread;
     std::memcpy(&thread, self, sizeof(thread));
     return {reinterpret_cast<void*>(thread), 1};
+}
+
+UltThreadIdentity UltCurrentOwnerIdentity_nid_no_patch() {
+    if (gCurrentUlthread == nullptr) return UltCurrentThreadIdentity_nid_no_patch();
+    void* name = nullptr;
+    std::memcpy(&name, gCurrentUlthread->_name, sizeof(name));
+    return {name, 2};
 }
 
 bool CurrentWaitRecord(UltWaitRecord& record, std::int32_t waitValue) {
@@ -363,8 +393,10 @@ int APS5_VABI sceUltMutexCreate(void* mutex, const char* name, void* waitingQueu
     if (mutex == nullptr) {
         return ULT_ERROR_NULL;
     }
+    std::uint32_t attribute = 0;
+    if (optParam != nullptr && !GuestCopyIn_nid_no_patch(&attribute, &optParam->attribute, sizeof(attribute))) return ULT_ERROR_NULL;
     auto state = std::make_shared<UltMutexState>();
-    state->_attribute = optParam != nullptr ? optParam->attribute : 0;
+    state->_attribute = attribute;
     state->_waitingPool = waitingQueueResourcePool;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
     std::lock_guard<std::mutex> lock(gMutex);
@@ -414,7 +446,7 @@ int APS5_VABI sceUltMutexLock(void* mutex) {
         return ULT_ERROR_STATE;
     }
     if (state->_owner == self) {
-        if (state->_attribute == 0) {
+        if ((state->_attribute & 1) == 0) {
             return ULT_ERROR_STATE;
         }
         ++state->_lockCount;
@@ -438,7 +470,7 @@ int APS5_VABI sceUltMutexLock(void* mutex) {
     if (!state->_alive) {
         return ULT_ERROR_STATE;
     }
-    state->_ownerIdentity = UltCurrentThreadIdentity_nid_no_patch();
+    state->_ownerIdentity = UltCurrentOwnerIdentity_nid_no_patch();
     state->_owner = self;
     state->_lockCount = 1;
     return ULT_OK;
@@ -460,7 +492,7 @@ int APS5_VABI sceUltMutexTryLock(void* mutex) {
         return ULT_ERROR_STATE;
     }
     if (state->_owner == self) {
-        if (state->_attribute == 0) {
+        if ((state->_attribute & 1) == 0) {
             return ULT_ERROR_STATE;
         }
         ++state->_lockCount;
@@ -469,7 +501,7 @@ int APS5_VABI sceUltMutexTryLock(void* mutex) {
     if (state->_lockCount != 0) {
         return ULT_ERROR_BUSY;
     }
-    state->_ownerIdentity = UltCurrentThreadIdentity_nid_no_patch();
+    state->_ownerIdentity = UltCurrentOwnerIdentity_nid_no_patch();
     state->_owner = self;
     state->_lockCount = 1;
     return ULT_OK;
@@ -644,8 +676,10 @@ int APS5_VABI sceUltWaitingQueueResourcePoolCreate(void* pool, const char* name,
         return ULT_ERROR_NULL;
     }
     UltResourcePoolState state{numThreads, numSyncObjects, workArea};
-    if (!CopyUltName(state._name, name) || !ClearUltObject(pool, 256)) return ULT_ERROR_NULL;
+    if (!CopyUltName(state._name, name)) return ULT_ERROR_NULL;
     std::lock_guard<std::mutex> lock(gMutex);
+    if (gResourcePools.contains(pool)) return ULT_ERROR_STATE;
+    if (!ClearUltObject(pool, 256)) return ULT_ERROR_NULL;
     gResourcePools[pool] = state;
     return ULT_OK;
 }
@@ -834,13 +868,8 @@ int APS5_VABI sceUltSemaphoreCreate(void* semaphore, const char* name, std::uint
 }
 
 int APS5_VABI sceUltSemaphoreAcquire(void* semaphore, std::int32_t numResource) {
-    if (semaphore == nullptr) return ULT_ERROR_NULL;
-    if ((reinterpret_cast<std::uintptr_t>(semaphore) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
-    if (numResource <= 0) {
-        return ULT_ERROR_RANGE;
-    }
     std::shared_ptr<UltSemaphoreState> state;
-    if (int ret = semaphoreGetState(semaphore, &state); ret != ULT_OK) {
+    if (int ret = semaphoreRequest(semaphore, numResource, &state); ret != ULT_OK) {
         return ret;
     }
     std::unique_lock<std::mutex> lock(state->_mutex);
@@ -868,13 +897,8 @@ int APS5_VABI sceUltSemaphoreAcquire(void* semaphore, std::int32_t numResource) 
 }
 
 int APS5_VABI sceUltSemaphoreTryAcquire(void* semaphore, std::int32_t numResource) {
-    if (semaphore == nullptr) return ULT_ERROR_NULL;
-    if ((reinterpret_cast<std::uintptr_t>(semaphore) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
-    if (numResource <= 0) {
-        return ULT_ERROR_RANGE;
-    }
     std::shared_ptr<UltSemaphoreState> state;
-    if (int ret = semaphoreGetState(semaphore, &state); ret != ULT_OK) {
+    if (int ret = semaphoreRequest(semaphore, numResource, &state); ret != ULT_OK) {
         return ret;
     }
     std::lock_guard<std::mutex> lock(state->_mutex);
@@ -889,13 +913,8 @@ int APS5_VABI sceUltSemaphoreTryAcquire(void* semaphore, std::int32_t numResourc
 }
 
 int APS5_VABI sceUltSemaphoreRelease(void* semaphore, std::int32_t numResource) {
-    if (semaphore == nullptr) return ULT_ERROR_NULL;
-    if ((reinterpret_cast<std::uintptr_t>(semaphore) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
-    if (numResource <= 0) {
-        return ULT_ERROR_RANGE;
-    }
     std::shared_ptr<UltSemaphoreState> state;
-    if (int ret = semaphoreGetState(semaphore, &state); ret != ULT_OK) {
+    if (int ret = semaphoreRequest(semaphore, numResource, &state); ret != ULT_OK) {
         return ret;
     }
     {
@@ -935,8 +954,9 @@ int APS5_VABI sceUltUlthreadRuntimeOptParamInitialize(UltUlthreadRuntimeOptParam
         return ULT_ERROR_NULL;
     }
     const std::uint32_t defaults[] = {0x6C696275, 0x6C746D61, 0x67696300, buildVersion, 0x4000, 0, 0x1FFF, 0, 0x2BC, 4};
-    std::memset(optParam, 0, sizeof(*optParam));
-    std::memcpy(optParam->bytes, defaults, sizeof(defaults));
+    UltUlthreadRuntimeOptParam local{};
+    std::memcpy(local.bytes, defaults, sizeof(defaults));
+    if (!GuestCopyOut_nid_no_patch(optParam, &local, sizeof(local))) return ULT_ERROR_NULL;
     return ULT_OK;
 }
 
@@ -955,12 +975,14 @@ int APS5_VABI sceUltUlthreadRuntimeCreate(void* runtime, const char* name, std::
     }
     if (optParam != nullptr) {
         std::uint32_t header[3];
-        std::memcpy(header, optParam, sizeof(header));
+        if (!GuestCopyIn_nid_no_patch(header, optParam, sizeof(header))) return ULT_ERROR_NULL;
         if (header[0] != 0x6C696275 || header[1] != 0x6C746D61 || header[2] != 0x67696300) return ULT_ERROR_INVALID;
     }
     UltRuntimeState state{maxNumUlthread, numWorkerThread, workArea};
-    if (!CopyUltName(state._name, name) || !ClearUltObject(runtime, 4096)) return ULT_ERROR_NULL;
+    if (!CopyUltName(state._name, name)) return ULT_ERROR_NULL;
     std::lock_guard<std::mutex> lock(gMutex);
+    if (gRuntimes.contains(runtime)) return ULT_ERROR_STATE;
+    if (!ClearUltObject(runtime, 4096)) return ULT_ERROR_NULL;
     gRuntimes[runtime] = state;
     return ULT_OK;
 }
@@ -1089,8 +1111,12 @@ int APS5_VABI _sceUltMutexCreate(void* mutex, const char* name, void* waitingQue
     if (((reinterpret_cast<std::uintptr_t>(mutex) | reinterpret_cast<std::uintptr_t>(optParam) | reinterpret_cast<std::uintptr_t>(waitingQueueResourcePool)) & 7u) != 0) {
         return ULT_ERROR_ALIGNMENT;
     }
-    if (optParam != nullptr && (optParam->header[0] != 0x6C696275 || optParam->header[1] != 0x6C746D61 || optParam->header[2] != 0x67696300 || optParam->attribute > 1 || std::any_of(std::begin(optParam->reserved), std::end(optParam->reserved), [](std::uint32_t value) { return value != 0; }))) {
-        return ULT_ERROR_INVALID;
+    if (optParam != nullptr) {
+        UltMutexOptParam options;
+        if (!GuestCopyIn_nid_no_patch(&options, optParam, sizeof(options))) return ULT_ERROR_NULL;
+        if (options.header[0] != 0x6C696275 || options.header[1] != 0x6C746D61 || options.header[2] != 0x67696300 || options.attribute > 1 || std::any_of(std::begin(options.reserved), std::end(options.reserved), [](std::uint32_t value) { return value != 0; })) {
+            return ULT_ERROR_INVALID;
+        }
     }
     return sceUltMutexCreate(mutex, name, waitingQueueResourcePool, optParam, 0);
 }
@@ -1144,6 +1170,7 @@ int APS5_VABI _sceUltUlthreadCreate(void* ulthread, const char* name, UltUlthrea
 }
 
 int APS5_VABI sceUltGetConditionVariableInfo(void* object, UltConditionVariableInfo* info, UltWaitingThreadInfo* waitingThreads, std::uint32_t capacity) {
+    const UltRestoreErrno restore;
     if (object == nullptr || info == nullptr) return ULT_ERROR_NULL;
     if (waitingThreads == nullptr && capacity != 0) return ULT_ERROR_NULL;
     std::shared_ptr<UltConditionState> state;
@@ -1162,15 +1189,18 @@ int APS5_VABI sceUltGetConditionVariableInfo(void* object, UltConditionVariableI
     std::memcpy(localInfo.name, state->_name, sizeof(localInfo.name));
     localInfo.mutex = state->_mutexObject;
     localInfo.waitingThreads = static_cast<std::uint32_t>(state->_queue.size());
-    if (!GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo))) return ULT_ERROR_NULL;
     std::vector<UltWaitRecord> records;
     for (const auto* waiter : state->_queue) {
         if (waiter->_tracked) records.push_back(waiter->_record);
     }
-    return WriteWaitRecords(records, waitingThreads, capacity);
+    const std::size_t count = std::min<std::size_t>(capacity, records.size());
+    return WriteUltInfoWithTrailing(info, localInfo, count > 0, [&] {
+        return WriteWaitRecords(records, waitingThreads, capacity);
+    });
 }
 
 int APS5_VABI sceUltGetMutexInfo(void* object, UltMutexInfo* info, UltWaitingThreadInfo* waitingThreads, std::uint32_t capacity) {
+    const UltRestoreErrno restore;
     if (object == nullptr || info == nullptr) return ULT_ERROR_NULL;
     if (waitingThreads == nullptr && capacity != 0) return ULT_ERROR_NULL;
     std::shared_ptr<UltMutexState> state;
@@ -1183,7 +1213,6 @@ int APS5_VABI sceUltGetMutexInfo(void* object, UltMutexInfo* info, UltWaitingThr
     std::lock_guard stateLock(state->_mutex);
     if (!state->_alive) return ULT_ERROR_STATE;
     if (const int status = ValidateWaitRecords(waitingThreads, capacity); status != ULT_OK) return status;
-    if (state->_lockCount != 0 && (state->_attribute != 0 || state->_lockCount > 1 || state->_ownerIdentity.type != 1)) NotImplemented_nid_no_patch(__func__);
     UltMutexInfo localInfo{};
     localInfo.size = sizeof(UltMutexInfo);
     localInfo.object = object;
@@ -1192,15 +1221,16 @@ int APS5_VABI sceUltGetMutexInfo(void* object, UltMutexInfo* info, UltWaitingThr
     localInfo.owner = state->_ownerIdentity.thread;
     localInfo.ownerType = state->_ownerIdentity.type;
     localInfo.attributes = state->_attribute;
+    localInfo.lockCount = (state->_attribute & 1) ? state->_lockCount : 0;
     localInfo.waitingThreads = state->_waiters;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
-    errno = savedErrno;
-    if (!copied) return ULT_ERROR_NULL;
-    return WriteWaitRecords(state->_waiterRecords, waitingThreads, capacity);
+    const std::size_t count = std::min<std::size_t>(capacity, state->_waiterRecords.size());
+    return WriteUltInfoWithTrailing(info, localInfo, count > 0, [&] {
+        return WriteWaitRecords(state->_waiterRecords, waitingThreads, capacity);
+    });
 }
 
 int APS5_VABI sceUltGetQueueDataResourcePoolInfo(void* object, UltQueueDataResourcePoolInfo* info) {
+    const UltRestoreErrno restore;
     if (object == nullptr || info == nullptr) return ULT_ERROR_NULL;
     std::shared_ptr<UltQueueDataPoolState> state;
     {
@@ -1229,6 +1259,7 @@ int APS5_VABI sceUltGetQueueDataResourcePoolInfo(void* object, UltQueueDataResou
 }
 
 int APS5_VABI sceUltGetQueueInfo(void* object, UltQueueInfo* info, UltWaitingThreadInfo* waitingThreads, std::uint32_t capacity) {
+    const UltRestoreErrno restore;
     if (object == nullptr || info == nullptr) return ULT_ERROR_NULL;
     if (waitingThreads == nullptr && capacity != 0) return ULT_ERROR_NULL;
     std::shared_ptr<UltQueueState> state;
@@ -1252,13 +1283,16 @@ int APS5_VABI sceUltGetQueueInfo(void* object, UltQueueInfo* info, UltWaitingThr
     localInfo.queuedItems = state->_queuedItems;
     localInfo.waitingPushers = state->_waitingPushers;
     localInfo.waitingPoppers = state->_waitingPoppers;
-    if (!GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo))) return ULT_ERROR_NULL;
     std::vector<UltWaitRecord> records = state->_pusherRecords;
     records.insert(records.end(), state->_popperRecords.begin(), state->_popperRecords.end());
-    return WriteWaitRecords(records, waitingThreads, capacity);
+    const std::size_t count = std::min<std::size_t>(capacity, records.size());
+    return WriteUltInfoWithTrailing(info, localInfo, count > 0, [&] {
+        return WriteWaitRecords(records, waitingThreads, capacity);
+    });
 }
 
 int APS5_VABI sceUltGetSemaphoreInfo(void* object, UltSemaphoreInfo* info, UltWaitingThreadInfo* waitingThreads, std::uint32_t capacity) {
+    const UltRestoreErrno restore;
     if (object == nullptr || info == nullptr) return ULT_ERROR_NULL;
     if (waitingThreads == nullptr && capacity != 0) return ULT_ERROR_NULL;
     std::shared_ptr<UltSemaphoreState> state;
@@ -1278,11 +1312,14 @@ int APS5_VABI sceUltGetSemaphoreInfo(void* object, UltSemaphoreInfo* info, UltWa
     localInfo.waitingQueuePool = state->_waitingPool;
     localInfo.resources = static_cast<std::uint32_t>(state->_resources);
     localInfo.waitingThreads = state->_waiters;
-    if (!GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo))) return ULT_ERROR_NULL;
-    return WriteWaitRecords(state->_waiterRecords, waitingThreads, capacity);
+    const std::size_t count = std::min<std::size_t>(capacity, state->_waiterRecords.size());
+    return WriteUltInfoWithTrailing(info, localInfo, count > 0, [&] {
+        return WriteWaitRecords(state->_waiterRecords, waitingThreads, capacity);
+    });
 }
 
 int APS5_VABI sceUltGetUlthreadInfo(void* object, UltUlthreadInfo* info) {
+    const UltRestoreErrno restore;
     if (object == nullptr || info == nullptr) return ULT_ERROR_NULL;
     std::shared_ptr<UltUlthreadState> state;
     {
@@ -1297,44 +1334,48 @@ int APS5_VABI sceUltGetUlthreadInfo(void* object, UltUlthreadInfo* info) {
     std::memcpy(localInfo.name, state->_name, sizeof(localInfo.name));
     localInfo.runtime = state->_runtime;
     localInfo.contextAttribute = state->_contextAttribute;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
-    errno = savedErrno;
-    if (!copied) return ULT_ERROR_NULL;
+    if (!GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo))) return ULT_ERROR_NULL;
     return ULT_OK;
 }
 
 int APS5_VABI sceUltGetUlthreadRuntimeInfo(void* runtime, UltUlthreadRuntimeInfo* info, void** ulthreads, std::uint32_t ulthreadCapacity, Pthread* workerThreads, std::uint32_t workerCapacity) {
+    const UltRestoreErrno restore;
     if (runtime == nullptr || info == nullptr) return ULT_ERROR_NULL;
     if (ulthreads == nullptr && ulthreadCapacity != 0) return ULT_ERROR_NULL;
     if (workerThreads == nullptr && workerCapacity != 0) return ULT_ERROR_NULL;
-    if (workerThreads != nullptr && workerCapacity != 0) throw std::runtime_error("ULT ulthread runtime worker thread handles are not implemented");
-    std::lock_guard lock(gMutex);
-    const auto it = gRuntimes.find(runtime);
-    if (it == gRuntimes.end()) return ULT_ERROR_STATE;
-    const auto& state = it->second;
     UltUlthreadRuntimeInfo localInfo{};
-    localInfo.size = sizeof(UltUlthreadRuntimeInfo);
-    localInfo.object = runtime;
-    std::memcpy(localInfo.name, state._name, sizeof(localInfo.name));
-    localInfo.maxUlthreads = state._maxNumUlthread;
-    localInfo.workerThreads = state._numWorkerThread;
-    std::uint32_t count = 0;
-    for (const auto& [obj, ulthread] : gUlthreads) {
-        if (ulthread->_runtime == runtime && !ulthread->_exited.load(std::memory_order_acquire)) {
-            if (ulthreads != nullptr && count < ulthreadCapacity && !GuestCopyOut_nid_no_patch(&ulthreads[count], &obj, sizeof(obj))) return ULT_ERROR_NULL;
-            ++count;
+    std::vector<void*> activeHandles;
+    {
+        std::lock_guard lock(gMutex);
+        const auto it = gRuntimes.find(runtime);
+        if (it == gRuntimes.end()) return ULT_ERROR_STATE;
+        const auto& state = it->second;
+        if (state._numWorkerThread != 0 && workerThreads != nullptr && workerCapacity != 0) {
+            throw std::runtime_error("ULT ulthread runtime worker thread handles are not implemented");
         }
+        localInfo.size = sizeof(UltUlthreadRuntimeInfo);
+        localInfo.object = runtime;
+        std::memcpy(localInfo.name, state._name, sizeof(localInfo.name));
+        localInfo.maxUlthreads = state._maxNumUlthread;
+        localInfo.workerThreads = state._numWorkerThread;
+        std::uint32_t count = 0;
+        for (const auto& [obj, ulthread] : gUlthreads) {
+            if (ulthread->_runtime == runtime && !ulthread->_exited.load(std::memory_order_acquire)) {
+                if (ulthreads != nullptr && activeHandles.size() < ulthreadCapacity) activeHandles.push_back(obj);
+                ++count;
+            }
+        }
+        localInfo.activeUlthreads = count;
     }
-    localInfo.activeUlthreads = count;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
-    errno = savedErrno;
-    if (!copied) return ULT_ERROR_NULL;
-    return ULT_OK;
+    return WriteUltInfoWithTrailing(info, localInfo, !activeHandles.empty(), [&] {
+        return GuestCopyOut_nid_no_patch(ulthreads, activeHandles.data(), activeHandles.size() * sizeof(void*))
+            ? ULT_OK
+            : ULT_ERROR_NULL;
+    });
 }
 
 int APS5_VABI sceUltGetWaitingQueueResourcePoolInfo(void* object, UltWaitingQueueResourcePoolInfo* info) {
+    const UltRestoreErrno restore;
     if (object == nullptr || info == nullptr) return ULT_ERROR_NULL;
     std::lock_guard lock(gMutex);
     const auto it = gResourcePools.find(object);
