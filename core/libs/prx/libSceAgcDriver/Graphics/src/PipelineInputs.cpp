@@ -259,6 +259,7 @@ struct Scan {
     bool present = false;
     bool headerValid = false;
     bool repairableHeader = false;
+    bool checksumMismatch = false;
     std::uint32_t format = 0;
     std::uint64_t size = 0;
     std::uint64_t validBytes = 0;
@@ -316,7 +317,10 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
         payload.resize(static_cast<std::size_t>(record.payloadBytes));
         in.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
         if (in.gcount() != static_cast<std::streamsize>(payload.size())) throw std::runtime_error("cannot read a pipeline input record");
-        if (ShaderRecompiler::HashBytes(payload) != record.payloadHash) break;
+        if (ShaderRecompiler::HashBytes(payload) != record.payloadHash) {
+            scan.checksumMismatch = true;
+            break;
+        }
         visit({cursor, record, payload});
         cursor = end;
         scan.validBytes = cursor;
@@ -536,7 +540,8 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     contents.validBytes = scan.validBytes;
     contents.bytes = scan.size;
     if (scan.present && !scan.headerValid) skipped(scan.size < sizeof(FileHeader) ? std::string("unreadable: file header missing") : "incompatible: file format " + std::to_string(scan.format) + ", this build reads " + std::to_string(PipelineInputsFormat));
-    if (scan.headerValid && scan.validBytes < scan.size) skipped("unreadable: torn tail");
+    if (scan.checksumMismatch) badRecord("unreadable: record checksum mismatch");
+    else if (scan.headerValid && scan.validBytes < scan.size) skipped("unreadable: torn tail");
     return contents;
 }
 
