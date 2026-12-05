@@ -23,6 +23,22 @@ void Check(bool condition, const char* what) {
     ++failures;
 }
 
+#ifdef __APPLE__
+const auto macOSBootEnvironment = AgcDriver::BootFeatureEnvironment();
+
+void TestMacOSBootFeatureStartup() {
+    constexpr std::string_view value = "/host-report-test/private-cache";
+    const std::string entry = "ANYPS5_SHADER_CACHE_DIR=" + std::string(value);
+    Check(std::find(macOSBootEnvironment.begin(), macOSBootEnvironment.end(), entry) != macOSBootEnvironment.end(),
+            "the startup environment missed the shader cache path");
+
+    const auto manifest = AgcDriver::FormatBootFeatureManifest(macOSBootEnvironment, AgcDriver::BootFeatureSwitches, {});
+    const auto redacted = "[features] ANYPS5_SHADER_CACHE_DIR=<set> length=" + std::to_string(value.size()) + '\n';
+    Check(manifest.find(redacted) != std::string::npos, "the startup manifest did not report the redacted shader cache path");
+    Check(manifest.find(value) == std::string::npos, "the startup manifest exposed the shader cache path");
+}
+#endif
+
 void SetVariable(const char* name, const char* value) {
 #ifdef _WIN32
     Check(_putenv_s(name, value) == 0, "could not set a boot feature test variable");
@@ -636,6 +652,9 @@ void ShaderCacheIsMeasured() {
 }
 
 int main() {
+#ifdef __APPLE__
+    TestMacOSBootFeatureStartup();
+#endif
     TestBootFeatureManifest();
     GoldenOutput();
     OrderIsStable();
