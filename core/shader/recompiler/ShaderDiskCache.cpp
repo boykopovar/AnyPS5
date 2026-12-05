@@ -1536,6 +1536,10 @@ std::vector<std::byte> switchKeyFor(const std::function<const char*(const char*)
             if (!PipelineSpecialization::SwitchValueOn(value)) continue;
             value = "1";
         }
+        if (name == PipelineSpecialization::RuntimeGraphicsFieldsSwitch) {
+            value = PipelineSpecialization::RuntimeGraphicsFieldsValue(value);
+            if (value == nullptr) continue;
+        }
         writer.Text(text);
         writer.Text(value);
     }
@@ -2050,8 +2054,14 @@ std::vector<std::byte> SwitchKey(const std::function<const char*(const char*)>& 
 }
 
 std::string PipelineJournalName() {
-    if (!PipelineSpecialization::RuntimeDescriptorFields(true)) return "pipelines.journal";
-    static const auto runtimeFields = HashBytes(switchKeyFor([](const char* name) -> const char* { return std::string_view(name) == PipelineSpecialization::RuntimeDescriptorFieldsSwitch ? "1" : nullptr; }));
+    const bool compute = PipelineSpecialization::RuntimeDescriptorFields(true);
+    const bool graphics = PipelineSpecialization::RuntimeGraphicsFields(false);
+    if (!compute && !graphics) return "pipelines.journal";
+    static const auto runtimeFields = HashBytes(switchKeyFor([&](const char* name) -> const char* {
+        const std::string_view text(name);
+        if (graphics && text == PipelineSpecialization::RuntimeGraphicsFieldsSwitch) return std::getenv(name);
+        return compute && text == PipelineSpecialization::RuntimeDescriptorFieldsSwitch ? "1" : nullptr;
+    }));
     return "pipelines-" + hex(runtimeFields) + ".journal";
 }
 

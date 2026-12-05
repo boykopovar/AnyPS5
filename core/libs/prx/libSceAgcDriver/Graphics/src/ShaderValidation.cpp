@@ -317,6 +317,7 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                     capability == spv::CapabilityPhysicalStorageBufferAddresses ||
                     capability == spv::CapabilitySampledImageArrayDynamicIndexing ||
                     capability == spv::CapabilityStorageImageArrayDynamicIndexing ||
+                    capability == spv::CapabilityStorageBufferArrayDynamicIndexing ||
                     (fragment && demoteToHelperInvocation && capability == spv::CapabilityDemoteToHelperInvocation);
 
                 // Bindless image tables index their slots non-uniformly in graphics stages

@@ -1,7 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "Optimization/ResourceProgram.hpp"
-#include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
+#include "PipelineSpecialization.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
@@ -1084,7 +1084,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             programResults[i] = stageData[i].compiled != nullptr ? stageData[i].compiled.get() : matched[i]->compiled.get();
             memory.insert(memory.end(), matchedRegions[i].begin(), matchedRegions[i].end());
         } else {
-            const auto candidate = std::find_if(dataCandidates[i].begin(), dataCandidates[i].end(), [&](const auto& kept) { return kept.first->pushOffset == pushCursorBytes && kept.first->compiled->pushConstants.size() <= pushBudget; });
+            const auto candidate = std::find_if(dataCandidates[i].begin(), dataCandidates[i].end(), [&](const auto& kept) { return kept.first->pushOffset == pushCursorBytes && kept.first->compiled->pushConstants.size() <= pushBudget && (!specializedImageSelectors() || kept.first->specializedSelectors); });
             if (candidate != dataCandidates[i].end() && !verifyDrawDataHits()) {
                 matched[i] = candidate->first;
                 stageCaptures[i].registeredViews = matched[i]->registeredViews;
@@ -1127,6 +1127,15 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         }
     }
 
+    if (ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false) && !specializedImageSelectors() && !localDevice->DrawDescriptorsFit(graphics, stages)) {
+        static std::mutex loggedMutex;
+        static std::set<std::uint64_t> logged;
+        if (std::lock_guard loggedLock(loggedMutex); logged.insert(programs.front().binary.codeAddress).second) std::fprintf(stderr, "[runtime-graphics-fields] a draw of 0x%llx specializes its image selectors: its descriptors exceed a limit of the device\n", static_cast<unsigned long long>(programs.front().binary.codeAddress));
+        const SpecializedSelectorsScope selectors;
+        if (tail.queue != nullptr) return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
+        restartFinishedDraw(tail);
+        return finishDraw(tail, timing);
+    }
     if (stageDataVerified != 0) {
         std::lock_guard cacheLock(drawCacheMutex);
         drawEntryCounters.stageDataVerified += stageDataVerified;

@@ -809,7 +809,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 67u, 69u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1273,7 +1273,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{67u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{68u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1364,8 +1364,18 @@ void VerifyBindlessTarget() {
         Require(replay.request.target.descriptorLimits == wantedLimits);
         Require(serializer.Serialize(replay.request) == encoded);
     }
+    request.graphics.emplace();
+    request.graphics->specializedImageSelectors = true;
+    request.graphics->emulateBarycentrics = true;
+    const auto encoded = serializer.Serialize(request);
+    Require(serializer.Version(encoded) == ShaderRecompiler::BindlessGraphicsFieldsRequestVersion);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.target.bindlessImages && replay.request.graphics->specializedImageSelectors && replay.request.graphics->emulateBarycentrics);
+    Require(replay.request.target.descriptorLimits == request.target.descriptorLimits);
     request.target.bindlessImages = false;
-    Require(!serializer.Deserialize(serializer.Serialize(request)).request.target.bindlessImages);
+    const auto old = serializer.Serialize(request);
+    Require(serializer.Version(old) == ShaderRecompiler::GraphicsFieldsRequestVersion);
+    Require(!serializer.Deserialize(old).request.target.bindlessImages);
 }
 
 int main() {

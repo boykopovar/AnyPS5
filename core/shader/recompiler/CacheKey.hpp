@@ -61,6 +61,7 @@ public:
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
+        appendImageSelectors(key, request);
         std::uint64_t hash = 0xcbf29ce484222325ull;
         for (const auto value : key) {
             hash ^= value;
@@ -107,6 +108,7 @@ private:
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
+        appendImageSelectors(key, request);
         append(key, request.target);
         append(key, DebugProbeActive());
         append(key, RayTracingStrict());
@@ -148,6 +150,10 @@ private:
             append(key, parameter.sourceLocation);
             append(key, parameter.perVertex);
         }
+    }
+
+    static void appendImageSelectors(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
+        if (request.graphics && request.graphics->specializedImageSelectors) append(key, 0x73656c6563746f72ull);
     }
 
     static void appendTessellation(std::vector<std::uint64_t>& key, const RecompileRequest& request) {

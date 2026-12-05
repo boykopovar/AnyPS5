@@ -146,3 +146,16 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=APS5_RUNTIME_DESCRIPTO
 if(NOT code STREQUAL "1" OR output MATCHES "include a capture with APS5_RUNTIME_DESCRIPTOR_FIELDS on" OR NOT output MATCHES "recompiled: [0-9]+ SPIR-V words")
     message(FATAL_ERROR "a truncated request influenced the mode of a readable request: ${code}\n${output}${errors}")
 endif()
+
+file(READ "${CAPTURE}/graphics_fields.words" graphicsWords)
+string(STRIP "${graphicsWords}" graphicsWords)
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=APS5_RUNTIME_GRAPHICS_FIELDS --unset=APS5_RUNTIME_DESCRIPTOR_FIELDS "${TOOL}" "${CAPTURE}/graphics_fields.req" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+if(NOT code STREQUAL "0" OR NOT output MATCHES "include a capture with APS5_RUNTIME_GRAPHICS_FIELDS stride; replaying them with it stride" OR output MATCHES "warning" OR NOT output MATCHES "recompiled: ${graphicsWords} SPIR-V words")
+    message(FATAL_ERROR "replay did not follow a request captured with run-time graphics strides, or built another module than its capture (${graphicsWords} words): ${code}\n${output}${errors}")
+endif()
+
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env APS5_RUNTIME_GRAPHICS_FIELDS=1 --unset=APS5_RUNTIME_DESCRIPTOR_FIELDS "${TOOL}" "${CAPTURE}/graphics_fields.req" "${CAPTURE}/inactive.req" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+if(NOT code STREQUAL "0" OR NOT output MATCHES "include a capture with APS5_RUNTIME_GRAPHICS_FIELDS stride; replaying them with it stride"
+        OR output MATCHES "inactive.req: warning: captured with APS5_RUNTIME_GRAPHICS_FIELDS")
+    message(FATAL_ERROR "replay of requests captured with different run-time graphics fields did not warn about the one that disagrees: ${code}\n${output}${errors}")
+endif()

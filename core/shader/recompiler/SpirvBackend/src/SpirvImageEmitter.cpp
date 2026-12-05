@@ -56,7 +56,7 @@ struct SampleSetup {
 std::uint32_t RuntimeImageSwizzle(SpirvEmitterState& state, std::uint32_t resource, std::uint32_t component) {
     const bool table = state.program.Info().images.at(resource).table != NoTable;
     const auto& layout = state.program.Metadata().bindings;
-    if (!table && layout.sampledImageStateCount != 0u) {
+    if (!table && resource < layout.sampledImageStateCount) {
         const auto packed = EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + resource);
         return EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), packed, ConstantU32(state, component * 3u)), 7u);
     }
@@ -430,7 +430,7 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
     std::uint32_t constantComponents = 0u;
     if (mem.dataBits == 32u && !dref && !gather && access.inst.Opcode() == IrOpcode::ImageSampleRaw && access.image.table == NoTable) {
         const auto& layout = state.program.Metadata().bindings;
-        if (layout.sampledImageStateCount != 0u) {
+        if (mem.resource < layout.sampledImageStateCount) {
             const auto packed = EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + mem.resource);
             constantComponents = Binary(state, spv::OpShiftRightLogical, TypeU32(state), packed, ConstantU32(state, RuntimeAbi::SampledImageComponentShift));
         } else {

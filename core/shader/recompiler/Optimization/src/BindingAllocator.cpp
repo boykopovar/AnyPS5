@@ -71,7 +71,7 @@ bool usesGds(const IrProgram& program) {
 
 }
 
-BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules, bool stencilReplay, bool runtimeDescriptorHeaps) const {
+BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules, bool stencilReplay, bool runtimeDescriptorHeaps, bool runtimeGraphicsImageState) const {
     IrProgramMetadata& metadata = program.Metadata();
     if (!metadata.shaderInfoComplete || metadata.bindingLayoutComplete) {
         fail(metadata.shaderInfoComplete ? "shader binding layout failed: binding layout already allocated"
@@ -105,9 +105,11 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     next.dispatchThreadLimit = info.dispatchThreadLimit;
     if (info.buffers.size() > RuntimeAbi::BufferCapacity || info.images.size() > RuntimeAbi::ImageCapacity || info.samplers.size() > RuntimeAbi::SamplerHeapCapacity) fail("shader binding layout exceeds runtime metadata capacity");
     if (std::ranges::any_of(next.userDataRegisters, [](auto reg) { return reg >= RuntimeAbi::UserDataCapacity; })) fail("shader user data exceeds runtime ABI capacity");
-    if (program.Resources().stage == IrShaderStage::Compute &&
-        std::ranges::any_of(info.sampledPairs, [&](const auto& pair) { return info.images.at(pair.image).table == NoTable; })) {
-        next.sampledImageStateCount = static_cast<std::uint32_t>(info.images.size());
+    const bool compute = program.Resources().stage == IrShaderStage::Compute;
+    if (compute || (runtimeGraphicsImageState && PipelineSpecialization::RuntimeGraphicsFields(compute))) {
+        for (const auto& pair : info.sampledPairs) {
+            if (info.images.at(pair.image).table == NoTable) next.sampledImageStateCount = std::max(next.sampledImageStateCount, compute ? static_cast<std::uint32_t>(info.images.size()) : pair.image + 1u);
+        }
     }
     if (registrationModules) next.runtimeImageCount = static_cast<std::uint32_t>(info.images.size());
     else if (runtimeDescriptorHeaps && PipelineSpecialization::RuntimeDescriptorFields(program.Resources().stage == IrShaderStage::Compute)) {
@@ -127,6 +129,7 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     }
     const auto pushSize = layout.pushConstantSizeBytes / 4u;
     const auto dataSize = stencilReplay && pushSize != 0u ? pushSize - 1u : pushSize;
+    if (!compute && next.ShaderDataDwords() > dataSize) next.sampledImageStateCount = 0u;
     next.pushDataStartDword = next.ShaderDataDwords() != 0u && next.ShaderDataDwords() <= dataSize ? layout.pushConstantOffsetBytes / 4u : PushData::NoStart;
     if (stencilReplay) {
         const auto offset = next.UsesPushData() ? next.ShaderDataDwords() : 0u;

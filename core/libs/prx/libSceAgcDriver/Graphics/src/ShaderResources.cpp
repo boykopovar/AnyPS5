@@ -2910,7 +2910,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
             const auto requireStageLimits = [&] {
                 if (stageStorageBuffers <= context.limits.maxPerStageDescriptorStorageBuffers && stageResources <= context.limits.maxPerStageResources) return;
                 const auto& limits = context.descriptorIndexingLimits;
-                Require(stageStorageBuffers <= limits.maxPerStageDescriptorUpdateAfterBindStorageBuffers && stageResources <= limits.maxPerStageUpdateAfterBindResources, "shader descriptors exceed per-stage limits");
+                Require(context.storageBufferUpdateAfterBind && stageStorageBuffers <= limits.maxPerStageDescriptorUpdateAfterBindStorageBuffers && stageResources <= limits.maxPerStageUpdateAfterBindResources, "shader descriptors exceed per-stage limits");
                 updateAfterBind = true;
             };
             for (const auto& binding : shader.program->bindings) {
@@ -3201,6 +3201,30 @@ bool SplitsSets(const Context& context, std::span<const CompiledShader> shaders)
     return std::any_of(shaders.begin(), shaders.end(), fragmentSet) || (context.graphicsPipelineLibrary && std::any_of(shaders.begin(), shaders.end(), fragmentStage));
 }
 
+bool DrawDescriptorsFit(const Context& context, std::span<const CompiledShader> shaders, std::uint32_t colorAttachments) {
+    using Role = ShaderRecompiler::DescriptorRole;
+    const auto& indexed = context.descriptorIndexingLimits;
+    std::uint64_t storageBuffers = 0;
+    for (const auto& shader : shaders) {
+        if (shader.program == nullptr) continue;
+        std::uint64_t stageStorageBuffers = 0;
+        std::uint64_t stageResources = shader.stage == ShaderRecompiler::ShaderStage::Fragment ? colorAttachments : 0u;
+        for (const auto& binding : shader.program->bindings) {
+            if (binding.role == Role::ImageTable || binding.role == Role::ImageStorageTable || binding.role == Role::SamplerTable) continue;
+            if (binding.role == Role::GuestImages || binding.role == Role::GuestSamplers) {
+                if (binding.kind == ShaderRecompiler::DescriptorKind::SampledImage || binding.kind == ShaderRecompiler::DescriptorKind::StorageImage) stageResources += binding.count;
+                continue;
+            }
+            stageStorageBuffers += binding.count;
+            stageResources += binding.count;
+        }
+        storageBuffers += stageStorageBuffers;
+        const bool direct = stageStorageBuffers <= context.limits.maxPerStageDescriptorStorageBuffers && stageResources <= context.limits.maxPerStageResources;
+        if (!direct && (!context.storageBufferUpdateAfterBind || stageStorageBuffers > indexed.maxPerStageDescriptorUpdateAfterBindStorageBuffers || stageResources > indexed.maxPerStageUpdateAfterBindResources)) return false;
+    }
+    return storageBuffers <= context.limits.maxDescriptorSetStorageBuffers || (context.storageBufferUpdateAfterBind && storageBuffers <= indexed.maxDescriptorSetUpdateAfterBindStorageBuffers);
+}
+
 DescribedSetLayouts DescribeSetLayouts(const Context& context, std::span<const CompiledShader> shaders) {
     Require(context.descriptorCache != nullptr, "described set layouts need the descriptor cache");
     DescribedSetLayouts result;
@@ -3257,6 +3281,7 @@ DescribedSetLayouts DescribeSetLayouts(const Context& context, std::span<const C
         tablesUpdateAfterBind |= context.imageTableUpdateAfterBind;
     }
     if (storageBuffers > context.limits.maxDescriptorSetStorageBuffers) updateAfterBind = true;
+    Require(!updateAfterBind || context.storageBufferUpdateAfterBind, "shader descriptors exceed per-stage limits");
     const auto maxPipelineStorageBuffers = (context.storageBufferUpdateAfterBind && updateAfterBind) ? context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageBuffers : context.limits.maxDescriptorSetStorageBuffers;
     if (storageBuffers > maxPipelineStorageBuffers) {
         throw std::runtime_error(DescriptorLimitError("typed heaps exceed descriptor set storage buffer capacity", storageBuffers, maxPipelineStorageBuffers));

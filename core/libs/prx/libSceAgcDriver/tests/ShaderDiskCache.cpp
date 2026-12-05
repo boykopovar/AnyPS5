@@ -1824,6 +1824,147 @@ void verifyRuntimeDescriptorFields() {
     require(withoutMultisampled.runtimeImageCount == 0u && imageHeaps(withoutMultisampled, true) == 0u, "with run-time descriptor fields, a device that can fill no inactive multisampled image view kept a run-time layout holding one");
 }
 
+struct GraphicsFieldsRequest {
+    std::vector<std::uint32_t> code;
+    std::vector<std::uint32_t> userData;
+    std::vector<std::uint32_t> capabilities{1u, 11u, 5347u, 4448u, static_cast<std::uint32_t>(spv::CapabilityClipDistance)};
+    std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    RecompileRequest request{};
+
+    GraphicsFieldsRequest(ShaderStage stage, std::vector<std::uint32_t> program) : code(std::move(program)), userData(16, 0u) {
+        request.shader = {stage, stage == ShaderStage::Fragment ? 0x50000u : 0x60000u, code, 0, {}};
+        request.context.waveSize = 64;
+        request.context.userDataBaseRegister = 0;
+        if (stage == ShaderStage::Fragment) {
+            ShaderPixelStageInfo pixel{};
+            pixel.inputAddr = PixelInputBit(PixelInput::PerspectiveCenter);
+            pixel.hasPerspectiveCenterVgpr = true;
+            pixel.targetOutputMode[0] = 9u;
+            pixel.targetExportMapping.fill(0xe4u);
+            request.context.pixel = pixel;
+        } else {
+            request.context.vertex.emplace();
+        }
+        request.target.vulkanVersion = 0x00401000u;
+        request.target.spirvVersion = 0x00010300u;
+        request.target.subgroupSize = 32;
+        request.target.supportedCapabilities = capabilities;
+        request.target.supportedExtensions = extensions;
+        request.target.bdaAbiVersion = 1u;
+        request.layout.pushConstantSizeBytes = 128;
+        request.useCache = false;
+    }
+
+    RecompileResult Compile(std::span<const std::uint32_t> words, std::optional<DescriptorTargetLimits> limits = std::nullopt, std::uint32_t pushBytes = 128u) {
+        std::fill(userData.begin(), userData.end(), 0u);
+        std::copy(words.begin(), words.end(), userData.begin());
+        request.context.userData = userData;
+        request.target.descriptorLimits = limits;
+        request.layout.pushConstantSizeBytes = pushBytes;
+        return Recompile(request);
+    }
+};
+
+std::array<std::uint32_t, 8> TextureWords(std::uint32_t dstSel) {
+    return {0x00200000u, (56u << 20u) | (3u << 30u), 0u | (3u << 14u), dstSel | (9u << 28u), 0u, 0u, 0u, 0u};
+}
+
+std::vector<std::uint32_t> PixelSampleWords(std::uint32_t dstSel, bool bound) {
+    std::vector<std::uint32_t> words(16, 0u);
+    if (bound) {
+        const std::array<std::uint32_t, 8> texture{0x00200000u, (56u << 20u) | (3u << 30u), 0u | (3u << 14u), dstSel | (9u << 28u), 0u, 0u, 0u, 0u};
+        std::copy(texture.begin(), texture.end(), words.begin() + 4);
+    }
+    const std::array<std::uint32_t, 4> sampler{0x92u, 0u, 0u, 0u};
+    std::copy(sampler.begin(), sampler.end(), words.begin() + 12);
+    return words;
+}
+
+std::vector<std::uint32_t> VertexFetchWords(std::uint32_t stride, std::uint32_t format, bool offset) {
+    std::vector<std::uint32_t> words(16, 0u);
+    const std::array<std::uint32_t, 4> position{0x00300000u, stride << 16u, 3u, 0xfacu | (format << 12u) | (1u << 28u)};
+    std::copy(position.begin(), position.end(), words.begin());
+    if (offset) {
+        const std::array<std::uint32_t, 4> shift{0x00400000u, 4u << 16u, 3u, 0xfacu | (22u << 12u) | (1u << 28u)};
+        std::copy(shift.begin(), shift.end(), words.begin() + 4);
+    }
+    return words;
+}
+
+void verifyRuntimeGraphicsFields() {
+    const bool runtime = PipelineSpecialization::RuntimeGraphicsFields(false);
+    require(!PipelineSpecialization::RuntimeGraphicsFields(true), "APS5_RUNTIME_GRAPHICS_FIELDS turned run-time fields on for a compute stage");
+    const auto& switches = ShaderDiskCache::Generated::RecompilerSwitches;
+    require(std::ranges::find(switches, std::string_view(PipelineSpecialization::RuntimeGraphicsFieldsSwitch)) != switches.end(), "APS5_RUNTIME_GRAPHICS_FIELDS is not one of the recompiler switches in the shader cache key");
+    const auto environment = [](const char* graphics, const char* compute) {
+        return [graphics, compute](const char* name) -> const char* {
+            if (std::string_view(name) == PipelineSpecialization::RuntimeGraphicsFieldsSwitch) return graphics;
+            return std::string_view(name) == PipelineSpecialization::RuntimeDescriptorFieldsSwitch ? compute : nullptr;
+        };
+    };
+    const auto graphicsKey = ShaderDiskCache::SwitchKey(environment("1", nullptr));
+    require(!graphicsKey.empty() && ShaderDiskCache::SwitchKey(environment("yes", nullptr)) == graphicsKey, "two enabling values of APS5_RUNTIME_GRAPHICS_FIELDS gave different shader cache keys");
+    require(ShaderDiskCache::SwitchKey(environment("0", nullptr)).empty() && ShaderDiskCache::SwitchKey(environment("", nullptr)).empty(), "APS5_RUNTIME_GRAPHICS_FIELDS set to 0 or to nothing entered the shader cache key");
+    const auto computeKey = ShaderDiskCache::SwitchKey(environment(nullptr, "1"));
+    const auto bothKey = ShaderDiskCache::SwitchKey(environment("1", "1"));
+    require(computeKey != graphicsKey && bothKey != graphicsKey && bothKey != computeKey, "the run-time graphics and compute field switches do not key the shader cache apart");
+    const auto journal = ShaderDiskCache::PipelineJournalName();
+    const bool keyedJournal = runtime || PipelineSpecialization::RuntimeDescriptorFields(true);
+    require(keyedJournal ? journal.starts_with("pipelines-") && journal != "pipelines.journal" : journal == "pipelines.journal", "the pipeline journal name is " + journal + ", which does not follow the run-time field switches");
+    GraphicsFieldsRequest pixel(ShaderStage::Fragment, {0x7e0402f0u, 0x7e0602f0u, 0xf09c0f08u, 0x00610802u, 0xbf8c3f70u, 0xf800180fu, 0x0b0a0908u, 0xbf810000u});
+    const std::array<std::pair<std::uint32_t, bool>, 4> textures{{{0xfacu, true}, {0x977u, true}, {0x204u, true}, {0u, false}}};
+    std::vector<RecompileResult> sampled;
+    for (const auto& [dstSel, bound] : textures) sampled.push_back(pixel.Compile(PixelSampleWords(dstSel, bound)));
+    for (const auto& result : sampled) require(!result.spirv.empty(), "a sampling pixel program did not compile");
+    if (runtime) {
+        for (std::size_t index = 1; index < sampled.size(); ++index) require(sampled[index].Identity() == sampled[0].Identity(), "with run-time graphics fields, T# state " + std::to_string(index) + " (another DST_SEL, constant components or a null T#) gave the pixel stage another identity");
+    } else {
+        require(sampled[2].Identity() != sampled[0].Identity() && sampled[3].Identity() != sampled[2].Identity(), "without run-time graphics fields, a T# with constant components kept the identity of a T# without them or of a null T#");
+    }
+
+    GraphicsFieldsRequest vertex(ShaderStage::Vertex, {0xe00c2000u, 0x80000105u, 0xe0002000u, 0x80010605u, 0xbf8c3f70u, 0x06020d01u, 0xf80008cfu, 0x04030201u, 0xbf810000u});
+    const std::array<std::tuple<std::uint32_t, std::uint32_t, bool>, 4> fetches{{{16u, 77u, false}, {16u, 77u, true}, {32u, 77u, false}, {12u, 74u, true}}};
+    std::vector<RecompileResult> fetched;
+    for (const auto& [stride, format, offset] : fetches) fetched.push_back(vertex.Compile(VertexFetchWords(stride, format, offset)));
+    for (const auto& result : fetched) require(!result.spirv.empty(), "a vertex fetch program did not compile");
+    for (std::size_t index = 1; index < fetched.size() && PipelineSpecialization::RuntimeGraphicsFormats(false) == runtime; ++index) {
+        const bool same = fetched[index].Identity() == fetched[0].Identity();
+        require(same == runtime, (runtime ? "with run-time graphics fields, V# state " : "without run-time graphics fields, V# state ") + std::to_string(index) + " (a bound offset, another stride or another format) " + (runtime ? "gave the vertex stage another identity" : "kept the vertex stage's identity"));
+    }
+
+    require(ShaderDiskCache::SwitchKey(environment("stride", nullptr)) != graphicsKey && !ShaderDiskCache::SwitchKey(environment("stride", nullptr)).empty(), "APS5_RUNTIME_GRAPHICS_FIELDS=stride did not key the shader cache apart from =1");
+    const auto normalized = [](const char* value) { const char* result = PipelineSpecialization::RuntimeGraphicsFieldsValue(value); return result == nullptr ? std::string("off") : std::string(result); };
+    require(normalized("stride") == "stride" && normalized("all") == "1" && normalized("1") == "1" && normalized("0") == "off" && normalized(nullptr) == "off", "APS5_RUNTIME_GRAPHICS_FIELDS values do not normalize to stride, 1 and off");
+    const bool formats = PipelineSpecialization::RuntimeGraphicsFormats(false);
+    const char* configured = PipelineSpecialization::RuntimeGraphicsFieldsValue(std::getenv(PipelineSpecialization::RuntimeGraphicsFieldsSwitch));
+    require(formats == (configured != nullptr && std::string_view(configured) == "1"), "APS5_RUNTIME_GRAPHICS_FIELDS=stride left run-time formats on, or =1 turned them off");
+    if (runtime && !formats) {
+        require(fetched[3].Identity() != fetched[1].Identity() && fetched[2].Identity() == fetched[0].Identity(), "with run-time graphics strides only, a V# with another format kept the vertex identity, or one with another stride changed it");
+    }
+
+    GraphicsFieldsRequest twoImages(ShaderStage::Fragment, {0x7e0402f0u, 0x7e0602f0u, 0xf09c0f08u, 0x00610802u, 0x7e080280u, 0x7e0a0280u, 0xf0001f08u, 0x00040c04u, 0xbf8c3f70u, 0x0610110cu, 0xf800180fu, 0x0b0a0908u, 0xbf810000u});
+    twoImages.userData.assign(24u, 0u);
+    auto twoImageWords = PixelSampleWords(0xfacu, true);
+    twoImageWords.resize(24u, 0u);
+    const auto loaded = TextureWords(0xfacu);
+    std::copy(loaded.begin(), loaded.end(), twoImageWords.begin() + 16);
+    const auto bothImages = twoImages.Compile(twoImageWords);
+    twoImages.request.graphics = GraphicsCompileContext{0u, {}, std::nullopt, std::nullopt, {}};
+    twoImages.request.graphics->specializedImageSelectors = true;
+    const auto noState = twoImages.Compile(twoImageWords);
+    require(bothImages.pushConstants.size() == noState.pushConstants.size() + (runtime ? sizeof(std::uint32_t) : 0u), "a pixel stage that samples its first image and loads its second kept " + std::to_string((bothImages.pushConstants.size() - noState.pushConstants.size()) / sizeof(std::uint32_t)) + " dwords of sampled image state, expected " + (runtime ? "1" : "0"));
+
+    const std::vector<std::uint32_t> pairCode{0xe00c2000u, 0x80000105u, 0xe00c2000u, 0x80010605u, 0xbf8c3f70u, 0x06020d01u, 0xf80008cfu, 0x04030201u, 0xbf810000u};
+    GraphicsFieldsRequest pair(ShaderStage::Vertex, pairCode);
+    auto pairWords = VertexFetchWords(16u, 77u, false);
+    std::copy_n(VertexFetchWords(16u, 77u, false).begin(), 4, pairWords.begin() + 4);
+    const auto perBuffer = pair.Compile(pairWords).spirv.Words().size();
+    pair.capabilities.push_back(static_cast<std::uint32_t>(spv::CapabilityStorageBufferArrayDynamicIndexing));
+    pair.request.target.supportedCapabilities = pair.capabilities;
+    const auto sharedFetch = pair.Compile(pairWords).spirv.Words().size();
+    require(runtime && formats ? sharedFetch + 2000u < perBuffer : sharedFetch == perBuffer, "a vertex stage with two run-time formatted xyzw fetches has " + std::to_string(sharedFetch) + " SPIR-V words with dynamic storage buffer indexing and " + std::to_string(perBuffer) + " without, which " + (runtime && formats ? "does not share one fetch function" : "changed a module that keeps no run-time format"));
+}
+
 void verifyBindingPlanSelection() {
     ShaderInfo info{};
     info.buffers.resize(2);
@@ -3354,8 +3495,61 @@ void verifyNanSpeculationKey() {
     require(ShaderDiskCache::SourceVersionFor(off, true) != version(base), "enabling speculation does not change the cache version");
 }
 
+void verifyNarrowSignedSpecialization() {
+    std::vector<std::uint32_t> words{spv::MagicNumber, 0x00010300u, 0u, 23u, 0u};
+    const auto emit = [&](spv::Op opcode, std::initializer_list<std::uint32_t> operands) {
+        words.push_back((static_cast<std::uint32_t>(operands.size() + 1u) << 16u) | opcode);
+        words.insert(words.end(), operands);
+    };
+    emit(spv::OpCapability, {spv::CapabilityShader});
+    emit(spv::OpCapability, {spv::CapabilityInt16});
+    emit(spv::OpMemoryModel, {spv::AddressingModelLogical, spv::MemoryModelGLSL450});
+    emit(spv::OpEntryPoint, {spv::ExecutionModelGLCompute, 11u, 0x6e69616du, 0u});
+    emit(spv::OpExecutionMode, {11u, spv::ExecutionModeLocalSize, 1u, 1u, 1u});
+    emit(spv::OpTypeVoid, {1u});
+    emit(spv::OpTypeFunction, {2u, 1u});
+    emit(spv::OpTypeInt, {3u, 16u, 1u});
+    emit(spv::OpTypeBool, {4u});
+    emit(spv::OpTypePointer, {5u, spv::StorageClassPrivate, 3u});
+    emit(spv::OpConstant, {3u, 6u, 0u});
+    emit(spv::OpConstant, {3u, 7u, 1u});
+    emit(spv::OpConstant, {3u, 8u, 0xffffffffu});
+    emit(spv::OpConstant, {3u, 9u, 7u});
+    emit(spv::OpConstant, {3u, 10u, 9u});
+    emit(spv::OpVariable, {5u, 12u, spv::StorageClassPrivate, 6u});
+    emit(spv::OpFunction, {1u, 11u, spv::FunctionControlMaskNone, 2u});
+    emit(spv::OpLabel, {13u});
+    emit(spv::OpLoad, {3u, 14u, 12u});
+    emit(spv::OpIMul, {3u, 15u, 14u, 6u});
+    emit(spv::OpISub, {3u, 16u, 15u, 7u});
+    emit(spv::OpIEqual, {4u, 17u, 16u, 8u});
+    emit(spv::OpSelect, {3u, 18u, 17u, 9u, 10u});
+    emit(spv::OpStore, {12u, 18u});
+    emit(spv::OpStore, {12u, 16u});
+    emit(spv::OpReturn, {});
+    emit(spv::OpFunctionEnd, {});
+
+    const auto specialized = SpecializeSpirv(words);
+    std::map<std::uint32_t, std::uint32_t> constants;
+    std::vector<std::uint32_t> stores;
+    for (std::size_t cursor = 5u; cursor < specialized.size();) {
+        const auto count = specialized[cursor] >> 16u;
+        require(count != 0u && count <= specialized.size() - cursor, "narrow signed specialization truncated an instruction");
+        const auto op = static_cast<spv::Op>(specialized[cursor] & 0xffffu);
+        if (op == spv::OpConstant) constants.emplace(specialized[cursor + 2u], specialized[cursor + 3u]);
+        if (op == spv::OpStore) stores.push_back(constants.at(specialized[cursor + 2u]));
+        cursor += count;
+    }
+    require(stores == std::vector<std::uint32_t>{7u, 0xffffffffu}, "narrow signed specialization changed the selected value or literal encoding");
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--runtime-graphics-fields") {
+            verifyRuntimeGraphicsFields();
+            verifyNarrowSignedSpecialization();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--housekeeping-safety") {
             const auto directory = ShaderDiskCache::EntryDirectory();
             require(!directory.empty(), "the housekeeping fixture cache is disabled");

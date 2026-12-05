@@ -9,13 +9,63 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
 #include <vector>
 
+int GraphicsFieldsRequest(const std::filesystem::path& directory) {
+    using namespace ShaderRecompiler;
+#ifdef _WIN32
+    const bool set = _putenv_s(PipelineSpecialization::RuntimeGraphicsFieldsSwitch, "stride") == 0;
+#else
+    const bool set = setenv(PipelineSpecialization::RuntimeGraphicsFieldsSwitch, "stride", 1) == 0;
+#endif
+    if (!set || !PipelineSpecialization::RuntimeGraphicsFields(false) || PipelineSpecialization::RuntimeGraphicsFormats(false) || PipelineSpecialization::RuntimeDescriptorFields(true)) throw std::runtime_error("cannot turn on run-time graphics strides alone to write a request captured with them");
+    std::filesystem::create_directories(directory);
+    const std::vector<std::uint32_t> code{0xe00c2000u, 0x80000105u, 0xe0002000u, 0x80010605u, 0xbf8c3f70u, 0x06020d01u, 0xf80008cfu, 0x04030201u, 0xbf810000u};
+    const std::array<std::uint32_t, 8> userData{0x00300000u, 16u << 16u, 3u, 0xfacu | (77u << 12u) | (1u << 28u), 0x00400000u, 4u << 16u, 3u, 0xfacu | (22u << 12u) | (1u << 28u)};
+    const std::array<MemoryRegion, 1> regions{{{0x60000u, std::as_bytes(std::span(code))}}};
+    const std::array<std::uint32_t, 4> capabilities{spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityClipDistance};
+    const std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    RecompileRequest request{};
+    request.shader = {ShaderStage::Vertex, 0x60000u, code, 0, {}};
+    request.context.waveSize = 64u;
+    request.context.userData = userData;
+    request.context.memory = regions;
+    request.context.vertex.emplace();
+    request.target.vulkanVersion = 0x00401000u;
+    request.target.spirvVersion = 0x00010300u;
+    request.target.subgroupSize = 32u;
+    request.target.bdaAbiVersion = BdaAbi::Version;
+    request.target.supportedCapabilities = capabilities;
+    request.target.supportedExtensions = extensions;
+    request.target.descriptorLimits = DescriptorTargetLimits{1u << 20u, 7u, 1u << 20u, 1u << 20u, 1u << 20u, 9u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u};
+    request.layout.pushConstantSizeBytes = 128u;
+    request.graphics = GraphicsCompileContext{0u, {}, std::nullopt, std::nullopt, {}};
+    request.graphics->specializedImageSelectors = true;
+    request.useCache = false;
+    const auto text = RequestSerializer{}.Serialize(request);
+    if (RequestSerializer::Version(text) != GraphicsFieldsRequestVersion) throw std::runtime_error("a request captured with run-time graphics strides did not take the graphics fields request version");
+    const auto replayed = RequestSerializer{}.Deserialize(text);
+    if (replayed.runtimeGraphicsFields != RuntimeGraphicsFieldsStride || replayed.runtimeDescriptorFields != std::optional<bool>(false)) throw std::runtime_error("the request did not record run-time graphics strides without run-time descriptor fields");
+    if (!replayed.request.graphics.has_value() || !replayed.request.graphics->specializedImageSelectors) throw std::runtime_error("the request did not record its specialized image selectors");
+    if (!replayed.request.target.descriptorLimits.has_value() || replayed.request.target.descriptorLimits->stageStorageBuffers != 7u || replayed.request.target.descriptorLimits->setStorageBuffers != 9u) throw std::runtime_error("the request did not record the device's descriptor limits");
+    if (RequestSerializer{}.Serialize(replayed.request) != text) throw std::runtime_error("a request captured with run-time graphics strides did not serialize back to the same text");
+    const auto words = Recompile(request).spirv.Words().size();
+    std::ofstream file(directory / "graphics_fields.req", std::ios::binary);
+    file << text;
+    std::ofstream expected(directory / "graphics_fields.words", std::ios::binary);
+    expected << words;
+    if (!file || !expected) throw std::runtime_error("cannot write synthetic replay request");
+    std::printf("graphics fields request written (%zu SPIR-V words)\n", words);
+    return 0;
+}
+
 int main(int argc, char** argv) try {
+    if (argc == 3 && std::string_view(argv[2]) == "--graphics-fields") return GraphicsFieldsRequest(argv[1]);
     if (argc != 2) return 2;
     using namespace ShaderRecompiler;
 #ifdef _WIN32
