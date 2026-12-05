@@ -216,6 +216,7 @@ private:
         DeviceImageValue value;
         BindlessResolution resolution;
         std::uint64_t lastUsed = 0;
+        bool gpuDerived = false;
     };
     struct SlotRef {
         std::uint32_t slot = 0;
@@ -237,7 +238,7 @@ private:
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
     void completeTable(Tracked& table, Recorder& recorder, Lock& lock);
     void commitTable(Tracked& table, Recorder& recorder, Lock& lock, std::size_t limit);
-    void commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock);
+    void commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool gpuDerived = false);
     void install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock);
     void place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock);
     BindlessResolution take(const DeviceImageKeys::Key& key);

@@ -766,7 +766,12 @@ void serviceTests(const Device& device) {
     const auto afterMiss = service.Totals();
     Require(afterMiss.misses - beforeMiss.misses == 1u && afterMiss.created - beforeMiss.created == 1u && service.Find(Abi::MakeKey(gpuWords, InterfaceId, 0u)).has_value(), "the miss ring did not bring the GPU-written T# into the table at the present");
     Require(line.find("misses 1 ") != std::string::npos, "the frame line does not report the miss: " + line);
+    const auto gpuKey = Abi::MakeKey(gpuWords, InterfaceId, 0u);
+    const auto oldView = service.Find(gpuKey)->slot;
+    fixture.resolver->reused.insert(77u);
+    fixture.memory->Touch(fixture.resolver->Surface(77u), TextureService::PageBytes);
     service.Serve(served, recorder);
+    Require(service.Find(gpuKey)->slot != oldView, "Serve reused a GPU-derived entry after its texture changed");
     fixture.Dispatch(recorder, 0x301u);
     recorder.Submit();
     recorder.Sync();

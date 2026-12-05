@@ -100,8 +100,8 @@ DescriptorHeap::DescriptorHeap(const Context& context, Capacities capacities) : 
     if (poolLimit != 0u) {
         Require(perSet <= poolLimit, "the descriptor heap's capacities exceed maxUpdateAfterBindDescriptorsInAllPools");
         maxViews = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(poolLimit / perSet, 1u, MaxViews));
-        views.reserve(maxViews);
     }
+    views.reserve(maxViews);
     const std::array<std::pair<std::uint32_t, VkDescriptorType>, static_cast<std::size_t>(Array::Count)> types{{{capacities.samplers, VK_DESCRIPTOR_TYPE_SAMPLER}, {capacities.sampledImages, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}, {capacities.storageImages, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}};
     for (std::size_t index = 0; index < arrays.size(); ++index) {
         arrays[index].capacity = types[index].first;

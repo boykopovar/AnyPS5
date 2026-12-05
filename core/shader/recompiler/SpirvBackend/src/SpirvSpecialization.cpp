@@ -737,7 +737,7 @@ private:
                     const auto type = types.at(resultTypes.at(terminal.at(1)));
                     const auto mask = type.width < 32u ? (1u << type.width) - 1u : ~0u;
                     for (std::size_t index = 3; index < terminal.size(); index += 2u) {
-                        if ((terminal[index] & mask) == *selector) target = terminal[index + 1u];
+                        if ((terminal[index] & mask) == (*selector & mask)) target = terminal[index + 1u];
                     }
                 }
             }

@@ -390,7 +390,7 @@ void TextureService::workerLoop() {
                     auto prepared = std::exchange(missPending, {});
                     const auto before = prepared.size();
                     try {
-                        commitPrepared(prepared, *recorder, lock);
+                        commitPrepared(prepared, *recorder, lock, true);
                     } catch (...) {
                         const auto done = before - prepared.size();
                         totals.missesResolved += done;
@@ -689,7 +689,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     if (refusal.empty()) permanentRefusals.erase(key);
     auto old = std::move(found->second.resolution);
     const bool perUse = fresh.perUse;
-    found->second = Entry{value, std::move(fresh), lastUsed};
+    found->second = Entry{value, std::move(fresh), lastUsed, found->second.gpuDerived};
     ++surfaceEpoch;
     if (perUse) {
         if (perUseKeys.insert(key).second) ++perUseEpoch;
@@ -699,7 +699,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     releaseResolution(old, recorder);
 }
 
-void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock) {
+void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool gpuDerived) {
     std::size_t index = 0;
     try {
         for (; index < prepared.size(); ++index) {
@@ -723,6 +723,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 resolution.value.fault = refuse(item.key, refusal, item.permanent && refusal == item.refusal);
             }
             install(item.key, std::move(resolution), recorder, lock);
+            entries.at(item.key).gpuDerived = gpuDerived;
         }
     } catch (...) {
         if (!lock.owns_lock()) lock.lock();
@@ -884,10 +885,8 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
                 if (const auto found = entries.find(key); found != entries.end()) addSurface(key, found->second);
             }
         }
-        if (options.lazy) {
-            for (const auto& [key, entry] : entries) {
-                if (std::ranges::any_of(tracked.registration.uses, [&](const BindlessUse& use) { return KeyMatchesUse(key, use); })) addSurface(key, entry);
-            }
+        for (const auto& [key, entry] : entries) {
+            if ((options.lazy || entry.gpuDerived) && std::ranges::any_of(tracked.registration.uses, [&](const BindlessUse& use) { return KeyMatchesUse(key, use); })) addSurface(key, entry);
         }
         std::sort(ranges.begin(), ranges.end());
         for (const auto& range : ranges) {
@@ -961,7 +960,7 @@ void TextureService::resolveMisses(Recorder& recorder, Lock& lock) {
     auto prepared = std::exchange(missPending, {});
     const auto before = prepared.size();
     try {
-        commitPrepared(prepared, recorder, lock);
+        commitPrepared(prepared, recorder, lock, true);
     } catch (...) {
         totals.missesResolved += before - prepared.size();
         missPending.insert(missPending.begin(), std::make_move_iterator(prepared.begin()), std::make_move_iterator(prepared.end()));
