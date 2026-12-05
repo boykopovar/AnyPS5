@@ -28,6 +28,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace AgcDriver::DriverDetail {
@@ -856,8 +857,9 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         ++groupStats.resolved;
         if (cached) ++groupStats.resolvedHits;
         if (!cached && compiledResult != nullptr && !localDevice->HasComputePipeline(*compiledResult)) {
-            SubmitComputePrebuild([localDevice, compiledResult, address] {
-                try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (const std::exception&) {}
+            SubmitComputePrebuild([localDevice, compiledResult, address, submitter = std::this_thread::get_id()] {
+                const bool background = std::this_thread::get_id() != submitter;
+                try { localDevice->PrebuildComputePipeline(*compiledResult, address, background); } catch (const std::exception&) {}
             });
         }
         return;

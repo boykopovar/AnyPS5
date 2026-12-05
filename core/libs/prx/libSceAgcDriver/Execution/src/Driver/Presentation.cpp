@@ -75,13 +75,25 @@ void Driver::AttachWindow(const PresentationWindow& window) {
     PerformanceTimer timing("Driver.AttachWindow");
     std::lock_guard lock(GuestMemory::GpuMutex());
     timing.Mark("gpu_mutex_wait");
-    if (device) {
-        require(device->Window() == nullptr, "a window is already attached to the device");
-        device->PrepareForReplacement();
-        replacedDevices.push_back(device);
-        timing.Mark("device_replacement");
+    const auto previous = device.Load();
+    if (previous) {
+        require(previous->Window() == nullptr, "a window is already attached to the device");
+        replacedDevices.reserve(replacedDevices.size() + 1);
     }
-    device = std::make_shared<VulkanDevice>(&window);
+    try {
+        if (previous) {
+            previous->PrepareForReplacement();
+            timing.Mark("device_replacement");
+        }
+        device = std::make_shared<VulkanDevice>(&window);
+    } catch (...) {
+        if (previous) previous->ResumeAfterFailedReplacement();
+        throw;
+    }
+    if (previous) {
+        previous->DisablePipelineCacheCheckpoints();
+        replacedDevices.push_back(previous);
+    }
     timing.Mark("vulkan_device_create");
 }
 

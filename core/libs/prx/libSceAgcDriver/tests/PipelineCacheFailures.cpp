@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/src/MappedCacheFile.hpp"
 #include "AllocationFailure.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ComputePrebuildBudget.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include <array>
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -390,12 +392,116 @@ int RunMapped(bool lowMemory, std::unique_ptr<PipelineCache> cache, const std::f
 }
 #endif
 
+int Checkpoint(std::string_view mode, PipelineCache& cache, const std::filesystem::path& file) {
+    std::promise<void> held, release;
+    auto overlap = std::async(std::launch::async, [&] {
+        auto use = cache.Synchronization().LockForPipelineUse();
+        held.set_value();
+        release.get_future().wait();
+    });
+    held.get_future().wait();
+    AgcDriver::CompileBudget budget(1);
+    std::optional<AgcDriver::CompileBudget::Hold> initial;
+    std::future<std::vector<char>> queued;
+    if (mode == "checkpoint-budget" || mode == "checkpoint-demand-budget") {
+        initial.emplace(budget, 1);
+        queued = std::async(std::launch::async, [&] {
+            AgcDriver::ComputePrebuildBudget admitted(budget, 2, &cache);
+            return Read(file);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        while (budget.WaitingAlone() == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        Check(budget.WaitingAlone() == 1, "background job did not queue for compile memory");
+    }
+    if (mode != "checkpoint-early") {
+        cache.SaveUnlessBusy();
+        cache.SaveUnlessBusy();
+    }
+    {
+        auto use = cache.Synchronization().LockForPipelineUse();
+        Grow(cache.Handle());
+    }
+    if (mode == "checkpoint-short") {
+        for (unsigned i = 0; i < 24; ++i) cache.NoteComputeCreate(40ms);
+        cache.SaveUnlessBusy();
+        Check(!cache.BackgroundCheckpointActive(), "short creates opened the checkpoint below the work threshold");
+        cache.NoteComputeCreate(40ms);
+    } else {
+        cache.NoteComputeCreate(2s);
+    }
+    if (mode == "checkpoint-early") {
+        cache.SaveUnlessBusy();
+        cache.SaveUnlessBusy();
+    }
+    if (mode == "checkpoint-demand-budget") {
+        cache.SetForegroundPrebuildPending(true);
+        std::this_thread::sleep_for(1100ms);
+        cache.SaveUnlessBusy();
+        initial.reset();
+        Check(queued.wait_for(1s) == std::future_status::ready, "checkpoint rearmed while foreground work needed the pool");
+        Check(queued.get().size() < 24 + 128, "worker waited for disk while foreground work was pending");
+        cache.SetForegroundPrebuildPending(false);
+        Check(cache.BackgroundCheckpointActive(), "checkpoint did not resume after foreground demand ended");
+        release.set_value();
+        overlap.get();
+        cache.SaveNow();
+        Check(Read(file).size() == 24 + 128, "completed cache data was missing after foreground demand");
+        return 0;
+    }
+    if (initial) {
+        initial.reset();
+        Check(queued.wait_for(50ms) == std::future_status::timeout, "job queued for memory bypassed the new checkpoint");
+        auto needed = std::async(std::launch::async, [&] { AgcDriver::CompileBudget::Hold foreground(budget, 2); });
+        Check(needed.wait_for(1s) == std::future_status::ready, "parked prebuild retained memory needed by the foreground");
+        release.set_value();
+        overlap.get();
+        Check(queued.wait_for(3s) == std::future_status::ready, "budget waiter did not finish");
+        const auto data = queued.get();
+        Check(data.size() == 24 + 128 && data.back() == 9, "budget waiter missed the persisted checkpoint");
+        return 0;
+    }
+    std::promise<void> started;
+    auto next = std::async(std::launch::async, [&] {
+        started.set_value();
+        AgcDriver::ComputePrebuildBudget admission(budget, 1, &cache);
+        auto use = cache.Synchronization().LockForPipelineUse();
+        return Read(file);
+    });
+    started.get_future().wait();
+    Check(next.wait_for(50ms) == std::future_status::timeout, "background prebuild bypassed a pending checkpoint");
+    auto foreground = std::async(std::launch::async, [&] { auto use = cache.Synchronization().LockForPipelineUse(); });
+    Check(foreground.wait_for(1s) == std::future_status::ready, "checkpoint held foreground creation behind background work");
+    if (mode == "checkpoint-long-overlap") {
+        Check(next.wait_for(10500ms) == std::future_status::timeout, "the checkpoint released its worker before the long create finished");
+    }
+    if (mode == "checkpoint-demand") {
+        cache.SetForegroundPrebuildPending(true);
+        Check(next.wait_for(1s) == std::future_status::ready, "foreground demand did not release the shared prebuild worker");
+        Check(next.get().size() < 24 + 128, "worker waited for disk despite foreground demand");
+        cache.SetForegroundPrebuildPending(false);
+        release.set_value();
+        overlap.get();
+        cache.SaveNow();
+        Check(Read(file).size() == 24 + 128, "yielding the gate lost completed cache data");
+        return 0;
+    }
+    release.set_value();
+    overlap.get();
+    Check(next.wait_for(3s) == std::future_status::ready, "saver did not release the next prebuild");
+    const auto data = next.get();
+    Check(data.size() == 24 + 128 && data.back() == 9, "next prebuild ran before the completed entry reached disk");
+    std::puts("checkpoint: foreground admitted during overlap; next prebuild observed persisted entry before teardown");
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
-    Check(argc == 2, "expected startup, now, busy, destructor, worker, read-retry, first-save, external-merge, mapped, mapped-low-memory, mapped-default, mapped-no-slot, mapped-no-protection, mapped-no-helper, mapped-working-set, mapped-stress, mapped-starved, put-off or setting");
+    Check(argc == 2, "expected one pipeline cache test mode");
     const std::string_view mode(argv[1]);
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
+    const bool checkpoint = mode == "checkpoint" || mode == "checkpoint-short" || mode == "checkpoint-early" ||
+        mode == "checkpoint-demand" || mode == "checkpoint-demand-budget" || mode == "checkpoint-budget" || mode == "checkpoint-long-overlap";
+    Check(checkpoint || mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -518,6 +624,8 @@ int main(int argc, char** argv) {
         std::puts("external-merge: a cache kept merging the file after another writer changed it, also after settling without a write");
         return 0;
     }
+
+    if (checkpoint) return Checkpoint(mode, *cache, file);
 #ifdef _WIN32
     if (mode == "mapped-no-slot" || mode == "mapped-no-protection") return RunUnthrottled(mode == "mapped-no-slot", std::move(cache), file, root, context, properties);
     if (mode == "mapped-default") {

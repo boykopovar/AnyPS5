@@ -19,6 +19,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -33,6 +34,7 @@ namespace {
 
 constexpr std::uint32_t FileMagic = 0x50565041u;
 constexpr std::uint32_t FileFormat = 1;
+constexpr std::chrono::steady_clock::duration CheckpointComputeWork = std::chrono::seconds(1);
 
 bool profiling() {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -257,25 +259,101 @@ void PipelineCache::load(std::vector<std::byte>& initialData) {
     std::fprintf(stderr, "[pipeline-cache] loaded %.1f KiB from %s\n", static_cast<double>(initialData.size()) / 1024.0, path.string().c_str());
 }
 
-void PipelineCache::save(bool final, bool waitForPipelines) try {
+void PipelineCache::armCheckpointLocked() {
+    if (checkpointsDisabled || checkpointsSuspended || foregroundPrebuildPending || busyAttempts < 2 || pendingComputeTime < CheckpointComputeWork) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (checkpointUntil == std::chrono::steady_clock::time_point{} || now >= checkpointUntil + std::chrono::seconds(1))
+        checkpointUntil = now + std::chrono::seconds(60);
+}
+
+void PipelineCache::NoteComputeCreate(std::chrono::steady_clock::duration elapsed) {
+    if (path.empty() || elapsed <= std::chrono::steady_clock::duration::zero()) return;
+    std::lock_guard lock(mutex);
+    pendingComputeTime += std::min(elapsed, CheckpointComputeWork - pendingComputeTime);
+    armCheckpointLocked();
+}
+
+bool PipelineCache::BackgroundCheckpointActive() {
+    if (path.empty()) return false;
+    std::lock_guard lock(mutex);
+    return !stopping && checkpointUntil > std::chrono::steady_clock::now();
+}
+
+void PipelineCache::WaitForBackgroundCheckpoint() {
     if (path.empty()) return;
-    const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
-    const auto skipped = [&] {
-        if (waitForPipelines) return;
-        {
-            std::lock_guard guard(mutex);
-            skippedSave.store(true, std::memory_order_release);
-        }
+    std::unique_lock lock(mutex);
+    const auto deadline = checkpointUntil;
+    if (deadline > std::chrono::steady_clock::now())
+        wake.wait_until(lock, deadline, [&] { return stopping || checkpointUntil != deadline; });
+}
+
+void PipelineCache::DisableBackgroundCheckpoints() {
+    {
+        std::lock_guard lock(mutex);
+        checkpointsDisabled = true;
+        checkpointUntil = {};
+    }
+    wake.notify_all();
+}
+
+void PipelineCache::SetBackgroundCheckpointsSuspended(bool suspended) {
+    {
+        std::lock_guard lock(mutex);
+        if (checkpointsSuspended == suspended) return;
+        checkpointsSuspended = suspended;
+        if (suspended) checkpointUntil = {};
+        else armCheckpointLocked();
+    }
+    wake.notify_all();
+}
+
+void PipelineCache::SetForegroundPrebuildPending(bool pending) {
+    if (path.empty()) return;
+    std::lock_guard lock(mutex);
+    foregroundPrebuildPending = pending;
+    const auto now = std::chrono::steady_clock::now();
+    if (pending && checkpointUntil > now) {
+        checkpointUntil = now;
         wake.notify_all();
-    };
+    } else if (!pending) {
+        armCheckpointLocked();
+    }
+}
+
+void PipelineCache::save(bool final, bool waitForPipelines) {
+    if (path.empty()) return;
     std::lock_guard pathLock(pathMutex(path));
+    std::chrono::steady_clock::duration pending;
+    {
+        std::lock_guard lock(mutex);
+        pending = std::exchange(pendingComputeTime, std::chrono::steady_clock::duration::zero());
+    }
+    const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
+    bool busy = false;
+    saveSnapshot(final, waitForPipelines, retried, busy);
+    {
+        std::lock_guard lock(mutex);
+        if (busy) {
+            pendingComputeTime += std::min(pending, CheckpointComputeWork - pendingComputeTime);
+            busyAttempts = std::min(2u, busyAttempts + 1);
+            armCheckpointLocked();
+            skippedSave.store(true, std::memory_order_release);
+        } else {
+            busyAttempts = 0;
+            checkpointUntil = {};
+        }
+    }
+    wake.notify_all();
+}
+
+void PipelineCache::saveSnapshot(bool final, bool waitForPipelines, bool retried, bool& busy) try {
     const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
     const auto snapshot = [&] { return waitForPipelines ? synchronization.LockForSnapshot() : synchronization.TryLockForSnapshot(); };
     std::size_t liveBytes = 0;
     {
         auto synchronizationLock = snapshot();
         if (!synchronizationLock.owns_lock()) {
-            skipped();
+            busy = true;
             return;
         }
         if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return;
@@ -326,7 +404,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     if (merged != VK_NULL_HANDLE) {
         auto synchronizationLock = snapshot();
         if (!synchronizationLock.owns_lock()) {
-            skipped();
+            busy = true;
             return;
         }
         const auto result = context.Function<PFN_vkMergePipelineCaches>("vkMergePipelineCaches")(context.device, merged, 1, &cache);
@@ -345,7 +423,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     {
         auto synchronizationLock = source == cache ? snapshot() : PipelineCacheSynchronization::SnapshotLock{};
         if (source == cache && !synchronizationLock.owns_lock()) {
-            skipped();
+            busy = true;
             return;
         }
         if (getData(context.device, source, &size, nullptr) != VK_SUCCESS || size == 0) return;
