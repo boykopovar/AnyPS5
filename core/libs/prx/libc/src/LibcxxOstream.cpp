@@ -129,6 +129,7 @@ Streambuf* BufferOf(BasicIos* ios) {
 }
 
 void Clear(LibcxxIosBase* ios, std::uint32_t state) {
+    if (ios == nullptr) Inaccessible("libc++ ostream: null ios_base");
     const bool buffered = Read(&ios->buffer) != nullptr;
     Write(&ios->state, buffered ? state : state | BadBit);
     if (((state | (buffered ? 0u : BadBit)) & Read(&ios->exceptions)) != 0) ThrowFailure("ios_base::clear");
