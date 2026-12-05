@@ -2,6 +2,7 @@
 
 #include "prx/libSceJxr/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -86,7 +87,12 @@ void CopyOutGuestField(std::uintptr_t address, const TValue& value, const char* 
 
 inline void RequireWritableGuestField(std::uintptr_t address, std::size_t width, const char* function) {
     const int savedErrno = errno;
-    const bool ok = GuestWritable_nid_no_patch(reinterpret_cast<void*>(address), width);
+    bool ok = false;
+    {
+        auto* target = reinterpret_cast<void*>(address);
+        const GuestArena::HostWrite write(target, width);
+        ok = write.Open() && GuestWritable_nid_no_patch(target, width);
+    }
     errno = savedErrno;
     if (!ok) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
