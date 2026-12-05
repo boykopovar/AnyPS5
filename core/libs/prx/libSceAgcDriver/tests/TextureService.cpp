@@ -1200,7 +1200,7 @@ void pendingProducerTests(const Device& device) {
     options.worker = false;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-    fixture.resolver->dcc.insert(0u);
+    fixture.resolver->dcc = {0u, Remapped};
     const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
     service.Serve(served, recorder);
     const auto key = fixture.Key(0u);
