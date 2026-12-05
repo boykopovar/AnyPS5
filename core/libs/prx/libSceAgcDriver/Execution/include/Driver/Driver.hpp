@@ -154,6 +154,16 @@ private:
         RecaptureScope(const RecaptureScope&) = delete;
         RecaptureScope& operator=(const RecaptureScope&) = delete;
     };
+    class SpecializedSelectorsScope {
+    public:
+        SpecializedSelectorsScope();
+        ~SpecializedSelectorsScope();
+        SpecializedSelectorsScope(const SpecializedSelectorsScope&) = delete;
+        SpecializedSelectorsScope& operator=(const SpecializedSelectorsScope&) = delete;
+    private:
+        bool previous;
+    };
+    static bool& specializedImageSelectors();
     friend class SampledReadScope;
     friend struct PendingView;
     friend struct PacketTimer;

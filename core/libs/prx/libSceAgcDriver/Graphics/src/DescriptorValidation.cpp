@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/DescriptorValidation.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include <algorithm>
 #include <map>
 #include <stdexcept>
 #include <utility>
@@ -8,6 +9,10 @@ namespace AgcDriver::Graphics {
 
 std::string DescriptorLimitError(std::string_view description, std::uint64_t required, std::uint64_t limit) {
     return std::string(description) + ": required " + std::to_string(required) + ", device limit " + std::to_string(limit);
+}
+
+std::uint32_t UpdateAfterBindPoolLimit(std::uint32_t regular, std::uint32_t updateAfterBind) {
+    return std::max(regular, updateAfterBind);
 }
 
 // docs/dev/debt/libSceAgcDriver.md#descriptor-set-layout-storage-buffer-capacity
