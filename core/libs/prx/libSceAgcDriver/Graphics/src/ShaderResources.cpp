@@ -7942,7 +7942,9 @@ bool ShaderResources::MovedInputsPending(const CompiledShader& shader) const {
             const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
             const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
             const auto& item = allocations[kept->allocations[element]];
-            if (!item.guest || (item.address == descriptor.Base48() && item.size == guestBufferBytes(std::span<const std::uint32_t>(words, 4)))) continue;
+            const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
+            const auto size = ReadBoundBytes(binding, element, guestBufferBytes(std::span<const std::uint32_t>(words, 4)), written);
+            if (!item.guest || (item.address == descriptor.Base48() && item.size == size)) continue;
             if (OldRangePending(item.address, item.size, item.adjustment)) return true;
         }
     }
