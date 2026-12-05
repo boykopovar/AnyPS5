@@ -270,7 +270,6 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
         wake.notify_all();
     };
     std::lock_guard pathLock(pathMutex(path));
-    const auto unchanged = [&] { return !verifyUnchanged || readFile().state == FileState::Valid ? Unchanged : Failed; };
     const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
     const auto snapshot = [&] { return waitForPipelines ? synchronization.LockForSnapshot() : synchronization.TryLockForSnapshot(); };
     std::size_t liveBytes = 0;
@@ -283,7 +282,7 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
         if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return Failed;
     }
     const auto onDisk = readHeader();
-    if (liveBytes == settledBytes && onDisk == settledFile) return unchanged();
+    if (!verifyUnchanged && liveBytes == settledBytes && onDisk == settledFile) return Unchanged;
     const bool fileUnchanged = holdsFile && settledFile.has_value() && onDisk == settledFile;
     if (!fileUnchanged) holdsFile = false;
     const auto started = std::chrono::steady_clock::now();
@@ -291,7 +290,7 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
         settledBytes = liveBytes;
         settledFile = file;
     };
-    auto disk = fileUnchanged ? File{} : readFile();
+    auto disk = fileUnchanged && !verifyUnchanged ? File{} : readFile();
     if (disk.state == FileState::Unreadable) {
         std::fprintf(stderr, "[pipeline-cache] cannot read %s; not saving over it\n", path.string().c_str());
         return Failed;
@@ -310,7 +309,7 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
         }
         ~DestroyMerged() { Reset(); }
     } destroyMerged{context, merged};
-    if (disk.state == FileState::Valid) {
+    if (disk.state == FileState::Valid && !fileUnchanged) {
         const auto data = disk.Payload();
         VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
         info.initialDataSize = data.size();
@@ -351,9 +350,9 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
             return Busy;
         }
         if (getData(context.device, source, &size, nullptr) != VK_SUCCESS || size == 0) return Failed;
-        if (merged != VK_NULL_HANDLE && size == disk.header.dataBytes) {
+        if (!verifyUnchanged && merged != VK_NULL_HANDLE && size == disk.header.dataBytes) {
             settle(disk.header);
-            return unchanged();
+            return Unchanged;
         }
         const auto affordable = [&](std::uint64_t held) {
             if (final || size < CheckedSaveBytes) return true;
@@ -390,15 +389,20 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
         }
         putOffInARow = 0;
         const auto result = getData(context.device, source, &size, contents + sizeof(FileHeader));
-        if (result != VK_SUCCESS && result != VK_INCOMPLETE) return Failed;
+        if (result != VK_SUCCESS && (verifyUnchanged || result != VK_INCOMPLETE)) return Failed;
     }
     destroyMerged.Reset();
     if (size < floor) {
         std::fprintf(stderr, "[pipeline-cache] keeping %s: the merged cache has %.1f KiB, less than the %.1f KiB on disk or loaded at start\n", path.string().c_str(), static_cast<double>(size) / 1024.0, static_cast<double>(floor) / 1024.0);
+        if (verifyUnchanged) return Failed;
         settle(fileUnchanged ? *settledFile : disk.header);
-        return unchanged();
+        return Unchanged;
     }
     const FileHeader header{FileMagic, FileFormat, size, ShaderRecompiler::HashBytes(std::span<const std::byte>(contents + sizeof(FileHeader), size))};
+    if (verifyUnchanged && disk.state == FileState::Valid && header == disk.header) {
+        settle(disk.header);
+        return Unchanged;
+    }
     std::memcpy(contents, &header, sizeof(header));
     bool throughMapping = false;
 #ifdef _WIN32
