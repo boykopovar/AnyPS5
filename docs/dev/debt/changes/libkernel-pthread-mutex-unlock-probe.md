@@ -1,0 +1,9 @@
+# libkernel
+
+## change [scePthreadMutexGetspinloops and scePthreadMutexGetyieldloops]
+
+- [scePthreadMutexGetspinloops and scePthreadMutexGetyieldloops](../../../core/libs/prx/libkernel/Pthread/src/Mutex.cpp), also reached through `pthread_mutex_getspinloops_np` and `pthread_mutex_getyieldloops_np`, and [scePthreadSemInit and scePthreadSemGetvalue](../../../core/libs/prx/libkernel/Pthread/src/Sem.cpp) (libkernel) - an unreadable mutex or semaphore pointer, and a null or unwritable output pointer, fail with `SCE_KERNEL_ERROR_EFAULT` (`EFAULT` from the POSIX wrappers), where a null output used to throw; `scePthreadSemInit` also gives it for an unwritable semaphore slot. A null mutex or semaphore pointer still throws and a destroyed mutex still returns `EINVAL`, in the earlier order. These are host-safety fallbacks with unmeasured console behaviour. A read-only slot that holds a static initializer is still written by the lazy initialisation and is not checked. The lock calls themselves stay unchanged to avoid copy cost on every lock.
+
+## add Functional
+
+- [scePthreadMutexUnlock, pthread_mutex_unlock](../../../core/libs/prx/libkernel/Pthread/src/Mutex.cpp) (libkernel) - unreadable mutex slots fail with `SCE_KERNEL_ERROR_EFAULT` (`EFAULT` from `pthread_mutex_unlock`) via fault-guarded read (`GuestArenaCopyGuarded_nid_no_patch` on Windows, rejecting addresses above `lpMaximumApplicationAddress` while allowing `GuestArenaRecoverRead_nid_no_patch`, and `GuestCopyInUnsynced_nid_no_patch` elsewhere with bounded `GuestWriteWatchHandleFault_nid_postfix` read-trap recovery on Linux and Apple) instead of direct dereference. In `pthread_mutex_unlock`, static-initializer slots (`nullptr` or `1`) check `GuestWritable_nid_no_patch` before `_initializeStatic` so readable, read-only slots return `EFAULT` without faulting or overwriting concurrent writes. Host-safety fallback with unmeasured console behaviour; a null mutex pointer still throws.

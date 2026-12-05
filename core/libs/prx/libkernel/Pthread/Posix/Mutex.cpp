@@ -116,8 +116,14 @@ int APS5_VABI pthread_mutex_trylock_nid_postfix(PthreadMutex* mutex) {
 }
 
 int APS5_VABI pthread_mutex_unlock_nid_postfix(PthreadMutex* mutex) {
-    _initializeStatic(mutex, __func__);
-    return PosixThread::ToErrno(scePthreadMutexUnlock(mutex));
+    if (!mutex) throw std::runtime_error("pthread_mutex_unlock: null mutex");
+    PthreadMutex probe = nullptr;
+    if (!MutexOperations::ProbeSlot(mutex, &probe)) return PosixThread::GUEST_EFAULT;
+    if (_isStaticInitializer(probe)) {
+        if (!GuestWritable_nid_no_patch(mutex, sizeof(*mutex))) return PosixThread::GUEST_EFAULT;
+        _initializeStatic(mutex, __func__);
+    }
+    return PosixThread::ToErrno(MutexOperations::Unlock(mutex));
 }
 
 int APS5_VABI pthread_mutex_reltimedlock_np_nid_postfix(PthreadMutex* mutex, KernelUseconds usec) {

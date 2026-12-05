@@ -2,24 +2,35 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "SceTypes.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
 #include <stdexcept>
 #ifdef _WIN32
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#include <atomic>
 #include <windows.h>
 #else
+#if defined(__linux__) || defined(__APPLE__)
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#include <atomic>
+#endif
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
 
 static constexpr int SCE_OK = 0;
 
+static constexpr int POSIX_EPERM = 1;
 static constexpr int POSIX_EDEADLK = 11;
 static constexpr int POSIX_EINVAL = 22;
 static constexpr int POSIX_ETIMEDOUT = 60;
 static const PthreadMutex AdaptiveInitializer = reinterpret_cast<PthreadMutex>(std::uintptr_t{1});
 static const PthreadMutex DestroyedMutex = reinterpret_cast<PthreadMutex>(std::uintptr_t{2});
+static PthreadMutex g_globalDataMutex = AdaptiveInitializer;
+static PthreadMutex g_globalBssMutex = nullptr;
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -68,15 +79,16 @@ public:
     void* Unreadable() const { return memory + page; }
 
     PthreadMutex* ReadOnlyNullSlot() {
-        auto* slot = reinterpret_cast<PthreadMutex*>(memory);
-        *slot = nullptr;
+        auto* slots = reinterpret_cast<PthreadMutex*>(memory);
+        slots[0] = nullptr;
+        slots[1] = AdaptiveInitializer;
 #ifdef _WIN32
         DWORD previous = 0;
         Require(VirtualProtect(memory, page, PAGE_READONLY, &previous) != 0);
 #else
         Require(mprotect(memory, page, PROT_READ) == 0);
 #endif
-        return slot;
+        return slots;
     }
 
 private:
@@ -97,6 +109,9 @@ static void CheckBadPointers(PthreadMutex* valid) {
         Require(scePthreadMutexSetyieldloops(static_cast<PthreadMutex*>(pointer), 5) == SCE_KERNEL_ERROR_EFAULT);
         Require(pthread_mutex_setspinloops_np_nid_postfix(static_cast<PthreadMutex*>(pointer), 5) == 14);
         Require(pthread_mutex_setyieldloops_np_nid_postfix(static_cast<PthreadMutex*>(pointer), 5) == 14);
+        errno = 71;
+        Require(scePthreadMutexUnlock(static_cast<PthreadMutex*>(pointer)) == SCE_KERNEL_ERROR_EFAULT && errno == 71);
+        Require(pthread_mutex_unlock_nid_postfix(static_cast<PthreadMutex*>(pointer)) == 14 && errno == 71);
         PthreadMutex fresh = nullptr;
         Require(scePthreadMutexInit(&fresh, static_cast<const PthreadMutexattr*>(pointer), "unreadable attr") == SCE_KERNEL_ERROR_EFAULT && fresh == nullptr);
         Require(scePthreadMutexInit(static_cast<PthreadMutex*>(pointer), nullptr, "unwritable slot") == SCE_KERNEL_ERROR_EFAULT);
@@ -106,7 +121,107 @@ static void CheckBadPointers(PthreadMutex* valid) {
     }
     PthreadMutex* const readOnly = guard.ReadOnlyNullSlot();
     Require(scePthreadMutexInit(readOnly, nullptr, "read-only slot") == SCE_KERNEL_ERROR_EFAULT && *readOnly == nullptr);
+    errno = 71;
+    Require(pthread_mutex_unlock_nid_postfix(readOnly) == 14 && *readOnly == nullptr && errno == 71);
+    Require(pthread_mutex_unlock_nid_postfix(readOnly + 1) == 14 && readOnly[1] == AdaptiveInitializer && errno == 71);
+    Require(scePthreadMutexUnlock(readOnly) == SCE_KERNEL_ERROR_EPERM && *readOnly == nullptr && errno == 71);
+    Require(scePthreadMutexUnlock(readOnly + 1) == SCE_KERNEL_ERROR_EPERM && readOnly[1] == AdaptiveInitializer && errno == 71);
+    auto* const straddling = reinterpret_cast<PthreadMutex*>(static_cast<char*>(guard.Unreadable()) - sizeof(PthreadMutex) / 2);
+    Require(scePthreadMutexUnlock(straddling) == SCE_KERNEL_ERROR_EFAULT && errno == 71);
+    Require(pthread_mutex_unlock_nid_postfix(straddling) == 14 && errno == 71);
+#ifdef _WIN32
+    for (std::uintptr_t address : {std::uintptr_t{0x00007FFFFFFFFFFFULL}, std::uintptr_t{0x8000000000000000ULL}, std::uintptr_t{0xFFFFFFFFFFFFFF00ULL}}) {
+        auto* const invalid = reinterpret_cast<PthreadMutex*>(address);
+        errno = 73;
+        Require(scePthreadMutexUnlock(invalid) == SCE_KERNEL_ERROR_EFAULT && errno == 73);
+        Require(pthread_mutex_unlock_nid_postfix(invalid) == 14 && errno == 73);
+    }
+#endif
 }
+
+#ifdef _WIN32
+static std::atomic<unsigned> g_readTrapResolved{0};
+
+static void CountReadTrapResolve(std::uintptr_t, std::uintptr_t) {
+    g_readTrapResolved.fetch_add(1, std::memory_order_acq_rel);
+}
+
+static LONG CALLBACK RecoverReadFirstVeh(EXCEPTION_POINTERS* info) {
+    return GuestArena::GuestArenaRecoverRead_nid_no_patch(info) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void CheckReadTrappedUnlock() {
+    if (!GuestArena::GuestArenaAvailable_nid_postfix()) return;
+    constexpr std::size_t PageBytes = 4096;
+    constexpr std::size_t BlockBytes = 65536;
+    auto* const block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(BlockBytes, BlockBytes));
+    Require(block != nullptr);
+    GuestArena::GuestArenaCommit_nid_postfix(block, BlockBytes, PAGE_READWRITE, BlockBytes);
+    auto* const slot = reinterpret_cast<PthreadMutex*>(block);
+    *slot = nullptr;
+    Require(scePthreadMutexInit(slot, nullptr, "trapped") == SCE_OK);
+    Require(scePthreadMutexLock(slot) == SCE_OK);
+    Require(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&CountReadTrapResolve));
+    void* const veh = AddVectoredExceptionHandler(1, &RecoverReadFirstVeh);
+    Require(veh != nullptr);
+    const auto address = reinterpret_cast<std::uintptr_t>(block);
+    g_readTrapResolved.store(0, std::memory_order_release);
+    Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, PageBytes));
+    errno = 83;
+    Require(scePthreadMutexUnlock(slot) == SCE_OK && errno == 83);
+    Require(g_readTrapResolved.load(std::memory_order_acquire) == 1);
+    Require(scePthreadMutexTrylock(slot) == SCE_OK);
+    Require(scePthreadMutexUnlock(slot) == SCE_OK);
+    Require(scePthreadMutexDestroy(slot) == SCE_OK);
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(address, PageBytes);
+    RemoveVectoredExceptionHandler(veh);
+    GuestArena::GuestArenaReset_nid_postfix(block, BlockBytes);
+    GuestArena::GuestArenaRelease_nid_postfix(block, BlockBytes);
+}
+#elif defined(__linux__) || defined(__APPLE__)
+static std::atomic<unsigned> g_readTrapResolved{0};
+
+static void CountReadTrapResolve(std::uintptr_t, std::uintptr_t) {
+    g_readTrapResolved.fetch_add(1, std::memory_order_acq_rel);
+}
+
+static void CheckReadTrappedUnlock() {
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    Require(pageSize > 0);
+    const std::size_t page = static_cast<std::size_t>(pageSize);
+    void* const block = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(block != MAP_FAILED);
+    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, page);
+    const auto address = reinterpret_cast<std::uintptr_t>(block);
+    if (!GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(address, page) ||
+        !GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&CountReadTrapResolve)) {
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, page);
+        Require(munmap(block, page) == 0);
+        return;
+    }
+    auto* const slot = reinterpret_cast<PthreadMutex*>(block);
+    *slot = nullptr;
+    Require(scePthreadMutexInit(slot, nullptr, "trapped") == SCE_OK);
+    Require(scePthreadMutexLock(slot) == SCE_OK);
+    g_readTrapResolved.store(0, std::memory_order_release);
+    if (!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, page)) {
+        Require(scePthreadMutexUnlock(slot) == SCE_OK);
+        Require(scePthreadMutexDestroy(slot) == SCE_OK);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, page);
+        Require(munmap(block, page) == 0);
+        return;
+    }
+    errno = 83;
+    Require(scePthreadMutexUnlock(slot) == SCE_OK && errno == 83);
+    Require(g_readTrapResolved.load(std::memory_order_acquire) == 1);
+    Require(scePthreadMutexTrylock(slot) == SCE_OK);
+    Require(scePthreadMutexUnlock(slot) == SCE_OK);
+    Require(scePthreadMutexDestroy(slot) == SCE_OK);
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(address, page);
+    GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, page);
+    Require(munmap(block, page) == 0);
+}
+#endif
 
 struct OtherThread {
     PthreadMutex* mutex;
@@ -216,6 +331,20 @@ int main() {
 
     Require(Throws([] { pthread_mutex_destroy_nid_postfix(nullptr); }));
     Require(Throws([] { scePthreadMutexDestroy(nullptr); }));
+    Require(Throws([] { pthread_mutex_unlock_nid_postfix(nullptr); }));
+    Require(Throws([] { scePthreadMutexUnlock(nullptr); }));
+
+    PthreadMutex unownedStatic = AdaptiveInitializer;
+    Require(pthread_mutex_unlock_nid_postfix(&unownedStatic) == POSIX_EPERM && unownedStatic != AdaptiveInitializer);
+    Require(pthread_mutex_destroy_nid_postfix(&unownedStatic) == 0);
+
+    Require(pthread_mutex_lock_nid_postfix(&g_globalDataMutex) == 0);
+    Require(pthread_mutex_unlock_nid_postfix(&g_globalDataMutex) == 0);
+    Require(pthread_mutex_destroy_nid_postfix(&g_globalDataMutex) == 0);
+    Require(scePthreadMutexInit(&g_globalBssMutex, nullptr, "bss") == SCE_OK);
+    Require(scePthreadMutexLock(&g_globalBssMutex) == SCE_OK);
+    Require(scePthreadMutexUnlock(&g_globalBssMutex) == SCE_OK);
+    Require(scePthreadMutexDestroy(&g_globalBssMutex) == SCE_OK);
 
     PthreadMutex mutex = nullptr;
     Require(scePthreadMutexInit(&mutex, &unset, "unset") == SCE_OK);
@@ -230,5 +359,8 @@ int main() {
     Require(scePthreadMutexDestroy(&mutex) == SCE_OK);
     CheckLoops(&attr);
     CheckOwnershipAndRelativeLock();
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+    CheckReadTrappedUnlock();
+#endif
     Require(scePthreadMutexattrDestroy(&attr) == SCE_OK);
 }
