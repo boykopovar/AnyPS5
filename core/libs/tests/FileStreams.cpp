@@ -953,6 +953,49 @@ static void CheckCharacterScanLengths() {
     }
 }
 
+static void CheckStreamScansetReadsNul() {
+#ifndef _WIN32
+    const std::string input("a\0b\n", 4);
+    const auto open = [&] {
+        auto* native = TemporaryFile::Open();
+        Require(native != nullptr && std::fwrite(input.data(), 1, input.size(), native) == input.size());
+        std::rewind(native);
+        return native;
+    };
+    using Scanner = int (APS5_VABI*)(FileStream*, const char*, ...);
+    for (const Scanner scan : {fscanf_s_nid_postfix, ScanSafeList}) {
+        auto* native = open();
+        FileStream stream(native);
+        std::array<char, 8> output;
+        output.fill('Z');
+        int consumed = -1;
+        Require(scan(&stream, "%[^\n]%n", output.data(), 8u, &consumed) == 1 && consumed == 3, "Secure stream scanset stopped at a NUL byte");
+        Require(std::memcmp(output.data(), "a\0b\0Z", 5) == 0);
+        Require(std::fclose(native) == 0);
+    }
+    {
+        auto* native = open();
+        FileStream stream(native);
+        std::array<char, 8> output;
+        output.fill('Z');
+        int consumed = -1;
+        char last = 'Z';
+        Require(fscanf_nid_postfix(&stream, "%[^\n]%n%c", output.data(), &consumed, &last) == 2 && consumed == 3 && last == '\n', "Stream scanset before a narrow %c stopped at a NUL byte");
+        Require(std::memcmp(output.data(), "a\0b\0Z", 5) == 0);
+        Require(std::fclose(native) == 0);
+    }
+    {
+        auto* native = open();
+        FileStream stream(native);
+        char16_t units[8] = {u'Z', u'Z', u'Z', u'Z', u'Z', u'Z', u'Z', u'Z'};
+        int consumed = -1;
+        Require(fscanf_nid_postfix(&stream, "%l[^\n]%n", units, &consumed) == 1 && consumed == 3, "16-bit stream scanset stopped at a NUL byte");
+        Require(units[0] == u'a' && units[1] == 0 && units[2] == u'b' && units[3] == 0 && units[4] == u'Z');
+        Require(std::fclose(native) == 0);
+    }
+#endif
+}
+
 template<typename TRead>
 static void CheckReadAfterWrite(const std::string& path, const char* mode, const char* expected, TRead read) {
     auto* stream = fopen_nid_postfix(path.c_str(), "wb");
@@ -1091,11 +1134,21 @@ static void CheckReadsOnWriteOnlyStreams(const std::string& path) {
             Require(ferror_nid_postfix(stream) == 0, "clearerr after a write-only read");
             errno = 0;
         };
+        const auto untouched = [stream](bool result, const char* message) {
+            Require(result && errno == 77 && ferror_nid_postfix(stream) != 0, message);
+            clearerr_nid_postfix(stream);
+            Require(ferror_nid_postfix(stream) == 0, "clearerr after a write-only read");
+            errno = 0;
+        };
         std::array<char, 4> buffer{};
         errno = 0;
         failed(fread_nid_postfix(buffer.data(), 1, buffer.size(), stream) == 0, "fread on a write-only stream");
-        failed(fgetc_nid_postfix(stream) == EOF, "fgetc on a write-only stream");
-        failed(getc_unlocked_nid_postfix(stream) == EOF, "getc_unlocked on a write-only stream");
+        errno = 77;
+        untouched(fgetc_nid_postfix(stream) == EOF, "fgetc on a write-only stream");
+        errno = 77;
+        untouched(getc_nid_postfix(stream) == EOF, "getc on a write-only stream");
+        errno = 77;
+        untouched(getc_unlocked_nid_postfix(stream) == EOF, "getc_unlocked on a write-only stream");
         failed(fgets_nid_postfix(buffer.data(), static_cast<int>(buffer.size()), stream) == nullptr, "fgets on a write-only stream");
         int value = 0;
         Require(fscanf_nid_postfix(stream, "%d", &value) == EOF, "fscanf on a write-only stream");
@@ -1119,6 +1172,7 @@ static void CheckReadsOnWriteOnlyStreams(const std::string& path) {
 
 static void CheckStreamWritesAfterReads(const std::string& base) {
     CheckCharacterScanLengths();
+    CheckStreamScansetReadsNul();
     const std::string path = base + ".written";
     constexpr char appended[] = "0123456789XY";
 #if defined(__GLIBC__)
@@ -1173,8 +1227,14 @@ static void CheckStreamWritesAfterReads(const std::string& base) {
     });
     CheckWriteAfterRead(path, "rb", "0123456789", [](FileStream* stream) {
         Require(fgetc_nid_postfix(stream) == '0', "fgetc on a read-only stream");
-        errno = 0;
-        Require(fputc_nid_postfix('X', stream) == EOF && errno == EBADF && ferror_nid_postfix(stream) != 0, "fputc after fgetc on a read-only stream");
+        errno = 77;
+        Require(fputc_nid_postfix('X', stream) == EOF && errno == 77 && ferror_nid_postfix(stream) != 0, "fputc after fgetc on a read-only stream");
+        clearerr_nid_postfix(stream);
+        errno = 77;
+        Require(putc_nid_postfix('X', stream) == EOF && errno == 77 && ferror_nid_postfix(stream) != 0, "putc after fgetc on a read-only stream");
+        clearerr_nid_postfix(stream);
+        errno = 77;
+        Require(putc_unlocked_nid_postfix('X', stream) == EOF && errno == 77 && ferror_nid_postfix(stream) != 0, "putc_unlocked after fgetc on a read-only stream");
         clearerr_nid_postfix(stream);
         errno = 0;
         Require(fwrite_nid_postfix("XY", 1, 2, stream) == 0 && errno == EBADF && ferror_nid_postfix(stream) != 0, "fwrite after fgetc on a read-only stream");
@@ -1376,9 +1436,9 @@ static int FcloseallChild(const std::string& base) {
     if (__stdoutp_nid_postfix->IsOpen() || __stderrp_nid_postfix->IsOpen() || __stdinp_nid_postfix->IsOpen()) return 30;
     if (_Stdout_nid_postfix.IsOpen() || _Stderr_nid_postfix.IsOpen()) return 31;
     errno = 0;
-    if (fputc_nid_postfix('x', __stdoutp_nid_postfix) != -1 || errno != 9) return 32;
+    if (fputc_nid_postfix('x', __stdoutp_nid_postfix) != -1 || errno != 0) return 32;
     errno = 0;
-    if (fputc_nid_postfix('x', __stderrp_nid_postfix) != -1 || errno != 9) return 33;
+    if (fputc_nid_postfix('x', __stderrp_nid_postfix) != -1 || errno != 0) return 33;
 
     fcloseall_nid_postfix();
     if (__stdoutp_nid_postfix->IsOpen() || __stderrp_nid_postfix->IsOpen()) return 34;

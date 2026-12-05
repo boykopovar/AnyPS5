@@ -652,7 +652,21 @@ void converterSha256() {
     require(message.Body[message.ReturnBranchOffset - 1] == 0x90 && message.Body[message.ReturnBranchOffset] == 0xE9, "Absorbed instruction does not run before the return jump");
     auto beforeReturn = file;
     beforeReturn[0x210] = 0xC3;
-    requireFailure([&] { (void)converter->Convert(beforeReturn, {segmentHeader(text.size())}); }, "Short SHA-256 instruction followed by a return was relocated");
+    const auto returned = converter->Convert(beforeReturn, {segmentHeader(text.size())});
+    require(returned.Trampolines.size() == 2 && returned.Trampolines[1].Offset == 0x20C && returned.Trampolines[1].Length == 5, "Short SHA-256 instruction followed by a return did not take the return");
+    require(returned.Trampolines[1].Body[returned.Trampolines[1].ReturnBranchOffset - 1] == 0xC3, "Short SHA-256 instruction followed by a return did not end its stub with the return");
+    Bytes entered(0x300, 0xCC);
+    const Bytes loop = {
+        0xC5, 0xF9, 0xFE, 0xC7,
+        0x0F, 0x38, 0xCD, 0xC6,
+        0xC4, 0xC1, 0x79, 0x7F, 0x01,
+        0xC3,
+        0xEB, 0xF8};
+    std::copy(loop.begin(), loop.end(), entered.begin() + 0x200);
+    const auto window = converter->Convert(entered, {segmentHeader(loop.size())});
+    require(window.Trampolines.size() == 1 && window.Reports.size() == 1 && window.Reports[0].InstructionName == "SHA256MSG2", "SHA256MSG2 before a branch target was not lowered through a stub");
+    const auto& moved = window.Trampolines[0];
+    require(moved.Offset == 0x200 && moved.Length == 8 && Bytes(moved.Body.begin(), moved.Body.begin() + 4) == Bytes(loop.begin(), loop.begin() + 4), "SHA256MSG2 before a branch target did not take room from the instruction before it");
     auto memoryForm = file;
     memoryForm[0x20F] = 0x28;
     const auto memoryResult = converter->Convert(memoryForm, {segmentHeader(text.size())});
@@ -690,7 +704,21 @@ void converterSha1() {
     require(message.Body[message.ReturnBranchOffset - 1] == 0x90 && message.Body[message.ReturnBranchOffset] == 0xE9, "Absorbed instruction does not run before the return jump");
     auto beforeReturn = file;
     beforeReturn[0x215] = 0xC3;
-    requireFailure([&] { (void)converter->Convert(beforeReturn, {segmentHeader(text.size())}); }, "Short SHA-1 instruction followed by a return was relocated");
+    const auto returned = converter->Convert(beforeReturn, {segmentHeader(text.size())});
+    require(returned.Trampolines.size() == 3 && returned.Trampolines[2].Offset == 0x211 && returned.Trampolines[2].Length == 5, "Short SHA-1 instruction followed by a return did not take the return");
+    require(returned.Trampolines[2].Body[returned.Trampolines[2].ReturnBranchOffset - 1] == 0xC3, "Short SHA-1 instruction followed by a return did not end its stub with the return");
+    Bytes entered(0x300, 0xCC);
+    const Bytes loop = {
+        0xC5, 0xF9, 0xFE, 0xC7,
+        0x0F, 0x38, 0xCA, 0xC6,
+        0xC4, 0xC1, 0x79, 0x7F, 0x01,
+        0xC3,
+        0xEB, 0xF8};
+    std::copy(loop.begin(), loop.end(), entered.begin() + 0x200);
+    const auto window = converter->Convert(entered, {segmentHeader(loop.size())});
+    require(window.Trampolines.size() == 1 && window.Reports.size() == 1 && window.Reports[0].InstructionName == "SHA1MSG2", "SHA1MSG2 before a branch target was not lowered through a stub");
+    const auto& moved = window.Trampolines[0];
+    require(moved.Offset == 0x200 && moved.Length == 8 && Bytes(moved.Body.begin(), moved.Body.begin() + 4) == Bytes(loop.begin(), loop.begin() + 4), "SHA1MSG2 before a branch target did not take room from the instruction before it");
     auto memoryForm = file;
     memoryForm[0x214] = 0x28;
     const auto memoryResult = converter->Convert(memoryForm, {segmentHeader(text.size())});
@@ -763,7 +791,34 @@ void converterClzero() {
     require(pair.Offset == 0x207 && pair.Length == 6 && result.Reports[1].InstructionName == "CLZERO", "Consecutive CLZERO sites were not lowered into one stub");
     auto beforeReturn = file;
     beforeReturn[0x203] = 0xC3;
-    requireFailure([&] { (void)converter->Convert(beforeReturn, {segmentHeader(text.size())}); }, "Short CLZERO followed by a return was relocated");
+    requireFailure([&] { (void)converter->Convert(beforeReturn, {segmentHeader(text.size())}); }, "Short CLZERO followed by a return was relocated into a site shorter than a jump");
+    Bytes entered(0x300, 0xCC);
+    const Bytes loop = {
+        0x48, 0x83, 0xC0, 0x40,
+        0x0F, 0x01, 0xFC,
+        0x48, 0x39, 0xD0,
+        0xC3,
+        0xEB, 0xFA};
+    std::copy(loop.begin(), loop.end(), entered.begin() + 0x200);
+    const auto window = converter->Convert(entered, {segmentHeader(loop.size())});
+    require(window.Trampolines.size() == 1 && window.Reports.size() == 1 && window.Reports[0].InstructionName == "CLZERO", "CLZERO before a branch target was not lowered through a stub");
+    const auto& moved = window.Trampolines[0];
+    require(moved.Offset == 0x200 && moved.Length == 7 && Bytes(moved.Body.begin(), moved.Body.begin() + 4) == add, "CLZERO before a branch target did not take room from the instruction before it");
+    Bytes padded(0x300, 0xCC);
+    const Bytes nops = {0x0F, 0x01, 0xFC, 0x90, 0x90, 0xC3};
+    std::copy(nops.begin(), nops.end(), padded.begin() + 0x200);
+    const auto extended = converter->Convert(padded, {segmentHeader(nops.size())});
+    require(extended.Trampolines.size() == 1 && extended.Trampolines[0].Offset == 0x200 && extended.Trampolines[0].Length == 5, "CLZERO followed by one-byte instructions did not take enough of them for a jump");
+    Bytes pushed(0x300, 0xCC);
+    const Bytes before = {
+        0x50, 0x51,
+        0x0F, 0x01, 0xFC,
+        0x48, 0x39, 0xD0,
+        0xC3,
+        0xEB, 0xFA};
+    std::copy(before.begin(), before.end(), pushed.begin() + 0x200);
+    const auto backward = converter->Convert(pushed, {segmentHeader(before.size())});
+    require(backward.Trampolines.size() == 1 && backward.Trampolines[0].Offset == 0x200 && backward.Trampolines[0].Length == 5 && Bytes(backward.Trampolines[0].Body.begin(), backward.Trampolines[0].Body.begin() + 2) == Bytes{0x50, 0x51}, "CLZERO before a branch target did not take enough one-byte instructions before it for a jump");
     auto segmentRelative = file;
     const Bytes fsClzero = {0x64, 0x0F, 0x01, 0xFC};
     std::copy(fsClzero.begin(), fsClzero.end(), segmentRelative.begin() + 0x20A);
@@ -1212,6 +1267,41 @@ void converterIslandInTrapPadding() {
         require(site.Offset + site.Length <= entry, "An island in the int3 padding after a jump ran into the next function");
 }
 
+void converterIslandAfterTargetedReturn() {
+    const auto converter = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta, {}, true);
+    const auto convert = [&](bool entryIntoPadding, bool regularIsland = false) {
+        Bytes text = {
+            0x75, 0x14,
+            0x74, 0x09,
+            0xC5, 0xFC, 0x11, 0x47, 0x10,
+            0xC5, 0xFC, 0x11, 0x07,
+            0xC3
+        };
+        if (entryIntoPadding)
+            text[1] = 0x0D;
+        text.insert(text.end(), 8, 0xCC);
+        text.push_back(0xC3);
+        if (regularIsland)
+            text.insert(text.end(), {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0xC3});
+        Bytes file(0x200 + text.size());
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return converter->Convert(file, {segmentHeader(text.size())});
+    };
+    const auto result = convert(false);
+    require(result.Trampolines.size() == 2 && result.KeptCount == 0, "A short store next to a targeted return did not use the trap padding");
+    require(result.Bytes[0x209] == 0xEB && result.Bytes[0x20A] == 4, "The short jump did not land in the trap padding");
+    require(result.Bytes[0x20D] == 0xC3, "The targeted return was changed");
+    require(result.Bytes[0x20E] == 0xCC, "The first trap after the return was changed");
+    const auto& island = result.Trampolines.back();
+    require(island.Offset == 0x20F && island.Length == 5, "The island was not confined to the trap padding");
+    require(!island.Relocations.empty() && island.Relocations.back().SiteTarget == -2, "The island did not return to the original return instruction");
+    requireFailure([&] { (void)convert(true); }, "The island replaced a branch target in the trap padding");
+
+    const auto regular = convert(false, true);
+    require(regular.KeptCount == 0 && !regular.Trampolines.empty() && regular.Trampolines.back().Offset >= 0x217, "The return padding took precedence over a regular island");
+    require(regular.Bytes[0x20F] == 0xCC, "The return padding was used when a regular island was available");
+}
+
 void converterClaimedFollower() {
     const auto converter = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta);
     for (const auto& [shortInstruction, name] : {std::pair{Bytes{0x0F, 0x53, 0xCA}, "RCPPS"}, std::pair{Bytes{0xF3, 0x0F, 0xC7, 0xF8}, "RDPID"}}) {
@@ -1337,6 +1427,21 @@ void converterJumpTableTargets() {
     requireFailure([&] { (void)convert(leaTable, {{0x300, table(0x3000, {0x1010, 0x1018})}}, {code, {1, 4, 0x300, 0x3000, 0, 0x1000, 0x1000, 16}}); }, "A jump table was read from a segment that exceeds the file");
 }
 
+void converterDataRanges() {
+    const auto convert = [](const Codegen::Amd64OnlyTarget target, const Bytes& text, const std::vector<Domain::CodeRange>& dataRanges) {
+        Bytes file(0x300 + text.size(), 0xCC);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return std::pair{file, Codegen::MakeAmd64OnlyConverter(target)->Convert(file, {segmentHeader(text.size())}, dataRanges)};
+    };
+    const Bytes storeBeforeTable = {0x48, 0x89, 0xD8, 0xC5, 0xFC, 0x11, 0x07, 0x0F, 0x78, 0x33, 0x1E, 0x0F, 0x78, 0x33, 0x1E, 0xC3};
+    requireFailure([&] { (void)convert(Codegen::Amd64OnlyTarget::Rosetta, storeBeforeTable, {}); }, "Undecodable bytes outside every data range were converted");
+    const auto [file, result] = convert(Codegen::Amd64OnlyTarget::Rosetta, storeBeforeTable, {{0x1007, 0x100F}});
+    require(result.Trampolines.size() == 1 && result.KeptCount == 0 && result.Bytes == file, "A 256-bit store before a data range was not lowered, or the range was changed");
+    require(result.Trampolines[0].Offset == 0x200 && result.Trampolines[0].Length == 7, "A stub site covers a data range");
+    const auto [insertqFile, insertq] = convert(Codegen::Amd64OnlyTarget::Intel, {0xF2, 0x44, 0x0F, 0x78, 0xCC, 0x10, 0x10, 0x90, 0x90, 0xC3}, {{0x1003, 0x1007}});
+    require(insertq.Reports.empty() && insertq.Trampolines.empty() && insertq.Bytes == insertqFile, "An instruction that runs into a data range was converted");
+}
+
 void converterAvxShortSites() {
     const auto avx = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Avx);
     const auto convert = [](const std::unique_ptr<Codegen::IAmd64OnlyConverter>& converter, const Bytes& text) {
@@ -1413,6 +1518,30 @@ void cacheFlushSubstitutions() {
         const auto xsaveopt = match(matcher, {0x0F, 0xAE, 0x37});
         require(!xsaveopt || xsaveopt->InstructionName == std::string("XSAVEOPT"), "XSAVEOPT was taken for CLFLUSH");
     }
+}
+
+void flushOnlySubstitutions() {
+    using Codegen::Amd64OnlyLowering;
+    const auto match = [](const auto& matcher, const Bytes& bytes) { return matcher->Match(bytes.data(), bytes.size()); };
+    const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::FlushOnly);
+    const auto expect = [&](const Bytes& bytes, const char* name, const Bytes& replacement) {
+        const auto found = match(matcher, bytes);
+        require(found && found->Lowering == Amd64OnlyLowering::InPlace && found->InstructionName == std::string(name) && found->ReplacementBytes == replacement, (std::string(name) + " was not replaced by a NOP of the same length in the flush-only lowering").c_str());
+    };
+    expect({0x0F, 0xAE, 0x38}, "CLFLUSH", {0x0F, 0x1F, 0x00});
+    expect({0x0F, 0xAE, 0x7C, 0x24, 0x08}, "CLFLUSH", {0x0F, 0x1F, 0x44, 0x00, 0x00});
+    expect({0x66, 0x0F, 0xAE, 0x38}, "CLFLUSHOPT", {0x0F, 0x1F, 0x40, 0x00});
+    expect({0x66, 0x0F, 0xAE, 0x30}, "CLWB", {0x0F, 0x1F, 0x40, 0x00});
+    expect({0x66, 0x0F, 0xAE, 0x74, 0x24, 0x08}, "CLWB", {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00});
+    require(!match(matcher, {0xF0, 0x0F, 0xAE, 0x3F}).has_value(), "LOCK CLFLUSH was not left unchanged in the flush-only lowering");
+    require(!match(matcher, {0x66, 0xF0, 0x0F, 0xAE, 0x38}).has_value(), "LOCK CLFLUSHOPT was not left unchanged in the flush-only lowering");
+    require(!match(matcher, {0xF0, 0x66, 0x0F, 0xAE, 0x30}).has_value(), "LOCK CLWB was not left unchanged in the flush-only lowering");
+    require(!match(matcher, {0x0F, 0xAE, 0xF8}).has_value(), "SFENCE (the register form of 0F AE /7) was taken for CLFLUSH in the flush-only lowering");
+    require(!match(matcher, {0x66, 0x0F, 0xAE, 0xF1}).has_value(), "TPAUSE (the register form of 66 0F AE /6) was taken for CLWB in the flush-only lowering");
+    require(!match(matcher, {0x0F, 0x01, 0xFC}).has_value(), "CLZERO was lowered in the flush-only lowering");
+    require(!match(matcher, {0xF3, 0x0F, 0x2B, 0x07}).has_value(), "MOVNTSS was lowered in the flush-only lowering");
+    require(!match(matcher, {0x48, 0x0F, 0xAE, 0x37}).has_value(), "XSAVEOPT was lowered in the flush-only lowering");
+    require(!match(matcher, {0x0F, 0xC7, 0xF8}).has_value(), "RDSEED was lowered in the flush-only lowering");
 }
 
 void rosettaScalarCompares() {
@@ -2749,6 +2878,7 @@ int main() {
         xsaveoptExecution();
         converterRosetta();
         cacheFlushSubstitutions();
+        flushOnlySubstitutions();
         converterAvxShortSites();
         rosettaScalarCompares();
         converterRosettaScalarCompare();
@@ -2768,8 +2898,10 @@ int main() {
         converterWideStoreIslandAcrossInt64Max();
         converterIslandIndirectEntries();
         converterIslandInTrapPadding();
+        converterIslandAfterTargetedReturn();
         converterClaimedFollower();
         converterJumpTableTargets();
+        converterDataRanges();
         converterReciprocal();
         converterStrayRex();
         rewriterStrayRex();
