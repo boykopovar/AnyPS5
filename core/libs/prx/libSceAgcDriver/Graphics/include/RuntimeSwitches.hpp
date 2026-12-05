@@ -39,6 +39,7 @@ enum class RuntimeSwitch : std::size_t {
     VerifyPendingWriteBlocks,
     NoSnapshotDigest,
     WindowSelects,
+    SplitWaveGroups,
     Count,
 };
 
