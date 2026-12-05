@@ -431,12 +431,20 @@ void TranslationContext::writeRelativeVector(const RdnaOperand& base, IrValue& o
 }
 
 void TranslationContext::vMovrelsB32(const RdnaInstruction& inst) {
-    writeRawU32(inst.destination, readRelativeVector(sourceAt(inst, 0u), ir.GetM0(), "v_movrels_b32"));
+    RdnaOperand index;
+    index.kind = RdnaOperandKind::VectorRegister;
+    index.reg = inst.laneIndexRegister;
+    IrValue& offset = inst.laneIndexRegister != 0xffffffffu ? readU32(index).Value() : ir.GetM0();
+    writeRawU32(inst.destination, readRelativeVector(sourceAt(inst, 0u), offset, "v_movrels_b32"));
 }
 
 void TranslationContext::vMovreldB32(const RdnaInstruction& inst) {
     const IrU32 value = readU32(sourceAt(inst, 0u));
-    writeRelativeVector(inst.destination, ir.GetM0(), value, "v_movreld_b32");
+    RdnaOperand index;
+    index.kind = RdnaOperandKind::VectorRegister;
+    index.reg = inst.laneIndexRegister;
+    IrValue& offset = inst.laneIndexRegister != 0xffffffffu ? readU32(index).Value() : ir.GetM0();
+    writeRelativeVector(inst.destination, offset, value, "v_movreld_b32");
 }
 
 void TranslationContext::vMovrelsdB32(const RdnaInstruction& inst, bool split, bool swap) {

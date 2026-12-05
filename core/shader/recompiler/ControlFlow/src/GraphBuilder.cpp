@@ -2269,6 +2269,250 @@ std::optional<std::uint32_t> calleeRegisterReadAfterCall(const RdnaProgram& prog
 
 }
 
+namespace {
+
+bool laneMoveWritesExec(const RdnaInstruction& instruction) {
+    const auto exec = [](const RdnaOperand& operand) { return operand.kind == RdnaOperandKind::ExecLo || operand.kind == RdnaOperandKind::ExecHi; };
+    if (exec(instruction.destination) || exec(instruction.destination2)) return true;
+    switch (instruction.op) {
+        case RdnaOpcode::SAndSaveexecB32:
+        case RdnaOpcode::SOrSaveexecB32:
+        case RdnaOpcode::SXorSaveexecB32:
+        case RdnaOpcode::SAndn2SaveexecB32:
+        case RdnaOpcode::SOrn2SaveexecB32:
+        case RdnaOpcode::SNandSaveexecB32:
+        case RdnaOpcode::SNorSaveexecB32:
+        case RdnaOpcode::SXnorSaveexecB32:
+        case RdnaOpcode::SAndn1SaveexecB32:
+        case RdnaOpcode::SOrn1SaveexecB32:
+        case RdnaOpcode::SAndn1WrexecB32:
+        case RdnaOpcode::SAndn2WrexecB32:
+        case RdnaOpcode::SAndSaveexecB64:
+        case RdnaOpcode::SOrSaveexecB64:
+        case RdnaOpcode::SXorSaveexecB64:
+        case RdnaOpcode::SAndn2SaveexecB64:
+        case RdnaOpcode::SOrn2SaveexecB64:
+        case RdnaOpcode::SNandSaveexecB64:
+        case RdnaOpcode::SNorSaveexecB64:
+        case RdnaOpcode::SXnorSaveexecB64:
+        case RdnaOpcode::SAndn1SaveexecB64:
+        case RdnaOpcode::SOrn1SaveexecB64:
+        case RdnaOpcode::SAndn1WrexecB64:
+        case RdnaOpcode::SAndn2WrexecB64:
+        case RdnaOpcode::SSubvectorLoopBegin:
+        case RdnaOpcode::SSubvectorLoopEnd: return true;
+        default: return false;
+    }
+}
+
+bool laneMoveScalar(const RdnaOperand& operand, std::uint32_t reg) {
+    return operand.kind == RdnaOperandKind::ScalarRegister && operand.reg == reg;
+}
+
+bool laneMoveVector(const RdnaOperand& operand) {
+    return operand.kind == RdnaOperandKind::VectorRegister && !operand.dpp;
+}
+
+bool laneMoveWritesPair(const RdnaInstruction& instruction, std::uint32_t reg) {
+    return writesScalar(instruction, reg) || writesScalar(instruction, reg + 1u);
+}
+
+bool laneMoveWritesVcc(const RdnaInstruction& instruction) {
+    const auto vcc = [](const RdnaOperand& operand) { return operand.kind == RdnaOperandKind::VccLo || operand.kind == RdnaOperandKind::VccHi; };
+    return vcc(instruction.destination) || vcc(instruction.destination2);
+}
+
+bool laneMoveEntryMasksAgree(const RdnaProgram& program, const std::set<std::uint32_t>& targets, std::uint32_t head, std::uint32_t mask) {
+    constexpr std::uint32_t None = 0xffffffffu;
+    constexpr std::uint32_t Vcc = 0xfffffffeu;
+    std::uint32_t maskSource = None, execSource = None;
+    std::vector<std::uint32_t> later;
+    const auto writtenLater = [&](std::uint32_t source) {
+        return std::ranges::any_of(later, [&](std::uint32_t index) {
+            const auto& instruction = program.instructions[index];
+            return source == Vcc ? laneMoveWritesVcc(instruction) : laneMoveWritesPair(instruction, source);
+        });
+    };
+    const auto execWrittenLater = [&] {
+        return std::ranges::any_of(later, [&](std::uint32_t index) { return laneMoveWritesExec(program.instructions[index]); });
+    };
+    const auto sourceOf = [&](const RdnaOperand& operand) {
+        if (operand.kind == RdnaOperandKind::ScalarRegister) return operand.reg;
+        if (operand.kind == RdnaOperandKind::VccLo) return Vcc;
+        return None;
+    };
+    for (std::uint32_t index = head; index-- > 0u;) {
+        const auto& instruction = program.instructions[index];
+        if (IsDirectBranchOpcode(instruction.op) || instruction.op == RdnaOpcode::SEndpgm || instruction.op == RdnaOpcode::SCodeEnd) return false;
+        if (index + 1u != head && targets.contains(program.instructions[index + 1u].programCounter)) return false;
+        const bool copy = instruction.op == RdnaOpcode::SMovB64;
+        if (maskSource == None && laneMoveWritesPair(instruction, mask)) {
+            if (!copy || !laneMoveScalar(instruction.destination, mask)) return false;
+            if (instruction.source0.kind == RdnaOperandKind::ExecLo) return execSource == None && !execWrittenLater();
+            maskSource = sourceOf(instruction.source0);
+            if (maskSource == None || writtenLater(maskSource)) return false;
+            if (execSource != None) return execSource == maskSource;
+        } else if (execSource == None && laneMoveWritesExec(instruction)) {
+            if (!copy || instruction.destination.kind != RdnaOperandKind::ExecLo) return false;
+            execSource = sourceOf(instruction.source0);
+            if (execSource == None) return false;
+            if (execSource == mask) return maskSource == None;
+            if (writtenLater(execSource)) return false;
+            if (maskSource != None) return execSource == maskSource;
+        }
+        later.push_back(index);
+    }
+    return false;
+}
+
+bool laneMoveTranslatorReadsM0(const RdnaInstruction& instruction) {
+    switch (instruction.op) {
+        case RdnaOpcode::SMovrelsB32:
+        case RdnaOpcode::SMovrelsB64:
+        case RdnaOpcode::SMovreldB32:
+        case RdnaOpcode::SMovreldB64:
+        case RdnaOpcode::SMovrelsd2B32:
+        case RdnaOpcode::VMovreldB32:
+        case RdnaOpcode::VMovrelsB32:
+        case RdnaOpcode::VMovrelsdB32:
+        case RdnaOpcode::VMovrelsd2B32:
+        case RdnaOpcode::VSwaprelB32:
+        case RdnaOpcode::VInterpP1F32:
+        case RdnaOpcode::VInterpP2F32:
+        case RdnaOpcode::VInterpMovF32:
+        case RdnaOpcode::VInterpP1llF16:
+        case RdnaOpcode::VInterpP1lvF16:
+        case RdnaOpcode::VInterpP2F16:
+        case RdnaOpcode::SSendmsg:
+        case RdnaOpcode::SSendmsghalt:
+        case RdnaOpcode::SSetpcB64:
+        case RdnaOpcode::SSwappcB64: return true;
+        default: return operandIs(instruction, RdnaOperandKind::M0);
+    }
+}
+
+bool laneMoveM0ReadAfter(const RdnaProgram& program, std::uint32_t from) {
+    const auto size = static_cast<std::uint32_t>(program.instructions.size());
+    std::vector<bool> seen(size, false);
+    std::vector<std::uint32_t> pending{from};
+    while (!pending.empty()) {
+        const auto index = pending.back();
+        pending.pop_back();
+        if (index >= size) return index != size;
+        if (seen[index]) continue;
+        seen[index] = true;
+        const auto& instruction = program.instructions[index];
+        if (laneMoveTranslatorReadsM0(instruction)) return true;
+        if (instruction.destination.kind == RdnaOperandKind::M0) continue;
+        if (instruction.op == RdnaOpcode::SEndpgm || instruction.op == RdnaOpcode::SCodeEnd) continue;
+        if (IsDirectBranchOpcode(instruction.op)) {
+            const auto target = instructionIndexOfProgramCounter(program, instruction.branchTarget);
+            pending.push_back(target < size ? target : size + 1u);
+            if (IsConditionalBranchOpcode(instruction.op)) pending.push_back(index + 1u);
+        } else {
+            pending.push_back(index + 1u);
+        }
+    }
+    return false;
+}
+
+}
+
+std::uint32_t RewriteLaneIndexedMoves(RdnaProgram& program, std::uint32_t waveSize) {
+    static constexpr std::array<std::uint32_t, 1> Nop{0xbf800000u};
+    auto& list = program.instructions;
+    const auto size = static_cast<std::uint32_t>(list.size());
+    std::multiset<std::uint32_t> targetCounts;
+    std::set<std::uint32_t> targets;
+    for (const auto& instruction : list) {
+        if (!IsDirectBranchOpcode(instruction.op)) continue;
+        targetCounts.insert(instruction.branchTarget);
+        targets.insert(instruction.branchTarget);
+    }
+    const bool report = std::getenv("APS5_LANE_INDEXED_MOVES_REPORT") != nullptr;
+    std::uint32_t rewritten = 0;
+    for (std::uint32_t index = 0; index + 6u < size; ++index) {
+        const auto& first = list[index];
+        if (first.op != RdnaOpcode::VReadfirstlaneB32 || first.destination.kind != RdnaOperandKind::ScalarRegister || !laneMoveVector(first.source0)) continue;
+        const auto refuse = [&](const char* reason) {
+            if (report) std::fprintf(stderr, "[lane-indexed-moves] loop at 0x%x kept: %s\n", first.programCounter, reason);
+        };
+        const std::uint32_t scalar = first.destination.reg;
+        const std::uint32_t lane = first.source0.reg;
+        const auto& compare = list[index + 1u];
+        if (compare.op != RdnaOpcode::VCmpxEqU32 || compare.destination.kind != RdnaOperandKind::ExecLo) continue;
+        const bool direct = laneMoveScalar(compare.source0, scalar) && laneMoveVector(compare.source1) && compare.source1.reg == lane;
+        const bool swapped = laneMoveScalar(compare.source1, scalar) && laneMoveVector(compare.source0) && compare.source0.reg == lane;
+        if (!direct && !swapped) continue;
+        const auto& setIndex = list[index + 2u];
+        if (setIndex.op != RdnaOpcode::SMovB32 || setIndex.destination.kind != RdnaOperandKind::M0 || !laneMoveScalar(setIndex.source0, scalar)) continue;
+        std::uint32_t cursor = index + 3u;
+        std::uint32_t moves = 0;
+        bool store = false;
+        while (cursor < size && (list[cursor].op == RdnaOpcode::VMovrelsB32 || list[cursor].op == RdnaOpcode::VMovreldB32)) {
+            const auto& move = list[cursor];
+            if (!laneMoveVector(move.destination) || move.laneIndexRegister != 0xffffffffu) break;
+            if (move.op == RdnaOpcode::VMovrelsB32 && (!laneMoveVector(move.source0) || move.destination.reg == lane)) break;
+            if (move.op == RdnaOpcode::VMovreldB32) store = true;
+            ++moves;
+            ++cursor;
+        }
+        if (moves == 0u || cursor + 2u >= size || (store && moves != 1u)) continue;
+        const auto& clear = list[cursor];
+        const auto& restore = list[cursor + 1u];
+        const auto& branch = list[cursor + 2u];
+        if (clear.op != RdnaOpcode::SAndn2B64 || clear.destination.kind != RdnaOperandKind::ScalarRegister) continue;
+        const std::uint32_t mask = clear.destination.reg;
+        if (!laneMoveScalar(clear.source0, mask) || clear.source1.kind != RdnaOperandKind::ExecLo) continue;
+        if (restore.op != RdnaOpcode::SMovB64 || restore.destination.kind != RdnaOperandKind::ExecLo || !laneMoveScalar(restore.source0, mask)) continue;
+        if (branch.op != RdnaOpcode::SCbranchScc1 || branch.branchTarget != first.programCounter) continue;
+        if (mask == scalar || mask + 1u == scalar) {
+            refuse("the mask register overlaps the first-lane register");
+            continue;
+        }
+        if (targetCounts.count(first.programCounter) != 1u) {
+            refuse("another branch enters the loop head");
+            continue;
+        }
+        bool entered = false;
+        for (std::uint32_t inner = index + 1u; inner <= cursor + 2u; ++inner) entered = entered || targets.contains(list[inner].programCounter);
+        if (entered) {
+            refuse("a branch enters the loop body");
+            continue;
+        }
+        if (cursor + 3u >= size || list[index + 2u].programCounter - compare.programCounter != 4u || list[cursor + 3u].programCounter - branch.programCounter != 4u) {
+            refuse("the compare or the branch is not one word");
+            continue;
+        }
+        if (!laneMoveEntryMasksAgree(program, targets, index, mask)) {
+            refuse("exec and the mask register are not shown equal at the loop head");
+            continue;
+        }
+        SplitRegisters temporaries;
+        temporaries.set(scalar);
+        if (calleeRegisterReadAfterCall(program, cursor + 2u, temporaries, waveSize)) {
+            refuse("the first-lane register is read after the loop");
+            continue;
+        }
+        if (laneMoveM0ReadAfter(program, cursor + 3u)) {
+            refuse("m0 is read after the loop");
+            continue;
+        }
+        const auto comparePc = compare.programCounter;
+        const auto branchPc = branch.programCounter;
+        for (std::uint32_t move = index + 3u; move < cursor; ++move) list[move].laneIndexRegister = lane;
+        list[index + 1u] = DecodeRdnaInstruction(comparePc, Nop, 0u);
+        list[cursor + 2u] = DecodeRdnaInstruction(branchPc, Nop, 0u);
+        targetCounts.erase(first.programCounter);
+        targets.erase(first.programCounter);
+        ++rewritten;
+        if (report) std::fprintf(stderr, "[lane-indexed-moves] loop at 0x%x rewritten: %u moves%s\n", first.programCounter, moves, store ? " (store)" : "");
+        index = cursor + 2u;
+    }
+    if (report && rewritten != 0u) std::fprintf(stderr, "[lane-indexed-moves] %u loops rewritten\n", rewritten);
+    return rewritten;
+}
+
 std::optional<TableCallSplit> SplitTableCall(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, std::uint32_t waveSize, std::string& refusal) {
     const auto refuse = [&](std::string reason) -> std::optional<TableCallSplit> {
         refusal = std::move(reason);

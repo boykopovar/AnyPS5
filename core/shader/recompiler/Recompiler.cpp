@@ -209,10 +209,17 @@ SharedVectorRegisters GuestSharedVectorRegisters(const GuestContext& context) {
     return registers;
 }
 
+RdnaProgram WithLaneIndexedMoves(RdnaProgram program, ShaderStage stage, std::uint32_t waveSize) {
+    if (stage != ShaderStage::Compute && stage != ShaderStage::Mesh) return program;
+    if (const char* text = std::getenv("APS5_LANE_INDEXED_MOVES"); text != nullptr && text[0] == '0') return program;
+    (void)RewriteLaneIndexedMoves(program, waveSize);
+    return program;
+}
+
 struct PreparedControlFlow {
     PreparedControlFlow(const RecompileRequest& request, const SwappcInfo& swappcInfo)
         : stage(request.shader.stage), mergedHull(MergedHullStage(request)), fallbacks(swappcInfo.linkedCallFallbacks.begin(), swappcInfo.linkedCallFallbacks.end()), swappc(WithFallbacks(swappcInfo, fallbacks)), code(request.shader.code.begin(), request.shader.code.end()),
-          vertexHalf(CapturesGeometryInput(request)), decoded(DecodeStageProgram(toShaderStageKind(request.shader.stage), code, mergedHull, vertexHalf)), cfg(GraphBuilder{}.Build(decoded, &swappc)) {
+          vertexHalf(CapturesGeometryInput(request)), decoded(WithLaneIndexedMoves(DecodeStageProgram(toShaderStageKind(request.shader.stage), code, mergedHull, vertexHalf), request.shader.stage, request.context.waveSize)), cfg(GraphBuilder{}.Build(decoded, &swappc)) {
         Structurizer{}.Structurize(cfg);
     }
 
