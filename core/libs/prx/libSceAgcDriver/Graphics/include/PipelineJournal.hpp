@@ -50,6 +50,7 @@ struct GraphicsPipelineRecipe {
 [[nodiscard]] bool DecodeGraphicsPipelineRecipe(std::span<const std::byte> bytes, GraphicsPipelineRecipe& recipe);
 
 struct PipelineJournalCounters {
+    bool loadedHeaderValid = false;
     std::uint64_t loadedRecipes = 0;
     std::uint64_t loadedModules = 0;
     std::uint64_t loadedBytes = 0;
