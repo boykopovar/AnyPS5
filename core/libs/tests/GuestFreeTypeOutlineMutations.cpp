@@ -1,3 +1,4 @@
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "FreeTypeFontFixture.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
@@ -13,9 +14,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace FreeType;
 
@@ -26,6 +34,64 @@ static void Check(bool value, int line) {
     }
 }
 #define Require(value) Check((value), __LINE__)
+
+static std::uintptr_t g_expectedHostWriteAddress = 0;
+static std::size_t g_expectedHostWriteSize = 0;
+static std::size_t g_expectedHostWriteHits = 0;
+
+static void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+template <typename T>
+class MappedObject {
+public:
+    MappedObject() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const std::size_t page = info.dwPageSize;
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(base_ != nullptr);
+#else
+        const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(base_ != MAP_FAILED);
+#endif
+        new (base_) T{};
+    }
+    ~MappedObject() {
+        if (!base_)
+            return;
+        get()->~T();
+#ifdef _WIN32
+        VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        munmap(base_, size_);
+#endif
+    }
+    MappedObject(const MappedObject&) = delete;
+    MappedObject& operator=(const MappedObject&) = delete;
+    T* get() const { return static_cast<T*>(base_); }
+    T& ref() const { return *get(); }
+
+private:
+    void* base_ = nullptr;
+    std::size_t size_ = 0;
+};
 
 static bool Equal(const GuestVector& left, const GuestVector& right) {
     return left.x == right.x && left.y == right.y;
@@ -44,8 +110,10 @@ static void ReverseOracle(std::size_t count, std::vector<std::uint16_t> contours
     const auto original = storage;
     const auto originalTags = tags;
     const auto originalContours = contours;
-    GuestOutline guest{static_cast<std::uint16_t>(contours.size()), static_cast<std::uint16_t>(count), storage.data() + 1,
-                       tags.data() + 1, contours.data(), flags};
+    MappedObject<GuestOutline> guestObj;
+    auto& guest = guestObj.ref();
+    guest = {static_cast<std::uint16_t>(contours.size()), static_cast<std::uint16_t>(count), storage.data() + 1,
+             tags.data() + 1, contours.data(), flags};
     FT_Outline_Reverse_nid_postfix(&guest);
 
     Require(guest.flags == (flags ^ FT_OUTLINE_REVERSE_FILL));
@@ -118,7 +186,8 @@ static void RenderModifiedOutline() {
     FT_Library nativeLibrary = nullptr;
     Require(FT_Init_FreeType(&library.host) == 0 && FT_Init_FreeType(&nativeLibrary) == 0);
     {
-        GuestFace guest;
+        auto guestPtr = std::make_unique<GuestFace>();
+        auto& guest = *guestPtr;
         guest.library = &library;
         FT_Face native = nullptr;
         Require(FT_New_Memory_Face(library.host, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &guest.host) == 0);
@@ -200,15 +269,35 @@ static void CheckGuestPointers() {
     FT_Outline_Get_CBox_nid_postfix(&valid, &box);
     Require(box.xMin == -1 && box.yMin == -3 && box.xMax == 6 && box.yMax == 9);
 
-    GuestOutline readOnly{1, 3, const_cast<GuestVector*>(readOnlyPoints.data()), tags.data(), contours.data(), 0x40};
+    MappedObject<GuestOutline> readOnlyObj;
+    auto& readOnly = readOnlyObj.ref();
+    readOnly = {1, 3, const_cast<GuestVector*>(readOnlyPoints.data()), tags.data(), contours.data(), 0x40};
     rejectsRuntime([&] { FT_Outline_Translate_nid_postfix(&readOnly, 1, 2); });
-    rejectsRuntime([&] { FT_Outline_Reverse_nid_postfix(&readOnly); });
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnlyPoints.data());
+        g_expectedHostWriteSize = readOnlyPoints.size() * sizeof(GuestVector);
+        g_expectedHostWriteHits = 0;
+        rejectsRuntime([&] { FT_Outline_Reverse_nid_postfix(&readOnly); });
+        Require(g_expectedHostWriteHits == 1);
+    }
     Require(Equal(readOnlyPoints[0], {5, 6}) && Equal(readOnlyPoints[1], {7, 8}) && Equal(readOnlyPoints[2], {9, 10}));
 
-    GuestOutline readOnlyTagOutline{1, 3, points.data(), const_cast<unsigned char*>(readOnlyTags.data()), contours.data(), 0x40};
-    rejectsRuntime([&] { FT_Outline_Reverse_nid_postfix(&readOnlyTagOutline); });
+    MappedObject<std::array<GuestVector, 3>> mappedPointsObj;
+    mappedPointsObj.ref() = points;
+    MappedObject<GuestOutline> readOnlyTagOutlineObj;
+    auto& readOnlyTagOutline = readOnlyTagOutlineObj.ref();
+    readOnlyTagOutline = {1, 3, mappedPointsObj.ref().data(), const_cast<unsigned char*>(readOnlyTags.data()), contours.data(), 0x40};
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnlyTags.data());
+        g_expectedHostWriteSize = readOnlyTags.size();
+        g_expectedHostWriteHits = 0;
+        rejectsRuntime([&] { FT_Outline_Reverse_nid_postfix(&readOnlyTagOutline); });
+        Require(g_expectedHostWriteHits == 1);
+    }
     Require(readOnlyTagOutline.flags == 0x40 && readOnlyTags == (std::array<unsigned char, 3>{4, 5, 6}));
-    Require(Equal(points[0], {-1, 4}) && Equal(points[1], {6, -3}) && Equal(points[2], {2, 9}));
+    Require(Equal(mappedPointsObj.ref()[0], {-1, 4}) && Equal(mappedPointsObj.ref()[1], {6, -3}) && Equal(mappedPointsObj.ref()[2], {2, 9}));
 
     const std::vector<std::pair<std::uint16_t, std::vector<std::uint16_t>>> malformedContours = {
         {3, {3}}, {3, {5}}, {3, {65535}}, {3, {2, 1}}, {3, {1, 1}}, {3, {0, 2, 1}}, {3, {0, 5, 2}}, {0, {0}}};
