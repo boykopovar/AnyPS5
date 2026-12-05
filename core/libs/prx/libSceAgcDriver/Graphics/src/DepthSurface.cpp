@@ -378,6 +378,17 @@ bool htileProvesStencilClear(std::uint32_t word) {
     return ((word >> 8u) & 3u) == 0u;
 }
 
+bool leaseHolds(const GuestAllocations::Lease& lease, std::uint64_t address, std::uint64_t bytes) {
+    const auto end = address + bytes;
+    for (auto at = address; at < end;) {
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(at, true);
+        if (range == nullptr || range->address >= end) return true;
+        if (std::none_of(lease.begin(), lease.end(), [&](const auto& held) { return held == range; })) return false;
+        at = range->address + range->bytes;
+    }
+    return true;
+}
+
 bool htileProvesClear(std::uint32_t word, bool depthOnly, float clearDepth) {
     if ((word & 15u) == 15u) return false;
     const auto depth = depthOnly ? word : word & 0xfffff00fu;
@@ -1074,12 +1085,13 @@ public:
         for (std::uint64_t offset = 0u; offset + 4u <= range.bytes; offset += 4u) {
             std::uint32_t word;
             std::memcpy(&word, reinterpret_cast<const void*>(range.address + offset), sizeof(word));
-            if (!htileProvesClear(word, true, target.clearDepth)) return false;
+            if (!htileProvesClear(word, true, clearDepth)) return false;
         }
         return true;
     }
 
     bool expandedHtilePlane(const GuestMemory::UnchangedQuery& range) const {
+        if (!target.htileDepthOnly) return false;
         for (std::uint64_t offset = 0u; offset + 4u <= range.bytes; offset += 4u) {
             std::uint32_t word;
             std::memcpy(&word, reinterpret_cast<const void*>(range.address + offset), sizeof(word));
@@ -1115,18 +1127,21 @@ public:
             Require(GuestMemory::Accessible(reinterpret_cast<const void*>(range.address), range.bytes) && GuestMemory::Watched(range.address, range.bytes), "native multisample depth requires watched accessible guest memory");
             if (recorder != nullptr && !(index == 1u && queuedFill) && !(index == 2u && queuedStencilFill) && recorder->PendingWriteOverlaps(range.address, range.bytes)) {
                 if (recorder->PendingStoreOverlaps(range.address, range.bytes)) {
-                    Require(index == 1u, "external GPU writes over native multisample depth are not implemented");
+                    Require(index == 1u && target.htileAddress != 0u && range.address == target.htileAddress, "external GPU writes over native multisample depth are not implemented");
                     RecorderFor(context)->SyncThrough(range.address, range.bytes);
                     const auto htileLease = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
-                    Require(GuestMemory::Accessible(reinterpret_cast<const void*>(range.address), range.bytes), "native multisample depth HTILE was unmapped under a pending GPU store");
+                    Require(leaseHolds(htileLease, range.address, range.bytes) && GuestMemory::Accessible(reinterpret_cast<const void*>(range.address), range.bytes), "native multisample depth HTILE was unmapped under a pending GPU store");
+                    const auto storedGeneration = GuestMemory::CollectWritesUncached(range.address, range.bytes);
                     if (clearedHtilePlane(range)) {
-                        if (laidOut) RecordClearValue(VK_IMAGE_ASPECT_DEPTH_BIT, target.clearDepth, 0u);
-                        else sampling.initialDepth = target.clearDepth;
+                        if (laidOut) RecordClearValue(VK_IMAGE_ASPECT_DEPTH_BIT, clearDepth, 0u);
+                        else sampling.initialDepth = clearDepth;
                         expanded = false;
                     }
                     else if (!expandedHtilePlane(range)) sampling.refusal = "external GPU writes over native multisample depth are not implemented";
                     Require(sampling.refusal.empty(), sampling.refusal);
-                    sampling.initial[index].generation = GuestMemory::CollectWritesUncached(range.address, range.bytes);
+                    GuestMemory::CollectWritesUncached(range.address, range.bytes);
+                    Require(GuestMemory::UnchangedSinceCollected(range.address, range.bytes, storedGeneration), "CPU writes raced native multisample depth HTILE store validation");
+                    sampling.initial[index].generation = storedGeneration;
                     RebasePublication(1u);
                 } else {
                     const auto settled = GuestMemory::TrackerGeneration();
