@@ -447,9 +447,11 @@ int RecordLock(int fd, int command, std::intptr_t argument) {
     host.l_whence = lock.whence;
     host.l_start = static_cast<off_t>(lock.start);
     host.l_len = static_cast<off_t>(lock.length);
-    const int hostCommand = current == GetLock ? F_GETLK : current == SetLock ? F_SETLK : F_SETLKW;
-    if (::fcntl(fd, hostCommand, &host) != 0) return Fail(LockError(errno));
-    if (current != GetLock) return 0;
+    if (current != GetLock) {
+        const int result = File::SetHostRecordLock(fd, current == SetLock ? F_SETLK : F_SETLKW, host);
+        return result == 0 ? 0 : Fail(LockError(errno));
+    }
+    if (::fcntl(fd, F_GETLK, &host) != 0) return Fail(LockError(errno));
     if (host.l_type == F_UNLCK) {
         if (lock.whence == FromCurrent) {
             const auto offset = ::lseek(fd, 0, SEEK_CUR);
